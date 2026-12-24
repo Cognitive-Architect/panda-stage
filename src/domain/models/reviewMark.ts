@@ -3,6 +3,17 @@ import { FiniteNumberSchema, IdSchema, MillisecondsSchema } from './common';
 
 const point = z.strictObject({ x: FiniteNumberSchema, y: FiniteNumberSchema });
 
+export const OcclusionPictureReferenceSchema = z.strictObject({
+  jobId: IdSchema, projectId: IdSchema, shotId: IdSchema, sequenceId: IdSchema, occurrenceId: IdSchema, takeId: IdSchema.optional(),
+  candidateId: IdSchema, candidateVersion: z.int().positive(), revision: z.int().nonnegative(),
+  frame: z.int().nonnegative(), timeMs: MillisecondsSchema, sourceTimeMs: MillisecondsSchema,
+  subjectLayerId: IdSchema, occluderLayerId: IdSchema,
+  region: z.strictObject({ x: z.int().nonnegative(), y: z.int().nonnegative(), width: z.int().positive(), height: z.int().positive() }),
+  pngSha256: z.hash('sha256'), coveredPixels: z.int().nonnegative(), exposedPixels: z.int().nonnegative(), unknownPixels: z.int().nonnegative(),
+}).refine(row => row.subjectLayerId !== row.occluderLayerId &&
+  row.coveredPixels + row.exposedPixels + row.unknownPixels === row.region.width * row.region.height);
+export type OcclusionPictureReference = z.infer<typeof OcclusionPictureReferenceSchema>;
+
 /** Review ink is fixed to the recorded view, never a drawing layer or an effect trigger. */
 export const ReviewMarkSchema = z.strictObject({
   id: IdSchema,
@@ -27,6 +38,8 @@ export const ReviewMarkSchema = z.strictObject({
       camera: z.boolean(), fps: z.number().positive(), width: z.number().positive(), height: z.number().positive(),
     }),
     pixelEvidence: z.literal('unknown'),
+    // Immutable historical evidence; not a current pixel-approval flag.
+    retainedPicture: OcclusionPictureReferenceSchema.optional(),
     frames: z.array(z.strictObject({ frame: z.int().nonnegative(), digest: z.hash('sha256').nullable() })).min(1).max(24),
   })).min(1).max(16).optional(),
   occurrence: z.strictObject({ sequenceId: IdSchema, occurrenceId: IdSchema, takeId: IdSchema.optional() }).optional(),

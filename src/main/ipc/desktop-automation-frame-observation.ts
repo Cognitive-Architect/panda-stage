@@ -3464,6 +3464,33 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           pictureComparison: picture ? 'recorded' : 'not-recorded', fullReview: 'not-claimed', renderedFrames: 0 }),
       }));
     },
+    async readOcclusionPicture(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number,
+      candidateId: string, candidateVersion: number, frameIndex: number): Promise<DesktopAutomationResult> {
+      const batch = accessibleBatch(jobId);
+      if (!batch || batch.status === 'running' || !matchesObservationScope(batch, root, session, expectedRevision) ||
+          candidateId !== batch.scope.setId || batch.assessment.find(row => row.id === candidateId)?.version !== candidateVersion) {
+        return fail('NOT_FOUND', '仅接受当前工程、原版演法的已留档遮挡核对。');
+      }
+      const snapshot = getSnapshot(root);
+      if (!snapshot || snapshot.revision !== expectedRevision || snapshot.openInstanceId !== session.instanceId ||
+          snapshot.project.id !== session.projectId) return fail('STALE_SESSION', '工程已变更。');
+      const eye = batch.continuousRows?.get(candidateId)?.performanceReview?.eye;
+      const scope = eye?.outputScope, sample = eye?.contourSamples?.find(item => item.frame === frameIndex);
+      const captured = retainedContinuousFrames(batch, candidateId, frameIndex).get(frameIndex);
+      if (!scope || !sample || !captured || !eye || scope.candidateId !== candidateId || scope.candidateVersion !== candidateVersion ||
+          captured.frame.editorial?.occurrenceId !== scope.occurrenceId || captured.frame.editorial.timeMs !== sample.timeMs) {
+        return fail('NOT_FOUND', '该出镜的真实轮廓或画格不可核对。');
+      }
+      const bytes = await readCapturedFrame(captured.job, captured.frame.path, batch);
+      if (!bytes || createHash('sha256').update(bytes).digest('hex') !== sample.pngSha256 ||
+          !sameSnapshot(getSnapshot(root), snapshot) || accessibleBatch(jobId) !== batch ||
+          retainedContinuousFrames(batch, candidateId, frameIndex).get(frameIndex)?.frame !== captured.frame) {
+        return fail('NOT_FOUND', '原始留档或工程版本已变化。');
+      }
+      return ok({ jobId, projectId: session.projectId, shotId: batch.scope.shotId, sequenceId: scope.sequenceId, occurrenceId: scope.occurrenceId,
+        ...(scope.takeId && { takeId: scope.takeId }), candidateId, candidateVersion, revision: expectedRevision,
+        sourceTimeMs: captured.frame.shotTimeMs, subjectLayerId: eye.input.subjectLayerId, occluderLayerId: eye.input.occluderLayerId, ...sample });
+    },
     async readRehearsalFrame(command: DesktopRehearsalFrameReadCommand,
       root: string): Promise<DesktopAutomationResult> {
       const { jobId, session, expectedRevision, candidateId, frameIndex, shotId, byteOffset = 0,

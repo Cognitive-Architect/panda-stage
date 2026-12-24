@@ -1815,3 +1815,91 @@ it('prevents stale frames when moving a visual effectCue and falls back conserva
     await ctx.cleanup();
   }
 }, 60_000);
+
+it('retains a verified native contour through the original occurrence ReviewMark command, never a caller-supplied approval', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-occ-mark-proof-'));
+  const root = path.join(directory, 'story.pandastage');
+  const base = buildProject(), frontId = randomUUID(), sequenceId = randomUUID(), first = randomUUID(), second = randomUUID();
+  const red = [220, 10, 10, 255], blue = [10, 10, 220, 255];
+  const back = encodeRgbaPng({ width: 4, height: 4, data: Uint8Array.from(Array.from({ length: 16 }, () => red).flat()) });
+  const front = encodeRgbaPng({ width: 4, height: 4, data: Uint8Array.from(Array.from({ length: 16 }, (_, i) => i ? blue : [0, 0, 0, 0]).flat()) });
+  const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const source = base.assets.find(asset => asset.id === IDS.assetBg)!;
+  const markId = randomUUID();
+  const project = ProjectSchema.parse({ ...base, characters: [], voiceProfiles: [],
+    assets: [{ ...source, relativePath: 'assets/back.png', width: 4, height: 4, sha256: hash(back) },
+      { ...source, id: frontId, relativePath: 'assets/front.png', width: 4, height: 4, sha256: hash(front) }],
+    shots: [{ ...base.shots[0]!, backgroundLayerId: null, dialogues: [], audioClips: [], timelineEvents: [],
+      layers: [{ ...base.shots[0]!.layers[0]!, x: 102, y: 102 },
+        { ...base.shots[0]!.layers[1]!, x: 102, y: 102, source: { kind: 'asset', assetId: frontId } }],
+      reviewMarks: [{ id: markId, tool: 'box', timeMs: 125, points: [{ x: 100, y: 100 }, { x: 104, y: 104 }], camera: true,
+        target: { layerId: IDS.layerBg, name: '背景', position: { x: 102, y: 102 } }, occurrence: { sequenceId, occurrenceId: second } }] }],
+    activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '重复出场', occurrences: [first, second].map(id =>
+      ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 })) }],
+  });
+  await mkdir(path.join(root, 'assets'), { recursive: true });
+  await writeFile(path.join(root, 'assets/back.png'), back); await writeFile(path.join(root, 'assets/front.png'), front);
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 4 };
+  const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+  } };
+  const rgba = new Uint8Array(project.width * project.height * 4);
+  for (let y = 100; y < 104; y++) for (let x = 100; x < 104; x++)
+    rgba.set(x === 100 && y === 100 ? red : blue, (y * project.width + x) * 4);
+  const png = Uint8Array.from(encodeRgbaPng({ width: project.width, height: project.height, data: rgba }));
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw Error('Expected formal capture'); },
+    loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
+    renderFrame: async request => ({ ...request, width: project.width, height: project.height, pngBytes: png }),
+    cancelJob: () => true,
+  };
+  const service = new ExportService(renderer, new FileSystemService(directory), new FFmpegAdapter({
+    ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg'),
+    ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
+  }));
+  editorProjectStore.open(root, project);
+  const observation = createDesktopFrameObservationJobs(service, candidateRoot => {
+    const current = editorProjectStore.getSnapshot();
+    return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+  }, directory);
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs',
+    userData: directory, appVersion: 'test', frameObservation: observation,
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const sessionFile = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(directory, sessionFile));
+    const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const started = (await run('rehearsal', { session, action: { kind: 'start', goal: '核对留档', expectedRevision: revision,
+      shotIds: [IDS.shot], variants: [{ label: '另版', operations: [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+        edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': 4 } } }] }] } })).data;
+    const jobId = randomUUID();
+    await run('rehearsal', { session, action: { kind: 'observe', setId: started.setId, shotId: IDS.shot, jobId, expectedRevision: revision,
+      candidateIds: [started.setId], output: { width: project.width, height: project.height },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: second, startFrame: 27, endFrame: 27, priorityFrames: [27],
+        audit: { eyeOcclusion: { occluderLayerId: IDS.layerAsset, subjectLayerId: IDS.layerBg,
+          eyeRegion: { x: 100, y: 100, width: 4, height: 4 } } } } } });
+    await observation.whenSettled(jobId);
+    const receipt = (await run('job.status', { jobId })).data;
+    expect(receipt.candidates[0].audit.performanceReview.eye.contourSamples).toMatchObject([
+      { frame: 27, coveredPixels: 15, exposedPixels: 1, unknownPixels: 0, pngSha256: hash(png) },
+    ]);
+    const request = { session, expectedRevision: revision, shotId: IDS.shot, markId, confirm: true,
+      observation: { jobId, candidateId: started.setId, candidateVersion: receipt.candidates[0].version, frameIndex: 27 } };
+    await expect(run('review.mark.occlusion-note', { ...request, observation: { ...request.observation, frameIndex: 26 } })).rejects.toThrow();
+    await expect(run('review.mark.occlusion-note', { ...request, observation: { ...request.observation, candidateId: started.candidates[0].id } })).rejects.toThrow();
+    const saved = await run('review.mark.occlusion-note', request);
+    expect(saved.data.mark.intentionalOcclusion[0].retainedPicture).toMatchObject({ jobId, candidateId: started.setId, candidateVersion: receipt.candidates[0].version, frame: 27,
+      pngSha256: hash(png), occurrenceId: second, timeMs: 1125, sourceTimeMs: 125 });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.reviewMarks![0]!.intentionalOcclusion).toBeUndefined();
+  } finally { observation.cancelActiveCapture(); close(); editorProjectStore.clear(); await rm(directory, { recursive: true, force: true }); }
+}, 20_000);

@@ -1,3 +1,4 @@
+import { OcclusionPictureReferenceSchema } from '../../domain/models/reviewMark';
 import { applyMuseCausalShorten, museCausalCutPicturePins, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { planMuseCausalBinding } from '../../domain/scene/museCausalBinding';
 import type { Project } from '../../domain';
@@ -373,8 +374,8 @@ export async function startDesktopAutomation(options: {
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>>;
   exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'>>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
@@ -2605,6 +2606,28 @@ export async function startDesktopAutomation(options: {
       // blanket cancellation of frozen idle work (geometry needs no renderer).
       if (command.name === 'export.prepare' || command.name === 'observe.clip') {
         options.idleRenderer?.activity();
+      }
+      if (command.name === 'review.mark.occlusion-note' && command.observation) {
+        if (!readyWindow) { reply(failure('UNAVAILABLE', '正式工程窗口不可用。')); return; }
+        const { observation, ...note } = command;
+        readObservationScope(readyWindow, note.session, note.expectedRevision, scoped => {
+          if (!scoped.ok) { reply(scoped); return; }
+          void (async () => {
+            const read = options.frameObservation?.readOcclusionPicture;
+            if (!read) { reply(failure('UNAVAILABLE', '真实遮挡留档不可用。')); return; }
+            const result = await read(observation.jobId, scoped.root, note.session, note.expectedRevision,
+              observation.candidateId, observation.candidateVersion, observation.frameIndex);
+            if (!result.ok) { reply(result); return; }
+            const retainedPicture = OcclusionPictureReferenceSchema.parse(result.data);
+            readObservationScope(readyWindow, note.session, note.expectedRevision, current => {
+              if (!current.ok) { reply(current); return; }
+              if (socket.destroyed) return;
+              if (!sameDeliveryDestination(current.root, scoped.root)) { reply(failure('STALE_SESSION', '工程已切换。')); return; }
+              dispatch(readyWindow, { ...note, name: 'review.mark.occlusion-note.verified', retainedPicture });
+            });
+          })().catch(error => { if (!socket.destroyed) reply(failure('COMMAND_FAILED', error instanceof Error ? error.message : '遮挡核验失败。')); });
+        });
+        return;
       }
       if (command.name === 'rehearsal.frame.summary') {
         const summarize = options.frameObservation?.summarizeRehearsalFrames;
@@ -5430,6 +5453,11 @@ export async function startDesktopAutomation(options: {
         ? await options.frameObservation.inspectAuthorized?.({ name: 'job.status', jobId })
         : options.frameObservation.inspect({ name: 'job.cancel', jobId });
       return trustedSender(event) && result ? result : failure('UNAVAILABLE', '轮廓观察回执当前不可用。');
+    }
+    if (request.data.operation === 'read-occlusion-picture') {
+      const result = await options.frameObservation?.readOcclusionPicture?.(jobId, scoped.root, requested, expectedRevision,
+        request.data.candidateId, request.data.candidateVersion, request.data.frameIndex);
+      return trustedSender(event) && result ? result : failure('UNAVAILABLE', '实际遮挡留档不可用。');
     }
     if (request.data.operation === 'read-priority') {
       const outcome = await options.frameObservation?.readPriorityFrame?.(jobId, scoped.root, requested, expectedRevision, request.data.frameIndex);

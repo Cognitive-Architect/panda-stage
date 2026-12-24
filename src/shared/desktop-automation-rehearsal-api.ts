@@ -636,6 +636,7 @@ const observationControlScope = { jobId: z.uuid(), ...scope, expectedRevision: z
 export const RehearsalObservationControlSchema = z.discriminatedUnion('operation', [
   z.strictObject({ operation: z.enum(['status', 'cancel', 'open', 'open-target-preview', 'invalidate-target-preview']), ...observationControlScope }),
   z.strictObject({ operation: z.literal('read-priority'), ...observationControlScope, frameIndex: z.int().nonnegative() }),
+  z.strictObject({ operation: z.literal('read-occlusion-picture'), ...observationControlScope, candidateId: z.uuid(), candidateVersion: z.int().positive(), frameIndex: z.int().nonnegative() }),
   z.strictObject({ operation: z.literal('start-silhouette'), ...observationControlScope, shotId: z.uuid(),
     samples: ObservationSilhouetteWindowSchema, silhouetteProbe: ObservationSilhouetteProbeSchema }),
   z.strictObject({ operation: z.enum(['status-silhouette', 'cancel-silhouette']), ...observationControlScope }),

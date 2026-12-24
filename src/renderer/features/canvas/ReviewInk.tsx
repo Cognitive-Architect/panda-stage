@@ -471,7 +471,7 @@ export function ReviewInk({
           }}
           onBlur={event => saveNote(event.currentTarget.value)} />
         {canRecognizeOcclusion && <Button variant="secondary" onClick={() => commit({ action: 'recognize-occlusion', id: current.id }, '记录有意遮挡')}>记录有意遮挡（仅意图）</Button>}
-        {occlusionStatus && <span role="status">有意遮挡记录：{occlusionFrame && `F${occlusionFrame.frame} ${occlusionFrame.status === 'registration-unchanged' ? '登记依赖未变' : occlusionFrame.status === 'needs-review' ? '需复核' : '未知'} · `}{occlusionReviewCount}/{occlusionStatus.length} 帧待核；不代表实际像素已核验。</span>}
+        {occlusionStatus && <span role="status">有意遮挡记录：{occlusionFrame && `F${occlusionFrame.frame} ${occlusionFrame.status === 'registration-unchanged' ? '登记依赖未变' : occlusionFrame.status === 'needs-review' ? '需复核' : '未知'} · `}{occlusionReviewCount}/{occlusionStatus.length} 帧待核；{occlusionFrame?.historicalPicture ? `历史画格已关联：遮盖 ${occlusionFrame.historicalPicture.coveredPixels}，露出 ${occlusionFrame.historicalPicture.exposedPixels}，未知 ${occlusionFrame.historicalPicture.unknownPixels} 像素；` : ''}不代表当前实际像素已核验。</span>}
         {canCycleTarget && button(`切换批注目标层（${current.target?.name ?? '舞台'}）`, Layers, cycleTarget)}
         {canOnion && button('目标邻帧叠看', ScanLine, openNeighbors, Boolean(neighbor))}
         {current.target && neighborError && <span role="status">{neighborError}</span>}

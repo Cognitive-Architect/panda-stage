@@ -2,17 +2,23 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
-import { prepareShotCamera } from '../shot-camera';
+import { prepareShotCamera, resolveLayerCameraTransform } from '../shot-camera';
+import { multiplyAffineMatrices, projectAffinePoint } from '../../shared/affine-matrix';
+import { resolveVisualWorldMatrix } from '../layout/layerAlignDistribute';
+import { resolveLayerVisualParts, transformPointByVisualPart } from '../selectors/visualParts';
+import { editorialView } from '../selectors/editorialClock';
+import { mapProjectTime } from '../selectors/projectTime';
+import { exportFrameTimeMs } from '../timeline/frame-grid';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix } from '../layer-parent-space';
 import type { Project } from '../models/project';
-import { ReviewMarkSchema, type ReviewMark } from '../models/reviewMark';
+import { ReviewMarkSchema, type ReviewMark, type OcclusionPictureReference } from '../models/reviewMark';
 import type { Shot } from '../models/shot';
-import { describeStageLayerTarget, resolveStagePickOccurrence, stagePickTakeId, verifyStagePickTarget, type StagePickToken } from './StagePickService';
+import { describeStageLayerTarget, konvaTransformToMatrix, resolveStagePickOccurrence, stagePickTakeId, verifyStagePickTarget, type StagePickToken } from './StagePickService';
 
 type ReviewEdit =
   | (Pick<ReviewMark, 'tool' | 'points' | 'timeMs' | 'range' | 'camera' | 'occurrence' | 'text'> & { action: 'add'; layerId?: string })
-  | { action: 'recognize-occlusion'; id: string }
+  | { action: 'recognize-occlusion'; id: string; retainedPicture?: OcclusionPictureReference }
   | { action: 'text'; id: string; text: string }
   | { action: 'target'; id: string; layerId: string }
   | { action: 'remove'; id: string };
@@ -68,7 +74,7 @@ export function createPickedReviewMark(project: Project, shotId: string, instanc
 
 // Bind author intent to native registered inputs, never infer a visible
 // pixel from this receipt. Unknown formats remain explicitly unverified.
-function occlusionRegistration(project: Project, source: Shot, mark: ReviewMark) {
+function occlusionRegistration(project: Project, source: Shot, mark: ReviewMark, retainedPicture?: OcclusionPictureReference) {
   if (!mark.occurrence || !mark.target || !['ellipse', 'box'].includes(mark.tool)) return;
   let resolved: ReturnType<typeof resolveStagePickOccurrence>;
   try { resolved = resolveStagePickOccurrence(project, source.id, mark.occurrence); } catch { return; }
@@ -88,6 +94,18 @@ function occlusionRegistration(project: Project, source: Shot, mark: ReviewMark)
   }
   if (last < first || last - first + 1 > 24) return;
   const frames = Array.from({ length: last - first + 1 }, (_, i) => first + i);
+  if (retainedPicture) {
+    const p = retainedPicture, bounds = markBounds(mark);
+    const actualTake = stagePickTakeId(project, source.id, occurrence);
+    const mapped = mapProjectTime(editorialView(project, occurrence.sequenceId), p.timeMs);
+    if (p.projectId !== project.id || p.shotId !== source.id || p.sequenceId !== occurrence.sequenceId ||
+      p.occurrenceId !== occurrence.occurrenceId || p.takeId !== actualTake || !mark.camera || mark.tool !== 'box' ||
+      !bounds || stableReceiptJson(bounds) !== stableReceiptJson(p.region) ||
+      ![p.subjectLayerId, p.occluderLayerId].includes(mark.target.layerId) || mapped.occurrenceId !== p.occurrenceId ||
+      mapped.transition || mapped.shot?.id !== source.id || mapped.shotLocalTimeMs !== p.sourceTimeMs ||
+      exportFrameTimeMs(p.frame, project.fps) !== p.timeMs || !frames.some(frame => frameTimeMs(frame, project.fps) === p.sourceTimeMs)) return;
+  }
+
   const digest = (value: unknown) => bytesToHex(sha256(stableReceiptJson(value)));
   const authoring = { projectId: project.id, shotId: source.id, occurrence: {
     sequenceId: occurrence.sequenceId, occurrenceId: occurrence.occurrenceId, takeId: occurrence.takeId,
@@ -107,10 +125,41 @@ function occlusionRegistration(project: Project, source: Shot, mark: ReviewMark)
   const cameraAt = prepareShotCamera(project, shot, 'static');
   const alternativeCameraAt = prepareShotCamera(project, shot, 'speaker-focus');
   return { evidence: 'author-intent-registration' as const, scope, authoring, pixelEvidence: 'unknown' as const,
+    ...(retainedPicture && { retainedPicture }),
     frames: frames.map(frame => {
       if (!supported) return { frame, digest: null };
       const timeMs = frameTimeMs(frame, project.fps);
-      const layers = evaluateShotAtTime(shot, timeMs, project).layers;
+      let layers = evaluateShotAtTime(shot, timeMs, project).layers;
+      // Only a retained native proof opts into the narrower dependency. Old
+      // author-only registrations keep their original comparison semantics.
+      if (retainedPicture) {
+        const { region, subjectLayerId, occluderLayerId } = retainedPicture;
+        layers = layers.filter(layer => {
+          if ([subjectLayerId, occluderLayerId].includes(layer.id)) return true;
+          try {
+            const visual = resolveLayerVisualParts(project, shot, layer, timeMs, undefined, { omitTemporalEffects: true });
+            if (visual.kind !== 'ordinary-image' || visual.parts.length !== 1 || visual.history?.length ||
+              visual.adjustedEffects?.length || visual.explicitCompositionCrop) return true;
+            const part = visual.parts[0]!;
+            if (part.flaGraphic || part.imageTransform || part.bitmapSkin || part.vectorSkin || part.nestedGroup ||
+              part.particleBatch || part.compositionClips?.length) return true;
+            const rect = part.localRect;
+            // Two-pixel support margin; no claim for near-edge interpolation.
+            return [cameraAt(timeMs), alternativeCameraAt(timeMs)].some(camera => {
+              const view = resolveLayerCameraTransform(layer, camera, project.width, project.height);
+              if (!view) return true;
+              const matrix = multiplyAffineMatrices(konvaTransformToMatrix(view), resolveVisualWorldMatrix(layer, visual));
+              const corners = [{ x: rect.x, y: rect.y }, { x: rect.x + rect.width, y: rect.y },
+                { x: rect.x, y: rect.y + rect.height }, { x: rect.x + rect.width, y: rect.y + rect.height }]
+                .map(point => projectAffinePoint(matrix, transformPointByVisualPart(point, part)));
+              return !(Math.max(...corners.map(point => point.x)) + 2 < region.x ||
+                Math.min(...corners.map(point => point.x)) - 2 > region.x + region.width ||
+                Math.max(...corners.map(point => point.y)) + 2 < region.y ||
+                Math.min(...corners.map(point => point.y)) - 2 > region.y + region.height);
+            });
+          } catch { return true; }
+        });
+      }
       const media = layers.map(layer => project.assets.find(asset => asset.id === layer.assetId));
       if (media.some(asset => asset?.kind !== 'image' || !asset.sha256 || asset.flaGraphicFrame ||
           !['image/png', 'image/jpeg', 'image/webp', 'image/bmp'].includes(asset.mimeType))) return { frame, digest: null };
@@ -121,13 +170,27 @@ function occlusionRegistration(project: Project, source: Shot, mark: ReviewMark)
   };
 }
 
+function markBounds(mark: ReviewMark) {
+  if (mark.points.length !== 2) return;
+  const [a, b] = mark.points;
+  const x = Math.min(a!.x, b!.x), y = Math.min(a!.y, b!.y);
+  const width = Math.abs(a!.x - b!.x), height = Math.abs(a!.y - b!.y);
+  return { x, y, width, height };
+}
+export function canAttachOcclusionPicture(project: Project, shot: Shot, mark: ReviewMark, picture: OcclusionPictureReference) {
+  return !!occlusionRegistration(project, shot, mark, picture)?.frames.some(row =>
+    frameTimeMs(row.frame, project.fps) === picture.sourceTimeMs && row.digest);
+}
+
 export function intentionalOcclusionStatus(project: Project, shot: Shot, mark: ReviewMark) {
   const saved = mark.intentionalOcclusion?.at(-1);
   if (!saved) return;
-  const current = occlusionRegistration(project, shot, mark);
+  const current = occlusionRegistration(project, shot, mark, saved.retainedPicture);
   return saved.frames.map(row => {
     const now = current?.scope === saved.scope ? current.frames.find(frame => frame.frame === row.frame) : undefined;
-    return { frame: row.frame, pixelEvidence: 'unknown' as const, status: current && current.scope !== saved.scope ? 'needs-review' as const
+    return { frame: row.frame, pixelEvidence: 'unknown' as const,
+      ...(saved.retainedPicture && frameTimeMs(row.frame, project.fps) === saved.retainedPicture.sourceTimeMs && { historicalPicture: saved.retainedPicture }),
+      status: current && current.scope !== saved.scope ? 'needs-review' as const
       : !row.digest || !now?.digest ? 'unknown' as const
       : now.digest === row.digest ? 'registration-unchanged' as const : 'needs-review' as const };
   });
@@ -156,9 +219,12 @@ export function editReviewMarks(project: Project, shotId: string, edit: ReviewEd
     const found = original.find(mark => mark.id === edit.id);
     if (!found) return project;
     if (edit.action === 'recognize-occlusion') {
-      if (found.occurrence?.takeId !== stagePickTakeId(project, shotId)) throw Error('请先切换到所选演法。');
-      const registration = occlusionRegistration(project, shot, found);
-      if (!registration) throw Error('请选择具体出场、眼框及有效帧段（单次最多24帧）。');
+      const expectedTake = edit.retainedPicture && found.occurrence
+        ? resolveStagePickOccurrence(project, shotId, found.occurrence).occurrence?.takeId
+        : stagePickTakeId(project, shotId);
+      if (found.occurrence?.takeId !== expectedTake) throw Error('请先切换到所选演法。');
+      const registration = occlusionRegistration(project, shot, found, edit.retainedPicture);
+      if (!registration || edit.retainedPicture && !registration.frames.some(row => frameTimeMs(row.frame, project.fps) === edit.retainedPicture!.sourceTimeMs && row.digest)) throw Error('请选择具体出场、眼框及有效帧段（单次最多24帧）。');
       const previous = found.intentionalOcclusion ?? [];
       if (previous.length && stableReceiptJson(previous.at(-1)) === stableReceiptJson(registration)) return project;
       if (previous.length >= 16) throw Error('该批注已保留16次记录，请新建批注以保留历史。');
@@ -182,4 +248,21 @@ export function editReviewMarks(project: Project, shotId: string, edit: ReviewEd
   }
   const next = { ...shot, reviewMarks: reviewMarks.length ? reviewMarks : undefined };
   return { ...project, updatedAt: new Date().toISOString(), shots: project.shots.map(row => row === shot ? next : row) };
+}
+
+/** Confirm the exact original retained frame once, with the existing ReviewMark
+ * owner. A new mark is only created when author explicitly chooses the box. */
+export function recordRetainedOcclusionPicture(project: Project, picture: OcclusionPictureReference) {
+  const shot = project.shots.find(row => row.id === picture.shotId);
+  if (!shot) throw Error('源镜已不存在。');
+  const matches = shot.reviewMarks?.filter(mark => canAttachOcclusionPicture(project, shot, mark, picture)) ?? [];
+  if (matches.length > 1) throw Error('存在多条相同框选批注，请指定原批注。');
+  if (matches.length === 1) return editReviewMarks(project, shot.id, { action: 'recognize-occlusion', id: matches[0]!.id, retainedPicture: picture });
+  const { x, y, width, height } = picture.region;
+  const next = editReviewMarks(project, shot.id, { action: 'add', timeMs: picture.sourceTimeMs,
+    tool: 'box', points: [{ x, y }, { x: x + width, y: y + height }], layerId: picture.subjectLayerId, camera: true,
+    occurrence: { sequenceId: picture.sequenceId, occurrenceId: picture.occurrenceId, takeId: picture.takeId } });
+  const mark = next.shots.find(row => row.id === shot.id)?.reviewMarks?.at(-1);
+  if (!mark || next === project) throw Error('指定出镜的批注已不可用。');
+  return editReviewMarks(next, shot.id, { action: 'recognize-occlusion', id: mark.id, retainedPicture: picture });
 }

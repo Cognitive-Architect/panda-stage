@@ -1,3 +1,5 @@
+import { OcclusionPictureReferenceSchema } from '../../domain/models/reviewMark';
+import { recordRetainedOcclusionPicture } from '../../domain/services/ReviewMarkService';
 import { ExportRasterWorkSchema } from '../../shared/export-production-check';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { editFollowMethodLibrary, followMethodProcedure, readFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
@@ -211,7 +213,8 @@ const AUDIT_LABEL: Record<RehearsalAuditFinding['code'], string> = {
   'off-canvas': '锚点出画', 'invisible-layer': '图层不可见', 'missing-asset': '未求出素材', 'parent-fallback': '装配回退',
   'layer-overlap': '锚点接近', 'support-drift': '固定支撑点位移', 'loop-seam': '循环端点骨点偏差', 'contact-sound-clock': '接触声时序偏移',
 };
-function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, eyeReferenceJump, selectEyePicture, eyePictureAvailable }: { report: RehearsalAuditReport;
+function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, eyeReferenceJump, selectEyePicture, eyePictureAvailable, approvePicture }: { report: RehearsalAuditReport;
+  approvePicture?: (frame: number) => void;
   selectEyePicture?: (frame: number) => void; eyePictureAvailable?: (frame: number) => boolean;
   jump?: (finding: RehearsalAuditLocator) => void; referenceJump?: (finding: RehearsalAuditLocator) => void; performanceReferenceJump?: (finding: RehearsalAuditLocator) => void; eyeReferenceJump?: (finding: RehearsalAuditLocator) => void }) {
   const format = (ranges: RehearsalAuditReport['missingFrames']) => ranges.map(({ startFrame, endFrame }) =>
@@ -245,7 +248,8 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
           {jump && retained && <Button variant="secondary" onClick={() => jump({ timeMs: peak.timeMs, layerIds: [eye.input.occluderLayerId, eye.input.subjectLayerId] })}>定位遮挡峰帧</Button>}{eyeReferenceJump && <Button variant="secondary" onClick={() => eyeReferenceJump({ timeMs: peak.timeMs, layerIds: [eye.input.occluderLayerId, eye.input.subjectLayerId] })}>回原版同帧</Button>}{!retained && ' · 对应成像缺失'}</p>}
         {!eye.contourSamples?.length && <p>真实轮廓未知；原生像素下的普通刚性图像才可自动核对。</p>}
         {eye.contourSamples?.map(sample => <p key={sample.frame}>F{sample.frame} · 实际成像与刚性素材透明轮廓核对：
-          遮盖 {sample.coveredPixels} 像素，露出 {sample.exposedPixels} 像素，未知 {sample.unknownPixels} 像素。</p>)}
+          遮盖 {sample.coveredPixels} 像素，露出 {sample.exposedPixels} 像素，未知 {sample.unknownPixels} 像素。
+          {approvePicture && <Button variant="secondary" onClick={() => approvePicture(sample.frame)}>记录此框有意遮挡并关联留档</Button>}</p>)}
         {eye.peakPictureFrames?.length ? <div>
           <p>峰帧与邻帧留档（{eye.contourSamples?.length ? '未核部分仍未知，请对照实际画格' : '像素是否挡眼仍未知，请对照实际画格'}）</p>
           {eye.peakPictureFrames.map(frame => {
@@ -964,6 +968,30 @@ export function RehearsalObservationControls({
     finally { if (current()) setReadingPriority(false); }
   }
 
+  async function approveOcclusionPicture(frameIndex: number, candidateVersion: number) {
+    if (!jobId || expired || !scopeApplicable || busy) return;
+    const generation = priorityGeneration.current;
+    const snapshot = editorProjectStore.getSnapshot();
+    if (!snapshot || snapshot.project.id !== projectId || snapshot.revision !== revision ||
+      editorProjectStore.getProjectInstanceId() !== instanceId) return;
+    try {
+      const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
+        operation: 'read-occlusion-picture', jobId, session, expectedRevision: revision,
+        candidateId: setId, candidateVersion, frameIndex,
+      });
+      if (!result.ok) throw Error(result.message);
+      const picture = OcclusionPictureReferenceSchema.parse(result.data);
+      if (latestPriority.current !== priorityBinding || priorityGeneration.current !== generation ||
+        picture.jobId !== jobId || picture.shotId !== shotId || picture.candidateId !== setId ||
+        picture.candidateVersion !== candidateVersion || picture.frame !== frameIndex ||
+        editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instanceId) return;
+      editorProjectStore.editProject(project => recordRetainedOcclusionPicture(project, picture), '记录有意遮挡与真实留档');
+    } catch (error) {
+      if (latestPriority.current === priorityBinding && priorityGeneration.current === generation)
+        updateEntry(jobId, entry => ({ ...entry, controlError: error instanceof Error ? error.message : '无法关联此留档。' }));
+    }
+  }
+
   async function control(operation: 'open' | 'cancel') {
     if (!jobId || expired || (operation === 'open' && !receipt?.playbackAvailable &&
         acceptedAction?.continuous?.previewInitialPlayback === 'target' && (!priorityApplicable || revokedTargetViewers.current.has(jobId)))) return;
@@ -1474,6 +1502,8 @@ export function RehearsalObservationControls({
           {' · '}{({ 'retained-not-listened': '同期声可试听，未判断听感', unavailable: '缺可核验同期声', 'not-captured': '未取得同期声' })[row.editorialEvidence.sound]}
         </p>}
         {!running && row.audit && <AuditReadout report={row.audit}
+          approvePicture={row.id === setId && row.version && scopeApplicable && !expired && !busy && row.audit.performanceReview?.eye?.outputScope
+            ? frame => void approveOcclusionPicture(frame, row.version!) : undefined}
           selectEyePicture={scopeApplicable && !expired && jobId ? frame => setPrioritySelection({ jobId, frame, audit: true }) : undefined}
           eyePictureAvailable={frame => receipt.candidates.some(candidate => candidate.audit?.retainedFrames.some(range => frame >= range.startFrame && frame <= range.endFrame))}
           jump={jumpToAudit && !row.audit.performanceReview?.eye?.outputScope ? finding =>

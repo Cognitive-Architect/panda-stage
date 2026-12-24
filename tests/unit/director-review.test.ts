@@ -1,6 +1,7 @@
 import { afterEach, expect, it } from 'vitest';
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { ProjectSchema } from '../../src/domain';
-import { editReviewMarks, reviewPosition, intentionalOcclusionStatus } from '../../src/domain/services/ReviewMarkService';
+import { editReviewMarks, reviewPosition, intentionalOcclusionStatus, recordRetainedOcclusionPicture } from '../../src/domain/services/ReviewMarkService';
 import { queryDesktopProject } from '../../src/renderer/shell/desktopAutomationQuery';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -122,4 +123,45 @@ it('keeps occurrence-specific intentional notes as historical authored registrat
   expect(notedAgain.shots[0]!.reviewMarks![0]!.intentionalOcclusion?.map(row => row.authoring.target.layerId)).toEqual([IDS.layerAsset, IDS.layerBg]);
   const unsupported = ProjectSchema.parse({ ...loaded, assets: loaded.assets.map(asset => ({ ...asset, sha256: undefined })) });
   expect(intentionalOcclusionStatus(unsupported, unsupported.shots[0]!, mark)?.every(row => row.status === 'unknown')).toBe(true);
+});
+
+it('associates retained output ROI with exact current source appearance; keeps unrelated remote layer edits but not entering ROI', () => {
+  const base = buildProject();
+  const sequenceId = crypto.randomUUID(), first = crypto.randomUUID(), second = crypto.randomUUID();
+  const extraLayer = crypto.randomUUID();
+  const fixture = ProjectSchema.parse({ ...base, assets: base.assets.map(asset => asset.kind === 'image'
+    ? { ...asset, sha256: 'b'.repeat(64), width: 4, height: 4 } : asset),
+    shots: [{ ...base.shots[0]!, backgroundLayerId: null, timelineEvents: [], dialogues: [], layers: [
+      ...base.shots[0]!.layers.slice(0, 2).map(layer => ({ ...layer, x: 102, y: 102 })),
+      { ...base.shots[0]!.layers[1]!, id: extraLayer, x: 1000, y: 1000 },
+    ] }],
+    editorialSequences: [{ id: sequenceId, name: '重复出镜', occurrences: [first, second].map(id =>
+      ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 })) }], activeEditorialSequenceId: sequenceId,
+  });
+  const picture = { jobId: crypto.randomUUID(), projectId: fixture.id, shotId: IDS.shot, sequenceId, occurrenceId: second,
+    candidateId: crypto.randomUUID(), candidateVersion: 1, revision: 3, frame: 27, timeMs: 1125, sourceTimeMs: 125,
+    subjectLayerId: IDS.layerBg, occluderLayerId: IDS.layerAsset, region: { x: 100, y: 100, width: 4, height: 4 },
+    pngSha256: 'a'.repeat(64), coveredPixels: 13, exposedPixels: 1, unknownPixels: 2 };
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(recordRetainedOcclusionPicture(fixture, picture))));
+  const mark = saved.shots[0]!.reviewMarks![0]!;
+  expect(mark.intentionalOcclusion?.[0]).toMatchObject({ pixelEvidence: 'unknown', retainedPicture: picture });
+  const read = (project: typeof saved) => intentionalOcclusionStatus(project, project.shots[0]!, mark);
+  expect(read(saved)).toEqual([{ frame: 3, pixelEvidence: 'unknown', status: 'registration-unchanged', historicalPicture: picture }]);
+  const move = (project: typeof saved, layerId: string, x: number) => ProjectSchema.parse({ ...project, shots: project.shots.map(shot =>
+    ({ ...shot, layers: shot.layers.map(layer => layer.id === layerId ? { ...layer, x } : layer) })) });
+  expect(read(move(saved, extraLayer, 1200))).toEqual(read(saved));
+  const overlapping = ProjectSchema.parse({ ...saved, shots: saved.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => layer.id === extraLayer ? { ...layer, x: 102, y: 102 } : layer) })) });
+  expect(read(overlapping)?.[0]?.status).toBe('needs-review');
+  expect(read(move(saved, IDS.layerAsset, 106))?.[0]?.status).toBe('needs-review');
+  expect(() => recordRetainedOcclusionPicture(fixture, { ...picture, occurrenceId: first })).toThrow();
+  expect(fixture.shots[0]!.reviewMarks).toBeUndefined();
+  const fork = editShotTake(fixture, IDS.shot, { kind: 'fork', name: '另一演法' });
+  const takeSet = fork.shotTakes!.find(row => row.shotId === IDS.shot)!;
+  const inactive = takeSet.takes.find(row => row.id !== takeSet.activeId)!;
+  const pinned = ProjectSchema.parse({ ...fork, editorialSequences: fork.editorialSequences!.map(sequence => ({ ...sequence,
+    occurrences: sequence.occurrences.map(occurrence => occurrence.id === second ? { ...occurrence, takeId: inactive.id } : occurrence) })) });
+  const alternate = recordRetainedOcclusionPicture(pinned, { ...picture, takeId: inactive.id });
+  expect(alternate.shots[0]!.reviewMarks?.[0]?.intentionalOcclusion?.[0]?.retainedPicture?.takeId).toBe(inactive.id);
+  expect(() => recordRetainedOcclusionPicture(pinned, { ...picture, takeId: takeSet.activeId })).toThrow();
 });
