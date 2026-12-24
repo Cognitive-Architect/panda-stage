@@ -7,7 +7,7 @@ import { flatSilhouetteProjection, planFlatSilhouette } from '../../domain/servi
 import { prepareRepeatFrame } from '../services/export-repeat-frame';
 import { localFontSession } from '../services/export-visual-inputs';
 import { isFrozenStill, isStillImageBytes } from '../services/export-still-shot';
-import { editorialCaptionReuseKey, editorialShotPoseProof, flatMotionProof, flatShotProof, type FlatShotProof } from './desktop-automation-flat-reuse';
+import { editorialCaptionReuseKey, editorialShotPoseProof, observationMotionProof, observationShotProof, flatMotionProof, type FlatShotProof } from './desktop-automation-flat-reuse';
 import { measureSilhouetteAlpha, summarizeSilhouetteCoverage } from './desktop-automation-silhouette';
 import { clipObservationPcmPrefix } from '../../shared/wave-audio-metadata';
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
@@ -228,6 +228,22 @@ function readGeometry(project: Project, shot: Shot, times: readonly number[], cm
   const selected = cmd.layerIds ? new Set(cmd.layerIds) : undefined;
   const samples = times.map(time => evaluateSample(project, shot, time, cameraAt, selected, undefined, undefined, cmd.reachProbe));
   return geometryFromSamples(project, samples, cmd.reachProbe, cmd.samples.kind === 'reach-window' ? cmd.samples : undefined, shot.durationMs);
+}
+
+/** A composite frame loan carries the original observation metadata as well
+ * as PNG bytes. Require equal native observation geometry/anomaly evidence even
+ * if the formal draw key is unchanged (e.g. an invisible control transform). */
+function observationMotionKey(candidate: Parameters<typeof prepareRepeatFrame>[0], shot: Shot, proof: FlatShotProof) {
+  const keyFor = prepareRepeatFrame(candidate, shot, imageDigestUrls(proof.assets));
+  if (!keyFor || !proof.key.startsWith('native-observation:')) return keyFor;
+  const camera = prepareShotCamera(candidate.project, shot, candidate.cameraMode);
+  return (time: number) => {
+    const key = keyFor(time);
+    if (!key) return;
+    const sample = evaluateSample(candidate.project, shot, time, camera, undefined);
+    if (sample.state.truncated) return;
+    return createHash('sha256').update(JSON.stringify([key, sample])).digest('hex');
+  };
 }
 
 function geometryFromSamples(project: Project, samples: ReturnType<typeof evaluateSample>[], reachProbe?: ObservationReachProbe, window?: ReachFrameWindow, durationMs?: number) {
@@ -1244,12 +1260,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const layerIds = cmd.layerIds ? new Set(cmd.layerIds) : undefined;
         const cameraAt = prepareShotCamera(frozen.candidate.project, shot, frozen.candidate.cameraMode);
         if (job.recordMotionFrames && job.flatRendererEpoch && !frozen.candidate.stageSize && !job.region && !cmd.layerIds) {
-          const proof = flatMotionProof(frozen.candidate.project, shot);
+          const proof = observationMotionProof(frozen.candidate.project, shot);
           const canRecord = proof && frozen.media.every(isFrozenStill) && proof.assets.every(asset =>
             frozen.candidate.mediaManifest.some(item => item.assetId === asset.id && item.sha256 === asset.sha256));
           if (canRecord) {
             try {
-              const keyFor = prepareRepeatFrame(frozen.candidate, shot, imageDigestUrls(proof.assets));
+              const keyFor = observationMotionKey(frozen.candidate, shot, proof);
               job.motionFrameKeys = new Map(captures.flatMap(({ shotTimeMs }) => {
                 const key = keyFor?.(shotTimeMs);
                 return key ? [[shotTimeMs, key] as const] : [];
@@ -1646,7 +1662,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (motion && (!batch.flatScope || action.layerIds || !action.candidateIds.includes(motion.candidateId) ||
           (motion.sourceCandidateId && motion.sourceCandidateId !== motion.candidateId &&
             action.candidateIds.includes(motion.sourceCandidateId)))) {
-        return fail('INVALID_REQUEST', '普通图片动作复用要求无裁剪的单独动作候选和静态相机。');
+        return fail('INVALID_REQUEST', '动作画格复用要求无裁剪的单独动作候选和静态相机。');
       }
       if (reuseMotion && (!previousBatch || previousBatch.scope.setId !== action.setId ||
           previousBatch.motionCandidateId !== motionSourceId)) {
@@ -1825,10 +1841,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const prepared = projectVariant(variant, frozenBaseline);
         const { preview, target, plan, times } = prepared;
         if (variant.id === motion?.candidateId && batch.motionScope === undefined) {
-          batch.motionScope = flatMotionProof(preview, target)?.key;
+          batch.motionScope = observationMotionProof(preview, target)?.key;
         }
         if (batch.flatLanes && !batch.flatLanes.has(variant.id)) {
-          batch.flatLanes.set(variant.id, flatShotProof(preview, target) ?? null);
+          batch.flatLanes.set(variant.id, observationShotProof(preview, target) ?? null);
         }
         const cost = delivery.width * delivery.height * times.length;
         if (!admitted.has(variant.id)) {
@@ -1890,12 +1906,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           try { prepared = prepareVariant(variant); }
           catch { continue; /* Let the usual capture path report this candidate's failure. */ }
           if (reuseMotion && variant.id === motion?.candidateId) {
-            const proof = flatMotionProof(prepared.preview, prepared.target);
+            const proof = observationMotionProof(prepared.preview, prepared.target);
             if (proof && proof.key === source.motionScope) {
               const frames = matchingFrames(source, motionSourceId!, admittedFlatEpoch);
               if (!frames.size && matchingFrames(source, motionSourceId!).size) wrongEpoch = true;
-              const keyFor = prepareRepeatFrame({ project: prepared.preview, cameraMode: 'static' }, prepared.target,
-                imageDigestUrls(proof.assets));
+              const keyFor = observationMotionKey({ project: prepared.preview, cameraMode: 'static' }, prepared.target, proof);
               for (const [frame, job] of frames) {
                 const time = frameTimeMs(frame, frozenBaseline.project.fps);
                 const key = job.motionFrameKeys?.get(time);

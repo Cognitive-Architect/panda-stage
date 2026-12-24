@@ -109,6 +109,40 @@ export function editorialShotPoseProof(project: Project, shot: Shot): FlatShotPr
   return { key, assets };
 }
 
+/** Broader standalone observation scope: the same conservative formal bitmap
+ * pose proof used by editorial review, but hold all non-motion inputs (including
+ * the complete character catalog and parent/attachment dependencies) fixed.
+ * Never expand the older flat-export contract. Captions, audio, unsupported
+ * media and complex effects remain on the ordinary capture path. */
+function compositeObservationProof(project: Project, shot: Shot, motion: boolean): FlatShotProof | undefined {
+  if (project.activeEditorialSequenceId || shot.dialogues.length || shot.audioClips.length ||
+      shot.effectCues?.length || shot.timelineEvents.some(event => event.type !== 'expression') || shot.layers.length > 24 ||
+      shot.layers.some(layer => layer.animationTimeLink || layer.animationPlayback || layer.proceduralMotion?.length)) return;
+  for (const layer of shot.layers) {
+    if (layer.source.kind !== 'character') continue;
+    const characterId = layer.source.characterId;
+    const character = project.characters.find(row => row.id === characterId);
+    // Keep legacy image-based composites only. In particular do not let a
+    // full-lane match bypass the per-frame Graphic/animation fallback.
+    if (!character || character.mode === 'adaptive-parts' || character.talkingAnimationId ||
+        character.mouthOpenVisualSource || character.mouthPoseSet ||
+        character.expressions.some(expression => expression.visualSource)) return;
+  }
+  const proof = editorialShotPoseProof(project, shot);
+  if (!proof || proof.assets.length > 12) return;
+  const retainedShot = motion ? { ...shot, layers: shot.layers.map(layer => ({ ...layer, shotMotion: undefined })) } : shot;
+  const projected = { ...project, shots: [retainedShot], updatedAt: undefined };
+  return { assets: proof.assets, key: 'native-observation:' + createHash('sha256').update(JSON.stringify(projected)).digest('hex') };
+}
+
+export function observationMotionProof(project: Project, shot: Shot) {
+  return flatMotionProof(project, shot) ?? compositeObservationProof(project, shot, true);
+}
+
+export function observationShotProof(project: Project, shot: Shot) {
+  return flatShotProof(project, shot) ?? compositeObservationProof(project, shot, false);
+}
+
 /**
  * Distinguishes native shot subtitles (`undefined`), explicit empty overrides
  * (`[]` or inter-cue gaps), and active sequence captions so reuse never

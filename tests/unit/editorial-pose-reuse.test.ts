@@ -6,6 +6,8 @@ import {
   editorialShotPoseProof,
   flatMotionProof,
   flatShotProof,
+  observationMotionProof,
+  observationShotProof,
 } from '../../src/main/ipc/desktop-automation-flat-reuse';
 import { prepareRepeatFrame } from '../../src/main/services/export-repeat-frame';
 import { buildProject, IDS } from './domain/testProject';
@@ -158,6 +160,26 @@ function changedFrames(origKey: (t: number) => string | undefined, nextKey: (t: 
 }
 
 describe('editorialShotPoseProof keeps flat proofs strict while isolating complex shot edits', () => {
+  it('binds standalone composite observation to every non-motion input without extending the flat contract', () => {
+    const { project, shot, controlId } = buildComplexShotProject();
+    const silent = { ...shot, dialogues: [], audioClips: [] };
+    const proof = observationMotionProof(project, silent);
+    expect(proof?.key).toMatch(/^native-observation:/);
+    expect(flatMotionProof(project, silent)).toBeUndefined();
+    const edited = { ...silent, layers: silent.layers.map(layer => layer.id !== controlId ? layer : {
+      ...layer, shotMotion: undefined,
+    }) };
+    expect(observationMotionProof(project, edited)?.key).toBe(proof?.key);
+    expect(observationShotProof(project, edited)?.key).not.toBe(observationShotProof(project, silent)?.key);
+    const changedAsset = { ...project, assets: project.assets.map(asset => ({ ...asset, sha256: sha(asset.id) })) };
+    expect(observationMotionProof(changedAsset, edited)?.key).not.toBe(proof?.key);
+    expect(observationMotionProof(project, shot)).toBeUndefined();
+    const talking = { ...project, characters: project.characters.map(character => character.mode === 'composite'
+      ? { ...character, talkingAnimationId: randomUUID() } : character) };
+    expect(observationMotionProof(talking, silent)).toBeUndefined();
+    expect(observationShotProof(talking, silent)).toBeUndefined();
+  });
+
   it('leaves flatShotProof and flatMotionProof rejecting character/control/camera shots and narrows prop edits to the local key interval', () => {
     const { project, shot, propLayerId, controlId, sfxClipId } = buildComplexShotProject();
     expect(flatShotProof(project, shot)).toBeUndefined();

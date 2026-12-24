@@ -26,7 +26,7 @@ function tinyPng(red: number, green: number) {
   return encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array([...pixel, ...pixel, ...pixel, ...pixel]) });
 }
 
-it('reuses only exact flat Shot or edited-motion frames and rejects a changed renderer or image', async () => {
+it.each(['flat', 'parent-control'] as const)('reuses only verified %s Shot or edited-motion frames and rejects a changed renderer or image', async mode => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-plain-revision-'));
   const assetFile = path.join(root, 'assets/prop.png');
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -42,7 +42,7 @@ it('reuses only exact flat Shot or edited-motion frames and rejects a changed re
     renderFrame: async request => {
       renders++;
       const draft = ProjectSchema.parse(loaded.project);
-      const x = evaluateExportShotAtTime(draft, draft.shots[0]!, request.shotLocalTimeMs!).layers[0]!.x;
+      const x = evaluateExportShotAtTime(draft, draft.shots[0]!, request.shotLocalTimeMs!).layers.find(layer => layer.id === IDS.layerAsset)!.x;
       const red = decodeRgbaPng(Buffer.from(loaded.media[0]!.bytes)).data[0]!;
       return { ...request, width: 2, height: 2, pngBytes: new Uint8Array(tinyPng(red, x % 255)) };
     },
@@ -60,6 +60,14 @@ it('reuses only exact flat Shot or edited-motion frames and rejects a changed re
     const base = buildProject();
     const target = { ...base.shots[0]!, durationMs: 3000, backgroundLayerId: null, timelineEvents: [],
       dialogues: [], audioClips: [], layers: [{ ...base.shots[0]!.layers.find(row => row.id === IDS.layerAsset)! }] };
+    if (mode === 'parent-control') {
+      const controlId = randomUUID();
+      const layer = target.layers[0]!;
+      target.layers = [{ ...layer, parentLayerId: controlId }, {
+        id: controlId, name: 'Parent control', source: { kind: 'control' }, anchor: 'center', locked: false,
+        x: 0, y: 0, scaleX: 1, scaleY: 1, rotationDeg: 0, opacity: 1, visible: true, flipX: false, zIndex: 2,
+      }];
+    }
     const otherId = randomUUID();
     const project = ProjectSchema.parse({ ...base, animations: [], characters: [], voiceProfiles: [], assets: [{
       ...base.assets[0], relativePath: 'assets/prop.png', width: 2, height: 2,
