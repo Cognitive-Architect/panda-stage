@@ -6,7 +6,8 @@ import { OrdinaryPopShakeRecordSchema, SecondShakeReceiptSchema, type OrdinaryLa
   type OrdinaryPopShakeRecord, type SecondShakeReceipt, type OrdinaryPositionComposition, type OrdinaryPositionRangeRetime } from './models/ordinaryLayerPerformance';
 import { stableReceiptJson } from './scene/stable-receipt-json';
 import { canInsertLayerRootMotion } from './layer-animation';
-import { evaluateTargetMotionValues, targetTracks } from './animation-track-ops';
+import { evaluateAnimationTrackAtTime } from './evaluate-animation-core';
+import { evaluateTargetMotionValues, targetTracks, type TransformAnimationMotionValues } from './animation-track-ops';
 import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from './timeline/frame-grid';
 import { editAnimationPropertyKey, retimeAnimationPropertyRange } from './services/AnimationPropertyCurveService';
 
@@ -163,44 +164,102 @@ export function planOrdinaryPositionComposition(project: Project, shotId: string
   const target = ordinaryImage(project, shotId, layerId);
   const first = ordinaryImage(project, shotId, input.firstLayerId);
   const second = ordinaryImage(project, shotId, input.secondLayerId);
-  if (layerId === first.layer.id || layerId === second.layer.id || first.layer.id === second.layer.id)
-    throw Error('Choose two distinct source layers and a separate destination.');
   if (!plainOrdinaryImage(project, target) || !plainOrdinaryImage(project, first) || !plainOrdinaryImage(project, second)) throw Error('Ordinary composition does not admit constrained or dependent layers.');
-  const properties = ['transform.offsetX', 'transform.offsetY'] as const;
+  const properties = ['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY'] as const;
+  type Property = typeof properties[number];
   const sourceTracks = (row: typeof first) => {
     const tracks = row.layer.shotMotion?.tracks ?? [];
     if (!tracks.length || tracks.some(track => track.target.kind !== 'layer' ||
         track.target.layerId !== row.layer.id || !properties.some(property => property === track.property) ||
         track.keys.some(key => key.dialogueAnchorId)))
-      throw Error('Both sources need ordinary X/Y native tracks without dialogue anchors or non-position channels.');
+      throw Error('Both sources need ordinary native transform tracks without dialogue anchors or appearance channels.');
     return tracks;
   };
   const a = sourceTracks(first), b = sourceTracks(second);
-  if (target.layer.shotMotion?.tracks.length) throw Error('The destination already carries authored keys; choose an empty destination.');
   const span = input.endFrame - input.startFrame;
+  const secondStart = input.secondStartFrame ?? input.startFrame, secondEnd = secondStart + span;
   const end = input.targetStartFrame + span;
   if (!Number.isSafeInteger(span) || span < 1 || span > 96 ||
-      frameTimeMs(input.endFrame) >= target.shot.durationMs || frameTimeMs(end + 1) >= target.shot.durationMs)
-    throw Error('Select a bounded in-Shot range leaving a final guard frame.');
+      !Number.isSafeInteger(secondEnd) || !Number.isSafeInteger(end) ||
+      frameTimeMs(input.endFrame) >= target.shot.durationMs || frameTimeMs(secondEnd) >= target.shot.durationMs ||
+      frameTimeMs(end + 1) >= target.shot.durationMs)
+    throw Error('Select bounded in-Shot ranges leaving a final guard frame.');
+  const sameSource = first.layer.id === second.layer.id;
+  if (sameSource && (input.secondStartFrame === undefined || !(secondStart > input.endFrame || secondEnd < input.startFrame)))
+    throw Error('Two ranges on the same image must be disjoint.');
+  // For the new independent range mode, require actual authored actions in
+  // each selected interval instead of interpreting an arbitrary held pose.
+  const rangeTracks = (tracks: typeof a, start: number, finish: number) => tracks.filter(track => {
+    const selected = track.keys.filter(key => key.timeMs >= frameTimeMs(start) && key.timeMs <= frameTimeMs(finish));
+    if (selected.length >= 2) {
+      // A selected action is closed on its source clock: an endpoint can be
+      // an authored key or lie on an independently proved constant hold.
+      const held = (from: number, to: number) => {
+        const previous = [...track.keys].reverse().find(key => key.timeMs <= from);
+        const next = track.keys.find(key => key.timeMs >= to);
+        if (!previous || !next) return !previous ? next === track.keys[0] : previous === track.keys.at(-1);
+        return previous.value === next.value || (previous.interpolationToNext === 'step' && !previous.curveToNext);
+      };
+      const first = selected[0]!, last = selected.at(-1)!;
+      if ((first.timeMs !== frameTimeMs(start) && !held(frameTimeMs(start), first.timeMs)) ||
+          (last.timeMs !== frameTimeMs(finish) && !held(last.timeMs, frameTimeMs(finish))))
+        throw Error('The selected action boundary intersects a changing neighboring curve; choose exact keys or a held boundary.');
+      return true;
+    }
+    const value = evaluateAnimationTrackAtTime(track, frameTimeMs(start));
+    for (let frame = start + 1; frame <= finish; frame++) {
+      if (evaluateAnimationTrackAtTime(track, frameTimeMs(frame)) !== value)
+        throw Error('A changing property crosses the selected range without two native keys; select its authored action explicitly.');
+    }
+    return false;
+  });
+  const explicitRanges = input.secondStartFrame !== undefined;
+  const aa = explicitRanges ? rangeTracks(a, input.startFrame, input.endFrame) : a;
+  const bb = explicitRanges ? rangeTracks(b, secondStart, secondEnd) : b;
+  if (!aa.length || !bb.length) throw Error('Each selected range needs at least two native keys on an action property.');
+  const targetTracks = target.layer.shotMotion?.tracks ?? [];
+  const sourceIsTarget = target.layer.id === first.layer.id || target.layer.id === second.layer.id;
+  if (targetTracks.length) {
+    if ((target.layer.id === first.layer.id && input.endFrame >= input.targetStartFrame - 1) ||
+        (target.layer.id === second.layer.id && secondEnd >= input.targetStartFrame - 1))
+      throw Error('The destination guard and baked tail must not intersect either selected source range.');
+    if (!explicitRanges || !sourceIsTarget || input.targetStartFrame === 0 ||
+        targetTracks.some(track => {
+          const last = track.keys.at(-1);
+          return last && (last.timeMs >= frameTimeMs(input.targetStartFrame - 1) || last.curveToNext ||
+            !['linear', 'step'].includes(last.interpolationToNext));
+        })) throw Error('The destination needs an empty tail after all authored keys and an independent held guard frame.');
+  }
   const sample = (row: typeof first, tracks: typeof a, frame: number) =>
     evaluateTargetMotionValues(tracks, { kind: 'layer', layerId: row.layer.id }, frameTimeMs(frame));
-  const originA = sample(first, a, input.startFrame), originB = sample(second, b, input.startFrame);
+  const originA = sample(first, aa, input.startFrame), originB = sample(second, bb, secondStart);
+  const baseline = sample(target, targetTracks, Math.max(0, input.targetStartFrame - 1));
+  const present = (property: Property) => aa.some(track => track.property === property) || bb.some(track => track.property === property);
+  const active = properties.filter(property => present(property) ||
+    ((property === 'transform.offsetX' || property === 'transform.offsetY') && !explicitRanges));
   const keys = Array.from({ length: span + 1 }, (_, offset) => {
-    const av = sample(first, a, input.startFrame + offset), bv = sample(second, b, input.startFrame + offset);
-    const mix = (property: typeof properties[number]) => {
-      const x = Number(av[property]) - Number(originA[property]), y = Number(bv[property]) - Number(originB[property]);
-      return input.mode === 'override' ? y : input.mode === 'add' ? x + y :
+    const av = sample(first, aa, input.startFrame + offset), bv = sample(second, bb, secondStart + offset);
+    const values: Partial<TransformAnimationMotionValues> = {};
+    for (const property of active) {
+      const scale = property === 'transform.scaleX' || property === 'transform.scaleY';
+      const x = scale ? av[property] / originA[property] - 1 : av[property] - originA[property];
+      const y = scale ? bv[property] / originB[property] - 1 : bv[property] - originB[property];
+      const delta = input.mode === 'override' ? y : input.mode === 'add' ? x + y :
         input.mode === 'blend' ? x * (1 - input.weight!) + y * input.weight! : 0;
-    };
-    return { timeMs: frameTimeMs(input.targetStartFrame + offset),
-      values: { 'transform.offsetX': mix(properties[0]), 'transform.offsetY': mix(properties[1]) } };
+      const result = scale ? baseline[property] * (1 + delta) : baseline[property] + delta;
+      if (!Number.isFinite(result) || (scale && result <= 0)) throw Error('The chosen combination produces an invalid native transform.');
+      values[property] = result;
+    }
+    return { timeMs: frameTimeMs(input.targetStartFrame + offset), values };
   });
   const neutral = (frame: number) => ({ timeMs: frameTimeMs(frame),
-    values: { 'transform.offsetX': 0, 'transform.offsetY': 0 } });
-  return { mode: input.mode, conflictProperties: properties.filter(property =>
-    a.some(track => track.property === property) && b.some(track => track.property === property)),
+    values: Object.fromEntries(active.map(property => [property, baseline[property]])) as Partial<TransformAnimationMotionValues> });
+  return { mode: input.mode, conflictProperties: active.filter(property =>
+    aa.some(track => track.property === property) && bb.some(track => track.property === property)),
     keys: input.mode === 'off' ? [] : [...(input.targetStartFrame ? [neutral(input.targetStartFrame - 1)] : []),
-      ...keys, neutral(end + 1)], sampling: 'native-frame-baked-position-only' as const };
+      ...keys, neutral(end + 1)], sampling: active.some(property => property !== 'transform.offsetX' && property !== 'transform.offsetY')
+        ? 'native-frame-baked-transform' as const : 'native-frame-baked-position-only' as const };
+
 }
 
 function plainOrdinaryImage(project: Project, { shot, layer }: ReturnType<typeof ordinaryImage>) {

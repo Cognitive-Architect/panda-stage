@@ -698,6 +698,67 @@ it('compares ordinary relative position modes with bounded native keys and does 
   expect(view.snapshot().project).toEqual(base.project);
 });
 
+it('composes two authored disjoint transform ranges into the same image free tail without changing source keys', () => {
+  const view = workspace(buildProject(), { shotId: IDS.shot, layerId: IDS.layerAsset });
+  const placed = execute({ name: 'layer.place', session: view.session, expectedRevision: view.snapshot().revision,
+    shotId: view.shotId, source: { kind: 'image', assetId: IDS.assetBg }, position: { x: 500, y: 200 } });
+  if (!placed.ok) throw Error(placed.message);
+  const id = placed.data.layerId as string;
+  for (const [frame, x, angle, scale] of [[2, 0, 0, 1], [12, 20, 30, 1.2], [16, 20, 30, 1.2], [26, 60, 90, 1.8]] as const)
+    expect(view.keyframe({ kind: 'upsert', timeMs: frameTimeMs(frame),
+      values: { 'transform.offsetX': x, 'transform.rotationDeg': angle, 'transform.scaleX': scale } }, view.snapshot().revision, id).ok).toBe(true);
+  const base = view.snapshot();
+  const input = { kind: 'compose-position', firstLayerId: id, secondLayerId: id,
+    startFrame: 2, endFrame: 12, secondStartFrame: 16, targetStartFrame: 30 };
+  for (const [mode, x, angle, multiplier] of [['override', 100, 150, 2.7], ['add', 120, 180, 3.06],
+    ['blend', 85, 127.5, 2.295], ['off', 60, 90, 1.8]] as const) {
+    const preview = view.keyframe({ ...input, mode, ...(mode === 'blend' && { weight: .25 }), preview: true }, base.revision, id);
+    if (!preview.ok) throw Error(preview.message);
+    expect(preview.data.conflictProperties).toEqual(['transform.offsetX', 'transform.rotationDeg', 'transform.scaleX']);
+    const keys = preview.data.keys as { timeMs: number; values: Record<string, number> }[];
+    if (mode === 'off') expect(keys).toEqual([]);
+    else {
+      const values = keys.find(row => row.timeMs === frameTimeMs(40))!.values;
+      expect(values['transform.offsetX']).toBeCloseTo(x);
+      expect(values['transform.rotationDeg']).toBeCloseTo(angle);
+      expect(values['transform.scaleX']).toBeCloseTo(multiplier);
+    }
+    expect(view.snapshot()).toBe(base);
+  }
+  expect(() => view.keyframe({ ...input, secondStartFrame: 10, mode: 'add' }, base.revision, id)).toThrow();
+  expect(view.keyframe({ ...input, targetStartFrame: 26, mode: 'add' }, base.revision, id).ok).toBe(false);
+  // Both source ranges contain actual keys, but the target guard/bake
+  // would alter the selected held tail (B16–30, guard29).
+  expect(view.keyframe({ ...input, startFrame: 0, endFrame: 14, mode: 'add' }, base.revision, id)).toMatchObject({
+    ok: false, message: expect.stringContaining('must not intersect either selected source range'),
+  });
+  // The earlier action ends in the changing segment from F16 to F26.
+  expect(view.keyframe({ ...input, endFrame: 18, secondStartFrame: 30, mode: 'add' }, base.revision, id)).toMatchObject({
+    ok: false, message: expect.stringContaining('changing neighboring curve'),
+  });
+  // Native held boundaries are valid if they remain before the guard.
+  expect(view.keyframe({ ...input, startFrame: 0, endFrame: 12, mode: 'add', preview: true }, base.revision, id).ok).toBe(true);
+  expect(view.snapshot()).toBe(base);
+  const history = editorProjectStore.history.getSnapshot().undoCount;
+  expect(view.keyframe({ ...input, mode: 'add' }, base.revision, id)).toMatchObject({ ok: true, data: { changed: true } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(history + 1);
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(view.snapshot().project)));
+  const layer = (project: Project) => project.shots[0]!.layers.find(row => row.id === id)!;
+  for (const track of layer(base.project).shotMotion!.tracks) {
+    expect(layer(saved).shotMotion!.tracks.find(row => row.property === track.property)!.keys
+      .filter(key => key.timeMs <= frameTimeMs(26))).toEqual(track.keys);
+  }
+  for (const [frame, x, angle, scale] of [[26, 560, 90, 1.8], [29, 560, 90, 1.8], [30, 560, 90, 1.8],
+    [40, 620, 180, 3.06], [41, 560, 90, 1.8]] as const) {
+    for (const evaluated of [evaluateShotAtTime(saved.shots[0]!, frameTimeMs(frame), saved), evaluateExportShotAtTime(saved, saved.shots[0]!, frameTimeMs(frame))]) {
+      const row = evaluated.layers.find(row => row.id === id)!;
+      expect(row.x).toBeCloseTo(x); expect(row.rotationDeg).toBeCloseTo(angle); expect(row.scaleX).toBeCloseTo(scale);
+    }
+  }
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.snapshot().project).toEqual(base.project);
+});
+
 it('retimes a closed ordinary pulse only from exact native keys and leaves the next repeat intact', () => {
   const view = workspace(buildProject(), { shotId: IDS.shot, layerId: IDS.layerAsset });
   const placed = execute({ name: 'layer.place', session: view.session, expectedRevision: view.snapshot().revision,
