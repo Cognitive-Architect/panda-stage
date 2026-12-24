@@ -1454,7 +1454,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   }),
   z.strictObject({ name: z.literal('dialogue.alignment.inspect'), ...GuardedScene,
     recordingAssetId: z.uuid(), recordingEpisodeStartMs: TimeMsSchema,
-    lines: z.array(z.strictObject({ ordinal: z.int().positive(), text: z.string().trim().min(1).max(1000) })).min(1).max(100),
+    scriptSourceId: z.uuid().optional(),
+    lines: z.array(z.strictObject({ ordinal: z.int().positive(), text: z.string().trim().min(1).max(1000), dialogueId: z.uuid().optional() })).min(1).max(100),
     timing: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('manual') }),
       z.strictObject({ kind: z.literal('local-asr') }),

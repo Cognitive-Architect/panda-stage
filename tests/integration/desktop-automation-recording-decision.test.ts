@@ -13,6 +13,7 @@ import { ProjectService } from '../../src/main/services/ProjectService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { AssetPreviewAudioService } from '../../src/main/services/AssetPreviewAudioService';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
+import { inspectDialogueAlignment } from '../../src/renderer/shell/desktopAutomationDialogueAlignment';
 import { executeRecordingDecision, reviewDialogueRecording } from '../../src/renderer/shell/desktopAutomationRecordingReview';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { buildProject, IDS } from '../unit/domain/testProject';
@@ -128,5 +129,24 @@ it.skipIf(!['ffmpeg', 'ffprobe'].every(name => spawnSync(name, ['-version']).sta
     expect(restored.genesisScriptSources![0]!.recordingReviews?.map(row => row.decision).sort()).toEqual(['declined', 'withdrawn']);
     expect(restored.genesisScriptSources![0]!.shots).toEqual(baseline.project.genesisScriptSources![0]!.shots);
     expect(await readFile(path.join(root, asset.relativePath))).toEqual(bytes);
+    const aligned = inspectDialogueAlignment(restored, { ...args, lines: [{ ordinal: 4, dialogueId: fourth!.id, text: '继续' }],
+      timing: { kind: 'srt', text: '1\n00:00:04,600 --> 00:00:04,900\n继续\n' } });
+    const supplied = aligned.rows[0]!.recordingReviewCandidate;
+    expect(supplied).toMatchObject({ scriptSourceId: source.id, recordingAssetId: asset.id, recordingSha256: asset.sha256, changesProject: false,
+      row: { dialogueId: fourth!.id, heard: { text: '继续', sourceStartMs: 4600, sourceEndMs: 4900, speaker: { kind: 'unknown' } } } });
+    const confirmed = { rowId: fourth!.id, dialogueId: fourth!.id, heard: heard('继续', 4600) };
+    const timingReview = reviewDialogueRecording(restored, { ...args, rows: [confirmed] }).rows[0]!;
+    expect(timingReview).toMatchObject({ status: 'same-text', mayConfirmTiming: true });
+    expect(await call(confirmed, 'accept')).toMatchObject({ ok: false, message: expect.stringContaining('试听') });
+    expect(await call(confirmed, 'accept', timingReview.auditionKey)).toMatchObject({ ok: true });
+    expect(editor.getSnapshot()!.project.shots[0]!.dialogues[3]).toMatchObject({ text: '继续', startMs: 4600, endMs: 4900 });
+    expect(editor.getSnapshot()!.project.shots[0]!.dialogues.slice(0, 3)).toEqual(restored.shots[0]!.dialogues.slice(0, 3));
+    const timingAccepted = editor.getSnapshot()!.project;
+    await service.save(root, timingAccepted);
+    editor.open(root, (await service.openReadOnly(root)).project);
+    expect(inspectDialogueAlignment(editor.getSnapshot()!.project, { ...args, lines: [{ ordinal: 4, dialogueId: fourth!.id, text: '继续' }],
+      timing: { kind: 'time-table', cues: [{ text: '继续', startMs: 4600, endMs: 4900 }] } }).rows[0]!.recordingReviewCandidate).toBeUndefined();
+    expect(await call(confirmed, 'withdraw')).toMatchObject({ ok: true });
+    expect(editor.getSnapshot()!.project.shots).toEqual(restored.shots);
   } finally { editor.clear(); await rm(dir, { recursive: true, force: true }); }
 }, 40_000);

@@ -1,3 +1,5 @@
+import { matchesGenesisDialogueBaseline } from '../../domain/scene/genesisScriptUpdate';
+import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import type { Project } from '../../domain';
 import { recordingTailTrimNotice, resolveRecordingSourceRange } from '../../domain/audio-contract';
 import { editorialClock } from '../../domain/selectors/editorialClock';
@@ -25,9 +27,9 @@ export function locateDialogueRecording(project: Project, { shotId, recordingAss
   return { asset, durationMs: asset.durationMs, span, startMs, endMs };
 }
 
-export function inspectDialogueAlignment(project: Project, command: Alignment) {
+export function inspectDialogueAlignment(project: Project, command: Pick<Alignment, 'shotId' | 'recordingAssetId' | 'recordingEpisodeStartMs' | 'scriptSourceId' | 'lines' | 'timing'>) {
   const { recordingAssetId, recordingEpisodeStartMs, lines, timing } = command;
-  const { asset, durationMs, startMs, endMs } = locateDialogueRecording(project, command);
+  const { asset, durationMs, startMs, endMs, span } = locateDialogueRecording(project, command);
   if (new Set(lines.map(line => line.ordinal)).size !== lines.length) throw new Error('剧本行序号重复。');
 
   const srt = timing.kind === 'srt'
@@ -64,6 +66,12 @@ export function inspectDialogueAlignment(project: Project, command: Alignment) {
   if (raw.length > 300) throw new Error('当前检查最多处理 300 条时间标记。');
   const cues = raw.map(cue => ({ ...cue, key: key(cue.text) })).sort((a, b) => a.startMs - b.startMs)
     .map((cue, index) => ({ ...cue, chronologicalCandidateIndex: index + 1 }));
+  const source = command.scriptSourceId ? project.genesisScriptSources?.find(item => item.id === command.scriptSourceId) : undefined;
+  const sourceShot = source?.shots.find(item => item.shotId === span.shot.id);
+  const addressed = lines.filter(line => line.dialogueId !== undefined);
+  if ((command.scriptSourceId || addressed.length) && (!sourceShot || addressed.length !== lines.length ||
+      new Set(addressed.map(line => line.dialogueId)).size !== addressed.length))
+    throw new Error('请为每条待校对行明确选择该镜头已保存的剧本对白。');
   const keyed = lines.map(line => ({ line, key: key(line.text) }));
   return {
     recordingAssetId, source: timing.kind, method: 'supplied-text-review', recognized: false, sourceReviewRange: { startMs, endMs },
@@ -83,7 +91,30 @@ export function inspectDialogueAlignment(project: Project, command: Alignment) {
         : candidates[0]!.startMs < startMs || candidates[0]!.endMs > endMs ? 'crosses-cut'
         : cues.some(cue => cue.chronologicalCandidateIndex !== candidates[0]!.chronologicalCandidateIndex && overlaps(cue, candidates[0]!)) ? 'overlap'
         : 'exact-text-needs-listening';
-      return { ...line, status, candidateCount: candidates.length,
+      const original = sourceShot?.dialogues.find(item => item.dialogueId === line.dialogueId);
+      const live = span.shot.dialogues.find(item => item.id === line.dialogueId);
+      const authoredKeep = source?.adaptationBindings?.filter(item => item.shotId === span.shot.id && item.dialogueId === line.dialogueId)
+        .some(item => source?.adaptation?.links[item.index]?.action === 'keep');
+      const prior = source?.recordingReviews?.some(item =>
+        item.shotId === span.shot.id && item.dialogueId === line.dialogueId &&
+        item.takeId === (project.shotTakes?.find(set => set.shotId === span.shot.id)?.activeId ?? null));
+      const linked = status === 'exact-text-needs-listening' && original && live && !prior && !authoredKeep &&
+        line.text === original.text && candidates[0]?.text === original.text &&
+        sourceShot?.dialogues.filter(item => key(item.text) === normalized).length === 1 &&
+        !original.confirmationReceipt && !original.creationReceipt && matchesGenesisDialogueBaseline(span.shot, live, original) &&
+        !live.audioClipId && !live.preparedAudio && !live.voiceSplice &&
+        !resolveDialogueSpeakerLayer(span.shot, live)?.locked && !span.shot.sharedSceneLink &&
+        !project.shotFinals?.some(item => item.shotId === span.shot.id) &&
+        !project.shotSplitReceipts?.some(item => item.leftId === span.shot.id || item.rightId === span.shot.id) &&
+        !!asset.sha256;
+      const recordingReviewCandidate = linked && live ? {
+        scriptSourceId: command.scriptSourceId!, shotId: span.shot.id, recordingAssetId,
+        recordingSha256: asset.sha256, recordingEpisodeStartMs,
+        evidence: 'supplied-time-needs-listening', changesProject: false,
+        row: { rowId: live.id, dialogueId: live.id, heard: { text: candidates[0]!.text, sourceStartMs: candidates[0]!.startMs,
+          sourceEndMs: candidates[0]!.endMs, speaker: { kind: 'unknown' as const } } },
+      } : undefined;
+      return { ...line, status, candidateCount: candidates.length, ...(recordingReviewCandidate && { recordingReviewCandidate }),
         candidates: candidates.slice(0, 8).map(cue => ({
           chronologicalCandidateIndex: cue.chronologicalCandidateIndex, text: cue.text, manualAudioAssetId: asset.id,
           sourceStartMs: cue.startMs, sourceEndMs: cue.endMs,

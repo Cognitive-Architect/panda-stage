@@ -2782,7 +2782,8 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'dialogue.alignment.inspect' &&
-          (command.timing.kind === 'local-asr-result' || command.timing.kind === 'local-alignment-result')) {
+          (command.timing.kind === 'local-asr-result' || command.timing.kind === 'local-alignment-result' ||
+            command.scriptSourceId && (command.timing.kind === 'srt' || command.timing.kind === 'time-table'))) {
         const timing = command.timing;
         if (!readyWindow) { reply(failure('UNAVAILABLE', '正式工程窗口不可用。')); return; }
         if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', '请重新核对当前工程。')); return; }
@@ -2797,8 +2798,9 @@ export async function startDesktopAutomation(options: {
           void (async () => {
             const project = live();
             const asset = project?.assets.find(row => row.id === command.recordingAssetId);
-            if (!project || asset?.kind !== 'audio' || asset.sha256 !== timing.sourceSha256 ||
-                asset.durationMs !== timing.sourceDurationMs) {
+            if (!project || asset?.kind !== 'audio' || !asset.sha256 ||
+                (timing.kind === 'local-asr-result' || timing.kind === 'local-alignment-result') &&
+                (asset.sha256 !== timing.sourceSha256 || asset.durationMs !== timing.sourceDurationMs)) {
               reply(failure('REVISION_CONFLICT', '录音版本或时长尚未核实；请重新核对本地转写。')); return;
             }
             const check = async () => {
@@ -2806,7 +2808,7 @@ export async function startDesktopAutomation(options: {
               if (!before || !isDeepStrictEqual(before.assets.find(row => row.id === asset.id), asset)) return false;
               const pin = await pinProjectMedia(scope.root, before, new Set([asset.id]));
               const current = live();
-              return gridMediaReady(pin) && pin.rows[0]?.sha256 === timing.sourceSha256 &&
+              return gridMediaReady(pin) && pin.rows[0]?.sha256 === asset.sha256 &&
                 !!current && isDeepStrictEqual(current.assets.find(row => row.id === asset.id), asset);
             };
             if (!await check()) { reply(failure('REVISION_CONFLICT', '录音实际文件版本已变化或不可读。')); return; }

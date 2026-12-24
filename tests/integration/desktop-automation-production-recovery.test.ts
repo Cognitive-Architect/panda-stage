@@ -1156,7 +1156,13 @@ it('checks supplied local transcript against actual recording bytes without reco
     id: recordingAssetId, name: '录音', kind: 'audio' as const, relativePath: 'assets/录音.wav',
     mimeType: 'audio/wav', durationMs: 2000, sha256, metadata: { status: 'ready' as const, warnings: [] },
   }] };
-  await projects.save(root, project);
+  const authored = planScriptPerformance(project, '镜头：新校对句\n时长：2s\n对白：\n旁白：继续');
+  const mapped = captureGenesisScriptSource(authored)!;
+  const mappedSource = mapped.genesisScriptSources!.at(-1)!;
+  const mappedShot = mapped.shots.find(shot => shot.id === authored.createdShotIds[0])!;
+  const mappedLine = mappedShot.dialogues[0]!;
+  const mappedEpisodeStartMs = mapped.shots.slice(0, mapped.shots.indexOf(mappedShot)).reduce((sum, shot) => sum + shot.durationMs, 0);
+  await projects.save(root, mapped);
   editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
   const wire = await openRecoveryWire(dir, project.id, { localDialogueRecognition: new LocalDialogueRecognition(path.join(dir, "missing-runtime"), "must-not-run") });
   try {
@@ -1185,8 +1191,16 @@ it('checks supplied local transcript against actual recording bytes without reco
         { status: 'window-unresolved', candidates: [] }] } });
     await expect(wire.run('dialogue.alignment.inspect', { ...request, timing: { ...localWindow,
       window: { startMs: 1800, endMs: 2001 } } })).rejects.toBeTruthy();
+    const mappedRequest = { ...request, shotId: mappedShot.id, scriptSourceId: mappedSource.id, recordingEpisodeStartMs: mappedEpisodeStartMs,
+      lines: [{ ordinal: 1, dialogueId: mappedLine.id, text: mappedLine.text }], timing: { kind: 'srt', text: '1\n00:00:00,100 --> 00:00:00,300\n继续\n' } };
+    expect(await wire.run('dialogue.alignment.inspect', mappedRequest)).toMatchObject({ ok: true, data: {
+      recognized: false, recordingMediaEvidence: 'actual-file-digest', rows: [{ recordingReviewCandidate: {
+        recordingSha256: sha256, changesProject: false, row: { dialogueId: mappedLine.id,
+          heard: { text: '继续', sourceStartMs: 100, sourceEndMs: 300, speaker: { kind: 'unknown' } } },
+      } }] } });
     wav[44] = 1;
     await writeFile(recording, wav);
+    await expect(wire.run('dialogue.alignment.inspect', mappedRequest)).rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
     await expect(wire.run('dialogue.alignment.inspect', { ...request, timing: localWindow }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
     await expect(wire.run('dialogue.alignment.inspect', { ...request, timing }))
