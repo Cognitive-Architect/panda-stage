@@ -371,10 +371,11 @@ export class SeriesDeliveryService {
     const row = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: action.jobId }));
     const original = row.series;
     if (!original || row.state !== 'completed' || original.batchId !== action.batchId ||
-        original.sourceSignature !== action.expectedSourceSignature || original.approval?.kind !== 'rough-cut' ||
+        original.sourceSignature !== action.expectedSourceSignature ||
+        (original.approval?.kind !== 'rough-cut' && original.approval?.kind !== 'master') ||
         original.temporaryTake || original.audioStem || original.bake || original.redeliveryOf || !original.mediaFingerprint ||
         row.jobId === action.newJobId || row.retargets?.some(change => change.state === 'applied'))
-      throw new Error('请选择已完成的原粗剪交付及其冻结版本。');
+      throw new Error('请选择已完成的原粗剪或已确认母版及其冻结版本。');
     if (!['mp4', 'webm', 'gif'].includes(row.format) || !path.isAbsolute(action.outputPath) ||
         path.extname(action.outputPath).toLowerCase() !== '.' + row.format)
       throw new Error('请选择与原影片同格式的绝对新目标。');
@@ -396,9 +397,12 @@ export class SeriesDeliveryService {
         item.series?.redeliveryOf === row.jobId)))
       throw new Error('新目标或原交付已有补交记录，请先核对现有任务。');
     const inspection = await this.inspectHandback(row.jobId);
-    if (inspection.handback?.file !== 'missing' || inspection.handback.savedProject.status !== 'frozen-version' ||
-        inspection.handback.savedProject.editorHasUnsavedChanges !== false)
-      throw new Error('仅可对确实缺失且保存版本一致、无未保存修改的影片补交。');
+    const editorAllowed = (dirty: boolean | undefined) =>
+      dirty === false || (dirty === true && action.savedVersionOnly === true);
+    if (inspection.handback?.file !== 'missing' || inspection.handback.savedProject.status !== 'frozen-version')
+      throw new Error('仅可补交确实缺失且原保存版本仍一致的影片。原版本不在时，请另建并确认当前版本。');
+    if (!editorAllowed(inspection.handback.savedProject.editorHasUnsavedChanges))
+      throw new Error('工程还有未保存修改或状态未知；请明确选择仅按原已保存版本补交，不包含未保存修改。');
     const root = await readSourceRoot(original.projectRoot);
     const file = path.join(root, PROJECT_FILE_NAME);
     const linked = async () => pathService.comparisonKey(root) === pathService.comparisonKey(original.projectRoot) &&
@@ -415,7 +419,7 @@ export class SeriesDeliveryService {
     // Recheck after all asynchronous reads; do not overwrite either original or new target.
     const after = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: row.jobId }));
     if (stableReceiptJson(after) !== stableReceiptJson(row) || !await absent(row.outputPath) || !await absent(outputPath) ||
-        !await linked() || await readSourceSignature(file) !== original.sourceSignature || this.hasUnsavedChanges?.(root) !== false)
+        !await linked() || await readSourceSignature(file) !== original.sourceSignature || !editorAllowed(this.hasUnsavedChanges?.(root)))
       throw new Error('工程、原任务或目标已变化，请重新核对。');
     const scope = sequence ? { kind: 'sequence' as const, sequenceId: sequence.id, profileId: original.profileId,
       selectedRange: original.selectedRange } : { kind: 'project' as const };
@@ -447,7 +451,7 @@ export class SeriesDeliveryService {
       if (action.kind === 'retry-item' && row.series.redeliveryOf && !row.snapshotId)
         return this.redeliverMissing({ kind: 'redeliver-missing', jobId: row.series.redeliveryOf,
           batchId: action.batchId, newJobId: row.jobId, outputPath: row.outputPath,
-          expectedSourceSignature: row.series.sourceSignature }, true);
+          expectedSourceSignature: row.series.sourceSignature, savedVersionOnly: action.savedVersionOnly }, true);
       return QueueReceiptSchema.parse(await this.queue.command({
         kind: action.kind === 'retry-item' ? 'retry' : 'cancel', jobId: row.jobId,
       }));

@@ -329,10 +329,11 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
           receipt.hasStarted === false && receipt.reason && receipt.reason !== 'SUBMIT_AGAIN')) &&
           ['failed', 'attention'].includes(receipt.state) &&
           <button type="button" disabled={busy} onClick={() => void operate(async () => {
-            const value = await run({ kind: 'retry-item', jobId: receipt.jobId, batchId });
+            const value = await run({ kind: 'retry-item', jobId: receipt.jobId, batchId,
+              ...(!receipt.snapshotId && receipt.series?.redeliveryOf ? { savedVersionOnly: true as const } : {}) });
             if (!('capturedAt' in value) || value.jobId !== receipt.jobId) throw new Error('未收到重试回执。');
             setResults(results.map(item => item.jobId === value.jobId ? value : item));
-          })}>{receipt.snapshotId ? '只重试这一份冻结稿' : '恢复原素材并重试这一份补交'}</button>}
+          })}>{receipt.snapshotId ? '只重试这一份冻结稿' : '仅按原保存版本恢复素材并重试补交'}</button>}
         {inspection?.jobId === row.jobId && <p>{inspection.verification === 'verified' && inspection.media
           ? `${inspection.media.width}×${inspection.media.height} · ${inspection.media.fps} fps · ${inspection.media.durationMs / 1000} 秒 · ${inspection.media.frames ?? '未知'} 帧 · ${inspection.media.audio ?? '无音轨'} · 原交付文件身份已核对`
           : inspection.verification === 'changed-or-unavailable' ? '当前文件已更换、丢失或不可读，实际媒体未知。'
@@ -347,24 +348,28 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
             'changed-during-check': '核对期间工程已变化；重新读取本集保存版。',
           }[handback.savedProject.status]}{handback.savedProject.editorHasUnsavedChanges ? ' 此工程还有未保存的编辑。' : ''}</p>
           {handback.file === 'missing' && <p>影片文件缺失；不将历史回执当作当前文件证明。</p>}
-          {receipt?.series?.approval?.kind === 'rough-cut' && !receipt.series.temporaryTake && !receipt.series.bake &&
+          {(receipt?.series?.approval?.kind === 'rough-cut' || receipt?.series?.approval?.kind === 'master') &&
+            !receipt.series.temporaryTake && !receipt.series.bake &&
             !receipt.series.redeliveryOf && !!receipt.series.mediaFingerprint && !receipt.series.audioStem && !receipt.retargets?.some(change => change.state === 'applied') &&
             handback.file === 'missing' && handback.savedProject.status === 'frozen-version' &&
-            handback.savedProject.editorHasUnsavedChanges === false && <>
-              <button type="button" disabled={busy} onClick={() => setRedelivery({ jobId: receipt.jobId, newJobId: crypto.randomUUID(), outputPath: '' })}>补交这一份粗剪</button>
+            handback.savedProject.editorHasUnsavedChanges !== undefined && <>
+              <button type="button" disabled={busy} onClick={() => setRedelivery({ jobId: receipt.jobId, newJobId: crypto.randomUUID(), outputPath: '' })}>补交这一份{receipt.series.approval.kind === 'master' ? '母版' : '粗剪'}</button>
               {redelivery?.jobId === receipt.jobId && <fieldset disabled={busy}>
-                <legend>按一致的已保存工程重新冻结；保留原交付记录及其他集</legend>
+                <legend>仅按原已保存版本重新冻结；保留原交付及其他集，不含未保存编辑</legend>
                 <label>新的影片绝对路径<input value={redelivery.outputPath} onChange={event =>
                   setRedelivery({ ...redelivery, outputPath: event.target.value })} /></label>
                 <button type="button" onClick={() => void operate(async () => {
                   const value = await run({ kind: 'redeliver-missing', jobId: receipt.jobId, batchId,
-                    newJobId: redelivery.newJobId, outputPath: redelivery.outputPath.trim(), expectedSourceSignature: receipt.series!.sourceSignature });
+                    newJobId: redelivery.newJobId, outputPath: redelivery.outputPath.trim(), expectedSourceSignature: receipt.series!.sourceSignature,
+                    savedVersionOnly: true });
                   if (!('capturedAt' in value) || value.jobId !== redelivery.newJobId) throw new Error('没有收到该集补交回执。');
                   setResults(previous => [...previous.filter(item => item.jobId !== value.jobId), value]);
                   setRedelivery(undefined);
                 })}>确认新目标并补交</button>
               </fieldset>}
             </>}
+          {handback.file === 'missing' && handback.savedProject.status === 'different-version' &&
+            <p>原保存版本已不同，不能按当前工程冒充原片；如需新版本，请通过上方系列交付重新选择并确认规格。</p>}
           {receipt?.series?.redeliveryOf && <p>独立补交任务；不作为原交付文件的证明。</p>}
           {handback.file === 'retargeted-verified' && <p>已核对调整目标后的文件；不将这次核对当作最初交付的文件证明。</p>}
           <p>声音：{handback.audioTrack === 'recorded-present' ? '交付时探测到音轨，未实听核对声道、内容或片尾。'

@@ -46,7 +46,7 @@ it('keeps real local film and editable project verification separate for each fr
       const document = await projects.createAt(directory, '第 ' + (i + 1) + ' 集', { name: '同名分集' });
       const root = await realpath(document.projectRoot);
       let withShot = new ShotService().create(document.project, { name: '可编辑镜头', durationMs: 2000 });
-      const legacyAudio = i === 2 ? path.join(root, 'assets/legacy.wav') : undefined;
+      const legacyAudio = i === 1 || i === 2 ? path.join(root, 'assets/legacy.wav') : undefined;
       let sourceMediaFingerprint = createHash('sha256').update('[]').digest('hex');
       if (legacyAudio) {
         await exec(paths.ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=220:duration=2', legacyAudio]);
@@ -130,6 +130,12 @@ it('keeps real local film and editable project verification separate for each fr
       expectedSourceSignature: draft.row.series!.sourceSignature };
     await expect(service.command(redelivery)).rejects.toThrow('缺失');
     const savedDraft = await readFile(draft.projectFile);
+    const savedMaster = await readFile(master.projectFile);
+    const masterFilm = await readFile(master.outputPath);
+    const masterRedelivery = { ...redelivery, jobId: master.row.jobId, newJobId: randomUUID(),
+      outputPath: path.join(directory, 'Master supplement.mp4'), expectedSourceSignature: master.row.series!.sourceSignature };
+    await expect(service.command({ ...masterRedelivery, savedVersionOnly: true })).rejects.toThrow('缺失');
+    expect(await readFile(master.outputPath)).toEqual(masterFilm);
     liveDirty = true;
     expect(await inspect(master.row)).toMatchObject({ value: { verification: 'verified', handback: {
       savedProject: { status: 'frozen-version', editorHasUnsavedChanges: true }, disposition: 'local-master',
@@ -244,6 +250,32 @@ it('keeps real local film and editable project verification separate for each fr
       .toMatchObject({ state: 'attention', reason: 'FROZEN_INPUT_UNAVAILABLE' }));
     expect(await queue.command({ kind: 'status', jobId: mismatchedPin.newJobId })).not.toHaveProperty('snapshotId');
     expect(release).toHaveBeenCalledWith(expect.any(String), mismatchedPin.newJobId);
+    // The original formal master is now genuinely unavailable while its
+    // project file was replaced. No old approval may be used on a new draft.
+    await rm(master.outputPath);
+    await expect(service.command({ ...masterRedelivery, savedVersionOnly: true })).rejects.toThrow('原保存版本');
+    await writeFile(master.projectFile, savedMaster);
+    liveDirty = true;
+    await expect(service.command(masterRedelivery)).rejects.toThrow('未保存');
+    expect(await service.command({ ...masterRedelivery, savedVersionOnly: true })).toMatchObject({
+      jobId: masterRedelivery.newJobId, projectId: master.row.projectId,
+      series: { approval: { kind: 'master', approved: true }, redeliveryOf: master.row.jobId,
+        sourceSignature: master.row.series!.sourceSignature },
+    });
+    await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId: masterRedelivery.newJobId }))
+      .toMatchObject({ state: 'queued', snapshotId: expect.any(String) }));
+    const masterSupplement = (await store.load()).items.find(item => item.jobId === masterRedelivery.newJobId)!;
+    const masterFrozen = await store.acquire(masterSupplement.snapshotId!, masterSupplement.jobId);
+    expect(masterFrozen.candidate.mediaManifest).toEqual([expect.objectContaining({
+      sha256: createHash('sha256').update(await readFile(master.legacyAudio!)).digest('hex'),
+    })]);
+    expect(masterSupplement.series?.mediaFingerprint).toBe(master.row.series!.mediaFingerprint);
+    expect(await readFile(master.projectFile)).toEqual(savedMaster);
+    expect(await readFile(master.outputPath + '.retained')).toEqual(masterFilm);
+    expect(await inspect(master.row)).toMatchObject({ value: { handback: { file: 'missing',
+      disposition: 'local-master', listening: 'unverified', frozenCoverage: { status: 'unknown' } } } });
+    expect(await queue.command({ kind: 'status', jobId: master.row.jobId })).toMatchObject({ state: 'completed', outputPath: master.outputPath });
+    expect((await store.load()).items.filter(item => item.series?.redeliveryOf === master.row.jobId)).toHaveLength(1);
     expect(exporter.startFormalExport).not.toHaveBeenCalled();
   } finally {
     queue.close();
