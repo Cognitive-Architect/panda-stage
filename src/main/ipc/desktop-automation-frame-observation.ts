@@ -359,6 +359,8 @@ type Job = {
   saved?: SavedObservation; savedVersion?: string; authorization?: ObservationAuthorization; protectedWindow?: boolean; soundtrack?: { path: string; startMs: number; endMs: number };
   rehearsal?: { baseline: Snapshot; project: Project };
   flatRendererEpoch?: string;
+  stillKey?: string; stillEpoch?: string; stillScope?: string; stillSource?: Job; stillBorrowed?: true;
+  stillConsumers?: number; consumerCancelled?: true;
   recordMotionFrames?: true;
   motionFrameKeys?: Map<number, string>;
   cancelling: boolean; waitingForRenderer?: AbortController; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
@@ -1158,7 +1160,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
     if (job.expiry) clearTimeout(job.expiry);
     jobs.delete(job.id);
-    void clearObservation(job);
+    if (job.stillBorrowed && job.stillSource) releaseComparisonSource(job.stillSource);
+    else void clearObservation(job);
   };
   const releaseComparisonSource = (source: Job) => {
     const count = comparisonUses.get(source) ?? 0;
@@ -1275,6 +1278,36 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (job.cancelling) return;
       const frozen = await workspace.acquireCandidateForExport(job.snapshotId);
       if (job.cancelling) return;
+      // Each admitted still independently freezes its actual media. Only a request
+      // admitted during the other capture may borrow a verified matching result.
+      if (job.stillScope && job.stillEpoch && job.stillEpoch === readVisualEpoch?.() &&
+          !frozen.candidate.stageSize && frozen.media.every(isFrozenStill)) {
+        const candidate = frozen.candidate;
+        job.stillKey = createHash('sha256').update(JSON.stringify([
+          candidate.project, candidate.mediaManifest.map(entry => [entry.assetId, entry.kind, entry.sourceRelativePath,
+            entry.mimeType, entry.sha256, entry.byteLength, entry.usages]), candidate.renderSettings, candidate.cameraMode,
+          candidate.scope, candidate.supportProfile, candidate.pngSequence, candidate.dialogueSilence,
+        ])).digest('hex');
+        const source = job.stillSource;
+        if (source?.status === 'completed' && source.stillKey === job.stillKey &&
+            source.flatRendererEpoch === job.stillEpoch && source.frames?.length === 1 &&
+            verifiedFrameReader(source)(source.frames[0]!.path)) {
+          await clearObservation(job);
+          if (!job.cancelling && job.stillEpoch === readVisualEpoch?.() &&
+              verifiedFrameReader(source)(source.frames[0]!.path)) {
+            job.parent = source.parent;
+            job.parentIdentity = source.parentIdentity;
+            job.owned = source.owned;
+            job.outputPath = source.outputPath;
+            job.frames = source.frames;
+            job.stillBorrowed = true;
+            terminal = 'completed';
+            return;
+          }
+          // The temporary target was removed, so do not attempt a capture there.
+          throw new Error('The shared still changed during delivery; request a fresh observation.');
+        }
+      }
       // Freeze at the requested revision while background rendering continues.
       // One batch gets a turn between completed frames (or at the encode
       // tail), never a second renderer or an in-flight capture.
@@ -1303,7 +1336,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         // frame requests commonly follow one another as the director edits.
         if (!job.rehearsal) finishReview = beginBoundedRendererReuse?.();
         // ExportService owns hidden render exclusivity, PNG capture, and output publication.
-        const epoch = job.allowPartialFrames ? readVisualEpoch?.() : undefined;
+        const epoch = job.allowPartialFrames || job.stillKey ? readVisualEpoch?.() : undefined;
         const native = exporter.startPngSequenceExport(frozen, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
         job.nativeJobId = native.jobId;
         completed = await native.completion;
@@ -1445,6 +1478,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   }
 
   const describeProgress = (job: Job) => {
+    if (job.consumerCancelled) return { jobId: job.id, kind: 'frame-observation', status: 'cancelled', cancelling: false };
     if (!job.authorization) return describe(job);
     // A protected observation can publish its identity and progress before
     // authorization, but not scene data, diagnostics or artifact locations.
@@ -1515,7 +1549,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const comparisonKey = JSON.stringify([saved ? 'saved-project' : 'open-project', cmd.session.projectId, cmd.session.instanceId, cmd.shotId, times,
       cmd.cameraMode ?? 'static', renderSettings, region, cmd.layerIds ? [...cmd.layerIds].sort() : undefined]);
     const prior = cmd.compareToJobId ? jobs.get(cmd.compareToJobId) : undefined;
-    if (cmd.compareToJobId && (prior?.status !== 'completed' || comparisonExpired.has(prior) || !prior.frames?.length || prior.comparisonKey !== comparisonKey)) {
+    if (cmd.compareToJobId && (prior?.status !== 'completed' || prior.consumerCancelled || comparisonExpired.has(prior) || !prior.frames?.length || prior.comparisonKey !== comparisonKey)) {
       return fail('INVALID_REQUEST', 'Comparison requires a retained completed observation on the same Project, Shot, samples, and capture settings.');
     }
     if (!makeRoom(1, prior)) return fail('UNAVAILABLE', 'The observation queue has reached its resource limit.');
@@ -1524,6 +1558,20 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       revision: snapshot.revision, shotId: cmd.shotId, count: times.length, milestones, status: 'running', cancelling: false,
       region: cmd.region, renderSettings, saved, savedVersion: saved?.sourceVersion, authorization: saved?.authorization, protectedWindow: saved?.protectedWindow,
     };
+    if (!saved && !geometryOnly && !cmd.silhouetteProbe && !prior && !milestones && times.length === 1 &&
+        observationShotProof(snapshot.project, shot)) {
+      const epoch = readVisualEpoch?.();
+      if (epoch) {
+        job.stillEpoch = epoch;
+        job.stillScope = JSON.stringify([projectRoot, cmd.session.sessionId, snapshot.revision, snapshot.dirty, comparisonKey]);
+        if (active?.stillScope === job.stillScope && active.stillEpoch === epoch &&
+            active.status === 'running' && !active.cancelling) {
+          job.stillSource = active;
+          active.stillConsumers = (active.stillConsumers ?? 0) + 1;
+          comparisonUses.set(active, (comparisonUses.get(active) ?? 0) + 1);
+        }
+      }
+    }
     if (geometryOnly || cmd.silhouetteProbe) {
       if (cmd.silhouetteProbe) job.unavailableSilhouette = { times, fps: snapshot.project.fps, includeProtrusion: cmd.silhouetteProbe.includeProtrusion };
       else {
@@ -1552,7 +1600,23 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         active = job;
         await run(job, projectRoot, snapshot, cmd, times, prior);
       });
-      job.completion = prior ? completion.finally(() => releaseComparisonSource(prior)) : completion;
+      job.completion = completion.finally(() => {
+        if (prior) releaseComparisonSource(prior);
+        if (job.stillSource) {
+          const source = job.stillSource;
+          source.stillConsumers = (source.stillConsumers ?? 1) - 1;
+          if (source.consumerCancelled && source.stillConsumers === 0 && source.status === 'running') {
+            source.cancelling = true;
+            source.waitingForRenderer?.abort();
+            if (source.nativeJobId) exporter.cancelJob(source.nativeJobId);
+            else preparation.cancel(source.id);
+          }
+          if (!job.stillBorrowed) {
+            delete job.stillSource;
+            releaseComparisonSource(source);
+          }
+        }
+      });
     }
     return ok(describeProgress(job));
   }
@@ -2972,6 +3036,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const job = jobs.get(cmd.jobId);
     if (!job) return fail('NOT_FOUND', 'No matching frame observation job.');
     if (cmd.name === 'job.status') return ok(observationStatusView(describeProgress(job), cmd.receiptMode));
+    if (job.consumerCancelled) return ok({ ...describeProgress(job), accepted: false });
+    if (job.status === 'running' && job.stillConsumers) {
+      job.consumerCancelled = true;
+      return ok({ ...describeProgress(job), accepted: true });
+    }
     if (cancelWaiting(job)) return ok({ ...describeProgress(job), accepted: true });
     const accepted = job.status === 'running' && (job.nativeJobId ? exporter.cancelJob(job.nativeJobId) : !job.cancelling);
     if (accepted) {

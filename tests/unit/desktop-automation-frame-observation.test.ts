@@ -37,6 +37,7 @@ async function fixture(run: (setup: {
   root: string;
   observation: ReturnType<typeof createDesktopFrameObservationJobs>;
   renders: ExportRenderFrameRequest[];
+  nativeStarts: ReturnType<typeof vi.spyOn<ExportService, 'startPngSequenceExport'>>;
   renderer: FrameRenderer;
   loads: ExportLoadFormalRequest[];
   releaseJob: ReturnType<typeof vi.fn<(id: string) => void>>;
@@ -45,7 +46,7 @@ async function fixture(run: (setup: {
   reopenProject(): void;
   readProject(): Project;
 }) => Promise<void>, authored = false, animated = false, canLeaseRenderer = () => true,
-  waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>, projectOverride?: Project, actualSound = false) {
+  waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>, projectOverride?: Project, actualSound = false, readVisualEpoch?: () => string | undefined) {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-test-'));
   const base = buildProject();
   const original = { ...base.shots[0]!, backgroundLayerId: null, layers: [] };
@@ -111,8 +112,9 @@ async function fixture(run: (setup: {
   const exporter = new ExportService(renderer, new FileSystemService(path.join(root, 'native')), actualSound ? new FFmpegAdapter({
     ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg', ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe',
   }) : undefined);
+  const nativeStarts = vi.spyOn(exporter, 'startPngSequenceExport');
   const observation = createDesktopFrameObservationJobs(exporter, candidateRoot => candidateRoot !== root ? null
-    : { project, revision, dirty: true, openInstanceId: instanceId }, root, canLeaseRenderer, waitForRenderer);
+    : { project, revision, dirty: true, openInstanceId: instanceId }, root, canLeaseRenderer, waitForRenderer, undefined, undefined, readVisualEpoch);
   const request: DesktopFrameObservationCommand = {
     name: 'observe.frames', jobId, shotId: secondShotId, expectedRevision: 8,
     session: { sessionId: IDS.project, projectId: project.id, instanceId: 1 },
@@ -128,7 +130,7 @@ async function fixture(run: (setup: {
     return current;
   };
   try {
-    await run({ request, root, observation, renders, renderer, loads, releaseJob, result, moveControl, reopenProject: () => { instanceId++; }, readProject: () => project });
+    await run({ request, root, observation, renders, nativeStarts, renderer, loads, releaseJob, result, moveControl, reopenProject: () => { instanceId++; }, readProject: () => project });
   } finally {
     // Never compete with a renderer that still owns the fixture directory,
     // including when an assertion fails before polling the terminal receipt.
@@ -142,6 +144,48 @@ async function fixture(run: (setup: {
 }
 
 describe('formal desktop frame observation', () => {
+  it.each(['share', 'cancel-first', 'cancel-second', 'epoch', 'different-frame', 'unknown-epoch', 'source-change'] as const)('shares only an exact in-flight still: %s', async mode => {
+    const base = buildProject();
+    const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+    const asset = { ...base.assets.find(row => row.id === IDS.assetBg)!, relativePath: 'assets/still.png',
+      sha256: createHash('sha256').update(png).digest('hex'), width: 2, height: 2 };
+    const original = base.shots[0]!;
+    const project = ProjectSchema.parse({ ...base, assets: [asset], characters: [], voiceProfiles: [], shots: [{
+      ...original, id: secondShotId, layers: [original.layers.find(layer => layer.source.kind === 'asset')!],
+      timelineEvents: [], dialogues: [], audioClips: [],
+    }] });
+    let epoch = mode === 'unknown-epoch' ? undefined : 'renderer-1';
+    await fixture(async ({ observation, request, root, renderer, result, nativeStarts }) => {
+      await mkdir(path.join(root, 'assets'));
+      await writeFile(path.join(root, 'assets', 'still.png'), png);
+      let enter!: () => void, release!: () => void;
+      const entered = new Promise<void>(resolve => { enter = resolve; });
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const originalRender = renderer.renderFrame.bind(renderer);
+      renderer.renderFrame = async input => { enter(); await held; return originalRender(input); };
+      const first = { ...request, layerIds: undefined, samples: { kind: 'times' as const, timesMs: [42] } };
+      expect(observation.request(first, root).ok).toBe(true);
+      await entered;
+      try {
+        const second = { ...first, jobId: secondJobId,
+          samples: { kind: 'times' as const, timesMs: [mode === 'different-frame' ? 125 : 42] } };
+        expect(observation.request(second, root).ok).toBe(true);
+        if (mode === 'cancel-first' || mode === 'cancel-second') {
+          expect(data(observation.inspect({ name: 'job.cancel', jobId: mode === 'cancel-first' ? jobId : secondJobId }))).toMatchObject({ accepted: true });
+        }
+        if (mode === 'epoch') epoch = 'renderer-2';
+        if (mode === 'source-change') await writeFile(path.join(root, 'assets', 'still.png'),
+          encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(50) }));
+      } finally { release(); }
+      const a = await result(), b = await result(secondJobId);
+      expect(a.status).toBe(mode === 'cancel-first' ? 'cancelled' : 'completed');
+      expect(b.status).toBe(mode === 'cancel-second' ? 'cancelled' : mode === 'source-change' ? 'failed' : 'completed');
+      expect(nativeStarts).toHaveBeenCalledTimes(mode === 'epoch' || mode === 'different-frame' || mode === 'unknown-epoch' ? 2 : 1);
+      if (mode === 'share') expect(b.frames).toEqual(a.frames);
+      if (mode === 'cancel-first') expect(a.frames).toBeUndefined();
+    }, false, false, undefined, undefined, project, false, () => epoch);
+  });
+
   it('takes the existing renderer once background media work no longer reserves it', async () => {
     let reservedByExport = true;
     await fixture(async ({ observation, request, root, result, renders }) => {
