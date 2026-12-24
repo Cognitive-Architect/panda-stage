@@ -354,6 +354,17 @@ export class ExportQueue {
       if (request.series && draft.items.some(item => item.series?.batchId === request.series!.batchId &&
         item.series.requestFingerprint !== request.series!.requestFingerprint))
         throw new QueueCommandError('JOB_ID_CONFLICT');
+      if (request.series?.redeliveryOf) {
+        const original = find(draft, request.series.redeliveryOf);
+        if (!original?.series || original.state !== 'completed' || original.projectId !== snapshot.project.id ||
+            original.series.batchId !== request.series.batchId || !original.series.mediaFingerprint ||
+            original.series.mediaFingerprint !== request.series.mediaFingerprint ||
+            original.series.sourceSignature !== request.series.sourceSignature ||
+            draft.items.some(item => item.series?.redeliveryOf === original.jobId ||
+              (process.platform === 'win32' ? path.resolve(item.outputPath).toLowerCase() === path.resolve(request.outputPath).toLowerCase()
+                : path.resolve(item.outputPath) === path.resolve(request.outputPath))))
+          throw new QueueCommandError('JOB_ID_CONFLICT');
+      }
       const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0, hasStarted: false,
         projectId: snapshot.project.id, projectName: snapshot.project.name, revision: snapshot.revision,
         dirty: snapshot.dirty, capturedAt: new Date().toISOString(), submittedAt: new Date().toISOString(), outputPath: request.outputPath, format: request.series?.audioStem ? 'wav' : target.format,
@@ -377,6 +388,10 @@ export class ExportQueue {
     try {
       controller.signal.throwIfAborted();
       const candidate = await this.store.freeze(root, snapshot, request, controller.signal, batch?.media, batch?.dialogueSilence);
+      if (request.series?.redeliveryOf && mediaFingerprint(candidate.mediaManifest) !== request.series.mediaFingerprint) {
+        await this.store.release(candidate.snapshotId, id);
+        throw new Error('FROZEN_MEDIA_REDELIVERY_MISMATCH');
+      }
       const retained = await this.change(index => {
         const item = find(index, id);
         if (!item || item.state === 'cancelled') return false;
@@ -425,6 +440,7 @@ export class ExportQueue {
         throw new QueueCommandError('OUTPUT_TARGET_ALREADY_QUEUED');
       if (request.mode === 'frozen' && (!item.snapshotId || !this.store.retarget))
         throw new QueueCommandError('FROZEN_INPUT_UNAVAILABLE_REPREPARE');
+      if (request.mode === 'reprepare' && item.series.redeliveryOf) throw new QueueCommandError('FROZEN_INPUT_UNAVAILABLE');
       if (request.mode === 'reprepare' && !renewed) throw new QueueCommandError('EXPLICIT_SOURCE_VERSION_REQUIRED');
       if ((item.retargets?.length ?? 0) >= 32) throw new QueueCommandError('RETARGET_LIMIT');
       const log = { operationId, fingerprint, requestedPath: request.outputPath, sourceMode: request.mode, state: 'applying' as const,

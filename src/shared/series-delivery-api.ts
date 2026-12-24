@@ -49,6 +49,7 @@ export const SeriesDeliveryTagSchema = z.strictObject({
   libraryVersions: z.array(Id).max(256),
   approval: Approval.optional(), review: ReviewEvidence.optional(),
   audioStem: SeriesAudioSpecSchema.optional(),
+  redeliveryOf: Id.optional(),
   mediaFingerprint: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
 });
 export const SeriesRetargetSchema = z.strictObject({
@@ -94,6 +95,8 @@ export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('retry-item'), jobId: Id, batchId: Id }),
   z.strictObject({ kind: z.literal('cancel-item'), jobId: Id, batchId: Id }),
   z.strictObject({ kind: z.literal('urgent-item'), jobId: Id, batchId: Id, urgent: z.boolean() }),
+  z.strictObject({ kind: z.literal('redeliver-missing'), jobId: Id, batchId: Id, newJobId: Id, outputPath: Path,
+    expectedSourceSignature: Revision }),
   z.strictObject({ kind: z.literal('retarget'), request: SeriesRetargetSchema }),
   z.strictObject({ kind: z.literal('otio.bake'), jobId: Id, projectRoot: Path, projectId: Id,
     expectedSavedAt: z.string(), sequenceId: Id, occurrenceId: Id, outputPath: Path, output: ExportOutputConfigurationSchema }),

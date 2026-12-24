@@ -59,10 +59,11 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
   const [inspections, setInspections] = useState<Record<string, SeriesArtifactInspection>>({});
   const [page, setPage] = useState({ offset: 0, total: 0 });
   const [retargetJob, setRetargetJob] = useState('');
+  const [redelivery, setRedelivery] = useState<{ jobId: string; newJobId: string; outputPath: string }>();
   const [nextPath, setNextPath] = useState('');
   const [retryMode, setRetryMode] = useState<'frozen' | 'reprepare'>('frozen');
   const retargetSeries = results.map(row => retargetable(row, batchId)).find(row => row?.jobId === retargetJob)?.series;
-  const retargetFrozenOnly = retargetSeries?.approval?.kind === 'master' || Boolean(retargetSeries?.temporaryTake);
+  const retargetFrozenOnly = retargetSeries?.approval?.kind === 'master' || Boolean(retargetSeries?.temporaryTake || retargetSeries?.redeliveryOf);
   const [expectedSavedAt, setExpectedSavedAt] = useState('');
   const retargetAttempt = useRef<{ key: string; operationId: string } | null>(null);
   function clearRetarget() {
@@ -70,7 +71,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
     retargetAttempt.current = null;
   }
   function replaceResults(rows: SeriesDeliveryResultRow[]) {
-    clearRetarget(); setResults(rows); setInspections({}); setPage({ offset: 0, total: 0 });
+    clearRetarget(); setRedelivery(undefined); setResults(rows); setInspections({}); setPage({ offset: 0, total: 0 });
   }
   function changePaths(next: string) {
     setPaths(next); setTargets([]); replaceResults([]); setMasters(new Set()); setPreviewed(false); setIsolatedAudition(false);
@@ -340,7 +341,26 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
             'wrong-project': '原目录已换成其他工程；请恢复原工程，不按同名文件认领。',
             'changed-during-check': '核对期间工程已变化；重新读取本集保存版。',
           }[handback.savedProject.status]}{handback.savedProject.editorHasUnsavedChanges ? ' 此工程还有未保存的编辑。' : ''}</p>
-          {handback.file === 'missing' && <p>影片文件缺失。可从当前保存版确认新目标补交，不覆盖上版。</p>}
+          {handback.file === 'missing' && <p>影片文件缺失；不将历史回执当作当前文件证明。</p>}
+          {receipt?.series?.approval?.kind === 'rough-cut' && !receipt.series.temporaryTake && !receipt.series.bake &&
+            !receipt.series.redeliveryOf && !!receipt.series.mediaFingerprint && !receipt.series.audioStem && !receipt.retargets?.some(change => change.state === 'applied') &&
+            handback.file === 'missing' && handback.savedProject.status === 'frozen-version' &&
+            handback.savedProject.editorHasUnsavedChanges === false && <>
+              <button type="button" disabled={busy} onClick={() => setRedelivery({ jobId: receipt.jobId, newJobId: crypto.randomUUID(), outputPath: '' })}>补交这一份粗剪</button>
+              {redelivery?.jobId === receipt.jobId && <fieldset disabled={busy}>
+                <legend>按一致的已保存工程重新冻结；保留原交付记录及其他集</legend>
+                <label>新的影片绝对路径<input value={redelivery.outputPath} onChange={event =>
+                  setRedelivery({ ...redelivery, outputPath: event.target.value })} /></label>
+                <button type="button" onClick={() => void operate(async () => {
+                  const value = await run({ kind: 'redeliver-missing', jobId: receipt.jobId, batchId,
+                    newJobId: redelivery.newJobId, outputPath: redelivery.outputPath.trim(), expectedSourceSignature: receipt.series!.sourceSignature });
+                  if (!('capturedAt' in value) || value.jobId !== redelivery.newJobId) throw new Error('没有收到该集补交回执。');
+                  setResults(previous => [...previous.filter(item => item.jobId !== value.jobId), value]);
+                  setRedelivery(undefined);
+                })}>确认新目标并补交</button>
+              </fieldset>}
+            </>}
+          {receipt?.series?.redeliveryOf && <p>独立补交任务；不作为原交付文件的证明。</p>}
           {handback.file === 'retargeted-verified' && <p>已核对调整目标后的文件；不将这次核对当作最初交付的文件证明。</p>}
           <p>声音：{handback.audioTrack === 'recorded-present' ? '交付时探测到音轨，未实听核对声道、内容或片尾。'
             : handback.audioTrack === 'recorded-absent' ? '交付时未探测到音轨。' : '没有可核对的音轨证据。'}

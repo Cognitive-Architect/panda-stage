@@ -811,6 +811,8 @@ For a multi-person video reference, both extraction commands accept optional `re
 
 `series.delivery / inspect-artifact` 每次只核对指定队列任务。返回的 `handback` 将可重开的原生保存版、电影文件身份、粗剪／本机母版的原提交标记分开；工程已换版、文件缺失或换过目标时不要用同名文件顶替。音轨是留档探测证据，不代表已实听、声道和片尾通过。整个检查只读，从「交付检查」可按成片秒数沿用同一冻结来源查询（命令为 `export.queue / provenance`）；只有实际留档且当前打开同一工程目录时才能打开关联排练。待决候选不会被标成已解决，也不会自动发布或覆盖任何产物。
 
+若确实缺失的是已完成普通粗剪且未调整过目标、原保存版仍完全一致、已有原冻结素材指纹且无未保存编辑，可明确选择新绝对输出路径，通过 `series.delivery / redeliver-missing {jobId,batchId,newJobId,outputPath,expectedSourceSignature}` 补交这一份；新冻结素材字节指纹必须与原留档一致，不一致时释放新快照并停在待处理状态。复用同一正式冻结队列，保留原历史回执和其他集。相同新任务 ID 与请求可核对回执，补交记录含 `redeliveryOf`，不是原始交付文件证明。母版、临时试映、分轨及换版需另行正式确认，不自动补交。
+
 可编辑工程使用正式「另存工程副本」独立授权，不从视频回推工程。现有 `export.derive / audio` 只从已经交付的原文件提取混音，不是对白、音乐、音效独立分轨。本机交付不涉及上传或外部发布。
 
 #### 本地分轨

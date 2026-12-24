@@ -42,10 +42,22 @@ it('keeps real local film and editable project verification separate for each fr
   let liveDirty = false;
   try {
     const batchId = randomUUID();
-    const fixtures = await Promise.all((['rough-cut', 'master', 'master'] as const).map(async (kind, i) => {
+    const fixtures = await Promise.all((['rough-cut', 'master', 'rough-cut', 'rough-cut'] as const).map(async (kind, i) => {
       const document = await projects.createAt(directory, '第 ' + (i + 1) + ' 集', { name: '同名分集' });
       const root = await realpath(document.projectRoot);
-      const withShot = new ShotService().create(document.project, { name: '可编辑镜头', durationMs: 2000 });
+      let withShot = new ShotService().create(document.project, { name: '可编辑镜头', durationMs: 2000 });
+      const legacyAudio = i === 2 ? path.join(root, 'assets/legacy.wav') : undefined;
+      let sourceMediaFingerprint = createHash('sha256').update('[]').digest('hex');
+      if (legacyAudio) {
+        await exec(paths.ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=220:duration=2', legacyAudio]);
+        const assetId = randomUUID();
+        const sourceHash = createHash('sha256').update(await readFile(legacyAudio)).digest('hex');
+        sourceMediaFingerprint = createHash('sha256').update(JSON.stringify([[assetId, sourceHash]])).digest('hex');
+        withShot = { ...withShot, assets: [...withShot.assets, { id: assetId, kind: 'audio', name: 'legacy',
+          relativePath: 'assets/legacy.wav', mimeType: 'audio/wav', durationMs: 2000 }],
+          shots: withShot.shots.map(shot => ({ ...shot, audioClips: [{ id: randomUUID(), name: 'legacy', role: 'sfx',
+            assetId, startMs: 0, endMs: 2000, offsetMs: 0, volume: 1 }] })) };
+      }
       const shot = withShot.shots.at(-1)!;
       const sequenceId = randomUUID(), first = randomUUID(), second = randomUUID();
       const saved = await projects.save(root, { ...withShot, activeEditorialSequenceId: sequenceId,
@@ -71,21 +83,21 @@ it('keeps real local film and editable project verification separate for each fr
         series: { batchId, requestFingerprint: 'b'.repeat(64), projectRoot: root, sourceUpdatedAt: saved.project.updatedAt,
           sourceSignature: createHash('sha256').update(await readFile(projectFile)).digest('hex'), sequenceName: '冻结剪法', sequenceId,
           presetId: randomUUID(), presetName: '横版', output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION, productionOrder: i, priority: i,
-          libraryVersions: [], approval: kind === 'master' ? { kind, approved: true } : { kind } },
+          libraryVersions: [], mediaFingerprint: i === 3 ? 'c'.repeat(64) : sourceMediaFingerprint, approval: kind === 'master' ? { kind, approved: true } : { kind } },
       };
       await store.saveDeliveryProvenance({ version: 1, jobId: row.jobId, projectId: row.projectId, revision: row.revision,
         capturedAt: row.capturedAt, projectRoot: root, sequenceId, sequenceName: '冻结剪法', startMs: 0, endMs: 2000, fps: 24,
         audioEvidence: 'stream-present', picture: [first, second].map((occurrenceId, index) => ({ occurrenceId, shotId: shot.id,
           shotName: shot.name, index, startMs: index * 1000, endMs: (index + 1) * 1000,
           sourceInMs: index * 1000, sourceOutMs: (index + 1) * 1000, rate: 1, reverse: false, transitionMs: 0 })), sound: [] });
-      return { root, projectFile, outputPath, row, project: saved.project, first, second };
+      return { root, projectFile, outputPath, row, project: saved.project, first, second, legacyAudio };
     }));
     await store.save({ version: 1, paused: false, resumeOnStartup: false, items: fixtures.map(item => item.row) });
     await queue.open();
     const service = new SeriesDeliveryService(projects, queue, () => liveDirty);
     const inspect = async (row: QueueItem) => SeriesDeliveryResponseSchema.parse({ ok: true,
       value: await service.command({ kind: 'inspect-artifact', jobId: row.jobId }) });
-    const [draft, master, uncovered] = fixtures as [typeof fixtures[number], typeof fixtures[number], typeof fixtures[number]];
+    const [draft, master, uncovered, stalePin] = fixtures as [typeof fixtures[number], typeof fixtures[number], typeof fixtures[number], typeof fixtures[number]];
     await queue.provenance({ kind: 'provenance', jobId: draft.row.jobId, timeMs: 0, expectedReviewRangeVersion: 0,
       reviewRangePatch: { kind: 'append', declarations: [
         { occurrenceId: draft.first, startFrame: 0, endFrame: 12, note: '保留待决甲', disposition: 'unresolved', pictureViewed: true,
@@ -113,6 +125,11 @@ it('keeps real local film and editable project verification separate for each fr
     expect(await inspectWindow(uncovered.row, 1000, 2000)).toMatchObject({ value: { verification: 'verified',
       audioWindow: { status: 'unknown', reason: 'incomplete-coverage' } } });
     expect(await inspectWindow(master.row, 1900, 2100)).toMatchObject({ value: { audioWindow: { status: 'unknown', reason: 'outside-output' } } });
+    const redelivery = { kind: 'redeliver-missing' as const, jobId: draft.row.jobId, batchId,
+      newJobId: randomUUID(), outputPath: path.join(directory, 'Supplement.mp4'),
+      expectedSourceSignature: draft.row.series!.sourceSignature };
+    await expect(service.command(redelivery)).rejects.toThrow('缺失');
+    const savedDraft = await readFile(draft.projectFile);
     liveDirty = true;
     expect(await inspect(master.row)).toMatchObject({ value: { verification: 'verified', handback: {
       savedProject: { status: 'frozen-version', editorHasUnsavedChanges: true }, disposition: 'local-master',
@@ -153,6 +170,42 @@ it('keeps real local film and editable project verification separate for each fr
     replaceAfterDecode = undefined;
     expect(await inspectWindow(master.row, 1000, 2000)).toMatchObject({ value: { verification: 'changed-or-unavailable',
       audioWindow: { status: 'unknown', reason: 'not-verified' } } });
+    await rm(draft.outputPath);
+    await writeFile(draft.projectFile, savedDraft);
+    liveDirty = true;
+    await expect(service.command(redelivery)).rejects.toThrow('未保存');
+    liveDirty = false;
+    await expect(service.command({ ...redelivery, outputPath: master.outputPath })).rejects.toThrow('目标');
+    await queue.command({ kind: 'pause' });
+    expect(await service.command(redelivery)).toMatchObject({ jobId: redelivery.newJobId,
+      projectId: draft.row.projectId, series: { redeliveryOf: draft.row.jobId, sourceSignature: draft.row.series!.sourceSignature } });
+    await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId: redelivery.newJobId }))
+      .toMatchObject({ state: 'queued', snapshotId: expect.any(String) }));
+    expect(await service.command(redelivery)).toMatchObject({ jobId: redelivery.newJobId });
+    expect(await queue.command({ kind: 'status', jobId: draft.row.jobId })).toMatchObject({ state: 'completed', outputPath: draft.outputPath });
+    expect(await inspect(uncovered.row)).toMatchObject({ value: { verification: 'verified' } });
+    // The JSON bytes are still identical but the legacy asset was replaced outside the project.
+    const legacy = uncovered.legacyAudio!;
+    const unchangedJson = await readFile(uncovered.projectFile);
+    await rename(uncovered.outputPath, uncovered.outputPath + '.retained');
+    await exec(paths.ffmpegPath, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=880:duration=2', legacy]);
+    expect(await readFile(uncovered.projectFile)).toEqual(unchangedJson);
+    const wrongMedia = { ...redelivery, jobId: uncovered.row.jobId, newJobId: randomUUID(),
+      expectedSourceSignature: uncovered.row.series!.sourceSignature, outputPath: path.join(directory, 'Wrong-media.mp4') };
+    expect(await service.command(wrongMedia)).toMatchObject({ jobId: wrongMedia.newJobId });
+    await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId: wrongMedia.newJobId }))
+      .toMatchObject({ state: 'attention', reason: 'REQUIRED_MEDIA_UNAVAILABLE' }));
+    expect(await queue.command({ kind: 'status', jobId: wrongMedia.newJobId })).not.toHaveProperty('snapshotId');
+    // A stale archive pin also stops a successful native freeze before publication.
+    await rename(stalePin.outputPath, stalePin.outputPath + '.retained');
+    const mismatchedPin = { ...redelivery, jobId: stalePin.row.jobId, newJobId: randomUUID(),
+      expectedSourceSignature: stalePin.row.series!.sourceSignature, outputPath: path.join(directory, 'Wrong-pin.mp4') };
+    const release = vi.spyOn(store, 'release');
+    expect(await service.command(mismatchedPin)).toMatchObject({ jobId: mismatchedPin.newJobId });
+    await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId: mismatchedPin.newJobId }))
+      .toMatchObject({ state: 'attention', reason: 'FROZEN_INPUT_UNAVAILABLE' }));
+    expect(await queue.command({ kind: 'status', jobId: mismatchedPin.newJobId })).not.toHaveProperty('snapshotId');
+    expect(release).toHaveBeenCalledWith(expect.any(String), mismatchedPin.newJobId);
     expect(exporter.startFormalExport).not.toHaveBeenCalled();
   } finally {
     queue.close();
