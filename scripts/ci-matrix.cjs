@@ -4,7 +4,6 @@ const { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, write
 const path = require('node:path');
 const { totalmem, tmpdir } = require('node:os');
 const { summarizeShardBalance } = require('./ci-timing.cjs');
-const { isDocsOnly } = require('./ci-routing.cjs');
 const root = path.resolve(__dirname, '..');
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
 const checks = ['renderer-types', 'electron-types', 'lint', 'build'];
@@ -250,13 +249,11 @@ function oneResult(receipt, task, command) {
   return receipt.results.find(r => r.command === command);
 }
 
-// Static checks have no Markdown input in the current TypeScript/ESLint
-// configs. Only ordinary Markdown in the existing docs-only scope is excluded;
-// every other tracked leaf (including modes, dependencies, generated inputs,
-// config, lockfile, CI rules and unknown indirect imports) is conservatively
-// retained. Use Git identities, not a second scan/hash of source contents.
-// This intentionally declines to infer a narrower source dependency closure.
-function staticInputFingerprint(tree, expectedTree) {
+// Shadow only. Keep unknown inputs, rules, modes and lockfiles in scope.
+// Neither tsc project nor ESLint consumes regular Markdown or docs images.
+// Only lint reads the standalone ESLint config. These exclusions never
+// change docs-only routing or authorize skipping a command.
+function staticInputFingerprints(tree, expectedTree) {
   if (tree?.sha !== expectedTree || tree.truncated !== false || !Array.isArray(tree.tree)) return null;
   const seen = new Set(), entries = [];
   for (const entry of tree.tree) {
@@ -267,12 +264,21 @@ function staticInputFingerprint(tree, expectedTree) {
     if (entry.type === 'tree' && entry.mode === '040000') continue;
     if (!(entry.type === 'blob' && ['100644','100755','120000'].includes(entry.mode)) &&
         !(entry.type === 'commit' && entry.mode === '160000')) return null;
-    if (entry.mode === '100644' && entry.type === 'blob' && isDocsOnly([entry.path])) continue;
+    if (entry.mode === '100644' && entry.type === 'blob' &&
+        (/\.md$/i.test(entry.path) ||
+          /^docs\/.+\.(?:png|jpe?g|webp|gif|svg)$/i.test(entry.path))) continue;
     entries.push([entry.path,entry.mode,entry.type,entry.sha]);
   }
   if (!entries.length) return null;
   entries.sort((a,b)=>a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
-  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+  const digest = rows => rows.length ? createHash('sha256').update(JSON.stringify(rows)).digest('hex') : null;
+  const lint = digest(entries);
+  const typeInputs = entries.filter(([file, mode]) => file !== 'eslint.config.mjs' || mode !== '100644');
+  const types = typeInputs.length === entries.length ? lint : digest(typeInputs);
+  // The renderer project does not extend or reference the Electron project.
+  const rendererInputs = typeInputs.filter(([file, mode]) => file !== 'tsconfig.electron.json' || mode !== '100644');
+  const renderer = rendererInputs.length === typeInputs.length ? types : digest(rendererInputs);
+  return {lint, 'renderer-types':renderer, 'electron-types':types};
 }
 
 // A cross-candidate source must still be an independently identified merge
@@ -280,29 +286,28 @@ function staticInputFingerprint(tree, expectedTree) {
 // change alone is not an input change; unknown/divergent ancestry is not proof.
 function crossCandidateEvidence(source, context, client) {
   const identity = value => Object.fromEntries(candidateKeys.map(key=>[key,value[key]]));
-  const result = {source:identity(source),current:identity(context),priorFingerprint:null,currentFingerprint:null};
-  const reject = reason => ({...result,reason});
+  const result = {source:identity(source),current:identity(context),priorInputs:null,currentInputs:null};
+  const withReason = reason => ({...result,reason});
   if (!exactFields(source,context,crossContextKeys) ||
       !candidateKeys.every(key=>/^[a-f0-9]{40}$/.test(source[key] || '') && /^[a-f0-9]{40}$/.test(context[key] || ''))) {
-    return reject('Prior PR, draft, workflow or candidate identity changed or is missing');
+    return withReason('Prior PR, draft, workflow or candidate identity changed or is missing');
   }
   try {
     const commit = client.commit(source.candidate);
     if (commit?.sha !== source.candidate || commit.tree?.sha !== source.tree ||
         !Array.isArray(commit.parents) || commit.parents.length !== 2 ||
         commit.parents[0]?.sha !== source.base || commit.parents[1]?.sha !== source.head) {
-      return reject('Prior candidate tree or synthetic merge parents are not independently bound');
+      return withReason('Prior candidate tree or synthetic merge parents are not independently bound');
     }
     if ((source.head !== context.head && !client.isAncestor(source.head,context.head)) ||
         (source.base !== context.base && !client.isAncestor(source.base,context.base))) {
-      return reject('Prior source head or base ancestry is unknown or divergent');
+      return withReason('Prior source head or base ancestry is unknown or divergent');
     }
-    result.priorFingerprint = staticInputFingerprint(client.tree(source.tree),source.tree);
-    result.currentFingerprint = staticInputFingerprint(client.tree(context.tree),context.tree);
-    if (!result.priorFingerprint || !result.currentFingerprint) return reject('Complete independent Git input/rule evidence unavailable');
-    return reject(result.priorFingerprint === result.currentFingerprint ?
-      'Cross-candidate static inputs and rules agree' : 'Static inputs, dependencies or check rules changed');
-  } catch { return reject('Independent Git input/ancestry evidence unavailable within the shadow budget'); }
+    result.priorInputs = staticInputFingerprints(client.tree(source.tree),source.tree);
+    result.currentInputs = staticInputFingerprints(client.tree(context.tree),context.tree);
+    if (!result.priorInputs || !result.currentInputs) return withReason('Complete independent Git input/rule evidence unavailable');
+    return result;
+  } catch { return withReason('Independent Git input/ancestry evidence unavailable within the shadow budget'); }
 }
 
 // Shadow only. Authenticated API metadata binds an artifact to a job/run, not
@@ -356,11 +361,12 @@ function predictReuse(layout, context, currentReceipts, history, unavailable = n
       const sameCandidate = exactFields(source,context,comparisonKeys);
       if (!sameCandidate) {
         const evidence = previous.crossCandidate;
+        const priorFingerprint = evidence?.priorInputs?.[command], currentFingerprint = evidence?.currentInputs?.[command];
         if (!exactFields(evidence?.source,source,candidateKeys) || !exactFields(evidence?.current,context,candidateKeys) ||
-            !/^[a-f0-9]{64}$/.test(evidence.priorFingerprint || '') || evidence.priorFingerprint !== evidence.currentFingerprint) {
-          row.reason = evidence?.reason || 'Cross-candidate input/ancestry evidence not established'; continue;
+            !/^[a-f0-9]{64}$/.test(priorFingerprint || '') || priorFingerprint !== currentFingerprint) {
+          row.reason = evidence?.reason || 'Static inputs, dependencies or check rules changed or unavailable'; continue;
         }
-        row.comparison = evidence;
+        row.comparison = {source:evidence.source,current:evidence.current,priorFingerprint,currentFingerprint};
       }
       if (oneResult(previous.receipt, task, command)?.status !== 'success') { row.reason = 'Prior task selection or check result differs'; continue; }
       const actual = observation.source.runtime, prior = source.runtime;
@@ -370,7 +376,7 @@ function predictReuse(layout, context, currentReceipts, history, unavailable = n
         row.reason = 'Actual toolchain, runner environment or clean inputs missing or changed'; continue;
       }
       row.state = 'shadow-match';
-      row.reason = (sameCandidate ? 'Same-candidate static comparison agrees' : 'Cross-candidate static comparison agrees for independently matched non-document Git inputs and rules') +
+      row.reason = (sameCandidate ? 'Same-candidate static comparison agrees' : 'Cross-candidate static comparison agrees for independently matched command Git inputs and rules') +
         '; check-rule trust and net benefit not authorized, full execution retained';
     }
   }

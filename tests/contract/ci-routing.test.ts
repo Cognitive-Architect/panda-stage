@@ -311,6 +311,14 @@ it('checks incoming links from any tracked Markdown to removed code targets with
     expect(plan).toMatchObject({ docsCheck: true, docsOnly: false });
     expect(() => checkDocs(base, head)).toThrow(/CONTRIBUTING.md: invalid link src\/guide.ts/);
     expect(() => checkPlanDocs(plan)).toThrow(/CONTRIBUTING.md: invalid link src\/guide.ts/);
+    writeFileSync(join(dir, 'CONTRIBUTING.md'), '[tag][read\nmore](src/guide.ts)');
+    expect(() => checkPlanDocs(plan)).toThrow(/invalid link src\/guide.ts/);
+    writeFileSync(join(dir, 'CONTRIBUTING.md'), '[read][A]\n\n[a]: src/guide.ts');
+    expect(() => checkPlanDocs(plan)).toThrow(/invalid link src\/guide.ts/);
+    writeFileSync(join(dir, 'CONTRIBUTING.md'), '[read][a]\n\n[a]:\n  src/guide.ts');
+    expect(() => checkPlanDocs(plan)).toThrow(/invalid link src\/guide.ts/);
+    writeFileSync(join(dir, 'CONTRIBUTING.md'), '~~~md\n[example](src/guide.ts)\n~~~\n[unused]: src/guide.ts');
+    expect(() => checkPlanDocs(plan)).not.toThrow();
     writeFileSync(join(dir, 'CONTRIBUTING.md'), '[guide](src/new.ts)\n[old](old.md)');
     git('commit', '-qam', 'repair');
     expect(() => checkDocs(base, git('rev-parse', 'HEAD'))).not.toThrow();
@@ -346,6 +354,10 @@ it('includes an earlier changed module reached through an unchanged re-export', 
     const plan = validationPlan({ head, requested: base, sliceRequested: sliceBase, local: true });
     expect(plan.feedback.files).toEqual(['src/domain/cart.ts', 'src/domain/price.ts']);
     expect(plan.pendingFiles).toEqual(['src/domain/prior-0.ts']);
+    writeFileSync(join(domain, 'cart.ts'), "import { amount } from /* stable */ './bridge';\nexport const total = amount * 2;\n");
+    const annotated = validationPlan({ head, requested: base, sliceRequested: sliceBase, local: true });
+    expect(annotated.feedback.files).toEqual(plan.feedback.files);
+    expect(annotated.pendingFiles).toEqual(plan.pendingFiles);
   });
 });
 

@@ -56,6 +56,40 @@ function checkDocs(base, head) {
   checkDocFiles(changedFiles(base, head), removedPaths(base, head));
 }
 
+// Route runs before package installation. Only resolve definitions used in prose.
+function markdownTargets(text) {
+  const prose = [], definitions = new Map();
+  const label = value => value.trim().replace(/\s+/g, ' ').toLowerCase();
+  let fence = '';
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
+      continue;
+    }
+    if (marker) { fence = marker[1]; continue; }
+    const wrapped = /^ {0,3}\[[^\]]+\]:\s*$/.test(line) && i + 1 < lines.length;
+    const definition = /^ {0,3}\[([^\]]+)\]:\s*(?:<([^>]+)>|(\S+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*$/.exec(wrapped ? line + ' ' + lines[i + 1] : line);
+    if (!definition) { prose.push(line); continue; }
+    if (wrapped) i++;
+    const key = label(definition[1]);
+    if (!definitions.has(key)) definitions.set(key, definition[2] ?? definition[3]);
+  }
+  const body = prose.join('\n').replace(/(`+)[^`\n]*?\1/g, '');
+  const targets = [];
+  const references = body.replace(/\[[^[\]]*\]\(([^)\s]+)(?:\s+['"][^'"]*['"])?\)/g, (_, target) => {
+    targets.push(target);
+    return ' ';
+  });
+  for (const match of references.matchAll(/\[([^[\]]+)\](?:\[([^[\]]*)\])?/g)) {
+    const target = definitions.get(label(match[2] || match[1]));
+    if (target) targets.push(target);
+  }
+  return targets;
+}
+
 function checkDocFiles(files, deleted = []) {
   const errors = [];
   const changed = files.filter(file => isDocsOnly([file]));
@@ -66,8 +100,7 @@ function checkDocFiles(files, deleted = []) {
   for (const file of new Set([...changed, ...tracked, ...(removed.size ? files.filter(isMarkdown) : [])])) {
     if (deleted.includes(file) || !existsSync(path.join(root, file))) continue;
     const text = readFileSync(path.join(root, file), 'utf8');
-    for (const match of text.matchAll(/\[[^\]]*\]\(([^)\s]+)(?:\s+['"][^'"]*['"])?\)/g)) {
-      const target = match[1];
+    for (const target of markdownTargets(text)) {
       if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(target)) continue;
       let targetPath;
       try { targetPath = decodeURIComponent(target.split('#', 1)[0]); }
@@ -123,6 +156,9 @@ function relatedEarlierFiles(sliceFiles, files) {
     // Walk explicit relative imports/re-exports through unchanged modules as
     // well. Routing runs before dependency install; do not require TypeScript.
     // This stays a conservative early hint, not authoritative compiler coverage.
+    // A block comment ends at the first closing delimiter, even in a run of comments.
+    const gap = /(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/|\/\/[^\n]*\n)*/.source;
+    const imports = new RegExp(String.raw`(?:\bfrom|\bimport|\b(?:require|import)${gap}\()${gap}['"]([^'"\n]+)['"]`, 'g');
     const deps = new Map();
     const localModule = (file, specifier) => {
       const base = path.posix.normalize(path.posix.join(path.posix.dirname(file), specifier));
@@ -140,7 +176,7 @@ function relatedEarlierFiles(sliceFiles, files) {
           if (seen.size > 512) throw Error('Related module traversal is too broad');
           const current = queue.pop();
           const body = contents.get(current) ?? readFileSync(path.join(root, current), 'utf8');
-          for (const match of body.matchAll(/(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)['"]([^'"\n]+)['"]/g)) {
+          for (const match of body.matchAll(imports)) {
             if (!match[1].startsWith('.')) continue;
             const target = localModule(current, match[1]);
             if (!target) {

@@ -364,6 +364,22 @@ describe('Flash CI II attempt provenance and shadow prediction (FC2-U06–U08)',
       .toEqual(['renderer-types','electron-types','lint']);
     expect(result.tasks.find((t:{command:string})=>t.command==='renderer-types').reason).toMatch(/cross-candidate/i);
     expect(result.tasks.find((t:{command:string})=>t.command==='unit:1/8').state).toBe('execute');
+    const matchesAfterChange = (path:string) => {
+      const tree = (id:string) => {
+        const snapshot = id === oldTree ? historicalTree : currentTree;
+        return {...snapshot,tree:snapshot.tree.map(row=>row.path===doc.path?{...row,path}:row)};
+      };
+      const prediction = compare({...client,tree});
+      expect(prediction.authorizedReuse).toEqual([]);
+      expect(prediction.execute).toEqual(matrixPlan('16'));
+      return prediction.tasks.filter((t:{state:string})=>t.state==='shadow-match').map((t:{command:string})=>t.command);
+    };
+    for (const path of ['docs/sample.png','CONTRIBUTING.md','docs/sample.svg','CHANGELOG.md']) {
+      expect(matchesAfterChange(path)).toEqual(['renderer-types','electron-types','lint']);
+    }
+    expect(matchesAfterChange('eslint.config.mjs')).toEqual(['renderer-types','electron-types']);
+    expect(matchesAfterChange('tsconfig.electron.json')).toEqual(['renderer-types']);
+    expect(matchesAfterChange('src/domain/unknown.json')).toEqual([]);
     const ruleChanged = {...historicalTree,tree:historicalTree.tree.map(row=>row.path==='scripts/ci-matrix.cjs'?{...row,sha:sha('8')}:row)};
     const rule = compare({...client,tree:(id:string)=>id===oldTree?ruleChanged:currentTree});
     expect(rule.tasks.find((t:{command:string})=>t.command==='renderer-types')).toMatchObject({state:'execute',reason:expect.stringMatching(/inputs|rules/i)});
