@@ -3,6 +3,7 @@ import { mapProjectTime } from '../selectors/projectTime';
 import { isNarratorDialogue } from '../models/dialogue';
 import { planGenesisVisual } from "../services/GenesisVisualService";
 import type { MusePropRevisionReview, MuseCausalReview } from '../models/museAdaptation';
+import { reconstructPropRevisionBasis } from './musePropRevisionChain';
 import { stableReceiptJson } from './stable-receipt-json';
 import type { ScriptReworkScope } from '../models/scriptRework';
 import { MuseAdaptationSchema, MuseChannelSchema, MuseRuleUpgradeSchema, type MuseSourceSelectionQuery, type MuseAdaptation, type MuseAdaptationReportQuery, type MuseRecordedAdaptation, type MuseRuleUpgrade } from '../models/museAdaptation';
@@ -413,15 +414,61 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
  * proof, and the author binding in the request is not a persisted authorization. */
 export function previewMusePropRevision(project: Project, source: GenesisScriptSource, request: MusePropRevisionReview) {
   const adaptation = source.adaptation;
-  if (!adaptation || request.compare.workId !== adaptation.workId || request.compare.version === adaptation.version)
+  if (!adaptation || request.compare.workId !== adaptation.workId)
     throw Error('请选择同一作品的明确新版本。');
+  const history = (source.propRevisions ?? []).filter(row => row.request.review.occurrenceId === request.occurrenceId &&
+    row.request.review.targetId === request.targetId);
+  const prior = history.at(-1);
+  const sourceVersion = prior?.request.review.compare.version ?? adaptation.version;
+  if ((request.baseVersion ?? adaptation.version) !== sourceVersion || request.compare.version === adaptation.version ||
+      history.some(row => row.request.review.compare.version === request.compare.version))
+    throw Error('请选择当前道具实例的明确后续版本，不可重复或跳用旧版本。');
+  if (prior && prior.request.review.replacementAssetId !== request.sourceAssetId)
+    throw Error('道具实例当前素材与已采纳版本不一致。');
+  // A version belongs to the work, not just a prop instance. Record each
+  // known edition's exact incoming edge and evidence. A different base is
+  // ambiguous even with identical delta text, so fail closed rather than
+  // guessing edition ordering from labels or conflating branch-local deltas.
+  const editions = new Map<string, { base: string; evidence: string }>();
+  for (const receipt of source.propRevisions ?? []) {
+    const review = receipt.request.review;
+    const base = review.baseVersion ?? adaptation.version, version = review.compare.version;
+    if (review.compare.workId !== adaptation.workId || base === version || version === adaptation.version ||
+        (base !== adaptation.version && !editions.has(base))) throw Error('已留存原著版本链来源不明。');
+    const evidence = stableReceiptJson(review.compare);
+    const known = editions.get(version);
+    if (known && (known.base !== base || known.evidence !== evidence)) throw Error('已留存原著版本链证据冲突。');
+    editions.set(version, { base, evidence });
+  }
+  let ancestor = sourceVersion;
+  while (ancestor !== adaptation.version) {
+    if (ancestor === request.compare.version) throw Error('不可返回已知旧版本或形成循环版本链。');
+    const edge = editions.get(ancestor);
+    if (!edge) throw Error('当前原著版本链来源不明。');
+    ancestor = edge.base;
+  }
+  const sameEdition = editions.get(request.compare.version);
+  if (sameEdition && (sameEdition.base !== sourceVersion || sameEdition.evidence !== stableReceiptJson(request.compare)))
+    throw Error('同一新版本的来源版本或摘录证据不一致。');
+  if ([...request.compare.removedKeys, ...request.compare.replacements.map(row => row.key)]
+      .some(key => !adaptation.excerpts.some(row => row.key === key))) throw Error('只可修订原著已记录的确切摘录。');
+  const basis = reconstructPropRevisionBasis(project, source);
   if (request.compare.replacements.some(row => row.at.end > adaptation.readThrough.end))
     throw Error('摘录超出已记录阅读边界。');
-  const changedExcerptKeys = adaptation.excerpts.filter(row => request.compare.removedKeys.includes(row.key) ||
-    request.compare.replacements.some(next => next.key === row.key && stableReceiptJson(next) !== stableReceiptJson(row))).map(row => row.key);
+  const excerpts = new Map(adaptation.excerpts.map(row => [row.key, row]));
+  for (const receipt of history) {
+    for (const key of receipt.request.review.compare.removedKeys) excerpts.delete(key);
+    for (const row of receipt.request.review.compare.replacements) excerpts.set(row.key, row);
+  }
+  const changedExcerptKeys = adaptation.excerpts.filter(row => {
+    const previous = excerpts.get(row.key);
+    const next = request.compare.replacements.find(item => item.key === row.key);
+    return request.compare.removedKeys.includes(row.key) ? previous !== undefined :
+      next !== undefined && stableReceiptJson(next) !== stableReceiptJson(previous);
+  }).map(row => row.key);
   const impactedClaims = adaptation.claims.filter(row => row.sourceKeys.some(key => changedExcerptKeys.includes(key))).map(row => row.key);
   const impactedClues = adaptation.clues.filter(row => row.claimKeys.some(key => impactedClaims.includes(key))).map(row => row.key);
-  const causal = previewMuseCausalReview(project, source, request.causalReview);
+  const causal = previewMuseCausalReview(basis, source, request.causalReview);
   const bindings = causal.rows.filter(row => row.role === 'prop' && row.occurrenceId === request.occurrenceId &&
     row.targetId === request.targetId && row.status === 'located');
   const selected = bindings.filter(row => row.sourceKeys.some(key => changedExcerptKeys.includes(key)));
@@ -460,7 +507,7 @@ export function previewMusePropRevision(project: Project, source: GenesisScriptS
   const unboundSameName = project.shots.flatMap(item => item.layers.filter(other => other.name === layer.name &&
     (item.id !== shot.id || other.id !== layer.id) && !occurrences.some(row => row.shotId === item.id && row.targetId === other.id && row.status === 'located'))
     .map(other => ({ shotId: item.id, layerId: other.id })));
-  return { sourceVersion: adaptation.version, proposedVersion: request.compare.version, changedExcerptKeys,
+  return { sourceVersion, proposedVersion: request.compare.version, changedExcerptKeys,
     impactedClaims, impactedClues, sourceKeys: selected.flatMap(row => row.sourceKeys),
     selected: { shotId, occurrenceId: request.occurrenceId, layerId: layer.id, sourceAssetId: before.id, replacementAssetId: after.id,
       sourceSha256: before.sha256, replacementSha256: after.sha256 },

@@ -2344,10 +2344,11 @@ it('dispatches a formal prop revision write only after Main checks both managed 
   const created = await projects.create(root, { name: '原著道具' });
   const original = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(17, 99, 233, 255) });
   const replacement = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(44, 99, 233, 255) });
-  const sourceId = randomUUID(), replacementId = randomUUID(), operationId = randomUUID();
+  const third = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(77, 99, 233, 255) });
+  const sourceId = randomUUID(), replacementId = randomUUID(), thirdId = randomUUID(), operationId = randomUUID();
   const fixture = buildProject();
-  const assets = await Promise.all([original, replacement].map(async (bytes, index) => {
-    const id = index ? replacementId : sourceId;
+  const assets = await Promise.all([original, replacement, third].map(async (bytes, index) => {
+    const id = [sourceId, replacementId, thirdId][index]!;
     const relativePath = 'assets/' + id + '.png';
     await writeFile(path.join(root, relativePath), bytes);
     return { ...fixture.assets[0]!, id, kind: 'image' as const, usage: 'prop' as const,
@@ -2386,11 +2387,17 @@ it('dispatches a formal prop revision write only after Main checks both managed 
     expect((await client.send({ name: 'bind', projectId: initial.project.id, instanceId })).result.ok).toBe(true);
     expect((await client.send(command)).result).toMatchObject({ ok: true, data: { checked: true } });
     expect(verifiedDispatches).toBe(1);
+    const later = { ...command, action: { ...command.action, request: { ...command.action.request, operationId: randomUUID(),
+      review: { ...command.action.request.review, baseVersion: 'V2', sourceAssetId: replacementId, replacementAssetId: thirdId,
+        compare: { ...command.action.request.review.compare, version: 'V3' } } } } };
+    expect((await client.send(later)).result).toMatchObject({ ok: true });
+    expect(verifiedDispatches).toBe(2);
     await writeFile(path.join(root, assets[1]!.relativePath), original);
+    expect((await client.send(later)).result).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect((await client.send(command)).result).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
-    expect(verifiedDispatches).toBe(1);
+    expect(verifiedDispatches).toBe(2);
     expect((await client.send({ ...command, name: 'script.prop-revision.verified' })).result).toMatchObject({ ok: false });
-    expect(verifiedDispatches).toBe(1);
+    expect(verifiedDispatches).toBe(2);
   } finally {
     client.stop();
     wire.stop();

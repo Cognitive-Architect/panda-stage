@@ -115,6 +115,7 @@ export const MuseCausalCutReceiptSchema = z.strictObject({
 /** One explicitly selected existing prop; no inference from names or source text. */
 export const MusePropRevisionReviewSchema = z.strictObject({
   causalReview: MuseCausalReviewSchema, compare: MuseSourceRevisionSchema,
+  baseVersion: key.optional(),
   occurrenceId: z.uuid(), targetId: z.uuid(), sourceAssetId: z.uuid(), replacementAssetId: z.uuid(),
 });
 export type MusePropRevisionReview = z.infer<typeof MusePropRevisionReviewSchema>;
@@ -125,6 +126,7 @@ export type MusePropRevisionRequest = z.infer<typeof MusePropRevisionRequestSche
 export const MusePropRevisionReceiptSchema = z.strictObject({
   request: MusePropRevisionRequestSchema, projectId: z.uuid(), shotId: z.uuid(),
   sourceSha256: z.hash('sha256'), replacementSha256: z.hash('sha256'),
+  sourceKeys: z.array(key).max(24).optional(),
   beforeDigest: z.hash('sha256'), afterDigest: z.hash('sha256'),
 });
 

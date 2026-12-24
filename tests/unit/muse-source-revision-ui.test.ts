@@ -1,4 +1,9 @@
 // @vitest-environment happy-dom
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { withdrawMusePropRevision } from '../../src/domain/scene/musePropRevision';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
@@ -57,12 +62,13 @@ it('previews exact source revision, lists original-shot prop review only, and se
     ({ ...row, shots: row.shots.map(entry => ({ ...entry, snapshot: stableReceiptJson(canonical.shots[0]!) })) })) });
   // Explicit original-version prop cue, one isolated occurrence and a separately
   // registered same-size replacement: native feasibility without a Project write.
-  const replacementAsset = crypto.randomUUID();
+  const replacementAsset = crypto.randomUUID(), thirdAsset = crypto.randomUUID(), boundPropId = crypto.randomUUID();
   const prop = { ...simpleShot.layers.find(row => row.id === originalProp.id)!, source: { kind: 'asset' as const, assetId: propAsset } };
-  const intendedShot = { ...simpleShot, layers: [simpleShot.layers.find(row => row.id === simpleShot.backgroundLayerId)!, prop, { ...prop, id: manualProp, zIndex: 40 }] };
+  const intendedShot = { ...simpleShot, layers: [simpleShot.layers.find(row => row.id === simpleShot.backgroundLayerId)!, prop, { ...prop, id: manualProp, zIndex: 40 }, { ...prop, id: boundPropId, name: '第二原著道具', zIndex: 41 }] };
   const rawPropCandidate = ProjectSchema.parse({ ...project,
     assets: [...project.assets.map(row => row.id === propAsset ? { ...row, sha256: 'a'.repeat(64) } : row),
-      { ...project.assets.find(row => row.id === propAsset)!, id: replacementAsset, sha256: 'b'.repeat(64) }],
+      { ...project.assets.find(row => row.id === propAsset)!, id: replacementAsset, sha256: 'b'.repeat(64) },
+      { ...project.assets.find(row => row.id === propAsset)!, id: thirdAsset, sha256: 'c'.repeat(64) }],
     shots: [intendedShot], editorialSequences: [{ id: sequenceId, name: '单次出镜', occurrences: [
       { id: duplicateOccurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 500 },
     ] }],
@@ -70,7 +76,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
       ...row.adaptation!, clues: row.adaptation!.clues.map(clue => ({ ...clue, cues: clue.cues.map(cue => ({ ...cue, atMs: 200 })) })) } })),
   });
   const propProject = ProjectSchema.parse({ ...rawPropCandidate, genesisScriptSources: rawPropCandidate.genesisScriptSources!.map(row =>
-    ({ ...row, shots: row.shots.map(entry => ({ ...entry, snapshot: stableReceiptJson(rawPropCandidate.shots[0]!) })) })) });
+    ({ ...row, shots: row.shots.map(entry => ({ ...entry, layerIds: [...entry.layerIds, boundPropId], snapshot: stableReceiptJson(rawPropCandidate.shots[0]!) })) })) });
   const propRequest = { compare: { workId, version: 'V2', replacements: [{ key: 'ledger', at, text: '她翻出收据。' }], removedKeys: [] },
     causalReview: { ...causal, bindings: [{ ...causal.bindings[0]!, occurrenceId: duplicateOccurrenceId }, { ...causal.bindings[1]!, role: 'prop' as const }] },
     occurrenceId: duplicateOccurrenceId, targetId: prop.id, sourceAssetId: propAsset, replacementAssetId: replacementAsset };
@@ -121,7 +127,91 @@ it('previews exact source revision, lists original-shot prop review only, and se
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   expect(runProp(applyProp, 'script.prop-revision.verified')).toMatchObject({ ok: true });
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  const laterRequest = { sourceId, operationId: crypto.randomUUID(), review: { ...propRequest, baseVersion: 'V2', sourceAssetId: replacementAsset,
+    replacementAssetId: thirdAsset, compare: { ...propRequest.compare, version: 'V3', replacements: [{ key: 'ledger', at, text: '她翻出新的凭证。' }] } } };
+  const planLater = runProp({ kind: 'plan', request: laterRequest });
+  expect(planLater).toMatchObject({ ok: true, data: { status: 'preview-only' } });
+  if (!planLater.ok) throw Error(planLater.message);
+  const applyLater = { kind: 'apply', request: laterRequest, expectedDigest: (planLater.data as { receipt: { beforeDigest: string } }).receipt.beforeDigest, confirm: true };
+  expect(runProp(applyLater, 'script.prop-revision.verified')).toMatchObject({ ok: true, data: { status: 'applied' } });
+  expect(editorProjectStore.getSnapshot()!.project.genesisScriptSources![0]!.propRevisions?.map(row => row.request.review.compare.version)).toEqual(['V2', 'V3']);
+  const currentChain = editorProjectStore.getSnapshot()!.project;
+  const missingPrior = ProjectSchema.parse({ ...currentChain, genesisScriptSources: currentChain.genesisScriptSources!.map(row =>
+    ({ ...row, propRevisions: row.propRevisions?.slice(1) })) });
+  expect(() => withdrawMusePropRevision(missingPrior, sourceId, laterRequest.operationId)).toThrow(/基线/);
+
+  const directV3Other = { sourceId, operationId: crypto.randomUUID(), review: { ...propRequest, targetId: boundPropId,
+    replacementAssetId: thirdAsset, compare: laterRequest.review.compare,
+    causalReview: { ...propRequest.causalReview, bindings: propRequest.causalReview.bindings.map(row =>
+      row.role === 'prop' ? { ...row, targetId: boundPropId } : row) } } };
+  // Work-wide edition evidence: V1→V3 does not equal the established V1→V2→V3
+  // chain, even if the requested V3 delta text is identical.
+  expect(runProp({ kind: 'plan', request: directV3Other })).toMatchObject({ ok: false, message: expect.stringContaining('来源版本') });
+  expect(runProp(applyProp, 'script.prop-revision.verified')).toMatchObject({ ok: false });
+  expect(runProp(applyLater, 'script.prop-revision.verified')).toMatchObject({ ok: true });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+  expect(runProp({ kind: 'withdraw', sourceId, operationId: adoptionRequest.operationId, confirm: true }, 'script.prop-revision.verified')).toMatchObject({ ok: false });
+  expect(runProp({ kind: 'withdraw', sourceId, operationId: laterRequest.operationId, confirm: true }, 'script.prop-revision.verified')).toMatchObject({ ok: true });
+  expect(stableReceiptJson(editorProjectStore.getSnapshot()!.project)).toBe(stableReceiptJson(adoptedProp));
+  // The other instance is not inferred by its shared asset/name; it can be
+  // adopted only with a newly explicit valid binding and the same V2 evidence.
+  const otherRequest = { sourceId, operationId: crypto.randomUUID(), review: { ...propRequest, targetId: boundPropId,
+    causalReview: { ...propRequest.causalReview, bindings: propRequest.causalReview.bindings.map(row =>
+      row.role === 'prop' ? { ...row, targetId: boundPropId } : row) } } };
+  expect(runProp({ kind: 'plan', request: { ...otherRequest, review: { ...otherRequest.review,
+    compare: { ...otherRequest.review.compare, replacements: [{ key: 'ledger', at, text: '矛盾的同版。' }] } } } })).toMatchObject({ ok: false });
+  const otherPlan = runProp({ kind: 'plan', request: otherRequest });
+  if (!otherPlan.ok) throw Error(otherPlan.message);
+  const applyOther = { kind: 'apply', request: otherRequest, expectedDigest: (otherPlan.data as { receipt: { beforeDigest: string } }).receipt.beforeDigest, confirm: true };
+  expect(runProp(applyOther, 'script.prop-revision.verified')).toMatchObject({ ok: true, data: { status: 'applied' } });
+  expect(runProp(applyProp, 'script.prop-revision.verified')).toMatchObject({ ok: true });
+  const two = editorProjectStore.getSnapshot()!.project;
+  expect(two.shots[0]!.layers.find(row => row.id === boundPropId)?.source).toEqual({ kind: 'asset', assetId: replacementAsset });
+  expect(two.genesisScriptSources![0]!.propRevisions?.map(row => row.request.review.targetId)).toEqual([prop.id, boundPropId]);
+  // Save/read the actual native project file, not just a JSON clone.
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-prop-versions-'));
+  try {
+    let firstId = true;
+    const service = new ProjectService({ createId: () => {
+      if (firstId) { firstId = false; return two.id; }
+      return crypto.randomUUID();
+    } });
+    const root = path.join(dir, 'revision.pandastage');
+    await service.create(root, { name: '版本链' });
+    await service.save(root, two);
+    const reopened = (await service.openReadOnly(root)).project;
+    expect(reopened.genesisScriptSources![0]!.propRevisions).toEqual(two.genesisScriptSources![0]!.propRevisions);
+    const reverted = withdrawMusePropRevision(reopened, sourceId, otherRequest.operationId);
+    expect(reverted.shots).toEqual(adoptedProp.shots);
+    expect(reverted.genesisScriptSources![0]!.propRevisions).toEqual(adoptedProp.genesisScriptSources![0]!.propRevisions);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+
+  // Independent hand edit is protected; never restore through an uncertain stack.
+  editorProjectStore.editProject(value => ProjectSchema.parse({ ...value, shots: value.shots.map(row => ({ ...row,
+    layers: row.layers.map(layer => layer.id === prop.id ? { ...layer, x: layer.x + 1 } : layer), })) }), '独立手修');
+  const edited = editorProjectStore.getSnapshot()!;
+  expect(runProp({ kind: 'withdraw', sourceId, operationId: otherRequest.operationId, confirm: true }, 'script.prop-revision.verified')).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(edited);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(runProp({ kind: 'withdraw', sourceId, operationId: otherRequest.operationId, confirm: true }, 'script.prop-revision.verified')).toMatchObject({ ok: true });
+  expect(stableReceiptJson(editorProjectStore.getSnapshot()!.project)).toBe(stableReceiptJson(adoptedProp));
   expect(runProp({ kind: 'withdraw', sourceId, operationId: adoptionRequest.operationId, confirm: true }, 'script.prop-revision.verified')).toMatchObject({ ok: true });
+  expect(stableReceiptJson(editorProjectStore.getSnapshot()!.project)).toBe(beforeProp);
+  // Different branches do not establish numeric ordering, but a known V2
+  // whose incoming edge is V1 may not be rebound to V3 on another target.
+  const direct = runProp({ kind: 'plan', request: directV3Other });
+  if (!direct.ok) throw Error(direct.message);
+  expect(runProp({ kind: 'apply', request: directV3Other,
+    expectedDigest: (direct.data as { receipt: { beforeDigest: string } }).receipt.beforeDigest, confirm: true }, 'script.prop-revision.verified')).toMatchObject({ ok: true });
+  const editionTwo = runProp({ kind: 'plan', request: adoptionRequest });
+  if (!editionTwo.ok) throw Error(editionTwo.message);
+  expect(runProp({ kind: 'apply', request: adoptionRequest,
+    expectedDigest: (editionTwo.data as { receipt: { beforeDigest: string } }).receipt.beforeDigest, confirm: true }, 'script.prop-revision.verified')).toMatchObject({ ok: true });
+  const backward = { ...directV3Other, operationId: crypto.randomUUID(), review: { ...directV3Other.review, baseVersion: 'V3',
+    sourceAssetId: thirdAsset, replacementAssetId: replacementAsset, compare: propRequest.compare } };
+  expect(runProp({ kind: 'plan', request: backward })).toMatchObject({ ok: false, message: expect.stringContaining('来源版本') });
+  expect(runProp({ kind: 'withdraw', sourceId, operationId: adoptionRequest.operationId, confirm: true }, 'script.prop-revision.verified')).toMatchObject({ ok: true });
+  expect(runProp({ kind: 'withdraw', sourceId, operationId: directV3Other.operationId, confirm: true }, 'script.prop-revision.verified')).toMatchObject({ ok: true });
   expect(stableReceiptJson(editorProjectStore.getSnapshot()!.project)).toBe(beforeProp);
   const request = { sourceId, review: causal, operationId: crypto.randomUUID(), sourceOutMs: 450 };
   // Updating the authored baseline makes these features formal, rather than merely
