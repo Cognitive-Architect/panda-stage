@@ -4108,6 +4108,7 @@ export function EditorShell(): React.JSX.Element {
   };
 
   useDesktopAutomation({
+    autoCameraEnabled,
     readTransport: () => ({ playback: editorPlayback.status, previewOpen: productPreviewOpenRef.current, save: saveState }),
     isBusy: () => busy || closeConfirmOpen || flaCharacterCommitActiveRef.current,
     genesisScript: genesisScriptActions,

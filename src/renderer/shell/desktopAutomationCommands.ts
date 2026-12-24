@@ -73,6 +73,8 @@ import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeServic
 import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact';
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
 import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
+import { readShotTake } from '../../domain/services/RehearsalChanges';
+import { inspectRegionOcclusion } from '../../domain/services/RegionOcclusionCheckService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, planAlignAudioClipSyncPointToCue, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
 import { inspectGripSlip, resolveGripSlipVersions } from '../../domain/services/GripSlipCheckService';
 import { summarizeFootSupportTimeline } from '../../domain/services/FootContactAlignment';
@@ -466,7 +468,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true, unavailableOcclusionAssets?: ReadonlySet<string>, occlusionLegacyCameraMode: 'static' | 'speaker-focus' = 'static'): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -2070,6 +2072,27 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return outcome(current.revision, { command: command.name, ...report, previewed, previewFrame: frame });
       }
       return outcome(current.revision, { command: command.name, ...report });
+    }
+    if (command.name === 'review.occlusion.check') {
+      const report = inspectRegionOcclusion(current.project, unavailableOcclusionAssets ? command : { ...command, opaqueBoundsByAssetId: {} }, unavailableOcclusionAssets ?? new Set(), occlusionLegacyCameraMode);
+      const shot = current.project.shots.find(row => row.id === command.shotId)!;
+      const peak = report.mostObviousFrame;
+      if (command.jumpTo && peak) {
+        shotStore.select(shot.id);
+        selectionStore.select(command.occluderLayerId);
+        const frame = command.jumpTo === 'previous' ? peak.adjacentFrames[0] : command.jumpTo === 'next' ? peak.adjacentFrames[1] : peak.frame;
+        timelineUiStore.seek(frameTimeMs(frame, current.project.fps), shot.durationMs);
+      }
+      const takes = current.project.shotTakes?.find(row => row.shotId === shot.id);
+      const take = command.previewComparison && command.compareTakeId
+        ? takes?.takes.find(row => row.id === command.compareTakeId)
+        : undefined;
+      const previewTimeMs = peak?.timeMs ?? report.comparison?.mostObviousFrame?.timeMs ?? frameTimeMs(command.firstFrame, current.project.fps);
+      const previewed = take && previewTimeMs < shot.durationMs ? previewDraft({
+        ...current.project, shots: current.project.shots.map(row => row.id === shot.id && take.id !== takes?.activeId ? readShotTake(row, take.overrides) : row),
+      }, shot.id, 'shot', { width: current.project.width, height: current.project.height, fit: 'contain',
+        startTimeMs: previewTimeMs }) : undefined;
+      return outcome(current.revision, { command: command.name, ...report, ...(previewed !== undefined ? { previewed, previewTimeMs } : {}) });
     }
     if (command.name === 'shot.take.compose.plan') {
       const plan = planShotTakeComposition(current.project, command);

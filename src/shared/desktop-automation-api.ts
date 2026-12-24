@@ -1208,6 +1208,21 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     preview: z.enum(['baseline', 'candidate']).optional(),
     previewFrameOffset: z.union([z.literal(-1), z.literal(0), z.literal(1)]).optional() })
     .refine(row => row.releaseFrame > row.gripStartFrame, '松手帧须晚于握住帧。'),
+  z.strictObject({ name: z.literal('review.occlusion.check'), ...GuardedScene,
+    occluderLayerId: z.uuid(),
+    subjectLayerId: z.uuid().optional(),
+    eyeRegion: z.strictObject({ x: z.number().finite(), y: z.number().finite(), width: z.number().positive().finite(), height: z.number().positive().finite() }),
+    firstFrame: z.number().int().nonnegative(), lastFrame: z.number().int().nonnegative(),
+    compareTakeId: z.uuid().optional(),
+    eyeRegionSpace: z.enum(['display', 'subject-head']).optional(),
+    jumpTo: z.enum(['peak','previous','next']).optional(),
+    previewComparison: z.boolean().optional(),
+    opaqueBoundsByAssetId: z.record(z.uuid(), z.strictObject({
+      x: z.number().min(0).max(1), y: z.number().min(0).max(1),
+      width: z.number().min(0).max(1), height: z.number().min(0).max(1),
+    })).optional(),
+    ignoredFrames: z.array(z.number().int().nonnegative()).max(500).optional() })
+    .refine(row => row.lastFrame >= row.firstFrame, '结束帧不能早于起始帧。'),
   z.strictObject({ name: z.literal('shot.take.compose.plan'), ...GuardedScene,
     baseTakeId: z.uuid().optional(),
     selections: z.strictObject({ pauses: z.uuid().optional(), voice: z.uuid().optional(), expressions: z.uuid().optional(), audio: z.uuid().optional(), motion: z.uuid().optional() }),
