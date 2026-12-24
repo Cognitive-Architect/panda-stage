@@ -1758,7 +1758,9 @@ export function createDesktopAutomationSeries(options: {
       if (current.status !== 'verified' || !await matchSavedApproval(current.project, current.root)) {
         return { ok: false, code: 'REVISION_CONFLICT', message: '表演认可或保存来源已变化，请重新查找。' };
       }
-      if (!frames) return reject('连续画格尚不可用或超出单次读取容量，请缩短范围。');
+      if (!frames || frames.length !== command.frameWindow.count || frames.some((frame, index) =>
+        frame.shotTimeMs !== frameTimeMs(command.frameWindow!.startFrame + index, current.project.fps)))
+        return reject('连续画格尚不可用、与获准时间不符或超出单次读取容量，请缩短范围。');
       return ok({ jobId: command.jobId, shotId: selected.shotId, sourceToken: selected.token, fps: current.project.fps,
         frames, audio: audio ?? { status: 'not-rendered', reason: '本次仅提供获准的连续画格，不作为有声或原速播放凭证。' } });
     }

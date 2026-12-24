@@ -10,7 +10,9 @@ import type { DirectorStyleComparison } from '../../shared/director-intent-rehea
 const statuses = { verified: '可核对', stale: '来源内容已变化', unavailable: '本机读不到原件', mismatched: '原工程身份不符' } as const;
 const scopeLabels = { series: '本系列', work: '仅本集' } as const;
 type Result = { rows: SeriesPerformanceSearchRow[]; nextOffset: number | null; sourceOffset: number; nextSourceOffset: number | null };
-type SavedWindow = { label: string; frames: { png: string; shotTimeMs: number }[];
+type ObservePerformance = Extract<DesktopSeriesCommand, { action: 'observe-performance' }>;
+type WindowRange = { occurrence: ObservePerformance['occurrence']; startFrame: number; endFrame: number; fps: number; pageSize: 1 | 6 };
+type SavedWindow = { label: string; range: WindowRange; startFrame: number; frames: { png: string; shotTimeMs: number }[];
   audio?: { status: 'retained-not-listened'; wav: string; startMs: number; endMs: number } };
 
 function SavedWindowPlayback({ value }: { value: SavedWindow }) {
@@ -30,9 +32,10 @@ function SavedWindowPlayback({ value }: { value: SavedWindow }) {
       animation = requestAnimationFrame(tick);
     };
     if (sound) tick();
-    return () => cancelAnimationFrame(animation);
+    const player = audio.current;
+    return () => { cancelAnimationFrame(animation); player?.pause(); };
   }, [sound, value.frames]);
-  return <section aria-label="连续获准画格"><p>{value.label}（{sound ? '获准范围同期声，尚未试听核验' : '无声画格，不是有声回放'}）</p>
+  return <section aria-label="连续获准画格"><p>{value.label}（{sound ? '获准范围同期声，尚未试听核验' : '本窗口未提供同期声，不是有声回放'}）</p>
     {sound && <><img src={value.frames[index]?.png} alt={(value.frames[index]?.shotTimeMs ?? sound.startMs) + 'ms'} width={320}/>
       <audio ref={audio} src={sound.wav} controls preload="metadata" aria-label="获准范围同期声"/></>}
     {value.frames.map(frame => <figure key={frame.shotTimeMs}><img src={frame.png} alt={frame.shotTimeMs + 'ms'} width={240}/><figcaption>{frame.shotTimeMs}ms</figcaption></figure>)}
@@ -69,7 +72,7 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
   useLayoutEffect(() => {
     setResult(undefined); setStill(undefined); setWindowFrames(undefined); setFlashback(undefined); setBusy(false); setError('');
     return () => { request.current += 1; };
-  }, [permissionEpoch, editor.projectId, editor.openInstanceId, editor.revision, seriesId, episodeId]);
+  }, [permissionEpoch, editor.projectRoot, editor.projectId, editor.openInstanceId, editor.revision, editor.episodeId, seriesId, episodeId]);
   const terms = input.split(/[,，\s]+/u).map(word => word.trim()).filter(Boolean);
   const base = { name: 'series.continuity', seriesId, episodeId } as const;
   const story=storyTime.trim() ? Number(storyTime) : undefined;
@@ -77,7 +80,7 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
   const storyFilter={...(story===undefined?{}:{storyTime:story}),...(counterexamples && { performanceUsage: 'counterexample' as const })};
 
   async function run(command: Extract<DesktopSeriesCommand, { action: 'search-performances' | 'observe-performance' | 'prepare-flashback' }>,
-    label?: string) {
+    label?: string, range?: WindowRange) {
     const target=command.action==='prepare-flashback' && command.currentCharacterId ? receiverChoice.current : undefined;
     if (target && command.action==='prepare-flashback' && target.id!==command.currentCharacterId) return;
     const serial = ++request.current;
@@ -106,23 +109,41 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
           setFlashback({...prepared,receiverVersion:target.version});
         } else setFlashback(prepared);
       }
-      else if (command.frameWindow && Array.isArray(response.data.frames) && label) {
+      else if (command.frameWindow && label && range) {
+        const { startFrame, count } = command.frameWindow;
+        const frames = response.data.frames;
+        if (response.data.sourceToken !== range.occurrence.token || response.data.fps !== range.fps ||
+            !Array.isArray(frames) || frames.length !== count || frames.some((frame, index) =>
+              typeof frame?.png !== 'string' || frame.shotTimeMs !== frameTimeMs(startFrame + index, range.fps))) {
+          setError('画格回执与获准区间不符，请重新读取本窗口。');
+          return;
+        }
         const audio = response.data.audio;
         let retained: SavedWindow['audio'];
         if (typeof audio === 'object' && audio !== null && 'status' in audio &&
           audio.status === 'retained-not-listened' && 'wav' in audio && typeof audio.wav === 'string' &&
           'startMs' in audio && typeof audio.startMs === 'number' && Number.isFinite(audio.startMs) &&
-          'endMs' in audio && typeof audio.endMs === 'number' && Number.isFinite(audio.endMs)) {
+          'endMs' in audio && typeof audio.endMs === 'number' &&
+          audio.startMs === frameTimeMs(startFrame, range.fps) &&
+          audio.endMs === frameTimeMs(startFrame + count, range.fps) &&
+          audio.endMs <= range.occurrence.endMs) {
           retained = { status: 'retained-not-listened', wav: audio.wav, startMs: audio.startMs, endMs: audio.endMs };
         }
         setWindowFrames({
-          label, frames: response.data.frames as SavedWindow['frames'],
+          label, range, startFrame, frames: frames as SavedWindow['frames'],
           ...(retained ? { audio: retained } : {}),
         });
       }
       else if (typeof response.data.png === 'string' && label) setStill({ png: response.data.png, label });
     } catch (cause) { if (serial === request.current) setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { if (serial === request.current) setBusy(false); }
+  }
+
+  function readWindow(range: WindowRange, startFrame: number, label: string) {
+    if (busy || startFrame < range.startFrame || startFrame > range.endFrame) return;
+    void run({ ...base, action: 'observe-performance', occurrence: range.occurrence,
+      timeMs: frameTimeMs(startFrame, range.fps), frameWindow: { startFrame, count: Math.min(range.pageSize, range.endFrame - startFrame + 1) },
+      jobId: crypto.randomUUID() }, label, range);
   }
 
   async function applyFlashback(){
@@ -153,10 +174,10 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
     <form onSubmit={event => { event.preventDefault(); if (!busy && storyValid && terms.length > 0 && terms.length <= 6)
       void run({ ...base, action: 'search-performances', terms, ...storyFilter }); }}>
       <label>剧情用途、台词或理由<input maxLength={256} placeholder="如：五湖，见蛇" disabled={busy} value={input}
-        onChange={event => { setInput(event.target.value); setResult(undefined); setStill(undefined);setFlashback(undefined); }}/></label>
-      {!onChooseReference && <label><input type="checkbox" checked={counterexamples} disabled={busy} onChange={event=>{setCounterexamples(event.target.checked);setResult(undefined);setStill(undefined);setFlashback(undefined);setNewIntent('');}}/>显式查反例（非推荐）</label>}
+        onChange={event => { setInput(event.target.value); setResult(undefined); setStill(undefined);setWindowFrames(undefined);setFlashback(undefined); }}/></label>
+      {!onChooseReference && <label><input type="checkbox" checked={counterexamples} disabled={busy} onChange={event=>{setCounterexamples(event.target.checked);setResult(undefined);setStill(undefined);setWindowFrames(undefined);setFlashback(undefined);setNewIntent('');}}/>显式查反例（非推荐）</label>}
       <label>剧情时点（可选）<input type="number" min={0} value={storyTime} disabled={busy}
-        onChange={event=>{setStoryTime(event.target.value);setResult(undefined);setStill(undefined);setFlashback(undefined);}} /></label>
+        onChange={event=>{setStoryTime(event.target.value);setResult(undefined);setStill(undefined);setWindowFrames(undefined);setFlashback(undefined);}} /></label>
       <Button type="submit" disabled={busy || !storyValid || terms.length === 0 || terms.length > 6}>查找获准旧作</Button>
     </form>
     {result && !result.rows.length && <p>没有找到可显示的记录。可改用剧情用途、角色名或其他说法查找。</p>}
@@ -202,12 +223,15 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
               occurrence: context.occurrence, timeMs: context.occurrence.startMs, jobId: crypto.randomUUID() }, label)}>回看这次出镜首帧</Button>
             {row.performanceUsage === 'counterexample' && <Button variant="secondary" disabled={busy} onClick={() => void run({ ...base, action: 'observe-performance',
               occurrence: context.occurrence, timeMs: context.occurrence.endMs - 1, jobId: crypto.randomUUID() }, label)}>回看该段末帧</Button>}
-            {context.frameWindow && <Button variant="secondary" disabled={busy} onClick={() => {
-              const { startFrame, endFrame, fps } = context.frameWindow!;
-              void run({ ...base, action: 'observe-performance', occurrence: context.occurrence,
-                timeMs: frameTimeMs(startFrame, fps), frameWindow: { startFrame, count: Math.min(6, endFrame - startFrame + 1) },
-                jobId: crypto.randomUUID() }, label);
-            }}>核对获准起始连续画格（无声）</Button>}
+            {context.frameWindow && <> <Button variant="secondary" disabled={busy} onClick={() => {
+              const range = { ...context.frameWindow!, occurrence: context.occurrence, pageSize: 6 as const };
+              readWindow(range, range.startFrame, label);
+            }}>核对获准起始连续画格（按窗口读取同期声）</Button>
+              <Button variant="secondary" disabled={busy} onClick={() => {
+                const range = { ...context.frameWindow!, occurrence: context.occurrence, pageSize: 1 as const };
+                readWindow(range, range.startFrame, label);
+              }}>按单画格窗口核对（图像过大时）</Button>
+            </>}
           </> : <p>只有角色表演获准或整镜已变化，不能查看机位、音轨和整镜原帧。</p>}
         </>}
       </li>;
@@ -223,7 +247,14 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
       <Button disabled={busy || !flashback.items.some(row=>row.supported)} onClick={()=>void applyFlashback()}>{flashback.selection.kind==='whole-shot'?'确认独立新镜':'确认只借动作'}</Button>
       <Button disabled={busy} variant="secondary" onClick={()=>setFlashback(undefined)}>取消</Button>
     </section>}
-    {windowFrames && <SavedWindowPlayback value={windowFrames}/>}
+    {windowFrames && <section aria-label="获准区间逐窗核对">
+      <p>本窗口：区间第 {windowFrames.startFrame - windowFrames.range.startFrame + 1}–{windowFrames.startFrame - windowFrames.range.startFrame + windowFrames.frames.length} 画格，共 {windowFrames.range.endFrame - windowFrames.range.startFrame + 1} 格。逐窗手动读取，不代表整段已连续播放。</p>
+      <SavedWindowPlayback value={windowFrames}/>
+      <Button variant="secondary" disabled={busy || windowFrames.startFrame === windowFrames.range.startFrame}
+        onClick={() => readWindow(windowFrames.range, Math.max(windowFrames.range.startFrame, windowFrames.startFrame - windowFrames.range.pageSize), windowFrames.label)}>上一窗口</Button>
+      <Button variant="secondary" disabled={busy || windowFrames.startFrame + windowFrames.frames.length > windowFrames.range.endFrame}
+        onClick={() => readWindow(windowFrames.range, windowFrames.startFrame + windowFrames.frames.length, windowFrames.label)}>下一窗口</Button>
+    </section>}
     {still && <figure><img src={still.png} alt={still.label} width={384}/><figcaption>{still.label}</figcaption></figure>}
   </details>;
 }

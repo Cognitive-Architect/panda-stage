@@ -420,6 +420,34 @@ describe('formal desktop frame observation', () => {
     });
   });
 
+  it('reads thirteen approved native frame slots in bounded windows without exposing an unapproved tail', async () => {
+    await fixture(async ({ root, observation, readProject }) => {
+      let allowed = true;
+      const project = readProject();
+      const fps = project.fps;
+      const approval = { key: 'approved-long-window', isCurrent: async () => allowed };
+      const actual: number[] = [];
+      for (const [start, count] of [[1, 6], [7, 6], [13, 1]] as const) {
+        const id = randomUUID();
+        expect(data(observation.requestSaved({ jobId: id, root, sourceVersion: 'saved-version', project,
+          shotId: secondShotId, timeMs: frameTimeMs(start, fps),
+          frameIndexes: Array.from({ length: count }, (_, offset) => start + offset),
+          authorization: approval, approvedEndMs: frameTimeMs(14, fps) }))).toMatchObject({ jobId: id });
+        const frames = await observation.readSavedFrameWindow(id);
+        expect(frames).toHaveLength(count);
+        for (const frame of frames!) {
+          expect(frame.png).toMatch(/^data:image\/png;base64,/u);
+          actual.push(frame.shotTimeMs);
+        }
+        if (start === 13) {
+          allowed = false;
+          expect(await observation.readSavedFrameWindow(id)).toBeUndefined();
+        }
+      }
+      expect(actual).toEqual(Array.from({ length: 13 }, (_, i) => frameTimeMs(i + 1, fps)));
+    });
+  });
+
   it.runIf(process.env.PANDA_STAGE_REAL_MIX === '1')('renders only approved saved soundtrack intervals from the existing managed audio fixture', async () => {
     await fixture(async ({ root, observation, readProject }) => {
       let allowed = true;
