@@ -1396,6 +1396,13 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     lines: z.array(z.strictObject({ ordinal: z.int().positive(), text: z.string().trim().min(1).max(1000) })).min(1).max(100),
     timing: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('manual') }),
+      z.strictObject({ kind: z.literal('local-asr') }),
+      z.strictObject({ kind: z.literal('local-asr-result'),
+        sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u), sourceDurationMs: TimeMsSchema,
+        engine: z.enum(['sherpa-onnx', 'whisper.cpp']), version: z.string().regex(/^[a-zA-Z0-9._+-]{1,64}$/u),
+        cues: z.array(z.strictObject({ text: z.string().trim().min(1).max(1000),
+          startMs: TimeMsSchema, endMs: TimeMsSchema })).max(300),
+      }),
       z.strictObject({ kind: z.literal('srt'), text: z.string().max(128_000) }),
       z.strictObject({ kind: z.literal('time-table'), cues: z.array(z.strictObject({
         text: z.string().trim().min(1).max(1000), startMs: TimeMsSchema, endMs: TimeMsSchema,

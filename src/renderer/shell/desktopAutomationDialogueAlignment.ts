@@ -33,7 +33,14 @@ export function inspectDialogueAlignment(project: Project, command: Alignment) {
   const srt = timing.kind === 'srt'
     ? inspectSrt(timing.text, durationMs, undefined, { allowOneMsRecordingTailTrim: true }) : undefined;
   const issues = [...srt?.issues ?? []];
-  const raw = timing.kind === 'time-table' ? timing.cues.flatMap((cue, index) => {
+  // Imported transcript timing is only a caller-supplied assertion. File
+  // identity is independently checked by Main for real desktop requests.
+  const imported = timing.kind === 'local-asr-result' ? timing : undefined;
+  if (imported && (imported.sourceDurationMs !== durationMs || asset.sha256 !== imported.sourceSha256))
+    throw new Error('录音版本或时长已变化，请重新核对本地转写。');
+  const unavailable = timing.kind === 'local-asr';
+  if (unavailable) issues.push({ block: 0, message: '当前没有已核验可分发的本地识别引擎及模型；请使用 SRT、时间表、导入本地转写或手工校对。' });
+  const raw = timing.kind === 'time-table' || timing.kind === 'local-asr-result' ? timing.cues.flatMap((cue, index) => {
     const range = resolveRecordingSourceRange(cue.startMs, cue.endMs, durationMs, true);
     if (!range) {
       issues.push({ block: index + 1, message: '时间标记超出录音，请手工校正。' });
@@ -48,12 +55,16 @@ export function inspectDialogueAlignment(project: Project, command: Alignment) {
   const keyed = lines.map(line => ({ line, key: key(line.text) }));
   return {
     recordingAssetId, source: timing.kind, method: 'supplied-text-review', recognized: false, sourceReviewRange: { startMs, endMs },
+    ...(unavailable && { engineStatus: 'unavailable', fallback: 'manual' }),
+    ...(imported && { transcriptProvenance: { engine: imported.engine, version: imported.version,
+      sourceSha256: imported.sourceSha256, sourceDurationMs: durationMs, evidence: 'caller-supplied-not-verified',
+      mediaEvidence: 'catalog-only' } }),
     issues: issues.slice(0, 40),
     rows: keyed.map(({ line, key: normalized }) => {
       // Match within the addressed shot or detect a marked cue crossing its cut.
       const candidates = normalized ? cues.filter(cue => cue.key === normalized && overlaps(cue, { startMs, endMs })) : [];
       const repeated = Boolean(normalized) && keyed.filter(row => row.key === normalized).length > 1;
-      const status = timing.kind === 'manual' ? 'manual' : !candidates.length ? 'missing'
+      const status = (timing.kind === 'manual' || unavailable) ? 'manual' : !candidates.length ? 'missing'
         : candidates.length > 1 || repeated ? 'repeated'
         : candidates[0]!.startMs < startMs || candidates[0]!.endMs > endMs ? 'crosses-cut'
         : cues.some(cue => cue.chronologicalCandidateIndex !== candidates[0]!.chronologicalCandidateIndex && overlaps(cue, candidates[0]!)) ? 'overlap'

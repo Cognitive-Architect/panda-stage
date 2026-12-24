@@ -2395,6 +2395,53 @@ export async function startDesktopAutomation(options: {
         else void perform().then(result => { if (!socket.destroyed) reply(result); });
         return;
       }
+      if (command.name === 'dialogue.alignment.inspect' && command.timing.kind === 'local-asr-result') {
+        const timing = command.timing;
+        if (!readyWindow) { reply(failure('UNAVAILABLE', '正式工程窗口不可用。')); return; }
+        if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', '请重新核对当前工程。')); return; }
+        readObservationScope(readyWindow, command.session, command.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          const live = () => {
+            const snapshot = options.readLiveProjectSnapshot?.(scope.root);
+            return snapshot?.openInstanceId === command.session.instanceId &&
+              snapshot.project.id === command.session.projectId && snapshot.revision === command.expectedRevision
+              ? snapshot.project : undefined;
+          };
+          void (async () => {
+            const project = live();
+            const asset = project?.assets.find(row => row.id === command.recordingAssetId);
+            if (!project || asset?.kind !== 'audio' || asset.sha256 !== timing.sourceSha256 ||
+                asset.durationMs !== timing.sourceDurationMs) {
+              reply(failure('REVISION_CONFLICT', '录音版本或时长尚未核实；请重新核对本地转写。')); return;
+            }
+            const check = async () => {
+              const before = live();
+              if (!before || !isDeepStrictEqual(before.assets.find(row => row.id === asset.id), asset)) return false;
+              const pin = await pinProjectMedia(scope.root, before, new Set([asset.id]));
+              const current = live();
+              return gridMediaReady(pin) && pin.rows[0]?.sha256 === timing.sourceSha256 &&
+                !!current && isDeepStrictEqual(current.assets.find(row => row.id === asset.id), asset);
+            };
+            if (!await check()) { reply(failure('REVISION_CONFLICT', '录音实际文件版本已变化或不可读。')); return; }
+            const scopeNow = () => new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+              readObservationScope(readyWindow, command.session, command.expectedRevision, resolve));
+            const current = await scopeNow();
+            if (!current.ok) { reply(current); return; }
+            if (current.root !== scope.root || socket.destroyed) { reply(failure('STALE_SESSION', '工程已切换。')); return; }
+            dispatch(readyWindow, command, undefined, async result => {
+              if (!result.ok) return result;
+              if (result.data.revision !== command.expectedRevision || !await check())
+                return failure('REVISION_CONFLICT', '核对期间录音或工程版本已变化。');
+              const after = await scopeNow();
+              if (!after.ok) return after;
+              if (after.root !== scope.root || !live() || socket.destroyed)
+                return failure('STALE_SESSION', '工程已切换。');
+              return { ...result, data: { ...result.data, recordingMediaEvidence: 'actual-file-digest' } };
+            });
+          })().catch(() => reply(failure('COMMAND_FAILED', '无法安全核对本地转写的录音版本。')));
+        });
+        return;
+      }
       if (command.name === 'export.cache') {
         const jobs = options.exportJobs;
         if (!jobs) reply(failure('UNAVAILABLE', 'Formal export is unavailable.'));

@@ -1091,3 +1091,56 @@ it.each(['recovery', 'result-chunks'] as const)('reopens the exact native movie 
     await rm(dir, { recursive: true, force: true });
   }
 }, 35_000);
+
+it('checks supplied local transcript against actual recording bytes without recognizing or writing dialogue', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-local-transcript-'));
+  const projects = new ProjectService();
+  const original = await projects.create(path.join(dir, '录音 校对.pandastage'), { name: '录音 校对' });
+  const root = original.projectRoot;
+  const recordingAssetId = randomUUID();
+  // Real silent PCM bytes: the separately supplied text is deliberately not
+  // treated as an assertion that speech was recognized in this recording.
+  const wav = Buffer.alloc(44 + 16000 * 2 * 2);
+  wav.write('RIFF', 0); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(16000, 24); wav.writeUInt32LE(32000, 28);
+  wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write('data', 36); wav.writeUInt32LE(wav.length - 44, 40);
+  const sha256 = createHash('sha256').update(wav).digest('hex');
+  const recording = path.join(root, 'assets', '录音.wav');
+  await writeFile(recording, wav);
+  const base = buildProject();
+  const project = { ...base, id: original.project.id, assets: [...base.assets, {
+    id: recordingAssetId, name: '录音', kind: 'audio' as const, relativePath: 'assets/录音.wav',
+    mimeType: 'audio/wav', durationMs: 2000, sha256, metadata: { status: 'ready' as const, warnings: [] },
+  }] };
+  await projects.save(root, project);
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  const wire = await openRecoveryWire(dir, project.id);
+  try {
+    const before = editorProjectStore.getSnapshot()!;
+    const request = { session: wire.session(), shotId: IDS.shot, expectedRevision: before.revision,
+      recordingAssetId, recordingEpisodeStartMs: 0, lines: [{ ordinal: 1, text: '好' },
+        { ordinal: 2, text: '好' }, { ordinal: 3, text: '另一句' }, { ordinal: 4, text: '遗漏' }] };
+    const timing = { kind: 'local-asr-result', engine: 'sherpa-onnx', version: 'fixture', sourceSha256: sha256,
+      sourceDurationMs: 2000, cues: [{ text: '好', startMs: 100, endMs: 250 }, { text: '另一句', startMs: 200, endMs: 400 }] };
+    const read = await wire.run('dialogue.alignment.inspect', { ...request, timing });
+    expect(read).toMatchObject({ ok: true, data: { recognized: false, recordingMediaEvidence: 'actual-file-digest',
+      transcriptProvenance: { evidence: 'caller-supplied-not-verified', engine: 'sherpa-onnx', version: 'fixture' },
+      rows: [{ status: 'repeated', candidateCount: 1 }, { status: 'repeated', candidateCount: 1 },
+        { status: 'overlap' }, { status: 'missing' }] } });
+    await expect(wire.run('dialogue.alignment.inspect', { ...request, timing: { ...timing, sourceDurationMs: 1999 } }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
+    wav[44] = 1;
+    await writeFile(recording, wav);
+    await expect(wire.run('dialogue.alignment.inspect', { ...request, timing }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
+    expect(await wire.run('dialogue.alignment.inspect', { ...request, timing: { kind: 'local-asr' } }))
+      .toMatchObject({ data: { recognized: false, engineStatus: 'unavailable', fallback: 'manual', rows: [{ status: 'manual' },
+        { status: 'manual' }, { status: 'manual' }, { status: 'manual' }] } });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally {
+    wire.close(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true });
+  }
+});
