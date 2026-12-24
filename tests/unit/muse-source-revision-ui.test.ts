@@ -13,6 +13,7 @@ import { DesktopAutomationCommandSchema, DesktopAutomationRendererRequestSchema 
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { ProjectSchema } from '../../src/domain';
 import { readMuseAdaptation } from '../../src/domain/scene/museAdaptation';
+import * as museAdaptationScene from '../../src/domain/scene/museAdaptation';
 import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { GenesisScriptUpdatePanel } from '../../src/renderer/features/shots/GenesisScriptUpdatePanel';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -38,7 +39,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
       dialogues: [{ dialogueId: lineId, text: line.text, startMs: line.startMs, endMs: line.endMs, characterId: line.characterId,
         snapshot: stableReceiptJson(line) }], performances: [], snapshot: stableReceiptJson(shot) }],
       adaptation: { workId, version: 'V1', title: '原著', readThrough: at,
-        excerpts: [{ key: 'ledger', at, text: '她翻出账本。' }], claims: [{ key: 'fact', kind: 'fact', sourceKeys: ['ledger'], text: '父亲曾来修表' }],
+        excerpts: [{ key: 'ledger', at, text: '她翻出账本。' }, { key: 'second', at, text: '她走向门口。' }, { key: 'third', at, text: '屋里有灯。' }], claims: [{ key: 'fact', kind: 'fact', sourceKeys: ['ledger'], text: '父亲曾来修表' }],
         clues: [{ key:'clue', text:'旧表刻痕', claimKeys:['fact'], occurred:35, sourceReveal:80, adaptationRevealMs:900,
           knowledge: [{actor:'妹妹',atMs:500,opportunity:'看到怀表'}],cues:[
             { channel:'dialogue', atMs:200, reference:'作者选择本句', disposition:'check' },
@@ -386,24 +387,43 @@ it('previews exact source revision, lists original-shot prop review only, and se
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const actions = { plan: vi.fn(async () => ({ ok: false as const, message: '仅核对请求' })), commit: vi.fn(), preview: vi.fn() };
-  const select = (prefix: string, value: string) => act(() => {
-    const node = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(prefix))!.querySelector('select')!;
+  const select = (prefix: string, value: string, scope: ParentNode = host) => act(() => {
+    const node = [...scope.querySelectorAll('label')].find(row => row.textContent?.startsWith(prefix))!.querySelector('select')!;
     node.value = value; node.dispatchEvent(new Event('change', { bubbles: true }));
   });
-  const edit = (prefix:string, value:string) => act(() => {
-    const node = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(prefix))!.querySelector<HTMLInputElement|HTMLTextAreaElement>('input,textarea')!;
+  const edit = (prefix:string, value:string, scope: ParentNode = host) => act(() => {
+    const node = [...scope.querySelectorAll('label')].find(row => row.textContent?.startsWith(prefix))!.querySelector<HTMLInputElement|HTMLTextAreaElement>('input,textarea')!;
     const prototype = node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(prototype,'value')!.set!.call(node,value); node.dispatchEvent(new Event('input',{bubbles:true})); node.dispatchEvent(new Event('change',{bubbles:true}));
   });
   const button = (label:string) => [...host.querySelectorAll('button')].find(row => row.textContent === label)!;
-  const check = (prefix:string) => act(() => [...host.querySelectorAll('label')].find(row => row.textContent?.includes(prefix))!.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+  const check = (prefix:string, scope: ParentNode = host) => act(() => [...scope.querySelectorAll('label')].find(row => row.textContent?.includes(prefix))!.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+  const field = (legend: string) => [...host.querySelectorAll('fieldset')].find(row => row.querySelector('legend')?.textContent === legend)!;
+  const causalForm = (review: typeof causal | typeof propRequest.causalReview) => {
+    select('作品序列', review.sequenceId);
+    const current = editorProjectStore.getSnapshot()!.project.editorialSequences!.find(row => row.id === review.sequenceId)!;
+    for (const id of review.affectedOccurrenceIds) {
+      act(() => field('受影响的出镜').querySelectorAll<HTMLInputElement>('input')[current.occurrences.findIndex(row => row.id === id)]!.click());
+    }
+    review.bindings.forEach((binding, index) => {
+      if (index > 0) act(() => button('添加线索依据').click());
+      const scope = field('线索依据 ' + (index + 1));
+      select('原著线索', '0:' + binding.cueIndex, scope);
+      select('线索所在出镜', binding.occurrenceId, scope);
+      select('原生对象', binding.targetId, scope);
+      select('因果用途', binding.role, scope);
+      edit('选择理由', binding.reason, scope);
+    });
+    act(() => button('比较迁移、缩短、保留').click());
+  };
   try {
     await act(async () => root.render(createElement(GenesisScriptUpdatePanel,{snapshot,actions,disabled:false,initialScript:'镜头：镜头\n对白：\n熊猫：收据。',back:()=>{},done:()=>{}})));
     select('作品', sourceId);
-    edit('作者明确因果选择 JSON', JSON.stringify(causal)); act(() => button('比较迁移、缩短、保留').click());
+    causalForm(causal);
     expect(host.textContent).toContain('必须保留');
     expect(host.textContent).toContain('未定位 0 条线索提示');
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    act(() => button('取消因果比较').click());
     check('按原著新版本返工');
     expect(button('预览差异').disabled).toBe(true);
     select('原段落','ledger'); edit('新版本','V2'); edit('新版本原文','她翻出收据。');
@@ -415,12 +435,12 @@ it('previews exact source revision, lists original-shot prop review only, and se
     const compare = {workId,version:'V2',replacements:[{key:'ledger',at,text:'她翻出收据。'}],removedKeys:[]};
     expect(readMuseAdaptation(project,{kind:'script-source',sourceId,compare})?.impact?.advisoryShots).toEqual([
       expect.objectContaining({shotId:shot.id,props:[{layerId:originalProp.id,assetId:propAsset,name:'旧账本',locked:false,basis:'current-registered-layer-only'}]})]);
-    const replacementAsset = crypto.randomUUID();
-    const swapped = ProjectSchema.parse({ ...project, assets: [...project.assets, { ...project.assets.find(item => item.id === propAsset)!, id: replacementAsset, name: '独立手修替换' }],
-      shots: project.shots.map(row => ({ ...row, layers: row.layers.map(layer => layer.id !== originalProp.id ? layer : { ...layer, name: '独立手修替换', source: { kind:'asset',assetId:replacementAsset } }) })) });
+    const swappedAsset = crypto.randomUUID();
+    const swapped = ProjectSchema.parse({ ...project, assets: [...project.assets, { ...project.assets.find(item => item.id === propAsset)!, id: swappedAsset, name: '独立手修替换' }],
+      shots: project.shots.map(row => ({ ...row, layers: row.layers.map(layer => layer.id !== originalProp.id ? layer : { ...layer, name: '独立手修替换', source: { kind:'asset',assetId:swappedAsset } }) })) });
     const beforeSwap = structuredClone(swapped);
     const advisorySwap = readMuseAdaptation(swapped,{kind:'script-source',sourceId,compare})?.impact?.advisoryShots;
-    expect(advisorySwap).toMatchObject([{props:[{layerId:originalProp.id,assetId:replacementAsset,name:'独立手修替换',basis:'current-registered-layer-only'}]}]);
+    expect(advisorySwap).toMatchObject([{props:[{layerId:originalProp.id,assetId:swappedAsset,name:'独立手修替换',basis:'current-registered-layer-only'}]}]);
     expect(swapped).toEqual(beforeSwap);
     await act(async () => button('预览差异').click());
     expect(actions.plan).toHaveBeenCalledWith(expect.objectContaining({update:{sourceId,sourceRevision:compare}}));
@@ -434,9 +454,100 @@ it('previews exact source revision, lists original-shot prop review only, and se
     const uiPropSnapshot = editorProjectStore.getSnapshot()!;
     await act(async () => root.render(createElement(GenesisScriptUpdatePanel,{snapshot:uiPropSnapshot,actions,disabled:false,initialScript:'镜头：镜头\n对白：\n熊猫：收据。',back:()=>{},done:()=>{}})));
     select('作品', sourceId);
-    edit('明确版本与道具选择 JSON', JSON.stringify(propRequest)); act(() => button('比较道具修订').click());
+    causalForm(propRequest.causalReview);
+    select('原道具出镜','1'); select('替换道具素材',replacementAsset);
+    const seenPropReview = vi.spyOn(museAdaptationScene, 'previewMusePropRevision');
+    const propSection = [...host.querySelectorAll('summary')].find(row => row.textContent === '原著修订与道具候选')!.parentElement!;
+    select('原段落','ledger',propSection); edit('新版本','V2',propSection); edit('新版本原文','她翻出收据。',propSection);
+    act(() => [...propSection.querySelectorAll('button')].find(row => row.textContent === '比较原著版本影响')!.click());
+    act(() => button('比较道具修订').click());
     expect(host.textContent).toContain('原生可比候选，素材未核验');
     expect(host.textContent).toContain('同名未绑定 1');
+    // Mixed changes belong to one edition, not independent revisions.
+    select('原段落','second',propSection);
+    check('新版本明确移除此段',propSection);
+    act(() => button('纳入此段并添加另一处').click());
+    select('原段落','third',propSection); edit('新版本原文','屋里没有灯。',propSection);
+    act(() => button('纳入此段并添加另一处').click());
+    act(() => button('比较原著版本影响').click());
+    expect(host.textContent).toContain('本次新版共替换 2 段、移除 1 段');
+    act(() => button('比较道具修订').click());
+    expect(host.textContent).toContain('原生可比候选，素材未核验');
+    expect(seenPropReview).toHaveBeenLastCalledWith(uiPropSnapshot.project, uiPropSnapshot.project.genesisScriptSources![0],
+      { ...propRequest, compare: { ...propRequest.compare, replacements: [
+        { key: 'ledger', at, text: '她翻出收据。' }, { key: 'third', at, text: '屋里没有灯。' },
+      ], removedKeys: ['second'] } });
+    // Editing a retained entry invalidates both previews and changes exactly that key.
+    select('原段落','second',propSection);
+    check('新版本明确移除此段',propSection);
+    edit('新版本原文','她走向窗边。',propSection);
+    expect(button('比较道具修订').disabled).toBe(true);
+    act(() => button('比较原著版本影响').click());
+    expect(host.textContent).toContain('本次新版共替换 3 段、移除 0 段');
+    const removeThird = [...propSection.querySelectorAll('li')].find(row => row.textContent?.startsWith('第80章 · 屋里有灯。'))!;
+    act(() => [...removeThird.querySelectorAll('button')].find(row => row.textContent === '移出此次修订')!.click());
+    expect(button('比较道具修订').disabled).toBe(true);
+    act(() => button('比较原著版本影响').click());
+    expect(host.textContent).toContain('本次新版共替换 2 段、移除 0 段');
     expect(editorProjectStore.getSnapshot()).toBe(uiPropSnapshot);
-  } finally { await act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
+    select('替换道具素材',thirdAsset);
+    expect(host.textContent).not.toContain('原生可比候选，素材未核验');
+    expect(editorProjectStore.getSnapshot()).toBe(uiPropSnapshot);
+    act(() => button('取消因果比较').click());
+    expect(button('比较道具修订')).toBeUndefined();
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+    const renderProject = async (next: typeof simple, rootName: string) => {
+      editorProjectStore.open(rootName, next);
+      const current = editorProjectStore.getSnapshot()!;
+      await act(async () => root.render(createElement(GenesisScriptUpdatePanel, { snapshot: current, actions, disabled: false,
+        initialScript: '镜头：镜头', back: () => {}, done: () => {} })));
+      select('作品', sourceId);
+      return current;
+    };
+    const laterGui = await renderProject(adoptedProp, 'gui-prop-later.pandastage');
+    causalForm(propRequest.causalReview);
+    select('原道具出镜','1'); select('替换道具素材',thirdAsset);
+    expect(host.textContent).toContain('依据版本 V2');
+    const laterSection = [...host.querySelectorAll('summary')].find(row => row.textContent === '原著修订与道具候选')!.parentElement!;
+    select('原段落','ledger',laterSection); edit('新版本','V3',laterSection); edit('新版本原文','她翻出新的凭证。',laterSection);
+    act(() => button('比较原著版本影响').click());
+    act(() => button('比较道具修订').click());
+    expect(host.textContent).toContain('原生可比候选，素材未核验');
+    expect(seenPropReview).toHaveBeenLastCalledWith(laterGui.project, laterGui.project.genesisScriptSources![0], laterRequest.review);
+    expect(editorProjectStore.getSnapshot()).toBe(laterGui);
+    const guiCut = await renderProject(simple, 'gui-cut.pandastage');
+    causalForm(causal);
+    edit('普通末次出镜缩短至源时刻','450');
+    act(() => button('预览安全缩短').click());
+    expect(button('采纳安全缩短')).toBeDefined();
+    act(() => button('取消本次剪辑预览').click());
+    expect(button('采纳安全缩短')).toBeUndefined();
+    expect(editorProjectStore.getSnapshot()).toBe(guiCut);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    act(() => button('预览安全缩短').click());
+    // Changing a target immediately invalidates the derived preview.
+    edit('选择理由','另外的确切理由',field('线索依据 2'));
+    expect(button('采纳安全缩短')).toBeUndefined();
+    edit('选择理由',causal.bindings[1]!.reason,field('线索依据 2'));
+    act(() => button('比较迁移、缩短、保留').click());
+    act(() => button('预览安全缩短').click());
+    expect(editorProjectStore.getSnapshot()).toBe(guiCut);
+    // Reopening the same project identity still invalidates pending confirmation.
+    await renderProject(simple, 'gui-cut-reopened.pandastage');
+    expect(button('采纳安全缩短')).toBeUndefined();
+    causalForm(causal);
+    edit('普通末次出镜缩短至源时刻','450');
+    act(() => button('预览安全缩短').click());
+    act(() => button('采纳安全缩短').click());
+    const accepted = editorProjectStore.getSnapshot()!.project;
+    expect(accepted.genesisScriptSources![0]!.causalCuts![0]!.request.review).toEqual(causal);
+    expect(accepted.editorialSequences).toEqual(adopted.editorialSequences);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    await renderProject(ProjectSchema.parse(JSON.parse(JSON.stringify(accepted))), 'gui-cut-accepted.pandastage');
+    const reverseButton = [...host.querySelectorAll('button')].find(row => row.textContent?.startsWith('撤回缩短 ·'))!;
+    act(() => reverseButton.click());
+    expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(simple.editorialSequences);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  } finally { await act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
 });

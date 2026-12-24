@@ -1,121 +1,275 @@
 import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../../domain/scene/museCausalCut';
 import { useState } from 'react';
-import { MuseCausalReviewSchema, MusePropRevisionReviewSchema } from '../../../domain/models/museAdaptation';
+import { MuseCausalReviewSchema, MusePropRevisionReviewSchema, type MuseCausalReview, type MusePropRevisionReview } from '../../../domain/models/museAdaptation';
+import { isNarratorDialogue } from '../../../domain/models/dialogue';
 import type { GenesisScriptSource } from '../../../domain/models/genesisScriptSource';
 import { previewMuseCausalReview, previewMusePropRevision } from '../../../domain/scene/museAdaptation';
-import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
+import { editorialClock, editorialView, type EditorialSpan } from '../../../domain/selectors/editorialClock';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { scenePreviewStore } from '../../stores/scenePreviewStore';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { Button } from '../../ui';
+import { MuseSourceRevisionControl } from './MuseSourceRevisionControl';
 
-/** Existing source evidence panel; author supplies stable native IDs rather than
- * making a name-based binding. No structural edits are made in this control. */
-export function MuseCausalReviewControl({ snapshot, source, disabled }: {
+const CHANNEL = { picture: '画面', dialogue: '对白', narration: '旁白', subtitle: '字幕', sound: '声音' };
+const ROLE = { motivation: '动机', prop: '道具', knowledge: '角色获知', payoff: '伏笔回收' };
+type Channel = keyof typeof CHANNEL;
+type Role = keyof typeof ROLE;
+type Binding = MuseCausalReview['bindings'][number];
+type Draft = { cue: string; occurrenceId: string; targetId: string; role: '' | Role; mustKeep: boolean; reason: string };
+const blank = (): Draft => ({ cue: '', occurrenceId: '', targetId: '', role: '', mustKeep: true, reason: '' });
+
+/** Remount editor selections when the opened project's actual snapshot changes.
+ * A stale source or target selection must never silently become a new request. */
+export function MuseCausalReviewControl(props: {
   snapshot: EditorProjectSnapshot; source: GenesisScriptSource; disabled: boolean;
 }) {
-  const [input, setInput] = useState('');
+  const [identity, setIdentity] = useState({ snapshot: props.snapshot, source: props.source, generation: 0 });
+  if (identity.snapshot !== props.snapshot || identity.source !== props.source) {
+    setIdentity({ snapshot: props.snapshot, source: props.source, generation: identity.generation + 1 });
+  }
+  if (!props.source.adaptation?.clues.length || !props.snapshot.project.editorialSequences?.length) return null;
+  return <Review key={identity.generation} {...props} />;
+}
+
+function Review({ snapshot, source, disabled }: {
+  snapshot: EditorProjectSnapshot; source: GenesisScriptSource; disabled: boolean;
+}) {
+  const project = snapshot.project;
+  const adaptation = source.adaptation!;
+  const [sequenceId, setSequenceId] = useState('');
+  const [affected, setAffected] = useState<string[]>([]);
+  const [operation, setOperation] = useState<MuseCausalReview['operation']>('delete-scene');
+  const [drafts, setDrafts] = useState<Draft[]>([blank()]);
   const [error, setError] = useState('');
   const [out, setOut] = useState('');
-  const [propInput, setPropInput] = useState('');
-  const [propPreview, setPropPreview] = useState<{ snapshot: EditorProjectSnapshot; report: ReturnType<typeof previewMusePropRevision> }>();
-  const [cut, setCut] = useState<{ snapshot: EditorProjectSnapshot; input: string; out: string;
-    receipt: ReturnType<typeof planMuseCausalShorten>['receipt'] }>();
-  const [preview, setPreview] = useState<{ snapshot: EditorProjectSnapshot; input: string;
-    report: ReturnType<typeof previewMuseCausalReview> }>();
-  const live = preview?.snapshot === snapshot && preview.input === input;
-  if (!source.adaptation?.clues.length || !snapshot.project.editorialSequences?.length) return null;
+  const [revision, setRevision] = useState<MusePropRevisionReview['compare']>();
+  const [propKey, setPropKey] = useState('');
+  const [replacement, setReplacement] = useState('');
+  const [propPreview, setPropPreview] = useState<ReturnType<typeof previewMusePropRevision>>();
+  const [cut, setCut] = useState<ReturnType<typeof planMuseCausalShorten>['receipt']>();
+  const [preview, setPreview] = useState<{ request: MuseCausalReview; report: ReturnType<typeof previewMuseCausalReview> }>();
+  const sequence = project.editorialSequences?.find(item => item.id === sequenceId);
+  const spans = sequence ? editorialClock(editorialView(project, sequence.id)).spans : [];
+  const cues = adaptation.clues.flatMap((clue, clueIndex) => clue.cues.map((cue, cueIndex) =>
+    ({ key: clueIndex + ':' + cueIndex, clueIndex, clue, cueIndex, cue })));
+  const spanFor = (id: string) => spans.find(span => span.occurrence?.id === id);
+  const takeFor = (span: EditorialSpan) => span.occurrence?.takeId ??
+    project.shotTakes?.find(row => row.shotId === span.shot.id)?.activeId ?? null;
+  const spanName = (span: EditorialSpan) => {
+    const id = takeFor(span);
+    const name = project.shotTakes?.find(row => row.shotId === span.shot.id)?.takes.find(row => row.id === id)?.name;
+    return `第${span.index + 1}次出镜 · ${span.shot.name} · ${span.startMs}–${span.endMs}ms · ${name ?? '原演法'}`;
+  };
+  const occurrenceName = (id: string) => {
+    const span = spanFor(id);
+    return span ? spanName(span) : '原出镜';
+  };
+  const targets = (span: EditorialSpan | undefined, channel: Channel | undefined) => {
+    if (!span || !channel) return [];
+    const shot = source.shots.find(row => row.shotId === span.shot.id);
+    const label = (name: string, index: number) => `${index + 1} · ${name}`;
+    if (channel === 'picture') return span.shot.layers.filter(row => shot?.layerIds.includes(row.id))
+      .map((row, index) => ({ id: row.id, label: label(row.name, index) }));
+    if (channel === 'dialogue' || channel === 'narration') return span.shot.dialogues.filter(row =>
+      isNarratorDialogue(row) === (channel === 'narration') &&
+      source.adaptationBindings?.some(binding => binding.shotId === span.shot.id && binding.dialogueId === row.id))
+      .map((row, index) => ({ id: row.id, label: label(`${row.text} · ${row.startMs}–${row.endMs}ms`, index) }));
+    if (channel === 'subtitle') return (sequence?.subtitleCues ?? []).map((row, index) =>
+      ({ id: row.id, label: label(`${row.text} · ${row.startMs}–${row.endMs}ms`, index) }));
+    return span.shot.audioClips.map((row, index) => ({ id: row.id, label: label(`${row.name} · ${row.startMs}–${row.endMs}ms`, index) }));
+  };
+  const invalidate = () => {
+    setPreview(undefined); setCut(undefined); setPropPreview(undefined); setPropKey(''); setReplacement(''); setRevision(undefined); setRevision(undefined); setError('');
+  };
+  const updateDraft = (index: number, patch: Partial<Draft>) => {
+    invalidate();
+    setDrafts(drafts.map((row, i) => i === index ? { ...row, ...patch } : row));
+  };
+  const fail = (failure: unknown, fallback: string) => setError(failure instanceof Error ? failure.message : fallback);
+  const actual = () => {
+    if (editorProjectStore.getSnapshot() !== snapshot) throw Error('工程已变化，请重新选择。');
+  };
+  const assemble = () => {
+    actual();
+    const bindings: Binding[] = drafts.flatMap(row => {
+      // An untouched row is not a declared binding; partial rows must not
+      // silently disappear from the explicit author's evidence request.
+      if (!row.cue && !row.occurrenceId && !row.targetId && !row.role && !row.reason) return [];
+      const selection = cues.find(item => item.key === row.cue);
+      const span = spanFor(row.occurrenceId);
+      if (!selection || !span || !row.role || !row.reason.trim() ||
+          !targets(span, selection.cue.channel).some(target => target.id === row.targetId)) {
+        throw Error('请补齐每条线索的出镜、对象、因果用途和理由，或移除此条选择。');
+      }
+      return [{ clueKey: selection.clue.key, cueIndex: selection.cueIndex, occurrenceId: row.occurrenceId,
+        shotId: span.shot.id, takeId: takeFor(span), targetId: row.targetId, role: row.role, mustKeep: row.mustKeep, reason: row.reason }];
+    });
+    const parsed = MuseCausalReviewSchema.safeParse({ sourceVersion: adaptation.version, sequenceId,
+      affectedOccurrenceIds: affected, operation, bindings });
+    if (!parsed.success) throw Error('请选择受影响出镜并检查重复或无效的线索。');
+    return parsed.data;
+  };
+  const propOptions = preview?.report.rows.flatMap((row, index) => {
+    // A later adopted edition no longer matches the original image bytes in
+    // the ordinary causal report. Keep an explicitly selected target available
+    // for the prop-specific retained-version reconstruction; its strict domain
+    // preview decides whether the full original basis still proves the binding.
+    if (row.role !== 'prop' || !affected.includes(row.occurrenceId)) return [];
+    const shot = project.shots.find(item => item.id === row.shotId);
+    const layer = shot?.layers.find(item => item.id === row.targetId);
+    if (layer?.source.kind !== 'asset') return [];
+    return [{ key: String(index), row, layer, assetId: layer.source.assetId }];
+  }) ?? [];
+  const selectedProp = propOptions.find(row => row.key === propKey);
+  const propAsset = selectedProp && project.assets.find(row => row.id === selectedProp.assetId);
+  const priorVersion = selectedProp && (source.propRevisions ?? []).filter(receipt =>
+    receipt.request.review.occurrenceId === selectedProp.row.occurrenceId && receipt.request.review.targetId === selectedProp.row.targetId)
+    .at(-1)?.request.review.compare.version;
   return <details><summary>明确原著因果与出镜影响</summary>
-    <p>当前依据版本：{source.adaptation.version}。选择已保存依据的 cueIndex、实际出镜与原生对象 ID；不猜测因果。</p>
-    <details><summary>当前可选出镜与依据编号</summary>
-      {source.adaptation.clues.map(clue => <p key={clue.key}>{clue.key}: {clue.cues.map((cue, i) => i + ' · ' + cue.channel + ' @' + cue.atMs).join(' / ')}</p>)}
-      {snapshot.project.editorialSequences.map(sequence => <div key={sequence.id}>{sequence.name} · {sequence.id}
-        {editorialClock(editorialView(snapshot.project, sequence.id)).spans.map(span => <details key={span.occurrence?.id}>
-          <summary>{span.shot.name} · {span.occurrence?.id}</summary>
-          <p>镜头 {span.shot.id}；演法 {span.occurrence?.takeId ?? snapshot.project.shotTakes?.find(row => row.shotId === span.shot.id)?.activeId ?? 'null'}</p>
-          <ul>{span.shot.layers.filter(row => source.shots.find(shot => shot.shotId === span.shot.id)?.layerIds.includes(row.id)).map(row => <li key={row.id}>画面 · {row.name} · {row.id}</li>)}
-            {span.shot.dialogues.filter(row => source.adaptationBindings?.some(binding => binding.shotId === span.shot.id && binding.dialogueId === row.id)).map(row => <li key={row.id}>对白/旁白 · {row.text} · {row.id}</li>)}
-            {span.shot.audioClips.map(row => <li key={row.id}>声音 · {row.role} · {row.id}</li>)}
-            {sequence.subtitleCues?.map(row => <li key={row.id}>字幕 · {row.text} · {row.id}</li>)}</ul>
-        </details>)}
-      </div>)}
-    </details>
-    <label>作者明确因果选择 JSON<textarea placeholder={'{"sourceVersion":"' + source.adaptation.version + '","sequenceId":"…","affectedOccurrenceIds":["…"],"operation":"delete-scene","bindings":[{"clueKey":"…","cueIndex":0,"occurrenceId":"…","shotId":"…","takeId":null,"targetId":"…","role":"knowledge","mustKeep":true,"reason":"…"}]}'} value={input} disabled={disabled} maxLength={75000}
-      onChange={event => { setInput(event.target.value); setPreview(undefined); setError(''); }} /></label>
-    <Button variant="secondary" disabled={disabled || !input.trim()} onClick={() => {
-      try {
-        const request = MuseCausalReviewSchema.parse(JSON.parse(input));
-        setPreview({ snapshot, input, report: previewMuseCausalReview(snapshot.project, source, request) }); setError('');
-      } catch (failure) { setPreview(undefined); setError(failure instanceof Error ? failure.message : '无法定位所选依据。'); }
-    }}>比较迁移、缩短、保留</Button>
-    {source.causalCuts?.map(receipt => <Button key={receipt.request.operationId} variant="secondary" disabled={disabled}
-      onClick={() => {
-        try {
-          if (editorProjectStore.getSnapshot() !== snapshot) throw Error('工程已变化。');
-          editorProjectStore.editProject(() => withdrawMuseCausalShorten(snapshot.project, source.id, receipt.request.operationId), '撤回原著因果缩短');
-          setError('');
-        } catch (failure) { setError(failure instanceof Error ? failure.message : '无法撤回。'); }
-      }}>撤回{receipt.request.removeOccurrence ? '删场' : '缩短'} {receipt.request.review.affectedOccurrenceIds[0]}</Button>)}
-    <details><summary>原著修订与道具候选</summary>
-      <label>明确版本与道具选择 JSON<textarea value={propInput} disabled={disabled} maxLength={75000}
-        placeholder='{"causalReview":{...},"compare":{...},"occurrenceId":"…","targetId":"…","sourceAssetId":"…","replacementAssetId":"…"}'
-        onChange={event => { setPropInput(event.target.value); setPropPreview(undefined); }} /></label>
-      <Button variant="secondary" disabled={disabled || !propInput.trim()} onClick={() => {
-        try {
-          const request = MusePropRevisionReviewSchema.parse(JSON.parse(propInput));
-          setPropPreview({ snapshot, report: previewMusePropRevision(snapshot.project, source, request) }); setError('');
-        } catch (failure) { setPropPreview(undefined); setError(failure instanceof Error ? failure.message : '无法定位候选。'); }
-      }}>比较道具修订</Button>
-      {propPreview?.snapshot === snapshot && <p>{propPreview.report.status === 'native-candidate-unverified' ? '原生可比候选，素材未核验' : '保留原版'} ·
-        {propPreview.report.impactedClues.join(' / ')} · 同名未绑定 {propPreview.report.unboundSameName.length} · {propPreview.report.reasons.join(' / ')} · {propPreview.report.note}</p>}
-    </details>
-    {error && <p role="alert">{error}</p>}
-    {preview && live && <>
-      <label>普通末次出镜缩短至源时刻（毫秒）<input value={out} onChange={event => { setOut(event.target.value); setCut(undefined); }} /></label>
-      <Button variant="secondary" disabled={disabled || !/^\d+$/u.test(out)} onClick={() => {
-        try {
-          const request = { sourceId: source.id, review: MuseCausalReviewSchema.parse(JSON.parse(input)),
-            operationId: crypto.randomUUID(), sourceOutMs: Number(out) };
-          const result = planMuseCausalShorten(snapshot.project, request);
-          setCut({ snapshot, input, out, receipt: result.receipt }); setError('');
-        } catch (failure) { setCut(undefined); setError(failure instanceof Error ? failure.message : '保留原版。'); }
-      }}>预览安全缩短</Button>
-      <Button variant="secondary" disabled={disabled} onClick={() => {
-        try {
-          const result = planMuseCausalShorten(snapshot.project, { sourceId: source.id,
-            review: MuseCausalReviewSchema.parse(JSON.parse(input)), operationId: crypto.randomUUID(), removeOccurrence: true });
-          setCut({ snapshot, input, out, receipt: result.receipt }); setError('');
-        } catch (failure) { setCut(undefined); setError(failure instanceof Error ? failure.message : '保留原版。'); }
-      }}>预览删除重复末场</Button>
-      {cut?.snapshot === snapshot && cut.input === input && cut.out === out && <>
-        <p>{cut.receipt.request.removeOccurrence ? '仅移除重复末场出镜，原镜头及前一副本保留' : '末次出镜源尾 ' + cut.receipt.priorOutMs + 'ms → ' + cut.receipt.request.sourceOutMs + 'ms'}，已核定位不变；待导演审片。</p>
-        <Button disabled={disabled} onClick={() => {
+    <fieldset disabled={disabled}>
+      <legend>选择需要复查的因果依据</legend>
+      <p>当前原著版本：{adaptation.version}。请选择实际作品出镜和依据，不自动猜测因果。</p>
+      <label>作品序列<select value={sequenceId} onChange={event => {
+        invalidate(); setSequenceId(event.target.value); setAffected([]); setDrafts([blank()]);
+      }}><option value="">选择作品序列</option>{project.editorialSequences?.map((row, index) =>
+        <option key={row.id} value={row.id}>{index + 1} · {row.name}</option>)}</select></label>
+      <label>改编意图<select value={operation} onChange={event => {
+        invalidate(); setOperation(event.target.value === 'merge-role' ? 'merge-role' : 'delete-scene');
+      }}><option value="delete-scene">删场或缩短</option><option value="merge-role">合并角色</option></select></label>
+      {sequence && <><fieldset><legend>受影响的出镜</legend>{spans.map(span => <label key={span.occurrence!.id}>
+        <input type="checkbox" checked={affected.includes(span.occurrence!.id)} onChange={event => {
+          invalidate(); const id = span.occurrence!.id;
+          setAffected(event.target.checked ? [...affected, id] : affected.filter(item => item !== id));
+        }} />{spanName(span)}</label>)}</fieldset>
+        {drafts.map((row, index) => {
+          const selected = cues.find(item => item.key === row.cue);
+          const span = spanFor(row.occurrenceId);
+          return <fieldset key={index}><legend>线索依据 {index + 1}</legend>
+            <label>原著线索<select value={row.cue} onChange={event => updateDraft(index, { cue: event.target.value, occurrenceId: '', targetId: '' })}>
+              <option value="">选择原著提示</option>{cues.map(item => <option key={item.key} value={item.key}>
+                {item.clueIndex + 1} · {item.clue.text} · {CHANNEL[item.cue.channel]} · {item.cue.atMs}ms · {item.cue.reference}（提示 {item.cueIndex + 1}）</option>)}
+            </select></label>
+            {selected && <><label>线索所在出镜<select value={row.occurrenceId} onChange={event =>
+              updateDraft(index, { occurrenceId: event.target.value, targetId: '' })}>
+              <option value="">选择实际出镜</option>{spans.map(item => <option key={item.occurrence!.id} value={item.occurrence!.id}>{spanName(item)}</option>)}
+            </select></label>
+            {span && <label>原生对象<select value={row.targetId} onChange={event => updateDraft(index, { targetId: event.target.value })}>
+              <option value="">选择{CHANNEL[selected.cue.channel]}对象</option>{targets(span, selected.cue.channel).map(item =>
+                <option key={item.id} value={item.id}>{item.label}</option>)}</select></label>}</>}
+            <label>因果用途<select value={row.role} onChange={event => updateDraft(index, { role: event.target.value as Role | '' })}>
+              <option value="">明确因果用途</option>{(Object.keys(ROLE) as Role[]).map(role => <option key={role} value={role}>{ROLE[role]}</option>)}</select></label>
+            <label><input type="checkbox" checked={row.mustKeep} onChange={event => updateDraft(index, { mustKeep: event.target.checked })} />必须保留此依据</label>
+            <label>选择理由<input value={row.reason} maxLength={500} onChange={event => updateDraft(index, { reason: event.target.value })} /></label>
+            <Button variant="secondary" onClick={() => { invalidate(); setDrafts(drafts.filter((_, i) => i !== index)); }}>移除此条选择</Button>
+          </fieldset>;
+        })}
+        <Button variant="secondary" disabled={drafts.length >= 64} onClick={() => { invalidate(); setDrafts([...drafts, blank()]); }}>添加线索依据</Button>
+        <Button variant="secondary" disabled={!affected.length} onClick={() => {
           try {
-            if (editorProjectStore.getSnapshot() !== snapshot) throw Error('工程已变化。');
-            editorProjectStore.editProject(() => applyMuseCausalShorten(snapshot.project, cut.receipt.request, cut.receipt.beforeDigest).project, '采纳原著因果缩短');
-            setCut(undefined); setError('');
-          } catch (failure) { setError(failure instanceof Error ? failure.message : '无法采纳。'); }
-        }}>采纳{cut.receipt.request.removeOccurrence ? '删除重复末场' : '安全缩短'}</Button>
+            const request = assemble();
+            setPreview({ request, report: previewMuseCausalReview(project, source, request) }); setError('');
+            setCut(undefined); setPropPreview(undefined); setPropKey(''); setReplacement(''); setRevision(undefined);
+          } catch (failure) { invalidate(); fail(failure, '无法定位所选依据。'); }
+        }}>比较迁移、缩短、保留</Button>
       </>}
-      <p>未定位 {preview.report.unresolved.length} 条线索提示；迁移、缩短需另行指定目标与确认，保留原版。</p>
-      {preview.report.protectedOccurrences.map(row => <div key={row.occurrenceId}>
-        {row.occurrenceId} · {row.finalized ? '保留定稿' : '未记录定稿'} · {row.baselineState === 'keep-manual' ? '保留手修' :
-          row.baselineState === 'unchanged' ? '原基线一致' : '基线缺证'} · {row.otherSourceBinding ? '另有来源关联，须复查' : ''}
-        <ul>{row.actions.map(action => <li key={action.bindingIndex}>{action.sourceKeys.join(' / ')} · {action.protection === 'keep-intentional' ?
-          '保留已有改编决定' : '复查已有依据'}{action.protectedOutcome ? ' · 必须保留原结果' : ''}</li>)}</ul>
-      </div>)}
-      <ul>{preview.report.rows.map((row, index) => <li key={index}>{row.clueKey} · {row.channel} · {row.role} · {row.mustKeep ? '必须保留' : '待导演判断'}
-        {'reasonUnknown' in row ? ' · ' + row.reasonUnknown : ' · ' + row.locator!.projectTimeMs + 'ms'}
-        {'locator' in row && row.locator?.canOpenShot && <Button variant="secondary" disabled={disabled}
-          onClick={() => {
+      {source.causalCuts?.map((receipt, index) => {
+        const sequence = project.editorialSequences?.find(item => item.id === receipt.request.review.sequenceId);
+        const occurrence = receipt.removedOccurrence ?? sequence?.occurrences.find(row => row.id === receipt.request.review.affectedOccurrenceIds[0]);
+        const shot = project.shots.find(row => row.id === occurrence?.shotId);
+        return <Button key={receipt.request.operationId} variant="secondary" onClick={() => {
+          try {
+            actual();
+            editorProjectStore.editProject(() => withdrawMuseCausalShorten(project, source.id, receipt.request.operationId), '撤回原著因果缩短');
+            invalidate();
+          } catch (failure) { fail(failure, '无法撤回。'); }
+        }}>撤回{receipt.request.removeOccurrence ? '删场' : '缩短'} · {sequence?.name ?? '原序列'} · {shot?.name ?? '原镜头'} · 记录 {index + 1}（原源尾 {receipt.priorOutMs}ms）</Button>;
+      })}
+      {preview && <>
+        <p>未定位 {preview.report.unresolved.length} 条线索提示；迁移、缩短需另行指定目标与确认，保留原版。</p>
+        {preview.report.protectedOccurrences.map(row => <div key={row.occurrenceId}>
+          {occurrenceName(row.occurrenceId)} · {row.finalized ? '保留定稿' : '未记录定稿'} · {row.baselineState === 'keep-manual' ? '保留手修' :
+            row.baselineState === 'unchanged' ? '原基线一致' : '基线缺证'} · {row.otherSourceBinding ? '另有来源关联，须复查' : ''}
+          <ul>{row.actions.map(action => <li key={action.bindingIndex}>{action.sourceKeys.map(key =>
+            adaptation.excerpts.find(item => item.key === key)?.text ?? '原著依据不可查').join(' / ')} · {action.protection === 'keep-intentional' ?
+            '保留已有改编决定' : '复查已有依据'}{action.protectedOutcome ? ' · 必须保留原结果' : ''}</li>)}</ul>
+        </div>)}
+        <ul>{preview.report.rows.map((row, index) => <li key={index}>{adaptation.clues.find(clue => clue.key === row.clueKey)?.text} ·
+          {CHANNEL[row.channel]} · {ROLE[row.role]} · {row.mustKeep ? '必须保留' : '待导演判断'} · {occurrenceName(row.occurrenceId)} ·
+          {targets(spanFor(row.occurrenceId), row.channel).find(item => item.id === row.targetId)?.label ?? '原对象缺失'}
+          {'reasonUnknown' in row ? ' · ' + row.reasonUnknown : ' · ' + row.locator!.projectTimeMs + 'ms'}
+          {'locator' in row && row.locator?.canOpenShot && <Button variant="secondary" onClick={() => {
             if (editorProjectStore.getSnapshot() !== snapshot) return;
             const location = row.locator!;
-            const shot = snapshot.project.shots.find(item => item.id === location.shotId);
+            const shot = project.shots.find(item => item.id === location.shotId);
             if (shot) { scenePreviewStore.clear(); shotStore.select(shot.id); timelineUiStore.seek(location.shotTimeMs, shot.durationMs); }
           }}>回到镜头原时刻</Button>}
-      </li>)}</ul>
-    </>}
+        </li>)}</ul>
+        {operation === 'delete-scene' && <>
+          <label>普通末次出镜缩短至源时刻（毫秒）<input type="number" min={0} value={out} onChange={event => {
+            setOut(event.target.value); setCut(undefined); setError('');
+          }} /></label>
+          <Button variant="secondary" disabled={!/^\d+$/u.test(out)} onClick={() => {
+            try {
+              actual();
+              setCut(planMuseCausalShorten(project, { sourceId: source.id, review: preview.request,
+                operationId: crypto.randomUUID(), sourceOutMs: Number(out) }).receipt); setError('');
+            } catch (failure) { setCut(undefined); fail(failure, '保留原版。'); }
+          }}>预览安全缩短</Button>
+          <Button variant="secondary" onClick={() => {
+            try {
+              actual();
+              setCut(planMuseCausalShorten(project, { sourceId: source.id, review: preview.request,
+                operationId: crypto.randomUUID(), removeOccurrence: true }).receipt); setError('');
+            } catch (failure) { setCut(undefined); fail(failure, '保留原版。'); }
+          }}>预览删除重复末场</Button>
+          {cut && <><p>{cut.request.removeOccurrence ? '仅移除重复末场出镜，原镜头及前一副本保留' :
+            '末次出镜源尾 ' + cut.priorOutMs + 'ms → ' + cut.request.sourceOutMs + 'ms'}，已核定位不变；待导演审片。</p>
+            <Button onClick={() => {
+              try {
+                actual();
+                editorProjectStore.editProject(() => applyMuseCausalShorten(project, cut.request, cut.beforeDigest).project, '采纳原著因果缩短');
+                invalidate();
+              } catch (failure) { fail(failure, '无法采纳。'); }
+            }}>采纳{cut.request.removeOccurrence ? '删除重复末场' : '安全缩短'}</Button>
+            <Button variant="secondary" onClick={() => setCut(undefined)}>取消本次剪辑预览</Button>
+          </>}
+        </>}
+        <details><summary>原著修订与道具候选</summary>
+          {!propOptions.length ? <p>请在因果依据中明确选择受影响出镜的道具，并先比较因果。</p> : <>
+            <label>原道具出镜<select value={propKey} onChange={event => {
+              setPropKey(event.target.value); setReplacement(''); setRevision(undefined); setPropPreview(undefined); setError('');
+            }}><option value="">选择已关联道具</option>{propOptions.map(item => <option key={item.key} value={item.key}>
+              {occurrenceName(item.row.occurrenceId)} · {item.layer.name}{item.row.status !== 'located' && ' · 原依据待核验'}</option>)}</select></label>
+            {selectedProp && <><p>当前道具素材：{propAsset?.name ?? '素材缺失'} · 依据版本 {priorVersion ?? adaptation.version}</p>
+              <label>替换道具素材<select value={replacement} onChange={event => { setReplacement(event.target.value); setPropPreview(undefined); setError(''); }}>
+                <option value="">选择替换素材</option>{project.assets.filter(row => row.kind === 'image' && row.usage === 'prop' && row.id !== selectedProp.assetId)
+                  .map((row, i) => <option key={row.id} value={row.id}>{i + 1} · {row.name} · {row.width}×{row.height}</option>)}
+              </select></label>
+              <MuseSourceRevisionControl multiple key={propKey} snapshot={snapshot} source={source} disabled={disabled} value={revision}
+                onChange={value => { setRevision(value); setPropPreview(undefined); setError(''); }} />
+              <Button variant="secondary" disabled={!replacement || !revision} onClick={() => {
+                try {
+                  actual();
+                  const parsed = MusePropRevisionReviewSchema.safeParse({ causalReview: preview.request, compare: revision,
+                    ...(priorVersion && { baseVersion: priorVersion }), occurrenceId: selectedProp.row.occurrenceId, targetId: selectedProp.row.targetId,
+                    sourceAssetId: selectedProp.assetId, replacementAssetId: replacement });
+                  if (!parsed.success) throw Error('请选择原著版本与确切道具素材。');
+                  setPropPreview(previewMusePropRevision(project, source, parsed.data)); setError('');
+                } catch (failure) { setPropPreview(undefined); fail(failure, '无法定位候选。'); }
+              }}>比较道具修订</Button>
+            </>}
+            {propPreview && <><p>{propPreview.status === 'native-candidate-unverified' ? '原生可比候选，素材未核验' : '保留原版'} ·
+              {propPreview.impactedClues.map(key => adaptation.clues.find(row => row.key === key)?.text ?? '原著依据不可查').join(' / ')} ·
+              同名未绑定 {propPreview.unboundSameName.length} · {propPreview.reasons.join(' / ')} · {propPreview.note}</p>
+              <p>此处仅比较；采纳或撤回必须通过实际素材核验，不会直接更换工程道具。</p></>}
+          </>}
+        </details>
+        <Button variant="secondary" onClick={invalidate}>取消因果比较</Button>
+      </>}
+      {error && <p role="alert">{error}</p>}
+    </fieldset>
   </details>;
 }
