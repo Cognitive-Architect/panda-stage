@@ -94,7 +94,7 @@ import type {
 import type { FrozenExportInput } from './ExportPreparationService';
 import { freezeMp4OutputProfile, type ExportOutputFps, type ExportRenderSettings } from '../../shared/export-output-profile';
 import type { FrameFileSystem } from './FileSystemService';
-import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion } from '../../shared/desktop-frame-observation';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, MAX_SILHOUETTE_WINDOW_FRAMES, observationRegionFits, type ExportObservationRegion } from '../../shared/desktop-frame-observation';
 
 export interface FrameRenderer {
   readonly supportsRawRgba?: boolean;
@@ -789,7 +789,7 @@ export class ExportService {
   }
 
   startPngSequenceExport(input: FrozenExportInput, assertOutputTargetUnchanged: () => Promise<void>,
-    observationTimesMs?: readonly number[], observationRegion?: ExportObservationRegion): {
+    observationTimesMs?: readonly number[], observationRegion?: ExportObservationRegion, silhouetteWindow?: true): {
     jobId: string;
     completion: Promise<{ outputPath: string }>;
   } {
@@ -806,8 +806,10 @@ export class ExportService {
       // selected editorial sequence. Single-shot requests stay local.
       const editorial = scope?.kind === 'range';
       if ((!singleShot && !editorial) || !scope || settings.spriteSheet || settings.layerId ||
-          times.length < 1 || times.length > MAX_OBSERVATION_SAMPLES) {
-        throw new Error('Frame observation requires a valid scope and at most twelve samples.');
+          times.length < 1 || times.length > (silhouetteWindow ? MAX_SILHOUETTE_WINDOW_FRAMES : MAX_OBSERVATION_SAMPLES) ||
+          (silhouetteWindow && (!singleShot || observationRegion || !settings.transparent ||
+            input.candidate.renderSettings.width * input.candidate.renderSettings.height > 1920 * 1080))) {
+        throw new Error('Frame observation requires a valid scope and bounded samples.');
       }
       const { startMs, endMs } = resolveExportScope(project, scope);
       if (times.some(time => !Number.isSafeInteger(time) ||

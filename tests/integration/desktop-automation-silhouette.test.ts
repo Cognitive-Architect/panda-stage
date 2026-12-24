@@ -193,3 +193,94 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     await rm(temp, { recursive: true, force: true });
   }
 });
+
+it('retains a native F114–128 Part window, exposes lost F120 and measures a fresh complete window', async () => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'panda-part-window-'));
+  const root = path.join(temp, 'project.pandastage');
+  try {
+    const base = buildProject();
+    const actor = base.shots[0]!.layers[2]!;
+    const parts = [randomUUID(), randomUUID()];
+    const asset = path.join(root, 'assets', 'picture.png');
+    await mkdir(path.dirname(asset), { recursive: true });
+    const image = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(40, 55, 70, 255) });
+    await writeFile(asset, image);
+    const project = ProjectSchema.parse({ ...base,
+      assets: [{ ...base.assets[0], relativePath: 'assets/picture.png', sha256: createHash('sha256').update(image).digest('hex'), width: 1, height: 1 }],
+      characters: [{
+        id: IDS.character, mode: 'adaptive-parts', name: 'Parts', defaultVoiceProfileId: IDS.voiceProfile,
+        defaultScale: 1, defaultFlipX: false,
+        parts: parts.map((partId, index) => ({ partId, source: { kind: 'source-instance', sourceId: partId, sourcePoseFrame: 0, effectiveFrame: 0 },
+          assetId: base.assets[0]!.id, imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 },
+          restTransform: { a: 1, b: 0, c: 0, d: 1, tx: index, ty: 0 },
+          staticAdjustment: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0 }, drawOrder: index, visible: true })),
+      }], shots: [{ ...base.shots[0]!, backgroundLayerId: null, durationMs: 6000,
+        layers: [{ ...actor, source: { kind: 'character', characterId: IDS.character } }], timelineEvents: [], dialogues: [], audioClips: [] }] });
+    const snapshot = { project, revision: 2, dirty: false, openInstanceId: 1 };
+    let loaded: ExportLoadFormalRequest | undefined;
+    const renderer: FrameRenderer = {
+      loadProbe: async () => { throw new Error('Must use formal capture.'); },
+      loadFormal: async request => {
+        loaded = request;
+        return { jobId: request.jobId, acknowledged: true };
+      },
+      renderFrame: async request => {
+        // Controlled raster adapter: inspect actual private Part projection;
+        // Windows native mesh rendering and original-material UAT are separate.
+        const captured = loaded!.project;
+        const owner = captured.shots[0]!.layers[0]!;
+        const hidden = parts.filter(id => owner.characterPartOverrides?.[id]?.visible === false);
+        expect(hidden).toHaveLength(1);
+        const x = hidden[0] === parts[1] ? 0 : 2;
+        const data = new Uint8Array(captured.width * captured.height * 4);
+        data[4 * x + 3] = 255;
+        return { ...request, width: captured.width, height: captured.height,
+          pngBytes: Uint8Array.from(encodeRgbaPng({ width: captured.width, height: captured.height, data })) };
+      },
+      cancelJob: () => true,
+    };
+    const observations = createDesktopFrameObservationJobs(new ExportService(renderer, new FileSystemService(temp)), args => args === root ? snapshot : null, temp);
+    const window = DesktopFrameObservationCommandSchema.parse({ name: 'observe.frames',
+      session: { sessionId: randomUUID(), projectId: project.id, instanceId: 1 }, expectedRevision: 2,
+      shotId: IDS.shot, jobId: randomUUID(), samples: { kind: 'silhouette-window', startFrame: 114, endFrame: 128 },
+      silhouetteProbe: { tipLayerId: actor.id, torsoLayerId: actor.id, tipPartId: parts[1]!, torsoPartIds: [parts[0]!], includeProtrusion: true } });
+    expect(DesktopFrameObservationCommandSchema.safeParse({ ...window, silhouetteProbe: undefined }).success).toBe(false);
+    expect(DesktopFrameObservationCommandSchema.safeParse({ ...window,
+      samples: { kind: 'sequence', startFrame: 114, count: 15 } }).success).toBe(false);
+    expect(DesktopFrameObservationCommandSchema.safeParse({ ...window,
+      samples: { kind: 'silhouette-window', startFrame: 114, endFrame: 130 } }).success).toBe(false);
+    expect(observations.request(window, root)).toMatchObject({ ok: true, data: { status: 'running' } });
+    await observations.whenSettled(window.jobId);
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: window.jobId })).toMatchObject({ ok: true, data: {
+      status: 'completed', revision: 2, measuredSamples: 15, mediaFreshness: 'verified-current',
+      contourScope: 'isolated-native-character-parts-in-stage-grid', visibilityBasis: 'unknown',
+      peakAmongMeasuredSamples: { shotTimeMs: 4750, protrusionPx: 2 },
+      coverage: { requestedSamples: 15, unknownTimesMs: [],
+        measuredIntervals: [{ startMs: 4750, endMs: 5333, samples: 15 }] },
+      frameSamples: expect.arrayContaining([expect.objectContaining({ shotTimeMs: 5000, status: 'measured', protrusionPx: 2,
+        visibleAlphaFraction: null })]),
+    } });
+    const capturedWindow = (await readdir(temp)).find(name => name.startsWith('panda-observe-'))!;
+    await unlink(path.join(temp, capturedWindow, 'frames', 'frame_000006.png'));
+    expect(observations.inspect({ name: 'job.status', jobId: window.jobId })).toMatchObject({ ok: true, data: {
+      status: 'partial', measuredSamples: 14,
+      coverage: { requestedSamples: 15, unknownTimesMs: [5000],
+        measuredIntervals: [{ startMs: 4750, endMs: 4958, samples: 6 }, { startMs: 5042, endMs: 5333, samples: 8 }] },
+    } });
+    const refill = { ...window, jobId: randomUUID() };
+    expect(observations.request(refill, root)).toMatchObject({ ok: true, data: { status: 'running' } });
+    await observations.whenSettled(refill.jobId);
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: refill.jobId })).toMatchObject({ ok: true, data: {
+      status: 'completed', measuredSamples: 15, mediaFreshness: 'verified-current',
+      coverage: { requestedSamples: 15, unknownTimesMs: [] },
+    } });
+    await writeFile(asset, encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(0, 0, 0, 128) }));
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: refill.jobId })).toMatchObject({ ok: true, data: {
+      status: 'unknown', measuredSamples: 0, mediaFreshness: 'unverified-current',
+      coverage: { requestedSamples: 15, unknownTimesMs: expect.arrayContaining([5000]) },
+    } });
+    observations.cancelActiveCapture();
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 20_000); // New full-window and repair captures write sixty native 1080p lane PNGs.

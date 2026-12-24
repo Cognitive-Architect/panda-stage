@@ -39,7 +39,7 @@ import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/R
 import type { ScreeningObservationEvidence, ObserveRehearsalAction, RehearsalFollowMethod, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
 import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand, DesktopRehearsalFrameSummaryCommand } from '../../shared/desktop-automation-api';
-import { DEFAULT_OBSERVATION_OUTPUT_SIZE, ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe, type ReachFrameWindow } from '../../shared/desktop-frame-observation';
+import { DEFAULT_OBSERVATION_OUTPUT_SIZE, ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, MAX_SILHOUETTE_WINDOW_FRAMES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe, type ReachFrameWindow } from '../../shared/desktop-frame-observation';
 import { distanceOutsideAuthoredBox, summarizeAuthoredReach } from '../../domain/services/authoredReach';
 import { resolveLayerBoneAttachmentLocalMatrix } from '../../domain/layer-attachment';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle, type ExportOutputConfiguration } from '../../shared/export-output-profile';
@@ -127,6 +127,13 @@ type Samples = ObservationCommand['samples'];
 type Marker = 'opening' | 'closing' | 'dialogue-start' | 'dialogue-end' | 'event-start' | 'event-end' | 'camera-key' | 'spacing';
 type Milestone = { timeMs: number; reasons: Marker[] };
 function observationTimes(samples: Exclude<Samples, { kind: 'milestones' }>, durationMs: number, fps: number): number[] {
+  if (samples.kind === 'silhouette-window') {
+    const { startFrame, endFrame } = samples;
+    if (!Number.isSafeInteger(startFrame) || !Number.isSafeInteger(endFrame) || startFrame < 0 ||
+        endFrame < startFrame || endFrame - startFrame >= MAX_SILHOUETTE_WINDOW_FRAMES ||
+        frameTimeMs(endFrame, fps) >= durationMs) throw Error('Silhouette window must lie inside the selected Shot, up to sixteen frames.');
+    return Array.from({ length: endFrame - startFrame + 1 }, (_, i) => frameTimeMs(startFrame + i, fps));
+  }
   if (samples.kind === 'reach-window') {
     const { startFrame, endFrame, omitFrames = [] } = samples;
     if (endFrame < startFrame || endFrame - startFrame >= 24 || frameTimeMs(endFrame, fps) >= durationMs ||
@@ -365,7 +372,7 @@ type Job = {
   motionFrameKeys?: Map<number, string>;
   cancelling: boolean; waitingForRenderer?: AbortController; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
   outputPath?: string; frames?: ObservedFrame[];
-  beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean;
+  beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean; silhouetteWindow?: true;
   samples?: ReturnType<typeof evaluateSample>[]; fixedSupport?: RehearsalObservationAudit['fixedSupport']; loopSeam?: RehearsalObservationAudit['loopSeam'];
   geometry?: ReturnType<typeof readGeometry>;
   unavailableSilhouette?: { times: number[]; fps: number; includeProtrusion?: true };
@@ -403,6 +410,7 @@ type Soundtrack = { owner: Job; path: string };
 
 type FlatSilhouette = {
   requestSignature: string;
+  nativeWindow?: true;
   probe: NonNullable<ObservationCommand['silhouetteProbe']>;
   times: number[];
   fps: number;
@@ -1373,7 +1381,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (!job.rehearsal) finishReview = beginBoundedRendererReuse?.();
         // ExportService owns hidden render exclusivity, PNG capture, and output publication.
         const epoch = job.allowPartialFrames || job.stillKey ? readVisualEpoch?.() : undefined;
-        const native = exporter.startPngSequenceExport(frozen, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
+        const native = job.silhouetteWindow
+          ? exporter.startPngSequenceExport(frozen, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region, true)
+          : exporter.startPngSequenceExport(frozen, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
         job.nativeJobId = native.jobId;
         completed = await native.completion;
         if (epoch && epoch === readVisualEpoch?.()) job.flatRendererEpoch = epoch;
@@ -1535,6 +1545,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (existing) return existing.signature === signature ? ok(describeProgress(existing))
       : fail('INVALID_REQUEST', 'This jobId is already assigned to a different observation.');
     const geometryOnly = cmd.delivery === 'geometry';
+    if (cmd.samples.kind === 'silhouette-window' && !cmd.silhouetteProbe) return fail('INVALID_REQUEST', 'Silhouette window requires a native silhouette probe.');
     if ((cmd.samples.kind === 'reach-window' && (!geometryOnly || !cmd.reachProbe)) || (geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) || (!geometryOnly && cmd.reachProbe)) {
       return fail('INVALID_REQUEST', 'Geometry observation has no pixels, output settings, crop, or image comparison.');
     }
@@ -1561,9 +1572,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       } else times = observationTimes(cmd.samples, shot.durationMs, snapshot.project.fps);
     } catch (error) { return fail('INVALID_REQUEST', (error as Error).message); }
     if (cmd.silhouetteProbe) {
-      if (saved || times.length > 4 || new Set(times).size !== times.length || snapshot.project.width * snapshot.project.height > 1920 * 1080 ||
+      if (saved || times.length > (cmd.samples.kind === 'silhouette-window' ? MAX_SILHOUETTE_WINDOW_FRAMES : MAX_OBSERVATION_SAMPLES) || new Set(times).size !== times.length || snapshot.project.width * snapshot.project.height > 1920 * 1080 ||
           cmd.delivery || cmd.output || cmd.region || cmd.compareToJobId || cmd.reachProbe || cmd.cameraMode || cmd.layerIds) {
-        return fail('INVALID_REQUEST', '轮廓观察使用当前工程的原生透明画面，每次最多四个不同的时刻。');
+        return fail('INVALID_REQUEST', '轮廓观察使用当前工程的原生透明画面，最多十二个不同的时刻，或十六个连续原生帧。');
       }
       const plan = planFlatSilhouette(snapshot.project, shot, cmd.silhouetteProbe, times);
       if (plan) {
@@ -1572,7 +1583,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return requestRehearsal({ kind: 'observe', setId: cmd.jobId, shotId: cmd.shotId, jobId: cmd.jobId,
           expectedRevision: cmd.expectedRevision, candidateIds: lanes.map(lane => lane.id), samples: { kind: 'times', timesMs: times },
           output: { width: snapshot.project.width, height: snapshot.project.height, transparent: true } }, cmd.session, projectRoot, lanes,
-          { requestSignature: signature, probe: cmd.silhouetteProbe, times, fps: snapshot.project.fps, plan });
+          { requestSignature: signature, ...(cmd.samples.kind === 'silhouette-window' && { nativeWindow: true as const }),
+            probe: cmd.silhouetteProbe, times, fps: snapshot.project.fps, plan });
       }
       // Keep an unsupported probe queryable under the regular receipt limit and TTL.
     }
@@ -1766,7 +1778,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ? milestoneSamples(target, baseline.project.fps, samples.limit ?? 6, action.layerIds).map(marker => marker.timeMs)
       : observationTimes(samples, target.durationMs, baseline.project.fps);
     let common: number[] | undefined;
-    try { if (action.samples) common = resolveTimes(action.samples, shot); }
+    try { if (silhouette) common = silhouette.times; else if (action.samples) common = resolveTimes(action.samples, shot); }
     catch (error) { return fail('INVALID_REQUEST', (error as Error).message); }
     const followsCandidate = (id: string) => !!(methodTrial || action.continuous?.follow?.targets ||
       action.continuous?.follow?.tracks?.some(track => track.candidateId === id));
@@ -2662,7 +2674,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               cameraMode: action.cameraMode, region: action.region, layerIds: action.layerIds };
             const job: Job = { id, signature: '', comparisonKey: '', projectId: session.projectId, instanceId: session.instanceId,
               revision: batch.revision, shotId: action.shotId, count: times.length, status: 'running', cancelling: false,
-              region: action.region, renderSettings, allowPartialFrames: Boolean(silhouette), rehearsal: { baseline: frozenBaseline, project: preview } };
+              region: action.region, renderSettings, allowPartialFrames: Boolean(silhouette), ...(silhouette?.nativeWindow && { silhouetteWindow: true as const }), rehearsal: { baseline: frozenBaseline, project: preview } };
             job.beatLabels = plan?.beatLabels;
             job.trajectory = action.includeTrajectory;
             if (geometryOnly) {
@@ -3497,7 +3509,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     },
     async inspectAuthorized(cmd: JobCommand): Promise<DesktopAutomationResult> {
       const batch = batches.get(cmd.jobId);
-      if (cmd.name === 'job.status' && batch?.silhouette?.probe.includeVisibilityBreakdown &&
+      if (cmd.name === 'job.status' && batch?.silhouette &&
+          (batch.silhouette.nativeWindow || batch.silhouette.probe.includeVisibilityBreakdown) &&
           (batch.status === 'completed' || batch.status === 'partial')) {
         // Check the exact frozen managed image identities with the existing
         // bounded reader, then recheck the candidate identity after awaiting.
