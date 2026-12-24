@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DeliveryReviewRangeCoverageSchema } from './delivery-provenance';
 import { DeliveryMediaSchema } from './export-review';
 import { EditorialPresentationSchema } from '../domain/models/editorialPresentation';
 import { EditorialRangeSchema } from '../domain/models/editorialSequence';
@@ -50,6 +51,10 @@ export const SeriesArtifactHandbackSchema = z.strictObject({
   audioTrack: z.enum(['recorded-present', 'recorded-absent', 'unknown']),
   listening: z.literal('unverified'),
   unresolvedAnchors: z.literal('not-certified'),
+  frozenCoverage: z.discriminatedUnion('status', [
+    z.strictObject({ status: z.literal('unknown') }),
+    z.strictObject({ status: z.literal('frozen'), capturedAt: z.string().datetime(), revision: z.int().nonnegative(), attempts: z.int().nonnegative(), coverage: DeliveryReviewRangeCoverageSchema }),
+  ]).optional(),
   /** One exact pending sample, not certification of the episode's other gaps. */
   temporaryDecision: z.strictObject({
     originalAppearance: SavedSeriesSceneSchema,

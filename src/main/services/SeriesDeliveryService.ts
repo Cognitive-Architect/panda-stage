@@ -116,7 +116,7 @@ function locateTemporaryDecision(project: Project, root: string, series: Deliver
 
 export class SeriesDeliveryService {
   constructor(private readonly projects: ProjectService, private readonly queue: Pick<ExportQueue, 'command' | 'submitMany' | 'retarget'> &
-    Partial<Pick<ExportQueue, 'inspectSeriesArtifact'>>,
+    Partial<Pick<ExportQueue, 'inspectSeriesArtifact' | 'provenance'>>,
     private readonly hasUnsavedChanges?: (projectRoot: string) => boolean) {}
 
   private async batchItems(batchId: string) {
@@ -269,7 +269,7 @@ export class SeriesDeliveryService {
     }
   }
 
-  private async inspectHandback(jobId: string, window?: DeliveryAudioWindow): Promise<SeriesArtifactInspection> {
+  private async inspectHandback(jobId: string, window?: DeliveryAudioWindow, reviewRangeOffset?: number): Promise<SeriesArtifactInspection> {
     if (!this.queue.inspectSeriesArtifact) throw new Error('当前队列不能核对实际文件。');
     const receipt = () => this.queue.command({ kind: 'status', jobId }).then(QueueReceiptSchema.parse);
     const row = await receipt();
@@ -279,10 +279,17 @@ export class SeriesDeliveryService {
     if (artifact.jobId !== jobId || artifact.outputPath !== row.outputPath) {
       throw new Error('交付任务已变化，请重新核对这一份。');
     }
+    const trace = artifact.verification === 'verified' && artifact.media && this.queue.provenance
+      ? await this.queue.provenance({ kind: 'provenance', jobId, timeMs: 0, includeStoredReviewRanges: true,
+          reviewRangeOffset }).catch(() => undefined) : undefined;
+    const frozenCoverage: SeriesArtifactHandback['frozenCoverage'] = trace?.status === 'frozen' && trace.reviewRangeCoverage &&
+      trace.jobId === row.jobId && trace.projectId === row.projectId && trace.revision === row.revision && trace.capturedAt === row.capturedAt &&
+      trace.sequenceId === series.sequenceId
+      ? { status: 'frozen', capturedAt: row.capturedAt, revision: row.revision, attempts: row.attempts, coverage: trace.reviewRangeCoverage } : { status: 'unknown' };
     const fileMissing = artifact.verification === 'changed-or-unavailable' &&
       await lstat(row.outputPath).then(() => false, error => (error as NodeJS.ErrnoException).code === 'ENOENT');
     // Check the editable project after file inspection, which may take long enough for a save.
-    const checked = await this.checkEditableSource(row, series);
+    let checked = await this.checkEditableSource(row, series);
     let { savedProject } = checked;
     const after = await receipt();
     const same = (tag: typeof series | undefined) => tag?.batchId === series.batchId &&
@@ -294,6 +301,18 @@ export class SeriesDeliveryService {
       artifact.state !== row.state || after.state !== row.state || after.attempts !== row.attempts ||
       (window && artifact.attempts !== row.attempts) ||
       !same(artifact.series) || !same(after.series)) throw new Error('交付任务已变化，请重新核对这一份。');
+    if (frozenCoverage.status === 'frozen') {
+      checked = await this.checkEditableSource(row, series);
+      savedProject = checked.savedProject;
+      const rechecked = await this.queue.inspectSeriesArtifact(jobId);
+      if (rechecked.verification !== 'verified' || rechecked.jobId !== jobId || rechecked.outputPath !== artifact.outputPath ||
+          rechecked.state !== artifact.state || !same(rechecked.series))
+        throw new Error('范围核验期间成片已变化，请重新核对这一份。');
+      const current = await receipt();
+      if (current.projectId !== row.projectId || current.revision !== row.revision || current.capturedAt !== row.capturedAt ||
+          current.outputPath !== row.outputPath || current.attempts !== row.attempts || current.state !== row.state || !same(current.series))
+        throw new Error('范围核验期间交付回执已变化，请重新核对这一份。');
+    }
     if (window && artifact.verification === 'verified') {
       const rechecked = await this.queue.inspectSeriesArtifact(jobId);
       if (rechecked.verification !== 'verified' || rechecked.outputPath !== artifact.outputPath ||
@@ -342,13 +361,13 @@ export class SeriesDeliveryService {
       disposition: series.approval?.kind === 'master' ? 'local-master' : series.approval?.kind ?? 'unspecified',
       audioTrack: artifact.verification !== 'verified' ? 'unknown'
         : artifact.stemMedia || artifact.media?.audio ? 'recorded-present' : artifact.media ? 'recorded-absent' : 'unknown',
-      listening: 'unverified', unresolvedAnchors: 'not-certified', ...(temporaryDecision && { temporaryDecision }),
+      listening: 'unverified', unresolvedAnchors: 'not-certified', frozenCoverage, ...(temporaryDecision && { temporaryDecision }),
     };
     return { ...artifact, handback };
   }
 
   async command(action: SeriesDeliveryAction) {
-    if (action.kind === 'inspect-artifact') return this.inspectHandback(action.jobId, action.audioWindow);
+    if (action.kind === 'inspect-artifact') return this.inspectHandback(action.jobId, action.audioWindow, action.reviewRangeOffset);
     if (action.kind === 'urgent-item') return QueueReceiptSchema.parse(await this.queue.command({
       kind: 'series-urgency', jobId: action.jobId, batchId: action.batchId, urgent: action.urgent,
     }));

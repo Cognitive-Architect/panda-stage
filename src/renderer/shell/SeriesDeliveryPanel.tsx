@@ -1,6 +1,7 @@
 import { SeriesAudioDeliveryPanel } from './SeriesAudioDeliveryPanel';
 import { queueProblem, queueStateLabels } from './exportTaskState';
 import { useRef, useState, type ReactNode } from 'react';
+import { DELIVERY_REVIEW_RANGE_PAGE, type DeliveryReviewRangeCoverage } from '../../shared/delivery-provenance';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import type { QueueReceipt } from '../../shared/export-queue';
 import type { SeriesDeliveryAction } from '../../shared/series-delivery-api';
@@ -36,7 +37,7 @@ function checkedAuditions(batch: Extract<SeriesDeliveryAction, { kind: 'preview'
 }
 
 export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
-  roots?: string[]; onOpenScene?: (scene: SavedSeriesScene) => void; renderTrace?: (inspection: SeriesArtifactInspection) => ReactNode;
+  roots?: string[]; onOpenScene?: (scene: SavedSeriesScene) => void; renderTrace?: (inspection: SeriesArtifactInspection, coverage?: DeliveryReviewRangeCoverage) => ReactNode;
 }) {
   const [paths, setPaths] = useState(starter(roots));
   const [targets, setTargets] = useState<Target[]>([]);
@@ -257,6 +258,9 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
         inspected.series.sourceSignature === receipt.series?.sourceSignature &&
         (!inspected.audioWindow || inspected.attempts === receipt.attempts) ? inspected : undefined;
       const handback = inspection?.handback;
+      const frozenCoverage = handback?.frozenCoverage;
+      const coverage = frozenCoverage?.status === 'frozen' && receipt && frozenCoverage.capturedAt === receipt.capturedAt &&
+        frozenCoverage.revision === receipt.revision && frozenCoverage.attempts === receipt.attempts ? frozenCoverage.coverage : undefined;
       const error = receipt?.reason ?? ('error' in row ? row.error : undefined);
       const series = 'series' in row ? row.series : receipt?.series;
       const pending = handback?.temporaryDecision;
@@ -275,7 +279,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
         ('sequenceId' in row && row.sequenceId ? '所选剪法（未能读取名称）' : undefined);
       const presetName = series?.presetName ?? ('presetName' in row ? row.presetName : undefined);
       const status = error && (/^[A-Z][A-Z_]+$/u.test(error) ? queueProblem(error) : error);
-      const inspect = (audioWindow?: { startMs: number; endMs: number }) => {
+      const inspect = (audioWindow?: { startMs: number; endMs: number }, reviewRangeOffset?: number) => {
         if (!receipt?.series) return;
         void operate(async () => {
           // Until a new check completes, a previously verified artifact need
@@ -286,7 +290,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
             delete remaining[receipt.jobId];
             return remaining;
           });
-          const value = await run({ kind: 'inspect-artifact', jobId: receipt.jobId, ...(audioWindow && { audioWindow }) });
+          const value = await run({ kind: 'inspect-artifact', jobId: receipt.jobId, ...(audioWindow && { audioWindow }), ...(reviewRangeOffset !== undefined && { reviewRangeOffset }) });
           if (!('verification' in value) || value.jobId !== receipt.jobId) throw new Error('未收到这一份的文件核对结果。');
           setInspections(previous => ({ ...previous, [receipt.jobId]: value }));
         });
@@ -341,6 +345,16 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
           <p>声音：{handback.audioTrack === 'recorded-present' ? '交付时探测到音轨，未实听核对声道、内容或片尾。'
             : handback.audioTrack === 'recorded-absent' ? '交付时未探测到音轨。' : '没有可核对的音轨证据。'}
             {' '}待决候选仍未解决；回执不代表已经采纳。</p>
+          {coverage ? <details><summary>冻结成片核验范围 · {coverage.rangeTotal} 条声明</summary>
+            <p>冻结 {coverage.expectedFrames} 帧；实际记录 {coverage.recordedFrames ?? '未知'} 帧。核验为人工声明及媒体探测，不代表整片签收。</p>
+            {coverage.occurrences.map(entry => <div key={entry.occurrenceId}>出镜 {entry.index + 1} · {entry.shotName} ·
+              {' '}画面 {entry.unchecked.picture.length}、声音 {entry.unchecked.sound.length}、字幕 {entry.unchecked.subtitles.length}、切口 {entry.unchecked.cuts.length} 段未核</div>)}
+            {coverage.ranges.map((entry, index) => <p key={coverage.rangeOffset + index}>
+              {entry.declaration.disposition === 'unresolved' ? '待决' : entry.declaration.disposition === 'intentional' ? '有意留白' : '已有过渡'} · {entry.declaration.note} ·
+              {entry.status === 'bound' && entry.position ? ` 成片第 ${entry.position.frameIndex + 1} 帧（${entry.position.outputFrameMs} ms），原镜 ${entry.position.sourceTimeMs} ms` : ' 未定位'}</p>)}
+            <button type="button" disabled={busy || coverage.rangeOffset === 0} onClick={() => inspect(undefined, Math.max(0, coverage.rangeOffset - DELIVERY_REVIEW_RANGE_PAGE))}>上一页核验声明</button>
+            <button type="button" disabled={busy || coverage.rangeOffset + coverage.ranges.length >= coverage.rangeTotal} onClick={() => inspect(undefined, coverage.rangeOffset + DELIVERY_REVIEW_RANGE_PAGE)}>下一页核验声明</button>
+          </details> : frozenCoverage && <p>冻结成片范围证据未知；不继承其他影片的记录。</p>}
           {located ? <div>
             <p>已定位未决试映：{located.sampleTakeName} · {located.reason} ·
               {' 保存剪辑 ' + located.originalAppearance.startMs + '–' + located.originalAppearance.endMs + ' ms'}</p>
@@ -353,7 +367,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
           {{ signal: '解码检测到达到或超过阈值的声音', 'below-threshold': '完整实测样本低于静音阈值',
             'no-track': '已核对文件，交付未记录音轨', unknown: '声音证据未知或未覆盖完整范围' }[inspection.audioWindow.status]}
           （-50 dBFS，其他范围、内容及实际听感未核对）</p>}
-        {inspection?.verification === 'verified' && inspection.media && renderTrace?.(inspection)}
+        {inspection?.verification === 'verified' && inspection.media && renderTrace?.(inspection, coverage)}
         {'conflict' in row && row.conflict ? ' · 目标已存在，不覆盖。请换一个文件名。' : ''}
         {status ? ` · ${status}` : ''}
         {'diagnosticCode' in row && row.diagnosticCode && <details>

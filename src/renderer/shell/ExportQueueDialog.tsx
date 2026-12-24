@@ -181,10 +181,12 @@ function ReviewTools({ item, previous, choose, run, pending, currentProjectId, o
 }
 
 
-function SeriesFrozenSource({ jobId, durationMs, ...navigation }: { jobId: string; durationMs: number } & DraftNavigation) {
+function SeriesFrozenSource({ jobId, durationMs, coverage, ...navigation }: { jobId: string; durationMs: number; coverage?: NonNullable<Extract<DeliveryProvenanceResult, { status: 'frozen' }>['reviewRangeCoverage']> } & DraftNavigation) {
   const [position, setPosition] = useState('0');
   const timeMs = Math.round(Number(position) * 1000);
   return <div className="export-review-actions">
+    {coverage?.ranges.filter(row => row.status === 'bound' && row.position && row.declaration.disposition === 'unresolved').map((row, index) =>
+      <Button key={coverage.rangeOffset + index} variant="secondary" onClick={() => setPosition(String(row.position!.outputFrameMs / 1000))}>定位待决 · {row.declaration.note}</Button>)}
     <label>回查成片秒数<input type="number" value={position} min={0} step={0.01}
       max={Math.max(0, (durationMs - 1) / 1000)} onChange={event => setPosition(event.target.value)} /></label>
     <ShowFrozenSource key={String(timeMs)} jobId={jobId} timeMs={timeMs} {...navigation}
@@ -268,12 +270,12 @@ export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoo
     <SeriesDeliveryPanel onOpenScene={onOpenScene && (target => {
       onClose();
       onOpenScene(target);
-    })} renderTrace={inspection => {
+    })} renderTrace={(inspection, coverage) => {
       if (!inspection.media) return null;
       // Never navigate into a copied project just because it shares a UUID.
       const sameRoot = !!currentProjectRoot && inspection.series.projectRoot === currentProjectRoot;
       return <SeriesFrozenSource key={inspection.jobId + ':' + inspection.outputPath} jobId={inspection.jobId}
-        durationMs={inspection.media.durationMs} currentProjectId={sameRoot ? currentProjectId : undefined}
+        durationMs={inspection.media.durationMs} coverage={coverage} currentProjectId={sameRoot ? currentProjectId : undefined}
         openDraft={sameRoot ? openDraft : undefined} openImpact={sameRoot ? openImpact : undefined} />;
     }} />
     <ol aria-label="导出任务">

@@ -45,7 +45,14 @@ it('keeps real local film and editable project verification separate for each fr
     const fixtures = await Promise.all((['rough-cut', 'master', 'master'] as const).map(async (kind, i) => {
       const document = await projects.createAt(directory, '第 ' + (i + 1) + ' 集', { name: '同名分集' });
       const root = await realpath(document.projectRoot);
-      const saved = await projects.save(root, new ShotService().create(document.project, { name: '可编辑镜头', durationMs: 1000 }));
+      const withShot = new ShotService().create(document.project, { name: '可编辑镜头', durationMs: 2000 });
+      const shot = withShot.shots.at(-1)!;
+      const sequenceId = randomUUID(), first = randomUUID(), second = randomUUID();
+      const saved = await projects.save(root, { ...withShot, activeEditorialSequenceId: sequenceId,
+        editorialSequences: [{ id: sequenceId, name: '冻结剪法', occurrences: [
+          { id: first, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 },
+          { id: second, shotId: shot.id, sourceInMs: 1000, sourceOutMs: 2000 },
+        ] }] });
       const projectFile = path.join(root, 'project.json');
       const outputPath = path.join(directory, 'Episode ' + i + '.mp4');
       await exec(paths.ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'color=blue:s=64x36:r=24',
@@ -62,11 +69,16 @@ it('keeps real local film and editable project verification separate for each fr
         media: { width: probe.width, height: probe.height, fps: probe.fps, durationMs: probe.durationSeconds * 1000,
           video: probe.codecName, audio: probe.audioCodecName, frames: probe.frameCount, warnings: [] },
         series: { batchId, requestFingerprint: 'b'.repeat(64), projectRoot: root, sourceUpdatedAt: saved.project.updatedAt,
-          sourceSignature: createHash('sha256').update(await readFile(projectFile)).digest('hex'), sequenceName: '原镜头顺序',
+          sourceSignature: createHash('sha256').update(await readFile(projectFile)).digest('hex'), sequenceName: '冻结剪法', sequenceId,
           presetId: randomUUID(), presetName: '横版', output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION, productionOrder: i, priority: i,
           libraryVersions: [], approval: kind === 'master' ? { kind, approved: true } : { kind } },
       };
-      return { root, projectFile, outputPath, row, project: saved.project };
+      await store.saveDeliveryProvenance({ version: 1, jobId: row.jobId, projectId: row.projectId, revision: row.revision,
+        capturedAt: row.capturedAt, projectRoot: root, sequenceId, sequenceName: '冻结剪法', startMs: 0, endMs: 2000, fps: 24,
+        audioEvidence: 'stream-present', picture: [first, second].map((occurrenceId, index) => ({ occurrenceId, shotId: shot.id,
+          shotName: shot.name, index, startMs: index * 1000, endMs: (index + 1) * 1000,
+          sourceInMs: index * 1000, sourceOutMs: (index + 1) * 1000, rate: 1, reverse: false, transitionMs: 0 })), sound: [] });
+      return { root, projectFile, outputPath, row, project: saved.project, first, second };
     }));
     await store.save({ version: 1, paused: false, resumeOnStartup: false, items: fixtures.map(item => item.row) });
     await queue.open();
@@ -74,6 +86,18 @@ it('keeps real local film and editable project verification separate for each fr
     const inspect = async (row: QueueItem) => SeriesDeliveryResponseSchema.parse({ ok: true,
       value: await service.command({ kind: 'inspect-artifact', jobId: row.jobId }) });
     const [draft, master, uncovered] = fixtures as [typeof fixtures[number], typeof fixtures[number], typeof fixtures[number]];
+    await queue.provenance({ kind: 'provenance', jobId: draft.row.jobId, timeMs: 0, expectedReviewRangeVersion: 0,
+      reviewRangePatch: { kind: 'append', declarations: [
+        { occurrenceId: draft.first, startFrame: 0, endFrame: 12, note: '保留待决甲', disposition: 'unresolved', pictureViewed: true,
+          soundListened: false, subtitlesChecked: false, cutsChecked: false },
+        { occurrenceId: draft.second, startFrame: 24, endFrame: 30, note: '保留待决乙', disposition: 'unresolved', pictureViewed: true,
+          soundListened: false, subtitlesChecked: false, cutsChecked: false },
+      ] } });
+    expect(await inspect(draft.row)).toMatchObject({ value: { handback: { frozenCoverage: { status: 'frozen', coverage: {
+      rangeTotal: 2, ranges: [{ declaration: { note: '保留待决甲' }, position: { occurrenceId: draft.first, frameIndex: 0 } },
+        { declaration: { note: '保留待决乙' }, position: { occurrenceId: draft.second, frameIndex: 24, sourceTimeMs: 1000 } }],
+    } } } } });
+    expect(await inspect(master.row)).toMatchObject({ value: { handback: { frozenCoverage: { status: 'frozen', coverage: { rangeTotal: 0 } } } } });
     expect(await inspect(draft.row)).toMatchObject({ ok: true, value: { verification: 'verified', handback: {
       savedProject: { status: 'frozen-version', editorHasUnsavedChanges: false }, disposition: 'rough-cut',
       file: 'original-verified', audioTrack: 'recorded-present', listening: 'unverified', unresolvedAnchors: 'not-certified',
@@ -106,7 +130,7 @@ it('keeps real local film and editable project verification separate for each fr
     expect(await readFile(draft.outputPath)).toEqual(beforeFilm);
     await rename(draft.outputPath, draft.outputPath + '.retained');
     expect(await inspect(draft.row)).toMatchObject({ value: { verification: 'changed-or-unavailable', handback: {
-      savedProject: { status: 'different-version' }, file: 'missing', audioTrack: 'unknown',
+      savedProject: { status: 'different-version' }, file: 'missing', audioTrack: 'unknown', frozenCoverage: { status: 'unknown' },
     } } });
     expect(await inspect(master.row)).toMatchObject({ value: { verification: 'verified', handback: { file: 'original-verified' } } });
     await writeFile(draft.outputPath, await readFile(master.outputPath));

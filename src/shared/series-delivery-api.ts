@@ -90,7 +90,7 @@ export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('submit'), batch: SeriesDeliveryBatchSchema }),
   z.strictObject({ kind: z.literal('status'), batchId: Id, offset: z.number().int().nonnegative().optional(),
     limit: z.number().int().min(1).max(100).optional() }),
-  z.strictObject({ kind: z.literal('inspect-artifact'), jobId: Id, audioWindow: DeliveryAudioWindowSchema.optional() }),
+  z.strictObject({ kind: z.literal('inspect-artifact'), jobId: Id, audioWindow: DeliveryAudioWindowSchema.optional(), reviewRangeOffset: z.int().nonnegative().optional() }),
   z.strictObject({ kind: z.literal('retry-item'), jobId: Id, batchId: Id }),
   z.strictObject({ kind: z.literal('cancel-item'), jobId: Id, batchId: Id }),
   z.strictObject({ kind: z.literal('urgent-item'), jobId: Id, batchId: Id, urgent: z.boolean() }),

@@ -56,7 +56,7 @@ export const DeliveryReviewRangeSchema = FrameRange.extend({
 }).refine(range => range.startFrame < range.endFrame, 'Expected a nonempty half-open frame interval');
 export const DELIVERY_REVIEW_RANGE_CAPACITY = 2048 * 4;
 export const DELIVERY_REVIEW_RANGE_PAGE = 64;
-const ReviewRangeCoverage = z.strictObject({
+export const DeliveryReviewRangeCoverageSchema = z.strictObject({
   wholeFilm: z.literal('not-certified'), evidence: z.literal('director-declared-with-media-probe'),
   expectedFrames: Time, recordedFrames: Time.nullable(), recordVersion: Time, rangeTotal: Time, rangeOffset: Time, fps: ExportOutputFpsSchema,
   occurrences: z.array(z.strictObject({ ...Identity, shotName: z.string(), index: Time,
@@ -73,6 +73,7 @@ const ReviewRangeCoverage = z.strictObject({
     sound: z.enum(['declared-listened', 'outside-audio-extent', 'stream-absent', 'audio-extent-unverified', 'unverified']),
   })),
 });
+export type DeliveryReviewRangeCoverage = z.infer<typeof DeliveryReviewRangeCoverageSchema>;
 export const DeliveryProvenanceActionSchema = z.strictObject({ kind: z.literal('provenance'), jobId: z.uuid(), timeMs: Time,
   reviewPoints: z.array(ReviewPoint).min(1).max(12).optional(),
   reviewRanges: z.array(DeliveryReviewRangeSchema).max(DELIVERY_REVIEW_RANGE_PAGE).optional(),
@@ -97,7 +98,7 @@ export const DeliveryProvenanceResultSchema = z.discriminatedUnion('status', [
     picture: z.array(Source).min(1).max(2),
     transition: EditorialTransitionSchema.extend({ progress: z.number().min(0).max(1) }).optional(),
     sound: z.array(Sound.omit({ gainEnvelope: true }).extend({ sourceTimeMs: Scalar, gain: Scalar })).max(128),
-    omittedSounds: Time, reviewCoverage: ReviewCoverage.optional(), reviewRangeCoverage: ReviewRangeCoverage.optional(),
+    omittedSounds: Time, reviewCoverage: ReviewCoverage.optional(), reviewRangeCoverage: DeliveryReviewRangeCoverageSchema.optional(),
   }),
 ]);
 export type DeliveryProvenanceResult = z.infer<typeof DeliveryProvenanceResultSchema>;
