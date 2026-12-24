@@ -1,3 +1,4 @@
+import { EditorialOccurrenceSchema } from './editorialSequence';
 import { z } from 'zod';
 
 const key = z.string().trim().min(1).max(120);
@@ -104,13 +105,15 @@ export type MuseCausalReview = z.infer<typeof MuseCausalReviewSchema>;
 
 export const MuseCausalShortenSchema = z.strictObject({
   sourceId: z.uuid(), review: MuseCausalReviewSchema, operationId: z.uuid(),
-  sourceOutMs: beat,
-});
+  sourceOutMs: beat.optional(), removeOccurrence: z.literal(true).optional(),
+}).refine(row => row.removeOccurrence ? row.sourceOutMs === undefined : row.sourceOutMs !== undefined, 'Choose either exact duplicate-tail removal or shortening.');
 export type MuseCausalShorten = z.infer<typeof MuseCausalShortenSchema>;
 export const MuseCausalCutReceiptSchema = z.strictObject({
   request: MuseCausalShortenSchema, projectId: z.uuid(), priorOutMs: beat,
+  removedOccurrence: EditorialOccurrenceSchema.optional(),
   beforeDigest: z.hash('sha256'), afterDigest: z.hash('sha256'),
-});
+}).refine(row => row.request.removeOccurrence ? !!row.removedOccurrence && row.removedOccurrence.id === row.request.review.affectedOccurrenceIds[0] &&
+  row.removedOccurrence.sourceOutMs === row.priorOutMs : !row.removedOccurrence, 'Removed occurrence must match the selected tail.');
 
 /** One explicitly selected existing prop; no inference from names or source text. */
 export const MusePropRevisionReviewSchema = z.strictObject({

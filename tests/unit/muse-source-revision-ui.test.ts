@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { forkVerticalCut } from '../../src/domain/services/VerticalCutService';
 import { withdrawMusePropRevision } from '../../src/domain/scene/musePropRevision';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -245,6 +246,58 @@ it('previews exact source revision, lists original-shot prop review only, and se
   expect(() => planMuseCausalShorten(simple, { ...request, sourceOutMs: 350 })).toThrow(/丢失/);
   expect(() => planMuseCausalShorten(simple, { ...request, review: { ...causal, bindings: [] } })).toThrow(/未核/);
   expect(() => applyMuseCausalShorten(simple, request, '0'.repeat(64))).toThrow(/预览/);
+  const deleteRequest = { sourceId, review: { ...causal, bindings: causal.bindings.map(row => ({ ...row, occurrenceId })) },
+    operationId: crypto.randomUUID(), removeOccurrence: true as const };
+  // A true causal cue in the removed repeat is not eligible, even with an explicit delete.
+  expect(() => planMuseCausalShorten(simple, { ...deleteRequest, review: causal })).toThrow(/因果依据/);
+  const duplicateTail = ProjectSchema.parse({ ...simple, genesisScriptSources: simple.genesisScriptSources!.map(row => ({
+    ...row, adaptation: { ...row.adaptation!, clues: row.adaptation!.clues.map(clue => ({
+      ...clue, adaptationRevealMs: 400, knowledge: clue.knowledge.map(item => ({ ...item, atMs: 100 })),
+      cues: clue.cues.map(cue => ({ ...cue, atMs: 200 })),
+    })) },
+  })) });
+  const derived = forkVerticalCut(duplicateTail, {
+    sourceSequenceId: sequenceId, leftId: occurrenceId, rightId: duplicateOccurrenceId, name: '竖屏派生',
+    framing: { fit: 'contain', cropPosition: .5, subtitleAnchorY: .8 }, intent: 'ordinary',
+    before: { direction: 'unverified', eyeline: 'unverified', inOut: 'unverified' },
+    after: { direction: 'unverified', eyeline: 'unverified', inOut: 'unverified' }, cues: [],
+  }).project;
+  const priorDerived = stableReceiptJson(derived);
+  expect(() => planMuseCausalShorten(derived, deleteRequest)).toThrow(/派生作品/);
+  expect(stableReceiptJson(derived)).toBe(priorDerived);
+  const deletePlan = planMuseCausalShorten(duplicateTail, deleteRequest);
+  expect(duplicateTail.editorialSequences![0]!.occurrences).toHaveLength(2);
+  const deleted = applyMuseCausalShorten(duplicateTail, deleteRequest, deletePlan.receipt.beforeDigest).project;
+  expect(deleted.editorialSequences![0]!.occurrences.map(row => row.id)).toEqual([occurrenceId]);
+  expect(deleted.shots).toEqual(duplicateTail.shots);
+  expect(deleted.genesisScriptSources![0]!.adaptation).toEqual(duplicateTail.genesisScriptSources![0]!.adaptation);
+  const reopenedDelete = ProjectSchema.parse(JSON.parse(JSON.stringify(deleted)));
+  expect(applyMuseCausalShorten(reopenedDelete, deleteRequest, deletePlan.receipt.beforeDigest).project).toBe(reopenedDelete);
+  const undoneDelete = withdrawMuseCausalShorten(reopenedDelete, sourceId, deleteRequest.operationId);
+  expect(undoneDelete.editorialSequences).toEqual(duplicateTail.editorialSequences);
+  expect(undoneDelete.genesisScriptSources![0]!.causalCuts).toEqual([]);
+  const deleteDir = await mkdtemp(path.join(tmpdir(), 'panda-causal-tail-'));
+  try {
+    let firstId = true;
+    const service = new ProjectService({ createId: () => {
+      if (firstId) { firstId = false; return deleted.id; }
+      return crypto.randomUUID();
+    } });
+    const root = path.join(deleteDir, 'causal-delete.pandastage');
+    await service.create(root, { name: '删场' });
+    await service.save(root, deleted);
+    const restored = (await service.openReadOnly(root)).project;
+    expect(restored.editorialSequences).toEqual(deleted.editorialSequences);
+    expect(restored.genesisScriptSources![0]!.causalCuts).toEqual(deleted.genesisScriptSources![0]!.causalCuts);
+    const undone = withdrawMuseCausalShorten(restored, sourceId, deleteRequest.operationId);
+    expect(undone.editorialSequences).toEqual(duplicateTail.editorialSequences);
+    expect(undone.genesisScriptSources![0]!.adaptation).toEqual(duplicateTail.genesisScriptSources![0]!.adaptation);
+  } finally { await rm(deleteDir, { recursive: true, force: true }); }
+
+  const differentTail = ProjectSchema.parse({ ...duplicateTail, editorialSequences: duplicateTail.editorialSequences!.map(seq => ({
+    ...seq, occurrences: seq.occurrences.map(row => row.id === duplicateOccurrenceId ? { ...row, sourceOutMs: 450 } : row),
+  })) });
+  expect(() => planMuseCausalShorten(differentTail, deleteRequest)).toThrow(/相同/);
   editorProjectStore.open('causal-cut.pandastage', simple);
   const sessionId = crypto.randomUUID();
   const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
@@ -261,6 +314,25 @@ it('previews exact source revision, lists original-shot prop review only, and se
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   expect(run({ kind: 'withdraw', sourceId, operationId: request.operationId, confirm: true })).toMatchObject({ ok: true });
   expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(simple.editorialSequences);
+  editorProjectStore.open('causal-derived.pandastage', derived);
+  const beforeDerived = editorProjectStore.getSnapshot()!;
+  expect(run({ kind: 'plan', request: deleteRequest })).toMatchObject({ ok: false, message: expect.stringContaining('派生作品') });
+  expect(run({ kind: 'apply', request: deleteRequest, expectedDigest: deletePlan.receipt.beforeDigest })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(beforeDerived);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  editorProjectStore.open('causal-delete.pandastage', duplicateTail);
+  const beforeDelete = editorProjectStore.getSnapshot()!;
+  expect(run({ kind: 'plan', request: deleteRequest })).toMatchObject({ ok: true, data: { status: 'preview-only', receipt: deletePlan.receipt } });
+  expect(editorProjectStore.getSnapshot()).toBe(beforeDelete);
+  expect(run({ kind: 'apply', request: deleteRequest, expectedDigest: '0'.repeat(64) })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(beforeDelete);
+  expect(run({ kind: 'apply', request: deleteRequest, expectedDigest: deletePlan.receipt.beforeDigest })).toMatchObject({ ok: true });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(run({ kind: 'apply', request: deleteRequest, expectedDigest: deletePlan.receipt.beforeDigest })).toMatchObject({ ok: true });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(run({ kind: 'withdraw', sourceId, operationId: deleteRequest.operationId, confirm: true })).toMatchObject({ ok: true });
+  expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(duplicateTail.editorialSequences);
+
 
   expect(readMuseAdaptation(project, causalQuery)?.causalReview).toMatchObject({
     applied: false, rows: [
