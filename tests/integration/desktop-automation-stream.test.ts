@@ -4188,3 +4188,67 @@ it('archives an occurrence-key acceptance that settles after its CLI connection 
     socket.destroy(); wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true });
   }
 });
+
+it('keeps the original occurrence sound collector and rejects release or repeat until its disconnected acceptance settles', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-occurrence-sound-accept-'));
+  const projectId = randomUUID(), sequenceId = randomUUID(), occurrenceId = randomUUID();
+  const otherOccurrenceId = randomUUID(), otherSetId = randomUUID();
+  const setId = randomUUID(), candidateTakeId = randomUUID(), sourceAssetId = randomUUID();
+  let finishAccept: (() => void) | undefined;
+  let accepted = false, dispatches = 0, holdLookup = true;
+  let finishLookup: (() => void) | undefined;
+  const wire = await openWire(dir, request => {
+    if (request.command.name !== 'rehearsal') throw Error('Unexpected command');
+    const action = request.command.action;
+    if (action.kind === 'occurrence-sound-accept') {
+      dispatches++;
+      return new Promise(resolve => { finishAccept = () => {
+        accepted = true; resolve({ ok: true, data: { status: 'occurrence-sound-accepted', takeId: candidateTakeId, revision: 2 } });
+      }; });
+    }
+    if (action.kind === 'occurrence-sound-find') {
+      const result = { ok: true as const, data: {
+        status: 'occurrence-sound-found', setId: action.occurrenceId === otherOccurrenceId ? otherSetId : setId, ...(accepted && { accepted: { takeId: candidateTakeId, revision: 2 } }),
+      } };
+      if (holdLookup && action.occurrenceId === occurrenceId) {
+        holdLookup = false;
+        return new Promise(resolve => { finishLookup = () => resolve(result); });
+      }
+      return result;
+    }
+    if (action.kind === 'release') return { ok: true, data: { status: 'released' } };
+    throw Error('Unexpected rehearsal action');
+  });
+  const { port, credential } = JSON.parse(await readFile(wire.file, 'utf8'));
+  const session = { projectId, sessionId: wire.sessionId, instanceId: 1 };
+  const accept = { kind: 'occurrence-sound-accept', setId, candidateTakeId, sourceAssetId, expectedRevision: 1, confirm: true };
+  const send = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action });
+  const socket = createConnection({ host: '127.0.0.1', port });
+  try {
+    const earlierLookup = send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId, expectedRevision: 1 });
+    await vi.waitFor(() => expect(finishLookup).toBeDefined());
+    socket.write(JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, credential,
+      command: { name: 'rehearsal', session, action: accept } }) + '\n');
+    await vi.waitFor(() => expect(finishAccept).toBeDefined());
+    const closed = new Promise<void>(resolve => socket.once('close', () => resolve()));
+    socket.destroy();
+    await closed;
+    finishLookup!();
+    expect(await earlierLookup).toMatchObject({ ok: false });
+    expect(await send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId, expectedRevision: 1 })).toMatchObject({ ok: false });
+    expect(await send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId: otherOccurrenceId, expectedRevision: 1 })).toMatchObject({ ok: true, data: { setId: otherSetId } });
+    expect(await send({ kind: 'release', setId })).toMatchObject({ ok: false });
+    expect(await send(accept)).toMatchObject({ ok: false });
+    expect(await send({ kind: 'release', setId: randomUUID() })).toMatchObject({ ok: true });
+    finishAccept!();
+    // Let Main's original collector settle without consuming an exact lookup.
+    await vi.waitFor(async () => expect(await send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId: otherOccurrenceId, expectedRevision: 2 }))
+      .toMatchObject({ ok: true, data: { setId: otherSetId, accepted: { takeId: candidateTakeId, revision: 2 } } }));
+    expect(await send({ kind: 'release', setId })).toMatchObject({ ok: false });
+    expect(await send(accept)).toMatchObject({ ok: false });
+    await vi.waitFor(async () => expect(await send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId, expectedRevision: 2 }))
+      .toMatchObject({ ok: true, data: { accepted: { takeId: candidateTakeId, revision: 2 } } }));
+    expect(await send({ kind: 'release', setId })).toMatchObject({ ok: true });
+    expect(dispatches).toBe(1);
+  } finally { socket.destroy(); wire.stop(); await rm(dir, { recursive: true, force: true }); }
+});

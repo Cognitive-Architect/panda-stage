@@ -142,8 +142,15 @@ it('pins a second occurrence sound while preserving source and follows exact off
     // The GUI issues the same native stage, preview and accept commands.
     const guiSnapshot=editorProjectStore.getSnapshot()!;
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
-    vi.stubGlobal('pandaStage',{desktopAutomation:{rehearsal: async (request: {name:string;action?:Record<string,unknown>}) =>
-      request.name==='query'?{ok:true,data:{session}}:dispatch(request.action!,soundId)}});
+    let unknown: 'not-sent' | 'accepted' | undefined = 'not-sent';
+    vi.stubGlobal('pandaStage',{desktopAutomation:{rehearsal: async (request: {name:string;action?:Record<string,unknown>}) => {
+      if (request.name==='query') return {ok:true,data:{session}};
+      if (request.action?.kind==='occurrence-sound-accept' && unknown) {
+        if (unknown==='accepted') expect(dispatch(request.action,soundId).ok).toBe(true);
+        throw Error('transport disconnected');
+      }
+      return dispatch(request.action!,soundId);
+    }}});
     const host=document.body.appendChild(document.createElement('div')),root=createRoot(host);
     const click=async(label:string)=>act(async()=>[...host.querySelectorAll('button')].find(button=>button.textContent===label)!.click());
     try {
@@ -162,8 +169,22 @@ it('pins a second occurrence sound while preserving source and follows exact off
       await click('试听此出场');
       generation=undefined;
       await click('仅采纳此响点');
+      expect(editorProjectStore.getSnapshot()).toBe(guiSnapshot);
+      expect([...host.querySelectorAll('button')].find(button=>button.textContent==='保留原版／释放试听')!.disabled).toBe(true);
+      expect([...host.querySelectorAll('button')].filter(button=>button.textContent==='试听此出场').every(button=>button.disabled)).toBe(true);
+      await click('找回本次试听／采纳结果');
+      expect([...host.querySelectorAll('button')].find(button=>button.textContent==='保留原版／释放试听')!.disabled).toBe(false);
+      expect([...host.querySelectorAll('button')].filter(button=>button.textContent==='仅采纳此响点').every(button=>button.disabled)).toBe(true);
+      await click('试听此出场');
+      generation=undefined; unknown='accepted';
+      await click('仅采纳此响点');
+      expect([...host.querySelectorAll('button')].find(button=>button.textContent==='保留原版／释放试听')!.disabled).toBe(true);
+      await act(async()=>{const snapshot=editorProjectStore.getSnapshot()!;root.render(createElement(EditorialOccurrenceSound,{snapshot,
+        span:editorialClock(snapshot.project).spans[1]!,sequenceId,disabled:false}));});
+      await click('找回本次试听／采纳结果');
+      expect([...host.querySelectorAll('button')].find(button=>button.textContent==='释放已结算试听记录')!.disabled).toBe(false);
       expect(editorialClock(editorProjectStore.getSnapshot()!.project).spans[1]!.shot.audioClips[0]!.startMs).toBe(325);
-      expect(host.textContent).toContain('已仅采纳本次出场');
+      expect(host.textContent).toContain('当前出场仍引用该演法');
       expect(host.textContent).toContain('已采纳响点');
       expect(host.textContent).not.toContain(editorProjectStore.getSnapshot()!.project.editorialSequences![0]!.occurrences[1]!.takeId!);
     } finally { await act(async()=>root.unmount()); host.remove(); vi.unstubAllGlobals(); }

@@ -13,6 +13,7 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
 }) {
   const [selected, select] = useState('');
   const [pending, setPending] = useState(false);
+  const [unsettled, setUnsettled] = useState(false);
   const [notice, setNotice] = useState('');
   const [group, setGroup] = useState<{ session: Command['session']; setId: string; revision: number; assetId: string; choices: Choice[]; accepted?: { takeId: string; revision: number } }>();
   const [viewed, setViewed] = useState<string[]>([]);
@@ -45,13 +46,16 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
     if (!span.occurrence) throw Error('先选定出场。');
     const reply = await command(session, { kind: 'occurrence-sound-find', sequenceId, occurrenceId: span.occurrence.id,
       expectedRevision: snapshot.revision });
+    if (unsettled && (reply.status !== 'occurrence-sound-found' || reply.setId !== group?.setId))
+      throw Error('原试听结果尚不可核对；不要释放或重新采纳。');
     if (reply.status === 'occurrence-sound-not-found') {
       setGroup(undefined); setViewed([]); return false;
     }
     if (reply.status !== 'occurrence-sound-found') throw Error('无法核对已有试听。');
     setGroup({ session, setId: String(reply.setId), revision: Number(reply.revision), assetId: String(reply.assetId),
       choices: reply.choices as Choice[], accepted: reply.accepted as { takeId: string; revision: number } | undefined });
-    setViewed(reply.viewed as string[]);
+    setViewed(unsettled ? [] : reply.viewed as string[]);
+    setUnsettled(false);
     select(String(reply.cueId) + ':' + String(reply.clipId));
     return true;
   }
@@ -83,23 +87,26 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
       <p>保留源镜及其他出场，试听不写入。请先关闭当前试听窗口，再切换、采纳或释放。</p>
       {group.accepted && <p role="status">已采纳响点；{span.occurrence?.takeId === group.accepted.takeId
         ? '当前出场仍引用该演法。' : '当前出场引用已变化，原采纳记录只供核对。'}</p>}
+      {unsettled && <p role="status">采纳结果尚未确认，请找回原试听核对。</p>}
       {group.choices.map(choice => <div key={choice.takeId}>
         <span>{labels[choice.mode]} · {choice.startMs}–{choice.endMs} ms</span>
-        <Button disabled={disabled || pending || group.revision !== snapshot.revision}
+        <Button disabled={disabled || pending || unsettled || group.revision !== snapshot.revision}
           onClick={() => void run(async () => {
             await command(group.session, { kind: 'occurrence-sound-preview', setId: group.setId, candidateTakeId: choice.takeId,
               expectedRevision: group.revision, sourceAssetId: group.assetId }); setViewed(old => [...old, choice.takeId]);
           })}>试听此出场</Button>
-        <Button disabled={disabled || pending || group.revision !== snapshot.revision || !viewed.includes(choice.takeId)}
+        <Button disabled={disabled || pending || unsettled || group.revision !== snapshot.revision || !viewed.includes(choice.takeId)}
           onClick={() => void run(async () => {
+            setUnsettled(true);
+            setViewed([]);
             const reply = await command(group.session, { kind: 'occurrence-sound-accept', setId: group.setId, candidateTakeId: choice.takeId,
               expectedRevision: group.revision, sourceAssetId: group.assetId, confirm: true });
             if (reply.status !== 'occurrence-sound-accepted') throw Error('未确认采纳。');
             setGroup({ ...group, choices: [], accepted: { takeId: String(reply.takeId), revision: Number(reply.revision) } });
-            setViewed([]); setNotice('已仅采纳本次出场，可一次撤销。');
+            setUnsettled(false); setViewed([]); setNotice('已仅采纳本次出场，可一次撤销。');
           })}>仅采纳此响点</Button>
       </div>)}
-      <Button disabled={disabled || pending} onClick={() => void run(async () => {
+      <Button disabled={disabled || pending || unsettled} onClick={() => void run(async () => {
         await command(group.session, { kind: 'release', setId: group.setId }); setGroup(undefined); setViewed([]);
       })}>{group.accepted ? '释放已结算试听记录' : '保留原版／释放试听'}</Button>
     </>}

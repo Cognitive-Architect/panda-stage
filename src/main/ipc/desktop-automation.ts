@@ -635,8 +635,14 @@ export async function startDesktopAutomation(options: {
   let productionGeneration: string | undefined;
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
+  type SoundAcceptance = { setId: string; session: { sessionId: string; projectId: string; instanceId: number } };
+  // A dispatched write stays owned until its reply is delivered or an exact
+  // fresh lookup reconciles it, including after its original socket closed.
+  const soundAcceptanceKey = (original: SoundAcceptance) =>
+    JSON.stringify([original.session.sessionId, original.session.projectId, original.session.instanceId, original.setId]);
+  const unsettledSoundAcceptances = new Map<string, SoundAcceptance>();
   const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult, fromRenderer: boolean) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
-    fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true; collectRehearsalReceipt?: true; collectRepairScope?: true; collectGridRequest?: 'probe' | 'mutation' }>();
+    fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true; collectRehearsalReceipt?: true; occurrenceSoundAcceptance?: SoundAcceptance; collectRepairScope?: true; collectGridRequest?: 'probe' | 'mutation' }>();
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
     ? options.flaInspection?.hasVideo === true : name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
     ? options.flaInspection?.hasFrameSequence === true : name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
@@ -1719,10 +1725,17 @@ export async function startDesktopAutomation(options: {
         try { return await work(); }
         finally { rehearsalPhasesMs[phase] = performance.now() - started; }
       };
-      const reply = (result: DesktopAutomationResult) => {
+      const reply = (result: DesktopAutomationResult, delivered?: () => void) => {
         activeRequestId = undefined;
         if (socket.destroyed) return;
-        if (!stream) { socket.end(`${JSON.stringify(result)}\n`); return; }
+        if (!stream) {
+          if (delivered) socket.write(`${JSON.stringify(result)}\n`, error => {
+            if (!error && !socket.destroyed) delivered();
+            socket.end();
+          });
+          else socket.end(`${JSON.stringify(result)}\n`);
+          return;
+        }
         if (command.name === 'fla.graphic.import') socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
         const now = performance.now();
         const timing = authenticated === undefined ? undefined : {
@@ -1734,10 +1747,25 @@ export async function startDesktopAutomation(options: {
         };
         socket.write(`${JSON.stringify({ id: stream.id, result, ...(timing ? { timing } : {}) })}\n`, error => {
           if (error || socket.destroyed) { socket.destroy(); return; }
+          delivered?.();
           socket.on('data', parseLine);
           socket.resume();
         });
       };
+      if (command.name === 'rehearsal') {
+        const action = command.action;
+        const unsettled = (action.kind === 'release' || action.kind === 'occurrence-sound-preview' || action.kind === 'occurrence-sound-accept') &&
+          unsettledSoundAcceptances.has(soundAcceptanceKey({ session: command.session, setId: action.setId }));
+        const blocked = unsettled || [...pending.values()].some(request => {
+          const original = request.occurrenceSoundAcceptance;
+          return original && original.session.sessionId === command.session.sessionId &&
+            original.session.projectId === command.session.projectId &&
+            original.session.instanceId === command.session.instanceId &&
+            (action.kind === 'release' || action.kind === 'occurrence-sound-preview' || action.kind === 'occurrence-sound-accept') &&
+            action.setId === original.setId;
+        });
+        if (blocked) { reply(failure('UNAVAILABLE', '原响点采纳仍在结算；请先核对原试听结果。')); return; }
+      }
       if (command.name === 'query' && command.snapshot && command.snapshot.sessionId !== sessionId) {
         reply(failure('STALE_SESSION', 'The selected desktop session is no longer active.'));
         return;
@@ -5103,6 +5131,28 @@ export async function startDesktopAutomation(options: {
         const collectRehearsalReceipt = command.name === 'rehearsal' && (command.action.kind === 'occurrence-key-accept' ||
           command.action.kind === 'occurrence-sound-accept' ||
           command.action.kind === 'confirm' && !prepareRehearsalConfirmation);
+        // The Renderer owns the occurrence-to-set mapping. Capture the pending
+        // set IDs at lookup dispatch and validate its exact returned identity,
+        // so unrelated occurrence queries remain legal and late results cannot
+        // accidentally reconcile a write which was pending at lookup time.
+        const soundLookupPendingSets = () => command.name === 'rehearsal' && command.action.kind === 'occurrence-sound-find'
+          ? new Set([...pending.values()].flatMap(request => {
+              const original = request.occurrenceSoundAcceptance;
+              return original && original.session.sessionId === command.session.sessionId &&
+                original.session.projectId === command.session.projectId &&
+                original.session.instanceId === command.session.instanceId ? [original.setId] : [];
+            })) : undefined;
+        const soundLookupPending = soundLookupPendingSets();
+        const soundLookupUnsettled = command.name === 'rehearsal' && command.action.kind === 'occurrence-sound-find'
+          ? new Map(unsettledSoundAcceptances) : undefined;
+        const soundAcceptance = command.name === 'rehearsal' && command.action.kind === 'occurrence-sound-accept'
+          ? { setId: command.action.setId, session: command.session } : undefined;
+        if (soundAcceptance) unsettledSoundAcceptances.set(soundAcceptanceKey(soundAcceptance), soundAcceptance);
+        const clearSoundAcceptance = (original: SoundAcceptance) => {
+          const key = soundAcceptanceKey(original);
+          if (unsettledSoundAcceptances.get(key) === original) unsettledSoundAcceptances.delete(key);
+        };
+
         const collectGridRequest = projectResult && command.name === 'rehearsal' && (
           retainedScreening ? 'mutation' as const :
           (command.action.kind === 'batch-status' || command.action.kind === 'batch-shortlist' && command.action.verifyCachedBasis) && gridBusy.has(command.action.setId) ? 'probe' as const :
@@ -5137,9 +5187,29 @@ export async function startDesktopAutomation(options: {
         pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id,
           ...(bindLateDirector && { recoverDirector: true }),
           ...(collectRehearsalReceipt && { collectRehearsalReceipt: true }),
+          ...(soundAcceptance && { occurrenceSoundAcceptance: soundAcceptance }),
           ...(releaseRepairScope && { collectRepairScope: true }),
           ...(collectGridRequest && { collectGridRequest }),
           onComplete: (result, fromRenderer) => {
+            let delivered: (() => void) | undefined;
+            if (soundAcceptance && (result.ok || !result.outcomeUnknown))
+              delivered = () => clearSoundAcceptance(soundAcceptance);
+            if (soundLookupPending && command.name === 'rehearsal' && result.ok &&
+                result.data.status === 'occurrence-sound-found' && typeof result.data.setId === 'string') {
+              const key = soundAcceptanceKey({ session: command.session, setId: result.data.setId });
+              const unsettled = unsettledSoundAcceptances.get(key);
+              if (soundLookupPending.has(result.data.setId) || soundLookupPendingSets()?.has(result.data.setId) ||
+                  unsettled && soundLookupUnsettled?.get(key) !== unsettled) {
+                result = failure('UNAVAILABLE', '原响点采纳仍在结算；请先核对原试听结果。');
+              } else if (unsettled) delivered = () => clearSoundAcceptance(unsettled);
+            }
+            if (fromRenderer && command.name === 'query' && command.target.kind === 'project' && result.ok) {
+              const current = result.data.session as SoundAcceptance['session'] | undefined;
+              if (current?.sessionId === sessionId) for (const original of unsettledSoundAcceptances.values()) {
+                if (original.session.sessionId === sessionId && original.session.instanceId < current.instanceId)
+                  clearSoundAcceptance(original);
+              }
+            }
             if (fromRenderer && authenticated !== undefined) {
               rendererReceipt = performance.now();
               if (command.name === 'rehearsal') {
@@ -5149,7 +5219,7 @@ export async function startDesktopAutomation(options: {
                 if (phase) rehearsalPhasesMs[phase] = rendererReceipt - sentAt;
               }
             }
-            if (!projectResult) { releaseRepairScope?.(); reply(result); return; }
+            if (!projectResult) { releaseRepairScope?.(); reply(result, delivered); return; }
             void Promise.resolve().then(() => projectResult(result)).then(value => {
               releaseRepairScope?.();
               if (value) reply(value);
@@ -5388,6 +5458,7 @@ export async function startDesktopAutomation(options: {
     options.ipcMain.removeListener(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
     for (const { timer } of pending.values()) clearTimeout(timer);
     pending.clear();
+    unsettledSoundAcceptances.clear();
     videoImports.clear();
     production.clear();
     stagedProduction.clear();
