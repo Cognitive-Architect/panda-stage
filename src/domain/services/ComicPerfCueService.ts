@@ -148,7 +148,7 @@ function reeditComicCue(project: Project, shot: Shot, input: ComicPerfCue): Proj
 }
 
 export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation, reeditCueId }: ComicPerfCue,
-  createId = () => crypto.randomUUID()): Project {
+  createId: () => string = () => crypto.randomUUID()): Project {
   const shot = project.shots.find(row => row.id === shotId);
   if (!shot || shot.sharedSceneLink) throw new Error('请选择有独立内容的镜头。');
   assertShotEditable(project, shotId);
