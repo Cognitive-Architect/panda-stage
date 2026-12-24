@@ -13,6 +13,8 @@ import { encodeRgbaPng } from '../../../src/main/services/sprite-sheet-atlas';
 import { verifyEditorialMissMedia } from '../../../src/main/ipc/desktop-automation-miss-media';
 import { stableReceiptJson } from '../../../src/domain/scene/stable-receipt-json';
 import { resolveActiveSkinIdAtTime } from '../../../src/domain/selectors/layerCharacterAppearance';
+import { resolveLayerVisualParts } from '../../../src/domain/selectors/visualParts';
+import { resolveCharacterPartVisualSource } from '../../../src/domain/models/character';
 import { characterEndEffectorLayerStageMatrix } from '../../../src/domain/character-end-effector-lock';
 import { createCharacterPartAnimationClip } from '../../../src/domain/character-part-animation';
 import { pointThroughContactMatrix } from '../../../src/domain/services/LayerContactMarkService';
@@ -412,6 +414,64 @@ describe('explicitly authored missed hand in the native rebound path', () => {
       await writeFile(path.join(root,asset.relativePath),'wrong bytes');
       expect(editorialReviewPosition(saved,command.shotId,clue)?.technique).toMatchObject({recorded:true,status:'declared-in-window'});
       expect(await verifyEditorialMissMedia(root,saved,command.shotId,clue)).toBe(false);
+    } finally {await rm(root,{recursive:true,force:true});}
+  });
+
+  it('pins the frozen hand bitmap rather than trusting only its live Character definition', async () => {
+    const {initial,command,receiver,handPart}=setup();
+    const planned=planPropRebound(initial,command);
+    if (planned.status!=='planned'||receiver.source.kind!=='character') throw Error('missing native candidate');
+    const character=planned.project.characters.find(row=>row.id===(receiver.source.kind==='character'&&receiver.source.characterId));
+    if (character?.mode!=='adaptive-parts') throw Error('missing receiver');
+    const liveSource=resolveCharacterPartVisualSource(character.parts.find(row=>row.partId===handPart)!);
+    if (liveSource.kind!=='image') throw Error('missing bitmap');
+    const liveAsset=planned.project.assets.find(row=>row.id===liveSource.assetId);
+    if (liveAsset?.kind!=='image') throw Error('missing live image');
+    const frozenId=randomUUID(),unrelatedId=randomUUID();
+    const root=await mkdtemp(path.join(tmpdir(),'panda-miss-frozen-media-'));
+    try {
+      await mkdir(path.join(root,'assets'));
+      const assets=await Promise.all([...planned.project.assets,
+        {...liveAsset,id:frozenId,name:'冻结手部 A'},{...liveAsset,id:unrelatedId,name:'无关图片'}].map(async (asset,i)=>{
+        if (asset.kind!=='image') return asset;
+        const bytes=encodeRgbaPng({width:asset.width,height:asset.height,data:Buffer.alloc(asset.width*asset.height*4,Buffer.from([i+20,40,60,255]))});
+        const relativePath=`assets/${asset.id}.png`;
+        await writeFile(path.join(root,relativePath),bytes);
+        return {...asset,relativePath,sha256:createHash('sha256').update(bytes).digest('hex')};
+      }));
+      const sequenceId=randomUUID(),occurrenceId=randomUUID();
+      const project=ProjectSchema.parse({...planned.project,assets,shots:planned.project.shots.map(shot=>({...shot,
+        layers:shot.layers.map(layer=>{
+          if (layer.id!==receiver.id) return layer;
+          const clip=layer.shotMotion;
+          if (!clip?.adaptiveBasis) throw Error('missing frozen Clip');
+          return {...layer,shotMotion:{...clip,adaptiveBasis:{...clip.adaptiveBasis,parts:clip.adaptiveBasis.parts.map(part=>
+            part.target.partId===handPart?{...part,visualSource:{...liveSource,assetId:frozenId}}:part)}}};
+        })})),editorialSequences:[{id:sequenceId,name:'冻结手部',occurrences:[{id:occurrenceId,shotId:command.shotId,
+        sourceInMs:0,sourceOutMs:2000}]}],activeEditorialSequenceId:sequenceId});
+      const clue=EditorialReviewClueSchema.parse({occurrenceId,frame:12,category:'binding',layerId:receiver.id,expectation:'漏接',note:'导演明确漏接',
+        technique:{kind:'intentional-miss',relation:{propLayerId:command.layerId,handId:command.intentionalMiss.handId,
+          gripMarkId:command.intentionalMiss.gripMarkId,startFrame:11,endFrame:14}}});
+      // Formal native drawing resolves A from the frozen Clip although the
+      // live Character Part still points at B. No named skin or replacement.
+      const shot=project.shots[0]!,time=frameTimeMs(12);
+      const evaluated=evaluateFormalExportFrame(project,shot,time,[]).evaluatedShot.layers.find(row=>row.id===receiver.id)!;
+      const visual=resolveLayerVisualParts(project,shot,evaluated,time);
+      expect(visual.parts.find(part=>part.source.kind==='adaptive-part'&&part.source.characterPartId===handPart)?.assetId).toBe(frozenId);
+      expect(frozenId).not.toBe(liveSource.assetId);
+      const saved=saveIntentionalMiss(project,sequenceId,command.shotId,clue,null);
+      const ids=editorialMissMediaIds(saved,command.shotId,clue);
+      expect(ids?.has(frozenId)).toBe(true);
+      expect(ids?.has(unrelatedId)).toBe(false);
+      expect(await verifyEditorialMissMedia(root,saved,command.shotId,clue)).toBe(true);
+      const frozen=assets.find(row=>row.id===frozenId)!,unrelated=assets.find(row=>row.id===unrelatedId)!;
+      await writeFile(path.join(root,unrelated.relativePath),'unrelated changed bytes');
+      expect(await verifyEditorialMissMedia(root,saved,command.shotId,clue)).toBe(true);
+      await writeFile(path.join(root,frozen.relativePath),'only frozen hand changed');
+      expect(editorialReviewPosition(saved,command.shotId,clue)?.technique).toMatchObject({recorded:true,status:'declared-in-window'});
+      expect(await verifyEditorialMissMedia(root,saved,command.shotId,clue)).toBe(false);
+      const changed=ProjectSchema.parse({...saved,assets:saved.assets.map(asset=>asset.id===frozenId?{...asset,sha256:'b'.repeat(64)}:asset)});
+      expect(editorialReviewPosition(changed,command.shotId,clue)?.technique).toMatchObject({recorded:true,status:'unavailable'});
     } finally {await rm(root,{recursive:true,force:true});}
   });
 

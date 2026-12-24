@@ -264,6 +264,12 @@ function scopedMissIdentity(project:Project,shotId:string,occurrenceId:string,la
     const definition=project.characters.find(row=>row.id===sourceCharacterId);
     if (definition?.mode!=='adaptive-parts'||activeRiglessAppearance(definition,layer)) return;
     const ownedEvents=events.filter(event=>event.layerId===layer.id);
+    // The formal renderer uses the authored Clip's frozen Part source
+    // before falling back to the live definition. It is also the original
+    // bitmap fallback for explicit Part replacement. Prove its registration
+    // and bytes alongside the existing live/skin/attachment sources, even
+    // when the current definition no longer names that bitmap.
+    if (!(layer.shotMotion?.adaptiveBasis?.parts??[]).every(part=>register(part.visualSource))) return;
     // Native attachment overrides can persist while their layer is hidden.
     if (!Object.values(layer.characterPartOverrides??{}).every(row=>register(row.visual?.source))||
         !ownedEvents.every(event=>event.type!=='character-part-attachment'||event.startMs>=window.endMs||
