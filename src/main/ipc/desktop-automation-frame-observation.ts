@@ -1,6 +1,6 @@
 import { readRehearsalPerformanceReview } from './desktop-automation-performance-review';
 import { mergeRasterWork } from '../../shared/export-production-check';
-import { projectReceiptView } from '../../shared/receipt-mode';
+import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
 import { assertEditorialReviewRange, editorialReviewPosition, editorialTechniqueSamples, inspectEditorialRangeSupport, isolateEditorialOccurrenceShot, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
@@ -53,7 +53,7 @@ type GetSnapshot = (root: string) => { project: Project; revision: number; dirty
 type Snapshot = NonNullable<ReturnType<GetSnapshot>>;
 type ObservationAuthorization = { key: string; isCurrent: () => Promise<boolean> };
 type SavedObservation = { root: string; snapshot: Snapshot; sourceVersion: string; authorization?: ObservationAuthorization; protectedWindow?: boolean; approvedEndMs?: number };
-type JobCommand = { name: 'job.status' | 'job.cancel'; jobId: string };
+type JobCommand = { name: 'job.status'; jobId: string; receiptMode?: ReceiptMode } | { name: 'job.cancel'; jobId: string };
 type RendererOwner = Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'startPngSequenceExport'> &
   Partial<Pick<ExportService, 'renderObservationSoundtrack'>>;
 const retentionMs = 15 * 60_000;
@@ -61,6 +61,66 @@ const maxReceipts = 12;
 const maxPriorityOvertakes = 3;
 const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
 const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult => ({ ok: false, code, message });
+
+/** Project the already-authorized ordinary observation receipt. Neither
+ * abbreviated nor diagnostic view reads the Job's protected state directly. */
+function observationStatusView(data: Record<string, unknown>, mode?: ReceiptMode) {
+  const records = (value: unknown): Record<string, unknown>[] | undefined => Array.isArray(value)
+    ? value.filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === 'object' && !Array.isArray(row)) : undefined;
+  const record = (value: unknown) => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  const pick = (source: Record<string, unknown>, keys: readonly string[]) => Object.fromEntries(keys.flatMap(key =>
+    source[key] === undefined ? [] : [[key, source[key]]]));
+  const frames = records(data.frames);
+  const geometry = record(data.geometry);
+  const geometrySamples = records(geometry?.samples);
+  const reach = record(geometry?.reach);
+  const comparison = record(data.comparison);
+  const unknownSamples = records(data.frameSamples);
+  const issues = records(data.issues);
+  const compact = () => ({
+    ...pick(data, ['jobId', 'kind', 'status', 'phase', 'cancelling', 'waitingForRenderer', 'projectId', 'source', 'sourceVersion',
+      'revision', 'instanceId', 'shotId', 'snapshotId', 'nativeJobId', 'totalFrames', 'completedFrames', 'delivery',
+      'temporary', 'retentionMs', 'maxReceipts', 'measuredSamples']),
+    ...(frames && { frames: frames.map(frame => ({
+      ...pick(frame, ['frameIndex', 'shotTimeMs', 'evaluatedTimeMs', 'width', 'height']),
+      available: typeof frame.path === 'string',
+    })) }),
+    ...(geometrySamples && { geometrySamples: geometrySamples.map(sample =>
+      pick(sample, ['frameIndex', 'shotTimeMs', 'evaluatedTimeMs'])) }),
+    ...(reach && { reach: { ...pick(reach, ['basis', 'coordinateSpace', 'visibility', 'completeConsecutiveFrames']),
+      ...(record(reach.coverage) && { coverage: pick(record(reach.coverage)!, ['requestedSamples', 'measuredSamples']) }),
+      observations: records(reach.observations)?.map(row => pick(row, ['frameIndex', 'shotTimeMs', 'protrusionPx'])) } }),
+    ...(comparison && { comparison: { ...pick(comparison, ['jobId', 'revision', 'priorRetained']),
+      frames: records(comparison.frames)?.map(row => ({
+        ...pick(row, ['shotTimeMs']), beforeAvailable: typeof row.beforePath === 'string', afterAvailable: typeof row.afterPath === 'string',
+        ...(record(row.stateChanges) && { stateChanges: pick(record(row.stateChanges)!, ['camera', 'sampledLayerIds', 'truncated']) }),
+      })) } }),
+    ...(unknownSamples && { frameSamples: unknownSamples.map(sample => pick(sample, ['frameIndex', 'shotTimeMs', 'status'])) }),
+    ...(issues && { issueCodes: issues.map(row => row.code).filter(code => typeof code === 'string') }),
+    ...(data.error !== undefined && { errorRecorded: true }),
+    ...(data.reason !== undefined && { reasonRecorded: true }),
+    nextAction: { name: 'job.status', jobId: data.jobId, receiptMode: 'standard' },
+  });
+  return projectReceiptView(data, mode, {
+    brief: compact, diagnosticData: compact,
+    evidenceSummary: () => ({
+      frameReceipts: frames?.length ?? null,
+      readableFrames: frames?.filter(frame => typeof frame.path === 'string').length ?? null,
+      geometrySamples: geometrySamples?.length ?? null,
+      unknownSamples: unknownSamples?.length ?? null,
+      issueCount: issues?.length ?? null,
+      comparison: data.comparison ? 'recorded' : 'not-reported',
+    }),
+    evidenceChecks: () => ({
+      picture: frames?.length ? frames.every(frame => typeof frame.path === 'string') ? 'verified-readable'
+        : frames.some(frame => typeof frame.path === 'string') ? 'partially-readable' : 'unavailable' : 'not-reported',
+      geometry: geometrySamples ? 'formal-evaluation' : 'not-reported',
+      diagnostics: data.diagnostics === undefined ? 'not-reported' : 'recorded',
+      failureDetails: data.error === undefined ? 'not-reported' : 'recorded-in-standard',
+      ownerQuality: 'not-certified',
+    }),
+  });
+}
 
 type ObservationCommand = DesktopFrameObservationCommand;
 type Samples = ObservationCommand['samples'];
@@ -2911,7 +2971,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
     const job = jobs.get(cmd.jobId);
     if (!job) return fail('NOT_FOUND', 'No matching frame observation job.');
-    if (cmd.name === 'job.status') return ok(describeProgress(job));
+    if (cmd.name === 'job.status') return ok(observationStatusView(describeProgress(job), cmd.receiptMode));
     if (cancelWaiting(job)) return ok({ ...describeProgress(job), accepted: true });
     const accepted = job.status === 'running' && (job.nativeJobId ? exporter.cancelJob(job.nativeJobId) : !job.cancelling);
     if (accepted) {
@@ -3314,7 +3374,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const job = jobs.get(cmd.jobId);
       if (cmd.name !== 'job.status' || !job?.authorization || job.status !== 'completed') return inspect(cmd);
       if (!await canDeliver(job)) return fail('REVISION_CONFLICT', '表演认可或保存来源已变化，请重新查找。');
-      return ok(job.protectedWindow ? describeProgress(job) : describe(job));
+      return ok(observationStatusView(job.protectedWindow ? describeProgress(job) : describe(job), cmd.receiptMode));
     },
     inspect,
 

@@ -1930,7 +1930,7 @@ export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
     parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, sealPackage: z.literal(true).optional(), sourceOperationId: z.uuid().optional() }),
   z.strictObject({ name: z.literal('export.start'), ...Scene, jobId: z.uuid(), retry: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('export.mode'), ...Scene, jobId: z.uuid(), mode: IdleModeSchema }),
-  z.strictObject({ name: z.literal('job.status'), jobId: z.uuid() }),
+  z.strictObject({ name: z.literal('job.status'), jobId: z.uuid(), receiptMode: ReceiptModeSchema.optional() }),
   z.strictObject({ name: z.literal('job.cancel'), jobId: z.uuid() }),
 ]);
 export type DesktopExportCommand = z.infer<typeof DesktopExportCommandSchema>;

@@ -156,6 +156,48 @@ describe('formal desktop frame observation', () => {
     }, false, false, () => !reservedByExport);
   });
 
+  it('projects four ordinary observation receipt modes without re-rendering or leaking diagnostic paths', async () => {
+    await fixture(async ({ observation, request, root, result, renders, renderer }) => {
+      expect(observation.request(request, root).ok).toBe(true);
+      await result();
+      const status = { name: 'job.status', jobId } as const;
+      const standard = data(await observation.inspectAuthorized(status));
+      for (const receiptMode of ['brief', 'standard', 'detailed', 'diagnostic'] as const)
+        expect(DesktopAutomationSocketCommandSchema.safeParse({ ...status, receiptMode }).success).toBe(true);
+      expect(DesktopAutomationSocketCommandSchema.safeParse({ ...status, receiptMode: 'raw' }).success).toBe(false);
+      expect(DesktopAutomationSocketCommandSchema.safeParse({ name: 'job.cancel', jobId, receiptMode: 'brief' }).success).toBe(false);
+      expect(data(await observation.inspectAuthorized({ ...status, receiptMode: 'standard' }))).toEqual(standard);
+      const brief = data(await observation.inspectAuthorized({ ...status, receiptMode: 'brief' }));
+      expect(brief).toMatchObject({ receiptMode: 'brief', jobId, status: 'completed', revision: 8, shotId: secondShotId,
+        completedFrames: 2, frames: [{ shotTimeMs: 42, available: true }, { shotTimeMs: 1251, available: true }],
+        nextAction: { ...status, receiptMode: 'standard' } });
+      expect(brief).not.toHaveProperty('outputPath');
+      const detailed = data(await observation.inspectAuthorized({ ...status, receiptMode: 'detailed' }));
+      expect(detailed).toMatchObject({ ...standard, receiptMode: 'detailed', evidenceSummary: { frameReceipts: 2, readableFrames: 2 } });
+      const diagnostic = data(await observation.inspectAuthorized({ ...status, receiptMode: 'diagnostic' }));
+      expect(diagnostic).toMatchObject({ ...brief, receiptMode: 'diagnostic', evidenceSummary: { readableFrames: 2 },
+        evidenceChecks: { picture: 'verified-readable', ownerQuality: 'not-certified' } });
+      expect(JSON.stringify(diagnostic)).not.toContain(root);
+      expect(renders).toHaveLength(2);
+      const frame = (standard.frames as Array<{ path: string }>)[0]!;
+      await unlink(frame.path);
+      expect(data(await observation.inspectAuthorized({ ...status, receiptMode: 'diagnostic' }))).toMatchObject({
+        evidenceSummary: { frameReceipts: 2, readableFrames: 1 }, evidenceChecks: { picture: 'partially-readable' },
+        frames: [{ available: false }, { available: true }],
+      });
+      expect(renders).toHaveLength(2);
+      vi.spyOn(renderer, 'renderFrame').mockRejectedValueOnce(new Error('private path ' + root));
+      expect(observation.request({ ...request, jobId: secondJobId }, root).ok).toBe(true);
+      await result(secondJobId);
+      const failed = data(await observation.inspectAuthorized({ name: 'job.status', jobId: secondJobId, receiptMode: 'diagnostic' }));
+      expect(failed).toMatchObject({ status: 'failed', jobId: secondJobId, errorRecorded: true, evidenceChecks: { failureDetails: 'recorded-in-standard' } });
+      expect(failed).not.toHaveProperty('error');
+      expect(JSON.stringify(failed)).not.toContain(root);
+      expect(await observation.inspectAuthorized({ name: 'job.status', jobId: randomUUID(), receiptMode: 'brief' }))
+        .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    });
+  });
+
   it.each([false, true])('holds one renderer, isolates cancellation, and refuses a stale queued revision (%s)', async cancel => {
     let leased = true;
     let release!: () => void;
@@ -292,10 +334,20 @@ describe('formal desktop frame observation', () => {
       expect(data(await observation.inspectAuthorized(status))).toMatchObject({
         status: 'completed', frames: [{ shotTimeMs: 42, path: expect.any(String) }],
       });
+      // A mode never bypasses the current authorization. Direct inspect is
+      // still the protected progress-only view.
+      expect(data(observation.inspect({ ...status, receiptMode: 'diagnostic' }))).not.toHaveProperty('frames');
+      expect(data(await observation.inspectAuthorized({ ...status, receiptMode: 'brief' }))).toMatchObject({
+        status: 'completed', frames: [{ shotTimeMs: 42, available: true }],
+      });
+
       expect(await observation.readSavedStill(jobId)).toMatch(/^data:image\/png;base64,/u);
 
       allowed = false;
       expect(await observation.inspectAuthorized(status)).toEqual({
+        ok: false, code: 'REVISION_CONFLICT', message: '表演认可或保存来源已变化，请重新查找。',
+      });
+      expect(await observation.inspectAuthorized({ ...status, receiptMode: 'diagnostic' })).toEqual({
         ok: false, code: 'REVISION_CONFLICT', message: '表演认可或保存来源已变化，请重新查找。',
       });
       expect(await observation.readSavedStill(jobId)).toBeUndefined();
@@ -512,6 +564,10 @@ describe('formal desktop frame observation', () => {
     } });
     const geometry = reply.geometry as { reach: { observations: { protrusionPx: number }[] } };
     for (const row of geometry.reach.observations) expect(row.protrusionPx).toBeCloseTo(10, 5);
+    expect(data(observation.inspect({ name: 'job.status', jobId, receiptMode: 'diagnostic' }))).toMatchObject({
+      status: 'completed', delivery: 'geometry', reach: { visibility: 'unknown-not-measured', completeConsecutiveFrames: true,
+        coverage: { requestedSamples: 3, measuredSamples: 3 } }, evidenceChecks: { geometry: 'formal-evaluation', picture: 'not-reported' },
+    });
     expect(render).not.toHaveBeenCalled();
   });
 
