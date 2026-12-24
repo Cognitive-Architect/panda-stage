@@ -1,6 +1,7 @@
 import { readRehearsalPerformanceReview } from './desktop-automation-performance-review';
 import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
+import { batchObservationStatusView } from './desktop-automation-observation-receipts';
 import { assertEditorialReviewRange, editorialContinuityEvidence, editorialReviewPosition, editorialTechniqueSamples, inspectEditorialRangeSupport, isolateEditorialOccurrenceShot, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
@@ -65,6 +66,8 @@ const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], mes
 /** Project the already-authorized ordinary observation receipt. Neither
  * abbreviated nor diagnostic view reads the Job's protected state directly. */
 function observationStatusView(data: Record<string, unknown>, mode?: ReceiptMode) {
+  if (data.kind === 'silhouette-observation' || data.kind === 'rehearsal-observation')
+    return batchObservationStatusView(data, mode);
   const records = (value: unknown): Record<string, unknown>[] | undefined => Array.isArray(value)
     ? value.filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === 'object' && !Array.isArray(row)) : undefined;
   const record = (value: unknown) => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -914,7 +917,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
     return verifiedFrameReader(playback.owner)(playback.path);
   };
-  const verifiedPrefix = (batch: Batch, retained: ReadonlyMap<string, ReturnType<typeof retainedContinuousFrames>>) => {
+  const verifiedPrefix = (batch: Batch, retained: ReadonlyMap<string, ReturnType<typeof retainedContinuousFrames>>, materialize = true) => {
     const prefix = batch.prefixPlayback;
     if (!prefix || batch.cancelling || invalidateFlatReuse(batch) ||
         batch.assessment.some(row => prefix.frames.some(frame => !retained.get(row.id)?.has(frame)))) return;
@@ -928,11 +931,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     // The first retained frame owns the directory. A different page may
     // still be usable even when the original HTML is no longer there.
     if (lost.size < prefix.soundtracks.length && owned && verify(prefix.candidates[0]?.frames[0]?.path ?? null)) {
-      // Status and open are synchronous. Create one small immutable page only
-      // on a new partial loss, then reuse it without touching the WAVs.
+      // Standard status and open can create one immutable page on a new
+      // partial loss. Alternate receipt views use retained variants or the
+      // existing silent page instead, without writing another file.
       const mask = prefix.candidates.map(row => row.audioPath && lost.has(row.audioPath) ? '1' : '0').join('');
       let page = verify(prefix.variants.get(mask) ?? null);
-      if (!page) {
+      if (!page && materialize) {
         const candidates = prefix.candidates.map((row, index) => mask[index] === '1'
           ? { ...row, audioPath: undefined, audioError: '开头同期声失效，当前为静音预览。' } : row);
         const file = path.join(owned.directory, 'continuous-comparison-' + randomUUID() + '.html');
@@ -1031,11 +1035,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         visibilityBasis: 'unknown', distanceScope: 'in-frame-pixel-centers-only' }),
       ...(probe.includeProtrusion ? { protrusionBasis: 'native-pixel-centers', peakAmongMeasuredSamples: peak } : {}) };
   };
-  const describeBatch = (batch: Batch, gui = false) => {
+  const describeBatch = (batch: Batch, gui = false, materializePrefix = true) => {
     const retained = new Map(batch.continuousRows && batch.assessment.map(row =>
       [row.id, retainedContinuousFrames(batch, row.id)] as const));
     const pictureRows = retainedAuditPicture(batch, retained);
-    const prefix = verifiedPrefix(batch, retained);
+    const prefix = verifiedPrefix(batch, retained, materializePrefix);
     const playback = verifiedPlayback(batch, retained);
     const progress = batch.progress && (({ admittedAt: _, ...evidence }) => {
       void _;
@@ -1186,11 +1190,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ...(reviewGroups?.length && { reviewGroups }) };
   };
 
-  const describeConsumer = (batch: Batch, id: string, gui = false) => consumers.get(id)?.cancelled
+  const describeConsumer = (batch: Batch, id: string, gui = false, materializePrefix = true) => consumers.get(id)?.cancelled
     ? { jobId: id, kind: 'rehearsal-observation', status: 'cancelled', revision: batch.revision,
       mode: batch.mode, playbackAvailable: false, completedCandidates: 0, candidates: [],
       temporary: true, retentionMs }
-    : { ...describeBatch(batch, gui), jobId: id };
+    : { ...describeBatch(batch, gui, materializePrefix), jobId: id };
 
   const liveConsumers = (batch: Batch) => batch.consumers
     ? [...batch.consumers].filter(id => !consumers.get(id)?.cancelled).length : 1;
@@ -3091,8 +3095,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   function inspect(cmd: JobCommand): DesktopAutomationResult {
     const batch = consumers.get(cmd.jobId)?.batch ?? batches.get(cmd.jobId);
     if (batch) {
-      const describeResult = () => batch.silhouette ? describeSilhouette(batch, batch.silhouette) : describeConsumer(batch, cmd.jobId);
-      if (cmd.name === 'job.status') return ok(describeResult());
+      const describeResult = (materializePrefix = true) => batch.silhouette ? describeSilhouette(batch, batch.silhouette)
+        : describeConsumer(batch, cmd.jobId, false, materializePrefix);
+      if (cmd.name === 'job.status') return ok(observationStatusView(describeResult(!cmd.receiptMode || cmd.receiptMode === 'standard'), cmd.receiptMode));
       const accepted = cancelConsumer(batch, cmd.jobId);
       return ok({ ...describeResult(), accepted });
     }
@@ -3568,7 +3573,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           current = current && sameSnapshot(getSnapshot(batch.scope.root), snapshot) && batches.get(cmd.jobId) === batch;
         }
         if (batches.get(cmd.jobId) !== batch) return fail('NOT_FOUND', 'The silhouette observation is no longer retained.');
-        return ok(describeSilhouette(batch, batch.silhouette, current ? 'verified-current' : 'unverified-current'));
+        return ok(observationStatusView(
+          describeSilhouette(batch, batch.silhouette, current ? 'verified-current' : 'unverified-current'), cmd.receiptMode));
       }
       const job = jobs.get(cmd.jobId);
       if (cmd.name !== 'job.status' || !job?.authorization || job.status !== 'completed') return inspect(cmd);

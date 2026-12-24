@@ -107,6 +107,13 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     });
     expect(observations.has(unsupported.jobId)).toBe(true);
     expect(observations.inspect({ name: 'job.status', jobId: unsupported.jobId })).toEqual(receipt);
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: unsupported.jobId, receiptMode: 'diagnostic' }))
+      .toMatchObject({ ok: true, data: { receiptMode: 'diagnostic', status: 'unknown', measuredSamples: 0,
+        coverage: { requestedSamples: 2, unknownTimesMs: [0, 42], measuredIntervals: [] },
+        frameSamples: [{ shotTimeMs: 0, status: 'unknown' }, { shotTimeMs: 42, status: 'unknown' }],
+        evidenceSummary: { silhouetteSamples: 2, measuredSamples: 0, unknownSamples: 2 },
+        reasonRecorded: true, nextAction: { name: 'job.status', jobId: unsupported.jobId, receiptMode: 'standard' },
+      } });
     expect(observations.request(unsupported, root)).toEqual(receipt);
     expect(observations.request({ ...unsupported, samples: { kind: 'times', timesMs: [42] } }, root))
       .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
@@ -218,6 +225,7 @@ it('retains a native F114–128 Part window, exposes lost F120 and measures a fr
         layers: [{ ...actor, source: { kind: 'character', characterId: IDS.character } }], timelineEvents: [], dialogues: [], audioClips: [] }] });
     const snapshot = { project, revision: 2, dirty: false, openInstanceId: 1 };
     let loaded: ExportLoadFormalRequest | undefined;
+    let captureCount = 0;
     const renderer: FrameRenderer = {
       loadProbe: async () => { throw new Error('Must use formal capture.'); },
       loadFormal: async request => {
@@ -225,6 +233,7 @@ it('retains a native F114–128 Part window, exposes lost F120 and measures a fr
         return { jobId: request.jobId, acknowledged: true };
       },
       renderFrame: async request => {
+        captureCount++;
         // Controlled raster adapter: inspect actual private Part projection;
         // Windows native mesh rendering and original-material UAT are separate.
         const captured = loaded!.project;
@@ -264,6 +273,28 @@ it('retains a native F114–128 Part window, exposes lost F120 and measures a fr
       frameSamples: expect.arrayContaining([expect.objectContaining({ shotTimeMs: 5000, status: 'measured', protrusionPx: 2,
         visibleAlphaFraction: null })]),
     } });
+    const nativeCount = captureCount;
+    const nativeStatus = { name: 'job.status' as const, jobId: window.jobId };
+    const standard = await observations.inspectAuthorized(nativeStatus);
+    expect(await observations.inspectAuthorized({ ...nativeStatus, receiptMode: 'standard' })).toEqual(standard);
+    const brief = await observations.inspectAuthorized({ ...nativeStatus, receiptMode: 'brief' });
+    expect(brief).toMatchObject({ ok: true, data: { receiptMode: 'brief', status: 'completed', measuredSamples: 15,
+      mediaFreshness: 'verified-current', visibilityBasis: 'unknown', contourGrid: 'in-stage-only',
+      frameSamples: expect.arrayContaining([expect.objectContaining({
+        shotTimeMs: 5000, status: 'measured', protrusionPx: 2, visibleAlphaFraction: null,
+      })]), coverage: { requestedSamples: 15, unknownTimesMs: [] }, nextAction: { ...nativeStatus, receiptMode: 'standard' },
+    } });
+    const diagnostic = await observations.inspectAuthorized({ ...nativeStatus, receiptMode: 'diagnostic' });
+    expect(diagnostic).toMatchObject({ ok: true, data: { receiptMode: 'diagnostic', measuredSamples: 15,
+      evidenceSummary: { silhouetteSamples: 15, measuredSamples: 15, unknownSamples: 0 },
+      evidenceChecks: { silhouette: 'verified-current', ownerQuality: 'not-certified' },
+    } });
+    // Synchronous callers never acquire fresh-source proof through a mode.
+    expect(observations.inspect({ ...nativeStatus, receiptMode: 'diagnostic' })).toMatchObject({
+      ok: true, data: { mediaFreshness: 'frozen-only', evidenceChecks: { silhouette: 'frozen-only' } },
+    });
+    expect(captureCount).toBe(nativeCount);
+    expect(JSON.stringify(diagnostic)).not.toContain('panda-observe-');
     const capturedWindow = (await readdir(temp)).find(name => name.startsWith('panda-observe-'))!;
     await unlink(path.join(temp, capturedWindow, 'frames', 'frame_000006.png'));
     expect(observations.inspect({ name: 'job.status', jobId: window.jobId })).toMatchObject({ ok: true, data: {
@@ -271,6 +302,12 @@ it('retains a native F114–128 Part window, exposes lost F120 and measures a fr
       coverage: { requestedSamples: 15, unknownTimesMs: [5000],
         measuredIntervals: [{ startMs: 4750, endMs: 4958, samples: 6 }, { startMs: 5042, endMs: 5333, samples: 8 }] },
     } });
+    expect(await observations.inspectAuthorized({ ...nativeStatus, receiptMode: 'diagnostic' })).toMatchObject({ ok: true, data: {
+      status: 'partial', measuredSamples: 14, mediaFreshness: 'verified-current',
+      coverage: { unknownTimesMs: [5000] }, frameSamples: expect.arrayContaining([{ shotTimeMs: 5000, status: 'unknown' }]),
+      evidenceSummary: { silhouetteSamples: 15, measuredSamples: 14, unknownSamples: 1 },
+    } });
+    expect(captureCount).toBe(nativeCount);
     const refill = { ...window, jobId: randomUUID() };
     expect(observations.request(refill, root)).toMatchObject({ ok: true, data: { status: 'running' } });
     await observations.whenSettled(refill.jobId);
@@ -283,6 +320,10 @@ it('retains a native F114–128 Part window, exposes lost F120 and measures a fr
       status: 'unknown', measuredSamples: 0, mediaFreshness: 'unverified-current',
       coverage: { requestedSamples: 15, unknownTimesMs: expect.arrayContaining([5000]) },
     } });
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: refill.jobId, receiptMode: 'brief' }))
+      .toMatchObject({ ok: true, data: { receiptMode: 'brief', status: 'unknown', measuredSamples: 0,
+        mediaFreshness: 'unverified-current', peakAmongMeasuredSamples: null, coverage: { requestedSamples: 15,
+          unknownTimesMs: expect.arrayContaining([5000]) } } });
     observations.cancelActiveCapture();
   } finally {
     await rm(temp, { recursive: true, force: true });

@@ -217,6 +217,19 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(completed).toMatchObject({ status: 'completed', jobId, setId: started.setId, shotId: IDS.shot, revision, completedCandidates: 5, reusedFrozenImageReads: 4,
       candidates: candidateVersions.map((row: { id: string; version: number }) => ({ ...row, retainedFrameCount: 12 })) });
     expect(loads).toHaveLength(5);
+    const drawsBeforeReceipt = renderedTimes.length;
+    const batchStatus = { name: 'job.status' as const, jobId };
+    const batchBrief = observation.inspect({ ...batchStatus, receiptMode: 'brief' });
+    expect(batchBrief).toMatchObject({ ok: true, data: {
+      receiptMode: 'brief', jobId, status: 'completed', completedCandidates: 5,
+      candidates: candidateVersions.map((row: { id: string; version: number }) => ({ ...row, status: 'completed', retainedFrameCount: 12,
+        frames: Array.from({ length: 12 }, (_, i) => ({ shotTimeMs: frameTimeMs(i, project.fps), available: true })) })),
+      nextAction: { ...batchStatus, receiptMode: 'standard' },
+    } });
+    expect(await observation.inspectAuthorized({ ...batchStatus, receiptMode: 'brief' })).toEqual(batchBrief);
+    expect(JSON.stringify(batchBrief)).not.toContain('"path"');
+    expect((await run('job.status', { jobId, receiptMode: 'standard' })).data).toEqual(completed);
+    expect(renderedTimes).toHaveLength(drawsBeforeReceipt);
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     const reds: number[] = [];
@@ -233,6 +246,14 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     await observation.whenSettled(retryId);
     expect((await run('job.status', { jobId: retryId })).data).toMatchObject({ status: 'failed', completedCandidates: 0, reusedFrozenImageReads: 0,
       candidates: [{ anomalies: [{ code: 'missing-asset' }] }] });
+    const failedDiagnostic = (await run('job.status', { jobId: retryId, receiptMode: 'diagnostic' })).data;
+    expect(failedDiagnostic).toMatchObject({ receiptMode: 'diagnostic', jobId: retryId, status: 'failed', completedCandidates: 0,
+      evidenceChecks: { failureDetails: 'recorded-in-standard', ownerQuality: 'not-certified' },
+      candidates: [{ anomalies: [{ code: 'missing-asset', severity: 'warning' }] }] });
+    expect(failedDiagnostic.candidates[0]).not.toHaveProperty('issues');
+    expect(failedDiagnostic.candidates[0].anomalies[0]).not.toHaveProperty('message');
+    expect(failedDiagnostic.candidates[0].anomalies[0]).not.toHaveProperty('location');
+    expect(failedDiagnostic.candidates[0]).not.toHaveProperty('error');
     expect(loads).toHaveLength(5);
     await writeFile(assetFile, png);
     const beats = { ...action, jobId: randomUUID(), samples: undefined, includeContactSheet: true, includeTrajectory: true,
@@ -627,6 +648,13 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
           const first = path.resolve(path.dirname(file), decodeURIComponent(audioSources[0]![1]!));
           firstPrefixAudioDuration = (await sound.probeAudioFile(first)).durationSeconds;
           await unlink(path.resolve(path.dirname(file), decodeURIComponent(audioSources.at(-1)![1]!)));
+          // Compact receipt queries must not materialize a new HTML fallback.
+          // Only the explicit open or original standard path may do so.
+          const directoryBefore = await readdir(path.dirname(file));
+          const compactPrefix = observation.inspect({ name: 'job.status', jobId: prioritized.jobId, receiptMode: 'diagnostic' });
+          expect(compactPrefix).toMatchObject({ ok: true, data: { receiptMode: 'diagnostic', status: 'running',
+            prefixAudioUnavailable: true, prefixPlaybackFrames: Array.from({ length: 12 }, (_, i) => 20 + i) } });
+          expect(await readdir(path.dirname(file))).toEqual(directoryBefore);
           openedPartialPrefix = observation.controls(prioritized.jobId, root, session, revision, 'open');
           if (!openedPartialPrefix.ok) throw new Error('Expected a partial player.');
           await unlink(openedPartialPrefix.data.playbackPath as string);
@@ -1212,11 +1240,42 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
     expect(busy.aborted).toBe(false);
     unblock();
     await observation.whenSettled(secondId);
-    expect((await run('job.status', { jobId: secondId })).data).toMatchObject({
-      jobId: secondId, status: 'completed', completedCandidates: 2, priorityFramesReady: true,
+    const standard = (await run('job.status', { jobId: secondId })).data;
+    expect(standard).toMatchObject({ jobId: secondId, status: 'completed', completedCandidates: 2, priorityFramesReady: true });
+    const captureCount = captures.length;
+    const status = { name: 'job.status' as const, jobId: secondId };
+    expect((await run('job.status', { jobId: secondId, receiptMode: 'standard' })).data).toEqual(standard);
+    const diagnostic = (await run('job.status', { jobId: secondId, receiptMode: 'diagnostic' })).data;
+    expect(diagnostic).toMatchObject({ jobId: secondId, status: 'completed', mode: 'continuous', receiptMode: 'diagnostic',
+      completedCandidates: 2, priorityFramesReady: true, playbackAvailable: true,
+      candidates: candidateIds.map((id: string) => ({ id, status: 'completed', completedFrames: 2, totalFrames: 2, missing: [],
+        frames: [10, 11].map(frameIndex => ({ frameIndex, shotTimeMs: frameTimeMs(frameIndex, project.fps),
+          width: 2, height: 2, available: true })) })),
+      evidenceSummary: { candidateCount: 2, frameReceipts: 4, readableFrames: 4 },
+      evidenceChecks: { picture: 'verified-readable', ownerQuality: 'not-certified' },
+      nextAction: { ...status, receiptMode: 'standard' },
     });
+    expect(observation.inspect({ ...status, receiptMode: 'diagnostic' })).toEqual({ ok: true, data: diagnostic });
+    const brief = (await run('job.status', { jobId: secondId, receiptMode: 'brief' })).data;
+    const { evidenceSummary: _summary, evidenceChecks: _checks, ...compact } = diagnostic;
+    void _summary; void _checks;
+    expect(brief).toEqual({ ...compact, receiptMode: 'brief' });
+    expect(brief).not.toHaveProperty('evidenceChecks');
+    for (const view of [brief, diagnostic]) {
+      expect(view).not.toHaveProperty('playbackPath');
+      expect(view.candidates[0].frames[0]).not.toHaveProperty('path');
+      expect(JSON.stringify(view)).not.toContain('panda-observe-');
+    }
+    const detailed = (await run('job.status', { jobId: secondId, receiptMode: 'detailed' })).data;
+    expect(detailed).toMatchObject({ ...standard, receiptMode: 'detailed', evidenceSummary: diagnostic.evidenceSummary,
+      nextAction: { ...status, receiptMode: 'standard' } });
+    expect(captures).toHaveLength(captureCount);
     expect(captures).toEqual([10, 10, 11, 11].map(frame => frameTimeMs(frame, project.fps)));
     expect((await run('job.status', { jobId: firstId })).data).toMatchObject({ jobId: firstId, status: 'cancelled', candidates: [] });
+    expect((await run('job.status', { jobId: firstId, receiptMode: 'diagnostic' })).data).toMatchObject({
+      jobId: firstId, status: 'cancelled', candidates: [], evidenceSummary: { candidateCount: 0, readableFrames: null },
+      evidenceChecks: { picture: 'not-reported' },
+    });
     const read = { session, expectedRevision: revision, shotId: IDS.shot, jobId: secondId, candidateId: candidateIds[0], frameIndex: 10 };
     expect((await run('rehearsal.frame.read', read)).data).toMatchObject({ jobId: secondId, chunkBase64: Buffer.from(png).toString('base64') });
     await expect(run('rehearsal.frame.read', { ...read, jobId: firstId })).rejects.toThrow(/不包含/);
