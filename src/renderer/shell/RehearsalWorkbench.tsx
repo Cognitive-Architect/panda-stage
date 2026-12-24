@@ -25,6 +25,7 @@ import { FootContactRehearsalControls } from './FootContactRehearsalControls';
 import { ActorStanceRehearsalControls } from './ActorStanceRehearsalControls';
 import { type ComponentProps, type Dispatch, type SetStateAction, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
+import { SilhouetteObservationControls } from './SilhouetteObservationControls';
 import { RehearsalObservationControls, type ContactJump, type ObservedContactTarget } from './RehearsalObservationControls';
 import { DirectorSelectionHistory } from './DirectorSelectionHistory';
 import type { DirectorReceiptChecks } from './directorReceiptChecks';
@@ -93,20 +94,29 @@ function pickLabel(path: RehearsalSelector[]) {
 }
 type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-draft' }>['expectedSource']>; label: string; shotIds: string[]; retainedForConfirmation: boolean; pinnedImageCount: number; pinnedAudioCount?: number; pinnedVideoCount?: number;
   liveComicCue?: boolean; comicChoiceHistory?: RehearsalDraft['comicChoiceHistory']; comicChoiceConfirmed?: RehearsalDraft['comicChoiceConfirmed']; comicChoiceMissingImagesAtRetention?: string[] };
+type SequenceRow = { setId: string; receiptId: string; label: string; goal: string; shotIds: string[];
+  completed: number; total: number; paused?: true; reusablePrefix: number; reusableSteps?: number; continuable: boolean;
+  requiresNewPlan?: true; conflictStep?: number; failure?: { step: number; operation: string; message: string } };
+type SequenceProgress = { setId: string; revision: number; status: string; completed: number; total: number;
+  candidate?: Candidate; failure?: { step: number; message: string }; readOnly?: true };
+export type SequenceRun = { planId: string; revision: number; session: Command['session']; shotIds: string[]; progress?: SequenceProgress };
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
-export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview, onEditorialPreview, stanceDrafts = [], setStanceDrafts }: {
+export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview, onEditorialPreview, stanceDrafts = [], setStanceDrafts, sequenceRun, setSequenceRun }: {
   projectId: string; shot: Shot; characters: Project["characters"]; assets: Project["assets"]; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks; deliveryDraftId?: string;
   impactEntry?: ImpactReworkEntry; onImpactPreview?: (project: Project, shotId: string) => boolean;
   onEditorialPreview?: (project: Project, shotId: string, timeMs: number) => boolean;
   stanceDrafts?: ActorStanceDraft[]; setStanceDrafts?: Dispatch<SetStateAction<ActorStanceDraft[]>>;
+  sequenceRun?: SequenceRun; setSequenceRun?: Dispatch<SetStateAction<SequenceRun | undefined>>;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const discardOpener = useRef<HTMLButtonElement | null>(null);
   const { requestConfirm, confirmDialog } = useConfirmDialog();
   const [session, setSession] = useState<Command['session']>();
   const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [sequenceList, setSequenceList] = useState<{ revision: number; session: Command['session']; visibilityEpoch: number;
+    rows: SequenceRow[]; unreadable: number }>();
   const [offset, setOffset] = useState(0);
   const [total, setTotal] = useState(0);
   const [unreadable, setUnreadable] = useState(0);
@@ -143,6 +153,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   const [partialCandidateId, setPartialCandidateId] = useState<string>();
   const [reviewAppearance, setReviewAppearance] = useState<{ candidateId: string; version: number; revision: number; instanceId: number; sequenceId: string; occurrenceId: string; shotId: string }>();
   const currentScope = useRef({ revision, session, visible, visibilityEpoch: 0 });
+  useLayoutEffect(() => () => { currentScope.current = { ...currentScope.current, visible: false }; }, []);
   useLayoutEffect(() => {
     const previous = currentScope.current;
     currentScope.current = { revision, session, visible,
@@ -466,6 +477,91 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     });
   }
 
+  function sequenceScope() {
+    const scope = currentScope.current;
+    const snapshot = editorProjectStore.getSnapshot();
+    if (!scope.visible || !scope.session || snapshot?.project.id !== scope.session.projectId ||
+        snapshot.revision !== scope.revision || editorProjectStore.getProjectInstanceId() !== scope.session.instanceId ||
+        shotStore.getCurrentShotId() !== shot.id) throw Error('工程或镜头已变化，请重新查询留存整段排练。');
+    return { revision: scope.revision, session: scope.session, visibilityEpoch: scope.visibilityEpoch };
+  }
+
+  function sameSequenceScope(scope: ReturnType<typeof sequenceScope>) {
+    const current = sequenceScope();
+    return current.revision === scope.revision && current.session === scope.session &&
+      current.visibilityEpoch === scope.visibilityEpoch;
+  }
+
+  const listCurrent = sequenceList?.revision === revision && sequenceList.session === session &&
+    sequenceList.visibilityEpoch === currentScope.current.visibilityEpoch ? sequenceList : undefined;
+  const runCurrent = sequenceRun && session && sequenceRun.session.sessionId === session.sessionId &&
+    sequenceRun.session.projectId === session.projectId && sequenceRun.session.instanceId === session.instanceId ? sequenceRun : undefined;
+
+  const listRetainedSequences = () => handle(async run => {
+    const scope = sequenceScope();
+    const data = await run({ kind: 'sequence-list', expectedRevision: scope.revision });
+    if (!sameSequenceScope(scope) || data.status !== 'sequence-list' || data.revision !== scope.revision || !Array.isArray(data.rows))
+      throw Error('留存整段排练查询已过期。');
+    setSequenceList({ ...scope, rows: data.rows as SequenceRow[], unreadable: Number(data.unreadable ?? 0) });
+  });
+
+  const openSequenceProgress = (progress: Record<string, unknown>, admitted: NonNullable<typeof sequenceRun>, scope: ReturnType<typeof sequenceScope>) => {
+    if (!sameSequenceScope(scope) || progress.setId !== admitted.planId || progress.revision !== admitted.revision)
+      throw Error('续排回执不属于当前计划或正式版本；未打开候选。');
+    setSequenceRun?.(current => current?.planId === admitted.planId ? { ...admitted, progress: progress as SequenceProgress } : current);
+  };
+
+  const continueSequence = (row: SequenceRow) => handle(async () => {
+    const scope = sequenceScope();
+    if (!listCurrent || !sameSequenceScope(listCurrent) || !row.shotIds.includes(shot.id) ||
+        row.requiresNewPlan || row.conflictStep || row.continuable !== true || runCurrent || !setSequenceRun)
+      throw Error('该回执不可直接续排；请重新核对留存。');
+    const admitted = { planId: crypto.randomUUID(), revision: scope.revision, session: scope.session, shotIds: row.shotIds };
+    // Preserve the original ID even if transport fails after admission.
+    // A later status query never silently repeats the previous operation.
+    setSequenceRun(admitted);
+    const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: scope.session,
+      action: { kind: 'sequence-continue', setId: row.setId, expectedReceiptId: row.receiptId,
+        planId: admitted.planId, expectedRevision: scope.revision } });
+    if (!result.ok) {
+      // Only an explicit known rejection can release the local admission ID.
+      // UNAVAILABLE/COMMAND_FAILED may be an incomplete transport receipt.
+      if (!result.outcomeUnknown && result.sequenceAdmission?.status === 'not-admitted' &&
+          result.sequenceAdmission.planId === admitted.planId)
+        setSequenceRun(current => current?.planId === admitted.planId ? undefined : current);
+      throw Error(result.message);
+    }
+    const data = result.data;
+    if (data.status === 'sequence-suffix-conflict' || data.status === 'sequence-prefix-conflict' ||
+        data.status === 'sequence-prefix-dependency-changed') {
+      setSequenceRun(current => current?.planId === admitted.planId ? undefined : current);
+      throw Error('续排遇到原生键或依赖冲突，未改正式工程；请明确重排。');
+    }
+    openSequenceProgress(data, admitted, scope);
+  });
+
+  const checkSequence = () => handle(async run => {
+    const scope = sequenceScope();
+    if (!runCurrent) throw Error('续排编号已不属于当前正式版本。');
+    const data = await run({ kind: 'sequence-status', setId: runCurrent.planId });
+    openSequenceProgress(data, runCurrent, scope);
+  });
+
+  const loadSequenceCandidate = () => handle(async run => {
+    const scope = sequenceScope();
+    if (!runCurrent || runCurrent.revision !== scope.revision || !runCurrent.shotIds.includes(shot.id))
+      throw Error('续排候选不属于当前镜头或正式版本。');
+    const data = await run({ kind: 'sequence-status', setId: runCurrent.planId });
+    openSequenceProgress(data, runCurrent, scope);
+    const candidate = data.candidate as Candidate | undefined;
+    if (data.status !== 'ready' || !candidate?.id) throw Error('整段排练尚无完整候选。');
+    showCandidates(runCurrent.planId, [candidate]);
+    if (data.readOnly === true) {
+      setRepairReadOnly(true);
+      setNotice('已验证前缀续排只能比较与观察，不能采纳；请从当前工程明确重排后采用。');
+    }
+  });
+
   const resumeDraft = (draftId: string) => handle(async run => {
     const data = await run({ kind: 'resume', draftId, expectedRevision: revision });
     if (data.status !== 'resumed') { setNotice('该版本已在当前工程。'); return; }
@@ -673,7 +769,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
         if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
       }} />}
-    <DirectorIntentControls key={revision} shot={shot} characters={characters} assets={assets}
+    <DirectorIntentControls key={revision} project={currentProject?.id === projectId ? currentProject : undefined} shot={shot} characters={characters} assets={assets}
       directorStyles={currentProject?.id === projectId ? currentProject.directorStyles : undefined}
       comparisonScope={session && currentSnapshot?.project.id === projectId && currentSnapshot.revision === revision
         ? { projectRoot: currentSnapshot.projectRoot, projectId, revision, openInstanceId: session.instanceId } : undefined} revision={revision}
@@ -806,7 +902,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       })} />
     <BatchGridControls key={projectId + ':' + shot.id + ':' + (session?.instanceId ?? '') + ':' + (session?.sessionId ?? '')}
       shot={shot} fps={editorProjectStore.getSnapshot()?.project.fps ?? 24} revision={revision}
-      disabled={!session || pending || !visible} dispatch={handle} release={async setId => {
+      disabled={!session || pending || !visible} dispatch={handle} session={session}
+      submitObservation={session ? async action => {
+        const admitted = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action });
+        return admitted.ok ? { ok: true, data: { revision: action.expectedRevision, status: 'running', playbackAvailable: false, candidates: [] } } : admitted;
+      } : undefined} release={async setId => {
         const live = currentScope.current.session;
         if (!session || !live || live.sessionId !== session.sessionId || live.projectId !== session.projectId ||
             live.instanceId !== session.instanceId || editorProjectStore.getProjectInstanceId() !== session.instanceId ||
@@ -931,6 +1031,9 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         </div>
       </section>}
     </section>}
+    {session && currentProject?.id === projectId && <SilhouetteObservationControls
+      key={[session.sessionId, session.instanceId, shot.id, revision].join(':')} project={currentProject} shot={shot}
+      revision={revision} session={session} currentTimeMs={currentTimeMs} blocked={pending || !visible} />}
     {session && observationSetId && observationGroups.length > 0 && frameCount > 0 && <>
       {observationGroups.map(group => <div key={group.setId} hidden={group.setId !== observationSetId}>
       <GroupObservation boneGroups={followBoneGroups} setId={group.setId} shotId={shot.id} revision={revision}
@@ -965,6 +1068,35 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         }} />
       </div>)}
     </>}
+    {setSequenceRun && <section aria-label="整段排练续排"><h3>整段排练续排</h3>
+      <Button variant="secondary" disabled={pending || !session || !visible} onClick={listRetainedSequences}>查询留存整段排练</Button>
+      {listCurrent && <>
+        {!listCurrent.rows.length && <p>暂无留存整段排练。</p>}
+        {listCurrent.rows.map(row => <div className="rehearsal-workbench-row" key={row.setId}>
+          <span>{row.label} · {row.paused ? '已暂停' : '失败留存'} · {row.completed}/{row.total} 步</span>
+          <span>可复用 {row.reusableSteps ?? row.reusablePrefix} 步</span>
+          {!row.paused && row.failure && <span>{row.failure.step} 步：{row.failure.message}</span>}
+          {(row.requiresNewPlan || row.conflictStep) && <span>须明确重排，不可直接续排。</span>}
+          <Button variant="secondary" disabled={pending || !!runCurrent || !row.shotIds.includes(shot.id) ||
+            Boolean(row.requiresNewPlan || row.conflictStep || row.continuable !== true)}
+            onClick={() => continueSequence(row)}>继续原生排练</Button>
+        </div>)}
+        {listCurrent.unreadable > 0 && <p>{listCurrent.unreadable} 份留存无法读取。</p>}
+      </>}
+      {runCurrent && <div>
+        <p>续排编号：{runCurrent.planId} · {runCurrent.progress ? runCurrent.progress.status + ' · ' +
+          runCurrent.progress.completed + '/' + runCurrent.progress.total + ' 步' : '结果尚待核对，不会自动重试'}</p>
+        <Button variant="secondary" disabled={pending || !visible} onClick={checkSequence}>核对续排进度</Button>
+        {runCurrent.revision !== revision && <p>旧正式版本的续排，仅可核对原计划状态，不打开或采纳候选。</p>}
+        {runCurrent.revision === revision && runCurrent.progress?.status === 'ready' && <Button variant="secondary" disabled={pending || !visible}
+          onClick={loadSequenceCandidate}>查看完整续排候选</Button>}
+        {runCurrent.progress?.status === 'failed' && <p>本次续排失败；查询留存可查看新失败回执。{runCurrent.progress.failure?.message}</p>}
+        {!runCurrent.progress && <Button variant="secondary" disabled={pending}
+          onClick={() => void navigator.clipboard.writeText(runCurrent.planId).then(() => setNotice('已复制原续排编号。'), () => setError('无法复制续排编号。'))}>复制待核对编号</Button>}
+        {runCurrent.progress && ['failed', 'ready', 'paused'].includes(runCurrent.progress.status) &&
+          <Button variant="secondary" disabled={pending} onClick={() => setSequenceRun(current => current?.planId === runCurrent.planId ? undefined : current)}>关闭本次续排记录</Button>}
+      </div>}
+    </section>}
     <section aria-label="已留存候选"><h3>已留存候选</h3>
       {deliveryDraftId && <Button variant="secondary" disabled={pending || !session || !visible}
         onClick={() => resumeDraft(deliveryDraftId)}>找回成片关联的排练</Button>}

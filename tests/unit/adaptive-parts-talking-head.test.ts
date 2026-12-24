@@ -992,3 +992,20 @@ it('freezes only an independently configured mouth during a temporary expression
   const manual = setManualMouthPose(project, IDS.shot, layerId, crypto.randomUUID(), { poseId: openId, startMs: added.startMs, endMs: added.endMs });
   expect(() => rehearseComicPerfCue(manual, IDS.shot, { cue, target })).toThrow(/人工口型/u);
 });
+
+it('refuses re-edit of a generated expression cue when its effective face binding or restored source identity changes', async () => {
+  const { rehearseComicPerfCue } = await import('../../src/domain/services/ComicPerfCueService');
+  const { project: base, characterId, layerId, graphicExprId } = buildPhaseCProject();
+  const cue = { dialogueId: base.shots[0]!.dialogues[0]!.id, token: '师妹', offsetFrames: 5, durationFrames: 4 };
+  const target = { kind: 'expression' as const, layerId, expressionId: graphicExprId, mouth: 'keep' as const };
+  const staged = rehearseComicPerfCue(base, IDS.shot, { cue, target });
+  const begin = staged.shots[0]!.timelineEvents.find(event => event.type === 'expression' && event.comicCue)!;
+  expect(begin).toBeDefined();
+  const revised = { reeditCueId: begin.id, target, cue: { ...cue, offsetFrames: 6 } };
+  expect(rehearseComicPerfCue(staged, IDS.shot, revised)).not.toEqual(staged);
+  const changedBinding = new CharacterService().setAdaptivePartsFaceBinding(staged, characterId, { targetPartId: PART_HEAD });
+  expect(() => rehearseComicPerfCue(changedBinding, IDS.shot, revised)).toThrow(/触发绑定/u);
+  const changedRestAsset = ProjectSchema.parse({ ...staged, assets: staged.assets.map(row => row.id === ASSET_SMILE
+    ? { ...row, sha256: '1'.repeat(64) } : row) });
+  expect(() => rehearseComicPerfCue(changedRestAsset, IDS.shot, revised)).toThrow(/触发绑定/u);
+});

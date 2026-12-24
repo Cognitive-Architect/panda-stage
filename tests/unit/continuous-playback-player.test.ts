@@ -228,7 +228,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
     try {
       expect('__rehearsalPlaybackMetrics' in globalThis).toBe(false);
       player.loadAllAssignedImages();
-      expect(player.readMetricsText()).toContain('自打开页：首画面 100 ms · 首声 — · 尾段备齐 — · 重播 — · 已备 12/12 帧');
+      expect(player.readMetricsText()).toContain('自打开页：首画布 100 ms · 首声轨起播 — · 尾段备齐 — · 重播 — · 已备 12/12 帧');
 
       const play = document.getElementById('play') as HTMLButtonElement;
       document.getElementById('play-opening')!.click();
@@ -237,7 +237,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       await waitMicrotasks(() => (player.audio.play as ReturnType<typeof vi.fn>).mock.calls.length > 0);
       player.audio.resolvePlay();
       await Promise.resolve();
-      expect(player.readMetricsText()).toContain('首声 100 ms');
+      expect(player.readMetricsText()).toContain('首声轨起播 100 ms');
 
       // Deliver tail frames 12..14 with full.wav.
       player.deliverTail({
@@ -305,7 +305,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       await waitMicrotasks(() => (player.audio.play as ReturnType<typeof vi.fn>).mock.calls.length > 0);
       player.audio.resolvePlay();
       await Promise.resolve();
-      expect(player.readMetricsText()).toContain('首声 100 ms');
+      expect(player.readMetricsText()).toContain('首声轨起播 100 ms');
 
       // 2) Switch candidate A -> B while A's play is pending.
       play.click(); // pause
@@ -389,7 +389,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       player.stepRaf(31);
       expect(play.textContent).toBe('播放');
       expect(player.audio.play).toHaveBeenCalledTimes(1);
-      expect(player.readMetricsText()).toContain('实显 120 帧 · 跳 0 帧 · 停顿 0 次');
+      expect(player.readMetricsText()).toContain('画布绘制 120 帧 · 跳 0 帧 · 停顿 0 次');
     } finally {
       player.cleanup();
     }
@@ -412,7 +412,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       await flushMicrotasks();
       player.audio.resolvePlay();
       await Promise.resolve();
-      expect(player.readMetricsText()).toContain('首声 1400 ms · 尾段备齐 0 ms · 重播 —');
+      expect(player.readMetricsText()).toContain('首声轨起播 1400 ms · 尾段备齐 0 ms · 重播 —');
       player.audio.dispatchEvent(new Event('waiting'));
       player.stepRaf(1000);
       player.audio.dispatchEvent(new Event('playing'));
@@ -502,7 +502,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       five.stepRaf(2 * 1000 / 24 + 2); // jump F0 -> F2 (skip F1)
       five.loadAllAssignedImages();
       five.stepRaf(3 * 1000 / 24 + 2); // jump F2 -> end (skip F3, draw F4)
-      expect(five.readMetricsText()).toContain('实显 3 帧 · 跳 2 帧');
+      expect(five.readMetricsText()).toContain('画布绘制 3 帧 · 跳 2 帧');
       // Replay smoothly across all 5 frames -> pass 1 remains reported as previous run!
       play.click();
       five.loadAllAssignedImages();
@@ -515,8 +515,8 @@ describe('comparisonHtml playback continuity and isolation', () => {
       five.stepRaf(1000 / 24 + 1);
       five.loadAllAssignedImages();
       const text = five.readMetricsText();
-      expect(text).toContain('实显 5 帧 · 跳 0 帧');
-      expect(text).toContain('上轮 实显 3 帧 · 跳 2 帧');
+      expect(text).toContain('画布绘制 5 帧 · 跳 0 帧');
+      expect(text).toContain('上轮 画布绘制 3 帧 · 跳 2 帧');
     } finally {
       five.cleanup();
     }
@@ -547,7 +547,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       await flushMicrotasks();
       failReplay.audio.resolvePlay();
       await Promise.resolve();
-      expect(failReplay.readMetricsText()).toContain('上轮 实显 2 帧 · 跳 0 帧');
+      expect(failReplay.readMetricsText()).toContain('上轮 画布绘制 2 帧 · 跳 0 帧');
     } finally {
       failReplay.cleanup();
     }
@@ -586,10 +586,10 @@ describe('comparisonHtml playback continuity and isolation', () => {
       looped.stepRaf(1000 / 24 + 2); // F1
       looped.stepRaf(1000 / 24 + 2); // wraps to F0 (new pass!)
       const wrapped = looped.readMetricsText();
-      expect(wrapped).toContain('实显 1 帧 · 跳 0 帧');
-      expect(wrapped).toContain('上轮 实显 2 帧 · 跳 0 帧');
+      expect(wrapped).toContain('画布绘制 1 帧 · 跳 0 帧');
+      expect(wrapped).toContain('上轮 画布绘制 2 帧 · 跳 0 帧');
       looped.stepRaf(85);
-      expect(looped.readMetricsText()).toContain('实显 1 帧 · 跳 0 帧 · 上轮 实显 1 帧 · 跳 1 帧');
+      expect(looped.readMetricsText()).toContain('画布绘制 1 帧 · 跳 0 帧 · 上轮 画布绘制 1 帧 · 跳 1 帧');
     } finally {
       looped.cleanup();
     }
@@ -632,11 +632,11 @@ describe('comparisonHtml playback continuity and isolation', () => {
       // Lane A: F0, F1, F4, F5 displayed (4); F3 undecoded (1); F2 skipped (1) => 6/6.
       // Lane B: F0, F4, F5 displayed (3); F1, F3 undecoded (2); F2 skipped (1) => 6/6.
       // Simultaneous both-displayed: F0, F4, F5 => 3.
-      expect(text).toContain('实显 4 帧 · 跳 1 帧');
+      expect(text).toContain('画布绘制 4 帧 · 跳 1 帧');
       expect(text).toContain('未解 1 帧');
-      expect(text).toContain('双版同显 3 帧');
-      expect(text).toContain('原版 已备 2/6 实显 4/未解 1/跳 1');
-      expect(text).toContain('候选 已备 2/6 实显 3/未解 2/跳 1');
+      expect(text).toContain('同帧共同绘制 3 帧');
+      expect(text).toContain('原版 已备 2/6 画布绘制 4/未解 1/跳 1');
+      expect(text).toContain('候选 已备 2/6 画布绘制 3/未解 2/跳 1');
     } finally {
       player.cleanup();
     }
@@ -718,8 +718,8 @@ describe('comparisonHtml playback continuity and isolation', () => {
       // Pass 1: 4 -> 3 -> 2 -> 1 -> 0 (5 displayed / 0 skipped).
       // Pass 2: 4 -> (skip 3) -> 2 -> 1 -> 0 (4 displayed / 1 skipped).
       const text = player.readMetricsText();
-      expect(text).toContain('实显 4 帧 · 跳 1 帧');
-      expect(text).toContain('上轮 实显 5 帧 · 跳 0 帧');
+      expect(text).toContain('画布绘制 4 帧 · 跳 1 帧');
+      expect(text).toContain('上轮 画布绘制 5 帧 · 跳 0 帧');
     } finally {
       player.cleanup();
     }
@@ -761,8 +761,8 @@ describe('comparisonHtml playback continuity and isolation', () => {
       bounce.loadAllAssignedImages();
       const text = bounce.readMetricsText();
       expect(document.getElementById('frame')!.textContent).toBe('F2');
-      expect(text).toContain('实显 1 帧 · 跳 2 帧');
-      expect(text).toContain('上轮 实显 3 帧 · 跳 1 帧');
+      expect(text).toContain('画布绘制 1 帧 · 跳 2 帧');
+      expect(text).toContain('上轮 画布绘制 3 帧 · 跳 1 帧');
     } finally {
       bounce.cleanup();
     }
@@ -797,8 +797,8 @@ describe('comparisonHtml playback continuity and isolation', () => {
       rev.loadAllAssignedImages();
       const text = rev.readMetricsText();
       expect(document.getElementById('frame')!.textContent).toBe('F2');
-      expect(text).toContain('实显 1 帧 · 跳 2 帧');
-      expect(text).toContain('上轮 实显 3 帧 · 跳 2 帧');
+      expect(text).toContain('画布绘制 1 帧 · 跳 2 帧');
+      expect(text).toContain('上轮 画布绘制 3 帧 · 跳 2 帧');
     } finally {
       rev.cleanup();
     }
@@ -831,7 +831,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       player.audio.triggerMetadata();
       player.audio.resolvePlay();
       await Promise.resolve();
-      expect(player.readMetricsText()).toContain('首声 350 ms');
+      expect(player.readMetricsText()).toContain('首声轨起播 350 ms');
       // Advance to F4 (WARM_AHEAD=12 -> window covers F3..F16). r0/r1 recur at F17/F18 (beyond window),
       // so both stay retained while playing, whereas r2 has no future occurrence and is released.
       for (let step = 1; step <= 4; step++) {
@@ -1104,4 +1104,72 @@ describe('comparisonHtml playback continuity and isolation', () => {
       vi.useRealTimers();
     }
   });
+});
+
+it.each(['already-ready', 'buffered-before-drag', 'buffered-before-step'] as const)('separates four-lane current-generation decode, canvas submission and selected audio buffer readiness, preserving final drag (%s)', async scenario => {
+  const frames = (lane: number) => Array.from({ length: 15 }, (_, index) => ({
+    frameIndex: 114 + index, path: '/tmp/out/f' + lane + '-' + index + '.png', region: null,
+  }));
+  const player = mountPlayer(comparisonHtml('/tmp/out', 24, Array.from({ length: 4 }, (_, index) => ({
+    label: '版本' + index, frames: frames(index), audioPath: '/tmp/out/a' + index + '.wav',
+  }))));
+  try {
+    let bufferedEnd = 0;
+    Object.defineProperty(player.audio, 'duration', { get: () => 15 / 24, configurable: true });
+    Object.defineProperty(player.audio, 'buffered', { get: () => ({
+      length: bufferedEnd > 0 ? 1 : 0, start: () => 0, end: () => bufferedEnd,
+    }), configurable: true });
+    player.loadAllAssignedImages();
+    expect(player.readMetricsText()).toContain('首次共同可播 —');
+    expect(player.readMetricsText()).toContain('当前各版画布提交 4/4');
+    const play = document.getElementById('play') as HTMLButtonElement;
+    play.click();
+    player.loadAllAssignedImages();
+    player.audio.triggerMetadata();
+    await waitMicrotasks(() => (player.audio.play as ReturnType<typeof vi.fn>).mock.calls.length === 1, 500);
+    expect(player.audio.play).toHaveBeenCalledTimes(1);
+    player.audio.resolvePlay();
+    await flushMicrotasks();
+    expect(player.readMetricsText()).toContain('明确解码 48/48');
+    expect(player.readMetricsText()).toContain('同期声缓冲未齐');
+    expect(player.readMetricsText()).toContain('首次共同可播 —');
+    player.audio._readyState = 3;
+    bufferedEnd = .2;
+    player.audio.dispatchEvent(new Event('progress'));
+    expect(player.readMetricsText()).toContain('同期声缓冲未齐');
+    expect(player.readMetricsText()).toContain('首次共同可播 —');
+    expect(player.readMetricsText()).toContain('非物理显示或听感证明');
+    bufferedEnd = .5;
+    if (scenario === 'already-ready') {
+      player.audio.dispatchEvent(new Event('progress'));
+      expect(player.readMetricsText()).toContain('共同可播（缓冲 500 ms）');
+      expect(player.readMetricsText()).toContain('首次共同可播 F114');
+    }
+    // Otherwise the buffer arrives immediately before the user's move, with no
+    // progress dispatch or metrics read yet. stop() must not capture obsolete readiness.
+
+    if (scenario === 'buffered-before-step') {
+      (document.getElementById('next') as HTMLButtonElement).click();
+      expect(document.getElementById('frame')?.textContent).toBe('F115');
+      expect(player.readMetricsText()).not.toContain('首次共同可播 F114');
+      return;
+    }
+    const seek = document.getElementById('seek') as HTMLInputElement;
+    seek.value = '5'; seek.dispatchEvent(new Event('input'));
+    seek.value = '9'; seek.dispatchEvent(new Event('input'));
+    expect(player.readMetricsText()).toContain('等待最终拖动');
+    player.audio.dispatchEvent(new Event('progress'));
+    if (scenario === 'buffered-before-drag') expect(player.readMetricsText()).toContain('首次共同可播 —');
+    seek.value = '12'; seek.dispatchEvent(new Event('change'));
+    player.stepRaf(16);
+    expect(document.getElementById('frame')?.textContent).toBe('F126');
+    expect(player.readMetricsText()).not.toContain('客户端 F114');
+    expect(player.readMetricsText()).toContain(scenario === 'already-ready' ? '首次共同可播 F114' : '首次共同可播 —');
+    expect(player.readMetricsText()).not.toContain('共同可播（缓冲 500 ms）');
+    // Seeking releases or reassigns obsolete readers. A fresh event cannot
+    // establish ready status for the old frozen frame.
+    player.audio.dispatchEvent(new Event('progress'));
+    expect(document.getElementById('frame')?.textContent).toBe('F126');
+    if (scenario === 'buffered-before-drag') expect(player.readMetricsText()).not.toContain('首次共同可播 F114');
+  } finally { player.cleanup(); }
 });

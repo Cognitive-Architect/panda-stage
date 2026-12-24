@@ -79,9 +79,9 @@ it.each([1, 2])('observes a later edit without restarting idle work at pending c
   const observer = new ExportService(renderer, fs);
   let requestingTurn!: () => void;
   const turnRequested = new Promise<void>(resolve => { requestingTurn = resolve; });
-  const observation = createDesktopFrameObservationJobs(observer, getSnapshot, dir, () => !background.reservesFrameRenderer(), signal => {
+  const observation = createDesktopFrameObservationJobs(observer, getSnapshot, dir, () => !background.reservesFrameRenderer(), (signal, priority) => {
     requestingTurn();
-    return background.acquireForegroundRenderer(signal);
+    return background.acquireForegroundRenderer(signal, priority);
   });
   const idle = new IdleRenderService(idleRenderer({ getCurrentProjectSnapshot: getSnapshot }, background), () => true, getSnapshot);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -179,6 +179,7 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
     let inFlight = false;
     const loadedIds: string[] = [];
     const captures: { jobId: string; frame: number }[] = [];
+    const captureTimes: { jobId: string; time: number }[] = [];
     let entered!: () => void, openGate!: () => void;
     const frameInFlight = new Promise<void>(resolve => { entered = resolve; });
     const gate = new Promise<void>(resolve => { openGate = resolve; });
@@ -198,6 +199,7 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
         try {
           expect(loaded?.jobId).toBe(request.jobId);
           captures.push({ jobId: request.jobId, frame: request.frameIndex });
+          captureTimes.push({ jobId: request.jobId, time: request.shotLocalTimeMs ?? request.timeMs });
           if (captures.length === 1) { entered(); await gate; }
           const rgba = Uint8Array.from({ length: width * height * 4 }, (_, i) =>
             [request.frameIndex % 255, 40, 80, 255][i % 4]!);
@@ -211,8 +213,13 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
     const observer = new ExportService(renderer, fs);
     let requestedTurn!: () => void;
     const turnRequested = new Promise<void>(resolve => { requestedTurn = resolve; });
+    const requestedPriorities: string[] = [];
     const observation = createDesktopFrameObservationJobs(observer, getSnapshot, dir, () => !background.reservesFrameRenderer(),
-      signal => { requestedTurn(); return background.acquireForegroundRenderer(signal); });
+      (signal, priority) => {
+        requestedPriorities.push(priority);
+        requestedTurn();
+        return background.acquireForegroundRenderer(signal, priority);
+      });
     const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
     const senderFrame = { routingId: 4 };
     const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
@@ -271,8 +278,8 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
           })),
         } })).data;
         const candidates = [trial.setId, ...trial.candidates.map((row: { id: string }) => row.id)];
-        const rehearsalId = randomUUID(), pixelsId = randomUUID(), geometryId = randomUUID();
-        observationIds.push(rehearsalId, pixelsId, geometryId);
+        const rehearsalId = randomUUID(), pixelsId = randomUUID(), geometryId = randomUUID(), stillId = randomUUID();
+        observationIds.push(rehearsalId, pixelsId, geometryId, stillId);
         const action = { kind: 'observe', setId: trial.setId, shotId: original.id, candidateIds: candidates, expectedRevision: revision,
           jobId: rehearsalId, continuous: { startFrame: 10, endFrame: 11, priorityFrames: [10] }, output: { width, height } };
         expect(await submit(event, { name: 'rehearsal', session, action })).toEqual({ ok: true, data: { admitted: true } });
@@ -285,6 +292,8 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
         const ordinary = { session, expectedRevision: revision, shotId: original.id, samples: { kind: 'times', timesMs: [0, 42] } };
         expect((await run('observe.frames', { ...ordinary, jobId: pixelsId, output: { width, height } })).data)
           .toMatchObject({ jobId: pixelsId, status: 'running', phase: 'queued', waitingForRenderer: true });
+        expect((await run('observe.frames', { ...ordinary, jobId: stillId, samples: { kind: 'times', timesMs: [125] }, output: { width, height } })).data)
+          .toMatchObject({ jobId: stillId, status: 'running', phase: 'queued' });
         expect((await run('observe.frames', { ...ordinary, jobId: geometryId, delivery: 'geometry' })).data)
           .toMatchObject({ jobId: geometryId, status: 'completed', delivery: 'geometry' });
         expect(captures).toEqual([{ jobId: nativeJobId, frame: 0 }]);
@@ -293,14 +302,21 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
         await expect(run('observe.frames', { ...ordinary, session: { ...session, instanceId: session.instanceId + 1 }, jobId: randomUUID() }))
           .rejects.toMatchObject({ stdout: expect.stringMatching(/STALE_SESSION|REVISION_CONFLICT/) });
         openGate();
-        await Promise.all([observation.whenSettled(rehearsalId), observation.whenSettled(pixelsId)]);
+        await Promise.all([observation.whenSettled(rehearsalId), observation.whenSettled(pixelsId), observation.whenSettled(stillId)]);
         const done = (await run('job.status', { jobId: rehearsalId })).data;
         expect(done).toMatchObject({ status: 'completed', completedCandidates: 4, priorityFramesReady: true });
         expect(done).not.toHaveProperty('queued');
         expect(await control(event, { jobId: rehearsalId, session, expectedRevision: revision, operation: 'status' }))
           .toMatchObject({ ok: true, data: { completedCandidates: 4, status: 'completed', priorityFramesReady: true } });
         expect((await run('job.status', { jobId: pixelsId })).data).toMatchObject({ status: 'completed', completedFrames: 2 });
-        expect(captures.filter(row => row.jobId !== nativeJobId)).toHaveLength(10);
+        expect((await run('job.status', { jobId: stillId })).data).toMatchObject({ status: 'completed', completedFrames: 1 });
+        expect(captures.filter(row => row.jobId !== nativeJobId)).toHaveLength(11);
+        const observationTimes = captureTimes.filter(row => row.jobId !== nativeJobId).map(row => row.time);
+        // Four explicitly requested key frames first, then one urgent CLI
+        // still before the remaining native lanes; old batch resumes intact.
+        expect(observationTimes.indexOf(125)).toBe(4);
+        expect(requestedPriorities.slice(0, 5)).toEqual(['key-frame', 'key-frame', 'key-frame', 'key-frame', 'agent-awaited']);
+        expect(requestedPriorities.slice(5)).toEqual(['continuous', 'continuous', 'continuous', 'continuous', 'batch-analysis']);
         expect(loadedIds[0]).toBe(nativeJobId);
         expect(loadedIds[1]).not.toBe(nativeJobId);
         expect(loadedIds.slice(2)).toContain(nativeJobId);

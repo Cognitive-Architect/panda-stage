@@ -11,6 +11,7 @@ import { expect, it, vi } from 'vitest';
 import { CharacterEndEffectorLockService, LayerService, ProjectSchema, ShotService, evaluateShotAtTime, resizeShotDurationNonDestructive } from '../../src/domain';
 import { duplicateCharacterActionForInstance, resolveCharacterActionInstanceEditForInput, retimeCharacterActionInstanceSourceGroup } from '../../src/domain/services/CharacterActionCopyService';
 import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { CharacterActionSourceGroupControls } from '../../src/renderer/features/timeline/CharacterActionSourceGroupControls';
@@ -211,4 +212,143 @@ it('protects a parked private action reference in an inactive saved take even wh
   expect(() => retimeCharacterActionInstanceSourceGroup(project, edit, [
     { target: f.part, sourceTimesMs: [500] }, { target: { boneId: f.boneId }, sourceTimesMs: [500] }], 1)).toThrow(/演法引用/u);
   expect(JSON.stringify(project)).toBe(before);
+});
+
+it('maps exact Shot-clock source and independent node keys in one edit and rejects ambiguous clocks', async () => {
+  const { retimeCharacterActionShotGroup } = await import('../../src/domain/services/CharacterActionShotGroupService');
+  const { CharacterMotionService, characterCompositeKeyTimes } = await import('../../src/domain/services/CharacterMotionService');
+  const { applyCharacterActionEventSourceMapping } = await import('../../src/domain/services/CharacterActionCopyService');
+  const f = fixture(), address = { shotId: f.shotId, layerId: f.layerId, eventId: f.eventId };
+  const project = new CharacterMotionService().apply(f.project,
+    { shotId: f.shotId, layerId: f.layerId, partId: f.unaffectedPart, timeMs: 750, autoKey: true, actionEdit: null },
+    { 'transform.offsetX': 30 });
+  const editFor = (p: typeof project) => resolveCharacterActionInstanceEditForInput(p, { ...address, timeMs: 750,
+    actionEdit: { actionId: f.privateId, eventId: f.eventId, sourceTimeMs: 500, localTimeMs: 500 } })!;
+  const group = [{ target: f.part, sourceTimesMs: [500] }, { target: { boneId: f.boneId }, sourceTimesMs: [500] }];
+  const nodes = [{ nodeId: 'part:' + f.unaffectedPart, shotTimesMs: [750] }];
+  const next = retimeCharacterActionShotGroup(project, f.shotId, editFor(project), group, nodes, 1);
+  const node = next.shots.find(row => row.id === f.shotId)!.layers.find(row => row.id === f.layerId)!;
+  expect(characterCompositeKeyTimes(node, f.unaffectedPart)).toContain(792);
+  expect(characterCompositeKeyTimes(node, f.unaffectedPart)).not.toContain(750);
+  expect(next.shots[0]).toEqual(project.shots[0]);
+  expect(next.characters.find(row => row.id === f.characterId)?.actions?.find(row => row.id === f.privateId))
+    .toMatchObject({ tracks: expect.arrayContaining([{ partId: f.part, property: 'transform.offsetX', keys: expect.arrayContaining([
+      expect.objectContaining({ timeMs: 542, value: 25 })]) }]) });
+  const half = applyCharacterActionEventSourceMapping(project, { ...address, expectedActionId: f.privateId }, { playbackRate: 0.5 });
+  const halfEdit = editFor(half);
+  expect(() => retimeCharacterActionShotGroup(half, f.shotId, halfEdit, group, nodes, 1)).toThrow(/整数源帧/u);
+  const loop = applyCharacterActionEventSourceMapping(project, { ...address, expectedActionId: f.privateId }, { loop: true });
+  expect(() => retimeCharacterActionShotGroup(loop, f.shotId, editFor(loop), group, nodes, 1)).toThrow(/循环/u);
+  expect(() => retimeCharacterActionShotGroup(project, f.shotId, editFor(project), group,
+    [{ nodeId: 'face', shotTimesMs: [750] }], 1)).toThrow(/节点未映射/u);
+  // At half speed the saved 542ms source marker projects to 1334ms
+  // while the exact persisted native Shot frame is 1333ms. The formal
+  // evaluator returns the exact key there, so it is not ambiguous.
+  const extendedHalf = ProjectSchema.parse({ ...half, shots: half.shots.map(row => row.id === f.shotId ? {
+    ...row, timelineEvents: row.timelineEvents.map(event => event.id === f.eventId ? { ...event, endMs: 1500 } : event),
+  } : row) });
+  const withHalfNode = new CharacterMotionService().apply(extendedHalf,
+    { shotId: f.shotId, layerId: f.layerId, partId: f.unaffectedPart, timeMs: 1250, autoKey: true, actionEdit: null },
+    { 'transform.offsetX': 40 });
+  const halfNext = retimeCharacterActionShotGroup(withHalfNode, f.shotId, editFor(withHalfNode), group,
+    [{ nodeId: 'part:' + f.unaffectedPart, shotTimesMs: [1250] }], 2);
+  const halfLayer = halfNext.shots.find(row => row.id === f.shotId)!.layers.find(row => row.id === f.layerId)!;
+  expect(characterCompositeKeyTimes(halfLayer, f.unaffectedPart)).toContain(1333);
+  expect(halfNext.characters.find(row => row.id === f.characterId)?.actions?.find(row => row.id === f.privateId))
+    .toMatchObject({ tracks: expect.arrayContaining([{ partId: f.part, property: 'transform.offsetX', keys: expect.arrayContaining([
+      expect.objectContaining({ timeMs: 542, value: 25 })]) }]) });
+  const reverse = applyCharacterActionEventSourceMapping(f.project, { ...address, expectedActionId: f.privateId }, { reverse: true });
+  const withReverseNode = new CharacterMotionService().apply(reverse,
+    { shotId: f.shotId, layerId: f.layerId, partId: f.unaffectedPart, timeMs: 708, autoKey: true, actionEdit: null },
+    { 'transform.offsetX': 40 });
+  // Reverse moves source earlier while the selected independent Shot key moves later.
+  const reverseNext = retimeCharacterActionShotGroup(withReverseNode, f.shotId, editFor(withReverseNode), group,
+    [{ nodeId: 'part:' + f.unaffectedPart, shotTimesMs: [708] }], 1);
+  expect(reverseNext.characters.find(row => row.id === f.characterId)?.actions?.find(row => row.id === f.privateId))
+    .toMatchObject({ tracks: expect.arrayContaining([{ partId: f.part, property: 'transform.offsetX', keys: expect.arrayContaining([
+      expect.objectContaining({ timeMs: 458, value: 25 })]) }]) });
+
+  const sequenceId = randomUUID(), occurrenceId = randomUUID();
+  const scope = { sequenceId, occurrenceId, expectedTakeId: null };
+  const one = ProjectSchema.parse({ ...project, editorialSequences: [{ id: sequenceId, name: '明确出镜', occurrences: [
+    { id: occurrenceId, shotId: f.shotId, sourceInMs: 0, sourceOutMs: 1000 },
+  ] }] });
+  expect(retimeCharacterActionShotGroup(one, f.shotId, editFor(one), group, nodes, 1, scope).editorialSequences).toEqual(one.editorialSequences);
+  const repeated = ProjectSchema.parse({ ...one, editorialSequences: one.editorialSequences!.map(row => ({
+    ...row, occurrences: [...row.occurrences, { ...row.occurrences[0]!, id: randomUUID() }],
+  })) });
+  expect(() => retimeCharacterActionShotGroup(repeated, f.shotId, editFor(repeated), group, nodes, 1, scope)).toThrow(/其他出镜/);
+  const trimmed = ProjectSchema.parse({ ...one, editorialSequences: one.editorialSequences!.map(row => ({
+    ...row, occurrences: row.occurrences.map(item => ({ ...item, sourceOutMs: 780 })),
+  })) });
+  expect(() => retimeCharacterActionShotGroup(trimmed, f.shotId, editFor(trimmed), group, nodes, 1, scope)).toThrow(/可见源区间/);
+  const rootDir = await mkdtemp(path.join(tmpdir(), 'panda-shot-group-half-'));
+  try {
+    const disk = new ProjectService(), root = path.join(rootDir, 'half.pandastage');
+    const created = await disk.create(root, { name: '半速组改' });
+    const audioId = randomUUID(), clipId = randomUUID(), lineId = randomUUID(), anchorId = randomUUID();
+    const halfScopeProject = ProjectSchema.parse({ ...withHalfNode, id: created.project.id,
+      assets: [...withHalfNode.assets, { id: audioId, kind: 'audio', name: '锚定对白', relativePath: 'assets/voice.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+      shots: withHalfNode.shots.map(shot => shot.id === f.shotId ? { ...shot,
+        audioClips: [{ id: clipId, assetId: audioId, name: '对白', role: 'dialogue', startMs: 250, endMs: 500, offsetMs: 0, volume: 1 }],
+        dialogues: [{ id: lineId, characterId: f.characterId, speakerLayerId: f.layerId,
+          voiceProfileId: withHalfNode.characters.find(row => row.id === f.characterId)!.defaultVoiceProfileId,
+          subtitleStyleId: shot.defaultSubtitleStyleId, audioClipId: clipId, startMs: 250, endMs: 500, text: '这一步。' }],
+        dialogueAnchors: [{ id: anchorId, dialogueId: lineId, edge: 'start', offsetMs: 0, target: { kind: 'event', eventId: f.eventId } }],
+      } : shot),
+      editorialSequences: [{
+      id: sequenceId, name: '半速出镜', occurrences: [{ id: occurrenceId, shotId: f.shotId, sourceInMs: 0, sourceOutMs: 1500, rate: .5 }],
+    }] });
+    editor.open(root, halfScopeProject);
+    const before = editor.getSnapshot()!, sessionId = randomUUID(), session = {
+      sessionId, projectId: halfScopeProject.id, instanceId: editor.getProjectInstanceId()!,
+    };
+    const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: { name: 'action.source.edit', session, expectedRevision: before.revision, ...address, expectedActionId: f.privateId,
+        edit: { kind: 'keys.group-move-shot', targets: [{ partId: f.part, sourceTimesMs: [500] },
+          { boneId: f.boneId, sourceTimesMs: [500] }], nodes: [{ nodeId: 'part:' + f.unaffectedPart, shotTimesMs: [1250] }], deltaFrames: 2, occurrence: scope } },
+    }), () => false);
+    expect(result).toMatchObject({ ok: true, data: { clock: 'shot-local', occurrence: scope } });
+    const edited = editor.getSnapshot()!.project;
+    expect(edited.shots[0]).toEqual(before.project.shots[0]);
+    expect(edited.characters.find(row => row.id === f.characterId)?.actions?.find(row => row.id === f.original.id)).toEqual(f.original);
+    expect(edited.editorialSequences).toEqual(before.project.editorialSequences);
+    const afterShot = edited.shots.find(row => row.id === f.shotId)!;
+    const beforeShot = before.project.shots.find(row => row.id === f.shotId)!;
+    expect(afterShot.dialogues).toEqual(beforeShot.dialogues);
+    expect(afterShot.audioClips).toEqual(beforeShot.audioClips);
+    expect(afterShot.dialogueAnchors).toEqual(beforeShot.dialogueAnchors);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    await disk.save(root, edited);
+    const reopened = (await disk.open(root)).project;
+    const restoredShot = reopened.shots.find(row => row.id === f.shotId)!;
+    const exportFrame = evaluateExportShotAtTime(reopened, restoredShot, 1333, undefined, undefined, undefined, undefined, occurrenceId);
+    const nativeFrame = evaluateShotAtTime(restoredShot, 1333, reopened);
+    expect(exportFrame.layers.find(row => row.id === f.layerId)?.characterBonePose?.find(row => row.boneId === f.boneId)?.values.rotationDeg).toBeCloseTo(25);
+    expect(exportFrame.layers.find(row => row.id === f.layerId)?.characterBonePose).toEqual(nativeFrame.layers.find(row => row.id === f.layerId)?.characterBonePose);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.characters).toEqual(before.project.characters);
+    expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);
+    expect(editor.redo()).toBe(true);
+    expect(editor.getSnapshot()!.project.characters).toEqual(reopened.characters);
+    expect(editor.getSnapshot()!.project.shots).toEqual(reopened.shots);
+  } finally { editor.clear(); await rm(rootDir, { recursive: true, force: true }); }
+  editor.open('shot-group.pandastage', project);
+  try {
+    const sessionId = randomUUID(), session = { sessionId, projectId: project.id, instanceId: editor.getProjectInstanceId()! };
+    const snapshot = editor.getSnapshot()!;
+    const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: { name: 'action.source.edit', session, expectedRevision: snapshot.revision, ...address, expectedActionId: f.privateId,
+        edit: { kind: 'keys.group-move-shot', targets: [{ partId: f.part, sourceTimesMs: [500] },
+          { boneId: f.boneId, sourceTimesMs: [500] }], nodes, deltaFrames: 1 } },
+    }), () => false);
+    expect(result).toMatchObject({ ok: true });
+    expect(editor.getSnapshot()!.project.shots).toEqual(next.shots);
+    expect(editor.getSnapshot()!.project.characters).toEqual(next.characters);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots).toEqual(project.shots);
+  } finally { editor.clear(); }
 });

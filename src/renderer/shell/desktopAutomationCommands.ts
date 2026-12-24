@@ -1,5 +1,9 @@
+import { planMuseCausalBinding, confirmMuseCausalBinding, withdrawMuseCausalBinding } from '../../domain/scene/museCausalBinding';
+import { planMusePropRevision, applyMusePropRevision, withdrawMusePropRevision } from '../../domain/scene/musePropRevision';
+import { directorStyleOccurrenceScope } from '../../shared/desktop-automation-director-api';
+import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { editFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
-import { saveIntentionalAirborne } from '../../shared/rehearsal-editorial-observation';
+import { saveIntentionalAirborne, saveIntentionalMiss } from '../../shared/rehearsal-editorial-observation';
 import { applyMuseRuleUpgrade } from '../../domain/scene/museAdaptation';
 import { separateArtworkOccurrence } from '../../domain/services/EditorialArtworkOccurrenceService';
 import { PropGroupService } from '../../domain/services/PropGroupService';
@@ -70,7 +74,10 @@ import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeServic
 import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact';
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
 import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
+import { readShotTake } from '../../domain/services/RehearsalChanges';
+import { inspectRegionOcclusion } from '../../domain/services/RegionOcclusionCheckService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, planAlignAudioClipSyncPointToCue, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
+import { inspectGripSlip, resolveGripSlipVersions } from '../../domain/services/GripSlipCheckService';
 import { summarizeFootSupportTimeline } from '../../domain/services/FootContactAlignment';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
@@ -462,7 +469,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true, unavailableOcclusionAssets?: ReadonlySet<string>, occlusionLegacyCameraMode: 'static' | 'speaker-focus' = 'static'): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -540,6 +547,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const groups = action.kind === 'reverse' ? action.groups : undefined;
       const selection = action.kind === 'reverse' ? action.selection : undefined;
       const preserveConflicts = action.kind === 'reverse' ? action.preserveConflicts : undefined;
+      if (preserveConflicts && !selection && !saved.styleChoice)
+        return fail('INVALID_REQUEST', 'Choose a recorded style or source selection before preserving conflicts.');
       if (selection && !directorSelections(saved).some(source =>
         source.candidateId === selection.candidateId && source.candidateVersion === selection.candidateVersion &&
         source.selectionId === selection.selectionId)) {
@@ -580,6 +589,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           directorRevisionReceipt = prepareDirectorReview(before, after, saved.shotIds, title,
             { allowSharedDefinitions: saved.sharedScope, allowSharedScenes: saved.sharedScope },
             { id: operationId, revisionOf: { kind: action.kind, reviewId: saved.id, selection, preserveConflicts, groups } });
+          const styleRevisionScope = directorStyleOccurrenceScope(saved);
+          if (styleRevisionScope) directorRevisionReceipt = { ...directorRevisionReceipt, styleRevisionScope };
           const artworkVersions = saved.artworkVersions?.filter(({ shotId }) =>
             directorRevisionReceipt?.changes.some(({ path: [, owner] }) => owner && 'id' in owner && owner.id === shotId))
             .map(({ shotId, before, after }) => ({ shotId, before: after, after: before }));
@@ -605,7 +616,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           return retained.ok && retained.data.status === 'sequence-retained' && retained.data.setId === setId &&
             retained.data.revision === expectedRevision;
         } : undefined,
-      verifiedDraft: request.rehearsalDraft, retainedSequence: request.retainedSequence, prepareConfirmation: request.prepareRehearsalConfirmation,
+      verifiedDraft: request.rehearsalDraft, retainedScreening: request.retainedScreening, activateScreening: request.activateScreening, retainedSequence: request.retainedSequence, unavailableSequenceImages: request.unavailableSequenceImages, prepareConfirmation: request.prepareRehearsalConfirmation,
       confirmationId: request.rehearsalConfirmationId, voiceLevelVerified, mainRepairBudget: request.mainRepairBudget,
       edit: (project, operation) => {
         const scope = { session: command.session, expectedRevision: current.revision };
@@ -906,7 +917,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { project, ...plan } = result;
       if (command.name === 'character.reach.plan') {
         const previewed = command.previewInEditor ? previewDraft(project, command.shotId, 'shot',
-          { width: project.width, height: project.height, fit: 'contain', startTimeMs: frameTimeMs(command.input.approachFrame, project.fps) }) : false;
+          { width: project.width, height: project.height, fit: 'contain', startTimeMs: frameTimeMs(plan.walk?.startFrame ?? command.input.approachFrame, project.fps) }) : false;
         return { ok: true, data: { ...plan, previewed, revision: current.revision } };
       }
       if (project !== current.project) editorProjectStore.updateProject(project, '编排伸手取物');
@@ -1194,6 +1205,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { action } = command, project = current.project;
       if ('expectedRevision' in action && action.expectedRevision !== current.revision)
         return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'miss.declare') {
+        const next = saveIntentionalMiss(project,action.sequenceId,action.shotId,action.clue,action.expectedTakeId);
+        editorProjectStore.editProject(() => next, '保存有意漏接声明');
+        return outcome(current.revision,{status:'miss-declared'});
+      }
       if (action.kind === 'airborne.declare') {
         const next = saveIntentionalAirborne(project, action.sequenceId, action.shotId, action.clue, action.expectedTakeId);
         editorProjectStore.editProject(() => next, '保存有意腾空声明');
@@ -1304,6 +1320,52 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const batch = planStoryboardDurations(current.project, action.updates);
       if (action.commit && batch.project !== current.project) editorProjectStore.editProject(() => batch.project, '批量调整分镜时长');
       return outcome(current.revision, { rows: batch.rows, committed: action.commit && batch.project !== current.project });
+    }
+    if (command.name === 'script.prop-revision') {
+      if (command.action.kind !== 'plan') return fail('INVALID_REQUEST', '采纳或撤回须核验实际素材。');
+      return outcome(current.revision, { status: 'preview-only', receipt: planMusePropRevision(current.project, command.action.request).receipt });
+    }
+    if (command.name === 'script.prop-revision.verified') {
+      const action = command.action;
+      if (action.kind === 'withdraw') {
+        editorProjectStore.editProject(() => withdrawMusePropRevision(current.project, action.sourceId, action.operationId), '撤回原著道具修订');
+        return outcome(current.revision, { status: 'withdrawn' });
+      }
+      const result = applyMusePropRevision(current.project, action.request, action.expectedDigest);
+      if (result.project !== current.project) editorProjectStore.editProject(() => result.project, '采纳原著道具修订');
+      return outcome(current.revision, { status: 'applied', mediaFilesChecked: true, receipt: result.receipt });
+    }
+    if (command.name === 'script.causal-binding') {
+      const action = command.action;
+      if (action.kind === 'confirm') return fail('INVALID_REQUEST', '正式绑定须由 Main 核验。');
+      if (action.kind === 'withdraw') {
+        editorProjectStore.editProject(() => withdrawMuseCausalBinding(current.project, action.sourceId, action.operationId), '撤回原著因果绑定');
+        return outcome(current.revision, { status:'withdrawn' });
+      }
+      return outcome(current.revision, { status:'preview-only', receipt:planMuseCausalBinding(current.project, action.request) });
+    }
+    if (command.name === 'script.causal-binding.verified') {
+      const action = command.action;
+      const result = confirmMuseCausalBinding(current.project, action.request, action.expectedProof);
+      if (result.project !== current.project) editorProjectStore.editProject(() => result.project, '确认原著因果绑定');
+      return outcome(current.revision, { status:'confirmed', receipt:result.receipt });
+    }
+    if (command.name === 'script.causal-cut.verified') {
+      const {action}=command;
+      if (action.kind==='withdraw') {
+        editorProjectStore.editProject(()=>withdrawMuseCausalShorten(current.project,action.sourceId,action.operationId),'撤回原著因果剪法');
+        return outcome(current.revision,{status:'withdrawn'});
+      }
+      const result=applyMuseCausalShorten(current.project,action.request,action.expectedDigest);
+      if (result.project!==current.project) editorProjectStore.editProject(()=>result.project,action.request.migration?'采纳原著删场因果迁移':
+        action.request.removeOccurrence?'删除原著重复末场':'采纳原著因果缩短');
+      return outcome(current.revision,{status:'applied',receipt:result.receipt});
+    }
+    if (command.name === 'script.causal-cut') {
+      if (command.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      const { action } = command;
+      if (action.kind !== 'plan') return fail('INVALID_REQUEST','采纳或撤回须由 Main 核验实际素材。');
+      return outcome(current.revision,{status:'preview-only',receipt:planMuseCausalShorten(current.project,action.request).receipt});
     }
     if (command.name === 'script.rule-upgrade.apply') {
       const result = applyMuseRuleUpgrade(current.project, command.sourceId, command.ruleUpgrade);
@@ -2019,6 +2081,43 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'effects.unbind') {
       editorProjectStore.editProject(project => unbindEffectCue(project, command.shotId, command.cueId), '解除特效关联');
       return outcome(current.revision, { command: command.name, cueId: command.cueId });
+    }
+    if (command.name === 'review.grip-slip.check') {
+      const project = current.project;
+      const report = inspectGripSlip(project, command);
+      if (command.preview && report.worstSlipFrame) {
+        const frame = report.worstSlipFrame.frame + (command.previewFrameOffset ?? 0);
+        if (!report.peakNeighborFrames.includes(frame)) return fail('INVALID_REQUEST', '该相邻帧不在本次有效握持区间。');
+        const shot = project.shots.find(row => row.id === command.shotId)!;
+        const selected = resolveGripSlipVersions(project, shot, command)[command.preview];
+        // The preview owns a detached view, not a live Take switch or History edit.
+        const view = { ...project, shots: project.shots.map(row => row.id === shot.id ? selected.shot : row) };
+        const previewed = previewDraft(view, shot.id, 'shot', { width: view.width, height: view.height, fit: 'contain',
+          startTimeMs: frameTimeMs(frame, project.fps), startPaused: true, readOnlySource: project });
+        return outcome(current.revision, { command: command.name, ...report, previewed, previewFrame: frame });
+      }
+      return outcome(current.revision, { command: command.name, ...report });
+    }
+    if (command.name === 'review.occlusion.check') {
+      const report = inspectRegionOcclusion(current.project, unavailableOcclusionAssets ? command : { ...command, opaqueBoundsByAssetId: {} }, unavailableOcclusionAssets ?? new Set(), occlusionLegacyCameraMode);
+      const shot = current.project.shots.find(row => row.id === command.shotId)!;
+      const peak = report.mostObviousFrame;
+      if (command.jumpTo && peak) {
+        shotStore.select(shot.id);
+        selectionStore.select(command.occluderLayerId);
+        const frame = command.jumpTo === 'previous' ? peak.adjacentFrames[0] : command.jumpTo === 'next' ? peak.adjacentFrames[1] : peak.frame;
+        timelineUiStore.seek(frameTimeMs(frame, current.project.fps), shot.durationMs);
+      }
+      const takes = current.project.shotTakes?.find(row => row.shotId === shot.id);
+      const take = command.previewComparison && command.compareTakeId
+        ? takes?.takes.find(row => row.id === command.compareTakeId)
+        : undefined;
+      const previewTimeMs = peak?.timeMs ?? report.comparison?.mostObviousFrame?.timeMs ?? frameTimeMs(command.firstFrame, current.project.fps);
+      const previewed = take && previewTimeMs < shot.durationMs ? previewDraft({
+        ...current.project, shots: current.project.shots.map(row => row.id === shot.id && take.id !== takes?.activeId ? readShotTake(row, take.overrides) : row),
+      }, shot.id, 'shot', { width: current.project.width, height: current.project.height, fit: 'contain',
+        startTimeMs: previewTimeMs }) : undefined;
+      return outcome(current.revision, { command: command.name, ...report, ...(previewed !== undefined ? { previewed, previewTimeMs } : {}) });
     }
     if (command.name === 'shot.take.compose.plan') {
       const plan = planShotTakeComposition(current.project, command);

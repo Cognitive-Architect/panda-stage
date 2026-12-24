@@ -1,12 +1,12 @@
 // @vitest-environment happy-dom
-import { act, createElement } from 'react';
+import { act, createElement, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { z } from 'zod';
 import type { DesktopDirectorCommandSchema } from '../../src/shared/desktop-automation-director-api';
 import type { DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { createDirectorReceiptChecks } from '../../src/renderer/shell/directorReceiptChecks';
-import { RehearsalWorkbench } from '../../src/renderer/shell/RehearsalWorkbench';
+import { RehearsalWorkbench, type SequenceRun } from '../../src/renderer/shell/RehearsalWorkbench';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -379,4 +379,112 @@ it('shows an accepted comic comparison as read-only history and jumps only to th
     expect(container.textContent).toContain('旧记录仅供查阅');
     expect(rehearsal.mock.calls.some(([command]) => command.action?.kind === 'resume')).toBe(false);
   } finally { seek.mockRestore(); editorProjectStore.clear(); }
+});
+
+it('continues an exact retained sequence with a new plan ID, queries uncertain admission without replay and opens only a complete candidate', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = buildProject();
+  editorProjectStore.open('workbench-sequence.pandastage', project);
+  try {
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const shot = project.shots[0]!;
+    shotStore.select(shot.id);
+    const session = { projectId: project.id, sessionId: crypto.randomUUID(), instanceId: editorProjectStore.getProjectInstanceId()! };
+    const sequence = { setId: crypto.randomUUID(), receiptId: crypto.randomUUID(), label: '留存原生图', goal: '测试',
+      shotIds: [shot.id], completed: 2, total: 3, paused: true, reusablePrefix: 0, reusableSteps: 2, continuable: true };
+    const blocked = { ...sequence, setId: crypto.randomUUID(), receiptId: crypto.randomUUID(), label: '冲突图', requiresNewPlan: true, continuable: false };
+    const unproved = { ...sequence, setId: crypto.randomUUID(), receiptId: crypto.randomUUID(), label: '无核对证明', reusableSteps: 0, continuable: false };
+    const candidate = { id: crypto.randomUUID(), label: '完整续排候选', version: 1, changed: 2 };
+    let planId = '', ready = false, knownRejected = false, waitForConflict = false;
+    let deliverConflict: (() => void) | undefined;
+    const rehearsal = vi.fn(async (command: { name: string; action?: Record<string, unknown> }) => {
+      const action = command.action;
+      if (command.name === 'query') return { ok: true, data: { session } };
+      if (action?.kind === 'list-drafts') return { ok: true, data: { summaries: [], total: 0 } };
+      if (action?.kind === 'sequence-list') return { ok: true, data: { status: 'sequence-list', revision: action.expectedRevision, rows: [sequence, blocked, unproved], unreadable: 0 } };
+      if (action?.kind === 'sequence-continue') {
+        planId = String(action.planId);
+        if (waitForConflict) {
+          await new Promise<void>(resolve => { deliverConflict = resolve; });
+          return { ok: true, data: { status: 'sequence-suffix-conflict', revision: action.expectedRevision, step: 1 } };
+        }
+        return knownRejected ? { ok: false, code: 'UNAVAILABLE', message: '无可信前缀',
+          sequenceAdmission: { planId, status: 'not-admitted' } } : { ok: false, code: 'UNAVAILABLE', message: '回执未知' };
+      }
+      if (action?.kind === 'sequence-status') return { ok: true, data: { status: ready ? 'ready' : 'running',
+        setId: planId, revision: snapshot.revision, completed: ready ? 3 : 2, total: 3, ...(ready && { candidate }) } };
+      return { ok: true, data: {} };
+    });
+    vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal } });
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const receiptChecks = createDirectorReceiptChecks(session.instanceId);
+    function Owner({ open, revision }: { open: boolean; revision: number }) {
+      const [sequenceRun, setSequenceRun] = useState<SequenceRun>();
+      return open ? createElement(RehearsalWorkbench, {
+        receiptChecks, projectId: project.id, characters: project.characters, assets: project.assets, shots: project.shots,
+        shot, revision, visible: true, onClose: vi.fn(), sequenceRun, setSequenceRun,
+      }) : null;
+    }
+    const render = (open: boolean, revision = snapshot.revision) =>
+      act(async () => root!.render(createElement(Owner, { open, revision })));
+    await render(true);
+    const button = (label: string) => [...container!.querySelectorAll('button')].find(row => row.textContent === label)!;
+    await act(async () => button('查询留存整段排练').click());
+    const continueButtons = [...container.querySelectorAll('button')].filter(row => row.textContent === '继续原生排练');
+    expect(continueButtons[1]!.disabled).toBe(true);
+    expect(continueButtons[2]!.disabled).toBe(true);
+    await act(async () => continueButtons[0]!.click());
+    expect(planId).toBeTruthy(); expect(planId).not.toBe(sequence.setId);
+    expect(rehearsal.mock.calls.map(([request]) => request).filter(request => request.action?.kind === 'sequence-continue'))
+      .toEqual([{ name: 'rehearsal', session, action: { kind: 'sequence-continue', setId: sequence.setId,
+        expectedReceiptId: sequence.receiptId, planId, expectedRevision: snapshot.revision } }]);
+    expect(button('继续原生排练').disabled).toBe(true);
+    expect(container.textContent).toContain(planId);
+    // Workbench unmounts on close, but the editor owner keeps the admitted ID.
+    const firstPlan = planId;
+    await render(false);
+    await render(true);
+    await act(async () => button('查询留存整段排练').click());
+    expect(container.textContent).toContain(firstPlan);
+    expect(button('继续原生排练').disabled).toBe(true);
+    await act(async () => button('核对续排进度').click());
+    expect(button('查看完整续排候选')).toBeUndefined();
+    ready = true;
+    await act(async () => button('核对续排进度').click());
+    await act(async () => button('查看完整续排候选').click());
+    expect(container.textContent).toContain(candidate.label);
+    expect(rehearsal.mock.calls.filter(([request]) => request.action?.kind === 'sequence-continue')).toHaveLength(1);
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    // Change the native revision: the same plan stays queryable, but historical
+    // candidates cannot be opened and the original receipt cannot be replayed.
+    editorProjectStore.editProject(current => ({ ...current, name: '后来手修' }), '手修');
+    const current = editorProjectStore.getSnapshot()!;
+    await render(false, current.revision);
+    await render(true, current.revision);
+    await act(async () => button('查询留存整段排练').click());
+    expect(button('继续原生排练').disabled).toBe(true);
+    expect(button('查看完整续排候选')).toBeUndefined();
+    expect(container.textContent).toContain(firstPlan);
+    await act(async () => button('核对续排进度').click());
+    expect(container.textContent).toContain('旧正式版本');
+    await act(async () => button('关闭本次续排记录').click());
+    knownRejected = true;
+    await act(async () => button('继续原生排练').click());
+    expect(planId).not.toBe(firstPlan);
+    expect(button('继续原生排练').disabled).toBe(false);
+    expect(button('核对续排进度')).toBeUndefined();
+    waitForConflict = true;
+    knownRejected = false;
+    await act(async () => button('继续原生排练').click());
+    expect(deliverConflict).toBeDefined();
+    await render(false, current.revision);
+    await act(async () => deliverConflict!());
+    await render(true, current.revision);
+    await act(async () => button('查询留存整段排练').click());
+    expect(button('继续原生排练').disabled).toBe(false);
+    expect(button('核对续排进度')).toBeUndefined();
+    expect(editorProjectStore.getSnapshot()).toBe(current);
+  } finally { editorProjectStore.clear(); }
 });

@@ -1,4 +1,5 @@
 import { fitExportRectangle, type ExportRenderSettings } from '../shared/export-output-profile';
+import type { ExportRasterCapture } from '../shared/export-production-check';
 import type { DirectExportViewport } from '../shared/stage/direct-export-viewport';
 import { observationRegionFits, type ExportObservationRegion } from '../shared/desktop-frame-observation';
 
@@ -80,6 +81,7 @@ export function composeCapturedExportOutput(
     actorCrop?: ExportObservationRegion;
     directOutput?: DirectExportViewport;
     localizedObservationComposite?: boolean;
+    onComposition?: (mode: ExportRasterCapture['composition']) => void;
   },
 ): HTMLCanvasElement {
   const { authorWidth, authorHeight, settings, observationRegion, directOutput } = config;
@@ -88,7 +90,7 @@ export function composeCapturedExportOutput(
   if (source.width !== expectedWidth || source.height !== expectedHeight) {
     throw new Error(`隐藏舞台尺寸错误：${source.width}x${source.height}，应为 ${expectedWidth}x${expectedHeight}。`);
   }
-  if (directOutput) return source;
+  if (directOutput) { config.onComposition?.('full-output'); return source; }
   const actorCrop = config.actorCrop;
   if (actorCrop) {
     if (!observationRegionFits(actorCrop, source.width, source.height)) throw new Error('ACTOR_CROP_NONEMPTY');
@@ -101,6 +103,7 @@ export function composeCapturedExportOutput(
       const pixels = ctx.getImageData(x!, y!, w!, h!).data;
       for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 0) throw new Error('ACTOR_CROP_NONEMPTY');
     }
+    config.onComposition?.('actor-crop');
     return surfaces.crop(source, actorCrop);
   }
   const width = settings?.width ?? authorWidth;
@@ -108,11 +111,12 @@ export function composeCapturedExportOutput(
   if (observationRegion && config.localizedObservationComposite && settings && 'fit' in settings) {
     const local = surfaces.composeAlignedRegion(source, width, height, observationRegion, settings.fit,
       settings.transparent, settings.background, settings.cropPosition);
-    if (local) return local;
+    if (local) { config.onComposition?.('aligned-region'); return local; }
   }
   const output = settings && 'fit' in settings
     ? surfaces.resize(source, width, height, settings.fit, settings.transparent, settings.background, settings.cropPosition)
     : surfaces.resize(source, width, height);
+  config.onComposition?.(observationRegion ? 'observation-crop' : 'full-output');
   return observationRegion ? surfaces.crop(output, observationRegion) : output;
 }
 

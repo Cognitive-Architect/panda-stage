@@ -12,7 +12,7 @@ import type { FrozenExportInput } from './ExportPreparationService';
  * speech, head groups, and part order. A cross-job caller must provide
  * verified content digests as source URLs. A local job can use its own IDs. */
 export function prepareRepeatFrame(candidate: Pick<FrozenExportInput['candidate'], 'project' | 'cameraMode' | 'dialogueSilence'>, shot: Shot,
-  images: Readonly<Record<string, string>>, fontEnvironment?: string) {
+  images: Readonly<Record<string, string>>, fontEnvironment?: string, rigidAdaptiveObservation = false) {
   const { project } = candidate;
   if (shot.sharedSceneLink || shot.layers.some(layer => {
     if (layer.pinWarp || layer.visualEffects || layer.maskTargets?.length) return true;
@@ -20,7 +20,7 @@ export function prepareRepeatFrame(candidate: Pick<FrozenExportInput['candidate'
     if (source.kind === 'asset') return !images[source.assetId];
     if (source.kind !== 'character') return source.kind !== 'control';
     const character = project.characters.find(item => item.id === source.characterId);
-    return !character || character.mode === 'adaptive-parts';
+    return !character || (character.mode === 'adaptive-parts' && !rigidAdaptiveObservation);
   })) return;
   const captionShot = { ...shot, dialogues: resolveCompositionDialogues(project, shot) };
   const cues = buildDialogueSubtitleCues(captionShot.dialogues);
@@ -40,15 +40,25 @@ export function prepareRepeatFrame(candidate: Pick<FrozenExportInput['candidate'
     const captions = resolveActiveSubtitleCaptions(project.subtitleStyles, cues, timeMs, captionShot, project.characters);
     const model = buildStageRenderModel(project, evaluatedShot, images, undefined, { camera });
     if (model.layers.some(layer => layer.visual?.flaGraphic || layer.parts.some(part => part.flaGraphic))) return;
+    // The adaptive observation path must bind the exact native owner and
+    // ordered bitmap drawing instructions. Never approximate a mesh or
+    // structured graphic by its rest transform or a bone count.
+    if (rigidAdaptiveObservation && model.layers.some(layer => layer.historyGroups?.length ||
+        layer.resources?.length || layer.visual?.compositionCrop || layer.visual?.adjustedEffects?.length ||
+        layer.parentSpaceUnavailable || layer.parts.some(part => !part.sourceUrl || !images[part.asset.id] ||
+          part.bitmapSkin || part.nestedGroup || part.particleBatch || part.compositionClips?.length) ||
+        layer.visual?.parts.some(part => part.vectorSkin || part.bitmapSkinStatus))) return;
     const layers = model.layers.map(layer => {
       const head = layer.visual?.headGroup;
       return {
         space: layer.parentSpace,
         projection: resolveLayerCameraTransform(layer, camera, model.width, model.height),
         render: { ...layer.render, id: undefined, assetId: undefined },
+        ...(rigidAdaptiveObservation && { ownerId: layer.id, headGroup: head }),
         kind: layer.visual?.kind, bounds: layer.visual?.combinedLocalBounds,
         head: head && visualHeadGroupRenderTransform(head),
         parts: layer.parts.map(part => ({
+          ...(rigidAdaptiveObservation && { id: part.id, slot: part.slot, asset: part.asset }),
           source: part.sourceUrl, order: part.drawOrder, head: head?.partIds.includes(part.id),
           render: { ...part.render, id: undefined, assetId: undefined },
         })),

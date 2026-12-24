@@ -1,3 +1,4 @@
+import { MuseCausalReviewControl } from './MuseCausalReviewControl';
 import { MuseSourceRevisionControl } from './MuseSourceRevisionControl';
 import { MuseReadingArchiveControl } from './MuseReadingArchiveControl';
 import { RecordingReviewControl } from './RecordingReviewControl';
@@ -178,9 +179,9 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
     {source && <ScriptLineRevisionControl key={`${source.id}:${instanceId}`} snapshot={snapshot} sourceId={source.id} disabled={disabled || busy} onPreview={actions.preview} />}
     {source?.adaptation && <label><input type="checkbox" checked={sourceRevisionMode} disabled={disabled || busy}
       onChange={event => { setSourceRevisionMode(event.target.checked); setScoped(false); setRequest({ sourceId: source.id }); setPreview(undefined); scenePreviewStore.clear(); }} />按原著新版本返工</label>}
-    {source?.adaptation && sourceRevisionMode && <MuseSourceRevisionControl key={source.id + ':' + instanceId} snapshot={snapshot} source={source} disabled={disabled || busy}
+    {source?.adaptation && sourceRevisionMode && <MuseSourceRevisionControl key={'source-revision:' + source.id + ':' + instanceId} snapshot={snapshot} source={source} disabled={disabled || busy}
       value={request.sourceRevision} onChange={sourceRevision => { setRequest({ sourceId: source.id, sourceRevision }); setPreview(undefined); scenePreviewStore.clear(); }} />}
-    {source?.adaptation && <MuseReadingArchiveControl key={source.id + ':' + instanceId} snapshot={snapshot} source={source.adaptation} disabled={disabled || busy} />}
+    {source?.adaptation && <MuseReadingArchiveControl key={'reading:' + source.id + ':' + instanceId} snapshot={snapshot} source={source.adaptation} disabled={disabled || busy} />}
     {source && <RecordingReviewControl key={`recording:${source.id}:${instanceId}`} snapshot={snapshot} source={source} disabled={disabled || busy} />}
     {evidence && <details>
       <summary>原著依据 · {evidence.title}（{evidence.version}）</summary>
@@ -245,6 +246,7 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
         clue.channels.reduce((sum, channel) => sum + channel.early.length, 0)} 处，未标注通道 {
         clue.channels.filter(channel => channel.coverage === 'unknown').length} 个。</p>)}
     </details>}
+    {source && <MuseCausalReviewControl key={'causal:' + source.id + ':' + source.adaptation?.version + ':' + instanceId} snapshot={snapshot} source={source} disabled={busy || disabled} />}
     <textarea aria-label="更新后的剧本" className="auto-scene-input" rows={8} value={script}
       onChange={event => { if (!operation.current) { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: request.sourceId, scope: request.scope, sourceRevision: request.sourceRevision }); setScript(event.target.value); } }}
       readOnly={busy || disabled} />

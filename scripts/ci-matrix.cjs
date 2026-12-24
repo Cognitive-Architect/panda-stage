@@ -1,6 +1,7 @@
 const { execFileSync, spawnSync } = require('node:child_process');
 const { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } = require('node:fs');
 const path = require('node:path');
+const { totalmem } = require('node:os');
 const root = path.resolve(__dirname, '..');
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
 const checks = ['renderer-types', 'electron-types', 'lint', 'build'];
@@ -230,8 +231,22 @@ function failedTestDiagnostic(report) {
   } catch (error) { return { report: error.code === 'ENOENT' ? 'missing' : 'invalid' }; }
 }
 
-function runCheck(command, out) {
-  if (command === 'renderer-types') pnpm(['exec', 'tsc', '--noEmit']);
+function rendererTypeHeapEnv(env, memoryBytes) {
+  // Only the dedicated hosted renderer check uses this budget. Preserve a
+  // caller's explicit heap setting and reuse the existing Windows key casing.
+  const keys = Object.keys(env).filter(key => key.toUpperCase() === 'NODE_OPTIONS');
+  if (keys.length > 1) return {};
+  const key = keys[0] || 'NODE_OPTIONS';
+  const options = env[key] || '';
+  if (/--max[-_]old[-_]space[-_]size(?:[-_]percentage)?(?:[=\s"']|$)/i.test(options)) return {};
+  const heapMiB = Math.min(6144, Math.floor(memoryBytes / 1024 ** 2) - 2048);
+  if (!Number.isFinite(heapMiB) || heapMiB <= 4096) return {};
+  return { [key]: `${options ? options + ' ' : ''}--max-old-space-size=${heapMiB}` };
+}
+
+function runCheck(command, out, dedicatedRenderer) {
+  if (command === 'renderer-types') pnpm(['exec', 'tsc', '--noEmit'], false,
+    dedicatedRenderer ? rendererTypeHeapEnv(process.env, totalmem()) : {});
   else if (command === 'electron-types') pnpm(['exec', 'tsc', '-p', 'tsconfig.electron.json', '--noEmit']);
   else if (command === 'lint') pnpm(['lint']);
   else if (command === 'build') {
@@ -267,9 +282,11 @@ function execute(layout, id, out, candidate) {
   if (!task || git('rev-parse', 'HEAD') !== candidate) throw Error('Matrix task or candidate does not match plan');
   mkdirSync(out, { recursive: true });
   const start = Date.now(), results = [];
+  const dedicatedRenderer = String(layout) === '16' && id === 'renderer-types' &&
+    process.platform === 'win32' && process.env.GITHUB_ACTIONS === 'true';
   for (const command of task.commands) {
     const begin = Date.now();
-    try { results.push({ command, status: 'success', ...runCheck(command, out), elapsedMs: Date.now() - begin }); }
+    try { results.push({ command, status: 'success', ...runCheck(command, out, dedicatedRenderer), elapsedMs: Date.now() - begin }); }
     catch (error) { console.error(error); results.push({ command, status: 'failure', error: error.message, diagnostic: error.diagnostic, elapsedMs: Date.now() - begin }); }
   }
   const receipt = { id, candidate, platform: process.platform, elapsedMs: Date.now() - start, results };
@@ -314,4 +331,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { matrixPlan, verifyReceipts, summarizeReceipts, loadReceipts, failedTestDiagnostic, testReport, verifyCaseCoverage };
+module.exports = { matrixPlan, verifyReceipts, summarizeReceipts, loadReceipts, failedTestDiagnostic, testReport, verifyCaseCoverage, rendererTypeHeapEnv };

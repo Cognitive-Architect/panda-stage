@@ -16,9 +16,10 @@ import type { ExportCacheAction } from '../../shared/export-cache';
 import { inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheckpoint, soundtrackKey } from './export-edition-checkpoint';
 import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
-  IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planIndependentWebmSegments, planMixedMp4Segments, planShotSegments,
+  IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planEditorialMp4Segments, planIndependentWebmSegments, planMixedMp4Segments, planShotSegments,
   runIndependentMp4, segmentSchedule, supportsIndependentMp4, type SegmentDecoderProof, type RetainedIdleSegment, type VerifiedSegmentSlot,
 } from './export-independent-mp4';
+import { planEditorialSegmentQualification } from './export-editorial-segment-plan';
 import { independentWebmAdapter, sameWebmFrames } from './export-independent-webm';
 import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
 import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
@@ -93,7 +94,7 @@ import type {
 import type { FrozenExportInput } from './ExportPreparationService';
 import { freezeMp4OutputProfile, type ExportOutputFps, type ExportRenderSettings } from '../../shared/export-output-profile';
 import type { FrameFileSystem } from './FileSystemService';
-import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion } from '../../shared/desktop-frame-observation';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, MAX_SILHOUETTE_WINDOW_FRAMES, observationRegionFits, type ExportObservationRegion } from '../../shared/desktop-frame-observation';
 
 export interface FrameRenderer {
   readonly supportsRawRgba?: boolean;
@@ -337,11 +338,22 @@ async function deliveryIdentity(file: string) {
 type PublishedMp4 = { frames: number; edition?: string; picture?: string; shortKey?: string;
   verified?: { tool: string; probe: VideoProbeResult } };
 
+// Existing formal export and idle owners lend the same renderer only at
+// drained frame boundaries. Distinguish actual observation work so background
+// analyses do not contend on the same terms as a director awaiting a frame.
+export type ForegroundRenderPriority = 'key-frame' | 'agent-awaited' | 'continuous' | 'batch-analysis';
+const foregroundExportShares: Record<ForegroundRenderPriority, { frames: number; ms: number }> = {
+  'key-frame': { frames: 4, ms: 100 },
+  'agent-awaited': { frames: 8, ms: 200 },
+  continuous: { frames: 12, ms: 300 },
+  'batch-analysis': { frames: 32, ms: 800 },
+};
+
 export class ExportService {
   private readonly jobs = new Map<string, ExportJobRecord>();
   private readonly completedOutputPaths = new Map<string, string>();
   private readonly listeners = new Set<JobListener>();
-  private foregroundRequest?: () => Promise<void>;
+  private foregroundRequest?: { priority: ForegroundRenderPriority; grant: () => Promise<void> };
   private foregroundOwnsRenderer = false;
   private activeJob: ActiveJob | null = null;
   private readonly cacheBudget?: ExportCacheBudget;
@@ -460,40 +472,46 @@ export class ExportService {
   async estimateReuse(candidate: FrozenExportInput['candidate'], signal?: AbortSignal): Promise<ExportReuseEstimate> {
     const { project, renderSettings: settings } = candidate;
     const storage = this.visualIntermediate;
+    const editorial = candidate.scope?.kind !== 'shot' && (project.activeEditorialSequenceId || candidate.scope?.kind === 'sequence');
     const adapter = this.mediaAdapter;
+    const routeIdentity = storage?.active && !this.renderer.directTargetOutput && process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1'
+      ? JSON.stringify([storage.rendererIdentity, this.renderer.visualCacheIdentity, this.supportsRawFrames(settings)]) : undefined;
+    const editorialEncoder = editorial && routeIdentity ? await adapter?.getResumeEncoderIdentity?.() : undefined;
+    const editorialPlan = editorial ? await planEditorialSegmentQualification(candidate, routeIdentity, editorialEncoder, storage?.subtitleEnvironment, signal) : undefined;
+    const unavailable = (reason: string): ExportReuseEstimate => ({ status: 'unavailable', reason, ...(editorialPlan && { editorialPlan }) });
     if (candidate.stageSize || !storage?.active || !adapter || this.renderer.directTargetOutput ||
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' || !('format' in settings) ||
         settings.format !== 'mp4' || ('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined && process.platform === 'win32' &&
           process.env.PANDA_STAGE_EXPORT_H264_ENCODER && this.supportsRawFrames(settings))) {
-      return { status: 'unavailable', reason: 'unsupported-profile' };
+      return unavailable('unsupported-profile');
     }
     const scope = candidate.scope ?? { kind: 'project' as const };
     const { shots, durationMs, sampleDurationMs } = resolveExportScope(project, scope);
     const visual = visualManifest(candidate, shots, storage.subtitleEnvironment);
-    if (visual.reason) return { status: 'unavailable', reason: visual.reason };
-    const encoder = await adapter.getResumeEncoderIdentity?.();
-    if (!encoder) return { status: 'unavailable', reason: 'encoder-identity' };
+    if (visual.reason) return unavailable(visual.reason);
+    const encoder = editorial ? editorialEncoder : await adapter.getResumeEncoderIdentity?.();
+    if (!encoder) return unavailable('encoder-identity');
     const renderer = JSON.stringify([storage.rendererIdentity, this.renderer.visualCacheIdentity]);
     const totalFrames = formalFrameCount(durationMs, settings.fps, sampleDurationMs);
     const raw = this.supportsRawFrames(settings);
     const directory = storage.checkpointDirectory;
     const root = path.dirname(directory);
     const parent = await lstat(root).catch(() => undefined);
-    if (parent && (!parent.isDirectory() || parent.isSymbolicLink())) return { status: 'unavailable', reason: 'checkpoint-storage' };
+    if (parent && (!parent.isDirectory() || parent.isSymbolicLink())) return unavailable('checkpoint-storage');
     {
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
       const key = frameCheckpointIdentity(candidate, visual, renderer, raw ? 'rgba' : 'png', solidClear);
       if (await encodedTrack(directory, key, encoder).available()) {
-        return { status: 'estimated', route: 'track', totalFrames, encodedReuseFrames: totalFrames, encoderInputFrames: 0, ranges: [] };
+        return { status: 'estimated', route: 'track', totalFrames, encodedReuseFrames: totalFrames, encoderInputFrames: 0, ranges: [], ...(editorialPlan && { editorialPlan }) };
       }
     }
     const preference = process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4;
     if (project.activeEditorialSequenceId || !visual.complex || preference === '0' || (!raw && preference !== '1') ||
         !adapter.encodeIndependentMp4Segment || !adapter.inspectIndependentMp4 || !adapter.joinIndependentMp4Segments ||
-        !supportsIndependentMp4(candidate, totalFrames)) return { status: 'unavailable', reason: 'no-segment-plan' };
+        !supportsIndependentMp4(candidate, totalFrames)) return unavailable('no-segment-plan');
     const frames = iterateScopedExportFrames(project, scope, settings.fps);
     const layout = await planShotSegments(candidate, visual, frames, totalFrames, renderer, encoder, raw, signal);
-    if (!layout) return { status: 'unavailable', reason: 'no-segment-plan' };
+    if (!layout) return unavailable('no-segment-plan');
     const { matches } = await matchSegmentSlots(root, layout, raw, (await this.cacheBudget?.plan())?.slotLimit);
     const ranges: Extract<ExportReuseEstimate, { status: 'estimated' }>['ranges'] = [];
     const shotNames = new Map(shots.map(shot => [shot.id, shot.name]));
@@ -529,7 +547,7 @@ export class ExportService {
    * does not start rendering; its owner must release after its native job
    * settles, including cancellation or publication failure.
    */
-  async acquireForegroundRenderer(signal: AbortSignal): Promise<() => void> {
+  async acquireForegroundRenderer(signal: AbortSignal, priority: ForegroundRenderPriority = 'agent-awaited'): Promise<() => void> {
     signal.throwIfAborted();
     if (this.foregroundRequest || this.foregroundOwnsRenderer) {
       throw new Error('A foreground renderer turn is already requested.');
@@ -539,7 +557,7 @@ export class ExportService {
         this.foregroundRequest = undefined;
         reject(signal.reason);
       };
-      this.foregroundRequest = () => {
+      this.foregroundRequest = { priority, grant: () => {
         signal.removeEventListener('abort', abort);
         this.foregroundRequest = undefined;
         this.foregroundOwnsRenderer = true;
@@ -552,7 +570,7 @@ export class ExportService {
             finished();
           });
         });
-      };
+      } };
       signal.addEventListener('abort', abort, { once: true });
       this.notifyRendererAvailable();
     });
@@ -560,7 +578,7 @@ export class ExportService {
 
   private notifyRendererAvailable(): void {
     if (!this.cacheChange && !this.activeJob?.foregroundHandoff && !this.foregroundOwnsRenderer &&
-        !this.reservesFrameRenderer()) void this.foregroundRequest?.();
+        !this.reservesFrameRenderer()) void this.foregroundRequest?.grant();
   }
 
   private waitOutForeground(turn: Promise<void>, signal: AbortSignal): Promise<void> {
@@ -771,7 +789,7 @@ export class ExportService {
   }
 
   startPngSequenceExport(input: FrozenExportInput, assertOutputTargetUnchanged: () => Promise<void>,
-    observationTimesMs?: readonly number[], observationRegion?: ExportObservationRegion): {
+    observationTimesMs?: readonly number[], observationRegion?: ExportObservationRegion, silhouetteWindow?: true): {
     jobId: string;
     completion: Promise<{ outputPath: string }>;
   } {
@@ -788,8 +806,10 @@ export class ExportService {
       // selected editorial sequence. Single-shot requests stay local.
       const editorial = scope?.kind === 'range';
       if ((!singleShot && !editorial) || !scope || settings.spriteSheet || settings.layerId ||
-          times.length < 1 || times.length > MAX_OBSERVATION_SAMPLES) {
-        throw new Error('Frame observation requires a valid scope and at most twelve samples.');
+          times.length < 1 || times.length > (silhouetteWindow ? MAX_SILHOUETTE_WINDOW_FRAMES : MAX_OBSERVATION_SAMPLES) ||
+          (silhouetteWindow && (!singleShot || observationRegion || !settings.transparent ||
+            input.candidate.renderSettings.width * input.candidate.renderSettings.height > 1920 * 1080))) {
+        throw new Error('Frame observation requires a valid scope and bounded samples.');
       }
       const { startMs, endMs } = resolveExportScope(project, scope);
       if (times.some(time => !Number.isSafeInteger(time) ||
@@ -1987,8 +2007,9 @@ export class ExportService {
       let idleHasYielded = false;
       const yieldToObservation = () => {
         const firstIdleTurn = idle && !idleHasYielded;
-        if (!this.foregroundRequest || !rendererPrepared || (!idle && framesInTurn === 0) ||
-            (!firstIdleTurn && framesInTurn < 8 && performance.now() - lastTurnStarted < 200)) return;
+        if (!this.foregroundRequest || !rendererPrepared || (!idle && framesInTurn === 0)) return;
+        const share = foregroundExportShares[this.foregroundRequest.priority];
+        if (!firstIdleTurn && framesInTurn < share.frames && performance.now() - lastTurnStarted < share.ms) return;
         this.throwIfCancelled(active);
         return (async () => {
           // Reuse the existing one-window lease across the actual transfer,
@@ -2000,7 +2021,7 @@ export class ExportService {
             this.renderer.releaseJob?.(active.jobId);
             rendererPrepared = false;
             active.frameRendererReleased = true;
-            const turn = this.foregroundRequest?.();
+            const turn = this.foregroundRequest?.grant();
             if (idle && turn) idleHasYielded = true;
             if (turn) await this.waitOutForeground(turn, active.controller.signal);
             this.throwIfCancelled(active);
@@ -2099,7 +2120,9 @@ export class ExportService {
       const foregroundPredictionReads: IdlePredictionEvent[] = [];
       const mixedSegments = Boolean(videoSupply && !idle && !project.activeEditorialSequenceId &&
         'format' in settings && settings.format === 'mp4' && segmentPreference !== '0');
-      const shotPayload = webmSegments ? 'png' : checkpoint?.trackOnly && segmentPreference !== '0'
+      const editorialSegments = !idle && segmentPreference === '1' && exportScope?.kind === 'sequence' &&
+        !videoSupply && 'format' in settings && settings.format === 'mp4';
+      const shotPayload = editorialSegments ? undefined : webmSegments ? 'png' : checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
       if (!idleFrameResume && !input.candidate.stageSize && !restoredVideo && (!videoSupply || mixedSegments) && !h264Encoder && !this.renderer.directTargetOutput &&
@@ -2112,7 +2135,10 @@ export class ExportService {
         const packed = !idle && shotPayload === 'rgba' && !!this.renderer.supportsRgb24;
         const reuse = createVisualReuse(packed);
         const route = JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]);
-        const plan = encoder ? webmSegments
+        const plan = encoder ? editorialSegments
+          ? await planEditorialMp4Segments(input, record.totalFrames, route, encoder, signal,
+            this.visualIntermediate.subtitleEnvironment)
+          : webmSegments
           ? await planIndependentWebmSegments(input, frameSchedule(), record.totalFrames, route, encoder, shots, signal,
             this.visualIntermediate.subtitleEnvironment) : mixedSegments
           ? await planMixedMp4Segments(input, frameSchedule(), record.totalFrames, route, encoder, shots, signal,
@@ -3108,7 +3134,7 @@ export class ExportService {
             }
             frameBytes = rendered.pngBytes;
           }
-          countExportCapture(captureWork, rendered.captureTiming);
+          countExportCapture(captureWork, rendered.captureTiming, rendered.rasterCapture);
           if (timing) timing.renderedPayloadBytes += frameBytes.byteLength;
           if (heldKey && heldKey === schedule?.visualReuse?.keyFor(request.shotId!, request.shotLocalTimeMs!)) {
             previousStill = { key: heldKey, bytes: frameBytes };

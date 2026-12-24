@@ -282,9 +282,19 @@ export function captureGenesisScriptSource(plan: ScriptPerformancePlan, sourceId
       ? { episode: choices.episode, shots: choices.shots } : undefined,
     ...(preferences && { preferences: { baseStyle: preferences.baseStyle, episode: preferences.episode, shots: preferences.shots } }),
   } : direction;
+  const originalPictureAssets = captured.flatMap(entry => {
+    const shot = shotAt(project, entry.shotId);
+    return (shot?.layers ?? []).flatMap(layer => {
+      if (layer.source.kind !== 'asset') return [];
+      const assetId = layer.source.assetId;
+      const asset = project.assets.find(row => row.id === assetId);
+      return asset?.kind === 'image' && asset.sha256
+        ? [{ shotId: entry.shotId, layerId: layer.id, assetId, sha256: asset.sha256 }] : [];
+    });
+  });
   const source: GenesisScriptSource = { id: sourceId, name: captured[0]!.scriptName, speechPace: plan.speechPace,
     ...(plan.directorBaselineApplied ? { directionBaseline: true as const } : persistentDirection ? { direction: persistentDirection } : {}),
-    ...(plan.adaptationPreview ? { adaptation: plan.adaptationPreview.adaptation,
+    ...(plan.adaptationPreview ? { adaptation: plan.adaptationPreview.adaptation, originalPictureAssets,
       adaptationBindings: plan.adaptationPreview.bindings.filter(binding => captured.some(shot =>
         shot.shotId === binding.shotId && (!binding.dialogueId || shot.dialogues.some(line => line.dialogueId === binding.dialogueId)))) } : {}),
     shots: captured };
@@ -1211,6 +1221,13 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
     if (scope || !removals.has(live.id) || (selected && !selected.has(row.key))) { rows.push(row); continue; }
     if (baseline.snapshot !== snapshot(live) || rows.some(item => item.kind === 'shot' && item.status === 'ambiguous')) {
       rows.push({ ...row, status: 'conflict', details: ['镜头含人工改动或存在未解决的镜头对应，保留作品。'] });
+      continue;
+    }
+    // Whole-Shot removal must not leave saved original-work evidence orphaned.
+    // The causal review path can shorten a verified occurrence, but does not
+    // infer a replacement target for an authored adaptation link.
+    if (project.genesisScriptSources?.some(item => item.adaptationBindings?.some(binding => binding.shotId === live.id))) {
+      rows.push({ ...row, status: 'conflict', details: ['镜头仍有原著依据绑定；请先明确合法迁移目标，保留原版。'] });
       continue;
     }
     try {

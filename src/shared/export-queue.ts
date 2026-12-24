@@ -1,6 +1,6 @@
 import { SeriesAudioFileSchema } from './series-audio-delivery';
 import { SeriesDeliveryTagSchema } from './series-delivery-api';
-import { DeliveryProvenanceActionSchema, DeliveryProvenanceResultSchema } from './delivery-provenance';
+import { DeliveryProvenanceActionSchema, DeliveryProvenanceResultSchema, DeliveryReviewRangeSchema, DELIVERY_REVIEW_RANGE_CAPACITY } from './delivery-provenance';
 import { z } from 'zod';
 import { ActorDeliveryBatchSchema, ActorDeliverySegmentSchema } from './actor-delivery';
 import { ExportOutputConfigurationSchema } from './export-output-profile';
@@ -51,9 +51,12 @@ export const QueueItemSchema = z.strictObject({
     sourceMode: z.enum(['frozen', 'reprepare']), state: z.enum(['applying', 'applied', 'failed']),
     sourceUpdatedAt: z.string().optional(), message: z.string().optional(),
   })).max(32).optional(),
+  preparationFailures: z.array(z.strictObject({ reason: z.string().max(500),
+    recoveredAt: z.string().datetime() })).optional(),
   released: z.boolean().optional(), attempts: z.number().int().nonnegative(), reason: z.string().max(500).optional(),
   hasStarted: z.boolean().optional(),
   work: ReviewWorkSchema.optional(), sourceJobId: z.uuid().optional(), review: ReviewResultSchema.optional(),
+  deliveryRangeReview: z.strictObject({ version: z.number().int().nonnegative(), declarations: z.array(DeliveryReviewRangeSchema).max(DELIVERY_REVIEW_RANGE_CAPACITY) }).optional(),
   sourceIdentity: ExportOutputTargetIdentitySchema.optional(), stemMedia: SeriesAudioFileSchema.optional(), media: DeliveryMediaSchema.optional(),
   completedAt: z.string().datetime().optional(), totalFrames: z.number().int().nonnegative().optional(),
   completedFrames: z.number().int().nonnegative().optional(),
@@ -74,7 +77,7 @@ export const QueueItemSchema = z.strictObject({
   }).optional(),
 });
 export type QueueItem = z.infer<typeof QueueItemSchema>;
-export const QueueReceiptSchema = QueueItemSchema.omit({ signature: true, sourceIdentity: true, work: true }).extend({ canReview: z.boolean().optional(), phase: z.string().optional() });
+export const QueueReceiptSchema = QueueItemSchema.omit({ signature: true, sourceIdentity: true, work: true, deliveryRangeReview: true }).extend({ canReview: z.boolean().optional(), phase: z.string().optional() });
 export type QueueReceipt = z.infer<typeof QueueReceiptSchema>;
 export const QueuePageSchema = z.strictObject({
   paused: z.boolean(), resumeOnStartup: z.boolean(), storageError: z.boolean(),

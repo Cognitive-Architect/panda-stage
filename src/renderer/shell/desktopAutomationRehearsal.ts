@@ -1,3 +1,4 @@
+import { projectReceiptView } from '../../shared/receipt-mode';
 import { prepareEnsembleHandoff, replanEnsembleHandoff } from '../../domain/services/EnsembleHandoffService';
 import { assertEnsembleRhythmCameraKey, reframeEnsembleRhythmCamera } from '../../domain/services/EnsembleRhythmCameraService';
 import { assertEnsembleRhythmFootSelection, assertEnsembleRhythmFootUnchanged, replanEnsembleRhythmFoot } from '../../domain/services/EnsembleRhythmFootService';
@@ -18,7 +19,7 @@ import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import type { z as Z } from 'zod';
 import type { AssemblyHandRepairOperationGuardSchema } from '../../shared/series-assembly-api';
-import { sequenceCheckpointContentDigest, sequencePrefixProof, mixedStepScope, mixedStepProof, mixedCheckpointDigest, isMixedDirectKey, mixedTargetKeys } from './rehearsal-sequence-checkpoint';
+import { sequenceCheckpointContentDigest, sequencePrefixProof, mixedStepScope, mixedStepProof, mixedCheckpointDigest, isMixedDirectKey, isMixedSequenceStep, mixedTargetKeys, sequenceKeyOutput } from './rehearsal-sequence-checkpoint';
 import { serializeRehearsalRecord } from '../../shared/rehearsal-record';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { assertEditorialReviewRange, captureDirectorReviewLocations, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
@@ -34,18 +35,19 @@ import { assertShotEditable } from '../../domain/models/shotFinal';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { artworkReturnShotBlock, planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { repairNativeDelta, repairPermits, repairSource } from '../../domain/services/RehearsalRepairPolicy';
-import type { MainRepairBudget, RepairScope } from '../../shared/rehearsal-repair-api';
+import { planRehearsalFaceRepair } from '../../domain/services/RehearsalFaceRepairPolicy';
+import type { MainRepairBudget, RehearsalRepairScope } from '../../shared/rehearsal-repair-api';
 import { assessCastingAudition, auditionReferenceContext } from '../../domain/services/CastingAuditionEvidence';
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
-import { ComicChoiceHistorySchema, type ComicChoiceHistory, MAX_GRID_CANDIDATES, MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { type RetainedBatchScreening, BatchScreeningCheckpointSchema, ComicChoiceHistorySchema, type ComicChoiceHistory, MAX_GRID_CANDIDATES, MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
-import { directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
+import { captureStyleOccurrence, directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
-import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
 import { measureRehearsalBatchCandidate, rehearsalBatchMeasurementBasis, scoreRehearsalBatchCandidate, weightRehearsalBatchMeasurement, type RehearsalBatchMeasurement } from './rehearsalBatchRanking';
 import type { Project } from '../../domain/models/project';
 import { followEffectCues } from '../../domain/services/EffectCueService';
@@ -67,6 +69,7 @@ import {
   type RehearsalScopeOptions,
   type RehearsalSelector,
 } from '../../domain/services/RehearsalChanges';
+import { DesktopRehearsalOperationSchema } from '../../shared/desktop-automation-api';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult, RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
@@ -90,7 +93,8 @@ type BatchRunner = { session: Command['session']; readLive: NonNullable<Editor['
 
 type SequencePlan = {
   signature: string; total: number; completed: number; cost: number;
-  status: 'running' | 'ready' | 'failed' | 'stopped-revision' | 'stopped-session';
+  status: 'running' | 'ready' | 'failed' | 'paused' | 'stopped-revision' | 'stopped-session';
+  pause?: () => boolean;
   runner?: { session: Command['session']; readLive: NonNullable<Editor['readLive']>; advance: () => void };
   failure?: { step: number; operation: string; message: string };
   retained?: RetainedRehearsalSequence;
@@ -98,6 +102,7 @@ type SequencePlan = {
   reusedPrefix?: number;
   mixed?: true;
   reusedSteps?: number;
+  stepStates?: RetainedRehearsalSequence['stepStates'];
   recalculatedSteps?: number;
   media?: NonNullable<RetainedRehearsalSequence['checkpoint']>['assets'];
   mixedConflict?: RetainedRehearsalSequence['mixedConflict'];
@@ -118,24 +123,30 @@ type Set = {
   comicLiveArtwork?: Map<string, NonNullable<RehearsalDraft['comicLiveArtwork']>>;
   comicChoiceHistoryUnavailable?: true;
   explicitBatchArtwork?: true;
+  crossBatchLocks?: RehearsalSelector[][];
   castingOnly?: true;
+  screeningStage?: string;
+  screeningActivated?: string;
   voiceAudition?: { level: 'matched-copy' | 'manual-copy'; evidence: Map<string, ReturnType<typeof buildVoiceAudition>[number]['evidence']>; previewed: globalThis.Set<string> };
   originalAudioIds?: ReadonlySet<string>;
   repairReadOnly?: true;
-  repair?: { scope: RepairScope; started: number; attempts: number; curveBases?: readonly string[]; observedCurves: Map<string, true>;
+  repair?: { scope: RehearsalRepairScope; started: number; attempts: number; curveBases?: readonly string[]; observedCurves: Map<string, true>;
     stopped?: 'no-gain' | 'worse' | 'uncertain' | 'oscillation' | 'time-cap' | 'attempt-cap';
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
   sequence?: SequencePlan;
   batch?: { rows: BatchRow[]; signature: string; grid?: Grid; baselineDigest?: string; gridCost?: number; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner;
     measurement?: { basis: string; cost: number; candidates: WeakMap<Candidate, { version: number; signature: string; value: RehearsalBatchMeasurement }> } };
-  intent?: { mode?: 'style-camera' | 'style-sound' | 'style-gaze' | 'style-scene'; styleGaze?: DirectorStyleGazeReceipt; styleReaction?: DirectorStyleReactionReceipt; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
+  intent?: { mode?: 'style-camera' | 'style-sound' | 'style-gaze' | 'style-scene'; styleCameraTimeMs?: number; styleRuleId?: string; styleGaze?: DirectorStyleGazeReceipt; styleReaction?: DirectorStyleReactionReceipt; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
   current: { project: Project; revision: number };
   readLive?: () => (Editor['current'] & { instanceId: number }) | undefined;
   verifiedDraft?: RehearsalDraft;
   retainedSequence?: RetainedRehearsalSequence;
+  retainedScreening?: RetainedBatchScreening;
+  activateScreening?: string;
+  unavailableSequenceImages?: readonly string[];
   retainFailedSequence?: (setId: string, revision: number) => Promise<boolean>;
   stagedMixed?: NonNullable<RetainedRehearsalSequence['mixedCheckpoint']>;
   stagedMixedReceipt?: string;
@@ -198,6 +209,7 @@ function scheduleRehearsalBatchTurn() {
         if (sequence.status !== 'running') {
           sequence.cost = sequence.retained ? sequence.inputCost + JSON.stringify(sequence.retained.checkpoint ?? null).length * 2 : 256;
           delete sequence.runner;
+          delete sequence.pause;
         }
         scheduleRehearsalBatchTurn();
       }
@@ -630,6 +642,12 @@ function compactCandidate(base: Project, options: RehearsalScopeOptions, fields:
   } };
 }
 
+const screeningSignature = (candidate: Candidate) => {
+    const ordered = candidate.changes.map(change => [pathKey(change.path), change.after !== undefined, change.after] as const)
+      .sort(([first], [second]) => first < second ? -1 : first === second ? 0 : 1);
+    return bytesToHex(sha256(JSON.stringify(ordered)));
+  };
+
 function threeWay(current: Project, change: Pick<RehearsalChange, 'path' | 'before' | 'after'>) {
   const actual = readRehearsalValue(current, change.path);
   return { path: change.path, before: change.before, current: actual.value, after: change.after,
@@ -642,9 +660,21 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     sets.clear();
     boundProject = session;
   }
+  const stagedIds = [
+    ...('setId' in action ? [action.setId] : []),
+    ...('planId' in action ? [action.planId] : []),
+    ...(action.kind === 'combine-batches' ? action.picks.map(row => row.setId) : []),
+    ...(action.kind === 'repair-batch' ? action.items.map(row => row.setId) : []),
+  ];
+  if (stagedIds.some(id => sets.get(id)?.screeningStage) &&
+      !(action.kind === 'release' && !action.candidateId) &&
+      !(action.kind === 'batch-shortlist' && action.verifyCachedBasis &&
+        editor.retainedScreening?.receiptId === sets.get(action.setId)?.screeningStage))
+    return { ok: false, code: 'REVISION_CONFLICT', message: '留存候选尚未通过正式素材核对。' };
 
   function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = [], compactId?: string, batchArtwork: readonly BatchArtworkBinding[] = [], explicitRetime?: RetimeBaseline[number]) {
-    if (set.batch?.lockedPaths && changedRehearsalLocks(set.base, project, set.batch.lockedPaths).length) {
+    const locks = set.batch?.lockedPaths ?? set.crossBatchLocks;
+    if (locks && changedRehearsalLocks(set.base, project, locks).length) {
       throw new Error('候选改动了导演锁定的内容。');
     }
     const changes = withSources(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), origin);
@@ -735,6 +765,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       ...(retaining ? { retainingFailure: true } : sequence.failure && {
         failure: sequence.failure, ...(sequence.failureRetention && { failureRetention: sequence.failureRetention }),
       }),
+      ...(sequence.stepStates && { steps: sequence.stepStates }),
+      ...(sequence.status === 'paused' && { paused: true }),
       ...(sequence.reusedPrefix && { reusedPrefix: sequence.reusedPrefix, readOnly: true }),
       ...(sequence.mixed && { reusedSteps: sequence.reusedSteps, recalculatedSteps: sequence.recalculatedSteps,
         ...(sequence.mixedConflict && { conflict: sequence.mixedConflict }) }),
@@ -849,6 +881,24 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const budget = action.scope.durableLocalBudget && editor.mainRepairBudget?.kind === 'start' ? editor.mainRepairBudget : undefined;
       if (action.scope.durableLocalBudget && !budget)
         return { ok: false, code: 'UNAVAILABLE', message: '持续试修须通过本地正式次数记录。' };
+      if ('facePartId' in action.scope) {
+        if (!budget) return { ok: false, code: 'UNAVAILABLE', message: '可信掉脸试修须经主进程核验实际素材及本地次数。' };
+        const planned = planRehearsalFaceRepair(editor.current.project, action.scope);
+        const set: Set = { id: crypto.randomUUID(), goal: '原生掉脸候选 · 保留导演判断', shotIds: [action.scope.shotId],
+          base: editor.current.project, revision: editor.current.revision, scopeOptions: {}, candidates: new Map(),
+          repair: { scope: { ...action.scope, maxAttempts: budget.limit }, started: Date.now(), attempts: budget.consumed,
+            stopped: budget.stopped, observedCurves: new Map(), previewed: new Map() } };
+        const original = makeCandidate(set, '原版 · 不改动', set.base, []);
+        sets.set(set.id, set);
+        return result({ status: 'repair-ready', setId: set.id, revision: set.revision, source: {
+          shotId: action.scope.shotId, layerId: action.scope.layerId, markerId: planned.key.id,
+          ...(action.scope.occurrence && { occurrence: action.scope.occurrence }), frames: planned.frames,
+          originalAssetId: planned.original.id, originalSha256: planned.original.sha256, neighborFrames: planned.neighborFrames },
+          tier: action.scope.tier, attempts: budget.consumed,
+          durableBudget: { consumed: budget.consumed, known: budget.known, limit: budget.limit,
+            ...(budget.stopped && { stopped: budget.stopped }) },
+          hypotheses: ['恢复唯一已获准的原脸'], candidates: [summary(original, set.base)] });
+      }
       const context = repairSource(editor.current.project, action.scope);
       const set: Set = { id: crypto.randomUUID(), goal: '只复查获准的单次脚部支撑', shotIds: [action.scope.shotId],
         base: editor.current.project, revision: editor.current.revision, scopeOptions: { allowSharedDefinitions: true }, candidates: new Map(),
@@ -1300,6 +1350,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const set: Set = { id: crypto.randomUUID(), goal: style ? styleGoal : '导演意图排练', base, revision: editor.current.revision,
         shotIds: [action.shotId], scopeOptions: {}, candidates: new Map(), intent: {
           ...(style ? { mode: action.kind === 'style-sound-start' ? 'style-sound' as const : action.kind === 'style-gaze-start' ? 'style-gaze' as const : action.kind === 'style-scene-start' ? 'style-scene' as const : 'style-camera' as const } : {}),
+          ...(action.kind === 'style-camera-start' && { styleCameraTimeMs: action.timeMs, styleRuleId: action.inheritedStyleId }),
           ...(styleReaction && { styleReaction }), ...(styleGaze && { styleGaze }), revealed: false, viewed: new Map(), notes: new Map(), skipped: draft.skipped,
         } };
       const order = draft.trials.map(row => ({ row, random: crypto.randomUUID() })).sort((a, b) => a.random.localeCompare(b.random));
@@ -1503,20 +1554,22 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'INVALID_REQUEST', message: '请核对原留存回执并为重排指定未登记的新计划 ID。' };
       if (editor.current.revision !== action.expectedRevision)
         return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改动，请重新准备。' };
+      if (prior.paused) return { ok: false, code: 'INVALID_REQUEST', message: '暂停计划没有失败步骤；请直接续排。' };
       if (prior.mixedCheckpoint && mixedCheckpointDigest(prior.plan, prior.mixedCheckpoint.steps, prior.mixedRetryRequiresNewPlan, prior.mixedConflict, prior.mixedCheckpoint.admittedKeys) !== prior.mixedCheckpoint.contentDigest)
         return { ok: false, code: 'REVISION_CONFLICT', message: '原混合排练步骤内容已变；请手动准备新排练。' };
       if (prior.checkpoint && sequenceCheckpointContentDigest(prior.plan, prior.completed, prior.checkpoint.changes.map(change =>
         ({ ...change, before: change.before, after: change.after }))) !== prior.checkpoint.contentDigest)
         return { ok: false, code: 'REVISION_CONFLICT', message: '原排练步骤内容已变；请手动准备新排练。' };
-      const failed = prior.plan.variant.operations[prior.completed];
-      if (!failed || prior.failure.step !== prior.completed + 1 || prior.failure.operation !== failed.name ||
+      const failedIndex = prior.failure.step - 1;
+      const failed = prior.plan.variant.operations[failedIndex];
+      if (!failed || (!prior.plan.steps && prior.failure.step !== prior.completed + 1) || prior.failure.operation !== failed.name ||
           !('shotId' in failed) || !('shotId' in action.replacement) || action.replacement.shotId !== failed.shotId)
         return { ok: false, code: 'INVALID_REQUEST', message: '只可替换留存中失败的原生步骤，替换项必须仍在同一镜头。' };
       const operations = [...prior.plan.variant.operations];
-      operations[prior.completed] = action.replacement;
+      operations[failedIndex] = action.replacement;
       const plan: RetainedRehearsalSequence['plan'] = { kind: 'start-sequence', planId: action.planId,
         expectedRevision: action.expectedRevision, expectedBaseline: bytesToHex(sha256(JSON.stringify(editor.current.project))),
-        goal: prior.plan.goal, shotIds: prior.plan.shotIds, variant: { label: prior.plan.variant.label, operations } };
+        goal: prior.plan.goal, shotIds: prior.plan.shotIds, ...(prior.plan.steps && { steps: prior.plan.steps }), variant: { label: prior.plan.variant.label, operations } };
       const invalid = sequenceDeclarationError(editor.current.project, plan);
       if (invalid) return { ok: false, code: 'INVALID_REQUEST', message: invalid };
       return result({ status: 'sequence-prepared-new', revision: action.expectedRevision, sourceReceiptId: prior.receiptId,
@@ -1530,38 +1583,46 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'INVALID_REQUEST', message: '请核对原留存回执并为续排指定新计划 ID。' };
       if (before.mixedRetryRequiresNewPlan || before.mixedConflict)
         return { ok: false, code: 'REVISION_CONFLICT', message: '原续排存在同键手修冲突。先保留手修或明确准备新计划，不能直接继续旧步骤。' };
+      if (before.paused && action.replacement) return { ok: false, code: 'INVALID_REQUEST', message: '暂停计划没有失败步骤；请直接续排。' };
       if (before.mixedCheckpoint) {
         if (mixedCheckpointDigest(before.plan, before.mixedCheckpoint.steps, before.mixedRetryRequiresNewPlan, before.mixedConflict, before.mixedCheckpoint.admittedKeys) !== before.mixedCheckpoint.contentDigest)
           return { ok: false, code: 'REVISION_CONFLICT', message: '留存混合步骤或计划内容已变。' };
         const operations = [...before.plan.variant.operations];
+        const graph = before.plan.steps;
+        const failedIndex = before.failure.step - 1;
         if (action.replacement) {
-          const failed = operations[before.completed];
+          const failed = operations[failedIndex];
           if (!failed || !('shotId' in failed) || !('shotId' in action.replacement) || failed.shotId !== action.replacement.shotId)
             return { ok: false, code: 'INVALID_REQUEST', message: '替换项须仍在失败步骤的原镜头。' };
-          operations[before.completed] = action.replacement;
+          operations[failedIndex] = action.replacement;
         }
-        if (!operations.every(isMixedDirectKey))
+        if (!operations.every(graph ? isMixedSequenceStep : isMixedDirectKey))
           return { ok: false, code: 'UNAVAILABLE', message: '本次混合续排仅支持独立原生关键帧写入；需显式重新排练其他编辑。' };
         // A never-executed operation has no before/after success proof.
         // Compare at the official base, BEFORE any temporary prefix is
         // replayed. A missing original target can only be replaced explicitly
         // with an existing empty target, never overwrite a new hand key.
-        for (let index = before.completed; index < operations.length; index++) {
+        const retainedSteps = new Map(before.mixedCheckpoint.steps.map((entry, index) => [entry.stepIndex ?? index, entry]));
+        for (let index = graph ? 0 : before.completed; index < operations.length; index++) {
           const operation = operations[index]!;
           const current = mixedTargetKeys(editor.current.project, operation);
           const original = before.mixedCheckpoint.admittedKeys?.[index];
-          if (index === before.completed && action.replacement &&
+          if (index === failedIndex && action.replacement &&
               stableReceiptJson(operation) !== stableReceiptJson(before.plan.variant.operations[index])) {
             if (current?.length === 0) continue;
           } else if (current && original && stableReceiptJson(current) === stableReceiptJson(original)) continue;
-          else if (index === before.completed && action.replacement && current?.length === 0 && original == null) continue;
+          else if (index === failedIndex && action.replacement && current?.length === 0 && original == null) continue;
+          else if (graph && !retainedSteps.has(index) && original == null && (current === undefined || current.length === 0)) continue;
+          if (graph && retainedSteps.has(index)) return result({ status: 'sequence-suffix-conflict', revision: editor.current.revision,
+            step: index + 1, operation: operation.name, before: original ?? null, current: current ?? null,
+            proposed: retainedSteps.get(index)!.afterKeys, message: '已试算步骤的正式目标关键帧已手修；请比较两版。' });
           return result({ status: 'sequence-suffix-conflict', revision: editor.current.revision,
             step: index + 1, operation: operation.name, before: original ?? null, current: current ?? null,
             message: '未试算步骤的原目标关键帧未知或已手修；请明确准备新计划，未写入。' });
         }
         return executeDesktopRehearsal({ name: 'rehearsal', session, action: {
           kind: 'start-sequence', planId: action.planId, expectedRevision: action.expectedRevision,
-          goal: before.plan.goal, shotIds: before.plan.shotIds, variant: { label: before.plan.variant.label, operations },
+          goal: before.plan.goal, shotIds: before.plan.shotIds, ...(graph && { steps: graph }), variant: { label: before.plan.variant.label, operations },
         } }, { ...editor, stagedMixed: before.mixedCheckpoint, stagedMixedReceipt: before.receiptId });
       }
       if (!before.checkpoint)
@@ -1585,6 +1646,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const { shotIds, variant, goal, expectedRevision: revision, planId } = action;
       const invalid = sequenceDeclarationError(editor.current.project, action);
       if (invalid) return { ok: false, code: 'INVALID_REQUEST', message: invalid };
+      const graph = action.steps;
+      if (graph && !variant.operations.every(isMixedSequenceStep))
+        return { ok: false, code: 'UNAVAILABLE', message: '依赖续排目前仅支持可独立证明的原生关键帧。' };
       const base = editor.current.project;
       const baseline = bytesToHex(sha256(JSON.stringify(base)));
       if (action.expectedBaseline && action.expectedBaseline !== baseline)
@@ -1597,13 +1661,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const mixed = editor.stagedMixed;
       // Keep legacy pure-image continuation unchanged. New mixed proofs are
       // captured only for a declared all-direct-key plan with a character step.
-      const journalEnabled = !prefix && variant.operations.every(isMixedDirectKey) &&
-        variant.operations.some(operation => operation.name !== 'layer.keyframe');
+      const journalEnabled = !prefix && variant.operations.every(graph ? isMixedSequenceStep : isMixedDirectKey) &&
+        (Boolean(graph) || variant.operations.some(operation => operation.name !== 'layer.keyframe'));
       let journal: NonNullable<RetainedRehearsalSequence['mixedCheckpoint']>['steps'] | undefined = journalEnabled ? [] : undefined;
       const admittedKeys = journalEnabled ? variant.operations.map(operation => mixedTargetKeys(base, operation) ?? null) : undefined;
       let journalBytes = admittedKeys ? new TextEncoder().encode(JSON.stringify(admittedKeys)).byteLength : 0;
       if (journalBytes > 128 * 1024) { journal = undefined; journalBytes = 0; }
-      if (mixed && !journal) return { ok: false, code: 'UNAVAILABLE', message: '混合续排基准超出留存预算；请显式分段重排。' };
+      if ((mixed || graph) && !journal) return { ok: false, code: 'UNAVAILABLE', message: '混合续排基准超出留存预算；请显式分段重排。' };
       if (prefix) {
         // Durable JSON omits missing values; native changes explicitly carry
         // them to distinguish a new keyed value from a deletion.
@@ -1639,61 +1703,149 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const mixedCost = mixed ? JSON.stringify(mixed).length * 2 : 0;
       const initialCost = inputCost + mixedCost + (prefix ? JSON.stringify(prefix.proof.changes).length * 2 : 0);
       const sequence: SequencePlan = { signature, status: 'running', total: variant.operations.length, completed: prefix?.completed ?? 0,
-        cost: initialCost, inputCost, reusedPrefix: prefix?.completed, ...(mixed && { mixed: true, reusedSteps: 0, recalculatedSteps: 0 }) };
+        cost: initialCost, inputCost, reusedPrefix: prefix?.completed, ...((mixed || graph) && { mixed: true, reusedSteps: 0, recalculatedSteps: 0 }),
+        ...(graph && { stepStates: graph.map(step => ({ id: step.id, status: 'pending' })) }) };
       const set: Set = { id: planId, goal, base, revision, shotIds, scopeOptions: {}, sequence, candidates: new Map() };
       if (totalUse() + use(set) > CHANGE_BUDGET)
-        return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。' };
+        // Exact existing-ID/collision checks ran above; this synchronous
+        // failure occurs before sets.set or any scheduled native step.
+        return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。',
+          sequenceAdmission: { planId, status: 'not-admitted' } };
+      const unavailableImages = new globalThis.Set(editor.unavailableSequenceImages);
+      const savedSteps = new Map(mixed?.steps.map((entry, index) => [entry.stepIndex ?? index, entry]));
+      const recalculated = new globalThis.Set<string>();
+      let firstGraphFailure: SequencePlan['failure'];
+      let cursor = sequence.completed;
       sequence.runner = { session, readLive: editor.readLive, advance: () => {
-        const end = Math.min(sequence.completed + SEQUENCE_STEPS_PER_TURN, sequence.total);
+        const end = Math.min(cursor + SEQUENCE_STEPS_PER_TURN, sequence.total);
         let phase: 'edit' | 'checkpoint' | 'finalize' = 'edit';
         try {
-          while (sequence.completed < end) {
-            const operation = variant.operations[sequence.completed]!;
-            const oldStep = mixed?.steps[sequence.completed];
-            let updated: Project | undefined;
-            if (oldStep) {
-              const current = mixedStepScope(draft, operation);
-              if (!current) throw new Error('该原生关键帧依赖已失效，请重新定位目标。');
-              const keyHash = stableReceiptJson(current.keys);
-              if (keyHash !== stableReceiptJson(oldStep.beforeKeys)) {
-                sequence.mixedConflict = { step: sequence.completed + 1, operation: operation.name,
-                  before: oldStep.beforeKeys, current: current.keys, proposed: oldStep.afterKeys };
-                throw new Error('同一目标帧已有并行手修，未覆盖；请比较两版。');
-              }
-              if (current.seal === oldStep.seal) {
-                const changes = oldStep.changes.map(change => ({ ...change, before: change.before, after: change.after }));
-                const merged = applyRehearsalChanges(draft, changes, { requireSemanticBaseline: true });
-                if (!merged.conflicts.length) {
-                  const candidate = ProjectSchema.parse(merged.project);
-                  if (stableReceiptJson(mixedStepScope(candidate, operation)?.keys) === stableReceiptJson(oldStep.afterKeys)) {
-                    updated = candidate;
-                    sequence.reusedSteps = (sequence.reusedSteps ?? 0) + 1;
-                  }
+          while (cursor < end) {
+            const index = cursor++;
+            let operation = variant.operations[index]!;
+            const node = graph?.[index];
+            const dependencies = node ? graph!.slice(0, index).filter((other, priorIndex) => {
+              const earlier = variant.operations[priorIndex]!;
+              return node.dependsOn.includes(other.id) ||
+                ('layerId' in earlier && 'layerId' in operation && 'shotId' in earlier && 'shotId' in operation &&
+                  earlier.shotId === operation.shotId && earlier.layerId === operation.layerId);
+            }) : [];
+            if (node && dependencies.some(dep => sequence.stepStates!.find(row => row.id === dep.id)?.status !== 'ready')) {
+              sequence.stepStates![index]!.status = 'blocked';
+              continue;
+            }
+            const oldStep = savedSteps.get(index);
+            try {
+              let updated: Project | undefined;
+              let consumed: NonNullable<SequencePlan['stepStates']>[number]['consumed'];
+              let consumedValue: number | string | undefined;
+              if (node && operation.name==='layer.edit' && node.input?.property!=='controllerLayerId')
+                throw new Error('控制层消费必须引用明确上游原生控制层输出。');
+              if (node && operation.name==='layer.controller.create-and-bind' && node.outputProperty!=='controllerLayerId')
+                throw new Error('必须声明实际创建控制层的输出槽。');
+              if (node?.input) {
+                const input = node.input;
+                const producerIndex = graph!.findIndex(row => row.id === input.producerStepId);
+                const produced = sequence.stepStates![producerIndex]?.output;
+                const producerOperation=variant.operations[producerIndex]!;
+                const actual = sequenceKeyOutput(draft, producerOperation, input.property);
+                if (typeof actual?.value === 'string' && input.property === 'controllerLayerId' &&
+                    produced?.version === actual.version && operation.name === 'layer.edit' &&
+                    operation.edit.kind === 'transform' && operation.layerId === actual.value &&
+                    'shotId' in producerOperation && producerOperation.shotId === operation.shotId) {
+                  // The exact native ID is verified against the graph producer,
+                  // not inferred from a matching name or position.
+                  consumed = {producerStepId:input.producerStepId,property:input.property,version:actual.version};
+                  consumedValue = actual.value;
+                } else {
+                if (!produced || !actual || actual.version !== produced.version || typeof actual.value !== 'number' ||
+                    !isMixedDirectKey(operation) || !('values' in operation.edit) ||
+                    !Object.hasOwn(operation.edit.values, input.property))
+                  throw new Error('上游原生关键帧输出缺失或已改变，请核对明确输入。');
+                operation = DesktopRehearsalOperationSchema.parse({ ...operation,
+                  edit: { ...operation.edit, values: { ...operation.edit.values, [input.property]: actual.value } } });
+                consumed = { producerStepId: input.producerStepId, property: input.property, version: actual.version };
+                consumedValue = actual.value;
                 }
               }
-              if (!updated) sequence.recalculatedSteps = (sequence.recalculatedSteps ?? 0) + 1;
+              if (node && unavailableImages.size && mixedStepScope(draft, operation)?.assets.some(asset => unavailableImages.has(asset.id)))
+                throw new Error('该步骤依赖的正式图片未通过内容核验；请补齐素材。');
+              if (oldStep) {
+                const current = mixedStepScope(draft, operation);
+                if (!current) throw new Error('该原生关键帧依赖已失效，请重新定位目标。');
+                const keyHash = stableReceiptJson(current.keys);
+                // Graph continuation has independently checked every original base key
+                // before replay. A recalculated predecessor may legitimately change
+                // this private key; only that graph branch is recalculated.
+                if (keyHash !== stableReceiptJson(oldStep.beforeKeys) && !node) {
+                  sequence.mixedConflict = { step: index + 1, operation: operation.name,
+                    before: oldStep.beforeKeys, current: current.keys, proposed: oldStep.afterKeys };
+                  throw new Error('同一目标帧已有并行手修，未覆盖；请比较两版。');
+                }
+                if (keyHash === stableReceiptJson(oldStep.beforeKeys) && current.seal === oldStep.seal && !dependencies.some(dep => recalculated.has(dep.id))) {
+                  const changes = oldStep.changes.map(change => ({ ...change, before: change.before, after: change.after }));
+                  const merged = applyRehearsalChanges(draft, changes, { requireSemanticBaseline: true });
+                  if (!merged.conflicts.length) {
+                    const candidate = ProjectSchema.parse(merged.project);
+                    if (stableReceiptJson(mixedStepScope(candidate, operation)?.keys) === stableReceiptJson(oldStep.afterKeys)) {
+                      updated = candidate;
+                      sequence.reusedSteps = (sequence.reusedSteps ?? 0) + 1;
+                    }
+                  }
+                }
+                if (!updated && !graph) sequence.recalculatedSteps = (sequence.recalculatedSteps ?? 0) + 1;
+              }
+              if (!updated && node) {
+                recalculated.add(node.id);
+                sequence.recalculatedSteps = (sequence.recalculatedSteps ?? 0) + 1;
+              }
+              updated ??= editor.edit(draft, operation);
+              const controllerShotId = operation.name === 'layer.edit' && operation.edit.kind === 'transform' ? operation.shotId : undefined;
+              const verifiedController = typeof consumedValue === 'string' && controllerShotId !== undefined
+                ? updated.shots.find(row => row.id === controllerShotId)?.layers.find(row =>
+                  row.id === consumedValue && row.source.kind === 'control') : undefined;
+              if (consumed && (typeof consumedValue === 'string'
+                  ? !verifiedController || operation.name !== 'layer.edit' || operation.edit.kind !== 'transform' ||
+                    Object.entries(operation.edit.transform).some(([key,value]) =>
+                      (key !== 'x' && key !== 'y') || verifiedController[key] !== value)
+                  : sequenceKeyOutput(updated, operation, consumed.property)?.value !== consumedValue))
+                throw new Error('消费者实际原生键值与上游不同（转换、约束或无键），请核对键入范围。');
+              const output = node?.outputProperty ? sequenceKeyOutput(updated, operation, node.outputProperty) : undefined;
+              if (node?.outputProperty && !output) throw new Error('步骤未产生指定的原生数值关键帧。');
+              if (journal) {
+                let entry: ReturnType<typeof mixedStepProof>;
+                try { entry = mixedStepProof(draft, updated, operation); } catch { /* an unprovable operation may still be rehearsed normally */ }
+                if (entry && node) entry = { ...entry, stepIndex: index, ...(output && { output }), ...(consumed && { consumed }) };
+                const cost = entry ? new TextEncoder().encode(JSON.stringify(entry)).byteLength : 0;
+                if (node && !entry) throw new Error('该步骤的原生依赖无法核验；请补齐素材或明确重排。');
+                if (!entry || journalBytes + cost > 128 * 1024) { journal = undefined; journalBytes = 0; }
+                else { journal.push(entry); journalBytes += cost; }
+              }
+              if ((mixed || graph) && !journal) throw new Error('该混合步骤不能安全验证；请显式重排。');
+              moves = advanceDirectRootMoves(draft, updated, operation, moves);
+              draft = updated;
+              sequence.completed++;
+              if (node) {
+                sequence.stepStates![index]!.status = 'ready';
+                if (output) sequence.stepStates![index]!.output = output;
+                if (consumed) sequence.stepStates![index]!.consumed = consumed;
+              }
+            } catch (error) {
+              if (!node || !journal || sequence.mixedConflict) throw error;
+              sequence.stepStates![index]!.status = 'failed';
+              firstGraphFailure ??= { step: index + 1, operation: operation.name,
+                message: (error instanceof Error ? error.message : '排练未能完成。').slice(0, 240) };
             }
-            updated ??= editor.edit(draft, operation);
-            if (journal) {
-              let entry: ReturnType<typeof mixedStepProof>;
-              try { entry = mixedStepProof(draft, updated, operation); } catch { /* an unprovable operation may still be rehearsed normally */ }
-              const cost = entry ? new TextEncoder().encode(JSON.stringify(entry)).byteLength : 0;
-              if (!entry || journalBytes + cost > 128 * 1024) { journal = undefined; journalBytes = 0; }
-              else { journal.push(entry); journalBytes += cost; }
-            }
-            if (mixed && !journal) throw new Error('该混合步骤不能安全验证；请显式重排。');
-            moves = advanceDirectRootMoves(draft, updated, operation, moves);
-            draft = updated;
-            sequence.completed++;
           }
           phase = 'checkpoint';
           const direct = rehearsalChanges(base, draft, shotIds);
           if (moves.length) moves = survivingDirectRootMoves(direct, moves);
           sequence.cost = inputCost + mixedCost + JSON.stringify(direct).length * 2 + journalBytes + (moves.length ? JSON.stringify(moves).length * 2 : 0);
           if (totalUse() > CHANGE_BUDGET) throw new Error('试算结果超出排练容量。');
-          if (sequence.completed !== sequence.total) return;
+          if (cursor !== sequence.total) return;
+          if (firstGraphFailure) throw new Error(firstGraphFailure.message);
           phase = 'finalize';
-          if (mixed) {
+          if (mixed || graph) {
             const assets = [...new Map(journal!.flatMap(step => step.assets).map(asset => [asset.id, asset])).values()];
             if (assets.length > 16) throw new Error('混合续排素材超出精确采纳核验范围，请分段。');
             sequence.media = assets;
@@ -1713,20 +1865,21 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           sequence.candidateId = candidateId;
           sequence.status = 'ready';
         } catch (error) {
-          const failed = phase === 'edit' ? variant.operations[sequence.completed] : undefined;
-          sequence.failure = { step: sequence.completed + (failed ? 1 : 0),
+          const failed = phase === 'edit' ? variant.operations[graph ? cursor - 1 : sequence.completed] : undefined;
+          if (graph && phase === 'edit') sequence.stepStates![cursor - 1]!.status = 'failed';
+          sequence.failure = (!sequence.mixedConflict && journal && firstGraphFailure) || { step: graph ? (sequence.mixedConflict?.step ?? cursor) : sequence.completed + (failed ? 1 : 0),
             operation: failed?.name ?? phase, message: (error instanceof Error ? error.message : '排练未能完成。').slice(0, 240) };
           let proof: RetainedRehearsalSequence['checkpoint'];
-          if (failed && sequence.completed) try {
+          if (!graph && failed && sequence.completed) try {
             const changes = rehearsalChanges(base, draft, shotIds);
             const checked = sequencePrefixProof(base, action, sequence.completed, changes);
             if (checked && totalUse() + JSON.stringify(checked).length * 2 <= CHANGE_BUDGET) proof = checked;
           } catch { /* keeping the no-checkpoint failed receipt is still useful */ }
-          const mixedRetryRequiresNewPlan = mixed && sequence.completed < mixed.steps.length ? true as const : undefined;
-          const mixedCheckpoint = failed && journal?.length && journal.length === sequence.completed
+          const mixedRetryRequiresNewPlan = sequence.mixedConflict || (!graph && mixed && sequence.completed < mixed.steps.length) ? true as const : undefined;
+          const mixedCheckpoint = (graph ? firstGraphFailure && journal && !sequence.mixedConflict && phase === 'checkpoint' : failed && journal?.length) && journal && journal.length === sequence.completed
             ? { steps: journal, admittedKeys, contentDigest: mixedCheckpointDigest(action, journal, mixedRetryRequiresNewPlan, sequence.mixedConflict, admittedKeys) } : undefined;
           sequence.retained = { version: 1, receiptId: crypto.randomUUID(), projectId: session.projectId, baseline, plan: action,
-            completed: sequence.completed, failure: sequence.failure, ...(mixedRetryRequiresNewPlan && { mixedRetryRequiresNewPlan }),
+            completed: sequence.completed, failure: sequence.failure, ...(sequence.stepStates && { stepStates: sequence.stepStates }), ...(mixedRetryRequiresNewPlan && { mixedRetryRequiresNewPlan }),
             ...(sequence.mixedConflict && { mixedConflict: sequence.mixedConflict }),
             ...(mixedCheckpoint ? { mixedCheckpoint } : proof && { checkpoint: proof }) };
           sequence.status = 'failed';
@@ -1741,6 +1894,27 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           }
         }
       } };
+      // A caller can explicitly stop at the last completed synchronous turn.
+      // Persist the exact existing graph journal; never invent a failed step
+      // or expose an unfinished candidate for formal adoption.
+      if (graph) sequence.pause = () => {
+        if (sequence.status !== 'running' || !journal || firstGraphFailure ||
+            cursor === sequence.total || journal.length !== sequence.completed || cursor !== sequence.completed ||
+            sequence.stepStates?.some((row, index) => row.status !== (index < cursor ? 'ready' : 'pending'))) return false;
+        const mixedCheckpoint = { steps: journal, admittedKeys,
+          contentDigest: mixedCheckpointDigest(action, journal, undefined, undefined, admittedKeys) };
+        const retained: RetainedRehearsalSequence = { version: 1, receiptId: crypto.randomUUID(), projectId: session.projectId, baseline,
+          plan: action, completed: sequence.completed, paused: true, stepStates: sequence.stepStates!,
+          failure: { step: cursor + 1, operation: 'paused', message: '创作者明确暂停；未执行余下步骤。' }, mixedCheckpoint };
+        const cost = JSON.stringify(retained).length * 2;
+        if (totalUse() - sequence.cost + cost > CHANGE_BUDGET) return false;
+        sequence.retained = retained;
+        sequence.status = 'paused';
+        sequence.cost = cost;
+        delete sequence.runner;
+        delete sequence.pause;
+        return true;
+      };
       sets.set(set.id, set);
       scheduleRehearsalBatchTurn();
       return result(sequenceProgress(set));
@@ -1887,21 +2061,177 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...retainedRehearsalCoverage(candidate.retained!), repairReadOnly: draft.repairReadOnly, rebaseConflicts: rebased.conflicts });
     }
 
-    if (action.kind === 'sequence-recall' || action.kind === 'sequence-list' || action.kind === 'sequence-discard')
+    if (action.kind === 'batch-screening-list' || action.kind === 'batch-screening-observation' || action.kind === 'batch-screening-discard' || action.kind === 'batch-screening-recall' || action.kind === 'sequence-recall' || action.kind === 'sequence-list' || action.kind === 'sequence-discard')
       return { ok: false, code: 'UNAVAILABLE', message: '留存计划须经桌面草稿存储处理。' };
+    if (action.kind === 'combine-batches') {
+      if (action.expectedRevision !== editor.current.revision)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改变，请重新核对跨批来源。' };
+      const base = editor.current.project;
+      const identity = batchBaselineDigest(base);
+      const sources = action.picks.map(({ setId, candidateVersion, pick }) => {
+        const origin = sets.get(setId);
+        const candidate = origin?.candidates.get(pick.candidateId);
+        if (!origin?.batch || origin.revision !== action.expectedRevision ||
+            batchBaselineDigest(origin.base) !== identity || !candidate || candidate.version !== candidateVersion ||
+            !origin.batch.rows.some(row => row.id === candidate.id && row.status === 'ready') ||
+            candidate.retained || candidate.adoptionGate || candidate.artworkVersions.length || candidate.batchArtworkBindings?.length)
+          throw new Error('只接受当前同一正式基线、已完成且明确版本的普通批次原生候选；素材换源、特殊授权须原路径核对。');
+        return { origin, candidate, pick };
+      });
+      const shotIds = sources[0]!.origin.shotIds;
+      const scopeKey = JSON.stringify([...shotIds].sort());
+      if (sources.some(({ origin }) => JSON.stringify([...origin.shotIds].sort()) !== scopeKey))
+        throw new Error('跨批镜头范围不一致，请使用同一镜头范围重新排练。');
+      const locks = [...new Map(sources.flatMap(({ origin }) => origin.batch!.lockedPaths ?? [])
+        .map(path => [pathKey(path), path])).values()];
+      const bridge: Set = { id: crypto.randomUUID(), goal: action.label, shotIds, base, revision: action.expectedRevision,
+        scopeOptions: {}, crossBatchLocks: locks, candidates: new Map(sources.map(({ candidate }) => [candidate.id, candidate])) };
+      // Borrow immutable candidates only while running the same native combine.
+      // Do not move or release source batch rows. Drop bridge on rejection.
+      sets.set(bridge.id, bridge);
+      let keep = false;
+      try {
+        const merged = executeDesktopRehearsal({ name: 'rehearsal', session, action: {
+          kind: 'combine', setId: bridge.id, label: action.label, expectedRevision: action.expectedRevision,
+          picks: sources.map(({ pick }) => pick), conflictPolicy: 'report',
+        } }, editor);
+        if (!merged.ok || merged.data.status === 'conflict') return merged;
+        for (const { candidate } of sources) bridge.candidates.delete(candidate.id);
+        keep = true;
+        return result({ ...merged.data, sourceBatches: sources.map(({ origin, candidate }) => ({
+          setId: origin.id, candidateId: candidate.id, candidateVersion: candidate.version, label: candidate.label,
+        })), baselineDigest: identity, mediaEvidence: 'catalog-only', lockedPaths: locks });
+      } finally {
+        if (!keep) sets.delete(bridge.id);
+      }
+    }
+    // An explicitly requested Main-verified restart restores only the native
+    // immutable deltas and the measured evidence which actually survived.
+    // Do not call build/edit or any rendering/measurement service for these rows.
+    if (action.kind === 'batch-shortlist' && action.verifyCachedBasis && editor.retainedScreening && !sets.has(action.setId)) {
+      const saved = editor.retainedScreening, checkpoint = saved.checkpoint;
+      if (!checkpoint || saved.setId !== action.setId || saved.projectId !== session.projectId ||
+          !action.ranking || rehearsalBatchMeasurementBasis(action.ranking) !== rehearsalBatchMeasurementBasis(saved.ranking) ||
+          batchBaselineDigest(editor.current.project) !== saved.baseline)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '留存初选的冻结工程或测量依据已变化。' };
+      const variants = expandBatchGrid(saved.grid);
+      if (variants.length !== checkpoint.rows.length) throw Error('留存网格行数与原参数不符。');
+      const basis = rehearsalBatchMeasurementBasis(saved.ranking);
+      const measurement = { basis, cost: 512 * variants.length + basis.length * 2,
+        candidates: new WeakMap<Candidate, { version: number; signature: string; value: RehearsalBatchMeasurement }>() };
+      const rows: BatchRow[] = variants.map(({ label, direction, gridRow, operations }, i) => {
+        const { id, attempts, status, error } = checkpoint.rows[i]!;
+        const row = { id, attempts, status, error, label, direction, gridRow, cost: 0 };
+        const pending = status === 'pending' || status === 'failed';
+        return { ...row, cost: retainedBatchRowCost(row) + (direction?.length ?? 0) * 2 + (pending ? JSON.stringify(operations).length * 2 : 0),
+          ...(pending && { operations }) };
+      });
+      const restored: Set = { id: saved.setId, screeningStage: saved.receiptId, goal: checkpoint.goal, shotIds: saved.shotIds, base: editor.current.project,
+        revision: editor.current.revision, scopeOptions: {}, candidates: new Map(), batch: {
+          rows, signature: 'retained:' + saved.requestDigest, lockedPaths: checkpoint.lockedPaths,
+          grid: saved.grid, gridCost: JSON.stringify(saved.grid).length * 2, baselineDigest: saved.baseline, measurement,
+        } };
+      for (const [i, row] of rows.entries()) {
+        const entry = checkpoint.rows[i]!.candidate;
+        if (!entry) continue;
+        const { version, followingPaths, artwork } = entry;
+        // JSON omits absent values; the domain still requires explicit
+        // before/after keys to represent an absent native property.
+        const changes: RehearsalChange[] = entry.changes.map(change => ({
+          ...change, before: change.before, after: change.after,
+        }));
+        const native = compactCandidate(restored.base, {}, {
+          id: row.id, label: row.label, version, changes, followingPaths, parentIds: [],
+          cost: JSON.stringify(changes).length * 2 + JSON.stringify(followingPaths).length * 2 + 256,
+          artworkVersions: artwork.map(item => item.version), batchArtworkBindings: artwork,
+        });
+        const project = ProjectSchema.parse(native.project);
+        const nativeChange = ({ path, before, after }: RehearsalChange) => ({ path, before, after });
+        if (changedRehearsalLocks(restored.base, project, checkpoint.lockedPaths ?? []).length ||
+            stableReceiptJson(rehearsalChanges(restored.base, project, restored.shotIds).map(nativeChange)) !==
+            stableReceiptJson(changes.map(nativeChange)))
+          throw Error('留存候选不能原样还原。');
+        restored.candidates.set(row.id, native);
+        const observed = saved.rows.find(item => item.id === row.id);
+        if (observed?.status === 'scored' || observed?.status === 'insufficient-evidence') {
+          if (observed.version !== version) throw Error('留存测量不属于同一候选版本。');
+          measurement.candidates.set(native, { version, signature: screeningSignature(native), value: {
+            point: observed.geometry?.status === 'checked' ? observed.geometry.point : undefined,
+            sound: observed.sound?.status === 'checked' ? { frame: observed.sound.frame, cueTimeMs: observed.sound.cueTimeMs,
+              actualOffsetMs: observed.sound.actualOffsetMs } : undefined,
+          } });
+        }
+      }
+      if (totalUse() + use(restored) > CHANGE_BUDGET) throw Error('排练容量不足，无法恢复留存网格。');
+      sets.set(restored.id, restored);
+      let keep = false;
+      try {
+        const verified = executeDesktopRehearsal({ session, name: 'rehearsal', action }, { ...editor, activateScreening: undefined });
+        if (!verified.ok) return verified;
+        const audit = verified.data.ranking as { rows?: unknown; measurement?: { remainingIds?: unknown; newMeasurements?: unknown };
+          observationProposal?: { stages?: { preparation?: unknown } } } | undefined;
+        if (!audit || audit.measurement?.newMeasurements !== 0 || stableReceiptJson(audit.rows) !== stableReceiptJson(saved.rows) ||
+            stableReceiptJson(audit.measurement.remainingIds) !== stableReceiptJson(saved.measurement.remainingIds) ||
+            stableReceiptJson(audit.observationProposal?.stages?.preparation) !== stableReceiptJson(saved.preparation))
+          throw Error('留存候选与原筛选测量结果不一致。');
+        keep = true;
+        return verified;
+      } finally { if (!keep) sets.delete(restored.id); }
+    }
     const set = sets.get(action.setId);
     if (!set) return { ok: false, code: 'NOT_FOUND', message: 'This rehearsal is released or belongs to another Project instance.' };
+    if (editor.activateScreening) {
+      if (action.kind !== 'batch-shortlist' || !action.verifyCachedBasis || editor.retainedScreening?.receiptId !== editor.activateScreening ||
+          (set.screeningStage !== editor.activateScreening && set.screeningActivated !== editor.activateScreening) || set.revision !== editor.current.revision ||
+          batchBaselineDigest(editor.current.project) !== editor.retainedScreening.baseline)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '留存网格未处于原核对阶段。' };
+      delete set.screeningStage;
+      set.screeningActivated = editor.activateScreening;
+      return result({ status: 'screening-activated', setId: set.id, screeningActivated: editor.activateScreening });
+    }
+    if (set.crossBatchLocks && action.kind === 'batch-status')
+      return result({ status: 'batch-status', setId: set.id, crossBatchBridge: true, revision: set.revision });
+    if (set.crossBatchLocks && !['combine', 'compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind))
+      return { ok: false, code: 'INVALID_REQUEST', message: '跨批合版只在当前正式版本核对采纳，不派生或留存旧授权。' };
+    if (set.crossBatchLocks && set.revision !== editor.current.revision && action.kind !== 'release')
+      return { ok: false, code: 'REVISION_CONFLICT', message: '跨批来源已过期，请重新选择。' };
     if (action.kind === 'sequence-status') {
-      return set.sequence ? result(sequenceProgress(set)) :
-        { ok: false, code: 'INVALID_REQUEST', message: '这一组不是整段排练。' };
+      if (!set.sequence) return { ok: false, code: 'INVALID_REQUEST', message: '这一组不是整段排练。' };
+      const data = sequenceProgress(set);
+      return result(projectReceiptView(data, action.receiptMode, {
+        brief: () => {
+          if (!data.candidate) return data;
+          const { paths, ...candidate } = data.candidate;
+          return { ...data, candidate, omittedPathCount: paths.length,
+            nextAction: { kind: 'sequence-status', setId: set.id, receiptMode: 'standard' } };
+        },
+        evidenceSummary: () => ({ candidateChangeCount: data.candidate?.changed ?? null,
+          completed: data.completed, remaining: data.remaining }),
+        // Native failure messages can contain paths or imported user data.
+        // Leave their original text on the explicitly authorized standard read.
+        diagnosticData: () => {
+          if (!('failure' in data) || !data.failure) return data;
+          const { message, ...failure } = data.failure;
+          return { ...data, failure: { ...failure, messageWithheld: Boolean(message) },
+            nextAction: { kind: 'sequence-status', setId: set.id, receiptMode: 'standard' } };
+        },
+        evidenceChecks: () => ({ candidate: data.candidate ? 'recorded' : 'not-recorded',
+          retainedFailure: set.sequence?.failureRetention ?? 'not-recorded' }),
+      }));
     }
     if (action.kind === 'sequence-retain') {
-      if (action.expectedRevision !== editor.current.revision)
+      if (action.expectedRevision !== editor.current.revision || (action.pause && action.expectedRevision !== set.revision))
         return { ok: false, code: 'REVISION_CONFLICT', message: '重新核对当前工程。' };
+      if (action.pause && set.sequence?.status !== 'paused' && !set.sequence?.pause?.())
+        return { ok: false, code: 'UNAVAILABLE', message: '仅可在原生依赖计划的已核步骤边界暂停；未停止或写入。' };
       if (!set.sequence?.retained)
         return { ok: false, code: 'UNAVAILABLE', message: '这一组没有可留存的失败计划。' };
       return result({ status: 'sequence-retention-ready', sequence: set.sequence.retained, revision: editor.current.revision });
     }
+    // Main probes batch-status before observing or confirming. A native
+    // sequence is not a batch, including after successful graph continuation.
+    if (action.kind === 'batch-status' && !set.batch)
+      return { ok: false, code: 'INVALID_REQUEST', message: '此排练没有分批计划。' };
     if (set.sequence && set.sequence.status !== 'ready' && (action.kind !== 'release' || action.candidateId))
       return { ok: false, code: 'UNAVAILABLE', message: '整段排练尚无完整候选，不能回看或采纳局部结果。' };
     if (set.sequence?.mixed && !['compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind))
@@ -1941,6 +2271,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       // rematerialize their project each read; pin native delta, not that object.
       const basis = ranking?.allPrepared ? rehearsalBatchMeasurementBasis(ranking) : undefined;
       let basisReset = false;
+      if (action.verifyCachedBasis && (basis === undefined || set.batch.measurement?.basis !== basis))
+        return { ok: false, code: 'REVISION_CONFLICT', message: '历史初选测量依据已不存在。' };
       if (basis !== undefined && set.batch.measurement?.basis !== basis) {
         const cost = 512 * set.batch.rows.length + basis.length * 2;
         if (totalUse() - (set.batch.measurement?.cost ?? 0) + cost > CHANGE_BUDGET)
@@ -1951,17 +2283,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const retained = basis !== undefined ? set.batch.measurement : undefined;
       const maxNewMeasurements = ranking?.maxNewMeasurements ?? MAX_GRID_CANDIDATES;
       let newMeasurements = 0, reusedMeasurements = 0;
+      let stopReason: 'measurement-count' | 'measurement-time' | 'sufficient-benefit' | undefined;
+      const measurementStarted = performance.now();
       const remainingIds: string[] = [];
       const limit = action.limit ?? 5;
       const preferred = new Map((action.preferredDirections ?? []).map((label, index) => [label, index]));
       const priority = (row: BatchRow) => row.direction ? preferred.get(row.direction) ?? preferred.size : preferred.size + 1;
       const ready = scoped.filter(row => row.status === 'ready').sort((first, second) => priority(first) - priority(second));
       const signatures = new Map<string, string>();
-      const signatureOf = (candidate: Candidate) => {
-        const ordered = candidate.changes.map(change => [pathKey(change.path), change.after !== undefined, change.after] as const)
-          .sort(([first], [second]) => first < second ? -1 : first === second ? 0 : 1);
-        return bytesToHex(sha256(JSON.stringify(ordered)));
-      };
       const candidateSignatures = new Map<string, string>();
       if (ranking) {
         // A measured representative belongs to an exact live candidate and
@@ -1973,7 +2302,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           if (row.status !== 'ready') continue;
           const candidate = set.candidates.get(row.id);
           if (!candidate?.changes.length) continue;
-          const signature = signatureOf(candidate);
+          const signature = screeningSignature(candidate);
           candidateSignatures.set(row.id, signature);
           const cached = retained?.candidates.get(candidate);
           const measured = !!cached && cached.version === candidate.version && cached.signature === signature;
@@ -2005,7 +2334,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           continue;
         }
         // Deduplicate actual native differences before any optional timing triage.
-        const signature = candidateSignatures.get(row.id) ?? signatureOf(candidate);
+        const signature = candidateSignatures.get(row.id) ?? screeningSignature(candidate);
         const duplicateOf = signatures.get(signature);
         if (duplicateOf && duplicateOf !== row.id) {
           duplicates++;
@@ -2022,7 +2351,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               reusedMeasurements++;
               score = weightRehearsalBatchMeasurement(cached.value, ranking);
             } else {
-              if (newMeasurements >= maxNewMeasurements) {
+              const reason = newMeasurements >= maxNewMeasurements ? 'measurement-count' :
+                ranking.maxMeasurementMs !== undefined && performance.now() - measurementStarted >= ranking.maxMeasurementMs ? 'measurement-time' :
+                ranking.stopAtError !== undefined && ranked.filter(item => item.error !== undefined && item.error <= ranking.stopAtError!).length >= limit ?
+                  'sufficient-benefit' : undefined;
+              if (reason) {
+                stopReason ??= reason;
                 remainingIds.push(row.id);
                 evidence.push({ id: row.id, version: candidate.version, status: 'not-measured-budget' });
                 continue;
@@ -2152,7 +2486,79 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           decision?.status ?? (selected ? 'selected' : measured?.status === 'scored' ? 'not-selected' : measured?.status ?? 'not-measured'),
           ...(decision && { separation: decision }) };
       }) : undefined;
-      return result({ status: 'batch-shortlist', ...batchProgress(set),
+      // This is a read-only transition from native point/clock evidence to
+      // the existing formal observation command. It does not start a job or
+      // assert retained render/audio evidence (which belongs to Main).
+      // A shared, bounded audition window contains each recommended version's
+      // actual authored cue and clip onset (plus one adjacent frame on either
+      // side), never a fabricated audio score or a silently truncated clock.
+      const soundProposal = ranking?.sound && (() => {
+        const { shotId, cueId, clipId, expectedOffsetMs, toleranceMs } = ranking.sound!;
+        const shot = set.base.shots.find(row => row.id === shotId)!;
+        const clocks = recommendations.map(row => evidence.find(item => item.id === row.id)?.sound);
+        const base = { shotId, cueId, clipId, candidateIds: recommendations.map(row => row.id) };
+        if (!recommendations.length || clocks.some(row => row?.status !== 'checked'))
+          return { ...base, status: 'sound-clock-unavailable' };
+        const duration = Math.min(shot.durationMs, ...recommendations.map(row =>
+          set.candidates.get(row.id)?.project.shots.find(item => item.id === shotId)?.durationMs ?? 0));
+        if (!duration) return { ...base, status: 'sound-clock-unavailable' };
+        // Check the original millisecond clocks against the shared half-open
+        // Shot before rounding: an out-of-range onset can otherwise round back
+        // to the final legal frame, while a valid partial tail may round up.
+        const timesMs = clocks.flatMap(clock => clock?.status === 'checked'
+          ? [clock.cueTimeMs, clock.cueTimeMs + clock.actualOffsetMs, clock.cueTimeMs + expectedOffsetMs] : []);
+        if (timesMs.some(timeMs => timeMs < 0 || timeMs >= duration))
+          return { ...base, status: 'sound-clock-outside-shot' };
+        const lastFrame = frameIndexForTimeMs(lastValidFrameTime(duration - 1, set.base.fps), set.base.fps);
+        const points = timesMs.map(timeMs => Math.min(lastFrame, frameIndexForTimeMs(timeMs, set.base.fps)));
+        const startFrame = Math.max(0, Math.min(...points) - 1);
+        const endFrame = Math.min(lastFrame, Math.max(...points) + 1);
+        if (endFrame - startFrame >= 24) return { ...base, status: 'window-exceeds-budget', startFrame, endFrame };
+        return { ...base, status: 'window-and-audition-not-requested', requiresNewJobId: true,
+          maximumPictures: recommendations.length * (endFrame - startFrame + 1), action: {
+            kind: 'observe', setId: set.id, expectedRevision: set.revision, shotId, candidateIds: base.candidateIds,
+            candidateVersions: recommendations.map(({ id, version }) => ({ id, version })),
+            continuous: { startFrame, endFrame, audit: { contactSound: { cueId, clipId, expectedOffsetMs, toleranceMs } } },
+          } };
+      })();
+      const observationProposal = ranking && screening && {
+        stages: {
+          preparation: { readyIds: ready.map(row => row.id), failedIds: scoped.filter(row => row.status === 'failed').map(row => row.id),
+            pendingIds: scoped.filter(row => row.status === 'pending').map(row => row.id),
+            releasedIds: scoped.filter(row => row.status === 'released').map(row => row.id) },
+          measurement: { measuredIds: evidence.filter(row => row.status === 'scored' || row.status === 'insufficient-evidence').map(row => row.id),
+            unmeasuredIds: scoped.filter(row => !evidence.some(item => item.id === row.id && (item.status === 'scored' || item.status === 'insufficient-evidence'))).map(row => row.id) },
+          observation: { status: 'not-requested', retainedIds: recommendations.map(row => row.id),
+            omittedIds: scoped.filter(row => !recommendations.some(item => item.id === row.id)).map(row => row.id),
+            pixelCheckedIds: [], audioListenedIds: [] },
+        },
+        ...(recommendations.length && {
+          nextKeyframe: { action: { kind: 'observe', setId: set.id, expectedRevision: set.revision,
+            shotId: ranking.geometry.shotId, candidateIds: recommendations.map(row => row.id),
+            candidateVersions: recommendations.map(({ id, version }) => ({ id, version })),
+            samples: { kind: 'frames', frameIndexes: [ranking.geometry.frameIndex] } },
+            candidateVersions: recommendations.map(({ id, version }) => ({ id, version })),
+            requiresNewJobId: true, maximumPictures: recommendations.length,
+            reason: 'verify-proposed-world-point-with-real-keyframe' },
+        }),
+        ...(soundProposal && { continuousSound: soundProposal }),
+      };
+      const nativeCheckpoint = action.retainScreening && retained && set.batch.grid &&
+        !set.batch.runner && ![...set.candidates.keys()].some(id => !set.batch!.rows.some(row => row.id === id)) &&
+        set.batch.rows.every(row => row.status !== 'ready' || set.candidates.has(row.id)) ? {
+          version: 1, goal: set.goal, lockedPaths: set.batch.lockedPaths,
+          rows: set.batch.rows.map(row => {
+            const candidate = row.status === 'ready' ? set.candidates.get(row.id) : undefined;
+            return { id: row.id, attempts: row.attempts, status: row.status, error: row.error,
+              ...(candidate && { candidate: { version: candidate.version, changes: candidate.changes,
+                followingPaths: candidate.followingPaths, artwork: candidate.batchArtworkBindings ?? [] } }) };
+          }),
+        } : undefined;
+      // Preserve the existing historical shortlist even if a native delta
+      // cannot be represented by the durable JSON checkpoint contract.
+      const persistedCheckpoint = nativeCheckpoint && BatchScreeningCheckpointSchema.safeParse(JSON.parse(stableReceiptJson(nativeCheckpoint)));
+      const checkpoint = persistedCheckpoint && persistedCheckpoint.success ? persistedCheckpoint.data : undefined;
+      return result({ status: 'batch-shortlist', ...batchProgress(set), ...(checkpoint && { checkpoint }),
         basis: ranking ? 'weighted-stage-point-and-optional-authored-clock' :
           contactSound ? 'declared-direction-exact-native-delta-and-authored-clock' : 'declared-direction-and-exact-native-delta',
         duplicates, unchanged, recommendations,
@@ -2163,8 +2569,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           candidatesScored: ranked.length, rows: evidence,
           ...(retained && { measurement: { scope: 'current-session', maxNewMeasurements, newMeasurements, reusedMeasurements,
             basisReset, remainingIds, status: remainingIds.length ? 'paused-budget' : 'eligible-complete',
+            ...(stopReason && { stopReason }), ...(ranking.maxMeasurementMs !== undefined && { elapsedMeasurementMs: performance.now() - measurementStarted }),
             provisional: remainingIds.length > 0 || scoped.some(row => row.status === 'pending') } }),
-          ...(screening && { screening, scope: ranking.allPrepared ? 'all-prepared-in-plan' : 'explicit-list',
+          ...(screening && { screening, observationProposal, scope: ranking.allPrepared ? 'all-prepared-in-plan' : 'explicit-list',
             ...(diverse && { diversity: { ...diverse, selectedDirections: directions.size, requestedDirections: limit,
               unfilledSlots: Math.max(0, limit - directions.size),
               ...(diversityStatus === 'full-slate' || diversityStatus === 'measured-exhausted'
@@ -2174,6 +2581,131 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(contactSound && { timing: { basis: 'authored-clock', soundReview: 'not-listened', shotId: contactSound.shotId,
           cueId: contactSound.cueId, clipId: contactSound.clipId, expectedOffsetMs: contactSound.expectedOffsetMs,
           entries: timingEntries, notReadyIds: scoped.filter(row => row.status !== 'ready').map(row => row.id) } }) });
+    }
+    if (action.kind === 'batch-replace-artwork') {
+      const batch = set.batch;
+      const current = editor.current.project;
+      const { oldAssetId, newAssetId } = action;
+      const newAsset = current.assets.find(asset => asset.id === newAssetId);
+      if (!batch?.grid || batch.runner || batch.baselineDigest !== action.expectedBaseline ||
+          action.expectedRevision !== editor.current.revision || action.expectedRevision <= set.revision ||
+          newAsset?.kind !== 'image' || !newAsset.sha256 ||
+          set.base.assets.some(asset => asset.id === newAssetId) ||
+          set.base.assets.find(asset => asset.id === oldAssetId)?.kind !== 'image' ||
+          batchBaselineDigest({ ...current, updatedAt: set.base.updatedAt,
+            assets: current.assets.filter(asset => asset.id !== newAssetId) }) !== batch.baselineDigest)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '只允许在原网格基线上追加独立的新版本图片。' };
+      const oldGrid = batch.grid;
+      if (!oldGrid.axes.some(axis => axis.kind === 'artwork-source' && axis.values.includes(oldAssetId)) ||
+          oldGrid.axes.some(axis => axis.kind === 'artwork-source' && axis.originalAssetId === oldAssetId))
+        return { ok: false, code: 'INVALID_REQUEST', message: '须明确替换独立换源选项，不修改原场素材。' };
+      const grid: Grid = { ...oldGrid, axes: oldGrid.axes.map(axis => axis.kind === 'artwork-source'
+        ? { ...axis, values: axis.values.map(id => id === oldAssetId ? newAssetId : id) } : axis) };
+      const before = expandBatchGrid(oldGrid), after = expandBatchGrid(grid);
+      if (before.length !== batch.rows.length || batch.rows.some((row, i) =>
+        stableReceiptJson(row.gridRow) !== stableReceiptJson(before[i]?.gridRow)))
+        return { ok: false, code: 'REVISION_CONFLICT', message: '原网格行编号与取样参数不一致。' };
+      // Exact same native deltas on the new catalog-only base. New candidate
+      // objects deliberately drop any prepared confirmation on the old base.
+      const affected: BatchRow[] = [];
+      const nextCandidates = new Map<string, Candidate>();
+      const nextRows = batch.rows.map((row, i): BatchRow => {
+        const variant = after[i]!;
+        if (stableReceiptJson(row.gridRow) !== stableReceiptJson(variant.gridRow)) {
+          const replaced: BatchRow = { id: row.id, label: row.label, gridRow: variant.gridRow,
+            attempts: row.attempts, status: 'released', cost: retainedBatchRowCost(variant) };
+          affected.push(replaced);
+          return replaced;
+        }
+        const candidate = set.candidates.get(row.id);
+        if (candidate) {
+          const { id, label, version, parentIds, changes, followingPaths, cost, artworkVersions, batchArtworkBindings } = candidate;
+          if (parentIds.length || candidate.retained || candidate.adoptionGate || candidate.retimeBaseline)
+            throw new Error('未受影响行具有额外来源，不能自动更新。');
+          // The only project change is an unused catalog item. Rebind the
+          // exact original native delta without evaluating/rendering all rows.
+          nextCandidates.set(row.id, compactCandidate(current, set.scopeOptions, {
+            id, label, version, parentIds, changes, followingPaths, cost, artworkVersions, batchArtworkBindings,
+          }));
+        }
+        return row;
+      });
+      // Different objects cannot inherit confirmation. Transfer only exact
+      // native point/clock measurements for unchanged, verified rows.
+      const measurement = batch.measurement;
+      if (measurement) for (const [id, candidate] of nextCandidates) {
+        const prior = set.candidates.get(id)!;
+        const cached = measurement.candidates.get(prior);
+        if (cached && cached.version === candidate.version && cached.signature === screeningSignature(candidate))
+          measurement.candidates.set(candidate, cached);
+      }
+      const discardedDerivedIds = [...set.candidates.keys()].filter(id => !batch.rows.some(row => row.id === id));
+      const nextBatch = { ...batch, rows: nextRows, grid, gridCost: JSON.stringify(grid).length * 2,
+        baselineDigest: batchBaselineDigest(current) };
+      const next: Set = { ...set, base: current, revision: action.expectedRevision,
+        candidates: nextCandidates, batch: nextBatch };
+      delete next.screeningActivated;
+      const replacement = { status: 'batch-artwork-replaced', ...batchProgress(next), invalidatedRows: affected.map(batchRow),
+        preservedIds: nextRows.filter(row => !affected.includes(row)).map(row => row.id), discardedDerivedIds };
+      // Main may ask the native owner to prepare the successor before the
+      // durable epoch moves. Nothing becomes live until the verified commit.
+      const prior = editor.retainedScreening;
+      if (prior) {
+        if (prior.setId !== set.id || prior.projectId !== session.projectId || prior.baseline !== action.expectedBaseline ||
+            !prior.checkpoint || !prior.selection || !prior.ranking.allPrepared ||
+            stableReceiptJson(prior.grid) !== stableReceiptJson(oldGrid))
+          return { ok: false, code: 'REVISION_CONFLICT', message: '没有可核对的原初选续作依据。' };
+        sets.set(set.id, next);
+        try {
+          const prepared = executeDesktopRehearsal({ session, name: 'rehearsal', action: {
+            kind: 'batch-shortlist', setId: set.id, ranking: { ...prior.ranking, maxNewMeasurements: 0 }, ...prior.selection,
+            retainScreening: { receiptId: prior.receiptId, expectedRevision: action.expectedRevision },
+          } }, { ...editor, retainedScreening: undefined });
+          if (!prepared.ok) return prepared;
+          return result({ ...replacement, epochScreening: prepared.data });
+        } finally { sets.set(set.id, set); }
+      }
+      set.base = next.base;
+      set.revision = next.revision;
+      set.candidates = next.candidates;
+      set.batch = nextBatch;
+      // Old durable screening receipts and prior observation/approval are
+      // revision-bound. They cannot authorize a new candidate or base.
+      delete set.screeningActivated;
+      return result(replacement);
+    }
+    if (action.kind === 'batch-refresh-media') {
+      const batch = set.batch;
+      if (!batch?.grid || action.expectedBaseline !== batch.baselineDigest ||
+          action.expectedRevision !== set.revision || editor.current.revision !== set.revision ||
+          batchBaselineDigest(editor.current.project) !== batch.baselineDigest || batch.runner)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '原网格冻结基线不存在或仍在准备。' };
+      // Derived/composed candidates do not carry an original grid row. Do
+      // not silently rebind their media to an alternative they may use.
+      const rowIds = new Set(batch.rows.map(row => row.id));
+      if ([...set.candidates.keys()].some(id => !rowIds.has(id)))
+        return { ok: false, code: 'UNAVAILABLE', message: '请先释放非网格派生候选，再核对素材。' };
+      const changed = new Set(action.changedAssetIds);
+      const axes = batch.grid.axes.filter(axis => axis.kind === 'artwork-source');
+      if ([...changed].some(id => !axes.some(axis => axis.values.includes(id))))
+        return { ok: false, code: 'INVALID_REQUEST', message: '变化素材不是原网格指定的换源选项。' };
+      const variants = expandBatchGrid(batch.grid);
+      if (variants.length !== batch.rows.length || batch.rows.some((row, i) =>
+        stableReceiptJson(row.gridRow) !== stableReceiptJson(variants[i]?.gridRow)))
+        return { ok: false, code: 'REVISION_CONFLICT', message: '原网格行编号与取样参数不一致。' };
+      const affected = batch.rows.filter(row => axes.some(axis => row.gridRow?.parameters.some(
+        parameter => parameter.label === axis.label && typeof parameter.value === 'string' && changed.has(parameter.value))));
+      for (const row of affected) {
+        set.candidates.delete(row.id);
+        row.status = 'released';
+        row.cost = retainedBatchRowCost(row);
+        delete row.operations;
+        delete row.error;
+      }
+      // Rebuild only these exact stable display numbers via batch-rebuild,
+      // which issues fresh candidate IDs. Old measurements cannot migrate.
+      return result({ status: 'batch-media-refreshed', ...batchProgress(set), invalidatedRows: affected.map(batchRow),
+        preservedIds: batch.rows.filter(row => !affected.includes(row)).map(row => row.id) });
     }
     if (action.kind === 'batch-rebuild') {
       const batch = set.batch;
@@ -2484,6 +3016,25 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (!repair.stopped && Date.now() - repair.started >= repair.scope.maxElapsedMs) repair.stopped = 'time-cap';
         if (!tracked && !repair.stopped && repair.attempts >= repair.scope.maxAttempts) repair.stopped = 'attempt-cap';
         if (repair.stopped) return result({ status: 'repair-stopped', setId: set.id, reason: repair.stopped, ...repairReceipt() });
+        if ('facePartId' in repair.scope) {
+          if (action.attempt.cause !== 'restore-original-face' || permit?.kind !== 'reserved')
+            return { ok: false, code: 'INVALID_REQUEST', message: '此试修仅支持恢复已确认的原脸。' };
+          const planned = planRehearsalFaceRepair(set.base, repair.scope);
+          const curveFingerprint = 'v1:' + bytesToHex(sha256(stableReceiptJson([
+            planned.key.id, planned.missing.id, planned.missing.sha256, planned.original.id, planned.original.sha256,
+          ])));
+          if (permit.curveFingerprints.includes(curveFingerprint)) {
+            repair.stopped = 'oscillation';
+            return result({ status: 'repair-stopped', setId: set.id, reason: repair.stopped, curveFingerprint, ...repairReceipt() });
+          }
+          const candidate = makeCandidate(set, '恢复原脸 · 待正式复看', planned.candidate, []);
+          return result({ status: 'repair-candidate', setId: set.id, candidate: summary(candidate, set.base),
+            curveFingerprint, verdict: 'needs-human-review', evidence: { frames: planned.frames, neighborFrames: planned.neighborFrames,
+              source: 'verified-native-expression-and-managed-file', pixelImprovementVerified: false, audioListeningVerified: false },
+            ...repairReceipt() });
+        }
+        if (action.attempt.cause === 'restore-original-face')
+          return { ok: false, code: 'INVALID_REQUEST', message: '脚部试修不接受脸部换件。' };
         const alternate = action.attempt.cause === 'alternate-support';
         const support = alternate ? repair.scope.alternate : repair.scope.ground;
         if (alternate && (!support || action.attempt.groundLocalYOffset !== undefined))
@@ -2583,6 +3134,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           if (!range.shots.some(shot => shot.id === action.shotId)) {
             return { ok: false, code: 'INVALID_REQUEST', message: '作品选段须包含本次排练的镜头。' };
           }
+        }
+        if (action.candidateVersions?.some(({ id, version }) =>
+          (action.continuous && id === set.id ? 1 : set.candidates.get(id)?.version) !== version)) {
+          return { ok: false, code: 'REVISION_CONFLICT', message: 'The proposed candidate version changed. Compare the shortlist again before observation.' };
         }
         if (action.candidateIds.some(id => {
           if (action.continuous && id === set.id) return false;
@@ -3045,6 +3600,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return result({ status: 'conflict', revision: editor.current.revision,
             message: '移拍所依据的镜头或声音关系已变，请从当前镜头重新试演。' });
         }
+        if (repair && 'facePartId' in repair.scope)
+          return result({ status: 'repair-authorization-required', ...repairReceipt(),
+            message: '掉脸候选仅供导演正式复看与留存；尚无真实邻帧像素改善及原声核验证据，不自动采纳。' });
         if (repair && (!repairPermits(repair.scope.tier, 'local') || !action.repairApproval ||
             repair.reviewedId !== candidate.id || repair.previewed.get(candidate.id)?.version !== candidate.version ||
             repair.previewed.get(candidate.id)?.revision !== editor.current.revision || repair.accepted || repair.stopped ||
@@ -3067,12 +3625,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (framingReview.length) return result({ status: 'conflict', reason: 'framing-context-changed',
           shotIds: framingReview, candidateId: candidate.id, revision: editor.current.revision,
           message: '同一镜头的表情和机位已有并行变更。保留旧候选用于比较，从当前版本重新试演后再决定是否采纳。' });
-        if (set.batch?.lockedPaths) {
-          const conflicts = changedRehearsalLocks(current, rebased.project, set.batch.lockedPaths);
+        const locks = set.batch?.lockedPaths ?? set.crossBatchLocks;
+        if (locks) {
+          const conflicts = changedRehearsalLocks(current, rebased.project, locks);
           if (conflicts.length) return result({ status: 'conflict', conflicts, revision: editor.current.revision,
             message: '采纳会改动导演锁定的内容。' });
         }
-        if (repair) repairNativeDelta(current, rebased.project, repair.scope);
+        if (repair && !('facePartId' in repair.scope)) repairNativeDelta(current, rebased.project, repair.scope);
         const dependencyConflicts = rehearsalSharedSceneDependencyConflicts(set.base, current, rebased.project);
         if (dependencyConflicts.length) return result({
           status: 'conflict', conflicts: dependencyConflicts, revision: editor.current.revision,
@@ -3100,11 +3659,46 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         // A location is optional. Explicit selection is checked against the
         // actual rebased picture, not inferred from a source name or playhead.
         const requestedLocation = action.reviewOccurrence;
+        const styleSegment = set.intent?.styleReaction?.segment ?? set.intent?.styleGaze?.segment;
+        const reaction = set.intent?.styleReaction;
+        const ownsReaction = reaction && candidate.changes.some(({ path: [, shot, field, member] }) =>
+          shot && 'id' in shot && shot.id === reaction.shotId && field && 'field' in field && field.field === 'audioClips' &&
+          member && 'id' in member && member.id === reaction.clipId);
+        const resolvedAnchor = (project: Project) => {
+          if (!reaction) return;
+          const shot = project.shots.find(item => item.id === reaction.shotId);
+          const line = shot?.dialogues.find(item => item.id === reaction.dialogueId);
+          if (!shot || !line?.audioClipId) return;
+          const parts = resolveDialogueVoiceParts(shot, line, id => project.assets.find(item => item.id === id));
+          if (parts.length !== (line.voiceSplice?.clips.length ?? 1) ||
+              parts.some(part => part.clip.muted || !part.clip.volume || !part.asset.durationMs) ||
+              Math.max(...parts.map(part => part.endMs)) !== reaction.sourceExitMs) return;
+          return { primaryId: line.audioClipId, parts: parts.map(part => ({ clipId: part.clip.id,
+            assetId: part.asset.id, name: part.clip.name, startMs: part.startMs, endMs: part.endMs, offsetMs: part.clip.offsetMs })),
+            identity: parts.map(part => [part.clip.id, part.asset.id, part.startMs, part.endMs, part.clip.offsetMs,
+              part.clip.volume, part.asset.sha256, part.asset.durationMs]) };
+        };
+        const anchor = ownsReaction ? resolvedAnchor(rebased.project) : undefined;
+        const priorAnchor = ownsReaction ? resolvedAnchor(set.base) : undefined;
+        if (ownsReaction && (!anchor || anchor.primaryId !== priorAnchor?.primaryId ||
+          stableReceiptJson(anchor.identity) !== stableReceiptJson(priorAnchor?.identity)))
+          return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
+            message: '反应声所依据的对白录音片段已变化，请重新试演。' });
+        const styleScope = set.intent?.mode ? {
+          shotId: set.shotIds[0]!,
+          startMs: styleSegment?.startMs ?? set.intent.styleCameraTimeMs!,
+          endMs: styleSegment?.endMs ?? set.intent.styleCameraTimeMs!,
+        } : undefined;
+        const styleOccurrence = styleScope && requestedLocation
+          ? captureStyleOccurrence(rebased.project, styleScope, requestedLocation) : undefined;
+        if (styleScope && requestedLocation && !styleOccurrence)
+          return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
+            message: '此原生镜头不能仅归属于选中的出镜或戏段；重复出镜的独立方案尚不可采纳，未修改源镜头。' });
         const candidateKeys = candidate.changes.flatMap(change => {
           const key = directorMotionKeyLocator(change.path);
           return key ? [key] : [];
         });
-        if (requestedLocation && (set.liveComicCue || !set.shotIds.includes(requestedLocation.shotId) ||
+        if (requestedLocation && !styleScope && (set.liveComicCue || !set.shotIds.includes(requestedLocation.shotId) ||
           !captureDirectorReviewLocations(rebased.project, candidateKeys, requestedLocation).length))
           return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
             message: '选中的出镜不包含此候选的有效原生关键帧；未采纳。' });
@@ -3161,7 +3755,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: editor.current.revision, confirmationId,
             ...(proof && { adoptionProof: proof, adoptionTargets }), ...(set.sequence?.mixed && { sequenceMedia: set.sequence.media }), retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
         }
-        const namedReview = action.directorNote ?? (repair ? '脚步试修 · ' + candidate.label :
+        const namedReview = action.directorNote ?? (set.intent?.mode ? '风格采纳 · ' + candidate.label : repair ? '脚步试修 · ' + candidate.label :
           candidate.artworkVersions.length ? '画稿换源 · ' + candidate.label.slice(0, 100) :
             adoption?.mode === 'produce' ? '整段采纳 · ' + candidate.label.slice(0, 100) : candidate.combined ? candidate.label : undefined);
         // Comic Cue deliberately has no reusable Director receipt; ordinary,
@@ -3171,7 +3765,33 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const preparedReceipt = prepareDirectorReview(current, rebased.project, set.shotIds, reviewTitle, set.scopeOptions);
           const exactRootMoves = completeRootMoveOrigins(preparedReceipt.changes, candidate.changes);
           const pickedRootMoves = candidate.combined ? completeRootMoveOrigins(candidate.changes, candidate.changes) : undefined;
+          const style = set.intent?.mode;
+          // Persist only the verified comparison identities belonging to
+          // channels actually adopted. Tokens remain transient permission proof.
+          const references = ([
+            ['sound', 'audioClips', set.intent?.styleReaction?.comparison],
+            ['gaze', 'layers', set.intent?.styleGaze?.comparison],
+          ] as const).flatMap(([channel, field, reference]) => reference &&
+            preparedReceipt.changes.some(({ path }) => path[2] && 'field' in path[2] && path[2].field === field)
+            ? [{ channel, selection: reference.selection, relationship: reference.relationship }] : []);
+          const sound = set.intent?.styleReaction;
+          const changedShot = sound && rebased.project.shots.find(shot => shot.id === sound.shotId);
+          const clip = changedShot?.audioClips.find(clip => clip.id === sound?.clipId);
+          const line = changedShot?.dialogues.find(line => line.id === sound?.dialogueId);
+          const soundLocation = clip && line && anchor && preparedReceipt.changes.some(({ path: [, shot, field, member] }) =>
+            shot && 'id' in shot && shot.id === sound?.shotId && field && 'field' in field && field.field === 'audioClips' &&
+            member && 'id' in member && member.id === clip.id)
+            ? { clipId: clip.id, assetId: clip.assetId, anchorDialogueId: line.id, anchorVoiceClipId: anchor.primaryId, anchorVoiceParts: anchor.parts,
+              startMs: clip.startMs, endMs: clip.endMs, offsetMs: clip.offsetMs } : undefined;
+          const styleChoice = style && {
+            ...(references.length && { references }),
+            ...(styleOccurrence && { occurrence: styleOccurrence }),
+            ...(soundLocation && { soundLocation }),
+            mode: style, source: set.goal, ruleId: set.intent?.styleRuleId ?? set.intent?.styleReaction?.inheritedStyleId ?? set.intent?.styleGaze?.inheritedStyleId, label: candidate.label, candidateId: candidate.id,
+            candidateVersion: candidate.version, ...styleScope!,
+          };
           let receipt = recordDirectorSourceSelections({ ...preparedReceipt,
+            ...(styleChoice && { styleChoice }),
             ...(deferred && { deferredRehearsalBeats: deferred }),
             ...(candidate.artworkVersions.length && { artworkVersions: candidate.artworkVersions }),
             changes: withSources(preparedReceipt.changes, candidate.changes).map(change => {
@@ -3195,7 +3815,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               return { ...change, sources: [{ candidateId: candidate.id, candidateVersion: candidate.version,
                 label: candidate.label, path: change.path }] };
             }) }, current, rebased.project, candidate.followingPaths);
-          if (requestedLocation) {
+          if (requestedLocation && !styleScope) {
             const keys = receipt.changes.flatMap((change, index) => {
               const key = directorMotionKeyLocator(change.path);
               return key && receipt.sourceSelectionIds?.[index] && change.sources?.length ? [key] : [];

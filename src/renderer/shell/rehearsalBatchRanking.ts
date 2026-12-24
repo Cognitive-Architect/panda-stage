@@ -1,3 +1,4 @@
+import { weightRehearsalBatchMeasurement } from '../../shared/rehearsal-batch-measurement';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix } from '../../domain/layer-parent-space';
 import type { Project } from '../../domain/models/project';
@@ -38,25 +39,8 @@ export function measureRehearsalBatchCandidate(project: Project, ranking: Rehear
   return { point, sound };
 }
 
-export type RehearsalBatchMeasurement = ReturnType<typeof measureRehearsalBatchCandidate>;
-export function weightRehearsalBatchMeasurement(measurement: RehearsalBatchMeasurement, ranking: RehearsalBatchRanking) {
-  const { point } = measurement;
-  const { target, scalePx, weight } = ranking.geometry;
-  const distancePx = point && Math.hypot(point.x - target.x, point.y - target.y);
-  const geometry = point && Number.isFinite(distancePx)
-    ? { status: 'checked' as const, point, distancePx: distancePx! }
-    : { status: 'unavailable' as const };
-  const sound = !ranking.sound ? undefined : measurement.sound
-    ? { status: 'checked' as const, ...measurement.sound,
-      errorMs: Math.abs(measurement.sound.actualOffsetMs - ranking.sound.expectedOffsetMs) }
-    : { status: 'unavailable' as const };
-  const totalWeight = weight + (ranking.sound?.weight ?? 0);
-  const error = geometry.status === 'checked' && (!ranking.sound || sound?.status === 'checked')
-    ? weight / totalWeight * (geometry.distancePx / scalePx) +
-      (ranking.sound && sound?.status === 'checked' ? ranking.sound.weight / totalWeight * (sound.errorMs / ranking.sound.scaleMs) : 0)
-    : undefined;
-  return { geometry, ...(sound && { sound }), ...(Number.isFinite(error) && { error: error! }) };
-}
+export type { RehearsalBatchMeasurement } from '../../shared/rehearsal-batch-measurement';
+export { weightRehearsalBatchMeasurement } from '../../shared/rehearsal-batch-measurement';
 
 export function scoreRehearsalBatchCandidate(project: Project, ranking: RehearsalBatchRanking) {
   return weightRehearsalBatchMeasurement(measureRehearsalBatchCandidate(project, ranking), ranking);

@@ -1,15 +1,17 @@
 import type { DeliveryAudioWindowEvidence, SeriesArtifactInspection } from '../../shared/series-delivery-response';
-import type { DeliveryProvenanceAction, DeliveryProvenanceResult } from '../../shared/delivery-provenance';
-import { freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeliveryProvenance } from './delivery-provenance';
+import { DELIVERY_REVIEW_RANGE_CAPACITY, DELIVERY_REVIEW_RANGE_PAGE, type DeliveryProvenanceAction, type DeliveryProvenanceResult } from '../../shared/delivery-provenance';
+import { equivalentDeliveryRanges, equivalentDeliveryScope, freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeclaredDeliveryRanges, locateDeliveryProvenance } from './delivery-provenance';
 import type { DeliveryAudioWindow, SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { createReadStream } from 'node:fs';
 import { claimLocalProfileLease } from './local-profile-lease';
 import { z } from 'zod';
 import { CopyNames, deliveryPicture, type DeliveryCopy, type DeliveryFormat, type DeliveryOptions } from '../../shared/export-delivery';
 import { QueueSubmissionSchema, type QueueAction, type QueueIndex, type QueueItem, type QueueSubmission } from '../../shared/export-queue';
 import { type DeliveryProcessor, derivativeExtension } from './delivery-processor';
 import { DeliveryError } from './delivery-review';
+import type { FFmpegAdapter } from './FFmpegAdapter';
 import type { Derivative, Master } from '../../shared/export-review';
 import { deliveryMedia } from './delivery-media';
 import { readDeliveryIdentity, sameTargetIdentity, assertFrozenOutputUnchanged, type FrozenExportInput, type TrackedProjectSnapshot } from './ExportPreparationService';
@@ -105,7 +107,8 @@ export class ExportQueue {
     private readonly onCompleted?: (output: string) => void,
     private readonly onPriority?: () => void,
     private readonly processDelivery?: DeliveryProcessor,
-    private readonly inspectAudioWindow?: (input: string, window: DeliveryAudioWindow) => Promise<DeliveryAudioWindowEvidence>) {}
+    private readonly inspectAudioWindow?: (input: string, window: DeliveryAudioWindow) => Promise<DeliveryAudioWindowEvidence>,
+    private readonly readReviewMedia?: FFmpegAdapter['readDeliveryReviewMedia']) {}
 
   async open() {
     const index = await this.store.load();
@@ -141,12 +144,23 @@ export class ExportQueue {
     this.wake();
   }
 
-  private change<T>(fn: (draft: QueueIndex) => T) {
+  private change<T>(fn: (draft: QueueIndex) => T, guard?: () => Promise<void>) {
     const next = this.pending.then(async () => {
       const draft = structuredClone(this.index);
       const result = fn(draft);
+      await guard?.();
       try { await this.store.save(draft); }
       catch (error) { this.storageError = true; throw error; }
+      if (guard) {
+        try { await guard(); }
+        catch (error) {
+          // A changed external file must not publish a stale receipt. Keep
+          // this rollback inside the same serialization boundary.
+          try { await this.store.save(this.index); }
+          catch (rollbackError) { this.storageError = true; throw rollbackError; }
+          throw error;
+        }
+      }
       this.storageError = false;
       this.index = draft;
       return result;
@@ -158,8 +172,9 @@ export class ExportQueue {
   private receipt(item: QueueItem) {
     const active = this.current?.id === item.jobId && this.current.nativeId;
     const live = active && this.exporter.getJob(active);
-    const { signature, sourceIdentity, work, ...result } = item;
+    const { signature, sourceIdentity, work, deliveryRangeReview, ...result } = item;
     void work;
+    void deliveryRangeReview;
     void signature;
     return { ...result, ...(sourceIdentity && item.media && { canReview: true }), ...(live && item.state === 'running' && { phase: live.phase,
       totalFrames: live.totalFrames, completedFrames: live.completedFrames }) };
@@ -335,10 +350,16 @@ export class ExportQueue {
     return { deliveries };
   }
 
+  /** Only the explicitly confirmed, same-source supplemental request may
+   * freeze a known failed preparation again. Ordinary submission is idempotent. */
+  async recoverRedelivery(root: string, snapshot: TrackedProjectSnapshot, request: QueueSubmission) {
+    return this.submit(root, snapshot, request, undefined, true);
+  }
+
   /** Capturing a snapshot does not reserve the renderer. A preparing receipt
    * is never proof of a durable, runnable task. */
   async submit(root: string, snapshot: TrackedProjectSnapshot, request: QueueSubmission,
-    batch?: Batch) {
+    batch?: Batch, recover = false) {
     if (this.stopped) throw new QueueCommandError('QUEUE_STOPPED');
     const { jobId, target } = request;
     const signature = createHash('sha256').update(JSON.stringify([root, snapshot.project.id, snapshot.openInstanceId,
@@ -348,11 +369,35 @@ export class ExportQueue {
       const previous = find(draft, jobId);
       if (previous) {
         if (previous.signature !== signature) throw new QueueCommandError('JOB_ID_CONFLICT');
-        return { item: previous, created: false };
-      }
+        if (!recover) return { item: previous, created: false };
+        if (!request.series?.redeliveryOf || previous.state !== 'attention' || previous.hasStarted !== false ||
+            previous.snapshotId || previous.work || previous.sourceIdentity || previous.media || previous.completedAt ||
+            previous.attempts !== 0 || previous.released ||
+            !previous.reason || previous.reason === 'SUBMIT_AGAIN' || previous.retargets?.length ||
+            this.freezing.has(jobId) || this.current?.id === jobId)
+          throw new QueueCommandError('REDELIVERY_PREPARATION_NOT_RECOVERABLE');
+      } else if (recover) throw new QueueCommandError('UNKNOWN_JOB');
       if (request.series && draft.items.some(item => item.series?.batchId === request.series!.batchId &&
         item.series.requestFingerprint !== request.series!.requestFingerprint))
         throw new QueueCommandError('JOB_ID_CONFLICT');
+      if (request.series?.redeliveryOf) {
+        const original = find(draft, request.series.redeliveryOf);
+        if (!original?.series || original.state !== 'completed' || original.projectId !== snapshot.project.id ||
+            original.series.batchId !== request.series.batchId || !original.series.mediaFingerprint ||
+            original.series.mediaFingerprint !== request.series.mediaFingerprint ||
+            original.series.sourceSignature !== request.series.sourceSignature ||
+            draft.items.some(item => item.jobId !== jobId && (item.series?.redeliveryOf === original.jobId ||
+              (process.platform === 'win32' ? path.resolve(item.outputPath).toLowerCase() === path.resolve(request.outputPath).toLowerCase()
+                : path.resolve(item.outputPath) === path.resolve(request.outputPath)))))
+          throw new QueueCommandError('JOB_ID_CONFLICT');
+      }
+      if (previous) {
+        previous.preparationFailures = [...(previous.preparationFailures ?? []),
+          { reason: previous.reason!, recoveredAt: new Date().toISOString() }];
+        previous.state = 'preparing';
+        delete previous.reason;
+        return { item: previous, created: true };
+      }
       const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0, hasStarted: false,
         projectId: snapshot.project.id, projectName: snapshot.project.name, revision: snapshot.revision,
         dirty: snapshot.dirty, capturedAt: new Date().toISOString(), submittedAt: new Date().toISOString(), outputPath: request.outputPath, format: request.series?.audioStem ? 'wav' : target.format,
@@ -376,6 +421,10 @@ export class ExportQueue {
     try {
       controller.signal.throwIfAborted();
       const candidate = await this.store.freeze(root, snapshot, request, controller.signal, batch?.media, batch?.dialogueSilence);
+      if (request.series?.redeliveryOf && mediaFingerprint(candidate.mediaManifest) !== request.series.mediaFingerprint) {
+        await this.store.release(candidate.snapshotId, id);
+        throw new Error('FROZEN_MEDIA_REDELIVERY_MISMATCH');
+      }
       const retained = await this.change(index => {
         const item = find(index, id);
         if (!item || item.state === 'cancelled') return false;
@@ -424,6 +473,7 @@ export class ExportQueue {
         throw new QueueCommandError('OUTPUT_TARGET_ALREADY_QUEUED');
       if (request.mode === 'frozen' && (!item.snapshotId || !this.store.retarget))
         throw new QueueCommandError('FROZEN_INPUT_UNAVAILABLE_REPREPARE');
+      if (request.mode === 'reprepare' && item.series.redeliveryOf) throw new QueueCommandError('FROZEN_INPUT_UNAVAILABLE');
       if (request.mode === 'reprepare' && !renewed) throw new QueueCommandError('EXPLICIT_SOURCE_VERSION_REQUIRED');
       if ((item.retargets?.length ?? 0) >= 32) throw new QueueCommandError('RETARGET_LIMIT');
       const log = { operationId, fingerprint, requestedPath: request.outputPath, sourceMode: request.mode, state: 'applying' as const,
@@ -473,7 +523,23 @@ export class ExportQueue {
     }
   }
 
-  async provenance({ jobId, timeMs, reviewPoints }: DeliveryProvenanceAction): Promise<DeliveryProvenanceResult> {
+  private async samePublishedBytes(a: QueueItem, b: QueueItem): Promise<boolean> {
+    if (!a.sourceIdentity || !b.sourceIdentity) return false;
+    const current = async (item: QueueItem) =>
+      sameTargetIdentity(item.sourceIdentity!, await readDeliveryIdentity(item.outputPath).catch(() => null));
+    const digest = async (file: string) => {
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(file)) hash.update(chunk);
+      return hash.digest('hex');
+    };
+    try {
+      if (!(await current(a)) || !(await current(b))) return false;
+      const [first, second] = await Promise.all([digest(a.outputPath), digest(b.outputPath)]);
+      return first === second && await current(a) && await current(b);
+    } catch { return false; }
+  }
+
+  async provenance({ jobId, timeMs, reviewPoints, reviewRanges, includeStoredReviewRanges, expectedReviewRangeVersion, reviewRangePatch, reviewRangeOffset, inheritReviewFromJobId }: DeliveryProvenanceAction): Promise<DeliveryProvenanceResult> {
     await this.pending;
     const item = find(this.index, jobId);
     if (!item) throw new QueueCommandError('UNKNOWN_JOB');
@@ -492,11 +558,127 @@ export class ExportQueue {
     })));
     if (result.status === 'frozen' && reviewPoints)
       result.reviewCoverage = locateDeclaredDeliveryReview(archive, reviewPoints, item.media);
+    if (reviewRangePatch && (reviewRanges || expectedReviewRangeVersion === undefined))
+      throw new QueueCommandError('INVALID_REVIEW_RANGE');
+    if (inheritReviewFromJobId && (inheritReviewFromJobId === jobId || reviewRanges || reviewRangePatch || expectedReviewRangeVersion === undefined))
+      throw new QueueCommandError('INVALID_REVIEW_RANGE');
+    const stored = item.deliveryRangeReview?.declarations ?? [];
+    let declarations = reviewRanges ?? stored;
+    let inheritedSource: QueueItem | undefined;
+    if (inheritReviewFromJobId && result.status === 'frozen') {
+      const previous = find(this.index, inheritReviewFromJobId);
+      const sourceArchive = previous && await this.store.readDeliveryProvenance(inheritReviewFromJobId).catch(() => undefined);
+      const affected = archive.picture.map(({ occurrenceId, index }) => ({ occurrenceId, index }));
+      result.reviewInheritance = { sourceJobId: inheritReviewFromJobId, status: 'source-unavailable', affected };
+      if (previous?.state === 'completed' && previous.sourceIdentity && previous.deliveryRangeReview && sourceArchive &&
+          sourceArchive.projectId === previous.projectId && sourceArchive.revision === previous.revision &&
+          sourceArchive.capturedAt === previous.capturedAt) {
+        result.reviewInheritance.status = 'not-equivalent';
+        result.reviewInheritance.reason = 'scope-or-media-not-equivalent';
+        // Only compare full file bytes on explicit inheritance, and only after
+        // exact frozen scope, probe and file-size checks. No export hot-path hash.
+        if (equivalentDeliveryScope(sourceArchive, archive) && JSON.stringify(previous.media) === JSON.stringify(item.media) &&
+            previous.sourceIdentity.sizeBytes === item.sourceIdentity.sizeBytes &&
+            await this.samePublishedBytes(previous, item)) {
+          const known = new Set(stored.map(row => JSON.stringify(row)));
+          declarations = [...stored, ...previous.deliveryRangeReview.declarations.filter(row => {
+            const key = JSON.stringify(row);
+            if (known.has(key)) return false;
+            known.add(key); return true;
+          })];
+          inheritedSource = previous;
+          result.reviewInheritance = { sourceJobId: inheritReviewFromJobId, status: 'inherited', affected: [] };
+        }
+        else if (this.readReviewMedia && previous.format === 'mp4' && item.format === 'mp4' && previous.media && item.media &&
+            JSON.stringify(previous.media) === JSON.stringify(item.media) && equivalentDeliveryScope(sourceArchive, archive, true) &&
+            previous.media.audioOffsetMs === (previous.media.audio ? 0 : undefined) &&
+            (!previous.media.audio || (previous.media.audioLengthDeltaMs ?? -1) >= 0) &&
+            previous.media.warnings.length === 0) {
+          // Explicit local review only. Compare actual decoded pixels and the
+          // complete decoded audio stream; never use structural digests as proof.
+          try {
+            const current = async (candidate: QueueItem) => sameTargetIdentity(candidate.sourceIdentity!,
+              await readDeliveryIdentity(candidate.outputPath).catch(() => null));
+            if (await current(previous) && await current(item)) {
+              const oldMedia = await this.readReviewMedia(previous.outputPath, previous.media);
+              const newMedia = await this.readReviewMedia(item.outputPath, item.media);
+              if (oldMedia.display === newMedia.display && oldMedia.sound === newMedia.sound && await current(previous) && await current(item)) {
+                const source = previous.deliveryRangeReview.declarations;
+                const inherited = equivalentDeliveryRanges(source, oldMedia.frames, newMedia.frames, stored);
+                if (inherited?.length) {
+                  declarations = [...stored, ...inherited];
+                  inheritedSource = previous;
+                  const coverage = locateDeclaredDeliveryRanges(archive, declarations, item.media);
+                  result.reviewInheritance = { sourceJobId: inheritReviewFromJobId, status: 'partial-inherited',
+                    affected: coverage.occurrences.filter(row => Object.values(row.unchecked).some(ranges => ranges.length))
+                      .map(({ occurrenceId, index }) => ({ occurrenceId, index })) };
+                }
+              }
+            }
+          } catch {
+            // Unknown proof: preserve existing review without inheriting it.
+            result.reviewInheritance.reason = 'decoded-proof-unavailable';
+          }
+        }
+      }
+    }
+    if (reviewRangePatch?.kind === 'append') declarations = [...stored, ...reviewRangePatch.declarations];
+    if (reviewRangePatch?.kind === 'remove') {
+      const removed = new Set(reviewRangePatch.indexes);
+      if (removed.size !== reviewRangePatch.indexes.length || reviewRangePatch.indexes.some(index => index >= stored.length))
+        throw new QueueCommandError('INVALID_REVIEW_RANGE');
+      declarations = stored.filter((_, index) => !removed.has(index));
+    }
+    if (declarations.length > DELIVERY_REVIEW_RANGE_CAPACITY) throw new QueueCommandError('REVIEW_RANGE_CAPACITY');
+    if (result.status === 'frozen' && (reviewRanges || includeStoredReviewRanges || reviewRangePatch || inheritReviewFromJobId))
+      result.reviewRangeCoverage = locateDeclaredDeliveryRanges(archive, declarations, item.media, item.deliveryRangeReview?.version ?? 0);
     // Verify the current published file last; a slow local draft lookup must
     // not let the UI present old evidence for a replacement written meanwhile.
     const current = await readDeliveryIdentity(item.outputPath).catch(() => null);
     if (!sameTargetIdentity(item.sourceIdentity, current) || !sameTargetIdentity(item.sourceIdentity, find(this.index, jobId)?.sourceIdentity ?? null)) {
       return { status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' };
+    }
+    if (expectedReviewRangeVersion !== undefined && (!inheritReviewFromJobId || inheritedSource)) {
+      if ((!reviewRanges && !reviewRangePatch && !inheritedSource) || result.status !== 'frozen' || !result.reviewRangeCoverage || this.stopped)
+        throw new QueueCommandError('INVALID_REVIEW_RANGE');
+      const coverage = result.reviewRangeCoverage;
+      if (coverage.ranges.some(row => row.status !== 'bound')) throw new QueueCommandError('INVALID_REVIEW_RANGE');
+      // Every declaration mutation binds to the same published target.
+      // Inheritance additionally binds the source receipt and its file.
+      const guard = async () => {
+        for (const candidate of inheritedSource ? [inheritedSource, item] : [item]) {
+          const observed = await readDeliveryIdentity(candidate.outputPath).catch(() => null);
+          if (!sameTargetIdentity(candidate.sourceIdentity!, observed))
+            throw new QueueCommandError('STALE_REVIEW_RANGE');
+        }
+      };
+      const version = await this.change(index => {
+        const latest = find(index, jobId);
+        if (!latest || latest.state !== 'completed' || latest.capturedAt !== item.capturedAt ||
+          latest.revision !== item.revision || latest.attempts !== item.attempts ||
+          !sameTargetIdentity(item.sourceIdentity!, latest.sourceIdentity ?? null) ||
+          (latest.deliveryRangeReview?.version ?? 0) !== expectedReviewRangeVersion)
+          throw new QueueCommandError('STALE_REVIEW_RANGE');
+        if (inheritedSource) {
+          const source = find(index, inheritedSource.jobId);
+          if (!source || source.state !== 'completed' || source.capturedAt !== inheritedSource.capturedAt ||
+              source.deliveryRangeReview?.version !== inheritedSource.deliveryRangeReview?.version ||
+              !sameTargetIdentity(inheritedSource.sourceIdentity!, source.sourceIdentity ?? null))
+            throw new QueueCommandError('STALE_REVIEW_RANGE');
+        }
+        latest.deliveryRangeReview = { version: expectedReviewRangeVersion + 1, declarations };
+        return latest.deliveryRangeReview.version;
+      }, guard);
+      coverage.recordVersion = version;
+      const after = await readDeliveryIdentity(item.outputPath).catch(() => null);
+      if (!sameTargetIdentity(item.sourceIdentity, after) ||
+        !sameTargetIdentity(item.sourceIdentity, find(this.index, jobId)?.sourceIdentity ?? null))
+        return { status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' };
+    }
+    if (result.status === 'frozen' && result.reviewRangeCoverage) {
+      const coverage = result.reviewRangeCoverage;
+      coverage.rangeOffset = Math.min(reviewRangeOffset ?? 0, Math.max(0, Math.floor((coverage.rangeTotal - 1) / DELIVERY_REVIEW_RANGE_PAGE) * DELIVERY_REVIEW_RANGE_PAGE));
+      coverage.ranges = coverage.ranges.slice(coverage.rangeOffset, coverage.rangeOffset + DELIVERY_REVIEW_RANGE_PAGE);
     }
     return result;
   }

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { IdSchema } from './common';
+import { AppearanceTurnInputSchema } from './appearanceTurn';
 
 export const PropPickupContinuitySchema = z.strictObject({
   sequenceId: IdSchema, outgoingOccurrenceId: IdSchema, incomingOccurrenceId: IdSchema,
@@ -16,6 +17,11 @@ export type PropPickupContinuity = z.infer<typeof PropPickupContinuitySchema>;
 export const PropPickupComparisonSchema = PropPickupContinuitySchema.extend({
   outgoingHand: PropPickupContinuitySchema.shape.incomingHand,
   pickupFrame: z.int().min(3).max(86_400),
+  // Explicit director-selected appearance and calibrated look, not a guessed turn.
+  followThrough: AppearanceTurnInputSchema.omit({ layerId: true, grip: true, retime: true }).extend({
+    skinId: IdSchema,
+    expressionId: IdSchema.optional(),
+  }).optional(),
 }).refine(input => input.pickupFrame > input.landingFrame, 'The authored pickup must follow the missed landing.');
 export type PropPickupComparison = z.infer<typeof PropPickupComparisonSchema>;
 

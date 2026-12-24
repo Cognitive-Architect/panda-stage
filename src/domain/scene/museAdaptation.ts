@@ -1,3 +1,11 @@
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { ShotSchema } from '../models/shot';
+import { editorialClock, editorialView, editorialSequence } from '../selectors/editorialClock';
+import { mapProjectTime } from '../selectors/projectTime';
+import { isNarratorDialogue } from '../models/dialogue';
+import { planGenesisVisual } from "../services/GenesisVisualService";
+import type { MusePropRevisionReview, MuseCausalReview } from '../models/museAdaptation';
+import { reconstructPropRevisionBasis, propRevisionDigest } from './musePropRevisionChain';
 import { stableReceiptJson } from './stable-receipt-json';
 import type { ScriptReworkScope } from '../models/scriptRework';
 import { MuseAdaptationSchema, MuseChannelSchema, MuseRuleUpgradeSchema, type MuseSourceSelectionQuery, type MuseAdaptation, type MuseAdaptationReportQuery, type MuseRecordedAdaptation, type MuseRuleUpgrade } from '../models/museAdaptation';
@@ -134,7 +142,7 @@ function advanceEvidence(keys: Set<string>, previous: Revision | undefined, comp
   return { workId: compare.workId, version: compare.version, replacements: [...replacements.values()], removedKeys: [...removed] };
 }
 
-export function readMuseAdaptation(project: Project, query: MuseAdaptationReportQuery) {
+export function readMuseAdaptation(project: Project, query: MuseAdaptationReportQuery, actualPictureHashes?: ReadonlyMap<string, string>) {
   const source = project.genesisScriptSources?.find(row => row.id === query.sourceId);
   if (!source?.adaptation) return null;
   const { adaptation, adaptationBindings } = source;
@@ -272,6 +280,9 @@ export function readMuseAdaptation(project: Project, query: MuseAdaptationReport
   }
   return { sourceId: source.id, workId: adaptation.workId, title: adaptation.title, version: adaptation.version,
     readThrough: adaptation.readThrough, beyondReadThrough: 'unknown', mode: query.shotId ? effectiveMuseAdaptationMode(source, query.shotId) : adaptation.mode, excerpts, claims, clues, bindings,
+    ...(query.causalReview && { causalReview: previewMuseCausalReview(project, source, query.causalReview, false, actualPictureHashes) }),
+    ...(source.propRevisions?.length && { propRevisions: source.propRevisions }),
+    ...(query.propRevisionReview && { propRevisionReview: previewMusePropRevision(project, source, query.propRevisionReview) }),
     ...(effectiveEvidence && { effectiveEvidence: effectiveEvidence.filter(row => !search || visibleKeys.has(row.sourceKey)) }), impact };
 }
 
@@ -302,4 +313,262 @@ export function selectMuseSourceForNewScript(project: Project, query: MuseSource
   });
   return MuseAdaptationSchema.parse({ workId: source.workId, title: source.title, version: source.version, readThrough: source.readThrough,
     mode: query.mode, excerpts, claims: [], clues: [], links: query.links });
+}
+
+/** Read-only author proposal, not a structural edit or verified visual/audio result. */
+export function previewMuseCausalReview(project: Project, source: GenesisScriptSource, request: MuseCausalReview, allowExplicitLegacyProp = false, actualPictureHashes?: ReadonlyMap<string, string>, migrationClock?: {binding:MuseCausalReview['bindings'][number];atMs:number}) {
+  const adaptation = source.adaptation;
+  if (!adaptation || adaptation.version !== request.sourceVersion) throw Error('原著版本已经变化，请重新选择依据。');
+  const sequence = editorialSequence(project, request.sequenceId);
+  if (!sequence || request.affectedOccurrenceIds.some(id => !sequence.occurrences.some(row => row.id === id)))
+    throw Error('所选作品出镜已经变化。');
+  const view = editorialView(project, sequence.id);
+  const spans = editorialClock(view).spans;
+  const bindingKey = (binding: MuseCausalReview['bindings'][number]) => [binding.clueKey, binding.cueIndex,
+    binding.occurrenceId, binding.shotId, binding.takeId, binding.targetId, binding.role].join('/');
+  const saved = (source.causalBindings ?? []).filter(row => row.request.sequenceId === sequence.id);
+  const savedByKey = new Map(saved.map(row => [bindingKey(row.request.binding), row]));
+  const selections = [...saved.map(row => row.request.binding), ...request.bindings.filter(binding => !savedByKey.has(bindingKey(binding)))];
+  const rows = selections.map(binding => {
+    const confirmed = savedByKey.get(bindingKey(binding));
+    const clue = adaptation.clues.find(item => item.key === binding.clueKey);
+    const cue = clue?.cues[binding.cueIndex];
+    if (!clue || !cue) {
+      if (confirmed) return { ...binding, confirmationId: confirmed.request.operationId,
+        channel: confirmed.channel, atMs: confirmed.atMs, sourceKeys: confirmed.sourceKeys,
+        sourceOccurred: confirmed.sourceOccurred, sourceReveal: confirmed.sourceReveal, knowledge: confirmed.knowledge, disposition: confirmed.disposition,
+        status: 'unknown' as const, reasonUnknown: '已确认的原著提示已不在当前版本。' };
+      throw Error('只可使用留存版本中的确切线索提示。');
+    }
+    const migrated = confirmed && source.causalCuts?.some(cut=>cut.bindingMigration &&
+      stableReceiptJson(cut.bindingMigration.after)===stableReceiptJson(confirmed));
+    const atMs = migrationClock && bindingKey(migrationClock.binding)===bindingKey(binding) ? migrationClock.atMs :
+      migrated ? confirmed!.atMs : cue.atMs;
+    const related = adaptation.claims.filter(row => clue.claimKeys.includes(row.key));
+    const sourceKeys = [...new Set(related.flatMap(row => row.sourceKeys))];
+    const span = spans.find(row => row.occurrence?.id === binding.occurrenceId);
+    const base = { ...binding, confirmationId: confirmed?.request.operationId, channel: cue.channel, sourceKeys, sourceOccurred: clue.occurred,
+      sourceReveal: clue.sourceReveal, knowledge: clue.knowledge, disposition: cue.disposition, atMs: atMs };
+    const declared = (source.adaptationBindings ?? []).filter(row => row.shotId === binding.shotId &&
+      adaptation.links[row.index]?.clueKeys?.includes(clue.key));
+    const baseline = source.shots.find(item => item.shotId === binding.shotId);
+    const versionChanged = baseline?.dialogues.some(row => row.dialogueId === binding.targetId && row.sourceRevision &&
+      row.sourceRevision.version !== adaptation.version);
+    const unknown = (reason: string) => ({ ...base, status: 'unknown' as const, reasonUnknown: reason });
+    if (!declared.length || !baseline || versionChanged) return unknown('源绑定缺失或该镜头已采用不同版本。');
+    if (!span || span.shot.id !== binding.shotId || span.occurrence?.exchange?.gap)
+      return unknown('出镜或镜头身份不符。');
+    const activeTake = project.shotTakes?.find(row => row.shotId === span.shot.id)?.activeId ?? null;
+    const takeId = span.occurrence?.takeId ?? activeTake;
+    if (binding.takeId !== takeId) return unknown('演法身份不符。');
+    const position = mapProjectTime(view, atMs);
+    if (atMs < span.startMs || atMs >= span.endMs || position.occurrenceId !== binding.occurrenceId ||
+        position.transition || span.occurrence?.dialogueOffsetMs || span.reverse || span.rate !== 1)
+      return unknown('当前提示时刻不在该单独可核的出镜范围内。');
+    const local = position.shotLocalTimeMs;
+    const line = span.shot.dialogues.find(row => row.id === binding.targetId);
+    const clip = span.shot.audioClips.find(row => row.id === binding.targetId);
+    const layer = span.shot.layers.find(row => row.id === binding.targetId);
+    const inRange = (row: { startMs: number; endMs: number } | undefined, time: number) =>
+      !!row && row.startMs <= time && time < row.endMs;
+    const matches = cue.channel === 'picture' ? !!layer && layer.visible && baseline.layerIds.includes(layer.id)
+      : cue.channel === 'dialogue' || cue.channel === 'narration'
+        ? !!line && declared.some(row => row.dialogueId === line.id) && inRange(line, local) &&
+          isNarratorDialogue(line) === (cue.channel === 'narration')
+        : cue.channel === 'subtitle' ? inRange(sequence.subtitleCues?.find(row => row.id === binding.targetId), atMs)
+        : !sequence.audioMix && !!clip && !clip.muted && clip.volume > 0 && inRange(clip, local);
+    if (!matches) return unknown('原生对象或提示区间未核实。');
+    let pictureAsset: { assetId: string; sha256: string; mediaEvidence: 'registered-only' | 'actual-file-digest' } | undefined;
+    if (cue.channel === 'picture') {
+      const original = baseline.snapshot && (() => {
+        try { return ShotSchema.safeParse(JSON.parse(baseline.snapshot!)); } catch { return undefined; }
+      })();
+      const oldLayer = original && original.success ? original.data.layers.find(row => row.id === binding.targetId) : undefined;
+      const assetId = layer?.source.kind === 'asset' ? layer.source.assetId : undefined;
+      if (!assetId || oldLayer?.source.kind !== 'asset' || oldLayer.source.assetId !== assetId)
+        return unknown('原著画面所用原始图层素材已改变或无法核实。');
+      const asset = project.assets.find(row => row.id === assetId);
+      if (asset?.kind !== 'image' || !asset.sha256) return unknown('原著图像素材缺失或未登记摘要。');
+      const evaluated = evaluateShotAtTime(span.shot, local, project).layers.find(row => row.id === binding.targetId);
+      if (!evaluated?.visible || evaluated.opacity <= 0 || evaluated.assetId !== assetId)
+        return unknown('提示时刻的原始图像已被隐藏、替换或无法求值。');
+      const historical = source.originalPictureAssets?.find(row => row.shotId === span.shot.id && row.layerId === binding.targetId);
+      const receiptHashes = (source.propRevisions ?? []).filter(row => row.shotId === span.shot.id &&
+        row.request.review.targetId === binding.targetId && row.request.review.sourceAssetId === assetId &&
+        (row.request.review.baseVersion ?? adaptation.version) === adaptation.version).map(row => row.sourceSha256);
+      const historicalHash = historical?.sha256 ?? receiptHashes[0];
+      if (historical && historical.assetId !== assetId || historicalHash && historicalHash !== asset.sha256 ||
+          receiptHashes.some(hash => hash !== asset.sha256))
+        return unknown('原著图像的登记内容版本已经变化。');
+      // Legacy authors can explicitly choose an original baseline prop in the
+      // native revision workflow, which separately verifies actual media in Main.
+      if (!historicalHash && !(allowExplicitLegacyProp && binding.role === 'prop'))
+        return unknown('旧记录未保留原著图像版本摘要。');
+      if (actualPictureHashes && actualPictureHashes.get(assetId) !== asset.sha256)
+        return unknown('当前实际托管图像不可读或内容版本不符。');
+      pictureAsset = { assetId, sha256: asset.sha256, mediaEvidence: actualPictureHashes ? 'actual-file-digest' : 'registered-only' };
+    }
+    if (binding.role === 'prop') {
+      const assetId = layer?.source.kind === 'asset' ? layer.source.assetId : undefined;
+      if (cue.channel !== 'picture' || !assetId || !project.assets.some(row =>
+        row.id === assetId && row.kind === 'image' && row.usage === 'prop'))
+        return unknown('没有明确选择正式道具图层。');
+    }
+    const native = cue.channel === 'picture' ? layer : cue.channel === 'dialogue' || cue.channel === 'narration'
+      ? line : cue.channel === 'subtitle' ? sequence.subtitleCues?.find(row => row.id === binding.targetId) : clip;
+    const proof = propRevisionDigest([source.id, sequence.id, binding, adaptation.workId, adaptation.version, clue,
+      related, adaptation.excerpts.filter(row => sourceKeys.includes(row.key)),
+      { occurrenceId: binding.occurrenceId, shotId: span.shot.id, takeId, sourceInMs: span.occurrence?.sourceInMs }, local,
+      native, pictureAsset && { assetId: pictureAsset.assetId, sha256: pictureAsset.sha256 }]);
+    if (confirmed && (confirmed.request.sourceVersion !== adaptation.version || confirmed.proof !== proof))
+      return unknown('已确认的原著提示或原生对象版本已变化；保留原绑定待核。');
+    return { ...base, proof, ...(pictureAsset && { pictureAsset }), status: 'located' as const, locator: { sequenceId: sequence.id, occurrenceId: binding.occurrenceId,
+      shotId: span.shot.id, takeId, projectTimeMs: atMs, shotTimeMs: local,
+      // Editor's native Shot navigation is not a player for inactive Takes.
+      canOpenShot: activeTake === takeId } };
+  });
+  const affected = new Set(request.affectedOccurrenceIds);
+  const affectedBindings = rows.filter(row => affected.has(row.occurrenceId));
+  // Existing formal protections do not depend on the new author selection.
+  // A caller cannot hide a finalized/manual Shot or override a saved outcome
+  // merely by omitting bindings or setting mustKeep false.
+  const protectedOccurrences = sequence.occurrences.filter(row => affected.has(row.id)).map(occurrence => {
+    const live = project.shots.find(shot => shot.id === occurrence.shotId);
+    const baseline = source.shots.find(shot => shot.shotId === occurrence.shotId);
+    const mode = effectiveMuseAdaptationMode(source, occurrence.shotId) ?? null;
+    const actions = (source.adaptationBindings ?? []).filter(binding => binding.shotId === occurrence.shotId)
+      .flatMap(binding => {
+        const link = adaptation.links[binding.index];
+        if (!link) return [];
+        const outcome = link.actionOutcome;
+        return [{ bindingIndex: binding.index, sourceKeys: link.sourceKeys, clueKeys: link.clueKeys ?? [],
+          dialogueId: binding.dialogueId, action: link.action,
+          protection: link.action !== 'keep' ? 'keep-intentional' as const : 'review-authored' as const,
+          ...(outcome && { outcome, protectedOutcome: outcome.mustKeep === true || mode !== 'free' }) }];
+      });
+    const finalized = Boolean(project.shotFinals?.some(row => row.shotId === occurrence.shotId));
+    const baselineState = !live ? 'missing-shot' : !baseline?.snapshot ? 'unknown-baseline' :
+      baseline.snapshot === stableReceiptJson(live) ? 'unchanged' : 'keep-manual';
+    return { occurrenceId: occurrence.id, shotId: occurrence.shotId,
+      finalized, baselineState, actions, mode,
+      otherSourceBinding: Boolean(project.genesisScriptSources?.some(row => row.id !== source.id &&
+        row.adaptationBindings?.some(binding => binding.shotId === occurrence.shotId))) };
+  });
+  const unresolved = adaptation.clues.flatMap(clue => clue.cues.flatMap((cue, index) =>
+    rows.some(row => row.clueKey === clue.key && row.cueIndex === index && row.status === 'located') &&
+      !rows.some(row => row.clueKey === clue.key && row.cueIndex === index && row.confirmationId && row.status === 'unknown')
+      ? [] : [{ clueKey: clue.key, cueIndex: index, channel: cue.channel }]));
+  return { sourceId: source.id, sourceVersion: adaptation.version, operation: request.operation,
+    applied: false, basis: 'author-selected-native-locators', rows, unresolved, protectedOccurrences,
+    options: [
+      { kind: 'migrate', status: 'requires-target-and-confirmation', required: affectedBindings.filter(row => row.mustKeep), protectedOccurrences },
+      { kind: 'shorten', status: 'requires-range-and-confirmation', required: affectedBindings.filter(row => row.mustKeep), protectedOccurrences },
+      { kind: 'retain', status: 'unchanged' },
+    ], affectedOccurrenceIds: request.affectedOccurrenceIds };
+}
+
+/** Native feasibility preview only: source/asset metadata is not a managed-file
+ * proof, and the author binding in the request is not a persisted authorization. */
+export function previewMusePropRevision(project: Project, source: GenesisScriptSource, request: MusePropRevisionReview) {
+  const adaptation = source.adaptation;
+  if (!adaptation || request.compare.workId !== adaptation.workId)
+    throw Error('请选择同一作品的明确新版本。');
+  const history = (source.propRevisions ?? []).filter(row => row.request.review.occurrenceId === request.occurrenceId &&
+    row.request.review.targetId === request.targetId);
+  const prior = history.at(-1);
+  const sourceVersion = prior?.request.review.compare.version ?? adaptation.version;
+  if ((request.baseVersion ?? adaptation.version) !== sourceVersion || request.compare.version === adaptation.version ||
+      history.some(row => row.request.review.compare.version === request.compare.version))
+    throw Error('请选择当前道具实例的明确后续版本，不可重复或跳用旧版本。');
+  if (prior && prior.request.review.replacementAssetId !== request.sourceAssetId)
+    throw Error('道具实例当前素材与已采纳版本不一致。');
+  // A version belongs to the work, not just a prop instance. Record each
+  // known edition's exact incoming edge and evidence. A different base is
+  // ambiguous even with identical delta text, so fail closed rather than
+  // guessing edition ordering from labels or conflating branch-local deltas.
+  const editions = new Map<string, { base: string; evidence: string }>();
+  for (const receipt of source.propRevisions ?? []) {
+    const review = receipt.request.review;
+    const base = review.baseVersion ?? adaptation.version, version = review.compare.version;
+    if (review.compare.workId !== adaptation.workId || base === version || version === adaptation.version ||
+        (base !== adaptation.version && !editions.has(base))) throw Error('已留存原著版本链来源不明。');
+    const evidence = stableReceiptJson(review.compare);
+    const known = editions.get(version);
+    if (known && (known.base !== base || known.evidence !== evidence)) throw Error('已留存原著版本链证据冲突。');
+    editions.set(version, { base, evidence });
+  }
+  let ancestor = sourceVersion;
+  while (ancestor !== adaptation.version) {
+    if (ancestor === request.compare.version) throw Error('不可返回已知旧版本或形成循环版本链。');
+    const edge = editions.get(ancestor);
+    if (!edge) throw Error('当前原著版本链来源不明。');
+    ancestor = edge.base;
+  }
+  const sameEdition = editions.get(request.compare.version);
+  if (sameEdition && (sameEdition.base !== sourceVersion || sameEdition.evidence !== stableReceiptJson(request.compare)))
+    throw Error('同一新版本的来源版本或摘录证据不一致。');
+  if ([...request.compare.removedKeys, ...request.compare.replacements.map(row => row.key)]
+      .some(key => !adaptation.excerpts.some(row => row.key === key))) throw Error('只可修订原著已记录的确切摘录。');
+  const basis = reconstructPropRevisionBasis(project, source);
+  if (request.compare.replacements.some(row => row.at.end > adaptation.readThrough.end))
+    throw Error('摘录超出已记录阅读边界。');
+  const excerpts = new Map(adaptation.excerpts.map(row => [row.key, row]));
+  for (const receipt of history) {
+    for (const key of receipt.request.review.compare.removedKeys) excerpts.delete(key);
+    for (const row of receipt.request.review.compare.replacements) excerpts.set(row.key, row);
+  }
+  const changedExcerptKeys = adaptation.excerpts.filter(row => {
+    const previous = excerpts.get(row.key);
+    const next = request.compare.replacements.find(item => item.key === row.key);
+    return request.compare.removedKeys.includes(row.key) ? previous !== undefined :
+      next !== undefined && stableReceiptJson(next) !== stableReceiptJson(previous);
+  }).map(row => row.key);
+  const impactedClaims = adaptation.claims.filter(row => row.sourceKeys.some(key => changedExcerptKeys.includes(key))).map(row => row.key);
+  const impactedClues = adaptation.clues.filter(row => row.claimKeys.some(key => impactedClaims.includes(key))).map(row => row.key);
+  const causal = previewMuseCausalReview(basis, source, request.causalReview, true);
+  const bindings = causal.rows.filter(row => row.role === 'prop' && row.occurrenceId === request.occurrenceId &&
+    row.targetId === request.targetId && row.status === 'located');
+  const selected = bindings.filter(row => row.sourceKeys.some(key => changedExcerptKeys.includes(key)));
+  if (!selected.length || !causal.affectedOccurrenceIds.includes(request.occurrenceId))
+    throw Error('所选道具没有明确绑定到本次修订依据。');
+  const shotId = selected[0]!.shotId;
+  const shot = project.shots.find(row => row.id === shotId);
+  const layer = shot?.layers.find(row => row.id === request.targetId);
+  const protection = causal.protectedOccurrences.find(row => row.occurrenceId === request.occurrenceId);
+  const before = project.assets.find(row => row.id === request.sourceAssetId);
+  const after = project.assets.find(row => row.id === request.replacementAssetId);
+  if (!shot || !layer || layer.source.kind !== 'asset' || !before || layer.source.assetId !== before.id ||
+      before.kind !== 'image' || before.usage !== 'prop' || after?.kind !== 'image' || after.usage !== 'prop' ||
+      before.id === after.id || !before.sha256 || !after.sha256)
+    throw Error('请选择明确、已登记并带摘要的不同道具素材。');
+  const reasons: string[] = [];
+  if (!protection || protection.finalized || protection.baselineState !== 'unchanged' || protection.otherSourceBinding ||
+      protection.actions.some(row => row.protectedOutcome || row.protection === 'keep-intentional'))
+    reasons.push('保留定稿、已有改编、手修或其他来源关联。');
+  const appearances = (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shot.id)
+    .map(row => ({ sequenceId: sequence.id, occurrenceId: row.id, takeId: row.takeId ?? null })));
+  if (appearances.length !== 1 || project.shotTakes?.some(row => row.shotId === shot.id) || shot.sharedSceneLink)
+    reasons.push('镜头在其他出镜、演法或共享场景中使用。');
+  if (layer.locked || layer.id === shot.backgroundLayerId || layer.contactMarks || layer.doorGrip || layer.contactPasses?.length ||
+      layer.localProp || layer.pinWarp || layer.shotMotion?.tracks.length || layer.creativeActionBindings?.length ||
+      shot.timelineEvents.length || shot.layers.some(row => row.endEffectorLocks || row.parentKeys?.length) ||
+      before.width !== after.width || before.height !== after.height)
+    reasons.push('当前握点、动作、复杂图层或尺寸变化需要独立审查。');
+  let predictedLayer: ReturnType<typeof planGenesisVisual>['layer'] | undefined;
+  if (!reasons.length) {
+    try { predictedLayer = planGenesisVisual(project, { kind: 'replace', shotId, layerId: layer.id,
+      assetId: after.id, keepPlaceholder: true }).layer; }
+    catch (failure) { reasons.push(failure instanceof Error ? failure.message : '原生换源不可行。'); }
+  }
+  const occurrences = causal.rows.filter(row => row.role === 'prop' && row.sourceKeys.some(key => changedExcerptKeys.includes(key)));
+  const unboundSameName = project.shots.flatMap(item => item.layers.filter(other => other.name === layer.name &&
+    (item.id !== shot.id || other.id !== layer.id) && !occurrences.some(row => row.shotId === item.id && row.targetId === other.id && row.status === 'located'))
+    .map(other => ({ shotId: item.id, layerId: other.id })));
+  return { sourceVersion, proposedVersion: request.compare.version, changedExcerptKeys,
+    impactedClaims, impactedClues, sourceKeys: selected.flatMap(row => row.sourceKeys),
+    selected: { shotId, occurrenceId: request.occurrenceId, layerId: layer.id, sourceAssetId: before.id, replacementAssetId: after.id,
+      sourceSha256: before.sha256, replacementSha256: after.sha256 },
+    bindings: occurrences, unboundSameName, unresolved: causal.unresolved, appearances, reasons,
+    candidate: predictedLayer, status: predictedLayer ? 'native-candidate-unverified' : 'preserve-original',
+    applied: false, mediaFilesChecked: false, note: '只读候选；未核实际素材字节与长期绑定，不写入正式工程。' };
 }

@@ -26,7 +26,7 @@ const OMISSIONS_PAGE_LIMIT = 48;
 export const EnsembleExtractionKinds = ['action', 'expression', 'preset', 'mouth', 'dialogue', 'sound', 'effect', 'prop', 'pose', 'pause', 'camera'] as const;
 type ExtractionKind = typeof EnsembleExtractionKinds[number];
 type Origin = { kind: string; objectId: string; fromMs: number; toMs: number; layerId?: string };
-type Omission = Origin & { reason: 'missing-source' | 'unportable-key' | 'unportable-event' | 'slot-limit' | 'cue-limit' | 'needs-target-source' | 'muted-source' | 'unportable-dialogue-audio' };
+type Omission = Origin & { reason: 'missing-source' | 'unportable-key' | 'unportable-event' | 'slot-limit' | 'cue-limit' | 'needs-target-source' | 'muted-source' | 'unportable-dialogue-audio' | 'outside-selection' };
 export interface ExtractEnsembleInput {
   shotId: string;
   name: string;
@@ -46,8 +46,9 @@ export function canExtractEnsembleSelection(shot: Project['shots'][number], laye
   const actors = shot.layers.filter(layer => layer.source.kind === 'character');
   const count = actors.filter(layer => layerIds.includes(layer.id)).length;
   if (count >= 2 && count <= 8) return true;
-  if (hasReference || !kinds?.length || count > 1 || !actors.length) return false;
-  return kinds.every(kind => kind === 'camera' || count === 1 && (kind === 'pose' || kind === 'pause'));
+  if (hasReference || !kinds?.length || count > 1 || !actors.length && kinds.includes('camera')) return false;
+  return kinds.every(kind => kind === 'camera' || kind === 'sound' ||
+    count === 1 && (kind === 'pose' || kind === 'pause' || kind === 'action' || kind === 'expression'));
 }
 
 export function planEnsembleExtraction(project: Project, input: ExtractEnsembleInput, createId = () => crypto.randomUUID()) {
@@ -56,10 +57,10 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
       input.startMs < 0 || input.endMs <= input.startMs || input.endMs > shot.durationMs) throw new Error('请选择镜头内的有效表演区间。');
   const selected = new Set(input.layerIds);
   if (!canExtractEnsembleSelection(shot, input.layerIds, input.kinds, !!input.reference))
-    throw new Error('多人表演请选择两到八个演员图层；独立机位可不选演员，独立姿势或停顿请选择一个演员。');
+    throw new Error('多人表演请选择两到八个演员图层；独立机位或声音可不选演员，独立动作、表情、姿势或停顿请选择一个演员。');
   const selectedActors = shot.layers.filter(layer => layer.source.kind === 'character' && selected.has(layer.id));
-  const independentCamera = selectedActors.length < 2 && input.kinds?.every(kind => kind === 'camera');
-  const actors = independentCamera ? [] : selectedActors;
+  const independentMedia = selectedActors.length < 2 && input.kinds?.every(kind => kind === 'camera' || kind === 'sound');
+  const actors = independentMedia ? [] : selectedActors;
   const within = (time: number) => time >= input.startMs && time < input.endMs;
   const overlaps = (start: number, end: number) => start === end ? within(start) : end > input.startMs && start < input.endMs;
   const omissions: Omission[] = [];
@@ -145,7 +146,7 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
     if (!nativeDefinitions.has(key)) nativeDefinitions.set(key, { definition, dependency });
   }
   const timeArgs = (slot: string, time: number, source: Origin, cue?: typeof cues[number]) => {
-    const marker = source.kind === 'camera-key' || source.kind === 'pose' || source.kind === 'pause' ? undefined : [...handoffs.values()].find(row => row.offsetMs === time - input.startMs) ?? (cue && groupFor(cue));
+    const marker = actors.length < 2 || source.kind === 'camera-key' || source.kind === 'pose' || source.kind === 'pause' ? undefined : [...handoffs.values()].find(row => row.offsetMs === time - input.startMs) ?? (cue && groupFor(cue));
     const id = createId();
     origins.set(id, source);
     return { id, slot, offsetMs: time - input.startMs - (marker?.offsetMs ?? 0), ...(marker ? { syncId: marker.id } : {}) };
@@ -202,9 +203,11 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
       if (event.type === 'character-action') {
         const action = character?.actions?.find(row => row.id === event.actionId);
         if (!action) { warnings.push(`${actor.name}：一个动作源已找不到。`); omissions.push({ ...eventOrigin, reason: 'missing-source' }); continue; }
-        if (event.startMs < input.startMs && (event.reverse || event.loop || !('kind' in action))) {
+        if ((event.startMs < input.startMs || actors.length === 1 && event.endMs > input.endMs) &&
+            (event.reverse || event.loop || !('kind' in action))) {
           warnings.push(`${actor.name} · ${action.name}：截断的倒放、循环或整图动作需在目标演员上重新选源区间。`);
           omissions.push({ ...eventOrigin, reason: 'needs-target-source' });
+          if (actors.length === 1) continue;
         }
         bindNative(base.id, actorId, 'action', action, 'kind' in action ? undefined : { kind: 'animation', id: action.animationId });
         const sourceStart = ('kind' in action && !event.reverse && !event.loop)
@@ -283,10 +286,19 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
   }
   for (const clip of shot.audioClips) {
     if (!wants('sound')) continue;
-    if (clip.role === 'dialogue' || !overlaps(clip.startMs, clip.endMs)) continue;
+    if (!overlaps(clip.startMs, clip.endMs)) {
+      if (input.audioClipIds?.includes(clip.id))
+        omissions.push({ ...piece('sound', clip.id, clip.startMs, clip.endMs), reason: 'outside-selection' });
+      continue;
+    }
+    if (clip.role === 'dialogue') {
+      if (input.kinds && !wants('dialogue') && input.audioClipIds?.includes(clip.id))
+        omissions.push({ ...piece('sound', clip.id, clip.startMs, clip.endMs), reason: 'unportable-dialogue-audio' });
+      continue;
+    }
     const cue = cues.find(row => row.cue.audioClipIds.includes(clip.id));
     if ((input.kinds || !cue) && !input.audioClipIds?.includes(clip.id)) continue;
-    if (clip.muted) {
+    if (clip.muted || clip.volume === 0) {
       omissions.push({ ...piece('sound', clip.id, clip.startMs, clip.endMs), reason: 'muted-source' });
       continue;
     }
@@ -295,9 +307,9 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
       continue;
     }
     const cueActor = capturedActors.find(actor => actor.id === cue?.cue.sourceLayerId);
-    const slot = actorSlot.get((cueActor ?? capturedActors[0]!).id)!;
+    const slot = actors.length < 2 ? 'sound' : actorSlot.get((cueActor ?? capturedActors[0]!).id)!;
     captured.push({ ...timeArgs(slot, Math.max(input.startMs, clip.startMs), piece('sound', clip.id, clip.startMs, clip.endMs), cue), kind: 'sound', assetId: clip.assetId,
-      durationMs: duration(clip.startMs, clip.endMs), sourceOffsetMs: (clip.offsetMs ?? 0) + Math.max(0, input.startMs - clip.startMs), volume: clip.volume });
+      ...(actors.length < 2 && clip.role === 'bgm' ? { role: 'bgm' as const } : {}), durationMs: duration(clip.startMs, clip.endMs), sourceOffsetMs: (clip.offsetMs ?? 0) + Math.max(0, input.startMs - clip.startMs), volume: clip.volume });
   }
   for (const cue of cues) {
     if (!wants('effect')) continue;
@@ -329,6 +341,14 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
   const at = (step: EnsembleRecipeStep) => step.offsetMs + (step.syncId ? markerById.get(step.syncId)!.offsetMs : 0);
   const sorted = captured.filter(step => step.kind === 'camera-key' ? wants('camera') : step.kind !== 'camera' && wants(step.kind))
     .sort((a, b) => at(a) - at(b));
+  if (selectedActors.length < 2 && input.kinds) {
+    for (const kind of input.kinds) {
+      const portable = kind === 'camera' ? 'camera-key' : kind;
+      const relevant = kind === 'action' ? 'character-action' : portable;
+      if (!sorted.some(step => step.kind === portable) && !omissions.some(row => row.kind === relevant))
+        omissions.push({ ...piece(relevant, selectedActors[0]?.id ?? shot.id, input.startMs, input.endMs), reason: 'missing-source' });
+    }
+  }
   const assetsFor = (steps: readonly EnsembleRecipeStep[]) => [...new Set(steps.flatMap(step =>
     step.kind === 'sound' ? [step.assetId] : step.kind === 'dialogue' && step.audioAssetId ? [step.audioAssetId] :
       step.kind === 'effect' && step.templateAssetId ? [step.templateAssetId] : []))];

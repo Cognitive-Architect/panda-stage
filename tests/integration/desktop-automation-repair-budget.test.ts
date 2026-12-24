@@ -106,8 +106,8 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
 
     const first = await connect();
     const start = (api: Awaited<ReturnType<typeof connect>>, selection: RepairScope = scope) => api.call({ kind: 'repair-start', scope: selection });
-    const derive = (api: Awaited<ReturnType<typeof connect>>, setId: string, heelLiftDeg = attempt.heelLiftDeg) =>
-      api.call({ kind: 'repair-derive', setId, attempt: { ...attempt, heelLiftDeg } });
+    const derive = (api: Awaited<ReturnType<typeof connect>>, setId: string, heelLiftDeg = attempt.heelLiftDeg, attemptId?: string) =>
+      api.call({ kind: 'repair-derive', setId, attempt: { ...attempt, heelLiftDeg }, ...(attemptId && { attemptId }) });
     const manual = await start(first, { ...scope, tier: 'trial', durableLocalBudget: undefined, maxAttempts: 3 });
     expect(await derive(first, manual.setId)).toMatchObject({ status: 'repair-candidate', attempts: 1 });
     const tracked = await start(first);
@@ -117,7 +117,18 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
       deadlineMs: Date.now() + 5_000, appVersion: 'test', command: { name: 'rehearsal', session: first.session,
         action: { kind: 'repair-derive', setId: tracked.setId, expectedRevision: first.expectedRevision, attempt } } });
     expect(executeDesktopAutomation(rawRequest, () => false)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
-    expect(await derive(first, tracked.setId)).toMatchObject({ status: 'repair-candidate', durableBudget: { consumed: 1, known: 1 } });
+    const knownId = randomUUID(), unknownId = randomUUID();
+    const known = await derive(first, tracked.setId, attempt.heelLiftDeg, knownId);
+    expect(known).toMatchObject({ status: 'repair-candidate', attemptId: knownId, durableBudget: { consumed: 1, known: 1 } });
+    expect(await derive(first, tracked.setId, attempt.heelLiftDeg, knownId)).toMatchObject({
+      status: 'repair-attempt-recorded', outcome: 'candidate', historicalCandidateId: known.candidate.id, candidateAvailability: 'unavailable',
+      durableBudget: { consumed: 1, known: 1 } });
+    await first.socket('rehearsal', { session: first.session, action: { kind: 'release', setId: tracked.setId, candidateId: known.candidate.id } });
+    const afterRelease = await derive(first, tracked.setId, attempt.heelLiftDeg, knownId);
+    expect(afterRelease).toMatchObject({ status: 'repair-attempt-recorded', outcome: 'candidate',
+      historicalCandidateId: known.candidate.id, candidateAvailability: 'unavailable',
+      durableBudget: { consumed: 1, known: 1 } });
+    expect(afterRelease).not.toHaveProperty('candidateId');
 
     const second = await connect();
     const reopened = await start(second);
@@ -125,13 +136,18 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     expect(reopened.setId).not.toBe(tracked.setId);
     await expect(second.socket('rehearsal', { session: first.session, action: { kind: 'repair-derive',
       setId: tracked.setId, attempt, expectedRevision: first.expectedRevision } })).rejects.toThrow();
+    expect(await derive(second, reopened.setId, attempt.heelLiftDeg, knownId)).toMatchObject({
+      status: 'repair-attempt-recorded', outcome: 'candidate', candidateAvailability: 'unavailable', durableBudget: { consumed: 1, known: 1 } });
     loseReply = true;
-    await expect(derive(second, reopened.setId, 12)).rejects.toThrow('controlled lost result');
+    await expect(derive(second, reopened.setId, 12, unknownId)).rejects.toThrow('controlled lost result');
     loseReply = false;
 
     let third = await connect();
     const remaining = await start(third);
     expect(remaining).toMatchObject({ durableBudget: { consumed: 2, known: 1, limit: 3 } });
+    expect(await derive(third, remaining.setId, 12, unknownId)).toMatchObject({
+      status: 'repair-attempt-recorded', outcome: 'unknown', durableBudget: { consumed: 2, known: 1 } });
+    await expect(derive(third, remaining.setId, 13, unknownId)).rejects.toThrow();
     expect(await derive(third, remaining.setId, 12)).toMatchObject({ status: 'repair-candidate' });
     expect(await derive(third, remaining.setId)).toMatchObject({ status: 'repair-stopped', reason: 'attempt-cap' });
     expect(await start(third)).toMatchObject({ durableBudget: { consumed: 3, known: 2, limit: 3 } });

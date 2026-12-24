@@ -7,6 +7,9 @@ import { resolveEffectiveRig, activeRiglessAppearance } from '../../domain/selec
 import { Button } from '../ui';
 import type { WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import { SeriesPerformanceSearchPanel } from './SeriesPerformanceSearchPanel';
+import { captureStyleOccurrence, locateStyleOccurrence } from '../../shared/desktop-automation-director-api';
+import { editorialSequence } from '../../domain/selectors/editorialClock';
+import { editorialReviewOccurrences } from '../../shared/rehearsal-editorial-observation';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Variant = Extract<IntentInput['plan'], { kind: 'intent' }>['variants'][number];
@@ -46,8 +49,8 @@ function DirectorStyleReference({ scope, choose }: { scope: WorkbenchPerformance
   </>;
 }
 
-export function DirectorIntentControls({ shot, characters, assets, directorStyles, comparisonScope, revision, blocked, dispatch }: {
-  shot: Shot; characters: Project['characters']; assets: Project['assets']; directorStyles?: Project['directorStyles']; comparisonScope?: WorkbenchPerformanceScope; revision: number; blocked: boolean;
+export function DirectorIntentControls({ project, shot, characters, assets, directorStyles, comparisonScope, revision, blocked, dispatch }: {
+  project?: Project; shot: Shot; characters: Project['characters']; assets: Project['assets']; directorStyles?: Project['directorStyles']; comparisonScope?: WorkbenchPerformanceScope; revision: number; blocked: boolean;
   dispatch: (task: (run: (action: Action) => Promise<Record<string, unknown>>) => Promise<void>) => void;
 }) {
   const [selectedEvent, setEvent] = useState('');
@@ -92,6 +95,7 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
   const [revealed, setRevealed] = useState(false);
   const [reason, setReason] = useState('');
   const [receipt, setReceipt] = useState('');
+  const [reviewOccurrenceId, setReviewOccurrenceId] = useState('');
   const event = shot.timelineEvents.find(row => row.type === 'character-action' && row.id === selectedEvent);
   const layer = shot.layers.find(row => row.id === event?.layerId && row.source.kind === 'character' && !row.locked);
   const actorId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
@@ -111,6 +115,18 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
   const styleCamera = mode === 'style-camera';
   const styleScene = mode === 'style-scene';
   const styleSound = mode === 'style-sound' || styleScene, styleGaze = mode === 'style-gaze' || styleScene, styleBlind = styleCamera || styleSound || styleGaze;
+  const reviewSequence = project && editorialSequence(project);
+  const styleScope = { shotId: shot.id, startMs: Number(styleCamera ? cameraTime : reactionStart),
+    endMs: Number(styleCamera ? cameraTime : reactionEnd) };
+  const occurrenceOptions = project && reviewSequence && styleBlind && choices && revealed
+    ? editorialReviewOccurrences(project, shot.id).flatMap(row => {
+      const requested = { shotId: shot.id, sequenceId: reviewSequence.id, occurrenceId: row.id };
+      const location = locateStyleOccurrence(project, styleScope, requested);
+      return location ? [{ ...row, requested, location, canAdopt: !!captureStyleOccurrence(project, styleScope, requested) }] : [];
+    }) : [];
+  const reviewOccurrence = occurrenceOptions.find(row => row.id === reviewOccurrenceId);
+  const soundTarget = shot.audioClips.find(row => row.id === reactionClip);
+  const soundAnchor = shot.dialogues.find(row => row.id === reactionLine);
   const gazeActors = shot.layers.filter(layer => !layer.locked && layer.source.kind === 'character' &&
     characters.some(character => character.id === (layer.source.kind === 'character' ? layer.source.characterId : '') &&
       character.mode === 'adaptive-parts' && !activeRiglessAppearance(character, layer)));
@@ -301,6 +317,15 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
           '声音仅使用本地反应节拍，未选声音旧戏。' : '本次只有本地反应节拍，未核对旧戏。'}</p>}
       {missing > 0 && <p>{revealed ? `无法在允许段安排 ${unavailable.map(delay => delay / 1000 + ' 秒').join('、')}，已保留可排的短版。` :
         `有 ${missing} 个等待时长排不进允许区间；不挪动其他人的表演。`}</p>}
+      {revealed && styleBlind && occurrenceOptions.length > 0 && <label>风格采纳范围<select aria-label="风格采纳出镜" value={reviewOccurrenceId}
+        disabled={blocked || !!receipt} onChange={event => setReviewOccurrenceId(event.target.value)}>
+        <option value="">采纳源镜头（适用所有引用）</option>
+        {occurrenceOptions.map(row => <option key={row.id} value={row.id}>{row.label} · {row.canAdopt ? '可指定采纳' : '仅定位，重复出镜'}</option>)}
+      </select></label>}
+      {reviewOccurrence && <p>确切出镜：{reviewOccurrence.label} · 源戏段 {styleScope.startMs}–{styleScope.endMs} ms
+        {styleSound && soundTarget && <> · 反应声「{soundTarget.name}」{soundTarget.startMs}–{soundTarget.endMs} ms
+          {soundAnchor && <> · 锚定对白「{soundAnchor.text}」{soundAnchor.voiceSplice && <> · {soundAnchor.voiceSplice.clips.length} 段原声</>}</>}</>}
+        {!reviewOccurrence.canAdopt && '；仅供核对，独立出镜采纳尚不支持。选择源镜头才会明确影响所有引用。'}</p>}
       {choices.map(row => {
         const answer = notes[row.id] ?? { saw: '', unclear: '' };
         return <fieldset key={row.id}><legend>{revealed && row.blindLabel ? row.blindLabel + ' · ' + row.label : row.label}</legend>
@@ -320,8 +345,8 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
           {!revealed && saved.includes(row.id) && <p>观察已记录。</p>}
           {revealed && <>
             <p>{row.observation?.saw}；不清楚：{row.observation?.unclear}</p>
-            <Button disabled={blocked || !reason.trim() || !row.changed || !!receipt} onClick={() => dispatch(async run => {
-              const result = await run({ kind: 'confirm', setId, candidateId: row.id, expectedRevision: revision, directorNote: reason });
+            <Button disabled={blocked || !reason.trim() || !row.changed || !!receipt || !!reviewOccurrenceId && !reviewOccurrence?.canAdopt} onClick={() => dispatch(async run => {
+              const result = await run({ kind: 'confirm', setId, candidateId: row.id, expectedRevision: revision, directorNote: reason, ...(reviewOccurrence?.canAdopt && { reviewOccurrence: reviewOccurrence.requested }) });
               setReceipt(result.status === 'retention-incomplete' ? '保存候选证据不完整，未采纳。' : result.changed ? '已采纳到可编辑镜头。' : '本次没有写入正式镜头。');
             })}>采纳此版</Button>
           </>}
@@ -339,6 +364,6 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
     </>}
   </details>;
   function setRest() {
-    setSaved([]); setNotes({}); setRevealed(false); setUnavailable([]); setReason(''); setReceipt('');
+    setReviewOccurrenceId(''); setSaved([]); setNotes({}); setRevealed(false); setUnavailable([]); setReason(''); setReceipt('');
   }
 }

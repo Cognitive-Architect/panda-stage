@@ -3,21 +3,80 @@ import { parseRehearsalRecord, serializeRehearsalRecord } from '../../shared/reh
 import { constants } from 'node:fs';
 import { link, mkdir, open, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import { MainProjectAssetReader } from '../services/ExportPreparationService';
 import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
 import { ProjectService } from '../services/ProjectService';
 import { CANVAS_IMAGE_MAX_BYTES } from '../../shared/asset-canvas-image-api';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
+import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import type { Asset, VideoAsset } from '../../domain/models/asset';
-import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { screeningObservationUnstarted, ScreeningObservationJournalSchema, type ScreeningObservationJournal, type ScreeningObservationTerminalProof, RetainedBatchScreeningSchema, type RetainedBatchScreening, MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 
 import { RetainedRehearsalSequenceSchema, type RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
+const ScreeningClaimSchema = RetainedBatchScreeningSchema.pick({
+  receiptId: true, projectId: true, setId: true, sourceRevision: true, baseline: true, requestDigest: true, generation: true,
+}).extend({ status: z.literal('outcome-unknown') });
+type ScreeningClaim = z.infer<typeof ScreeningClaimSchema>;
+const ScreeningRecordSchema = z.union([RetainedBatchScreeningSchema, ScreeningClaimSchema]);
+
 const MAX_SEQUENCE_BYTES = 256 * 1024;
+// The atomic epoch record can contain the original ledger and two separately
+// bounded checkpoints. This does not increase their individual limits.
+const MAX_SCREENING_OBSERVATION_BYTES = 3 * MAX_SEQUENCE_BYTES + 600 * 40 + 4096;
+function screeningLedgerDigest(value: ScreeningObservationJournal) {
+  return createHash('sha256').update(JSON.stringify([value.imageLimit, value.timeLimitMs, value.jobs])).digest('hex');
+}
+function screeningObservationPayload(value: ScreeningObservationJournal) {
+  const parsed = ScreeningObservationJournalSchema.parse(value);
+  const { epochCheckpoint, epochPredecessor, ...core } = parsed;
+  const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+  if (size(core) > MAX_SEQUENCE_BYTES || epochCheckpoint && size(epochCheckpoint) > MAX_SEQUENCE_BYTES ||
+      epochPredecessor && size(epochPredecessor.screening) > MAX_SEQUENCE_BYTES)
+    throw Error('Screening observation component size exceeded.');
+  const payload = JSON.stringify(parsed);
+  if (Buffer.byteLength(payload) > MAX_SCREENING_OBSERVATION_BYTES) throw Error('Screening observation size exceeded.');
+  return payload;
+}
 const MAX_RETAINED_SEQUENCES = 24;
+/** The new reservation was not written; unlike general I/O exceptions this
+ * is an authoritative pre-admission capacity denial. */
+export class ScreeningObservationCapacityError extends Error {
+  constructor() { super('Screening observation storage full.'); }
+}
 const MAX_PENDING_ADOPTION_BYTES = 64 * 1024;
+// The archive is bounded both on disk and before decoding. It retains exact
+// settled receipts, never a replacement authority or a second budget owner.
+const MAX_SCREENING_HISTORY_BYTES = MAX_SEQUENCE_BYTES * MAX_RETAINED_SEQUENCES;
+const MAX_OBSERVATION_HISTORY_BYTES = MAX_SCREENING_OBSERVATION_BYTES * MAX_RETAINED_SEQUENCES;
+const ScreeningTombstoneSchema = RetainedBatchScreeningSchema.pick({
+  receiptId: true, projectId: true, setId: true, sourceRevision: true, baseline: true, requestDigest: true,
+}).extend({ generation: z.int().positive(), recordDigest: z.hash('sha256'), status: z.literal('discarded') });
+type ScreeningTombstone = z.infer<typeof ScreeningTombstoneSchema>;
+const ScreeningArchiveRecordSchema = z.union([RetainedBatchScreeningSchema, ScreeningTombstoneSchema]);
+const ScreeningHistorySchema = z.array(z.strictObject({ record: ScreeningArchiveRecordSchema }))
+  .refine(rows => new Set(rows.map(row => row.record.receiptId)).size === rows.length);
+type ScreeningHistory = z.infer<typeof ScreeningHistorySchema>;
+type ScreeningRecord = z.infer<typeof ScreeningRecordSchema>;
+type IndexedScreeningRecord = ScreeningRecord | ScreeningTombstone;
+const unresolvedScreening = (row: IndexedScreeningRecord) => 'status' in row && row.status === 'outcome-unknown';
+
+function screeningTombstone(record: RetainedBatchScreening) {
+  return ScreeningTombstoneSchema.parse({ receiptId: record.receiptId, projectId: record.projectId, setId: record.setId,
+    sourceRevision: record.sourceRevision, baseline: record.baseline, requestDigest: record.requestDigest, generation: record.generation,
+    recordDigest: createHash('sha256').update(JSON.stringify(record)).digest('hex'), status: 'discarded' });
+}
+
+function matchesScreeningArchive(live: IndexedScreeningRecord, archived: IndexedScreeningRecord) {
+  if ('status' in archived && archived.status === 'discarded') {
+    return 'status' in live ? isDeepStrictEqual(live, archived) : isDeepStrictEqual(screeningTombstone(live), archived);
+  }
+  return isDeepStrictEqual(live, archived);
+}
 
 export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<FlaEmbeddedVideoService, 'readSampleFrame'>) {
   const projects = new ProjectService();
@@ -176,7 +235,500 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
     return missing;
   }
 
+  const observationFile = (directory: string, setId: string) => path.join(directory, 'screening-observation-' + setId + '.json');
+  const observationArchiveFile = (directory: string) => path.join(directory, 'screening-observations-history.json.gz');
+  const settledObservations = (journal: ScreeningObservationJournal) =>
+    journal.jobs.every(job => !!job.evidence || screeningObservationUnstarted(job));
+  const ObservationHistorySchema = z.array(ScreeningObservationJournalSchema)
+    .refine(rows => rows.every(settledObservations) && new Set(rows.map(row => row.setId)).size === rows.length);
+
+  async function readLiveScreeningObservations(projectId: string, directory: string, setId: string) {
+    const bytes = await readScreeningBytes(observationFile(directory, setId), MAX_SCREENING_OBSERVATION_BYTES);
+    if (!bytes) return;
+    const value = ScreeningObservationJournalSchema.parse(JSON.parse(bytes.toString('utf8')));
+    if (value.projectId !== projectId || value.setId !== setId) throw Error('Wrong screening observation identity.');
+    screeningObservationPayload(value);
+    return value;
+  }
+
+  async function readObservationHistory(projectId: string, directory: string) {
+    const bytes = await readScreeningBytes(observationArchiveFile(directory));
+    if (!bytes) return [];
+    const history = ObservationHistorySchema.parse(JSON.parse(gunzipSync(bytes, { maxOutputLength: MAX_OBSERVATION_HISTORY_BYTES }).toString('utf8')));
+    if (history.some(row => row.projectId !== projectId)) throw Error('Screening observation history identity changed.');
+    for (const row of history) screeningObservationPayload(row);
+    return history;
+  }
+
+  function observationHistoryBytes(history: ScreeningObservationJournal[]) {
+    const rows = ObservationHistorySchema.parse(history);
+    for (const row of rows) screeningObservationPayload(row);
+    const payload = JSON.stringify(rows);
+    if (Buffer.byteLength(payload) > MAX_OBSERVATION_HISTORY_BYTES) return;
+    const bytes = gzipSync(payload);
+    return bytes.byteLength <= MAX_SEQUENCE_BYTES ? bytes : undefined;
+  }
+
+  async function publishScreeningBytes(file: string, bytes: string | Buffer) {
+    const temporary = file + '.' + randomUUID() + '.tmp';
+    const handle = await open(temporary, 'wx', 0o600);
+    try {
+      try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
+      await rename(temporary, file);
+    } finally { await unlink(temporary).catch(() => undefined); }
+  }
+
+  async function readObservationCopies(projectId: string, directory: string, setId: string) {
+    let live = await readLiveScreeningObservations(projectId, directory, setId);
+    const history = await readObservationHistory(projectId, directory);
+    const archived = history.find(row => row.setId === setId);
+    // Reactivation publishes the exact live copy before removing history.
+    // If a concurrent reader misses both during that handoff, try live again.
+    if (!live && !archived) live = await readLiveScreeningObservations(projectId, directory, setId);
+    if (live && archived && !isDeepStrictEqual(live, archived)) throw Error('Conflicting screening observation archive entry.');
+    return { live, archived, history };
+  }
+
+  async function removeObservationHistoryCopies(projectId: string, directory: string, history: ScreeningObservationJournal[]) {
+    const names = new Set(await readdir(directory));
+    for (const archived of history) {
+      const file = observationFile(directory, archived.setId);
+      if (!names.has(path.basename(file))) continue;
+      const live = await readLiveScreeningObservations(projectId, directory, archived.setId);
+      if (live && !isDeepStrictEqual(live, archived)) throw Error('Conflicting screening observation archive entry.');
+      if (live) await unlink(file).catch(error => { if (error?.code !== 'ENOENT') throw error; });
+    }
+  }
+
+  async function writeScreeningObservations(projectId: string, root: string, setId: string,
+    update: (prior: ScreeningObservationJournal | undefined) => ScreeningObservationJournal | undefined | Promise<ScreeningObservationJournal | undefined>): Promise<ScreeningObservationJournal | undefined> {
+    const named = await filename(projectId, root, setId);
+    const directory = path.dirname(named), file = observationFile(directory, setId);
+    return writes.runExclusive(directory, async () => {
+      const { live, archived, history } = await readObservationCopies(projectId, directory, setId);
+      const prior = live ?? archived;
+      const value = await update(prior);
+      if (!value) return;
+      const payload = screeningObservationPayload(value);
+      if (!live) {
+        let names = await readdir(directory);
+        const liveCount = (entries: string[]) => entries.filter(name => /^screening-observation-[a-f0-9-]{36}\.json$/iu.test(name)).length;
+        if (liveCount(names) >= MAX_RETAINED_SEQUENCES) {
+          // Recover exact duplicates left by an interrupted archive before
+          // admission, never evict another actual journal to make room.
+          await removeObservationHistoryCopies(projectId, directory, history);
+          names = await readdir(directory);
+        }
+        if (liveCount(names) >= MAX_RETAINED_SEQUENCES) throw new ScreeningObservationCapacityError();
+      }
+      if (archived) {
+        // A resumed plan owns a normal live slot before any reservation.
+        // Publish its old exact value, remove the archive copy, then mutate.
+        // At either interrupted publication boundary the old budget survives.
+        if (!live) await publishScreeningBytes(file, screeningObservationPayload(archived));
+        const bytes = observationHistoryBytes(history.filter(row => row.setId !== setId));
+        if (!bytes) throw Error('Screening observation history full.');
+        await publishScreeningBytes(observationArchiveFile(directory), bytes);
+      }
+      await publishScreeningBytes(file, payload);
+      return value;
+    });
+  }
+
+  const screeningFile = (directory: string, id: string) => path.join(directory, 'screening-' + id + '.json');
+  const historyFile = (directory: string) => path.join(directory, 'screening-history.json.gz');
+
+  async function readScreeningBytes(file: string, maxBytes = MAX_SEQUENCE_BYTES) {
+    const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(error => {
+      if (error?.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (!handle) return;
+    try {
+      const details = await handle.stat();
+      if (!details.isFile() || details.size <= 0 || details.size > maxBytes) throw Error('Invalid screening size.');
+      const buffer = Buffer.alloc(details.size + 1);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      if (offset !== details.size) throw Error('Screening changed during read.');
+      return buffer.subarray(0, offset);
+    } finally { await handle.close(); }
+  }
+
+  async function readScreeningFile(projectId: string, directory: string, id: string) {
+    const bytes = await readScreeningBytes(screeningFile(directory, id));
+    if (!bytes) return;
+    const value = ScreeningRecordSchema.parse(JSON.parse(bytes.toString('utf8')));
+    if (value.projectId !== projectId || value.receiptId !== id) throw Error('Screening identity changed.');
+    return value;
+  }
+
+  async function readScreeningHistory(projectId: string, directory: string): Promise<ScreeningHistory> {
+    const bytes = await readScreeningBytes(historyFile(directory));
+    if (!bytes) return [];
+    const history = ScreeningHistorySchema.parse(JSON.parse(gunzipSync(bytes, { maxOutputLength: MAX_SCREENING_HISTORY_BYTES }).toString('utf8')));
+    if (history.some(row => row.record.projectId !== projectId)) throw Error('Screening history identity changed.');
+    return history;
+  }
+
+  async function screeningRecords(projectId: string, directory: string) {
+    const names = (await readdir(directory).catch(error => {
+      if (error?.code === 'ENOENT') return [] as string[];
+      throw error;
+    })).filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name));
+    if (names.length > MAX_RETAINED_SEQUENCES) throw Error('Screening storage exceeded.');
+    const ids = names.map(name => name.slice('screening-'.length, -'.json'.length));
+    const history = await readScreeningHistory(projectId, directory);
+    const byId = new Map<string, IndexedScreeningRecord>(history.map(({ record }) => [record.receiptId, record]));
+    const liveIds = new Set<string>();
+    for (const id of ids) {
+      const record = await readScreeningFile(projectId, directory, id);
+      if (!record) {
+        // A concurrent atomic compaction may have already archived it.
+        const latest = (await readScreeningHistory(projectId, directory)).find(row => row.record.receiptId === id);
+        if (!latest) throw Error('Screening disappeared during read.');
+        byId.set(id, latest.record);
+        if (!history.some(row => row.record.receiptId === id)) history.push(latest);
+        continue;
+      }
+      const archived = byId.get(id);
+      if (archived && !matchesScreeningArchive(record, archived)) throw Error('Conflicting screening archive entry.');
+      if (!archived || !('status' in archived) || archived.status !== 'discarded') byId.set(id, record);
+      liveIds.add(id);
+    }
+    return { records: [...byId.values()], liveIds, archivedIds: new Set(history.map(row => row.record.receiptId)),
+      discardedIds: new Set(history.filter(row => 'status' in row.record && row.record.status === 'discarded').map(row => row.record.receiptId)) };
+  }
+
+  function latestScreening(receipt: RetainedBatchScreening, records: IndexedScreeningRecord[]) {
+    return !!receipt.generation && records.some(row => isDeepStrictEqual(row, receipt)) &&
+      !records.some(row => row.setId === receipt.setId && row.receiptId !== receipt.receiptId &&
+        (row.generation ?? Infinity) >= receipt.generation!);
+  }
+
+  async function removeScreeningHistoryCopies(projectId: string, directory: string) {
+    const names = new Set(await readdir(directory));
+    for (const { record } of await readScreeningHistory(projectId, directory)) {
+      if (!names.has(path.basename(screeningFile(directory, record.receiptId)))) continue;
+      const live = await readScreeningFile(projectId, directory, record.receiptId);
+      if (live && !matchesScreeningArchive(live, record)) throw Error('Conflicting screening archive entry.');
+      if (live) await unlink(screeningFile(directory, record.receiptId)).catch(error => {
+        if (error?.code !== 'ENOENT') throw error;
+      });
+    }
+  }
+
+  async function archiveScreenings(projectId: string, directory: string, entries: ScreeningHistory) {
+    const history = await readScreeningHistory(projectId, directory);
+    const byId = new Map(history.map(row => [row.record.receiptId, row]));
+    for (const entry of entries) {
+      const id = entry.record.receiptId;
+      const prior = byId.get(id);
+      if (prior && !matchesScreeningArchive(prior.record, entry.record) && !matchesScreeningArchive(entry.record, prior.record))
+        throw Error('Conflicting screening archive entry.');
+      const record = prior && 'status' in prior.record && prior.record.status === 'discarded' ? prior.record : entry.record;
+      byId.set(id, { record });
+    }
+    const payload = JSON.stringify(ScreeningHistorySchema.parse([...byId.values()]));
+    if (Buffer.byteLength(payload) > MAX_SCREENING_HISTORY_BYTES) return false;
+    const bytes = gzipSync(payload);
+    if (bytes.byteLength > MAX_SEQUENCE_BYTES) return false;
+    const file = historyFile(directory), temporary = file + '.' + randomUUID() + '.tmp';
+    const handle = await open(temporary, 'wx', 0o600);
+    try {
+      try { await handle.writeFile(bytes); await handle.sync(); }
+      finally { await handle.close(); }
+      // Publish exact history first. A crash here leaves safe, replay-blocking
+      // duplicates; the bounded owner can retry removal without losing proof.
+      await rename(temporary, file);
+      await removeScreeningHistoryCopies(projectId, directory);
+      return true;
+    } finally { await unlink(temporary).catch(() => undefined); }
+  }
+
+  async function compactEquivalentScreenings(projectId: string, root: string, directory: string, value: RetainedBatchScreening) {
+    if (!value.checkpoint || !value.generation || value.measurement.newMeasurements !== 0) return false;
+    const { records, liveIds, discardedIds } = await screeningRecords(projectId, directory);
+    if (!latestScreening(value, records) || discardedIds.has(value.receiptId) ||
+        records.some(row => row.setId === value.setId && unresolvedScreening(row))) return false;
+    const journal = await store.readScreeningObservations(projectId, root, value.setId);
+    if (journal?.jobs.some(job => !job.evidence && !screeningObservationUnstarted(job))) return false;
+    const equivalent = records.flatMap(row => !('status' in row) && row.setId === value.setId &&
+      row.generation && row.generation < value.generation! && liveIds.has(row.receiptId) &&
+      !discardedIds.has(row.receiptId) && row.baseline === value.baseline && row.mediaDigest === value.mediaDigest &&
+      row.sourceRevision === value.sourceRevision && isDeepStrictEqual(row.grid, value.grid) &&
+      isDeepStrictEqual(row.shotIds, value.shotIds) && isDeepStrictEqual(row.checkpoint, value.checkpoint)
+      ? [{ record: row }] : []);
+    return !!equivalent.length && archiveScreenings(projectId, directory, equivalent);
+  }
+
   const store = {
+    async readScreeningObservations(projectId: string, root: string, setId: string) {
+      const named = await filename(projectId, root, setId);
+      const { live, archived } = await readObservationCopies(projectId, path.dirname(named), setId);
+      return live ?? archived;
+    },
+    async updateScreeningObservations(projectId: string, root: string, receipt: RetainedBatchScreening,
+      update: (prior: ScreeningObservationJournal | undefined) => ScreeningObservationJournal | undefined) {
+      return writeScreeningObservations(projectId, root, receipt.setId, async prior => {
+        if (!await store.isLatestScreening(projectId, root, receipt)) return;
+        return update(prior);
+      });
+    },
+    async settleScreeningObservation(projectId: string, root: string, setId: string,
+      claim: ScreeningObservationJournal['jobs'][number],
+      scope: Pick<ScreeningObservationJournal, 'baseline' | 'mediaDigest'>,
+      evidence: ScreeningObservationTerminalProof | { notAdmitted: true }) {
+      // Unlike admission, settlement does not need the latest ranking receipt:
+      // a newer ranking of the same group cannot orphan a paid native capture.
+      // Only the exact reserved job and original media epoch can be settled.
+      return writeScreeningObservations(projectId, root, setId, prior => {
+        if (!prior || prior.baseline !== scope.baseline || prior.mediaDigest !== scope.mediaDigest ||
+            claim.evidence || screeningObservationUnstarted(claim) ||
+            !isDeepStrictEqual(prior.jobs.filter(row => row.jobId === claim.jobId), [claim])) return;
+        return { ...prior, jobs: prior.jobs.map(row => row.jobId === claim.jobId ? { ...row, ...('cancelledBeforeStart' in evidence ? { cancelledBeforeStart: true as const } :
+          'notAdmitted' in evidence ? { rejectedBeforeAdmission: true as const } : { evidence }) } : row) };
+      });
+    },
+    async rotateScreeningObservations(projectId: string, root: string, setId: string,
+      expected: ScreeningObservationJournal | undefined, next: Pick<ScreeningObservationJournal, 'baseline' | 'mediaDigest'>,
+      preservedIds: readonly string[], recovery?: { prior: RetainedBatchScreening; preceding: RetainedBatchScreening; successor: RetainedBatchScreening }) {
+      // The same writer/lock as reservation and terminal settlement. Never
+      // rotate an unresolved claim or rewrite any historical job or cost.
+      // Checking absence under the lock also catches a late first reservation.
+      let absent = false;
+      const rotated = await writeScreeningObservations(projectId, root, setId, async prior => {
+        if (!expected) { absent = !prior; return; }
+        if (!prior || !isDeepStrictEqual(prior, expected) ||
+            prior.jobs.some(job => !job.evidence && !screeningObservationUnstarted(job))) return;
+        if (recovery && (!await store.isLatestScreening(projectId, root, recovery.prior) ||
+            recovery.prior.setId !== setId || recovery.prior.projectId !== projectId ||
+            recovery.preceding.receiptId !== recovery.prior.receiptId || recovery.preceding.generation !== recovery.prior.generation ||
+            recovery.preceding.baseline !== prior.baseline || recovery.preceding.mediaDigest !== prior.mediaDigest ||
+            !isDeepStrictEqual(recovery.preceding,
+              prior.epochCheckpoint?.receiptId === recovery.prior.receiptId ? prior.epochCheckpoint : recovery.prior) ||
+            recovery.successor.receiptId !== recovery.prior.receiptId || recovery.successor.setId !== setId ||
+            recovery.successor.projectId !== projectId || recovery.successor.generation !== recovery.prior.generation ||
+            recovery.successor.baseline !== next.baseline || recovery.successor.mediaDigest !== next.mediaDigest ||
+            !recovery.successor.checkpoint || !recovery.successor.checkpointSession)) return;
+        const preserved = new Set(preservedIds);
+        const invalidated = new Set(prior.invalidatedCandidateIds ?? []);
+        for (const job of prior.jobs) for (const lane of job.evidence?.candidates ?? [])
+          if (!preserved.has(lane.id)) invalidated.add(lane.id);
+        return { ...prior, ...next, invalidatedCandidateIds: [...invalidated], epochCheckpoint: recovery?.successor,
+          epochPredecessor: recovery && { screening: recovery.preceding, ledgerDigest: screeningLedgerDigest(prior), invalidatedCandidateIds: prior.invalidatedCandidateIds } };
+      });
+      return absent || !!rotated;
+    },
+    async recoverPrecedingScreeningEpoch(projectId: string, root: string, receipt: RetainedBatchScreening,
+      expected: ScreeningObservationJournal) {
+      // Main has matched the previous saved project and actual bytes. Only
+      // revert the epoch metadata, with the original paid ledger unchanged.
+      // A fresh receipt, later claim or concurrent edit to the journal wins.
+      return writeScreeningObservations(projectId, root, receipt.setId, async prior => {
+        const predecessor = prior?.epochPredecessor;
+        if (!prior || !predecessor || !isDeepStrictEqual(prior, expected) ||
+            !await store.isLatestScreening(projectId, root, receipt) ||
+            predecessor.screening.receiptId !== receipt.receiptId || predecessor.screening.generation !== receipt.generation ||
+            !prior.epochCheckpoint || prior.epochCheckpoint.receiptId !== receipt.receiptId ||
+            prior.epochCheckpoint.generation !== receipt.generation || prior.epochCheckpoint.baseline !== prior.baseline ||
+            prior.epochCheckpoint.mediaDigest !== prior.mediaDigest || predecessor.ledgerDigest !== screeningLedgerDigest(prior) ||
+            prior.jobs.some(job => !job.evidence && !screeningObservationUnstarted(job)) ||
+            !predecessor.screening.mediaDigest) return;
+        // Swap both exact checkpoints in one write. A second interruption
+        // after this CAS cannot destroy the other valid saved-source epoch.
+        return { ...prior, baseline: predecessor.screening.baseline, mediaDigest: predecessor.screening.mediaDigest,
+          epochCheckpoint: predecessor.screening, invalidatedCandidateIds: predecessor.invalidatedCandidateIds,
+          epochPredecessor: { screening: prior.epochCheckpoint, ledgerDigest: predecessor.ledgerDigest,
+            invalidatedCandidateIds: prior.invalidatedCandidateIds } };
+      });
+    },
+    async latestScreeningForSet(projectId: string, root: string, setId: string) {
+      const named = await filename(projectId, root, setId);
+      const { records, discardedIds } = await screeningRecords(projectId, path.dirname(named));
+      return records.find((row): row is RetainedBatchScreening => !('status' in row) && row.setId === setId &&
+        !discardedIds.has(row.receiptId) && latestScreening(row, records));
+    },
+    async listScreenings(projectId: string, root: string, shotId: string) {
+      const named = await filename(projectId, root, projectId);
+      const directory = path.dirname(named);
+      const { records, liveIds, discardedIds } = await screeningRecords(projectId, directory);
+      const rows = new Map<string, RetainedBatchScreening>();
+      for (const receipt of records) {
+        if ('status' in receipt || discardedIds.has(receipt.receiptId) || !receipt.shotIds.includes(shotId)) continue;
+        const prior = rows.get(receipt.setId);
+        if (!prior || (receipt.generation ?? 0) > (prior.generation ?? 0)) rows.set(receipt.setId, receipt);
+      }
+      return Promise.all([...rows.values()].map(async receipt => {
+        const latest = latestScreening(receipt, records);
+        const { live: liveJournal, archived: archivedJournal } = await readObservationCopies(projectId, directory, receipt.setId);
+        const journal = liveJournal ?? archivedJournal;
+        const settled = !records.some(row => row.setId === receipt.setId && unresolvedScreening(row)) &&
+          (!journal || settledObservations(journal));
+        return {
+          receiptId: receipt.receiptId, setId: receipt.setId, goal: receipt.checkpoint?.goal ?? receipt.grid.labelPrefix,
+          generation: receipt.generation, ready: receipt.preparation.readyIds.length, pending: receipt.preparation.pendingIds.length,
+          status: !latest ? 'newer-or-unknown' : receipt.checkpoint ? 'checkpoint' : 'historical-only',
+          ...(latest && settled && (liveIds.has(receipt.receiptId) || liveJournal) && { archiveRequestDigest: receipt.requestDigest }),
+          compactable: !latest || !settled ? [] : records.flatMap(row => !('status' in row) && liveIds.has(row.receiptId) &&
+            !discardedIds.has(row.receiptId) && row.setId === receipt.setId && row.generation && receipt.generation &&
+            row.generation < receipt.generation ? [{ receiptId: row.receiptId, requestDigest: row.requestDigest }] : []),
+          discardable: !latest || !settled ? [] : records.flatMap(row => !('status' in row) &&
+            row.setId === receipt.setId && row.generation && receipt.generation && row.generation < receipt.generation &&
+            !journal?.jobs.some(job => job.receiptId === row.receiptId) ? [{ receiptId: row.receiptId, requestDigest: row.requestDigest }] : []),
+        };
+      }));
+    },
+    async readScreening(projectId: string, root: string, id: string) {
+      const named = await filename(projectId, root, id);
+      const directory = path.dirname(named);
+      const live = await readScreeningFile(projectId, directory, id);
+      const history = await readScreeningHistory(projectId, directory);
+      const archived = history.find(row => row.record.receiptId === id);
+      if (live && archived && !matchesScreeningArchive(live, archived.record)) throw Error('Screening history identity changed.');
+      if (archived && 'status' in archived.record || !live && !archived) {
+        throw Object.assign(Error('No screening receipt.'), { code: 'ENOENT' });
+      }
+      if (live) return live;
+      if (!archived || 'status' in archived.record) throw Error('Screening history unavailable.');
+      return archived.record;
+    },
+    async isDiscardedScreening(projectId: string, root: string, id: string) {
+      const named = await filename(projectId, root, id);
+      return (await readScreeningHistory(projectId, path.dirname(named))).some(row => row.record.receiptId === id && 'status' in row.record && row.record.status === 'discarded');
+    },
+    async isLatestScreening(projectId: string, root: string, receipt: RetainedBatchScreening) {
+      const named = await filename(projectId, root, receipt.receiptId);
+      const { records, discardedIds } = await screeningRecords(projectId, path.dirname(named));
+      return !discardedIds.has(receipt.receiptId) && latestScreening(receipt, records);
+    },
+    async discardScreening(projectId: string, root: string, id: string, requestDigest: string, archiveOnly = false) {
+      const named = await filename(projectId, root, id);
+      const directory = path.dirname(named);
+      return writes.runExclusive(directory, async () => {
+        const { records, liveIds, discardedIds } = await screeningRecords(projectId, directory);
+        const prior = records.find(row => row.receiptId === id);
+        if (!prior || 'status' in prior || prior.requestDigest !== requestDigest || discardedIds.has(id)) return false;
+        if (!prior.generation || records.some(row => row.setId === prior.setId && unresolvedScreening(row))) return false;
+        const { live: liveJournal, archived: archivedJournal, history: observationHistory } =
+          await readObservationCopies(projectId, directory, prior.setId);
+        const journal = liveJournal ?? archivedJournal;
+        if (journal && !settledObservations(journal)) return false;
+        const superseded = records.some(row => row.setId === prior.setId && !('status' in row) && row.generation &&
+          row.generation > prior.generation! && !discardedIds.has(row.receiptId));
+        // Only explicit exact archival can release a latest plan slot. Its
+        // full record remains visible and still owns the current high-water;
+        // plain discard may hide only a superseded, unreferenced history.
+        if (archiveOnly) {
+          const latest = latestScreening(prior, records);
+          if (!superseded && !latest) return false;
+          // Only explicit archival of this exact current settled plan can
+          // release its independent observation slot; a historical receipt
+          // alone cannot move the current budget owner.
+          const history = latest && liveJournal ? [...observationHistory.filter(row => row.setId !== prior.setId), liveJournal] : undefined;
+          const bytes = history && observationHistoryBytes(history);
+          if (history && !bytes) return false;
+          if (liveIds.has(id) && !await archiveScreenings(projectId, directory, [{ record: prior }])) return false;
+          if (bytes && history) {
+            await publishScreeningBytes(observationArchiveFile(directory), bytes);
+            // If interrupted after archival, exact duplicates are recovered
+            // by the same owner on retry without losing any paid evidence.
+            await removeObservationHistoryCopies(projectId, directory, history);
+          }
+          return true;
+        }
+        if (!superseded || journal?.jobs.some(job => job.receiptId === id)) return false;
+        return archiveScreenings(projectId, directory, [{ record: screeningTombstone(prior) }]);
+      });
+    },
+    async claimScreening(projectId: string, root: string, input: ScreeningClaim) {
+      const value = ScreeningClaimSchema.parse(input);
+      if (value.projectId !== projectId) throw Error('Wrong Project.');
+      const named = await filename(projectId, root, value.receiptId);
+      const directory = path.dirname(named), file = path.join(directory, 'screening-' + path.basename(named));
+      return writes.runExclusive(directory, async () => {
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        const scanned = await screeningRecords(projectId, directory);
+        let { records, liveIds } = scanned;
+        // Compacted (even explicitly dismissed) IDs never become new claims,
+        // and a new ID cannot bypass an unresolved claim on the same plan.
+        if (records.some(row => row.receiptId === value.receiptId ||
+            row.setId === value.setId && unresolvedScreening(row))) return false;
+        if (liveIds.size >= MAX_RETAINED_SEQUENCES || [...liveIds].some(id => scanned.archivedIds.has(id))) {
+          // Recover an interrupted archive-before-unlink operation first.
+          await removeScreeningHistoryCopies(projectId, directory);
+          ({ records, liveIds } = await screeningRecords(projectId, directory));
+        }
+        // A prior best-effort archive can have failed after the replacement
+        // receipt was durable. Retry that exact safe compaction before
+        // admission at the existing slot limit; never archive a live claim.
+        if (liveIds.size >= MAX_RETAINED_SEQUENCES) {
+          for (const candidate of records) {
+            if (!('status' in candidate) && latestScreening(candidate, records) &&
+                await compactEquivalentScreenings(projectId, root, directory, candidate)) {
+              ({ records, liveIds } = await screeningRecords(projectId, directory));
+              if (liveIds.size < MAX_RETAINED_SEQUENCES) break;
+            }
+          }
+          if (liveIds.size >= MAX_RETAINED_SEQUENCES) throw Error('Screening storage full.');
+        }
+        value.generation = records.reduce((generation, row) => row.setId === value.setId ?
+          Math.max(generation, row.generation ?? 0) : generation, 0) + 1;
+        const temp = file + '.' + randomUUID() + '.tmp';
+        const handle = await open(temp, 'wx', 0o600);
+        try {
+          try { await handle.writeFile(JSON.stringify(value)); await handle.sync(); }
+          finally { await handle.close(); }
+          try { await link(temp, file); }
+          catch (error) {
+            if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
+            return false;
+          }
+          return true;
+        } finally { await unlink(temp).catch(() => undefined); }
+      });
+    },
+    async retainScreening(projectId: string, root: string, input: RetainedBatchScreening) {
+      const value = RetainedBatchScreeningSchema.parse(input);
+      if (value.projectId !== projectId) throw Error('Wrong Project.');
+      const named = await filename(projectId, root, value.receiptId);
+      const directory = path.dirname(named), file = path.join(directory, 'screening-' + path.basename(named));
+      return writes.runExclusive(directory, async () => {
+        const prior = await store.readScreening(projectId, root, value.receiptId);
+        if (prior.generation !== undefined) value.generation = prior.generation;
+        if (!('status' in prior)) return isDeepStrictEqual(value, prior);
+        const payload = JSON.stringify(value);
+        if (Buffer.byteLength(payload) > MAX_SEQUENCE_BYTES) throw Error('Screening storage exceeded.');
+        if (!isDeepStrictEqual(prior, ScreeningClaimSchema.parse({
+          receiptId: value.receiptId, projectId, setId: value.setId, sourceRevision: value.sourceRevision,
+          baseline: value.baseline, requestDigest: value.requestDigest, ...(value.generation && { generation: value.generation }), status: 'outcome-unknown',
+        }))) return false;
+        const temp = file + '.' + randomUUID() + '.tmp';
+        const handle = await open(temp, 'wx', 0o600);
+        try {
+          try { await handle.writeFile(payload); await handle.sync(); }
+          finally { await handle.close(); }
+          await rename(temp, file);
+          // Publication is already durable. Compaction must never turn a
+          // successful claim into unknown, nor change the observation journal.
+          if (value.checkpoint && value.generation && value.measurement.newMeasurements === 0) {
+            try {
+              // Batch archival writes instead of fsyncing the compressed
+              // history once per zero-cost re-rank. The existing slot cap
+              // still governs every claim.
+              const liveCount = (await readdir(directory)).filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name)).length;
+              if (liveCount < Math.ceil(MAX_RETAINED_SEQUENCES / 3)) return true;
+              await compactEquivalentScreenings(projectId, root, directory, value);
+            } catch { /* Original settled receipts remain available on archival failure. */ }
+          }
+          return true;
+        } finally { await unlink(temp).catch(() => undefined); }
+      });
+    },
     async readSequence(projectId: string, root: string, id: string) {
       const handle = await open(await sequenceFile(projectId, root, id), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
       try {
@@ -209,7 +761,9 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         const sequence = await store.readSequence(projectId, root, id).catch(() => undefined);
         if (sequence) rows.push({ setId: id, receiptId: sequence.receiptId, baseline: sequence.baseline, goal: sequence.plan.goal,
           label: sequence.plan.variant.label, shotIds: sequence.plan.shotIds, completed: sequence.completed,
-          total: sequence.plan.variant.operations.length, failure: sequence.failure, reusablePrefix: sequence.mixedRetryRequiresNewPlan || sequence.mixedConflict ? 0 : sequence.mixedCheckpoint?.steps.length ?? (sequence.checkpoint ? sequence.completed : 0),
+          total: sequence.plan.variant.operations.length, ...(sequence.paused && { paused: true }), failure: sequence.failure, reusablePrefix: sequence.plan.steps || sequence.mixedRetryRequiresNewPlan || sequence.mixedConflict ? 0 : sequence.mixedCheckpoint?.steps.length ?? (sequence.checkpoint ? sequence.completed : 0),
+          ...(sequence.plan.steps && { reusableSteps: sequence.mixedRetryRequiresNewPlan || sequence.mixedConflict ? 0 : sequence.mixedCheckpoint?.steps.length ?? 0, steps: sequence.stepStates }),
+          continuable: !sequence.mixedRetryRequiresNewPlan && !sequence.mixedConflict && Boolean(sequence.checkpoint || sequence.mixedCheckpoint),
           ...(sequence.mixedRetryRequiresNewPlan && { requiresNewPlan: true }), ...(sequence.mixedConflict && { conflictStep: sequence.mixedConflict.step }) });
       }
       return { rows, unreadable: names.length - rows.length };
@@ -279,6 +833,47 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
       const wanted = new Set(ids);
       const current = project.assets.filter(asset => wanted.has(asset.id) && asset.kind === 'image');
       await store.assertLiveArtwork(projectId, root, current.map(asset => ({ id: asset.id, sha256: asset.sha256!, relativePath: asset.relativePath })));
+    },
+    /** Only the explicit native graph has independent failure semantics. Verify
+     * registered current media for its target layers once, with the existing
+     * aggregate budget. Do not treat unrelated graph branches as broken. */
+    async unavailableGraphImages(projectId: string, root: string, sequence: RetainedRehearsalSequence,
+      replacement?: RetainedRehearsalSequence['plan']['variant']['operations'][number]) {
+      const { project } = await projects.openReadOnly(root);
+      if (project.id !== projectId) throw new Error('Sequence Project changed.');
+      const wanted = new Set(sequence.mixedCheckpoint?.steps.flatMap(step => step.assets.map(asset => asset.id)));
+      const operations = [...sequence.plan.variant.operations];
+      if (replacement) operations[sequence.failure.step - 1] = replacement;
+      const targets = new Set<string>();
+      for (const operation of operations) {
+        if (!('shotId' in operation)) continue;
+        const ids = operation.name === 'layer.controller.create-and-bind' ? operation.actors.map(row=>row.layerId) :
+          'layerId' in operation ? [operation.layerId] : [];
+        const shot = project.shots.find(row => row.id === operation.shotId);
+        for (const layerId of ids) {
+          const key = operation.shotId + ':' + layerId;
+          if (targets.has(key)) continue;
+          targets.add(key);
+          if (!shot?.layers.some(layer => layer.id === layerId)) continue;
+          const media = collectExportPreparationMedia({ ...project, shots: [shot] }, layerId, undefined, []);
+          // The graph's native proof cannot admit a larger scope.
+          if (media.length <= 16) for (const { asset } of media) wanted.add(asset.id);
+        }
+      }
+      const unavailable: string[] = [];
+      let remaining = mediaBudget;
+      for (const asset of project.assets.filter(row => wanted.has(row.id))) {
+        try {
+          if (asset.kind !== 'image' || !asset.sha256) throw new Error('Unverified image.');
+          const size = await reader.getByteLength(root, asset);
+          if (size > remaining) throw new Error('Image budget exceeded.');
+          remaining -= size;
+          const { bytes } = await reader.read(root, project, asset);
+          remaining -= Math.max(0, bytes.byteLength - size);
+          if (remaining < 0) throw new Error('Image budget exceeded.');
+        } catch { unavailable.push(asset.id); }
+      }
+      return unavailable;
     },
     async unavailableLiveAudio(projectId: string, root: string, requested: readonly { id: string; sha256: string }[]) {
       if (!requested.length) return [];

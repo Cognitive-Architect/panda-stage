@@ -129,6 +129,13 @@ function ProductionSummary({ report }: { report: ProductionCheck }) {
       </details>}
     </div>}
     {reuse?.status === 'unavailable' && <div>本次无法预估复用量</div>}
+    {reuse?.editorialPlan?.status === 'planned' && <details>
+      <summary>序列分段候选 · {reuse.editorialPlan.rows.length} 段（尚未验证编码复用）</summary>
+      <ul>{reuse.editorialPlan.rows.map(row => <li key={row.fromFrame}>
+        {exportFrameRange(row.fromFrame, row.endFrameExclusive)} · {row.outgoingOccurrenceId ? '转场双侧' : '单出镜'}
+        {' · '}{row.eligibility === 'metadata-candidate' ? '冻结候选，正式编码待核' : '不具备资格 · ' + row.reason}
+      </li>)}</ul>
+    </details>}
     {space.availableBytes !== undefined && <div>可用 {readableBytes(space.availableBytes)}
       {space.estimatedBytes !== undefined && ' · 成片约 ' + readableBytes(space.estimatedBytes)}</div>}
   </div>;

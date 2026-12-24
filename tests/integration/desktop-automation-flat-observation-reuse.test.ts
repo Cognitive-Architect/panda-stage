@@ -19,6 +19,8 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
+import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
+import { resolveLayerVisualParts } from '../../src/domain/selectors/visualParts';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
 function tinyPng(red: number, green: number) {
@@ -26,7 +28,7 @@ function tinyPng(red: number, green: number) {
   return encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array([...pixel, ...pixel, ...pixel, ...pixel]) });
 }
 
-it('reuses only exact flat Shot or edited-motion frames and rejects a changed renderer or image', async () => {
+it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %s Shot or edited-motion frames and rejects a changed renderer or image', async mode => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-plain-revision-'));
   const assetFile = path.join(root, 'assets/prop.png');
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -35,6 +37,10 @@ it('reuses only exact flat Shot or edited-motion frames and rejects a changed re
   let loaded: ExportLoadFormalRequest;
   let visualEpoch = 'fixture-packaged-route-a';
   let renders = 0;
+  let activeLayerId: string = IDS.layerAsset;
+  const wrist = randomUUID();
+  const sourcePng = mode === 'adaptive' ? encodeRgbaPng({ width: 640, height: 640,
+    data: Uint8Array.from({ length: 640 * 640 * 4 }, (_, i) => [20, 0, 0, 255][i % 4]!) }) : tinyPng(20, 0);
   const pendingJobs = new Set<string>();
   const renderer: FrameRenderer = {
     loadProbe: async () => { throw new Error('Only formal frames satisfy this fixture.'); },
@@ -42,7 +48,13 @@ it('reuses only exact flat Shot or edited-motion frames and rejects a changed re
     renderFrame: async request => {
       renders++;
       const draft = ProjectSchema.parse(loaded.project);
-      const x = evaluateExportShotAtTime(draft, draft.shots[0]!, request.shotLocalTimeMs!).layers[0]!.x;
+      const evaluated = evaluateExportShotAtTime(draft, draft.shots[0]!, request.shotLocalTimeMs!);
+      const layer = evaluated.layers.find(layer => layer.id === activeLayerId)!;
+      // Fixture pixels are deliberately derived from the actual native Part
+      // projection, not the reuse key. The renderer adapter is not Chromium.
+      const visual = mode === 'adaptive' ? resolveLayerVisualParts(draft, draft.shots[0]!, layer, evaluated.timeMs) : undefined;
+      const matrix = visual?.parts.at(-1)?.imageTransform;
+      const x = Math.round(layer.x + (matrix ? matrix.b * 79 + matrix.tx * 0.07 : 0));
       const red = decodeRgbaPng(Buffer.from(loaded.media[0]!.bytes)).data[0]!;
       return { ...request, width: 2, height: 2, pngBytes: new Uint8Array(tinyPng(red, x % 255)) };
     },
@@ -56,14 +68,28 @@ it('reuses only exact flat Shot or edited-motion frames and rejects a changed re
   }, root, undefined, undefined, undefined, undefined, () => visualEpoch);
   try {
     await mkdir(path.dirname(assetFile), { recursive: true });
-    await writeFile(assetFile, tinyPng(20, 0));
-    const base = buildProject();
+    await writeFile(assetFile, sourcePng);
+    let base = buildProject();
+    if (mode === 'adaptive') {
+      const f = buildBoneFixture(2);
+      activeLayerId = f.layerId;
+      base = withBones(f.project, f.characterId, [{ id: wrist, name: 'wrist', parentBoneId: null,
+        partId: f.partIds[1]!, restLocal: { x: 120, y: 0, rotationDeg: 0 } }]);
+    }
     const target = { ...base.shots[0]!, durationMs: 3000, backgroundLayerId: null, timelineEvents: [],
-      dialogues: [], audioClips: [], layers: [{ ...base.shots[0]!.layers.find(row => row.id === IDS.layerAsset)! }] };
+      dialogues: [], audioClips: [], layers: [{ ...base.shots[0]!.layers.find(row => row.id === activeLayerId)! }] };
+    if (mode === 'parent-control') {
+      const controlId = randomUUID();
+      const layer = target.layers[0]!;
+      target.layers = [{ ...layer, parentLayerId: controlId }, {
+        id: controlId, name: 'Parent control', source: { kind: 'control' }, anchor: 'center', locked: false,
+        x: 0, y: 0, scaleX: 1, scaleY: 1, rotationDeg: 0, opacity: 1, visible: true, flipX: false, zIndex: 2,
+      }];
+    }
     const otherId = randomUUID();
-    const project = ProjectSchema.parse({ ...base, animations: [], characters: [], voiceProfiles: [], assets: [{
-      ...base.assets[0], relativePath: 'assets/prop.png', width: 2, height: 2,
-      sha256: createHash('sha256').update(tinyPng(20, 0)).digest('hex'),
+    const project = ProjectSchema.parse({ ...base, animations: [], characters: mode === 'adaptive' ? base.characters : [], voiceProfiles: mode === 'adaptive' ? base.voiceProfiles : [], assets: [...(mode === 'adaptive' ? base.assets.filter(asset => asset.id !== IDS.assetChar) : []), {
+      ...base.assets.find(asset => asset.id === (mode === 'adaptive' ? IDS.assetChar : IDS.assetBg))!, relativePath: 'assets/prop.png', width: mode === 'adaptive' ? 640 : 2, height: mode === 'adaptive' ? 640 : 2,
+      sha256: createHash('sha256').update(sourcePng).digest('hex'),
     }], shots: [target, { ...target, id: otherId, layers: [], name: '后镜' }] });
     editorProjectStore.open(root, project);
     const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
@@ -80,13 +106,15 @@ it('reuses only exact flat Shot or edited-motion frames and rejects a changed re
       getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
     const descriptor = path.join(root, (await readdir(root)).find(name => name.startsWith('desktop-automation-'))!);
     const run = await desktopAutomationSocket(descriptor);
+    const motionAt = (timeMs: number, value: number) => mode === 'adaptive'
+      ? { name: 'character.bone.keyframe', shotId: target.id, layerId: activeLayerId, boneId: wrist,
+          edit: { kind: 'upsert', timeMs, values: { 'transform.rotationDeg': value } } }
+      : { name: 'layer.keyframe', shotId: target.id, layerId: activeLayerId,
+          edit: { kind: 'upsert', timeMs, values: { 'transform.offsetX': value } } };
     async function plan() {
       const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
       const arranged = (await run('rehearsal', { session, action: { kind: 'start', expectedRevision: revision,
-        shotIds: [target.id], goal: '普通图片四版', variants: [15, 30, 45].map(x => ({ label: 'X' + x, operations: [{
-          name: 'layer.keyframe', shotId: target.id, layerId: IDS.layerAsset,
-          edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': x } },
-        }] })),
+        shotIds: [target.id], goal: '普通图片四版', variants: [15, 30, 45].map(x => ({ label: 'X' + x, operations: [motionAt(500, x)] })),
       } })).data;
       const jobId = randomUUID();
       pendingJobs.add(jobId);
@@ -104,20 +132,19 @@ it('reuses only exact flat Shot or edited-motion frames and rejects a changed re
     const motionWindow = { ...source.action.continuous, endFrame: 23 };
     pendingJobs.add(heldId);
     await run('rehearsal', { ...source, action: { ...source.action, jobId: heldId,
-      candidateIds: [originalCandidate], continuous: { ...motionWindow, flatMotionReuse: { candidateId: originalCandidate } } } });
+      candidateIds: mode === 'adaptive' ? source.action.candidateIds : [originalCandidate], continuous: { ...motionWindow, flatMotionReuse: { candidateId: originalCandidate } } } });
     const held = await completed(heldId);
-    expect(held).toMatchObject({ status: 'completed', candidates: [{ completedFrames: 24, verifiedMotionFrames: 24 }] });
+    expect(held, JSON.stringify(held.candidates)).toMatchObject({ status: 'completed' });
+    const heldIndex = mode === 'adaptive' ? 1 : 0;
+    expect(held.candidates[heldIndex]).toMatchObject({ completedFrames: 24, verifiedMotionFrames: 24 });
     const derived = (await run('rehearsal', { ...source, action: {
       kind: 'derive', setId: source.action.setId, candidateId: originalCandidate,
-      variant: { label: '仅编辑后部运动', operations: [{
-        name: 'layer.keyframe', shotId: target.id, layerId: IDS.layerAsset,
-        edit: { kind: 'upsert', timeMs: 750, values: { 'transform.offsetX': 81 } },
-      }] },
+      variant: { label: '仅编辑后部运动', operations: [motionAt(750, 81)] },
     } })).data.candidate.id;
     const motionId = randomUUID();
     pendingJobs.add(motionId);
     const beforeMotion = renders;
-    const motionAction = { ...source.action, jobId: motionId, candidateIds: [derived],
+    const motionAction = { ...source.action, jobId: motionId, candidateIds: mode === 'adaptive' ? [derived, ...source.action.candidateIds.filter((id: string) => id !== originalCandidate)] : [derived],
       continuous: { ...motionWindow, reuseOf: heldId, flatMotionReuse: { candidateId: derived,
         sourceCandidateId: originalCandidate } } };
     await run('rehearsal', { ...source, action: motionAction });
@@ -126,8 +153,9 @@ it('reuses only exact flat Shot or edited-motion frames and rejects a changed re
     const motionFrames: { path: string }[] = motion.candidates[0].frames;
     const borrowed: number = motion.candidates[0].reusedFrames;
     expect(borrowed).toBe(13);
-    expect(motionFrames.filter((frame, i) => frame.path === held.candidates[0].frames[i].path)).toHaveLength(borrowed);
+    expect(motionFrames.filter((frame, i) => frame.path === held.candidates[heldIndex].frames[i].path)).toHaveLength(borrowed);
     expect(renders - beforeMotion).toBe(24 - borrowed);
+    if (mode === 'adaptive') expect(motion.candidates.slice(1)).toEqual(Array(3).fill(expect.objectContaining({ reusedFrames: 24 })));
 
     // Reference the ordinary production capture of all 24 frames without reuse.
     const freshMotionId = randomUUID();
@@ -135,12 +163,21 @@ it('reuses only exact flat Shot or edited-motion frames and rejects a changed re
     const beforeFresh = renders;
     await run('rehearsal', { ...source, action: { ...motionAction, jobId: freshMotionId, continuous: motionWindow } });
     const freshMotion = await completed(freshMotionId);
-    expect(renders - beforeFresh).toBe(24);
+    expect(renders - beforeFresh).toBe(mode === 'adaptive' ? 96 : 24);
     for (const [index, frame] of motionFrames.entries()) {
       expect(await readFile(frame.path)).toEqual(await readFile(freshMotion.candidates[0].frames[index].path));
     }
 
-    const lostIndex = motionFrames.findIndex((frame, i) => frame.path === held.candidates[0].frames[i].path);
+    if (mode === 'adaptive') {
+      // All four native candidate results match the independent cold route.
+      for (const [i, row] of motion.candidates.entries()) {
+        for (const [f, frame] of row.frames.entries()) {
+          expect(await readFile(frame.path)).toEqual(await readFile(freshMotion.candidates[i].frames[f].path));
+        }
+      }
+      return;
+    }
+    const lostIndex = motionFrames.findIndex((frame, i) => frame.path === held.candidates[heldIndex].frames[i].path);
     expect(lostIndex).toBeGreaterThanOrEqual(0);
     await unlink(motionFrames[lostIndex]!.path);
     const priorAfterLoss = await completed(motionId);

@@ -203,14 +203,33 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     const candidateIds = started.candidates.map((candidate: { id: string }) => candidate.id);
     const action = { kind: 'observe', setId: started.setId, shotId: IDS.shot, candidateIds, expectedRevision: revision,
       jobId, samples: { kind: 'sequence', startFrame: 0, count: 12 }, output: { width: 2, height: 2, transparent: true } };
-    const accepted = (await run('rehearsal', { session, action })).data;
+    const candidateVersions = started.candidates.map(({ id, version }: { id: string; version: number }) => ({ id, version }));
+    const pinned = { ...action, candidateVersions };
+    await expect(run('rehearsal', { session, action: { ...pinned, candidateVersions: candidateVersions.map((row: { id: string; version: number }, index: number) =>
+      index === 0 ? { ...row, version: row.version + 1 } : row) } })).rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
+    expect(loads).toHaveLength(0);
+    const accepted = (await run('rehearsal', { session, action: pinned })).data;
     expect(accepted).toMatchObject({ jobId, status: 'running', kind: 'rehearsal-observation' });
     expect(accepted.candidates.map((candidate: { id: string }) => candidate.id)).toEqual(candidateIds);
     expect(accepted).not.toHaveProperty('variants');
     await observation.whenSettled(jobId);
     const completed = (await run('job.status', { jobId })).data;
-    expect(completed).toMatchObject({ status: 'completed', completedCandidates: 5, reusedFrozenImageReads: 4 });
+    expect(completed).toMatchObject({ status: 'completed', jobId, setId: started.setId, shotId: IDS.shot, revision, completedCandidates: 5, reusedFrozenImageReads: 4,
+      candidates: candidateVersions.map((row: { id: string; version: number }) => ({ ...row, retainedFrameCount: 12 })) });
     expect(loads).toHaveLength(5);
+    const drawsBeforeReceipt = renderedTimes.length;
+    const batchStatus = { name: 'job.status' as const, jobId };
+    const batchBrief = observation.inspect({ ...batchStatus, receiptMode: 'brief' });
+    expect(batchBrief).toMatchObject({ ok: true, data: {
+      receiptMode: 'brief', jobId, status: 'completed', completedCandidates: 5,
+      candidates: candidateVersions.map((row: { id: string; version: number }) => ({ ...row, status: 'completed', retainedFrameCount: 12,
+        frames: Array.from({ length: 12 }, (_, i) => ({ shotTimeMs: frameTimeMs(i, project.fps), available: true })) })),
+      nextAction: { ...batchStatus, receiptMode: 'standard' },
+    } });
+    expect(await observation.inspectAuthorized({ ...batchStatus, receiptMode: 'brief' })).toEqual(batchBrief);
+    expect(JSON.stringify(batchBrief)).not.toContain('"path"');
+    expect((await run('job.status', { jobId, receiptMode: 'standard' })).data).toEqual(completed);
+    expect(renderedTimes).toHaveLength(drawsBeforeReceipt);
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     const reds: number[] = [];
@@ -227,6 +246,14 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     await observation.whenSettled(retryId);
     expect((await run('job.status', { jobId: retryId })).data).toMatchObject({ status: 'failed', completedCandidates: 0, reusedFrozenImageReads: 0,
       candidates: [{ anomalies: [{ code: 'missing-asset' }] }] });
+    const failedDiagnostic = (await run('job.status', { jobId: retryId, receiptMode: 'diagnostic' })).data;
+    expect(failedDiagnostic).toMatchObject({ receiptMode: 'diagnostic', jobId: retryId, status: 'failed', completedCandidates: 0,
+      evidenceChecks: { failureDetails: 'recorded-in-standard', ownerQuality: 'not-certified' },
+      candidates: [{ anomalies: [{ code: 'missing-asset', severity: 'warning' }] }] });
+    expect(failedDiagnostic.candidates[0]).not.toHaveProperty('issues');
+    expect(failedDiagnostic.candidates[0].anomalies[0]).not.toHaveProperty('message');
+    expect(failedDiagnostic.candidates[0].anomalies[0]).not.toHaveProperty('location');
+    expect(failedDiagnostic.candidates[0]).not.toHaveProperty('error');
     expect(loads).toHaveLength(5);
     await writeFile(assetFile, png);
     const beats = { ...action, jobId: randomUUID(), samples: undefined, includeContactSheet: true, includeTrajectory: true,
@@ -245,6 +272,21 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       pairs: [], unmatchedFirst: [{ beatLabel: '落地' }], unmatchedCandidate: [{ beatLabel: '起跳' }],
     });
     expect(sheet.candidates[4].status).toBe('failed');
+    const mixedCaptureCount = renderedTimes.length;
+    const mixedStatus = { name: 'job.status' as const, jobId: beats.jobId };
+    const mixedDiagnostic = (await run('job.status', { jobId: beats.jobId, receiptMode: 'diagnostic' })).data;
+    expect(mixedDiagnostic).toMatchObject({ jobId: beats.jobId, status: 'partial', completedCandidates: 4,
+      candidates: [...candidateIds.slice(0, 4).map((id: string) => ({ id, status: 'completed',
+        totalFrames: 1, frames: [{ available: true }] })), { id: candidateIds[4], status: 'failed' }],
+      evidenceSummary: { candidateCount: 5, requestedFrames: null, knownRequestedFrames: 4, unknownRequestedCandidates: 1,
+        frameReceipts: 4, readableFrames: 4, unreadableFrameReceipts: 0, knownUnverifiedFrames: 0 },
+      evidenceChecks: { picture: 'partially-readable' },
+    });
+    const mixedBrief = (await run('job.status', { jobId: beats.jobId, receiptMode: 'brief' })).data;
+    expect(mixedBrief.candidates).toEqual(mixedDiagnostic.candidates);
+    expect((await run('job.status', { jobId: beats.jobId, receiptMode: 'standard' })).data).toEqual(sheet);
+    expect(observation.inspect({ ...mixedStatus, receiptMode: 'diagnostic' })).toEqual({ ok: true, data: mixedDiagnostic });
+    expect(renderedTimes).toHaveLength(mixedCaptureCount);
     expect(await readFile(sheet.contactSheetPath, 'utf8')).toContain('落地');
     expect(JSON.parse(await readFile(sheet.manifestPath, 'utf8')).candidates[2].id).toBe(candidateIds[2]);
     const count = loads.length;
@@ -341,6 +383,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       pictureReview: 'not-inspected', soundReview: testAudio ? 'available-not-listened' : 'not-captured',
       findings: expect.arrayContaining([expect.objectContaining({
         code: 'off-canvas', evidence: 'geometry', frame: 32, layerIds: [IDS.layerChar], firstCertainInRange: true,
+        observedRuns: expect.arrayContaining([expect.objectContaining({ startFrame: 32, timeMs: frameTimeMs(32) })]),
       })]) });
     expect(first.authoredNotes).toEqual([]);
     expect(continuous.candidates[1].audit.authoredNotes).toMatchObject([{
@@ -445,7 +488,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       const partial = (await run('job.status', { jobId: partialId })).data;
       expect(partial).toMatchObject({ status: 'partial', completedCandidates: 4, playbackAvailable: true });
       expect(partial.candidates[0]).toMatchObject({ completedFrames: 18, missing: [{ startFrame: 23, endFrame: 23 }] });
-      expect(partial.candidates[0].audit).toMatchObject({ geometryIncomplete: true,
+      expect(partial.candidates[0].audit).toMatchObject({ geometryIncomplete: true, geometryUnchecked: [{ startFrame: 23, endFrame: 23 }],
         missingFrames: [{ startFrame: 23, endFrame: 23 }], findings: expect.arrayContaining([
           expect.objectContaining({ code: 'off-canvas', frame: 32, firstCertainInRange: false }),
         ]) });
@@ -620,6 +663,13 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
           const first = path.resolve(path.dirname(file), decodeURIComponent(audioSources[0]![1]!));
           firstPrefixAudioDuration = (await sound.probeAudioFile(first)).durationSeconds;
           await unlink(path.resolve(path.dirname(file), decodeURIComponent(audioSources.at(-1)![1]!)));
+          // Compact receipt queries must not materialize a new HTML fallback.
+          // Only the explicit open or original standard path may do so.
+          const directoryBefore = await readdir(path.dirname(file));
+          const compactPrefix = observation.inspect({ name: 'job.status', jobId: prioritized.jobId, receiptMode: 'diagnostic' });
+          expect(compactPrefix).toMatchObject({ ok: true, data: { receiptMode: 'diagnostic', status: 'running',
+            prefixAudioUnavailable: true, prefixPlaybackFrames: Array.from({ length: 12 }, (_, i) => 20 + i) } });
+          expect(await readdir(path.dirname(file))).toEqual(directoryBefore);
           openedPartialPrefix = observation.controls(prioritized.jobId, root, session, revision, 'open');
           if (!openedPartialPrefix.ok) throw new Error('Expected a partial player.');
           await unlink(openedPartialPrefix.data.playbackPath as string);
@@ -731,8 +781,10 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(priorityResult.candidates.every((row: { completedFrames: number }) => row.completedFrames === 15)).toBe(true);
     const stills = await observation.readPriorityFrame(prioritized.jobId, root, session, revision, 27);
     if (!stills.ok) throw new Error(stills.message);
-    const pngs = stills.data.rows as { id: string; pngBase64: string }[];
+    const pngs = stills.data.rows as { id: string; version: number; width: number; height: number; pngBase64: string }[];
     expect(pngs.map(row => row.id)).toEqual(prioritized.candidateIds);
+    expect(pngs.every(row => row.version > 0 && row.width === 2 && row.height === 2)).toBe(true);
+    expect(readiness.clientPresentation).toBe('not-observed-by-main');
     for (const row of pngs) expect(decodeRgbaPng(Buffer.from(row.pngBase64, 'base64')))
       .toMatchObject({ width: 2, height: 2 });
     expect(stills.data).not.toHaveProperty('playbackPath');
@@ -755,6 +807,19 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     await expect(run('rehearsal.frame.summary', { ...summaryRequest, focusFrames: [40] })).rejects.toThrow(/连续观察范围/);
     expect(JSON.stringify(digest)).not.toContain('.png');
     expect(digest).not.toHaveProperty('auditEvidence');
+    const receiptMode = (mode: 'brief' | 'standard' | 'detailed' | 'diagnostic') =>
+      run('rehearsal.frame.summary', { ...summaryRequest, focusFrames: [33], receiptMode: mode }).then(reply => reply.data);
+    expect(await receiptMode('standard')).toEqual(digest);
+    const briefDigest = await receiptMode('brief');
+    expect(briefDigest).toMatchObject({ receiptMode: 'brief', status: digest.status, jobId: prioritized.jobId,
+      candidates: digest.candidates, imageReferences: 8, renderedFrames: 0,
+      groups: expect.arrayContaining([expect.objectContaining({ references: expect.arrayContaining([expect.objectContaining({ read: digest.groups[0].references[0].read })]) })]) });
+    expect(briefDigest.groups[0].references[0]).not.toHaveProperty('width');
+    expect(await receiptMode('detailed')).toMatchObject({ ...digest, receiptMode: 'detailed',
+      evidenceSummary: { candidateCount: 4, fullGroupCount: 2, selectedReferenceCount: 8 } });
+    expect(await receiptMode('diagnostic')).toMatchObject({ ...digest, receiptMode: 'diagnostic',
+      evidenceChecks: { audit: 'not-requested', renderedFrames: 0, fullReview: 'not-claimed' } });
+
     expect(renderedTimes).toHaveLength(beforeDigest);
 
     const frameRead = { session, expectedRevision: revision, shotId: IDS.shot, jobId: prioritized.jobId,
@@ -1190,11 +1255,42 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
     expect(busy.aborted).toBe(false);
     unblock();
     await observation.whenSettled(secondId);
-    expect((await run('job.status', { jobId: secondId })).data).toMatchObject({
-      jobId: secondId, status: 'completed', completedCandidates: 2, priorityFramesReady: true,
+    const standard = (await run('job.status', { jobId: secondId })).data;
+    expect(standard).toMatchObject({ jobId: secondId, status: 'completed', completedCandidates: 2, priorityFramesReady: true });
+    const captureCount = captures.length;
+    const status = { name: 'job.status' as const, jobId: secondId };
+    expect((await run('job.status', { jobId: secondId, receiptMode: 'standard' })).data).toEqual(standard);
+    const diagnostic = (await run('job.status', { jobId: secondId, receiptMode: 'diagnostic' })).data;
+    expect(diagnostic).toMatchObject({ jobId: secondId, status: 'completed', mode: 'continuous', receiptMode: 'diagnostic',
+      completedCandidates: 2, priorityFramesReady: true, playbackAvailable: true,
+      candidates: candidateIds.map((id: string) => ({ id, status: 'completed', completedFrames: 2, totalFrames: 2, missing: [],
+        frames: [10, 11].map(frameIndex => ({ frameIndex, shotTimeMs: frameTimeMs(frameIndex, project.fps),
+          width: 2, height: 2, available: true })) })),
+      evidenceSummary: { candidateCount: 2, frameReceipts: 4, readableFrames: 4 },
+      evidenceChecks: { picture: 'verified-readable', ownerQuality: 'not-certified' },
+      nextAction: { ...status, receiptMode: 'standard' },
     });
+    expect(observation.inspect({ ...status, receiptMode: 'diagnostic' })).toEqual({ ok: true, data: diagnostic });
+    const brief = (await run('job.status', { jobId: secondId, receiptMode: 'brief' })).data;
+    const { evidenceSummary: _summary, evidenceChecks: _checks, ...compact } = diagnostic;
+    void _summary; void _checks;
+    expect(brief).toEqual({ ...compact, receiptMode: 'brief' });
+    expect(brief).not.toHaveProperty('evidenceChecks');
+    for (const view of [brief, diagnostic]) {
+      expect(view).not.toHaveProperty('playbackPath');
+      expect(view.candidates[0].frames[0]).not.toHaveProperty('path');
+      expect(JSON.stringify(view)).not.toContain('panda-observe-');
+    }
+    const detailed = (await run('job.status', { jobId: secondId, receiptMode: 'detailed' })).data;
+    expect(detailed).toMatchObject({ ...standard, receiptMode: 'detailed', evidenceSummary: diagnostic.evidenceSummary,
+      nextAction: { ...status, receiptMode: 'standard' } });
+    expect(captures).toHaveLength(captureCount);
     expect(captures).toEqual([10, 10, 11, 11].map(frame => frameTimeMs(frame, project.fps)));
     expect((await run('job.status', { jobId: firstId })).data).toMatchObject({ jobId: firstId, status: 'cancelled', candidates: [] });
+    expect((await run('job.status', { jobId: firstId, receiptMode: 'diagnostic' })).data).toMatchObject({
+      jobId: firstId, status: 'cancelled', candidates: [], evidenceSummary: { candidateCount: 0, readableFrames: null },
+      evidenceChecks: { picture: 'not-reported' },
+    });
     const read = { session, expectedRevision: revision, shotId: IDS.shot, jobId: secondId, candidateId: candidateIds[0], frameIndex: 10 };
     expect((await run('rehearsal.frame.read', read)).data).toMatchObject({ jobId: secondId, chunkBase64: Buffer.from(png).toString('base64') });
     await expect(run('rehearsal.frame.read', { ...read, jobId: firstId })).rejects.toThrow(/不包含/);
@@ -1262,6 +1358,30 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
     unblock();
     await done;
     expect(captures.slice(4)).toEqual([1, 5, 6, 7, 4, 8, 3].map(frame => frameTimeMs(frame, project.fps)));
+    // Both existing review services are returned through the same native
+    // observation receipt and bounded Agent summary, with no new command.
+    const review = { ...action, jobId: randomUUID(), continuous: { startFrame: 10, endFrame: 11, audit: {
+      eyeOcclusion: { occluderLayerId: IDS.layerAsset, subjectLayerId: IDS.layerBg,
+        eyeRegion: { x: 499, y: 609, width: 2, height: 2 }, ignoredFrames: [10] },
+      gripSlip: { referenceId: started.setId, handPoint: { layerId: IDS.layerBg, partId: IDS.layerBg + ':whole-image', x: 0.5, y: 0.5 },
+        propPoint: { layerId: IDS.layerAsset, partId: IDS.layerAsset + ':whole-image', x: 0.5, y: 0.5 },
+        gripStartFrame: 10, releaseFrame: 11, intentionalOffsetFrames: [10] },
+    } } };
+    await run('rehearsal', { session, action: review });
+    await observation.whenSettled(review.jobId);
+    const reviewed = (await run('job.status', { jobId: review.jobId })).data;
+    expect(reviewed.candidates[0].audit.performanceReview.eye).toMatchObject({
+      evidence: 'geometric-suspicion', firstFrame: 10, lastFrame: 11, checkedRanges: [{ firstFrame: 10, lastFrame: 11 }], unverifiedRanges: [],
+    });
+    expect(reviewed.candidates[1].audit.performanceReview.grip).toMatchObject({
+      evidence: 'stage-world-grip-offset', status: 'slip-detected', peak: { frame: 10, addedSlipPx: 20 },
+      verifiableRanges: [{ firstFrame: 10, lastFrame: 10 }], input: { intentionalOffsetFrames: [10], releaseFrame: 11 },
+    });
+    const summarized = (await run('rehearsal.frame.summary', { session, expectedRevision: revision, shotId: IDS.shot,
+      jobId: review.jobId, budget: { level: 'custom', maxImages: 1 } })).data;
+    expect(summarized.auditEvidence.candidates[1].performanceReview).toEqual(reviewed.candidates[1].audit.performanceReview);
+    await expect(run('rehearsal', { session, action: { ...review, jobId: randomUUID(),
+      continuous: { ...review.continuous, endFrame: 9 } } })).rejects.toThrow();
     expect(editorProjectStore.getSnapshot()).toBe(before);
   } finally {
     observation.cancelActiveCapture();

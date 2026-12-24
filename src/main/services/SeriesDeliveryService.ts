@@ -116,7 +116,7 @@ function locateTemporaryDecision(project: Project, root: string, series: Deliver
 
 export class SeriesDeliveryService {
   constructor(private readonly projects: ProjectService, private readonly queue: Pick<ExportQueue, 'command' | 'submitMany' | 'retarget'> &
-    Partial<Pick<ExportQueue, 'inspectSeriesArtifact'>>,
+    Partial<Pick<ExportQueue, 'inspectSeriesArtifact' | 'provenance' | 'recoverRedelivery'>>,
     private readonly hasUnsavedChanges?: (projectRoot: string) => boolean) {}
 
   private async batchItems(batchId: string) {
@@ -210,6 +210,7 @@ export class SeriesDeliveryService {
     if (query.expectedSourceSignature && series.sourceSignature !== query.expectedSourceSignature)
       return unavailable('original-version-mismatch');
     if (row.series?.temporaryTake) return unavailable('temporary-sample');
+    if (series.redeliveryOf) return unavailable('target-revised');
     const retargeted = (value: typeof row) => value.retargets?.some(item => item.state === 'applying' || item.state === 'applied');
     if (retargeted(row)) return unavailable('target-revised');
     if (row.state !== 'completed') {
@@ -269,7 +270,7 @@ export class SeriesDeliveryService {
     }
   }
 
-  private async inspectHandback(jobId: string, window?: DeliveryAudioWindow): Promise<SeriesArtifactInspection> {
+  private async inspectHandback(jobId: string, window?: DeliveryAudioWindow, reviewRangeOffset?: number): Promise<SeriesArtifactInspection> {
     if (!this.queue.inspectSeriesArtifact) throw new Error('当前队列不能核对实际文件。');
     const receipt = () => this.queue.command({ kind: 'status', jobId }).then(QueueReceiptSchema.parse);
     const row = await receipt();
@@ -279,10 +280,17 @@ export class SeriesDeliveryService {
     if (artifact.jobId !== jobId || artifact.outputPath !== row.outputPath) {
       throw new Error('交付任务已变化，请重新核对这一份。');
     }
+    const trace = artifact.verification === 'verified' && artifact.media && this.queue.provenance
+      ? await this.queue.provenance({ kind: 'provenance', jobId, timeMs: 0, includeStoredReviewRanges: true,
+          reviewRangeOffset }).catch(() => undefined) : undefined;
+    const frozenCoverage: SeriesArtifactHandback['frozenCoverage'] = trace?.status === 'frozen' && trace.reviewRangeCoverage &&
+      trace.jobId === row.jobId && trace.projectId === row.projectId && trace.revision === row.revision && trace.capturedAt === row.capturedAt &&
+      trace.sequenceId === series.sequenceId
+      ? { status: 'frozen', capturedAt: row.capturedAt, revision: row.revision, attempts: row.attempts, coverage: trace.reviewRangeCoverage } : { status: 'unknown' };
     const fileMissing = artifact.verification === 'changed-or-unavailable' &&
       await lstat(row.outputPath).then(() => false, error => (error as NodeJS.ErrnoException).code === 'ENOENT');
     // Check the editable project after file inspection, which may take long enough for a save.
-    const checked = await this.checkEditableSource(row, series);
+    let checked = await this.checkEditableSource(row, series);
     let { savedProject } = checked;
     const after = await receipt();
     const same = (tag: typeof series | undefined) => tag?.batchId === series.batchId &&
@@ -294,6 +302,18 @@ export class SeriesDeliveryService {
       artifact.state !== row.state || after.state !== row.state || after.attempts !== row.attempts ||
       (window && artifact.attempts !== row.attempts) ||
       !same(artifact.series) || !same(after.series)) throw new Error('交付任务已变化，请重新核对这一份。');
+    if (frozenCoverage.status === 'frozen') {
+      checked = await this.checkEditableSource(row, series);
+      savedProject = checked.savedProject;
+      const rechecked = await this.queue.inspectSeriesArtifact(jobId);
+      if (rechecked.verification !== 'verified' || rechecked.jobId !== jobId || rechecked.outputPath !== artifact.outputPath ||
+          rechecked.state !== artifact.state || !same(rechecked.series))
+        throw new Error('范围核验期间成片已变化，请重新核对这一份。');
+      const current = await receipt();
+      if (current.projectId !== row.projectId || current.revision !== row.revision || current.capturedAt !== row.capturedAt ||
+          current.outputPath !== row.outputPath || current.attempts !== row.attempts || current.state !== row.state || !same(current.series))
+        throw new Error('范围核验期间交付回执已变化，请重新核对这一份。');
+    }
     if (window && artifact.verification === 'verified') {
       const rechecked = await this.queue.inspectSeriesArtifact(jobId);
       if (rechecked.verification !== 'verified' || rechecked.outputPath !== artifact.outputPath ||
@@ -342,13 +362,84 @@ export class SeriesDeliveryService {
       disposition: series.approval?.kind === 'master' ? 'local-master' : series.approval?.kind ?? 'unspecified',
       audioTrack: artifact.verification !== 'verified' ? 'unknown'
         : artifact.stemMedia || artifact.media?.audio ? 'recorded-present' : artifact.media ? 'recorded-absent' : 'unknown',
-      listening: 'unverified', unresolvedAnchors: 'not-certified', ...(temporaryDecision && { temporaryDecision }),
+      listening: 'unverified', unresolvedAnchors: 'not-certified', frozenCoverage, ...(temporaryDecision && { temporaryDecision }),
     };
     return { ...artifact, handback };
   }
 
+  private async redeliverMissing(action: Extract<SeriesDeliveryAction, { kind: 'redeliver-missing' }>, recover = false) {
+    const row = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: action.jobId }));
+    const original = row.series;
+    if (!original || row.state !== 'completed' || original.batchId !== action.batchId ||
+        original.sourceSignature !== action.expectedSourceSignature ||
+        (original.approval?.kind !== 'rough-cut' && original.approval?.kind !== 'master') ||
+        original.temporaryTake || original.audioStem || original.bake || original.redeliveryOf || !original.mediaFingerprint ||
+        row.jobId === action.newJobId || row.retargets?.some(change => change.state === 'applied'))
+      throw new Error('请选择已完成的原粗剪或已确认母版及其冻结版本。');
+    if (!['mp4', 'webm', 'gif'].includes(row.format) || !path.isAbsolute(action.outputPath) ||
+        path.extname(action.outputPath).toLowerCase() !== '.' + row.format)
+      throw new Error('请选择与原影片同格式的绝对新目标。');
+    const outputPath = path.join(await realpath(path.dirname(action.outputPath)), path.basename(action.outputPath));
+    const key = pathService.comparisonKey(outputPath);
+    const items = await this.batchItems(action.batchId);
+    const prior = items.find(item => item.jobId === action.newJobId);
+    if (prior) {
+      if (prior.series?.redeliveryOf === row.jobId && prior.series.sourceSignature === original.sourceSignature &&
+          prior.projectId === row.projectId && pathService.comparisonKey(prior.outputPath) === key) {
+        if (!recover) return prior;
+        if (prior.state !== 'attention' || prior.snapshotId || prior.hasStarted !== false ||
+            !prior.reason || prior.reason === 'SUBMIT_AGAIN')
+          throw new Error('只能恢复确认失败、尚未开始导出的补交；请核对原任务。');
+      } else throw new Error('该补交任务 ID 已被使用。');
+    }
+    if (recover && !prior) throw new Error('补交记录已不存在。');
+    if (items.some(item => item.jobId !== action.newJobId && (pathService.comparisonKey(item.outputPath) === key ||
+        item.series?.redeliveryOf === row.jobId)))
+      throw new Error('新目标或原交付已有补交记录，请先核对现有任务。');
+    const inspection = await this.inspectHandback(row.jobId);
+    const editorAllowed = (dirty: boolean | undefined) =>
+      dirty === false || (dirty === true && action.savedVersionOnly === true);
+    if (inspection.handback?.file !== 'missing' || inspection.handback.savedProject.status !== 'frozen-version')
+      throw new Error('仅可补交确实缺失且原保存版本仍一致的影片。原版本不在时，请另建并确认当前版本。');
+    if (!editorAllowed(inspection.handback.savedProject.editorHasUnsavedChanges))
+      throw new Error('工程还有未保存修改或状态未知；请明确选择仅按原已保存版本补交，不包含未保存修改。');
+    const root = await readSourceRoot(original.projectRoot);
+    const file = path.join(root, PROJECT_FILE_NAME);
+    const linked = async () => pathService.comparisonKey(root) === pathService.comparisonKey(original.projectRoot) &&
+      (await lstat(file)).isFile() && pathService.comparisonKey(await realpath(file)) === pathService.comparisonKey(file);
+    if (!await linked() || await readSourceSignature(file) !== original.sourceSignature)
+      throw new Error('原保存稿已变化。');
+    const { project } = await this.openDeliveryProject(root);
+    if (project.id !== row.projectId || project.updatedAt !== original.sourceUpdatedAt)
+      throw new Error('原工程版本不一致。');
+    const sequence = original.sequenceId ? project.editorialSequences?.find(item => item.id === original.sequenceId) : undefined;
+    if (original.sequenceId && !sequence || original.profileId && !sequence?.presentations?.some(item => item.id === original.profileId))
+      throw new Error('原剪法或包装规格已不可用。');
+    const absent = (target: string) => lstat(target).then(() => false, error => (error as NodeJS.ErrnoException).code === 'ENOENT');
+    // Recheck after all asynchronous reads; do not overwrite either original or new target.
+    const after = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: row.jobId }));
+    if (stableReceiptJson(after) !== stableReceiptJson(row) || !await absent(row.outputPath) || !await absent(outputPath) ||
+        !await linked() || await readSourceSignature(file) !== original.sourceSignature || !editorAllowed(this.hasUnsavedChanges?.(root)))
+      throw new Error('工程、原任务或目标已变化，请重新核对。');
+    const scope = sequence ? { kind: 'sequence' as const, sequenceId: sequence.id, profileId: original.profileId,
+      selectedRange: original.selectedRange } : { kind: 'project' as const };
+    const snapshot = { project: sequence ? project : { ...project, activeEditorialSequenceId: undefined },
+      dirty: false, openInstanceId: 1, revision: Number.parseInt(original.sourceSignature.slice(0, 12), 16) };
+    const submission = QueueSubmissionSchema.parse({ jobId: action.newJobId, outputPath,
+      series: { ...original, redeliveryOf: row.jobId, review: cutReview(snapshot.project, scope).review },
+      target: { format: row.format, output: original.output, scope } });
+    if (recover) {
+      if (!this.queue.recoverRedelivery) throw new Error('当前队列无法恢复失败的补交。');
+      return QueueReceiptSchema.parse(await this.queue.recoverRedelivery(root, snapshot, submission));
+    }
+    const submitted = await this.queue.submitMany(root, snapshot, [submission]);
+    const result = submitted.deliveries.find(item => item.jobId === action.newJobId);
+    if (!result?.ok) throw new Error('该集补交未入队：' + (result?.reason ?? '没有队列回执'));
+    return QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: action.newJobId }));
+  }
+
   async command(action: SeriesDeliveryAction) {
-    if (action.kind === 'inspect-artifact') return this.inspectHandback(action.jobId, action.audioWindow);
+    if (action.kind === 'inspect-artifact') return this.inspectHandback(action.jobId, action.audioWindow, action.reviewRangeOffset);
     if (action.kind === 'urgent-item') return QueueReceiptSchema.parse(await this.queue.command({
       kind: 'series-urgency', jobId: action.jobId, batchId: action.batchId, urgent: action.urgent,
     }));
@@ -357,6 +448,10 @@ export class SeriesDeliveryService {
       if (row.series?.batchId !== action.batchId) throw new Error('没有找到这个批次里的指定交付项。');
       if (action.kind === 'retry-item' && !['failed', 'attention'].includes(row.state))
         throw new Error('只允许重试失败或待处理的交付项。');
+      if (action.kind === 'retry-item' && row.series.redeliveryOf && !row.snapshotId)
+        return this.redeliverMissing({ kind: 'redeliver-missing', jobId: row.series.redeliveryOf,
+          batchId: action.batchId, newJobId: row.jobId, outputPath: row.outputPath,
+          expectedSourceSignature: row.series.sourceSignature, savedVersionOnly: action.savedVersionOnly }, true);
       return QueueReceiptSchema.parse(await this.queue.command({
         kind: action.kind === 'retry-item' ? 'retry' : 'cancel', jobId: row.jobId,
       }));
@@ -384,6 +479,7 @@ export class SeriesDeliveryService {
       if (!row?.ok) throw new Error(`单段烘焙未入队：${row?.reason ?? '没有收到队列回执。'}`);
       return { jobId: action.jobId, results: [row], originalOccurrenceId: action.occurrenceId };
     }
+    if (action.kind === 'redeliver-missing') return this.redeliverMissing(action);
     if (action.kind === 'retarget') {
       const request = action.request;
       const row = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: request.jobId }));
@@ -397,6 +493,7 @@ export class SeriesDeliveryService {
       }
       if (request.mode === 'frozen' || row.retargets?.some(log => log.operationId === request.operationId))
         return this.queue.retarget(request);
+      if (original.redeliveryOf) throw new Error('补交任务仅能沿用原冻结稿；更换来源请另行创建普通交付。');
       if (original.temporaryTake) throw new Error('临时试映仅能沿用原冻结稿；更换来源请重新建试映。');
       if (original.approval?.kind === 'master') throw new Error('已确认的母版只可重试原冻结稿；新保存版需另行确认母版。');
       if (!request.expectedSavedAt) throw new Error('重新准备需要明确选择已保存的源版本。');

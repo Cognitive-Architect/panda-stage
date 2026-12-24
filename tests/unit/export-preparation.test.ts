@@ -2438,6 +2438,42 @@ describe('ExportPreparationService', () => {
     fixture.service.disposeSync();
   });
 
+  it('pressure cleanup removes only expired owned candidates after excluding an active export', async () => {
+    const fixture = await harness();
+    const first = await fixture.service.prepare(requestFor(fixture, (await selectOutput(fixture, 'active-pressure.mp4')).selectionId));
+    expect(first.status).toBe('PREPARATION_READY');
+    if (first.status !== 'PREPARATION_READY') return;
+    const second = await fixture.service.prepare(requestFor(fixture, (await selectOutput(fixture, 'expired-pressure.mp4')).selectionId));
+    expect(second.status).toBe('PREPARATION_READY');
+    if (second.status !== 'PREPARATION_READY') return;
+    await fixture.service.acquireCandidateForExport(second.candidate.snapshotId);
+    const unrelated = path.join(fixture.root, 'cache', 'silent.track');
+    await mkdir(path.dirname(unrelated), { recursive: true });
+    await writeFile(unrelated, 'existing encoded cache');
+    const reclaim = () => fixture.service.reclaimExpiredPressureCandidates(fixture.projectRoot, fixture.project.id);
+    expect(await reclaim()).toBe(0);
+    fixture.setNow(new Date('2026-10-21T03:31:00.000Z'));
+    expect(await fixture.service.reclaimExpiredPressureCandidates(fixture.projectRoot, randomUUID())).toBe(0);
+    expect(await reclaim()).toBe(1);
+    expect(await readFile(unrelated, 'utf8')).toBe('existing encoded cache');
+    expect(await readDirectoryOrEmpty(fixture.fileStore.rootDirectory)).toEqual([second.candidate.snapshotId]);
+    await fixture.service.finalizeCandidateExport(second.candidate.snapshotId);
+    expect(await readDirectoryOrEmpty(fixture.fileStore.rootDirectory)).toEqual([]);
+    fixture.service.disposeSync();
+  });
+
+  it('stops scoped pressure expiry before the next owned candidate when admission changes', async () => {
+    const fixture = await harness();
+    const first = await fixture.service.prepare(requestFor(fixture, (await selectOutput(fixture, 'guard-one.mp4')).selectionId));
+    const second = await fixture.service.prepare(requestFor(fixture, (await selectOutput(fixture, 'guard-two.mp4')).selectionId));
+    if (first.status !== 'PREPARATION_READY' || second.status !== 'PREPARATION_READY') throw Error('Expected native candidates');
+    fixture.setNow(new Date('2026-10-21T03:31:00.000Z'));
+    let calls = 0;
+    expect(await fixture.service.reclaimExpiredPressureCandidates(fixture.projectRoot, fixture.project.id, () => ++calls <= 2)).toBe(1);
+    expect(await readDirectoryOrEmpty(fixture.fileStore.rootDirectory)).toEqual([second.candidate.snapshotId]);
+    fixture.service.disposeSync();
+  });
+
   it('keeps at most two retained snapshots by pruning the oldest retry candidate', async () => {
     const fixture = await harness();
     const firstSelection = await selectOutput(fixture, 'first-retained.mp4');

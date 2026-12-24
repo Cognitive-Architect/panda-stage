@@ -15,6 +15,7 @@ type Candidate = { id: string; version: number; label: string; changed: number }
 export function ComicBeatControls({ shot, characters = [], revision, blocked, dispatch, release }: {
   shot: Shot; characters?: Project['characters']; revision: number; blocked: boolean; dispatch: (task: (run: Run) => Promise<void>) => void; release: (setId: string) => Promise<void>;
 }) {
+  const [reeditId, setReeditId] = useState('');
   const [reactionId, setReaction] = useState('');
   const [effects, setEffects] = useState<string[]>([]);
   const [dialogueId, setDialogue] = useState('');
@@ -65,9 +66,28 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
   const faceReady = !!character?.expressions?.some(row => row.id === face);
   const freezeAvailable = character?.mouthPoseSet?.poses.some(row => row.id === character.mouthPoseSet?.restPoseId && row.target.kind === 'mouth');
   const performanceReady = !!visualLine && !!visual && !!actor && faceReady && visualReady && (mouth === 'keep' || freezeAvailable);
-  const ready = performanceMode ? performanceReady : !!pickedReaction && visualReady;
+  const ownedCues = shot.timelineEvents.flatMap(event =>
+    (event.type === 'expression' || event.type === 'visibility') && event.comicCue?.shotId === shot.id
+      ? [{ id: event.id, receipt: event.comicCue }] : []);
+  const reedit = ownedCues.find(row => row.id === reeditId);
+  const ready = reeditId ? !!reedit && !!token.trim() && Number.isInteger(offsetFrames) && offsetFrames >= 0 &&
+    Number.isInteger(durationFrames) && durationFrames > 0 : performanceMode ? performanceReady : !!pickedReaction && visualReady;
   return <details><summary>包袱节拍 · 原版／少一拍／静默</summary>
     {!group ? <>
+      {ownedCues.length > 0 && <label>已采纳的视觉触发<select value={reeditId} onChange={event => {
+        const row = ownedCues.find(item => item.id === event.target.value);
+        setReeditId(event.target.value);
+        if (row) { setToken(row.receipt.cue.token); setOffset(row.receipt.cue.offsetFrames); setDuration(row.receipt.cue.durationFrames); }
+        else { setToken(''); setOffset(0); setDuration(1); }
+      }}><option value="">新试演</option>{ownedCues.map(row => <option key={row.id} value={row.id}>
+        {shot.layers.find(layer => layer.id === row.receipt.target.layerId)?.name} · {row.receipt.cue.token} · {row.receipt.cue.offsetFrames} 帧
+      </option>)}</select></label>}
+      {reeditId ? <>
+        <label>对白触发字<input value={token} maxLength={64} onChange={event => setToken(event.target.value)} /></label>
+        <label>相对对白起点（帧）<input type="number" min={0} max={1440} value={offsetFrames} onChange={event => setOffset(Number(event.target.value))} /></label>
+        <label>恢复偏移（相对对白首帧）<input type="number" min={offsetFrames + 1} max={offsetFrames + 1440}
+          value={offsetFrames + durationFrames} onChange={event => setDuration(Number(event.target.value) - offsetFrames)} /></label>
+      </> : <>
       {characters.length > 0 && <label><input type="checkbox" checked={performanceMode} onChange={event => setPerformanceMode(event.target.checked)} />同场三种演法：原版／短暂换脸／独立叠层</label>}
       {performanceMode && <>
         <p>先在原镜头设置冷面原版；另两版只改指定触发区间，不改对白、停顿和收尾。</p>
@@ -112,6 +132,7 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
           <label>{performanceMode ? '恢复偏移（相对对白首帧）' : '隐藏持续（帧）'}<input type="number" min={performanceMode ? offsetFrames + 1 : 1} max={performanceMode ? offsetFrames + 1440 : 1440}
             value={performanceMode ? offsetFrames + durationFrames : durationFrames} onChange={event => setDuration(Number(event.target.value) - (performanceMode ? offsetFrames : 0))} /></label></>}
       </>}
+      </>}
       <Button disabled={blocked || !ready} onClick={() => dispatch(async run => {
         const omit: ComicPerfCue = { omitReactionEventId: reactionId, ...(visual && visualLine && {
           cue: { dialogueId: visualLine.id, token: token.trim(), offsetFrames, durationFrames },
@@ -124,7 +145,9 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
           }) };
         const sharedCue = { dialogueId: visualDialogueId, token: token.trim(), offsetFrames, durationFrames };
         const data = await run({ kind: 'start', goal: '独立比较反应节拍', shotIds: [shot.id], expectedRevision: revision,
-          variants: performanceMode ? [
+          variants: reedit ? [{ label: 'B · 重编所选触发', operations: [{ name: 'shot.comic-cue', shotId: shot.id,
+            input: { reeditCueId: reedit.id, cue: { ...reedit.receipt.cue, token: token.trim(), offsetFrames, durationFrames },
+              target: reedit.receipt.target } }] }] : performanceMode ? [
             { label: 'B · 短暂整脸换表情', operations: [{ name: 'shot.comic-cue', shotId: shot.id,
               input: { cue: sharedCue, target: { kind: 'expression', layerId: actorLayer, expressionId: face, mouth } } }] },
             { label: overlayScope === 'spirit' ? 'C · 灵魂出窍独立叠层' : 'C · 独立图片变化', operations: [{ name: 'shot.comic-cue', shotId: shot.id,
@@ -139,7 +162,7 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
         owned.current = { id, release };
         setGroup({ id, revision, candidates: data.candidates as Candidate[] });
         setSeen([]); setNotice(''); setPartial(undefined);
-      })}>{performanceMode ? '同场试播三种演法' : (hasQuietVariant ? '试播三版' : '试播两版') + (visual && visualLine ? '及仅反应' : '')}</Button>
+      })}>{reeditId ? '比较新触发与原版' : performanceMode ? '同场试播三种演法' : (hasQuietVariant ? '试播三版' : '试播两版') + (visual && visualLine ? '及仅反应' : '')}</Button>
     </> : <>
       <p>同一镜头起止与原时钟。试播不写工程；不自动选择版本。</p>
       {group.candidates.map(candidate => <div key={candidate.id}>

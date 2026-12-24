@@ -6,6 +6,7 @@ import { inspectAudioOnset } from './desktopAutomationAudioOnset';
 import { prepareDesktopVoiceAudition } from './desktopAutomationVoiceAudition';
 import { readDesktopPartSource } from './desktopAutomationPartSource';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
+import { runRegionOcclusionSource } from './regionOcclusionSource';
 import { runDesktopNativeBitmapTrace } from './nativeBitmapTraceSource';
 import { runDesktopGraphicShapeSource } from './desktopAutomationGraphicShape';
 import { executeDesktopFlaParts, readDesktopFlaPartsImportStatus } from './desktopAutomationFlaParts';
@@ -42,7 +43,7 @@ interface EditorTransportState {
   previewOpen: boolean;
   save: 'saved' | 'dirty' | 'saving' | 'failed';
 }
-type EditorState = { readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean };
+type EditorState = { autoCameraEnabled?: boolean; readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean };
 
 /** Commands share the live editor and wait for locally started gestures to finish. */
 export function useDesktopAutomation(state: EditorState): void {
@@ -124,6 +125,9 @@ export function useDesktopAutomation(state: EditorState): void {
             calibrated => executeDesktopAutomation(calibrated, latest.current.previewDraft, undefined, undefined, true))
           : request.command.name === 'asset.import' && syncAssetImport
           ? executeDesktopAssetImport(request, request.command, bridge!, syncAssetImport, canCommit)
+          : request.command.name === 'review.occlusion.check'
+          ? runRegionOcclusionSource(request, request.command, window.pandaStage.assets,
+            (command, unavailable) => executeDesktopAutomation({ ...request, command }, latest.current.previewDraft, undefined, undefined, undefined, unavailable, latest.current.autoCameraEnabled ? 'speaker-focus' : 'static'))
           : request.command.name === 'graphic.native.trace.plan' || request.command.name === 'graphic.native.trace.apply'
           ? runDesktopNativeBitmapTrace(request, request.command, window.pandaStage.assets, canCommit)
           : request.command.name === 'graphic.shape.edit'

@@ -7,7 +7,7 @@ import { editorialClock, editorialSequence, editorialView, type EditorialSpan } 
 import { gainEnvelopeAt, selectEditorialAudioBus, selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { editorialSourceTime } from '../../domain/selectors/editorialTiming';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../../domain/timeline/frame-grid';
-import { DeliveryProvenanceArchiveSchema } from '../../shared/delivery-provenance';
+import { DELIVERY_REVIEW_RANGE_CAPACITY, DeliveryProvenanceArchiveSchema } from '../../shared/delivery-provenance';
 import type { DeliveryProvenanceAction, DeliveryProvenanceArchive, DeliveryProvenanceResult } from '../../shared/delivery-provenance';
 import type { DeliveryMedia } from '../../shared/export-review';
 import type { ExportPreparationCandidate } from '../../shared/export-preparation-types';
@@ -149,4 +149,173 @@ export function locateDeclaredDeliveryReview(archive: DeliveryProvenanceArchive,
       picture: point.pictureViewed ? 'declared-viewed' : 'unverified',
       sound: declaredReviewSound(media, archive.audioEvidence, point) };
   }) };
+}
+
+type RangeCoverage = NonNullable<Extract<DeliveryProvenanceResult, { status: 'frozen' }>['reviewRangeCoverage']>;
+type Frames = RangeCoverage['occurrences'][number]['expected'][number];
+type Range = NonNullable<DeliveryProvenanceAction['reviewRanges']>[number];
+
+function mergeFrames(ranges: Frames[]): Frames[] {
+  const merged: Frames[] = [];
+  for (const range of [...ranges].sort((a, b) => a.startFrame - b.startFrame)) {
+    const last = merged.at(-1);
+    if (last && last.endFrame >= range.startFrame) last.endFrame = Math.max(last.endFrame, range.endFrame);
+    else merged.push({ startFrame: range.startFrame, endFrame: range.endFrame });
+  }
+  return merged;
+}
+
+function subtractFrames(expected: Frames[], checked: Frames[]): Frames[] {
+  const remaining: Frames[] = [];
+  const covered = mergeFrames(checked);
+  for (const span of expected) {
+    let start = span.startFrame;
+    for (const range of covered) {
+      if (range.endFrame <= start) continue;
+      if (range.startFrame >= span.endFrame) break;
+      if (range.startFrame > start) remaining.push({ startFrame: start, endFrame: range.startFrame });
+      start = Math.max(start, range.endFrame);
+    }
+    if (start < span.endFrame) remaining.push({ startFrame: start, endFrame: span.endFrame });
+  }
+  return remaining;
+}
+
+/** Partition on actual frozen edit and transition boundaries, not nominal shot
+ * times. The formal sampler selects the active occurrence at each boundary.
+ * This remains bounded by the archived edit count, not the film frame count. */
+export function locateDeclaredDeliveryRanges(archive: DeliveryProvenanceArchive, declarations: Range[], media?: DeliveryMedia, recordVersion = 0): RangeCoverage {
+  const { fps, startMs, endMs } = archive;
+  // Range declarations use probe extent, not the per-frame mixed-clip list.
+  const pictureArchive = { ...archive, sound: [] };
+  const expectedFrames = exportFrameIndexAtOrAfter(endMs - startMs, fps);
+  const boundary = (ms: number) => Math.min(expectedFrames, exportFrameIndexAtOrAfter(Math.max(0, ms - startMs), fps));
+  const cuts = [...new Set([0, expectedFrames, ...archive.picture.flatMap(span => [
+    boundary(span.startMs), boundary(span.endMs), boundary(span.startMs + span.transitionMs),
+  ])])].sort((a, b) => a - b);
+  const expected = new Map<string, Frames[]>();
+  for (let index = 0; index < cuts.length - 1; index++) {
+    const startFrame = cuts[index]!, endFrame = cuts[index + 1]!;
+    const located = locateDeliveryProvenance(pictureArchive, exportFrameTimeMs(startFrame, fps));
+    if (located.status !== 'frozen') continue;
+    for (const row of located.picture) {
+      const list = expected.get(row.occurrenceId) ?? [];
+      list.push({ startFrame, endFrame });
+      expected.set(row.occurrenceId, list);
+    }
+  }
+  for (const [id, frames] of expected) expected.set(id, mergeFrames(frames));
+  const verifiedMedia = media && media.frames !== null && Math.abs(media.fps - fps) <= .01 ? media : undefined;
+  const pictureLimit = verifiedMedia && verifiedMedia.frames !== null
+    ? Math.min(expectedFrames, verifiedMedia.frames, exportFrameIndexAtOrAfter(Math.ceil(verifiedMedia.durationMs), fps)) : 0;
+  const audioStart = verifiedMedia?.audioOffsetMs;
+  const audioLength = verifiedMedia?.audioLengthDeltaMs === undefined ? undefined : verifiedMedia.durationMs + verifiedMedia.audioLengthDeltaMs;
+  const audioEnd = audioStart === undefined || audioLength === undefined || audioLength <= 0 ? undefined : audioStart + audioLength;
+  const soundStartFrame = audioStart === undefined ? 0 : Math.min(expectedFrames, exportFrameIndexAtOrAfter(Math.max(0, Math.ceil(audioStart)), fps));
+  const soundEndFrame = audioEnd === undefined ? 0 : audioEnd >= endMs - startMs ? expectedFrames
+    : Math.min(expectedFrames, Math.max(0, exportFrameIndexAtOrAfter(Math.floor(audioEnd) + 1, fps) - 1));
+  const audioProbed = archive.audioEvidence === 'stream-present' && audioStart !== undefined && audioEnd !== undefined;
+  const ranges: RangeCoverage['ranges'] = declarations.map(declaration => {
+    const { startFrame, endFrame, occurrenceId } = declaration;
+    const fail = (status: RangeCoverage['ranges'][number]['status']): RangeCoverage['ranges'][number] =>
+      ({ declaration, status, sound: 'unverified' });
+    if (!expected.get(occurrenceId)?.some(span => span.startFrame <= startFrame && span.endFrame >= endFrame))
+      return fail('outside-occurrence');
+    if (!verifiedMedia || verifiedMedia.frames === null) return fail('media-unverified');
+    const outputTimeMs = exportFrameTimeMs(startFrame, fps);
+    const lastTime = exportFrameTimeMs(endFrame - 1, fps);
+    if (endFrame > verifiedMedia.frames || lastTime >= verifiedMedia.durationMs) return fail('outside-recorded-media');
+    const located = locateDeliveryProvenance(pictureArchive, outputTimeMs);
+    if (located.status !== 'frozen') return fail('outside-occurrence');
+    const row = located.picture.find(item => item.occurrenceId === occurrenceId);
+    if (!row) return fail('outside-occurrence');
+    const endTime = Math.min(endMs - startMs, exportFrameTimeMs(endFrame, fps));
+    const sound = archive.audioEvidence === 'stream-absent' ? 'stream-absent'
+      : archive.audioEvidence !== 'stream-present' || audioStart === undefined || audioEnd === undefined ? 'audio-extent-unverified'
+      : outputTimeMs < audioStart || endTime > audioEnd ? 'outside-audio-extent'
+      : declaration.soundListened ? 'declared-listened' : 'unverified';
+    const { shotId, takeId, sourceTimeMs, role } = row;
+    return { declaration, status: 'bound', sound, position: { occurrenceId, shotId, takeId, sourceTimeMs, role,
+      frameIndex: startFrame, outputFrameMs: outputTimeMs, sequenceTimeMs: located.sequenceTimeMs } };
+  });
+  return { wholeFilm: 'not-certified', evidence: 'director-declared-with-media-probe', expectedFrames,
+    recordedFrames: verifiedMedia?.frames ?? null, recordVersion, rangeTotal: ranges.length, rangeOffset: 0, fps, ranges,
+    occurrences: archive.picture.flatMap(({ occurrenceId, shotId, takeId, shotName, index }) => {
+      const frames = expected.get(occurrenceId);
+      if (!frames) return [];
+      const valid = ranges.filter(row => row.status === 'bound' && row.declaration.occurrenceId === occurrenceId);
+      const unchecked = (select: (row: RangeCoverage['ranges'][number]) => boolean) =>
+        subtractFrames(frames, valid.filter(select).map(row => row.declaration));
+      return [{ occurrenceId, shotId, takeId, shotName, index, expected: frames,
+        media: { picture: verifiedMedia ? 'probed' as const : 'unknown' as const,
+          sound: archive.audioEvidence === 'stream-absent' ? 'absent' as const : audioProbed ? 'probed' as const : 'unknown' as const,
+          pictureUnavailable: subtractFrames(frames, pictureLimit ? [{ startFrame: 0, endFrame: pictureLimit }] : []),
+          soundUnavailable: subtractFrames(frames, audioProbed && soundStartFrame < soundEndFrame
+            ? [{ startFrame: soundStartFrame, endFrame: soundEndFrame }] : []) }, unchecked: {
+        picture: unchecked(row => row.declaration.pictureViewed),
+        sound: unchecked(row => row.sound === 'declared-listened'),
+        subtitles: unchecked(row => row.declaration.subtitlesChecked),
+        cuts: unchecked(row => row.declaration.cutsChecked),
+      } }];
+    }),
+  };
+}
+
+/** Archive provenance is necessary but not sufficient for rendered equivalence.
+ * Compare full frozen scope, including transitions and all audio origins, without
+ * treating labels, per-shot digests or a probe as a pixel/audio proof. */
+export function equivalentDeliveryScope(a: DeliveryProvenanceArchive, b: DeliveryProvenanceArchive, ignorePictureContent = false): boolean {
+  const scope = ({ jobId, revision, capturedAt, ...rest }: DeliveryProvenanceArchive) => {
+    void jobId; void revision; void capturedAt;
+    return ignorePictureContent ? { ...rest, picture: rest.picture.map(({ contentSha256, ...span }) => { void contentSha256; return span; }) } : rest;
+  };
+  return JSON.stringify(scope(a)) === JSON.stringify(scope(b));
+}
+
+/** Retain only complete subintervals with equal decoded pixels and proof of
+ * their immediate neighbor frames. The entire audio clock and samples must
+ * already have been proven equal. The frozen occurrence grid is unchanged. */
+export function equivalentDeliveryRanges(declarations: readonly Range[], before: readonly string[], after: readonly string[],
+  stored: readonly Range[] = [], capacity = DELIVERY_REVIEW_RANGE_CAPACITY): Range[] | undefined {
+  if (before.length !== after.length || stored.length > capacity) return undefined;
+  const equal = (frame: number) => frame < 0 || frame >= before.length || before[frame] === after[frame];
+  const proven: Frames[] = [];
+  for (let frame = 0; frame < before.length; frame++) {
+    if (!equal(frame - 1) || !equal(frame) || !equal(frame + 1)) continue;
+    const last = proven.at(-1);
+    if (last?.endFrame === frame) last.endFrame++;
+    else proven.push({ startFrame: frame, endFrame: frame + 1 });
+  }
+  const known = new Set(stored.map(row => JSON.stringify(row)));
+  const seen = new Set<string>();
+  const result: Range[] = [];
+  // Bound the amount of duplicate intersection work, too: many overlapping,
+  // differently bounded historical declarations may yield identical fragments.
+  // This is an explicit proof budget; exceeding it keeps the old declarations.
+  let remainingIntersections = capacity * 8;
+  for (const declaration of declarations) {
+    if (declaration.startFrame < 0 || declaration.endFrame > before.length) continue;
+    const key = JSON.stringify(declaration);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    let left = 0, right = proven.length;
+    while (left < right) {
+      const mid = (left + right) >>> 1;
+      if (proven[mid]!.endFrame <= declaration.startFrame) left = mid + 1;
+      else right = mid;
+    }
+    for (let i = left; i < proven.length; i++) {
+      const interval = proven[i]!;
+      if (interval.startFrame >= declaration.endFrame) break;
+      if (--remainingIntersections < 0) return undefined;
+      const row = { ...declaration, startFrame: Math.max(declaration.startFrame, interval.startFrame),
+        endFrame: Math.min(declaration.endFrame, interval.endFrame) };
+      const fragment = JSON.stringify(row);
+      if (known.has(fragment)) continue;
+      if (stored.length + result.length >= capacity) return undefined;
+      known.add(fragment);
+      result.push(row);
+    }
+  }
+  return result;
 }

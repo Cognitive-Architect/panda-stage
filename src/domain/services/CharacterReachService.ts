@@ -1,4 +1,5 @@
-import { invertAffineMatrix } from '../../shared/affine-matrix';
+import { evaluateAnimationTrackAtTime } from '../evaluate-animation-core';
+import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { characterBoneProtectedPartIds, resolveCharacterBoneTree } from '../character-bone-pose';
 import { contactHandBones } from '../character-semantic-slots';
 import { applyCharacterEndEffectorLocks, characterEndEffectorLayerStageMatrix, characterEndEffectorLockActiveAt,
@@ -14,13 +15,20 @@ import { hasVisibleMappedPalm } from './prop-contact-visuals';
 import { prepareShot } from '../prepared-shot';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
-import { frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
+import { frameTimeMs, lastValidFrameTime, TIMELINE_FPS } from '../timeline/frame-grid';
+import { planCharacterSteps, type GaitParts } from './CharacterGaitService';
+import { resolveLayerVisualParts } from '../selectors/visualParts';
 import { upsertCharacterActionEvent } from './CharacterActionEventService';
 import { hasAuthoredCharacterBoneMotion } from './CharacterBoneService';
 import { pointThroughContactMatrix as point, projectPointOnContactLine } from './LayerContactMarkService';
 
 type Point = { x: number; y: number };
-type Tier = 'contact' | 'forearm' | 'arm' | 'shoulder' | 'body';
+type Tier = 'contact' | 'forearm' | 'arm' | 'shoulder' | 'body' | 'walk';
+type Support = 'foot-locks-preserved' | 'seat-binding-preserved' | 'seat-and-foot-locks-preserved' | 'unknown';
+type ReachPlan = { status: 'constraint'; support: Support; frame: number; target: Point; current: Point;
+  distance: number; message: string; alternatives: string[] } |
+  { status: 'planned'; tier: Tier; support: Support; project: Project; contactFrame: number; changedBones: string[]; eventId?: string;
+    walk?: NonNullable<CharacterReachInput['walkApproach']> & { direction: 1 | -1; landingEvidence: 'native-inferred-not-verified' | 'marked-landing-geometry-verified' } };
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 const ease = (u: number) => u * u * (3 - 2 * u);
 const mix = (a: Point, b: Point, u: number) => ({ x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u });
@@ -32,7 +40,7 @@ function usable(node: EvaluatedLayer | undefined): node is EvaluatedLayer {
 }
 
 /** Try a bounded reach on the real rig. Only the selected instance gets a native action overlay. */
-export function planCharacterReach(saved: Project, raw: CharacterReachInput, createId = () => crypto.randomUUID()) {
+export function planCharacterReach(saved: Project, raw: CharacterReachInput, createId = () => crypto.randomUUID()): ReachPlan {
   const input = CharacterReachInputSchema.parse(raw);
   const { shotId, layerId, handBoneId, sourceEventId, targetLayerId, gripMarkId,
     approachFrame, contactFrame, recoveryFrame } = input;
@@ -234,5 +242,165 @@ export function planCharacterReach(saved: Project, raw: CharacterReachInput, cre
     if (proof) return { status: 'planned' as const, tier: candidate.tier, support, project: next, contactFrame,
       changedBones: [...candidate.ids, ...(candidate.shift ? [root.id] : [])], eventId };
   }
-  return fallback;
+  // Walking is an explicitly requested candidate only, after the original
+  // hand/arm/body solve has failed. It never releases an existing lock.
+  const walk = input.walkApproach;
+  if (!walk) return fallback;
+  const blocked = (reason: string) => ({ ...fallback, message: reason + ' 原姿势保持；可改握点或交接方式。' });
+  if (input.posture !== 'standing' || samples.some(sample => sample.seatedBinding))
+    return blocked('当前姿势有座面绑定或非站姿，不能自动迈步。');
+  if (saved.fps !== TIMELINE_FPS || walk.startFrame + 12 > approachFrame ||
+      recoveryFrame + 13 > walk.endFrame || walk.endFrame - walk.startFrame > 288 ||
+      time(walk.endFrame) > lastValidFrameTime(shot.durationMs, saved.fps))
+    return blocked('走近与返回各需至少十二帧、安全镜头时段及现有步态时钟。');
+  const windowStart = time(walk.startFrame), windowEnd = time(walk.endFrame);
+  const windowFrames = Array.from({ length: walk.endFrame - walk.startFrame + 1 }, (_, i) => walk.startFrame + i);
+  if ((layer.endEffectorLocks ?? []).some(lock => !lock.activeRange || lock.activeRange.startMs <= windowEnd && lock.activeRange.endMs > windowStart))
+    return blocked('走近范围内有末端锁，不能解除脚锁或其它锁。');
+  if (manual.has(root.id) || layer.parentKeys?.length || resolveLayerParentBindingAtTime(layer, windowStart).parentLayerId ||
+      shot.layers.some(other => other.id !== layerId && (other.parentLayerId === layerId || other.parentKeys?.some(key => key.parentLayerId === layerId))))
+    return blocked('走近范围有手修根骨、父级或从属对象；无法独立改位。');
+  // Move events are mixed beneath the authored root curves. Preserve
+  // explicit keys in the walk window (even a zero-valued hold), and reject
+  // held/interpolated motion entering from outside the window. A sole neutral
+  // zero-time seed is not a user-authored position constraint.
+  if (layer.shotMotion?.tracks.some(track => {
+    if (track.target.kind !== 'layer' || track.target.layerId !== layerId || !track.property.startsWith('transform.')) return false;
+    const neutral = track.property.startsWith('transform.scale') ? 1 : 0;
+    if (evaluateAnimationTrackAtTime(track, windowStart) !== neutral ||
+        evaluateAnimationTrackAtTime(track, windowEnd) !== neutral) return true;
+    return track.keys.some(key => key.timeMs >= windowStart && key.timeMs <= windowEnd &&
+      (key.timeMs !== 0 || key.value !== neutral || key.interpolationToNext !== 'linear' || key.curveToNext));
+  })) return blocked('走近范围有手修根图层变换关键帧，不能叠加步态位移。');
+  if (shot.timelineEvents.some(event => event.layerId === layerId && event.startMs <= windowEnd &&
+      (event.type === 'move' || event.type === 'shake' || event.type === 'scale' || event.type === 'flip') && event.endMs >= windowStart))
+    return blocked('走近范围已有位移或变换事件。');
+  const legMapping = (side: 'L' | 'R') => ['upperLeg', 'lowerLeg', 'foot'].map(slot => {
+    const matches = tree.bones.filter(bone => bone.semanticSlot === slot + '.' + side);
+    return matches.length === 1 ? matches[0] : undefined;
+  });
+  const left = legMapping('L'), right = legMapping('R');
+  const legBones = [...left, ...right];
+  if (legBones.some(bone => !bone?.partId || manual.has(bone.id)) ||
+      new Set(legBones.map(bone => bone?.partId)).size !== 6 ||
+      [left, right].some(leg => leg[1]?.parentBoneId !== leg[0]?.id || leg[2]?.parentBoneId !== leg[1]?.id))
+    return blocked('左右腿部需要唯一、连续且无手修的明确骨骼与分件映射。');
+  const parts: GaitParts = {
+    left: { thigh: left[0]!.partId!, shin: left[1]!.partId!, foot: left[2]!.partId! },
+    right: { thigh: right[0]!.partId!, shin: right[1]!.partId!, foot: right[2]!.partId! },
+  };
+  // Restrict the first supported slice to unparented, upright/native
+  // horizontal travel. Rotation/parent-space cases retain the old fallback.
+  const atContact = evaluatePreparedShotAtTime(prepared, contact.at).layers.find(row => row.id === layerId);
+  if (!atContact || Math.abs(atContact.rotationDeg) > 1e-6)
+    return blocked('当前转身或坐标空间无法证明步态方向。');
+  const delta = fallback.target.x - fallback.current.x;
+  if (Math.abs(delta) <= TOLERANCE)
+    return blocked('水平迈步不能证明会缩短握点距离。');
+  const direction = (delta * (atContact.flipX ? -1 : 1) > 0 ? 1 : -1) as 1 | -1;
+  try {
+    const base = { shotId, layerId, gait: 'walk' as const, steps: 2, parts, distance: walk.distance, firstSide: 'left' as const };
+    const approached = planCharacterSteps(saved, { ...base, direction, startMs: windowStart, endMs: start }, createId);
+    const returned = planCharacterSteps(approached, { ...base, direction: direction === 1 ? -1 : 1,
+      startMs: time(recoveryFrame + 1), endMs: windowEnd }, createId);
+    const reach = planCharacterReach(returned, { ...input, walkApproach: undefined }, createId);
+    if (reach.status !== 'planned') return blocked('走近后正式手部求值仍不能到达握点。');
+    const changedShot = reach.project.shots.find(row => row.id === shotId)!;
+    const preparedWalk = prepareShot(reach.project, changedShot);
+    const read = (base: Project, original: typeof shot, compiled: typeof prepared, frame: number) => {
+      const at = time(frame);
+      const evaluated = projectShotDialogueVisual(base, original, evaluatePreparedShotAtTime(compiled, at));
+      const performer = evaluated.layers.find(row => row.id === layerId);
+      if (!usable(performer)) throw Error('走近后角色不可见。');
+      const visual = resolveLayerVisualParts(base, original, performer, at, undefined, { collectCandidates: false, omitTemporalEffects: true });
+      return { evaluated, performer, legParts: visual.parts.filter(part => 'characterPartId' in part.source &&
+        legBones.some(bone => bone?.partId === ('characterPartId' in part.source ? part.source.characterPartId : undefined))) };
+    };
+    const ground = walk.ground;
+    const surfaceLayer = shot.layers.find(row => row.id === ground?.layerId);
+    const surfaceMark = surfaceLayer?.contactMarks?.find(row => row.id === ground?.markId && row.kind === 'ground');
+    if (ground && (!surfaceLayer || surfaceLayer.id === layerId || surfaceLayer.source.kind !== 'asset' ||
+        !surfaceMark?.end || surfaceMark.anchorBoneId ||
+        !saved.assets.some(asset => asset.id === (surfaceLayer.source.kind === 'asset' && surfaceLayer.source.assetId) && asset.kind === 'image')))
+      return blocked('请选择独立的显式地面接触线。');
+    const sole = new Map<'left' | 'right', { points: Point[]; assetId: string }>();
+    const checkSole = (side: 'left' | 'right', sample: ReturnType<typeof read>) => {
+      const foot = sample.legParts.filter(part => part.source.kind === 'adaptive-part' && part.source.characterPartId === parts[side].foot);
+      const part = foot[0];
+      if (foot.length !== 1 || !part?.imageTransform || part.bitmapSkin || part.vectorSkin || part.compositionClips?.length ||
+          part.source.kind !== 'adaptive-part') throw Error('脚部不是可核对的独立刚性鞋图。');
+      const matrix = multiplyAffineMatrices(evaluatedLayerWorldMatrix(sample.performer), part.imageTransform);
+      const inverse = invertAffineMatrix(matrix);
+      if (!inverse) throw Error('脚部变换不可逆。');
+      return { matrix, inverse, part, assetId: part.source.assetId };
+    };
+    const originalMarkers = new Set(shot.timelineMarkers?.map(row => row.id));
+    const landings = changedShot.timelineMarkers?.filter(row => !originalMarkers.has(row.id) &&
+      row.footContact?.layerId === layerId && row.footContact.phase === 'landing' &&
+      row.footContact.source.kind === 'gait-action') ?? [];
+    if (ground && landings.length !== 4) return blocked('无法核对四个原生落地帧。');
+    const movingFeet = new Set<string>();
+    for (const frame of windowFrames) {
+      const before = read(saved, shot, prepared, frame), after = read(reach.project, changedShot, preparedWalk, frame);
+      if (after.legParts.length !== 6 || after.legParts.some(part => part.visible === false || (part.opacity ?? 1) <= .01 || !part.imageTransform))
+        return blocked('正式视觉求值无法证明六个腿部映射。');
+      if (ground && surfaceMark?.end && surfaceLayer) {
+        const surface = after.evaluated.layers.find(row => row.id === surfaceLayer.id);
+        if (!usable(surface) || Math.abs((surface.effectiveDepth ?? 0) - (after.performer.effectiveDepth ?? 0)) > 1e-6 ||
+            surface.pinWarp || !invertAffineMatrix(evaluatedLayerWorldMatrix(surface)))
+          return blocked('地面不可见、深度不一致或变换不可核对。');
+        const surfaceMatrix = evaluatedLayerWorldMatrix(surface);
+        const a = point(surfaceMatrix, surfaceMark.start), b = point(surfaceMatrix, surfaceMark.end);
+        for (const side of ['left', 'right'] as const) {
+          if (frame === walk.startFrame) {
+            const marker = shot.timelineMarkers?.find(row => row.id === (side === 'left' ? ground.leftMarkerId : ground.rightMarkerId));
+            const mark = marker?.footContact;
+            if (!marker || !mark?.heel || !mark.forefoot || mark.layerId !== layerId || mark.side !== side || marker.timeMs !== windowStart ||
+                !['support', 'landing', 'pause'].includes(mark.phase) || !['manual', 'observed'].includes(mark.origin) ||
+                mark.intentionalAirborne || distance(mark.heel, mark.forefoot) < 1)
+              return blocked('走近起始帧需要同一角色左右脚各自手标的鞋跟和前掌。');
+            const foot = checkSole(side, before);
+            const coordinates = [mark.heel, mark.forefoot].map(p => point(foot.inverse, p));
+            const bounds = foot.part.localRect;
+            if (coordinates.some(p => p.x < bounds.x - TOLERANCE || p.y < bounds.y - TOLERANCE ||
+                p.x > bounds.x + bounds.width + TOLERANCE || p.y > bounds.y + bounds.height + TOLERANCE))
+              return blocked('手标鞋底超出所选鞋图。');
+            sole.set(side, { points: coordinates, assetId: foot.assetId });
+          }
+          const foot = checkSole(side, after), contactPoints = sole.get(side)!;
+          if (foot.assetId !== contactPoints.assetId) return blocked('走近过程中鞋图变化，无法使用原鞋底标记。');
+          const landing = landings.some(row => row.timeMs === time(frame) && row.footContact?.side === side);
+          const standing = frame === walk.startFrame || frame === walk.endFrame || frame >= approachFrame && frame <= recoveryFrame;
+          if (landing || standing) {
+            const onGround = contactPoints.points.map(p => point(foot.matrix, p)).map(p =>
+              distance(p, projectPointOnContactLine(p, a, b)) <= TOLERANCE);
+            if (standing ? !onGround.every(Boolean) : !onGround.some(Boolean))
+              return blocked(`第 ${frame} 帧${side === 'left' ? '左' : '右'}脚标记未落在选定地面线上。`);
+          }
+        }
+      }
+      if (frame < approachFrame || frame > recoveryFrame) {
+        for (const part of after.legParts) {
+          const prior = before.legParts.find(row => row.partId === part.partId);
+          const id = 'characterPartId' in part.source && part.source.characterPartId;
+          if (id && (id === parts.left.foot || id === parts.right.foot) && prior &&
+              JSON.stringify(prior.imageTransform) !== JSON.stringify(part.imageTransform)) movingFeet.add(id);
+        }
+      }
+      if (frame === walk.startFrame || frame === walk.endFrame) {
+        if (distance({ x: before.performer.x, y: before.performer.y }, { x: after.performer.x, y: after.performer.y }) > 1e-5 ||
+            JSON.stringify(before.legParts.map(part => part.imageTransform)) !== JSON.stringify(after.legParts.map(part => part.imageTransform)))
+          return blocked('走近返回不能保持原首尾站位与腿部姿势。');
+      }
+      if (JSON.stringify(before.evaluated.layers.filter(row => row.id !== layerId)) !==
+          JSON.stringify(after.evaluated.layers.filter(row => row.id !== layerId)))
+        return blocked('走近影响无关图层的正式求值。');
+    }
+    if (movingFeet.size !== 2) return blocked('现行步态在该骨骼映射下没有实际腿部图像变化。');
+    // Marked geometry checks only named landing and standing frames, not pixel contact or continuous no-slip support.
+    return { ...reach, tier: 'walk' as Tier, support: 'unknown' as const,
+      walk: { ...walk, direction, landingEvidence: ground ? 'marked-landing-geometry-verified' as const : 'native-inferred-not-verified' as const } };
+  } catch (cause) {
+    return blocked(cause instanceof Error ? cause.message : '无法生成原生步态候选。');
+  }
 }

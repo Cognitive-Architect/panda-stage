@@ -1,4 +1,4 @@
-import { MuseAdaptationModeSchema, MuseRecordedAdaptationSchema, MuseSavedBindingsSchema, MuseSourceRevisionSchema } from './museAdaptation';
+import { MuseAdaptationModeSchema, MuseRecordedAdaptationSchema, MuseSavedBindingsSchema, MuseSourceRevisionSchema, MuseCausalCutReceiptSchema, MusePropRevisionReceiptSchema, MuseCausalBindingReceiptSchema } from './museAdaptation';
 import { ScriptReworkReceiptSchema, ReworkPatchSchema } from './scriptRework';
 import { ScriptDirectionSchema } from './directorStyle';
 import { z } from 'zod';
@@ -83,6 +83,18 @@ export const RecordingReviewReceiptSchema = z.strictObject({
 });
 export type RecordingReviewReceipt = z.infer<typeof RecordingReviewReceiptSchema>;
 
+/** Decisions are ordered per exact authored dialogue and active Take. A
+ * withdrawn/declined receipt remains historical evidence, not a live binding. */
+export function latestRecordingReview(reviews: readonly RecordingReviewReceipt[] | undefined,
+  shotId: string, dialogueId: string, takeId: string | null) {
+  if (!reviews) return undefined;
+  for (let i = reviews.length - 1; i >= 0; i--) {
+    const row = reviews[i]!;
+    if (row.shotId === shotId && row.dialogueId === dialogueId && row.takeId === takeId) return row;
+  }
+  return undefined;
+}
+
 export const GenesisScriptSourceSchema = z.object({
   id: IdSchema,
   name: z.string(),
@@ -96,10 +108,23 @@ export const GenesisScriptSourceSchema = z.object({
   shots: z.array(ScriptShotBaselineSchema),
   adaptation: MuseRecordedAdaptationSchema.optional(),
   adaptationBindings: MuseSavedBindingsSchema.optional(),
+  // Original registered media identity, not evidence that bytes are still present.
+  // Kept separate from the mutable Shot comparison baseline.
+  originalPictureAssets: z.array(z.strictObject({ shotId: IdSchema, layerId: IdSchema,
+    assetId: IdSchema, sha256: z.hash('sha256') })).refine(rows =>
+      new Set(rows.map(row => row.shotId + '/' + row.layerId)).size === rows.length, 'Original picture identities must be unique.').optional(),
+  causalBindings: z.array(MuseCausalBindingReceiptSchema).max(64).refine(rows =>
+    new Set(rows.map(row => row.request.operationId)).size === rows.length, 'Causal binding operation IDs must be unique.').optional(),
+  causalCuts: z.array(MuseCausalCutReceiptSchema).optional(),
+  propRevisions: z.array(MusePropRevisionReceiptSchema).max(24).optional(),
 }).strict().refine(row => !row.adaptationBindings || row.adaptation &&
   row.adaptationBindings.every(link => row.adaptation!.links[link.index] !== undefined) &&
   new Set(row.adaptationBindings.map(link => link.index)).size === row.adaptationBindings.length,
-'Adaptation bindings must address unique saved evidence links.');
+'Adaptation bindings must address unique saved evidence links.').refine(row => !row.causalBindings || !!row.adaptation &&
+  row.causalBindings.every(binding => binding.request.sourceId === row.id) &&
+  new Set(row.causalBindings.map(({request}) => [request.sequenceId, request.binding.clueKey, request.binding.cueIndex,
+    request.binding.occurrenceId, request.binding.shotId, request.binding.takeId, request.binding.targetId, request.binding.role].join('/'))).size === row.causalBindings.length,
+'Causal bindings must have one exact source owner and locator.');
 
 export type GenesisScriptSource = z.infer<typeof GenesisScriptSourceSchema>;
 export type GenesisScriptShotBaseline = z.infer<typeof ScriptShotBaselineSchema>;

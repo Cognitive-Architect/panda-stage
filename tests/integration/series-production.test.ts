@@ -16,6 +16,7 @@ import { it, expect, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { GenesisScriptService } from '../../src/main/services/GenesisScriptService';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { projectEditorialPresentation } from '../../src/domain/services/EditorialPresentationService';
@@ -25,6 +26,8 @@ import { SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-r
 import type { SeriesBatchAction } from '../../src/shared/series-production-api';
 import { resolveExportScope } from '../../src/shared/export-types';
 import { ShotService } from '../../src/domain/services/ShotService';
+import { editShotTake, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
+import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { LayerService } from '../../src/domain/services/LayerService';
 import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
 
@@ -1286,7 +1289,7 @@ it.each(['current', 'legacy-missing', 'legacy-wrong'] as const)(
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-it('upgrades only explicitly selected unstarted episodes at a batch safe point, with durable per-episode version pins', async () => {
+it.each([false, true])('upgrades only explicitly selected unstarted episodes at a batch safe point, with durable per-episode version pins (prior takes: %s)', async existingTakes => {
   const root = await mkdtemp(path.join(tmpdir(), 'series-upgrade-'));
   try {
     const projects = new ProjectService();
@@ -1373,6 +1376,115 @@ it('upgrades only explicitly selected unstarted episodes at a batch safe point, 
         expect(saved.seriesTemplate?.resolved?.[slot.id]).toBe(assets[index === 1 ? 1 : 0]!.asset.id);
         expect(saved.seriesTemplate?.spec.versionId).toBe(row.templateVersionId);
       }
+      const originalEpisode = result.episodes[0]!, originalRoot = originalEpisode.projectRoot!;
+      const savedOriginal = (await projects.openReadOnly(originalRoot)).project;
+      // Formal background layer remains locked; only explicit ordinary
+      // layer instances are eligible for the independent comparison.
+      const staged = new LayerService().createFromAsset(savedOriginal, savedOriginal.shots.at(-1)!.id, {
+        version: 2, type: 'asset-image', assetId: assets[0]!.asset.id, position: { x: 400, y: 300 },
+      });
+      const stagedShotId = savedOriginal.shots.at(-1)!.id;
+      let prepared = staged.project;
+      if (existingTakes) {
+        const forked = editShotTake(prepared, stagedShotId, { kind: 'fork', name: '新版素材方案' });
+        prepared = preserveShotTakes(forked, { ...forked, shots: forked.shots.map(shot => shot.id !== stagedShotId ? shot : {
+          ...shot, layers: shot.layers.map(layer => layer.id === staged.layer.id ? { ...layer, x: layer.x + 17 } : layer),
+        }) });
+        const another = editShotTake(prepared, stagedShotId, { kind: 'fork', name: '当前手修' });
+        prepared = preserveShotTakes(another, { ...another, shots: another.shots.map(shot => shot.id !== stagedShotId ? shot : {
+          ...shot, layers: shot.layers.map(layer => layer.id === staged.layer.id ? { ...layer, y: layer.y + 11 } : layer),
+        }) });
+      }
+      await projects.save(originalRoot, prepared);
+      const originalBytes = await readFile(path.join(originalRoot, 'project.json'));
+      const journalBytes = await readFile(path.join(journal, batchId + '.json'));
+      const scenePreview = await restarted.command({ ...base, scope: { kind: 'selected', episodeIds: [originalEpisode.episodeId] } });
+      const selectedScene = scenePreview.templateUpgrade!.rows[0]!;
+      const scene = selectedScene.comparisonTargets![0]!;
+      expect(scene).toMatchObject({ oldAssetId: assets[0]!.asset.id, newAssetId: assets[1]!.asset.id });
+      const copyRequest = { kind: 'copy-template-scene' as const, batchId, episodeId: originalEpisode.episodeId,
+        templateRoot: target.projectRoot, expectedVersionId: latest.versionId, slotId: scene.slotId, shotId: scene.shotId,
+        layerId: scene.layerId, oldAssetId: scene.oldAssetId, newAssetId: scene.newAssetId, expectedSavedDigest: selectedScene.savedDigest!,
+        expectedTargetSignature: scenePreview.templateUpgrade!.targetSignature, candidateName: '独立比较' };
+      await expect(restarted.command({ ...copyRequest, expectedSavedDigest: '0'.repeat(64) })).rejects.toThrow('版本已变化');
+      const templateManifest = path.join(target.projectRoot, 'project.json');
+      const templateManifestBytes = await readFile(templateManifest);
+      try {
+        const metadataChanged = JSON.parse(templateManifestBytes.toString());
+        metadataChanged.seriesTemplate.spec.slots[0].label = '同版本新确认';
+        await writeFile(templateManifest, JSON.stringify(metadataChanged));
+        await expect(restarted.command(copyRequest)).rejects.toThrow('新版模板内容已变化');
+        expect(await readFile(path.join(originalRoot, 'project.json'))).toEqual(originalBytes);
+        expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(journalBytes);
+      } finally { await writeFile(templateManifest, templateManifestBytes); }
+      await expect(restarted.command({ ...copyRequest, newAssetId: scene.oldAssetId })).rejects.toThrow('重新预览');
+      // The canonical-path fix must not loosen source-byte verification at
+      // commit. Change only formatting once the candidate reaches its writer.
+      const originalWriter = ProjectFileSystemService.prototype.writeProjectFileAtomically;
+      const race = vi.spyOn(ProjectFileSystemService.prototype, 'writeProjectFileAtomically')
+        .mockImplementationOnce(async function (this: ProjectFileSystemService, ...args) {
+          await writeFile(path.join(originalRoot, 'project.json'), Buffer.concat([originalBytes, Buffer.from('\n')]));
+          return originalWriter.call(this, ...args);
+        });
+      try {
+        await expect(restarted.command(copyRequest)).rejects.toMatchObject({
+          cause: { cause: { message: '原分集在复制期间变化，未确认候选。' } },
+        });
+        expect(race).toHaveBeenCalledTimes(1);
+        expect(await readdir(root)).not.toContain('独立比较.pandastage');
+        expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(journalBytes);
+      } finally {
+        race.mockRestore();
+        await writeFile(path.join(originalRoot, 'project.json'), originalBytes);
+      }
+      const copied = (await restarted.command(copyRequest)).templateSceneCopy!;
+      expect(copied).toMatchObject({ originalWritten: false, qualification: 'isolated-editable-scene-not-rendered' });
+      const independent = (await projects.openReadOnly(copied.candidateProjectRoot)).project;
+      const baseline = (await projects.openReadOnly(originalRoot)).project;
+      expect(independent.id).not.toBe(baseline.id);
+      expect(independent.shots.find(shot => shot.id === scene.shotId)?.layers.find(layer => layer.id === scene.layerId)?.source)
+        .toEqual({ kind: 'asset', assetId: assets[1]!.asset.id });
+      expect(independent.shots.find(shot => shot.id === scene.shotId)?.audioClips).toEqual(baseline.shots.find(shot => shot.id === scene.shotId)?.audioClips);
+      expect(await readFile(path.join(originalRoot, 'project.json'))).toEqual(originalBytes);
+      expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(journalBytes);
+      await expect(restarted.command(copyRequest)).rejects.toThrow();
+      const { candidateName: _candidateName, ...selection } = copyRequest;
+      void _candidateName;
+      const adoptRequest = { ...selection, kind: 'adopt-template-scene' as const };
+      await expect(restarted.command({ ...adoptRequest, expectedSavedDigest: '0'.repeat(64) })).rejects.toThrow('版本已变化');
+      const final = editShotApproval(baseline, scene.shotId, 'finalize');
+      await projects.save(originalRoot, final);
+      const finalized = (await restarted.command({ ...base, scope: { kind: 'selected', episodeIds: [originalEpisode.episodeId] } })).templateUpgrade!;
+      await expect(restarted.command({ ...adoptRequest, expectedSavedDigest: finalized.rows[0]!.savedDigest! })).rejects.toThrow('已定稿');
+      // Restore exact original snapshot to continue the fixture's separate adoption branch.
+      await writeFile(path.join(originalRoot, 'project.json'), originalBytes);
+      const adopted = (await restarted.command(adoptRequest)).templateSceneAdoption!;
+      expect(adopted).toMatchObject({ projectId: baseline.id, originalWritten: true, originalSavedDigest: selectedScene.savedDigest });
+      expect(adopted.savedDigest).not.toBe(adopted.originalSavedDigest);
+      const current = (await projects.openReadOnly(originalRoot)).project;
+      expect(current.seriesTemplate).toEqual(baseline.seriesTemplate);
+      expect(current.shots.find(shot => shot.id === scene.shotId)?.layers.find(layer => layer.id === scene.layerId)?.source)
+        .toEqual({ kind: 'asset', assetId: assets[1]!.asset.id });
+      expect(current.shots.filter(shot => shot.id !== scene.shotId)).toEqual(baseline.shots.filter(shot => shot.id !== scene.shotId));
+      expect(current.shotTakes?.find(set => set.shotId === scene.shotId)?.activeId).toBe(adopted.adoptedTakeId);
+      if (existingTakes) {
+        const beforeTakes = baseline.shotTakes!.find(set => set.shotId === scene.shotId)!;
+        expect(adopted.originalTakeId).toBe(beforeTakes.activeId);
+        expect(adopted.originalTakeId).not.toBe(beforeTakes.takes[0]!.id);
+        const newSet = current.shotTakes!.find(set => set.shotId === scene.shotId)!;
+        expect(newSet.takes).toHaveLength(beforeTakes.takes.length + 1);
+        expect(newSet.takes.find(take => take.id === adopted.adoptedTakeId)?.name).toBe('新版素材方案 2');
+        for (const take of beforeTakes.takes) {
+          const beforeShot = editShotTake(baseline, scene.shotId, { kind: 'switch', takeId: take.id }).shots.find(shot => shot.id === scene.shotId);
+          expect(editShotTake(current, scene.shotId, { kind: 'switch', takeId: take.id }).shots.find(shot => shot.id === scene.shotId)).toEqual(beforeShot);
+          if (take.id !== beforeTakes.activeId)
+            expect(editShotTake(independent, scene.shotId, { kind: 'switch', takeId: take.id }).shots.find(shot => shot.id === scene.shotId)).toEqual(beforeShot);
+        }
+      }
+      const restored = editShotTake(current, scene.shotId, { kind: 'switch', takeId: adopted.originalTakeId });
+      expect(restored.shots.find(shot => shot.id === scene.shotId)).toEqual(baseline.shots.find(shot => shot.id === scene.shotId));
+      expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(journalBytes);
+      await expect(restarted.command(adoptRequest)).rejects.toThrow('版本已变化');
       const review = await restarted.command({ kind: 'review-cuts', batchId });
       expect(review.review?.episodes.every(row => row.cut?.kind === 'editable-rough-cut')).toBe(true);
       await expect(restarted.command({ ...chosen, kind: 'apply-template-upgrade', token: proposal.templateUpgrade!.token })).rejects.toThrow('重新预览');

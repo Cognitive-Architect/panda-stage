@@ -346,7 +346,17 @@ it('estimates reuse and exports silent MP4 without expanding nested audio occurr
     // The scoped pictures are eligible for estimation, but the active
     // sequence still has a nested shot outside that visual range.
     expect(await service.estimateReuse({ ...input.candidate, scope: { kind: 'range', startMs: 0, endMs: 125 } }))
-      .toEqual({ status: 'unavailable', reason: 'no-segment-plan' });
+      .toEqual({ status: 'unavailable', reason: 'no-segment-plan',
+        // #2183 exposes bounded advisory editorial metadata even when
+        // encoded reuse is unavailable. The out-of-scope nested composition
+        // still makes the route ineligible; no dependency key or cache hit.
+        editorialPlan: { status: 'planned', sequenceId, totalFrames: 3, fps,
+          rows: [{ fromFrame: 0, endFrameExclusive: 3, occurrenceId: project.editorialSequences![0]!.occurrences[0]!.id,
+            shotId: plain.id, takeId: null, sourceInMs: 0, sourceOutMs: 125,
+            rate: 1, reverse: false, firstSourceMs: 0, lastSourceMs: 83,
+            eligibility: 'not-eligible', reason: 'unsupported-layer' }],
+        },
+      });
     const estimatedAudioCalls = occurrences.mock.calls.length;
     occurrences.mockClear();
     const result = await service.startFormalExport(input, async () => {}).completion;

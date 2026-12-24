@@ -4,11 +4,14 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
+import { upsertTargetKeyValues } from '../../src/domain/animation-track-ops';
+import { replaceLayerAnimation } from '../../src/domain/services/replaceLayerAnimation';
 import { createCharacterPartAnimationClip } from '../../src/domain/character-part-animation';
 import { characterEndEffectorLayerStageMatrix } from '../../src/domain/character-end-effector-lock';
 import { pointThroughContactMatrix } from '../../src/domain/services/LayerContactMarkService';
 import { ProjectSchema, type Project } from '../../src/domain/models/project';
 import type { Layer } from '../../src/domain/models/layer';
+import { planPropPickupComparison, adoptPropPickup } from '../../src/domain/services/PropPickupContinuityService';
 import { LayerService } from '../../src/domain/services/LayerService';
 import { LayerMotionService } from '../../src/domain/services/LayerMotionService';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
@@ -160,6 +163,54 @@ it('reads a grounded gap or an authored pickup on exact adjacent occurrences wit
     ], false);
     const reusedSource = ProjectSchema.parse({ ...authoredReach, editorialSequences: [{ ...authoredReach.editorialSequences![0],
       occurrences: [...frames, { ...frames[0], id: repeated }] }] });
+    // Explicit calibrated turn after an earlier lift. This uses the same
+    // repeated source as ordinary pickup; only the target occurrence may change.
+    const earlyReach = new LayerMotionService().applyStagedPositionSamples(reopened, { shotId: left.id, layerId: actor.id }, [
+      { timeMs: frameTimeMs(16), point: { x: actor.x, y: actor.y } },
+      { timeMs: pickup, point: { x: actor.x + ground.x - startWrist.x, y: actor.y + ground.y - startWrist.y } },
+      { timeMs: frameTimeMs(20), point: { x: actor.x, y: actor.y } },
+    ], false);
+    const earlyRepeated = ProjectSchema.parse({ ...earlyReach, editorialSequences: reusedSource.editorialSequences });
+    const head = evaluateShotAtTime(earlyRepeated.shots[0]!, frameTimeMs(21), earlyRepeated).layers.find(row => row.id === actor.id)!;
+    const headMatrix = characterEndEffectorLayerStageMatrix(head, createCharacterPartAnimationClip(earlyRepeated, left.id, actor.id).adaptiveBasis.fixedCharacterCenter);
+    const headBone = head.characterBonePose!.find(row => row.boneId === fixture.input.look.headBoneId)!.world;
+    const headPoint = pointThroughContactMatrix(headMatrix, { x: headBone.tx, y: headBone.ty });
+    const lookPoint = { x: ground.x, y: ground.y };
+    const axis = Math.atan2(lookPoint.y - headPoint.y, lookPoint.x - headPoint.x) * 180 / Math.PI;
+    const turnRequest = { ...input, pickupFrame: 17, followThrough: {
+      skinId: fixture.input.skinId!, switchFrame: 22, endFrame: 23,
+      supports: fixture.input.supports, look: { ...fixture.input.look, targetLayerId: ground.id, frontAxisDeg: axis, turnedAxisDeg: axis },
+    } };
+    const turned = planPropPickupComparison(earlyRepeated, turnRequest);
+    expect(turned.receipt).toMatchObject({ status: 'pickup-comparison', followThrough: turnRequest.followThrough });
+    if (!turned.candidate || !turned.planDigest) throw Error(JSON.stringify(turned.receipt));
+    const acceptedTurn = adoptPropPickup(earlyRepeated, turnRequest, turned.planDigest).project;
+    expect(acceptedTurn.shots).toEqual(earlyRepeated.shots);
+    const acceptedClock = editorialClock({ ...acceptedTurn, activeEditorialSequenceId: sequenceId });
+    expect(acceptedClock.spans[0]!.shot.timelineEvents.filter(row => row.type === 'character-skin')).toHaveLength(2);
+    expect(acceptedClock.spans[2]!.shot).toEqual(earlyRepeated.shots[0]);
+    expect(planPropPickupComparison(earlyRepeated, { ...turnRequest, followThrough: { ...turnRequest.followThrough, switchFrame: 17 } }).receipt.status).toBe('candidate-only');
+    // The selected expression ID itself is not proof of visual projection.
+    // Use a separate face part (not head/hand/foot), then hide the same part.
+    const normalExpression = randomUUID(), selectedExpression = randomUUID();
+    const rigCharacter = earlyRepeated.characters.find(row => row.id === rig!.id)!;
+    if (rigCharacter.mode !== 'adaptive-parts') throw Error('fixture rig');
+    const facePartId = rigCharacter.parts.find(part => !rigCharacter.bones?.some(bone => bone.partId === part.partId))!.partId;
+    const withExpression = ProjectSchema.parse({ ...earlyRepeated, characters: earlyRepeated.characters.map(row => row.id === rigCharacter.id ? {
+      ...row, defaultExpressionId: normalExpression,
+      expressions: [{ id: normalExpression, name: '原表情', assetId: IDS.assetChar }, { id: selectedExpression, name: '指定表情', assetId: IDS.assetChar2 }],
+      faceBinding: { targetPartId: facePartId, replacePartIds: [], anchorRect: { x: 0, y: 0, width: 80, height: 80 },
+        placement: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0, flipX: false } },
+    } : row) });
+    const expressiveRequest = { ...turnRequest, followThrough: { ...turnRequest.followThrough, expressionId: selectedExpression } };
+    expect(planPropPickupComparison(withExpression, expressiveRequest).receipt).toMatchObject({ status: 'pickup-comparison' });
+    const faceClip = createCharacterPartAnimationClip(withExpression, left.id, actor.id);
+    const hiddenFace = replaceLayerAnimation(withExpression, left.id, actor.id, { ...faceClip,
+      tracks: upsertTargetKeyValues(faceClip.tracks, { kind: 'character-part', layerId: actor.id, partId: facePartId },
+        frameTimeMs(21), { 'appearance.visible': 0 }, { forceWrite: true }),
+    });
+    expect(planPropPickupComparison(hiddenFace, expressiveRequest).receipt).toMatchObject({ status: 'candidate-only',
+      reason: expect.stringContaining('正式可见图像未获证实') });
     const runCompare = (project: Project, preview?: 'original' | 'proposal', expectedOffset = 0, pickupFrame = 17) => {
       editor.open(root, project);
       const before = editor.getSnapshot()!;

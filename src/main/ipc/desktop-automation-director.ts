@@ -39,7 +39,8 @@ const digestReceipt = (receipt: DirectorReceipt) => sha256(JSON.stringify(Direct
 export function summarizeDirectorReview(receipt: DirectorReceipt) {
   const { id: reviewId, title, shotIds, revisionOf, changes } = receipt;
   return { reviewId, title, shotIds, changeCount: changes.length, ...(revisionOf && { revisionOf }),
-    ...(receipt.deferredRehearsalBeats && { deferredRehearsalBeats: receipt.deferredRehearsalBeats }) };
+    ...(receipt.deferredRehearsalBeats && { deferredRehearsalBeats: receipt.deferredRehearsalBeats }),
+    ...(receipt.styleChoice && { styleChoice: receipt.styleChoice }) };
 }
 
 export function countDirectorChanges(receipt: DirectorReceipt) {
@@ -332,6 +333,7 @@ export function createDirectorReviewStore(userData: string) {
             ...(receipt.savedPerformance && { savedPerformance: receipt.savedPerformance }),
             changedProperties: receipt.changes.length, capture: receipt.capture, ...(receipt.revisionOf && { revisionOf: receipt.revisionOf }),
             ...(receipt.confirmedRehearsal && { confirmedRehearsal: receipt.confirmedRehearsal }),
+            ...(receipt.styleChoice && { styleChoice: receipt.styleChoice }),
             ...(receipt.deferredRehearsalBeats && { deferredShotIds: [...new Set(receipt.deferredRehearsalBeats.map(row => row.shotId))] }) };
         } catch { return { status: 'unavailable' as const, reviewId }; }
       }));

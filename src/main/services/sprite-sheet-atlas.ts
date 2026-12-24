@@ -126,7 +126,7 @@ function paethPredictor(a: number, b: number, c: number): number {
   return c;
 }
 
-export function decodeRgbaPng(bytes: Uint8Array): RgbaImage {
+export function decodeRgbaPng(bytes: Uint8Array, maxPixels?: number): RgbaImage {
   if (bytes.length < 33) {
     throw new Error('PNG data is too short.');
   }
@@ -159,7 +159,8 @@ export function decodeRgbaPng(bytes: Uint8Array): RgbaImage {
       throw new Error('Truncated PNG chunk.');
     }
     if (type === 'IHDR') {
-      if (length !== 13) throw new Error('Invalid PNG IHDR length.');
+      // A later IHDR must not overwrite validated dimensions.
+      if (offset !== 8 || length !== 13) throw new Error('Invalid or repeated PNG IHDR.');
       width = view.getUint32(dataStart, false);
       height = view.getUint32(dataStart + 4, false);
       bitDepth = bytes[dataStart + 8]!;
@@ -184,6 +185,14 @@ export function decodeRgbaPng(bytes: Uint8Array): RgbaImage {
     throw new Error(`Unsupported PNG colorType=${colorType}.`);
   }
 
+  const pixels = width * height;
+  const stride = width * channels;
+  const expectedLength = height * (stride + 1);
+  if (!Number.isSafeInteger(pixels) || !Number.isSafeInteger(expectedLength) ||
+      (maxPixels !== undefined && pixels > maxPixels)) {
+    throw new Error('PNG dimensions exceed the decode budget.');
+  }
+
   const totalIdat = idatChunks.reduce((sum, chunk) => sum + chunk.length, 0);
   const compressed = new Uint8Array(totalIdat);
   let writePos = 0;
@@ -192,9 +201,7 @@ export function decodeRgbaPng(bytes: Uint8Array): RgbaImage {
     writePos += chunk.length;
   }
 
-  const inflated = inflateSync(compressed);
-  const stride = width * channels;
-  const expectedLength = height * (stride + 1);
+  const inflated = inflateSync(compressed, { maxOutputLength: expectedLength });
   if (inflated.length < expectedLength) {
     throw new Error('Decompressed PNG scanline data is truncated.');
   }

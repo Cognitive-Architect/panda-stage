@@ -3,7 +3,7 @@ import {
   LayerMotionService, readTargetAuthoredKeyValues, resolveStagePickOccurrence, stagePickTakeId, targetTracks, verifyStagePickTarget,
   type LayerMotionValues, type Project,
 } from '../../domain';
-import { recordOrdinaryPopShake, planOrdinaryLayerPopShake, applySecondShakeRevision } from '../../domain/ordinary-layer-performance';
+import { recordOrdinaryPopShake, planOrdinaryLayerPopShake, applySecondShakeRevision, planOrdinaryPositionComposition, applyOrdinaryPositionRangeRetime } from '../../domain/ordinary-layer-performance';
 import { saveEditorialSequence } from '../../domain/services/EditorialSequenceService';
 import { insertIsolatedPlacementGuards, planLayerPointKeys } from '../../domain/services/LayerPointPlacement';
 import { shotTakeOverrides } from '../../domain/services/RehearsalChanges';
@@ -125,6 +125,20 @@ export function applyDesktopLayerKeyframe(
         ...(edit.isolateFrame ? { isolateFrame: true } : {}),
       },
     };
+  }
+  if (edit.kind === 'retime-position-range') {
+    const candidate = applyOrdinaryPositionRangeRetime(project, shotId, layerId, edit);
+    return { project: edit.preview ? project : candidate, label: '调整普通图片位移选段',
+      value: { shotId, layerId, action: edit.kind, preview: !!edit.preview, mode: edit.mode,
+        keys: candidate.shots.find(row => row.id === shotId)!.layers.find(row => row.id === layerId)!
+          .shotMotion!.tracks.find(row => row.property === edit.property && row.target.kind === 'layer')!.keys } };
+  }
+  if (edit.kind === 'compose-position') {
+    const plan = planOrdinaryPositionComposition(project, shotId, layerId, edit);
+    const candidate = plan.keys.length ? applyDesktopLayerKeyframe(project, { ...command,
+      edit: { kind: 'upsert-many', keys: plan.keys } }).project : project;
+    return { project: edit.preview ? project : candidate, label: '组合普通图片位移动作',
+      value: { shotId, layerId, action: edit.kind, ...plan, preview: !!edit.preview } };
   }
   if (edit.kind === 'author-pop-shake') {
     const plan = planOrdinaryLayerPopShake(project, shotId, layerId, edit);

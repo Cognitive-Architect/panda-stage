@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
+export const DEFAULT_OBSERVATION_OUTPUT_SIZE = { width: 640, height: 360 } as const;
 export const MAX_OBSERVATION_SAMPLES = 12;
+export const MAX_SILHOUETTE_WINDOW_FRAMES = 16;
 export const MAX_PROJECT_REHEARSAL_FRAMES = 120;
 export const MAX_OBSERVATION_FRAME_CHUNK_BYTES = 48 * 1024;
 
@@ -33,6 +35,13 @@ export const ObservationSamplesSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('sequence'), startFrame: ObservationTime, count: z.number().int().min(1).max(MAX_OBSERVATION_SAMPLES),
     step: z.number().int().min(1).optional() }),
 ]);
+// A silhouette-only native window avoids silently widening regular PNG or
+// rehearsal sample budgets. The entire requested window stays in the receipt.
+export const ObservationSilhouetteWindowSchema = z.strictObject({
+  kind: z.literal('silhouette-window'), startFrame: ObservationTime, endFrame: ObservationTime,
+}).refine(({ startFrame, endFrame }) =>
+  endFrame >= startFrame && endFrame - startFrame < MAX_SILHOUETTE_WINDOW_FRAMES,
+'Select one to sixteen consecutive native silhouette frames.');
 const ProbeCoordinate = z.number().min(-100_000).max(100_000);
 const ProbeTarget = { layerId: z.uuid(), boneId: z.uuid().optional() };
 export const ObservationReachProbeSchema = z.strictObject({
@@ -42,8 +51,14 @@ export const ObservationReachProbeSchema = z.strictObject({
 });
 export type ObservationReachProbe = z.infer<typeof ObservationReachProbeSchema>;
 
-export const ObservationSilhouetteProbeSchema = z.strictObject({ tipLayerId: z.uuid(), torsoLayerId: z.uuid(), includeProtrusion: z.literal(true).optional() })
-  .refine(({ tipLayerId, torsoLayerId }) => tipLayerId !== torsoLayerId, 'Choose distinct ordinary image layers.');
+export const ObservationSilhouetteProbeSchema = z.strictObject({ tipLayerId: z.uuid(), torsoLayerId: z.uuid(), includeProtrusion: z.literal(true).optional(),
+  includeVisibilityBreakdown: z.literal(true).optional(),
+  tipPartId: z.string().min(1).max(160).optional(), torsoPartIds: z.array(z.string().min(1).max(160)).min(1).max(32).optional() })
+  .refine(probe => probe.tipPartId || probe.torsoPartIds
+    ? probe.tipLayerId === probe.torsoLayerId && !!probe.tipPartId && !!probe.torsoPartIds &&
+      !probe.torsoPartIds.includes(probe.tipPartId) && new Set(probe.torsoPartIds).size === probe.torsoPartIds.length &&
+      probe.includeProtrusion === true
+    : probe.tipLayerId !== probe.torsoLayerId, 'Choose distinct ordinary layers, or explicit disjoint Parts of one Character instance.');
 export type ObservationSilhouetteProbe = z.infer<typeof ObservationSilhouetteProbeSchema>;
 
 export const ObservationOutputSchema = z.strictObject({

@@ -307,6 +307,23 @@ describe('UnsavedCloseController', () => {
     expect(closeWindow).toHaveBeenCalledOnce();
   });
 
+  it('joins terminal settlement after the final renderer sync before approving normal quit', async () => {
+    let release!: () => void, start!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { start = resolve; });
+    const harness = controller('discard'), quitApplication = vi.fn();
+    const guard = new UnsavedCloseGuard({
+      controller: harness.value, synchronizeRenderer, closeWindow: vi.fn(), quitApplication,
+      finishPendingWork: async () => { start(); await waiting; },
+    });
+    guard.handleBeforeQuit({ preventDefault: vi.fn() });
+    await started;
+    expect(quitApplication).not.toHaveBeenCalled();
+    release();
+    await guard.waitForIdle();
+    expect(quitApplication).toHaveBeenCalledOnce();
+  });
+
   it('leaves the window open when pending work is kept running', async () => {
     const harness = controller('discard');
     const closeWindow = vi.fn();

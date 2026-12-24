@@ -3250,6 +3250,26 @@ export class LayerService {
     this.assertEditable(shot, layer);
     if (layer.source.kind === 'control') throw new Error('请为实际绘制图层添加动作控制器。');
     const parsed = LayerProceduralControllersSchema.parse(controllers);
+    if (parsed.some(row => row.kind === 'path' && row.repeat) || layer.proceduralMotion?.some(row => row.kind === 'path' && row.repeat)) {
+      assertShotEditable(project, shotId);
+    }
+    if (parsed.some(row => row.kind === 'path' && row.repeat)) {
+      const source = layer.source;
+      if (source.kind !== 'asset' || !project.assets.some(asset => asset.id === source.assetId && asset.kind === 'image') ||
+          parsed.length !== 1 || layer.parentLayerId || layer.parentAttachment || layer.parentKeys?.length || layer.parentSpaceOffset ||
+          layer.maskTargets || layer.effectStack?.length || layer.visualEffects || layer.particleEmitter || layer.pinWarp ||
+          layer.contactMarks || layer.contactPasses?.length || layer.doorGrip || layer.endEffectorLocks?.length ||
+          layer.animationTimeLink || layer.controllerTracks?.length || shot.sharedSceneLink || shot.recurringRules?.length ||
+          project.shotTakes?.some(set => set.shotId === shot.id) || shot.timelineEvents.some(event => event.layerId === layer.id) ||
+          shot.effectCues?.some(cue => cue.layerIds.includes(layer.id)) ||
+          shot.layers.some(row => row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id) ||
+            row.maskTargets?.includes(layer.id) || row.animationTimeLink?.sourceLayerId === layer.id ||
+            row.contactPasses?.some(pass => pass.handoffLink?.rightPropId === layer.id || pass.handoffSource?.propId === layer.id)) ||
+          project.shots.some(other => other.id !== shot.id && other.layers.some(row => row.contactPasses?.some(pass =>
+            pass.handoffLink?.rightShotId === shot.id && pass.handoffLink.rightPropId === layer.id ||
+            pass.handoffSource?.shotId === shot.id && pass.handoffSource.propId === layer.id))))
+        throw Error('闭合重复路径仅支持单一独立普通图片层；保留父级、接触、演法和其他效果，不能覆盖。');
+    }
     if (parsed.some(row => row.endMs > shot.durationMs || row.bakedRanges?.some(range => range.endMs > shot.durationMs)))
       throw new Error('控制器或烘焙片段区间超出镜头。');
     if (JSON.stringify(layer.proceduralMotion ?? []) === JSON.stringify(parsed)) return project;

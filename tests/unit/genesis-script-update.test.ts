@@ -357,3 +357,21 @@ describe('scoped script rework', () => {
     expect(withdrawScriptRework(reversed.project, source.id, operationId).project).toBe(reversed.project);
   });
 });
+
+it('does not delete an unclaimed original-work bound shot without an explicit legal migration', () => {
+  const { project, source } = seed();
+  const [first, second] = source.shots;
+  const at = { chapter: '第35章', start: 35, end: 35 };
+  const protectedProject = ProjectSchema.parse({ ...project, genesisScriptSources: [{ ...source,
+    adaptation: { workId: crypto.randomUUID(), version: 'v1', title: '原著', readThrough: at,
+      excerpts: [{ key: 'watch', at, text: '见过怀表' }], claims: [], clues: [],
+      links: [{ block: 2, sourceKeys: ['watch'], action: 'keep', reason: '保留因果' }] },
+    adaptationBindings: [{ index: 0, shotId: second!.shotId }],
+  }] });
+  const plan = planGenesisScriptUpdate(protectedProject, fresh(protectedProject, one, { 1: 600, 2: 700 }), {
+    sourceId: source.id, blocks: { 1: first!.shotId }, removals: [second!.shotId], selected: ['remove:' + second!.shotId],
+  });
+  expect(plan.rows.find(row => row.targetId === second!.shotId)).toMatchObject({ status: 'conflict', details: [expect.stringContaining('原著依据')] });
+  expect(plan.project.shots).toEqual(protectedProject.shots);
+  expect(plan.project.genesisScriptSources).toEqual(protectedProject.genesisScriptSources);
+});

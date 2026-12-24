@@ -12,11 +12,13 @@ import { executeDesktopAutomationEdit, readDesktopAutomationEditReceipt } from '
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS, DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
-import { buildProject, IDS } from '../unit/domain/testProject';
+import { buildProjectWithAnimation, IDS } from '../unit/domain/testProject';
+import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
 
 it('recovers a missing renderer ACK from the real atomic edit, without replaying or claiming a save', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-edit-reconcile-'));
-  const project = buildProject();
+  const project = buildProjectWithAnimation();
+  const parts = adaptivePartsFixture(IDS.assetChar).slice(0, 2);
   editorProjectStore.open(path.join(dir, 'episode.pandastage'), project);
   const revision = editorProjectStore.getSnapshot()!.revision;
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -56,7 +58,9 @@ it('recovers a missing renderer ACK from the real atomic edit, without replaying
 
     const operationId = randomUUID();
     const submit = { name: 'edit.submit', session, operationId, expectedRevision: revision,
-      operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '新镜头' }] };
+      operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '新镜头' },
+        { name: 'asset.edit', edit: { kind: 'animation', animationId: IDS.animation, changes: { name: 'C:/private/animated.fla' } } },
+        { name: 'character.parts.create', title: '新分件', parts }] };
     // Reject at the socket before dispatch, with a useful location but no payload echo.
     const batch = { name: 'batch', session, expectedRevision: revision };
     expect(await send({ ...batch, operations: Array(33).fill(submit.operations[0]) }))
@@ -77,6 +81,19 @@ it('recovers a missing renderer ACK from the real atomic edit, without replaying
     await vi.waitFor(async () => expect(await send(status)).toMatchObject({
       ok: true, data: { status: 'unknown', result: { outcomeUnknown: true }, recoveryTarget: { kind: 'batch' } },
     }));
+    const unknown = await send(status);
+    expect(await send({ ...status, receiptMode: 'standard' })).toEqual(unknown);
+    expect(await send({ ...status, receiptMode: 'detailed' })).toMatchObject({ data: { ...unknown.data,
+      receiptMode: 'detailed', evidenceSummary: { unitCount: 0 } } });
+    for (const receiptMode of ['brief', 'diagnostic']) {
+      expect(await send({ ...status, receiptMode })).toMatchObject({ ok: true, data: {
+        receiptMode, operationId, session, status: 'unknown', result: { ok: false, code: 'TIMEOUT', outcomeUnknown: true },
+        recoveryTarget: { kind: 'batch', requestId: unknown.data.recoveryTarget.requestId },
+        nextAction: { ...status, receiptMode: 'standard' },
+      } });
+    }
+    expect(recoveries).toBe(0);
+    expect(dispatches).toBe(1);
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.name).toBe('新镜头');
     expect(await send({ ...reconcile, session: { ...session, instanceId: session.instanceId + 1 } }))
       .toMatchObject({ ok: false, code: 'NOT_FOUND' });
@@ -89,6 +106,22 @@ it('recovers a missing renderer ACK from the real atomic edit, without replaying
     } } } });
     expect(await send(reconcile)).toEqual(settled);
     expect(await send(submit)).toEqual(settled);
+    expect(await send({ ...status, receiptMode: 'standard' })).toEqual(settled);
+    expect(await send({ ...status, receiptMode: 'detailed' })).toMatchObject({ data: { ...settled.data,
+      receiptMode: 'detailed', evidenceSummary: { unitCount: 0 } } });
+    const generatedCharacterId = editorProjectStore.getSnapshot()!.project.characters.at(-1)!.id;
+    for (const receiptMode of ['brief', 'diagnostic']) {
+      const compact = await send({ ...status, receiptMode });
+      expect(compact).toMatchObject({ ok: true, data: {
+        receiptMode, operationId, session, status: 'completed', result: { ok: true, data: {
+          command: 'batch', changed: true, dirty: true, revision: revision + 1,
+          steps: [{ command: 'shot.rename', shotId: IDS.shot },
+            { command: 'asset.edit', kind: 'animation', animationId: IDS.animation },
+            { command: 'character.parts.create', characterId: generatedCharacterId, partIds: parts.map(part => part.partId) }],
+        } }, nextAction: { ...status, receiptMode: 'standard' },
+      } });
+      expect(JSON.stringify(compact)).not.toContain('private');
+    }
     expect(recoveries).toBe(1);
     expect(dispatches).toBe(1);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);

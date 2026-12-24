@@ -14,7 +14,7 @@ import { useTimelineUi } from '../timeline/timelineUiStore';
 
 type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean; onPreview?: (project: Project, startMs: number) => void };
 type Plan = ReturnType<typeof planCharacterReach>;
-const tiers = { contact: '原手已达', forearm: '前臂微调', arm: '手臂调整', shoulder: '肩臂调整', body: '保脚重心调整' };
+const tiers = { contact: '原手已达', forearm: '前臂微调', arm: '手臂调整', shoulder: '肩臂调整', body: '保脚重心调整', walk: '走近、伸手并返回' };
 const supports = { 'foot-locks-preserved': '保留脚锁', 'seat-binding-preserved': '保留原座面绑定', 'seat-and-foot-locks-preserved': '保留座面绑定与脚锁', unknown: '支撑未确认' };
 
 export function CharacterReachControl({ snapshot, shot, layer, suspended, onPreview }: Props) {
@@ -31,6 +31,8 @@ export function CharacterReachControl({ snapshot, shot, layer, suspended, onPrev
   const parent = shot.layers.find(row => row.id === parentId);
   const [posture, setPosture] = useState<'standing' | 'seated'>(() => parent?.contactMarks?.some(mark => mark.kind === 'seat') ? 'seated' : 'standing');
   const [shift, setShift] = useState(0);
+  const [walkDistance, setWalkDistance] = useState(0);
+  const [groundId, setGroundId] = useState('');
   const [prepared, setPrepared] = useState<{ snapshot: EditorProjectSnapshot; plan: Plan }>();
   const [error, setError] = useState('');
   const actorId = layer.source.kind === 'character' ? layer.source.characterId : undefined;
@@ -40,6 +42,15 @@ export function CharacterReachControl({ snapshot, shot, layer, suspended, onPrev
   const marks = shot.layers.filter(row => row.id !== layer.id).flatMap(row => (row.contactMarks ?? [])
     .filter(mark => mark.kind === 'grip').map(mark => ({ id: row.id + ':' + mark.id, layerId: row.id, markId: mark.id, name: row.name + ' · ' + mark.name })));
   if (!hands.length || !marks.length) return null;
+  const grounds = shot.layers.filter(row => row.id !== layer.id && row.source.kind === 'asset').flatMap(row => (row.contactMarks ?? [])
+    .filter(mark => mark.kind === 'ground' && mark.end && !mark.anchorBoneId)
+    .map(mark => ({ id: row.id + ':' + mark.id, layerId: row.id, markId: mark.id, name: row.name + ' · ' + mark.name })));
+  const ground = grounds.find(row => row.id === groundId);
+  const initialFeet = (side: 'left' | 'right') => (shot.timelineMarkers ?? []).filter(row => row.timeMs === frameTimeMs(Math.max(0, frames.approachFrame - 12), fps) &&
+    row.footContact?.layerId === layer.id && row.footContact.side === side && row.footContact.heel && row.footContact.forefoot &&
+    !row.footContact.intentionalAirborne && ['manual', 'observed'].includes(row.footContact.origin) &&
+    ['support', 'landing', 'pause'].includes(row.footContact.phase));
+  const left = initialFeet('left'), right = initialFeet('right');
   const selectedHand = hands.find(row => row.id === handId) ?? (hands.length === 1 ? hands[0] : undefined);
   const selectedMark = marks.find(row => row.id === markId) ?? (marks.length === 1 ? marks[0] : undefined);
   const events = shot.timelineEvents.filter((row): row is Extract<Shot['timelineEvents'][number], { type: 'character-action' }> => row.type === 'character-action' && row.layerId === layer.id &&
@@ -50,10 +61,16 @@ export function CharacterReachControl({ snapshot, shot, layer, suspended, onPrev
   const inspect = () => {
     if (!live() || !selectedHand || !selectedMark || !selectedEvent) return;
     reset();
+    if (groundId && (!ground || left.length !== 1 || right.length !== 1) && posture === 'standing' && walkDistance > 0) {
+      setError('请在走近起始帧分别标记唯一的左右脚鞋跟和前掌。'); return;
+    }
     try {
       const plan = planCharacterReach(snapshot.project, { shotId: shot.id, layerId: layer.id, handBoneId: selectedHand.id,
         targetLayerId: selectedMark.layerId, gripMarkId: selectedMark.markId, sourceEventId: selectedEvent.id, posture,
-        maxBodyShift: shift, ...frames });
+        maxBodyShift: shift, ...frames, ...(posture === 'standing' && walkDistance > 0 && { walkApproach: {
+          startFrame: Math.max(0, frames.approachFrame - 12), endFrame: Math.min(max, frames.recoveryFrame + 13), distance: walkDistance,
+          ...(ground && left.length === 1 && right.length === 1 && { ground: { layerId: ground.layerId, markId: ground.markId,
+            leftMarkerId: left[0]!.id, rightMarkerId: right[0]!.id } }) } }) });
       setPrepared({ snapshot, plan });
     } catch (cause) { setError(cause instanceof Error ? cause.message : '无法试算握点。'); }
   };
@@ -80,12 +97,19 @@ export function CharacterReachControl({ snapshot, shot, layer, suspended, onPrev
         </div>)}
         {posture === 'standing' && <NumericField scope="reach-shift" label="允许重心移动" scrubLabel="调整重心移动限度" value={String(shift)} min={0} max={240} step={1}
           onCommit={value => { setShift(Math.max(0, Math.min(240, value))); reset(); }} />}
+        {posture === 'standing' && <NumericField scope="reach-walk" label="允许走近距离（0 不迈步）" scrubLabel="调整走近距离"
+          value={String(walkDistance)} min={0} max={240} step={1}
+          onCommit={value => { setWalkDistance(Math.max(0, Math.min(240, value))); reset(); }} />}
+        {posture === 'standing' && walkDistance > 0 && <label>落地几何核对<select value={groundId} onChange={event => { setGroundId(event.currentTarget.value); reset(); }}>
+          <option value="">不核对（落地待验）</option>{grounds.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+        </select></label>}
+        {groundId && walkDistance > 0 && <p>需要走近起始帧的左右脚手标鞋跟、前掌；仅核对所选地面线上的站姿和原生落地帧。</p>}
       </details>
       <Button variant="secondary" disabled={!selectedHand || !selectedMark || !selectedEvent} onClick={inspect}>检查伸手</Button>
       {plan?.status === 'constraint' && <span role="status">{supports[plan.support]} · {plan.message}</span>}
       {plan?.status === 'planned' && <>
-        <span role="status">{tiers[plan.tier]} · {supports[plan.support]}</span>
-        {onPreview && <Button variant="secondary" onClick={() => { if (live()) onPreview(plan.project, frameTimeMs(frames.approachFrame, fps)); }}>原速预览伸手</Button>}
+        <span role="status">{tiers[plan.tier]} · {plan.walk ? (plan.walk.landingEvidence === 'marked-landing-geometry-verified' ? '标记落地几何通过，连续支撑与像素待验' : '落地待验') : supports[plan.support]}</span>
+        {onPreview && <Button variant="secondary" onClick={() => { if (live()) onPreview(plan.project, frameTimeMs(plan.walk?.startFrame ?? frames.approachFrame, fps)); }}>原速预览伸手</Button>}
         {plan.project !== snapshot.project && <Button onClick={() => {
           if (!live()) return;
           try { editorProjectStore.updateProject(plan.project, '编排伸手取物'); reset(); }

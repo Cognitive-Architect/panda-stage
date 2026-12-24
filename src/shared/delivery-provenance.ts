@@ -48,8 +48,43 @@ const ReviewCoverage = z.strictObject({
     sound: z.enum(['declared-listened', 'stream-absent', 'before-stream', 'after-stream', 'audio-extent-unverified', 'unverified']),
   })).min(1).max(12),
 });
+const FrameRange = z.strictObject({ startFrame: Time, endFrame: Time });
+export const DeliveryReviewRangeSchema = FrameRange.extend({
+  occurrenceId: z.uuid(), note: z.string().trim().min(1).max(180),
+  disposition: ReviewPoint.shape.disposition,
+  pictureViewed: z.boolean(), soundListened: z.boolean(), subtitlesChecked: z.boolean(), cutsChecked: z.boolean(),
+}).refine(range => range.startFrame < range.endFrame, 'Expected a nonempty half-open frame interval');
+export const DELIVERY_REVIEW_RANGE_CAPACITY = 2048 * 4;
+export const DELIVERY_REVIEW_RANGE_PAGE = 64;
+export const DeliveryReviewRangeCoverageSchema = z.strictObject({
+  wholeFilm: z.literal('not-certified'), evidence: z.literal('director-declared-with-media-probe'),
+  expectedFrames: Time, recordedFrames: Time.nullable(), recordVersion: Time, rangeTotal: Time, rangeOffset: Time, fps: ExportOutputFpsSchema,
+  occurrences: z.array(z.strictObject({ ...Identity, shotName: z.string(), index: Time,
+    expected: z.array(FrameRange),
+    media: z.strictObject({ picture: z.enum(['probed', 'unknown']), sound: z.enum(['probed', 'absent', 'unknown']),
+      pictureUnavailable: z.array(FrameRange), soundUnavailable: z.array(FrameRange) }),
+    unchecked: z.strictObject({ picture: z.array(FrameRange), sound: z.array(FrameRange), subtitles: z.array(FrameRange), cuts: z.array(FrameRange) }),
+  })),
+  ranges: z.array(z.strictObject({
+    declaration: DeliveryReviewRangeSchema,
+    status: z.enum(['bound', 'outside-occurrence', 'media-unverified', 'outside-recorded-media']),
+    position: z.strictObject({ ...Identity, frameIndex: Time, outputFrameMs: Time, sequenceTimeMs: Time,
+      sourceTimeMs: Time, role: z.enum(['incoming', 'outgoing', 'single']) }).optional(),
+    sound: z.enum(['declared-listened', 'outside-audio-extent', 'stream-absent', 'audio-extent-unverified', 'unverified']),
+  })),
+});
+export type DeliveryReviewRangeCoverage = z.infer<typeof DeliveryReviewRangeCoverageSchema>;
 export const DeliveryProvenanceActionSchema = z.strictObject({ kind: z.literal('provenance'), jobId: z.uuid(), timeMs: Time,
   reviewPoints: z.array(ReviewPoint).min(1).max(12).optional(),
+  reviewRanges: z.array(DeliveryReviewRangeSchema).max(DELIVERY_REVIEW_RANGE_PAGE).optional(),
+  reviewRangePatch: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('append'), declarations: z.array(DeliveryReviewRangeSchema).min(1).max(DELIVERY_REVIEW_RANGE_PAGE) }),
+    z.strictObject({ kind: z.literal('remove'), indexes: z.array(Time).min(1).max(DELIVERY_REVIEW_RANGE_PAGE) }),
+  ]).optional(),
+  inheritReviewFromJobId: z.uuid().optional(),
+  reviewRangeOffset: Time.optional(),
+  includeStoredReviewRanges: z.literal(true).optional(),
+  expectedReviewRangeVersion: Time.optional(),
 });
 
 export type DeliveryProvenanceAction = z.infer<typeof DeliveryProvenanceActionSchema>;
@@ -64,7 +99,10 @@ export const DeliveryProvenanceResultSchema = z.discriminatedUnion('status', [
     picture: z.array(Source).min(1).max(2),
     transition: EditorialTransitionSchema.extend({ progress: z.number().min(0).max(1) }).optional(),
     sound: z.array(Sound.omit({ gainEnvelope: true }).extend({ sourceTimeMs: Scalar, gain: Scalar })).max(128),
-    omittedSounds: Time, reviewCoverage: ReviewCoverage.optional(),
+    omittedSounds: Time, reviewCoverage: ReviewCoverage.optional(), reviewRangeCoverage: DeliveryReviewRangeCoverageSchema.optional(),
+    reviewInheritance: z.strictObject({ sourceJobId: z.uuid(), status: z.enum(['inherited', 'partial-inherited', 'not-equivalent', 'source-unavailable']),
+      reason: z.enum(['scope-or-media-not-equivalent', 'decoded-proof-unavailable']).optional(),
+      affected: z.array(z.strictObject({ occurrenceId: z.uuid(), index: Time })).max(2048) }).optional(),
   }),
 ]);
 export type DeliveryProvenanceResult = z.infer<typeof DeliveryProvenanceResultSchema>;

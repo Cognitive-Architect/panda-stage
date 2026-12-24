@@ -52,7 +52,7 @@ export const EnsembleRecipeStepSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...EnsembleStepBase, kind: z.literal('mouth'), state: z.enum(['open', 'rest']) }),
   z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('dialogue'), text: z.string().trim().min(1).max(8_000),
     audioAssetId: IdSchema.optional(), sourceOffsetMs: z.number().int().nonnegative().optional() }),
-  z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('sound'), assetId: IdSchema, sourceOffsetMs: z.number().int().nonnegative().optional(),
+  z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('sound'), assetId: IdSchema, role: z.enum(['bgm', 'sfx']).optional(), sourceOffsetMs: z.number().int().nonnegative().optional(),
     volume: z.number().finite().min(0).max(2).optional() }),
   z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('effect'), style: z.enum(['burst', 'speed-lines', 'flash']),
     radius: z.number().positive().max(2048), count: z.number().int().min(1).max(32).optional(), templateSlot: EnsembleRoleId.optional(), templateAssetId: IdSchema.optional() }),
@@ -78,9 +78,9 @@ export const EnsembleRecipeSchema = z.strictObject({
   if (!recipe.steps.length && !recipe.exchange) context.addIssue({ code: 'custom', message: '多人配方需要步骤或交接节拍。' });
   if (recipe.roles.length < 2 && (recipe.exchange || recipe.reference || recipe.markers.length > 0 ||
     (recipe.roles.length === 0
-      ? recipe.steps.some(step => step.kind !== 'camera-key' || step.slot !== 'camera')
-      : recipe.roles[0]?.kind !== 'actor' || recipe.steps.some(step => step.kind !== 'pose' && step.kind !== 'pause' && step.kind !== 'camera-key'))))
-    context.addIssue({ code: 'custom', message: '仅独立机位、单演员姿势与停顿可以少于两个角色槽。' });
+      ? recipe.steps.some(step => !(step.kind === 'camera-key' && step.slot === 'camera' || step.kind === 'sound' && step.slot === 'sound'))
+      : recipe.roles[0]?.kind !== 'actor' || recipe.steps.some(step => step.kind !== 'pose' && step.kind !== 'pause' && step.kind !== 'camera-key' && step.kind !== 'action' && step.kind !== 'expression' && step.kind !== 'sound'))))
+    context.addIssue({ code: 'custom', message: '仅独立机位、声音、单演员动作、表情、姿势与停顿可以少于两个角色槽。' });
   if (recipe.referenceTargets && !recipe.reference) context.addIssue({ code: 'custom', message: '仅保留参考证据时需要实际参考。' });
   if (recipe.exchange && (recipe.reference || recipe.roles.length !== 3 || recipe.markers.length > 0 ||
     recipe.steps.some(step => step.slot === 'prop' || step.kind !== 'action' && step.kind !== 'preset') ||
@@ -104,7 +104,7 @@ export const EnsembleRecipeSchema = z.strictObject({
     }
   }
   for (const [index, row] of recipe.steps.entries()) {
-    if ((!roleIds.has(row.slot) && !(recipe.roles.length < 2 && row.kind === 'camera-key' && row.slot === 'camera')) || row.syncId && !markerIds.has(row.syncId) || row.requires?.some(id => id === row.id || !stepIds.has(id)) ||
+    if ((!roleIds.has(row.slot) && !(recipe.roles.length < 2 && (row.kind === 'camera-key' && row.slot === 'camera' || row.kind === 'sound' && row.slot === 'sound'))) || row.syncId && !markerIds.has(row.syncId) || row.requires?.some(id => id === row.id || !stepIds.has(id)) ||
       row.kind === 'prop' && (row.propSlot === row.slot || recipe.roles.find(role => role.id === row.propSlot)?.kind !== 'prop') ||
       row.kind === 'camera' && row.fromSlot && !roleIds.has(row.fromSlot) ||
       row.kind === 'effect' && row.templateSlot && recipe.roles.find(role => role.id === row.templateSlot)?.kind !== 'prop') context.addIssue({ code: 'custom',

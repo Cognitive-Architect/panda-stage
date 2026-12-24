@@ -239,7 +239,8 @@ it('saves and reopens independent camera and pause recipes through native automa
     const created = await service.create(root, { name: '单演员提取' });
     const source = buildProject(), shot = source.shots[0]!;
     const key = { timeMs: 0, centerX: 520, centerY: 300, zoom: 1.6, rotationDeg: 10, interpolationToNext: 'linear' as const };
-    const single = { ...shot, timelineEvents: [], dialogues: [], audioClips: [], camera: { mode: 'manual' as const, keys: [key] } };
+    const single = { ...shot, timelineEvents: [{ id: randomUUID(), layerId: IDS.layerChar, type: 'expression' as const,
+      expressionId: IDS.expressionAngry, startMs: 0, endMs: 125 }], dialogues: [], audioClips: [], camera: { mode: 'manual' as const, keys: [key] } };
     expect(single.layers.filter(layer => layer.source.kind === 'character')).toHaveLength(1);
     await service.save(root, { ...source, id: created.project.id, shots: [single] });
     editor.open(root, (await service.openReadOnly(root)).project);
@@ -261,6 +262,13 @@ it('saves and reopens independent camera and pause recipes through native automa
     const pause = run({ name: 'recipe.ensemble.extract.apply', ...base, title: '单人停顿', layerIds: [IDS.layerChar], kinds: ['pause'] });
     if (!pause.ok) throw new Error(pause.message);
     expect(pause.data.ensemble).toMatchObject({ roles: [{ id: 'actor-1', kind: 'actor' }], steps: [{ kind: 'pause' }] });
+    const expression = { ...base, title: '单人表情', layerIds: [IDS.layerChar], kinds: ['expression'] };
+    const expressionPlan = run({ name: 'recipe.ensemble.extract.plan', ...expression });
+    expect(expressionPlan).toMatchObject({ ok: true, data: { ensemble: { roles: [{ id: 'actor-1', kind: 'actor' }],
+      steps: [{ kind: 'expression', preferredName: '生气' }] } } });
+    const expressionSaved = run({ name: 'recipe.ensemble.extract.apply', ...expression });
+    if (!expressionSaved.ok) throw new Error(expressionSaved.message);
+
     expect(run({ name: 'recipe.ensemble.extract.plan', ...base, title: '不允许的交接', layerIds: [IDS.layerChar], kinds: ['prop'] }))
       .toMatchObject({ ok: false });
     expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);

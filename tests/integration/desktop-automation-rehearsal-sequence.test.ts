@@ -77,6 +77,18 @@ it('automatically computes 48/49 ordered operations privately and confirms both 
     await vi.advanceTimersByTimeAsync(24 * 3);
     expect(status(exact)).toMatchObject({ status: 'ready', completed: 48 });
     const exactCandidate = readCandidate(exact);
+    const standard = status(exact);
+    expect(expectOk({ kind: 'sequence-status', setId: exact, receiptMode: 'standard' })).toEqual(standard);
+    const brief = expectOk({ kind: 'sequence-status', setId: exact, receiptMode: 'brief' });
+    expect(brief).toMatchObject({ receiptMode: 'brief', status: 'ready', setId: exact, completed: 48,
+      candidate: { id: exactCandidate, changed: (standard.candidate as { changed: number }).changed } });
+    expect(brief.candidate).not.toHaveProperty('paths');
+    expect(expectOk({ kind: 'sequence-status', setId: exact, receiptMode: 'detailed' })).toMatchObject({
+      ...standard, receiptMode: 'detailed', evidenceSummary: { candidateChangeCount: (standard.candidate as { changed: number }).changed },
+    });
+    expect(expectOk({ kind: 'sequence-status', setId: exact, receiptMode: 'diagnostic' })).toMatchObject({
+      ...standard, receiptMode: 'diagnostic', evidenceChecks: { candidate: 'recorded', retainedFailure: 'not-recorded' },
+    });
     assertObservation(exact, exactCandidate);
     preview(exact, exactCandidate);
     expect(projection!.shots).toEqual(reference.shots);
@@ -86,6 +98,9 @@ it('automatically computes 48/49 ordered operations privately and confirms both 
     expectOk(start(failure, [...first48, key(last.id, randomUUID(), 12, -30)]));
     await vi.advanceTimersByTimeAsync(24 * 5);
     expect(status(failure)).toMatchObject({ status: 'failed', completed: 48, failure: { step: 49, operation: 'layer.keyframe' } });
+    const failedDiagnostic = expectOk({ kind: 'sequence-status', setId: failure, receiptMode: 'diagnostic' });
+    expect(failedDiagnostic).toMatchObject({ status: 'failed', completed: 48, failure: { step: 49, operation: 'layer.keyframe', messageWithheld: true } });
+    expect(failedDiagnostic.failure).not.toHaveProperty('message');
     expect(run({ kind: 'preview', setId: failure, candidateId: failure, shotId: last.id })).toMatchObject({ ok: false });
     release(failure);
 
@@ -129,4 +144,88 @@ it('automatically computes 48/49 ordered operations privately and confirms both 
   } finally {
     vi.useRealTimers();
   }
+});
+
+it('explicitly pauses an active native dependency graph and resumes only the remaining private steps from a retained receipt', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const { createRehearsalDraftStore } = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+  const { RetainedRehearsalSequenceSchema } = await import('../../src/shared/desktop-automation-api');
+  const dir = await mkdtemp(path.join(tmpdir(), 'graph-pause-'));
+  const base = buildProject();
+  const project = { ...base, assets: base.assets.map(asset => ({ ...asset, sha256: 'a'.repeat(64) })) };
+  const shot = project.shots[0]!, layer = shot.layers.find(row => row.source.kind === 'asset' && row.id !== shot.backgroundLayerId)!;
+  const planId = randomUUID();
+  vi.useFakeTimers();
+  try {
+    editorProjectStore.open(dir, project);
+    const session = () => ({ sessionId: sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! });
+    const sessionId = randomUUID();
+    const run = (action: object, retainedSequence?: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'rehearsal', session: session(), action }, ...(retainedSequence !== undefined ? { retainedSequence } : {}),
+    }), () => false);
+    const revision = () => editorProjectStore.getSnapshot()!.revision;
+    const operations = Array.from({ length: 13 }, (_, index) => ({ name: 'layer.keyframe', shotId: shot.id, layerId: layer.id,
+      edit: { kind: 'upsert', timeMs: frameTimeMs(index + 2), values: { 'transform.offsetX': index + 1 } } }));
+    const steps = operations.map(() => ({ id: randomUUID(), dependsOn: [] }));
+    expect(run({ kind: 'start-sequence', planId, shotIds: [shot.id], goal: '暂停续排', expectedRevision: revision(), steps,
+      variant: { label: '原生动作', operations } })).toMatchObject({ ok: true });
+    await vi.advanceTimersByTimeAsync(24);
+    const pause = run({ kind: 'sequence-retain', setId: planId, expectedRevision: revision(), pause: true });
+    expect(pause).toMatchObject({ ok: true, data: { sequence: { paused: true, completed: 12 } } });
+    if (!pause.ok) throw Error(pause.message);
+    const retained = RetainedRehearsalSequenceSchema.parse(pause.data.sequence);
+    await vi.advanceTimersByTimeAsync(240);
+    expect(run({ kind: 'sequence-status', setId: planId })).toMatchObject({ ok: true, data: { status: 'paused', completed: 12, remaining: 1 } });
+    expect(run({ kind: 'confirm', setId: planId, candidateId: randomUUID(), expectedRevision: revision() })).toMatchObject({ ok: false });
+    const store = createRehearsalDraftStore(dir);
+    expect(await store.retainSequence(project.id, dir, retained)).toBe('stored');
+    expect(await store.retainSequence(project.id, dir, retained)).toBe('existing');
+    editorProjectStore.clear(); editorProjectStore.open(dir, project);
+    const recalled = await createRehearsalDraftStore(dir).readSequence(project.id, dir, planId);
+    const resume = randomUUID();
+    const continuation = { kind: 'sequence-continue', setId: planId, expectedReceiptId: recalled.receiptId, planId: resume, expectedRevision: revision() };
+    expect(run({ ...continuation, replacement: operations[12] }, recalled)).toMatchObject({ ok: false });
+    // Fill the real native capacity with admitted private plans, without
+    // advancing the scheduler. Use schema-valid bounded native operations.
+    const filler = Array.from({ length: 32 }, () => ({ ...operations[0]!, edit: { kind: 'upsert-many',
+      keys: Array.from({ length: 100 }, (_, index) => ({ timeMs: frameTimeMs(index),
+        values: { 'transform.offsetX': index, 'transform.offsetY': -index } })) } }));
+    const admitted: string[] = [];
+    for (let n = 0; n < 128; n++) {
+      const id = randomUUID();
+      const outcome = run({ kind: 'start-sequence', planId: id, shotIds: [shot.id], goal: '容量占位',
+        expectedRevision: revision(), variant: { label: '未运行', operations: filler } });
+      if (!outcome.ok) {
+        expect(outcome).toMatchObject({ code: 'UNAVAILABLE', sequenceAdmission: { planId: id, status: 'not-admitted' } });
+        break;
+      }
+      admitted.push(id);
+    }
+    let rejected: string | undefined;
+    for (let n = 0; n < 128; n++) {
+      const id = randomUUID();
+      const outcome = run({ ...continuation, planId: id }, recalled);
+      if (!outcome.ok) {
+        expect(outcome).toMatchObject({ code: 'UNAVAILABLE', sequenceAdmission: { planId: id, status: 'not-admitted' } });
+        rejected = id;
+        break;
+      }
+      admitted.push(id);
+    }
+    expect(rejected).toBeDefined();
+    expect(run({ kind: 'sequence-status', setId: rejected })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    for (const setId of admitted) expect(run({ kind: 'release', setId })).toMatchObject({ ok: true });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(run(continuation, recalled)).toMatchObject({ ok: true });
+    await vi.advanceTimersByTimeAsync(96);
+    const ready = run({ kind: 'sequence-status', setId: resume });
+    expect(ready).toMatchObject({ ok: true, data: { status: 'ready', completed: 13, reusedSteps: 12, recalculatedSteps: 1 } });
+    if (!ready.ok) throw Error(ready.message);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(run({ kind: 'confirm', setId: resume, candidateId: (ready.data.candidate as { id: string }).id, expectedRevision: revision() })).toMatchObject({ ok: true });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  } finally { editorProjectStore.clear(); vi.useRealTimers(); await rm(dir, { recursive: true, force: true }); }
 });

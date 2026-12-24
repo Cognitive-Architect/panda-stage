@@ -1,3 +1,4 @@
+import { EditorialOccurrenceSchema } from './editorialSequence';
 import { z } from 'zod';
 
 const key = z.string().trim().min(1).max(120);
@@ -86,15 +87,99 @@ export const MuseSourceRevisionSchema = z.strictObject({
 export const MuseRuleUpgradeSchema = z.strictObject({ mode: intent, shotIds: z.array(z.uuid()).min(1).max(32)
   .refine(unique, 'Specify each Shot once.') });
 export type MuseRuleUpgrade = z.infer<typeof MuseRuleUpgradeSchema>;
+/** Explicit author-selected evidence for structural review. No target is inferred
+ * from a name, matching text, or approximate clock. */
+export const MuseCausalBindingSchema = z.strictObject({
+    clueKey: key, cueIndex: z.int().nonnegative().max(23),
+    occurrenceId: z.uuid(), shotId: z.uuid(), takeId: z.uuid().nullable(),
+    targetId: z.uuid(), role: z.enum(['motivation', 'prop', 'knowledge', 'payoff']),
+    mustKeep: z.boolean(), reason: note,
+});
+export const MuseCausalReviewSchema = z.strictObject({
+  sourceVersion: key,
+  sequenceId: z.uuid(),
+  affectedOccurrenceIds: z.array(z.uuid()).min(1).max(2048).refine(unique),
+  operation: z.enum(['delete-scene', 'merge-role']),
+  bindings: z.array(MuseCausalBindingSchema).max(64).refine(rows => unique(rows.map(row => row.clueKey + '/' + row.cueIndex + '/' + row.occurrenceId + '/' + row.targetId + '/' + row.role))),
+});
+export type MuseCausalReview = z.infer<typeof MuseCausalReviewSchema>;
+export const MuseCausalBindingRequestSchema = z.strictObject({
+  sourceId: z.uuid(), sourceVersion: key, sequenceId: z.uuid(), operationId: z.uuid(),
+  binding: MuseCausalBindingSchema,
+});
+export const MuseCausalBindingReceiptSchema = z.strictObject({
+  request: MuseCausalBindingRequestSchema, proof: z.hash('sha256'),
+  channel: MuseChannelSchema, atMs: beat,
+  sourceKeys: z.array(key).max(24), sourceOccurred: ordinal, sourceReveal: ordinal,
+  knowledge: z.array(z.strictObject({ actor: key, atMs: beat, opportunity: key })).max(16),
+  disposition: z.enum(['check','intentional-early']),
+  pictureAsset: z.strictObject({ assetId: z.uuid(), sha256: z.hash('sha256') }).optional(),
+});
+export type MuseCausalBindingRequest = z.infer<typeof MuseCausalBindingRequestSchema>;
+export type MuseCausalBindingReceipt = z.infer<typeof MuseCausalBindingReceiptSchema>;
+
+
+export const MuseCausalShortenSchema = z.strictObject({
+  sourceId: z.uuid(), review: MuseCausalReviewSchema, operationId: z.uuid(),
+  sourceOutMs: beat.optional(), removeOccurrence: z.literal(true).optional(),
+  migration: z.strictObject({bindingOperationId:z.uuid(),target:MuseCausalBindingSchema,atMs:beat}).optional(),
+}).refine(row => row.removeOccurrence ? row.sourceOutMs === undefined : row.sourceOutMs !== undefined && !row.migration, 'Choose either exact duplicate-tail removal or shortening.');
+export type MuseCausalShorten = z.infer<typeof MuseCausalShortenSchema>;
+export const MuseCausalCutReceiptSchema = z.strictObject({
+  request: MuseCausalShortenSchema, projectId: z.uuid(), priorOutMs: beat,
+  removedOccurrence: EditorialOccurrenceSchema.optional(),
+  bindingMigration: z.strictObject({before:MuseCausalBindingReceiptSchema,after:MuseCausalBindingReceiptSchema}).optional(),
+  beforeDigest: z.hash('sha256'), afterDigest: z.hash('sha256'),
+}).refine(row => row.request.removeOccurrence ? !!row.removedOccurrence && row.removedOccurrence.id === row.request.review.affectedOccurrenceIds[0] &&
+  row.removedOccurrence.sourceOutMs === row.priorOutMs : !row.removedOccurrence, 'Removed occurrence must match the selected tail.').refine(row=>Boolean(row.bindingMigration)===Boolean(row.request.migration),
+'Migration must retain both exact author binding versions.').refine(row=>{
+  const migration=row.request.migration, pair=row.bindingMigration;
+  if (!migration||!pair) return !migration&&!pair;
+  const {before,after}=pair;
+  return [before,after].every(binding=>binding.request.operationId===migration.bindingOperationId&&
+    binding.request.sourceId===row.request.sourceId&&binding.request.sourceVersion===row.request.review.sourceVersion&&
+    binding.request.sequenceId===row.request.review.sequenceId&&binding.channel==='picture')&&
+    before.request.binding.occurrenceId===row.removedOccurrence?.id&&
+    before.request.binding.clueKey===migration.target.clueKey&&before.request.binding.cueIndex===migration.target.cueIndex&&
+    before.request.binding.role==='prop'&&migration.target.role==='prop'&&(!before.request.binding.mustKeep||migration.target.mustKeep)&&
+    JSON.stringify(after.request.binding)===JSON.stringify(migration.target)&&after.atMs===migration.atMs&&before.atMs>after.atMs&&
+    !!before.pictureAsset&&JSON.stringify(before.pictureAsset)===JSON.stringify(after.pictureAsset);
+},'Migration must retain the selected cue, original source and exact target.');
+
+/** One explicitly selected existing prop; no inference from names or source text. */
+export const MusePropRevisionReviewSchema = z.strictObject({
+  causalReview: MuseCausalReviewSchema, compare: MuseSourceRevisionSchema,
+  baseVersion: key.optional(),
+  occurrenceId: z.uuid(), targetId: z.uuid(), sourceAssetId: z.uuid(), replacementAssetId: z.uuid(),
+});
+export type MusePropRevisionReview = z.infer<typeof MusePropRevisionReviewSchema>;
+export const MusePropRevisionRequestSchema = z.strictObject({
+  sourceId: z.uuid(), operationId: z.uuid(), review: MusePropRevisionReviewSchema,
+});
+export type MusePropRevisionRequest = z.infer<typeof MusePropRevisionRequestSchema>;
+export const MusePropRevisionReceiptSchema = z.strictObject({
+  request: MusePropRevisionRequestSchema, projectId: z.uuid(), shotId: z.uuid(),
+  sourceSha256: z.hash('sha256'), replacementSha256: z.hash('sha256'),
+  sourceKeys: z.array(key).max(24).optional(),
+  beforeDigest: z.hash('sha256'), afterDigest: z.hash('sha256'),
+});
+
+
 export const MuseAdaptationReportQuerySchema = z.strictObject({
   kind: z.literal('script-source'), sourceId: z.uuid(),
   text: z.string().trim().min(1).max(120).optional(), shotId: z.uuid().optional(), dialogueId: z.uuid().optional(),
   bindingIndex: z.int().nonnegative().max(39).optional(),
   compare: MuseSourceRevisionSchema.optional(),
   ruleUpgrade: MuseRuleUpgradeSchema.optional(),
+  causalReview: MuseCausalReviewSchema.optional(),
+  propRevisionReview: MusePropRevisionReviewSchema.optional(),
 }).refine(row => !row.dialogueId && row.bindingIndex === undefined || !!row.shotId, 'Specify the formal Shot to inspect a Dialogue or adaptation link.')
-  .refine(row => !row.ruleUpgrade || (!row.compare && !row.shotId && !row.dialogueId && row.bindingIndex === undefined && !row.text),
-    'Compare proposed rules separately from excerpt revisions and text queries.');
+  .refine(row => !row.ruleUpgrade || (!row.propRevisionReview && !row.compare && !row.shotId && !row.dialogueId && row.bindingIndex === undefined && !row.text),
+    'Compare proposed rules separately from excerpt revisions and text queries.')
+  .refine(row => !row.causalReview || (!row.propRevisionReview && !row.ruleUpgrade && !row.compare && !row.shotId && !row.dialogueId && row.bindingIndex === undefined && !row.text),
+    'Review causal bindings separately from source revisions and filtered excerpts.')
+  .refine(row => !row.propRevisionReview || (!row.causalReview && !row.ruleUpgrade && !row.compare && !row.shotId && !row.dialogueId && row.bindingIndex === undefined && !row.text),
+    'Review one explicit prop revision separately.');
 export type MuseAdaptationReportQuery = z.infer<typeof MuseAdaptationReportQuerySchema>;
 
 /** A new adaptation explicitly selects saved excerpts and newly authored links.

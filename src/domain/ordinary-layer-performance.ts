@@ -3,12 +3,13 @@ import { bytesToHex } from '@noble/hashes/utils';
 import { ProjectSchema, type Project } from './models/project';
 import { assertShotEditable } from './models/shotFinal';
 import { OrdinaryPopShakeRecordSchema, SecondShakeReceiptSchema, type OrdinaryLayerPopShake,
-  type OrdinaryPopShakeRecord, type SecondShakeReceipt } from './models/ordinaryLayerPerformance';
+  type OrdinaryPopShakeRecord, type SecondShakeReceipt, type OrdinaryPositionComposition, type OrdinaryPositionRangeRetime } from './models/ordinaryLayerPerformance';
 import { stableReceiptJson } from './scene/stable-receipt-json';
 import { canInsertLayerRootMotion } from './layer-animation';
-import { targetTracks } from './animation-track-ops';
-import { frameIndexForTimeMs, frameTimeMs } from './timeline/frame-grid';
-import { editAnimationPropertyKey } from './services/AnimationPropertyCurveService';
+import { evaluateAnimationTrackAtTime } from './evaluate-animation-core';
+import { evaluateTargetMotionValues, targetTracks, type TransformAnimationMotionValues } from './animation-track-ops';
+import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from './timeline/frame-grid';
+import { editAnimationPropertyKey, retimeAnimationPropertyRange } from './services/AnimationPropertyCurveService';
 
 export { SecondShakeReceiptSchema } from './models/ordinaryLayerPerformance';
 const property = 'transform.offsetX' as const;
@@ -154,4 +155,151 @@ export function applySecondShakeRevision(project: Project, shotId: string, layer
   const next = revised === project || !record ? revised : saveRecord(revised, shotId, layerId,
     { ...record, input: { ...record.input, secondShake: amplitude }, receipt: nextReceipt });
   return { project: next, receipt: nextReceipt, keys };
+}
+
+/** Reuse native sampling and sparse-key insertion, never reinterpret a parented,
+ * procedural, masked or constrained Layer as independent ordinary motion. */
+export function planOrdinaryPositionComposition(project: Project, shotId: string, layerId: string, input: OrdinaryPositionComposition) {
+  assertShotEditable(project, shotId);
+  const target = ordinaryImage(project, shotId, layerId);
+  const first = ordinaryImage(project, shotId, input.firstLayerId);
+  const second = ordinaryImage(project, shotId, input.secondLayerId);
+  if (!plainOrdinaryImage(project, target) || !plainOrdinaryImage(project, first) || !plainOrdinaryImage(project, second)) throw Error('Ordinary composition does not admit constrained or dependent layers.');
+  const properties = ['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY'] as const;
+  type Property = typeof properties[number];
+  const sourceTracks = (row: typeof first) => {
+    const tracks = row.layer.shotMotion?.tracks ?? [];
+    if (!tracks.length || tracks.some(track => track.target.kind !== 'layer' ||
+        track.target.layerId !== row.layer.id || !properties.some(property => property === track.property) ||
+        track.keys.some(key => key.dialogueAnchorId)))
+      throw Error('Both sources need ordinary native transform tracks without dialogue anchors or appearance channels.');
+    return tracks;
+  };
+  const a = sourceTracks(first), b = sourceTracks(second);
+  const span = input.endFrame - input.startFrame;
+  const secondStart = input.secondStartFrame ?? input.startFrame, secondEnd = secondStart + span;
+  const end = input.targetStartFrame + span;
+  if (!Number.isSafeInteger(span) || span < 1 || span > 96 ||
+      !Number.isSafeInteger(secondEnd) || !Number.isSafeInteger(end) ||
+      frameTimeMs(input.endFrame) >= target.shot.durationMs || frameTimeMs(secondEnd) >= target.shot.durationMs ||
+      frameTimeMs(end + 1) >= target.shot.durationMs)
+    throw Error('Select bounded in-Shot ranges leaving a final guard frame.');
+  const sameSource = first.layer.id === second.layer.id;
+  if (sameSource && (input.secondStartFrame === undefined || !(secondStart > input.endFrame || secondEnd < input.startFrame)))
+    throw Error('Two ranges on the same image must be disjoint.');
+  // For the new independent range mode, require actual authored actions in
+  // each selected interval instead of interpreting an arbitrary held pose.
+  const rangeTracks = (tracks: typeof a, start: number, finish: number) => tracks.filter(track => {
+    const selected = track.keys.filter(key => key.timeMs >= frameTimeMs(start) && key.timeMs <= frameTimeMs(finish));
+    if (selected.length >= 2) {
+      // A selected action is closed on its source clock: an endpoint can be
+      // an authored key or lie on an independently proved constant hold.
+      const held = (from: number, to: number) => {
+        const previous = [...track.keys].reverse().find(key => key.timeMs <= from);
+        const next = track.keys.find(key => key.timeMs >= to);
+        if (!previous || !next) return !previous ? next === track.keys[0] : previous === track.keys.at(-1);
+        return previous.value === next.value || (previous.interpolationToNext === 'step' && !previous.curveToNext);
+      };
+      const first = selected[0]!, last = selected.at(-1)!;
+      if ((first.timeMs !== frameTimeMs(start) && !held(frameTimeMs(start), first.timeMs)) ||
+          (last.timeMs !== frameTimeMs(finish) && !held(last.timeMs, frameTimeMs(finish))))
+        throw Error('The selected action boundary intersects a changing neighboring curve; choose exact keys or a held boundary.');
+      return true;
+    }
+    const value = evaluateAnimationTrackAtTime(track, frameTimeMs(start));
+    for (let frame = start + 1; frame <= finish; frame++) {
+      if (evaluateAnimationTrackAtTime(track, frameTimeMs(frame)) !== value)
+        throw Error('A changing property crosses the selected range without two native keys; select its authored action explicitly.');
+    }
+    return false;
+  });
+  const explicitRanges = input.secondStartFrame !== undefined;
+  const aa = explicitRanges ? rangeTracks(a, input.startFrame, input.endFrame) : a;
+  const bb = explicitRanges ? rangeTracks(b, secondStart, secondEnd) : b;
+  if (!aa.length || !bb.length) throw Error('Each selected range needs at least two native keys on an action property.');
+  const targetTracks = target.layer.shotMotion?.tracks ?? [];
+  const sourceIsTarget = target.layer.id === first.layer.id || target.layer.id === second.layer.id;
+  if (targetTracks.length) {
+    if ((target.layer.id === first.layer.id && input.endFrame >= input.targetStartFrame - 1) ||
+        (target.layer.id === second.layer.id && secondEnd >= input.targetStartFrame - 1))
+      throw Error('The destination guard and baked tail must not intersect either selected source range.');
+    if (!explicitRanges || !sourceIsTarget || input.targetStartFrame === 0 ||
+        targetTracks.some(track => {
+          const last = track.keys.at(-1);
+          return last && (last.timeMs >= frameTimeMs(input.targetStartFrame - 1) || last.curveToNext ||
+            !['linear', 'step'].includes(last.interpolationToNext));
+        })) throw Error('The destination needs an empty tail after all authored keys and an independent held guard frame.');
+  }
+  const sample = (row: typeof first, tracks: typeof a, frame: number) =>
+    evaluateTargetMotionValues(tracks, { kind: 'layer', layerId: row.layer.id }, frameTimeMs(frame));
+  const originA = sample(first, aa, input.startFrame), originB = sample(second, bb, secondStart);
+  const baseline = sample(target, targetTracks, Math.max(0, input.targetStartFrame - 1));
+  const present = (property: Property) => aa.some(track => track.property === property) || bb.some(track => track.property === property);
+  const active = properties.filter(property => present(property) ||
+    ((property === 'transform.offsetX' || property === 'transform.offsetY') && !explicitRanges));
+  const keys = Array.from({ length: span + 1 }, (_, offset) => {
+    const av = sample(first, aa, input.startFrame + offset), bv = sample(second, bb, secondStart + offset);
+    const values: Partial<TransformAnimationMotionValues> = {};
+    for (const property of active) {
+      const scale = property === 'transform.scaleX' || property === 'transform.scaleY';
+      const x = scale ? av[property] / originA[property] - 1 : av[property] - originA[property];
+      const y = scale ? bv[property] / originB[property] - 1 : bv[property] - originB[property];
+      const delta = input.mode === 'override' ? y : input.mode === 'add' ? x + y :
+        input.mode === 'blend' ? x * (1 - input.weight!) + y * input.weight! : 0;
+      const result = scale ? baseline[property] * (1 + delta) : baseline[property] + delta;
+      if (!Number.isFinite(result) || (scale && result <= 0)) throw Error('The chosen combination produces an invalid native transform.');
+      values[property] = result;
+    }
+    return { timeMs: frameTimeMs(input.targetStartFrame + offset), values };
+  });
+  const neutral = (frame: number) => ({ timeMs: frameTimeMs(frame),
+    values: Object.fromEntries(active.map(property => [property, baseline[property]])) as Partial<TransformAnimationMotionValues> });
+  return { mode: input.mode, conflictProperties: active.filter(property =>
+    aa.some(track => track.property === property) && bb.some(track => track.property === property)),
+    keys: input.mode === 'off' ? [] : [...(input.targetStartFrame ? [neutral(input.targetStartFrame - 1)] : []),
+      ...keys, neutral(end + 1)], sampling: active.some(property => property !== 'transform.offsetX' && property !== 'transform.offsetY')
+        ? 'native-frame-baked-transform' as const : 'native-frame-baked-position-only' as const };
+
+}
+
+function plainOrdinaryImage(project: Project, { shot, layer }: ReturnType<typeof ordinaryImage>) {
+  return !layer.parentLayerId && !layer.parentSpaceOffset && !layer.parentAttachment && !layer.parentKeys?.length &&
+    !layer.maskTargets && !shot.layers.some(row => row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id) ||
+      row.maskTargets?.includes(layer.id) || row.animationTimeLink?.sourceLayerId === layer.id ||
+      row.contactPasses?.some(pass => pass.handoffLink?.rightPropId === layer.id || pass.handoffSource?.propId === layer.id)) && !layer.effectStack?.length && !layer.visualEffects &&
+    !layer.pinWarp && !layer.particleEmitter && !layer.proceduralMotion && !layer.contactMarks &&
+    !layer.contactPasses?.length && !layer.doorGrip && !layer.endEffectorLocks && !layer.animationTimeLink &&
+    !layer.depthKeys?.length && !layer.controllerTracks?.length && !shot.sharedSceneLink && !shot.recurringRules?.length &&
+    !project.shotTakes?.some(set => set.shotId === shot.id) && !shot.effectCues?.some(cue => cue.layerIds.includes(layer.id)) &&
+    !project.shots.some(other => other.id !== shot.id && other.layers.some(row => row.contactPasses?.some(pass =>
+      (pass.handoffLink?.rightShotId === shot.id && pass.handoffLink.rightPropId === layer.id) ||
+      (pass.handoffSource?.shotId === shot.id && pass.handoffSource.propId === layer.id)))) &&
+    !shot.timelineEvents.some(event => event.layerId === layer.id);
+}
+
+
+/** Exact selected native position keys are a precondition, not an inferred
+ * performance. Closed pulses with a neutral following hold can change length
+ * without changing the next repetition or authored curve. */
+export function applyOrdinaryPositionRangeRetime(project: Project, shotId: string, layerId: string, input: OrdinaryPositionRangeRetime) {
+  assertShotEditable(project, shotId);
+  if (input.expectedKeys.length < 2 || input.expectedKeys.length > 100 ||
+      input.expectedKeys.some(key => !isValidFrameTime(key.timeMs)))
+    throw Error('Choose a bounded sequence of native frame keys.');
+  const image = ordinaryImage(project, shotId, layerId);
+  if (!plainOrdinaryImage(project, image)) throw Error('Selected image depends on other scene execution.');
+  const track = targetTracks(image.layer.shotMotion?.tracks ?? [], { kind: 'layer', layerId })
+    .find(row => row.property === input.property);
+  const start = input.expectedKeys[0]!.timeMs, end = input.expectedKeys.at(-1)!.timeMs;
+  const actual = track?.keys.filter(key => key.timeMs >= start && key.timeMs <= end);
+  if (!track || stableReceiptJson(actual) !== stableReceiptJson(input.expectedKeys) ||
+    input.expectedKeys.some(key => key.dialogueAnchorId)) throw Error('Selected native keys have changed.');
+  if (input.mode !== 'reverse') {
+    const last = input.expectedKeys.at(-1)!;
+    const next = track.keys.find(key => key.timeMs > end);
+    if (next && (next.value !== last.value || last.curveToNext || last.interpolationToNext !== 'linear'))
+      throw Error('The adjacent segment does not provide an independent hold.');
+  }
+  return retimeAnimationPropertyRange(project, { shotId, target: { kind: 'layer', layerId }, property: input.property },
+    { startMs: start, endMs: end, mode: input.mode, frames: input.frames ?? 0 });
 }

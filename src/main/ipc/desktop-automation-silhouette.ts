@@ -80,6 +80,8 @@ type SilhouetteMeasurement = {
   torsoPixels: number;
   outsideTorsoPixels: number | null;
   visibleAlphaFraction: number | null;
+  visibilityBreakdown?: { scope: 'in-stage-alpha-only'; stageClipping: 'unknown'; fullContourVisibleFraction: null;
+    maskLossFraction: number | null; foregroundLossFraction: number | null; visibleFraction: number | null };
   protrusionPx?: number | null;
   farthestTipPixel?: { x: number; y: number } | null;
 };
@@ -90,7 +92,7 @@ export function measureSilhouetteAlpha(width: number, height: number, tipPng: Ui
   const front = frontPng && readAlpha(frontPng, width, height);
   const clippedTip = clippedTipPng && readAlpha(clippedTipPng, width, height);
   const bounds = includeProtrusion ? { left: width, top: height, right: -1, bottom: -1, outsideRows: new Uint8Array(height) } : undefined;
-  let tipPixels = 0, torsoPixels = 0, outsideTorsoPixels = 0, tipAlpha = 0, transmittedAlpha = 0;
+  let tipPixels = 0, torsoPixels = 0, outsideTorsoPixels = 0, tipAlpha = 0, clippedAlpha = 0, transmittedAlpha = 0;
   for (let offset = 3; offset < tip.length; offset += 4) {
     const alpha = tip[offset]!, body = torso[offset]!;
     if (bounds && (body || alpha)) {
@@ -105,13 +107,18 @@ export function measureSilhouetteAlpha(width: number, height: number, tipPng: Ui
     tipAlpha += alpha;
     // Source-over alpha transmittance is independent of the art colors.
     const visibleTipAlpha = clippedTip ? Math.min(alpha, clippedTip[offset]!) : alpha;
+    clippedAlpha += visibleTipAlpha;
     transmittedAlpha += visibleTipAlpha * (255 - (front?.[offset] ?? 0));
   }
   const protrusion = bounds ? tipPixels && torsoPixels && outsideTorsoPixels
     ? farthestOutsidePixel(tip, torso, width, bounds)
     : { protrusionPx: tipPixels && torsoPixels ? 0 : null, farthestTipPixel: null } : undefined;
   return { tipPixels, torsoPixels, outsideTorsoPixels: tipPixels && torsoPixels ? outsideTorsoPixels : null,
-    visibleAlphaFraction: tipAlpha ? transmittedAlpha / (255 * tipAlpha) : null, ...protrusion };
+    visibleAlphaFraction: tipAlpha ? transmittedAlpha / (255 * tipAlpha) : null,
+    visibilityBreakdown: { scope: 'in-stage-alpha-only', stageClipping: 'unknown', fullContourVisibleFraction: null,
+      maskLossFraction: tipAlpha ? (tipAlpha - clippedAlpha) / tipAlpha : null,
+      foregroundLossFraction: tipAlpha ? (255 * clippedAlpha - transmittedAlpha) / (255 * tipAlpha) : null,
+      visibleFraction: tipAlpha ? transmittedAlpha / (255 * tipAlpha) : null }, ...protrusion };
 }
 
 type SampleEvidence = { shotTimeMs: number; status: string; outsideTorsoPixels?: number | null; visibleAlphaFraction?: number | null };

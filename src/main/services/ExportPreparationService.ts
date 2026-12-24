@@ -1319,16 +1319,23 @@ export class ExportPreparationService {
     }
   }
 
-  private async pruneExpiredCandidates(): Promise<void> {
+  /** Trigger only the normal expiry route for snapshots the native file
+   * store exclusively created and still owns. No new unlink authorization. */
+  async reclaimExpiredPressureCandidates(root: string, projectId: string, canContinue = () => true): Promise<number> {
+    return this.pruneExpiredCandidates((snapshotId, candidate) => candidate.projectRoot === root &&
+      candidate.projectId === projectId && !!this.fileStore.getOwnedPath?.(snapshotId), canContinue);
+  }
+
+  private async pruneExpiredCandidates(matches: (snapshotId: string, candidate: ExportPreparationCandidate) => boolean = () => true,
+    canContinue = () => true): Promise<number> {
     const now = this.now().getTime();
+    let removed = 0;
     for (const [snapshotId, stored] of this.candidates) {
-      if (
-        stored.retryExpiresAt <= now &&
-        !this.activeExportSnapshots.has(snapshotId)
-      ) {
-        await this.removeCandidate(snapshotId);
-      }
+      if (!canContinue()) break;
+      if (stored.retryExpiresAt <= now && !this.activeExportSnapshots.has(snapshotId) &&
+          matches(snapshotId, stored.candidate) && canContinue() && await this.removeCandidate(snapshotId)) removed++;
     }
+    return removed;
   }
 
   private scheduleCandidateExpiry(snapshotId: string): void {

@@ -1,8 +1,9 @@
 import { AssetFolderRelinkService } from './services/AssetFolderRelinkService';
 import { randomUUID } from 'node:crypto';
-import { availableParallelism, freemem } from 'node:os';
+import { availableParallelism, freemem, tmpdir } from 'node:os';
 import { createMuseResourceSearch } from './ipc/muse-resource-search';
 import { createRehearsalDraftStore } from './ipc/desktop-automation-rehearsal-drafts';
+import { LocalDialogueRecognition } from './services/LocalDialogueRecognition';
 import { LocalOnnxRuntimeService } from './services/autorig/LocalOnnxRuntimeService';
 import { analyzeReferenceFootContacts } from './services/ReferenceFootContactService';
 import { SeriesDeliveryService } from './services/SeriesDeliveryService';
@@ -19,7 +20,7 @@ import {
   type BrowserWindow,
   type IpcMainEvent,
 } from 'electron';
-import { lstat, mkdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, statfs, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { registerIpcHandlers } from './ipc/register-ipc-handlers';
 import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/export-types';
@@ -269,6 +270,7 @@ async function createApplicationWindows(): Promise<void> {
     });
   }
   if (unsavedCloseController) {
+    const screeningCloseTimeout = '初选观察回执尚未持久结算，请保留原任务并稍后核对；强制退出可能保留未知结果。';
     const guard = new UnsavedCloseGuard({
       controller: unsavedCloseController,
       confirmPendingWork: () =>
@@ -278,6 +280,10 @@ async function createApplicationWindows(): Promise<void> {
           showMessageBox: (target, options) =>
             dialog.showMessageBox(target, options),
         }),
+      finishPendingWork: async () => {
+        if (await frameObservationJobs?.waitForScreeningSettlement() === false)
+          throw new Error(screeningCloseTimeout);
+      },
       synchronizeRenderer: (recheckOf, saved) =>
         rendererCloseSynchronizer?.synchronize(recheckOf, saved) ??
         Promise.resolve({
@@ -288,14 +294,15 @@ async function createApplicationWindows(): Promise<void> {
         console.error('Native close autosave synchronization failed.', error);
         try {
           return await promptRendererSyncFailureAction(async (options) => {
+            const displayed = error === screeningCloseTimeout ? { ...options, message: '初选观察预算正在结算。', detail: screeningCloseTimeout } : options;
             if (!window.isDestroyed() && window.isVisible()) {
               try {
-                return await dialog.showMessageBox(window, options);
+                return await dialog.showMessageBox(window, displayed);
               } catch {
                 // Fall back to an unparented dialog if the window closes concurrently.
               }
             }
-            return dialog.showMessageBox(options);
+            return dialog.showMessageBox(displayed);
           });
         } catch (dialogError) {
           console.error(
@@ -392,7 +399,7 @@ async function initialize(): Promise<void> {
     projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
     app.getPath('temp'),
     () => !exportService?.reservesFrameRenderer(),
-    signal => exportService!.acquireForegroundRenderer(signal),
+    (signal, priority) => exportService!.acquireForegroundRenderer(signal, priority),
     () => hiddenWindowManager!.beginBoundedFormalReuse(),
     (project, request) => assetCanvasImageService?.readFromValidatedProject(project, request) ?? Promise.reject(Error('参考不可用。')),
     visualReuse.readVisualEpoch,
@@ -529,6 +536,7 @@ async function initialize(): Promise<void> {
     pathService,
     getCurrentProjectSnapshot: (projectRoot) =>
       autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+    canRestorePortableDependency: () => autosaveService?.trackedProjectCount() === 0,
     borrowTrackedProjectForSave: (request) =>
       autosaveService?.borrowTrackedProjectForSave(request) ?? null,
     onProjectOpened: async (projectRoot, project) => {
@@ -643,7 +651,17 @@ async function initialize(): Promise<void> {
     idleRendering = new IdleRenderService(idleRenderer(preparationOptions, exportService), mode =>
       Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCurrentlyAudible() &&
         !frameObservationJobs?.hasActiveCapture() && !exportService?.getActiveJobId() &&
-        (mode !== 'quiet' || !powerMonitor.isOnBatteryPower())), preparationOptions.getCurrentProjectSnapshot);
+        (mode !== 'quiet' || !powerMonitor.isOnBatteryPower())), preparationOptions.getCurrentProjectSnapshot, async () => {
+      const volumes = await Promise.all([tmpdir(), path.dirname(path.dirname(visualIntermediate.checkpointDirectory))]
+        .map(directory => statfs(directory).catch(() => undefined)));
+      const diskBytes = volumes.every(volume => volume !== undefined)
+        ? Math.min(...volumes.map(volume => volume!.bavail * volume!.bsize)) : null;
+      return { diskBytes, memoryBytes: freemem() };
+    }, async ({ root, projectId }, canContinue) => {
+      // Reuse only the existing process-owned frozen candidate lifecycle.
+      // Encoded slots have no exclusive cross-process removal proof.
+      return { expiredCandidates: await exportPreparationService?.reclaimExpiredPressureCandidates(root, projectId, canContinue) ?? 0 };
+    });
   }
   try {
     const profile = app.getPath('userData');
@@ -652,7 +670,7 @@ async function initialize(): Promise<void> {
     const queue = new ExportQueue(store, exportService,
       () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
       output => formalOutputNameSeries.recordCompletedOutput(output), () => idleRendering?.activity(),
-      deliveryProcessor(exportFileSystem, ffmpegAdapter), ffmpegAdapter.inspectDeliveryAudioWindow.bind(ffmpegAdapter));
+      deliveryProcessor(exportFileSystem, ffmpegAdapter), ffmpegAdapter.inspectDeliveryAudioWindow.bind(ffmpegAdapter), ffmpegAdapter.readDeliveryReviewMedia.bind(ffmpegAdapter));
     await queue.open();
     productionQueue = queue;
     seriesDelivery = new SeriesDeliveryService(projectService, queue, root =>
@@ -1287,6 +1305,7 @@ async function initialize(): Promise<void> {
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       thumbnailGenerator,
       libraryAudioProbe: ffmpegAdapter,
+      localDialogueRecognition: app.isPackaged ? new LocalDialogueRecognition(path.join(process.resourcesPath, 'local-asr'), mediaTools.ffmpegPath) : undefined,
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
       seriesContinuity,

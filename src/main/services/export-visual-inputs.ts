@@ -32,6 +32,18 @@ export function frozenVisualInputs(input: FrozenExportInput, shots: Project['sho
   return visual;
 }
 
+/** Frozen transport handles are created afresh even for identical saved
+ * media. Cache identity retains the source reference, verified bytes, kind,
+ * MIME, usages and any future evidence fields, not staging destinations. */
+export function stableFrozenMediaManifest(candidate: FrozenExportInput['candidate']) {
+  return candidate.mediaManifest.map(entry => {
+    const stable = { ...entry };
+    Reflect.deleteProperty(stable, 'contentHandleId');
+    Reflect.deleteProperty(stable, 'contentRelativePath');
+    return stable;
+  });
+}
+
 function visualCatalog(project: Project) {
   const catalog = { ...project };
   // Session and cache ownership are verified separately. A local copy of

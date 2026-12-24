@@ -1,7 +1,7 @@
 import type { ExportSegmentEvidence, ExportCaptureWork, ExportDeliveryTiming, ExportFrameWork, RasterDecisions, SegmentRecoveryRange } from '../../shared/export-production-check';
 
 export const segmentRedrawLabels: Record<string, string> = {
-  'no-indexed-match': '没有匹配的留存片段', 'unverified-mixed-media': '混合媒体片段未证明可复用', 'slot-budget': '缓存额度不足',
+  'no-indexed-match': '没有匹配的留存片段', 'unverified-mixed-media': '混合媒体片段未证明可复用', 'unverified-editorial-transition': '转场片段未证明可复用', 'slot-budget': '缓存额度不足',
   'checkpoint-unavailable': '留存片段无法读取或已失效', 'checkpoint-verification': '留存片段未通过核对',
   'repeat-link-unavailable': '同版片段无法直接连接',
 };

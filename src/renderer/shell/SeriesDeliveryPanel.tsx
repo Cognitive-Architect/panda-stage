@@ -1,6 +1,7 @@
 import { SeriesAudioDeliveryPanel } from './SeriesAudioDeliveryPanel';
 import { queueProblem, queueStateLabels } from './exportTaskState';
 import { useRef, useState, type ReactNode } from 'react';
+import { DELIVERY_REVIEW_RANGE_PAGE, type DeliveryReviewRangeCoverage } from '../../shared/delivery-provenance';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import type { QueueReceipt } from '../../shared/export-queue';
 import type { SeriesDeliveryAction } from '../../shared/series-delivery-api';
@@ -36,7 +37,7 @@ function checkedAuditions(batch: Extract<SeriesDeliveryAction, { kind: 'preview'
 }
 
 export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
-  roots?: string[]; onOpenScene?: (scene: SavedSeriesScene) => void; renderTrace?: (inspection: SeriesArtifactInspection) => ReactNode;
+  roots?: string[]; onOpenScene?: (scene: SavedSeriesScene) => void; renderTrace?: (inspection: SeriesArtifactInspection, coverage?: DeliveryReviewRangeCoverage) => ReactNode;
 }) {
   const [paths, setPaths] = useState(starter(roots));
   const [targets, setTargets] = useState<Target[]>([]);
@@ -58,10 +59,11 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
   const [inspections, setInspections] = useState<Record<string, SeriesArtifactInspection>>({});
   const [page, setPage] = useState({ offset: 0, total: 0 });
   const [retargetJob, setRetargetJob] = useState('');
+  const [redelivery, setRedelivery] = useState<{ jobId: string; newJobId: string; outputPath: string }>();
   const [nextPath, setNextPath] = useState('');
   const [retryMode, setRetryMode] = useState<'frozen' | 'reprepare'>('frozen');
   const retargetSeries = results.map(row => retargetable(row, batchId)).find(row => row?.jobId === retargetJob)?.series;
-  const retargetFrozenOnly = retargetSeries?.approval?.kind === 'master' || Boolean(retargetSeries?.temporaryTake);
+  const retargetFrozenOnly = retargetSeries?.approval?.kind === 'master' || Boolean(retargetSeries?.temporaryTake || retargetSeries?.redeliveryOf);
   const [expectedSavedAt, setExpectedSavedAt] = useState('');
   const retargetAttempt = useRef<{ key: string; operationId: string } | null>(null);
   function clearRetarget() {
@@ -69,7 +71,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
     retargetAttempt.current = null;
   }
   function replaceResults(rows: SeriesDeliveryResultRow[]) {
-    clearRetarget(); setResults(rows); setInspections({}); setPage({ offset: 0, total: 0 });
+    clearRetarget(); setRedelivery(undefined); setResults(rows); setInspections({}); setPage({ offset: 0, total: 0 });
   }
   function changePaths(next: string) {
     setPaths(next); setTargets([]); replaceResults([]); setMasters(new Set()); setPreviewed(false); setIsolatedAudition(false);
@@ -257,6 +259,9 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
         inspected.series.sourceSignature === receipt.series?.sourceSignature &&
         (!inspected.audioWindow || inspected.attempts === receipt.attempts) ? inspected : undefined;
       const handback = inspection?.handback;
+      const frozenCoverage = handback?.frozenCoverage;
+      const coverage = frozenCoverage?.status === 'frozen' && receipt && frozenCoverage.capturedAt === receipt.capturedAt &&
+        frozenCoverage.revision === receipt.revision && frozenCoverage.attempts === receipt.attempts ? frozenCoverage.coverage : undefined;
       const error = receipt?.reason ?? ('error' in row ? row.error : undefined);
       const series = 'series' in row ? row.series : receipt?.series;
       const pending = handback?.temporaryDecision;
@@ -275,7 +280,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
         ('sequenceId' in row && row.sequenceId ? '所选剪法（未能读取名称）' : undefined);
       const presetName = series?.presetName ?? ('presetName' in row ? row.presetName : undefined);
       const status = error && (/^[A-Z][A-Z_]+$/u.test(error) ? queueProblem(error) : error);
-      const inspect = (audioWindow?: { startMs: number; endMs: number }) => {
+      const inspect = (audioWindow?: { startMs: number; endMs: number }, reviewRangeOffset?: number) => {
         if (!receipt?.series) return;
         void operate(async () => {
           // Until a new check completes, a previously verified artifact need
@@ -286,7 +291,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
             delete remaining[receipt.jobId];
             return remaining;
           });
-          const value = await run({ kind: 'inspect-artifact', jobId: receipt.jobId, ...(audioWindow && { audioWindow }) });
+          const value = await run({ kind: 'inspect-artifact', jobId: receipt.jobId, ...(audioWindow && { audioWindow }), ...(reviewRangeOffset !== undefined && { reviewRangeOffset }) });
           if (!('verification' in value) || value.jobId !== receipt.jobId) throw new Error('未收到这一份的文件核对结果。');
           setInspections(previous => ({ ...previous, [receipt.jobId]: value }));
         });
@@ -302,6 +307,9 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
         {receipt?.series && <button type="button" disabled={busy} onClick={() => inspect()}>核对本集交回</button>}
         {receipt?.series && receipt.state === 'completed' && tailEnd > 0 &&
           <button type="button" disabled={busy} onClick={() => inspect({ startMs: Math.max(0, tailEnd - 1000), endMs: tailEnd })}>核对最后一秒声音</button>}
+        {receipt?.preparationFailures?.length ? <details><summary>已保留的补交准备失败记录（{receipt.preparationFailures.length} 次）</summary>
+          {receipt.preparationFailures.map((entry, index) => <p key={index}>{queueProblem(entry.reason)}</p>)}
+        </details> : null}
         {receipt?.seriesUrgentNext && <span> · 下一个同批安全机会优先</span>}
         {receipt?.series && receipt.state === 'queued' && receipt.snapshotId &&
           <button type="button" disabled={busy} onClick={() => void operate(async () => {
@@ -317,12 +325,15 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
             if (!('capturedAt' in value) || value.jobId !== receipt.jobId) throw new Error('任务已变化，请重新核对。');
             setResults(results.map(item => item.jobId === value.jobId ? value : item));
           })}>取消这一份</button>}
-        {receipt?.snapshotId && ['failed', 'attention'].includes(receipt.state) &&
+        {receipt && (receipt.snapshotId || (receipt.series?.redeliveryOf && receipt.state === 'attention' &&
+          receipt.hasStarted === false && receipt.reason && receipt.reason !== 'SUBMIT_AGAIN')) &&
+          ['failed', 'attention'].includes(receipt.state) &&
           <button type="button" disabled={busy} onClick={() => void operate(async () => {
-            const value = await run({ kind: 'retry-item', jobId: receipt.jobId, batchId });
+            const value = await run({ kind: 'retry-item', jobId: receipt.jobId, batchId,
+              ...(!receipt.snapshotId && receipt.series?.redeliveryOf ? { savedVersionOnly: true as const } : {}) });
             if (!('capturedAt' in value) || value.jobId !== receipt.jobId) throw new Error('未收到重试回执。');
             setResults(results.map(item => item.jobId === value.jobId ? value : item));
-          })}>只重试这一份冻结稿</button>}
+          })}>{receipt.snapshotId ? '只重试这一份冻结稿' : '仅按原保存版本恢复素材并重试补交'}</button>}
         {inspection?.jobId === row.jobId && <p>{inspection.verification === 'verified' && inspection.media
           ? `${inspection.media.width}×${inspection.media.height} · ${inspection.media.fps} fps · ${inspection.media.durationMs / 1000} 秒 · ${inspection.media.frames ?? '未知'} 帧 · ${inspection.media.audio ?? '无音轨'} · 原交付文件身份已核对`
           : inspection.verification === 'changed-or-unavailable' ? '当前文件已更换、丢失或不可读，实际媒体未知。'
@@ -336,11 +347,44 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
             'wrong-project': '原目录已换成其他工程；请恢复原工程，不按同名文件认领。',
             'changed-during-check': '核对期间工程已变化；重新读取本集保存版。',
           }[handback.savedProject.status]}{handback.savedProject.editorHasUnsavedChanges ? ' 此工程还有未保存的编辑。' : ''}</p>
-          {handback.file === 'missing' && <p>影片文件缺失。可从当前保存版确认新目标补交，不覆盖上版。</p>}
+          {handback.file === 'missing' && <p>影片文件缺失；不将历史回执当作当前文件证明。</p>}
+          {(receipt?.series?.approval?.kind === 'rough-cut' || receipt?.series?.approval?.kind === 'master') &&
+            !receipt.series.temporaryTake && !receipt.series.bake &&
+            !receipt.series.redeliveryOf && !!receipt.series.mediaFingerprint && !receipt.series.audioStem && !receipt.retargets?.some(change => change.state === 'applied') &&
+            handback.file === 'missing' && handback.savedProject.status === 'frozen-version' &&
+            handback.savedProject.editorHasUnsavedChanges !== undefined && <>
+              <button type="button" disabled={busy} onClick={() => setRedelivery({ jobId: receipt.jobId, newJobId: crypto.randomUUID(), outputPath: '' })}>补交这一份{receipt.series.approval.kind === 'master' ? '母版' : '粗剪'}</button>
+              {redelivery?.jobId === receipt.jobId && <fieldset disabled={busy}>
+                <legend>仅按原已保存版本重新冻结；保留原交付及其他集，不含未保存编辑</legend>
+                <label>新的影片绝对路径<input value={redelivery.outputPath} onChange={event =>
+                  setRedelivery({ ...redelivery, outputPath: event.target.value })} /></label>
+                <button type="button" onClick={() => void operate(async () => {
+                  const value = await run({ kind: 'redeliver-missing', jobId: receipt.jobId, batchId,
+                    newJobId: redelivery.newJobId, outputPath: redelivery.outputPath.trim(), expectedSourceSignature: receipt.series!.sourceSignature,
+                    savedVersionOnly: true });
+                  if (!('capturedAt' in value) || value.jobId !== redelivery.newJobId) throw new Error('没有收到该集补交回执。');
+                  setResults(previous => [...previous.filter(item => item.jobId !== value.jobId), value]);
+                  setRedelivery(undefined);
+                })}>确认新目标并补交</button>
+              </fieldset>}
+            </>}
+          {handback.file === 'missing' && handback.savedProject.status === 'different-version' &&
+            <p>原保存版本已不同，不能按当前工程冒充原片；如需新版本，请通过上方系列交付重新选择并确认规格。</p>}
+          {receipt?.series?.redeliveryOf && <p>独立补交任务；不作为原交付文件的证明。</p>}
           {handback.file === 'retargeted-verified' && <p>已核对调整目标后的文件；不将这次核对当作最初交付的文件证明。</p>}
           <p>声音：{handback.audioTrack === 'recorded-present' ? '交付时探测到音轨，未实听核对声道、内容或片尾。'
             : handback.audioTrack === 'recorded-absent' ? '交付时未探测到音轨。' : '没有可核对的音轨证据。'}
             {' '}待决候选仍未解决；回执不代表已经采纳。</p>
+          {coverage ? <details><summary>冻结成片核验范围 · {coverage.rangeTotal} 条声明</summary>
+            <p>冻结 {coverage.expectedFrames} 帧；实际记录 {coverage.recordedFrames ?? '未知'} 帧。核验为人工声明及媒体探测，不代表整片签收。</p>
+            {coverage.occurrences.map(entry => <div key={entry.occurrenceId}>出镜 {entry.index + 1} · {entry.shotName} ·
+              {' '}画面 {entry.unchecked.picture.length}、声音 {entry.unchecked.sound.length}、字幕 {entry.unchecked.subtitles.length}、切口 {entry.unchecked.cuts.length} 段未核</div>)}
+            {coverage.ranges.map((entry, index) => <p key={coverage.rangeOffset + index}>
+              {entry.declaration.disposition === 'unresolved' ? '待决' : entry.declaration.disposition === 'intentional' ? '有意留白' : '已有过渡'} · {entry.declaration.note} ·
+              {entry.status === 'bound' && entry.position ? ` 成片第 ${entry.position.frameIndex + 1} 帧（${entry.position.outputFrameMs} ms），原镜 ${entry.position.sourceTimeMs} ms` : ' 未定位'}</p>)}
+            <button type="button" disabled={busy || coverage.rangeOffset === 0} onClick={() => inspect(undefined, Math.max(0, coverage.rangeOffset - DELIVERY_REVIEW_RANGE_PAGE))}>上一页核验声明</button>
+            <button type="button" disabled={busy || coverage.rangeOffset + coverage.ranges.length >= coverage.rangeTotal} onClick={() => inspect(undefined, coverage.rangeOffset + DELIVERY_REVIEW_RANGE_PAGE)}>下一页核验声明</button>
+          </details> : frozenCoverage && <p>冻结成片范围证据未知；不继承其他影片的记录。</p>}
           {located ? <div>
             <p>已定位未决试映：{located.sampleTakeName} · {located.reason} ·
               {' 保存剪辑 ' + located.originalAppearance.startMs + '–' + located.originalAppearance.endMs + ' ms'}</p>
@@ -353,7 +397,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
           {{ signal: '解码检测到达到或超过阈值的声音', 'below-threshold': '完整实测样本低于静音阈值',
             'no-track': '已核对文件，交付未记录音轨', unknown: '声音证据未知或未覆盖完整范围' }[inspection.audioWindow.status]}
           （-50 dBFS，其他范围、内容及实际听感未核对）</p>}
-        {inspection?.verification === 'verified' && inspection.media && renderTrace?.(inspection)}
+        {inspection?.verification === 'verified' && inspection.media && renderTrace?.(inspection, coverage)}
         {'conflict' in row && row.conflict ? ' · 目标已存在，不覆盖。请换一个文件名。' : ''}
         {status ? ` · ${status}` : ''}
         {'diagnosticCode' in row && row.diagnosticCode && <details>

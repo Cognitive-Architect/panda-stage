@@ -1,3 +1,4 @@
+import { retimeCharacterActionShotGroup } from '../../domain/services/CharacterActionShotGroupService';
 import type { Project } from '../../domain';
 import { characterMotionValues } from '../../domain/services/CharacterMotionService';
 import { deleteCharacterActionEvent, saveLayeredCharacterAction, upsertCharacterActionEvent } from '../../domain/services/CharacterActionEventService';
@@ -100,6 +101,7 @@ export function applyDesktopActionSource(project: Project, command: Write) {
     case 'instance.restore':
       updated = revertCharacterActionForInstance(project, address);
       break;
+    case 'keys.group-move-shot':
     case 'keys.group-move': {
       const { event, layer } = sourceAt(project, address);
       const sourceTimeMs = edit.targets[0]!.sourceTimesMs[0]!;
@@ -108,9 +110,12 @@ export function applyDesktopActionSource(project: Project, command: Write) {
         actionEdit: { actionId: expectedActionId, eventId, sourceTimeMs, localTimeMs: sourceTimeMs },
       });
       if (!context || layer.locked) throw new Error('Choose an unlocked instance copy for grouped source key edits.');
-      updated = retimeCharacterActionInstanceSourceGroup(project, context, edit.targets.map(row => ({
+      const targets = edit.targets.map(row => ({
         target: row.boneId ? { boneId: row.boneId } : row.partId!, sourceTimesMs: row.sourceTimesMs,
-      })), edit.deltaFrames);
+      }));
+      updated = edit.kind === 'keys.group-move-shot'
+        ? retimeCharacterActionShotGroup(project, shotId, context, targets, edit.nodes, edit.deltaFrames, edit.occurrence)
+        : retimeCharacterActionInstanceSourceGroup(project, context, targets, edit.deltaFrames);
       break;
     }
     case 'key.upsert':
@@ -159,5 +164,6 @@ export function applyDesktopActionSource(project: Project, command: Write) {
       break;
     }
   }
-  return { project: updated, value: { editKind: edit.kind, ...readDesktopActionSource(updated, address) } };
+  return { project: updated, value: { editKind: edit.kind, ...readDesktopActionSource(updated, address),
+    ...(edit.kind === 'keys.group-move-shot' && { clock: 'shot-local', ...(edit.occurrence && { occurrence: edit.occurrence }) }) } };
 }

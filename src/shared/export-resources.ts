@@ -20,6 +20,8 @@ const count = z.number().int().nonnegative();
 // Project only fields used in the workbench. No file paths, raw diagnostics or project data.
 const idle = z.object({
   phase: z.enum(['inactive', 'cancelled', 'waiting', 'preparing', 'rendering', 'paused', 'ready', 'partial', 'skipped', 'failed']),
+  pressure: z.object({ memoryBytes: count.nullable(), diskBytes: count.nullable(), state: z.enum(['normal', 'low-memory', 'low-disk', 'unknown', 'recovering']) }).optional(),
+  reclaimed: z.object({ expiredCandidates: count, cacheBytes: z.literal(0), cacheStatus: z.literal('unsupported-no-exclusive-owner') }).optional(),
   mode: IdleModeSchema.optional(), scope: ExportScopeSchema.optional(), revision: count.optional(),
   completedFrames: count.optional(), totalFrames: count.optional(),
   interruptions: count.optional(), journaledPrefixFrames: count.optional(),

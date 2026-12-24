@@ -1,3 +1,7 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { deliveryMedia } from '../../src/main/services/delivery-media';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -19,7 +23,7 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
+import { equivalentDeliveryRanges, freezeDeliveryProvenance, locateDeclaredDeliveryRanges, locateDeclaredDeliveryReview, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
 import { buildProject } from '../unit/domain/testProject';
 import { DeliveryProvenanceResultSchema, type DeliveryProvenanceAction } from '../../src/shared/delivery-provenance';
 import { QueueReceiptSchema } from '../../src/shared/export-queue';
@@ -99,10 +103,17 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
     await queue.open();
     const jobId = randomUUID(), outputPath = path.join(folder, 'old.mp4');
     const silentJobId = randomUUID();
+    const equivalentJobId = randomUUID();
     await queue.submit(root, { project: saved.project, revision: 7, dirty: false, openInstanceId: 12 }, {
       jobId, outputPath, target: { format: 'mp4', scope: { kind: 'sequence', sequenceId: seqId, selectedRange: true } },
     });
     await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId })).toMatchObject({ state: 'completed', released: true }),
+      { timeout: 10_000, interval: 25 });
+    await queue.submit(root, { project: saved.project, revision: 7, dirty: false, openInstanceId: 12 }, {
+      jobId: equivalentJobId, outputPath: path.join(folder, 'same.mp4'),
+      target: { format: 'mp4', scope: { kind: 'sequence', sequenceId: seqId, selectedRange: true } },
+    });
+    await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId: equivalentJobId })).toMatchObject({ state: 'completed', released: true }),
       { timeout: 10_000, interval: 25 });
     queue.close();
     queue = new ExportQueue(makeStore(), exporter(false, 24));
@@ -202,6 +213,38 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
         { status: 'outside-recorded-media', picture: 'unverified', sound: 'unverified' },
       ] },
     });
+    // Range declarations bind exact output-frame intervals and leave both occurrences' unchecked complements.
+    const ranges = [{ occurrenceId: repeat, startFrame: 23, endFrame: 36, note: '转场后核验',
+      disposition: 'intentional' as const, pictureViewed: true, soundListened: true, subtitlesChecked: false, cutsChecked: true }];
+    const rangeReply = await send('export.queue', { sessionId, action: { kind: 'provenance', jobId, timeMs: 958,
+      reviewRanges: ranges } });
+    expect(rangeReply).toMatchObject({ ok: true, data: { reviewRangeCoverage: {
+      wholeFilm: 'not-certified', expectedFrames: 40, recordedFrames: 60,
+      occurrences: expect.arrayContaining([
+        expect.objectContaining({ occurrenceId: first, unchecked: expect.objectContaining({ picture: [{ startFrame: 0, endFrame: 30 }] }) }),
+        expect.objectContaining({ occurrenceId: repeat, unchecked: expect.objectContaining({
+          picture: [{ startFrame: 18, endFrame: 23 }, { startFrame: 36, endFrame: 40 }],
+          subtitles: [{ startFrame: 18, endFrame: 40 }],
+          sound: [{ startFrame: 18, endFrame: 40 }],
+        }) }),
+      ]), ranges: [expect.objectContaining({ status: 'bound', position: expect.objectContaining({ occurrenceId: repeat, frameIndex: 23 }),
+        sound: 'outside-audio-extent' })] } } });
+    const recorded = await queue.provenance({ kind: 'provenance', jobId, timeMs: 958,
+      reviewRanges: ranges, expectedReviewRangeVersion: 0 });
+    expect(recorded).toMatchObject({ reviewRangeCoverage: { recordVersion: 1 } });
+    await expect(queue.provenance({ kind: 'provenance', jobId, timeMs: 958,
+      reviewRanges: [], expectedReviewRangeVersion: 0 })).rejects.toThrow('STALE_REVIEW_RANGE');
+    const inherit = (target: string) => queue.provenance({ kind: 'provenance', jobId: target, timeMs: 0,
+      inheritReviewFromJobId: jobId, expectedReviewRangeVersion: 0 });
+    expect(DeliveryProvenanceResultSchema.parse(await inherit(equivalentJobId)))
+      .toMatchObject({ reviewInheritance: { status: 'inherited', affected: [] }, reviewRangeCoverage: { recordVersion: 1, ranges: [{ declaration: ranges[0] }] } });
+    expect(await inherit(silentJobId)).toMatchObject({ reviewInheritance: { status: 'not-equivalent', affected: [{ occurrenceId: first }, { occurrenceId: repeat }] },
+      reviewRangeCoverage: { rangeTotal: 0, recordVersion: 0 } });
+    const reopenedReviewQueue = new ExportQueue(makeStore(), exporter());
+    await reopenedReviewQueue.open();
+    expect(await reopenedReviewQueue.provenance({ kind: 'provenance', jobId, timeMs: 958, includeStoredReviewRanges: true }))
+      .toMatchObject({ reviewRangeCoverage: { recordVersion: 1, ranges: [{ declaration: ranges[0] }] } });
+    reopenedReviewQueue.close();
     const { session: projectSession, revision } = (await send('query', { target: { kind: 'project' } })).data;
     const resume = await send('rehearsal', { session: projectSession, action: { kind: 'resume',
       draftId: overlap.picture[1]?.rehearsalDraftId, expectedRevision: revision } });
@@ -221,9 +264,66 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
     if (later.status !== 'frozen') throw new Error('Expected still valid evidence');
     expect(later.picture[1]).not.toHaveProperty('rehearsalDraftId');
     expect(later.picture[1]).toHaveProperty('selectionReason', '第二次露面故意迟一拍');
-    await rename(outputPath, path.join(folder, 'replaced-original.mp4'));
-    await writeFile(outputPath, 'other file');
+    // The published source may be replaced while the durable CAS is waiting
+    // for storage. The inherited declarations must never survive that race.
+    await queue.provenance({ kind: 'provenance', jobId: equivalentJobId, timeMs: 0,
+      reviewRanges: [], expectedReviewRangeVersion: 1 });
+    const save = ExportQueueStore.prototype.save;
+    const race = vi.spyOn(ExportQueueStore.prototype, 'save').mockImplementationOnce(async function (this: ExportQueueStore, index) {
+      await save.call(this, index);
+      await rename(outputPath, path.join(folder, 'replaced-original.mp4'));
+      await writeFile(outputPath, 'other file');
+    });
+    try {
+      await expect(queue.provenance({ kind: 'provenance', jobId: equivalentJobId, timeMs: 0,
+        inheritReviewFromJobId: jobId, expectedReviewRangeVersion: 2 })).rejects.toThrow('STALE_REVIEW_RANGE');
+    } finally { race.mockRestore(); }
+    expect(await queue.provenance({ kind: 'provenance', jobId: equivalentJobId, timeMs: 0, includeStoredReviewRanges: true }))
+      .toMatchObject({ reviewRangeCoverage: { recordVersion: 2, rangeTotal: 0 } });
+    const reopenedRaceQueue = new ExportQueue(makeStore(), exporter());
+    await reopenedRaceQueue.open();
+    expect(await reopenedRaceQueue.provenance({ kind: 'provenance', jobId: equivalentJobId, timeMs: 0, includeStoredReviewRanges: true }))
+      .toMatchObject({ reviewRangeCoverage: { recordVersion: 2, rangeTotal: 0 } });
+    reopenedRaceQueue.close();
+    // Direct append/remove use the same durable queue transaction. A target
+    // replacement during save must roll back the exact previous declarations.
+    const declaration = { ...ranges[0]!, occurrenceId: first, startFrame: 0, endFrame: 1 };
+    const directCases = [
+      { target: equivalentJobId, file: path.join(folder, 'same.mp4'), version: 2, prior: [],
+        patch: { kind: 'append' as const, declarations: [declaration] } },
+      { target: silentJobId, file: path.join(folder, 'silent.mp4'), version: 1, prior: [declaration],
+        patch: { kind: 'remove' as const, indexes: [0] } },
+    ];
+    await queue.provenance({ kind: 'provenance', jobId: silentJobId, timeMs: 0,
+      reviewRangePatch: { kind: 'append', declarations: [declaration] }, expectedReviewRangeVersion: 0 });
+    for (const direct of directCases) {
+      let entered!: () => void, proceed!: () => void;
+      const started = new Promise<void>(resolve => { entered = resolve; });
+      const gate = new Promise<void>(resolve => { proceed = resolve; });
+      const gated = vi.spyOn(ExportQueueStore.prototype, 'save').mockImplementationOnce(async function (this: ExportQueueStore, index) {
+        await save.call(this, index); entered(); await gate;
+      });
+      const mutation = queue.provenance({ kind: 'provenance', jobId: direct.target, timeMs: 0,
+        reviewRangePatch: direct.patch, expectedReviewRangeVersion: direct.version }).then(value => ({ value }), error => ({ error }));
+      await started;
+      try {
+        await rename(direct.file, direct.file + '.original');
+        await writeFile(direct.file, 'replacement delivery');
+      } finally { proceed(); }
+      const outcome = await mutation;
+      gated.mockRestore();
+      expect((await makeStore().load()).items.find(row => row.jobId === direct.target)?.deliveryRangeReview)
+        .toEqual({ version: direct.version, declarations: direct.prior });
+      expect(outcome).toMatchObject({ error: expect.objectContaining({ message: 'STALE_REVIEW_RANGE' }) });
+      const reopened = new ExportQueue(makeStore(), exporter());
+      await reopened.open();
+      expect(await reopened.provenance({ kind: 'provenance', jobId: direct.target, timeMs: 0, includeStoredReviewRanges: true }))
+        .toEqual({ status: 'unknown', jobId: direct.target, reason: 'OUTPUT_CHANGED' });
+      reopened.close();
+    }
     expect(await query(958, jobId, notes)).toEqual({ status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' });
+    expect(await queue.provenance({ kind: 'provenance', jobId, timeMs: 958, includeStoredReviewRanges: true }))
+      .toEqual({ status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' });
     await queue.command({ kind: 'dismiss', jobId });
     expect(await makeStore().readDeliveryProvenance(jobId)).toBeUndefined();
   } finally {
@@ -261,4 +361,193 @@ it('freezes off-picture provenance for two repeats of the same late dialogue acr
       sound: [{ assetId, sourceTimeMs: 180, origin: { kind: 'occurrence', occurrenceId: appearances[index], index, clipId,
         shotName: '重复镜头', selectionReason: `这段配音来自第 ${index + 1} 次出镜`, reasonScope: 'occurrence' } }] });
   }
+});
+
+it('does not turn a real short audio track into all-film sound coverage', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-delivery-media-range-'));
+  try {
+    const ffmpegPath = process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
+    const ffprobePath = process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe');
+    const wav = path.join(folder, 'fixture.wav'), film = path.join(folder, 'short-tail.mp4');
+    await writeFile(wav, pcmWav());
+    await promisify(execFile)(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=32x32:r=24:d=1',
+      '-t', '0.5', '-i', wav, '-c:v', 'libx264', '-c:a', 'aac', film]);
+    const probe = await new FFmpegAdapter({ ffmpegPath, ffprobePath }).probeVideo(film);
+    expect(probe).toMatchObject({ frameCount: 24, hasAudio: true });
+    const media = deliveryMedia(probe)!;
+    const seed = buildProject(), sequenceId = randomUUID(), occurrence = randomUUID(), shotId = seed.shots[0]!.id;
+    const project = ProjectSchema.parse({ ...seed, activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '短片', occurrences: [{ id: occurrence, shotId, sourceInMs: 0, sourceOutMs: 1000 }] }] });
+    const archive = freezeDeliveryProvenance(randomUUID(), { project, projectId: project.id, projectRoot: folder,
+      capturedAt: '2026-01-01T00:00:00.000Z', revision: 1, renderSettings: { fps: 24 }, mediaManifest: [],
+    } as unknown as FrozenExportInput['candidate'], true)!;
+    const result = locateDeclaredDeliveryRanges(archive, [{ occurrenceId: occurrence, startFrame: 0, endFrame: 24,
+      note: '实际成片', disposition: 'unresolved', pictureViewed: true, soundListened: true,
+      subtitlesChecked: true, cutsChecked: true }], media);
+    expect(result).toMatchObject({ wholeFilm: 'not-certified', expectedFrames: 24, recordedFrames: 24,
+      ranges: [{ status: 'bound', sound: 'outside-audio-extent' }],
+      occurrences: [{ media: { sound: 'probed' }, unchecked: { picture: [], sound: [{ startFrame: 0, endFrame: 24 }] } }] });
+    expect(result.occurrences[0]!.media.soundUnavailable.at(-1)!.endFrame).toBe(24);
+    expect(result.occurrences[0]!.media.soundUnavailable.at(-1)!.startFrame).toBeLessThan(18);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+}, 20_000);
+
+it('records 65 distinct occurrences in bounded additions without losing earlier coverage after reopening', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-delivery-many-ranges-'));
+  const root = path.join(folder, 'source.pandastage');
+  const service = new ProjectService();
+  const makeStore = () => new ExportQueueStore(path.join(folder, 'queue'), {
+    encryptStringAsync: async value => Buffer.from(value),
+    decryptStringAsync: async value => ({ result: value.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null });
+  let queue = new ExportQueue(makeStore(), exporter(false, 65 * 24));
+  try {
+    const created = await service.create(root, { name: '长片' });
+    const seed = new ShotService().create(created.project, { name: '同一镜头', durationMs: 1000 });
+    const shot = seed.shots.at(-1)!, sequenceId = randomUUID(), jobId = randomUUID();
+    const occurrences = Array.from({ length: 65 }, () => ({ id: randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 }));
+    const project = ProjectSchema.parse({ ...seed, shots: [shot], activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '65次出镜', occurrences }] });
+    const saved = await service.save(root, project, 1);
+    await queue.open();
+    await queue.submit(root, { project: saved.project, revision: 1, dirty: false, openInstanceId: 1 }, {
+      jobId, outputPath: path.join(folder, 'many.mp4'), target: { format: 'mp4', scope: { kind: 'sequence', sequenceId } },
+    });
+    await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId })).toMatchObject({ state: 'completed', released: true }),
+      { timeout: 10_000, interval: 25 });
+    const declarations = occurrences.map((row, index) => ({ occurrenceId: row.id, startFrame: index * 24, endFrame: (index + 1) * 24,
+      note: '核对画面', disposition: 'unresolved' as const, pictureViewed: true, soundListened: false, subtitlesChecked: true, cutsChecked: true }));
+    const first = await queue.provenance({ kind: 'provenance', jobId, timeMs: 0,
+      reviewRangePatch: { kind: 'append', declarations: declarations.slice(0, 64) }, expectedReviewRangeVersion: 0 });
+    expect(first).toMatchObject({ reviewRangeCoverage: { rangeTotal: 64, recordVersion: 1 } });
+    await queue.provenance({ kind: 'provenance', jobId, timeMs: 0,
+      reviewRangePatch: { kind: 'append', declarations: declarations.slice(64) }, expectedReviewRangeVersion: 1 });
+    queue.close();
+    queue = new ExportQueue(makeStore(), exporter(false));
+    await queue.open();
+    const last = await queue.provenance({ kind: 'provenance', jobId, timeMs: 0,
+      includeStoredReviewRanges: true, reviewRangeOffset: 64 });
+    expect(last).toMatchObject({ reviewRangeCoverage: { rangeTotal: 65, rangeOffset: 64, recordVersion: 2,
+      ranges: [{ declaration: declarations[64] }], occurrences: occurrences.map(row => ({
+        occurrenceId: row.id, unchecked: { picture: [], subtitles: [], cuts: [] },
+      })) } });
+    const remove = await queue.provenance({ kind: 'provenance', jobId, timeMs: 0,
+      reviewRangePatch: { kind: 'remove', indexes: [64] }, expectedReviewRangeVersion: 2, reviewRangeOffset: 64 });
+    expect(remove).toMatchObject({ reviewRangeCoverage: { rangeTotal: 64, rangeOffset: 0, recordVersion: 3,
+      occurrences: expect.arrayContaining([expect.objectContaining({ occurrenceId: occurrences[64]!.id,
+        unchecked: expect.objectContaining({ picture: [{ startFrame: 1536, endFrame: 1560 }] }) })]) } });
+  } finally { queue.close(); await rm(folder, { recursive: true, force: true }); }
+}, 20_000);
+
+it('inherits only decoded equal half-open review intervals after a one-frame MP4 change', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-delivery-local-review-'));
+  const root = path.join(folder, 'source.pandastage');
+  const ffmpegPath = process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+    ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
+  const ffprobePath = process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
+    ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe');
+  const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+  const oldId = randomUUID(), newId = randomUUID(), audioId = randomUUID();
+  const wav = path.join(folder, 'audio.wav'), audioMaster = path.join(folder, 'same-audio.m4a'), otherAudio = path.join(folder, 'other-audio.m4a');
+  const start: ExportService['startFormalExport'] = ({ candidate }, assertOutputTargetUnchanged) => {
+    const jobId = randomUUID();
+    return { jobId, completion: (async () => {
+      const started = performance.now();
+      const before = process.memoryUsage();
+      const outputPath = candidate.outputIntent.targetPath;
+      await assertOutputTargetUnchanged();
+      await promisify(execFile)(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=32x32:r=24:d=2',
+        '-i', outputPath.endsWith('changed-audio.mp4') ? otherAudio : audioMaster, ...(outputPath.endsWith('new.mp4') ? ['-vf', "drawbox=x=0:y=0:w=16:h=16:color=white:t=fill:enable='eq(n,10)'"] : []),
+        '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-t', '2', outputPath]);
+      const probe = await adapter.probeVideo(outputPath);
+      if (probe.frameCount === null) throw Error('Fixture did not produce a probeable frame count');
+      const elapsedMs = performance.now() - started;
+      const after = process.memoryUsage();
+      return { jobId, status: 'completed' as const, phase: 'finished' as const,
+        outputDirectory: null, projectDirectory: candidate.projectRoot, outputPath, probe,
+        durationMs: Math.round(probe.durationSeconds * 1000), totalFrames: probe.frameCount,
+        completedFrames: probe.frameCount, error: null, elapsedMs,
+        // The fixture bypasses renderer/frame writes; only FFmpeg produces media.
+        render: { peakPendingWrites: 0, totalBytes: 0, elapsedMs: 0, memory: {
+          heapUsedStart: before.heapUsed, heapUsedEnd: after.heapUsed, heapUsedPeak: Math.max(before.heapUsed, after.heapUsed),
+          rssStart: before.rss, rssEnd: after.rss, rssPeak: Math.max(before.rss, after.rss),
+        } },
+      };
+    })() };
+  };
+  const store = new ExportQueueStore(path.join(folder, 'queue'), {
+    encryptStringAsync: async value => Buffer.from(value),
+    decryptStringAsync: async value => ({ result: value.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null });
+  const queue = new ExportQueue(store, { ...exporter(), startFormalExport: start }, undefined, undefined, undefined, undefined, undefined,
+    adapter.readDeliveryReviewMedia.bind(adapter));
+  try {
+    const diagnostic = pcmWav();
+    for (let i = 44; i < diagnostic.length; i += 2) diagnostic.writeInt16LE((i * 271 % 2048) - 1024, i);
+    await writeFile(wav, diagnostic);
+    // Reuse identical encoded audio in the two picture variants; this tests
+    // decoded sample equality, not AAC encoder scheduling reproducibility.
+    for (const [file, filters] of [[audioMaster, []], [otherAudio, ['-af', 'volume=0.5']]] as const) {
+      await promisify(execFile)(ffmpegPath, ['-v', 'error', '-i', wav, ...filters, '-c:a', 'aac', '-t', '2', file]);
+    }
+    const service = new ProjectService();
+    const created = await service.create(root, { name: '局部复查' });
+    const seed = new ShotService().create(created.project, { name: '重复镜头', durationMs: 1000 });
+    const shot = seed.shots.at(-1)!, sequenceId = randomUUID(), first = randomUUID(), repeat = randomUUID();
+    const project = ProjectSchema.parse({ ...seed, shots: [shot], activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '两次出镜', occurrences: [
+        { id: first, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 },
+        { id: repeat, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 },
+      ] }] });
+    const saved = await service.save(root, project, 1);
+    await queue.open();
+    let edited = saved;
+    for (const [jobId, name] of [[oldId, 'old.mp4'], [newId, 'new.mp4'], [audioId, 'changed-audio.mp4']] as const) {
+      if (jobId === newId) edited = await service.save(root, ProjectSchema.parse({ ...saved.project, shots: [{ ...saved.project.shots[0]!,
+        camera: { mode: 'manual', keys: [{ timeMs: 417, centerX: 300, centerY: 300, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' }] } }] }), 2);
+      const version = jobId === oldId ? saved : edited;
+      await queue.submit(root, { project: version.project, revision: jobId === oldId ? 1 : 2, dirty: false, openInstanceId: 1 }, {
+        jobId, outputPath: path.join(folder, name), target: { format: 'mp4', scope: { kind: 'sequence', sequenceId } },
+      });
+      await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId })).toMatchObject({ state: 'completed', released: true }),
+        { timeout: 10_000, interval: 25 });
+    }
+    const oldPath = path.join(folder, 'old.mp4'), newPath = path.join(folder, 'new.mp4');
+    const oldMedia = deliveryMedia(await adapter.probeVideo(oldPath))!;
+    const newMedia = deliveryMedia(await adapter.probeVideo(newPath))!;
+    expect(newMedia).toEqual(oldMedia);
+    const oldProof = await adapter.readDeliveryReviewMedia(oldPath, oldMedia);
+    const newProof = await adapter.readDeliveryReviewMedia(newPath, newMedia);
+    expect(newProof.sound).toBe(oldProof.sound);
+    expect(newProof.frames.flatMap((hash, frame) => hash === oldProof.frames[frame] ? [] : [frame])).toEqual([10]);
+    const declarations = [first, repeat].map((occurrenceId, i) => ({
+      occurrenceId, startFrame: i * 24, endFrame: (i + 1) * 24, note: '人工声明', disposition: 'unresolved' as const,
+      pictureViewed: true, soundListened: true, subtitlesChecked: true, cutsChecked: true,
+    }));
+    await queue.provenance({ kind: 'provenance', jobId: oldId, timeMs: 0, reviewRangePatch: { kind: 'append', declarations }, expectedReviewRangeVersion: 0 });
+    const result = DeliveryProvenanceResultSchema.parse(await queue.provenance({ kind: 'provenance', jobId: newId, timeMs: 0,
+      inheritReviewFromJobId: oldId, expectedReviewRangeVersion: 0 }));
+    expect(result).toMatchObject({ reviewInheritance: { status: 'partial-inherited', affected: [{ occurrenceId: first, index: 0 }] },
+      reviewRangeCoverage: { wholeFilm: 'not-certified', recordVersion: 1,
+        occurrences: [{ occurrenceId: first, unchecked: { picture: [{ startFrame: 9, endFrame: 12 }], subtitles: [{ startFrame: 9, endFrame: 12 }] } },
+          { occurrenceId: repeat, unchecked: { picture: [], subtitles: [], cuts: [] } }] } });
+    expect(await queue.provenance({ kind: 'provenance', jobId: audioId, timeMs: 0, inheritReviewFromJobId: oldId,
+      expectedReviewRangeVersion: 0 })).toMatchObject({ reviewInheritance: { status: 'not-equivalent' },
+      reviewRangeCoverage: { recordVersion: 0, rangeTotal: 0 } });
+  } finally { queue.close(); await rm(folder, { recursive: true, force: true }); }
+}, 40_000);
+
+it('bounds fragmented inheritance with existing declarations and duplicate historical ranges', () => {
+  const row = { occurrenceId: randomUUID(), startFrame: 0, endFrame: 12, note: '旧版人工记录',
+    disposition: 'unresolved' as const, pictureViewed: true, soundListened: true, subtitlesChecked: true, cutsChecked: true };
+  const before = Array.from({ length: 12 }, () => 'same');
+  const after = before.map((value, index) => index === 3 || index === 8 ? 'changed' : value);
+  const existing = { ...row, startFrame: 0, endFrame: 2 };
+  expect(equivalentDeliveryRanges([row], before, after, [existing], 2)).toBeUndefined();
+  expect(equivalentDeliveryRanges([row, row], before, after, [existing], 3)).toEqual([
+    { ...row, startFrame: 5, endFrame: 7 }, { ...row, startFrame: 10, endFrame: 12 },
+  ]);
+  expect(existing).toEqual({ ...row, startFrame: 0, endFrame: 2 });
 });

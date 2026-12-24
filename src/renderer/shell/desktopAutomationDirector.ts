@@ -10,7 +10,7 @@ import {
   analyzeRehearsalSharedImpact, applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue, rehearsalChanges, rehearsalTrackIdentity,
   rebaseRecordedArtworkInverse, rehearsalSharedSceneDependencyConflicts, type RehearsalScopeOptions,
 } from '../../domain/services/RehearsalChanges';
-import { directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, directorSelectionKey, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt, type DirectorReviewLocation, type DirectorReverseGroup, type DirectorSelection } from '../../shared/desktop-automation-director-api';
+import { captureStyleOccurrence, directorStyleOccurrenceScope, directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, directorSelectionKey, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt, type DirectorReviewLocation, type DirectorReverseGroup, type DirectorSelection } from '../../shared/desktop-automation-director-api';
 
 /** Durable JSON omits optional native object fields whose values are undefined.
  * Keep live Project objects untouched and validate the exact stored delta. */
@@ -323,6 +323,13 @@ export function directorReverseGroups(receipt: DirectorReceipt): DirectorReverse
 
 export function reverseDirectorReview(current: Project, receipt: DirectorReceipt,
   groups?: readonly DirectorReverseGroup[], selection?: DirectorSelection, preserveConflicts?: true) {
+  const styleScope = directorStyleOccurrenceScope(receipt);
+  if (styleScope) {
+    const actual = captureStyleOccurrence(current, styleScope, { shotId: styleScope.shotId,
+      sequenceId: styleScope.occurrence.sequenceId, occurrenceId: styleScope.occurrence.occurrenceId });
+    if (!actual || Object.entries(styleScope.occurrence).some(([key, value]) => actual[key as keyof typeof actual] !== value))
+      return { project: current, conflicts: receipt.changes.map(change => change.path), keptConflicts: [] };
+  }
   // Callers choose a recorded scope, never arbitrary inverse paths. The
   // legacy Shot-level content group stays whole; newer source selections use
   // the stored dependency groups (including linked clips and retimed keys).
@@ -356,7 +363,11 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
   };
   const coupling = (change: Change) => scopedIds.get(change) ?? (groupFor(change, receipt).kind === 'shared'
     ? 'shared' : change.retimeBundle);
+  // Style sound endpoints and gaze keys form independent channel bundles.
+  // Never partially reverse a channel whose baseline no longer matches.
+  const styleChannel = (change: Change) => receipt.styleChoice && fieldOf(change.path[2]);
   const linked = (left: Change, right: Change) =>
+    (styleChannel(left) !== undefined && styleChannel(left) === styleChannel(right)) ||
     (coupling(left) !== undefined && coupling(left) === coupling(right)) ||
     (artworkCoupling(left) !== undefined && artworkCoupling(left) === artworkCoupling(right));
   const blocked = requested.filter(change => !isExclusive(change) ||

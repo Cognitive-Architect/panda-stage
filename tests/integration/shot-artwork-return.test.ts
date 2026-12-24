@@ -26,6 +26,18 @@ import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { withBones } from '../helpers/boneTreeFixtures';
 import { IDS } from '../unit/domain/testProject';
 
+/** Same authored RGBA bytes as the original per-byte fixture loop, but
+ * fill each solid span natively (the background alone has 8M bytes). */
+function fixturePixels(width: number, height: number, color: number,
+  interior?: { x: number; y: number; width: number; height: number }) {
+  const opaque = Buffer.from([color, color, color, 255]);
+  const pixels = Buffer.alloc(width * height * 4, interior ? Buffer.from([color, color, color, 0]) : opaque);
+  if (interior) for (let y = interior.y; y < interior.y + interior.height; y++) {
+    pixels.fill(opaque, (y * width + interior.x) * 4, (y * width + interior.x + interior.width) * 4);
+  }
+  return pixels;
+}
+
 it('shares one impact and grouped adoption on the workbench/Agent wire, replaying old motion and reopening one Shot withdrawal', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-artwork-return-'));
   const root = path.join(directory, '舞台.pandastage');
@@ -86,10 +98,8 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
       const baked = await Promise.all(assets.map(async (asset, i) => {
         if (asset.kind !== 'image') return asset;
         const color = 40 + i * 30;
-        const data = Uint8Array.from({ length: asset.width * asset.height * 4 }, (_, index) => {
-          const x = Math.floor(index / 4) % asset.width, y = Math.floor(index / 4 / asset.width);
-          return index % 4 === 3 ? asset.id === padded && (x < 2 || y < 3 || x >= 2 + propAsset.width || y >= 3 + propAsset.height) ? 0 : 255 : color;
-        });
+        const data = fixturePixels(asset.width, asset.height, color, asset.id === padded
+          ? { x: 2, y: 3, width: propAsset.width, height: propAsset.height } : undefined);
         const bytes = encodeRgbaPng({ width: asset.width, height: asset.height, data });
         const relativePath = 'assets/' + path.basename(asset.relativePath);
         const file = path.join(root, relativePath);
@@ -328,7 +338,10 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
     expect(await readFile(otherFile)).toEqual(otherBefore);
     expect(await readFile(delivery, 'utf8')).toBe('already-delivered');
   } finally {
-    editor.clear(); stop();
+    // Vitest can move to the next test before a timed-out promise unwinds.
+    // Only clear this fixture's editor, never a subsequently opened Project.
+    if (editor.getSnapshot()?.projectRoot === root) editor.clear();
+    stop();
     await rm(directory, { recursive: true, force: true });
   }
 });
@@ -381,8 +394,7 @@ it('fits a sleeve and three named hand variants on one existing rig and reverses
     const assets = await Promise.all([...sibling.project.assets, ...partsArt].map(async (asset, index) => {
       if (asset.kind !== 'image') return asset;
       const bytes = encodeRgbaPng({ width: asset.width, height: asset.height,
-        data: Uint8Array.from({ length: asset.width * asset.height * 4 },
-          (_, i) => i % 4 === 3 ? 255 : (index * 25 + 40) % 255) });
+        data: fixturePixels(asset.width, asset.height, (index * 25 + 40) % 255) });
       const relativePath = 'assets/' + path.basename(asset.relativePath);
       const target = path.join(root, relativePath);
       await mkdir(path.dirname(target), { recursive: true });
@@ -495,7 +507,10 @@ it('fits a sleeve and three named hand variants on one existing rig and reverses
     expect(getLayer(restored, propId)).toEqual(getLayer(before.project, propId));
     expect(restored.characters).toEqual(before.project.characters);
   } finally {
-    editor.clear(); stop();
+    // Vitest can move to the next test before a timed-out promise unwinds.
+    // Only clear this fixture's editor, never a subsequently opened Project.
+    if (editor.getSnapshot()?.projectRoot === root) editor.clear();
+    stop();
     await rm(directory, { recursive: true, force: true });
   }
 }, 45_000);
@@ -519,7 +534,7 @@ it.each([false, true])('reverses the first fitted shoulder key and hand artwork 
     const versions = await Promise.all(['旧画稿', '新袖口', '新手势', '后来修脸'].map(async (name, index) => {
       const id = index ? randomUUID() : prior.id, relativePath = 'assets/' + id + '.png';
       const bytes = encodeRgbaPng({ width: prior.width, height: prior.height,
-        data: Uint8Array.from({ length: prior.width * prior.height * 4 }, (_, i) => i % 4 === 3 ? 255 : index * 37 + 43) });
+        data: fixturePixels(prior.width, prior.height, index * 37 + 43) });
       await writeFile(path.join(native.projectRoot, relativePath), bytes);
       return { ...prior, name, id, relativePath, sha256: createHash('sha256').update(bytes).digest('hex') };
     }));

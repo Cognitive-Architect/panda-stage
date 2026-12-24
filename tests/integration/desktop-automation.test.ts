@@ -82,24 +82,35 @@ it('discovers a live session and describes real commands without a project or re
     });
     const filtered = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 1 }));
     expect(filtered).toMatchObject({ ok: true, data: {
-      total: 9, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
+      total: 12, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
     } });
     expect(filtered.data).not.toHaveProperty('cliFlaBatch');
     const remaining = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 7, offset: filtered.data.nextOffset }));
-    expect(remaining).toMatchObject({ ok: true, data: { total: 9, nextOffset: 8 } });
+    expect(remaining).toMatchObject({ ok: true, data: { total: 12, nextOffset: 8 } });
     expect(remaining.data.commands).toHaveLength(7);
     const last = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 7, offset: remaining.data.nextOffset }));
-    expect(last).toMatchObject({ ok: true, data: { total: 9, nextOffset: null } });
-    expect(last.data.commands).toHaveLength(1);
+    expect(last).toMatchObject({ ok: true, data: { total: 12, nextOffset: null } });
+    expect(last.data.commands).toHaveLength(4);
     const scriptCommands = [...filtered.data.commands, ...remaining.data.commands, ...last.data.commands];
     expect(scriptCommands.map(({ name }) => name).sort()).toEqual([
-      'script.apply', 'script.plan', 'script.rework.list', 'script.rework.withdraw',
+      'script.apply', 'script.causal-binding', 'script.causal-cut', 'script.plan', 'script.prop-revision', 'script.rework.list', 'script.rework.withdraw',
       'script.rework.withdraw.preview', 'script.rule-upgrade.apply', 'script.style.list', 'script.style.preferences.save', 'script.style.save',
     ]);
     expect(scriptCommands.every(command => command.availability.status === 'blocked')).toBe(true);
     expect(scriptCommands).toContainEqual({
       name: 'script.rule-upgrade.apply', category: 'edit', requiresProject: true, requiresEditor: true,
       registered: true, availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' },
+    });
+    expect(scriptCommands).toContainEqual({
+      name: 'script.causal-binding', category: 'edit', requiresProject: true, requiresEditor: true,
+      registered: true, availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' },
+    });
+    const bindingHelp = await run('help', JSON.stringify({ command: 'script.causal-binding' }));
+    expect(bindingHelp).toMatchObject({ ok: true, data: { command: 'script.causal-binding', schema: {
+      type: 'object', additionalProperties: false, required: expect.arrayContaining(['session', 'expectedRevision', 'action']),
+    } } });
+    await expect(run('help', JSON.stringify({ command: 'script.causal-binding.verified' }))).rejects.toMatchObject({
+      stdout: expect.stringContaining('INVALID_REQUEST'),
     });
     const planning = await run('capabilities', JSON.stringify({ prefix: 'script.', category: 'plan' }));
     expect(planning).toMatchObject({ ok: true, data: { total: 1, commands: [{ name: 'script.plan' }] } });
@@ -264,7 +275,7 @@ it('routes formal export jobs only after authenticating the live project, and po
     paused = false;
     expect(formalRequest).not.toHaveBeenCalled();
     expect(await run('export.prepare', { ...params, checkProduction: true })).toMatchObject({ ok: true, data: { status: 'running' } });
-    expect(formalRequest).toHaveBeenCalledWith({ name: 'export.prepare', ...params, checkProduction: true }, dir);
+    expect(formalRequest).toHaveBeenCalledWith({ name: 'export.prepare', ...params, checkProduction: true }, dir, false, expect.any(Function), undefined);
     const action = { kind: 'inspect' };
     await expect(run('export.cache', { session: { ...session, instanceId: 2 }, action }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('STALE_SESSION') });
@@ -405,6 +416,14 @@ it('settles a dependent formal export and cannot start delivery after the Projec
     await run('production.submit', { ...args, ...uncertain, expectedRevision: revision });
     const lost = await run('production.reconcile', uncertain);
     expect(lost).toMatchObject({ ok: true, data: { status: 'unknown', recoveryTarget: { kind: 'export', destination: out } } });
+    for (const receiptMode of ['brief', 'diagnostic']) {
+      const compact = await run('production.status', { ...uncertain, receiptMode });
+      expect(compact).toMatchObject({ data: { receiptMode, operationId: uncertain.operationId, status: 'unknown',
+        recoveryTarget: { kind: 'export', jobId: lost.data.recoveryTarget.jobId, revision: lost.data.recoveryTarget.revision },
+        result: { ok: false, outcomeUnknown: true }, steps: [{ id: 'deliver', status: 'unknown' }] } });
+      expect(compact.data.recoveryTarget).not.toHaveProperty('destination');
+      expect(JSON.stringify(compact)).not.toContain(dir);
+    }
     const comparisonRequest = { ...uncertain, view: 'feedback', compare: {
       operationId: args.operationId,
       earlierNotes: { manualMs: 5000, waiting: [{ startMs: 100, endMs: 800 }, { startMs: 300, endMs: 1200 }] },
@@ -435,6 +454,18 @@ it('settles a dependent formal export and cannot start delivery after the Projec
       issues: [{ unitId: 'deliver', status: 'unknown', next: 'reconcile-original-operation' }],
       candidateQuestion: 'Can the original result be verified without repeating the write?',
     } });
+    const receiptMode = (mode: 'brief' | 'standard' | 'detailed' | 'diagnostic') =>
+      run('production.status', { ...uncertain, view: 'feedback', receiptMode: mode });
+    expect(await receiptMode('standard')).toEqual(draft);
+    expect(await receiptMode('brief')).toMatchObject({ ok: true, data: { ...draft.data, receiptMode: 'brief',
+      nextAction: { name: 'production.status', operationId: uncertain.operationId, view: 'feedback', receiptMode: 'detailed' } } });
+    expect(await receiptMode('detailed')).toMatchObject({ ok: true, data: { ...draft.data, receiptMode: 'detailed',
+      evidenceSummary: { units: [expect.objectContaining({ id: 'deliver', status: 'unknown' })] } } });
+    const diagnosis = await receiptMode('diagnostic');
+    expect(diagnosis).toMatchObject({ ok: true, data: { status: 'unknown', operationId: uncertain.operationId, receiptMode: 'diagnostic',
+      issues: [expect.objectContaining({ unitId: 'deliver', status: 'unknown', next: 'reconcile-original-operation' })],
+      evidenceChecks: { operationResult: 'unknown', ownerQuality: 'not-recorded' } } });
+    expect(diagnosis.data.issues[0]).not.toHaveProperty('observed');
     const privateFields = { expected: '一次看到有声结果', observed: '回执丢失，素材在 C:\\private\\file.png',
       workaround: '核对原任务', remaining: '下次查同一回执', cause: 'environment', outcome: 'partially-resolved-in-use', issueNumber: 1894, issueRepository: 'controlled/fixture' };
     const privateRequest = { session, operationId: args.operationId };
@@ -531,13 +562,33 @@ it('settles a dependent formal export and cannot start delivery after the Projec
     await run('production.submit', { ...args, ...failure, expectedRevision: revision });
     const uncertainFailure = await run('production.reconcile', failure);
     const failedJob = uncertainFailure.data.recoveryTarget.jobId;
-    jobData.set(failedJob, { ...jobData.get(failedJob), status: 'failed', error: 'Formal writer refused the destination.',
+    jobData.set(failedJob, { ...jobData.get(failedJob), status: 'failed', error: 'Formal writer refused C:\\private\\output.mp4.',
       incomplete: true, recoveryPath: path.join(dir, 'partial.mp4') });
     expect(await run('production.reconcile', failure)).toMatchObject({ data: { status: 'unknown' } });
     jobData.set(failedJob, { ...jobData.get(failedJob), incomplete: false, recoveryPath: undefined });
     expect(await run('production.reconcile', failure)).toMatchObject({ data: { status: 'failed', steps: [
-      { id: 'deliver', status: 'failed', message: 'Formal writer refused the destination.' },
+      { id: 'deliver', status: 'failed', message: 'Formal writer refused C:\\private\\output.mp4.' },
     ] } });
+    const failedView = await run('production.status', { ...failure, view: 'feedback' });
+    expect(failedView.data.issues[0].observed).toContain('private');
+    const safeView = await run('production.status', { ...failure, view: 'feedback', receiptMode: 'diagnostic' });
+    expect(safeView).toMatchObject({ data: { status: 'failed', evidenceChecks: { operationResult: 'failed' },
+      issues: [{ unitId: 'deliver', status: 'failed', observedWithheld: true }] } });
+    expect(JSON.stringify(safeView)).not.toContain('private');
+    const failedStatus = await run('production.status', failure);
+    expect(await run('production.status', { ...failure, receiptMode: 'standard' })).toEqual(failedStatus);
+    expect(await run('production.status', { ...failure, receiptMode: 'detailed' })).toMatchObject({ data: {
+      ...failedStatus.data, receiptMode: 'detailed', evidenceSummary: { unitCount: 1, succeededUnitCount: 0 },
+    } });
+    for (const receiptMode of ['brief', 'diagnostic']) {
+      const compact = await run('production.status', { ...failure, receiptMode });
+      expect(compact).toMatchObject({ data: { receiptMode, operationId: failure.operationId, session,
+        status: 'failed', steps: [{ id: 'deliver', status: 'failed', messageWithheld: true }], nextAction: {
+          name: 'production.status', ...failure, receiptMode: 'standard',
+        } } });
+      expect(JSON.stringify(compact)).not.toContain('private');
+      expect(JSON.stringify(compact)).not.toContain(dir);
+    }
     expect(formalRequest.mock.calls.filter(([command]) => command.name === 'export.start')).toHaveLength(3);
   } finally {
     close();

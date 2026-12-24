@@ -7,7 +7,7 @@ import type { NativeCloseSyncRequest } from '../../shared/native-close-sync';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import { PerformanceNotesDialog } from './PerformanceNotesDialog';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
-import { RehearsalWorkbench, type ActorStanceDraft } from './RehearsalWorkbench';
+import { RehearsalWorkbench, type ActorStanceDraft, type SequenceRun } from './RehearsalWorkbench';
 import { createDirectorReceiptChecks } from './directorReceiptChecks';
 import { SeriesBatchPanel } from './SeriesBatchPanel';
 import { SeriesTemplateSlots } from './SeriesTemplateSlots';
@@ -1128,6 +1128,7 @@ export function EditorShell(): React.JSX.Element {
   const [productPreviewOpen, setProductPreviewOpen] = useState(false);
   const [rehearsalOpen, setRehearsalOpen] = useState(false);
   const [stanceDrafts, setStanceDrafts] = useState<ActorStanceDraft[]>([]);
+  const [sequenceRun, setSequenceRun] = useState<SequenceRun>();
   useEffect(() => {
     setStanceDrafts(rows => rows.every(row => row.instanceId === openInstanceId)
       ? rows : rows.filter(row => row.instanceId === openInstanceId));
@@ -4108,6 +4109,7 @@ export function EditorShell(): React.JSX.Element {
   };
 
   useDesktopAutomation({
+    autoCameraEnabled,
     readTransport: () => ({ playback: editorPlayback.status, previewOpen: productPreviewOpenRef.current, save: saveState }),
     isBusy: () => busy || closeConfirmOpen || flaCharacterCommitActiveRef.current,
     genesisScript: genesisScriptActions,
@@ -4479,7 +4481,7 @@ export function EditorShell(): React.JSX.Element {
           </ActionWorkbenchContext.Provider>
           {rehearsalOpen && projectSnapshot.project.shots.find(shot => shot.id === currentShotId) && (
             <RehearsalWorkbench key={`${openInstanceId}:${currentShotId}`} projectId={projectSnapshot.project.id}
-              receiptChecks={directorReceiptChecks} stanceDrafts={stanceDrafts} setStanceDrafts={setStanceDrafts} visible={!productPreviewOpen} characters={projectSnapshot.project.characters} assets={projectSnapshot.project.assets} shots={projectSnapshot.project.shots}
+              receiptChecks={directorReceiptChecks} stanceDrafts={stanceDrafts} setStanceDrafts={setStanceDrafts} sequenceRun={sequenceRun} setSequenceRun={setSequenceRun} visible={!productPreviewOpen} characters={projectSnapshot.project.characters} assets={projectSnapshot.project.assets} shots={projectSnapshot.project.shots}
               shot={projectSnapshot.project.shots.find(shot => shot.id === currentShotId)!} revision={projectSnapshot.revision}
               deliveryDraftId={deliveryDraft?.instanceId === openInstanceId && deliveryDraft?.shotId === currentShotId ? deliveryDraft?.draftId : undefined}
               impactEntry={impactEntry?.instanceId === openInstanceId && impactEntry?.locator.shotId === currentShotId ? impactEntry : undefined}

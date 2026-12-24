@@ -46,7 +46,10 @@ it('uses the selected saved rule value rather than hand-entered inheritance, wit
 
 it('chooses a read-only approved scene reference and submits exact segment and authored reaction rule to the sound blind trial', async () => {
   const base = buildProject(), shot = base.shots[0]!, lineId = randomUUID(), voiceId = randomUUID(), sfxId = randomUUID(), audioId = randomUUID();
-  const project = ProjectSchema.parse({ ...base,
+  const sequenceId = randomUUID(), first = randomUUID(), second = randomUUID();
+  const project = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '重复出镜', occurrences: [first, second].map(id =>
+      ({ id, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1600 })) }],
     directorStyles: [{ id: 'author', name: '作者规则', pace: 1, spacing: 1, cameraZoom: 1.2, reactionMs: 150,
       intensity: 0.6, tailMs: 200, composition: 'wide' }],
     assets: [...base.assets, { id: audioId, kind: 'audio', name: '反应声', relativePath: 'assets/sfx.wav', mimeType: 'audio/wav', durationMs: 1000 }],
@@ -70,10 +73,10 @@ it('chooses a read-only approved scene reference and submits exact segment and a
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
   type Run = Parameters<Parameters<Parameters<typeof DirectorIntentControls>[0]['dispatch']>[0]>[0];
-  const run: Run = vi.fn(async () => ({ setId: 'group', candidates: [{ id: 'first', label: '盲看 1', changed: 0 }] }));
+  const run: Run = vi.fn(async () => ({ setId: 'group', candidates: [{ id: 'first', label: '盲看 1', changed: 1 }] }));
   let pending: Promise<void> | undefined;
   try {
-    await act(() => root.render(createElement(DirectorIntentControls, { shot: project.shots[0]!, characters: project.characters,
+    await act(() => root.render(createElement(DirectorIntentControls, { project, shot: project.shots[0]!, characters: project.characters,
       assets: project.assets, directorStyles: project.directorStyles, comparisonScope: scope, revision: 8, blocked: false,
       dispatch: task => { pending = task(run); } })));
     const label = (text: string) => [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(text))!;
@@ -100,6 +103,18 @@ it('chooses a read-only approved scene reference and submits exact segment and a
         eventId: locator.eventId, startMs: 50, endMs: 350 }, token: locator.token, relationship: 'avoid-repeat', note: '延迟，不再突然特写' } });
     expect(host.textContent).toContain('盲看 1');
     expect(host.textContent).not.toContain('作者规则');
+    await click('原速盲看'); await fill('观众先注意到了什么？', '咽口水');
+    await fill('哪里不清楚？', '不确定原因'); await click('记下盲看感受');
+    await click('揭示反应声方案'); await fill('导演采纳理由', '保留宽镜');
+    await select('风格采纳范围', second);
+    expect(host.textContent).toContain('确切出镜：出镜 2');
+    expect(host.textContent).toContain('反应声「咽口水」1200–1300 ms');
+    expect(host.textContent).toContain('锚定对白「你先吃」');
+    expect([...host.querySelectorAll('button')].find(row => row.textContent === '采纳此版')?.disabled).toBe(true);
+    await select('风格采纳范围', '');
+    await click('采纳此版');
+    expect(run).toHaveBeenLastCalledWith({ kind: 'confirm', setId: 'group', candidateId: 'first', expectedRevision: 8, directorNote: '保留宽镜' });
+
   } finally { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
 

@@ -5,17 +5,20 @@ import { z } from 'zod';
 import { RepairCurveFingerprintSchema, RepairDirectorStopSchema, type RepairDirectorStop, type DurableRepairStop } from '../../shared/rehearsal-repair-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 
-const Slot = z.strictObject({ attemptId: z.uuid() });
+const Slot = z.strictObject({ attemptId: z.uuid(), requestFingerprint: z.string().regex(/^[0-9a-f]{64}$/u).optional() });
+type RequestIdentity = { attemptId: string; requestFingerprint: string };
 const Known = Slot.extend({ outcome: z.enum(['candidate', 'no-candidate', 'stopped']),
   candidateId: z.uuid().optional(),
+  admission: z.literal('not-dispatched').optional(),
   curveFingerprint: RepairCurveFingerprintSchema.optional(),
   terminalStop: z.strictObject({ reason: z.literal('oscillation'), source: z.literal('native-repeated-motion') }).optional(),
 }).refine(row => (!row.candidateId || row.outcome === 'candidate') && (!row.terminalStop || row.outcome === 'stopped') &&
-  (!row.curveFingerprint || (row.outcome === 'candidate' && !!row.candidateId)));
+  (!row.curveFingerprint || (row.outcome === 'candidate' && !!row.candidateId)) &&
+  (!row.admission || row.outcome === 'no-candidate'));
 const Reviewed = Slot.extend({ candidateId: z.uuid(), reason: RepairDirectorStopSchema,
   source: z.literal('director-judgment') });
 export type LocalRepairReservation = { index: number; claim: z.infer<typeof Slot> };
-type BudgetKey = { root: string; projectId: string; shotId: string; markerId: string };
+type BudgetKey = { root: string; projectId: string; shotId: string; markerId: string; faceOccurrence?: string };
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 export function createRepairBudgetStore(userData: string) {
@@ -33,16 +36,30 @@ export function createRepairBudgetStore(userData: string) {
     const actual = await realpath(key.root);
     const root = process.platform === 'win32' ? actual.toLowerCase() : actual;
     return path.join(userData, 'rehearsal-drafts', hash([key.projectId.toLowerCase(), root]), 'local-repair',
-      hash([key.shotId.toLowerCase(), key.markerId.toLowerCase()]));
+      hash([key.shotId.toLowerCase(), key.markerId.toLowerCase(), ...(key.faceOccurrence ? ['face', key.faceOccurrence.toLowerCase()] : [])]));
   };
   const slot = (directory: string, index: number) => path.join(directory, String(index) + '.claim');
   const done = (directory: string, index: number) => path.join(directory, String(index) + '.result');
   const reviewed = (directory: string, index: number) => path.join(directory, String(index) + '.review');
+  async function lookup(directory: string, request: RequestIdentity) {
+    const claim = await readBoundedJsonFile(path.join(directory, request.attemptId.toLowerCase() + '.request'), 512, Slot, 'Local repair request');
+    if (!claim) return null;
+    if (claim.requestFingerprint !== request.requestFingerprint) throw new Error('Repair request identity was already used for different input.');
+    for (const index of [1, 2, 3]) {
+      const item = await readBoundedJsonFile(slot(directory, index), 512, Slot, 'Local repair reservation');
+      if (item?.attemptId !== claim.attemptId) continue;
+      if (item.requestFingerprint !== claim.requestFingerprint) throw new Error('Repair request reservation mismatch.');
+      const result = await readBoundedJsonFile(done(directory, index), 512, Known, 'Local repair result');
+      if (result && (result.attemptId !== item.attemptId || result.requestFingerprint !== item.requestFingerprint)) throw new Error('Repair result reservation mismatch.');
+      return { outcome: result?.outcome ?? 'unknown', candidateId: result?.candidateId, admission: result?.admission };
+    }
+    return { outcome: 'unknown' as const };
+  }
   async function readCurrent(directory: string) {
     const claims = await Promise.all([1, 2, 3].map(async index => {
       const claim = await readBoundedJsonFile(slot(directory, index), 512, Slot, 'Local repair reservation');
       const result = await readBoundedJsonFile(done(directory, index), 512, Known, 'Local repair result');
-      if (result && result.attemptId !== claim?.attemptId) throw new Error('Repair result does not match its reservation.');
+      if (result && (result.attemptId !== claim?.attemptId || result.requestFingerprint !== claim?.requestFingerprint)) throw new Error('Repair result does not match its reservation.');
       const review = await readBoundedJsonFile(reviewed(directory, index), 512, Reviewed, 'Local repair review');
       if (review && (review.attemptId !== result?.attemptId || review.candidateId !== result?.candidateId || result.outcome !== 'candidate'))
         throw new Error('Repair review does not match its candidate.');
@@ -57,12 +74,20 @@ export function createRepairBudgetStore(userData: string) {
       maxBytes: 512, label: 'Local repair accounting', replaceExisting: false });
   }
   return { locate, read: (directory: string) => serialized(directory, () => readCurrent(directory)),
-    reserve(directory: string, limit: number) {
+    lookup: (directory: string, request: RequestIdentity) => serialized(directory, () => lookup(directory, request)),
+    reserve(directory: string, limit: number, request?: RequestIdentity) {
       return serialized(directory, async () => {
         const status = await readCurrent(directory);
         if (status.stopped || status.consumed >= limit) return null;
+        if (request) {
+          try { await insert(Slot.parse(request), path.join(directory, request.attemptId.toLowerCase() + '.request')); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'EEXIST') return null;
+            throw error;
+          }
+        }
         for (let index = 1; index <= limit; index++) {
-          const claim = { attemptId: randomUUID() };
+          const claim = request ?? { attemptId: randomUUID() };
           try { await insert(claim, slot(directory, index)); }
           catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;

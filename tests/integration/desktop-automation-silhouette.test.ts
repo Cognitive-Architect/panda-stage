@@ -37,6 +37,7 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     let snapshot = { project, revision: 2, dirty: false, openInstanceId: 1 };
     let loaded: ExportLoadFormalRequest | undefined;
     const observedLayers: string[][] = [];
+    const parts = [randomUUID(), randomUUID()];
     let resume!: () => void;
     const held = new Promise<void>(resolve => { resume = resolve; });
     const renderer: FrameRenderer = {
@@ -53,7 +54,9 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
         observedLayers.push(layerIds);
         if (observedLayers.length === 1) await held;
         const data = new Uint8Array(captured.width * captured.height * 4);
-        const x = layerIds.includes(torso.id) ? 0 : (request.shotLocalTimeMs ?? 0) < 1 ? 1 : 2;
+        const actor = captured.shots[0]!.layers.find(layer => layer.source.kind === 'character');
+        const x = layerIds.includes(torso.id) || actor?.characterPartOverrides?.[parts[1]!]?.visible === false ? 0 :
+          (request.shotLocalTimeMs ?? 0) < 1 ? 1 : 2;
         if (layerIds.length && !layerIds.includes(matte.id) &&
             (!layerIds.includes(tip.id) || request.shotLocalTimeMs !== 83)) data[4 * x + 3] = 255;
         return { ...request, width: captured.width, height: captured.height,
@@ -104,6 +107,13 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     });
     expect(observations.has(unsupported.jobId)).toBe(true);
     expect(observations.inspect({ name: 'job.status', jobId: unsupported.jobId })).toEqual(receipt);
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: unsupported.jobId, receiptMode: 'diagnostic' }))
+      .toMatchObject({ ok: true, data: { receiptMode: 'diagnostic', status: 'unknown', measuredSamples: 0,
+        coverage: { requestedSamples: 2, unknownTimesMs: [0, 42], measuredIntervals: [] },
+        frameSamples: [{ shotTimeMs: 0, status: 'unknown' }, { shotTimeMs: 42, status: 'unknown' }],
+        evidenceSummary: { silhouetteSamples: 2, measuredSamples: 0, unknownSamples: 2 },
+        reasonRecorded: true, nextAction: { name: 'job.status', jobId: unsupported.jobId, receiptMode: 'standard' },
+      } });
     expect(observations.request(unsupported, root)).toEqual(receipt);
     expect(observations.request({ ...unsupported, samples: { kind: 'times', timesMs: [42] } }, root))
       .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
@@ -152,8 +162,170 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
       status: 'completed', foregroundBasis: 'no-drawable-layer',
       frameSamples: [{ status: 'measured', visibleAlphaFraction: 1 }],
     } });
+    const actor = base.shots[0]!.layers[2]!;
+    const rigProject = ProjectSchema.parse({ ...project, voiceProfiles: base.voiceProfiles, characters: [{
+      id: IDS.character, mode: 'adaptive-parts', name: 'Parts', defaultVoiceProfileId: IDS.voiceProfile,
+      defaultScale: 1, defaultFlipX: false,
+      parts: parts.map((partId, index) => ({ partId, source: { kind: 'source-instance', sourceId: partId, sourcePoseFrame: 0, effectiveFrame: 0 },
+        assetId: project.assets[0]!.id, imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 },
+        restTransform: { a: 1, b: 0, c: 0, d: 1, tx: index, ty: 0 },
+        staticAdjustment: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0 }, drawOrder: index, visible: true })),
+    }], shots: [{ ...project.shots[0], layers: [{ ...actor, source: { kind: 'character', characterId: IDS.character } }], timelineEvents: [] }] });
+    snapshot = { ...snapshot, project: rigProject, revision: 7 };
+    const rigId = randomUUID();
+    const rigProbe = { tipLayerId: actor.id, torsoLayerId: actor.id, tipPartId: parts[1]!, torsoPartIds: [parts[0]!], includeProtrusion: true as const };
+    expect(observations.request({ ...cmd, jobId: rigId, expectedRevision: 7, silhouetteProbe: rigProbe }, root)).toMatchObject({ ok: true });
+    await observations.whenSettled(rigId);
+    expect(observations.inspect({ name: 'job.status', jobId: rigId })).toMatchObject({ ok: true, data: {
+      status: 'completed', measuredSamples: 2, contourScope: 'isolated-native-character-parts-in-stage-grid', visibilityBasis: 'unknown',
+      frameSamples: [{ protrusionPx: 1, visibleAlphaFraction: null }, { protrusionPx: 2, visibleAlphaFraction: null }],
+    } });
+    const breakdownId = randomUUID();
+    snapshot = { ...snapshot, project: noFront, revision: 8 };
+    observations.request({ ...cmd, jobId: breakdownId, expectedRevision: 8, silhouetteProbe: { ...cmd.silhouetteProbe!,
+      includeVisibilityBreakdown: true }, samples: { kind: 'times', timesMs: [0] } }, root);
+    await observations.whenSettled(breakdownId);
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: breakdownId })).toMatchObject({ ok: true,
+      data: { mediaFreshness: 'verified-current', frameSamples: [{ status: 'measured', visibilityBreakdown: {
+        scope: 'in-stage-alpha-only', stageClipping: 'unknown', fullContourVisibleFraction: null,
+        foregroundLossFraction: 0, visibleFraction: 1 } }] } });
+    await writeFile(asset, encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(0, 0, 0, 128) }));
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: breakdownId })).toMatchObject({ ok: true,
+      data: { mediaFreshness: 'unverified-current', measuredSamples: 0, frameSamples: [{ status: 'unknown' }] } });
+    snapshot = { ...snapshot, revision: 9 };
+    expect(observations.inspect({ name: 'job.status', jobId: breakdownId })).toMatchObject({ ok: true,
+      data: { measuredSamples: 0, frameSamples: [{ status: 'unknown' }] } });
     observations.cancelActiveCapture();
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
 });
+
+it('retains a native F114–128 Part window, exposes lost F120 and measures a fresh complete window', async () => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'panda-part-window-'));
+  const root = path.join(temp, 'project.pandastage');
+  try {
+    const base = buildProject();
+    const actor = base.shots[0]!.layers[2]!;
+    const parts = [randomUUID(), randomUUID()];
+    const asset = path.join(root, 'assets', 'picture.png');
+    await mkdir(path.dirname(asset), { recursive: true });
+    const image = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(40, 55, 70, 255) });
+    await writeFile(asset, image);
+    const project = ProjectSchema.parse({ ...base,
+      assets: [{ ...base.assets[0], relativePath: 'assets/picture.png', sha256: createHash('sha256').update(image).digest('hex'), width: 1, height: 1 }],
+      characters: [{
+        id: IDS.character, mode: 'adaptive-parts', name: 'Parts', defaultVoiceProfileId: IDS.voiceProfile,
+        defaultScale: 1, defaultFlipX: false,
+        parts: parts.map((partId, index) => ({ partId, source: { kind: 'source-instance', sourceId: partId, sourcePoseFrame: 0, effectiveFrame: 0 },
+          assetId: base.assets[0]!.id, imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 },
+          restTransform: { a: 1, b: 0, c: 0, d: 1, tx: index, ty: 0 },
+          staticAdjustment: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0 }, drawOrder: index, visible: true })),
+      }], shots: [{ ...base.shots[0]!, backgroundLayerId: null, durationMs: 6000,
+        layers: [{ ...actor, source: { kind: 'character', characterId: IDS.character } }], timelineEvents: [], dialogues: [], audioClips: [] }] });
+    const snapshot = { project, revision: 2, dirty: false, openInstanceId: 1 };
+    let loaded: ExportLoadFormalRequest | undefined;
+    let captureCount = 0;
+    const renderer: FrameRenderer = {
+      loadProbe: async () => { throw new Error('Must use formal capture.'); },
+      loadFormal: async request => {
+        loaded = request;
+        return { jobId: request.jobId, acknowledged: true };
+      },
+      renderFrame: async request => {
+        captureCount++;
+        // Controlled raster adapter: inspect actual private Part projection;
+        // Windows native mesh rendering and original-material UAT are separate.
+        const captured = loaded!.project;
+        const owner = captured.shots[0]!.layers[0]!;
+        const hidden = parts.filter(id => owner.characterPartOverrides?.[id]?.visible === false);
+        expect(hidden).toHaveLength(1);
+        const x = hidden[0] === parts[1] ? 0 : 2;
+        const data = new Uint8Array(captured.width * captured.height * 4);
+        data[4 * x + 3] = 255;
+        return { ...request, width: captured.width, height: captured.height,
+          pngBytes: Uint8Array.from(encodeRgbaPng({ width: captured.width, height: captured.height, data })) };
+      },
+      cancelJob: () => true,
+    };
+    const observations = createDesktopFrameObservationJobs(new ExportService(renderer, new FileSystemService(temp)), args => args === root ? snapshot : null, temp);
+    const window = DesktopFrameObservationCommandSchema.parse({ name: 'observe.frames',
+      session: { sessionId: randomUUID(), projectId: project.id, instanceId: 1 }, expectedRevision: 2,
+      shotId: IDS.shot, jobId: randomUUID(), samples: { kind: 'silhouette-window', startFrame: 114, endFrame: 128 },
+      silhouetteProbe: { tipLayerId: actor.id, torsoLayerId: actor.id, tipPartId: parts[1]!, torsoPartIds: [parts[0]!], includeProtrusion: true } });
+    expect(DesktopFrameObservationCommandSchema.safeParse({ ...window, silhouetteProbe: undefined }).success).toBe(false);
+    expect(DesktopFrameObservationCommandSchema.safeParse({ ...window,
+      samples: { kind: 'sequence', startFrame: 114, count: 15 } }).success).toBe(false);
+    expect(DesktopFrameObservationCommandSchema.safeParse({ ...window,
+      samples: { kind: 'silhouette-window', startFrame: 114, endFrame: 130 } }).success).toBe(false);
+    expect(observations.request(window, root)).toMatchObject({ ok: true, data: { status: 'running' } });
+    expect(observations.hasSilhouetteScope(window.jobId, root, window.session, 2)).toBe(true);
+    expect(observations.hasSilhouetteScope(window.jobId, root, { ...window.session, sessionId: randomUUID() }, 2)).toBe(false);
+    expect(observations.hasSilhouetteScope(window.jobId, root, window.session, 3)).toBe(false);
+    expect(observations.hasSilhouetteScope(window.jobId, temp, window.session, 2)).toBe(false);
+    await observations.whenSettled(window.jobId);
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: window.jobId })).toMatchObject({ ok: true, data: {
+      status: 'completed', revision: 2, measuredSamples: 15, mediaFreshness: 'verified-current',
+      contourScope: 'isolated-native-character-parts-in-stage-grid', visibilityBasis: 'unknown',
+      peakAmongMeasuredSamples: { shotTimeMs: 4750, protrusionPx: 2 },
+      coverage: { requestedSamples: 15, unknownTimesMs: [],
+        measuredIntervals: [{ startMs: 4750, endMs: 5333, samples: 15 }] },
+      frameSamples: expect.arrayContaining([expect.objectContaining({ shotTimeMs: 5000, status: 'measured', protrusionPx: 2,
+        visibleAlphaFraction: null })]),
+    } });
+    const nativeCount = captureCount;
+    const nativeStatus = { name: 'job.status' as const, jobId: window.jobId };
+    const standard = await observations.inspectAuthorized(nativeStatus);
+    expect(await observations.inspectAuthorized({ ...nativeStatus, receiptMode: 'standard' })).toEqual(standard);
+    const brief = await observations.inspectAuthorized({ ...nativeStatus, receiptMode: 'brief' });
+    expect(brief).toMatchObject({ ok: true, data: { receiptMode: 'brief', status: 'completed', measuredSamples: 15,
+      mediaFreshness: 'verified-current', visibilityBasis: 'unknown', contourGrid: 'in-stage-only',
+      frameSamples: expect.arrayContaining([expect.objectContaining({
+        shotTimeMs: 5000, status: 'measured', protrusionPx: 2, visibleAlphaFraction: null,
+      })]), coverage: { requestedSamples: 15, unknownTimesMs: [] }, nextAction: { ...nativeStatus, receiptMode: 'standard' },
+    } });
+    const diagnostic = await observations.inspectAuthorized({ ...nativeStatus, receiptMode: 'diagnostic' });
+    expect(diagnostic).toMatchObject({ ok: true, data: { receiptMode: 'diagnostic', measuredSamples: 15,
+      evidenceSummary: { silhouetteSamples: 15, measuredSamples: 15, unknownSamples: 0 },
+      evidenceChecks: { silhouette: 'verified-current', ownerQuality: 'not-certified' },
+    } });
+    // Synchronous callers never acquire fresh-source proof through a mode.
+    expect(observations.inspect({ ...nativeStatus, receiptMode: 'diagnostic' })).toMatchObject({
+      ok: true, data: { mediaFreshness: 'frozen-only', evidenceChecks: { silhouette: 'frozen-only' } },
+    });
+    expect(captureCount).toBe(nativeCount);
+    expect(JSON.stringify(diagnostic)).not.toContain('panda-observe-');
+    const capturedWindow = (await readdir(temp)).find(name => name.startsWith('panda-observe-'))!;
+    await unlink(path.join(temp, capturedWindow, 'frames', 'frame_000006.png'));
+    expect(observations.inspect({ name: 'job.status', jobId: window.jobId })).toMatchObject({ ok: true, data: {
+      status: 'partial', measuredSamples: 14,
+      coverage: { requestedSamples: 15, unknownTimesMs: [5000],
+        measuredIntervals: [{ startMs: 4750, endMs: 4958, samples: 6 }, { startMs: 5042, endMs: 5333, samples: 8 }] },
+    } });
+    expect(await observations.inspectAuthorized({ ...nativeStatus, receiptMode: 'diagnostic' })).toMatchObject({ ok: true, data: {
+      status: 'partial', measuredSamples: 14, mediaFreshness: 'verified-current',
+      coverage: { unknownTimesMs: [5000] }, frameSamples: expect.arrayContaining([{ shotTimeMs: 5000, status: 'unknown' }]),
+      evidenceSummary: { silhouetteSamples: 15, measuredSamples: 14, unknownSamples: 1 },
+    } });
+    expect(captureCount).toBe(nativeCount);
+    const refill = { ...window, jobId: randomUUID() };
+    expect(observations.request(refill, root)).toMatchObject({ ok: true, data: { status: 'running' } });
+    await observations.whenSettled(refill.jobId);
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: refill.jobId })).toMatchObject({ ok: true, data: {
+      status: 'completed', measuredSamples: 15, mediaFreshness: 'verified-current',
+      coverage: { requestedSamples: 15, unknownTimesMs: [] },
+    } });
+    await writeFile(asset, encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(0, 0, 0, 128) }));
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: refill.jobId })).toMatchObject({ ok: true, data: {
+      status: 'unknown', measuredSamples: 0, mediaFreshness: 'unverified-current',
+      coverage: { requestedSamples: 15, unknownTimesMs: expect.arrayContaining([5000]) },
+    } });
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: refill.jobId, receiptMode: 'brief' }))
+      .toMatchObject({ ok: true, data: { receiptMode: 'brief', status: 'unknown', measuredSamples: 0,
+        mediaFreshness: 'unverified-current', peakAmongMeasuredSamples: null, coverage: { requestedSamples: 15,
+          unknownTimesMs: expect.arrayContaining([5000]) } } });
+    observations.cancelActiveCapture();
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 20_000); // New full-window and repair captures write sixty native 1080p lane PNGs.

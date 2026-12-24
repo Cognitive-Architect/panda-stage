@@ -109,6 +109,80 @@ export function editorialShotPoseProof(project: Project, shot: Shot): FlatShotPr
   return { key, assets };
 }
 
+/** The formal renderer composites adaptive Parts into a raster before the
+ * owner transform. Admit only rigid bitmap Parts with verified native sources;
+ * prop/parent splits, animated graphics, meshes and dynamic source overrides
+ * cannot share this proof. Named rigid bitmap skins remain catalog inputs. */
+function rigidAdaptiveObservationProof(project: Project, shot: Shot): FlatShotProof | undefined {
+  if (shot.sharedSceneLink || shot.projectedCompositionId || shot.retainedBeyondDuration ||
+      shot.camera || shot.layers.some(layer => layer.parentLayerId || layer.parentKeys?.length ||
+        layer.parentSpaceOffset || layer.parentAttachment || layer.visualPlaceholder || layer.pinWarp ||
+        layer.maskTargets !== undefined || layer.visualEffects || layer.effectStack?.length || layer.adjustment ||
+        layer.particleEmitter || layer.characterPartOverrides || layer.characterAppearance?.rig ||
+        layer.characterAppearance?.rigless || layer.endEffectorLocks?.length)) return;
+  const assets = verifiedShotImages(project, shot, true, 12);
+  if (!assets) return;
+  const imageIds = new Set(assets.map(asset => asset.id));
+  let adaptive = false;
+  for (const layer of shot.layers) {
+    const source = layer.source;
+    if (source.kind === 'asset' || source.kind === 'control') continue;
+    if (source.kind !== 'character' || layer.id === shot.backgroundLayerId) return;
+    const character = project.characters.find(row => row.id === source.characterId);
+    if (character?.mode !== 'adaptive-parts' || !character.parts.length || character.bitmapSkins?.length ||
+        character.vectorSkins?.length || character.riglessAppearance || character.borrowedRig || character.faceBinding ||
+        character.mouthOpenVisualSource || character.talkingAnimationId || character.mouthPoseSet ||
+        character.expressions?.length || (character.bones?.length ?? 0) > 32) return;
+    adaptive = true;
+    // Explicit URLs must cover every possible rigid bitmap, including the
+    // native clip's frozen basis and selected named/instance skin art.
+    if (character.parts.some(part => !part.assetId || !imageIds.has(part.assetId) ||
+          (part.visualSource && part.visualSource.kind !== 'image')) ||
+        layer.shotMotion?.adaptiveBasis?.parts.some(part => part.visualSource.kind !== 'image' ||
+          !imageIds.has(part.visualSource.assetId))) return;
+    const appearance = layer.characterAppearance;
+    if (appearance?.whole || appearance?.mouthOpenAssetId || appearance?.expressionImages || appearance?.poseImages ||
+        Object.values(appearance?.partImages ?? {}).some(part => !imageIds.has(part.assetId))) return;
+    if (character.skins?.some(skin => skin.whole || skin.mouthOpenAssetId || skin.expressionImages || skin.poseImages ||
+        Object.values(skin.partImages ?? {}).some(part => !imageIds.has(part.assetId)))) return;
+  }
+  return adaptive ? { assets, key: '' } : undefined;
+}
+
+/** Broader standalone observation scope: the same conservative formal bitmap
+ * pose proof used by editorial review, but hold all non-motion inputs (including
+ * the complete character catalog and parent/attachment dependencies) fixed.
+ * Never expand the older flat-export contract. Captions, audio, unsupported
+ * media and complex effects remain on the ordinary capture path. */
+function compositeObservationProof(project: Project, shot: Shot, motion: boolean): FlatShotProof | undefined {
+  if (project.activeEditorialSequenceId || shot.dialogues.length || shot.audioClips.length ||
+      shot.effectCues?.length || shot.timelineEvents.some(event => event.type !== 'expression') || shot.layers.length > 24 ||
+      shot.layers.some(layer => layer.animationTimeLink || layer.animationPlayback || layer.proceduralMotion?.length)) return;
+  for (const layer of shot.layers) {
+    if (layer.source.kind !== 'character') continue;
+    const characterId = layer.source.characterId;
+    const character = project.characters.find(row => row.id === characterId);
+    // Never let a full-lane match bypass the Graphic/animation fallback.
+    if (!character || character.talkingAnimationId ||
+        character.mouthOpenVisualSource || character.mouthPoseSet ||
+        character.expressions?.some(expression => expression.visualSource)) return;
+  }
+  const editorial = editorialShotPoseProof(project, shot);
+  const proof = editorial ?? rigidAdaptiveObservationProof(project, shot);
+  if (!proof || proof.assets.length > 12) return;
+  const retainedShot = motion ? { ...shot, layers: shot.layers.map(layer => ({ ...layer, shotMotion: undefined })) } : shot;
+  const projected = { ...project, shots: [retainedShot], updatedAt: undefined };
+  return { assets: proof.assets, key: 'native-observation:' + (editorial ? '' : 'adaptive:') + createHash('sha256').update(JSON.stringify(projected)).digest('hex') };
+}
+
+export function observationMotionProof(project: Project, shot: Shot) {
+  return flatMotionProof(project, shot) ?? compositeObservationProof(project, shot, true);
+}
+
+export function observationShotProof(project: Project, shot: Shot) {
+  return flatShotProof(project, shot) ?? compositeObservationProof(project, shot, false);
+}
+
 /**
  * Distinguishes native shot subtitles (`undefined`), explicit empty overrides
  * (`[]` or inter-cue gaps), and active sequence captions so reuse never

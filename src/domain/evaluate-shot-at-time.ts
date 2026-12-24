@@ -126,7 +126,7 @@ export interface EvaluatedLayer {
   parentSpaceUnavailable?: true;
   parentAttachmentFallback?: true;
   control?: true;
-  proceduralMotion?: { readonly activeIds: readonly string[]; readonly contactId?: string; readonly surfaceLimited?: 'multiple-locked-contacts' };
+  proceduralMotion?: { readonly activeIds: readonly string[]; readonly contactId?: string; readonly repeats?: readonly { id: string; repeatIndex: number; phaseFrame: number }[]; readonly surfaceLimited?: 'multiple-locked-contacts' };
   effectiveDepth?: number;
   effectiveCameraSpace?: 'world' | 'screen';
   /** Transient Animation Core values at the same absolute Shot time. */
@@ -1447,7 +1447,7 @@ function evaluatePreparedShot(
 
     const effectStack = evaluateLayerEffectStack(layer.effectStack, timeMs);
     const controllerRoot = layer.proceduralMotion?.length
-      ? sampleLayerProceduralRoot(finalTransform, layer.proceduralMotion, timeMs) : undefined;
+      ? sampleLayerProceduralRoot(finalTransform, layer.proceduralMotion, timeMs, switchTimeMs) : undefined;
     const pose: EvaluatedLayer = {
       ...(effectStack ? { effectStack } : {}),
       id: layer.id,
@@ -1514,7 +1514,7 @@ function evaluatePreparedShot(
       anchor: layer.anchor,
       x: controllerRoot?.x ?? finalTransform.x,
       y: controllerRoot?.y ?? finalTransform.y,
-      ...(controllerRoot?.activeIds.length ? { proceduralMotion: { activeIds: controllerRoot.activeIds, contactId: controllerRoot.contactId } } : {}),
+      ...(controllerRoot?.activeIds.length ? { proceduralMotion: { activeIds: controllerRoot.activeIds, contactId: controllerRoot.contactId, ...(controllerRoot.repeats && { repeats: controllerRoot.repeats }) } } : {}),
       scaleX: finalTransform.scaleX,
       scaleY: finalTransform.scaleY,
       flipX: preTrack.flipX,

@@ -842,6 +842,20 @@ it('screens every prepared batch beyond twelve and does not rename near-identica
         expect.objectContaining({ id: ids[17], status: 'failed', decision: 'not-ready', error: expect.any(String) }),
         expect.objectContaining({ id: ids[18], status: 'pending', decision: 'not-ready' }),
       ]) } } });
+  if (!slate.ok) throw Error(slate.message);
+  const proposal = (slate.data.ranking as { observationProposal: { nextKeyframe: { action: Record<string, unknown> } } }).observationProposal;
+  expect(proposal).toMatchObject({ stages: {
+    preparation: { failedIds: [ids[17]], pendingIds: [ids[18]] },
+    measurement: { measuredIds: ids.slice(0, 16) },
+    observation: { status: 'not-requested', retainedIds: [0,12,13,14,15].map(i => ids[i]),
+      pixelCheckedIds: [], audioListenedIds: [] },
+  }, nextKeyframe: { requiresNewJobId: true, maximumPictures: 5,
+    action: { kind: 'observe', setId, expectedRevision, shotId: IDS.shot, samples: { kind: 'frames', frameIndexes: [12] } } } });
+  expect(DesktopAutomationRendererRequestSchema.safeParse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action: { ...proposal.nextKeyframe.action, jobId: randomUUID() } },
+  }).success).toBe(true);
+  expect(run({ ...proposal.nextKeyframe.action, jobId: randomUUID() })).toMatchObject({ ok: true, data: { status: 'observation-ready', variants: [0,12,13,14,15].map(i => ({ id: ids[i] })) } });
   // An omitted candidate remains in the same native batch and can be reviewed again.
   expect(run({ kind: 'compare', setId, candidateIds: [ids[1]] })).toMatchObject({ ok: true });
   for (const id of [ids[14], ids[15]]) expect(run({ kind: 'release', setId, candidateId: id })).toMatchObject({ ok: true });
@@ -1035,6 +1049,13 @@ it('reranks only the requested prepared batch candidates by a real cue-to-clip o
     .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
   expect(run({ ...select, ranking: { ...ranking, candidateIds: [unselected, randomUUID()] } }))
     .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+  const soundSlate = run({ ...select, ranking: { allPrepared: true, geometry, sound, diversity: { minimumDistancePx: 1 } } });
+  if (!soundSlate.ok) throw Error(soundSlate.message);
+  const proposalSound = (soundSlate.data.ranking as { observationProposal: { continuousSound: { action: Record<string, unknown> } } }).observationProposal.continuousSound;
+  expect(proposalSound).toMatchObject({ status: 'window-and-audition-not-requested', requiresNewJobId: true,
+    action: { kind: 'observe', shotId: IDS.shot, setId, expectedRevision, candidateVersions: expect.any(Array),
+      continuous: { startFrame: 11, endFrame: 14, audit: { contactSound: { cueId, clipId, expectedOffsetMs: 50 } } } } });
+  expect(run({ ...proposalSound.action, jobId: randomUUID() })).toMatchObject({ ok: true, data: { status: 'observation-ready' } });
   expect(run({ ...select, ranking: { allPrepared: true, geometry, sound, diversity: { minimumDistancePx: 100, minimumOffsetMs: 10 } } }))
     .toMatchObject({ ok: true, data: { ranking: { candidatesRequested: 6, candidatesReady: 5, candidatesMeasured: 5, candidatesScored: 4,
       rows: expect.arrayContaining([expect.objectContaining({ id: unselected, status: 'scored' }),
@@ -1050,6 +1071,51 @@ it('reranks only the requested prepared batch candidates by a real cue-to-clip o
           status: 'checked', actualOffsetMs: 50, errorMs: 5, frame: 12, cueTimeMs: 500 } })]) } } });
     expect(scoreSpy).not.toHaveBeenCalled();
   } finally { scoreSpy.mockRestore(); }
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  run({ kind: 'release', setId });
+});
+
+it('checks raw half-open contact sound clocks before rounding an off-grid Shot tail', () => {
+  const base = buildProject();
+  const assetId = randomUUID(), clipId = randomUUID(), markerId = randomUUID(), cueId = randomUUID();
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, {
+    id: assetId, name: '短音', kind: 'audio', relativePath: 'assets/short.wav', mimeType: 'audio/wav', durationMs: 1000,
+  }], shots: base.shots.map(shot => ({
+    ...shot, durationMs: 975, dialogues: [], timelineEvents: [],
+    timelineMarkers: [{ id: markerId, name: '末尾', timeMs: 950 }],
+    effectCues: [{ id: cueId, name: '末尾', driver: { kind: 'marker', id: markerId }, lastDriverMs: 950,
+      layerIds: [], eventIds: [], audioClipIds: [clipId] }],
+    audioClips: [{ id: clipId, assetId, name: '短音', role: 'sfx', startMs: 950, endMs: 975, offsetMs: 0, volume: 1 }],
+  })) });
+  editorProjectStore.open('shortlist-off-grid-tail.pandastage', project);
+  const initial = editorProjectStore.getSnapshot()!, expectedRevision = initial.revision, setId = randomUUID();
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), () => { throw Error('Read-only ranking must not render.'); });
+  expect(run({ kind: 'start-batch', planId: setId, expectedRevision, goal: '末尾钟', shotIds: [IDS.shot], variants: [
+    { label: '有效', operations: [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+      edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 10 } } }] },
+  ] })).toMatchObject({ ok: true });
+  const page = run({ kind: 'batch-status', setId });
+  if (!page.ok) throw Error(page.message);
+  const id = (page.data.rows as { id: string }[])[0]!.id;
+  expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: [id] })).toMatchObject({ ok: true });
+  const screen = (expectedOffsetMs: number) => run({ kind: 'batch-shortlist', setId, ranking: { allPrepared: true,
+    geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 510, y: 600 }, scalePx: 10, weight: 1 },
+    sound: { shotId: IDS.shot, cueId, clipId, expectedOffsetMs, scaleMs: 10, weight: 1 },
+  } });
+  const allowed = screen(24); // 974ms is inside the exact 975ms Shot.
+  expect(allowed).toMatchObject({ ok: true, data: { ranking: { observationProposal: { continuousSound: {
+    status: 'window-and-audition-not-requested', action: { continuous: { endFrame: 23 } },
+  } } } } });
+  for (const offset of [25, 26]) {
+    const blocked = screen(offset);
+    expect(blocked).toMatchObject({ ok: true, data: { ranking: { observationProposal: { continuousSound: { status: 'sound-clock-outside-shot' } } } } });
+    if (blocked.ok) expect((blocked.data.ranking as { observationProposal: { continuousSound: { action?: unknown } } }).observationProposal.continuousSound.action).toBeUndefined();
+  }
   expect(editorProjectStore.getSnapshot()).toBe(initial);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   run({ kind: 'release', setId });
@@ -1262,6 +1328,18 @@ it('expands a compact parameter grid to 100 stable native rehearsal rows without
     expect(preview?.shots[0]?.camera?.keys).toEqual(expect.arrayContaining([expect.objectContaining({ timeMs: 500, zoom: 2 })]));
     expect(preview?.shots[0]?.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks[0]?.keys)
       .toEqual(expect.arrayContaining([expect.objectContaining({ timeMs: 500, value: 100 })]));
+    const all = Array.from({ length: 100 }, (_, i) => (status(i).rows as { id: string }[])[0]!.id);
+    for (let offset = 0; offset < 99; offset += 8)
+      data({ ...alter, candidateIds: all.slice(offset, Math.min(99, offset + 8)) });
+    const ranking = { allPrepared: true, geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12,
+      target: { x: 500, y: 600 }, scalePx: 10, weight: 1 } };
+    const allMeasured = data({ kind: 'batch-shortlist', setId: planId, ranking });
+    expect(allMeasured).toMatchObject({ ready: 100, ranking: { candidatesRequested: 100, candidatesMeasured: 100,
+      observationProposal: { stages: { preparation: { readyIds: all }, measurement: { measuredIds: all, unmeasuredIds: [] },
+        observation: { pixelCheckedIds: [], audioListenedIds: [] } } } } });
+    expect(data({ kind: 'batch-shortlist', setId: planId, ranking: { ...ranking,
+      geometry: { ...ranking.geometry, weight: 2 }, maxNewMeasurements: 0 } })).toMatchObject({
+      ranking: { measurement: { newMeasurements: 0, reusedMeasurements: 100 } } });
     expect(editorProjectStore.getSnapshot()).toBe(initial);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally {
@@ -1352,4 +1430,58 @@ it('reconstructs seeded native grid numbers after release without changing the o
   } finally {
     for (const batch of [a, b, c, uniform, focus]) run({ kind: 'release', setId: batch.setId });
   }
+});
+
+it('combines exact ready native candidates from distinct batches with union locks and one history entry', () => {
+  const assetId = randomUUID(), clipId = randomUUID();
+  const base = buildProject();
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, {
+    id: assetId, name: '锁定巴掌声', kind: 'audio', relativePath: 'assets/slap.wav', mimeType: 'audio/wav', durationMs: 1000,
+  }], shots: base.shots.map(shot => shot.id === IDS.shot ? { ...shot, audioClips: [{ id: clipId, assetId,
+    name: '锁定巴掌声', role: 'sfx', offsetMs: 0, startMs: 0, endMs: 250, volume: 1 }] } : shot) });
+  editorProjectStore.open('cross-batch.pandastage', project);
+  const initial = editorProjectStore.getSnapshot()!;
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  let preview: Project | undefined;
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5_000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), candidate => { preview = candidate; return true; });
+  const data = (answer: ReturnType<typeof run>) => { if (!answer.ok) throw Error(answer.message); return answer.data; };
+  const expectedRevision = initial.revision;
+  const lock = [{ field: 'shots' }, { id: IDS.shot }, { field: 'audioClips' }, { id: clipId }];
+  const start = (label: string, operations: unknown[], lockedPaths?: unknown[][]) => {
+    const setId = randomUUID();
+    data(run({ kind: 'start-batch', planId: setId, expectedRevision, goal: label, shotIds: [IDS.shot],
+      variants: [{ label, operations }], ...(lockedPaths && { lockedPaths }) }));
+    const candidateId = (data(run({ kind: 'batch-status', setId })).rows as { id: string }[])[0]!.id;
+    expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: [candidateId] }))
+      .toMatchObject({ ok: true, data: { ready: 1 } });
+    return { setId, candidateVersion: 1, pick: { candidateId, scope: { shotIds: [IDS.shot] } } };
+  };
+  const position = start('位移', [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 72 } } }], [lock]);
+  const camera = start('机位', [{ name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'mode', mode: 'manual' } },
+    { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.35 } } }]);
+  const sound = start('独立有声候选', [{ name: 'audio.edit', shotId: IDS.shot, clipId, edit: { kind: 'volume', volume: 0.4 } }]);
+  const combine = (picks: unknown[]) => run({ kind: 'combine-batches', expectedRevision, label: '跨批合版', picks });
+  expect(combine([{ ...position, candidateVersion: 2 }, camera])).toMatchObject({ ok: false });
+  expect(combine([position, sound])).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  const merged = data(combine([position, camera]));
+  expect(merged.sourceBatches).toMatchObject([position, camera].map(({ setId, candidateVersion, pick }) =>
+    ({ setId, candidateVersion, candidateId: pick.candidateId })));
+  const candidate = merged.candidate as { id: string };
+  expect(run({ kind: 'preview', setId: merged.setId, candidateId: candidate.id, shotId: IDS.shot })).toMatchObject({ ok: true });
+  expect(preview?.shots[0]?.camera).toMatchObject({ mode: 'manual', keys: expect.arrayContaining([expect.objectContaining({ zoom: 1.35 })]) });
+  expect(preview?.shots[0]?.audioClips).toEqual(project.shots[0]?.audioClips);
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  for (const source of [position, camera, sound]) expect(run({ kind: 'batch-status', setId: source.setId })).toMatchObject({ ok: true, data: { ready: 1 } });
+  expect(run({ kind: 'confirm', setId: merged.setId, candidateId: candidate.id, expectedRevision })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.getSnapshot()?.project.shots[0]?.audioClips).toEqual(project.shots[0]?.audioClips);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(initial.project);
+  expect(combine([position, camera])).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  for (const setId of [merged.setId, position.setId, camera.setId, sound.setId]) run({ kind: 'release', setId });
 });

@@ -28,6 +28,14 @@ extraResources:
     to: licenses
   - from: resources/models
     to: models
+  - from: resources/local-asr
+    to: local-asr
+    filter:
+      - manifest.json
+      - sherpa-onnx-offline.exe
+      - model.int8.onnx
+      - tokens.txt
+      - "*.dll"
   - from: scripts/panda-live.cjs
     to: automation/panda-live.cjs
   - from: resources/automation/panda-live.cmd

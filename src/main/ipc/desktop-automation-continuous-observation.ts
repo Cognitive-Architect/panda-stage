@@ -174,7 +174,7 @@ function bindSharedImageHandlers(entry){
       finishIdleWait(false);notifyOpeningWaiter();onSharedImageReady(entry.src);return;
     }
     if(typeof image.decode!=='function'){
-      entry.decoded=true;entry.warming=false;
+      entry.decoded=true;entry.decodeEvidence='loaded-only';entry.warming=false;
       if(idlePrewarmActive===entry)idlePrewarmed.add(entry.src);
       finishIdleWait(true);notifyOpeningWaiter();
     }else if(playing&&!entry.decoded&&!entry.warming&&!entry.failed&&!decodeQueue.includes(entry)){
@@ -218,10 +218,10 @@ function adoptSharedImage(src,image){
     entry.image.removeAttribute('src');
     entry.image=image;
     entry.gen++;
-    entry.decoded=false;entry.warming=false;entry.failed=false;
+    entry.decoded=false;entry.decodeEvidence=null;entry.warming=false;entry.failed=false;
   }
   bindSharedImageHandlers(entry);
-  if(typeof image.decode!=='function'&&image.complete&&image.naturalWidth>0)entry.decoded=true;
+  if(typeof image.decode!=='function'&&image.complete&&image.naturalWidth>0){entry.decoded=true;entry.decodeEvidence='loaded-only';}
   return entry;
 }
 // Single-slot serialized decode shared by active playback and idle pre-warm.
@@ -229,7 +229,7 @@ function adoptSharedImage(src,image){
 function startEntryDecode(entry,forIdle){
   const gen=entry.gen;
   entry.warming=true;
-  inflightDecodes++;
+  inflightDecodes++;metrics.decodeStarts++;
   let promise;
   try{
     promise=entry.image.decode();
@@ -254,11 +254,11 @@ function startEntryDecode(entry,forIdle){
         entry.failed=true;
         idlePrewarmed.delete(entry.src);
       }else if(entry.image.complete){
-        entry.decoded=true;
+        entry.decoded=true;entry.decodeEvidence='explicit-decode';metrics.decodeCompletions++;
         if(forIdle&&!idlePaused)idlePrewarmed.add(entry.src);
         onSharedImageReady(entry.src);
       }
-      notifyOpeningWaiter();
+      notifyOpeningWaiter();renderMetrics();
     }
     // A released frame belongs to the old window. updateWindow pumps the new queue.
     if(entry.gen!==gen)return;
@@ -277,7 +277,7 @@ function pumpDecodeQueue(){
     if(!entry||entry.decoded||entry.warming||entry.failed||!activeSrcs.has(entry.src))continue;
     if(!entry.image.hasAttribute('src')){entry.gen++;bindSharedImageHandlers(entry);entry.image.src=entry.src;}
     if(typeof entry.image.decode!=='function'){
-      if(entry.image.complete&&entry.image.naturalWidth>0)entry.decoded=true;
+      if(entry.image.complete&&entry.image.naturalWidth>0){entry.decoded=true;entry.decodeEvidence='loaded-only';}
       notifyOpeningWaiter();
       continue;
     }
@@ -313,7 +313,7 @@ function pumpIdlePrewarm(){
     return;
   }
   if(!entry.image.naturalWidth||!entry.image.naturalHeight){entry.failed=true;idlePrewarmed.delete(entry.src);scheduleIdlePrewarm();return;}
-  if(typeof entry.image.decode!=='function'){entry.decoded=true;idlePrewarmed.add(entry.src);scheduleIdlePrewarm();return;}
+  if(typeof entry.image.decode!=='function'){entry.decoded=true;entry.decodeEvidence='loaded-only';idlePrewarmed.add(entry.src);scheduleIdlePrewarm();return;}
   idlePrewarmed.add(entry.src);
   if(!startEntryDecode(entry,true))scheduleIdlePrewarm();
 }
@@ -378,7 +378,7 @@ function releaseSharedImage(entry){
   entry.gen++;
   entry.cancelDecode?.();
   entry.image.removeAttribute('src');
-  entry.decoded=false;entry.warming=false;entry.failed=false;
+  entry.decoded=false;entry.decodeEvidence=null;entry.warming=false;entry.failed=false;
 }
 const columns=candidates.map(candidate=>{
   const section=create('section'), title=create('h2'), overall=create('canvas'), foot=create('canvas'), status=create('p');
@@ -387,13 +387,15 @@ const columns=candidates.map(candidate=>{
   if(candidate.audit){
     const audit=create('details'), heading=create('summary');
     heading.textContent='审片疑点 · 成像与听感仍需人工核对';audit.append(heading);
-    const labels={'off-canvas':'锚点出画','invisible-layer':'图层不可见','missing-asset':'未求出素材','parent-fallback':'装配回退','layer-overlap':'锚点接近','support-drift':'固定支撑点位移','contact-sound-clock':'接触声时序偏移'};
+    const labels={'off-canvas':'锚点出画','invisible-layer':'图层不可见','missing-asset':'未求出素材','parent-fallback':'装配回退','layer-overlap':'锚点接近','support-drift':'固定支撑点位移','loop-seam':'循环端点骨点偏差','contact-sound-clock':'接触声时序偏移'};
     for(const item of candidate.audit.findings){
-      const line=create('p'), button=create('button');
-      const target=candidate.frames.findIndex(frame=>frame.frameIndex===item.frame&&frame.src);
-      button.type='button';button.disabled=target<0;button.textContent='F'+item.frame+' · '+labels[item.code];
-      button.onclick=()=>{viewClock.value='real';move(target);syncAudio();};
-      line.append(button);audit.append(line);
+      for(const run of item.observedRuns??[{startFrame:item.frame,endFrame:item.frame}]){
+        const line=create('p'), button=create('button'), selected=run.peak?.frame??run.startFrame;
+        const target=candidate.frames.findIndex(frame=>frame.frameIndex===selected&&frame.src);
+        button.type='button';button.disabled=target<0;button.textContent='F'+run.startFrame+(run.endFrame===run.startFrame?'':'–F'+run.endFrame)+' · '+labels[item.code]+(run.peak?' · 峰值 F'+selected:'');
+        button.onclick=()=>{viewClock.value='real';move(target);syncAudio();};
+        line.append(button);audit.append(line);
+      }
     }
     const picture=candidate.audit.pictureEvidence;
     if(picture){
@@ -443,7 +445,7 @@ function createLaneRun(){return {displayed:new Set(),undecoded:new Set(),skipped
 function createRun(number){return {number,lanes:columns.map(createLaneRun),allDisplayed:new Set(),failed:false};}
 let run=createRun(0), lastRun=null;
 let stallCount=0, stallTotalMs=0, stallStartedAt=null;
-const metrics={firstFrameDisplayedMs:null,firstAudibleStartMs:null,fullReadyAtMs:(awaitingTail||opening)?null:0,replayStartedMs:null,maxAudioDriftMs:0};
+const metrics={firstFrameDisplayedMs:null,firstAudibleStartMs:null,firstJointReadyMs:null,firstJointReadyFrame:null,canvasDrawSubmissions:0,decodeStarts:0,decodeCompletions:0,fullReadyAtMs:(awaitingTail||opening)?null:0,replayStartedMs:null,maxAudioDriftMs:0};
 const metricsEl=byId('playback-metrics'), metricsBody=byId('playback-metrics-body');
 function beginRun(){
   if(run.number>0&&!run.failed){
@@ -479,6 +481,61 @@ function finishStall(){
   stallTotalMs+=Math.max(0,performance.now()-stallStartedAt);
   stallStartedAt=null;
 }
+function rowDrawKey(row){
+  const region=row.region;
+  return row.frameIndex+':'+row.src+':'+(row.entry?.gen??0)+':'+(full.checked?'1':'0')+':'+(region?region.x+','+region.y+','+region.width+','+region.height:'');
+}
+// Client evidence is deliberately local to this generated comparison. An
+// image load, successful canvas call, or audio.play() never proves physical
+// display or sound reaching a listener. Require same-generation explicit
+// decodes for every lane of the bounded forward opening and a real
+// TimeRanges buffer covering that same window before claiming joint-ready.
+function clientReadiness(){
+  const visibility=document.visibilityState==='visible'?'visible-document':'background-or-hidden';
+  if(pendingSeek!==null)return {visibility,state:'seek-pending',frame:null,decoded:0,expected:0,drawSubmitted:0};
+  const frame=columns[0]?.frames[index]?.frameIndex;
+  const upper=Math.min(length-1,loop.checked?loopEnd:length-1,index+OPENING_PREDECODE-1);
+  const expected=columns.length*Math.max(0,upper-index+1);
+  let decoded=0,drawSubmitted=0;
+  const decodedSources=new Set();
+  for(const col of columns){
+    const current=rowAtPosition(col,index);
+    if(current?.src&&col.drawnKey===rowDrawKey(current)&&!col.overall.hidden)drawSubmitted++;
+    for(let offset=index;offset<=upper;offset++){
+      const row=rowAtPosition(col,offset), entry=row?.entry;
+      if(row?.frameIndex===columns[0]?.frames[offset]?.frameIndex&&entry?.decoded&&entry.decodeEvidence==='explicit-decode'&&
+          entry.image===row.image&&entry.image.complete&&entry.image.naturalWidth>0&&entry.image.hasAttribute('src')){
+        decoded++;decodedSources.add(entry.src);
+      }
+    }
+  }
+  const selected=selectedSound(index), src=selected?.audioSrc;
+  let state='images-pending', bufferedMs=0;
+  if(expected>0&&decoded===expected&&drawSubmitted===columns.length){
+    state=direction.value!=='forward'||alignedView()||listen.value==='mute'?'picture-only':'audio-pending';
+    if(state==='audio-pending'&&!src)state=selected?.audioError?'audio-unavailable':'picture-only';
+    if(state==='audio-pending'&&audio.getAttribute('src')===src&&!audio.error&&!audio.seeking&&audio.readyState>=3){
+      const begin=index/fps, wantedEnd=(upper+1)/fps;
+      const duration=Number.isFinite(audio.duration)?audio.duration:Infinity;
+      const end=upper===length-1&&duration>=wantedEnd-1/fps?Math.min(wantedEnd,duration):wantedEnd;
+      const ranges=audio.buffered;
+      for(let i=0;i<(ranges?.length??0);i++){
+        const start=ranges.start(i), finish=ranges.end(i);
+        if(start<=begin+0.001&&finish>=end-0.001&&end>begin&&Math.abs(audio.currentTime-begin)<=1/fps+0.001){
+          bufferedMs=Math.round((finish-begin)*1000);state='joint-ready';break;
+        }
+      }
+    }
+  }
+  return {visibility,state,frame,decoded,expected,drawSubmitted,bufferedMs,uniqueDecoded:decodedSources.size};
+}
+function recordClientReadiness(){
+  const evidence=clientReadiness();
+  if(evidence.state==='joint-ready'&&metrics.firstJointReadyMs===null){
+    metrics.firstJointReadyMs=performance.now();metrics.firstJointReadyFrame=evidence.frame;
+  }
+  return evidence;
+}
 function snapshotMetrics(){
   const laneStats=columns.map((column,i)=>{
     const lane=run.lanes[i];
@@ -496,17 +553,25 @@ function snapshotMetrics(){
     stallCount,stallMs:Math.round(stallTotalMs+liveStallMs),maxAudioDriftMs:metrics.maxAudioDriftMs};
 }
 function renderMetrics(){
+  const client=recordClientReadiness();
   if(!metricsEl?.open||!metricsBody)return;
   const m=snapshotMetrics(), fmt=v=>v===null?'—':Math.round(v)+' ms';
-  const prev=m.lastRun?' · 上轮 实显 '+m.lastRun.displayed+' 帧 · 跳 '+m.lastRun.skipped+' 帧'+
+  const prev=m.lastRun?' · 上轮 画布绘制 '+m.lastRun.displayed+' 帧 · 跳 '+m.lastRun.skipped+' 帧'+
     (m.lastRun.undecoded?'/未解 '+m.lastRun.undecoded:'')+
-    (m.lanes.length>1?'/双版同显 '+m.lastRun.allDisplayed:''):'';
+    (m.lanes.length>1?'/同帧共同绘制 '+m.lastRun.allDisplayed:''):'';
   const detail=m.lanes.length>1
-    ?' · 未解 '+m.undecodedCount+' 帧 · 双版同显 '+m.bothDisplayedCount+' 帧 · 各版 '+
-      m.lanes.map(l=>l.label+' 已备 '+l.preparedCount+'/'+length+' 实显 '+l.displayedCount+'/未解 '+l.undecodedCount+'/跳 '+l.skippedCount).join(' / ')
+    ?' · 未解 '+m.undecodedCount+' 帧 · 同帧共同绘制 '+m.bothDisplayedCount+' 帧 · 各版 '+
+      m.lanes.map(l=>l.label+' 已备 '+l.preparedCount+'/'+length+' 画布绘制 '+l.displayedCount+'/未解 '+l.undecodedCount+'/跳 '+l.skippedCount).join(' / ')
     :m.undecodedCount?' · 未解 '+m.undecodedCount+' 帧':'';
-  metricsBody.textContent='自打开页：首画面 '+fmt(m.firstFrameDisplayedMs)+' · 首声 '+fmt(m.firstAudibleStartMs)+' · 尾段备齐 '+fmt(m.fullReadyAtMs)+' · 重播 '+fmt(m.replayStartedMs)+
-    ' · 已备 '+m.preparedCount+'/'+length+' 帧 · 实显 '+m.displayedCount+' 帧 · 跳 '+m.skippedCount+' 帧'+prev+' · 停顿 '+m.stallCount+' 次/'+m.stallMs+' ms · 最大音画差 '+m.maxAudioDriftMs+' ms'+detail;
+  metricsBody.textContent='自打开页：首画布 '+fmt(m.firstFrameDisplayedMs)+' · 首声轨起播 '+fmt(m.firstAudibleStartMs)+' · 尾段备齐 '+fmt(m.fullReadyAtMs)+' · 重播 '+fmt(m.replayStartedMs)+
+    ' · 已备 '+m.preparedCount+'/'+length+' 帧 · 画布绘制 '+m.displayedCount+' 帧 · 跳 '+m.skippedCount+' 帧'+prev+' · 停顿 '+m.stallCount+' 次/'+m.stallMs+' ms · 最大音画差 '+m.maxAudioDriftMs+' ms'+detail+
+    ' · 客户端 '+(client.frame===null?'拖动待定':'F'+client.frame)+' · 明确解码 '+client.decoded+'/'+client.expected+
+    '（独立源 '+(client.uniqueDecoded??0)+'） · 当前各版画布提交 '+client.drawSubmitted+'/'+columns.length+
+    ' · 原景画布提交次数 '+metrics.canvasDrawSubmissions+' · 实际解码 '+metrics.decodeCompletions+'/'+metrics.decodeStarts+
+    ' · '+({'joint-ready':'共同可播（缓冲 '+client.bufferedMs+' ms）','images-pending':'解码未齐','audio-pending':'同期声缓冲未齐',
+      'picture-only':'仅画面就绪','audio-unavailable':'同期声不可用','seek-pending':'等待最终拖动'})[client.state]+
+    ' · 首次共同可播 '+(metrics.firstJointReadyMs===null?'—':'F'+metrics.firstJointReadyFrame+' '+fmt(metrics.firstJointReadyMs))+
+    ' · '+(client.visibility==='visible-document'?'文档可见':'后台或隐藏')+'；非物理显示或听感证明。';
 }
 if(metricsEl)metricsEl.ontoggle=renderMetrics;
 seek.max=String(Math.max(0,length-1));
@@ -692,9 +757,9 @@ function render(){
     const laneRun=run.lanes[columnIndex];
     if(available){
       const region=row.region;
-      const drawKey=row.frameIndex+':'+row.src+':'+(full.checked?'1':'0')+':'+(region?region.x+','+region.y+','+region.width+','+region.height:'');
+      const drawKey=rowDrawKey(row);
       if(column.drawnKey!==drawKey){
-        draw(overall,img,null,ctx);
+        draw(overall,img,null,ctx);metrics.canvasDrawSubmissions++;
         column.drawnKey=drawKey;
         if(!foot.hidden)draw(foot,img,region,footCtx);
       }
@@ -716,7 +781,7 @@ function render(){
     }
   }
   if(playing&&drawnAll&&sharedFrameId!==undefined)run.allDisplayed.add(sharedFrameId);
-  renderOverlay();
+  renderOverlay();renderMetrics();
 }
 function invalidateClock(){
   if(!heldAtFrontier)finishStall();
@@ -859,13 +924,13 @@ function stop(preserveWarm=false){
 }
 function move(value,preserveWarm=false){
   if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
-  seekRedraw=null;pendingSeek=null;stop(preserveWarm);
+  seekRedraw=null;pendingSeek=value;stop(preserveWarm);
   index=Math.max(0,Math.min(length-1,value));
-  travel=index===lastFrame()?-1:1;
+  travel=index===lastFrame()?-1:1;pendingSeek=null;
   render();
 }
 function queueSeek(){
-  stop();pendingSeek=Number(seek.value);
+  pendingSeek=Number(seek.value);stop();renderMetrics();
   if(seekRedraw===null)seekRedraw=requestAnimationFrame(()=>{
     seekRedraw=null;
     if(pendingSeek!==null)move(pendingSeek);
@@ -1081,6 +1146,9 @@ customSpeed.onchange=()=>{
   syncAudio();
 };
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
+for(const event of ['progress','canplay','loadeddata','waiting','playing','seeking','seeked','emptied','error','durationchange'])
+  audio.addEventListener(event,renderMetrics);
+document.addEventListener('visibilitychange',renderMetrics);
 updatePlayControls();syncAudio();renderLoop();render();scheduleIdlePrewarm();
 if(awaitingTail)opening.textContent='可先看已核验的开头。后续补齐时在本窗口继续。';
 let decodingTail=false, queuedTail;

@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { SeriesPerformanceSearchPanel } from '../../src/renderer/shell/SeriesPerformanceSearchPanel';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import { CharacterService } from '../../src/domain';
+import { frameTimeMs, CharacterService } from '../../src/domain';
 import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
 import { buildProject, IDS } from './domain/testProject';
 import type { ProjectResourceImportSelection } from '../../src/shared/project-resource-import-api';
@@ -31,9 +31,9 @@ it('keeps search text while invalidating displayed and unfinished observations o
     sourceEpisodeId: 'source', episodeLabel: '原剧', projectId: 'source-project', resourceRecordId: 'action',
     purpose: '练习片段', reason: '理由', conditions: '室内', scope: 'series', status: 'verified',
     source: { actorName: '演员', layerName: '角色图层', shotName: '旧镜', actionName: '走路',
-      startMs: 100, endMs: 200, identities: [], expressionEventCount: 0,
-      context: { manualCameraAtStart: { zoom: 1 }, authoredAudio: [{ name: '脚步' }],
-        occurrence: { startMs: 100, token: 'approved-example' } } },
+      startMs: 100, endMs: 700, identities: [], expressionEventCount: 0,
+      context: { frameWindow: { startFrame: 3, endFrame: 15, fps: 24 }, manualCameraAtStart: { zoom: 1 }, authoredAudio: [{ name: '脚步' }],
+        occurrence: { startMs: 100, endMs: 700, token: 'approved-example' } } },
   }], nextOffset: null, sourceOffset: 0, nextSourceOffset: null } };
   const submit = () => act(async () => container.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true })));
   try {
@@ -74,8 +74,45 @@ it('keeps search text while invalidating displayed and unfinished observations o
     await submit();
     expect(container.textContent).toContain('可核对');
 
+    const observeWindow = () => act(async () => [...container.querySelectorAll('button')]
+      .find(row => row.textContent?.startsWith('核对获准起始连续画格'))!.click());
+    const frames = (first: number, count: number) => Array.from({ length: count }, (_, i) =>
+      ({ png: 'data:image/png;base64,fixture', shotTimeMs: frameTimeMs(first + i, 24) }));
+    const receipt = (first: number, count: number, audio: object) => ({ ok: true, data: {
+      frames: frames(first, count), sourceToken: 'approved-example', fps: 24, audio,
+    } });
+    invoke.mockResolvedValueOnce(receipt(3, 6, {
+      status: 'retained-not-listened', wav: 'data:audio/wav;base64,fixture', startMs: 125, endMs: 375,
+    }));
+    await observeWindow();
+    expect(container.querySelector('audio')?.getAttribute('src')).toBe('data:audio/wav;base64,fixture');
+    expect(container.textContent).toContain('区间第 1–6 画格，共 13 格');
+    const next = () => act(async () => [...container.querySelectorAll('button')]
+      .find(row => row.textContent === '下一窗口')!.click());
+    invoke.mockResolvedValueOnce(receipt(9, 6, { status: 'retained-not-listened' }));
+    await next();
+    expect(invoke).toHaveBeenLastCalledWith(expect.objectContaining({ command: expect.objectContaining({
+      occurrence: { startMs: 100, endMs: 700, token: 'approved-example' }, frameWindow: { startFrame: 9, count: 6 }, timeMs: 375,
+    }) }));
+    expect(container.querySelector('audio')).toBeNull();
+    expect(container.textContent).toContain('本窗口未提供同期声，不是有声回放');
+    expect(container.textContent).toContain('区间第 7–12 画格，共 13 格');
+    invoke.mockResolvedValueOnce(receipt(15, 1, { status: 'not-rendered' }));
+    await next();
+    expect(invoke).toHaveBeenLastCalledWith(expect.objectContaining({ command: expect.objectContaining({
+      frameWindow: { startFrame: 15, count: 1 }, timeMs: 625,
+    }) }));
+    expect(container.textContent).toContain('区间第 13–13 画格，共 13 格');
+    expect([...container.querySelectorAll('button')].find(row => row.textContent === '下一窗口')?.disabled).toBe(true);
+    // Returning to an earlier window makes a fresh authorized request, never a cached reveal.
+    invoke.mockResolvedValueOnce(receipt(9, 6, { status: 'not-rendered' }));
+    await act(async () => [...container.querySelectorAll('button')].find(row => row.textContent === '上一窗口')!.click());
+    expect(invoke).toHaveBeenLastCalledWith(expect.objectContaining({ command: expect.objectContaining({
+      frameWindow: { startFrame: 9, count: 6 },
+    }) }));
     invoke.mockResolvedValueOnce({ ok: false, code: 'REVISION_CONFLICT', message: '认可已失效，请重新查找。' });
-    await act(async () => [...container.querySelectorAll('button')].find(row => row.textContent === '回看这次出镜首帧')!.click());
+    await next();
+    expect(container.textContent).not.toContain('区间第');
     expect(container.textContent).toContain('认可已失效，请重新查找。');
     expect(container.textContent).not.toContain('可核对');
     expect(container.textContent).not.toContain('音轨 脚步');

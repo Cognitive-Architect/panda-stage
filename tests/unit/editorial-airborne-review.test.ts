@@ -13,7 +13,7 @@ import { planEffectCueRetime } from '../../src/domain/services/EffectCueRetimeSe
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { EditorialReviewClueSchema } from '../../src/shared/rehearsal-observation-audit';
-import { captureDirectorReviewLocations, directorReviewOccurrences, editorialReviewPosition, liveDirectorKeyOccurrences, locateLiveEditorialReview, matchesLiveEditorialPreview, saveIntentionalAirborne } from '../../src/shared/rehearsal-editorial-observation';
+import { captureDirectorReviewLocations, directorReviewOccurrences, editorialReviewPosition, editorialTechniqueSamples, liveDirectorKeyOccurrences, locateLiveEditorialReview, matchesLiveEditorialPreview, saveIntentionalAirborne } from '../../src/shared/rehearsal-editorial-observation';
 import { buildProject, IDS } from './domain/testProject';
 import { adaptiveCharacterOf, buildBoneFixture } from '../helpers/boneTreeFixtures';
 
@@ -62,6 +62,12 @@ it('reports an authored airborne window only on the exact actor, event and occur
       editorialReviewPosition(editorialView(editor.getSnapshot()!.project, sequenceId), IDS.shot,
         { ...declaration, occurrenceId, layerId, frame, technique: undefined });
     expect(savedStatus(12)?.technique).toMatchObject({ recorded: true, status: 'declared-in-window' });
+    const reviewedWindow = editorialTechniqueSamples(editorialView(editor.getSnapshot()!.project, sequenceId), IDS.shot,
+      { ...declaration, technique: undefined }, [11, 12, 15, 60]);
+    expect(reviewedWindow?.map(row => row.status)).toEqual(['outside-window', 'declared-in-window', 'outside-window', 'outside-occurrence']);
+    expect(reviewedWindow?.[1]?.technique).toMatchObject({ recorded: true, reason: declaration.note });
+    expect(reviewedWindow?.[3]?.technique).toBeUndefined();
+
     expect(savedStatus(60, repeated)?.technique).toBeUndefined();
     expect(savedStatus(12, opening, otherActor)?.technique).toBeUndefined();
     const plan = planEffectCueRetime(editor.getSnapshot()!.project, IDS.shot, bound.cue.id, to);
@@ -296,4 +302,9 @@ it('never inherits saved airborne intent across same-ID action substitution or a
   const actionEdited = ProjectSchema.parse({ ...declared, characters: declared.characters.map(row =>
     row.id !== characterId ? row : { ...row, actions: [action(first, '故意惊跳', 30), action(second, '无意腾空', 20)] }) });
   expect(check(actionEdited)).toMatchObject({ recorded: true, status: 'unavailable' });
+  const actorEdited = ProjectSchema.parse({ ...declared, characters: declared.characters.map(row =>
+    row.id !== characterId || row.mode !== 'adaptive-parts' ? row : { ...row, parts: row.parts.map((part, index) =>
+      index !== 0 ? part : { ...part, restTransform: { ...part.restTransform, tx: part.restTransform.tx + 10 } }) }) });
+  expect(check(actorEdited)).toMatchObject({ recorded: true, status: 'unavailable' });
+
 });

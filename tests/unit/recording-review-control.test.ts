@@ -13,18 +13,24 @@ it('manual review and native adoption use exact selected row; another line can b
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const base = buildProject(), audio = crypto.randomUUID();
   base.assets.push({ id: audio, kind: 'audio', relativePath: 'assets/recording.wav', name: '实录', durationMs: 5000, mimeType: 'audio/wav', sha256: 'a'.repeat(64) });
-  const plan = planScriptPerformance({ ...base, shots: [] }, '镜头：开场\n背景：背景\n出场：熊猫\n时长：6s\n对白：\n熊猫：好\n熊猫：好', { bindSpeakerInstances: true });
+  const plan = planScriptPerformance({ ...base, shots: [] }, '镜头：开场\n背景：背景\n出场：熊猫\n时长：6s\n对白：\n熊猫：好\n熊猫：好\n熊猫：继续', { bindSpeakerInstances: true });
   const adaptationPreview = resolveMuseAdaptation(plan, { workId: crypto.randomUUID(), version: 'V1', title: '原稿', mode: 'compressed',
     readThrough: { chapter: '第一章', start: 1, end: 2 }, excerpts: [{ key: 'first', at: { chapter: '第一章', start: 1, end: 2 }, text: '原稿对白' }], links: [], claims: [], clues: [] });
-  const draft = plan.candidateProject!, shot = draft.shots[0]!, [first, second] = shot.dialogues;
+  const draft = plan.candidateProject!, shot = draft.shots[0]!, [first, second, third] = shot.dialogues;
   const service = new DialogueService();
   let arranged = service.setTiming(draft, { shotId: shot.id, dialogueId: first!.id, startMs: 100, endMs: 500 });
   arranged = service.setTiming(arranged, { shotId: shot.id, dialogueId: second!.id, startMs: 1000, endMs: 1500 });
+  arranged = service.setTiming(arranged, { shotId: shot.id, dialogueId: third!.id, startMs: 2500, endMs: 3000 });
   const project = ProjectSchema.parse(captureGenesisScriptSource({ ...plan, candidateProject: arranged, adaptationPreview }));
   editor.open('C:/recording-review.pandastage', project);
   const before = editor.getSnapshot()!;
-  vi.stubGlobal('pandaStage', { assets: { readAudio: vi.fn(async ({ assetId }: { assetId: string }) => ({ ok: true, status: 'ready', assetId,
-    mimeType: 'audio/wav', bytes: new Uint8Array([1]), byteLength: 1 })), cancelMouthPoseAnalysis: vi.fn(async () => undefined) } });
+  let unreadable = false;
+  let delayRead: Promise<void> | undefined;
+  vi.stubGlobal('pandaStage', { assets: { readAudio: vi.fn(async ({ assetId }: { assetId: string }) => {
+    await delayRead;
+    return unreadable ? { ok: false, status: 'failed', assetId }
+      : { ok: true, status: 'ready', assetId, mimeType: 'audio/wav', bytes: new Uint8Array([1]), byteLength: 1 };
+  }), cancelMouthPoseAnalysis: vi.fn(async () => undefined) } });
   const host = document.createElement('div'); document.body.append(host); const root = createRoot(host);
   function Surface() {
     const snapshot = useSyncExternalStore(editor.subscribe, editor.getSnapshot, editor.getSnapshot)!;
@@ -35,10 +41,16 @@ it('manual review and native adoption use exact selected row; another line can b
     act(() => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); }); };
   const input = (name: string, value: string) => { const node = label(name).querySelector('input')!;
     act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value); node.dispatchEvent(new Event('input', { bubbles: true })); }); };
+  const textarea = (value: string) => { const node = label('可选 SRT').querySelector('textarea')!;
+    act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(node, value); node.dispatchEvent(new Event('input', { bubbles: true })); }); };
   const button = (name: string) => [...host.querySelectorAll('button')].find(row => row.textContent === name)!;
   try {
     await act(() => root.render(createElement(Surface)));
     select('镜头', shot.id); select('原稿对白', first!.id); select('原录音', audio);
+    textarea('1\n00:00:00,100 --> 00:00:00,500\n好\n');
+    await act(async () => button('提取本句时间候选（需试听确认）').click());
+    expect(host.querySelector('[role=alert]')?.textContent).toContain('未找到唯一');
+    expect(label('实录文本').querySelector('input')!.value).toBe('');
     input('实录文本', '好啊'); input('录音源起点', '200'); input('录音源终点', '600');
     select('实录说话人', IDS.character); select('导演语义判断', 'unchanged'); input('判断依据', '人工听写');
     act(() => button('核对本句').click());
@@ -65,5 +77,62 @@ it('manual review and native adoption use exact selected row; another line can b
     select('原稿对白', first!.id);
     await act(async () => button('撤回本句采纳').click());
     expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);
+    select('原稿对白', third!.id);
+    textarea('1\n00:00:02,600 --> 00:00:02,900\n继续\n');
+    unreadable = true;
+    await act(async () => button('提取本句时间候选（需试听确认）').click());
+    expect(host.querySelector('[role=alert]')?.textContent).toContain('无法核验');
+    expect(label('实录文本').querySelector('input')!.value).toBe('');
+    unreadable = false;
+    let finishRead!: () => void;
+    delayRead = new Promise<void>(resolve => { finishRead = resolve; });
+    act(() => button('提取本句时间候选（需试听确认）').click());
+    act(() => editor.editProject(project => ({ ...project, name: '另一次编辑' }), '另一次编辑'));
+    await act(async () => { finishRead(); await delayRead; });
+    delayRead = undefined;
+    expect(label('实录文本').querySelector('input')!.value).toBe('');
+    act(() => { expect(editor.undo()).toBe(true); });
+    await act(async () => button('提取本句时间候选（需试听确认）').click());
+    expect(label('实录文本').querySelector('input')!.value).toBe('继续');
+    expect(label('录音源起点').querySelector('input')!.value).toBe('2600');
+    expect(label('录音源终点').querySelector('input')!.value).toBe('2900');
+    expect(label('实录说话人').querySelector('select')!.value).toBe('');
+    act(() => button('核对本句').click());
+    expect(button('采纳实录').disabled).toBe(true);
+    select('实录说话人', IDS.character); select('导演语义判断', 'unchanged'); input('判断依据', '人工试听确认');
+    act(() => button('核对本句').click());
+    expect(button('采纳实录').disabled).toBe(true);
+    act(() => button('试听原录音该句').click());
+    act(() => label('已试听核对').querySelector('input')!.click());
+    await act(async () => button('采纳实录').click());
+    expect(editor.getSnapshot()!.project.shots[0]!.dialogues[2]).toMatchObject({ text: '继续', startMs: 2600, endMs: 2900 });
+    await act(async () => button('撤回本句采纳').click());
+    expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);
+    textarea('1\n00:00:02,700 --> 00:00:03,000\n继续\n');
+    await act(async () => button('提取本句时间候选（需试听确认）').click());
+    expect(label('录音源起点').querySelector('input')!.value).toBe('2700');
+    expect(label('实录说话人').querySelector('select')!.value).toBe('');
+    select('实录说话人', IDS.character); select('导演语义判断', 'unchanged'); input('判断依据', '重新试听');
+    act(() => button('核对本句').click());
+    await act(async () => button('退回，保留原稿和录音证据').click());
+    const declined = editor.getSnapshot()!.project;
+    expect(declined.shots).toEqual(before.project.shots);
+    const oldReviews = declined.genesisScriptSources![0]!.recordingReviews!;
+    expect(oldReviews.filter(row => row.dialogueId === third!.id).map(row => row.decision)).toEqual(['withdrawn', 'declined']);
+    // The same precise SRT can be reviewed after decline, but cannot inherit
+    // speaker/meaning or the previous audition confirmation.
+    await act(async () => button('提取本句时间候选（需试听确认）').click());
+    expect(label('录音源起点').querySelector('input')!.value).toBe('2700');
+    expect(label('实录说话人').querySelector('select')!.value).toBe('');
+    select('实录说话人', IDS.character); select('导演语义判断', 'unchanged'); input('判断依据', '重新试听');
+    act(() => button('核对本句').click());
+    expect(button('采纳实录').disabled).toBe(true);
+    act(() => button('试听原录音该句').click());
+    act(() => label('已试听核对').querySelector('input')!.click());
+    await act(async () => button('采纳实录').click());
+    expect(editor.getSnapshot()!.project.shots[0]!.dialogues[2]).toMatchObject({ text: '继续', startMs: 2700, endMs: 3000 });
+    expect(editor.getSnapshot()!.project.genesisScriptSources![0]!.recordingReviews!.slice(0, -1)).toEqual(oldReviews);
+    act(() => { expect(editor.undo()).toBe(true); });
+    expect(editor.getSnapshot()!.project).toEqual(declined);
   } finally { await act(() => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
 });
