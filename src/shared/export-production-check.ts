@@ -1,10 +1,30 @@
 import { z } from 'zod';
 
 const Count = z.number().int().nonnegative();
-export const ExportReuseEstimateSchema = z.discriminatedUnion('status', [
+// The independent segment planner and receipt have the same actual bound.
+export const MAX_EXPORT_SEGMENT_COUNT = 384;
+const EditorialSegmentPlanSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('unavailable'), reason: z.string() }),
+  z.strictObject({ status: z.literal('planned'), sequenceId: z.uuid(), totalFrames: Count, fps: Count.positive(),
+    rows: z.array(z.strictObject({ fromFrame: Count, endFrameExclusive: Count,
+      occurrenceId: z.uuid(), shotId: z.uuid(), takeId: z.uuid().nullable(),
+      outgoingOccurrenceId: z.uuid().optional(), outgoingShotId: z.uuid().optional(),
+      outgoingTakeId: z.uuid().nullable().optional(),
+      outgoingFirstSourceMs: Count.optional(), outgoingLastSourceMs: Count.optional(),
+      transitionKind: z.string().optional(), transitionFirstProgress: z.number().min(0).max(1).optional(),
+      transitionLastProgress: z.number().min(0).max(1).optional(),
+      sourceInMs: Count, sourceOutMs: Count, rate: z.number().positive(), reverse: z.boolean(),
+      firstSourceMs: Count, lastSourceMs: Count, dependencyKey: z.hash('sha256').optional(),
+      eligibility: z.enum(['metadata-candidate', 'not-eligible']), reason: z.string(),
+    })).min(1).max(MAX_EXPORT_SEGMENT_COUNT),
+  }),
+]);
+export type EditorialSegmentPlan = z.infer<typeof EditorialSegmentPlanSchema>;
+export const ExportReuseEstimateSchema = z.discriminatedUnion('status', [
+  z.strictObject({ status: z.literal('unavailable'), reason: z.string(), editorialPlan: EditorialSegmentPlanSchema.optional() }),
   z.strictObject({
     status: z.literal('estimated'), route: z.enum(['track', 'segments']),
+    editorialPlan: EditorialSegmentPlanSchema.optional(),
     totalFrames: Count, encodedReuseFrames: Count, encoderInputFrames: Count,
     ranges: z.array(z.strictObject({ shotId: z.string(), shotName: z.string().optional(), fromFrame: Count, endFrameExclusive: Count,
       reason: z.enum(['slot-budget', 'no-indexed-match', 'unverified-mixed-media']).optional() })),
@@ -74,8 +94,6 @@ export const SegmentRedrawReasonSchema = z.enum([
 export const SegmentRedrawReasonsSchema = z.partialRecord(SegmentRedrawReasonSchema, Count);
 export type SegmentRedrawReasons = z.infer<typeof SegmentRedrawReasonsSchema>;
 
-// The independent segment planner and receipt have the same actual bound.
-export const MAX_EXPORT_SEGMENT_COUNT = 384;
 // Bounded two decoded checksum streams (picture and alpha) and packet table.
 export const MAX_VERIFIED_WEBM_SEGMENT_FRAMES = 9600;
 const SegmentRangeBase = z.strictObject({
