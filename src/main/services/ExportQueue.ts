@@ -624,13 +624,15 @@ export class ExportQueue {
         throw new QueueCommandError('INVALID_REVIEW_RANGE');
       const coverage = result.reviewRangeCoverage;
       if (coverage.ranges.some(row => row.status !== 'bound')) throw new QueueCommandError('INVALID_REVIEW_RANGE');
-      const guard = inheritedSource ? async () => {
-        for (const candidate of [inheritedSource!, item]) {
+      // Every declaration mutation binds to the same published target.
+      // Inheritance additionally binds the source receipt and its file.
+      const guard = async () => {
+        for (const candidate of inheritedSource ? [inheritedSource, item] : [item]) {
           const observed = await readDeliveryIdentity(candidate.outputPath).catch(() => null);
           if (!sameTargetIdentity(candidate.sourceIdentity!, observed))
             throw new QueueCommandError('STALE_REVIEW_RANGE');
         }
-      } : undefined;
+      };
       const version = await this.change(index => {
         const latest = find(index, jobId);
         if (!latest || latest.state !== 'completed' || latest.capturedAt !== item.capturedAt ||

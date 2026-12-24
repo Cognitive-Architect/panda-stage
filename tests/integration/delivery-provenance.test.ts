@@ -285,6 +285,42 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
     expect(await reopenedRaceQueue.provenance({ kind: 'provenance', jobId: equivalentJobId, timeMs: 0, includeStoredReviewRanges: true }))
       .toMatchObject({ reviewRangeCoverage: { recordVersion: 2, rangeTotal: 0 } });
     reopenedRaceQueue.close();
+    // Direct append/remove use the same durable queue transaction. A target
+    // replacement during save must roll back the exact previous declarations.
+    const declaration = { ...ranges[0]!, occurrenceId: first, startFrame: 0, endFrame: 1 };
+    const directCases = [
+      { target: equivalentJobId, file: path.join(folder, 'same.mp4'), version: 2, prior: [],
+        patch: { kind: 'append' as const, declarations: [declaration] } },
+      { target: silentJobId, file: path.join(folder, 'silent.mp4'), version: 1, prior: [declaration],
+        patch: { kind: 'remove' as const, indexes: [0] } },
+    ];
+    await queue.provenance({ kind: 'provenance', jobId: silentJobId, timeMs: 0,
+      reviewRangePatch: { kind: 'append', declarations: [declaration] }, expectedReviewRangeVersion: 0 });
+    for (const direct of directCases) {
+      let entered!: () => void, proceed!: () => void;
+      const started = new Promise<void>(resolve => { entered = resolve; });
+      const gate = new Promise<void>(resolve => { proceed = resolve; });
+      const gated = vi.spyOn(ExportQueueStore.prototype, 'save').mockImplementationOnce(async function (this: ExportQueueStore, index) {
+        await save.call(this, index); entered(); await gate;
+      });
+      const mutation = queue.provenance({ kind: 'provenance', jobId: direct.target, timeMs: 0,
+        reviewRangePatch: direct.patch, expectedReviewRangeVersion: direct.version }).then(value => ({ value }), error => ({ error }));
+      await started;
+      try {
+        await rename(direct.file, direct.file + '.original');
+        await writeFile(direct.file, 'replacement delivery');
+      } finally { proceed(); }
+      const outcome = await mutation;
+      gated.mockRestore();
+      expect((await makeStore().load()).items.find(row => row.jobId === direct.target)?.deliveryRangeReview)
+        .toEqual({ version: direct.version, declarations: direct.prior });
+      expect(outcome).toMatchObject({ error: expect.objectContaining({ message: 'STALE_REVIEW_RANGE' }) });
+      const reopened = new ExportQueue(makeStore(), exporter());
+      await reopened.open();
+      expect(await reopened.provenance({ kind: 'provenance', jobId: direct.target, timeMs: 0, includeStoredReviewRanges: true }))
+        .toEqual({ status: 'unknown', jobId: direct.target, reason: 'OUTPUT_CHANGED' });
+      reopened.close();
+    }
     expect(await query(958, jobId, notes)).toEqual({ status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' });
     expect(await queue.provenance({ kind: 'provenance', jobId, timeMs: 958, includeStoredReviewRanges: true }))
       .toEqual({ status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' });
