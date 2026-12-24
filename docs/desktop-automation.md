@@ -752,6 +752,9 @@ For a multi-person video reference, both extraction commands accept optional `re
 
 `series.production` 的 `submit` 一次提交模板所在目录、输出父目录、批次 UUID 及独立分集脚本。每集指定自己的 `episodeId`、`operationId`、模板版本、制作顺序、剧情范围和槽位绑定。其余分集不因某一集有缺项而停止。 `status` 可再打开已有工程；`recover` 重查没有结算的分集，也可在补回缺件后重试因缺少必要素材而尚未建档的分集；已生成的分集不重做。已生成分集的 `continue` 按已保存版本和原剧本来源，传精确 `update.scope` 与新的操作 UUID；已保存的人工镜头编辑不被重建。这些是 Panda Stage 自己可重开、可单独出片的真实工程，不是复制到同一工程的五组镜头。
 
+已保存分集的模板升级仍先用 `preview-template-upgrade`，未建档分集按原确认规则升级。对已经建档的分集，回执可能提供 `comparisonTargets` 与 `savedDigest`：明确选定一个普通布景/道具图片图层及其来源槽位，并且新版素材已存在于该原分集的可核对素材库；锁定背景、复杂引用或不能证明一致的素材不提供候选。要创建独立可编辑副本，使用 `series.production / copy-template-scene {batchId,episodeId,templateRoot,expectedVersionId,shotId,layerId,slotId,oldAssetId,newAssetId,expectedSavedDigest,expectedTargetSignature,candidateName}`，原分集须已保存关闭，复制时核对媒体字节，名称不能覆盖既有目录。返回新工程身份与原/新版证据；不更新原分集或版本 pin，不承诺实播、画面质量或原工程采纳。工作台可在两个已保存工程间定位该镜头。
+
+
 新建排队分集核对实际使用的版本化模板，校验显式绑定、依赖以及最终排镜选用的已登记素材（包括按名匹配配音）的复制结果；不匹配只阻止相关集。没有登记摘要的选中素材不会冒充已核验，回执 `pinnedMediaUnverified` 提供数量和最多 16 个相对路径。模板中本次未选用的目录条目不在这项字节校验之内；回执没有该字段不等于全部验证通过（例如由中断后恢复的旧工作）。
 
 `series.delivery` 的 `list-source` 读取已保存工程的精确修订、序列和包装规格；`preview` 展开目录、文件名、先后顺序、画幅、帧率、编码、时长和同名风险；`submit` 把多个工程各自冻结并提交同一个队列。不覆写既有文件，准备时工程变化则停下这一项。规则支持 `{order}`、`{episode}`、`{sequence}`、`{preset}`，同 UUID 和同输入不会重复入队。状态保留原工程版本、序列、资源版本、目标位置和已冻结媒体指纹；调序、暂停、恢复和取消沿用已有出片队列。

@@ -69,6 +69,8 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
   const [upgradeRoot, setUpgradeRoot] = useState('');
   const [upgradeVersion, setUpgradeVersion] = useState('');
   const [upgradeSelection, setUpgradeSelection] = useState('');
+  const [candidateName, setCandidateName] = useState('');
+  const [templateSceneCopy, setTemplateSceneCopy] = useState<NonNullable<SeriesBatchReceipt['templateSceneCopy']>>();
   const [upgradePreview, setUpgradePreview] = useState<{
     action: Extract<SeriesBatchAction, { kind: 'preview-template-upgrade' }>;
     value: NonNullable<SeriesBatchReceipt['templateUpgrade']>;
@@ -115,6 +117,9 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
         } else if (action.kind === 'preview-template-upgrade') {
           if (response.value.batchId === receiptRef.current?.batchId && response.value.templateUpgrade)
             setUpgradePreview({ action, value: response.value.templateUpgrade });
+        } else if (action.kind === 'copy-template-scene') {
+          if (receiptRef.current?.batchId === action.batchId && response.value.templateSceneCopy)
+            setTemplateSceneCopy(response.value.templateSceneCopy);
         } else if (action.kind === 'plan-existing') setSavedPlan(response.value.planning);
         else if (action.kind === 'takeover') {
           const sameHandoffTarget = () => receiptRef.current?.batchId === action.batchId &&
@@ -331,11 +336,36 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
               </details>
             </li>)}</ul>
             {row.notices.join('；')}
+            {!!row.comparisonTargets?.length && row.savedDigest && <details>
+              <summary>选定一个镜头图层建立独立可编辑比较副本</summary>
+              <label>副本名称<input value={candidateName} onChange={event => setCandidateName(event.target.value)} /></label>
+              {row.comparisonTargets.map(target => <button key={target.slotId + target.layerId} type="button"
+                disabled={busy || !candidateName.trim()} onClick={() => {
+                  setTemplateSceneCopy(undefined);
+                  void invoke({ kind: 'copy-template-scene', batchId: upgradePreview.action.batchId, episodeId: row.episodeId,
+                    templateRoot: upgradePreview.action.templateRoot, expectedVersionId: upgradePreview.action.expectedVersionId,
+                    shotId: target.shotId, layerId: target.layerId, slotId: target.slotId, oldAssetId: target.oldAssetId, newAssetId: target.newAssetId,
+                    expectedSavedDigest: row.savedDigest!, expectedTargetSignature: upgradePreview.value.targetSignature,
+                    candidateName: candidateName.trim() });
+                }}>{target.shotName} · {target.layerName}</button>)}
+              <p>仅替换已在原工程且与新版实际素材一致的选定布景/道具图层；不改原版和原批次。</p>
+            </details>}
+            {templateSceneCopy?.episodeId === row.episodeId && templateSceneCopy.originalSavedDigest === row.savedDigest &&
+              templateSceneCopy.targetSignature === upgradePreview.value.targetSignature && <div>
+              <button type="button" onClick={() => {
+                const original = receipt.episodes.find(item => item.episodeId === row.episodeId);
+                if (original?.projectRoot && original.projectId === templateSceneCopy.originalProjectId)
+                  onOpen(original.projectRoot, { projectId: original.projectId, shotId: templateSceneCopy.target.shotId, layerId: templateSceneCopy.target.layerId });
+              }}>原版镜头</button>
+              <button type="button" onClick={() => onOpen(templateSceneCopy.candidateProjectRoot,
+                { projectId: templateSceneCopy.candidateProjectId, shotId: templateSceneCopy.target.shotId, layerId: templateSceneCopy.target.layerId })}>打开比较副本</button>
+              <p>独立候选尚未实播验收。</p>
+            </div>}
           </li>)}</ul>
           <p>只升级标为可升级的未开始分集，缺项和已开始分集保持原版。</p>
           <button type="button" disabled={!upgradePreview.value.rows.some(row => row.disposition === 'eligible')}
             onClick={() => void invoke({ ...upgradePreview.action, kind: 'apply-template-upgrade', token: upgradePreview.value.token })}>确认仅升级未开始分集</button>
-          <button type="button" onClick={() => setUpgradePreview(undefined)}>取消预览（保留原版）</button>
+          <button type="button" onClick={() => { setUpgradePreview(undefined); setTemplateSceneCopy(undefined); }}>取消预览（保留原版）</button>
         </section>}
       </fieldset>}
       {receipt?.episodes.some(row => row.projectId) && <details onToggle={event => setReviewSaved(event.currentTarget.open)}>

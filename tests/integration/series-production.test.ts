@@ -1373,6 +1373,47 @@ it('upgrades only explicitly selected unstarted episodes at a batch safe point, 
         expect(saved.seriesTemplate?.resolved?.[slot.id]).toBe(assets[index === 1 ? 1 : 0]!.asset.id);
         expect(saved.seriesTemplate?.spec.versionId).toBe(row.templateVersionId);
       }
+      const originalEpisode = result.episodes[0]!, originalRoot = originalEpisode.projectRoot!;
+      const savedOriginal = (await projects.openReadOnly(originalRoot)).project;
+      // Formal background layer remains locked; only explicit ordinary
+      // layer instances are eligible for the independent comparison.
+      const staged = new LayerService().createFromAsset(savedOriginal, savedOriginal.shots.at(-1)!.id, {
+        version: 2, type: 'asset-image', assetId: assets[0]!.asset.id, position: { x: 400, y: 300 },
+      });
+      await projects.save(originalRoot, staged.project);
+      const originalBytes = await readFile(path.join(originalRoot, 'project.json'));
+      const journalBytes = await readFile(path.join(journal, batchId + '.json'));
+      const scenePreview = await restarted.command({ ...base, scope: { kind: 'selected', episodeIds: [originalEpisode.episodeId] } });
+      const selectedScene = scenePreview.templateUpgrade!.rows[0]!;
+      const scene = selectedScene.comparisonTargets![0]!;
+      expect(scene).toMatchObject({ oldAssetId: assets[0]!.asset.id, newAssetId: assets[1]!.asset.id });
+      const copyRequest = { kind: 'copy-template-scene' as const, batchId, episodeId: originalEpisode.episodeId,
+        templateRoot: target.projectRoot, expectedVersionId: latest.versionId, slotId: scene.slotId, shotId: scene.shotId,
+        layerId: scene.layerId, oldAssetId: scene.oldAssetId, newAssetId: scene.newAssetId, expectedSavedDigest: selectedScene.savedDigest!,
+        expectedTargetSignature: scenePreview.templateUpgrade!.targetSignature, candidateName: '独立比较' };
+      await expect(restarted.command({ ...copyRequest, expectedSavedDigest: '0'.repeat(64) })).rejects.toThrow('版本已变化');
+      const templateManifest = path.join(target.projectRoot, 'project.json');
+      const templateManifestBytes = await readFile(templateManifest);
+      try {
+        const metadataChanged = JSON.parse(templateManifestBytes.toString());
+        metadataChanged.seriesTemplate.spec.slots[0].label = '同版本新确认';
+        await writeFile(templateManifest, JSON.stringify(metadataChanged));
+        await expect(restarted.command(copyRequest)).rejects.toThrow('新版模板内容已变化');
+        expect(await readFile(path.join(originalRoot, 'project.json'))).toEqual(originalBytes);
+        expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(journalBytes);
+      } finally { await writeFile(templateManifest, templateManifestBytes); }
+      await expect(restarted.command({ ...copyRequest, newAssetId: scene.oldAssetId })).rejects.toThrow('重新预览');
+      const copied = (await restarted.command(copyRequest)).templateSceneCopy!;
+      expect(copied).toMatchObject({ originalWritten: false, qualification: 'isolated-editable-scene-not-rendered' });
+      const independent = (await projects.openReadOnly(copied.candidateProjectRoot)).project;
+      const baseline = (await projects.openReadOnly(originalRoot)).project;
+      expect(independent.id).not.toBe(baseline.id);
+      expect(independent.shots.find(shot => shot.id === scene.shotId)?.layers.find(layer => layer.id === scene.layerId)?.source)
+        .toEqual({ kind: 'asset', assetId: assets[1]!.asset.id });
+      expect(independent.shots.find(shot => shot.id === scene.shotId)?.audioClips).toEqual(baseline.shots.find(shot => shot.id === scene.shotId)?.audioClips);
+      expect(await readFile(path.join(originalRoot, 'project.json'))).toEqual(originalBytes);
+      expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(journalBytes);
+      await expect(restarted.command(copyRequest)).rejects.toThrow();
       const review = await restarted.command({ kind: 'review-cuts', batchId });
       expect(review.review?.episodes.every(row => row.cut?.kind === 'editable-rough-cut')).toBe(true);
       await expect(restarted.command({ ...chosen, kind: 'apply-template-upgrade', token: proposal.templateUpgrade!.token })).rejects.toThrow('重新预览');

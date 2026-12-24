@@ -23,6 +23,15 @@ afterEach(() => {
 });
 
 describe('ProjectService.saveAsCopy instance protection', () => {
+  it('does not publish a copy when its optional actual asset verification fails', async () => {
+    const parent = workspace(), root = join(parent, 'Episode.pandastage');
+    const service = new ProjectService(), source = await service.create(root, { name: 'Episode' });
+    await expect(service.saveAsCopy({ projectRoot: root, parentDirectory: parent, projectName: 'Checked Copy',
+      project: source.project, revision: 0, openInstanceId: 1 }, () => undefined,
+      async () => { throw Error('candidate media mismatch'); })).rejects.toThrow();
+    expect(existsSync(join(parent, 'Checked Copy.pandastage'))).toBe(false);
+    expect((await service.openReadOnly(root)).project).toEqual(source.project);
+  });
   it('creates an independent copy for the matching open instance without changing the source', async () => {
     const parent = workspace();
     const source = join(parent, 'Episode.pandastage');

@@ -19,7 +19,7 @@ import { occurrenceId } from '../../domain/composition-audio-occurrences';
 import { ProjectSchema } from '../../domain/models/project';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { Project } from '../../domain/models/project';
@@ -271,6 +271,27 @@ async function compareSlotVersions(old: { project: Project; root: string; bindin
   }));
 }
 
+function templateSceneTargets(original: Project, target: Project, comparisons: SlotComparison[]) {
+  const slots = target.seriesTemplate!.spec.slots;
+  return comparisons.flatMap(comparison => {
+    const slot = slots.find(item => item.id === comparison.slotId);
+    const old = comparison.original, next = comparison.proposed;
+    if (!slot || !['background', 'prop'].includes(slot.kind) || comparison.status !== 'changed' ||
+        old?.media !== 'verified' || next?.media !== 'verified' || old.resourceId === next.resourceId) return [];
+    const oldAsset = original.assets.find(asset => asset.id === old.resourceId);
+    const newAsset = original.assets.find(asset => asset.id === next.resourceId);
+    const sourceAsset = target.assets.find(asset => asset.id === next.resourceId);
+    if (oldAsset?.kind !== 'image' || newAsset?.kind !== 'image' || sourceAsset?.kind !== 'image' ||
+        !newAsset.sha256 || newAsset.sha256 !== sourceAsset.sha256 ||
+        newAsset.width !== sourceAsset.width || newAsset.height !== sourceAsset.height ||
+        newAsset.mimeType !== sourceAsset.mimeType) return [];
+    return original.shots.flatMap(shot => shot.sharedSceneLink || original.shotTakes?.some(set => set.shotId === shot.id)
+      ? [] : shot.layers.filter(layer => layer.id !== shot.backgroundLayerId && !layer.locked && layer.source.kind === 'asset' && layer.source.assetId === oldAsset.id)
+        .map(layer => ({ shotId: shot.id, shotName: shot.name, layerId: layer.id, layerName: layer.name,
+          slotId: slot.id, oldAssetId: oldAsset.id, newAssetId: newAsset.id })));
+  }).slice(0, 128);
+}
+
 async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySet<string>, occurrenceShots: readonly Project['shots'][number][] = []) {
   const ids = new Set<string>(), missing = new Set<string>(), damaged = new Set<string>();
   const tracked = new Set<string>();
@@ -487,6 +508,9 @@ export class SeriesProductionService {
     }
     if (action.kind === 'preview-template-upgrade')
       return this.previewTemplateUpgrade(await this.require(action.batchId), action);
+    if (action.kind === 'copy-template-scene') {
+      return this.lockBatch(action.batchId, async () => this.copyTemplateScene(await this.require(action.batchId), action));
+    }
     if (action.kind === 'apply-template-upgrade') {
       const waiting = this.priorityChanges.get(action.batchId.toLowerCase());
       if (waiting) return new Promise<SeriesBatchReceipt>((resolve, reject) => waiting.push({
@@ -923,11 +947,97 @@ export class SeriesProductionService {
       const disposition = !eligible ? 'read-only' : blocked ? 'blocked' : 'eligible';
       if (!eligible) notices.push('已开始或原工程身份待核对；只比较，不改写。');
       const slotComparisons = await compareSlotVersions(oldResource, target, action.templateRoot, proposed.resolved);
-      rows.push({ episodeId, fromVersionId: pin.templateVersionId, disposition, oldBindings, proposedBindings: proposed.resolved, notices, slotComparisons });
+      const comparisonTargets = !eligible && row.projectId && oldResource && !blocked
+        ? templateSceneTargets(oldResource.project, target, slotComparisons) : undefined;
+      rows.push({ ...(comparisonTargets?.length && { comparisonTargets, savedDigest: digest(oldResource!.project) }),
+        episodeId, fromVersionId: pin.templateVersionId, disposition, oldBindings, proposedBindings: proposed.resolved, notices, slotComparisons });
       if (eligible) eligiblePins.push({ episodeId, row, pin });
     }
     const token = digest({ batchId: journal.batchId, templateRoot: path.resolve(action.templateRoot), target: digest(target), scope: action.scope, rows, eligiblePins });
     return { ...publicReceipt(journal), templateUpgrade: { token, targetSignature: digest(target), targetVersionId: spec.versionId, rows } };
+  }
+
+  /** Explicitly create a separate editable candidate from the original saved scene.
+   * No target library import or in-progress pin mutation: only media already
+   * present and byte-verified in both the target template and saved episode. */
+  private async copyTemplateScene(journal: Journal, action: Extract<SeriesBatchAction, { kind: 'copy-template-scene' }>): Promise<SeriesBatchReceipt> {
+    const row = journal.episodes.find(item => item.episode.episodeId === action.episodeId);
+    if (!row?.projectRoot || !row.projectId || needsSaveProof(row) || this.activeEpisodes.get(journal.batchId.toLowerCase()) === action.episodeId)
+      throw new Error('分集尚未结算到可核对的保存版本。');
+    const root = row.projectRoot;
+    if (this.editorOwns(root)) throw new Error('请先保存并关闭原分集。');
+    const base = await this.projects.openReadOnly(root);
+    if (base.project.id !== row.projectId || digest(base.project) !== action.expectedSavedDigest ||
+        base.project.seriesTemplate?.spec.versionId !== templatePin(journal, row).templateVersionId ||
+        base.project.seriesTemplate.episode?.episodeId !== action.episodeId ||
+        base.project.seriesTemplate.episode.operationId !== row.episode.operationId)
+      throw new Error('原保存版本已变化，请重新预览。');
+    const preview = (await this.previewTemplateUpgrade(journal, { kind: 'preview-template-upgrade',
+      batchId: action.batchId, templateRoot: action.templateRoot, expectedVersionId: action.expectedVersionId,
+      scope: { kind: 'selected', episodeIds: [action.episodeId] } })).templateUpgrade!;
+    if (preview.targetSignature !== action.expectedTargetSignature)
+      throw new Error('新版模板内容已变化，请重新预览。');
+    const selection = preview.rows[0];
+    const target = selection?.comparisonTargets?.find(item => item.shotId === action.shotId &&
+      item.layerId === action.layerId && item.slotId === action.slotId &&
+      item.oldAssetId === action.oldAssetId && item.newAssetId === action.newAssetId);
+    if (!target || selection?.savedDigest !== action.expectedSavedDigest) throw new Error('该镜头素材不支持安全独立比较，请重新预览。');
+    const sourceInfo = await lstat(root);
+    if (!sourceInfo.isDirectory() || sourceInfo.isSymbolicLink()) throw new Error('原分集目录不是已登记实体目录。');
+    const canonicalRoot = await productionRoot(root);
+    if (row.canonicalRootSignature && row.canonicalRootSignature !== digest(canonicalRoot))
+      throw new Error('原分集目录已变化。');
+    const file = path.join(root, PROJECT_FILE_NAME), originalBytes = readFileSync(file);
+    if (digest((await this.projects.openReadOnly(root)).project) !== action.expectedSavedDigest) throw new Error('原保存版本已变化。');
+    const project = base.project;
+    if ((await verifyPinnedEpisodeAssets(root, project.assets)).length)
+      throw new Error('原工程包含不能核对的素材，未建立比较副本。');
+    const replaced = replaceLayerSourceInPlace(project, [{ shotId: target.shotId, layerId: target.layerId }],
+      { kind: 'asset', assetId: target.newAssetId });
+    if (replaced.applied.length !== 1) throw new Error('不能安全替换这一个选定图层。');
+    const candidate = preserveShotTakes(project, replaced.project);
+    // Pin the actual manifest and selected target media, not merely versionId.
+    const templateRoot = await productionRoot(action.templateRoot);
+    const templateFile = path.join(templateRoot, PROJECT_FILE_NAME);
+    const templateBytes = readFileSync(templateFile);
+    const template = await this.projects.readSeriesTemplate(action.templateRoot);
+    if (digest(template) !== action.expectedTargetSignature)
+      throw new Error('新版模板内容已变化，请重新预览。');
+    const targetAsset = template.assets.find(asset => asset.id === target.newAssetId);
+    const targetMedia = targetAsset && await resolveProjectAssetPath(templateRoot, targetAsset.relativePath);
+    if (!targetAsset?.sha256 || !targetMedia) throw new Error('新版素材已变化，请重新预览。');
+    const mediaIdentity = () => {
+      const entry = lstatSync(targetMedia, { bigint: true });
+      if (!entry.isFile()) throw new Error('新版素材已变化，请重新预览。');
+      return [entry.dev, entry.ino, entry.size, entry.ctimeNs, entry.mtimeNs].map(String).join(':');
+    };
+    const originalMediaIdentity = mediaIdentity();
+    const assertTarget = () => {
+      if (portablePathKey(realpathSync(action.templateRoot)) !== templateRoot ||
+          !readFileSync(templateFile).equals(templateBytes) ||
+          portablePathKey(realpathSync(path.join(templateRoot, targetAsset.relativePath))) !== portablePathKey(targetMedia) ||
+          mediaIdentity() !== originalMediaIdentity)
+        throw new Error('新版模板或素材在复制期间变化，请重新预览。');
+    };
+    const local = new ProjectService({ coordinator: this.coordinator });
+    const assertSource = () => {
+      if (this.editorOwns(root) || portablePathKey(realpathSync(root)) !== canonicalRoot || !readFileSync(file).equals(originalBytes))
+        throw new Error('原分集在复制期间变化，未确认候选。');
+      assertTarget();
+    };
+    const document = await local.saveAsCopy({ projectRoot: root, parentDirectory: journal.parentDirectory,
+      projectName: action.candidateName, project: candidate, revision: 0, openInstanceId: 1 }, assertSource,
+      async (destination, snapshot) => {
+        if ((await verifyPinnedEpisodeAssets(destination, snapshot.assets)).length)
+          throw new Error('候选素材无法核对。');
+        if ((await verifyPinnedEpisodeAssets(templateRoot, [targetAsset])).length)
+          throw new Error('新版素材无法核对。');
+        assertTarget();
+      });
+    return { ...publicReceipt(journal), templateSceneCopy: { episodeId: action.episodeId, originalProjectId: project.id,
+      originalSavedDigest: action.expectedSavedDigest, targetVersionId: action.expectedVersionId, targetSignature: preview.targetSignature, target,
+      candidateProjectRoot: document.projectRoot, candidateProjectId: document.project.id, originalWritten: false,
+      qualification: 'isolated-editable-scene-not-rendered' } };
   }
 
   private async applyTemplateUpgrade(journal: Journal, action: Extract<SeriesBatchAction, { kind: 'apply-template-upgrade' }>): Promise<SeriesBatchReceipt> {
