@@ -18,7 +18,7 @@ import { collectPerformanceAppearanceSources, collectProjectResourceClosure } fr
 import { collectPerformanceActionMix } from '../../domain/services/CharacterPerformanceEvidence';
 import { evaluateShotAtTime, type EvaluatedShot } from '../../domain/evaluate-shot-at-time';
 import { evaluateManualCamera } from '../../domain/shot-camera';
-import { lastValidFrameTime, snapToFrame } from '../../domain/timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, snapToFrame } from '../../domain/timeline/frame-grid';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
@@ -479,7 +479,7 @@ function statusOf(resource: Resource): Resource['status'] {
 /** App-local continuity metadata; native projects are opened only through the read-only service. */
 export function createDesktopAutomationSeries(options: {
   userData: string; projectService?: Pick<ProjectService, 'openReadOnly'>;
-  frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'> & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'readSavedStill'>>;
+  frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'> & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'readSavedStill' | 'readSavedFrameWindow'>>;
   exportUsesJobId?: (jobId: string) => boolean;
   voiceAuditionRenderer?: SeriesVoiceAuditionRenderer;
   selectFlashback?: (...args: Parameters<ProjectResourceImportService['selectSourceProject']>) => ReturnType<ProjectResourceImportService['selectSourceProject']>;
@@ -1389,7 +1389,7 @@ export function createDesktopAutomationSeries(options: {
     return ok({ factId: command.factId });
   }
 
-  async function observeSaved(episode: Episode, request: { jobId: string; shotId: string; timeMs: number },
+  async function observeSaved(episode: Episode, request: { jobId: string; shotId: string; timeMs: number; frameWindow?: { startFrame: number; count: number; startMs: number; endMs: number } },
     matchEvidence?: (project: Project, root: string) => boolean | Promise<boolean>, authorizationKey?: string): Promise<DesktopAutomationResult> {
     if (!options.frameObservation) {
       return { ok: false, code: 'UNAVAILABLE', message: 'The formal frame renderer is unavailable.' };
@@ -1408,6 +1408,14 @@ export function createDesktopAutomationSeries(options: {
     if (!shot || request.timeMs >= shot.durationMs) return authorizationKey
       ? { ok: false, code: 'REVISION_CONFLICT', message: '已认可的保存位置已变化，请重新查找。' }
       : reject('Choose a shot and time inside the saved episode.');
+    const window = request.frameWindow;
+    const frameIndexes = window && Array.from({ length: window.count }, (_, index) => window.startFrame + index);
+    if (frameIndexes && (!authorizationKey || !matchEvidence || frameIndexes.some(frame => {
+      const time = frameTimeMs(frame, pinned.project.fps);
+      return time < window!.startMs || time >= window!.endMs || time >= shot.durationMs;
+    }) || request.timeMs !== frameTimeMs(frameIndexes[0]!, pinned.project.fps))) {
+      return reject('仅可读取获准半开区间中的连续原生画格。');
+    }
     if (matchEvidence && !await matchEvidence(pinned.project, root)) {
       return { ok: false, code: 'REVISION_CONFLICT', message: 'Saved frame evidence is stale; recapture it explicitly before observing.' };
     }
@@ -1418,7 +1426,7 @@ export function createDesktopAutomationSeries(options: {
       return { ok: false, code: 'INVALID_REQUEST', message: 'This jobId belongs to another command.' };
     }
     return options.frameObservation.requestSaved({ project: pinned.project, root, sourceVersion: version,
-      jobId: request.jobId, shotId: request.shotId, timeMs: request.timeMs,
+      jobId: request.jobId, shotId: request.shotId, timeMs: request.timeMs, ...(frameIndexes && { frameIndexes }),
       ...(authorizationKey && matchEvidence && { authorization: { key: authorizationKey,
         isCurrent: async () => {
           const current = await pinnedPerformanceEpisode(episode);
@@ -1592,7 +1600,10 @@ export function createDesktopAutomationSeries(options: {
                 return { text: line.text, startMs: line.startMs, endMs: line.endMs };
               });
               if (lines.length > selected.size) source.dialogueEvidenceOmitted = lines.length - selected.size;
-              source.context = { manualCameraAtStart: evaluateManualCamera(shot, startMs),
+              let firstFrame = frameIndexForTimeMs(startMs, project.fps), lastFrame = frameIndexForTimeMs(endMs, project.fps);
+              if (frameTimeMs(firstFrame, project.fps) < startMs) firstFrame++;
+              if (frameTimeMs(lastFrame, project.fps) >= endMs) lastFrame--;
+              source.context = { ...(lastFrame >= firstFrame && { frameWindow: { startFrame: firstFrame, endFrame: lastFrame, fps: project.fps } }), manualCameraAtStart: evaluateManualCamera(shot, startMs),
                 authoredAudio: shot.audioClips.filter(clip => clip.startMs < endMs && clip.endMs > startMs).slice(0, 12)
                   .map(clip => ({ clipId: clip.id, name: clip.name, role: clip.role, muted: !!clip.muted || clip.volume === 0 })),
                 occurrence: { sourceEpisodeId: episode.episodeId, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs,
@@ -1707,6 +1718,8 @@ export function createDesktopAutomationSeries(options: {
     workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> {
     const selected = command.occurrence;
     const seriesId = inSeries.id;
+    if (command.frameWindow && !options.frameObservation?.readSavedFrameWindow)
+      return { ok: false, code: 'UNAVAILABLE', message: '当前观察服务不支持获准连续画格；仍可逐帧核对。' };
     if (command.timeMs < selected.startMs || command.timeMs >= selected.endMs)
       return reject('请选择保存片段范围内的时刻。');
     const target = inSeries.episodes.find(item => item.episodeId === command.episodeId);
@@ -1734,9 +1747,21 @@ export function createDesktopAutomationSeries(options: {
         performanceEvidence(project, resource, approved.range) === approved.hash &&
         savedPerformanceToken(current, currentTarget, currentSource, resource, approved, version) === selected.token);
     };
-    const observed = await observeSaved(episode, { shotId: selected.shotId, timeMs: command.timeMs, jobId: command.jobId },
+    const observed = await observeSaved(episode, { shotId: selected.shotId, timeMs: command.timeMs, jobId: command.jobId,
+      ...(command.frameWindow && { frameWindow: { ...command.frameWindow, startMs: selected.startMs, endMs: selected.endMs } }) },
       matchSavedApproval, selected.token);
-    if (!workbench || !observed.ok) return observed;
+    if (!observed.ok) return observed;
+    if (command.frameWindow) {
+      const frames = await options.frameObservation?.readSavedFrameWindow?.(command.jobId);
+      const current = await pinnedPerformanceEpisode(episode);
+      if (current.status !== 'verified' || !await matchSavedApproval(current.project, current.root)) {
+        return { ok: false, code: 'REVISION_CONFLICT', message: '表演认可或保存来源已变化，请重新查找。' };
+      }
+      if (!frames) return reject('连续画格尚不可用或超出单次读取容量，请缩短范围。');
+      return ok({ jobId: command.jobId, shotId: selected.shotId, sourceToken: selected.token, fps: current.project.fps,
+        frames, audio: { status: 'not-rendered', reason: '本次仅提供获准的连续画格，不作为有声或原速播放凭证。' } });
+    }
+    if (!workbench) return observed;
     const png = await options.frameObservation?.readSavedStill?.(command.jobId);
     if (!matchedEditor(workbench)) return { ok: false, code: 'STALE_SESSION', message: '工程已切换，重新打开场记。' };
     const current = await pinnedPerformanceEpisode(episode);

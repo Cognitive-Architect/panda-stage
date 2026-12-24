@@ -362,8 +362,8 @@ export async function startDesktopAutomation(options: {
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow'>>;
   exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'>>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;

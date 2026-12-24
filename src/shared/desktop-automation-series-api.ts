@@ -260,7 +260,8 @@ const prepareFlashback = z.strictObject({ ...performanceLookup, action: z.litera
   .refine(item => item.occurrence.performanceUsage !== 'counterexample' || Boolean(item.currentCharacterId && item.counterexampleIntent),
     'Explicitly name the new intended use and receiving character for a counterexample.');
 const observePerformance = z.strictObject({ ...performanceLookup, action: z.literal('observe-performance'),
-  occurrence: performanceLocator, timeMs: clock, jobId: z.uuid() });
+  occurrence: performanceLocator, timeMs: clock, jobId: z.uuid(),
+  frameWindow: z.strictObject({ startFrame: clock, count: z.int().min(1).max(6) }).optional() });
 export type SeriesPerformanceSearchRow = {
   sourceEpisodeId: string; projectId: string; episodeLabel: string; resourceRecordId: string;
   purpose: string; reason: string; conditions: string; sourceRecordedAt: string;
@@ -273,7 +274,7 @@ export type SeriesPerformanceSearchRow = {
     expressionEventCount: number; startMs: number; endMs: number; dialogueEvidence?: { text: string; startMs: number; endMs: number }[]; dialogueEvidenceOmitted?: number; borrowOccurrence?: z.infer<typeof performanceLocator>;
     context?: { manualCameraAtStart: { centerX: number; centerY: number; zoom: number; rotationDeg?: number };
       authoredAudio: { clipId: string; name: string; role: string; muted: boolean }[];
-      occurrence: z.infer<typeof performanceLocator> }; };
+      occurrence: z.infer<typeof performanceLocator>; frameWindow?: { startFrame: number; endFrame: number; fps: number } }; };
 };
 const locateResource = z.strictObject({ ...base, action: z.literal('locate-resource'), resourceRecordId: id,
   target: z.strictObject({ episodeId: id, characterId: id }).optional() });

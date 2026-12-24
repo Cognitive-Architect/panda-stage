@@ -1,3 +1,4 @@
+import { frameTimeMs } from '../../domain/timeline/frame-grid';
 import type { ProjectResourceImportSelection } from '../../shared/project-resource-import-api';
 import { commitCrossProjectResourceImport } from '../features/assets/projectResourceImportFlow';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -32,13 +33,14 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
   const [input, setInput] = useState('');
   const [result, setResult] = useState<Result>();
   const [still, setStill] = useState<{ png: string; label: string }>();
+  const [windowFrames, setWindowFrames] = useState<{ label: string; frames: { png: string; shotTimeMs: number }[] }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const request = useRef(0);
   useLayoutEffect(() => {
-    setResult(undefined); setStill(undefined); setFlashback(undefined); setBusy(false); setError('');
+    setResult(undefined); setStill(undefined); setWindowFrames(undefined); setFlashback(undefined); setBusy(false); setError('');
     return () => { request.current += 1; };
-  }, [permissionEpoch]);
+  }, [permissionEpoch, editor.projectId, editor.openInstanceId, editor.revision, seriesId, episodeId]);
   const terms = input.split(/[,，\s]+/u).map(word => word.trim()).filter(Boolean);
   const base = { name: 'series.continuity', seriesId, episodeId } as const;
   const story=storyTime.trim() ? Number(storyTime) : undefined;
@@ -50,7 +52,7 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
     const target=command.action==='prepare-flashback' && command.currentCharacterId ? receiverChoice.current : undefined;
     if (target && command.action==='prepare-flashback' && target.id!==command.currentCharacterId) return;
     const serial = ++request.current;
-    setBusy(true); setError(''); setStill(undefined); setFlashback(undefined);
+    setBusy(true); setError(''); setStill(undefined); setWindowFrames(undefined); setFlashback(undefined);
     if (command.action === 'search-performances') setResult(undefined);
     try {
       const response = await window.pandaStage.project.seriesPerformance({ editor, command });
@@ -75,6 +77,9 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
           setFlashback({...prepared,receiverVersion:target.version});
         } else setFlashback(prepared);
       }
+      else if (command.frameWindow && Array.isArray(response.data.frames) && label) setWindowFrames({
+        label, frames: response.data.frames as { png: string; shotTimeMs: number }[],
+      });
       else if (typeof response.data.png === 'string' && label) setStill({ png: response.data.png, label });
     } catch (cause) { if (serial === request.current) setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { if (serial === request.current) setBusy(false); }
@@ -157,6 +162,12 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
               occurrence: context.occurrence, timeMs: context.occurrence.startMs, jobId: crypto.randomUUID() }, label)}>回看这次出镜首帧</Button>
             {row.performanceUsage === 'counterexample' && <Button variant="secondary" disabled={busy} onClick={() => void run({ ...base, action: 'observe-performance',
               occurrence: context.occurrence, timeMs: context.occurrence.endMs - 1, jobId: crypto.randomUUID() }, label)}>回看该段末帧</Button>}
+            {context.frameWindow && <Button variant="secondary" disabled={busy} onClick={() => {
+              const { startFrame, endFrame, fps } = context.frameWindow!;
+              void run({ ...base, action: 'observe-performance', occurrence: context.occurrence,
+                timeMs: frameTimeMs(startFrame, fps), frameWindow: { startFrame, count: Math.min(6, endFrame - startFrame + 1) },
+                jobId: crypto.randomUUID() }, label);
+            }}>核对获准起始连续画格（无声）</Button>}
           </> : <p>只有角色表演获准或整镜已变化，不能查看机位、音轨和整镜原帧。</p>}
         </>}
       </li>;
@@ -172,6 +183,7 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
       <Button disabled={busy || !flashback.items.some(row=>row.supported)} onClick={()=>void applyFlashback()}>{flashback.selection.kind==='whole-shot'?'确认独立新镜':'确认只借动作'}</Button>
       <Button disabled={busy} variant="secondary" onClick={()=>setFlashback(undefined)}>取消</Button>
     </section>}
+    {windowFrames && <section aria-label="连续获准画格"><p>{windowFrames.label}（无声画格，不是有声回放）</p>{windowFrames.frames.map(frame => <figure key={frame.shotTimeMs}><img src={frame.png} alt={frame.shotTimeMs + 'ms'} width={240}/><figcaption>{frame.shotTimeMs}ms</figcaption></figure>)}</section>}
     {still && <figure><img src={still.png} alt={still.label} width={384}/><figcaption>{still.label}</figcaption></figure>}
   </details>;
 }

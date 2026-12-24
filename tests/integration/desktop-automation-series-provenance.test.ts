@@ -1,3 +1,4 @@
+import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -244,16 +245,17 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     await rm(otherAlias);
     // Both workbench and CLI now locate the same saved occurrence without
     // knowing its project name or selecting a prior fragment by hand.
-    const renders: { projectId: string; shotId: string; timeMs: number }[] = [];
+    const renders: { projectId: string; shotId: string; timeMs: number; frameIndexes?: number[] }[] = [];
     let readStill = async () => 'data:image/png;base64,fixture';
     openEditor = { ...openEditor, project: otherProject };
     series = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => openEditor,
       frameObservation: {
-        requestSaved: ({ project, shotId, timeMs }) => {
-          renders.push({ projectId: project.id, shotId, timeMs });
+        requestSaved: ({ project, shotId, timeMs, frameIndexes }) => {
+          renders.push({ projectId: project.id, shotId, timeMs, ...(frameIndexes && { frameIndexes }) });
           return { ok: true, data: { status: 'queued' } };
         },
         readSavedStill: () => readStill(),
+        readSavedFrameWindow: async () => [{ shotTimeMs: frameTimeMs(3, staged.fps), png: 'data:image/png;base64,fixture' }],
       },
     });
     const targetScope = { ...uiScope, episodeId: 'e2', projectRoot: otherRoot, projectId: otherProject.id };
@@ -317,6 +319,20 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     expect(renders.pop()).toEqual({ projectId: staged.id, shotId: IDS.shot, timeMs: 200 });
     expect(await series(uiView.command, uiView.editor)).toMatchObject({ ok: true, data: { png: expect.stringContaining('data:image/png') } });
     expect(renders).toEqual([{ projectId: staged.id, shotId: IDS.shot, timeMs: 200 }]);
+    const window = { ...view, jobId: randomUUID(), timeMs: frameTimeMs(3, staged.fps),
+      frameWindow: { startFrame: 3, count: 1 } };
+    const olderObserver = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => openEditor,
+      frameObservation: { requestSaved: () => { throw new Error('Unsupported window must not start a capture.'); } },
+    });
+    expect(await olderObserver(window, uiView.editor)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    const range = await series(window, uiView.editor);
+    expect(range).toMatchObject({ ok: true, data: { sourceToken: occurrence.token, audio: { status: 'not-rendered' },
+      frames: [{ shotTimeMs: window.timeMs }] } });
+    expect(renders.pop()).toMatchObject({ frameIndexes: [3] });
+    expect(await series({ ...window, jobId: randomUUID(), frameWindow: { startFrame: 3, count: 6 } }, uiView.editor))
+      .toMatchObject({ ok: false });
+    expect(renders).toHaveLength(1);
+
     expect(await readFile(path.join(moved, 'project.json'), 'utf8')).toBe(beforePreview);
     let signalStillRead!: () => void;
     let finishStill!: (png: string) => void;

@@ -286,6 +286,28 @@ describe('formal desktop frame observation', () => {
     });
   });
 
+  it('returns an authorized contiguous saved frame window without local paths and invalidates reads after withdrawal', async () => {
+    await fixture(async ({ root, observation, readProject, renders }) => {
+      let allowed = true;
+      const input = { jobId, root, sourceVersion: 'saved-version', project: readProject(), shotId: secondShotId, timeMs: 42,
+        frameIndexes: [1, 2], authorization: { key: 'approved-performance-window', isCurrent: async () => allowed } };
+      expect(observation.requestSaved({ ...input, frameIndexes: [1, 3] })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+      expect(data(observation.requestSaved(input))).toMatchObject({ jobId, status: 'running' });
+      await observation.whenSettled(jobId);
+      const status = { name: 'job.status', jobId } as const;
+      expect(data(await observation.inspectAuthorized(status))).not.toHaveProperty('frames');
+      expect(data(await observation.inspectAuthorized(status))).not.toHaveProperty('outputPath');
+      const frames = await observation.readSavedFrameWindow(jobId);
+      expect(frames).toEqual([{ shotTimeMs: 42, png: expect.stringMatching(/^data:image\/png;base64,/) },
+        { shotTimeMs: 83, png: expect.stringMatching(/^data:image\/png;base64,/) }]);
+      expect(await observation.readSavedFrameWindow(jobId)).toEqual(frames);
+      expect(renders).toHaveLength(2);
+      allowed = false;
+      expect(await observation.inspectAuthorized(status)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      expect(await observation.readSavedFrameWindow(jobId)).toBeUndefined();
+    });
+  });
+
   it('captures twelve requested frames with a pixel crop after the whole formal scene is composed', async () => {
     await fixture(async ({ request, root, observation, renders, loads, result }) => {
       const region = { x: 11, y: 7, width: 26, height: 13 };

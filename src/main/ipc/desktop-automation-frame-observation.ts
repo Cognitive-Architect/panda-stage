@@ -50,7 +50,7 @@ import type { ExportService } from '../services/ExportService';
 type GetSnapshot = (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null;
 type Snapshot = NonNullable<ReturnType<GetSnapshot>>;
 type ObservationAuthorization = { key: string; isCurrent: () => Promise<boolean> };
-type SavedObservation = { root: string; snapshot: Snapshot; sourceVersion: string; authorization?: ObservationAuthorization };
+type SavedObservation = { root: string; snapshot: Snapshot; sourceVersion: string; authorization?: ObservationAuthorization; protectedWindow?: boolean };
 type JobCommand = { name: 'job.status' | 'job.cancel'; jobId: string };
 type RendererOwner = Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'startPngSequenceExport'> &
   Partial<Pick<ExportService, 'renderObservationSoundtrack'>>;
@@ -292,7 +292,7 @@ type PairedFrame = {
 type Job = {
   id: string; signature: string; comparisonKey: string; projectId: string; instanceId: number; revision: number;
   shotId: string; count: number; milestones?: Milestone[]; status: 'running' | 'completed' | 'failed' | 'cancelled';
-  saved?: SavedObservation; savedVersion?: string; authorization?: ObservationAuthorization;
+  saved?: SavedObservation; savedVersion?: string; authorization?: ObservationAuthorization; protectedWindow?: boolean;
   rehearsal?: { baseline: Snapshot; project: Project };
   flatRendererEpoch?: string;
   recordMotionFrames?: true;
@@ -1389,7 +1389,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const job: Job = {
       id: cmd.jobId, signature, comparisonKey, projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
       revision: snapshot.revision, shotId: cmd.shotId, count: times.length, milestones, status: 'running', cancelling: false,
-      region: cmd.region, renderSettings, saved, savedVersion: saved?.sourceVersion, authorization: saved?.authorization,
+      region: cmd.region, renderSettings, saved, savedVersion: saved?.sourceVersion, authorization: saved?.authorization, protectedWindow: saved?.protectedWindow,
     };
     if (geometryOnly || cmd.silhouetteProbe) {
       if (cmd.silhouetteProbe) job.unavailableSilhouette = { times, fps: snapshot.project.fps, includeProtrusion: cmd.silhouetteProbe.includeProtrusion };
@@ -3012,12 +3012,29 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     requestRehearsal,
     /** Main only: caller has revalidated a specific saved source and frame. */
     requestSaved(input: { jobId: string; root: string; sourceVersion: string; project: Project;
-      shotId: string; timeMs: number; authorization?: ObservationAuthorization }): DesktopAutomationResult {
-      const { jobId, root, sourceVersion, project, shotId, timeMs, authorization } = input;
+      shotId: string; timeMs: number; frameIndexes?: number[]; authorization?: ObservationAuthorization }): DesktopAutomationResult {
+      const { jobId, root, sourceVersion, project, shotId, timeMs, frameIndexes, authorization } = input;
+      if (frameIndexes && (!authorization || !frameIndexes.length || frameIndexes.length > 6 || frameIndexes.some((frame, i) => frame !== frameIndexes[0]! + i)))
+        return fail('INVALID_REQUEST', 'Protected frame windows must be contiguous and authorized.');
       const snapshot: Snapshot = { project, dirty: false, revision: 0, openInstanceId: 1 };
       return request({ name: 'observe.frames', jobId, shotId, expectedRevision: 0,
         session: { sessionId: project.id, projectId: project.id, instanceId: 1 },
-        samples: { kind: 'times', timesMs: [timeMs] } }, root, { root, snapshot, sourceVersion, authorization });
+        samples: frameIndexes ? { kind: 'frames', frameIndexes } : { kind: 'times', timesMs: [timeMs] } }, root, { root, snapshot, sourceVersion, authorization, protectedWindow: Boolean(frameIndexes) });
+    },
+    async readSavedFrameWindow(jobId: string) {
+      const job = jobs.get(jobId);
+      if (!job?.savedVersion || !job.authorization || !job.protectedWindow) return;
+      await job.completion;
+      if (job.status !== 'completed' || job.frames?.length !== job.count || !await canDeliver(job)) return;
+      let remaining = 1024 * 1024;
+      const frames = [];
+      for (const frame of job.frames) {
+        const bytes = await readCapturedFrame(job, frame.path);
+        if (!bytes || bytes.length > remaining) return;
+        remaining -= bytes.length;
+        frames.push({ shotTimeMs: frame.shotTimeMs, png: 'data:image/png;base64,' + bytes.toString('base64') });
+      }
+      return await canDeliver(job) ? frames : undefined;
     },
     async readSavedStill(jobId: string) {
       const job = jobs.get(jobId);
@@ -3154,7 +3171,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const job = jobs.get(cmd.jobId);
       if (cmd.name !== 'job.status' || !job?.authorization || job.status !== 'completed') return inspect(cmd);
       if (!await canDeliver(job)) return fail('REVISION_CONFLICT', '表演认可或保存来源已变化，请重新查找。');
-      return ok(describe(job));
+      return ok(job.protectedWindow ? describeProgress(job) : describe(job));
     },
     inspect,
 
