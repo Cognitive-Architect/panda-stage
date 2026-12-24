@@ -38,7 +38,7 @@ import {
   resolveExportFrameAuthoringTime, resolveLayerCameraTransform, type Asset, type Project, type Shot,
 } from '../../domain';
 import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/RehearsalChanges';
-import type { ScreeningObservationEvidence, ObserveRehearsalAction, RehearsalFollowMethod, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
+import type { ScreeningObservationEvidence, ScreeningObservationTerminalProof, ObserveRehearsalAction, RehearsalFollowMethod, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
 import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand, DesktopRehearsalFrameSummaryCommand } from '../../shared/desktop-automation-api';
 import { DEFAULT_OBSERVATION_OUTPUT_SIZE, ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, MAX_SILHOUETTE_WINDOW_FRAMES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe, type ReachFrameWindow } from '../../shared/desktop-frame-observation';
@@ -494,6 +494,7 @@ type Batch = {
   assessment: { id: string; version: number; label: string; job?: Job; error?: string; diffFromFirst?: Difference }[];
   cancelling: boolean; completion?: Promise<void>; expiry?: ReturnType<typeof setTimeout>;
   screeningSettlement?: 'settling' | 'durable' | 'outcome-unknown';
+  screeningCancelledBeforeStart?: true;
   screeningProof?: { assets: readonly Asset[]; fps: number; settle?: SettleScreening };
   frozenMedia: FrozenObservationMedia; cancelPreparation?: (id: string) => void;
 };
@@ -506,7 +507,7 @@ type ScreeningTerminal = Exclude<Batch['status'], 'running'>;
 // Main supplies an already reserved durable claim. The callback can ask the
 // native owner to read this terminal job's actual owned artifacts, even before
 // we publish terminal status to the UI or resolve the lifecycle join.
-export type ReadScreeningEvidence = (scope: ScreeningEvidenceScope) => Promise<ScreeningObservationEvidence | undefined>;
+export type ReadScreeningEvidence = (scope: ScreeningEvidenceScope) => Promise<ScreeningObservationTerminalProof | undefined>;
 type SettleScreening = (read: ReadScreeningEvidence) => Promise<boolean>;
 
 const OBSERVATION_IMAGE_BUDGET = 8 * 1024 * 1024;
@@ -805,6 +806,27 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     waiting.delete(owner);
     owner.cancelling = true;
     if ('assessment' in owner) invalidateStaleContinuous(owner);
+    if ('assessment' in owner && owner.screeningProof?.settle) {
+      // Only removal from the native waiting map proves this request never
+      // started. Keep the original owner alive until the reserved claim is
+      // durably released by its original callback; do not synthesize PNGs.
+      owner.screeningCancelledBeforeStart = true;
+      owner.screeningSettlement = 'settling';
+      const settle = owner.screeningProof.settle;
+      void (async () => {
+        try {
+          owner.screeningSettlement = await settle(scope => readScreeningEvidence(owner, owner.id, scope, 'cancelled'))
+            ? 'durable' : 'outcome-unknown';
+        } catch { owner.screeningSettlement = 'outcome-unknown'; }
+        owner.status = 'cancelled';
+        if (owner.progress) owner.progress.settledMs = Math.round(performance.now() - owner.progress.admittedAt);
+        owner.frozenMedia.clear();
+        owner.expiry = setTimeout(() => retireBatch(owner), retentionMs);
+        owner.expiry.unref();
+        queued.resolve();
+      })();
+      return true;
+    }
     owner.status = 'cancelled';
     if ('assessment' in owner) {
       if (owner.progress) owner.progress.settledMs = Math.round(performance.now() - owner.progress.admittedAt);
@@ -3172,9 +3194,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   }
 
   async function readScreeningEvidence(batch: Batch | undefined, jobId: string, scope: ScreeningEvidenceScope,
-    terminal: Batch['status']): Promise<ScreeningObservationEvidence | undefined> {
-    if (!batch?.screeningProof || !exactScreeningRequest(batch, jobId, scope) ||
-        terminal === 'running' || batch.progress?.settledMs === undefined ||
+    terminal: Batch['status']): Promise<ScreeningObservationTerminalProof | undefined> {
+    if (!batch?.screeningProof || !exactScreeningRequest(batch, jobId, scope) || terminal === 'running') return;
+    if (batch.screeningCancelledBeforeStart && terminal === 'cancelled' && batches.get(jobId) === batch)
+      return { cancelledBeforeStart: true };
+    if (batch.progress?.settledMs === undefined ||
         !batch.frozenMedia.matchesScreeningPin(scope.root, batch.screeningProof.assets, scope.pin)) return;
     // These are historical facts about the original paid request, not current
     // presentation. Read its native owned files, never the current live grid.
@@ -3589,12 +3613,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     controls(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number, action: 'status' | 'cancel' | 'open'): DesktopAutomationResult {
       const consumer = consumers.get(jobId);
       const batch = consumer?.batch ?? batches.get(jobId);
-      if (batch && action === 'status' && batch.mode === 'same-time') {
+      if (batch && action !== 'open' && batch.mode === 'same-time') {
         const request = JSON.parse(consumer?.signature ?? batch.signature)[0] as ObserveRehearsalAction;
         const current = getSnapshot(root);
         if (request.screening && request.jobId === jobId && request.samples?.kind === 'frames' &&
             batch.scope.root === root && batch.revision === expectedRevision && isDeepStrictEqual(batch.scope.session, session) &&
             current?.project.id === session.projectId && current.openInstanceId === session.instanceId && current.revision === expectedRevision) {
+          if (action === 'cancel') cancelConsumer(batch, jobId);
           // Discrete authorized jobs have no playback document. Return only
           // exact version and actually retained frame counts, never paths.
           return ok({ jobId, revision: batch.revision, status: consumer?.cancelled ? 'cancelled' : batch.status,

@@ -14,7 +14,7 @@ import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import type { Asset, VideoAsset } from '../../domain/models/asset';
-import { ScreeningObservationJournalSchema, type ScreeningObservationJournal, type ScreeningObservationEvidence, RetainedBatchScreeningSchema, type RetainedBatchScreening, MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { ScreeningObservationJournalSchema, type ScreeningObservationJournal, type ScreeningObservationTerminalProof, RetainedBatchScreeningSchema, type RetainedBatchScreening, MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 
 import { RetainedRehearsalSequenceSchema, type RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
@@ -420,7 +420,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
     async settleScreeningObservation(projectId: string, root: string, setId: string,
       claim: ScreeningObservationJournal['jobs'][number],
       scope: Pick<ScreeningObservationJournal, 'baseline' | 'mediaDigest'>,
-      evidence: ScreeningObservationEvidence) {
+      evidence: ScreeningObservationTerminalProof) {
       // Unlike admission, settlement does not need the latest ranking receipt:
       // a newer ranking of the same group cannot orphan a paid native capture.
       // Only the exact reserved job and original media epoch can be settled.
@@ -428,7 +428,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         if (!prior || prior.baseline !== scope.baseline || prior.mediaDigest !== scope.mediaDigest ||
             claim.evidence || claim.rejectedBeforeAdmission ||
             !isDeepStrictEqual(prior.jobs.filter(row => row.jobId === claim.jobId), [claim])) return;
-        return { ...prior, jobs: prior.jobs.map(row => row.jobId === claim.jobId ? { ...row, evidence } : row) };
+        return { ...prior, jobs: prior.jobs.map(row => row.jobId === claim.jobId ? { ...row, ...('cancelledBeforeStart' in evidence ? { rejectedBeforeAdmission: true as const } : { evidence }) } : row) };
       });
     },
     async rotateScreeningObservations(projectId: string, root: string, setId: string,

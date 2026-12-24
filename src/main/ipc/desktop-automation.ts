@@ -493,6 +493,10 @@ export async function startDesktopAutomation(options: {
     const raw = await read({ root, session, setId, shotId: job.shotId, revision: job.revision,
       receiptId: job.receiptId, frameIndexes: job.frameIndexes, continuous: job.continuous,
       candidateVersions: job.candidateVersions, pin: proof.media.rows });
+    if (raw && 'cancelledBeforeStart' in raw && raw.cancelledBeforeStart === true) {
+      return rehearsalDrafts.settleScreeningObservation(session.projectId, root, setId, job,
+        { baseline: proof.baseline, mediaDigest: gridMediaDigest(proof.media) }, raw);
+    }
     const evidence = ScreeningObservationEvidenceSchema.safeParse(raw);
     if (!evidence.success || evidence.data.candidates.reduce((n, lane) => n + lane.frames.length, 0) > job.pictures) return;
     return rehearsalDrafts.settleScreeningObservation(session.projectId, root, setId, job,

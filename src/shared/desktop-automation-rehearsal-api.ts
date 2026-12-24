@@ -479,6 +479,8 @@ export const ScreeningObservationEvidenceSchema = z.strictObject({
   })).max(5),
 });
 export type ScreeningObservationEvidence = z.infer<typeof ScreeningObservationEvidenceSchema>;
+// Main-only terminal proof; never accepted as a client-provided observation.
+export type ScreeningObservationTerminalProof = ScreeningObservationEvidence | { cancelledBeforeStart: true };
 export const ScreeningObservationJournalSchema = z.strictObject({
   setId: z.uuid(), projectId: z.uuid(), baseline: z.hash('sha256'), mediaDigest: z.hash('sha256'),
   imageLimit: z.int().min(1).max(120), timeLimitMs: z.int().positive(),
