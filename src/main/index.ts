@@ -530,6 +530,7 @@ async function initialize(): Promise<void> {
     pathService,
     getCurrentProjectSnapshot: (projectRoot) =>
       autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+    canRestorePortableDependency: () => autosaveService?.trackedProjectCount() === 0,
     borrowTrackedProjectForSave: (request) =>
       autosaveService?.borrowTrackedProjectForSave(request) ?? null,
     onProjectOpened: async (projectRoot, project) => {

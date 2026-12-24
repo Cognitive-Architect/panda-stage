@@ -450,11 +450,13 @@ export async function capturePortableProductionProgress(store: ReturnType<typeof
   const units: PortableProductionProgress['units'] = evidence.data.units.map((row, index) => {
     const unit = plan[index]!;
     const inputs = productionUnitInputs(unit, id => evidence.steps.get(id));
-    const assets = [...Object.values(row.step?.slotAliases ?? {}), ...inputs.requiredSlots.flatMap(item => item.slot ? [item.slot] : [])]
+    const step = 'step' in row ? row.step : undefined;
+    const original = journal.units[index]?.original;
+    const assets = [...Object.values(step?.slotAliases ?? {}), ...inputs.requiredSlots.flatMap(item => item.slot ? [item.slot] : [])]
       .flatMap(slot => slot.binding.kind === 'image' ? [slot.binding.assetId] : []);
-    const state = row.state === 'verified' ? row.step?.status === 'succeeded' ? 'verified' : 'partial'
+    const state = row.state === 'verified' ? step?.status === 'succeeded' ? 'verified' : 'partial'
       : row.state === 'pending' ? (journal.status === 'cancelled' ? 'cancelled' : 'unstarted') : row.state;
-    return { id: row.id, dependsOn: unit.dependsOn ?? [], state, ...(row.original && { original: row.original }),
+    return { id: row.id, dependsOn: unit.dependsOn ?? [], state, ...(original && { original }),
       assetIds: [...new Set([...assets, ...('script' in unit ? Object.values(unit.audioByOrdinal ?? {})
         .flatMap(audio => audio.audioAssetId && project.assets.some(asset => asset.id === audio.audioAssetId) ? [audio.audioAssetId] : []) : [])])],
       ...(row.blockedBy && { sourceBlocker: row.blockedBy }) };

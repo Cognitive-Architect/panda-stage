@@ -2531,9 +2531,10 @@ export async function startDesktopAutomation(options: {
         if (!service) { reply(failure('UNAVAILABLE', 'Local project handoff is unavailable.')); return; }
         if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
         const { action } = command;
-        const work = action.kind === 'inspect' ? service.inspectPortableCopy(action.packagePath, action.sha256)
+        const work = action.kind === 'inspect' ? service.inspectPortableCopy(action.packagePath, action.sha256, action.assetOffset)
           : action.kind === 'read' ? service.readPortableCopyChunk(action) : action.kind === 'inspect-received'
-            ? service.inspectReceivedPortableCopy(action) : service.receivePortableCopy(action);
+            ? service.inspectReceivedPortableCopy(action) : action.kind === 'read-asset' ? service.readPortableAssetChunk(action)
+              : action.kind === 'restore-dependency' ? service.restorePortableDependency(action) : service.receivePortableCopy(action);
         void work.then(data => { if (!socket.destroyed) reply({ ok: true, data }); },
           () => { if (!socket.destroyed) reply(failure('COMMAND_FAILED', 'Package bytes, manifest, or destination could not be verified. No existing project was replaced.')); });
         return;

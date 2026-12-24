@@ -4,7 +4,7 @@ import { normalizeSingleSeriesEpisodeOptions, type SeriesSingleEpisodeOptions } 
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { randomUUID } from 'node:crypto';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
-import { comparePortableDependencies, inspectPortableProgress, readPortableProjectSeal, readPortableProjectSealChunk, readPortableReceiveReceipt, retainPortableReceiveReceipt } from './portable-project-seal';
+import { canonicalPortableProjectRoot, comparePortableDependencies, createPortableManagedReadCache, inspectPortableManagedPage, inspectPortableProgress, portableManagedManifestPage, readPortableManagedAssetChunk, restorePortableManagedAsset, readPortableProjectSeal, readPortableProjectSealChunk, readPortableReceiveReceipt, retainPortableReceiveReceipt } from './portable-project-seal';
 import path from 'node:path';
 import { ZodError } from 'zod';
 import {
@@ -39,6 +39,7 @@ import {
 } from './ProjectFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import { PathService } from './PathService';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { ProjectSnapshotEncoder } from './project-snapshot-encoder';
 
 export type ProjectSaveSource = 'explicit-save' | 'transaction';
@@ -65,6 +66,7 @@ export interface ProjectServiceOptions {
     projectRoot: string,
   ) => ProjectRevisionSnapshot | null;
   borrowTrackedProjectForSave?: (request: ProjectTrackedSaveRequest) => Project | null;
+  canRestorePortableDependency?: () => boolean;
 }
 
 export interface ProjectRevisionSnapshot {
@@ -120,6 +122,7 @@ export class ProjectService {
     | null;
 
   private readonly borrowTrackedProjectForSave: ProjectServiceOptions['borrowTrackedProjectForSave'];
+  private readonly canRestorePortableDependency: ProjectServiceOptions['canRestorePortableDependency'];
   private readonly trackedSaveEncoder = new ProjectSnapshotEncoder();
 
   constructor(options: ProjectServiceOptions = {}) {
@@ -136,6 +139,7 @@ export class ProjectService {
     this.getCurrentProjectSnapshot =
       options.getCurrentProjectSnapshot ?? null;
     this.borrowTrackedProjectForSave = options.borrowTrackedProjectForSave;
+    this.canRestorePortableDependency = options.canRestorePortableDependency;
   }
 
   async create(
@@ -387,9 +391,12 @@ export class ProjectService {
     });
   }
 
-  async inspectPortableCopy(packagePath: string, sha256: string) {
-    const { entries, project, progress, ...identity } = await readPortableProjectSeal(packagePath, sha256);
-    return { ...identity, assetFiles: entries.size, shotCount: project.shots.length,
+  async inspectPortableCopy(packagePath: string, sha256: string, assetOffset?: number) {
+    const seal = await readPortableProjectSeal(packagePath, sha256);
+    const { entries, managed, splitManifest, project, progress, ...identity } = seal;
+    return { ...identity, assetFiles: managed.size, shotCount: project.shots.length,
+      ...(splitManifest && { format: 'split-manifest', embeddedAssetFiles: entries.size, mediaEvidence: 'sealed-manifest-digest-only',
+        managedManifest: portableManagedManifestPage(seal, assetOffset) }),
       productionState: progress ? 'source-progress-only' : 'not-transferred', operationState: 'unknown', resumeAvailable: false,
       ...(progress && { sourceProgress: progress, authorization: 'not-established' }) };
   }
@@ -398,8 +405,13 @@ export class ProjectService {
     return readPortableProjectSealChunk(request.packagePath, request.sha256, request.byteOffset, request.byteLimit);
   }
 
-  async receivePortableCopy(request: { packagePath: string; sha256: string; parentDirectory: string; projectName: string }) {
+  async readPortableAssetChunk(request: { packagePath: string; sha256: string; assetId: string; byteOffset?: number; byteLimit?: number }) {
+    return readPortableManagedAssetChunk(request.packagePath, request.sha256, request.assetId, request.byteOffset, request.byteLimit);
+  }
+
+  async receivePortableCopy(request: { packagePath: string; sha256: string; parentDirectory: string; projectName: string; allowMissing?: true }) {
     const sealed = await readPortableProjectSeal(request.packagePath, request.sha256);
+    if (sealed.splitManifest && !request.allowMissing) throw Error('A split manifest requires explicit missing-asset receipt authorization.');
     const parent = await realpath(request.parentDirectory);
     const destination = this.resolveNewProjectRoot(parent, request.projectName);
     // An imported copy is deliberately not registered as the former series episode:
@@ -408,7 +420,7 @@ export class ProjectService {
     delete detached.seriesTemplate;
     const document = await this.coordinator.runExclusive(destination, () =>
       this.writeNewProject(destination, () => this.createCopySnapshot(detached, request.projectName), undefined, {
-        requireAllAssets: true, commitGuard: () => undefined,
+        requireAllAssets: !sealed.splitManifest, commitGuard: () => undefined,
         verifyCopy: async snapshot => {
           for (const [relative, bytes] of sealed.entries) {
             const file = path.join(destination, ...relative.split('/'));
@@ -422,10 +434,11 @@ export class ProjectService {
       }));
     return { projectRoot: document.projectRoot, projectId: document.project.id, originProjectId: sealed.originProjectId,
       sealedProjectId: sealed.sealedProjectId, sourceRevision: sealed.revision, sha256: sealed.sha256,
+      ...(sealed.splitManifest && { format: 'split-manifest', missingManagedFiles: sealed.managed.size, dependencyState: 'missing-until-explicitly-restored' }),
       productionState: sealed.progress ? 'source-progress-only' : 'not-transferred', operationState: 'unknown', resumeAvailable: false };
   }
 
-  async inspectReceivedPortableCopy(request: { projectRoot: string; projectId: string; sha256: string; operationIds?: string[];
+  async inspectReceivedPortableCopy(request: { projectRoot: string; projectId: string; sha256: string; operationIds?: string[]; assetOffset?: number;
     latePackage?: { packagePath: string; sha256: string; shotOffset?: number; assetOffset?: number } }) {
     const root = this.resolveProjectRoot(request.projectRoot);
     return this.coordinator.runExclusive(root, async () => {
@@ -436,12 +449,37 @@ export class ProjectService {
         ? await comparePortableDependencies(root, project, base,
           await readPortableProjectSeal(request.latePackage.packagePath, request.latePackage.sha256),
           request.latePackage.shotOffset, request.latePackage.assetOffset) : undefined;
-      const sourceProgress = await inspectPortableProgress(root, project, base);
+      const managedRead = base.splitManifest ? await createPortableManagedReadCache(root, base) : undefined;
+      const sourceProgress = await inspectPortableProgress(root, project, base, managedRead);
+      const managedDependencies = base.splitManifest ? await inspectPortableManagedPage(root, project, base, request.assetOffset, managedRead) : undefined;
       return { receipt, confirmed: ['local-package-and-receiver-id-match'], operationState: 'unknown',
         originalOperations: (request.operationIds ?? []).map(operationId => ({ operationId, status: operationId === sourceProgress?.operationId ? 'source-progress-only' : 'unknown', next: 'query-original-owner-only' })),
-        ...(sourceProgress && { sourceProgress }),
+        ...(sourceProgress && { sourceProgress }), ...(managedDependencies && { managedDependencies }),
         notStartedByReceipt: ['automatic-operation-replay', 'automatic-payment'], productionState: sourceProgress ? 'source-progress-only' : 'not-transferred',
         resumeAvailable: false, authorization: 'not-established', ...(comparison && { comparison }) };
+    });
+  }
+
+  async restorePortableDependency(request: { projectRoot: string; projectId: string; sha256: string; assetId: string; assetFile: string }) {
+    const assertIdle = () => {
+      // The editor tracker is lexical. Prove there is NO tracked editor,
+      // rather than guessing the active root from a possibly aliased path.
+      if (!this.canRestorePortableDependency?.()) throw Error('Close all receiving editor sessions before restoring a managed file.');
+    };
+    assertIdle();
+    const root = await canonicalPortableProjectRoot(this.resolveProjectRoot(request.projectRoot));
+    return this.coordinator.runExclusive(root, async () => {
+      assertIdle();
+      const { project } = await this.openReadOnly(root);
+      if (project.id !== request.projectId) throw Error('Received project identity changed.');
+      const { base } = await readPortableReceiveReceipt(root, project.id, request.sha256);
+      const guard = async () => {
+        assertIdle();
+        const saved = await this.openReadOnly(root);
+        if (stableReceiptJson(saved.project) !== stableReceiptJson(project)) throw Error('Receiving Project changed.');
+        await readPortableReceiveReceipt(root, project.id, request.sha256);
+      };
+      return restorePortableManagedAsset(root, project, base, request.assetId, request.assetFile, guard, assertIdle);
     });
   }
 

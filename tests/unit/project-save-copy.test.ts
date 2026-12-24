@@ -5,12 +5,14 @@ import { buildProject } from './domain/testProject';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { commitEditorialTransitionChoice, planEditorialTransitionChoice, discardEditorialTransitionReceipt } from '../../src/domain/services/EditorialTransitionChoiceService';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, symlink, unlink, writeFile } from 'node:fs/promises';
 import { planScriptPerformance } from '../../src/domain/scene/scriptPerformancePlanner';
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
 import { capturePortableProductionProgress, createProductionRecoveryStore, productionRoot, type ProductionRecoveryJournal } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { ProductionScriptSchema } from '../../src/shared/structured-script-input';
 import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
+import { AutosaveService } from '../../src/main/services/AutosaveService';
+import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import { sealPortableProject } from '../../src/main/services/portable-project-seal';
 import { tmpdir } from 'node:os';
@@ -598,4 +600,130 @@ it('rechecks three selected asset IDs referencing one retained file within the u
   await service.save(received.projectRoot, originalTarget);
   await writeFile(join(received.projectRoot, relativePath), 'altered');
   expect((await inspect()).sourceProgress?.units.map(row => row.blockedByManagedAssets)).toEqual(assetIds.map(id => [id]));
+});
+
+it('receives the native split manifest without pretending missing dependencies are valid, then restores only exact missing files', async () => {
+  const sourceParent = await realpath(workspace()), receiverParent = await realpath(workspace());
+  const tracker = new AutosaveService({ recoveryService: new RecoveryService() });
+  const projects = new ProjectService({ canRestorePortableDependency: () => tracker.trackedProjectCount() === 0 });
+  const created = await projects.create(join(sourceParent, 'SplitOrigin.pandastage'), { name: 'SplitOrigin' });
+  const large = Buffer.alloc(8 * 1024 * 1024 + 37);
+  for (let i = 0; i < large.length; i++) large[i] = (i + Math.floor(i / 1000)) % 251;
+  const small = Buffer.from('independent-managed-fixture');
+  const assets = [large, small].map((bytes, index) => ({ id: randomUUID(), kind: 'audio' as const, name: 'Selected ' + index,
+    relativePath: 'assets/sub/source-' + index + '.wav', mimeType: 'audio/wav', durationMs: 1000,
+    sha256: createHash('sha256').update(bytes).digest('hex') }));
+  await mkdir(join(created.projectRoot, 'assets', 'sub'), { recursive: true });
+  await writeFile(join(created.projectRoot, assets[0]!.relativePath), large);
+  await writeFile(join(created.projectRoot, assets[1]!.relativePath), small);
+  const source = await projects.save(created.projectRoot, ProjectSchema.parse({ ...created.project, assets }));
+  const operationId = randomUUID();
+  const store = createProductionRecoveryStore(sourceParent);
+  const plan = ProductionScriptSchema.parse({ units: [
+    ...assets.map((asset, index) => ({ id: 'use' + index, script: '镜头：续作', audioByOrdinal: { '1': { audioAssetId: asset.id } } })),
+    { id: 'independent', script: '镜头：独立' },
+  ] });
+  const journal: ProductionRecoveryJournal = { version: 1, operationId, signature: 'local-only', root: await productionRoot(source.projectRoot),
+    projectId: source.project.id, baseRevision: 0, status: 'stopped', plan,
+    units: ['use0', 'use1', 'independent'].map(id => ({ id, state: 'pending' })) };
+  await store.write(journal);
+  const snapshot = { project: source.project, revision: 3, dirty: false, openInstanceId: 1 };
+  const preparation = new ExportPreparationService({ getCurrentProjectSnapshot: () => snapshot });
+  const jobs = createDesktopExportJobs(preparation, {
+    getActiveJobId: () => null, getJob: () => null, cancelJob: () => false, getCompletedOutputPath: () => null,
+  }, async () => { throw Error('A seal must never start export.'); }, () => snapshot, projects);
+  const command = { name: 'project.save-as' as const, session: { sessionId: randomUUID(), projectId: source.project.id, instanceId: 1 },
+    expectedRevision: 3, jobId: randomUUID(), parentDirectory: sourceParent, projectName: 'SplitCopy',
+    sourceOperationId: operationId, sealPackage: true as const, splitManifest: true as const };
+  const capture = () => capturePortableProductionProgress(store, operationId, source.projectRoot, source.project, 3,
+    async () => { throw Error('Unexpected director read'); });
+  try {
+    expect(jobs.request({ ...command, sealPackage: undefined }, source.projectRoot, false, () => true, capture))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(jobs.request(command, source.projectRoot, false, () => true, capture)).toMatchObject({ ok: true, data: { phase: 'copying' } });
+    await jobs.whenCopySettled(command.jobId);
+    expect(jobs.inspect({ name: 'job.status', jobId: command.jobId })).toMatchObject({ ok: true, data: { status: 'completed' } });
+  } finally { preparation.dispose(); }
+  const copyRoot = join(sourceParent, 'SplitCopy.pandastage');
+  const sourcePackage = join(copyRoot, 'portable-project-seal.json');
+  const manifest = await readFile(sourcePackage), sha256 = createHash('sha256').update(manifest).digest('hex');
+  expect(manifest.length).toBeLessThan(8 * 1024 * 1024);
+  expect(JSON.parse(manifest.toString())).toMatchObject({ version: 2, entries: [{ relativePath: 'project.json' }],
+    managed: assets.map((asset, index) => ({ relativePath: asset.relativePath, sha256: asset.sha256, byteCount: [large, small][index]!.length })) });
+  expect(await projects.inspectPortableCopy(sourcePackage, sha256)).toMatchObject({ format: 'split-manifest', assetFiles: 2,
+    embeddedAssetFiles: 0, mediaEvidence: 'sealed-manifest-digest-only' });
+  const localPackage = join(receiverParent, 'incoming.json');
+  await writeFile(localPackage, manifest);
+  const request = { packagePath: localPackage, sha256, parentDirectory: receiverParent, projectName: 'SplitReceiver' };
+  await expect(projects.receivePortableCopy(request)).rejects.toThrow('explicit');
+  expect(existsSync(join(receiverParent, 'SplitReceiver.pandastage'))).toBe(false);
+  const received = await projects.receivePortableCopy({ ...request, allowMissing: true });
+  expect(received).toMatchObject({ format: 'split-manifest', missingManagedFiles: 2, resumeAvailable: false });
+  const inspect = () => new ProjectService().inspectReceivedPortableCopy({ projectRoot: received.projectRoot, projectId: received.projectId, sha256 });
+  expect((await inspect()).managedDependencies?.assets.map(asset => asset.state)).toEqual(['missing', 'missing']);
+  expect((await inspect()).sourceProgress?.units.map(unit => unit.blockedByManagedAssets)).toEqual([[assets[0]!.id], [assets[1]!.id], []]);
+  const incoming = join(receiverParent, 'large.payload');
+  const first = await projects.readPortableAssetChunk({ packagePath: sourcePackage, sha256, assetId: assets[0]!.id });
+  const middleOffset = 4 * 1024 * 1024 + 11;
+  const middle = await projects.readPortableAssetChunk({ packagePath: sourcePackage, sha256, assetId: assets[0]!.id, byteOffset: middleOffset, byteLimit: 1024 });
+  const tail = await projects.readPortableAssetChunk({ packagePath: sourcePackage, sha256, assetId: assets[0]!.id, byteOffset: large.length - 39 });
+  expect(Buffer.from(first.chunkBase64, 'base64').equals(large.subarray(0, first.byteCount))).toBe(true);
+  expect(Buffer.from(middle.chunkBase64, 'base64').equals(large.subarray(middleOffset, middleOffset + 1024))).toBe(true);
+  expect(Buffer.from(tail.chunkBase64, 'base64').equals(large.subarray(large.length - 39))).toBe(true);
+  expect(tail.nextOffset).toBeNull();
+  await expect(projects.readPortableAssetChunk({ packagePath: localPackage, sha256, assetId: assets[0]!.id })).rejects.toThrow();
+  const restore = { projectRoot: received.projectRoot, projectId: received.projectId, sha256, assetId: assets[0]!.id, assetFile: incoming };
+  await writeFile(incoming, 'wrong');
+  await expect(projects.restorePortableDependency(restore)).rejects.toThrow();
+  expect(existsSync(join(received.projectRoot, assets[0]!.relativePath))).toBe(false);
+  await writeFile(incoming, large);
+  // A physical root can be tracked under a different lexical spelling.
+  // Use the real native tracker, not a mocked path lookup.
+  const trackedAlias = process.platform === 'win32' ? received.projectRoot.toUpperCase() : join(receiverParent, 'Alias.pandastage');
+  if (process.platform !== 'win32') await symlink(received.projectRoot, trackedAlias, 'junction');
+  expect((await realpath(trackedAlias)).toLowerCase()).toBe((await realpath(received.projectRoot)).toLowerCase());
+  tracker.track({ projectRoot: trackedAlias, project: (await projects.openReadOnly(received.projectRoot)).project,
+    dirty: false, revision: 0, openInstanceId: 1 });
+  try {
+    expect(tracker.getProjectSnapshot(received.projectRoot)).toBeNull();
+    await expect(projects.restorePortableDependency(restore)).rejects.toThrow('Close all');
+    expect(existsSync(join(received.projectRoot, assets[0]!.relativePath))).toBe(false);
+  } finally { await tracker.stopAll(); }
+  await expect(new ProjectService().restorePortableDependency(restore)).rejects.toThrow('Close all');
+  await expect(projects.restorePortableDependency({ ...restore, projectId: source.project.id })).rejects.toThrow();
+  const beforeTarget = (await projects.openReadOnly(received.projectRoot)).project;
+  expect(await projects.restorePortableDependency(restore)).toMatchObject({ status: 'restored-missing', authorization: 'not-established' });
+  expect((await readFile(join(received.projectRoot, assets[0]!.relativePath))).equals(large)).toBe(true);
+  expect(await projects.restorePortableDependency(restore)).toMatchObject({ status: 'already-verified' });
+  expect((await inspect()).sourceProgress?.units.map(unit => unit.blockedByManagedAssets)).toEqual([[], [assets[1]!.id], []]);
+  const second = join(receiverParent, 'small.payload');
+  const chunk = await projects.readPortableAssetChunk({ packagePath: sourcePackage, sha256, assetId: assets[1]!.id });
+  await writeFile(second, Buffer.from(chunk.chunkBase64, 'base64'));
+  // An independently present different file is not restored over.
+  const targetSmall = join(received.projectRoot, assets[1]!.relativePath);
+  await writeFile(targetSmall, 'independent local work');
+  await expect(projects.restorePortableDependency({ ...restore, assetId: assets[1]!.id, assetFile: second })).rejects.toThrow();
+  expect(await readFile(targetSmall, 'utf8')).toBe('independent local work');
+  await unlink(targetSmall);
+  await projects.restorePortableDependency({ ...restore, assetId: assets[1]!.id, assetFile: second });
+  expect((await inspect()).managedDependencies?.assets.map(asset => asset.state)).toEqual(['verified', 'verified']);
+  expect((await inspect()).sourceProgress?.units.map(unit => unit.blockedByManagedAssets)).toEqual([[], [], []]);
+  expect((await projects.openReadOnly(received.projectRoot)).project).toEqual(beforeTarget);
+  expect((await projects.openReadOnly(source.projectRoot)).project).toEqual(source.project);
+  expect((await readFile(join(source.projectRoot, assets[0]!.relativePath))).equals(large)).toBe(true);
+  expect(await store.read(operationId)).toEqual(journal);
+  // A redirected managed directory never authorizes an outside write.
+  const redirected = await projects.receivePortableCopy({ ...request, projectName: 'Redirected', allowMissing: true });
+  const outside = join(receiverParent, 'outside');
+  await mkdir(outside);
+  await symlink(outside, join(redirected.projectRoot, 'assets', 'sub'), 'junction');
+  await expect(projects.restorePortableDependency({ ...restore, projectRoot: redirected.projectRoot,
+    projectId: redirected.projectId })).rejects.toThrow();
+  expect(existsSync(join(outside, 'source-0.wav'))).toBe(false);
+  // Authenticated strict command surface, no arbitrary destination parameter.
+  const sessionId = randomUUID();
+  expect(DesktopAutomationSocketCommandSchema.safeParse({ name: 'project.handoff', sessionId,
+    action: { kind: 'restore-dependency', ...restore } }).success).toBe(true);
+  expect(DesktopAutomationSocketCommandSchema.safeParse({ name: 'project.handoff', sessionId,
+    action: { kind: 'restore-dependency', ...restore, targetPath: outside } }).success).toBe(false);
 });

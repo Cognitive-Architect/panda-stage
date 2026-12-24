@@ -397,7 +397,7 @@ export function createDesktopExportJobs(
       captureProductionExport = false, canSealPackage?: () => boolean,
       captureProgress?: () => Promise<PortableProductionProgress>): DesktopAutomationResult {
       const existing = jobs.get(command.jobId);
-      if (command.name === 'project.save-as' && command.sourceOperationId && (!command.sealPackage || !captureProgress))
+      if (command.name === 'project.save-as' && ((command.sourceOperationId && (!command.sealPackage || !captureProgress)) || (command.splitManifest && !command.sealPackage)))
         return { ok: false, code: 'INVALID_REQUEST', message: 'Select a stopped source operation only when sealing a saved copy.' };
       if (command.name === 'export.start' || command.name === 'export.mode') {
         if (!existing || existing.projectId !== command.session.projectId ||
@@ -464,7 +464,7 @@ export function createDesktopExportJobs(
             const progress = command.sourceOperationId ? await captureProgress!() : undefined;
             if (progress && (progress.operationId !== command.sourceOperationId || progress.originProjectId !== job.projectId ||
                 progress.sourceRevision !== job.revision)) throw Error('PRODUCTION_CHECKPOINT_CHANGED');
-            const seal = await sealPortableProject(root, project, projectRoot, snapshot.project, job.revision, progress);
+            const seal = await sealPortableProject(root, project, projectRoot, snapshot.project, job.revision, progress, command.splitManifest);
             const file = await publishPortableProjectSeal(root, seal);
             job.package = { sha256: seal.sha256, totalBytes: seal.bytes.length, file };
           } : undefined).then((copy) => {
