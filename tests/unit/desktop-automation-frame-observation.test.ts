@@ -647,6 +647,45 @@ describe('formal desktop frame observation', () => {
     expect(render).not.toHaveBeenCalled();
   });
 
+  it('joins a screening terminal write only while settling and retains the original proof after an unsuccessful write', async () => {
+    await fixture(async ({ observation, request, root, result }) => {
+      const setId = randomUUID(), receiptId = randomUUID();
+      const action = { kind: 'observe' as const, setId, jobId, shotId: request.shotId,
+        expectedRevision: request.expectedRevision, candidateIds: [setId], candidateVersions: [{ id: setId, version: 1 }],
+        samples: { kind: 'frames' as const, frameIndexes: [0] },
+        output: { width: 2, height: 2 }, screening: { receiptId, imageLimit: 1, timeLimitMs: 60_000 } };
+      const scope = { root, session: request.session, setId, shotId: request.shotId,
+        revision: request.expectedRevision, receiptId, frameIndexes: [0], continuous: false,
+        candidateVersions: action.candidateVersions, pin: [] };
+      let begin!: () => void, finish!: (value: boolean) => void;
+      const started = new Promise<void>(resolve => { begin = resolve; });
+      const pending = new Promise<boolean>(resolve => { finish = resolve; });
+      expect(observation.requestRehearsal(action, request.session, root, [{ id: setId, version: 1, label: '原版', changes: [] }],
+        undefined, async read => { expect(await read(scope)).toMatchObject({ status: 'completed' }); begin(); return pending; }).ok).toBe(true);
+      try {
+        await started;
+        expect(data(observation.inspect({ name: 'job.status', jobId }))).toMatchObject({ status: 'running', screeningSettlement: 'settling' });
+        expect(await observation.waitForScreeningSettlement(1)).toBe(false);
+        let joined = false;
+        const close = observation.waitForScreeningSettlement().then(value => { joined = value; });
+        await Promise.resolve();
+        expect(joined).toBe(false);
+        finish(false);
+        await close;
+        expect(joined).toBe(false);
+        expect(await result()).toMatchObject({ status: 'completed', screeningSettlement: 'outcome-unknown' });
+        expect(await observation.waitForScreeningSettlement()).toBe(false);
+        expect(await observation.screeningEvidence(jobId, scope)).toMatchObject({ status: 'completed',
+          candidates: [{ id: setId, frames: [{ timeMs: 0, sha256: expect.stringMatching(/^[a-f0-9]{64}$/) }] }] });
+        expect(await observation.reconcileScreeningEvidence(jobId, async read => !!await read({ ...scope, receiptId: randomUUID() }))).toBe(false);
+        expect(await observation.waitForScreeningSettlement()).toBe(false);
+        expect(await observation.reconcileScreeningEvidence(jobId, async read => !!await read(scope))).toBe(true);
+        expect(await observation.waitForScreeningSettlement()).toBe(true);
+        expect(data(observation.inspect({ name: 'job.status', jobId }))).toMatchObject({ screeningSettlement: 'durable' });
+      } finally { finish(false); }
+    });
+  });
+
   it('rejects a common reach window when its intentionally omitted endpoint is beyond a shortened candidate', async () => {
     await fixture(async ({ observation, request, root, result, readProject, loads }) => {
       const project = readProject();

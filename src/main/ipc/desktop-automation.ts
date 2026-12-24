@@ -55,7 +55,7 @@ import { z } from 'zod';
 import { ProductionSavedSlotSchema, ProductionScriptSchema, type ProductionSavedSlot, type ProductionScriptUnit } from '../../shared/structured-script-input';
 import { ProjectResourceImportChooseResponseSchema, type ProjectResourceImportChooseResponse } from '../../shared/project-resource-import-api';
 import { AssetImportResponseSchema, type AssetImportResponse } from '../../shared/asset-import-api';
-import { screeningObservationPreflight, type createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
+import { screeningObservationPreflight, type createDesktopFrameObservationJobs, type ReadScreeningEvidence } from './desktop-automation-frame-observation';
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
@@ -372,8 +372,8 @@ export async function startDesktopAutomation(options: {
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'hasSilhouetteScope'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'hasSilhouetteScope'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>>;
   exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'>>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
@@ -480,6 +480,19 @@ export async function startDesktopAutomation(options: {
       jobs: journal.jobs.map(({ jobId, shotId, candidateVersions, pictures, evidence, rejectedBeforeAdmission }) => ({
         jobId, shotId, candidateVersions, pictures: rejectedBeforeAdmission ? 0 : pictures, status: rejectedBeforeAdmission ? 'not-admitted' : evidence?.candidates.some(lane => lane.frames.length || lane.sound) ? 'historical-verified-bytes' : evidence ? 'settled-no-verified-artifacts' : 'outcome-unknown', evidence,
       })), retainedArtifacts: 'not-revalidated', listening: 'not-claimed' };
+  }
+  async function settleNativeScreening(setId: string, session: GridProof['session'], root: string, proof: GridProof,
+    job: ScreeningObservationJournal['jobs'][number], read: ReadScreeningEvidence) {
+    const current = () => gridProofs.get(setId) === proof && currentScreeningMedia(proof, root, session, job.revision);
+    if (job.sessionId !== session.sessionId || job.instanceId !== session.instanceId || !await current()) return;
+    const raw = await read({ root, session, setId, shotId: job.shotId, revision: job.revision,
+      receiptId: job.receiptId, frameIndexes: job.frameIndexes, continuous: job.continuous,
+      candidateVersions: job.candidateVersions, pin: proof.media.rows });
+    const evidence = ScreeningObservationEvidenceSchema.safeParse(raw);
+    if (!evidence.success || evidence.data.candidates.reduce((n, lane) => n + lane.frames.length, 0) > job.pictures ||
+        !await current() || gridProofs.get(setId) !== proof) return;
+    return rehearsalDrafts.settleScreeningObservation(session.projectId, root, setId, job,
+      { baseline: proof.baseline, mediaDigest: gridMediaDigest(proof.media) }, evidence.data);
   }
   type StyleProof = { session: ProductionReceipt['session']; root: string; revision: number;
     receipt: DirectorStyleReactionReceipt; media: GridMediaPin };
@@ -3334,26 +3347,27 @@ export async function startDesktopAutomation(options: {
               if (!journal || !job) { reply(failure('NOT_FOUND', '没有该初选观察预约。')); return; }
               if (!job.evidence && !job.rejectedBeforeAdmission) {
                 const proof = gridProofs.get(receipt.setId);
-                if (proof && journal.mediaDigest === gridMediaDigest(proof.media) &&
-                    job.sessionId === command.session.sessionId && job.instanceId === command.session.instanceId &&
-                    job.revision === action.expectedRevision && await currentScreeningMedia(proof, scope.root, command.session, action.expectedRevision)) {
-                  const raw = await options.frameObservation?.screeningEvidence?.(job.jobId, {
-                    root: scope.root, session: command.session, setId: receipt.setId, shotId: job.shotId,
-                    revision: job.revision, receiptId: job.receiptId, frameIndexes: job.frameIndexes, continuous: job.continuous,
-                    candidateVersions: job.candidateVersions, pin: proof.media.rows,
-                  });
-                  const evidence = ScreeningObservationEvidenceSchema.safeParse(raw);
-                  if (evidence.success && evidence.data.candidates.reduce((n, lane) => n + lane.frames.length, 0) <= job.pictures &&
-                      gridProofs.get(receipt.setId) === proof && await currentScreeningMedia(proof, scope.root, command.session, action.expectedRevision)) {
-                    const updated = await rehearsalDrafts.updateScreeningObservations(projectId, scope.root, receipt, prior => {
-                      if (!prior || !isDeepStrictEqual(prior, journal)) return;
-                      return { ...prior, jobs: prior.jobs.map(row => row.jobId === job.jobId ? { ...row, evidence: evidence.data } : row) };
+                if (proof && journal.baseline === proof.baseline && journal.mediaDigest === gridMediaDigest(proof.media) &&
+                    job.revision === action.expectedRevision) {
+                  const native = options.frameObservation;
+                  const settle = (read: ReadScreeningEvidence) =>
+                    settleNativeScreening(receipt.setId, command.session, scope.root, proof, job, read);
+                  let updated: ScreeningObservationJournal | undefined;
+                  if (native?.reconcileScreeningEvidence) {
+                    await native.reconcileScreeningEvidence(job.jobId, async read => {
+                      updated = await settle(read);
+                      return !!updated;
                     });
-                    if (updated) { reply({ ok: true, data: screeningBudgetView(updated) }); return; }
+                  } else {
+                    updated = await settle(async input => native?.screeningEvidence?.(job.jobId, input));
                   }
+                  if (updated) { reply({ ok: true, data: screeningBudgetView(updated) }); return; }
                 }
               }
-              reply({ ok: true, data: screeningBudgetView(journal) });
+              // The native terminal callback may have settled while this
+              // read-only query was in flight. Return the current durable fact.
+              const current = await rehearsalDrafts.readScreeningObservations(projectId, scope.root, receipt.setId);
+              reply({ ok: true, data: screeningBudgetView(current ?? journal) });
             })().catch(() => reply(failure('COMMAND_FAILED', '无法核对初选观察原任务。')));
           });
           return;
@@ -4241,6 +4255,7 @@ export async function startDesktopAutomation(options: {
               return failure('UNAVAILABLE', 'The replacement requester disconnected before admission.');
             }
             let settleRejected: (() => Promise<unknown>) | undefined;
+            let settleScreening: ((read: ReadScreeningEvidence) => Promise<boolean>) | undefined;
             const journal = await rehearsalDrafts.readScreeningObservations(command.session.projectId, scope.root, action.setId);
             if (journal && !action.screening) return failure('INVALID_REQUEST', '本组已启用累计观察预算；请使用原初选回执。');
             if (action.screening) {
@@ -4292,6 +4307,10 @@ export async function startDesktopAutomation(options: {
               });
               if (!reserved) return notAdmitted('UNAVAILABLE', '初选观察预算已停止或原任务结果未知；不得重复取图。');
               const claimed = reserved.jobs.at(-1)!;
+              // The terminal fact belongs to the native owner, not this socket
+              // or a later explicit status query. Only the exact durable claim
+              // captured at admission can be settled.
+              settleScreening = async read => !!await settleNativeScreening(action.setId, command.session, scope.root, proof, claimed, read);
               settleRejected = () => rehearsalDrafts.updateScreeningObservations(command.session.projectId, scope.root, receipt, prior => {
                 if (!prior || !isDeepStrictEqual(prior.jobs.find(job => job.jobId === action.jobId), claimed)) return;
                 return { ...prior, jobs: prior.jobs.map(job => job.jobId === action.jobId ? { ...job, rejectedBeforeAdmission: true } : job) };
@@ -4311,7 +4330,7 @@ export async function startDesktopAutomation(options: {
               return failure('UNAVAILABLE', 'The observation requester disconnected before admission.');
             if (action.screening && options.frameObservation?.has(action.jobId))
               return failure('REVISION_CONFLICT', '观察编号已存在；请核对原任务，不重新预约。');
-            const admitted = requestRehearsal(action, command.session, scope.root, parsed.data.variants);
+            const admitted = requestRehearsal(action, command.session, scope.root, parsed.data.variants, undefined, settleScreening);
             // Only a synchronous known rejection with no native job admits
             // a zero-cost receipt. Throws/late replies keep the claim unknown.
             if (!admitted.ok && settleRejected && !options.frameObservation?.has(action.jobId)) {

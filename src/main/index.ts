@@ -270,6 +270,7 @@ async function createApplicationWindows(): Promise<void> {
     });
   }
   if (unsavedCloseController) {
+    const screeningCloseTimeout = '初选观察回执尚未持久结算，请保留原任务并稍后核对；强制退出可能保留未知结果。';
     const guard = new UnsavedCloseGuard({
       controller: unsavedCloseController,
       confirmPendingWork: () =>
@@ -279,6 +280,10 @@ async function createApplicationWindows(): Promise<void> {
           showMessageBox: (target, options) =>
             dialog.showMessageBox(target, options),
         }),
+      finishPendingWork: async () => {
+        if (await frameObservationJobs?.waitForScreeningSettlement() === false)
+          throw new Error(screeningCloseTimeout);
+      },
       synchronizeRenderer: (recheckOf, saved) =>
         rendererCloseSynchronizer?.synchronize(recheckOf, saved) ??
         Promise.resolve({
@@ -289,14 +294,15 @@ async function createApplicationWindows(): Promise<void> {
         console.error('Native close autosave synchronization failed.', error);
         try {
           return await promptRendererSyncFailureAction(async (options) => {
+            const displayed = error === screeningCloseTimeout ? { ...options, message: '初选观察预算正在结算。', detail: screeningCloseTimeout } : options;
             if (!window.isDestroyed() && window.isVisible()) {
               try {
-                return await dialog.showMessageBox(window, options);
+                return await dialog.showMessageBox(window, displayed);
               } catch {
                 // Fall back to an unparented dialog if the window closes concurrently.
               }
             }
-            return dialog.showMessageBox(options);
+            return dialog.showMessageBox(displayed);
           });
         } catch (dialogError) {
           console.error(

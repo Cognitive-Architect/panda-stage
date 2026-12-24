@@ -13,7 +13,7 @@ import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import type { Asset, VideoAsset } from '../../domain/models/asset';
-import { ScreeningObservationJournalSchema, type ScreeningObservationJournal, RetainedBatchScreeningSchema, type RetainedBatchScreening, MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { ScreeningObservationJournalSchema, type ScreeningObservationJournal, type ScreeningObservationEvidence, RetainedBatchScreeningSchema, type RetainedBatchScreening, MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 
 import { RetainedRehearsalSequenceSchema, type RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
@@ -184,6 +184,31 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
     return missing;
   }
 
+  async function writeScreeningObservations(projectId: string, root: string, setId: string,
+    update: (prior: ScreeningObservationJournal | undefined) => ScreeningObservationJournal | undefined | Promise<ScreeningObservationJournal | undefined>): Promise<ScreeningObservationJournal | undefined> {
+    const named = await filename(projectId, root, setId);
+    const file = path.join(path.dirname(named), 'screening-observation-' + path.basename(named));
+    return writes.runExclusive(path.dirname(file), async () => {
+      const prior = await store.readScreeningObservations(projectId, root, setId);
+      const value = await update(prior);
+      if (!value) return;
+      if (!prior) {
+        const names = await readdir(path.dirname(file));
+        if (names.filter(name => name.startsWith('screening-observation-') && name.endsWith('.json')).length >= MAX_RETAINED_SEQUENCES)
+          throw Error('Screening observation storage full.');
+      }
+      const payload = JSON.stringify(ScreeningObservationJournalSchema.parse(value));
+      if (Buffer.byteLength(payload) > MAX_SEQUENCE_BYTES) throw Error('Screening observation size exceeded.');
+      const temp = file + '.' + randomUUID() + '.tmp';
+      const handle = await open(temp, 'wx', 0o600);
+      try {
+        try { await handle.writeFile(payload); await handle.sync(); } finally { await handle.close(); }
+        await rename(temp, file);
+        return value;
+      } finally { await unlink(temp).catch(() => undefined); }
+    });
+  }
+
   const store = {
     async readScreeningObservations(projectId: string, root: string, setId: string) {
       const named = await filename(projectId, root, setId);
@@ -211,27 +236,23 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
     },
     async updateScreeningObservations(projectId: string, root: string, receipt: RetainedBatchScreening,
       update: (prior: ScreeningObservationJournal | undefined) => ScreeningObservationJournal | undefined) {
-      const named = await filename(projectId, root, receipt.setId);
-      const file = path.join(path.dirname(named), 'screening-observation-' + path.basename(named));
-      return writes.runExclusive(path.dirname(file), async () => {
+      return writeScreeningObservations(projectId, root, receipt.setId, async prior => {
         if (!await store.isLatestScreening(projectId, root, receipt)) return;
-        const prior = await store.readScreeningObservations(projectId, root, receipt.setId);
-        const value = update(prior);
-        if (!value) return;
-        if (!prior) {
-          const names = await readdir(path.dirname(file));
-          if (names.filter(name => name.startsWith('screening-observation-') && name.endsWith('.json')).length >= MAX_RETAINED_SEQUENCES)
-            throw Error('Screening observation storage full.');
-        }
-        const payload = JSON.stringify(ScreeningObservationJournalSchema.parse(value));
-        if (Buffer.byteLength(payload) > MAX_SEQUENCE_BYTES) throw Error('Screening observation size exceeded.');
-        const temp = file + '.' + randomUUID() + '.tmp';
-        const handle = await open(temp, 'wx', 0o600);
-        try {
-          try { await handle.writeFile(payload); await handle.sync(); } finally { await handle.close(); }
-          await rename(temp, file);
-          return value;
-        } finally { await unlink(temp).catch(() => undefined); }
+        return update(prior);
+      });
+    },
+    async settleScreeningObservation(projectId: string, root: string, setId: string,
+      claim: ScreeningObservationJournal['jobs'][number],
+      scope: Pick<ScreeningObservationJournal, 'baseline' | 'mediaDigest'>,
+      evidence: ScreeningObservationEvidence) {
+      // Unlike admission, settlement does not need the latest ranking receipt:
+      // a newer ranking of the same group cannot orphan a paid native capture.
+      // Only the exact reserved job and original media epoch can be settled.
+      return writeScreeningObservations(projectId, root, setId, prior => {
+        if (!prior || prior.baseline !== scope.baseline || prior.mediaDigest !== scope.mediaDigest ||
+            claim.evidence || claim.rejectedBeforeAdmission ||
+            !isDeepStrictEqual(prior.jobs.filter(row => row.jobId === claim.jobId), [claim])) return;
+        return { ...prior, jobs: prior.jobs.map(row => row.jobId === claim.jobId ? { ...row, evidence } : row) };
       });
     },
     async listScreenings(projectId: string, root: string, shotId: string) {

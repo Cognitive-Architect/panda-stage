@@ -37,6 +37,7 @@ const ObservationReceipt = z.object({
   jobId: z.uuid().optional(),
   revision: z.int().nonnegative(),
   status: z.enum(['running', 'completed', 'partial', 'failed', 'cancelled']),
+  screeningSettlement: z.enum(['settling', 'durable', 'outcome-unknown']).optional(),
   playbackAvailable: z.boolean(),
   prefixPlaybackFrames: z.array(z.int().nonnegative()).optional(),
   prefixAudioUnavailable: z.literal(true).optional(),
@@ -862,7 +863,16 @@ export function RehearsalObservationControls({
         action.shotId !== shotId || !action.candidateVersions?.every(row => candidates.some(candidate =>
           candidate.id === row.id && candidate.version === row.version))}
       onClick={() => void perform({ ...action, jobId: crypto.randomUUID() })}>{label}</Button>)}
-    {running && <p role="status">原任务正在等待或取得画格。</p>}
+    {entries.length > 1 && <label>原观察任务<select value={jobId} disabled={busy} onChange={event => setJobId(event.target.value)}>
+      {entries.map(({ action, receipt: recorded }, i) => <option key={action.jobId} value={action.jobId}>
+        第 {i + 1} 组 · {recorded.screeningSettlement === 'durable' ? '已结算' : recorded.status === 'running' ? '待结算' : '结果待核验'}
+      </option>)}
+    </select></label>}
+    {running && <p role="status">{receipt?.screeningSettlement === 'settling' ? '画格取得结束，原观察预算正在持久结算。' : '原任务正在等待或取得画格。'}</p>}
+    {receipt && !running && acceptedAction && receipt.screeningSettlement === 'durable' &&
+      <p role="status">原观察预算已持久结算；可核对原任务。</p>}
+    {receipt && !running && acceptedAction && receipt.screeningSettlement !== 'durable' &&
+      <p role="alert">取帧状态与预算结算不同：原观察预算结果待核验。请使用“核对原观察任务”，不要重新提交。原任务编号：{acceptedAction.jobId}</p>}
     {receipt && !running && acceptedAction && !acceptedAction.continuous && receipt.candidates.length === acceptedAction.candidateVersions?.length &&
       acceptedAction.candidateVersions?.every(version => receipt.candidates.some(row => row.id === version.id && row.version === version.version)) &&
       <p role="status">原任务已核对可读画格 {receipt.candidates.reduce((n, row) => n + (row.retainedFrameCount ?? 0), 0)} 张；未人工查看。</p>}

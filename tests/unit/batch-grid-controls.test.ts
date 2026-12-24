@@ -216,7 +216,7 @@ it('requires an explicit saved initial screening and one budgeted native observa
   const status = vi.fn(async (request: { jobId: string; operation: string }) => {
     expect(request.operation).toBe('status');
     expect(request.jobId).toBe(submitted?.jobId);
-    return { ok: true, data: { jobId: request.jobId, status: 'completed', revision: snapshot.revision, playbackAvailable: false,
+    return { ok: true, data: { jobId: request.jobId, status: 'completed', screeningSettlement: 'outcome-unknown', revision: snapshot.revision, playbackAvailable: false,
       candidates: submitted!.candidateVersions!.map(row => ({ ...row, label: '候选', completedFrames: 1,
         totalFrames: 1, retainedFrameCount: 1, missing: [] })) } };
   });
@@ -258,6 +258,9 @@ it('requires an explicit saved initial screening and one budgeted native observa
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
     expect(status).toHaveBeenCalledTimes(1);
     expect(host.textContent).toContain('原任务已核对可读画格');
+    expect(host.textContent).toContain('原观察预算结果待核验');
+    expect(host.textContent).toContain(submitted!.jobId);
+    expect(button('取初选关键画格')).toBeUndefined();
     await click('核对原观察任务');
     expect(calls.filter(call => call === 'batch-screening-observation')).toHaveLength(2);
     expect(host.textContent).toContain('累计画格已到上限');

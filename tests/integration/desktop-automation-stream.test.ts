@@ -2916,11 +2916,13 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
       newMeasurements: 12, reusedMeasurements: 0, remainingIds: ids.slice(12),
     } } } });
     const jobId = randomUUID();
+    const firstPictures = testAudio ? 4 : 2;
+    const nextPictures = testAudio ? 2 : 1;
     const observe = { kind: 'observe', setId, shotId: IDS.shot, jobId, expectedRevision: active.revision,
       candidateIds: ids.slice(0, 2), candidateVersions: ids.slice(0, 2).map(id => ({ id, version: 1 })),
       ...(testAudio ? { continuous: { startFrame: 0, endFrame: 1 } } : { samples: { kind: 'frames', frameIndexes: [12] } }),
       output: { width: 2, height: 2 },
-      screening: { receiptId, imageLimit: testAudio ? 4 : 2, timeLimitMs: 60_000 } };
+      screening: { receiptId, imageLimit: firstPictures + nextPictures, timeLimitMs: 60_000 } };
     // Invalid frames, duplicate samples and aggregate pixel overflow are
     // preflight errors, not durable unknown jobs or paid budget consumption.
     for (const invalid of [
@@ -2946,39 +2948,25 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
       ] } });
     expect(await active.gui(observe)).toMatchObject({ ok: true });
     await active.observation.whenSettled(jobId);
+    // Ordinary capture status is terminal only after the budget proof is
+    // settled; it does not invoke the journal reconciliation command.
+    const status = await active.wire.observationControl({ operation: 'status', jobId, session: active.session, expectedRevision: active.revision });
+    expect(status).toMatchObject({ ok: true, data: { jobId, status: 'completed', screeningSettlement: 'durable',
+      candidates: ids.slice(0, 2).map(id => ({ id, version: 1, ...(testAudio ? { completedFrames: 2 } : { retainedFrameCount: 1 }) })) } });
     if (!testAudio) {
-      const status = await active.wire.observationControl({ operation: 'status', jobId, session: active.session, expectedRevision: active.revision });
-      expect(status).toMatchObject({ ok: true, data: { jobId, status: 'completed', candidates: ids.slice(0, 2).map(id =>
-        ({ id, version: 1, retainedFrameCount: 1 })) } });
       expect(JSON.stringify(status)).not.toContain('frame_000000.png');
       const foreign = await active.wire.observationControl({ operation: 'status', jobId,
         session: { ...active.session, instanceId: active.session.instanceId + 1 }, expectedRevision: active.revision });
       expect(foreign).toMatchObject({ ok: false });
     }
-    const evidence = await active.gui({ kind: 'batch-screening-observation', receiptId, jobId, expectedRevision: active.revision });
-    expect(evidence, JSON.stringify([evidence, active.observation.inspect({ name: 'job.status', jobId })])).toMatchObject({
-      ok: true, data: { reservedPictures: testAudio ? 4 : 2, acquiredPictures: testAudio ? 4 : 2, stopReason: 'image-budget', jobs: [
-        { jobId: rejectedId, status: 'not-admitted', pictures: 0 },
-        { evidence: { candidates: ids.slice(0, 2).map(id => ({ id, version: 1,
-          frames: Array.from({ length: testAudio ? 2 : 1 }, () => ({ sha256: createHash('sha256').update(raster).digest('hex') })),
-          ...(testAudio && { sound: { status: 'retained-not-listened', sha256: expect.stringMatching(/^[a-f0-9]{64}$/) } }),
-        })) } },
-      ] },
-    });
     const renderedBeforeRestart = rendered;
     expect(renderedBeforeRestart).toBeGreaterThan(0);
-    // Reusing an already admitted native observation ID is also rejected,
-    // independently of cumulative budget or an export owner's collision.
+    // Reusing a native ID is rejected without invoking the old task.
     expect(active.observation.has(jobId)).toBe(true);
     expect(await active.gui(observe)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(rendered).toBe(renderedBeforeRestart);
-    expect(await active.gui({ kind: 'batch-screening-observation', receiptId, jobId, expectedRevision: active.revision }))
-      .toMatchObject({ ok: true, data: { acquiredPictures: testAudio ? 4 : 2, jobs: [
-        { jobId: rejectedId, status: 'not-admitted' }, { jobId, status: 'historical-verified-bytes' },
-      ] } });
-    const overBudget = randomUUID();
-    expect(await active.gui({ ...observe, jobId: overBudget })).toMatchObject({ ok: false, code: 'UNAVAILABLE',
-      screeningAdmission: { jobId: overBudget, status: 'not-admitted' } });
+    // Ordinary closure must not require the author to query the first completed
+    // job specifically. Its real native owner must settle before terminal.
     active.wire.stop();
     editorProjectStore.clear();
     active = await reopen();
@@ -3023,9 +3011,36 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
     const resumed = await active.gui(recall);
     expect(resumed, JSON.stringify(resumed)).toMatchObject({ ok: true, data: {
       resumeStatus: 'verified-restored-continuation-candidate', newMeasurements: 0, remainingIds: ids.slice(12), dispatchAuthorized: false,
-      observationBudget: { reservedPictures: testAudio ? 4 : 2, acquiredPictures: testAudio ? 4 : 2, retainedArtifacts: 'not-revalidated', stopReason: 'image-budget' },
+      observationBudget: { reservedPictures: firstPictures, acquiredPictures: firstPictures, retainedArtifacts: 'not-revalidated', stopReason: 'ready' },
     } });
     expect(rendered).toBe(renderedBeforeRestart);
+    expect(active.observation.has(jobId)).toBe(false);
+    const evidence = await active.gui({ kind: 'batch-screening-observation', receiptId, jobId, expectedRevision: active.revision });
+    expect(evidence, JSON.stringify(evidence)).toMatchObject({
+      ok: true, data: { reservedPictures: firstPictures, acquiredPictures: firstPictures, stopReason: 'ready', jobs: [
+        { jobId: rejectedId, status: 'not-admitted', pictures: 0 },
+        { jobId, status: 'historical-verified-bytes', evidence: { candidates: ids.slice(0, 2).map(id => ({ id, version: 1,
+          frames: Array.from({ length: testAudio ? 2 : 1 }, () => ({ sha256: createHash('sha256').update(raster).digest('hex') })),
+          ...(testAudio && { sound: { status: 'retained-not-listened', sha256: expect.stringMatching(/^[a-f0-9]{64}$/) } }),
+        })) } },
+      ] },
+    });
+    expect(rendered).toBe(renderedBeforeRestart);
+    // Only a genuinely unobserved lane may spend the remaining budget.
+    const nextId = randomUUID();
+    const nextObservation = { ...observe, jobId: nextId, expectedRevision: active.revision,
+      candidateIds: [ids[2]], candidateVersions: [{ id: ids[2], version: 1 }] };
+    expect(await active.gui(nextObservation)).toMatchObject({ ok: true });
+    await active.observation.whenSettled(nextId);
+    expect(rendered - renderedBeforeRestart).toBe(nextPictures);
+    expect(await active.gui({ kind: 'batch-screening-observation', receiptId, jobId: nextId, expectedRevision: active.revision }))
+      .toMatchObject({ ok: true, data: { reservedPictures: firstPictures + nextPictures, acquiredPictures: firstPictures + nextPictures,
+        stopReason: 'image-budget', jobs: [{ jobId: rejectedId, status: 'not-admitted' }, { jobId, status: 'historical-verified-bytes' },
+          { jobId: nextId, status: 'historical-verified-bytes' }] } });
+    const overBudget = randomUUID();
+    expect(await active.gui({ ...observe, jobId: overBudget, expectedRevision: active.revision,
+      candidateIds: [ids[3]], candidateVersions: [{ id: ids[3], version: 1 }] })).toMatchObject({ ok: false, code: 'UNAVAILABLE',
+      screeningAdmission: { jobId: overBudget, status: 'not-admitted' } });
     if (!resumed.ok) throw Error(resumed.message);
     expect(resumed.data.receipt).not.toHaveProperty('checkpoint');
     expect(resumed.data.receipt).not.toHaveProperty('checkpointSession');

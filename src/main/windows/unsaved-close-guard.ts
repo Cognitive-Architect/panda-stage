@@ -16,6 +16,7 @@ export interface UnsavedCloseGuardDependencies {
   forceQuitApplication?: () => void;
   synchronizeRenderer: (recheckOf?: string, saved?: NativeCloseSyncRequest['saved']) => Promise<RendererCloseSyncResult>;
   confirmPendingWork?: (intent: CloseIntent) => Promise<boolean>;
+  finishPendingWork?: (intent: CloseIntent) => Promise<void>;
   reportRendererSyncFailure?: (
     error: string,
     intent: CloseIntent,
@@ -121,7 +122,10 @@ export class UnsavedCloseGuard {
         if (!latest.ok) throw new Error(latest.error);
         lastRequestId = latest.requestId;
       });
-      if (outcome === 'allow-close') this.approveClose(intent);
+      if (outcome === 'allow-close') {
+        await this.dependencies.finishPendingWork?.(intent);
+        this.approveClose(intent);
+      }
     } catch (error) {
       await this.handleRendererSyncFailure(error instanceof Error ? error.message : String(error), intent);
     }
