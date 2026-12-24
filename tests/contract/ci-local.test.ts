@@ -75,7 +75,7 @@ if (process.env.FAIL_TEST_CHECK === '1') process.exitCode=1;
 }
 
 describe('Flash CI local calculation cache and verifier batch (FC14–FC17)', () => {
-  it('reruns actual checks on cold/warm, isolates caches and recovers corruption', () => {
+  it('reruns actual checks on cold/warm and isolates caches', () => {
     const f = fixture();
     try {
       const cold = f.run(['types']);
@@ -85,36 +85,82 @@ describe('Flash CI local calculation cache and verifier batch (FC14–FC17)', ()
       const cacheFile = (args: string[]) => args[args.indexOf('--tsBuildInfoFile')+1]!;
       const renderer = cacheFile(cold[0]!);
       expect(renderer).not.toEqual(cacheFile(cold[1]!));
-      writeFileSync(renderer, 'not json');
-      expect(f.run(['types'])).toEqual(cold);
-      expect(JSON.parse(readFileSync(renderer,'utf8'))).toEqual({fixture:true});
-      writeFileSync(renderer, '{"version":"5.9.3","fileNames":["./index.ts"],"fileInfos":null}');
+    } finally { f.close(); }
+  });
+
+  it.each(['not json', '{"version":"5.9.3","fileNames":["./index.ts"],"fileInfos":null}'])('recovers corrupted calculation cache (%s)', content => {
+    const f = fixture();
+    try {
+      const cold = f.run(['types']);
+      const args = cold[0]!;
+      const renderer = args[args.indexOf('--tsBuildInfoFile')+1]!;
+      writeFileSync(renderer, content);
       expect(f.run(['types'])).toEqual(cold);
       expect(JSON.parse(readFileSync(renderer,'utf8'))).toEqual({fixture:true});
     } finally { f.close(); }
   });
 
-  it('invalidates changed calculation inputs and propagates a failing check without replay', () => {
+  it('invalidates changed calculation inputs', () => {
     const f = fixture();
     try {
       const cacheFile = (args: string[]) => args[args.indexOf('--tsBuildInfoFile')+1]!;
       const renderer = cacheFile(f.run(['types'])[0]!);
       f.write('pnpm-lock.yaml','fixture lock v2');
       expect(cacheFile(f.run(['types'])[0]!)).not.toBe(renderer);
+    } finally { f.close(); }
+  });
+
+  it('runs calculation checks with caching disabled', () => {
+    const f = fixture();
+    try {
+      f.write('pnpm-lock.yaml','fixture lock v2');
+      expect(f.run(['types']).flat()).toContain('--incremental');
       expect(f.run(['types'],{CI_NO_CACHE:'1'}).flat()).not.toContain('--incremental');
+    } finally { f.close(); }
+  });
+
+  it('propagates a failing check without replay', () => {
+    const f = fixture();
+    try {
+      f.write('pnpm-lock.yaml','fixture lock v2');
+      expect(f.run(['types']).flat()).toContain('--incremental');
       f.run(['types'],{FAIL_TEST_CHECK:'1'}, 1);
       expect(f.commands()).toHaveLength(1); // do not retry through a business diagnostic
     } finally { f.close(); }
   });
 
-  it('shares one clean build only within a batch and rebuilds changed outputs', () => {
+  it('shares one clean build within a batch', () => {
     const f = fixture();
     try {
       const names = ['verify','verify:a','verify:b'];
       expect(f.run(names)).toEqual([['build'],['exec','electron','scripts/verify-a.cjs'],['exec','electron','scripts/verify-b.cjs']]);
+    } finally { f.close(); }
+  });
+
+  it('builds again in a new default verifier batch even with unchanged existing outputs', () => {
+    const f = fixture();
+    try {
+      const names = ['verify','verify:a'];
+      const commands = [['build'],['exec','electron','scripts/verify-a.cjs']];
+      expect(f.run(names)).toEqual(commands);
+      expect(f.run(names)).toEqual(commands);
+    } finally { f.close(); }
+  });
+
+  it('rebuilds changed outputs before the next verifier', () => {
+    const f = fixture();
+    try {
+      const names = ['verify','verify:a','verify:b'];
       expect(f.run(names,{MUTATE_TEST_OUTPUT:'1'}, 2)).toEqual([['build'],['exec','electron','scripts/verify-a.cjs'],['build'],['exec','electron','scripts/verify-b.cjs']]);
       expect(f.output()).toContain('"check":"verify:a","status":"unverified-input"');
       expect(f.output()).toContain('"check":"verify:b","status":"passed-local"');
+    } finally { f.close(); }
+  });
+
+  it('runs each standalone verifier when cache is disabled', () => {
+    const f = fixture();
+    try {
+      const names = ['verify','verify:a','verify:b'];
       expect(f.run(names,{CI_NO_CACHE:'1'})).toEqual([['run','verify:a'],['run','verify:b']]);
       expect(f.output()).toContain('"check":"verify:a","status":"unverified-input"');
     } finally { f.close(); }
@@ -130,13 +176,19 @@ describe('Flash CI local calculation cache and verifier batch (FC14–FC17)', ()
     } finally { f.close(); }
   });
 
-  it('keeps standalone execution for ignored public or dirty project inputs', () => {
+  it('keeps standalone execution for ignored public inputs', () => {
     const f = fixture();
     try {
       const names = ['verify','verify:a','verify:b'];
       f.write('public/ignored.png','untracked build input');
       expect(f.run(names)).toEqual([['run','verify:a'],['run','verify:b']]);
-      rmSync(join(f.dir,'public/ignored.png'));
+    } finally { f.close(); }
+  });
+
+  it('keeps standalone execution for dirty project inputs', () => {
+    const f = fixture();
+    try {
+      const names = ['verify','verify:a','verify:b'];
       f.write('pnpm-lock.yaml','changed candidate');
       expect(f.run(names)).toEqual([['run','verify:a'],['run','verify:b']]);
       expect(f.output()).toContain('"status":"unverified-input"');
@@ -161,9 +213,28 @@ describe('Flash CI local calculation cache and verifier batch (FC14–FC17)', ()
       expect(f.run(names, sameSession)).toEqual(commands);
       expect(f.run(names, sameSession)).toEqual(commands);
       expect(f.output()).toContain('"status":"inputs-and-artifacts-match"');
+    } finally { f.close(); }
+  });
+
+  it('rejects a prior cross-command shadow with changed artifacts', () => {
+    const f = fixture();
+    try {
+      const sameSession = { CI_LOCAL_SESSION: 'test-same-session' };
+      const names = ['verify','verify:a'];
+      const commands = [['build'],['exec','electron','scripts/verify-a.cjs']];
+      expect(f.run(names, sameSession)).toEqual(commands);
       f.write('dist/renderer/index.html', 'external modification');
       expect(f.run(names, sameSession)).toEqual(commands);
       expect(f.output()).toContain('"status":"missing-or-changed"');
+    } finally { f.close(); }
+  });
+
+  it('uses standalone execution instead of a prior cross-command shadow when caching is disabled', () => {
+    const f = fixture();
+    try {
+      const sameSession = { CI_LOCAL_SESSION: 'test-same-session' };
+      const names = ['verify','verify:a'];
+      expect(f.run(names, sameSession)).toEqual([['build'],['exec','electron','scripts/verify-a.cjs']]);
       expect(f.run(names, { ...sameSession, CI_NO_CACHE: '1' })).toEqual([['run','verify:a']]);
     } finally { f.close(); }
   });
@@ -180,6 +251,14 @@ describe('Flash CI local calculation cache and verifier batch (FC14–FC17)', ()
       expect(f.output()).toContain(lock);
       expect(f.output()).toContain('Verification pending');
       expect(f.run(['verify','verify:a'], { CI_NO_CACHE: '1' }, 2)).toEqual([]);
+      expect(readFileSync(lock, 'utf8')).toBe(metadata);
+    } finally { f.close(); }
+  });
+
+  it('reports an interrupted slot and allows an explicitly confirmed manual recovery', () => {
+    const f = fixture();
+    try {
+      const lock = join(f.dir,'.cache/flash-ci/verifier-output.lock');
       f.write('.cache/flash-ci/verifier-output.lock', '');
       expect(f.run(['verify','verify:a'], {}, 2)).toEqual([]);
       expect(f.output()).toContain('owner unknown');

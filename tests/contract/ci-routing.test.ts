@@ -91,7 +91,12 @@ it('never drops cancelled source changes, even when the next commit is docs-only
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-it('keeps cumulative coverage separate from a committed slice and a clean workspace', () => {
+// Independent real Git fixtures keep each scenario below the existing test
+// deadline without moving setup out of the measured test or dropping assertions.
+function withSliceHistory(priorCount: number, run: (fixture: {
+  dir: string; script: string; domain: string; base: string; sliceBase: string; head: string;
+  git: (...args: string[]) => string; validationPlan: (options: {head: string; requested: string; sliceRequested?: string; event?: string; draft?: boolean; local?: boolean; expectedHead?: string}) => {files: string[]; kind: string; feedback: {base: string; kind: string; files: string[]}; pendingFiles: string[]; docsOnly: boolean};
+}) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'panda-ci-slice-'));
   try {
     const git = (...args: string[]) => execFileSync('git', [
@@ -109,14 +114,17 @@ it('keeps cumulative coverage separate from a committed slice and a clean worksp
       return git('rev-parse', 'HEAD');
     };
     const base = commit('base');
-    for (let i = 0; i < 40; i++) writeFileSync(join(domain, `prior-${i}.ts`), 'export {};\n');
+    for (let i = 0; i < priorCount; i++) writeFileSync(join(domain, `prior-${i}.ts`), 'export {};\n');
     const sliceBase = commit('prior work');
     writeFileSync(join(domain, 'latest.ts'), 'export const latest = true;\n');
     const head = commit('latest slice');
     const { validationPlan } = require(script);
-    const cumulative = validationPlan({ head, requested: base, event: 'pull_request', draft: true });
-    expect(cumulative.files).toHaveLength(41);
-    expect(cumulative.kind).toBe('full');
+    run({ dir, script, domain, base, sliceBase, head, git, validationPlan });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+it('keeps 41 cumulative paths separate from one local committed slice', () => {
+  withSliceHistory(40, ({ base, sliceBase, head, validationPlan }) => {
     const slice = validationPlan({ head, requested: sliceBase, local: true });
     expect(slice.files).toEqual(['src/domain/latest.ts']);
     expect(slice.kind).toBe('related');
@@ -125,35 +133,47 @@ it('keeps cumulative coverage separate from a committed slice and a clean worksp
     expect(combined.kind).toBe('full');
     expect(combined.feedback).toMatchObject({ base: sliceBase, kind: 'related', files: ['src/domain/latest.ts'] });
     expect(combined.pendingFiles).toHaveLength(40);
+  });
+});
+it('keeps cloud slice feedback separate from cumulative checks', () => {
+  withSliceHistory(40, ({ base, sliceBase, head, validationPlan }) => {
+    const cumulative = validationPlan({ head, requested: base, event: 'pull_request', draft: true });
+    expect(cumulative.files).toHaveLength(41);
+    expect(cumulative.kind).toBe('full');
     const cloud = validationPlan({ head, requested: base, sliceRequested: sliceBase, event: 'pull_request', draft: true, expectedHead: head });
     expect(cloud.feedback.kind).toBe('related');
     expect(cloud.docsOnly).toBe(false);
     const unavailable = validationPlan({ head, requested: base, sliceRequested: 'invalid', local: true });
     expect(unavailable.feedback.kind).toBe('full');
-
-    // Staged and unstaged changes remain visible even if the worktree has
-    // restored the base contents of a staged file.
+  });
+});
+it('includes earlier explicit related paths in latest-slice feedback', () => {
+  withSliceHistory(40, ({ domain, base, sliceBase, head, validationPlan }) => {
+    writeFileSync(join(domain, 'latest.ts'), "import './prior-7';\nexport const latest = true;\n");
+    const related = validationPlan({ head, requested: base, sliceRequested: sliceBase, local: true });
+    expect(related.feedback.files).toEqual(['src/domain/latest.ts', 'src/domain/prior-7.ts']);
+    expect(related.pendingFiles).toHaveLength(39);
+  });
+});
+it('includes staged changes even when worktree restored HEAD content', () => {
+  withSliceHistory(1, ({ domain, head, git, validationPlan }) => {
     writeFileSync(join(domain, 'latest.ts'), 'export const latest = false;\n');
     git('add', 'src/domain/latest.ts');
     writeFileSync(join(domain, 'latest.ts'), 'export const latest = true;\n');
     const staged = validationPlan({ head, requested: head, local: true });
     expect(staged.files).toEqual(['src/domain/latest.ts']);
-    git('add', 'src/domain/latest.ts');
-    writeFileSync(join(domain, 'latest.ts'), "import './prior-7';\nexport const latest = true;\n");
-    const related = validationPlan({ head, requested: base, sliceRequested: sliceBase, local: true });
-    expect(related.feedback.files).toEqual(['src/domain/latest.ts', 'src/domain/prior-7.ts']);
-    expect(related.pendingFiles).toHaveLength(39);
-    writeFileSync(join(domain, 'latest.ts'), 'export const latest = true;\n');
-
-    // A clean workspace alone cannot confirm coverage of the committed slice.
+  });
+});
+it('does not claim a clean workspace validated the committed slice', () => {
+  withSliceHistory(1, ({ dir, script }) => {
     const clean = spawnSync(process.execPath, [script, 'local'], {
       cwd: dir, encoding: 'utf8',
-      env: { ...process.env, BASE_SHA: '', HEAD_SHA: '', EXPECTED_PR_HEAD: '', CI_EVENT: '',
+      env: { ...process.env, BASE_SHA: '', SLICE_BASE_SHA: '', HEAD_SHA: '', EXPECTED_PR_HEAD: '', CI_EVENT: '',
         CI_FORCE_FULL: '', GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '' },
     });
     expect(clean.status).toBe(2);
     expect(clean.stdout).toContain('selection: full');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
 });
 
 it('includes native source-inspection tests beyond the import graph', () => {
