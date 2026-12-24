@@ -252,8 +252,10 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
         {!eye.contourSamples?.length && <p>真实轮廓未知；原生像素下的普通刚性图像才可自动核对。</p>}
         {eye.contourSamples?.map(sample => <p key={sample.frame}>F{sample.frame} · 实际成像与刚性素材透明轮廓核对：
           遮盖 {sample.coveredPixels} 像素，露出 {sample.exposedPixels} 像素，未知 {sample.unknownPixels} 像素。
-          {approvePicture && eye.input.regionKind !== 'hand' && <Button variant="secondary" onClick={() => approvePicture(sample.frame)}>记录此框有意遮挡并关联留档</Button>}
-          {approvePicture && eye.input.regionKind === 'hand' && !sample.coveredPixels && !sample.unknownPixels && sample.exposedPixels > 0 &&
+          {approvePicture && sample.nativeMarkClock === 'off-grid' && '此画格未与原生批注帧对齐，不能关联批注。'}
+          {approvePicture && sample.nativeMarkClock === undefined && '尚未核实此画格与原生批注帧对齐，不能关联批注。'}
+          {approvePicture && sample.nativeMarkClock === 'exact' && eye.input.regionKind !== 'hand' && <Button variant="secondary" onClick={() => approvePicture(sample.frame)}>记录此框有意遮挡并关联留档</Button>}
+          {approvePicture && sample.nativeMarkClock === 'exact' && eye.input.regionKind === 'hand' && !sample.coveredPixels && !sample.unknownPixels && sample.exposedPixels > 0 &&
             <Button variant="secondary" onClick={() => approvePicture(sample.frame)}>记下此可见手框用于握点返工</Button>}</p>)}
         {eye.peakPictureFrames?.length ? <div>
           <p>峰帧与邻帧留档（{eye.contourSamples?.length ? '未核部分仍未知，请对照实际画格' : '像素是否挡眼仍未知，请对照实际画格'}）</p>

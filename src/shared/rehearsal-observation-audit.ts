@@ -119,7 +119,9 @@ export const RehearsalPerformanceReviewSchema = z.strictObject({
       candidateId: z.uuid(), candidateVersion: Frame.positive(), takeId: z.uuid().optional(),
       exclusiveFrames: z.array(Frame).max(24) }).optional(),
     contourSamples: z.array(z.strictObject({ ...NativePeak.shape, region: ReviewPixelRegionSchema,
-      pngSha256: ReviewDigest, coveredPixels: Frame, exposedPixels: Frame, unknownPixels: Frame })).max(3).optional(),
+      pngSha256: ReviewDigest, coveredPixels: Frame, exposedPixels: Frame, unknownPixels: Frame,
+      // Clock eligibility only, not a guarantee that an authored box matches this picture.
+      nativeMarkClock: z.enum(['exact', 'off-grid']).optional() })).max(3).optional(),
     checkDigest: ReviewDigest.optional(),
     peak: NativePeak.extend({ overlapRatio: z.number().min(0).max(1), adjacentFrames: z.tuple([Frame, Frame]) }).optional(),
     /** Exact source-clock locators for retained picture inspection, not pixel conclusions. */

@@ -1882,6 +1882,28 @@ it('retains a verified native contour through the original occurrence ReviewMark
     const started = (await run('rehearsal', { session, action: { kind: 'start', goal: '核对留档', expectedRevision: revision,
       shotIds: [IDS.shot], variants: [{ label: '另版', operations: [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
         edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': 4 } } }] }] } })).data;
+    // Output F25 maps to 41ms in the source (its nearest native mark is at 42ms).
+    // Contour evidence remains useful, but cannot be attached to a different instant.
+    for (const regionKind of ['eye', 'hand'] as const) {
+      const offGridJob = randomUUID();
+      await run('rehearsal', { session, action: { kind: 'observe', setId: started.setId, shotId: IDS.shot, jobId: offGridJob,
+        expectedRevision: revision, candidateIds: [started.setId], output: { width: project.width, height: project.height },
+        continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: second, startFrame: 25, endFrame: 25, priorityFrames: [25],
+          audit: { eyeOcclusion: { occluderLayerId: IDS.layerAsset, subjectLayerId: IDS.layerBg, regionKind,
+            eyeRegion: { x: 100, y: 100, width: regionKind === 'eye' ? 4 : 1, height: regionKind === 'eye' ? 4 : 1 } } } } } });
+      await observation.whenSettled(offGridJob);
+      const offGrid = (await run('job.status', { jobId: offGridJob })).data;
+      expect(offGrid.candidates[0].audit.performanceReview.eye.contourSamples).toMatchObject([{
+        frame: 25, timeMs: 1041, pngSha256: hash(png), nativeMarkClock: 'off-grid',
+        coveredPixels: regionKind === 'eye' ? 15 : 0, exposedPixels: 1, unknownPixels: 0,
+      }]);
+      await expect(run('review.mark.occlusion-note', { session, expectedRevision: revision, shotId: IDS.shot,
+        markId: regionKind === 'eye' ? markId : handMarkId, confirm: true,
+        ...(regionKind === 'hand' && { purpose: 'visible-hand' }),
+        observation: { jobId: offGridJob, candidateId: started.setId, candidateVersion: offGrid.candidates[0].version, frameIndex: 25 },
+      })).rejects.toThrow('未与原生批注帧对齐');
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    }
     const jobId = randomUUID();
     await run('rehearsal', { session, action: { kind: 'observe', setId: started.setId, shotId: IDS.shot, jobId, expectedRevision: revision,
       candidateIds: [started.setId], output: { width: project.width, height: project.height },
@@ -1891,7 +1913,7 @@ it('retains a verified native contour through the original occurrence ReviewMark
     await observation.whenSettled(jobId);
     const receipt = (await run('job.status', { jobId })).data;
     expect(receipt.candidates[0].audit.performanceReview.eye.contourSamples).toMatchObject([
-      { frame: 27, coveredPixels: 15, exposedPixels: 1, unknownPixels: 0, pngSha256: hash(png) },
+      { frame: 27, coveredPixels: 15, exposedPixels: 1, unknownPixels: 0, pngSha256: hash(png), nativeMarkClock: 'exact' },
     ]);
     const request = { session, expectedRevision: revision, shotId: IDS.shot, markId, confirm: true,
       observation: { jobId, candidateId: started.setId, candidateVersion: receipt.candidates[0].version, frameIndex: 27 } };
@@ -1915,7 +1937,7 @@ it('retains a verified native contour through the original occurrence ReviewMark
           eyeRegion: { x: 100, y: 100, width: 1, height: 1 } } } } } });
     await observation.whenSettled(handJob);
     const handReceipt = (await run('job.status', { jobId: handJob })).data;
-    expect(handReceipt.candidates[0].audit.performanceReview.eye.contourSamples).toMatchObject([{ exposedPixels: 1, coveredPixels: 0, unknownPixels: 0 }]);
+    expect(handReceipt.candidates[0].audit.performanceReview.eye.contourSamples).toMatchObject([{ exposedPixels: 1, coveredPixels: 0, unknownPixels: 0, nativeMarkClock: 'exact' }]);
     const handRequest = { session: fresh.session, expectedRevision: fresh.revision, shotId: IDS.shot, markId: handMarkId,
       confirm: true, purpose: 'visible-hand' };
     await expect(run('review.mark.occlusion-note', handRequest)).rejects.toThrow();

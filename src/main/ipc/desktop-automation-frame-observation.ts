@@ -2876,7 +2876,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   if (!bytes || retainedContinuousFrames(batch, variant.id, frame).get(frame)?.frame !== capture.frame) continue;
                   const result = await readRigidOcclusionContour(projectRoot, batch.frozenMedia, preview,
                     mapped?.shot ?? target, mapped?.shotLocalTimeMs ?? timeMs, frame, contourRule, bytes, action.cameraMode ?? 'static');
-                  if (result) samples.push({ ...result, timeMs });
+                  if (result) samples.push({ ...result, timeMs, ...(mapped && {
+                    nativeMarkClock: isValidFrameTime(mapped.shotLocalTimeMs, preview.fps) ? 'exact' : 'off-grid',
+                  }) });
                 }
                 if (samples.length && !batch.cancelling && !invalidateStaleContinuous(batch)) eye.contourSamples = samples;
               } catch { /* Actual retained images remain available even if contour cannot be verified. */ }
@@ -3481,6 +3483,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           captured.frame.editorial?.occurrenceId !== scope.occurrenceId || captured.frame.editorial.timeMs !== sample.timeMs) {
         return fail('NOT_FOUND', '该出镜的真实轮廓或画格不可核对。');
       }
+      const { nativeMarkClock, ...picture } = sample;
+      if (nativeMarkClock === 'off-grid' || !isValidFrameTime(captured.frame.shotTimeMs, snapshot.project.fps))
+        return fail('UNAVAILABLE', '此画格未与原生批注帧对齐，仍可查看留档，但不能关联批注。');
       const bytes = await readCapturedFrame(captured.job, captured.frame.path, batch);
       if (!bytes || createHash('sha256').update(bytes).digest('hex') !== sample.pngSha256 ||
           !sameSnapshot(getSnapshot(root), snapshot) || accessibleBatch(jobId) !== batch ||
@@ -3490,7 +3495,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return ok({ jobId, projectId: session.projectId, shotId: batch.scope.shotId, sequenceId: scope.sequenceId, occurrenceId: scope.occurrenceId,
         ...(scope.takeId && { takeId: scope.takeId }), candidateId, candidateVersion, revision: expectedRevision,
         sourceTimeMs: captured.frame.shotTimeMs, subjectLayerId: eye.input.subjectLayerId, occluderLayerId: eye.input.occluderLayerId,
-        ...(eye.input.regionKind && { regionKind: eye.input.regionKind }), ...sample });
+        ...(eye.input.regionKind && { regionKind: eye.input.regionKind }), ...picture });
     },
     async readRehearsalFrame(command: DesktopRehearsalFrameReadCommand,
       root: string): Promise<DesktopAutomationResult> {
