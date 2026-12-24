@@ -1,21 +1,29 @@
-import { useState } from 'react';
-import type { AudioClip } from '../../../domain';
+import type { AudioClip, Project } from '../../../domain';
+import { effectDriverTime } from '../../../domain/models/effectCue';
 import { AudioClipService, ImpactTrimConflict } from '../../../domain/services/AudioClipService';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { Button, useConfirmDialog } from '../../ui';
-import { useTimelineAudio } from './useTimelineAudio';
+import { impactClipTiming, useImpactAudition } from './useImpactAudition';
 
 function OriginalSound({ shotId, clip }: { shotId: string; clip: AudioClip }) {
-  const { samples } = useTimelineAudio(shotId, clip, true);
-  const [playing, setPlaying] = useState(false);
-  return <Button type="button" variant="secondary" disabled={!samples || clip.muted || !clip.volume} onClick={() => {
-    if (playing) samples?.stop();
-    else {
-      const start = Math.max(clip.startMs, clip.startMs + (clip.syncPointSourceMs ?? clip.offsetMs) - clip.offsetMs - 120);
-      void samples?.audition(start, 400).catch(() => setPlaying(false));
-    }
-    setPlaying(!playing);
-  }}>{playing ? '停止试听' : '试听原版'}</Button>;
+  const { playing, canPlay, message, toggle } = useImpactAudition(shotId, clip, true, clip.syncPointSourceMs ?? clip.offsetMs);
+  return <>
+    <Button type="button" variant="secondary" disabled={!canPlay} onClick={toggle}>
+      {playing ? '停止试听' : '试听原版'}
+    </Button>
+    {message && <span role="status">{message}</span>}
+  </>;
+}
+
+function trimContext(project: Project, shotId: string, clipId: string) {
+  const shot = project.shots.find(row => row.id === shotId);
+  const clip = shot?.audioClips.find(row => row.id === clipId);
+  if (!shot || !clip) return null;
+  const asset = project.assets.find(row => row.id === clip.assetId);
+  const cue = shot.effectCues?.find(row => row.audioClipIds.includes(clipId));
+  return JSON.stringify([shot.durationMs, impactClipTiming(clip), asset?.sha256,
+    cue?.id, cue?.driver, cue && effectDriverTime(shot, cue.driver),
+    cue?.lockedAudioClipIds?.includes(clipId), cue?.audioSyncOffsets?.find(row => row.clipId === clipId)?.offsetMs]);
 }
 
 export function useImpactTrim(shotId: string, clip: AudioClip, onError: (message: string) => void) {
@@ -23,6 +31,9 @@ export function useImpactTrim(shotId: string, clip: AudioClip, onError: (message
   const resolveTrim = async (conflict: ImpactTrimConflict) => {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot) return;
+    const instance = editorProjectStore.getProjectInstanceId();
+    const target = trimContext(snapshot.project, shotId, clip.id);
+    if (!target) return onError('声音已移除，请重新选择。');
     let replacementMs = conflict.offsetMs;
     const last = conflict.offsetMs + conflict.durationMs - 1;
     const confirmed = await requestConfirm({
@@ -36,7 +47,11 @@ export function useImpactTrim(shotId: string, clip: AudioClip, onError: (message
     });
     if (!confirmed) return;
     try {
-      if (editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新裁切。');
+      const current = editorProjectStore.getSnapshot();
+      if (!current || editorProjectStore.getProjectInstanceId() !== instance ||
+          trimContext(current.project, shotId, clip.id) !== target) {
+        throw new Error('声音或关联动作已变化，请重新核对响点后裁切。');
+      }
       editorProjectStore.editProject(project => new AudioClipService().trimImpact(project, {
         shotId, clipId: clip.id, replacementMs, offsetMs: conflict.offsetMs, durationMs: conflict.durationMs,
       }), '重选响点并裁切');

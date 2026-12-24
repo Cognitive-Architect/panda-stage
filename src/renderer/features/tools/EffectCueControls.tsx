@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useMemo, useState, useSyncExternalStore } from 'react';
 import type { EffectRetimeAudioPolicy } from '../../../domain/models/effectCue';
 import type { AudioClip, Project, Shot } from '../../../domain';
 import { findFootstepSounds, footstepSoundCatalog, footstepSoundDimensions, type FootstepSoundChoice } from '../../../domain/services/FootstepSoundSelection';
@@ -10,21 +10,20 @@ import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui';
 import { useTimelineUi } from '../timeline/timelineUiStore';
 
-import { useTimelineAudio } from '../timeline/useTimelineAudio';
+import { impactClipTiming, useImpactAudition } from '../timeline/useImpactAudition';
 import { buildWaveformPeaks } from '../timeline/audioWaveformGeometry';
 
 function ImpactPicker({ shotId, clip, locked, offset, align }: {
   shotId: string; clip: AudioClip; locked: boolean; offset: number; align: (sourceMs: number, cueOffsetMs: number) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [playing, setPlaying] = useState(false);
   const [delay, setDelay] = useState(String(offset));
   const [draft, setDraft] = useState(String(clip.syncPointSourceMs ?? clip.offsetMs));
-  const { samples, status } = useTimelineAudio(shotId, clip, open);
   const duration = clip.endMs - clip.startMs;
   const end = clip.offsetMs + duration;
   const point = Number(draft);
   const valid = draft !== '' && Number.isSafeInteger(point) && point >= clip.offsetMs && point < end;
+  const { samples, playing, canPlay, message, toggle, stop } = useImpactAudition(shotId, clip, open, valid ? point : null);
   const path = useMemo(() => {
     if (!samples) return '';
     const peaks = buildWaveformPeaks(samples.buffer);
@@ -35,14 +34,7 @@ function ImpactPicker({ shotId, clip, locked, offset, align }: {
       return 'M' + i + ' ' + (20 - hi * 19) + 'V' + (20 - lo * 19);
     }).join('');
   }, [samples, duration, clip.offsetMs]);
-  useEffect(() => {
-    if (!open || !samples || !playing || !valid) return;
-    const from = Math.max(clip.offsetMs, point - 120);
-    const to = Math.min(end, point + 280);
-    void samples.audition(clip.startMs + from - clip.offsetMs, to - from).catch(() => setPlaying(false));
-    return () => samples.stop();
-  }, [open, samples, playing, valid, point, end, clip.offsetMs, clip.startMs]);
-  return <details onToggle={event => { setOpen(event.currentTarget.open); setPlaying(false); }}>
+  return <details onToggle={event => { setOpen(event.currentTarget.open); stop(); }}>
     <summary>片内响点对位</summary>
     {samples && <div style={{ position: 'relative', height: 40 }}>
       <svg viewBox="0 0 256 40" width="100%" height="40" preserveAspectRatio="none" aria-hidden="true">
@@ -52,16 +44,16 @@ function ImpactPicker({ shotId, clip, locked, offset, align }: {
         style={{ position: 'absolute', inset: 0, width: '100%', margin: 0, opacity: .65 }}
         value={valid ? point : clip.offsetMs} onChange={event => setDraft(event.target.value)} />
     </div>}
-    {status === 'unavailable' && <span role="status">波形不可用</span>}
+    {message && <span role="status">{message}</span>}
     <label>片内响点（ms）<input type="number" min={clip.offsetMs} max={end - 1} step={1}
       disabled={locked} value={draft} onChange={event => setDraft(event.target.value)} /></label>
     <label>相对偏移（ms）<input type="number" min={-60000} max={60000} step={1} disabled={locked}
       value={delay} onChange={event => setDelay(event.target.value)} /></label>
     {!valid && <span role="alert">请在裁切范围内重新选点</span>}
-    <Button type="button" variant="secondary" disabled={!samples || !valid || clip.muted || !clip.volume}
-      onClick={() => setPlaying(!playing)}>{playing ? '停止试听' : '循环试听'}</Button>
+    <Button type="button" variant="secondary" disabled={!canPlay}
+      onClick={toggle}>{playing ? '停止试听' : '循环试听'}</Button>
     <Button type="button" variant="secondary" disabled={locked || !valid || !delay || !Number.isSafeInteger(Number(delay)) || Math.abs(Number(delay)) > 60000}
-      onClick={() => { setPlaying(false); align(point, Number(delay)); }}>对准动作标记</Button>
+      onClick={() => { stop(); align(point, Number(delay)); }}>对准动作标记</Button>
   </details>;
 }
 
@@ -226,7 +218,7 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
             {locked ? '恢复声音跟随' : '锁定声音时间'}
           </Button>{' '}<Button type="button" variant="secondary" onClick={() => timing('detach')}>仅断开此声音</Button>
           {clip.role !== 'dialogue' && <ImpactPicker
-            key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, cue.id, cue.driver, cue.lastDriverMs, locked, clip, currentSyncOffset,
+            key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, cue.id, cue.driver, cue.lastDriverMs, locked, impactClipTiming(clip), currentSyncOffset,
               snapshot?.project.assets.find(asset => asset.id === clip.assetId)?.sha256])}
             shotId={shot.id} clip={clip} locked={locked} offset={currentSyncOffset} align={(syncMs, cueOffsetMs) => run(() => {
               if (!snapshot || editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新核对接点。');
