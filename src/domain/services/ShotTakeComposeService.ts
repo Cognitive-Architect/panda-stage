@@ -3,8 +3,10 @@ import { ProjectSchema, type Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
 import { ShotTakeSetSchema, type ShotTakeSet } from '../models/shotTake';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
+import { editorialClock, editorialView } from '../selectors/editorialClock';
+import { editAnimationPropertyKey } from './AnimationPropertyCurveService';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
-import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
+import { applyRehearsalChanges, rehearsalChanges, readShotTake, shotTakeOverrides } from './RehearsalChanges';
 
 export type ShotTakeComposeChannel = 'pauses' | 'voice' | 'expressions' | 'audio' | 'motion';
 
@@ -437,4 +439,99 @@ export function applyOccurrenceTakeComposition(
     throw new Error(planned.plan.conflicts[0]?.reason ?? '当前出场合版存在冲突，未写入。');
   }
   return { project: planned.candidateProject, takeId: planned.takeId, plan: planned.plan };
+}
+
+/** Source-local half-open permission, interpreted using the pinned output occurrence clock.
+ * Read-only, explicitly authorized adjustment of an existing ordinary
+ * horizontal motion key in one occurrence. The frozen project is the
+ * proposal's original basis, never substituted with a current scalar value.
+ * Adoption/version ownership belongs to the existing editor transaction. */
+export interface OccurrenceKeyReworkInput {
+  projectId: string;
+  sequenceId: string;
+  occurrenceId: string;
+  shotId: string;
+  layerId: string;
+  property: 'transform.offsetX';
+  keyTimeMs: number;
+  startMs: number;
+  endMs: number;
+  value: number;
+}
+export function planOccurrenceKeyRework(frozen: Project, current: Project, input: OccurrenceKeyReworkInput,
+  createId = () => crypto.randomUUID()) {
+  const conflict = (reason: string) => ({ status: 'conflict' as const, reason,
+    occurrenceId: input.occurrenceId, layerId: input.layerId, property: input.property,
+    startMs: input.startMs, endMs: input.endMs });
+  try {
+    if (frozen.id !== input.projectId || current.id !== input.projectId || input.property !== 'transform.offsetX' ||
+      ![input.keyTimeMs, input.startMs, input.endMs, input.value].every(Number.isFinite) ||
+      input.startMs >= input.endMs) return conflict('缺少明确的出场、对象、属性或时间授权。');
+    const resolve = (project: Project) => {
+      const sequence = project.editorialSequences?.find(row => row.id === input.sequenceId);
+      const span = editorialClock(editorialView(project, input.sequenceId)).spans.find(row => row.occurrence?.id === input.occurrenceId);
+      if (!sequence || sequence.cameraCut || !span?.occurrence || span.occurrence.exchange?.gap ||
+        span.shot.id !== input.shotId || span.reverse || span.shot.sharedSceneLink) throw Error('出场不可独立编辑。');
+      if (span.occurrence.rehearsalDraft || span.occurrence.pickupSelection || span.occurrence.cueRetimeSelection ||
+        span.occurrence.selectionReason || span.occurrence.selectionReasonTakeId || span.occurrence.intentionalAirborne?.length ||
+        span.occurrence.intentionalMisses?.length) throw Error('已存在作者选版、保护或返工收据；须先明确授权处置原收据。');
+      const take = project.shotTakes?.find(set => set.shotId === input.shotId);
+      if (span.occurrence.takeId && !take?.takes.some(row => row.id === span.occurrence!.takeId)) throw Error('出场演法失效。');
+      return { span, take, occurrence: span.occurrence, clock: [span.startMs, span.endMs, span.sourceInMs, span.sourceOutMs, span.rate,
+        span.occurrence.takeId ?? take?.activeId, span.occurrence.transitionIn] };
+    };
+    const old = resolve(frozen), live = resolve(current);
+    assertShotEditable(current, input.shotId);
+    if (stableReceiptJson(old.clock) !== stableReceiptJson(live.clock) ||
+      stableReceiptJson(old.occurrence) !== stableReceiptJson(live.occurrence) ||
+      input.startMs < live.span.sourceInMs || input.endMs > live.span.sourceOutMs) return conflict('出场或剪辑时钟已变化。');
+    const getLayer = (shot: Shot) => shot.layers.find(layer => layer.id === input.layerId);
+    const originalLayer = getLayer(old.span.shot), layer = getLayer(live.span.shot);
+    if (!layer || layer.locked || layer.source.kind !== 'asset' || layer.parentLayerId || layer.parentKeys?.length ||
+      layer.animationTimeLink || layer.maskTargets !== undefined || layer.pinWarp || layer.particleEmitter ||
+      layer.parentSpaceOffset || layer.parentAttachment || layer.proceduralMotion || layer.effectStack?.length || layer.visualEffects ||
+      layer.contactMarks || layer.contactPasses?.length || layer.doorGrip || layer.endEffectorLocks || layer.controllerTracks?.length ||
+      [old.span.shot, live.span.shot].some(shot => shot.recurringRules?.length ||
+        shot.timelineEvents.some(event => event.layerId === layer.id) || shot.layers.some(row =>
+        row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id) ||
+        row.maskTargets?.includes(layer.id) || row.particleEmitter?.anchor?.layerId === layer.id ||
+        row.animationTimeLink?.sourceLayerId === layer.id ||
+        row.contactPasses?.some(pass => pass.handoffLink?.rightPropId === layer.id || pass.handoffSource?.propId === layer.id)) ||
+        shot.effectCues?.some(cue => cue.layerIds.includes(layer.id) || cue.sourceLayerId === layer.id || cue.anchorLayerId === layer.id)) ||
+      stableReceiptJson(originalLayer) !== stableReceiptJson(layer)) return conflict('对象或动作相关依赖已变更，或当前路径不支持。');
+    const assetId = layer.source.assetId;
+    const asset = current.assets.find(row => row.id === assetId);
+    const oldAsset = frozen.assets.find(row => row.id === asset?.id);
+    if (!asset || asset.kind !== 'image' || stableReceiptJson(asset) !== stableReceiptJson(oldAsset)) return conflict('素材身份不一致。');
+    const target = { kind: 'layer' as const, layerId: layer.id };
+    const track = layer.shotMotion?.tracks.find(row => row.target.kind === 'layer' && row.target.layerId === layer.id && row.property === input.property);
+    const index = track?.keys.findIndex(key => key.timeMs === input.keyTimeMs) ?? -1;
+    const key = track?.keys[index], before = track?.keys[index - 1], after = track?.keys[index + 1];
+    if (!key || !before || !after || key.dialogueAnchorId || before.timeMs < input.startMs || after.timeMs >= input.endMs)
+      return conflict('关键帧的相邻插值范围超出授权，或者缺少稳定原键。');
+    const materialize = (project: Project, shot: Shot): Project => ({ ...project, shots: project.shots.map(row => row.id === shot.id ? shot : row) });
+    const base = materialize(frozen, old.span.shot), latest = materialize(current, live.span.shot);
+    const proposed = editAnimationPropertyKey(base, { shotId: input.shotId, target, property: input.property, keyTimeMs: input.keyTimeMs }, { value: input.value });
+    const changes = rehearsalChanges(base, proposed, [input.shotId]);
+    if (!changes.length) return conflict('没有实际动作差异。');
+    const rebased = applyRehearsalChanges(latest, changes, { requireSemanticBaseline: true });
+    if (rebased.conflicts.length) return { ...conflict('原值或语义依赖已变化。'), conflicts: rebased.conflicts };
+    const source = current.shots.find(row => row.id === input.shotId)!;
+    const alternate = rebased.project.shots.find(row => row.id === input.shotId)!;
+    const set = live.take ?? { shotId: source.id, activeId: createId(), takes: [] };
+    const prior = set.takes.length ? set.takes : [{ id: set.activeId, name: '原版', overrides: [] }];
+    const takeId = createId();
+    const label = '局部返工 ' + takeId;
+    const candidateProject = ProjectSchema.parse({ ...current,
+      shotTakes: [...(current.shotTakes ?? []).filter(row => row.shotId !== source.id),
+        { ...set, takes: [...prior, { id: takeId, name: label, overrides: shotTakeOverrides(source, alternate) }] }],
+      editorialSequences: current.editorialSequences!.map(sequence => sequence.id !== input.sequenceId ? sequence : {
+        ...sequence, occurrences: sequence.occurrences.map(row => row.id !== input.occurrenceId ? row : {
+          ...row, takeId,
+        }),
+      }),
+    });
+    return { status: 'ready' as const, candidateProject, takeId, changes, occurrenceId: input.occurrenceId,
+      preserved: '当前其它对象及其手调、其它出场与原源镜保持不变' };
+  } catch (error) { return conflict(error instanceof Error ? error.message : '候选无法重建。'); }
 }
