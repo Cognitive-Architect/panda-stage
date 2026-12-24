@@ -1,9 +1,9 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -3136,14 +3136,21 @@ it('dispatches a formal prop revision write only after Main checks both managed 
     expect(editorProjectStore.getSnapshot()).toBe(beforeOrdinary);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     await writeFile(path.join(root,assets[0]!.relativePath),original);
-    expect(await wire.rehearsal(ordinaryApply)).toMatchObject({ok:true,data:{status:'applied',mediaFilesChecked:true,pictureAssetsChecked:1}});
+    // Both final path checks must use the same native resolver as the
+    // asynchronous trusted byte pin, including the actual Windows casing.
+    for (const file of [path.join(root, 'assets'), path.join(root, assets[0]!.relativePath)]) {
+      expect(realpathSync.native(file)).toBe(await realpath(file));
+    }
+    const ordinaryApplied=await wire.rehearsal(ordinaryApply);
+    expect(ordinaryApplied, JSON.stringify(ordinaryApplied)).toMatchObject({ok:true,data:{status:'applied',mediaFilesChecked:true,pictureAssetsChecked:1}});
     const ordinaryWithdraw=cutCommand({kind:'withdraw',sourceId:sourceRecordId,operationId:ordinaryRequest.operationId,confirm:true});
     const afterOrdinary=editorProjectStore.getSnapshot();
     await writeFile(path.join(root,assets[0]!.relativePath),replacement);
     expect(await wire.rehearsal(ordinaryWithdraw)).toMatchObject({ok:false,code:'REVISION_CONFLICT'});
     expect(editorProjectStore.getSnapshot()).toBe(afterOrdinary);
     await writeFile(path.join(root,assets[0]!.relativePath),original);
-    expect(await wire.rehearsal(ordinaryWithdraw)).toMatchObject({ok:true,data:{status:'withdrawn',mediaFilesChecked:true,pictureAssetsChecked:1}});
+    const ordinaryWithdrawn=await wire.rehearsal(ordinaryWithdraw);
+    expect(ordinaryWithdrawn, JSON.stringify(ordinaryWithdrawn)).toMatchObject({ok:true,data:{status:'withdrawn',mediaFilesChecked:true,pictureAssetsChecked:1}});
     expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(repeated.editorialSequences);
     const noPicture=ProjectSchema.parse({...repeated,genesisScriptSources:repeated.genesisScriptSources!.map(owner=>({...owner,
       adaptation:{...owner.adaptation!,clues:[],links:owner.adaptation!.links.map(link=>({...link,clueKeys:[]}))}}))});

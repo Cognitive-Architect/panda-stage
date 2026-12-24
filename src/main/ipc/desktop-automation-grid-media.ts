@@ -79,8 +79,10 @@ export async function pinProjectMediaForCommit(root: string, project: Project, i
     const pin = await pinProjectMedia(root, project, ids);
     const stillCurrent = () => {
       try {
-        return realpathSync(assetsPath) === assetsRoot && versions.every(({ requested, source, version }) => {
-          if (realpathSync(requested) !== source) return false;
+        // Match fs/promises.realpath's native resolver. The JS sync path
+        // walk can preserve differently cased input segments on Windows.
+        return realpathSync.native(assetsPath) === assetsRoot && versions.every(({ requested, source, version }) => {
+          if (realpathSync.native(requested) !== source) return false;
           const current = lstatSync(source, { bigint: true });
           return current.isFile() && selectedSourceVersion(current) === version;
         });

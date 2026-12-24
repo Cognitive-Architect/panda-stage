@@ -2748,8 +2748,11 @@ export async function startDesktopAutomation(options: {
             if(!isDeepStrictEqual(live(),project)){
               reply(failure('STALE_SESSION','工程已切换。'));return;
             }
-            if(!final||!isDeepStrictEqual(final.pin,pin)||!gridMediaReady(final.pin)||!final.stillCurrent()){
-              reply(failure('REVISION_CONFLICT','应保留或恢复的原著实际图片已变化或不可读。'));return;
+            if(!final||!isDeepStrictEqual(final.pin,pin)||!gridMediaReady(final.pin)){
+              reply(failure('REVISION_CONFLICT','提交前原著实际图片字节无法重新核对。'));return;
+            }
+            if(!final.stillCurrent()){
+              reply(failure('REVISION_CONFLICT','提交前原著实际图片路径或文件身份已变化、无法核对。'));return;
             }
             // No further await between the current file/scope checks and the
             // revision-guarded mutation. This does not guard future external writes.
