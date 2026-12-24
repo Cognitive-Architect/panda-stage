@@ -3,6 +3,7 @@ import { bytesToHex } from '@noble/hashes/utils';
 import type { Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { frameTimeMs } from '../timeline/frame-grid';
 import { animatedContactPoints, type AnimatedContactPoint } from './AnimatedContactComparisonService';
 import { readShotTake } from './RehearsalChanges';
@@ -52,6 +53,9 @@ export interface GripSlipCheckReport {
   slipThresholdPx: number;
   status: 'clear' | 'slip-detected' | 'partial-unverifiable' | 'unverifiable';
   checkDigest: string;
+  baselineTakeId: string;
+  candidateTakeId: string;
+  peakNeighborFrames: number[];
   worstSlipFrame: GripFrameSample | null;
   slipFrames: GripFrameSample[];
   samples: GripFrameSample[];
@@ -59,20 +63,31 @@ export interface GripSlipCheckReport {
   unverifiableRanges: UnverifiableGripInterval[];
 }
 
-function resolveVersionShot(project: Project, shot: Shot, takeId?: string): Shot {
-  if (!takeId) return shot;
+export function resolveGripSlipVersions(project: Project, shot: Shot, input: Pick<GripSlipCheckInput, 'baselineTakeId' | 'candidateTakeId'>) {
   const set = project.shotTakes?.find(row => row.shotId === shot.id);
-  const take = set?.takes.find(row => row.id === takeId);
-  if (!set || !take) throw new Error(`找不到指定演法（${takeId}）。`);
-  return take.id === set.activeId ? shot : ShotSchema.parse(readShotTake(shot, take.overrides));
+  const find = (takeId: string | undefined) => {
+    const id = takeId ?? set?.activeId;
+    const take = set?.takes.find(row => row.id === id);
+    if (!set || !take) throw new Error('请指定存在的不同演法，不能将当前画面与自身比较。');
+    return { id: take.id, shot: take.id === set.activeId ? shot : ShotSchema.parse(readShotTake(shot, take.overrides)) };
+  };
+  const baseline = find(input.baselineTakeId);
+  const candidate = find(input.candidateTakeId);
+  if (baseline.id === candidate.id) throw new Error('请指定两份不同演法，不能将同一版本与自身比较。');
+  return { baseline, candidate };
 }
 
-function sampleGripPoint(project: Project, shot: Shot, point: AnimatedContactPoint, timeMs: number): Point2D | null {
+function sampleGripPoint(project: Project, shot: Shot, point: AnimatedContactPoint, timeMs: number) {
+  const layer = evaluateShotAtTime(shot, timeMs, project).layers.find(row => row.id === point.layerId);
+  if (!layer) return { reason: '握点所在图层缺失。' } as const;
+  if (!layer.visible || layer.opacity <= 0) return { reason: '握点所在图层当前帧不可见。' } as const;
   const parts = animatedContactPoints(project, shot, point.layerId, timeMs);
   const match = parts.find(row => row.partId === point.partId);
-  return match ? match.point(point.x, point.y) : null;
+  if (!match) return { reason: '标记握点缺失、部件不可见或当前部件无法可靠核对。' } as const;
+  const position = match.point(point.x, point.y);
+  if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) return { reason: '握点坐标无法可靠核对。' } as const;
+  return { position } as const;
 }
-
 function groupFrameIntervals(frames: readonly number[]): FrameInterval[] {
   const ranges: FrameInterval[] = [];
   for (const frame of frames) {
@@ -114,21 +129,11 @@ export function inspectGripSlip(project: Project, input: GripSlipCheckInput): Gr
     }
   }
 
-  const baselineShot = resolveVersionShot(project, shot, input.baselineTakeId);
-  const candidateShot = resolveVersionShot(project, shot, input.candidateTakeId);
-
-  const checkDigest = bytesToHex(sha256(new TextEncoder().encode(stableReceiptJson({
-    fps: project.fps,
-    shotId: shot.id,
-    handPoint: input.handPoint,
-    propPoint: input.propPoint,
-    gripStartFrame: input.gripStartFrame,
-    releaseFrame: input.releaseFrame,
-    slipThresholdPx,
-    occludedFrames: [...(input.occludedFrames ?? [])].sort((a, b) => a - b),
-    baselineLayers: baselineShot.layers.filter(l => l.id === input.handPoint.layerId || l.id === input.propPoint.layerId),
-    candidateLayers: candidateShot.layers.filter(l => l.id === input.handPoint.layerId || l.id === input.propPoint.layerId),
-  }))));
+  const { baseline, candidate } = resolveGripSlipVersions(project, shot, input);
+  const baselineShot = baseline.shot, candidateShot = candidate.shot;
+  if (input.occludedFrames?.some(frame => !Number.isSafeInteger(frame) || frame < 0)) {
+    throw new Error('遮挡帧须为非负整数。');
+  }
 
   const occludedSet = new Set(input.occludedFrames ?? []);
   const samples: GripFrameSample[] = [];
@@ -136,25 +141,33 @@ export function inspectGripSlip(project: Project, input: GripSlipCheckInput): Gr
   const verifiableFrameNumbers: number[] = [];
   const unverifiableEntries: { frame: number; reason: string }[] = [];
 
+  // Find the first frame outside either version, without scanning arbitrary out-of-shot requests.
+  const duration = Math.min(baselineShot.durationMs, candidateShot.durationMs);
+  let lo = input.gripStartFrame, hi = input.releaseFrame;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (frameTimeMs(mid, project.fps) < duration) lo = mid + 1;
+    else hi = mid;
+  }
+  const endFrame = lo;
   // Strictly [gripStartFrame, releaseFrame): releaseFrame and later free-fall frames are excluded.
-  for (let frame = input.gripStartFrame; frame < input.releaseFrame; frame++) {
+  for (let frame = input.gripStartFrame; frame < endFrame; frame++) {
     const timeMs = frameTimeMs(frame, project.fps);
-    if (timeMs >= baselineShot.durationMs || timeMs >= candidateShot.durationMs) {
-      unverifiableEntries.push({ frame, reason: '画格超出镜头时长，无法核对握点。' });
-      continue;
-    }
     if (occludedSet.has(frame)) {
       unverifiableEntries.push({ frame, reason: '握点被遮挡，请回到真实画面查看。' });
       continue;
     }
-    const baseHand = sampleGripPoint(project, baselineShot, input.handPoint, timeMs);
-    const baseProp = sampleGripPoint(project, baselineShot, input.propPoint, timeMs);
-    const candHand = sampleGripPoint(project, candidateShot, input.handPoint, timeMs);
-    const candProp = sampleGripPoint(project, candidateShot, input.propPoint, timeMs);
-    if (!baseHand || !baseProp || !candHand || !candProp) {
-      unverifiableEntries.push({ frame, reason: '握点缺失、遮挡或当前帧不可见，请回到真实画面查看。' });
+    const bh = sampleGripPoint(project, baselineShot, input.handPoint, timeMs);
+    const bp = sampleGripPoint(project, baselineShot, input.propPoint, timeMs);
+    const ch = sampleGripPoint(project, candidateShot, input.handPoint, timeMs);
+    const cp = sampleGripPoint(project, candidateShot, input.propPoint, timeMs);
+    if (!bh.position || !bp.position || !ch.position || !cp.position) {
+      const reason = [bh, bp, ch, cp].flatMap((sample, i) => sample.reason
+        ? [`${['基准手', '基准道具', '候选手', '候选道具'][i]}：${sample.reason}`] : []).join(' ');
+      unverifiableEntries.push({ frame, reason });
       continue;
     }
+    const baseHand = bh.position, baseProp = bp.position, candHand = ch.position, candProp = cp.position;
 
     const baseOffset = { dx: baseProp.x - baseHand.x, dy: baseProp.y - baseHand.y };
     const candOffset = { dx: candProp.x - candHand.x, dy: candProp.y - candHand.y };
@@ -180,6 +193,15 @@ export function inspectGripSlip(project: Project, input: GripSlipCheckInput): Gr
   );
   const verifiableRanges = groupFrameIntervals(verifiableFrameNumbers);
   const unverifiableRanges = groupUnverifiable(unverifiableEntries);
+  if (endFrame < input.releaseFrame) unverifiableRanges.push({
+    firstFrame: endFrame, lastFrame: input.releaseFrame - 1, reason: '画格超出镜头时长，无法核对握点。',
+  });
+  const checkDigest = bytesToHex(sha256(new TextEncoder().encode(stableReceiptJson({
+    fps: project.fps, shotId: shot.id, handPoint: input.handPoint, propPoint: input.propPoint,
+    baselineTakeId: baseline.id, candidateTakeId: candidate.id,
+    gripStartFrame: input.gripStartFrame, releaseFrame: input.releaseFrame, slipThresholdPx,
+    samples, unverifiableRanges,
+  }))));
   const status = slipFrames.length > 0
     ? 'slip-detected'
     : unverifiableRanges.length > 0
@@ -193,6 +215,10 @@ export function inspectGripSlip(project: Project, input: GripSlipCheckInput): Gr
     slipThresholdPx,
     status,
     checkDigest,
+    baselineTakeId: baseline.id,
+    candidateTakeId: candidate.id,
+    peakNeighborFrames: worstSlipFrame ? [worstSlipFrame.frame - 1, worstSlipFrame.frame, worstSlipFrame.frame + 1]
+      .filter(frame => frame >= input.gripStartFrame && frame < endFrame) : [],
     worstSlipFrame,
     slipFrames,
     samples,

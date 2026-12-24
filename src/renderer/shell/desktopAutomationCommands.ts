@@ -70,8 +70,8 @@ import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeServic
 import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact';
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
 import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
-import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
-import { inspectGripSlip } from '../../domain/services/GripSlipCheckService';
+import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, planAlignAudioClipSyncPointToCue, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
+import { inspectGripSlip, resolveGripSlipVersions } from '../../domain/services/GripSlipCheckService';
 import { summarizeFootSupportTimeline } from '../../domain/services/FootContactAlignment';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
@@ -81,6 +81,7 @@ import { enterCompositionEditor, exitCompositionEditor } from './compositionEdit
 import { editNativeLibraryMode } from '../../domain/services/NativeResourceLibraryInstallation';
 import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceLibraryCharacterSync';
 import { shotApproval } from '../../domain/services/ShotFinalService';
+import { applyOccurrenceTakeComposition, applyShotTakeComposition, planOccurrenceTakeComposition, planShotTakeComposition } from '../../domain/services/ShotTakeComposeService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
 import { directorKeyConflictValues, directorReverseGroups, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
@@ -90,6 +91,7 @@ import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
 import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopAutomationPartMotion';
 import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
+import { applyMotionBorrow, applyMotionBorrowReapply, planMotionBorrow, planMotionBorrowReapply } from '../../domain/services/MotionBorrowService';
 import { planCharacterAppearanceSwitch, planCharacterMotionTemplate } from '../../domain/services/CharacterMotionTemplateService';
 import { prepareDesktopLayerCopy, prepareDesktopLayerLayout } from './desktopAutomationLayerLayout';
 import { applyDesktopGraphicShape } from './desktopAutomationGraphicShape';
@@ -1448,6 +1450,48 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopBoneKey(project, command));
       return outcome(current.revision, { command: command.name, ...change.value });
     }
+    if (command.name === 'motion.borrow.plan') {
+      const plan = planMotionBorrow(current.project, command);
+      const previewed = command.previewInEditor && plan.candidateProject
+        ? previewDraft(plan.candidateProject, command.shotId, 'shot', {
+          width: plan.candidateProject.width, height: plan.candidateProject.height, fit: 'contain', startTimeMs: 0,
+        })
+        : undefined;
+      return outcome(current.revision, {
+        command: command.name, shotId: plan.shotId, sourceLayerId: plan.sourceLayerId,
+        sourceKeyframeCount: plan.sourceKeyframeCount, canApply: plan.canApply,
+        appliedTargets: plan.appliedTargets, skippedTargets: plan.skippedTargets,
+        ...(previewed !== undefined ? { previewed } : {}),
+      });
+    }
+    if (command.name === 'motion.borrow.apply') {
+      const applied = editorProjectStore.editProjectWithResult(project => {
+        const res = applyMotionBorrow(project, command);
+        return { project: res.project, value: { appliedTargets: res.plan.appliedTargets, skippedTargets: res.plan.skippedTargets } };
+      }, '借用位置关键帧动作');
+      return outcome(current.revision, { command: command.name, shotId: command.shotId, ...applied.value });
+    }
+    if (command.name === 'motion.borrow.reapply.plan') {
+      const plan = planMotionBorrowReapply(current.project, command);
+      const previewed = command.previewInEditor && plan.candidateProject
+        ? previewDraft(plan.candidateProject, command.shotId, 'shot', {
+          width: plan.candidateProject.width, height: plan.candidateProject.height, fit: 'contain', startTimeMs: 0,
+        })
+        : undefined;
+      return outcome(current.revision, {
+        command: command.name, shotId: plan.shotId, sourceLayerId: plan.sourceLayerId,
+        sourceKeyframeCount: plan.sourceKeyframeCount, canApply: plan.canApply,
+        appliedTargets: plan.appliedTargets, skippedTargets: plan.skippedTargets,
+        ...(previewed !== undefined ? { previewed } : {}),
+      });
+    }
+    if (command.name === 'motion.borrow.reapply.apply') {
+      const applied = editorProjectStore.editProjectWithResult(project => {
+        const res = applyMotionBorrowReapply(project, command);
+        return { project: res.project, value: { appliedTargets: res.plan.appliedTargets, skippedTargets: res.plan.skippedTargets } };
+      }, '重套已选目标弹跳动作');
+      return outcome(current.revision, { command: command.name, shotId: command.shotId, ...applied.value });
+    }
     if (command.name === 'motion-preset.plan') return { ok: true, data: { revision: current.revision,
       ...planDesktopMotionPreset(current.project, command) } };
     if (command.name === 'motion-preset.list') {
@@ -1960,13 +2004,85 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       editorProjectStore.editProject(project => setEffectCueAudioTiming(project, command.shotId, command.cueId, command.clipId, command.mode), '设置声音联动');
       return outcome(current.revision, { command: command.name, cueId: command.cueId, clipId: command.clipId, mode: command.mode });
     }
+    if (command.name === 'effects.audio.sync-point') {
+      const planned = planAlignAudioClipSyncPointToCue(current.project, command.shotId, command.cueId, command.clipId, {
+        syncPointSourceMs: command.syncPointSourceMs,
+        cueOffsetMs: command.cueOffsetMs,
+      });
+      if (!planned.ok) return fail('COMMAND_FAILED', planned.reason ?? '片内响点对位失败。');
+      editorProjectStore.editProject(() => planned.project, '对准撞击响点');
+      return outcome(current.revision, {
+        command: command.name, cueId: command.cueId, clipId: command.clipId,
+        syncPointSourceMs: command.syncPointSourceMs, impactShotMs: planned.impactShotMs,
+        preRollMs: planned.preRollMs, shortfallMs: planned.shortfallMs,
+      });
+    }
     if (command.name === 'effects.unbind') {
       editorProjectStore.editProject(project => unbindEffectCue(project, command.shotId, command.cueId), '解除特效关联');
       return outcome(current.revision, { command: command.name, cueId: command.cueId });
     }
     if (command.name === 'review.grip-slip.check') {
-      const report = inspectGripSlip(current.project, command);
+      const project = current.project;
+      const report = inspectGripSlip(project, command);
+      if (command.preview && report.worstSlipFrame) {
+        const frame = report.worstSlipFrame.frame + (command.previewFrameOffset ?? 0);
+        if (!report.peakNeighborFrames.includes(frame)) return fail('INVALID_REQUEST', '该相邻帧不在本次有效握持区间。');
+        const shot = project.shots.find(row => row.id === command.shotId)!;
+        const selected = resolveGripSlipVersions(project, shot, command)[command.preview];
+        // The preview owns a detached view, not a live Take switch or History edit.
+        const view = { ...project, shots: project.shots.map(row => row.id === shot.id ? selected.shot : row) };
+        const previewed = previewDraft(view, shot.id, 'shot', { width: view.width, height: view.height, fit: 'contain',
+          startTimeMs: frameTimeMs(frame, project.fps), startPaused: true, readOnlySource: project });
+        return outcome(current.revision, { command: command.name, ...report, previewed, previewFrame: frame });
+      }
       return outcome(current.revision, { command: command.name, ...report });
+    }
+    if (command.name === 'shot.take.compose.plan') {
+      const plan = planShotTakeComposition(current.project, command);
+      const previewed = command.previewInEditor && plan.candidateProject
+        ? previewDraft(plan.candidateProject, command.shotId, 'shot', {
+          width: plan.candidateProject.width, height: plan.candidateProject.height, fit: 'contain', startTimeMs: command.startTimeMs ?? 0,
+        })
+        : undefined;
+      return outcome(current.revision, {
+        command: command.name, shotId: plan.shotId, baseTakeId: plan.baseTakeId,
+        canApply: plan.canApply, conflicts: plan.conflicts, sources: plan.sources,
+        ...(previewed !== undefined ? { previewed } : {}),
+      });
+    }
+    if (command.name === 'shot.take.compose.apply') {
+      let appliedTakeId = '';
+      let appliedSources: ReturnType<typeof planShotTakeComposition>['sources'] | undefined;
+      editorProjectStore.editProject(project => {
+        const applied = applyShotTakeComposition(project, command);
+        appliedTakeId = applied.takeId;
+        appliedSources = applied.plan.sources;
+        return applied.project;
+      }, '合成跨版创作方案');
+      return outcome(current.revision, {
+        command: command.name, shotId: command.shotId, takeId: appliedTakeId, sources: appliedSources,
+      });
+    }
+    if (command.name === 'editorial.occurrence.compose.plan') {
+      const planned = planOccurrenceTakeComposition(current.project, command);
+      const view = command.previewInEditor && planned.candidateProject && editorialView(planned.candidateProject, planned.sequenceId);
+      const span = view && editorialClock(view).spans.find(row => row.occurrence?.id === planned.occurrenceId);
+      return outcome(current.revision, {
+        ...(view && span ? { previewed: previewDraft(view, span.shot.id, 'project',
+          { width: view.width, height: view.height, fit: 'contain', startTimeMs: command.startTimeMs ?? span.startMs }) } : {}),
+        command: command.name, sequenceId: planned.sequenceId, occurrenceId: planned.occurrenceId,
+        shotId: planned.shotId, canApply: planned.plan.canApply, conflicts: planned.plan.conflicts, sources: planned.plan.sources,
+      });
+    }
+    if (command.name === 'editorial.occurrence.compose.apply') {
+      const applied = editorProjectStore.editProjectWithResult(project => {
+        const res = applyOccurrenceTakeComposition(project, command);
+        return { project: res.project, value: { takeId: res.takeId, sources: res.plan.sources } };
+      }, '仅对单次出场采纳合版');
+      return outcome(current.revision, {
+        command: command.name, sequenceId: command.sequenceId, occurrenceId: command.occurrenceId,
+        takeId: applied.value.takeId, sources: applied.value.sources,
+      });
     }
     if (command.name === 'composition.list') return outcome(current.revision, {
       command: command.name, compositions: (current.project.compositions ?? []).map(item =>

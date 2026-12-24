@@ -21,7 +21,6 @@ import {
 } from 'electron';
 import { lstat, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { registerIpcHandlers } from './ipc/register-ipc-handlers';
 import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/export-types';
 import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
@@ -31,8 +30,7 @@ import { startDesktopAutomation } from './ipc/desktop-automation';
 import { registerExportPreparationIpcHandlers } from './ipc/register-export-preparation-ipc-handlers';
 import { ExportService, type FullProbeExportResult } from './services/ExportService';
 import { ExportVisualCache } from './services/export-still-shot';
-import { ExportVisualIntermediate, fingerprintPackagedVisualRenderer } from './services/export-visual-intermediate';
-import { windowsSubtitleEnvironment } from './services/export-subtitle-environment';
+import { startVisualReuse } from './services/visual-reuse-startup';
 import { FileSystemService } from './services/FileSystemService';
 import { FormalOutputNameSeriesService } from './services/FormalOutputNameSeriesService';
 import { FFmpegAdapter } from './services/FFmpegAdapter';
@@ -367,33 +365,14 @@ async function initialize(): Promise<void> {
     ffprobePath: mediaTools.ffprobePath,
   });
   exportFileSystem = new FileSystemService();
-  const visualIntermediate = app.isPackaged && !process.env.VITE_DEV_SERVER_URL ? new ExportVisualIntermediate(
-    path.join(app.getPath('userData'), 'export-visual-intermediate'),
-  ) : undefined;
-  if (visualIntermediate) {
-    // The cache is disposable. Don't block the Editor or bundled CLI's
-    // cold launch while Chromium discovers its actual raster backend.
-    void (async () => {
-      const gpu = await Promise.race([
-        app.getGPUInfo('complete').catch(() => undefined),
-        delay(800, undefined, { ref: false }),
-      ]);
-      if (!gpu) return;
-      const switches = ['disable-gpu', 'disable-gpu-compositing', 'use-gl', 'use-angle', 'use-vulkan',
-        'force-color-profile', 'enable-features', 'disable-features'];
-      const identity = await fingerprintPackagedVisualRenderer(
-        path.join(__dirname, '../../dist/renderer/hidden.html'), gpu, app.getGPUFeatureStatus(),
-        switches.flatMap(flag => app.commandLine.hasSwitch(flag) ? [flag + '=' + app.commandLine.getSwitchValue(flag)] : []),
-      );
-      if (identity) visualIntermediate.initializeIdentity(identity, await windowsSubtitleEnvironment(app.getLocale()));
-    })().catch(() => {});
-  }
+  const visualReuse = startVisualReuse(app, hiddenWindowManager);
+  const { visualIntermediate } = visualReuse;
   app.on('child-process-gone', (_event, details) => {
     if (details.type !== 'GPU') return;
     // Chromium may change raster backends for the rest of this process.
     hiddenWindowManager.invalidateVisualCache();
     for (const helper of drawingHelpers) helper.invalidateVisualCache();
-    visualIntermediate?.disable();
+    visualReuse.invalidate();
     idleRendering?.rendererInvalidated();
   });
   // The observation service leases the same formal renderer. Share only its
@@ -416,8 +395,7 @@ async function initialize(): Promise<void> {
     signal => exportService!.acquireForegroundRenderer(signal),
     () => hiddenWindowManager!.beginBoundedFormalReuse(),
     (project, request) => assetCanvasImageService?.readFromValidatedProject(project, request) ?? Promise.reject(Error('参考不可用。')),
-    () => visualIntermediate?.active && hiddenWindowManager
-      ? JSON.stringify([visualIntermediate.rendererIdentity, hiddenWindowManager.visualCacheIdentity]) : undefined,
+    visualReuse.readVisualEpoch,
   );
   exportService.subscribe((update) => {
     const window = mainWindow;

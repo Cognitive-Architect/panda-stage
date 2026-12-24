@@ -1,8 +1,10 @@
-import { describe, expect, it } from 'vitest';
-import { ProjectSchema } from '../../src/domain';
+import { describe, expect, it, vi } from 'vitest';
+import { ProjectSchema, type Project } from '../../src/domain';
 import { inspectGripSlip } from '../../src/domain/services/GripSlipCheckService';
 import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -55,7 +57,9 @@ function buildHeldBagFixture() {
               property: 'transform.offsetX' as const,
               keys: [
                 { timeMs: 0, value: 0, interpolationToNext: 'linear' as const },
+                { timeMs: frameTimeMs(4, 24), value: 200 * frameTimeMs(4, 24) / frameTimeMs(10, 24), interpolationToNext: 'linear' as const },
                 { timeMs: frameTimeMs(5, 24), value: 100, interpolationToNext: 'linear' as const },
+                { timeMs: frameTimeMs(6, 24), value: 200 * frameTimeMs(6, 24) / frameTimeMs(10, 24), interpolationToNext: 'linear' as const },
                 { timeMs: frameTimeMs(10, 24), value: 200, interpolationToNext: 'linear' as const },
                 // Free-fall after releaseFrame=10: flies to +575 (world x=800)
                 { timeMs: frameTimeMs(20, 24), value: 575, interpolationToNext: 'linear' as const },
@@ -99,15 +103,17 @@ describe('grip slip inspection (#2140)', () => {
       }),
     }));
 
-    // Comparing original vs original: intentional +25/+10 offset is NOT flagged as slip, and free-fall >= 10 is ignored
-    const clean = inspectGripSlip(withTakes, {
+    // Two distinct versions of identical content are valid; same-version self-comparison is not.
+    const duplicate = editShotTake(f.project, f.shotId, { kind: 'fork', name: '相同版' });
+    const duplicates = listShotTakes(duplicate, f.shotId)!;
+    const clean = inspectGripSlip(duplicate, {
       shotId: f.shotId,
       handPoint: f.handPoint,
       propPoint: f.propPoint,
       gripStartFrame: 0,
       releaseFrame: 10,
-      baselineTakeId: origTakeId,
-      candidateTakeId: origTakeId,
+      baselineTakeId: duplicates.find(t => !t.active)!.id,
+      candidateTakeId: duplicates.find(t => t.active)!.id,
     });
     expect(clean.status).toBe('clear');
     expect(clean.worstSlipFrame).toBeNull();
@@ -126,6 +132,8 @@ describe('grip slip inspection (#2140)', () => {
     expect(slipped.status).toBe('slip-detected');
     expect(slipped.worstSlipFrame).not.toBeNull();
     expect(slipped.worstSlipFrame!.frame).toBe(5);
+    expect(slipped.peakNeighborFrames).toEqual([4, 5, 6]);
+    expect(slipped.slipFrames.map(row => row.frame)).toEqual([5]);
     expect(slipped.worstSlipFrame!.addedSlipPx).toBeCloseTo(60, 1);
     expect(slipped.worstSlipFrame!.baseline.offset.dx).toBeCloseTo(25, 0);
     expect(slipped.worstSlipFrame!.baseline.offset.dy).toBeCloseTo(10, 5);
@@ -135,7 +143,30 @@ describe('grip slip inspection (#2140)', () => {
     // Local fix of frame 5 clears slip while preserving dialogues/unrelated layers, and undo reproduces the slip
     editorProjectStore.open('C:/synthetic-grip-slip.pandastage', withTakes);
     try {
-      const before = editorProjectStore.getSnapshot()!.project;
+      const snapshot = editorProjectStore.getSnapshot()!;
+      const before = snapshot.project;
+      const sessionId = '12900000-0000-4000-8000-000000000001';
+      const preview = vi.fn<Parameters<typeof executeDesktopAutomation>[1]>(() => true);
+      const run = (command: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        requestId: '12900000-0000-4000-8000-000000000002', sessionId, deadlineMs: Date.now() + 5000,
+        appVersion: 'test', command,
+      }), preview);
+      const state = run({ name: 'state' });
+      if (!state.ok) throw new Error(state.message);
+      const command = { name: 'review.grip-slip.check', session: state.data.session, expectedRevision: snapshot.revision,
+        shotId: f.shotId, handPoint: f.handPoint, propPoint: f.propPoint, gripStartFrame: 0, releaseFrame: 10,
+        baselineTakeId: origTakeId, candidateTakeId: slipTakeId };
+      for (const version of ['baseline', 'candidate']) {
+        expect(run({ ...command, preview: version })).toMatchObject({ ok: true, data: { previewed: true, previewFrame: 5 } });
+      }
+      expect(preview.mock.calls.map(call => call[3]?.startTimeMs)).toEqual([frameTimeMs(5, 24), frameTimeMs(5, 24)]);
+      expect(preview.mock.calls.map(call => call[0].shots.find(row => row.id === f.shotId)?.layers
+        .find(row => row.id === f.bagLayerId)?.shotMotion?.tracks[0]?.keys.find(key => key.timeMs === frameTimeMs(5, 24))?.value)).toEqual([100, 160]);
+      expect(run({ ...command, preview: 'candidate', previewFrameOffset: 1 })).toMatchObject({ ok: true, data: { previewFrame: 6 } });
+      expect(run({ ...command, occludedFrames: [5] })).toMatchObject({ ok: true, data: {
+        status: 'partial-unverifiable', verifiableRanges: [{ firstFrame: 0, lastFrame: 4 }, { firstFrame: 6, lastFrame: 9 }],
+      } });
+      expect(editorProjectStore.getSnapshot()).toBe(snapshot);
       editorProjectStore.editProject(project => ProjectSchema.parse({
         ...project,
         shots: project.shots.map(s => s.id !== f.shotId ? s : {
@@ -157,7 +188,12 @@ describe('grip slip inspection (#2140)', () => {
       });
       expect(fixedReport.status).toBe('clear');
       expect(fixedReport.checkDigest).not.toBe(slipped.checkDigest);
-      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toEqual(before.shots[0]!.dialogues);
+      const afterShot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+      expect(afterShot.dialogues).toEqual(before.shots[0]!.dialogues);
+      expect(afterShot.audioClips).toEqual(before.shots[0]!.audioClips);
+      expect(afterShot.layers.filter(row => row.id !== f.bagLayerId)).toEqual(before.shots[0]!.layers.filter(row => row.id !== f.bagLayerId));
+      expect(afterShot.layers.find(row => row.id === f.bagLayerId)?.shotMotion?.tracks[0]?.keys.at(-1))
+        .toEqual(before.shots[0]!.layers.find(row => row.id === f.bagLayerId)?.shotMotion?.tracks[0]?.keys.at(-1));
       // Undo reproduces the slip
       expect(editorProjectStore.undo()).toBe(true);
       const undoneReport = inspectGripSlip(editorProjectStore.getSnapshot()!.project, {
@@ -181,7 +217,10 @@ describe('grip slip inspection (#2140)', () => {
         layers: s.layers.map(l => l.id === f.bagLayerId ? { ...l, visible: false } : l),
       }),
     });
-    const report = inspectGripSlip(hiddenBag, {
+    const versions = editShotTake(hiddenBag, f.shotId, { kind: 'fork', name: '隐藏版' });
+    const baselineTakeId = listShotTakes(versions, f.shotId)!.find(t => !t.active)!.id;
+    const report = inspectGripSlip(versions, {
+      baselineTakeId,
       shotId: f.shotId,
       handPoint: f.handPoint,
       propPoint: f.propPoint,
@@ -190,6 +229,55 @@ describe('grip slip inspection (#2140)', () => {
     });
     expect(report.status).toBe('unverifiable');
     expect(report.verifiableRanges).toEqual([]);
-    expect(report.unverifiableRanges).toEqual([{ firstFrame: 0, lastFrame: 5, reason: expect.stringContaining('握点') }]);
+    expect(report.unverifiableRanges).toEqual([{ firstFrame: 0, lastFrame: 5, reason: expect.stringContaining('不可见') }]);
   });
+  it('rejects self-comparison and uses the strict native command with partial evidence and bounded tails', () => {
+    const f = buildHeldBagFixture();
+    const project = editShotTake(f.project, f.shotId, { kind: 'fork', name: '候选' });
+    const takes = listShotTakes(project, f.shotId)!;
+    const baselineTakeId = takes.find(t => !t.active)!.id;
+    const activeId = takes.find(t => t.active)!.id;
+    const fields = { shotId: f.shotId, handPoint: f.handPoint, propPoint: f.propPoint, gripStartFrame: 0, releaseFrame: 10 };
+    expect(() => inspectGripSlip(project, fields)).toThrow();
+    expect(() => inspectGripSlip(project, { ...fields, candidateTakeId: activeId })).toThrow();
+    expect(() => inspectGripSlip(project, { ...fields, baselineTakeId, candidateTakeId: baselineTakeId })).toThrow();
+    expect(() => inspectGripSlip(project, { ...fields, candidateTakeId: IDS.unknownExpression })).toThrow();
+    expect(inspectGripSlip(project, { ...fields, candidateTakeId: baselineTakeId }).status).toBe('clear');
+    const sessionId = '12900000-0000-4000-8000-000000000001';
+    const preview = vi.fn<(project: Project, shotId: string) => boolean>(() => true);
+    const run = (command: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: '12900000-0000-4000-8000-000000000002', sessionId, deadlineMs: Date.now() + 5000,
+      appVersion: 'test', command,
+    }), preview);
+    editorProjectStore.open('C:/synthetic-grip-command.pandastage', project);
+    try {
+      const state = run({ name: 'state' });
+      if (!state.ok) throw new Error(state.message);
+      const before = editorProjectStore.getSnapshot()!;
+      const command = { name: 'review.grip-slip.check', session: state.data.session, expectedRevision: before.revision,
+        ...fields, baselineTakeId };
+      expect(run({ ...command, occludedFrames: [2, 3] })).toMatchObject({ ok: true, data: {
+        status: 'partial-unverifiable', verifiableRanges: [{ firstFrame: 0, lastFrame: 1 }, { firstFrame: 4, lastFrame: 9 }],
+        unverifiableRanges: [{ firstFrame: 2, lastFrame: 3, reason: expect.stringContaining('遮挡') }],
+      } });
+      expect(run({ ...command, propPoint: { ...f.propPoint, partId: 'missing' } })).toMatchObject({ ok: true, data: {
+        status: 'unverifiable', unverifiableRanges: [{ firstFrame: 0, lastFrame: 9, reason: expect.stringContaining('缺失') }],
+      } });
+      expect(run({ ...command, gripStartFrame: 78, releaseFrame: Number.MAX_SAFE_INTEGER })).toMatchObject({ ok: true, data: {
+        status: 'unverifiable', verifiableRanges: [], unverifiableRanges: [{ firstFrame: 78, lastFrame: Number.MAX_SAFE_INTEGER - 1,
+          reason: expect.stringContaining('超出镜头') }],
+      } });
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+      expect(preview).not.toHaveBeenCalled();
+      editorProjectStore.editProject(source => ProjectSchema.parse({ ...source, shots: source.shots.map(row => row.id !== f.shotId ? row : {
+        ...row, layers: row.layers.map(layer => layer.id === f.bagLayerId ? { ...layer, visible: false } : layer),
+      }) }), '隐藏握点');
+      const hiddenSnapshot = editorProjectStore.getSnapshot()!;
+      expect(run({ ...command, expectedRevision: hiddenSnapshot.revision })).toMatchObject({ ok: true, data: {
+        status: 'unverifiable', unverifiableRanges: [{ firstFrame: 0, lastFrame: 9, reason: expect.stringContaining('不可见') }],
+      } });
+      expect(editorProjectStore.getSnapshot()).toBe(hiddenSnapshot);
+    } finally { editorProjectStore.clear(); }
+  });
+
 });
