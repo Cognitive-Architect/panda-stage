@@ -1968,7 +1968,7 @@ it('continues the same paid screening epoch after a verified artwork replacement
     ...alternatives.map((id, i) => ({ ...originalAsset, id, relativePath: 'epoch-' + i + '.png' })),
   ].map(async asset => {
     const relativePath = 'assets/' + asset.relativePath;
-    const index = alternatives.indexOf(asset.id);
+    const index = alternatives.findIndex(id => id === asset.id);
     const bytes = index < 0 ? originalPng : encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(100 + index) });
     await writeFile(path.join(root, relativePath), bytes);
     return { ...asset, relativePath, width: 2, height: 2, sha256: createHash('sha256').update(bytes).digest('hex') };
