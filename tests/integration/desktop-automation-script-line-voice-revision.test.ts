@@ -245,6 +245,14 @@ it('borrows tail time via desktop automation, previews read-only, saves/reopens,
     expect(editor.getSnapshot()).toBe(before);
     expect(editor.history.getSnapshot().undoCount).toBe(0);
 
+    // The following dialogue's bound WAV is retimed, even without a
+    // generated-mouth authorization. A same-revision source substitution
+    // after successful preview must not be accepted into History.
+    await writeFile(path.join(root, nextAsset!.relativePath), oldBytes);
+    expect(await call('dialogue.script-line.voice.apply')).toMatchObject({ ok: false, message: expect.stringContaining('无法核验') });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+    await writeFile(path.join(root, nextAsset!.relativePath), nextBytes);
     const applyRes = await call('dialogue.script-line.voice.apply');
     expect(applyRes).toMatchObject({ ok: true, data: { changed: true, mode: 'borrow-tail' } });
     const accepted = editor.getSnapshot()!.project;

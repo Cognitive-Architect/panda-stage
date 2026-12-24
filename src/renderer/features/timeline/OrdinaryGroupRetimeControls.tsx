@@ -5,7 +5,7 @@ import { planOrdinaryPositionGroupRetime } from '../../../domain/ordinary-layer-
 import { frameIndexForTimeMs, frameTimeMs } from '../../../domain/timeline/frame-grid';
 import type { OrdinaryPositionGroupRetime } from '../../../domain/models/ordinaryLayerPerformance';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
-import { selectionStore, type TimelineTimeSelectionRef } from '../../stores/selectionStore';
+import { selectionStore, timelineTimeSelectionKey, type TimelineTimeSelectionRef } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
 import { timelineUiStore } from './timelineUiStore';
@@ -129,6 +129,9 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
         const originalSelection = selectionStore.getSelectedTimeItems();
         const originalLayerIds = selectionStore.getSelectedLayerIds();
         const originalPrimary = selectionStore.getSelectedLayerId();
+        const originalLayerAnchor = selectionStore.getSelectionAnchorLayerId();
+        const originalScopeBound = selectionStore.isLayerSelectionScopeBound();
+        const originalTimeAnchor = selectionStore.getTimeSelectionAnchorId();
         const originalTime = timelineUiStore.getSnapshot().currentTimeMs;
         const owner = preview.owner;
         const originalLocal = localRows;
@@ -140,17 +143,28 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
         const nextSelection: readonly TimelineTimeSelectionRef[] = preview.input.occurrenceId ? originalSelection :
           preview.result.entries.flatMap(row => row.keys.map(key => ({ kind: 'property-key' as const, layerId: row.layerId,
             target: { kind: 'layer' as const, layerId: row.layerId }, property: row.property, timeMs: key.timeMs })));
-        const restore = (keys: readonly TimelineTimeSelectionRef[]) => {
+        let nextTimeAnchor = originalTimeAnchor;
+        if (!preview.input.occurrenceId && originalTimeAnchor) {
+          const anchor = originalSelection.find(item => timelineTimeSelectionKey(item) === originalTimeAnchor);
+          if (anchor?.kind === 'property-key') {
+            const inputEntry = preview.input.entries.find(entry => entry.layerId === anchor.layerId && entry.property === anchor.property);
+            const resultEntry = preview.result.entries.find(entry => entry.layerId === anchor.layerId && entry.property === anchor.property);
+            const index = inputEntry?.expectedKeys.findIndex(key => key.timeMs === anchor.timeMs) ?? -1;
+            const moved = resultEntry?.keys[index];
+            if (moved) nextTimeAnchor = timelineTimeSelectionKey({ ...anchor, timeMs: moved.timeMs });
+          }
+        }
+        const restore = (keys: readonly TimelineTimeSelectionRef[], timeAnchor: string | null) => {
           if (editorProjectStore.getProjectInstanceId() !== owner || shotStore.getCurrentShotId() !== shot.id) return;
-          selectionStore.setSelectedLayerIds(originalLayerIds, originalPrimary);
-          selectionStore.selectTimeItems(keys);
+          if (originalPrimary) selectionStore.restoreLayerSelection(originalLayerIds, originalPrimary, originalLayerAnchor, originalScopeBound);
+          selectionStore.selectTimeItems(keys, { anchorId: timeAnchor });
           timelineUiStore.seek(originalTime, shot.durationMs);
         };
         editorProjectStore.updateProject(preview.result.project, '错帧与组选段变速', {}, {
-          afterUndo: () => { restore(originalSelection); if (target) setLocalRows(originalLocal); },
-          afterRedo: () => { restore(nextSelection); if (target) setLocalRows(nextLocal); },
+          afterUndo: () => { restore(originalSelection, originalTimeAnchor); if (target) setLocalRows(originalLocal); },
+          afterRedo: () => { restore(nextSelection, nextTimeAnchor); if (target) setLocalRows(nextLocal); },
         });
-        restore(nextSelection);
+        restore(nextSelection, nextTimeAnchor);
         if (target) setLocalRows(nextLocal);
       }
       setPreview(undefined); onDraft?.(null); setError('');

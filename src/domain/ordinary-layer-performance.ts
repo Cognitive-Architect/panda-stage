@@ -10,7 +10,7 @@ import { canInsertLayerRootMotion } from './layer-animation';
 import { evaluateAnimationTrackAtTime } from './evaluate-animation-core';
 import { evaluateTargetMotionValues, targetTracks, type TransformAnimationMotionValues } from './animation-track-ops';
 import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from './timeline/frame-grid';
-import { editorialClock, editorialView } from './selectors/editorialClock';
+import { resolveOccurrenceExclusiveBounds } from './services/EditorialCueRetimeService';
 import { shotTakeOverrides } from './services/RehearsalChanges';
 import { editAnimationPropertyKey, retimeAnimationPropertyRange } from './services/AnimationPropertyCurveService';
 
@@ -316,18 +316,14 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
   assertShotEditable(project, shotId);
   const source = project.shots.find(row => row.id === shotId);
   if (!source) throw Error('镜头已不存在。');
-  const sequence = input.sequenceId ? project.editorialSequences?.find(row => row.id === input.sequenceId) : undefined;
-  const span = input.sequenceId ? editorialClock(editorialView(project, input.sequenceId)).spans
-    .find(row => row.occurrence?.id === input.occurrenceId) : undefined;
-  const occurrence = span?.occurrence;
+  const bounds = input.sequenceId && input.occurrenceId
+    ? resolveOccurrenceExclusiveBounds(project, input.sequenceId, input.occurrenceId) : undefined;
+  const sequence = bounds?.sequence, span = bounds?.span, occurrence = bounds?.picked;
   const set = project.shotTakes?.find(row => row.shotId === shotId);
-  if (input.sequenceId && (!sequence || !span || !occurrence || span.shot.id !== shotId || span.reverse || span.rate !== 1 ||
-      sequence.cameraCut || occurrence.exchange?.gap || occurrence.rehearsalDraft || occurrence.pickupSelection ||
-      occurrence.cueRetimeSelection || occurrence.selectionReason || occurrence.selectionReasonTakeId ||
-      occurrence.intentionalAirborne?.length || occurrence.intentionalMisses?.length ||
-      (occurrence.takeId && !set?.takes.some(row => row.id === occurrence.takeId)) ||
-      input.startMs < span.sourceInMs || input.endMs > span.sourceOutMs))
-    throw Error('出场、演法、保护收据或源时间不适用。');
+  if (bounds && (bounds.span.shot.id !== shotId || bounds.span.rate !== 1 ||
+      bounds.picked.cueRetimeSelection || bounds.picked.intentionalAirborne?.length || bounds.picked.intentionalMisses?.length ||
+      input.startMs < bounds.sourceMin || input.endMs > bounds.sourceMax))
+    throw Error('出场、演法、保护收据或共享转场区间不适用。');
   if (!span && (set || project.editorialSequences?.some(row => row.occurrences.some(item => item.shotId === shotId))))
     throw Error('共享镜头必须明确指定独立出场。');
   const shot = span?.shot ?? source;

@@ -384,6 +384,21 @@ it('rebuilds an old permitted second appearance key on the latest take, preservi
     { id: last, shotId, sourceInMs: 0, sourceOutMs: 2000 },
   ] }] });
   const request = { projectId: scoped.id, sequenceId, occurrenceId: last, shotId, layerId: IDS.layerAsset, property, keyTimeMs: 708, startMs: 500, endMs: 1001, value: 460 };
+  // Reject old or newly introduced incoming overlap, and outgoing overlap too.
+  const incoming = ProjectSchema.parse({ ...scoped, editorialSequences: scoped.editorialSequences!.map(sequence => ({
+    ...sequence, occurrences: sequence.occurrences.map(occurrence => occurrence.id === last ? {
+      ...occurrence, transitionIn: { kind: 'dissolve', durationMs: 900 },
+    } : occurrence),
+  })) });
+  expect(planOccurrenceKeyRework(incoming, incoming, request)).toMatchObject({ status: 'conflict' });
+  expect(planOccurrenceKeyRework(scoped, incoming, request)).toMatchObject({ status: 'conflict' });
+  expect(planOccurrenceKeyRework(incoming, scoped, request)).toMatchObject({ status: 'conflict' });
+  const outgoing = ProjectSchema.parse({ ...scoped, editorialSequences: scoped.editorialSequences!.map(sequence => ({
+    ...sequence, occurrences: sequence.occurrences.map(occurrence => occurrence.id === first ? {
+      ...occurrence, sourceOutMs: 1500,
+    } : occurrence.id === middle ? { ...occurrence, transitionIn: { kind: 'dissolve', durationMs: 900 } } : occurrence),
+  })) });
+  expect(planOccurrenceKeyRework(outgoing, outgoing, { ...request, occurrenceId: first })).toMatchObject({ status: 'conflict' });
   const edited = ProjectSchema.parse({ ...scoped, shots: scoped.shots.map(shot => shot.id !== shotId ? shot : {
     ...shot, timelineEvents: shot.timelineEvents.map(event => event.id === f.exprId ? { ...event, startMs: 1292, endMs: 1292 } : event),
   }) });

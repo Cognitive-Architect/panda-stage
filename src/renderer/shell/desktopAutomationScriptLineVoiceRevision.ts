@@ -22,9 +22,13 @@ export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSna
   const choice = plan.choices.find(row => row.mode === mode);
   if (!choice?.project) throw new Error(choice?.blockers.join('；') || '未选择可用换录方案。');
   const originalShot = snapshot.project.shots.find(row => row.id === input.shotId)!;
-  const generatedIds = new Set(input.followGeneratedDialogueIds ?? []);
-  const linkedAssets = originalShot.dialogues.filter(row => generatedIds.has(row.id) && choice.borrowTail?.movedDialogueIds.includes(row.id))
-    .flatMap(row => originalShot.audioClips.filter(clip => clip.id === row.audioClipId).map(clip => clip.assetId));
+  // Every managed recording that the accepted native plan retimes must
+  // still match its source bytes, whether or not its line has generated poses.
+  const linkedAssets = (choice.borrowTail?.movedAudioClipIds ?? []).map(id => {
+    const clip = originalShot.audioClips.find(row => row.id === id);
+    if (!clip) throw new Error('找不到需顺延的原录音。');
+    return clip.assetId;
+  });
   const pins = [...new Set([plan.oldAssetId, plan.assetId, ...linkedAssets, ...choice.soundChanges.map(row => row.assetId)])].flatMap(id => id ? [{ assetId: id,
     sha256: snapshot.project.assets.find(row => row.id === id)?.sha256 }] : []);
   await verifyCurrentAudioPins(snapshot, pins, api, live);

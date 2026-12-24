@@ -7,7 +7,7 @@ import { ProjectSchema, type Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
 import { ShotTakeSetSchema, type ShotTakeSet } from '../models/shotTake';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
-import { editorialClock, editorialView } from '../selectors/editorialClock';
+import { resolveOccurrenceExclusiveBounds } from './EditorialCueRetimeService';
 import { editAnimationPropertyKey } from './AnimationPropertyCurveService';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { applyRehearsalChanges, rehearsalChanges, readShotTake, shotTakeOverrides } from './RehearsalChanges';
@@ -461,17 +461,14 @@ export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: 
       ![input.keyTimeMs, input.startMs, input.endMs, input.value].every(Number.isFinite) ||
       input.startMs >= input.endMs) return conflict('缺少明确的出场、对象、属性或时间授权。');
     const resolve = (project: Project) => {
-      const sequence = project.editorialSequences?.find(row => row.id === input.sequenceId);
-      const span = editorialClock(editorialView(project, input.sequenceId)).spans.find(row => row.occurrence?.id === input.occurrenceId);
-      if (!sequence || sequence.cameraCut || !span?.occurrence || span.occurrence.exchange?.gap ||
-        span.shot.id !== input.shotId || span.reverse || span.shot.sharedSceneLink) throw Error('出场不可独立编辑。');
-      if (span.occurrence.rehearsalDraft || span.occurrence.pickupSelection || span.occurrence.cueRetimeSelection ||
-        span.occurrence.selectionReason || span.occurrence.selectionReasonTakeId || span.occurrence.intentionalAirborne?.length ||
-        span.occurrence.intentionalMisses?.length) throw Error('已存在作者选版、保护或返工收据；须先明确授权处置原收据。');
-      const take = project.shotTakes?.find(set => set.shotId === input.shotId);
-      if (span.occurrence.takeId && !take?.takes.some(row => row.id === span.occurrence!.takeId)) throw Error('出场演法失效。');
-      return { span, take, occurrence: span.occurrence, clock: [span.startMs, span.endMs, span.sourceInMs, span.sourceOutMs, span.rate,
-        span.occurrence.takeId ?? take?.activeId, span.occurrence.transitionIn] };
+      const { span, picked, existing: take, sourceMin, sourceMax } =
+        resolveOccurrenceExclusiveBounds(project, input.sequenceId, input.occurrenceId);
+      if (span.shot.id !== input.shotId || input.startMs < sourceMin || input.endMs > sourceMax)
+        throw Error('出场授权跨越共享转场区间。');
+      if (picked.cueRetimeSelection || picked.intentionalAirborne?.length || picked.intentionalMisses?.length)
+        throw Error('已存在作者选版、保护或返工收据；须先明确授权处置原收据。');
+      return { span, take, occurrence: picked, clock: [span.startMs, span.endMs, span.sourceInMs, span.sourceOutMs, span.rate,
+        picked.takeId ?? take?.activeId, picked.transitionIn] };
     };
     const old = resolve(frozen), live = resolve(current);
     assertShotEditable(current, input.shotId);

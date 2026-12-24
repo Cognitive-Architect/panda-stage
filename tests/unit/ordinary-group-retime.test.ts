@@ -11,7 +11,7 @@ import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
-import { selectionStore, type TimelineTimeSelectionRef } from '../../src/renderer/stores/selectionStore';
+import { selectionStore, timelineTimeSelectionKey, type TimelineTimeSelectionRef } from '../../src/renderer/stores/selectionStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { buildProject, IDS } from './domain/testProject';
@@ -41,6 +41,13 @@ const chosen = (project: Project) => layers.slice(0, 2).map((layerId, index) => 
 it('scales and staggers only two exact independent pulses, then nudges only one occurrence once', () => {
   const source = fixture();
   const input = { sequenceId, occurrenceId, startMs: frameTimeMs(3), endMs: frameTimeMs(22), entries: chosen(source) };
+  const transition = ProjectSchema.parse({ ...source, editorialSequences: source.editorialSequences!.map(sequence => ({
+    ...sequence, occurrences: sequence.occurrences.map(occurrence => occurrence.id === secondOccurrence ? {
+      ...occurrence, transitionIn: { kind: 'dissolve', durationMs: 1000 },
+    } : { ...occurrence, sourceOutMs: 1500 }),
+  })) });
+  expect(() => planOrdinaryPositionGroupRetime(transition, IDS.shot, { ...input, occurrenceId: secondOccurrence })).toThrow('共享转场');
+  expect(() => planOrdinaryPositionGroupRetime(transition, IDS.shot, input)).toThrow('共享转场');
   const plan = planOrdinaryPositionGroupRetime(source, IDS.shot, input);
   expect(plan.entries.map(row => row.keys.map(key => key.timeMs))).toEqual([[4, 10, 16], [6, 12, 18]].map(row => row.map(frame => frameTimeMs(frame))));
   expect(plan.project.shots).toEqual(source.shots);
@@ -129,11 +136,13 @@ it('actual curve panel adopts occurrence group, then selects one private Take ra
   const project = fixture();
   editor.open('/tmp/group-retime-occurrence.pandastage', project);
   shotStore.select(IDS.shot);
-  selectionStore.setSelectedLayerIds([layers[0]!, layers[1]!], layers[0]!);
+  selectionStore.restoreLayerSelection([layers[0]!], layers[0]!, layers[2]!, true);
+  expect(selectionStore.isLayerSelectionScopeBound()).toBe(true);
   const selected: TimelineTimeSelectionRef[] = chosen(project).flatMap(row => row.expectedKeys.map(key => ({
     kind: 'property-key', target: { kind: 'layer', layerId: row.layerId }, layerId: row.layerId, property, timeMs: key.timeMs,
   })));
-  selectionStore.selectTimeItems(selected);
+  const timeAnchor = timelineTimeSelectionKey(selected[0]!);
+  selectionStore.selectTimeItems(selected, { anchorId: timeAnchor });
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
   const onDraft = vi.fn();
   const Harness = () => {
@@ -179,6 +188,9 @@ it('actual curve panel adopts occurrence group, then selects one private Take ra
     const first = editor.getSnapshot()!.project;
     expect(editor.history.getSnapshot().undoCount).toBe(1);
     expect(first.shots).toEqual(project.shots);
+    expect(selectionStore.isLayerSelectionScopeBound()).toBe(true);
+    expect(selectionStore.getSelectionAnchorLayerId()).toBe(layers[2]);
+    expect(selectionStore.getTimeSelectionAnchorId()).toBe(timeAnchor);
     const firstA = editorialClock(first).spans[0]!.shot;
     expect([...group().querySelectorAll<HTMLSelectElement>('[aria-label="出场尾键"]')].map(el => Number(el.value))).toEqual([16, 18].map(frame => frameTimeMs(frame)));
     await act(async () => group().querySelectorAll<HTMLInputElement>('input[type="checkbox"]')[1]!.click());
@@ -196,5 +208,20 @@ it('actual curve panel adopts occurrence group, then selects one private Take ra
     expect(secondA!.shot.layers.find(layer => layer.id === layers[1])).toEqual(firstA.layers.find(layer => layer.id === layers[1]));
     expect(secondB!.shot).toEqual(project.shots[0]);
     expect(editor.history.getSnapshot().undoCount).toBe(2);
+    await act(async () => { expect(editor.undo()).toBe(true); });
+    expect(selectionStore.isLayerSelectionScopeBound()).toBe(true);
+    expect(selectionStore.getSelectionAnchorLayerId()).toBe(layers[2]);
+    await act(async () => { expect(editor.redo()).toBe(true); });
+    expect(selectionStore.isLayerSelectionScopeBound()).toBe(true);
+    expect(selectionStore.getSelectionAnchorLayerId()).toBe(layers[2]);
+    const otherSequence = randomUUID();
+    await act(async () => editor.updateProject(ProjectSchema.parse({ ...second,
+      activeEditorialSequenceId: otherSequence,
+      editorialSequences: [...second.editorialSequences!, { id: otherSequence, name: '另一出场', occurrences: [{
+        ...second.editorialSequences![0]!.occurrences[1]!, id: randomUUID(),
+      }] }],
+    })));
+    expect(selectionStore.getSelectedLayerIds()).toEqual([]);
+    expect(selectionStore.getSelectedTimeItems()).toEqual([]);
   } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
 });
