@@ -83,9 +83,11 @@ const PriorityPreview = z.object({
     reason: z.enum(['missing', 'unavailable']) })).max(5).optional(),
 });
 
+type PictureMarkerSource = { jobId: string; frameIndex: number; id: string; version: number; label: string };
+
 function PriorityPresentation({ value, laneOrder, eyeMarker }: {
   value: z.infer<typeof PriorityPreview>; laneOrder: readonly string[];
-  eyeMarker?: { width: number; height: number; mark: (region: string, kind: 'eye' | 'hand') => void };
+  eyeMarker?: { width: number; height: number; mark: (region: string, kind: 'eye' | 'hand', source: PictureMarkerSource) => void };
 }) {
   const [marker, setMarker] = useState<{ id: string; kind: 'eye' | 'hand'; first?: { x: number; y: number } }>();
 
@@ -169,7 +171,8 @@ function PriorityPresentation({ value, laneOrder, eyeMarker }: {
             const left = Math.round(Math.min(x, marker.first.x)), top = Math.round(Math.min(y, marker.first.y));
             const right = Math.round(Math.max(x, marker.first.x)), bottom = Math.round(Math.max(y, marker.first.y));
             if (right <= left || bottom <= top) return;
-            eyeMarker.mark([left, top, right - left, bottom - top].join(','), marker.kind);
+            eyeMarker.mark([left, top, right - left, bottom - top].join(','), marker.kind,
+              { jobId: value.jobId, frameIndex: value.frameIndex, id: row.id, version: row.version, label: row.label });
             setMarker(undefined);
           }}
           onLoad={event => {
@@ -543,7 +546,11 @@ export function RehearsalObservationControls({
   const overlapScope = JSON.stringify([scope, shotId, first, last, output.width, output.height, chosen.map(row => [row.id, row.version]), targetScope, targetFrame]);
   const perf = performanceDraft.scope === overlapScope ? performanceDraft : { scope: overlapScope, eyeLayer: '', subject: '', region: '', ignored: '',
     handLayer: '', handPart: '', handPoint: '', propLayer: '', propPart: '', propPoint: '', gripStart: '', release: '', occluded: '', intentional: '' };
-  const setPerf = (key: keyof typeof perf, value: string) => setPerformanceDraft({ ...perf, [key]: value });
+  const [pictureMarker, setPictureMarker] = useState<{ binding: string; source: PictureMarkerSource; editorial: boolean; stale?: true }>();
+  const setPerf = (key: keyof typeof perf, value: string) => {
+    setPerformanceDraft({ ...perf, [key]: value });
+    if (key === 'region') { setPictureMarker(undefined); setRegionKindDraft(undefined); }
+  };
   const [regionKindDraft, setRegionKindDraft] = useState<{ scope: string; kind: 'eye' | 'hand' }>();
   const regionKind = regionKindDraft?.scope === overlapScope ? regionKindDraft.kind : undefined;
   const optionalNumbers = (value: string) => value.trim() ? numbers(value) : [];
@@ -806,7 +813,7 @@ export function RehearsalObservationControls({
     if ((reuseOf && expired) || (!context && (invalid || followInvalid || (!audit && !chosen.length)))) return;
     const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first;
     const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last;
-    if (to < from || (audit && (performanceInvalid || (overlapRequested && !overlapValid) || (loopSeam && !!support && to === from)))) return;
+    if (to < from || (audit && (globalMarkerInvalid || performanceInvalid || (overlapRequested && !overlapValid) || (loopSeam && !!support && to === from)))) return;
     const rules = audit ? {
       ...(wantsEye && eyeRule.success && { eyeOcclusion: eyeRule.data }),
       ...(wantsGrip && gripRule.success && { gripSlip: gripRule.data }),
@@ -935,6 +942,31 @@ export function RehearsalObservationControls({
   }, [priorityBinding]);
   const shownPreview = !expired && priorityFrame !== undefined && preview?.scope === scope &&
     preview.binding === priorityBinding && preview.value.jobId === jobId ? preview.value : undefined;
+  // The coordinates can be reused later only as a separately entered common
+  // ROI. Image-derived coordinates belong to the exact retained lane and job.
+  const markerBinding = JSON.stringify([overlapScope, stageSize, jobId, currentFrame,
+    editorialPriority ? selectedPriorityFrame : undefined, receipt?.candidates.map(row => [row.id, row.version])]);
+  useLayoutEffect(() => {
+    setPictureMarker(prior => prior && !prior.stale && prior.binding !== markerBinding ? { ...prior, stale: true } : prior);
+  }, [markerBinding]);
+  const markerCurrent = pictureMarker && !pictureMarker.stale && pictureMarker.binding === markerBinding &&
+    !expired && scopeApplicable && pictureMarker.source.jobId === jobId &&
+    receipt?.candidates.some(row => row.id === pictureMarker.source.id && row.version === pictureMarker.source.version);
+  const globalMarkerInvalid = wantsEye && !!pictureMarker && (!markerCurrent || pictureMarker.editorial);
+  const editorialMarkerCurrent = markerCurrent && pictureMarker?.editorial && pictureMarker.source.frameIndex === targetFrame;
+  const explicitComparison = chosen.find(row => row.id === pictureCandidate);
+  const editorialComparison = pictureMarker && editorialMarkerCurrent && pictureMarker.source.id !== setId
+    ? chosen.find(row => row.id === pictureMarker.source.id &&
+      (row.version === undefined || row.version === pictureMarker.source.version))
+    : !pictureMarker || editorialMarkerCurrent
+      ? explicitComparison ?? (chosen.length === 1 ? chosen[0] : undefined) : undefined;
+  const editorialVersions = pictureMarker && editorialMarkerCurrent
+    ? selectedCandidates.flatMap(id => {
+      const version = receipt?.candidates.find(row => row.id === id)?.version;
+      return version === undefined ? [] : [{ id, version }];
+    }) : undefined;
+  const editorialMarkerInvalid = !!pictureMarker && (!editorialMarkerCurrent ||
+    editorialVersions?.length !== selectedCandidates.length);
   async function showPriority() {
     if (shownPreview) { setPreview(undefined); return; }
     if (!jobId || expired || priorityFrame === undefined || readingPriority || !acceptedAction || !receipt) return;
@@ -1310,7 +1342,13 @@ export function RehearsalObservationControls({
       eyeMarker={stageSize && acceptedAction.shotId === shotId && scopeApplicable && !!auditLayers?.length && !busy && !acceptedAction.region &&
         !acceptedAction.continuous?.follow && !acceptedAction.continuous?.projectTimeline &&
         (!acceptedAction.continuous?.editorialSequenceId || acceptedAction.continuous.editorialOccurrenceId === manualOccurrence?.id && priorityFrame === targetFrame) &&
-        acceptedAction.output?.fit !== 'crop' ? { ...stageSize, mark: (region, kind) => { setPerf('region', region); setRegionKindDraft({ scope: overlapScope, kind }); } } : undefined} />}
+        acceptedAction.output?.fit !== 'crop' ? { ...stageSize, mark: (region, kind, source) => {
+          if (latestPriority.current !== priorityBinding || source.jobId !== jobId || source.frameIndex !== priorityFrame ||
+              !receipt?.candidates.some(row => row.id === source.id && row.version === source.version)) return;
+          setPerformanceDraft({ ...perf, region });
+          setRegionKindDraft({ scope: overlapScope, kind });
+          setPictureMarker({ binding: markerBinding, source, editorial: !!editorialPriority });
+        } } : undefined} />}
     <details><summary>审片疑点</summary>
       {!!followTargets?.some(target => target.boneId) && <label>本段审查骨点
         <select value={support ? supportKey : ''} onChange={event => { setSupportKey(event.target.value); setIntentionalSlide(false); }} disabled={busy}>
@@ -1343,10 +1381,16 @@ export function RehearsalObservationControls({
           ['occluded', '已知遮挡帧（逗号分隔）', ''], ['intentional', '故意偏移帧（保留测量）', '']] as const).map(([key, label, placeholder]) =>
           <label key={key}>{label}<input value={perf[key]} placeholder={placeholder} maxLength={200} disabled={busy}
             onChange={event => setPerf(key, event.currentTarget.value)} /></label>)}
-        {manualOccurrence && editorial && <Button variant="secondary" disabled={busy || !targetValid || !eyeRule.success || !chosen.length ||
+        {pictureMarker && <p role={markerCurrent ? 'status' : 'alert'}>{markerCurrent
+          ? pictureMarker.source.label + ' · F' + pictureMarker.source.frameIndex + ' 图上标注' +
+            (editorialComparison && pictureMarker.editorial ? ' · 与原版对照：' + editorialComparison.label : '')
+          : '标注来源已变化，请重新在画格上标注或手动填写共用区域。'}</p>}
+        {manualOccurrence && editorial && !editorialComparison && !editorialMarkerInvalid &&
+          <p>原版或共用框请在「与原版逐帧比像素」选择对照候选。</p>}
+        {manualOccurrence && editorial && <Button variant="secondary" disabled={busy || !targetValid || !eyeRule.success || !editorialComparison || editorialMarkerInvalid ||
           !stageSize || output.width * stageSize.height !== output.height * stageSize.width || output.fit === 'crop'}
           onClick={() => {
-            if (!stageSize || !eyeRule.success || !targetValid) return;
+            if (!stageSize || !eyeRule.success || !targetValid || !editorialComparison || editorialMarkerInvalid) return;
             const eye = eyeRule.data.eyeRegion;
             const x = Math.floor(eye.x * output.width / stageSize.width), y = Math.floor(eye.y * output.height / stageSize.height);
             const width = Math.ceil((eye.x + eye.width) * output.width / stageSize.width) - x;
@@ -1355,10 +1399,12 @@ export function RehearsalObservationControls({
             if (!observationRegionFits(roi, output.width, output.height)) return;
             const startFrame = Math.max(manualOccurrence.first, targetFrame - 1), endFrame = Math.min(manualOccurrence.last, targetFrame + 1);
             void perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
-              candidateIds: selectedCandidates, output, continuous: { editorialSequenceId: editorial.id,
+              candidateIds: selectedCandidates, output,
+              ...(editorialVersions && { candidateVersions: editorialVersions }),
+              continuous: { editorialSequenceId: editorial.id,
                 editorialOccurrenceId: manualOccurrence.id, startFrame, endFrame, priorityFrames: [targetFrame],
                 audit: { eyeOcclusion: { ...eyeRule.data, ignoredFrames: [] },
-                  pictureComparison: { referenceId: setId, candidateId: chosen[0]!.id, region: roi } } } });
+                  pictureComparison: { referenceId: setId, candidateId: editorialComparison.id, region: roi } } } });
           }}>查所选出镜眼框与真实画格</Button>}
         {performanceInvalid && <p role="alert">请选择有效的图层、框或握点及窗口；握持比较至少需一个候选。</p>}
       </details>}
@@ -1399,7 +1445,7 @@ export function RehearsalObservationControls({
         </select></label> : null}
         <label>疑似起因（人工选填）<input maxLength={180} value={cause} onChange={event => setCause(event.target.value)} disabled={busy} /></label>
       </details>
-      <Button variant="secondary" disabled={busy || invalid || followInvalid || noteInvalid || pictureInvalid || performanceInvalid || (overlapRequested && !overlapValid) || (loopSeam && !!support && first === last) ||
+      <Button variant="secondary" disabled={busy || invalid || followInvalid || noteInvalid || pictureInvalid || globalMarkerInvalid || performanceInvalid || (overlapRequested && !overlapValid) || (loopSeam && !!support && first === last) ||
         (!!sound && (!Number.isInteger(expectedOffset) || Math.abs(expectedOffset) > 20000))}
         onClick={() => void start(undefined, true)}>取帧并查疑点</Button>
     </details>

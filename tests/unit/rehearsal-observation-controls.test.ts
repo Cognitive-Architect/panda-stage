@@ -1619,3 +1619,86 @@ it('does not offer a fresh read of an old target or obsolete comparison lanes', 
     await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
   }
 });
+
+it('pins a direct editorial hand or eye marker to its clicked lane, frame and current observation job', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const [setId, shotId, a, b, actor, prop, sequence, occurrence] = Array.from({ length: 8 }, () => crypto.randomUUID()) as string[];
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  let bVersion = 7;
+  const lanes = () => [{ id: setId!, label: '原版', version: 1 }, { id: a!, label: '候选 A', version: 3 }, { id: b!, label: '候选 B', version: bVersion }];
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockImplementation(async action => ({
+    ok: true, data: { jobId: action.jobId, revision: 4, status: 'completed', playbackAvailable: false,
+      priorityFrames: action.continuous?.priorityFrames, priorityFramesReady: true,
+      candidates: lanes().filter(row => action.candidateIds.includes(row.id)).map(row => ({ ...row, completedFrames: 120, totalFrames: 120, missing: [] })) },
+  }));
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsalObservationControl: vi.fn(async (request: { jobId: string; frameIndex: number }) => ({
+    ok: true, data: { jobId: request.jobId, frameIndex: request.frameIndex,
+      rows: lanes().map(row => ({ ...row, width: 320, height: 240, pngBase64: 'AA==' })) },
+  })) } });
+  const render = () => act(async () => root.render(createElement(RehearsalObservationControls, {
+    setId: setId!, shotId: shotId!, revision: 4, session, candidates: lanes().slice(1),
+    currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, stageSize: { width: 640, height: 480 },
+    editorialObservation: { id: sequence!, label: '作品', frameCount: 120, fps: 24,
+      reviewOccurrences: [{ id: occurrence!, label: '第二次出镜', first: 72, last: 119 }] },
+    auditLayers: [{ id: actor!, label: '角色' }, { id: prop!, label: '道具' }], submit,
+  })));
+  const button = (text: string) => [...host.querySelectorAll('button')].find(row => row.textContent === text)!;
+  const press = (text: string) => act(async () => button(text).click());
+  const control = (text: string, selector: string) => [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(text))!.querySelector(selector)!;
+  const select = (text: string, value: string) => act(async () => {
+    const node = control(text, 'select') as HTMLSelectElement;
+    node.value = value; node.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const fill = (text: string, value: string) => act(async () => {
+    const node = control(text, 'input') as HTMLInputElement;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value);
+    node.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  async function mark(lane: string, kind: '手' | '眼') {
+    await press('查看 F89 对照');
+    const image = host.querySelector<HTMLImageElement>('img[alt="' + lane + ' · F89"]')!;
+    Object.defineProperties(image, { naturalWidth: { value: 320 }, naturalHeight: { value: 240 } });
+    vi.spyOn(image, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, left: 0, top: 0, width: 320, height: 240,
+      right: 320, bottom: 240, toJSON: () => ({}) });
+    await act(async () => image.dispatchEvent(new Event('load', { bubbles: true })));
+    await press('在 ' + lane + ' 图上标注' + kind + '框');
+    await act(async () => image.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 10, clientY: 20 })));
+    await act(async () => image.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 40, clientY: 60 })));
+  }
+  try {
+    await render();
+    await fill('目标序列帧', '89');
+    await select('遮挡物', prop!); await select('眼部角色', actor!);
+    await press('连看 5 秒');
+    await mark('候选 B', '手');
+    const check = '查所选出镜眼框与真实画格';
+    expect(button(check).disabled).toBe(false);
+    await press(check);
+    const action = submit.mock.calls.at(-1)![0];
+    expect(DesktopAutomationCommandSchema.safeParse({ name: 'rehearsal', session, action }).success).toBe(true);
+    expect(action).toMatchObject({ candidateVersions: lanes().map(({ id, version }) => ({ id, version })),
+      continuous: { priorityFrames: [89], audit: { eyeOcclusion: { regionKind: 'hand' },
+        pictureComparison: { referenceId: setId, candidateId: b, region: { x: 10, y: 20, width: 30, height: 40 } } } } });
+    expect(button(check).disabled).toBe(true); // new job, same frame
+    await mark('候选 B', '眼');
+    expect(button(check).disabled).toBe(false);
+    bVersion++;
+    await render();
+    expect(button(check).disabled).toBe(true);
+    bVersion--;
+    await render();
+    expect(button(check).disabled).toBe(true); // A→B→A does not resurrect
+    await press('连看 5 秒'); await mark('原版', '眼');
+    expect(button(check).disabled).toBe(true); // original is not candidate A
+    await select('与原版逐帧比像素', a!);
+    expect(button(check).disabled).toBe(false);
+    await fill('目标序列帧', '90'); await fill('目标序列帧', '89');
+    expect(button(check).disabled).toBe(true);
+    await fill('眼框舞台', '20,40,60,82'); // manually enter an explicit shared ROI
+    expect(button(check).disabled).toBe(false);
+  } finally {
+    await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
+  }
+});
