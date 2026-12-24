@@ -117,6 +117,9 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 2. 调用 `review.mark.create`，传当前 `session`、`expectedRevision`、`shotId`、原样的 `expectedPick: pickToken` 和 `text`（例如“麻袋晚三帧落地”）。软件在选中对象的支点画圈并写入文字，返回 `markId` 和 `mark`。这一步可以一次撤销。用 `review-marks` 查询回读，换演法后重新点选。
 3. 将 `markId` 和更新后的修订号交给 `review.rework.plan`，保留同一会话和镜头。可加 `previewInEditor: true` 试演。检查随动项、保留项及冲突，放弃试演无需写入。确认后用 `review.rework.apply` 采纳。创建批注本身不需要绑定音效，自动改时需要目标附近已有对应的动作或声画接点。
 
+握持滑动检查使用 `review.grip-slip.check`：传当前 `session / expectedRevision / shotId`，手和道具的明确部件标点 `handPoint / propPoint:{layerId,partId,x,y}`（部件矩形内归一化坐标），以及零起帧 `gripStartFrame / releaseFrame`。用 `baselineTakeId / candidateTakeId` 标明不同的现存演法；只省略一侧表示当前演法。可提供已知遮挡画格 `occludedFrames` 和新增滑动阈值 `slipThresholdPx`（默认 2）。检查区间不含松手帧，回执列出可核区间、未知区间及峰帧。用同一命令加 `preview:"baseline"|"candidate"` 跳到峰帧的冻结只读预览，选填 `previewFrameOffset:-1|0|1` 查看有效相邻帧；关闭预览后可换另一版。该检查是已标点几何核对，不是自动像素遮挡检测，也不修改演法、工程或 Undo。局部手修后以当前修订号重查。
+
+
 ## 标定单次落脚
 
 先查工程实例、镜头、图层与修订。时间轴选角色后用入点、出点限定范围，「落脚标定」可选左右脚、发生次与阶段，并在画布点鞋跟和前掌。不可见点可留空。播放头移开时可以回原帧继续；移动已有标记要明确选「移到当前帧重标」，再取点或留空。桌面命令 effects.marker.foot-contact 传 session / expectedRevision / shotId，在 edit 内传 layerId / side / occurrence / phase / origin / source / frame / range 及可选 heel / forefoot。帧号和 range.first / last 从零起且包含两端。显式 frame 使用所选播放头；省略时按来源帧率映射到正式时间轴，可用 alignment: {sourceStartFrame,shotStartFrame} 指定对齐起点。参考来源 source: {version,frame,fps} 保留来源帧率；返回来源毫秒与局部重算范围；同侧鞋跟、前掌分别由其前后可靠点限定。传原 markerId 可校正同一次，保留原始来源和身份；同帧省略点位时保留原坐标，明确传 `clearPoints: true` 才清空未重选的点位。更换帧时不会沿用原坐标。effects.inspect 可读回保存重开的标记。本入口记录或校正事件，不直接改腿部动画键。

@@ -74,6 +74,7 @@ import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
 import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, planAlignAudioClipSyncPointToCue, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
+import { inspectGripSlip, resolveGripSlipVersions } from '../../domain/services/GripSlipCheckService';
 import { summarizeFootSupportTimeline } from '../../domain/services/FootContactAlignment';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
@@ -2053,6 +2054,22 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'effects.unbind') {
       editorProjectStore.editProject(project => unbindEffectCue(project, command.shotId, command.cueId), '解除特效关联');
       return outcome(current.revision, { command: command.name, cueId: command.cueId });
+    }
+    if (command.name === 'review.grip-slip.check') {
+      const project = current.project;
+      const report = inspectGripSlip(project, command);
+      if (command.preview && report.worstSlipFrame) {
+        const frame = report.worstSlipFrame.frame + (command.previewFrameOffset ?? 0);
+        if (!report.peakNeighborFrames.includes(frame)) return fail('INVALID_REQUEST', '该相邻帧不在本次有效握持区间。');
+        const shot = project.shots.find(row => row.id === command.shotId)!;
+        const selected = resolveGripSlipVersions(project, shot, command)[command.preview];
+        // The preview owns a detached view, not a live Take switch or History edit.
+        const view = { ...project, shots: project.shots.map(row => row.id === shot.id ? selected.shot : row) };
+        const previewed = previewDraft(view, shot.id, 'shot', { width: view.width, height: view.height, fit: 'contain',
+          startTimeMs: frameTimeMs(frame, project.fps), startPaused: true, readOnlySource: project });
+        return outcome(current.revision, { command: command.name, ...report, previewed, previewFrame: frame });
+      }
+      return outcome(current.revision, { command: command.name, ...report });
     }
     if (command.name === 'shot.take.compose.plan') {
       const plan = planShotTakeComposition(current.project, command);
