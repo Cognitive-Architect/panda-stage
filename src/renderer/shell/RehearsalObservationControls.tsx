@@ -1262,6 +1262,13 @@ export function RehearsalObservationControls({
           {row.editorialEvidence.techniqueSamples && (' · 邻帧声明：' + row.editorialEvidence.techniqueSamples.map(sample =>
             'F' + sample.frame + ' ' + ({ 'declared-in-window': '有意声明', 'outside-window': '窗外',
               'outside-occurrence': '其他出镜', unavailable: '未知', 'frame-missing': '缺帧' })[sample.status]).join('；') + '（不豁免其他检查）')}
+          {row.editorialEvidence.continuity && (' · 相邻出镜场景坐标核对：' +
+            (row.editorialEvidence.continuity.status === 'unavailable' ? row.editorialEvidence.continuity.reason ?? '未核实' :
+              (row.editorialEvidence.continuity.status === 'difference' ? '有差异待导演核对' : '在指定容差内') +
+              '；关节位移 ' + row.editorialEvidence.continuity.jointDistancePx?.toFixed(2) + ' px' +
+              (row.editorialEvidence.continuity.gripOffsetDeltaPx === undefined ? '' :
+                '；握点相对关节差 ' + row.editorialEvidence.continuity.gripOffsetDeltaPx.toFixed(2) + ' px')) +
+            '（非实际接触或听感证明）')}
           {' · '}{row.editorialEvidence.picture === 'retained' ? '邻帧已取得，未判断构图' : '画格不全'}
           {' · '}{({ 'retained-not-listened': '同期声可试听，未判断听感', unavailable: '缺可核验同期声', 'not-captured': '未取得同期声' })[row.editorialEvidence.sound]}
         </p>}

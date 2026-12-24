@@ -28,18 +28,41 @@ const EditorialTechniqueEvidence = z.strictObject({
   reason: z.string().optional(),
   relation: IntentionalMissScopeSchema.optional(), geometry: z.literal('unverified').optional(),
 });
+const SeamEndpointSchema = z.strictObject({
+  occurrenceId:z.uuid(),shotId:z.uuid(),takeId:z.uuid().nullable(),actorLayerId:z.uuid(),boneId:z.uuid(),
+  prop:z.strictObject({layerId:z.uuid(),gripMarkId:z.uuid()}).optional(),
+});
+export const EditorialContinuitySchema = z.strictObject({
+  left:SeamEndpointSchema,right:SeamEndpointSchema,tolerancePx:z.number().positive().max(100).optional(),
+}).refine(row=>row.left.occurrenceId!==row.right.occurrenceId && Boolean(row.left.prop)===Boolean(row.right.prop));
+const SeamPointSchema=z.strictObject({x:z.number().finite(),y:z.number().finite()});
+const SeamSampleSchema=z.strictObject({
+  occurrenceId:z.uuid(),shotId:z.uuid(),takeId:z.uuid().nullable(),frame:Frame,timeMs:Frame,sourceTimeMs:Frame,
+  joint:SeamPointSchema,prop:z.strictObject({grip:SeamPointSchema,owner:z.enum(['selected-actor','unowned','other-layer'])}).optional(),
+});
+export const EditorialContinuityEvidenceSchema=z.strictObject({
+  status:z.enum(['within-tolerance','difference','unavailable']),evidence:z.literal('authored-stage-world-seam'),
+  leftFrame:Frame,rightFrame:Frame,reason:z.string().optional(),
+  left:SeamSampleSchema.optional(),right:SeamSampleSchema.optional(),
+  jointDistancePx:z.number().nonnegative().optional(),gripOffsetDeltaPx:z.number().nonnegative().optional(),
+  propDistancePx:z.number().nonnegative().optional(),tolerancePx:z.number().positive(),
+});
+export type EditorialContinuityEvidence=z.infer<typeof EditorialContinuityEvidenceSchema>;
 export const EditorialReviewClueSchema = z.strictObject({
   occurrenceId: z.uuid(), frame: Frame, category: z.enum(['binding', 'timing', 'composition']),
   expectation: z.string().trim().min(1).max(180), note: z.string().trim().min(1).max(180),
   layerId: z.uuid().optional(), source: AuthoredReviewSourceSchema.optional(), technique: EditorialTechnique.optional(),
+  continuity: EditorialContinuitySchema.optional(),
 }).refine(row => !row.technique || Boolean(row.layerId && (row.technique.kind === 'intentional-miss' ?
   row.layerId !== row.technique.relation.propLayerId && !row.source : row.source?.kind === 'timeline-event')),
-  'A declared technique needs the exact actor and timeline event.');
+  'A declared technique needs the exact actor and timeline event.').refine(row=>!row.continuity||
+    row.frame>0&&row.occurrenceId===row.continuity.right.occurrenceId, 'Continuity needs the incoming exact occurrence.');
 export type EditorialReviewClue = z.infer<typeof EditorialReviewClueSchema>;
 export const EditorialReviewEvidenceSchema = z.strictObject({
   position: z.strictObject({ occurrenceId: z.uuid(), shotId: z.uuid(), takeId: z.uuid().optional(),
     frame: Frame, timeMs: Frame, sourceTimeMs: Frame }).optional(),
   authored: z.enum(['matched', 'unavailable', 'not-requested']), technique: EditorialTechniqueEvidence.optional(),
+  continuity: EditorialContinuityEvidenceSchema.optional(),
   // Each sampled frame keeps its own scope: declaration metadata does not suppress
   // measurements or imply an actual visible airborne pose.
   techniqueSamples: z.array(z.strictObject({ frame: Frame,

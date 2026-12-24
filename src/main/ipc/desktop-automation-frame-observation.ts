@@ -1,7 +1,7 @@
 import { readRehearsalPerformanceReview } from './desktop-automation-performance-review';
 import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
-import { assertEditorialReviewRange, editorialReviewPosition, editorialTechniqueSamples, inspectEditorialRangeSupport, isolateEditorialOccurrenceShot, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
+import { assertEditorialReviewRange, editorialContinuityEvidence, editorialReviewPosition, editorialTechniqueSamples, inspectEditorialRangeSupport, isolateEditorialOccurrenceShot, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { exportFrameTimeMs } from '../../domain/timeline/frame-grid';
@@ -478,6 +478,7 @@ type Batch = {
   continuousRows?: Map<string, { characterId?: string; contacts?: FootContactObservation[]; jobs: Job[]; regions: (ExportObservationRegion | null)[];
     borrowedFrames?: Map<number, Job>; peerFrames?: Map<number, { frame: ObservedFrame; job: Job }>; soundtrack?: Soundtrack; prefixSoundtrack?: Soundtrack; intermediateSoundtrack?: Soundtrack;
     editorialPosition?: ReturnType<typeof editorialReviewPosition>;
+    editorialContinuity?: ReturnType<typeof editorialContinuityEvidence>;
     editorialTechniqueSamples?: ReturnType<typeof editorialTechniqueSamples>;
     audioError?: string; prefixAudioError?: string; auditAudio?: AuditAudioClock; finalShotFrame?: number; noteSources?: Set<string>; performanceReview?: RehearsalPerformanceReview }>;
   soundtrackCancellation?: AbortController;
@@ -1112,8 +1113,20 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           return { contacts: continuous.contacts, ...alignFootContacts(reference, continuous.contacts,
             batch.continuousFrames!.map(frame => frameTimeMs(frame, batch.fps!)), [...available.keys()].filter(frame => frame !== null), batch.fps!) };
         })();
+        const seam = continuous.editorialContinuity;
+        const continuity = seam && (() => {
+          if (seam.status === 'unavailable') return seam;
+          const valid = [seam.left,seam.right].every(sample => {
+            const retainedFrame = sample && available.get(sample.frame)?.frame.editorial;
+            return retainedFrame && retainedFrame.shotId===sample.shotId &&
+              retainedFrame.occurrenceId===sample.occurrenceId && retainedFrame.timeMs===sample.timeMs;
+          });
+          return valid ? seam : {status:'unavailable' as const,evidence:seam.evidence,leftFrame:seam.leftFrame,
+            rightFrame:seam.rightFrame,tolerancePx:seam.tolerancePx,reason:'两侧原生画格尚未完整保留。'};
+        })();
         const editorialEvidence = batch.editorialReview && {
           ...continuous.editorialPosition,
+          ...(continuity && {continuity}),
           ...(continuous.editorialTechniqueSamples && { techniqueSamples: continuous.editorialTechniqueSamples.map(sample =>
             available.has(sample.frame) ? sample : { frame: sample.frame, status: 'frame-missing' as const }) }),
           ...(batch.editorialReview.technique && !continuous.editorialPosition?.technique && {
@@ -2503,6 +2516,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               const continuous = batch.continuousRows.get(variant.id)!;
               if (editorialReview && editorial) {
                 continuous.editorialPosition = editorialReviewPosition(editorial.audition, action.shotId, editorialReview);
+                continuous.editorialContinuity = editorialContinuityEvidence(editorial.audition,editorialReview);
                 continuous.editorialTechniqueSamples = editorialTechniqueSamples(editorial.audition, action.shotId, editorialReview, frameIndexes!);
               }
               if (editorial && !batch.editorialSupport?.blockedRanges.length) {

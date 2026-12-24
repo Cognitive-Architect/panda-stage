@@ -1,3 +1,6 @@
+import { evaluateExportShotAtTime } from '../export-renderer/evaluateExportShotAtTime';
+import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../domain/layer-parent-space';
+import { pointThroughContactMatrix } from '../domain/services/LayerContactMarkService';
 import { resolveCharacterPartVisualSource, resolveExpressionVisualSource, resolveMouthVisualSource } from '../domain/models/character';
 import { contactHandBones } from '../domain/character-semantic-slots';
 import { collectExportPreparationMedia } from '../domain/export-preparation';
@@ -21,8 +24,8 @@ import { animationTargetIdentity } from '../domain/models/animationCore';
 import type { directorMotionKeyLocator, DirectorReviewLocation } from './desktop-automation-director-api';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../domain/timeline/frame-grid';
 import { mapProjectTime } from '../domain/selectors/projectTime';
-import { auditSourceActiveAt, matchesAuditNoteSource } from '../domain/services/rehearsalObservationAudit';
-import type { AuthoredReviewSource, EditorialReviewClue } from './rehearsal-observation-audit';
+import { auditSourceActiveAt, matchesAuditNoteSource, readAuditSupportPoint } from '../domain/services/rehearsalObservationAudit';
+import type { AuthoredReviewSource, EditorialReviewClue, EditorialContinuityEvidence } from './rehearsal-observation-audit';
 import { resolveExportScope } from './export-types';
 import { resolveActiveSkinIdAtTime, resolveLayerCharacter, activeRiglessAppearance, resolveEffectiveRig } from '../domain/selectors/layerCharacterAppearance';
 
@@ -181,6 +184,75 @@ export function saveIntentionalMiss(project:Project,sequenceId:string,shotId:str
   return saveEditorialSequence(project,{...sequence,occurrences:sequence.occurrences.map(row=>row.id!==occurrence.id?row:{
     ...row,intentionalMisses:[...(row.intentionalMisses??[]).filter(entry=>entry.layerId!==value.layerId||
       stableReceiptJson(entry.relation)!==stableReceiptJson(value.relation)),value]})});
+}
+
+/** Native adjacent-frame comparison only. The director explicitly names both
+ * occurrence-local endpoints; no same-name actor/prop or Shot fallback. */
+export function editorialContinuityEvidence(audition:Project,clue:EditorialReviewClue):EditorialContinuityEvidence|undefined {
+  const rule=clue.continuity;
+  if (!rule) return;
+  const leftFrame=clue.frame-1,rightFrame=clue.frame,tolerancePx=rule.tolerancePx??2;
+  const base={evidence:'authored-stage-world-seam' as const,leftFrame,rightFrame,tolerancePx};
+  const unavailable=(reason:string):EditorialContinuityEvidence=>({...base,status:'unavailable',reason});
+  const spans=editorialClock(audition).spans;
+  const leftSpan=spans.find(row=>row.occurrence?.id===rule.left.occurrenceId);
+  const rightSpan=spans.find(row=>row.occurrence?.id===rule.right.occurrenceId);
+  if (!leftSpan||!rightSpan||rightSpan.index!==leftSpan.index+1||rightSpan.transitionMs||
+      leftSpan.reverse||rightSpan.reverse||leftSpan.rate!==1||rightSpan.rate!==1||
+      leftSpan.occurrence?.dialogueOffsetMs||rightSpan.occurrence?.dialogueOffsetMs)
+    return unavailable('非当前相邻普通硬切或源时钟尚不可核。');
+  const endpoint=(spec:typeof rule.left,frame:number)=>{
+    const sample=editorialReviewFrame(audition,spec.shotId,spec.occurrenceId,frame);
+    if (!sample||sample.transition) return;
+    const {shot,sourceTimeMs,timeMs,span}=sample;
+    const takeSet=audition.shotTakes?.find(row=>row.shotId===shot.id),takeId=span?.occurrence?.takeId??takeSet?.activeId??null;
+    if (takeId!==spec.takeId||takeId&&!takeSet?.takes.some(row=>row.id===takeId)) return;
+    const actor=shot.layers.find(row=>row.id===spec.actorLayerId);
+    if (actor?.source.kind!=='character') return;
+    const characterId=actor.source.characterId;
+    const definition=audition.characters.find(row=>row.id===characterId);
+    const skin=resolveActiveSkinIdAtTime(definition,actor,shot.timelineEvents,sourceTimeMs);
+    const effective=resolveLayerCharacter(audition,actor,skin);
+    const bone=effective?.mode==='adaptive-parts'?effective.bones?.find(row=>row.id===spec.boneId):undefined;
+    if (!bone) return;
+    const evaluated=evaluateExportShotAtTime(audition,shot,sourceTimeMs,undefined,undefined,undefined,undefined,spec.occurrenceId).layers;
+    const joint=readAuditSupportPoint(audition,shot,evaluated,{layerId:actor.id,boneId:spec.boneId,startFrame:frame,endFrame:frame});
+    if (!joint) return;
+    let prop:NonNullable<NonNullable<EditorialContinuityEvidence['left']>['prop']>|undefined;
+    let registration:string|undefined;
+    if (spec.prop) {
+      const native=shot.layers.find(row=>row.id===spec.prop!.layerId), visual=evaluated.find(row=>row.id===spec.prop!.layerId);
+      const actorVisual=evaluated.find(row=>row.id===actor.id);
+      const mark=native?.contactMarks?.find(row=>row.id===spec.prop!.gripMarkId&&row.kind==='grip'&&!row.anchorBoneId);
+      if (native?.source.kind!=='asset'||!visual?.visible||visual.opacity<=.01||visual.parentAttachmentFallback||
+          visual.parentSpaceUnavailable||visual.effectiveCameraSpace==='screen'||!mark||!actorVisual||
+          Math.abs((visual.effectiveDepth??0)-(actorVisual.effectiveDepth??0))>1e-6) return;
+      const assetId=native.source.assetId, asset=audition.assets.find(row=>row.id===assetId);
+      if (asset?.kind!=='image'||!asset.sha256||asset.flaGraphicFrame||visual.assetId!==assetId) return;
+      const parent=resolveLayerParentBindingAtTime(native,sourceTimeMs).parentLayerId;
+      const grip=pointThroughContactMatrix(evaluatedLayerWorldMatrix(visual),mark.start);
+      if (!Number.isFinite(grip.x)||!Number.isFinite(grip.y)) return;
+      prop={grip,owner:parent===actor.id?'selected-actor':parent?'other-layer':'unowned'};
+      registration=stableReceiptJson({assetId,sha256:asset.sha256,mark});
+    }
+    return {characterId,bone:stableReceiptJson(bone),registration,sample:{occurrenceId:spec.occurrenceId,shotId:shot.id,
+      takeId,frame,timeMs,sourceTimeMs,joint,...(prop&&{prop})}};
+  };
+  try {
+    const left=endpoint(rule.left,leftFrame),right=endpoint(rule.right,rightFrame);
+    if (!left||!right||left.characterId!==right.characterId||left.bone!==right.bone||left.registration!==right.registration)
+      return unavailable('出镜、演法、指定关节或道具握点的同源注册未核实。');
+    const distance=(a:{x:number;y:number},b:{x:number;y:number})=>Math.hypot(a.x-b.x,a.y-b.y);
+    const jointDistancePx=distance(left.sample.joint,right.sample.joint);
+    const lp=left.sample.prop,rp=right.sample.prop;
+    const propDistancePx=lp&&rp?distance(lp.grip,rp.grip):undefined;
+    const gripOffsetDeltaPx=lp&&rp?distance({x:lp.grip.x-left.sample.joint.x,y:lp.grip.y-left.sample.joint.y},
+      {x:rp.grip.x-right.sample.joint.x,y:rp.grip.y-right.sample.joint.y}):undefined;
+    const difference=jointDistancePx>tolerancePx||propDistancePx!==undefined&&propDistancePx>tolerancePx||
+      gripOffsetDeltaPx!==undefined&&gripOffsetDeltaPx>tolerancePx||Boolean(lp&&rp&&(lp.owner!=='selected-actor'||rp.owner!=='selected-actor'));
+    return {...base,status:difference?'difference':'within-tolerance',left:left.sample,right:right.sample,jointDistancePx,
+      ...(propDistancePx!==undefined&&{propDistancePx,gripOffsetDeltaPx})};
+  } catch {return unavailable('原生关节或道具场景求值不可用。');}
 }
 
 export function editorialReviewPosition(audition: Project, shotId: string, clue: EditorialReviewClue) {

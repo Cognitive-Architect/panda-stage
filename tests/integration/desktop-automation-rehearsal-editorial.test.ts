@@ -288,6 +288,23 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
       expect((await ff.probeAudioFile(lane.audioPath)).durationSeconds).toBeCloseTo(0.125, 2);
     }
     expect(await readFile(clue.playbackPath, 'utf8')).toContain('let index=1, playing=false');
+    // A caller may request exact cross-cut continuity while no native hand
+    // exists in this fixture. Return unresolved even with real retained audio.
+    const seam = { ...review, jobId: randomUUID(), continuous: {...review.continuous,
+      editorialReview: {...editorialReview,continuity:{
+        left:{occurrenceId:appearances[1],shotId:secondId,takeId:null,actorLayerId:layer.id,boneId:randomUUID()},
+        right:{occurrenceId:appearances[2],shotId:first.id,takeId:null,actorLayerId:layer.id,boneId:randomUUID()},
+      }}}};
+    await run('rehearsal',{session,action:seam});
+    await observation.whenSettled(seam.jobId);
+    const seamResult=(await run('job.status',{jobId:seam.jobId})).data;
+    for (const lane of seamResult.candidates) {
+      expect(lane.editorialEvidence).toMatchObject({picture:'retained',sound:'retained-not-listened',
+        continuity:{status:'unavailable',evidence:'authored-stage-world-seam',leftFrame:5,rightFrame:6}});
+      expect(lane.editorialEvidence.continuity).not.toHaveProperty('jointDistancePx');
+      expect((await ff.probeAudioFile(lane.audioPath)).durationSeconds).toBeCloseTo(.125,2);
+    }
+
     // A request-scoped technique for a non-actor/non-motion event cannot
     // qualify; another occurrence is explicitly not this intended target.
     const unknownIntent = { ...review, jobId: randomUUID(), continuous: {
