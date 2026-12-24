@@ -1,3 +1,5 @@
+import { retimeCharacterActionShotGroup } from '../../../domain/services/CharacterActionShotGroupService';
+import { characterCompositeKeyTimes } from '../../../domain/services/CharacterMotionService';
 import { useState } from 'react';
 import type { ResolvedCharacterActionInstanceEdit } from '../../../domain/services/CharacterActionCopyService';
 import { retimeCharacterActionInstanceSourceGroup } from '../../../domain/services/CharacterActionCopyService';
@@ -12,6 +14,8 @@ export function CharacterActionSourceGroupControls({ snapshot, instanceId, shotI
 }) {
   const [chosen, setChosen] = useState<Record<string, number[]>>({});
   const [delta, setDelta] = useState(1);
+  const [shotClock, setShotClock] = useState(false);
+  const [nodeChosen, setNodeChosen] = useState<Record<string, number[]>>({});
   const [error, setError] = useState('');
   const layer = snapshot.project.shots.find(row => row.id === shotId)?.layers.find(row => row.id === edit.layerId);
   const characterId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
@@ -28,13 +32,20 @@ export function CharacterActionSourceGroupControls({ snapshot, instanceId, shotI
     })),
   ].map(row => ({ ...row, times: characterActionSourceKeyFrameTimes(edit.action, row.target, edit.mapping!).filter(time => time !== 0) }));
   const selected = rows.filter(row => chosen[row.key]?.length);
+  const nodes = character.parts.map(part => ({ nodeId: 'part:' + part.partId, label: part.displayName,
+    times: layer ? characterCompositeKeyTimes(layer, part.partId).filter(time => time > 0 && time >= edit.event.startMs && time < edit.event.endMs) : [],
+  })).filter(node => node.times.length);
   if (rows.filter(row => row.times.length).length < 2) return null;
   const apply = () => {
     try {
       if (!isCurrentMotionLane(snapshot, instanceId, shotId, edit.layerId)) throw new Error('动作段或工程已经变化，请重新选择。');
-      editMotionKeys(snapshot, instanceId, '成组移动分件与骨骼源关键帧', project => retimeCharacterActionInstanceSourceGroup(project, edit,
-        selected.map(row => ({ target: row.target, sourceTimesMs: chosen[row.key]! })), delta));
-      setChosen({}); setError('');
+      editMotionKeys(snapshot, instanceId, '成组移动分件与骨骼源关键帧', project => {
+        const targets = selected.map(row => ({ target: row.target, sourceTimesMs: chosen[row.key]! }));
+        return shotClock ? retimeCharacterActionShotGroup(project, shotId, edit, targets,
+          nodes.filter(node => nodeChosen[node.nodeId]?.length).map(node => ({ nodeId: node.nodeId, shotTimesMs: nodeChosen[node.nodeId]! })), delta)
+          : retimeCharacterActionInstanceSourceGroup(project, edit, targets, delta);
+      });
+      setChosen({}); setNodeChosen({}); setError('');
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
   };
   return <details><summary>分件／骨骼源关键帧成组移动</summary>
@@ -43,7 +54,12 @@ export function CharacterActionSourceGroupControls({ snapshot, instanceId, shotI
       {rows.map(row => <fieldset key={row.key}><legend>{row.label}</legend>
         {row.times.map(time => <label key={time}><input type="checkbox" checked={chosen[row.key]?.includes(time) ?? false}
           onChange={e => setChosen(old => ({ ...old, [row.key]: e.target.checked ? [...(old[row.key] ?? []), time] : (old[row.key] ?? []).filter(value => value !== time) }))}/>{time}ms</label>)}</fieldset>)}
-      <label>全部源轨偏移（帧）<input type="number" value={delta} onChange={e => setDelta(e.target.valueAsNumber)}/></label>
+      <label><input type="checkbox" checked={shotClock} onChange={event => { setShotClock(event.target.checked); setNodeChosen({}); }}/>按镜头帧精确映射（循环不适用）</label>
+      {shotClock && nodes.map(node => <fieldset key={node.nodeId}><legend>本镜节点 · {node.label}</legend>
+        {node.times.map(time => <label key={time}><input type="checkbox" checked={nodeChosen[node.nodeId]?.includes(time) ?? false}
+          onChange={event => setNodeChosen(old => ({ ...old, [node.nodeId]: event.target.checked ? [...(old[node.nodeId] ?? []), time] : (old[node.nodeId] ?? []).filter(value => value !== time) }))}/>{time}ms</label>)}
+      </fieldset>)}
+      <label>{shotClock ? '全部轨道镜头偏移（帧）' : '全部源轨偏移（帧）'}<input type="number" value={delta} onChange={e => setDelta(e.target.valueAsNumber)}/></label>
       <Button disabled={selected.length < 2 || !Number.isSafeInteger(delta) || delta === 0} onClick={apply}>成组移动并保留声音</Button>
     </fieldset>
     {error && <p role="alert">{error}</p>}

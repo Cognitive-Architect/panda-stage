@@ -212,3 +212,49 @@ it('protects a parked private action reference in an inactive saved take even wh
     { target: f.part, sourceTimesMs: [500] }, { target: { boneId: f.boneId }, sourceTimesMs: [500] }], 1)).toThrow(/演法引用/u);
   expect(JSON.stringify(project)).toBe(before);
 });
+
+it('maps exact Shot-clock source and independent node keys in one edit and rejects ambiguous clocks', async () => {
+  const { retimeCharacterActionShotGroup } = await import('../../src/domain/services/CharacterActionShotGroupService');
+  const { CharacterMotionService, characterCompositeKeyTimes } = await import('../../src/domain/services/CharacterMotionService');
+  const { applyCharacterActionEventSourceMapping } = await import('../../src/domain/services/CharacterActionCopyService');
+  const f = fixture(), address = { shotId: f.shotId, layerId: f.layerId, eventId: f.eventId };
+  const project = new CharacterMotionService().apply(f.project,
+    { shotId: f.shotId, layerId: f.layerId, partId: f.unaffectedPart, timeMs: 750, autoKey: true, actionEdit: null },
+    { 'transform.offsetX': 30 });
+  const editFor = (p: typeof project) => resolveCharacterActionInstanceEditForInput(p, { ...address, timeMs: 750,
+    actionEdit: { actionId: f.privateId, eventId: f.eventId, sourceTimeMs: 500, localTimeMs: 500 } })!;
+  const group = [{ target: f.part, sourceTimesMs: [500] }, { target: { boneId: f.boneId }, sourceTimesMs: [500] }];
+  const nodes = [{ nodeId: 'part:' + f.unaffectedPart, shotTimesMs: [750] }];
+  const next = retimeCharacterActionShotGroup(project, f.shotId, editFor(project), group, nodes, 1);
+  const node = next.shots.find(row => row.id === f.shotId)!.layers.find(row => row.id === f.layerId)!;
+  expect(characterCompositeKeyTimes(node, f.unaffectedPart)).toContain(792);
+  expect(characterCompositeKeyTimes(node, f.unaffectedPart)).not.toContain(750);
+  expect(next.shots[0]).toEqual(project.shots[0]);
+  expect(next.characters.find(row => row.id === f.characterId)?.actions?.find(row => row.id === f.privateId))
+    .toMatchObject({ tracks: expect.arrayContaining([{ partId: f.part, property: 'transform.offsetX', keys: expect.arrayContaining([
+      expect.objectContaining({ timeMs: 542, value: 25 })]) }]) });
+  const half = applyCharacterActionEventSourceMapping(project, { ...address, expectedActionId: f.privateId }, { playbackRate: 0.5 });
+  const halfEdit = editFor(half);
+  expect(() => retimeCharacterActionShotGroup(half, f.shotId, halfEdit, group, nodes, 1)).toThrow(/整数源帧/u);
+  const loop = applyCharacterActionEventSourceMapping(project, { ...address, expectedActionId: f.privateId }, { loop: true });
+  expect(() => retimeCharacterActionShotGroup(loop, f.shotId, editFor(loop), group, nodes, 1)).toThrow(/循环/u);
+  expect(() => retimeCharacterActionShotGroup(project, f.shotId, editFor(project), group,
+    [{ nodeId: 'face', shotTimesMs: [750] }], 1)).toThrow(/节点未映射/u);
+  editor.open('shot-group.pandastage', project);
+  try {
+    const sessionId = randomUUID(), session = { sessionId, projectId: project.id, instanceId: editor.getProjectInstanceId()! };
+    const snapshot = editor.getSnapshot()!;
+    const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: { name: 'action.source.edit', session, expectedRevision: snapshot.revision, ...address, expectedActionId: f.privateId,
+        edit: { kind: 'keys.group-move-shot', targets: [{ partId: f.part, sourceTimesMs: [500] },
+          { boneId: f.boneId, sourceTimesMs: [500] }], nodes, deltaFrames: 1 } },
+    }), () => false);
+    expect(result).toMatchObject({ ok: true });
+    expect(editor.getSnapshot()!.project.shots).toEqual(next.shots);
+    expect(editor.getSnapshot()!.project.characters).toEqual(next.characters);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots).toEqual(project.shots);
+  } finally { editor.clear(); }
+});
