@@ -10,6 +10,7 @@ import {
   observationShotProof,
 } from '../../src/main/ipc/desktop-automation-flat-reuse';
 import { prepareRepeatFrame } from '../../src/main/services/export-repeat-frame';
+import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 import { buildProject, IDS } from './domain/testProject';
 
 const sha = (label: string) => createHash('sha256').update(label).digest('hex');
@@ -257,6 +258,33 @@ describe('editorialShotPoseProof keeps flat proofs strict while isolating comple
     const camKey = prepareRepeatFrame({ project: { ...project, shots: [camEdited] }, cameraMode: 'static' }, camEdited, images, 'font-session')!;
     expect(camKey(0)).toBe(origKey(0));
     expect(camKey(Math.floor(20 * 1000 / 24))).not.toBe(origKey(Math.floor(20 * 1000 / 24)));
+  });
+
+  it('keeps adaptive native observation restricted to verified rigid bitmap Parts', () => {
+    const f = buildBoneFixture(2);
+    const boneId = randomUUID();
+    const base = withBones(f.project, f.characterId, [{ id: boneId, parentBoneId: null, partId: f.partIds[1]!,
+      restLocal: { x: 120, y: 0, rotationDeg: 0 } }]);
+    const shot = { ...base.shots[0]!, backgroundLayerId: null, layers: base.shots[0]!.layers.filter(layer => layer.id === f.layerId) };
+    const project = { ...base, shots: [shot], assets: base.assets.map(asset => ({ ...asset, sha256: sha(asset.id) })) };
+    const proof = observationMotionProof(project, shot);
+    expect(proof?.key).toMatch(/^native-observation:adaptive:/);
+    expect(observationShotProof(project, shot)?.key).toMatch(/^native-observation:adaptive:/);
+    expect(editorialShotPoseProof(project, shot)).toBeUndefined();
+    expect(prepareRepeatFrame({ project, cameraMode: 'static' }, shot, { [IDS.assetChar]: sha(IDS.assetChar) })).toBeUndefined();
+    const native = prepareRepeatFrame({ project, cameraMode: 'static' }, shot, { [IDS.assetChar]: sha(IDS.assetChar) }, undefined, true);
+    expect(native?.(0)).toMatch(/^local:pose:/);
+    expect(observationMotionProof(project, { ...shot, layers: shot.layers.map(layer => ({
+      ...layer, parentLayerId: randomUUID(),
+    })) })).toBeUndefined();
+    expect(observationShotProof(project, { ...shot, layers: shot.layers.map(layer => ({
+      ...layer, maskTargets: [randomUUID()],
+    })) })).toBeUndefined();
+    // An empty target list still declares a mask layer, not ordinary artwork.
+    expect(observationShotProof(project, { ...shot, layers: shot.layers.map(layer => ({
+      ...layer, maskTargets: [],
+    })) })).toBeUndefined();
+    expect(observationMotionProof({ ...project, assets: project.assets.map(asset => ({ ...asset, sha256: undefined })) }, shot)).toBeUndefined();
   });
 
   it('rejects unsupported visual features (effects, adjustment, masks, pinWarp, particles, adaptive-parts)', () => {

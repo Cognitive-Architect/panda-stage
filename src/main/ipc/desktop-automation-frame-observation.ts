@@ -305,14 +305,15 @@ function readGeometry(project: Project, shot: Shot, times: readonly number[], cm
  * as PNG bytes. Require equal native observation geometry/anomaly evidence even
  * if the formal draw key is unchanged (e.g. an invisible control transform). */
 function observationMotionKey(candidate: Parameters<typeof prepareRepeatFrame>[0], shot: Shot, proof: FlatShotProof) {
-  const keyFor = prepareRepeatFrame(candidate, shot, imageDigestUrls(proof.assets));
+  const keyFor = prepareRepeatFrame(candidate, shot, imageDigestUrls(proof.assets), undefined,
+    proof.key.startsWith('native-observation:adaptive:'));
   if (!keyFor || !proof.key.startsWith('native-observation:')) return keyFor;
   const camera = prepareShotCamera(candidate.project, shot, candidate.cameraMode);
   return (time: number) => {
     const key = keyFor(time);
     if (!key) return;
     const sample = evaluateSample(candidate.project, shot, time, camera, undefined);
-    if (sample.state.truncated) return;
+    if (sample.state.truncated || sample.state.layers.some(layer => layer.bonesTruncated)) return;
     return createHash('sha256').update(JSON.stringify([key, sample])).digest('hex');
   };
 }
