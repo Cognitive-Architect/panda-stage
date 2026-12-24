@@ -1131,8 +1131,22 @@ it('checks supplied local transcript against actual recording bytes without reco
         { status: 'overlap' }, { status: 'missing' }] } });
     await expect(wire.run('dialogue.alignment.inspect', { ...request, timing: { ...timing, sourceDurationMs: 1999 } }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
+    const localWindow = { ...timing, kind: 'local-alignment-result', window: { startMs: 600, endMs: 1000 },
+      cues: [{ text: '好', startMs: 25, endMs: 100 }, { text: '另一句', startMs: 80, endMs: 150 },
+        { text: '遗漏', startMs: 390, endMs: 410 }] };
+    const reviewedWindow = await wire.run('dialogue.alignment.inspect', { ...request, timing: localWindow });
+    expect(reviewedWindow).toMatchObject({ data: { recognized: false, aligned: false,
+      recordingMediaEvidence: 'actual-file-digest', alignmentEvidence: 'caller-supplied-not-verified',
+      alignmentWindow: { startMs: 600, endMs: 1000 }, issues: [{ block: 3 }],
+      rows: [{ status: 'repeated', candidates: [{ sourceStartMs: 625, sourceEndMs: 700 }] },
+        { status: 'repeated' }, { status: 'overlap', candidates: [{ sourceStartMs: 680, sourceEndMs: 750 }] },
+        { status: 'window-unresolved', candidates: [] }] } });
+    await expect(wire.run('dialogue.alignment.inspect', { ...request, timing: { ...localWindow,
+      window: { startMs: 1800, endMs: 2001 } } })).rejects.toBeTruthy();
     wav[44] = 1;
     await writeFile(recording, wav);
+    await expect(wire.run('dialogue.alignment.inspect', { ...request, timing: localWindow }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
     await expect(wire.run('dialogue.alignment.inspect', { ...request, timing }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
     expect(await wire.run('dialogue.alignment.inspect', { ...request, timing: { kind: 'local-asr' } }))

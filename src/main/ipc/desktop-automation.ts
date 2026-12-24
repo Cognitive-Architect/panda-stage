@@ -2397,7 +2397,8 @@ export async function startDesktopAutomation(options: {
         else void perform().then(result => { if (!socket.destroyed) reply(result); });
         return;
       }
-      if (command.name === 'dialogue.alignment.inspect' && command.timing.kind === 'local-asr-result') {
+      if (command.name === 'dialogue.alignment.inspect' &&
+          (command.timing.kind === 'local-asr-result' || command.timing.kind === 'local-alignment-result')) {
         const timing = command.timing;
         if (!readyWindow) { reply(failure('UNAVAILABLE', '正式工程窗口不可用。')); return; }
         if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', '请重新核对当前工程。')); return; }

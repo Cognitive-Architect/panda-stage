@@ -1404,6 +1404,15 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
         cues: z.array(z.strictObject({ text: z.string().trim().min(1).max(1000),
           startMs: TimeMsSchema, endMs: TimeMsSchema })).max(300),
       }),
+      z.strictObject({ kind: z.literal('local-alignment-result'),
+        sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u), sourceDurationMs: TimeMsSchema,
+        engine: z.literal('sherpa-onnx'), version: z.string().regex(/^[a-zA-Z0-9._+-]{1,64}$/u),
+        // This is a caller-supplied result for a selected original recording
+        // window, not an assertion that the engine recognized the words.
+        window: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }),
+        cues: z.array(z.strictObject({ text: z.string().trim().min(1).max(1000),
+          startMs: TimeMsSchema, endMs: TimeMsSchema })).max(300),
+      }),
       z.strictObject({ kind: z.literal('srt'), text: z.string().max(128_000) }),
       z.strictObject({ kind: z.literal('time-table'), cues: z.array(z.strictObject({
         text: z.string().trim().min(1).max(1000), startMs: TimeMsSchema, endMs: TimeMsSchema,
