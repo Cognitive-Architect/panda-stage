@@ -4,6 +4,7 @@ const { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, write
 const path = require('node:path');
 const { totalmem, tmpdir } = require('node:os');
 const { summarizeShardBalance } = require('./ci-timing.cjs');
+const { isDocsOnly } = require('./ci-routing.cjs');
 const root = path.resolve(__dirname, '..');
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
 const checks = ['renderer-types', 'electron-types', 'lint', 'build'];
@@ -233,6 +234,8 @@ function resolveAttemptReceipts(layout, receipts, jobStatuses, runId, attempt, u
 }
 
 const comparisonKeys = ['repository','repositoryId','prNumber','head','base','candidate','tree','draft','workflowRef'];
+const crossContextKeys = ['repository','repositoryId','prNumber','draft','workflowRef'];
+const candidateKeys = ['head','base','candidate','tree'];
 const runtimeKeys = ['platform','arch','node','pnpm','typescript','eslint','imageOS','imageVersion','clean','nodeOptions'];
 function exactFields(a, b, keys) {
   return Boolean(a && b) && keys.every(key => a[key] !== undefined && a[key] !== null && a[key] === b[key]);
@@ -245,6 +248,61 @@ function oneResult(receipt, task, command) {
       receipt.results.length !== task.commands.length ||
       task.commands.some(name => receipt.results.filter(r => r?.command === name).length !== 1)) return null;
   return receipt.results.find(r => r.command === command);
+}
+
+// Static checks have no Markdown input in the current TypeScript/ESLint
+// configs. Only ordinary Markdown in the existing docs-only scope is excluded;
+// every other tracked leaf (including modes, dependencies, generated inputs,
+// config, lockfile, CI rules and unknown indirect imports) is conservatively
+// retained. Use Git identities, not a second scan/hash of source contents.
+// This intentionally declines to infer a narrower source dependency closure.
+function staticInputFingerprint(tree, expectedTree) {
+  if (tree?.sha !== expectedTree || tree.truncated !== false || !Array.isArray(tree.tree)) return null;
+  const seen = new Set(), entries = [];
+  for (const entry of tree.tree) {
+    if (typeof entry?.path !== 'string' || !entry.path || /[\\\0\r\n\uFFFD]/.test(entry.path) ||
+        entry.path.split('/').some(part => !part || part === '.' || part === '..') ||
+        !/^[a-f0-9]{40}$/.test(entry.sha || '') || seen.has(entry.path)) return null;
+    seen.add(entry.path);
+    if (entry.type === 'tree' && entry.mode === '040000') continue;
+    if (!(entry.type === 'blob' && ['100644','100755','120000'].includes(entry.mode)) &&
+        !(entry.type === 'commit' && entry.mode === '160000')) return null;
+    if (entry.mode === '100644' && entry.type === 'blob' && isDocsOnly([entry.path])) continue;
+    entries.push([entry.path,entry.mode,entry.type,entry.sha]);
+  }
+  if (!entries.length) return null;
+  entries.sort((a,b)=>a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+
+// A cross-candidate source must still be an independently identified merge
+// candidate and lie on known historical ancestry. A source-head or base
+// change alone is not an input change; unknown/divergent ancestry is not proof.
+function crossCandidateEvidence(source, context, client) {
+  const identity = value => Object.fromEntries(candidateKeys.map(key=>[key,value[key]]));
+  const result = {source:identity(source),current:identity(context),priorFingerprint:null,currentFingerprint:null};
+  const reject = reason => ({...result,reason});
+  if (!exactFields(source,context,crossContextKeys) ||
+      !candidateKeys.every(key=>/^[a-f0-9]{40}$/.test(source[key] || '') && /^[a-f0-9]{40}$/.test(context[key] || ''))) {
+    return reject('Prior PR, draft, workflow or candidate identity changed or is missing');
+  }
+  try {
+    const commit = client.commit(source.candidate);
+    if (commit?.sha !== source.candidate || commit.tree?.sha !== source.tree ||
+        !Array.isArray(commit.parents) || commit.parents.length !== 2 ||
+        commit.parents[0]?.sha !== source.base || commit.parents[1]?.sha !== source.head) {
+      return reject('Prior candidate tree or synthetic merge parents are not independently bound');
+    }
+    if ((source.head !== context.head && !client.isAncestor(source.head,context.head)) ||
+        (source.base !== context.base && !client.isAncestor(source.base,context.base))) {
+      return reject('Prior source head or base ancestry is unknown or divergent');
+    }
+    result.priorFingerprint = staticInputFingerprint(client.tree(source.tree),source.tree);
+    result.currentFingerprint = staticInputFingerprint(client.tree(context.tree),context.tree);
+    if (!result.priorFingerprint || !result.currentFingerprint) return reject('Complete independent Git input/rule evidence unavailable');
+    return reject(result.priorFingerprint === result.currentFingerprint ?
+      'Cross-candidate static inputs and rules agree' : 'Static inputs, dependencies or check rules changed');
+  } catch { return reject('Independent Git input/ancestry evidence unavailable within the shadow budget'); }
 }
 
 // Shadow only. Authenticated API metadata binds an artifact to a job/run, not
@@ -289,10 +347,20 @@ function predictReuse(layout, context, currentReceipts, history, unavailable = n
       if (source?.runId === observation.source.runId && source.attempt >= observation.source.attempt) {
         row.reason = 'Same or newer observation is not an independent historical source'; continue;
       }
-      if (!exactFields(source, context, comparisonKeys) || source.runId !== previous.run?.id ||
-          source.attempt !== previous.job?.attempt || previous.receipt.candidate !== context.candidate || previous.receipt.platform !== 'win32' ||
+      if (!exactFields(source, context, crossContextKeys) || source.runId !== previous.run?.id ||
+          (previous.run?.head && source.head !== previous.run.head) ||
+          source.attempt !== previous.job?.attempt || previous.receipt.candidate !== source.candidate || previous.receipt.platform !== 'win32' ||
           previous.job.name !== `CI / ${task.id}` || previous.artifact.name !== `flash-ci-${task.id}-a${source.attempt}`) {
-        row.reason = 'Prior PR, base, head, candidate, tree, workflow or attempt changed'; continue;
+        row.reason = 'Prior PR, source head, candidate, workflow or attempt is unbound'; continue;
+      }
+      const sameCandidate = exactFields(source,context,comparisonKeys);
+      if (!sameCandidate) {
+        const evidence = previous.crossCandidate;
+        if (!exactFields(evidence?.source,source,candidateKeys) || !exactFields(evidence?.current,context,candidateKeys) ||
+            !/^[a-f0-9]{64}$/.test(evidence.priorFingerprint || '') || evidence.priorFingerprint !== evidence.currentFingerprint) {
+          row.reason = evidence?.reason || 'Cross-candidate input/ancestry evidence not established'; continue;
+        }
+        row.comparison = evidence;
       }
       if (oneResult(previous.receipt, task, command)?.status !== 'success') { row.reason = 'Prior task selection or check result differs'; continue; }
       const actual = observation.source.runtime, prior = source.runtime;
@@ -302,7 +370,8 @@ function predictReuse(layout, context, currentReceipts, history, unavailable = n
         row.reason = 'Actual toolchain, runner environment or clean inputs missing or changed'; continue;
       }
       row.state = 'shadow-match';
-      row.reason = 'Same-candidate static comparison agrees; check-rule trust and net benefit not authorized, full execution retained';
+      row.reason = (sameCandidate ? 'Same-candidate static comparison agrees' : 'Cross-candidate static comparison agrees for independently matched non-document Git inputs and rules') +
+        '; check-rule trust and net benefit not authorized, full execution retained';
     }
   }
   return { mode:'shadow-only', context, execute, authorizedReuse:[], tasks };
@@ -532,7 +601,7 @@ function readJobStatuses(file) {
 
 // All requests are read-only and time-bounded. A history outage is merely an
 // unavailable shadow comparison, never an added gate or a reason to skip.
-function actionsClient(repository, milliseconds = 6000) {
+function actionsClient(repository, milliseconds = 6000, current = null) {
   const deadline = Date.now() + milliseconds;
   const invoke = (program,args,options={}) => {
     const remaining = deadline - Date.now();
@@ -540,8 +609,27 @@ function actionsClient(repository, milliseconds = 6000) {
     return execFileSync(program,args,{ cwd:root, stdio:['ignore','pipe','pipe'], timeout:remaining, maxBuffer:1024*1024,...options });
   };
   const api = endpoint => `repos/${repository}/actions/${endpoint}`;
+  const repoApi = (endpoint, maxBuffer = 1024*1024) => JSON.parse(invoke('gh',['api',`repos/${repository}/${endpoint}`],{encoding:'utf8',maxBuffer}));
   return {
     get:endpoint => JSON.parse(invoke('gh',['api',api(endpoint)],{encoding:'utf8'})),
+    commit:id => repoApi(`git/commits/${id}`),
+    isAncestor:(ancestor,descendant) => {
+      const comparison = repoApi(`compare/${ancestor}...${descendant}?per_page=1`);
+      return ['ahead','identical'].includes(comparison.status) && comparison.base_commit?.sha === ancestor &&
+        comparison.merge_base_commit?.sha === ancestor;
+    },
+    tree:id => {
+      if (id !== current?.tree) return repoApi(`git/trees/${id}?recursive=1`,4*1024*1024);
+      // Core already checked out this exact synthetic candidate. Its local
+      // Git object is authoritative; no duplicate network round-trip.
+      const raw = invoke('git',['ls-tree','-r','-z','--full-tree',id],{encoding:'utf8',maxBuffer:4*1024*1024});
+      const entries = raw.split('\0').filter(Boolean).map(record => {
+        const match = /^(\d+) (\w+) ([a-f0-9]{40})\t([\s\S]+)$/.exec(record);
+        if (!match) throw Error('Invalid current Git tree entry');
+        return {mode:match[1],type:match[2],sha:match[3],path:match[4]};
+      });
+      return {sha:id,truncated:false,tree:entries};
+    },
     list:(endpoint,property) => invoke('gh',['api','--paginate',api(endpoint),'--jq',`.${property}[]`],{encoding:'utf8'})
       .split(/\r?\n/).filter(Boolean).map(row => JSON.parse(row)),
     download:artifact => {
@@ -603,11 +691,11 @@ function collectHistory(layout,context,runId,attempt,client) {
       (attempt > 1 ? r.id === active.id : r.run_number < active.run_number))
       .sort((a,b) => b.run_number - a.run_number)[0];
     if (!previous) return {history,unavailable:'No matching earlier PR run in the bounded sample'};
-    const sourceRun = {id:String(previous.id),workflowId:String(previous.workflow_id),runNumber:previous.run_number};
+    const sourceRun = {id:String(previous.id),workflowId:String(previous.workflow_id),runNumber:previous.run_number,head:previous.head_sha};
     const tasks = matrixPlan(layout).filter(task => task.commands.some(staticCommand));
-    const rejectAll = reason => ({history:tasks.map(task => ({taskId:task.id,run:sourceRun,sourceVerified:false,reason,
-      job:{conclusion:'unknown'}})),unavailable:reason});
-    if (previous.head_sha !== context.head) return rejectAll('Prior source head differs; exact-candidate comparison not established');
+    // Compute cross-candidate evidence once per distinct source identity,
+    // not a fresh tree scan/download for each static command.
+    const comparisons = new Map();
     const sourceAttempt = attempt > 1 ? attempt - 1 : previous.run_attempt;
     // The prior run may be cancelled, yet a completed independent job can
     // still have an intact artifact. Enumerate each attempt, newest owns.
@@ -644,7 +732,16 @@ function collectHistory(layout,context,runId,attempt,client) {
       row.artifact = matches[0];
       try {
         row.receipt = client.download(row.artifact);
+        const source = row.receipt?.source;
+        if (source?.head !== previous.head_sha) {
+          row.reason = 'Prior artifact source head does not match independently identified run'; continue;
+        }
         row.sourceVerified = true;
+        if (!exactFields(source,context,comparisonKeys)) {
+          const key = JSON.stringify([...crossContextKeys,...candidateKeys].map(field=>source[field]));
+          if (!comparisons.has(key)) comparisons.set(key,crossCandidateEvidence(source,context,client));
+          row.crossCandidate = comparisons.get(key);
+        }
       } catch { row.reason = 'Prior artifact could not be downloaded and digest-verified within the shadow budget'; }
     }
     return {history,unavailable:null};
@@ -657,7 +754,7 @@ function shadow(layout,candidate) {
     const context = candidateContext(candidate), loaded = loadReceipts(process.env.CI_RECEIPTS);
     const id = process.env.GITHUB_RUN_ID || '', attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
     const selected = resolveAttemptReceipts(layout,loaded.receipts,readJobStatuses(process.env.CI_JOB_STATUS),id,attempt);
-    const {history,unavailable} = collectHistory(layout,context,id,attempt,actionsClient(context.repository));
+    const {history,unavailable} = collectHistory(layout,context,id,attempt,actionsClient(context.repository,6000,context));
     result = predictReuse(layout,context,selected.receipts,history,unavailable);
   } catch {
     result = {mode:'shadow-only',execute:matrixPlan(layout),authorizedReuse:[],unavailable:'Current candidate or authenticated history unavailable'};

@@ -312,13 +312,66 @@ describe('Flash CI II attempt provenance and shadow prediction (FC2-U06–U08)',
     // Current attempt's artifact is not part of the historical source window.
     expect(collectHistory('16',{...context,attempt:2},'200',2,retryClient).history.find((t:{taskId:string})=>t.taskId==='renderer-types')).toMatchObject({sourceVerified:true});
     expect(ownDownloads).toEqual([300]);
-    // Older same-PR run points to a different branch head; do not download.
+    // An artifact from a different source head must never borrow the active
+    // candidate's receipt just because its task and run identity match.
     prior.head_sha = 'older-head';
-    expect(collectHistory('16',context,'200',1,client).unavailable).toMatch(/head differs/);
+    const differentHead = collectHistory('16',context,'200',1,client);
+    expect(differentHead.history.every((entry:{sourceVerified:boolean})=>!entry.sourceVerified)).toBe(true);
     expect(downloads).toEqual([301,301]);
     // Non-same-repository data must not be used even if the artifact claims this PR.
     current.head_repository = {id:2};
     expect(collectHistory('16',context,'200',1,client).history).toEqual([]);
+  });
+
+  it('compares independently verified non-document inputs across successive candidate commits in shadow only', () => {
+    const sha = (digit:string) => digit.repeat(40);
+    const oldHead = sha('a'), oldCandidate = sha('b'), oldTree = sha('c');
+    const head = sha('d'), newCandidate = sha('e'), newTree = sha('f'), base = sha('1');
+    const priorContext = {...context,head:oldHead,base,candidate:oldCandidate,tree:oldTree};
+    const currentContext = {...context,head,base,candidate:newCandidate,tree:newTree};
+    const baseRun = {workflow_id:10,event:'pull_request',repository:{id:1},head_repository:{id:1},
+      path:'.github/workflows/ci.yml',pull_requests:[{number:2228}],run_attempt:1};
+    const currentRun = {...baseRun,id:200,run_number:2,head_sha:head};
+    const priorRun = {...baseRun,id:100,run_number:1,head_sha:oldHead};
+    const old = stamped('100',1).map(r=>({...r,candidate:oldCandidate,source:{...r.source,...priorContext,runId:'100'}}));
+    const now = stamped('200',1).map(r=>({...r,candidate:newCandidate,source:{...r.source,...currentContext}}));
+    const artifacts = old.slice(0,3).map((r,i)=>({id:300+i,name:'flash-ci-'+r.id+'-a1',
+      expired:false,digest:'sha256:'+'a'.repeat(64),workflow_run:{id:100,repository_id:1,head_repository_id:1,head_sha:oldHead}}));
+    const work = jobs('100',1).map(j=>({...j,run_id:100}));
+    const shared = [
+      {path:'scripts/ci-matrix.cjs',mode:'100644',type:'blob',sha:sha('2')},
+      {path:'src/domain/a.ts',mode:'100644',type:'blob',sha:sha('3')},
+      {path:'tsconfig.json',mode:'100644',type:'blob',sha:sha('4')},
+      {path:'pnpm-lock.yaml',mode:'100644',type:'blob',sha:sha('5')},
+    ];
+    const doc = {path:'docs/readme.md',mode:'100644',type:'blob',sha:sha('6')};
+    const currentTree = {sha:newTree,truncated:false,tree:[...shared,{...doc,sha:sha('7')}]};
+    const historicalTree = {sha:oldTree,truncated:false,tree:[...shared,doc]};
+    const client = {
+      get:(endpoint:string)=>endpoint.startsWith('runs/')?currentRun:{workflow_runs:[currentRun,priorRun]},
+      list:(endpoint:string)=>endpoint.includes('artifacts')?artifacts:work,
+      download:(artifact:{id:number})=>old[artifact.id-300],
+      isAncestor:(ancestor:string,descendant:string)=>ancestor===oldHead && descendant===head,
+      commit:(id:string)=>({sha:id,tree:{sha:oldTree},parents:[{sha:base},{sha:oldHead}]}),
+      tree:(id:string)=>id===oldTree?historicalTree:currentTree,
+    };
+    const compare = (candidateClient=client) => predictReuse('16',currentContext,now,
+      collectHistory('16',currentContext,'200',1,candidateClient).history);
+    const result = compare();
+    expect(result.execute).toEqual(matrixPlan('16'));
+    expect(result.authorizedReuse).toEqual([]);
+    expect(result.tasks.filter((t:{state:string})=>t.state==='shadow-match').map((t:{command:string})=>t.command))
+      .toEqual(['renderer-types','electron-types','lint']);
+    expect(result.tasks.find((t:{command:string})=>t.command==='renderer-types').reason).toMatch(/cross-candidate/i);
+    expect(result.tasks.find((t:{command:string})=>t.command==='unit:1/8').state).toBe('execute');
+    const ruleChanged = {...historicalTree,tree:historicalTree.tree.map(row=>row.path==='scripts/ci-matrix.cjs'?{...row,sha:sha('8')}:row)};
+    const rule = compare({...client,tree:(id:string)=>id===oldTree?ruleChanged:currentTree});
+    expect(rule.tasks.find((t:{command:string})=>t.command==='renderer-types')).toMatchObject({state:'execute',reason:expect.stringMatching(/inputs|rules/i)});
+    expect(compare({...client,tree:(id:string)=>id===oldTree?{...historicalTree,truncated:true}:currentTree})
+      .tasks.some((t:{state:string})=>t.state==='shadow-match')).toBe(false);
+    expect(compare({...client,isAncestor:()=>false}).tasks.some((t:{state:string})=>t.state==='shadow-match')).toBe(false);
+    expect(compare({...client,commit:(id:string)=>({sha:id,tree:{sha:oldTree},parents:[{sha:base},{sha:head}]})})
+      .tasks.some((t:{state:string})=>t.state==='shadow-match')).toBe(false);
   });
 
   it('compares only source-bound same-candidate static successes in shadow, keeping every full-run task', () => {
