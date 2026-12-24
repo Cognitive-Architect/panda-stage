@@ -474,7 +474,7 @@ it('tries exactly the native authored impact offset without changing any picture
     // Even a direct Agent request cannot write a 07A audition.
     const attempt = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(), appVersion: 'test',
       deadlineMs: Date.now() + 5000, command: { name: 'rehearsal', session, action: { kind: 'confirm', setId: latestSet,
-        candidateId: latestCandidate, expectedRevision: before.revision } } }));
+        candidateId: latestCandidate, expectedRevision: before.revision } } }), () => false);
     expect(attempt.ok).toBe(false);
     expect(editorProjectStore.getSnapshot()).toBe(before);
     await expect(run({ kind: 'release', setId: latestSet })).rejects.toThrow(/关闭本组/u);

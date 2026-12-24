@@ -512,8 +512,8 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
     for (const [jobId, name] of [[oldId, 'old.mp4'], [newId, 'new.mp4'], [audioId, 'changed-audio.mp4'], [shortId, 'short-audio.mp4'], [unknownId, 'unknown-audio.mp4']] as const) {
       if (jobId === newId) edited = await service.save(root, ProjectSchema.parse({ ...saved.project, shots: [{ ...saved.project.shots[0]!,
         camera: { mode: 'manual', keys: [{ timeMs: 417, centerX: 300, centerY: 300, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' }] } }] }), 2);
-      if (jobId === audioId) edited = await service.save(root, ProjectSchema.parse({ ...edited.project, editorialSequences: edited.project.editorialSequences!.map(row => ({ ...row, audioMix: { clips: row.audioMix!.clips.map(clip => ({ ...clip, gain: 0.5 })) } })) }), 3);
-      if (jobId === shortId) edited = await service.save(root, ProjectSchema.parse({ ...edited.project, editorialSequences: edited.project.editorialSequences!.map(row => ({ ...row, audioMix: { clips: row.audioMix!.clips.map(clip => ({ ...clip, gain: 1, endMs: 1000 })) } })) }), 4);
+      if (jobId === audioId) edited = await service.save(root, ProjectSchema.parse({ ...edited.project, editorialSequences: edited.project.editorialSequences!.map(row => ({ ...row, audioMix: { clips: row.audioMix!.clips!.map(clip => ({ ...clip, gain: 0.5 })) } })) }), 3);
+      if (jobId === shortId) edited = await service.save(root, ProjectSchema.parse({ ...edited.project, editorialSequences: edited.project.editorialSequences!.map(row => ({ ...row, audioMix: { clips: row.audioMix!.clips!.map(clip => ({ ...clip, gain: 1, endMs: 1000 })) } })) }), 4);
       if (jobId === unknownId) edited = await service.save(root, ProjectSchema.parse({ ...edited.project, editorialSequences: edited.project.editorialSequences!.map(row => ({ ...row, audioMix: undefined })) }), 5);
       const version = jobId === oldId ? saved : edited;
       const revision = jobId === oldId ? 1 : jobId === newId ? 2 : jobId === audioId ? 3 : jobId === shortId ? 4 : 5;

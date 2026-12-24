@@ -3818,7 +3818,7 @@ it('projects partially overlapping retained shortlists onto only genuinely unobs
     renderFrame: async request => {
       rendered++;
       const { width, height } = outputs.get(request.jobId)!;
-      return { ...request, width, height, pngBytes: encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4).fill(180) }) };
+      return { ...request, width, height, pngBytes: new Uint8Array(encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4).fill(180) })) };
     },
     cancelJob: () => true,
   };

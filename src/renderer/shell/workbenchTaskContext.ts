@@ -40,7 +40,7 @@ export function captureWorkbenchStagingContext({ editor, shots, selection, timel
     const current = editor.getEditingSnapshot();
     const shot = current?.project.shots.find(row => row.id === shotId);
     return current && shot && editor.getProjectInstanceId() === instance &&
-      shots.getCurrentShotId() === shotId && stagePickEditingScope(current.project, shotId).key === scopeKey &&
+      shots.getCurrentShotId() === shotId && stagePickEditingScope(current.project, shot.id).key === scopeKey &&
       layers.every(id => shot.layers.some(layer => layer.id === id)) ? shot : null;
   }
   const invalidate = () => {
