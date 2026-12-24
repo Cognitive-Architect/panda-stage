@@ -162,6 +162,11 @@ interface SelectionContext {
   projectRoot: string;
   shotId: string;
   editingScope: string;
+  takeId: string | null;
+  /** Remember a proven source-base materialization for its Undo. */
+  materializedBaseTakeId?: string;
+  /** Explicit appearance/group selection; ordinary single picks remain source-layer selection. */
+  scopeBound?: boolean;
 }
 
 export interface CharacterInstanceEditScope {
@@ -520,7 +525,8 @@ export class LayerSelectionStore {
       if (change.instanceChanged || change.shotListChanged ||
           (shotId !== null && change.changedShotIds.includes(shotId)) ||
           change.changedFields.some(field => field === 'characters' || field === 'animations' || field === 'assets' || field === 'shotTakes' || field === 'editorialSequences' || field === 'activeEditorialSequenceId')) {
-        this.reconcileSelection();
+        this.reconcileSelection(Boolean(shotId && !change.instanceChanged &&
+          change.changedFields.includes('shotTakes') && !change.changedShotIds.includes(shotId)));
       }
     });
     this.unsubscribeShot = currentShot.subscribe(() =>
@@ -654,7 +660,8 @@ export class LayerSelectionStore {
   };
 
   /** Replaces the unified selection with an explicit list of content layer IDs. */
-  readonly setSelectedLayerIds = (layerIds: readonly string[], primaryLayerId?: string | null): void => {
+  readonly setSelectedLayerIds = (layerIds: readonly string[], primaryLayerId?: string | null,
+    options: { readonly bindToEditingScope?: boolean } = {}): void => {
     const context = this.currentContext();
     if (!context) return;
     const validContentIds = new Set(
@@ -677,7 +684,7 @@ export class LayerSelectionStore {
       this.selectionAnchorLayerId && nextIds.includes(this.selectionAnchorLayerId)
         ? this.selectionAnchorLayerId
         : nextPrimary;
-    this.applySelection(nextIds, nextPrimary, nextAnchor, context);
+    this.applySelection(nextIds, nextPrimary, nextAnchor, context, options.bindToEditingScope);
   };
 
   /**
@@ -693,6 +700,7 @@ export class LayerSelectionStore {
       layerId,
       this.selectionAnchorLayerId ?? layerId,
       context,
+      this.selectedContext?.scopeBound,
     );
     return true;
   };
@@ -719,6 +727,7 @@ export class LayerSelectionStore {
       nextPrimary,
       this.selectionAnchorLayerId ?? nextPrimary,
       context,
+      this.selectedContext?.scopeBound,
     );
     return nextPrimary;
   };
@@ -1059,17 +1068,28 @@ export class LayerSelectionStore {
       (candidate) => candidate.id === shotId,
     );
     if (!snapshot || !shot) return null;
+    const scope = stagePickEditingScope(snapshot.project, shot.id);
     return {
       projectInstanceId: this.editorStore.getProjectInstanceId(),
       projectId: snapshot.project.id,
       projectRoot: snapshot.projectRoot,
       shotId: shot.id,
-      editingScope: stagePickEditingScope(snapshot.project, shot.id).key,
+      editingScope: scope.key,
+      takeId: scope.takeId,
       shot,
     };
   }
 
-  private reconcileSelection(): void {
+  private hasOriginalInactiveOccurrence(shotId: string): boolean {
+    const project = this.editorStore.getEditingSnapshot()?.project;
+    const set = project?.shotTakes?.find(item => item.shotId === shotId);
+    return Boolean(set && set.takes[0]?.id === set.activeId &&
+      project?.editorialSequences?.some(sequence => sequence.occurrences.some(row =>
+        row.shotId === shotId && row.takeId && row.takeId !== set.activeId && !row.exchange?.gap &&
+        set.takes.some(take => take.id === row.takeId))));
+  }
+
+  private reconcileSelection(unchangedSourceTakeEdit = false): void {
     const context = this.currentContext();
     if (this.selectedTimeItems.length > 0) {
       if (
@@ -1097,8 +1117,19 @@ export class LayerSelectionStore {
     if (this.selectedLayerIds.length === 0 && !this.selectedLayerId && !this.selectionAnchorLayerId) {
       return;
     }
-    // Switching project, shot, active Take/occurrence scope, or reopening the same path (new projectInstanceId)
-    // clears all stale selection, range anchor, and sub-selection session state.
+    // Occurrence-only adoption can materialize the pre-existing live source
+    // as the first active original Take and later Undo that representation.
+    // This is not an A→B Take switch: require actual unchanged Shot content,
+    // an inactive referenced appearance and (on Undo) the same proven base.
+    const previous = this.selectedContext;
+    const materializingBase = Boolean(context && previous && !previous.scopeBound &&
+      unchangedSourceTakeEdit && previous.takeId === null && context.takeId &&
+      this.hasOriginalInactiveOccurrence(context.shotId));
+    const removingMaterializedBase = Boolean(context && previous && !previous.scopeBound &&
+      unchangedSourceTakeEdit && context.takeId === null && previous.takeId !== null &&
+      previous.materializedBaseTakeId === previous.takeId);
+    // Switching project, Shot, real Take or bound appearance invalidates
+    // old layer identities even when the new objects use the same IDs.
     if (
       !context ||
       !this.selectedContext ||
@@ -1106,10 +1137,26 @@ export class LayerSelectionStore {
       context.projectId !== this.selectedContext.projectId ||
       context.projectRoot !== this.selectedContext.projectRoot ||
       context.shotId !== this.selectedContext.shotId ||
-      context.editingScope !== this.selectedContext.editingScope
+      (context.takeId !== this.selectedContext.takeId && !materializingBase && !removingMaterializedBase) ||
+      (this.selectedContext.scopeBound && context.editingScope !== this.selectedContext.editingScope)
     ) {
       this.applySelection([], null, null, null);
       return;
+    }
+
+    // An ordinary single-layer pick addresses the source layer. Changing the
+    // represented editorial occurrence must not disable its existing source
+    // tools (which separately validate their exact occurrence/preview scope).
+    // Time/action selections, unlike the source object, cannot cross scopes.
+    if (context.editingScope !== this.selectedContext.editingScope) {
+      this.selectedContext = { ...context, scopeBound: false,
+        ...(materializingBase && context.takeId ? { materializedBaseTakeId: context.takeId } :
+          !removingMaterializedBase && previous?.materializedBaseTakeId ? { materializedBaseTakeId: previous.materializedBaseTakeId } : {}) };
+      // An instance tool can have a saved outer group from the previous
+      // occurrence. Never restore it when exiting back to the source object.
+      this.characterInstanceOuterSelection = null;
+      this.selectRootKeys([]);
+      this.selectCharacterAction(null);
     }
 
     const instanceScope = this.characterInstanceEditScope;
@@ -1154,7 +1201,7 @@ export class LayerSelectionStore {
       nextPrimary !== this.selectedLayerId ||
       nextAnchor !== this.selectionAnchorLayerId
     ) {
-      this.applySelection(remainingIds, nextPrimary, nextAnchor, context);
+      this.applySelection(remainingIds, nextPrimary, nextAnchor, context, this.selectedContext.scopeBound);
       return;
     }
 
@@ -1192,10 +1239,19 @@ export class LayerSelectionStore {
     primaryLayerId: string | null,
     anchorLayerId: string | null,
     context: SelectionContext | null,
+    bindToEditingScope = false,
   ): boolean {
     const primaryChanged = primaryLayerId !== this.selectedLayerId;
     const setChanged = !sameSelectionIds(layerIds, this.selectedLayerIds);
     const anchorChanged = anchorLayerId !== this.selectionAnchorLayerId;
+    // Even clicking/selecting the same singleton can explicitly switch
+    // between source-layer and occurrence-bound selection.
+    const scopeBound = bindToEditingScope || layerIds.length > 1;
+    const materializedBaseTakeId = !scopeBound && context?.takeId === this.selectedContext?.takeId &&
+      context?.projectInstanceId === this.selectedContext?.projectInstanceId &&
+      context?.shotId === this.selectedContext?.shotId ? this.selectedContext?.materializedBaseTakeId : undefined;
+    this.selectedContext = context && { ...context, scopeBound,
+      ...(materializedBaseTakeId ? { materializedBaseTakeId } : {}) };
     if (!primaryChanged && !setChanged && !anchorChanged) return false;
 
     if (this.characterInstanceEditScope && (primaryChanged || setChanged)) {
@@ -1210,8 +1266,6 @@ export class LayerSelectionStore {
     this.selectedLayerIds = layerIds;
     this.selectedLayerId = primaryLayerId;
     this.selectionAnchorLayerId = anchorLayerId;
-    this.selectedContext = context;
-
     if (primaryChanged) {
       this.selectedRootKeyTimes = [];
       this.selectedCharacterActionId = null;

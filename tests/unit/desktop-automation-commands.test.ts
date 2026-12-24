@@ -421,6 +421,10 @@ it('navigates only the exact visible group in the active occurrence/take, withou
     }] }));
     expect(command(request)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
     expect(command({ ...request, occurrenceId: replacementId })).toMatchObject({ ok: true, data: { occurrenceId: replacementId } });
+    // A singleton explicit appearance navigation is still scope-bound, even
+    // when the same ID is already selected by an ordinary source-layer click.
+    selectionStore.select(first.id);
+    expect(command({ ...request, occurrenceId: replacementId, layerIds: [first.id] })).toMatchObject({ ok: true });
     const nextSequenceId = '12900000-0000-4000-8000-000000000077';
     editorProjectStore.updateProject(ProjectSchema.parse({ ...scoped, activeEditorialSequenceId: nextSequenceId, editorialSequences: [{
       id: nextSequenceId, name: '另一序列', occurrences: [replacement],

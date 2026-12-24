@@ -1683,7 +1683,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           return fail('INVALID_REQUEST', 'A requested group layer is missing, hidden or transparent at the target frame.');
         }
         shotStore.select(shot.id);
-        selectionStore.setSelectedLayerIds(command.layerIds, command.layerIds.at(-1));
+        selectionStore.setSelectedLayerIds(command.layerIds, command.layerIds.at(-1), { bindToEditingScope: true });
         timelineUiStore.setFocusedTrackLayerId(null);
         if (command.timeMs !== undefined) timelineUiStore.seek(timeMs, shot.durationMs);
         if (command.focusTracks) {
