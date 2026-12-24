@@ -490,7 +490,7 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
       renderedOrder.push(request.timeMs);
       const mapped = mapProjectTime(frozen.project, request.timeMs);
       const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
-      const data = new Uint8Array([evaluated.layers[0]!.x, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      const data = new Uint8Array([evaluated.layers[0]!.x, Math.floor(mapped.shotLocalTimeMs / 5) % 256, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
       return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data })) };
     },
     cancelJob: () => true,
@@ -557,7 +557,7 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
 
     // 5s (120 frames) covering both appearances + cut transitions + rate=2 middle occurrence.
     const fiveSec = { ...base, jobId: randomUUID(),
-      continuous: { editorialSequenceId: sequenceId, startFrame: 0, endFrame: 119, priorityFrames: [72], previewInitialPlayback: true } };
+      continuous: { editorialSequenceId: sequenceId, startFrame: 0, endFrame: 119, priorityFrames: [89, 88, 90], previewInitialPlayback: true } };
     expect((await run('rehearsal', { session, action: fiveSec })).ok).toBe(true);
     await observation.whenSettled(fiveSec.jobId);
     const fiveResult = (await run('job.status', { jobId: fiveSec.jobId })).data;
@@ -590,6 +590,28 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
       progress: { firstAudiblePlayableMs: expect.any(Number) },
       candidates: [{ completedFrames: 60 }, { completedFrames: 60 }] });
     expect((await ff.probeAudioFile(shortResult.candidates[1].audioPath)).durationSeconds).toBeCloseTo(60 / 24, 2);
+    // Target and adjacent output frames use the selected second appearance,
+    // not the source chronology. Each lane is independently readable.
+    for (const [frame, clock] of [[89, 241], [88, 233], [90, 250]] as const) {
+      const result = await observation.readPriorityFrame(fiveSec.jobId, root, session, revision, frame);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw Error(result.message);
+      const rows = result.data.rows as { id: string; pngBase64: string }[];
+      expect(result.data.frameIndex).toBe(frame);
+      expect(rows.map(row => row.id)).toEqual(base.candidateIds);
+      // At second appearance F72 maps to source 500ms; F88/89/90
+      // therefore sample 1166/1208/1250ms, each a distinct clock sentinel.
+      expect(rows.map(row => [...decodeRgbaPng(Buffer.from(row.pngBase64, 'base64')).data.subarray(0, 2)]))
+        .toEqual([[10, clock], [50, clock]]);
+    }
+    // Simulate one retained lane being lost after capture. Keep the other
+    // correctly identified frame, never use a prior frame as the missing lane.
+    await unlink(edited.frames[89].path);
+    const partial = await observation.readPriorityFrame(fiveSec.jobId, root, session, revision, 89);
+    expect(partial).toMatchObject({ ok: true, data: { frameIndex: 89,
+      rows: [{ id: original.id, version: original.version }],
+      missingRows: [{ id: edited.id, version: edited.version }] } });
+
   } finally {
     observation.cancelActiveCapture();
     close();

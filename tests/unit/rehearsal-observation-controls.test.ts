@@ -416,6 +416,13 @@ it('opens the playable prefix and scoped priority stills without advertising com
     expect(host.textContent).toContain('客户端呈现未证实');
     expect(host.textContent).not.toContain('视口相交并经过绘制机会');
     await act(async () => button('收起优先画格').click());
+    preload.invoke.mockResolvedValueOnce({ ok: true, data: { jobId: action.jobId, frameIndex: 20, rows: [
+      { id: setId, version: 1, width: 320, height: 240, label: '原版', pngBase64: 'aGVsbG8=' },
+    ], missingRows: [{ id: candidateId, version: 1, label: '候选 A', reason: 'missing' }] } });
+    await act(async () => button('查看 F20 对照').click());
+    expect([...host.querySelectorAll('img')].map(img => img.alt)).toEqual(['原版 · F20']);
+    expect(host.textContent).toContain('缺失画格 · F20');
+    await act(async () => button('收起优先画格').click());
     expect(host.querySelector('img')).toBeNull();
     // A late read from the earlier drag must not replace the latest selection.
     let resolveOld!: (value: unknown) => void;
@@ -1046,7 +1053,7 @@ it('lets the creator rehearse 3s and 5s around a chosen repeated occurrence, cla
     const btn3 = [...details.querySelectorAll('button')].find(b => b.textContent === '连看 3 秒')!;
     await act(async () => btn3.click());
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
-      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 72, endFrame: 143, priorityFrames: [96], previewInitialPlayback: true },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 72, endFrame: 143, priorityFrames: [96, 95, 97], previewInitialPlayback: true },
     }));
     const usableBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '查看可用片段 F72–F119')!;
     expect(host.textContent).toContain('F120–F125 过渡叠加了视频源');
@@ -1060,8 +1067,20 @@ it('lets the creator rehearse 3s and 5s around a chosen repeated occurrence, cla
     const btn5 = [...details.querySelectorAll('button')].find(b => b.textContent === '连看 5 秒')!;
     await act(async () => btn5.click());
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
-      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 48, endFrame: 167, priorityFrames: [96], previewInitialPlayback: true },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 48, endFrame: 167, priorityFrames: [96, 95, 97], previewInitialPlayback: true },
     }));
+    const target = [...details.querySelectorAll('label')].find(label => label.textContent?.startsWith('目标序列帧'))!.querySelector('input')!;
+    const updateTarget = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      updateTarget.call(target, '110'); target.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => btn5.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: expect.objectContaining({ priorityFrames: [110, 109, 111], editorialOccurrenceId: secondOcc }),
+    }));
+    await act(async () => {
+      updateTarget.call(target, '96'); target.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     const manual = [...details.querySelectorAll('button')].find(b => b.textContent === '跨切连续对照')!;
     await act(async () => manual.click());
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -1091,7 +1110,7 @@ it('lets the creator rehearse 3s and 5s around a chosen repeated occurrence, cla
     expect(tailBtn).toBeDefined();
     await act(async () => tailBtn.click());
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
-      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 0, endFrame: 99, priorityFrames: [96], previewInitialPlayback: true },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 0, endFrame: 99, priorityFrames: [96, 95, 97], previewInitialPlayback: true },
     }));
   } finally {
     await act(async () => root.unmount());
@@ -1444,6 +1463,51 @@ it('asks Main for the native silhouette window by exact Parts and shows the miss
     expect(host.textContent).toContain('F114 · 2.00 px');
     expect(host.textContent).toContain('部件可见贡献未知');
     expect(host.textContent).toContain('未知帧不桥接');
+  } finally {
+    await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
+  }
+});
+
+it('does not offer a fresh read of an old target or obsolete comparison lanes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const sequenceId = crypto.randomUUID(), occurrenceId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockImplementation(async action => ({
+    ok: true, data: { revision: 4, status: 'completed', playbackAvailable: false,
+      priorityFrames: action.continuous?.priorityFrames, priorityFramesReady: true,
+      candidates: action.candidateIds.map(id => ({ id, label: id === setId ? '原版' : '候选 A', version: 1,
+        completedFrames: 120, totalFrames: 120, missing: [] })) },
+  }));
+  const click = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label);
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '候选 A', version: 1 }],
+      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, submit,
+      editorialObservation: { id: sequenceId, label: '出镜', frameCount: 120, fps: 24,
+        reviewOccurrences: [{ id: occurrenceId, label: '第二次出镜', first: 72, last: 119 }] },
+    })));
+    const target = [...host.querySelectorAll('label')].find(label => label.textContent?.startsWith('目标序列帧'))!.querySelector('input')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    const setTarget = (value: string) => act(async () => { setter.call(target, value); target.dispatchEvent(new Event('input', { bubbles: true })); });
+    await setTarget('89');
+    await act(async () => click('连看 5 秒')!.click());
+    expect(click('查看 F89 对照')).toBeDefined();
+    preload.invoke.mockResolvedValueOnce({ ok: false, code: 'UNAVAILABLE', message: '旧目标读失败' });
+    await act(async () => click('查看 F89 对照')!.click());
+    expect(host.textContent).toContain('旧目标读失败');
+    await setTarget('100');
+    expect(click('查看 F89 对照')).toBeUndefined();
+    expect(host.textContent).not.toContain('旧目标读失败');
+    await setTarget('89');
+    expect(host.textContent).not.toContain('旧目标读失败');
+    expect(click('查看 F89 对照')).toBeDefined();
+    const candidate = [...host.querySelectorAll('label')].find(label => label.textContent === '候选 A' && label.querySelector('input[type=checkbox]'))!.querySelector('input')!;
+    await act(async () => candidate.click());
+    expect(click('查看 F89 对照')).toBeUndefined();
   } finally {
     await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
   }

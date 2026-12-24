@@ -77,9 +77,11 @@ const PriorityPreview = z.object({
   jobId: z.uuid(), frameIndex: z.int().nonnegative(), rows: z.array(z.object({
     id: z.uuid(), version: z.int().positive(), width: z.int().positive(), height: z.int().positive(), label: z.string(), pngBase64: z.string(),
   })).min(1).max(5),
+  missingRows: z.array(z.object({ id: z.uuid(), version: z.int().positive(), label: z.string(),
+    reason: z.enum(['missing', 'unavailable']) })).max(5).optional(),
 });
 
-function PriorityPresentation({ value }: { value: z.infer<typeof PriorityPreview> }) {
+function PriorityPresentation({ value, laneOrder }: { value: z.infer<typeof PriorityPreview>; laneOrder: readonly string[] }) {
   const surface = useRef<HTMLDivElement>(null);
   const [loaded, setLoaded] = useState<ReadonlySet<string>>(new Set());
   const [decoded, setDecoded] = useState<ReadonlySet<string>>(new Set());
@@ -89,7 +91,7 @@ function PriorityPresentation({ value }: { value: z.infer<typeof PriorityPreview
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; decodeEpochs.current.clear(); }; }, []);
   const [presented, setPresented] = useState(false);
   useEffect(() => {
-    if (loaded.size !== value.rows.length) return;
+    if (value.missingRows?.length || loaded.size !== value.rows.length) return;
     let first = 0, second = 0;
     const visible = () => document.visibilityState === 'visible' && !!surface.current &&
       Array.from(surface.current.querySelectorAll('img')).every(img => {
@@ -120,13 +122,17 @@ function PriorityPresentation({ value }: { value: z.infer<typeof PriorityPreview
       window.removeEventListener('scroll', check, true);
       window.removeEventListener('resize', check);
     };
-  }, [loaded, value.rows.length]);
+  }, [loaded, value.rows.length, value.missingRows]);
   return <section aria-label="优先画格呈现状态">
     <span role="status">{presented ? '全部优先画格已加载，视口相交并经过绘制机会（裁剪、遮挡和实际显示未核验）'
       : 'Main 画格已可读；客户端呈现未证实'} · 客户端明确解码 {decoded.size}/{value.rows.length} 张；不等于实际显示。</span>
     <div ref={surface} className="rehearsal-priority-previews" aria-label={'F' + value.frameIndex + ' 版本对照'}>
-      {value.rows.map(row => <figure key={row.id}>
-        <img src={'data:image/png;base64,' + row.pngBase64} alt={row.label + ' · F' + value.frameIndex}
+      {laneOrder.map(id => {
+        const row = value.rows.find(item => item.id === id);
+        const missing = value.missingRows?.find(item => item.id === id);
+        if (!row) return missing ? <figure key={id}><p role="status">{missing.reason === 'unavailable' ? '画格不可传输' : '缺失画格'} · F{value.frameIndex}</p><figcaption>{missing.label}</figcaption></figure> : null;
+        return <figure key={row.id}>
+          <img src={'data:image/png;base64,' + row.pngBase64} alt={row.label + ' · F' + value.frameIndex}
           onLoad={event => {
             const image = event.currentTarget;
             if (image.naturalWidth !== row.width || image.naturalHeight !== row.height) return;
@@ -148,8 +154,9 @@ function PriorityPresentation({ value }: { value: z.infer<typeof PriorityPreview
             setPresented(false); setLoaded(prior => new Set([...prior].filter(id => id !== row.id)));
             setDecoded(prior => new Set([...prior].filter(id => id !== row.id)));
           }} />
-        <figcaption>{row.label}</figcaption>
-      </figure>)}
+          <figcaption>{row.label}</figcaption>
+        </figure>;
+      })}
     </div>
   </section>;
 }
@@ -370,6 +377,12 @@ export function RehearsalObservationControls({
   const selectedSeqOccurrence = (seqOccBinding?.scope === clueScope
     ? seqOccurrences.find(row => row.id === seqOccBinding.occurrenceId) : undefined) ?? seqOccurrences[0];
   const manualOccurrence = editorial?.fps ? selectedSeqOccurrence : undefined;
+  const targetScope = JSON.stringify([clueScope, manualOccurrence?.id, manualOccurrence?.takeId]);
+  const [targetDraft, setTargetDraft] = useState<{ scope: string; frame: string }>();
+  const targetText = targetDraft?.scope === targetScope ? targetDraft.frame : String(manualOccurrence?.first ?? 0);
+  const targetFrame = targetText.trim() ? Number(targetText) : NaN;
+  const targetValid = !!manualOccurrence && Number.isSafeInteger(targetFrame) &&
+    targetFrame >= manualOccurrence.first && targetFrame <= manualOccurrence.last;
   const sequenceStart = manualOccurrence?.first ?? 0;
   const sequenceRange = editorialDraft?.sequenceId === editorial?.id && editorialDraft
     ? editorialDraft : { first: String(sequenceStart), last: String(Math.max(0, Math.min((editorial?.frameCount ?? 0) - 1, sequenceStart + 23))) };
@@ -431,7 +444,7 @@ export function RehearsalObservationControls({
   const [history, setHistory] = useState<{ scope: string; entries: ObservationEntry[] }>();
   const [busy, setBusy] = useState(false);
   const [readingPriority, setReadingPriority] = useState(false);
-  const [priorityError, setPriorityError] = useState<{ scope: string; jobId: string; message: string }>();
+  const [priorityError, setPriorityError] = useState<{ binding: string; message: string }>();
   const [preview, setPreview] = useState<{ scope: string; binding: string; value: z.infer<typeof PriorityPreview> }>();
   const [submissionError, setSubmissionError] = useState<{ scope: string; message: string }>();
   const [supportKey, setSupportKey] = useState('');
@@ -767,15 +780,15 @@ export function RehearsalObservationControls({
   }
 
   function watchEditorialCut(targetSeconds: 3 | 5) {
-    if (!editorial?.fps || !selectedSeqOccurrence || editorial.frameCount <= 0) return;
+    if (!editorial?.fps || !selectedSeqOccurrence || editorial.frameCount <= 0 || !targetValid) return;
     const { first, last } = selectedSeqOccurrence;
     const { startFrame, endFrame, pose } = computeCutWindow(
-      editorial.frameCount, editorial.fps, first, last + 1, first, targetSeconds,
+      editorial.frameCount, editorial.fps, first, last + 1, targetFrame, targetSeconds,
     );
     return perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
       candidateIds: selectedCandidates, output, continuous: {
         editorialSequenceId: editorial.id, editorialOccurrenceId: selectedSeqOccurrence.id,
-        startFrame, endFrame, priorityFrames: [pose], previewInitialPlayback: true,
+        startFrame, endFrame, priorityFrames: [pose, pose - 1, pose + 1].filter(frame => frame >= startFrame && frame <= endFrame), previewInitialPlayback: true,
       } });
   }
 
@@ -786,11 +799,38 @@ export function RehearsalObservationControls({
       continuous: { ...acceptedAction.continuous, reuseOf: undefined, retryOf: acceptedAction.jobId } });
   }
 
-  const priorityFrame = receipt?.priorityFramesReady ? receipt.priorityFrames?.[0] : undefined;
+  const [prioritySelection, setPrioritySelection] = useState<{ jobId: string; frame: number }>();
+  const priorityOptions = receipt?.priorityFrames ?? [];
+  const selectedPriorityFrame = prioritySelection && prioritySelection.jobId === jobId && priorityOptions.includes(prioritySelection.frame)
+    ? prioritySelection.frame : priorityOptions[0];
+  const laneReadable = (frame: number, row: Receipt['candidates'][number]) =>
+    row.completedFrames > 0 && !row.missing.some(range => frame >= range.startFrame && frame <= range.endFrame);
+  const actionPriority = acceptedAction?.continuous?.priorityFrames?.[0];
+  const editorialPriority = acceptedAction?.continuous?.editorialSequenceId;
+  const expectedPose = editorialPriority ? targetFrame
+    : acceptedAction?.continuous?.projectTimeline && projectWindow ? projectWindow.first + currentFrame : currentFrame;
+  const expectedLanes = acceptedAction?.continuous?.flatMotionReuse
+    ? [motionTarget?.id] : acceptedAction?.shotId !== shotId ? [setId] : selectedCandidates;
+  const priorityApplicable = acceptedAction && receipt && actionPriority === expectedPose &&
+    (!editorialPriority || (editorialPriority === editorial?.id && targetValid)) &&
+    acceptedAction.candidateIds.length === expectedLanes.length &&
+    acceptedAction.candidateIds.every((id, index) => id === expectedLanes[index]) &&
+    (!acceptedAction.continuous?.editorialOccurrenceId || acceptedAction.continuous.editorialOccurrenceId === manualOccurrence?.id) &&
+    (acceptedAction.output ?? DEFAULT_OBSERVATION_OUTPUT_SIZE).width === output.width &&
+    (acceptedAction.output ?? DEFAULT_OBSERVATION_OUTPUT_SIZE).height === output.height &&
+    receipt.candidates.every(row => row.id === setId || candidates.some(candidate =>
+      candidate.id === row.id && (candidate.version === undefined || candidate.version === row.version)));
+  const priorityFrame = priorityApplicable && selectedPriorityFrame !== undefined &&
+    (receipt?.priorityFramesReady || receipt?.candidates.some(row => laneReadable(selectedPriorityFrame, row)))
+    ? selectedPriorityFrame : undefined;
   // Scope includes selection history and precision as well as the observed frame.
   // A→B→A must not resurrect an asynchronous read from the first A.
-  const priorityBinding = JSON.stringify([scope, jobId, priorityFrame, currentFrame, output, acceptedAction?.output,
-    acceptedAction?.continuous?.follow, receipt?.candidates.map(row => [row.id, row.version])]);
+  const priorityContextBinding = JSON.stringify([scope, jobId, selectedPriorityFrame, currentFrame, output, acceptedAction?.output,
+    acceptedAction?.continuous?.follow, targetScope, targetFrame, selectedCandidates,
+    candidates.map(row => [row.id, row.version]), receipt?.candidates.map(row => [row.id, row.version])]);
+  const priorityBinding = JSON.stringify([priorityContextBinding, priorityFrame,
+    receipt?.candidates.map(row => priorityFrame !== undefined && laneReadable(priorityFrame, row))]);
+  useLayoutEffect(() => setPriorityError(undefined), [priorityContextBinding]);
   const priorityGeneration = useRef(0);
   const latestPriority = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
@@ -815,24 +855,25 @@ export function RehearsalObservationControls({
       });
       if (!current()) return;
       if (!result.ok) {
-        setPriorityError({ scope, jobId, message: result.message });
+        setPriorityError({ binding: priorityContextBinding, message: result.message });
         if (result.code === 'NOT_FOUND') void checkExpired(jobId);
         return;
       }
       const value = PriorityPreview.parse(result.data);
-      const actual = new Map(value.rows.map(row => [row.id, row]));
+      const returned = [...value.rows, ...(value.missingRows ?? [])];
+      const actual = new Map(returned.map(row => [row.id, row]));
       const valid = value.jobId === jobId && value.frameIndex === priorityFrame &&
-        actual.size === value.rows.length && actual.size === acceptedAction.candidateIds.length &&
+        actual.size === returned.length && actual.size === acceptedAction.candidateIds.length &&
         acceptedAction.candidateIds.every(id => {
           const row = actual.get(id), candidate = receipt.candidates.find(item => item.id === id);
           // Priority PNGs are retained full output; following crops only affect playback.
           const dimensions = acceptedAction.output ?? DEFAULT_OBSERVATION_OUTPUT_SIZE;
           return row && candidate?.version === row.version &&
-            row.width === dimensions.width && row.height === dimensions.height;
+            ('reason' in row || (row.width === dimensions.width && row.height === dimensions.height));
         });
-      if (!valid) { setPriorityError({ scope, jobId, message: '优先画格的版本或数量已变化，请重新读取。' }); return; }
+      if (!valid) { setPriorityError({ binding: priorityContextBinding, message: '优先画格的版本或数量已变化，请重新读取。' }); return; }
       setPreview({ scope, binding: priorityBinding, value });
-    } catch { if (current()) setPriorityError({ scope, jobId, message: '优先画格暂时无法打开。' }); }
+    } catch { if (current()) setPriorityError({ binding: priorityContextBinding, message: '优先画格暂时无法打开。' }); }
     finally { if (current()) setReadingPriority(false); }
   }
 
@@ -937,7 +978,11 @@ export function RehearsalObservationControls({
       {receipt?.queued && running && <span role="status">已受理，等待取帧</span>}
       {receipt && running && !receipt.queued && !receipt.candidates.length && <span role="status">已受理</span>}
       {running && <Button onClick={() => void control('cancel')}>停止取帧</Button>}
-      {priorityFrame !== undefined && !shownPreview && <span role="status">Main 优先画格已可读；客户端尚未确认呈现。</span>}
+      {priorityApplicable && priorityOptions.length > 1 && <label>优先画格 <select aria-label="优先画格" value={selectedPriorityFrame}
+        onChange={event => jobId && setPrioritySelection({ jobId, frame: Number(event.target.value) })}>
+        {priorityOptions.map(frame => <option key={frame} value={frame}>F{frame}</option>)}</select></label>}
+      {priorityFrame !== undefined && !shownPreview && <span role="status">{receipt?.priorityFramesReady
+        ? 'Main 优先画格已可读；客户端尚未确认呈现。' : '部分优先画格可读；其余画格尚未齐全。'}</span>}
       {(shownPreview || priorityFrame !== undefined) && <Button disabled={readingPriority} onClick={() => void showPriority()}>
         {shownPreview ? '收起优先画格' : '查看 F' + priorityFrame + ' 对照'}
       </Button>}
@@ -961,9 +1006,9 @@ export function RehearsalObservationControls({
             }}>
             {seqOccurrences.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
           </select></label>}
-          {editorial.frameCount >= 3 * editorial.fps && <Button variant="secondary" disabled={busy || !chosen.length}
+          {editorial.frameCount >= 3 * editorial.fps && <Button variant="secondary" disabled={busy || !chosen.length || !targetValid}
             onClick={() => void watchEditorialCut(3)}>连看 3 秒</Button>}
-          <Button variant="secondary" disabled={busy || !chosen.length}
+          <Button variant="secondary" disabled={busy || !chosen.length || !targetValid}
             onClick={() => void watchEditorialCut(5)}>
             {editorial.frameCount >= 5 * editorial.fps
               ? 5 * editorial.fps <= MAX_PROJECT_REHEARSAL_FRAMES ? '连看 5 秒' : '连看 ' + MAX_PROJECT_REHEARSAL_FRAMES + ' 帧'
@@ -974,6 +1019,8 @@ export function RehearsalObservationControls({
           onChange={event => setEditorialDraft({ ...sequenceRange, sequenceId: editorial.id, first: event.target.value })} disabled={busy} /></label>
         <label>序列结束帧 <input type="number" min={0} max={editorial.frameCount - 1} value={sequenceRange.last}
           onChange={event => setEditorialDraft({ ...sequenceRange, sequenceId: editorial.id, last: event.target.value })} disabled={busy} /></label>
+        {manualOccurrence && <label>目标序列帧 <input type="number" min={manualOccurrence.first} max={manualOccurrence.last} value={targetText}
+          onChange={event => setTargetDraft({ scope: targetScope, frame: event.target.value })} disabled={busy} /></label>}
         {outsideOccurrence && <span role="status">选段需包含所选出镜的画格。</span>}
         <Button disabled={busy || !chosen.length || editorialInvalid} onClick={() => void perform({
           kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision, candidateIds: selectedCandidates, output,
@@ -1125,8 +1172,8 @@ export function RehearsalObservationControls({
       </details>}
 
     </details>
-    {!expired && priorityError?.scope === scope && priorityError.jobId === jobId && <span role="alert">{priorityError.message}</span>}
-    {shownPreview && <PriorityPresentation key={priorityBinding} value={shownPreview} />}
+    {!expired && priorityError?.binding === priorityContextBinding && <span role="alert">{priorityError.message}</span>}
+    {shownPreview && acceptedAction && <PriorityPresentation key={priorityBinding} value={shownPreview} laneOrder={acceptedAction.candidateIds} />}
     <details><summary>审片疑点</summary>
       {!!followTargets?.some(target => target.boneId) && <label>本段审查骨点
         <select value={support ? supportKey : ''} onChange={event => { setSupportKey(event.target.value); setIntentionalSlide(false); }} disabled={busy}>

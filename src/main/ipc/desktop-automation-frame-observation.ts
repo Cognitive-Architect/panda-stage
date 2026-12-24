@@ -3516,19 +3516,22 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           baseline.project.id !== session.projectId) return fail('STALE_SESSION', '工程已变更，请重新观察。');
       const verified = new Map<string, ObservedFrame>();
       const rows: { id: string; version: number; label: string; width: number; height: number; pngBase64: string }[] = [];
+      const missingRows: { id: string; version: number; label: string; reason: 'missing' | 'unavailable' }[] = [];
       let remainingBytes = 12 * 1024 * 1024;
       let remainingPixels = 8 * 1024 * 1024;
       for (const row of batch.assessment) {
-        const captured = retainedContinuousFrames(batch, row.id).get(frameIndex);
-        if (!captured) return fail('NOT_FOUND', '这组优先画格尚未齐全或已失效。');
+        const captured = retainedContinuousFrames(batch, row.id, frameIndex).get(frameIndex);
+        const missing = (reason: 'missing' | 'unavailable') =>
+          missingRows.push({ id: row.id, version: row.version, label: row.label, reason });
+        if (!captured) { missing('missing'); continue; }
         const expected = captured.job.owned?.files.get(captured.frame.path);
         const pixels = captured.frame.width * captured.frame.height;
         if (!expected || expected.size > BigInt(remainingBytes) || pixels > remainingPixels) {
-          return fail('UNAVAILABLE', '画格过大，请降低预览规格后重试。');
+          missing('unavailable'); continue;
         }
-        remainingPixels -= pixels;
         const bytes = await readCapturedFrame(captured.job, captured.frame.path, batch);
-        if (!bytes) return fail('NOT_FOUND', '优先画格已不可读，请补取缺帧。');
+        if (!bytes) { missing('missing'); continue; }
+        remainingPixels -= pixels;
         remainingBytes -= bytes.length;
         verified.set(row.id, captured.frame);
         rows.push({ id: row.id, version: row.version, label: row.label, width: captured.frame.width,
@@ -3537,10 +3540,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (!sameSnapshot(getSnapshot(root), baseline) || accessibleBatch(jobId) !== batch) {
         return fail('STALE_SESSION', '工程或观察已变更，请重新观察。');
       }
-      if (rows.some(row => retainedContinuousFrames(batch, row.id, frameIndex).get(frameIndex)?.frame !== verified.get(row.id))) {
-        return fail('NOT_FOUND', '优先画格在读取时失效，请补取缺帧。');
-      }
-      return ok({ jobId, frameIndex, rows });
+      const retained = rows.filter(row => {
+        if (retainedContinuousFrames(batch, row.id, frameIndex).get(frameIndex)?.frame === verified.get(row.id)) return true;
+        missingRows.push({ id: row.id, version: row.version, label: row.label, reason: 'missing' });
+        return false;
+      });
+      // Keep the original NOT_FOUND/UNAVAILABLE behaviour when not even one
+      // exact frame can be returned; otherwise report each missing lane.
+      if (!retained.length) return missingRows.some(row => row.reason === 'unavailable')
+        ? fail('UNAVAILABLE', '画格过大，请降低预览规格后重试。')
+        : fail('NOT_FOUND', '这组优先画格尚未齐全或已失效，请补取缺帧。');
+      return ok({ jobId, frameIndex, rows: retained, ...(missingRows.length && { missingRows }) });
     },
     playbackTail(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number,
       file: string): RehearsalPlaybackSource | undefined {
