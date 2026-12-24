@@ -1,3 +1,4 @@
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { projectReceiptView } from '../../shared/receipt-mode';
 import { createMuseReadingArchive } from './desktop-muse-reading-archive';
 import { createFeedbackPublication, type ControlledFeedbackBoard } from './desktop-production-feedback-publication';
@@ -460,7 +461,7 @@ export async function startDesktopAutomation(options: {
     return token === comparison.token && live() === project;
   }
   const trackedRepairs = new Map<string, { shotId: string; markerId: string; directory: string;
-    limit: number; revision: number; instanceId: number; candidates: Map<string, LocalRepairReservation> }>();
+    limit: number; revision: number; instanceId: number; scopeFingerprint: string; candidates: Map<string, LocalRepairReservation> }>();
   // One transient evidence/commit permission per exact marker in this Main.
   // A competing set can still preview, but cannot dispatch a new trial,
   // decide a verdict, or commit until this original result has settled.
@@ -3039,7 +3040,7 @@ export async function startDesktopAutomation(options: {
                         result.data.revision !== starting.expectedRevision)
                       return failure('REVISION_CONFLICT', '未核对到原脚部试修范围。');
                     trackedRepairs.set(result.data.setId, { shotId, markerId, directory, limit,
-                      revision: starting.expectedRevision, instanceId: command.session.instanceId, candidates: new Map() });
+                      revision: starting.expectedRevision, instanceId: command.session.instanceId, scopeFingerprint: createHash('sha256').update(stableReceiptJson({ ...starting.scope, durableLocalBudget: true })).digest('hex'), candidates: new Map() });
                     if (trackedRepairs.size > 128) trackedRepairs.delete(trackedRepairs.keys().next().value!);
                   }
                   return result;
@@ -3096,7 +3097,23 @@ export async function startDesktopAutomation(options: {
                   { kind: 'checked', action: 'review', setId: follow.setId, ...repairBudgetCounts(status), limit: tracked.limit }, release);
                   return;
                 }
-                const reservation = await repairBudget.reserve(directory, tracked.limit);
+                const request = follow.attemptId ? { attemptId: follow.attemptId.toLowerCase(),
+                  requestFingerprint: createHash('sha256').update(stableReceiptJson([tracked.scopeFingerprint, follow.attempt])).digest('hex') } : undefined;
+                const prior = async () => {
+                  if (!request) return false;
+                  const original = await repairBudget.lookup(directory, request);
+                  if (!original) return false;
+                  const status = await repairBudget.read(directory);
+                  reply({ ok: true, data: { status: 'repair-attempt-recorded', attemptId: request.attemptId,
+                    // Main accounting proves the historical result, not Renderer candidate liveness.
+                    outcome: original.outcome, candidateAvailability: 'unavailable',
+                    ...(original.candidateId && { historicalCandidateId: original.candidateId }),
+                    durableBudget: { ...repairBudgetCounts(status), limit: tracked.limit } } });
+                  return true;
+                };
+                if (await prior()) return;
+                const reservation = await repairBudget.reserve(directory, tracked.limit, request);
+                if (!reservation && await prior()) return;
                 if (!reservation || reservation.budget.stopped) {
                   reply(stop(reservation?.budget ?? await repairBudget.read(directory)));
                   return;
@@ -3132,7 +3149,7 @@ export async function startDesktopAutomation(options: {
                   if (settled?.stopped) return stop(settled);
                   const status = settled ?? reservation.budget;
                   return { ...result, data: { ...publicData, attempts: status.consumed,
-                    durableBudget: { ...repairBudgetCounts(status), limit: tracked.limit } } };
+                    durableBudget: { ...repairBudgetCounts(status), limit: tracked.limit }, ...(request && { attemptId: request.attemptId }) } };
                 }, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
                 { kind: 'reserved', setId: follow.setId, ...reservation.budget, limit: tracked.limit }, release);
               } finally {

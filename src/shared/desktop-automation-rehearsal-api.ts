@@ -603,7 +603,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('combine-reference-phases'), expectedRevision: TimeMsSchema, label: z.string().trim().min(1).max(120),
       picks: z.array(ReferencePhasePickSchema).min(1).max(6) }),
     z.strictObject({ kind: z.literal('repair-start'), expectedRevision: TimeMsSchema, scope: RepairScopeSchema }),
-    z.strictObject({ kind: z.literal('repair-derive'), setId: z.uuid(), expectedRevision: TimeMsSchema, attempt: RepairAttemptSchema }),
+    z.strictObject({ kind: z.literal('repair-derive'), setId: z.uuid(), expectedRevision: TimeMsSchema, attempt: RepairAttemptSchema, attemptId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('repair-batch'), expectedRevision: TimeMsSchema,
       items: z.array(z.strictObject({ setId: z.uuid(), attempt: RepairAttemptSchema })).min(1).max(8) }),
     z.strictObject({ kind: z.literal('repair-review'), setId: z.uuid(), candidateId: z.uuid(), expectedRevision: TimeMsSchema,
