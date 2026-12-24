@@ -2418,6 +2418,47 @@ export async function startDesktopAutomation(options: {
         else void perform().then(result => { if (!socket.destroyed) reply(result); });
         return;
       }
+      if (command.name === 'script.prop-revision' && command.action.kind !== 'plan') {
+        if (!readyWindow) { reply(failure('UNAVAILABLE', '正式工程窗口不可用。')); return; }
+        const action = command.action;
+        readObservationScope(readyWindow, command.session, command.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          const live = () => {
+            const snapshot = options.readLiveProjectSnapshot?.(scope.root);
+            return snapshot?.openInstanceId === command.session.instanceId &&
+              snapshot.project.id === command.session.projectId && snapshot.revision === command.expectedRevision
+              ? snapshot.project : undefined;
+          };
+          void (async () => {
+            const project = live();
+            const receipt = action.kind === 'withdraw' ? project?.genesisScriptSources?.find(row => row.id === action.sourceId)
+              ?.propRevisions?.find(row => row.request.operationId === action.operationId) : undefined;
+            const review = action.kind === 'apply' ? action.request.review : receipt?.request.review;
+            const before = project?.assets.find(row => row.id === review?.sourceAssetId);
+            const after = project?.assets.find(row => row.id === review?.replacementAssetId);
+            if (!project || before?.kind !== 'image' || after?.kind !== 'image' || before.usage !== 'prop' ||
+                after.usage !== 'prop' || !before.sha256 || !after.sha256 || before.id === after.id ||
+                (receipt && (receipt.sourceSha256 !== before.sha256 || receipt.replacementSha256 !== after.sha256))) {
+              reply(failure('REVISION_CONFLICT', '原始或替换道具版本尚未核实。')); return;
+            }
+            const pin = await pinProjectMedia(scope.root, project, new Set([before.id, after.id]));
+            if (!gridMediaReady(pin) || pin.rows.length !== 2 ||
+                pin.rows.find(row => row.assetId === before.id)?.sha256 !== before.sha256 ||
+                pin.rows.find(row => row.assetId === after.id)?.sha256 !== after.sha256 ||
+                !isDeepStrictEqual(live(), project)) {
+              reply(failure('REVISION_CONFLICT', '道具实际文件版本已变化或不可读。')); return;
+            }
+            readObservationScope(readyWindow, command.session, command.expectedRevision, current => {
+              if (!current.ok) { reply(current); return; }
+              if (current.root !== scope.root || !isDeepStrictEqual(live(), project) || socket.destroyed) {
+                if (!socket.destroyed) reply(failure('STALE_SESSION', '工程已切换。')); return;
+              }
+              dispatch(readyWindow, { ...command, name: 'script.prop-revision.verified', action });
+            });
+          })().catch(() => { if (!socket.destroyed) reply(failure('UNAVAILABLE', '实际道具素材核验失败。')); });
+        });
+        return;
+      }
       if (command.name === 'dialogue.alignment.inspect' &&
           (command.timing.kind === 'local-asr-result' || command.timing.kind === 'local-alignment-result')) {
         const timing = command.timing;

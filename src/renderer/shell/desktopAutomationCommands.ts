@@ -1,3 +1,4 @@
+import { planMusePropRevision, applyMusePropRevision, withdrawMusePropRevision } from '../../domain/scene/musePropRevision';
 import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { editFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
 import { saveIntentionalAirborne } from '../../shared/rehearsal-editorial-observation';
@@ -1307,6 +1308,20 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const batch = planStoryboardDurations(current.project, action.updates);
       if (action.commit && batch.project !== current.project) editorProjectStore.editProject(() => batch.project, '批量调整分镜时长');
       return outcome(current.revision, { rows: batch.rows, committed: action.commit && batch.project !== current.project });
+    }
+    if (command.name === 'script.prop-revision') {
+      if (command.action.kind !== 'plan') return fail('INVALID_REQUEST', '采纳或撤回须核验实际素材。');
+      return outcome(current.revision, { status: 'preview-only', receipt: planMusePropRevision(current.project, command.action.request).receipt });
+    }
+    if (command.name === 'script.prop-revision.verified') {
+      const action = command.action;
+      if (action.kind === 'withdraw') {
+        editorProjectStore.editProject(() => withdrawMusePropRevision(current.project, action.sourceId, action.operationId), '撤回原著道具修订');
+        return outcome(current.revision, { status: 'withdrawn' });
+      }
+      const result = applyMusePropRevision(current.project, action.request, action.expectedDigest);
+      if (result.project !== current.project) editorProjectStore.editProject(() => result.project, '采纳原著道具修订');
+      return outcome(current.revision, { status: 'applied', mediaFilesChecked: true, receipt: result.receipt });
     }
     if (command.name === 'script.causal-cut') {
       if (command.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');

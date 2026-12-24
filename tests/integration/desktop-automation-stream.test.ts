@@ -2053,3 +2053,64 @@ it('checks a selected approved saved scene before audible style comparison and r
     expect(await readFile(path.join(sourceRoot, 'project.json'))).toEqual(oldBytes);
   } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 }, 30000);
+
+it('dispatches a formal prop revision write only after Main checks both managed file digests', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-prop-media-'));
+  const root = path.join(dir, 'prop.pandastage'), projects = new ProjectService();
+  const created = await projects.create(root, { name: '原著道具' });
+  const original = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(17, 99, 233, 255) });
+  const replacement = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(44, 99, 233, 255) });
+  const sourceId = randomUUID(), replacementId = randomUUID(), operationId = randomUUID();
+  const fixture = buildProject();
+  const assets = await Promise.all([original, replacement].map(async (bytes, index) => {
+    const id = index ? replacementId : sourceId;
+    const relativePath = 'assets/' + id + '.png';
+    await writeFile(path.join(root, relativePath), bytes);
+    return { ...fixture.assets[0]!, id, kind: 'image' as const, usage: 'prop' as const,
+      relativePath, width: 1, height: 1, sha256: createHash('sha256').update(bytes).digest('hex') };
+  }));
+  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets: [...fixture.assets, ...assets] }));
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
+  let verifiedDispatches = 0;
+  const wire = await openWire(dir, request => {
+    if (request.command.name === 'script.prop-revision.verified') {
+      verifiedDispatches++;
+      return { ok: true, data: { checked: true } };
+    }
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false,
+      navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  }, undefined, () => true, currentRoot => currentRoot === root ? {
+    ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
+  } : null);
+  const client = startClient(wire.file);
+  const session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId };
+  const occurrenceId = randomUUID();
+  const command = { name: 'script.prop-revision', session, expectedRevision: initial.revision, action: {
+    kind: 'apply', confirm: true, expectedDigest: 'a'.repeat(64), request: {
+      sourceId: randomUUID(), operationId, review: { sourceAssetId: sourceId, replacementAssetId: replacementId,
+        occurrenceId, targetId: IDS.layerAsset, compare: { workId: randomUUID(), version: 'V2', replacements: [], removedKeys: [] },
+        causalReview: { sourceVersion: 'V1', sequenceId: randomUUID(), affectedOccurrenceIds: [occurrenceId], operation: 'delete-scene', bindings: [] },
+      },
+    },
+  } };
+  try {
+    expect((await client.send({ name: 'bind', projectId: initial.project.id, instanceId })).result.ok).toBe(true);
+    expect((await client.send(command)).result).toMatchObject({ ok: true, data: { checked: true } });
+    expect(verifiedDispatches).toBe(1);
+    await writeFile(path.join(root, assets[1]!.relativePath), original);
+    expect((await client.send(command)).result).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(verifiedDispatches).toBe(1);
+    expect((await client.send({ ...command, name: 'script.prop-revision.verified' })).result).toMatchObject({ ok: false });
+    expect(verifiedDispatches).toBe(1);
+  } finally {
+    client.stop();
+    wire.stop();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

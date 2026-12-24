@@ -118,6 +118,16 @@ export const MusePropRevisionReviewSchema = z.strictObject({
   occurrenceId: z.uuid(), targetId: z.uuid(), sourceAssetId: z.uuid(), replacementAssetId: z.uuid(),
 });
 export type MusePropRevisionReview = z.infer<typeof MusePropRevisionReviewSchema>;
+export const MusePropRevisionRequestSchema = z.strictObject({
+  sourceId: z.uuid(), operationId: z.uuid(), review: MusePropRevisionReviewSchema,
+});
+export type MusePropRevisionRequest = z.infer<typeof MusePropRevisionRequestSchema>;
+export const MusePropRevisionReceiptSchema = z.strictObject({
+  request: MusePropRevisionRequestSchema, projectId: z.uuid(), shotId: z.uuid(),
+  sourceSha256: z.hash('sha256'), replacementSha256: z.hash('sha256'),
+  beforeDigest: z.hash('sha256'), afterDigest: z.hash('sha256'),
+});
+
 
 export const MuseAdaptationReportQuerySchema = z.strictObject({
   kind: z.literal('script-source'), sourceId: z.uuid(),

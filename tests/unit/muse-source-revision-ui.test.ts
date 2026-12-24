@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { applyMuseCausalShorten, planMuseCausalShorten, withdrawMuseCausalShorten } from '../../src/domain/scene/museCausalCut';
-import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { DesktopAutomationCommandSchema, DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { ProjectSchema } from '../../src/domain';
 import { readMuseAdaptation } from '../../src/domain/scene/museAdaptation';
@@ -72,7 +72,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
   const propProject = ProjectSchema.parse({ ...rawPropCandidate, genesisScriptSources: rawPropCandidate.genesisScriptSources!.map(row =>
     ({ ...row, shots: row.shots.map(entry => ({ ...entry, snapshot: stableReceiptJson(rawPropCandidate.shots[0]!) })) })) });
   const propRequest = { compare: { workId, version: 'V2', replacements: [{ key: 'ledger', at, text: '她翻出收据。' }], removedKeys: [] },
-    causalReview: { ...causal, bindings: [{ ...causal.bindings[1]!, role: 'prop' as const }] },
+    causalReview: { ...causal, bindings: [{ ...causal.bindings[0]!, occurrenceId: duplicateOccurrenceId }, { ...causal.bindings[1]!, role: 'prop' as const }] },
     occurrenceId: duplicateOccurrenceId, targetId: prop.id, sourceAssetId: propAsset, replacementAssetId: replacementAsset };
   const beforeProp = stableReceiptJson(propProject);
   const comparison = readMuseAdaptation(propProject, { kind: 'script-source', sourceId, propRevisionReview: propRequest })!.propRevisionReview!;
@@ -95,6 +95,34 @@ it('previews exact source revision, lists original-shot prop review only, and se
   }), () => false)).toMatchObject({ ok: true, data: { propRevisionReview: { status: 'native-candidate-unverified', applied: false } } });
   expect(editorProjectStore.getSnapshot()).toBe(propSnapshot);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  const adoptionRequest = { sourceId, operationId: crypto.randomUUID(), review: propRequest };
+  const runProp = (action: unknown, name = 'script.prop-revision') => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: propSession, requestId: crypto.randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+    command: { name, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+      session: { sessionId: propSession, projectId: propProject.id, instanceId: editorProjectStore.getProjectInstanceId()! }, action },
+  }), () => false);
+  const previewProp = runProp({ kind: 'plan', request: adoptionRequest });
+  expect(previewProp).toMatchObject({ ok: true, data: { status: 'preview-only' } });
+  if (!previewProp.ok) throw Error(previewProp.message);
+  const expectedDigest = (previewProp.data as { receipt: { beforeDigest: string } }).receipt.beforeDigest;
+  const applyProp = { kind: 'apply', request: adoptionRequest, expectedDigest, confirm: true };
+  expect(runProp(applyProp)).toMatchObject({ ok: false });
+  expect(DesktopAutomationCommandSchema.safeParse({ name: 'script.prop-revision.verified', action: applyProp,
+    expectedRevision: propSnapshot.revision, session: { sessionId: propSession, projectId: propProject.id,
+      instanceId: editorProjectStore.getProjectInstanceId()! } }).success).toBe(false);
+  expect(editorProjectStore.getSnapshot()).toBe(propSnapshot);
+  expect(runProp(applyProp, 'script.prop-revision.verified')).toMatchObject({ ok: true, data: { status: 'applied' } });
+  const adoptedProp = editorProjectStore.getSnapshot()!.project;
+  expect(ProjectSchema.parse(JSON.parse(JSON.stringify(adoptedProp))).genesisScriptSources![0]!.propRevisions).toEqual(adoptedProp.genesisScriptSources![0]!.propRevisions);
+  expect(adoptedProp.shots[0]!.layers.find(row => row.id === prop.id)?.source).toEqual({ kind: 'asset', assetId: replacementAsset });
+  expect(adoptedProp.shots[0]!.layers.find(row => row.id === manualProp)?.source).toEqual({ kind: 'asset', assetId: propAsset });
+  expect(adoptedProp.genesisScriptSources![0]!.adaptation!.version).toBe('V1');
+  expect(adoptedProp.genesisScriptSources![0]!.propRevisions?.[0]?.request.review.compare.version).toBe('V2');
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(runProp(applyProp, 'script.prop-revision.verified')).toMatchObject({ ok: true });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(runProp({ kind: 'withdraw', sourceId, operationId: adoptionRequest.operationId, confirm: true }, 'script.prop-revision.verified')).toMatchObject({ ok: true });
+  expect(stableReceiptJson(editorProjectStore.getSnapshot()!.project)).toBe(beforeProp);
   const request = { sourceId, review: causal, operationId: crypto.randomUUID(), sourceOutMs: 450 };
   // Updating the authored baseline makes these features formal, rather than merely
   // testing the pre-existing manual-edit protection. The new cut must still reject.

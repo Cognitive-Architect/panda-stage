@@ -278,6 +278,7 @@ export function readMuseAdaptation(project: Project, query: MuseAdaptationReport
   return { sourceId: source.id, workId: adaptation.workId, title: adaptation.title, version: adaptation.version,
     readThrough: adaptation.readThrough, beyondReadThrough: 'unknown', mode: query.shotId ? effectiveMuseAdaptationMode(source, query.shotId) : adaptation.mode, excerpts, claims, clues, bindings,
     ...(query.causalReview && { causalReview: previewMuseCausalReview(project, source, query.causalReview) }),
+    ...(source.propRevisions?.length && { propRevisions: source.propRevisions }),
     ...(query.propRevisionReview && { propRevisionReview: previewMusePropRevision(project, source, query.propRevisionReview) }),
     ...(effectiveEvidence && { effectiveEvidence: effectiveEvidence.filter(row => !search || visibleKeys.has(row.sourceKey)) }), impact };
 }

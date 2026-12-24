@@ -13,7 +13,7 @@ import { PropPickupComparisonSchema, PropPickupContinuitySchema } from '../domai
 import { FeedbackDraftActionSchema } from './production-feedback-draft';
 import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema, EditorialTransitionReceiptSchema } from '../domain/models/editorialTransitionChoice';
 import { ComicPerfCueSchema } from '../domain/models/comicPerfCue';
-import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema, MuseSourceSelectionQuerySchema, MuseRuleUpgradeSchema, MuseCausalShortenSchema } from '../domain/models/museAdaptation';
+import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema, MuseSourceSelectionQuerySchema, MuseRuleUpgradeSchema, MuseCausalShortenSchema, MusePropRevisionRequestSchema } from '../domain/models/museAdaptation';
 import { EditorialRevealOrderSelectionSchema, EditorialRevealSchema } from '../domain/models/editorialReveal';
 import { DialogueVoiceSpliceInputSchema } from '../domain/services/DialogueVoiceSplice';
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
@@ -1821,6 +1821,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('script.style.preferences.save'), ...Scene, expectedRevision: TimeMsSchema,
     scope: z.enum(['personal', 'series', 'episode']), values: DirectorPreferencePatchSchema.nullable() }),
   z.strictObject({ name: z.literal('rehearsal.follow-method'), ...Scene, expectedRevision: TimeMsSchema, action: FollowMethodActionSchema }),
+  z.strictObject({ name: z.literal('script.prop-revision'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('plan'), request: MusePropRevisionRequestSchema }),
+    z.strictObject({ kind: z.literal('apply'), request: MusePropRevisionRequestSchema, expectedDigest: z.hash('sha256'), confirm: z.literal(true) }),
+    z.strictObject({ kind: z.literal('withdraw'), sourceId: z.uuid(), operationId: z.uuid(), confirm: z.literal(true) }),
+  ]) }),
   z.strictObject({ name: z.literal('script.causal-cut'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('plan'), request: MuseCausalShortenSchema }),
     z.strictObject({ kind: z.literal('apply'), request: MuseCausalShortenSchema, expectedDigest: z.hash('sha256') }),
@@ -2062,6 +2067,10 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   appVersion: z.string(),
   deadlineMs: z.number().int().positive(),
   command: z.discriminatedUnion('name', [...DesktopAutomationCommandSchema.options,
+    z.strictObject({ name: z.literal('script.prop-revision.verified'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('apply'), request: MusePropRevisionRequestSchema, expectedDigest: z.hash('sha256'), confirm: z.literal(true) }),
+      z.strictObject({ kind: z.literal('withdraw'), sourceId: z.uuid(), operationId: z.uuid(), confirm: z.literal(true) }),
+    ]) }),
     z.strictObject({ name: z.literal('director.unit.apply'), ...Scene, expectedRevision: TimeMsSchema, revision: DirectorUnitRevisionSchema })]),
   flaSequence: DesktopFlaSequenceManifestSchema.optional(),
   flaVideoSessionId: z.uuid().optional(),
