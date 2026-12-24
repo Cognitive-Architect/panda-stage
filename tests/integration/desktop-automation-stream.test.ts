@@ -2513,10 +2513,20 @@ it('dispatches a formal prop revision write only after Main checks both managed 
   try {
     expect((await client.send({ name: 'bind', projectId: initial.project.id, instanceId })).result.ok).toBe(true);
     const query = {...causalQuery,snapshot:{...session,revision:initial.revision}};
+    const bindingRequest = {sourceId:sourceRecordId,sourceVersion:'V1',sequenceId,operationId:randomUUID(),
+      binding:causalQuery.target.causalReview.bindings[0]!};
+    const bindingCommand = {name:'script.causal-binding',session,expectedRevision:initial.revision};
+    const bindingPlan = (await client.send({...bindingCommand,action:{kind:'plan',request:bindingRequest}})).result;
+    expect(bindingPlan).toMatchObject({ok:true,data:{status:'preview-only'}});
+    const confirmBinding = {...bindingCommand,action:{kind:'confirm',request:bindingRequest,
+      expectedProof:bindingPlan.data.receipt.proof,confirm:true}};
+
     expect((await client.send(query)).result).toMatchObject({ok:true,data:{causalReview:{rows:[
       {status:'located',pictureAsset:{assetId:sourceId,mediaEvidence:'actual-file-digest'}}]}}});
     await writeFile(path.join(root, assets[0]!.relativePath), replacement);
     expect((await client.send(query)).result).toMatchObject({ok:true,data:{causalReview:{rows:[{status:'unknown'}]}}});
+    expect((await client.send(confirmBinding)).result).toMatchObject({ok:false,code:'REVISION_CONFLICT'});
+    expect(editorProjectStore.getSnapshot()!.project.genesisScriptSources![0]!.causalBindings).toBeUndefined();
     await rm(path.join(root, assets[0]!.relativePath));
     expect((await client.send(query)).result).toMatchObject({ok:true,data:{causalReview:{rows:[{status:'unknown'}]}}});
     await writeFile(path.join(root, assets[0]!.relativePath), original);
@@ -2533,6 +2543,13 @@ it('dispatches a formal prop revision write only after Main checks both managed 
     expect(verifiedDispatches).toBe(2);
     expect((await client.send({ ...command, name: 'script.prop-revision.verified' })).result).toMatchObject({ ok: false });
     expect(verifiedDispatches).toBe(2);
+    expect((await client.send({...confirmBinding,name:'script.causal-binding.verified'})).result).toMatchObject({ok:false});
+    expect((await client.send(confirmBinding)).result).toMatchObject({ok:true,data:{status:'confirmed'}});
+    expect(editorProjectStore.getSnapshot()!.project.genesisScriptSources![0]!.causalBindings).toHaveLength(1);
+    const omission = {...query,snapshot:{...session,revision:editorProjectStore.getSnapshot()!.revision},
+      target:{...causalQuery.target,causalReview:{...causalQuery.target.causalReview,bindings:[]}}};
+    expect((await client.send(omission)).result).toMatchObject({ok:true,data:{causalReview:{rows:[
+      {confirmationId:bindingRequest.operationId,status:'located',pictureAsset:{mediaEvidence:'actual-file-digest'}}]}}});
     // The trusted creator uses precisely the existing IPC → private Main
     // loopback → authoritative bytes check → native transaction route.
     actualTransactions = true;

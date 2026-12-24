@@ -5,7 +5,7 @@ import { mapProjectTime } from '../selectors/projectTime';
 import { isNarratorDialogue } from '../models/dialogue';
 import { planGenesisVisual } from "../services/GenesisVisualService";
 import type { MusePropRevisionReview, MuseCausalReview } from '../models/museAdaptation';
-import { reconstructPropRevisionBasis } from './musePropRevisionChain';
+import { reconstructPropRevisionBasis, propRevisionDigest } from './musePropRevisionChain';
 import { stableReceiptJson } from './stable-receipt-json';
 import type { ScriptReworkScope } from '../models/scriptRework';
 import { MuseAdaptationSchema, MuseChannelSchema, MuseRuleUpgradeSchema, type MuseSourceSelectionQuery, type MuseAdaptation, type MuseAdaptationReportQuery, type MuseRecordedAdaptation, type MuseRuleUpgrade } from '../models/museAdaptation';
@@ -324,14 +324,26 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
     throw Error('所选作品出镜已经变化。');
   const view = editorialView(project, sequence.id);
   const spans = editorialClock(view).spans;
-  const rows = request.bindings.map(binding => {
+  const bindingKey = (binding: MuseCausalReview['bindings'][number]) => [binding.clueKey, binding.cueIndex,
+    binding.occurrenceId, binding.shotId, binding.takeId, binding.targetId, binding.role].join('/');
+  const saved = (source.causalBindings ?? []).filter(row => row.request.sequenceId === sequence.id);
+  const savedByKey = new Map(saved.map(row => [bindingKey(row.request.binding), row]));
+  const selections = [...saved.map(row => row.request.binding), ...request.bindings.filter(binding => !savedByKey.has(bindingKey(binding)))];
+  const rows = selections.map(binding => {
+    const confirmed = savedByKey.get(bindingKey(binding));
     const clue = adaptation.clues.find(item => item.key === binding.clueKey);
     const cue = clue?.cues[binding.cueIndex];
-    if (!clue || !cue) throw Error('只可使用留存版本中的确切线索提示。');
+    if (!clue || !cue) {
+      if (confirmed) return { ...binding, confirmationId: confirmed.request.operationId,
+        channel: confirmed.channel, atMs: confirmed.atMs, sourceKeys: confirmed.sourceKeys,
+        sourceOccurred: confirmed.sourceOccurred, sourceReveal: confirmed.sourceReveal, knowledge: confirmed.knowledge, disposition: confirmed.disposition,
+        status: 'unknown' as const, reasonUnknown: '已确认的原著提示已不在当前版本。' };
+      throw Error('只可使用留存版本中的确切线索提示。');
+    }
     const related = adaptation.claims.filter(row => clue.claimKeys.includes(row.key));
     const sourceKeys = [...new Set(related.flatMap(row => row.sourceKeys))];
     const span = spans.find(row => row.occurrence?.id === binding.occurrenceId);
-    const base = { ...binding, channel: cue.channel, sourceKeys, sourceOccurred: clue.occurred,
+    const base = { ...binding, confirmationId: confirmed?.request.operationId, channel: cue.channel, sourceKeys, sourceOccurred: clue.occurred,
       sourceReveal: clue.sourceReveal, knowledge: clue.knowledge, disposition: cue.disposition, atMs: cue.atMs };
     const declared = (source.adaptationBindings ?? []).filter(row => row.shotId === binding.shotId &&
       adaptation.links[row.index]?.clueKeys?.includes(clue.key));
@@ -398,7 +410,15 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
         row.id === assetId && row.kind === 'image' && row.usage === 'prop'))
         return unknown('没有明确选择正式道具图层。');
     }
-    return { ...base, ...(pictureAsset && { pictureAsset }), status: 'located' as const, locator: { sequenceId: sequence.id, occurrenceId: binding.occurrenceId,
+    const native = cue.channel === 'picture' ? layer : cue.channel === 'dialogue' || cue.channel === 'narration'
+      ? line : cue.channel === 'subtitle' ? sequence.subtitleCues?.find(row => row.id === binding.targetId) : clip;
+    const proof = propRevisionDigest([source.id, sequence.id, binding, adaptation.workId, adaptation.version, clue,
+      related, adaptation.excerpts.filter(row => sourceKeys.includes(row.key)),
+      { occurrenceId: binding.occurrenceId, shotId: span.shot.id, takeId, sourceInMs: span.occurrence?.sourceInMs }, local,
+      native, pictureAsset && { assetId: pictureAsset.assetId, sha256: pictureAsset.sha256 }]);
+    if (confirmed && (confirmed.request.sourceVersion !== adaptation.version || confirmed.proof !== proof))
+      return unknown('已确认的原著提示或原生对象版本已变化；保留原绑定待核。');
+    return { ...base, proof, ...(pictureAsset && { pictureAsset }), status: 'located' as const, locator: { sequenceId: sequence.id, occurrenceId: binding.occurrenceId,
       shotId: span.shot.id, takeId, projectTimeMs: cue.atMs, shotTimeMs: local,
       // Editor's native Shot navigation is not a player for inactive Takes.
       canOpenShot: activeTake === takeId } };
@@ -431,7 +451,8 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
         row.adaptationBindings?.some(binding => binding.shotId === occurrence.shotId))) };
   });
   const unresolved = adaptation.clues.flatMap(clue => clue.cues.flatMap((cue, index) =>
-    rows.some(row => row.clueKey === clue.key && row.cueIndex === index && row.status === 'located')
+    rows.some(row => row.clueKey === clue.key && row.cueIndex === index && row.status === 'located') &&
+      !rows.some(row => row.clueKey === clue.key && row.cueIndex === index && row.confirmationId && row.status === 'unknown')
       ? [] : [{ clueKey: clue.key, cueIndex: index, channel: cue.channel }]));
   return { sourceId: source.id, sourceVersion: adaptation.version, operation: request.operation,
     applied: false, basis: 'author-selected-native-locators', rows, unresolved, protectedOccurrences,

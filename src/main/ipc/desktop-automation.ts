@@ -1,3 +1,4 @@
+import { planMuseCausalBinding } from '../../domain/scene/museCausalBinding';
 import type { LocalDialogueRecognition } from '../services/LocalDialogueRecognition';
 import { previewMuseCausalReview } from '../../domain/scene/museAdaptation';
 import { editorialClock } from '../../domain/selectors/editorialClock';
@@ -2605,6 +2606,38 @@ export async function startDesktopAutomation(options: {
             return { ...result, data: { ...result.data,
               causalReview: previewMuseCausalReview(project, source, request, false, hashes) } };
           });
+        });
+        return;
+      }
+      if (command.name === 'script.causal-binding' && command.action.kind === 'confirm') {
+        if (!readyWindow) { reply(failure('UNAVAILABLE', '正式工程窗口不可用。')); return; }
+        const action = command.action;
+        readObservationScope(readyWindow, command.session, command.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          const live = () => {
+            const snapshot = options.readLiveProjectSnapshot?.(scope.root);
+            return snapshot?.openInstanceId === command.session.instanceId && snapshot.project.id === command.session.projectId &&
+              snapshot.revision === command.expectedRevision ? snapshot.project : undefined;
+          };
+          void (async () => {
+            const project = live();
+            if (!project) { reply(failure('STALE_SESSION', '工程已切换。')); return; }
+            const receipt = planMuseCausalBinding(project, action.request);
+            if (receipt.proof !== action.expectedProof) { reply(failure('REVISION_CONFLICT','绑定预览已变化。')); return; }
+            if (receipt.pictureAsset) {
+              const pin = await pinProjectMedia(scope.root, project, new Set([receipt.pictureAsset.assetId]));
+              if (!gridMediaReady(pin) || pin.rows[0]?.sha256 !== receipt.pictureAsset.sha256) {
+                reply(failure('REVISION_CONFLICT','原著图像实际文件不可读或已变化。')); return;
+              }
+            }
+            readObservationScope(readyWindow, command.session, command.expectedRevision, current => {
+              if (!current.ok) { reply(current); return; }
+              if (current.root !== scope.root || !isDeepStrictEqual(live(), project) || socket.destroyed) {
+                if (!socket.destroyed) reply(failure('STALE_SESSION','工程已切换。')); return;
+              }
+              dispatch(readyWindow, { ...command, name:'script.causal-binding.verified', action });
+            });
+          })().catch(error => { if (!socket.destroyed) reply(failure('COMMAND_FAILED', error instanceof Error ? error.message : '原著绑定核验失败。')); });
         });
         return;
       }

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { forkVerticalCut } from '../../src/domain/services/VerticalCutService';
-import { withdrawMusePropRevision } from '../../src/domain/scene/musePropRevision';
+import { planMusePropRevision, withdrawMusePropRevision } from '../../src/domain/scene/musePropRevision';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
@@ -14,6 +14,7 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import { ProjectSchema } from '../../src/domain';
 import { readMuseAdaptation } from '../../src/domain/scene/museAdaptation';
 import * as museAdaptationScene from '../../src/domain/scene/museAdaptation';
+import { planMuseCausalBinding, confirmMuseCausalBinding, withdrawMuseCausalBinding } from '../../src/domain/scene/museCausalBinding';
 import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { GenesisScriptUpdatePanel } from '../../src/renderer/features/shots/GenesisScriptUpdatePanel';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -58,6 +59,53 @@ it('previews exact source revision, lists original-shot prop review only, and se
     ] };
   const causalQuery = {kind:'script-source' as const, sourceId, causalReview: causal};
   const original = structuredClone(project);
+  editorProjectStore.open('causal-binding.pandastage', project);
+  const bindSession = crypto.randomUUID();
+  const bindRequest = {sourceId,sourceVersion:'V1',sequenceId,operationId:crypto.randomUUID(),binding:causal.bindings[0]!};
+  const bindingCall = (action:unknown,name='script.causal-binding') => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId:bindSession, requestId:crypto.randomUUID(), appVersion:'test',deadlineMs:Date.now()+5000,
+    command:{name,expectedRevision:editorProjectStore.getSnapshot()!.revision,
+      session:{sessionId:bindSession,projectId:project.id,instanceId:editorProjectStore.getProjectInstanceId()!},action},
+  }),()=>false);
+  const plan = bindingCall({kind:'plan',request:bindRequest});
+  expect(plan).toMatchObject({ok:true,data:{status:'preview-only'}});
+  if (!plan.ok) throw Error(plan.message);
+  const proof = (plan.data as {receipt:{proof:string}}).receipt.proof;
+  const confirmation = {kind:'confirm',request:bindRequest,expectedProof:proof,confirm:true};
+  expect(bindingCall(confirmation)).toMatchObject({ok:false});
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  expect(bindingCall(confirmation,'script.causal-binding.verified')).toMatchObject({ok:true,data:{status:'confirmed'}});
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(bindingCall(confirmation,'script.causal-binding.verified')).toMatchObject({ok:true});
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  const bound = editorProjectStore.getSnapshot()!.project;
+  const omitted = {...causalQuery,causalReview:{...causal,bindings:[causal.bindings[1]!]}};
+  expect(readMuseAdaptation(bound,omitted)!.causalReview!.rows).toMatchObject([
+    {confirmationId:bindRequest.operationId,status:'located',mustKeep:true},{status:'located'}]);
+  const override = {...causalQuery,causalReview:{...causal,bindings:[{...causal.bindings[0]!,mustKeep:false}]}};
+  expect(readMuseAdaptation(bound,override)!.causalReview!.rows).toMatchObject([{mustKeep:true,confirmationId:bindRequest.operationId}]);
+  const bindingEdited = ProjectSchema.parse({...bound,shots:bound.shots.map(row=>({...row,dialogues:row.dialogues.map(line =>
+    line.id===lineId ? {...line,text:'changed native dialogue'} : line)}))});
+  expect(readMuseAdaptation(bindingEdited,omitted)!.causalReview).toMatchObject({rows:[{confirmationId:bindRequest.operationId,status:'unknown'},{status:'located'}],
+    unresolved:[{clueKey:'clue',cueIndex:0}]});
+  const bindingDir = await mkdtemp(path.join(tmpdir(),'panda-causal-binding-'));
+  try {
+    let initialId = true;
+    const service = new ProjectService({createId:()=>{if(initialId){initialId=false;return bound.id;}return crypto.randomUUID();}});
+    const root=path.join(bindingDir,'binding.pandastage');
+    await service.create(root,{name:'binding'});
+    await service.save(root,bound);
+    const reopened=(await service.openReadOnly(root)).project;
+    expect(readMuseAdaptation(reopened,omitted)!.causalReview!.rows[0]).toMatchObject({confirmationId:bindRequest.operationId,status:'located'});
+  } finally { await rm(bindingDir,{recursive:true,force:true}); }
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project.genesisScriptSources![0]!.causalBindings).toBeUndefined();
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(bindingCall({kind:'withdraw',sourceId,operationId:bindRequest.operationId,confirm:true})).toMatchObject({ok:true});
+  expect(editorProjectStore.getSnapshot()!.project.genesisScriptSources![0]!.causalBindings).toEqual([]);
+  expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);
+  editorProjectStore.clear();
+
   const simpleShot = { ...project.shots[0]!, timelineEvents: [], layers: project.shots[0]!.layers.map(layer =>
     ({ ...layer, locked: false, shotMotion: undefined })), audioClips: [], dialogueAnchors: [], effectCues: [] };
   const canonical = ProjectSchema.parse({ ...project, shots: [simpleShot] });
@@ -84,6 +132,36 @@ it('previews exact source revision, lists original-shot prop review only, and se
     causalReview: { ...causal, bindings: [{ ...causal.bindings[0]!, occurrenceId: duplicateOccurrenceId }, { ...causal.bindings[1]!, role: 'prop' as const }] },
     occurrenceId: duplicateOccurrenceId, targetId: prop.id, sourceAssetId: propAsset, replacementAssetId: replacementAsset };
   const beforeProp = stableReceiptJson(propProject);
+  // A completely independent original source B can confirm and withdraw a
+  // dialogue while A has a native prop revision. That metadata must not
+  // invalidate A's exact native reversal or be deleted by it.
+  const independentShotId = crypto.randomUUID(), independentSourceId = crypto.randomUUID(),
+    independentSequenceId = crypto.randomUUID(), independentOccurrenceId = crypto.randomUUID(), independentLineId = crypto.randomUUID();
+  const independentShot = {...propProject.shots[0]!,id:independentShotId,backgroundLayerId:null,
+    layers:[],dialogues:[{...line,id:independentLineId}]};
+  const independentSource = {...propProject.genesisScriptSources![0]!,id:independentSourceId,
+    shots:[{...propProject.genesisScriptSources![0]!.shots[0]!,shotId:independentShotId,layerIds:[],
+      dialogues:[{...propProject.genesisScriptSources![0]!.shots[0]!.dialogues[0]!,dialogueId:independentLineId}],
+      snapshot:stableReceiptJson(independentShot)}],
+    adaptationBindings:[{index:0,shotId:independentShotId,dialogueId:independentLineId}], originalPictureAssets:[]};
+  const multiSource = ProjectSchema.parse({...propProject,shots:[...propProject.shots,independentShot],
+    genesisScriptSources:[...propProject.genesisScriptSources!,independentSource],
+    editorialSequences:[...propProject.editorialSequences!,{id:independentSequenceId,name:'另一来源',occurrences:[
+      {id:independentOccurrenceId,shotId:independentShotId,sourceInMs:0,sourceOutMs:500}]}]});
+  // A prop revision requires all its own cues, not unrelated source B cues.
+  const detachedRevision = {sourceId,operationId:crypto.randomUUID(),review:propRequest};
+  const detachedPlan = planMusePropRevision(multiSource,detachedRevision);
+  const independentBinding = {sourceId:independentSourceId,sourceVersion:'V1',sequenceId:independentSequenceId,
+    operationId:crypto.randomUUID(),binding:{...causal.bindings[0]!,shotId:independentShotId,
+      occurrenceId:independentOccurrenceId,targetId:independentLineId}};
+  const independentProof = planMuseCausalBinding(detachedPlan.project,independentBinding);
+  const boundIndependent = confirmMuseCausalBinding(detachedPlan.project,independentBinding,independentProof.proof).project;
+  const restoredA = withdrawMusePropRevision(boundIndependent,sourceId,detachedRevision.operationId);
+  expect(restoredA.shots).toEqual(multiSource.shots);
+  expect(restoredA.genesisScriptSources![1]!.causalBindings).toEqual([independentProof]);
+  const removedIndependent = withdrawMuseCausalBinding(boundIndependent,independentSourceId,independentBinding.operationId);
+  expect(withdrawMusePropRevision(removedIndependent,sourceId,detachedRevision.operationId).shots).toEqual(multiSource.shots);
+
   const comparison = readMuseAdaptation(propProject, { kind: 'script-source', sourceId, propRevisionReview: propRequest })!.propRevisionReview!;
   expect(comparison).toMatchObject({ status: 'native-candidate-unverified', applied: false, mediaFilesChecked: false,
     candidate: { source: { assetId: replacementAsset } }, impactedClues: ['clue'],
@@ -250,6 +328,10 @@ it('previews exact source revision, lists original-shot prop review only, and se
   expect(() => applyMuseCausalShorten(simple, request, '0'.repeat(64))).toThrow(/预览/);
   const deleteRequest = { sourceId, review: { ...causal, bindings: causal.bindings.map(row => ({ ...row, occurrenceId })) },
     operationId: crypto.randomUUID(), removeOccurrence: true as const };
+  const tailBinding = {sourceId,sourceVersion:'V1',sequenceId,operationId:crypto.randomUUID(),binding:causal.bindings[1]!};
+  const tailProof = planMuseCausalBinding(simple,tailBinding);
+  const protectedTail = confirmMuseCausalBinding(simple,tailBinding,tailProof.proof).project;
+  expect(() => planMuseCausalShorten(protectedTail,{...deleteRequest,review:{...causal,bindings:[causal.bindings[0]!]}})).toThrow(/因果依据/);
   // A true causal cue in the removed repeat is not eligible, even with an explicit delete.
   expect(() => planMuseCausalShorten(simple, { ...deleteRequest, review: causal })).toThrow(/因果依据/);
   const duplicateTail = ProjectSchema.parse({ ...simple, genesisScriptSources: simple.genesisScriptSources!.map(row => ({
@@ -276,6 +358,13 @@ it('previews exact source revision, lists original-shot prop review only, and se
   const reopenedDelete = ProjectSchema.parse(JSON.parse(JSON.stringify(deleted)));
   expect(applyMuseCausalShorten(reopenedDelete, deleteRequest, deletePlan.receipt.beforeDigest).project).toBe(reopenedDelete);
   const undoneDelete = withdrawMuseCausalShorten(reopenedDelete, sourceId, deleteRequest.operationId);
+  const retainedBinding = {sourceId,sourceVersion:'V1',sequenceId,operationId:crypto.randomUUID(),binding:deleteRequest.review.bindings[0]!};
+  const retainedProof = planMuseCausalBinding(reopenedDelete,retainedBinding);
+  const retainedConfirmed = confirmMuseCausalBinding(reopenedDelete,retainedBinding,retainedProof.proof).project;
+  const restoredWithBinding = withdrawMuseCausalShorten(retainedConfirmed,sourceId,deleteRequest.operationId);
+  expect(restoredWithBinding.editorialSequences).toEqual(duplicateTail.editorialSequences);
+  expect(restoredWithBinding.genesisScriptSources![0]!.causalBindings).toEqual([retainedProof]);
+
   expect(undoneDelete.editorialSequences).toEqual(duplicateTail.editorialSequences);
   expect(undoneDelete.genesisScriptSources![0]!.causalCuts).toEqual([]);
   const deleteDir = await mkdtemp(path.join(tmpdir(), 'panda-causal-tail-'));

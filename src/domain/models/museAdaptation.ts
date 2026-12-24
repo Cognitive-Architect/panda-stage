@@ -89,19 +89,35 @@ export const MuseRuleUpgradeSchema = z.strictObject({ mode: intent, shotIds: z.a
 export type MuseRuleUpgrade = z.infer<typeof MuseRuleUpgradeSchema>;
 /** Explicit author-selected evidence for structural review. No target is inferred
  * from a name, matching text, or approximate clock. */
+export const MuseCausalBindingSchema = z.strictObject({
+    clueKey: key, cueIndex: z.int().nonnegative().max(23),
+    occurrenceId: z.uuid(), shotId: z.uuid(), takeId: z.uuid().nullable(),
+    targetId: z.uuid(), role: z.enum(['motivation', 'prop', 'knowledge', 'payoff']),
+    mustKeep: z.boolean(), reason: note,
+});
 export const MuseCausalReviewSchema = z.strictObject({
   sourceVersion: key,
   sequenceId: z.uuid(),
   affectedOccurrenceIds: z.array(z.uuid()).min(1).max(2048).refine(unique),
   operation: z.enum(['delete-scene', 'merge-role']),
-  bindings: z.array(z.strictObject({
-    clueKey: key, cueIndex: z.int().nonnegative().max(23),
-    occurrenceId: z.uuid(), shotId: z.uuid(), takeId: z.uuid().nullable(),
-    targetId: z.uuid(), role: z.enum(['motivation', 'prop', 'knowledge', 'payoff']),
-    mustKeep: z.boolean(), reason: note,
-  })).max(64).refine(rows => unique(rows.map(row => row.clueKey + '/' + row.cueIndex + '/' + row.occurrenceId + '/' + row.targetId + '/' + row.role))),
+  bindings: z.array(MuseCausalBindingSchema).max(64).refine(rows => unique(rows.map(row => row.clueKey + '/' + row.cueIndex + '/' + row.occurrenceId + '/' + row.targetId + '/' + row.role))),
 });
 export type MuseCausalReview = z.infer<typeof MuseCausalReviewSchema>;
+export const MuseCausalBindingRequestSchema = z.strictObject({
+  sourceId: z.uuid(), sourceVersion: key, sequenceId: z.uuid(), operationId: z.uuid(),
+  binding: MuseCausalBindingSchema,
+});
+export const MuseCausalBindingReceiptSchema = z.strictObject({
+  request: MuseCausalBindingRequestSchema, proof: z.hash('sha256'),
+  channel: MuseChannelSchema, atMs: beat,
+  sourceKeys: z.array(key).max(24), sourceOccurred: ordinal, sourceReveal: ordinal,
+  knowledge: z.array(z.strictObject({ actor: key, atMs: beat, opportunity: key })).max(16),
+  disposition: z.enum(['check','intentional-early']),
+  pictureAsset: z.strictObject({ assetId: z.uuid(), sha256: z.hash('sha256') }).optional(),
+});
+export type MuseCausalBindingRequest = z.infer<typeof MuseCausalBindingRequestSchema>;
+export type MuseCausalBindingReceipt = z.infer<typeof MuseCausalBindingReceiptSchema>;
+
 
 export const MuseCausalShortenSchema = z.strictObject({
   sourceId: z.uuid(), review: MuseCausalReviewSchema, operationId: z.uuid(),

@@ -1,4 +1,4 @@
-import { MuseAdaptationModeSchema, MuseRecordedAdaptationSchema, MuseSavedBindingsSchema, MuseSourceRevisionSchema, MuseCausalCutReceiptSchema, MusePropRevisionReceiptSchema } from './museAdaptation';
+import { MuseAdaptationModeSchema, MuseRecordedAdaptationSchema, MuseSavedBindingsSchema, MuseSourceRevisionSchema, MuseCausalCutReceiptSchema, MusePropRevisionReceiptSchema, MuseCausalBindingReceiptSchema } from './museAdaptation';
 import { ScriptReworkReceiptSchema, ReworkPatchSchema } from './scriptRework';
 import { ScriptDirectionSchema } from './directorStyle';
 import { z } from 'zod';
@@ -101,12 +101,18 @@ export const GenesisScriptSourceSchema = z.object({
   originalPictureAssets: z.array(z.strictObject({ shotId: IdSchema, layerId: IdSchema,
     assetId: IdSchema, sha256: z.hash('sha256') })).refine(rows =>
       new Set(rows.map(row => row.shotId + '/' + row.layerId)).size === rows.length, 'Original picture identities must be unique.').optional(),
+  causalBindings: z.array(MuseCausalBindingReceiptSchema).max(64).refine(rows =>
+    new Set(rows.map(row => row.request.operationId)).size === rows.length, 'Causal binding operation IDs must be unique.').optional(),
   causalCuts: z.array(MuseCausalCutReceiptSchema).optional(),
   propRevisions: z.array(MusePropRevisionReceiptSchema).max(24).optional(),
 }).strict().refine(row => !row.adaptationBindings || row.adaptation &&
   row.adaptationBindings.every(link => row.adaptation!.links[link.index] !== undefined) &&
   new Set(row.adaptationBindings.map(link => link.index)).size === row.adaptationBindings.length,
-'Adaptation bindings must address unique saved evidence links.');
+'Adaptation bindings must address unique saved evidence links.').refine(row => !row.causalBindings || !!row.adaptation &&
+  row.causalBindings.every(binding => binding.request.sourceId === row.id) &&
+  new Set(row.causalBindings.map(({request}) => [request.sequenceId, request.binding.clueKey, request.binding.cueIndex,
+    request.binding.occurrenceId, request.binding.shotId, request.binding.takeId, request.binding.targetId, request.binding.role].join('/'))).size === row.causalBindings.length,
+'Causal bindings must have one exact source owner and locator.');
 
 export type GenesisScriptSource = z.infer<typeof GenesisScriptSourceSchema>;
 export type GenesisScriptShotBaseline = z.infer<typeof ScriptShotBaselineSchema>;

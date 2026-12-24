@@ -1,3 +1,4 @@
+import { planMuseCausalBinding, confirmMuseCausalBinding, withdrawMuseCausalBinding } from '../../domain/scene/museCausalBinding';
 import { planMusePropRevision, applyMusePropRevision, withdrawMusePropRevision } from '../../domain/scene/musePropRevision';
 import { directorStyleOccurrenceScope } from '../../shared/desktop-automation-director-api';
 import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
@@ -1328,6 +1329,21 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const result = applyMusePropRevision(current.project, action.request, action.expectedDigest);
       if (result.project !== current.project) editorProjectStore.editProject(() => result.project, '采纳原著道具修订');
       return outcome(current.revision, { status: 'applied', mediaFilesChecked: true, receipt: result.receipt });
+    }
+    if (command.name === 'script.causal-binding') {
+      const action = command.action;
+      if (action.kind === 'confirm') return fail('INVALID_REQUEST', '正式绑定须由 Main 核验。');
+      if (action.kind === 'withdraw') {
+        editorProjectStore.editProject(() => withdrawMuseCausalBinding(current.project, action.sourceId, action.operationId), '撤回原著因果绑定');
+        return outcome(current.revision, { status:'withdrawn' });
+      }
+      return outcome(current.revision, { status:'preview-only', receipt:planMuseCausalBinding(current.project, action.request) });
+    }
+    if (command.name === 'script.causal-binding.verified') {
+      const action = command.action;
+      const result = confirmMuseCausalBinding(current.project, action.request, action.expectedProof);
+      if (result.project !== current.project) editorProjectStore.editProject(() => result.project, '确认原著因果绑定');
+      return outcome(current.revision, { status:'confirmed', receipt:result.receipt });
     }
     if (command.name === 'script.causal-cut') {
       if (command.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');

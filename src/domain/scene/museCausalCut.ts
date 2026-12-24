@@ -61,7 +61,7 @@ function identity(project: Project, request: MuseCausalShorten) {
   if (!source?.adaptation || !sequence) throw Error('原采纳对象已变化。');
   return digest([project.id, source.adaptation, source.adaptationBindings, source.shots, sequence,
     project.assets, project.characters, project.animations, project.shots, project.shotTakes,
-    project.shotFinals, project.genesisScriptSources?.filter(row => row.id !== source.id)]);
+    project.shotFinals, project.genesisScriptSources?.filter(row => row.id !== source.id).map(row => ({ ...row, causalBindings: undefined }))]);
 }
 export function planMuseCausalShorten(project: Project, request: MuseCausalShorten) {
   const { source, adaptation, sequence, occurrence, shot } = basis(project, request);
@@ -148,6 +148,22 @@ export function withdrawMuseCausalShorten(project: Project, sourceId: string, op
     saveEditorialSequence(project, { ...sequence, occurrences: sequence.occurrences.map(row =>
       row.id === receipt.request.review.affectedOccurrenceIds[0] ? { ...row, sourceOutMs: receipt.priorOutMs } : row) });
   if (identity(next, receipt.request) !== receipt.beforeDigest) throw Error('无法准确恢复原剪法。');
+  // New metadata bindings do not change the exact sequence inverse, but a
+  // withdrawal may not invalidate a currently located confirmed cue.
+  for (const owner of project.genesisScriptSources ?? []) {
+    const stored = owner.causalBindings?.filter(row => row.request.sequenceId === sequence.id) ?? [];
+    if (!stored.length || !owner.adaptation) continue;
+    const before = previewMuseCausalReview(project, owner, { sourceVersion: owner.adaptation.version,
+      sequenceId: sequence.id, affectedOccurrenceIds: [sequence.occurrences[0]!.id], operation:'delete-scene', bindings:[] });
+    const after = previewMuseCausalReview(next, owner, { sourceVersion: owner.adaptation.version,
+      sequenceId: sequence.id, affectedOccurrenceIds: [sequence.occurrences[0]!.id], operation:'delete-scene', bindings:[] });
+    for (const binding of before.rows) {
+      if (!binding.confirmationId || binding.status !== 'located') continue;
+      const restored = after.rows.find(row => row.confirmationId === binding.confirmationId);
+      if (!restored || restored.status !== 'located' || restored.proof !== binding.proof)
+        throw Error('撤回将改变新确认的原著依据；保留当前剪法。');
+    }
+  }
   return ProjectSchema.parse({ ...next, genesisScriptSources: next.genesisScriptSources!.map(row => row.id === sourceId
     ? { ...row, causalCuts: row.causalCuts?.filter(item => item !== receipt && item.request.operationId !== operationId) } : row) });
 }

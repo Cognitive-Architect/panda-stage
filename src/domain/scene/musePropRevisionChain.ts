@@ -11,7 +11,7 @@ export const propRevisionDigest = (value: unknown) => bytesToHex(sha256(new Text
 export function propRevisionIdentity(project: Project, request: MusePropRevisionRequest) {
   return propRevisionDigest([request, project.id, project.assets, project.characters, project.animations, project.shots,
     project.shotTakes, project.shotFinals, project.editorialSequences,
-    project.genesisScriptSources?.map(row => row.id === request.sourceId ? { ...row, propRevisions: undefined } : row)]);
+    project.genesisScriptSources?.map(row => ({ ...row, causalBindings: undefined, ...(row.id === request.sourceId && { propRevisions: undefined }) }))]);
 }
 
 /** Reconstruct the original comparison basis without touching live state.
