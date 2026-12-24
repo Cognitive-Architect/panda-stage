@@ -33,7 +33,7 @@ import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-
 import { verifyFaceRepairMedia } from '../services/FaceRepairMediaProof';
 import { RepairCurveFingerprintSchema, type FaceRepairScope, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
-import { gridCatalogDigest, gridMediaConflict, gridMediaReady, isolatedGridMediaChanges, pinGridMedia, pinProjectMedia, type GridMediaPin } from './desktop-automation-grid-media';
+import { gridCatalogDigest, gridMediaConflict, gridMediaReady, isolatedGridMediaChanges, pinGridMedia, pinProjectMedia, pinProjectMediaForCommit, type GridMediaPin } from './desktop-automation-grid-media';
 import type { RehearsalBatchGridSchema } from '../../shared/desktop-automation-rehearsal-api';
 import type { DirectorStyleComparison, DirectorStyleGazeReceipt, DirectorStyleReactionReceipt } from '../../shared/director-intent-rehearsal-api';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
@@ -2729,14 +2729,26 @@ export async function startDesktopAutomation(options: {
             if(!gridMediaReady(pin)||pin.rows.length!==pictures.size||pin.rows.some(row=>pictures.get(row.assetId)!==row.sha256)){
               reply(failure('REVISION_CONFLICT','应保留或恢复的原著实际图片已变化或不可读。'));return;
             }
-            readObservationScope(readyWindow,command.session,command.expectedRevision,current=>{
-              if(!current.ok){reply(current);return;}
-              if(current.root!==scope.root||!isDeepStrictEqual(live(),project)||socket.destroyed){
-                if(!socket.destroyed)reply(failure('STALE_SESSION','工程已切换。'));return;
-              }
-              dispatch(readyWindow,{...command,name:'script.causal-cut.verified',action},undefined,result=>result.ok
-                ? {...result,data:{...result.data,mediaFilesChecked:pictures.size>0,pictureAssetsChecked:pictures.size}}:result);
-            });
+            const current=await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve=>
+              readObservationScope(readyWindow,command.session,command.expectedRevision,resolve));
+            if(!current.ok){reply(current);return;}
+            if(current.root!==scope.root||!isDeepStrictEqual(live(),project)||socket.destroyed){
+              if(!socket.destroyed)reply(failure('STALE_SESSION','工程已切换。'));return;
+            }
+            // The renderer scope round trip can outlive the original byte
+            // check. Repin every protected image at the dispatch boundary.
+            const final=await pinProjectMediaForCommit(scope.root,project,new Set(pictures.keys()));
+            if(socket.destroyed)return;
+            if(!isDeepStrictEqual(live(),project)){
+              reply(failure('STALE_SESSION','工程已切换。'));return;
+            }
+            if(!final||!isDeepStrictEqual(final.pin,pin)||!gridMediaReady(final.pin)||!final.stillCurrent()){
+              reply(failure('REVISION_CONFLICT','应保留或恢复的原著实际图片已变化或不可读。'));return;
+            }
+            // No further await between the current file/scope checks and the
+            // revision-guarded mutation. This does not guard future external writes.
+            dispatch(readyWindow,{...command,name:'script.causal-cut.verified',action},undefined,result=>result.ok
+              ? {...result,data:{...result.data,mediaFilesChecked:pictures.size>0,pictureAssetsChecked:pictures.size}}:result);
           })().catch(error=>{if(!socket.destroyed)reply(failure('COMMAND_FAILED',error instanceof Error?error.message:'原著剪法核验失败。'));});
         });
         return;

@@ -2761,7 +2761,10 @@ it('dispatches a formal prop revision write only after Main checks both managed 
   editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
   const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
   let verifiedDispatches = 0, actualTransactions = false, forceUnknown = false;
+  let cutVerifiedDispatches = 0;
+  let cutScopeGate: { queries: number; change: () => Promise<void> } | undefined;
   const wire = await openWire(dir, request => {
+    if (request.command.name === 'script.causal-cut.verified') cutVerifiedDispatches++;
     if (request.command.name === 'script.prop-revision.verified') {
       verifiedDispatches++;
       if (!actualTransactions) return { ok: true, data: { checked: true } };
@@ -2772,6 +2775,12 @@ it('dispatches a formal prop revision write only after Main checks both managed 
       hasProject: true, dirty: false, paused: false, busy: false,
       navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
     };
+    // The workbench first queries the editor, then Main obtains the initial
+    // cut scope and finally rechecks it after the actual picture pin. Hold
+    // that last reply until the external file change has happened; the editor
+    // project/revision intentionally remains untouched.
+    if (cutScopeGate && request.command.name === 'query' && request.command.target.kind === 'project' &&
+        ++cutScopeGate.queries === 3) return cutScopeGate.change().then(() => result);
     return result;
   }, undefined, () => true, currentRoot => currentRoot === root ? {
     ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
@@ -3008,6 +3017,24 @@ it('dispatches a formal prop revision write only after Main checks both managed 
     expect(editorProjectStore.getSnapshot()).toBe(beforeMigration);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
     await writeFile(path.join(root,assets[2]!.relativePath),third);
+    const refuseDuringFinalScope = async (command: unknown, change: () => Promise<void>) => {
+      const gate = { queries: 0, change };
+      const snapshot = editorProjectStore.getSnapshot();
+      const undoCount = editorProjectStore.history.getSnapshot().undoCount;
+      const dispatches = cutVerifiedDispatches;
+      cutScopeGate = gate;
+      try {
+        const result = await wire.rehearsal(command);
+        expect(gate.queries).toBe(3);
+        expect(result).toMatchObject({ok:false,code:'REVISION_CONFLICT'});
+        expect(result).not.toHaveProperty('data.mediaFilesChecked');
+        expect(cutVerifiedDispatches).toBe(dispatches);
+        expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+        expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount);
+      } finally { cutScopeGate = undefined; }
+    };
+    await refuseDuringFinalScope(cutApply, () => writeFile(path.join(root,assets[2]!.relativePath),replacement));
+    await writeFile(path.join(root,assets[2]!.relativePath),third);
     expect(await wire.rehearsal(cutApply)).toMatchObject({ok:true,data:{status:'applied',mediaFilesChecked:true,pictureAssetsChecked:2}});
     expect(editorProjectStore.getSnapshot()!.project.editorialSequences![0]!.occurrences).toHaveLength(1);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
@@ -3017,6 +3044,8 @@ it('dispatches a formal prop revision write only after Main checks both managed 
     expect(await wire.rehearsal(cutWithdraw)).toMatchObject({ok:false,code:'REVISION_CONFLICT'});
     expect(editorProjectStore.getSnapshot()).toBe(afterMigration);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
+    await writeFile(path.join(root,assets[2]!.relativePath),third);
+    await refuseDuringFinalScope(cutWithdraw, () => rm(path.join(root,assets[2]!.relativePath)));
     await writeFile(path.join(root,assets[2]!.relativePath),third);
     expect(await wire.rehearsal(cutWithdraw)).toMatchObject({ok:true,data:{status:'withdrawn',mediaFilesChecked:true,pictureAssetsChecked:2}});
     expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(migrationBase.editorialSequences);
