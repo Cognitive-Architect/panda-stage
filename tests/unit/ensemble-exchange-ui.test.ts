@@ -136,3 +136,50 @@ it('retains the saved partial receipt when cancelling an independent camera cont
     vi.unstubAllGlobals();
   }
 });
+
+it('allows an explicit single actor expression selection through the existing extraction workbench', async () => {
+  const f = ensembleExchangeFixture();
+  const original = f.project.shots.find(row => row.id === f.shotId)!;
+  const actor = original.layers.find(layer => layer.source.kind === 'character')!;
+  if (actor.source.kind !== 'character') throw new Error('missing fixture actor');
+  const characterId = actor.source.characterId;
+  const expression = f.project.characters.find(row => row.id === characterId)?.expressions?.[0];
+  if (!expression) throw new Error('missing fixture expression');
+  const event = { id: crypto.randomUUID(), layerId: actor.id, type: 'expression' as const, expressionId: expression.id, startMs: 0, endMs: 125 };
+  const shot = { ...original, timelineEvents: [event], dialogues: [], audioClips: [], effectCues: [] };
+  const project = { ...f.project, shots: f.project.shots.map(row => row.id === shot.id ? shot : row) };
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  editorProjectStore.open('/fixture.pandastage', project);
+  timelineUiStore.seek(0, shot.durationMs);
+  const click = (label: string) => act(async () => {
+    const panel = [...host.querySelectorAll('summary')].find(row => row.textContent === '从现有多人表演提取')!.parentElement!;
+    const input = [...panel.querySelectorAll('label')].find(row => row.textContent === label)?.querySelector('input');
+    expect(input, label).toBeDefined();
+    input!.click();
+  });
+  try {
+    const before = editorProjectStore.getSnapshot()!;
+    await act(async () => root.render(createElement(EnsembleRecipeControls, { project: before.project, shot })));
+    await click(actor.name);
+    await click('只选可搬用的步骤类型');
+    await click('表情');
+    const button = [...host.querySelectorAll('button')].find(row => row.textContent === '预览提取')!;
+    expect(button.disabled).toBe(false);
+    await act(async () => button.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(host.textContent).toContain('actor-1 · expression · 0 ms');
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    const save = [...host.querySelectorAll('button')].find(row => row.textContent === '保存为可发布配方')!;
+    await act(async () => save.click());
+    expect(editorProjectStore.getSnapshot()!.project.actionRecipes?.at(-1)?.ensemble?.steps)
+      .toMatchObject([{ kind: 'expression', preferredName: expression.name }]);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(before.project.shots);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
+  }
+});

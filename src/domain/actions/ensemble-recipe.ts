@@ -142,7 +142,7 @@ function applyNativeEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
     const timeMs = timeFor(step), slot = assigned.get(step.slot);
     const base = { stepId: step.id, slot: step.slot, kind: step.kind, timeMs };
     const skip = (reason: string) => receipts.set(step.id, { ...base, status: 'skipped', reason });
-    if (!slot?.layerId && step.kind !== 'camera-key') { skip(`${slot?.label ?? step.slot} 缺少兼容图层。`); continue; }
+    if (!slot?.layerId && step.kind !== 'camera-key' && !(step.kind === 'sound' && step.slot === 'sound' && !slot && ensemble.roles.length < 2)) { skip(`${slot?.label ?? step.slot} 缺少兼容图层。`); continue; }
     if (step.requires?.some(id => receipts.get(id)?.status !== 'applied')) { skip('显式前置步骤未完成。'); continue; }
     if (options.stepBindings?.[step.id] === null) { skip('本次明确跳过。'); continue; }
     const endMs = endFor(step);
@@ -164,6 +164,17 @@ function applyNativeEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
           centerY: step.key.centerY * project.height / step.sourceHeight });
         receipts.set(step.id, { ...base, status: 'applied' });
       } catch (error) { skip(error instanceof Error ? error.message : '无法写入独立机位键。'); }
+      continue;
+    }
+    if (step.kind === 'sound' && step.slot === 'sound' && !slot && ensemble.roles.length < 2) {
+      try {
+        const before = shots(draft, shotId);
+        const next = audio.create(draft, { shotId, assetId: step.assetId, role: step.role ?? 'sfx', startMs: timeMs, endMs,
+          offsetMs: step.sourceOffsetMs, volume: Math.min(2, (step.volume ?? 1) * strength) });
+        receipts.set(step.id, { ...base, status: 'applied', audioClipIds: shots(next, shotId).audioClips
+          .filter(row => !before.audioClips.some(old => old.id === row.id)).map(row => row.id) });
+        draft = next;
+      } catch (error) { skip(error instanceof Error ? error.message : '无法写入独立声音。'); }
       continue;
     }
     if (!slot?.layerId) continue;
@@ -286,7 +297,7 @@ function applyNativeEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
           break;
         }
         case 'sound':
-          next = audio.create(draft, { shotId, assetId: step.assetId, role: 'sfx', startMs: timeMs, endMs,
+          next = audio.create(draft, { shotId, assetId: step.assetId, role: step.role ?? 'sfx', startMs: timeMs, endMs,
             offsetMs: step.sourceOffsetMs, volume: Math.min(2, (step.volume ?? 1) * strength) });
           break;
         case 'effect': {

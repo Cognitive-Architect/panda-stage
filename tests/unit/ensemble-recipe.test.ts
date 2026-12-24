@@ -530,3 +530,57 @@ it('extracts independently authored camera and actor posture on a single-actor s
   expect(() => planEnsembleExtraction({ ...source, shots: [{ ...source.shots[0]!, camera: undefined }] },
     { ...base, layerIds: [], kinds: ['camera'] })).toThrow('没有可提取并保存的步骤');
 });
+
+it('extracts only the selected actor categories and independently selected sound, including the exact tail', () => {
+  const { registered, run } = setup();
+  const performed = applyEnsembleRecipe(registered, run).project;
+  const sample = performed.shots[0]!;
+  const selected = sample.timelineEvents.find(event => event.type === 'character-action' && event.layerId === IDS.layerChar);
+  expect(selected).toBeDefined();
+  const expressions = Array.from({ length: 50 }, (_, i) => ({
+    id: id(900 + i), layerId: IDS.layerChar, type: 'expression' as const,
+    expressionId: IDS.expressionAngry, startMs: 1000 + i * 100, endMs: 1042 + i * 100,
+  }));
+  const soundId = id(980), otherId = id(981);
+  const shot = { ...sample, durationMs: 8000, timelineEvents: [selected!, ...expressions],
+    effectCues: [], dialogues: [], audioClips: [
+      { id: soundId, name: 'picked', role: 'bgm', assetId: id(9), startMs: 7000, endMs: 7100 },
+      { id: otherId, name: 'not picked', role: 'sfx', assetId: id(9), startMs: 500, endMs: 600 },
+    ] };
+  const project = ProjectSchema.parse({ ...performed, shots: [shot] });
+  const input = { name: '独立分类', shotId: sample.id, layerIds: [IDS.layerChar], startMs: 0, endMs: 8000,
+    kinds: ['action', 'expression', 'sound'] as const, audioClipIds: [soundId] };
+  const first = extractEnsembleRecipe(project, input);
+  expect(first.ensemble.roles).toMatchObject([{ id: 'actor-1', kind: 'actor' }]);
+  expect(first.ensemble.steps).toHaveLength(48);
+  const tail = extractEnsembleRecipe(first.project, { ...input, continuation: first.receipt.remaining!.continuation });
+  expect([...first.receipt.provenance, ...tail.receipt.provenance].map(row => row.source.objectId))
+    .toEqual([selected!.id, ...expressions.map(row => row.id), soundId]);
+  expect(tail.project.shots).toEqual(project.shots);
+  expect(tail.ensemble.steps.at(-1)).toMatchObject({ kind: 'sound', slot: 'sound' });
+  const sound = extractEnsembleRecipe(tail.project, { ...input, layerIds: [], kinds: ['sound'] });
+  expect(sound.ensemble.roles).toEqual([]);
+  expect(sound.ensemble.steps).toMatchObject([{ kind: 'sound', slot: 'sound', assetId: id(9), role: 'bgm' }]);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(sound.project)));
+  const replay = applyEnsembleRecipe(reopened, { shotId: sample.id, recipeId: sound.recipeId, startMs: 0, slotBindings: {} });
+  expect(replay.applied).toBe(1);
+  expect(replay.project.shots[0]!.layers).toEqual(reopened.shots[0]!.layers);
+  expect(replay.project.shots[0]!.audioClips).toHaveLength(3);
+  expect(replay.project.shots[0]!.audioClips.find(clip => clip.id !== soundId && clip.id !== otherId))
+    .toMatchObject({ role: 'bgm' });
+  for (const [startMs, endMs] of [[selected!.startMs + 42, selected!.endMs], [selected!.startMs, selected!.endMs - 42]] as const) {
+    const clipped = planEnsembleExtraction(project, { ...input, startMs, endMs, kinds: ['action', 'pause'] });
+    expect(clipped.ensemble.steps.map(step => step.kind)).toEqual(['pause']);
+    expect(clipped.receipt.omissions).toContainEqual(expect.objectContaining({
+      objectId: selected!.id, reason: 'needs-target-source',
+    }));
+  }
+
+  const partlyOutside = planEnsembleExtraction(project, { ...input, layerIds: [], kinds: ['sound'],
+    startMs: 6000, audioClipIds: [soundId, otherId] });
+  expect(partlyOutside.receipt.omissions).toEqual([{ kind: 'sound', objectId: otherId, fromMs: 500, toMs: 600,
+    reason: 'outside-selection' }]);
+  expect(partlyOutside.ensemble.steps).toHaveLength(1);
+  expect(() => planEnsembleExtraction(project, { ...input, kinds: ['sound'], audioClipIds: [], layerIds: [] }))
+    .toThrow('没有可提取');
+});

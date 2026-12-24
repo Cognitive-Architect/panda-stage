@@ -133,7 +133,7 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
       {report.receipt.omittedCount > 0 && <details><summary>不能原样搬用的对象（{report.receipt.omittedCount}）</summary>
         <ul>{report.receipt.omissions.map(row => <li key={JSON.stringify(row)}>{row.kind} · {row.objectId} · {row.fromMs}–{row.toMs} ms · {
           { 'missing-source': '缺来源', 'unportable-key': '未选独立机位或不是独立手动运镜', 'unportable-event': '此原生事件不支持转换',
-            'slot-limit': '超出角色/道具槽', 'cue-limit': '超出同步提取范围', 'needs-target-source': '需在目标重新选动作区间', 'muted-source': '原音轨静音，未带走', 'unportable-dialogue-audio': '录音与句子范围或音量不兼容，只保留文字' }[row.reason]
+            'slot-limit': '超出角色/道具槽', 'cue-limit': '超出同步提取范围', 'needs-target-source': '需在目标重新选动作区间', 'muted-source': '原音轨静音，未带走', 'unportable-dialogue-audio': '录音与句子范围或音量不兼容，只保留文字', 'outside-selection': '所选录音不在提取区间内' }[row.reason]
         }</li>)}</ul>
         {report.receipt.omissionsPage.offset > 0 &&
           <Button variant="secondary" type="button" onClick={() => action(false)}>回到首批缺项</Button>}
