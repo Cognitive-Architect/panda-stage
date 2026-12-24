@@ -19,6 +19,7 @@ export const AudioClipSchema = z
     volume: FiniteNumberSchema.min(0).max(2).default(1),
     muted: z.literal(true).optional(),
     role: AudioClipRoleSchema,
+    syncPointSourceMs: MillisecondsSchema.optional(),
   })
   .strict()
   .superRefine((clip, context) => {

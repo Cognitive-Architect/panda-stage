@@ -1520,3 +1520,21 @@ it('does not start a delayed candidate sound when the gesture is cancelled while
   expect(context.sources).toHaveLength(0);
   lease.abort(); transport.dispose();
 });
+
+it('loops only the local impact window at native rate and stops without edits (#2153)', async () => {
+  const project = buildAudioProject();
+  const clip = project.shots[0]!.audioClips[0]!;
+  const before = structuredClone(clip);
+  const context = new FakeContext();
+  const readAudio = vi.fn(async (request: AssetPreviewAudioReadRequest) => readyResponse(request));
+  const transport = new ProductPreviewAudioTransport({ createContext: () => context.api(), readAudio });
+  const abort = new AbortController();
+  const samples = await transport.readEditorClip({ projectRoot: PROJECT_ROOT, project }, clip, abort.signal);
+  await samples!.audition(700, 400);
+  expect(context.sources[0]).toMatchObject({ loop: true, loopStart: 0.3, loopEnd: 0.6 });
+  samples!.stop();
+  expect(context.sources[0]!.stop).toHaveBeenCalledOnce();
+  expect(clip).toEqual(before);
+  abort.abort();
+  transport.dispose();
+});

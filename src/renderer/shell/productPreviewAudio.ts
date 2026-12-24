@@ -27,7 +27,7 @@ type ProjectAudioAssetContext = Pick<ProductPreviewAudioSyncInput, 'projectRoot'
 export interface EditorAudioClipSamples {
   buffer: AudioBuffer;
   sourceStartMs: number;
-  audition(shotTimeMs: number): Promise<void>;
+  audition(shotTimeMs: number, loopDurationMs?: number): Promise<void>;
   scheduleCandidate?(clip: AudioClip, window: EditorAuditionWindow, contextStart: number): boolean;
   stop(): void;
 }
@@ -438,7 +438,7 @@ export class ProductPreviewAudioTransport {
     }
     if (signal.aborted || this.disposed) return null;
 
-    const play = (context: ProductPreviewAudioContext, when: number, offset: number, duration: number, volume: number) => {
+    const play = (context: ProductPreviewAudioContext, when: number, offset: number, duration: number, volume: number, loop = false) => {
       source = context.createBufferSource();
       gain = context.createGain();
       gain.gain.value = audioClipGain(volume);
@@ -447,7 +447,12 @@ export class ProductPreviewAudioTransport {
       gain.connect(context.destination);
       const activeSource = source;
       source.onended = () => { if (source === activeSource) stop(); };
-      source.start(when, offset, duration);
+      if (loop) {
+        source.loop = true;
+        source.loopStart = offset;
+        source.loopEnd = offset + duration;
+        source.start(when, offset);
+      } else source.start(when, offset, duration);
     };
     return {
       buffer: record.buffer,
@@ -467,7 +472,7 @@ export class ProductPreviewAudioTransport {
         play(context, contextStart + (from - window.startMs) / 1_000, offset, duration, candidate.volume);
         return true;
       },
-      audition: async (shotTimeMs) => {
+      audition: async (shotTimeMs, loopDurationMs) => {
         stop();
         const context = this.context;
         if (!context || signal.aborted || this.disposed ||
@@ -476,9 +481,9 @@ export class ProductPreviewAudioTransport {
         if (context.state === 'suspended') await context.resume();
         if (signal.aborted || this.disposed || intent !== generation || context.state !== 'running') return;
         const offset = Math.max(0, (audioClipSourceTimeMs(clip, shotTimeMs) - record.sourceStartMs) / 1_000);
-        const duration = Math.min(0.12, record.buffer.duration - offset, (clip.endMs - shotTimeMs) / 1_000);
+        const duration = Math.min(loopDurationMs === undefined ? 0.12 : loopDurationMs / 1000, record.buffer.duration - offset, (clip.endMs - shotTimeMs) / 1_000);
         if (duration <= 0) return;
-        play(context, context.currentTime, offset, duration, clip.volume);
+        play(context, context.currentTime, offset, duration, clip.volume, loopDurationMs !== undefined);
       },
     };
   }

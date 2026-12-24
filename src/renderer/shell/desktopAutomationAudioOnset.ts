@@ -1,3 +1,4 @@
+import { resolveClipSyncPoint } from '../../domain/services/EffectCueService';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { readClipOnset, type SilenceReader } from '../features/dialogue/clipOnset';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -22,6 +23,9 @@ export async function inspectAudioOnset(request: DesktopAutomationRendererReques
   const point = await readClipOnset(snapshot.projectRoot, asset, clip, api).catch(() => undefined);
   if (snapshot !== editorProjectStore.getSnapshot() || instance !== editorProjectStore.getProjectInstanceId())
     return { ok: false, code: 'REVISION_CONFLICT', message: '分析期间工程已改变，请重新读取。' };
-  if (!point || !live()) return { ok: false, code: 'UNAVAILABLE', message: '没有找到可用的起音点。' };
-  return { ok: true, data: { shotId, clipId, assetId: asset.id, revision: snapshot.revision, ...point } };
+  const resolved = resolveClipSyncPoint(clip, point);
+  if (!resolved || !live()) return { ok: false, code: 'UNAVAILABLE', message: '没有找到可用的起音点。' };
+  return { ok: true, data: { shotId, clipId, assetId: asset.id, revision: snapshot.revision,
+    sourceTimeMs: resolved.sourceTimeMs, shotTimeMs: resolved.shotTimeMs, leadingSilenceMs: resolved.preRollMs,
+    origin: resolved.origin, outOfTrimRange: resolved.outOfTrimRange } };
 }
