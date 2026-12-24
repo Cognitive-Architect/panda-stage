@@ -3,10 +3,10 @@ import { bytesToHex } from '@noble/hashes/utils';
 import { ProjectSchema, type Project } from './models/project';
 import { assertShotEditable } from './models/shotFinal';
 import { OrdinaryPopShakeRecordSchema, SecondShakeReceiptSchema, type OrdinaryLayerPopShake,
-  type OrdinaryPopShakeRecord, type SecondShakeReceipt } from './models/ordinaryLayerPerformance';
+  type OrdinaryPopShakeRecord, type SecondShakeReceipt, type OrdinaryPositionComposition } from './models/ordinaryLayerPerformance';
 import { stableReceiptJson } from './scene/stable-receipt-json';
 import { canInsertLayerRootMotion } from './layer-animation';
-import { targetTracks } from './animation-track-ops';
+import { evaluateTargetMotionValues, targetTracks } from './animation-track-ops';
 import { frameIndexForTimeMs, frameTimeMs } from './timeline/frame-grid';
 import { editAnimationPropertyKey } from './services/AnimationPropertyCurveService';
 
@@ -154,4 +154,64 @@ export function applySecondShakeRevision(project: Project, shotId: string, layer
   const next = revised === project || !record ? revised : saveRecord(revised, shotId, layerId,
     { ...record, input: { ...record.input, secondShake: amplitude }, receipt: nextReceipt });
   return { project: next, receipt: nextReceipt, keys };
+}
+
+/** Reuse native sampling and sparse-key insertion, never reinterpret a parented,
+ * procedural, masked or constrained Layer as independent ordinary motion. */
+export function planOrdinaryPositionComposition(project: Project, shotId: string, layerId: string, input: OrdinaryPositionComposition) {
+  assertShotEditable(project, shotId);
+  const target = ordinaryImage(project, shotId, layerId);
+  const first = ordinaryImage(project, shotId, input.firstLayerId);
+  const second = ordinaryImage(project, shotId, input.secondLayerId);
+  if (layerId === first.layer.id || layerId === second.layer.id || first.layer.id === second.layer.id)
+    throw Error('Choose two distinct source layers and a separate destination.');
+  const plain = ({ shot, layer }: typeof target) =>
+    !layer.parentLayerId && !layer.parentSpaceOffset && !layer.parentAttachment && !layer.parentKeys?.length &&
+    !layer.maskTargets && !shot.layers.some(row => row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id) ||
+      row.maskTargets?.includes(layer.id) || row.animationTimeLink?.sourceLayerId === layer.id ||
+      row.contactPasses?.some(pass => pass.handoffLink?.rightPropId === layer.id || pass.handoffSource?.propId === layer.id)) && !layer.effectStack?.length && !layer.visualEffects &&
+    !layer.pinWarp && !layer.particleEmitter && !layer.proceduralMotion && !layer.contactMarks &&
+    !layer.contactPasses?.length && !layer.doorGrip && !layer.endEffectorLocks && !layer.animationTimeLink &&
+    !layer.depthKeys?.length && !layer.controllerTracks?.length && !shot.sharedSceneLink && !shot.recurringRules?.length &&
+    !project.shotTakes?.some(set => set.shotId === shot.id) && !shot.effectCues?.some(cue => cue.layerIds.includes(layer.id)) &&
+    !project.shots.some(other => other.id !== shot.id && other.layers.some(row => row.contactPasses?.some(pass =>
+      (pass.handoffLink?.rightShotId === shot.id && pass.handoffLink.rightPropId === layer.id) ||
+      (pass.handoffSource?.shotId === shot.id && pass.handoffSource.propId === layer.id)))) &&
+    !shot.timelineEvents.some(event => event.layerId === layer.id);
+  if (!plain(target) || !plain(first) || !plain(second)) throw Error('Ordinary composition does not admit constrained or dependent layers.');
+  const properties = ['transform.offsetX', 'transform.offsetY'] as const;
+  const sourceTracks = (row: typeof first) => {
+    const tracks = row.layer.shotMotion?.tracks ?? [];
+    if (!tracks.length || tracks.some(track => track.target.kind !== 'layer' ||
+        track.target.layerId !== row.layer.id || !properties.some(property => property === track.property) ||
+        track.keys.some(key => key.dialogueAnchorId)))
+      throw Error('Both sources need ordinary X/Y native tracks without dialogue anchors or non-position channels.');
+    return tracks;
+  };
+  const a = sourceTracks(first), b = sourceTracks(second);
+  if (target.layer.shotMotion?.tracks.length) throw Error('The destination already carries authored keys; choose an empty destination.');
+  const span = input.endFrame - input.startFrame;
+  const end = input.targetStartFrame + span;
+  if (!Number.isSafeInteger(span) || span < 1 || span > 96 ||
+      frameTimeMs(input.endFrame) >= target.shot.durationMs || frameTimeMs(end + 1) >= target.shot.durationMs)
+    throw Error('Select a bounded in-Shot range leaving a final guard frame.');
+  const sample = (row: typeof first, tracks: typeof a, frame: number) =>
+    evaluateTargetMotionValues(tracks, { kind: 'layer', layerId: row.layer.id }, frameTimeMs(frame));
+  const originA = sample(first, a, input.startFrame), originB = sample(second, b, input.startFrame);
+  const keys = Array.from({ length: span + 1 }, (_, offset) => {
+    const av = sample(first, a, input.startFrame + offset), bv = sample(second, b, input.startFrame + offset);
+    const mix = (property: typeof properties[number]) => {
+      const x = Number(av[property]) - Number(originA[property]), y = Number(bv[property]) - Number(originB[property]);
+      return input.mode === 'override' ? y : input.mode === 'add' ? x + y :
+        input.mode === 'blend' ? x * (1 - input.weight!) + y * input.weight! : 0;
+    };
+    return { timeMs: frameTimeMs(input.targetStartFrame + offset),
+      values: { 'transform.offsetX': mix(properties[0]), 'transform.offsetY': mix(properties[1]) } };
+  });
+  const neutral = (frame: number) => ({ timeMs: frameTimeMs(frame),
+    values: { 'transform.offsetX': 0, 'transform.offsetY': 0 } });
+  return { mode: input.mode, conflictProperties: properties.filter(property =>
+    a.some(track => track.property === property) && b.some(track => track.property === property)),
+    keys: input.mode === 'off' ? [] : [...(input.targetStartFrame ? [neutral(input.targetStartFrame - 1)] : []),
+      ...keys, neutral(end + 1)], sampling: 'native-frame-baked-position-only' as const };
 }

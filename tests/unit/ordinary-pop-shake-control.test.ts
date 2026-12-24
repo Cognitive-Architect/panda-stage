@@ -8,6 +8,7 @@ import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema, evaluateShotAtTime, frameTimeMs, type Project } from '../../src/domain';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { OrdinaryPositionCompositionControl } from '../../src/renderer/features/properties/OrdinaryPositionCompositionControl';
 import { OrdinaryPopShakeControl } from '../../src/renderer/features/properties/OrdinaryPopShakeControl';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
@@ -104,5 +105,64 @@ it('reopens an Agent-authored native second shake, previews exactly that GUI can
   } finally {
     await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+it('compares and adopts ordinary position combination through the actual inspector control', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const sessionId = randomUUID();
+  const preview = vi.fn<(project: Project, startMs: number) => void>();
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  try {
+    editor.open('C:/tmp/ordinary-composition.pandastage', buildProject());
+    const state = run({ name: 'state' });
+    if (!state.ok) throw Error(state.message);
+    const session = state.data.session;
+    const place = (x: number) => {
+      const r = run({ name: 'layer.place', session, expectedRevision: editor.getSnapshot()!.revision,
+        shotId: IDS.shot, source: { kind: 'image', assetId: IDS.assetBg }, position: { x, y: 200 } });
+      if (!r.ok) throw Error(r.message);
+      return r.data.layerId as string;
+    };
+    const a = place(100), b = place(200), target = place(300);
+    for (const [layerId, value] of [[a, 20], [b, 40]] as const) {
+      const r = run({ name: 'layer.keyframe', session, expectedRevision: editor.getSnapshot()!.revision, shotId: IDS.shot,
+        layerId, edit: { kind: 'upsert', timeMs: frameTimeMs(10), values: { 'transform.offsetX': value } } });
+      expect(r.ok).toBe(true);
+    }
+    const Harness = () => {
+      const snapshot = useSyncExternalStore(editor.subscribe, editor.getSnapshot)!;
+      const shot = snapshot.project.shots.find(row => row.id === IDS.shot)!;
+      return createElement(OrdinaryPositionCompositionControl, { snapshot, shot,
+        layer: shot.layers.find(row => row.id === target)!, suspended: false, onPreview: preview });
+    };
+    shotStore.select(IDS.shot); selectionStore.setSelectedLayerIds([target], target);
+    const before = editor.getSnapshot()!;
+    await act(async () => root.render(createElement(Harness)));
+    const select = (index: number, value: string) => act(async () => {
+      const field = host.querySelectorAll('select')[index]!;
+      field.value = value; field.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const click = (label: string) => act(async () => {
+      [...host.querySelectorAll('button')].find(item => item.textContent === label)!.click();
+    });
+    await select(0, a); await select(1, b); await select(2, 'add');
+    await click('核对组合'); await click('试看候选');
+    expect(preview).toHaveBeenCalledTimes(1);
+    expect(editor.getSnapshot()).toBe(before);
+    const candidate = preview.mock.calls[0]![0];
+    const candidateShot = candidate.shots.find(row => row.id === IDS.shot)!;
+    expect(evaluateShotAtTime(candidateShot, frameTimeMs(10), candidate).layers.find(row => row.id === target)?.x).toBeCloseTo(360);
+    await click('取消组合'); expect(editor.getSnapshot()).toBe(before);
+    await click('核对组合'); await click('采用此候选');
+    expect(editor.getSnapshot()!.project).toEqual(candidate);
+    await act(async () => { expect(editor.undo()).toBe(true); });
+    expect(editor.getSnapshot()!.project).toEqual(before.project);
+  } finally {
+    await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals();
   }
 });

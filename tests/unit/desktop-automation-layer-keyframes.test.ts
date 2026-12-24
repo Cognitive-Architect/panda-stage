@@ -654,3 +654,46 @@ it('protects the stored generation source and does not promote a legacy external
   expect(old.keyframe({ kind: 'revise-second-shake', receipt, amplitude: 18 })).toMatchObject({ ok: true, data: { changed: true } });
   expect(old.layer().ordinaryPopShakes).toBeUndefined();
 });
+
+it('compares ordinary relative position modes with bounded native keys and does not overwrite source or authored destination', () => {
+  const view = workspace(buildProject(), { shotId: IDS.shot, layerId: IDS.layerAsset });
+  const place = (x: number) => {
+    const result = execute({ name: 'layer.place', session: view.session, expectedRevision: view.snapshot().revision,
+      shotId: view.shotId, source: { kind: 'image', assetId: IDS.assetBg }, position: { x, y: 200 } });
+    if (!result.ok) throw Error(result.message);
+    return result.data.layerId as string;
+  };
+  const first = place(100), second = place(300), destination = place(500);
+  for (const [id, amount] of [[first, 20], [second, 40]] as const) {
+    expect(view.keyframe({ kind: 'upsert', timeMs: frameTimeMs(2), values: { 'transform.offsetX': 0 } }, view.snapshot().revision, id).ok).toBe(true);
+    expect(view.keyframe({ kind: 'upsert', timeMs: frameTimeMs(12), values: { 'transform.offsetX': amount } }, view.snapshot().revision, id).ok).toBe(true);
+  }
+  const base = view.snapshot();
+  const input = { kind: 'compose-position', firstLayerId: first, secondLayerId: second,
+    startFrame: 2, endFrame: 12, targetStartFrame: 14 };
+  const modes = [['override', 40], ['add', 60], ['blend', 25], ['off', 0]] as const;
+  for (const [mode, amount] of modes) {
+    const preview = view.keyframe({ ...input, mode, ...(mode === 'blend' && { weight: .25 }), preview: true }, base.revision, destination);
+    if (!preview.ok) throw Error(preview.message);
+    expect(preview.data.conflictProperties).toEqual(['transform.offsetX']);
+    const keys = preview.data.keys as { timeMs: number; values: Record<string, number> }[];
+    if (mode === 'off') expect(keys).toEqual([]);
+    else expect(keys.find(row => row.timeMs === frameTimeMs(24))?.values['transform.offsetX']).toBe(amount);
+    expect(view.snapshot()).toBe(base);
+  }
+  const historyBefore = editorProjectStore.history.getSnapshot().undoCount;
+  expect(view.keyframe({ ...input, mode: 'add' }, base.revision, destination)).toMatchObject({ ok: true, data: { changed: true } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(historyBefore + 1);
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(view.snapshot().project)));
+  const shot = saved.shots.find(row => row.id === view.shotId)!;
+  for (const [frame, x] of [[13, 500], [14, 500], [24, 560], [25, 500]] as const) {
+    expect(evaluateShotAtTime(shot, frameTimeMs(frame), saved).layers.find(row => row.id === destination)?.x).toBeCloseTo(x, 5);
+    expect(evaluateExportShotAtTime(saved, shot, frameTimeMs(frame)).layers.find(row => row.id === destination)?.x).toBeCloseTo(x, 5);
+  }
+  expect(shot.layers.find(row => row.id === first)).toEqual(base.project.shots[0]!.layers.find(row => row.id === first));
+  const applied = view.snapshot();
+  expect(view.keyframe({ ...input, mode: 'override' }, applied.revision, destination)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(view.snapshot()).toBe(applied);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.snapshot().project).toEqual(base.project);
+});

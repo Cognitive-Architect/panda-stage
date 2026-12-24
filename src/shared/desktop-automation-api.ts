@@ -110,7 +110,7 @@ import { ExportTargetSchema } from './desktop-export-target';
 import { ExportPreparationCameraModeSchema } from './export-preparation-types';
 import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { AnimationTargetRefSchema, TargetLocalPivotSchema } from '../domain/models/animationCore';
-import { OrdinaryLayerPopShakeSchema, SecondShakeReceiptSchema } from '../domain/models/ordinaryLayerPerformance';
+import { OrdinaryLayerPopShakeSchema, OrdinaryPositionCompositionSchema, SecondShakeReceiptSchema } from '../domain/models/ordinaryLayerPerformance';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
 import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema, LayerParentKeyDepthModeSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH, FlaStructureMatrixV1Schema } from '../domain/models/flaGraphicStructure';
@@ -641,6 +641,7 @@ const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), sh
       rotationDeg: z.number().optional(), scaleX: z.number().positive().optional(), scaleY: z.number().positive().optional(),
     })).min(1).max(100).refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Choose unique contact frames.') }),
     OrdinaryLayerPopShakeSchema.extend({ kind: z.literal('author-pop-shake') }),
+    OrdinaryPositionCompositionSchema.safeExtend({ kind: z.literal('compose-position'), preview: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('revise-second-shake'), receipt: SecondShakeReceiptSchema,
       amplitude: z.number().finite().positive(), preview: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('upsert-many'), keys: z.array(z.strictObject({

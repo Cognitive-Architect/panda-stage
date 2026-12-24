@@ -33,3 +33,13 @@ export const OrdinaryPopShakeRecordSchema = z.strictObject({
   row.receipt.keys[2].value === row.receipt.keys[0].value - row.input.secondShake,
 'Performance record must match the original native second-shake parameters.');
 export type OrdinaryPopShakeRecord = z.infer<typeof OrdinaryPopShakeRecordSchema>;
+
+/** Bounded native relative-position composition. No inferred contact/visibility blending. */
+export const OrdinaryPositionCompositionSchema = z.strictObject({
+  firstLayerId: z.uuid(), secondLayerId: z.uuid(),
+  startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), targetStartFrame: z.int().nonnegative(),
+  mode: z.enum(['override', 'add', 'blend', 'off']), weight: z.number().min(0).max(1).optional(),
+}).refine(row => row.firstLayerId !== row.secondLayerId && row.endFrame > row.startFrame &&
+  row.endFrame - row.startFrame <= 96 && (row.mode === 'blend' ? row.weight !== undefined : row.weight === undefined),
+'Select two distinct source layers, a bounded 2–97 frame interval and a weight only for blend.');
+export type OrdinaryPositionComposition = z.infer<typeof OrdinaryPositionCompositionSchema>;
