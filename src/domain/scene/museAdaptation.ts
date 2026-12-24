@@ -1,3 +1,5 @@
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { ShotSchema } from '../models/shot';
 import { editorialClock, editorialView, editorialSequence } from '../selectors/editorialClock';
 import { mapProjectTime } from '../selectors/projectTime';
 import { isNarratorDialogue } from '../models/dialogue';
@@ -140,7 +142,7 @@ function advanceEvidence(keys: Set<string>, previous: Revision | undefined, comp
   return { workId: compare.workId, version: compare.version, replacements: [...replacements.values()], removedKeys: [...removed] };
 }
 
-export function readMuseAdaptation(project: Project, query: MuseAdaptationReportQuery) {
+export function readMuseAdaptation(project: Project, query: MuseAdaptationReportQuery, actualPictureHashes?: ReadonlyMap<string, string>) {
   const source = project.genesisScriptSources?.find(row => row.id === query.sourceId);
   if (!source?.adaptation) return null;
   const { adaptation, adaptationBindings } = source;
@@ -278,7 +280,7 @@ export function readMuseAdaptation(project: Project, query: MuseAdaptationReport
   }
   return { sourceId: source.id, workId: adaptation.workId, title: adaptation.title, version: adaptation.version,
     readThrough: adaptation.readThrough, beyondReadThrough: 'unknown', mode: query.shotId ? effectiveMuseAdaptationMode(source, query.shotId) : adaptation.mode, excerpts, claims, clues, bindings,
-    ...(query.causalReview && { causalReview: previewMuseCausalReview(project, source, query.causalReview) }),
+    ...(query.causalReview && { causalReview: previewMuseCausalReview(project, source, query.causalReview, false, actualPictureHashes) }),
     ...(source.propRevisions?.length && { propRevisions: source.propRevisions }),
     ...(query.propRevisionReview && { propRevisionReview: previewMusePropRevision(project, source, query.propRevisionReview) }),
     ...(effectiveEvidence && { effectiveEvidence: effectiveEvidence.filter(row => !search || visibleKeys.has(row.sourceKey)) }), impact };
@@ -314,7 +316,7 @@ export function selectMuseSourceForNewScript(project: Project, query: MuseSource
 }
 
 /** Read-only author proposal, not a structural edit or verified visual/audio result. */
-export function previewMuseCausalReview(project: Project, source: GenesisScriptSource, request: MuseCausalReview) {
+export function previewMuseCausalReview(project: Project, source: GenesisScriptSource, request: MuseCausalReview, allowExplicitLegacyProp = false, actualPictureHashes?: ReadonlyMap<string, string>) {
   const adaptation = source.adaptation;
   if (!adaptation || adaptation.version !== request.sourceVersion) throw Error('原著版本已经变化，请重新选择依据。');
   const sequence = editorialSequence(project, request.sequenceId);
@@ -334,7 +336,7 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
     const declared = (source.adaptationBindings ?? []).filter(row => row.shotId === binding.shotId &&
       adaptation.links[row.index]?.clueKeys?.includes(clue.key));
     const baseline = source.shots.find(item => item.shotId === binding.shotId);
-    const versionChanged = baseline?.dialogues.some(row => row.sourceRevision &&
+    const versionChanged = baseline?.dialogues.some(row => row.dialogueId === binding.targetId && row.sourceRevision &&
       row.sourceRevision.version !== adaptation.version);
     const unknown = (reason: string) => ({ ...base, status: 'unknown' as const, reasonUnknown: reason });
     if (!declared.length || !baseline || versionChanged) return unknown('源绑定缺失或该镜头已采用不同版本。');
@@ -360,13 +362,43 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
         : cue.channel === 'subtitle' ? inRange(sequence.subtitleCues?.find(row => row.id === binding.targetId), cue.atMs)
         : !sequence.audioMix && !!clip && !clip.muted && clip.volume > 0 && inRange(clip, local);
     if (!matches) return unknown('原生对象或提示区间未核实。');
+    let pictureAsset: { assetId: string; sha256: string; mediaEvidence: 'registered-only' | 'actual-file-digest' } | undefined;
+    if (cue.channel === 'picture') {
+      const original = baseline.snapshot && (() => {
+        try { return ShotSchema.safeParse(JSON.parse(baseline.snapshot!)); } catch { return undefined; }
+      })();
+      const oldLayer = original && original.success ? original.data.layers.find(row => row.id === binding.targetId) : undefined;
+      const assetId = layer?.source.kind === 'asset' ? layer.source.assetId : undefined;
+      if (!assetId || oldLayer?.source.kind !== 'asset' || oldLayer.source.assetId !== assetId)
+        return unknown('原著画面所用原始图层素材已改变或无法核实。');
+      const asset = project.assets.find(row => row.id === assetId);
+      if (asset?.kind !== 'image' || !asset.sha256) return unknown('原著图像素材缺失或未登记摘要。');
+      const evaluated = evaluateShotAtTime(span.shot, local, project).layers.find(row => row.id === binding.targetId);
+      if (!evaluated?.visible || evaluated.opacity <= 0 || evaluated.assetId !== assetId)
+        return unknown('提示时刻的原始图像已被隐藏、替换或无法求值。');
+      const historical = source.originalPictureAssets?.find(row => row.shotId === span.shot.id && row.layerId === binding.targetId);
+      const receiptHashes = (source.propRevisions ?? []).filter(row => row.shotId === span.shot.id &&
+        row.request.review.targetId === binding.targetId && row.request.review.sourceAssetId === assetId &&
+        (row.request.review.baseVersion ?? adaptation.version) === adaptation.version).map(row => row.sourceSha256);
+      const historicalHash = historical?.sha256 ?? receiptHashes[0];
+      if (historical && historical.assetId !== assetId || historicalHash && historicalHash !== asset.sha256 ||
+          receiptHashes.some(hash => hash !== asset.sha256))
+        return unknown('原著图像的登记内容版本已经变化。');
+      // Legacy authors can explicitly choose an original baseline prop in the
+      // native revision workflow, which separately verifies actual media in Main.
+      if (!historicalHash && !(allowExplicitLegacyProp && binding.role === 'prop'))
+        return unknown('旧记录未保留原著图像版本摘要。');
+      if (actualPictureHashes && actualPictureHashes.get(assetId) !== asset.sha256)
+        return unknown('当前实际托管图像不可读或内容版本不符。');
+      pictureAsset = { assetId, sha256: asset.sha256, mediaEvidence: actualPictureHashes ? 'actual-file-digest' : 'registered-only' };
+    }
     if (binding.role === 'prop') {
       const assetId = layer?.source.kind === 'asset' ? layer.source.assetId : undefined;
       if (cue.channel !== 'picture' || !assetId || !project.assets.some(row =>
         row.id === assetId && row.kind === 'image' && row.usage === 'prop'))
         return unknown('没有明确选择正式道具图层。');
     }
-    return { ...base, status: 'located' as const, locator: { sequenceId: sequence.id, occurrenceId: binding.occurrenceId,
+    return { ...base, ...(pictureAsset && { pictureAsset }), status: 'located' as const, locator: { sequenceId: sequence.id, occurrenceId: binding.occurrenceId,
       shotId: span.shot.id, takeId, projectTimeMs: cue.atMs, shotTimeMs: local,
       // Editor's native Shot navigation is not a player for inactive Takes.
       canOpenShot: activeTake === takeId } };
@@ -468,7 +500,7 @@ export function previewMusePropRevision(project: Project, source: GenesisScriptS
   }).map(row => row.key);
   const impactedClaims = adaptation.claims.filter(row => row.sourceKeys.some(key => changedExcerptKeys.includes(key))).map(row => row.key);
   const impactedClues = adaptation.clues.filter(row => row.claimKeys.some(key => impactedClaims.includes(key))).map(row => row.key);
-  const causal = previewMuseCausalReview(basis, source, request.causalReview);
+  const causal = previewMuseCausalReview(basis, source, request.causalReview, true);
   const bindings = causal.rows.filter(row => row.role === 'prop' && row.occurrenceId === request.occurrenceId &&
     row.targetId === request.targetId && row.status === 'located');
   const selected = bindings.filter(row => row.sourceKeys.some(key => changedExcerptKeys.includes(key)));

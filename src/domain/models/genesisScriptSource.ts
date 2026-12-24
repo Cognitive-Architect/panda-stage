@@ -96,6 +96,11 @@ export const GenesisScriptSourceSchema = z.object({
   shots: z.array(ScriptShotBaselineSchema),
   adaptation: MuseRecordedAdaptationSchema.optional(),
   adaptationBindings: MuseSavedBindingsSchema.optional(),
+  // Original registered media identity, not evidence that bytes are still present.
+  // Kept separate from the mutable Shot comparison baseline.
+  originalPictureAssets: z.array(z.strictObject({ shotId: IdSchema, layerId: IdSchema,
+    assetId: IdSchema, sha256: z.hash('sha256') })).refine(rows =>
+      new Set(rows.map(row => row.shotId + '/' + row.layerId)).size === rows.length, 'Original picture identities must be unique.').optional(),
   causalCuts: z.array(MuseCausalCutReceiptSchema).optional(),
   propRevisions: z.array(MusePropRevisionReceiptSchema).max(24).optional(),
 }).strict().refine(row => !row.adaptationBindings || row.adaptation &&

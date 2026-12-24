@@ -2452,7 +2452,28 @@ it('dispatches a formal prop revision write only after Main checks both managed 
     return { ...fixture.assets[0]!, id, kind: 'image' as const, usage: 'prop' as const,
       relativePath, width: 1, height: 1, sha256: createHash('sha256').update(bytes).digest('hex') };
   }));
-  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets: [...fixture.assets, ...assets] }));
+  const sourceRecordId = randomUUID(), workId = randomUUID(), sequenceId = randomUUID(), pictureOccurrenceId = randomUUID();
+  const shot = ProjectSchema.parse({ ...fixture, assets: [...fixture.assets, ...assets], shots: fixture.shots.map(row => ({ ...row,
+    layers: row.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, source:{kind:'asset',assetId:sourceId} } : layer),
+  })) }).shots[0]!;
+  const at = {chapter:'chapter',start:1,end:1};
+  const causalQuery = { name:'query', target:{ kind:'script-source', sourceId:sourceRecordId, causalReview:{
+    sourceVersion:'V1', sequenceId, affectedOccurrenceIds:[pictureOccurrenceId], operation:'delete-scene',
+    bindings:[{clueKey:'clue',cueIndex:0,occurrenceId:pictureOccurrenceId,shotId:shot.id,takeId:null,
+      targetId:IDS.layerAsset,role:'prop',mustKeep:true,reason:'original clue'}],
+  } } };
+  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets: [...fixture.assets, ...assets], shots:[shot],
+    editorialSequences:[{id:sequenceId,name:'original cut',occurrences:[{id:pictureOccurrenceId,shotId:shot.id,sourceInMs:0,sourceOutMs:500}]}],
+    genesisScriptSources:[{id:sourceRecordId,name:'original',shots:[{shotId:shot.id,scriptName:shot.name,name:shot.name,
+      durationMs:shot.durationMs,stagingIntent:'original',layerIds:shot.layers.map(layer=>layer.id),dialogues:[],performances:[],
+      snapshot:JSON.stringify(shot)}],adaptationBindings:[{index:0,shotId:shot.id}],
+      originalPictureAssets:[{shotId:shot.id,layerId:IDS.layerAsset,assetId:sourceId,sha256:assets[0]!.sha256}],
+      adaptation:{workId,version:'V1',title:'original',readThrough:at,excerpts:[{key:'excerpt',at,text:'ledger'}],
+        claims:[{key:'fact',kind:'fact',sourceKeys:['excerpt'],text:'ledger'}],
+        clues:[{key:'clue',text:'ledger',claimKeys:['fact'],occurred:1,sourceReveal:1,adaptationRevealMs:0,knowledge:[],
+          cues:[{channel:'picture',atMs:100,reference:'ledger',disposition:'check'}]}],
+        links:[{block:1,sourceKeys:['excerpt'],clueKeys:['clue'],action:'keep',reason:'original'}]}}]
+  }));
   editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
   const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
   let verifiedDispatches = 0;
@@ -2483,6 +2504,14 @@ it('dispatches a formal prop revision write only after Main checks both managed 
   } };
   try {
     expect((await client.send({ name: 'bind', projectId: initial.project.id, instanceId })).result.ok).toBe(true);
+    const query = {...causalQuery,snapshot:{...session,revision:initial.revision}};
+    expect((await client.send(query)).result).toMatchObject({ok:true,data:{causalReview:{rows:[
+      {status:'located',pictureAsset:{assetId:sourceId,mediaEvidence:'actual-file-digest'}}]}}});
+    await writeFile(path.join(root, assets[0]!.relativePath), replacement);
+    expect((await client.send(query)).result).toMatchObject({ok:true,data:{causalReview:{rows:[{status:'unknown'}]}}});
+    await rm(path.join(root, assets[0]!.relativePath));
+    expect((await client.send(query)).result).toMatchObject({ok:true,data:{causalReview:{rows:[{status:'unknown'}]}}});
+    await writeFile(path.join(root, assets[0]!.relativePath), original);
     expect((await client.send(command)).result).toMatchObject({ ok: true, data: { checked: true } });
     expect(verifiedDispatches).toBe(1);
     const later = { ...command, action: { ...command.action, request: { ...command.action.request, operationId: randomUUID(),

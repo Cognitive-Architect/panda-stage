@@ -27,7 +27,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
     startMs: 100, endMs: 300, text: '账本。' };
   const originalProp = { ...base.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!, name: '旧账本', source: { kind: 'asset' as const, assetId: propAsset } };
   const shot = { ...base.shots[0]!, dialogues: [line], layers: base.shots[0]!.layers.map(row => row.id === originalProp.id ? originalProp : row) };
-  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, { ...base.assets[0]!, id: propAsset, kind: 'image', usage: 'prop', name: '账本' }],
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, { ...base.assets[0]!, id: propAsset, kind: 'image', usage: 'prop', name: '账本', sha256: 'a'.repeat(64) }],
     shots: [{ ...shot, layers: [...shot.layers, { ...originalProp, id: manualProp, name: '后来手加道具', zIndex: 40 }] }],
     editorialSequences: [{ id: sequenceId, name: '重复出镜', occurrences: [
       { id: occurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 500 },
@@ -46,6 +46,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
           ] }],
         links: [{ block: 1, dialogueOrdinal: 1, sourceKeys: ['ledger'], clueKeys: ['clue'], action: 'keep', reason: '保留原句' }] },
       adaptationBindings: [{ index: 0, shotId: shot.id, dialogueId: lineId }],
+      originalPictureAssets: [{ shotId: shot.id, layerId: originalProp.id, assetId: propAsset, sha256: 'a'.repeat(64) }],
     }] });
   const causal = { sourceVersion: 'V1', sequenceId, affectedOccurrenceIds: [duplicateOccurrenceId], operation: 'delete-scene' as const,
     bindings: [
@@ -340,6 +341,26 @@ it('previews exact source revision, lists original-shot prop review only, and se
       { status: 'located', locator: { occurrenceId: duplicateOccurrenceId, shotTimeMs: 200 }, disposition: 'intentional-early' },
     ], options: [{kind:'migrate', required:[{ occurrenceId:duplicateOccurrenceId }]},{kind:'shorten'},{kind:'retain'}], unresolved: [],
   });
+  // A registered locator is not actual disk/visual evidence. Main supplies
+  // only exact trusted file hashes; a missing or damaged file invalidates
+  // the affected picture without hiding the other cue.
+  const actualMissing = readMuseAdaptation(project, causalQuery, new Map())!.causalReview!;
+  expect(actualMissing.rows).toMatchObject([{status:'located'}, {status:'unknown'}]);
+  expect(readMuseAdaptation(project, causalQuery, new Map([[propAsset, 'a'.repeat(64)]]))!.causalReview!.rows[1])
+    .toMatchObject({status:'located', pictureAsset:{assetId:propAsset, mediaEvidence:'actual-file-digest'}});
+  const legacy = ProjectSchema.parse({ ...project, genesisScriptSources: project.genesisScriptSources!.map(row =>
+    ({ ...row, originalPictureAssets: undefined })) });
+  expect(readMuseAdaptation(legacy, causalQuery)!.causalReview!.rows).toMatchObject([{status:'located'}, {status:'unknown'}]);
+  const changedSource = ProjectSchema.parse({ ...propProject, shots: propProject.shots.map(row =>
+    ({ ...row, layers: row.layers.map(layer => layer.id === prop.id
+      ? { ...layer, source: {kind:'asset', assetId:replacementAsset} } : layer) })) });
+  const exactPropQuery = {kind:'script-source' as const, sourceId, causalReview:propRequest.causalReview};
+  expect(readMuseAdaptation(changedSource, exactPropQuery)!.causalReview!.rows).toMatchObject([{status:'located'}, {status:'unknown'}]);
+  expect(readMuseAdaptation(adoptedProp, exactPropQuery)!.causalReview!.rows).toMatchObject([{status:'located'}, {status:'unknown'}]);
+  expect(readMuseAdaptation(propProject, exactPropQuery)!.causalReview!.rows).toMatchObject([{status:'located'}, {status:'located'}]);
+  const digestChanged = ProjectSchema.parse({ ...propProject, assets: propProject.assets.map(asset =>
+    asset.id === propAsset ? { ...asset, sha256:'d'.repeat(64) } : asset) });
+  expect(readMuseAdaptation(digestChanged, exactPropQuery)!.causalReview!.rows).toMatchObject([{status:'located'}, {status:'unknown'}]);
   expect(readMuseAdaptation(project, { ...causalQuery, causalReview: { ...causal, bindings: [
     { ...causal.bindings[1]!, occurrenceId },
   ] } })?.causalReview).toMatchObject({ rows:[{ status:'unknown' }], unresolved:[{cueIndex:0},{cueIndex:1}] });

@@ -1,4 +1,5 @@
 import type { LocalDialogueRecognition } from '../services/LocalDialogueRecognition';
+import { previewMuseCausalReview } from '../../domain/scene/museAdaptation';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { weightRehearsalBatchMeasurement } from '../../shared/rehearsal-batch-measurement';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
@@ -2569,6 +2570,37 @@ export async function startDesktopAutomation(options: {
         if (action.kind === 'preview' || action.kind === 'save')
           authorizeProject(readyWindow, action.session, action.expectedRevision, root => perform(root));
         else void perform().then(result => { if (!socket.destroyed) reply(result); });
+        return;
+      }
+      if (command.name === 'query' && command.target.kind === 'script-source' &&
+          command.target.causalReview && command.snapshot?.revision !== undefined && options.readLiveProjectSnapshot) {
+        if (!readyWindow) { reply(failure('UNAVAILABLE', '正式工程窗口不可用。')); return; }
+        const target = command.target, request = target.causalReview!, snapshot = command.snapshot;
+        readObservationScope(readyWindow, snapshot, snapshot.revision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          const live = () => {
+            const value = options.readLiveProjectSnapshot?.(scope.root);
+            return value?.openInstanceId === snapshot.instanceId && value.project.id === snapshot.projectId &&
+              value.revision === snapshot.revision ? value.project : undefined;
+          };
+          dispatch(readyWindow, command, undefined, async result => {
+            if (!result.ok) return result;
+            const project = live(), source = project?.genesisScriptSources?.find(row => row.id === target.sourceId);
+            if (!project || !source || result.data.revision !== snapshot.revision)
+              return failure('REVISION_CONFLICT', '原著核对期间工程已变化。');
+            const initial = previewMuseCausalReview(project, source, request);
+            const ids = new Set(initial.rows.flatMap(row => 'pictureAsset' in row && row.pictureAsset ? [row.pictureAsset.assetId] : []));
+            const pin = await pinProjectMedia(scope.root, project, ids);
+            const hashes = new Map(pin.rows.flatMap(row => row.health === 'ready' && row.sha256 ? [[row.assetId, row.sha256] as const] : []));
+            const after = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+              readObservationScope(readyWindow, snapshot, snapshot.revision, resolve));
+            if (!after.ok) return after;
+            if (after.root !== scope.root || !isDeepStrictEqual(live(), project) || socket.destroyed)
+              return failure('STALE_SESSION', '原著核对期间工程已切换。');
+            return { ...result, data: { ...result.data,
+              causalReview: previewMuseCausalReview(project, source, request, false, hashes) } };
+          });
+        });
         return;
       }
       if (command.name === 'script.prop-revision' && command.action.kind !== 'plan') {

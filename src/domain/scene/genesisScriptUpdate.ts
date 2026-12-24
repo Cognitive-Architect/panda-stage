@@ -282,9 +282,19 @@ export function captureGenesisScriptSource(plan: ScriptPerformancePlan, sourceId
       ? { episode: choices.episode, shots: choices.shots } : undefined,
     ...(preferences && { preferences: { baseStyle: preferences.baseStyle, episode: preferences.episode, shots: preferences.shots } }),
   } : direction;
+  const originalPictureAssets = captured.flatMap(entry => {
+    const shot = shotAt(project, entry.shotId);
+    return (shot?.layers ?? []).flatMap(layer => {
+      if (layer.source.kind !== 'asset') return [];
+      const assetId = layer.source.assetId;
+      const asset = project.assets.find(row => row.id === assetId);
+      return asset?.kind === 'image' && asset.sha256
+        ? [{ shotId: entry.shotId, layerId: layer.id, assetId, sha256: asset.sha256 }] : [];
+    });
+  });
   const source: GenesisScriptSource = { id: sourceId, name: captured[0]!.scriptName, speechPace: plan.speechPace,
     ...(plan.directorBaselineApplied ? { directionBaseline: true as const } : persistentDirection ? { direction: persistentDirection } : {}),
-    ...(plan.adaptationPreview ? { adaptation: plan.adaptationPreview.adaptation,
+    ...(plan.adaptationPreview ? { adaptation: plan.adaptationPreview.adaptation, originalPictureAssets,
       adaptationBindings: plan.adaptationPreview.bindings.filter(binding => captured.some(shot =>
         shot.shotId === binding.shotId && (!binding.dialogueId || shot.dialogues.some(line => line.dialogueId === binding.dialogueId)))) } : {}),
     shots: captured };
