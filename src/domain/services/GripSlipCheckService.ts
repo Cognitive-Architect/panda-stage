@@ -86,7 +86,8 @@ function sampleGripPoint(project: Project, shot: Shot, point: AnimatedContactPoi
   if (!match) return { reason: '标记握点缺失、部件不可见或当前部件无法可靠核对。' } as const;
   const position = match.point(point.x, point.y);
   if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) return { reason: '握点坐标无法可靠核对。' } as const;
-  return { position } as const;
+  const asset = project.assets.find(row => row.id === match.assetId);
+  return { position, assetIdentity: { id: match.assetId, sha256: asset?.sha256 ?? null } } as const;
 }
 function groupFrameIntervals(frames: readonly number[]): FrameInterval[] {
   const ranges: FrameInterval[] = [];
@@ -152,6 +153,7 @@ export function inspectGripSlipVersions(
 
   const occludedSet = new Set(input.occludedFrames ?? []);
   const samples: GripFrameSample[] = [];
+  const assetIdentities: unknown[] = [];
   const slipFrames: GripFrameSample[] = [];
   const verifiableFrameNumbers: number[] = [];
   const unverifiableEntries: { frame: number; reason: string }[] = [];
@@ -196,6 +198,7 @@ export function inspectGripSlipVersions(
       addedSlipPx,
     };
     samples.push(sample);
+    assetIdentities.push([bh.assetIdentity, bp.assetIdentity, ch.assetIdentity, cp.assetIdentity]);
     verifiableFrameNumbers.push(frame);
     if (addedSlipPx > slipThresholdPx) {
       slipFrames.push(sample);
@@ -215,7 +218,7 @@ export function inspectGripSlipVersions(
     fps: project.fps, shotId: input.shotId, handPoint: input.handPoint, propPoint: input.propPoint,
     baselineTakeId: baseline.id, candidateTakeId: candidate.id,
     gripStartFrame: input.gripStartFrame, releaseFrame: input.releaseFrame, slipThresholdPx,
-    samples, unverifiableRanges,
+    samples, assetIdentities, unverifiableRanges,
   }))));
   const status = slipFrames.length > 0
     ? 'slip-detected'

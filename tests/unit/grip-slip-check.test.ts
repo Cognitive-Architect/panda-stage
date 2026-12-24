@@ -4,6 +4,8 @@ import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { RehearsalPerformanceReviewSchema } from '../../src/shared/rehearsal-observation-audit';
 import { describe, expect, it, vi } from 'vitest';
 import { ProjectSchema, type Project } from '../../src/domain';
+import { planOccurrenceKeyRework } from '../../src/domain/services/ShotTakeComposeService';
+import { editorialClock, editorialView } from '../../src/domain/selectors/editorialClock';
 import { inspectGripSlip } from '../../src/domain/services/GripSlipCheckService';
 import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
@@ -340,4 +342,57 @@ it('adapts actual frozen rehearsal lanes to the same native occlusion and grip c
     { ...lane, project: moving, shot: moving.shots[0]! }, 0, 10, reference, 'static');
   expect(animatedReport.eye?.status).toBe('unverified');
   expect(JSON.stringify(project)).toBe(before);
+});
+
+it('repairs the eight-pixel held-prop peak on only the selected occurrence and refuses stale grip evidence', () => {
+  const f = buildHeldBagFixture();
+  const fork = editShotTake(f.project, f.shotId, { kind: 'fork', name: '滑开版' });
+  const baselineTakeId = listShotTakes(fork, f.shotId)!.find(t => !t.active)!.id;
+  const candidateTakeId = listShotTakes(fork, f.shotId)!.find(t => t.active)!.id;
+  const slipped = preserveShotTakes(fork, ProjectSchema.parse({ ...fork, shots: fork.shots.map(shot => shot.id !== f.shotId ? shot : {
+    ...shot, layers: shot.layers.map(layer => layer.id !== f.bagLayerId ? layer : {
+      ...layer, shotMotion: { tracks: layer.shotMotion!.tracks.map(track => ({
+        ...track, keys: track.keys.map(key => key.timeMs === frameTimeMs(5, 24) ? { ...key, value: 108 } : key),
+      })) },
+    }),
+  }) }));
+  const sequenceId = randomUUID(), first = randomUUID(), last = randomUUID();
+  const scoped = ProjectSchema.parse({ ...slipped, activeEditorialSequenceId: sequenceId, editorialSequences: [{
+    id: sequenceId, name: '双出场', occurrences: [
+      { id: first, shotId: f.shotId, sourceInMs: 0, sourceOutMs: 1000, takeId: baselineTakeId },
+      { id: last, shotId: f.shotId, sourceInMs: 0, sourceOutMs: 1000, takeId: candidateTakeId },
+    ],
+  }] });
+  const grip = { baselineTakeId, candidateTakeId, handPoint: f.handPoint, propPoint: f.propPoint, gripStartFrame: 0, releaseFrame: 10 };
+  const report = inspectGripSlip(scoped, { ...grip, shotId: f.shotId });
+  expect(report.worstSlipFrame).toMatchObject({ frame: 5, addedSlipPx: 8 });
+  const request = { projectId: scoped.id, sequenceId, occurrenceId: last, shotId: f.shotId, layerId: f.bagLayerId,
+    property: 'transform.offsetX' as const, keyTimeMs: frameTimeMs(5, 24), startMs: frameTimeMs(4, 24),
+    endMs: frameTimeMs(6, 24) + 1, value: 100,
+    gripProof: { ...grip, manualVisibleMark: true as const, checkDigest: report.checkDigest } };
+  const result = planOccurrenceKeyRework(scoped, scoped, request);
+  expect(result.status).toBe('ready');
+  if (result.status !== 'ready') throw Error(result.reason);
+  const candidate = result.candidateProject;
+  expect(candidate.shots).toEqual(scoped.shots);
+  expect(candidate.editorialSequences![0]!.occurrences[0]).toEqual(scoped.editorialSequences![0]!.occurrences[0]);
+  expect(inspectGripSlip(candidate, { ...grip, shotId: f.shotId, candidateTakeId: result.takeId }).status).toBe('clear');
+  const before = editorialClock(editorialView(scoped, sequenceId)).spans[1]!.shot;
+  const after = editorialClock(editorialView(candidate, sequenceId)).spans[1]!.shot;
+  expect(after.layers.filter(row => row.id !== f.bagLayerId)).toEqual(before.layers.filter(row => row.id !== f.bagLayerId));
+  expect(after.layers.find(row => row.id === f.bagLayerId)!.shotMotion!.tracks[0]!.keys.filter(row => row.timeMs >= frameTimeMs(10, 24)))
+    .toEqual(before.layers.find(row => row.id === f.bagLayerId)!.shotMotion!.tracks[0]!.keys.filter(row => row.timeMs >= frameTimeMs(10, 24)));
+  expect(planOccurrenceKeyRework(scoped, scoped, { ...request, value: 99 }).status).toBe('conflict');
+  expect(planOccurrenceKeyRework(scoped, scoped, { ...request, gripProof: { ...request.gripProof, checkDigest: '0'.repeat(64) } }).status).toBe('conflict');
+  const replaced = ProjectSchema.parse({ ...scoped, assets: scoped.assets.map(asset => asset.kind === 'image' &&
+    asset.usage === 'prop' && asset.name === '麻袋' ? { ...asset, sha256: 'c'.repeat(64) } : asset) });
+  expect(inspectGripSlip(replaced, { ...grip, shotId: f.shotId }).checkDigest).not.toBe(report.checkDigest);
+  expect(planOccurrenceKeyRework(replaced, replaced, request).status).toBe('conflict');
+  const masked = preserveShotTakes(scoped, ProjectSchema.parse({ ...scoped, shots: scoped.shots.map(shot => shot.id !== f.shotId ? shot : {
+    ...shot, layers: shot.layers.map(layer => layer.id === f.handLayerId ? { ...layer, maskTargets: [] } : layer),
+  }) }));
+  const maskedReport = inspectGripSlip(masked, { ...grip, shotId: f.shotId });
+  expect(planOccurrenceKeyRework(masked, masked, { ...request,
+    gripProof: { ...request.gripProof, checkDigest: maskedReport.checkDigest } }).status).toBe('conflict');
+  expect(planOccurrenceKeyRework(scoped, scoped, { ...request, protectedRanges: [{ startMs: 200, endMs: 210 }] }).status).toBe('conflict');
 });

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import type { RehearsalDraftSchema } from '../../../shared/desktop-automation-rehearsal-api';
 import type { DesktopAutomationRendererRequest } from '../../../shared/desktop-automation-api';
+import { inspectGripSlip } from '../../../domain/services/GripSlipCheckService';
+import { frameTimeMs } from '../../../domain/timeline/frame-grid';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 
@@ -27,6 +29,14 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
       return [{ id: layer.id + ':' + key.timeMs, layer, key, startMs: before.timeMs, endMs: after.timeMs + 1 }];
     }) ?? [];
   }) : [];
+  const [gripMode, setGripMode] = useState(false);
+  const [grip, setGrip] = useState({ baseline: '', hand: '', handX: '', handY: '', propX: '', propY: '', start: '', release: '' });
+  const [gripProof, setGripProof] = useState<Input['gripProof']>();
+  const updateGrip = (key: keyof typeof grip, value: string) => {
+    setGrip(previous => ({ ...previous, [key]: value })); setGripProof(undefined);
+  };
+  const set = snapshot.project.shotTakes?.find(row => row.shotId === span?.shot.id);
+  const pinnedTake = span?.occurrence?.takeId ?? set?.activeId;
   const [selected, setSelected] = useState('');
   const [value, setValue] = useState('');
   const [chosenRevision, setChosenRevision] = useState<number>();
@@ -124,18 +134,48 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
     {!scope ? <>
       <label>横移关键帧<select value={chosen ? selected : ''} disabled={pending} onChange={event => {
         const option = options.find(row => row.id === event.target.value);
-        setSelected(event.target.value); setValue(option ? String(option.key.value) : '');
+        setGripProof(undefined); setSelected(event.target.value); setValue(option ? String(option.key.value) : '');
         setChosenRevision(snapshot.revision); setProtectionChoice('');
       }}><option value="">选择对象和关键帧</option>
         {options.map(option => <option key={option.id} value={option.id}>{option.layer.name} · {option.key.timeMs}ms</option>)}
       </select></label>
-      {chosen && <><label>横移新值<input type="number" value={value} disabled={pending} onChange={event => setValue(event.target.value)} /></label>
+      {chosen && <><label><input type="checkbox" checked={gripMode} disabled={pending} onChange={event => {
+        setGripMode(event.target.checked); setGripProof(undefined); setValue(String(chosen.key.value));
+      }} />持握滑动返工（可见整图手工点，不代表手指接触证明）</label>
+        {gripMode && <fieldset disabled={pending}>
+          <label>基准演法<select value={grip.baseline} onChange={event => updateGrip('baseline', event.target.value)}>
+            <option value="">请选择</option>{set?.takes.filter(row => row.id !== pinnedTake).map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+          </select></label>
+          <label>持握手图层<select value={grip.hand} onChange={event => updateGrip('hand', event.target.value)}>
+            <option value="">请选择</option>{span.shot.layers.filter(row => row.id !== chosen.layer.id && row.source.kind === 'asset').map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+          </select></label>
+          {([['handX', '手点 X（0–1）'], ['handY', '手点 Y（0–1）'], ['propX', '道具点 X（0–1）'], ['propY', '道具点 Y（0–1）'], ['start', '握住源帧'], ['release', '松手源帧（不含）']] as const).map(([key, label]) =>
+            <label key={key}>{label}<input type="number" value={grip[key]} onChange={event => updateGrip(key, event.target.value)} /></label>)}
+          <button type="button" onClick={() => void run(async () => {
+            if (!pinnedTake || !grip.baseline || !grip.hand || Object.values(grip).some(value => !value.trim()))
+              throw Error('需要不同基准演法和明确的可见手、道具握点及松手区间。');
+            const args = { baselineTakeId: grip.baseline, candidateTakeId: pinnedTake,
+              handPoint: { layerId: grip.hand, partId: grip.hand + ':whole-image', x: Number(grip.handX), y: Number(grip.handY) },
+              propPoint: { layerId: chosen.layer.id, partId: chosen.layer.id + ':whole-image', x: Number(grip.propX), y: Number(grip.propY) },
+              gripStartFrame: Number(grip.start), releaseFrame: Number(grip.release) };
+            const report = inspectGripSlip(snapshot.project, { ...args, shotId: span.shot.id });
+            const peak = report.worstSlipFrame;
+            if (!peak || report.unverifiableRanges.length || peak.timeMs !== chosen.key.timeMs ||
+              chosen.startMs < frameTimeMs(args.gripStartFrame, snapshot.project.fps) ||
+              chosen.endMs > frameTimeMs(args.releaseFrame, snapshot.project.fps))
+              throw Error('需要最差帧对应原键、完整可核对的持握区间，且相邻插值不得越过松手。');
+            setValue(String(chosen.key.value + peak.baseline.offset.dx - peak.candidate.offset.dx));
+            setGripProof({ ...args, manualVisibleMark: true, checkDigest: report.checkDigest });
+            setMessage('最差帧 F' + peak.frame + ' · 偏差 ' + peak.addedSlipPx.toFixed(2) + 'px；仅几何手工点。');
+          })}>确认可见手工点并检查最差帧</button>
+        </fieldset>}
+        <label>横移新值<input type="number" value={value} disabled={pending || gripMode} onChange={event => setValue(event.target.value)} /></label>
         <span>仅授权此出场 · {chosen.startMs}–{chosen.endMs - 1}ms（含相邻插值）</span>
         <label>额外保护<select value={protectionChoice} disabled={pending} onChange={event => setProtectionChoice(event.target.value)}>
           <option value="">确认保护范围</option><option value="none">无额外保护区间</option><option value="range">指定保护区间</option>
         </select></label>{protectionChoice === 'range' && <><label>保护起点（源毫秒）<input type="number" value={protectStart} onChange={event => setProtectStart(event.target.value)} /></label>
           <label>保护终点（源毫秒，不含）<input type="number" value={protectEnd} onChange={event => setProtectEnd(event.target.value)} /></label></>}</>}
-      <button type="button" disabled={pending || !chosen || !validProtection || !value.trim() || !Number.isFinite(Number(value))} onClick={() => void run(async () => {
+      <button type="button" disabled={pending || !chosen || !validProtection || gripMode && !gripProof || !value.trim() || !Number.isFinite(Number(value))} onClick={() => void run(async () => {
         if (!chosen || !validProtection || editorProjectStore.getSnapshot() !== snapshot) throw Error('工程已修改，请重新选择。');
         const queried = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
         if (!queried.ok) throw Error(queried.message);
@@ -146,6 +186,7 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
           kind: 'occurrence-key-start', expectedRevision: snapshot.revision, input: { projectId: snapshot.project.id,
             sequenceId, occurrenceId, shotId: span.shot.id, layerId: chosen.layer.id, property: 'transform.offsetX',
             keyTimeMs: chosen.key.timeMs, startMs: chosen.startMs, endMs: chosen.endMs, value: Number(value),
+            ...(gripMode && gripProof ? { gripProof } : {}),
             protectedRanges: protectionChoice === 'range' ? [{ startMs: Number(protectStart), endMs: Number(protectEnd) }] : [] },
         } });
         if (!reply.ok) throw Error(reply.message);
