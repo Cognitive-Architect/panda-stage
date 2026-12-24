@@ -6,7 +6,7 @@ import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { formalFrameCount, iterateScopedExportFrames, resolveExportScope } from '../../shared/export-types';
 import { MAX_EXPORT_SEGMENT_COUNT, type EditorialSegmentPlan } from '../../shared/export-production-check';
 import type { FrozenExportInput } from './ExportPreparationService';
-import { pictureSettings, visualManifest } from './export-visual-inputs';
+import { pictureSettings, stableFrozenMediaManifest, visualManifest } from './export-visual-inputs';
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -14,7 +14,7 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
  * reuse. The existing full-track / independent-segment guards stay unchanged. */
 export async function planEditorialSegmentQualification(candidate: FrozenExportInput['candidate'],
   renderer: string | undefined, encoder: string | undefined, fontEnvironment?: string,
-  signal?: AbortSignal): Promise<EditorialSegmentPlan | undefined> {
+  signal?: AbortSignal, onClock?: (fromFrame: number, key: string) => void): Promise<EditorialSegmentPlan | undefined> {
   const scope = candidate.scope ?? { kind: 'project' as const };
   if (scope.kind === 'shot') return;
   const project = scope.kind === 'sequence' ? editorialView(candidate.project, scope.sequenceId) : candidate.project;
@@ -31,8 +31,8 @@ export async function planEditorialSegmentQualification(candidate: FrozenExportI
     !('format' in settings) || settings.format !== 'mp4' || settings.width % 2 || settings.height % 2 ||
     candidate.actorDelivery || candidate.composition || candidate.stageSize || candidate.cameraMode !== 'static'
       ? 'unsupported-profile' : undefined);
-  const common = reason ? undefined : digest(['editorial-segment-metadata-v1', visual.common, visual.visualShots,
-    candidate.mediaManifest, candidate.dialogueSilence, candidate.presentationId, candidate.cameraMode, settings,
+  const common = reason ? undefined : digest(['editorial-segment-metadata-v2', visual.common, visual.visualShots,
+    stableFrozenMediaManifest(candidate), candidate.dialogueSilence, candidate.presentationId, candidate.cameraMode, settings,
     renderer, encoder]);
   const take = (index: number) => spans[index]?.occurrence?.takeId ??
     project.shotTakes?.find(set => set.shotId === spans[index]?.shot.id)?.activeId ?? null;
@@ -46,7 +46,10 @@ export async function planEditorialSegmentQualification(candidate: FrozenExportI
       current.eligibility = 'not-eligible';
       current.reason = 'short-segment-unverified';
     }
-    if (common && current.eligibility === 'metadata-candidate') current.dependencyKey = digest([common, current, samples]);
+    if (common && current.eligibility === 'metadata-candidate') {
+      current.dependencyKey = digest([common, current, samples]);
+      onClock?.(current.fromFrame, digest(samples));
+    }
     rows.push(current);
     current = undefined;
     samples = [];

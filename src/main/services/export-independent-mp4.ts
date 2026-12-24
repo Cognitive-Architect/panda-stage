@@ -23,9 +23,10 @@ import {
 } from './export-cache-budget';
 import { isFrozenStill } from './export-still-shot';
 import { frameIndexForTimeMs, resolveExportFrameAuthoringTime } from '../../domain/timeline/frame-grid';
-import { frozenVisualInputs, pictureSettings, shotVisualCommon, visualManifest } from './export-visual-inputs';
+import { frozenVisualInputs, pictureSettings, shotVisualCommon, stableFrozenMediaManifest, visualManifest } from './export-visual-inputs';
 import { prepareRepeatFrame } from './export-repeat-frame';
 import { planEditorialSegmentQualification } from './export-editorial-segment-plan';
+import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
 
 export type SegmentDecoderProof = { decoder: string; averageVideoBitrateKbps?: number };
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
@@ -209,10 +210,10 @@ export async function planMixedMp4Segments(input: FrozenExportInput, frames: Ite
   return plan?.some(chunk => chunk.cacheable !== false) && plan.some(chunk => chunk.cacheable === false) ? plan : undefined;
 }
 
-/** Opt-in saved editorial stills. R5 describes the global frame intervals,
- * but does not prove their pixels. Keep a separate execution key over the
- * entire frozen document and verified actual still bytes. Transition groups
- * are attempt-private; shortened/unknown groups use the ordinary fallback. */
+/** Opt-in saved editorial stills. R5 supplies the exact global frame clock.
+ * For independent plain-image shots, bind the resolved shot and the remaining
+ * frozen catalog instead of unrelated shot contents. Complex/retimed groups
+ * keep their conservative full-document identity; transitions remain private. */
 export async function planEditorialMp4Segments(input: FrozenExportInput,
   frameCount: number, route: string, encoder: string, signal?: AbortSignal,
   fontEnvironment?: string): Promise<Layout[] | undefined> {
@@ -223,7 +224,9 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
       input.media.some(row => row.kind === 'video')) return;
   const settings = pictureSettings(candidate.renderSettings);
   if (!('format' in settings) || settings.format !== 'mp4') return;
-  const plan = await planEditorialSegmentQualification(candidate, route, encoder, fontEnvironment, signal);
+  const clocks = new Map<number, string>();
+  const plan = await planEditorialSegmentQualification(candidate, route, encoder, fontEnvironment, signal,
+    (from, key) => clocks.set(from, key));
   if (plan?.status !== 'planned' || plan.totalFrames !== frameCount || plan.rows.length < 2 ||
       plan.rows.some(row => row.eligibility !== 'metadata-candidate')) return;
   // The entire project (including inactive takes and transition inputs) is a
@@ -240,16 +243,46 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
   }
   if (new Set(images.map(row => row[0])).size !== images.length ||
       candidate.mediaManifest.filter(row => row.kind === 'image').length !== images.length) return;
-  const identity = hash(['editorial-still-segments-v1', route, encoder, candidate.project, scope,
+  const stableMedia = stableFrozenMediaManifest(candidate);
+  const identity = hash(['editorial-still-segments-v2', route, encoder, candidate.project, scope,
     candidate.cameraMode, candidate.presentationId, candidate.dialogueSilence, candidate.audioBus, candidate.mutedRoles,
-    candidate.mediaManifest, images.sort(([a], [b]) => a.localeCompare(b)), settings, fontEnvironment]);
+    stableMedia, images.sort(([a], [b]) => a.localeCompare(b)), settings, fontEnvironment]);
+  // Only remove unrelated Shot bodies when *every* resolved occurrence is a
+  // local plain bitmap scene. No crosscut subtitle/voice, shared bindings,
+  // takes, or other scene dependencies may change a retained cut's pixels.
+  const view = editorialView(candidate.project, scope.sequenceId);
+  const sequence = editorialSequence(view)!;
+  const spans = editorialClock(view).spans;
+  const bitmapIds = new Set(images.map(([id]) => id));
+  const local = !sequence.subtitleCues?.length && !sequence.subtitleViewport &&
+    !candidate.presentationId && !candidate.project.shotTakes?.length &&
+    spans.every(({ shot }) => !shot.dialogues.length && !shot.sharedSceneLink && !shot.effectCues?.length &&
+      !shot.recurringRules?.length && !shot.retainedBeyondDuration && !shot.camera &&
+      shot.timelineEvents.every(event => ['visibility', 'flip', 'move'].includes(event.type)) &&
+      shot.layers.every(layer => layer.source.kind === 'asset' && bitmapIds.has(layer.source.assetId) &&
+        !layer.visualPlaceholder && !layer.shotMotion && !layer.parentLayerId && !layer.parentKeys?.length &&
+        !layer.parentAttachment && !layer.animationTimeLink && !layer.maskTargets?.length &&
+        !layer.visualEffects && !layer.effectStack?.length && !layer.adjustment && !layer.pinWarp &&
+        !layer.particleEmitter && !layer.proceduralMotion && !layer.contactMarks &&
+        !layer.contactPasses?.length && !layer.endEffectorLocks && !layer.controllerTracks?.length));
+  const catalog = { ...candidate.project };
+  Reflect.deleteProperty(catalog, 'shots');
+  Reflect.deleteProperty(catalog, 'updatedAt');
+  const occurrenceShots = new Map(spans.map(span => [span.occurrence?.id, span.shot]));
+  const localIdentity = local ? hash(['editorial-still-local-v1', route, encoder, catalog, scope,
+    candidate.cameraMode, candidate.presentationId, candidate.dialogueSilence, candidate.audioBus, candidate.mutedRoles,
+    stableMedia, images, settings, fontEnvironment]) : undefined;
   let next = 0;
   const layout: Layout[] = [];
   for (const row of plan.rows) {
     const count = row.endFrameExclusive - row.fromFrame;
     if (row.fromFrame !== next || count < 3 || count > settings.fps * 2) return;
     next += count;
-    layout.push({ from: row.fromFrame, count, cacheKey: hash([identity, row]),
+    const clock = clocks.get(row.fromFrame);
+    const shot = occurrenceShots.get(row.occurrenceId);
+    const scoped = localIdentity && clock && shot && !row.outgoingOccurrenceId && row.rate === 1 && !row.reverse
+      ? hash([localIdentity, row.occurrenceId, row.fromFrame, count, clock, shot]) : undefined;
+    layout.push({ from: row.fromFrame, count, cacheKey: scoped ?? hash([identity, row]),
       ...(row.outgoingOccurrenceId && { cacheable: false as const, ineligibleReason: 'unverified-editorial-transition' as const }),
       name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
   }

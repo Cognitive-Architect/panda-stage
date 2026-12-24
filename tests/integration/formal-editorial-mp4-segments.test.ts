@@ -6,15 +6,18 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
+import { mapProjectTime } from '../../src/domain/selectors/projectTime';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { readSegmentSlots } from '../../src/main/services/export-cache-budget';
-import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
-import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
-import { buildProject } from '../unit/domain/testProject';
+import { ExportPreparationService, type TrackedProjectSnapshot } from '../../src/main/services/ExportPreparationService';
+import { NodeExportPreparationFileStore } from '../../src/main/services/ExportPreparationFileStore';
+import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import { buildProject, IDS } from '../unit/domain/testProject';
 
 const run = promisify(execFile);
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
@@ -40,44 +43,70 @@ it('seals saved editorial still groups, reuses only verified cut slots and remix
       layers: base.shots[0]!.layers.filter(layer => layer.source.kind === 'asset'),
       audioClips: [{ id: randomUUID(), name: 'signal', role: 'sfx', assetId: soundId,
         startMs: 0, endMs: 2000, offsetMs: 0, volume: 1 }] };
-    const project = ProjectSchema.parse({ ...base, shots: [shot], assets: [...base.assets,
+    const otherShot = { ...shot, id: randomUUID(), name: 'Second cut',
+      layers: shot.layers.map(layer => ({ ...layer, id: randomUUID() })), audioClips: [] };
+    otherShot.backgroundLayerId = otherShot.layers[0]!.id;
+    const project = ProjectSchema.parse({ ...base, shots: [shot, otherShot], assets: [...base.assets.map(asset => asset.id === IDS.assetBg
+      ? { ...asset, relativePath: 'assets/scene.png', sha256: sha(image), width: 16, height: 16 } : asset),
       { id: soundId, kind: 'audio', name: 'signal', relativePath: 'assets/signal.wav', mimeType: 'audio/wav',
-        sha256: sha(sound), durationMs: 2000 }], activeEditorialSequenceId: sequenceId,
+        sha256: sha(sound), durationMs: 2000, metadata: { status: 'ready', warnings: [] } }], activeEditorialSequenceId: sequenceId,
       editorialSequences: [{ id: sequenceId, name: 'Cut', occurrences: [
         { id: randomUUID(), shotId: shot.id, sourceInMs: 17, sourceOutMs: 1111 },
         { id: randomUUID(), shotId: shot.id, sourceInMs: 31, sourceOutMs: 1511, reverse: true, rate: 1.25,
           transitionIn: { kind: 'dissolve', durationMs: 301 } },
-        { id: randomUUID(), shotId: shot.id, sourceInMs: 17, sourceOutMs: 1111 },
+        { id: randomUUID(), shotId: otherShot.id, sourceInMs: 17, sourceOutMs: 1111 },
       ] }] });
-    const imageIds = [...new Set(shot.layers.flatMap(layer => layer.source.kind === 'asset' ? [layer.source.assetId] : []))];
-    const media: FrozenExportInput['media'] = [...imageIds.map(assetId => ({
-      assetId, kind: 'image' as const, mimeType: 'image/png' as const, bytes: image,
-    })), { assetId: soundId, kind: 'audio', mimeType: 'audio/wav', bytes: sound }];
-    const manifest = media.map(row => ({ assetId: row.assetId, kind: row.kind, mimeType: row.mimeType, sha256: sha(row.bytes!) }));
+    const projectRoot = path.join(root, 'episode.pandastage');
+    const disk = new ProjectFileSystemService();
+    await disk.createProjectTree(projectRoot);
+    await writeFile(path.join(projectRoot, 'assets', 'scene.png'), image);
+    await writeFile(path.join(projectRoot, 'assets', 'signal.wav'), sound);
+    let tracked: TrackedProjectSnapshot | null = null;
+    let revision = 0;
+    const preparation = new ExportPreparationService({
+      fileStore: new NodeExportPreparationFileStore(path.join(root, 'preparations')),
+      getCurrentProjectSnapshot: () => tracked,
+    });
+    let lastHandles: string[] | undefined;
     const captures: number[] = [];
+    let renderingProject = project;
     const renderer: FrameRenderer = {
       loadProbe: async () => { throw Error('formal only'); },
-      loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
+      loadFormal: async request => { renderingProject = request.project; return { jobId: request.jobId, acknowledged: true }; },
       renderFrame: async request => {
         captures.push(request.frameIndex);
         // Controlled formal renderer, deterministic global frame payload.
-        const data = Uint8Array.from({ length: 1024 }, (_, i) => i % 4 === 3 ? 255 : (i + request.frameIndex * 7) % 255);
+        const current = mapProjectTime(renderingProject, request.timeMs).shot!;
+        const offset = Math.round(current.layers[1]!.x);
+        const data = Uint8Array.from({ length: 1024 }, (_, i) => i % 4 === 3 ? 255 : (i + request.frameIndex * 7 + offset) % 255);
         return { ...request, width: 16, height: 16, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 16, height: 16, data })) };
       },
       cancelJob: () => true,
     };
-    const deliver = async (name: string, cache: string) => {
+    const deliver = async (name: string, cache: string, frozenProject = project) => {
       captures.length = 0;
       const outputPath = path.join(root, name + '.mp4');
       const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(cache, 'editorial-test'));
-      const frozen = { media, candidate: {
-        project, projectRoot: root, projectId: project.id, openInstanceId: 1, dirtyAtCapture: false, cameraMode: 'static',
-        scope: { kind: 'sequence', sequenceId }, mediaManifest: manifest,
-        renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 16, height: 16, fps: 24 }, 'mp4'),
-        outputIntent: { targetPath: outputPath, overwriteApproved: false },
-      } } as unknown as FrozenExportInput;
-      const result = await service.startFormalExport(frozen, async () => {}).completion;
-      return { result, outputPath, captures: [...captures] };
+      await disk.writeProjectFileAtomically(projectRoot, JSON.stringify(frozenProject));
+      tracked = { project: frozenProject, revision: ++revision, dirty: false, openInstanceId: 1 };
+      const chosen = await preparation.selectOutput({ projectRoot, projectId: frozenProject.id,
+        projectName: frozenProject.name, openInstanceId: 1 }, outputPath, async () => true);
+      if (chosen.status !== 'selected') throw Error(JSON.stringify(chosen));
+      const prepared = await preparation.prepare({ selectionId: chosen.selectionId, attemptId: randomUUID(),
+        projectRoot, projectId: frozenProject.id, project: frozenProject, revision, dirty: false, openInstanceId: 1,
+        cameraMode: 'static', scope: { kind: 'sequence', sequenceId },
+        output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 16, height: 16, fps: 24 } });
+      if (prepared.status !== 'PREPARATION_READY') throw Error(JSON.stringify(prepared));
+      const snapshotId = prepared.candidate.snapshotId;
+      const handles = prepared.candidate.mediaManifest.flatMap(row => [row.contentHandleId, row.contentRelativePath]);
+      expect(handles.length).toBeGreaterThan(0);
+      if (lastHandles) expect(handles.every(handle => !lastHandles!.includes(handle))).toBe(true);
+      lastHandles = handles;
+      try {
+        const frozen = await preparation.acquireCandidateForExport(snapshotId);
+        const result = await service.startFormalExport(frozen, () => preparation.assertOutputTargetUnchanged(snapshotId)).completion;
+        return { result, outputPath, captures: [...captures] };
+      } finally { await preparation.finalizeCandidateExport(snapshotId); }
     };
     const cached = path.join(root, 'cache'), retry = path.join(root, 'retry');
     const first = await deliver('first', cached);
@@ -109,6 +138,18 @@ it('seals saved editorial still groups, reuses only verified cut slots and remix
     expect(repaired.result.render.encodedSegmentsReused).toBe(2);
     expect(repaired.captures.length).toBeGreaterThan(second.captures.length);
     expect(await decoded(repaired.outputPath)).toBe(expected);
+    const changed = ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id === otherShot.id
+      ? { ...row, layers: row.layers.map((layer, index) => index === 1 ? { ...layer, x: layer.x + 120 } : layer) }
+      : row) });
+    const partial = path.join(root, 'partial');
+    await cp(path.join(cached, 'segments'), path.join(partial, 'segments'), { recursive: true });
+    const edited = await deliver('edited', partial, changed);
+    const cold = await deliver('cold', path.join(root, 'cold'), changed);
+    expect(edited.result.deliveryWarnings ?? []).toEqual([]);
+    expect(edited.result.render.encodedSegmentsReused).toBe(1);
+    expect(edited.captures.length).toBeLessThan(cold.captures.length);
+    expect(await decoded(edited.outputPath)).toBe(await decoded(cold.outputPath));
+    expect(await decoded(edited.outputPath)).not.toBe(expected);
     expect(await readFile(first.outputPath)).toEqual(initialBytes);
   } finally {
     vi.unstubAllEnvs();
