@@ -921,5 +921,60 @@ it('previews exact source revision, lists original-shot prop review only, and se
     expect(targetValue(1)).toBe(causal.bindings[0]!.targetId);
     expect(targetValue(2)).toBe('');
     expect(field('线索依据 2').querySelector<HTMLInputElement>('input:not([type=checkbox])')!.value).toBe(causal.bindings[1]!.reason);
+
+    // N04: the selected prop and edition are author drafts, not the old
+    // execution plan. An unrelated native edit keeps the form but needs a
+    // fresh causal comparison before even planning a new mutation.
+    await renderProject(propProject, 'gui-prop-draft-recheck.pandastage');
+    await causalForm(propRequest.causalReview);
+    select('原道具出镜','1'); select('替换道具素材',replacementAsset);
+    const propDraftSection = () => [...host.querySelectorAll('summary')]
+      .find(row => row.textContent === '原著修订与道具候选')?.parentElement;
+    select('原段落','ledger',propDraftSection()!); edit('新版本','V2',propDraftSection()!); edit('新版本原文','她翻出收据。',propDraftSection()!);
+    act(() => [...propDraftSection()!.querySelectorAll('button')].find(row => row.textContent === '比较原著版本影响')!.click());
+    await act(async () => button('比较道具修订').click());
+    expect(button('核验并采纳道具修订')).toBeDefined();
+    const oldPlanCalls = guiBridge.mock.calls.filter(([command]) => command.name === 'script.prop-revision' && command.action.kind === 'plan').length;
+    const propValue = (label: string) => [...(propDraftSection()?.querySelectorAll('label') ?? [])]
+      .find(row => row.textContent?.startsWith(label))?.querySelector<HTMLInputElement|HTMLSelectElement|HTMLTextAreaElement>('select,input,textarea')?.value;
+    editorProjectStore.editProject(current => ({ ...current, name: '道具草稿无关手修' }), '无关手修');
+    const afterDraftEdit = editorProjectStore.getSnapshot()!;
+    await act(refresh);
+    expect(propValue('原道具出镜')).toBe('1');
+    expect(propValue('替换道具素材')).toBe(replacementAsset);
+    expect(propValue('新版本')).toBe('V2');
+    expect(propValue('新版本原文')).toBe('她翻出收据。');
+    expect(button('核验并采纳道具修订')).toBeUndefined();
+    expect(button('比较道具修订').disabled).toBe(true);
+    expect(guiBridge.mock.calls.filter(([command]) => command.name === 'script.prop-revision' && command.action.kind === 'plan')).toHaveLength(oldPlanCalls);
+    await act(async () => button('比较迁移、缩短、保留').click());
+    expect(propValue('原道具出镜')).toBe('1');
+    expect(propValue('替换道具素材')).toBe(replacementAsset);
+    expect(propValue('新版本原文')).toBe('她翻出收据。');
+    expect(button('比较道具修订').disabled).toBe(false);
+    await act(async () => button('比较道具修订').click());
+    expect(guiBridge.mock.calls.filter(([command]) => command.name === 'script.prop-revision' && command.action.kind === 'plan')).toHaveLength(oldPlanCalls + 1);
+    expect(button('核验并采纳道具修订')).toBeDefined();
+    expect(editorProjectStore.getSnapshot()).toBe(afterDraftEdit);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+    // A changed selected replacement is cleared independently of the
+    // still-valid original prop and edition. No old plan remains actionable.
+    editorProjectStore.editProject(current => ({ ...current, assets:current.assets.map(asset =>
+      asset.id === replacementAsset ? {...asset,sha256:'f'.repeat(64)} : asset) }), '替换素材字节登记变化');
+    await act(refresh);
+    expect(propValue('原道具出镜')).toBe('1');
+    expect(propValue('替换道具素材')).toBe('');
+    expect(propValue('新版本')).toBe('V2');
+    expect(button('核验并采纳道具修订')).toBeUndefined();
+    // Changing the actual original selected layer invalidates its identity,
+    // not the unrelated causal draft's selected picture or its reason.
+    editorProjectStore.editProject(current => ({ ...current, shots:current.shots.map(row => ({ ...row,
+      layers:row.layers.map(layer => layer.id === prop.id ? {...layer,name:'原道具对象变化'} : layer),
+    })) }), '原道具手修');
+    await act(refresh);
+    expect(propValue('原道具出镜')).not.toBe('1');
+    expect(button('核验并采纳道具修订')).toBeUndefined();
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
   } finally { await act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
 });

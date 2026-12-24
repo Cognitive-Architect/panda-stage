@@ -20,6 +20,9 @@ const ROLE = { motivation: '动机', prop: '道具', knowledge: '角色获知', 
 type Channel = keyof typeof CHANNEL;
 type Role = keyof typeof ROLE;
 type Binding = MuseCausalReview['bindings'][number];
+type PropSelection = { key: string; row: ReturnType<typeof previewMuseCausalReview>['rows'][number] };
+const propIdentity = (row: Binding) => stableReceiptJson([row.clueKey, row.cueIndex, row.occurrenceId, row.shotId,
+  row.takeId, row.targetId, row.role, row.reason, row.mustKeep]);
 type Draft = { cue: string; occurrenceId: string; targetId: string; role: '' | Role; mustKeep: boolean; reason: string };
 const blank = (): Draft => ({ cue: '', occurrenceId: '', targetId: '', role: '', mustKeep: true, reason: '' });
 
@@ -71,6 +74,33 @@ function recheckDraft(before: EditorProjectSnapshot, beforeSource: GenesisScript
   return row;
 }
 
+/** Compare the chosen binding and actual native prop, not an entire
+ * project/shot or the previous derived report. */
+function propContext(snapshot: EditorProjectSnapshot, source: GenesisScriptSource, sequenceId: string, row: Binding) {
+  const adaptation = source.adaptation;
+  const clueIndex = adaptation?.clues.findIndex(clue => clue.key === row.clueKey) ?? -1;
+  const clue = adaptation?.clues[clueIndex];
+  if (!clue || !adaptation) return;
+  const context = draftContext(snapshot, source, sequenceId, { ...blank(), cue: clueIndex + ':' + row.cueIndex,
+    occurrenceId: row.occurrenceId, targetId: row.targetId });
+  const layer = snapshot.project.shots.find(shot => shot.id === row.shotId)?.layers.find(item => item.id === row.targetId);
+  const assetId = layer?.source.kind === 'asset' ? layer.source.assetId : undefined;
+  const asset = snapshot.project.assets.find(item => item.id === assetId);
+  if (!context.cue || !context.occurrence || context.occurrence.occurrence?.shotId !== row.shotId ||
+      context.occurrence.takeId !== row.takeId || !context.target || asset?.kind !== 'image' || asset.usage !== 'prop') return;
+  const claims = adaptation.claims.filter(item => clue.claimKeys.includes(item.key));
+  const sourceKeys = new Set(claims.flatMap(item => item.sourceKeys));
+  return { context, layer, asset, claimKeys: clue.claimKeys, claims,
+    excerpts: adaptation.excerpts.filter(item => sourceKeys.has(item.key)),
+    links: source.adaptationBindings?.filter(item => item.shotId === row.shotId && adaptation.links[item.index]?.clueKeys?.includes(row.clueKey))
+      .map(item => ({ binding: item, link: adaptation.links[item.index] })),
+    original: source.originalPictureAssets?.filter(item => item.shotId === row.shotId && item.layerId === row.targetId),
+    binding: source.causalBindings?.filter(item => item.request.sequenceId === sequenceId &&
+      propIdentity(item.request.binding) === propIdentity(row)),
+    history: source.propRevisions?.filter(item => item.request.review.occurrenceId === row.occurrenceId &&
+      item.request.review.targetId === row.targetId) };
+}
+
 function Review({ snapshot, source, disabled }: {
   snapshot: EditorProjectSnapshot; source: GenesisScriptSource; disabled: boolean;
 }) {
@@ -111,7 +141,7 @@ function Review({ snapshot, source, disabled }: {
   const [migrationTarget,setMigrationTarget]=useState('');
   const [migrationAt,setMigrationAt]=useState('');
   const [revision, setRevision] = useState<MusePropRevisionReview['compare']>();
-  const [propKey, setPropKey] = useState('');
+  const [propSelection, setPropSelection] = useState<PropSelection>();
   const [replacement, setReplacement] = useState('');
   const [propPreview, setPropPreview] = useState<ReturnType<typeof previewMusePropRevision>>();
   const [cut, setCut] = useState<ReturnType<typeof planMuseCausalShorten>['receipt']>();
@@ -146,9 +176,11 @@ function Review({ snapshot, source, disabled }: {
       ({ id: row.id, label: label(`${row.text} · ${row.startMs}–${row.endMs}ms`, index) }));
     return span.shot.audioClips.map((row, index) => ({ id: row.id, label: label(`${row.name} · ${row.startMs}–${row.endMs}ms`, index) }));
   };
-  const invalidate = () => {
-    setPreview(undefined); setCut(undefined); setPropPreview(undefined); setPropPlan(undefined); setBindingPlan(undefined); setBindingWithdrawal(undefined); setWithdrawal(undefined); setPropKey(''); setReplacement(''); setRevision(undefined); setError('');
+  const invalidatePlans = () => {
+    setPreview(undefined); setCut(undefined); setPropPreview(undefined); setPropPlan(undefined); setBindingPlan(undefined); setBindingWithdrawal(undefined); setWithdrawal(undefined); setError('');
   };
+  const clearPropDraft = () => { setPropSelection(undefined); setReplacement(''); setRevision(undefined); };
+  const invalidate = () => { invalidatePlans(); clearPropDraft(); };
   const [context, setContext] = useState({ snapshot, source });
   if (!sameMuseSnapshot(context.snapshot, snapshot) || context.source !== source) {
     // Recheck only chosen native targets; unrelated edits preserve selections
@@ -176,7 +208,23 @@ function Review({ snapshot, source, disabled }: {
         if (!nextTarget || stableReceiptJson(oldTarget) !== stableReceiptJson(nextTarget)) setMigrationTarget('');
       }
     }
-    invalidate();
+    if (propSelection) {
+      const row = propSelection.row;
+      const previousProp = propContext(context.snapshot, context.source, sequenceId, row);
+      const nextProp = propContext(snapshot, source, sequenceId, row);
+      if (!nextProp || !previousProp || stableReceiptJson(previousProp) !== stableReceiptJson(nextProp)) clearPropDraft();
+      else {
+        const previousAsset = context.snapshot.project.assets.find(item => item.id === replacement);
+        const nextAsset = project.assets.find(item => item.id === replacement);
+        if (replacement && (!nextAsset || stableReceiptJson(previousAsset) !== stableReceiptJson(nextAsset))) setReplacement('');
+        // A changed referenced source excerpt invalidates the compared
+        // version. The still-local transcription can be compared again.
+        const referenced = revision && [...revision.removedKeys, ...revision.replacements.map(item => item.key)];
+        if (referenced?.some(key => stableReceiptJson(context.source.adaptation?.excerpts.find(item => item.key === key)) !==
+          stableReceiptJson(adaptation.excerpts.find(item => item.key === key)))) setRevision(undefined);
+      }
+    }
+    invalidatePlans();
   }
   const updateDraft = (index: number, patch: Partial<Draft>) => {
     invalidate();
@@ -206,7 +254,8 @@ function Review({ snapshot, source, disabled }: {
     if (!parsed.success) throw Error('请选择受影响出镜并检查重复或无效的线索。');
     return parsed.data;
   };
-  const propOptions = preview?.report.rows.flatMap((row, index) => {
+  const propOptions = (preview ? preview.report.rows.map((row, index) => ({ row, key: String(index) }))
+    : propSelection ? [propSelection] : []).flatMap(({ row, key }) => {
     // A later adopted edition no longer matches the original image bytes in
     // the ordinary causal report. Keep an explicitly selected target available
     // for the prop-specific retained-version reconstruction; its strict domain
@@ -215,9 +264,9 @@ function Review({ snapshot, source, disabled }: {
     const shot = project.shots.find(item => item.id === row.shotId);
     const layer = shot?.layers.find(item => item.id === row.targetId);
     if (layer?.source.kind !== 'asset') return [];
-    return [{ key: String(index), row, layer, assetId: layer.source.assetId }];
-  }) ?? [];
-  const selectedProp = propOptions.find(row => row.key === propKey);
+    return [{ key, row, layer, assetId: layer.source.assetId }];
+  });
+  const selectedProp = propSelection && propOptions.find(item => propIdentity(item.row) === propIdentity(propSelection.row));
   const propAsset = selectedProp && project.assets.find(row => row.id === selectedProp.assetId);
   const priorVersion = selectedProp && (source.propRevisions ?? []).filter(receipt =>
     receipt.request.review.occurrenceId === selectedProp.row.occurrenceId && receipt.request.review.targetId === selectedProp.row.targetId)
@@ -269,9 +318,14 @@ function Review({ snapshot, source, disabled }: {
         <Button variant="secondary" disabled={drafts.length >= 64} onClick={() => { invalidate(); setDrafts([...drafts, blank()]); }}>添加线索依据</Button>
         <Button variant="secondary" disabled={!affected.length} onClick={() => void run(async () => {
           const request = assemble();
-          invalidate();
+          invalidatePlans();
           const report = await queryCausalEvidence(snapshot, source, request, isCurrent);
           actual();
+          if (propSelection) {
+            const index = report.rows.findIndex(row => propIdentity(row) === propIdentity(propSelection.row));
+            if (index < 0) clearPropDraft();
+            else setPropSelection({ key: String(index), row: report.rows[index]! });
+          }
           setPreview({ request, report });
         })}>比较迁移、缩短、保留</Button>
       </>}
@@ -427,10 +481,15 @@ function Review({ snapshot, source, disabled }: {
             <Button variant="secondary" onClick={() => setCut(undefined)}>取消本次剪辑预览</Button>
           </>}
         </>}
-        <details><summary>原著修订与道具候选</summary>
+        <Button variant="secondary" onClick={invalidate}>取消因果比较</Button>
+      </>}
+      {(preview || propSelection) && <details><summary>原著修订与道具候选</summary>
+          {!preview && <p>道具修订选择已保留，请先重新比较因果依据。</p>}
           {!propOptions.length ? <p>请在因果依据中明确选择受影响出镜的道具，并先比较因果。</p> : <>
-            <label>原道具出镜<select value={propKey} onChange={event => {
-              setPropKey(event.target.value); setReplacement(''); setRevision(undefined); setPropPreview(undefined); setPropPlan(undefined); setError('');
+            <label>原道具出镜<select value={selectedProp?.key ?? ''} onChange={event => {
+              const option = propOptions.find(item => item.key === event.target.value);
+              setPropSelection(option && { key: option.key, row: option.row });
+              setReplacement(''); setRevision(undefined); setPropPreview(undefined); setPropPlan(undefined); setError('');
             }}><option value="">选择已关联道具</option>{propOptions.map(item => <option key={item.key} value={item.key}>
               {occurrenceName(item.row.occurrenceId)} · {item.layer.name}{item.row.status !== 'located' && ' · 原依据待核验'}</option>)}</select></label>
             {selectedProp && <><p>当前道具素材：{propAsset?.name ?? '素材缺失'} · 依据版本 {priorVersion ?? adaptation.version}</p>
@@ -438,10 +497,11 @@ function Review({ snapshot, source, disabled }: {
                 <option value="">选择替换素材</option>{project.assets.filter((row): row is Extract<typeof row, { kind: 'image' }> => row.kind === 'image' && row.usage === 'prop' && row.id !== selectedProp.assetId)
                   .map((row, i) => <option key={row.id} value={row.id}>{i + 1} · {row.name} · {row.width}×{row.height}</option>)}
               </select></label>
-              <MuseSourceRevisionControl multiple key={propKey} snapshot={snapshot} source={source} disabled={disabled} value={revision}
+              <MuseSourceRevisionControl multiple key={propIdentity(selectedProp.row)} snapshot={snapshot} source={source} disabled={disabled} value={revision}
                 onChange={value => { setRevision(value); setPropPreview(undefined); setPropPlan(undefined); setError(''); }} />
-              <Button variant="secondary" disabled={!replacement || !revision} onClick={() => void run(async () => {
-                actual(); setPropPreview(undefined); setPropPlan(undefined);
+              <Button variant="secondary" disabled={!preview || !replacement || !revision} onClick={() => void run(async () => {
+                actual(); if (!preview) throw Error('请重新比较因果依据。');
+                setPropPreview(undefined); setPropPlan(undefined);
                 const parsed = MusePropRevisionReviewSchema.safeParse({ causalReview: preview.request, compare: revision,
                   ...(priorVersion && { baseVersion: priorVersion }), occurrenceId: selectedProp.row.occurrenceId, targetId: selectedProp.row.targetId,
                   sourceAssetId: selectedProp.assetId, replacementAssetId: replacement });
@@ -468,9 +528,7 @@ function Review({ snapshot, source, disabled }: {
               <Button variant="secondary" onClick={() => { setPropPlan(undefined); setPropPreview(undefined); }}>取消道具修订预览</Button>
             </>}
           </>}
-        </details>
-        <Button variant="secondary" onClick={invalidate}>取消因果比较</Button>
-      </>}
+        </details>}
       {busy && <p role="status">正在核对正式工程…</p>}
       {notice && <p role="status">{notice}</p>}
       {pending && <><p role="alert">道具操作结果未确认或原著绑定、剪法结果未确认，请核对原操作，不要重复提交。</p>
