@@ -988,7 +988,10 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
 ]);
 export const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsalOperationSchema);
 export const SequenceMediaIdentitySchema = z.strictObject({ id: z.uuid(), relativePath: z.string().min(1).max(1000), sha256: z.hash('sha256') });
+const SequenceKeyOutputSchema = z.strictObject({ property: z.string().max(80), version: z.hash('sha256'), value: z.number() });
+const SequenceKeyInputReceiptSchema = z.strictObject({ producerStepId: z.uuid(), property: z.string().max(80), version: z.hash('sha256') });
 const MixedSequenceStepSchema = z.strictObject({
+  output: SequenceKeyOutputSchema.optional(), consumed: SequenceKeyInputReceiptSchema.optional(),
   stepIndex: z.int().nonnegative().optional(),
   seal: z.hash('sha256'),
   beforeKeys: z.array(z.json()).max(32), afterKeys: z.array(z.json()).max(32),
@@ -998,7 +1001,9 @@ const MixedSequenceStepSchema = z.strictObject({
 export const RetainedRehearsalSequenceSchema = z.strictObject({
   version: z.literal(1), receiptId: z.uuid(), projectId: z.uuid(), baseline: z.hash('sha256'),
   plan: rehearseSequenceStart(DesktopRehearsalOperationSchema), completed: z.int().nonnegative(), paused: z.literal(true).optional(),
-  stepStates: z.array(z.strictObject({ id: z.uuid(), status: z.enum(['pending', 'ready', 'failed', 'blocked']) })).max(192).optional(),
+  stepStates: z.array(z.strictObject({ id: z.uuid(), status: z.enum(['pending', 'ready', 'failed', 'blocked']),
+    output: SequenceKeyOutputSchema.optional(), consumed: SequenceKeyInputReceiptSchema.optional(),
+  })).max(192).optional(),
   failure: z.strictObject({ step: z.int().positive(), operation: z.string().min(1).max(64), message: z.string().max(240) }),
   checkpoint: z.strictObject({
     seal: z.hash('sha256'), contentDigest: z.hash('sha256'),
@@ -1024,7 +1029,9 @@ export const RetainedRehearsalSequenceSchema = z.strictObject({
   (!value.mixedCheckpoint || !value.checkpoint && value.completed === value.mixedCheckpoint.steps.length &&
     (value.plan.steps ? !!value.mixedCheckpoint.admittedKeys && value.mixedCheckpoint.steps.every((entry, i, rows) =>
       entry.stepIndex !== undefined && entry.stepIndex < value.plan.variant.operations.length &&
-      (i === 0 || entry.stepIndex > rows[i - 1]!.stepIndex!) && value.stepStates?.[entry.stepIndex]?.status === 'ready' && entry.stepIndex !== value.failure.step - 1) :
+      (i === 0 || entry.stepIndex > rows[i - 1]!.stepIndex!) && value.stepStates?.[entry.stepIndex]?.status === 'ready' && entry.stepIndex !== value.failure.step - 1 &&
+      JSON.stringify(value.stepStates?.[entry.stepIndex]?.output) === JSON.stringify(entry.output) &&
+      JSON.stringify(value.stepStates?.[entry.stepIndex]?.consumed) === JSON.stringify(entry.consumed)) :
       value.mixedCheckpoint.steps.length > 0 && value.mixedCheckpoint.steps.every(entry => entry.stepIndex === undefined) &&
       value.failure.step === value.completed + 1) && (!value.mixedCheckpoint.admittedKeys ||
       value.mixedCheckpoint.admittedKeys.length === value.plan.variant.operations.length)) &&

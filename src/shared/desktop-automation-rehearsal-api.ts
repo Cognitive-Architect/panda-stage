@@ -558,14 +558,19 @@ export function rehearseSequenceStart<T extends z.ZodType>(operation: T) {
     expectedBaseline: z.hash('sha256').optional(),
     goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32),
     variant: z.strictObject({ label: z.string().trim().min(1).max(120), operations: z.array(operation).min(1).max(192) }),
-    steps: z.array(z.strictObject({ id: z.uuid(), dependsOn: z.array(z.uuid()).max(192) })).min(1).max(192).optional(),
+    steps: z.array(z.strictObject({ id: z.uuid(), dependsOn: z.array(z.uuid()).max(192),
+      outputProperty: z.string().min(1).max(80).optional(),
+      input: z.strictObject({ producerStepId: z.uuid(), property: z.string().min(1).max(80) }).optional(),
+    })).min(1).max(192).optional(),
   }).refine(plan => {
     if (!plan.steps) return true;
     if (plan.steps.length !== plan.variant.operations.length) return false;
     const seen = new Set<string>();
     for (const step of plan.steps) {
       if (seen.has(step.id) || new Set(step.dependsOn).size !== step.dependsOn.length ||
-          step.dependsOn.some(id => !seen.has(id))) return false;
+          step.dependsOn.some(id => !seen.has(id)) ||
+          step.input && (!step.dependsOn.includes(step.input.producerStepId) ||
+            plan.steps.find(row => row.id === step.input!.producerStepId)?.outputProperty !== step.input.property)) return false;
       seen.add(step.id);
     }
     return true;

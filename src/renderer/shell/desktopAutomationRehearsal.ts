@@ -19,7 +19,7 @@ import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import type { z as Z } from 'zod';
 import type { AssemblyHandRepairOperationGuardSchema } from '../../shared/series-assembly-api';
-import { sequenceCheckpointContentDigest, sequencePrefixProof, mixedStepScope, mixedStepProof, mixedCheckpointDigest, isMixedDirectKey, mixedTargetKeys } from './rehearsal-sequence-checkpoint';
+import { sequenceCheckpointContentDigest, sequencePrefixProof, mixedStepScope, mixedStepProof, mixedCheckpointDigest, isMixedDirectKey, mixedTargetKeys, sequenceKeyOutput } from './rehearsal-sequence-checkpoint';
 import { serializeRehearsalRecord } from '../../shared/rehearsal-record';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { assertEditorialReviewRange, captureDirectorReviewLocations, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
@@ -68,6 +68,7 @@ import {
   type RehearsalScopeOptions,
   type RehearsalSelector,
 } from '../../domain/services/RehearsalChanges';
+import { DesktopRehearsalOperationSchema } from '../../shared/desktop-automation-api';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult, RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
@@ -100,7 +101,7 @@ type SequencePlan = {
   reusedPrefix?: number;
   mixed?: true;
   reusedSteps?: number;
-  stepStates?: { id: string; status: 'pending' | 'ready' | 'failed' | 'blocked' }[];
+  stepStates?: RetainedRehearsalSequence['stepStates'];
   recalculatedSteps?: number;
   media?: NonNullable<RetainedRehearsalSequence['checkpoint']>['assets'];
   mixedConflict?: RetainedRehearsalSequence['mixedConflict'];
@@ -1678,7 +1679,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         try {
           while (cursor < end) {
             const index = cursor++;
-            const operation = variant.operations[index]!;
+            let operation = variant.operations[index]!;
             const node = graph?.[index];
             const dependencies = node ? graph!.slice(0, index).filter((other, priorIndex) => {
               const earlier = variant.operations[priorIndex]!;
@@ -1693,6 +1694,22 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             const oldStep = savedSteps.get(index);
             try {
               let updated: Project | undefined;
+              let consumed: NonNullable<SequencePlan['stepStates']>[number]['consumed'];
+              let consumedValue: number | undefined;
+              if (node?.input) {
+                const input = node.input;
+                const producerIndex = graph!.findIndex(row => row.id === input.producerStepId);
+                const produced = sequence.stepStates![producerIndex]?.output;
+                const actual = sequenceKeyOutput(draft, variant.operations[producerIndex]!, input.property);
+                if (!produced || !actual || actual.version !== produced.version ||
+                    !isMixedDirectKey(operation) || !('values' in operation.edit) ||
+                    !Object.hasOwn(operation.edit.values, input.property))
+                  throw new Error('上游原生关键帧输出缺失或已改变，请核对明确输入。');
+                operation = DesktopRehearsalOperationSchema.parse({ ...operation,
+                  edit: { ...operation.edit, values: { ...operation.edit.values, [input.property]: actual.value } } });
+                consumed = { producerStepId: input.producerStepId, property: input.property, version: actual.version };
+                consumedValue = actual.value;
+              }
               if (node && unavailableImages.size && mixedStepScope(draft, operation)?.assets.some(asset => unavailableImages.has(asset.id)))
                 throw new Error('该步骤依赖的正式图片未通过内容核验；请补齐素材。');
               if (oldStep) {
@@ -1725,19 +1742,28 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                 sequence.recalculatedSteps = (sequence.recalculatedSteps ?? 0) + 1;
               }
               updated ??= editor.edit(draft, operation);
+              if (consumed && sequenceKeyOutput(updated, operation, consumed.property)?.value !== consumedValue)
+                throw new Error('消费者实际原生键值与上游不同（转换、约束或无键），请核对键入范围。');
+              const output = node?.outputProperty ? sequenceKeyOutput(updated, operation, node.outputProperty) : undefined;
+              if (node?.outputProperty && !output) throw new Error('步骤未产生指定的原生数值关键帧。');
               if (journal) {
                 let entry: ReturnType<typeof mixedStepProof>;
                 try { entry = mixedStepProof(draft, updated, operation); } catch { /* an unprovable operation may still be rehearsed normally */ }
-                const cost = entry ? new TextEncoder().encode(JSON.stringify(node ? { ...entry, stepIndex: index } : entry)).byteLength : 0;
+                if (entry && node) entry = { ...entry, stepIndex: index, ...(output && { output }), ...(consumed && { consumed }) };
+                const cost = entry ? new TextEncoder().encode(JSON.stringify(entry)).byteLength : 0;
                 if (node && !entry) throw new Error('该步骤的原生依赖无法核验；请补齐素材或明确重排。');
                 if (!entry || journalBytes + cost > 128 * 1024) { journal = undefined; journalBytes = 0; }
-                else { journal.push(node ? { ...entry, stepIndex: index } : entry); journalBytes += cost; }
+                else { journal.push(entry); journalBytes += cost; }
               }
               if ((mixed || graph) && !journal) throw new Error('该混合步骤不能安全验证；请显式重排。');
               moves = advanceDirectRootMoves(draft, updated, operation, moves);
               draft = updated;
               sequence.completed++;
-              if (node) sequence.stepStates![index]!.status = 'ready';
+              if (node) {
+                sequence.stepStates![index]!.status = 'ready';
+                if (output) sequence.stepStates![index]!.output = output;
+                if (consumed) sequence.stepStates![index]!.consumed = consumed;
+              }
             } catch (error) {
               if (!node || !journal || sequence.mixedConflict) throw error;
               sequence.stepStates![index]!.status = 'failed';

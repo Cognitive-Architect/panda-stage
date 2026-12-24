@@ -160,3 +160,20 @@ export function mixedCheckpointDigest(plan: Plan, steps: MixedProof['steps'],
   retryRequiresNewPlan?: true, conflict?: RetainedRehearsalSequence['mixedConflict'], admittedKeys?: MixedProof['admittedKeys']) {
   return bytesToHex(sha256(stableReceiptJson({ plan, steps, retryRequiresNewPlan, conflict, admittedKeys })));
 }
+
+
+/** Stable native slot: the producer step ID identifies it within the plan;
+ * the version binds the exact native key, including its authored locator.
+ * Never read a display name or a positional array entry. */
+export function sequenceKeyOutput(project: Project, operation: Operation, property: string) {
+  if (!isMixedDirectKey(operation) || !('values' in operation.edit) ||
+      !Object.hasOwn(operation.edit.values, property)) return;
+  const rows = mixedTargetKeys(project, operation);
+  const row = rows?.find(entry => entry !== null && typeof entry === 'object' && !Array.isArray(entry) && entry.property === property);
+  if (!row || typeof row !== 'object' || Array.isArray(row) || !row.key || typeof row.key !== 'object' ||
+      Array.isArray(row.key) || typeof row.key.value !== 'number' || !Number.isFinite(row.key.value)) return;
+  const locator = { name: operation.name, shotId: operation.shotId, layerId: operation.layerId,
+    partId: 'partId' in operation ? operation.partId : undefined,
+    boneId: 'boneId' in operation ? operation.boneId : undefined, timeMs: operation.edit.timeMs, property };
+  return { property, version: bytesToHex(sha256(stableReceiptJson([locator, row]))), value: row.key.value };
+}

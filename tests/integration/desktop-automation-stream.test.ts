@@ -1571,6 +1571,83 @@ it.each([
       .toMatchObject({ ok: true, data: { status: 'confirmed', changed: true } });
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
 
+    // The output of the native producer, not the placeholder numeric input,
+    // drives a distinct frame. Persist and reopen the failed graph checkpoint.
+    await reopen(); await bind();
+    const outputPlan = randomUUID(), produces = randomUUID(), consumes = randomUUID(), independentKey = randomUUID();
+    const property = 'transform.rotationDeg';
+    const outputSteps = [{ id: produces, dependsOn: [], outputProperty: property },
+      { id: consumes, dependsOn: [produces], input: { producerStepId: produces, property } },
+      { id: independentKey, dependsOn: [] }];
+    expect(await send({ kind: 'start-sequence', planId: outputPlan, goal: '原生输出续排', shotIds: [IDS.shot], steps: outputSteps,
+      variant: { label: '绑定确切输出', operations: [{ ...bone, layerId: randomUUID() },
+        { ...face, edit: { ...face.edit, timeMs: 750, values: { [property]: 999 } } }, rootKey] } })).toMatchObject({ ok: true });
+    expect(await readStatus(outputPlan, 'failed')).toMatchObject({ completed: 1, failureRetention: 'retained' });
+    await reopen(); await bind();
+    const retainedOutput = await send({ kind: 'sequence-recall', setId: outputPlan });
+    if (!retainedOutput.ok) throw Error(retainedOutput.message);
+    const outputResume = randomUUID();
+    expect(await send({ kind: 'sequence-continue', setId: outputPlan, planId: outputResume,
+      expectedReceiptId: (retainedOutput.data.sequence as { receiptId: string }).receiptId, replacement: bone })).toMatchObject({ ok: true });
+    const outputReady = await readStatus(outputResume, 'ready');
+    expect(outputReady).toMatchObject({ reusedSteps: 1, recalculatedSteps: 2, steps: [
+      { id: produces, status: 'ready', output: { property, value: 20, version: expect.any(String) } },
+      { id: consumes, status: 'ready', consumed: { producerStepId: produces, property, version: expect.any(String) } },
+      { id: independentKey, status: 'ready' },
+    ] });
+    const outputRows = outputReady.steps as { output?: { version: string }; consumed?: { version: string } }[];
+    expect(outputRows[0]!.output!.version).toBe(outputRows[1]!.consumed!.version);
+    expect(await send({ kind: 'confirm', setId: outputResume, candidateId: (outputReady.candidate as { id: string }).id }))
+      .toMatchObject({ ok: true, data: { status: 'confirmed', changed: true } });
+    const actualOutputTracks = editorProjectStore.getSnapshot()!.project.shots.find(row => row.id === IDS.shot)!
+      .layers.find(row => row.id === IDS.layerChar)?.shotMotion?.tracks
+      .filter(track => track.target.kind === 'character-node' && track.property === property);
+    expect(actualOutputTracks).toEqual(expect.arrayContaining([expect.objectContaining({
+      keys: expect.arrayContaining([expect.objectContaining({ timeMs: 750, value: 20 })]),
+    })]));
+    // A successful producer retained before consumer failure survives reopening;
+    // it is revalidated/reused from the native checkpoint, not replayed by name.
+    await reopen(); await bind();
+    const laterFailure = randomUUID();
+    const inputFace = { ...face, edit: { ...face.edit, timeMs: 750, values: { [property]: 999 } } };
+    expect(await send({ kind: 'start-sequence', planId: laterFailure, goal: '留存实际产物', shotIds: [IDS.shot], steps: outputSteps,
+      variant: { label: '末步缺件', operations: [bone, { ...inputFace, layerId: randomUUID() }, rootKey] } })).toMatchObject({ ok: true });
+    const failedOutput = await readStatus(laterFailure, 'failed');
+    expect(failedOutput).toMatchObject({ completed: 2, failureRetention: 'retained', steps: [
+      { id: produces, status: 'ready', output: { value: 20, property } }, { id: consumes, status: 'failed' }, { id: independentKey, status: 'ready' },
+    ] });
+    await reopen(); await bind();
+    const recallOutput = await send({ kind: 'sequence-recall', setId: laterFailure });
+    if (!recallOutput.ok) throw Error(recallOutput.message);
+    expect(recallOutput.data).toMatchObject({ reusableSteps: 2, sequence: { stepStates: [
+      { id: produces, output: { value: 20, property } }, { id: consumes, status: 'failed' }, { id: independentKey, status: 'ready' },
+    ] } });
+    const laterResume = randomUUID();
+    expect(await send({ kind: 'sequence-continue', setId: laterFailure, planId: laterResume, replacement: inputFace,
+      expectedReceiptId: (recallOutput.data.sequence as { receiptId: string }).receiptId })).toMatchObject({ ok: true });
+    const laterReady = await readStatus(laterResume, 'ready');
+    expect(laterReady).toMatchObject({ reusedSteps: 2, recalculatedSteps: 1, completed: 3 });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    // Effective face space has a non-neutral authored placement (offsetX 10).
+    // The native editor backsolves this input, so its actual relative key cannot
+    // claim it consumed the exact upstream authored numeric value unchanged.
+    const transformed = randomUUID(), upstreamOffset = 'transform.offsetX';
+    expect(await send({ kind: 'start-sequence', planId: transformed, goal: '不接受转换后的伪消费', shotIds: [IDS.shot],
+      steps: [{ id: produces, dependsOn: [], outputProperty: upstreamOffset },
+        { id: consumes, dependsOn: [produces], input: { producerStepId: produces, property: upstreamOffset } },
+        { id: independentKey, dependsOn: [] }],
+      variant: { label: '非中性脸部定位', operations: [rootKey,
+        { ...face, edit: { ...face.edit, timeMs: 750, space: 'effective', values: { [upstreamOffset]: 999 } } }, bone] },
+    })).toMatchObject({ ok: true });
+    const transformedStatus = await readStatus(transformed, 'failed');
+    expect(transformedStatus).toMatchObject({ completed: 2, failure: { step: 2, message: expect.stringContaining('上游不同') },
+      steps: [{ id: produces, status: 'ready', output: { value: 1 } }, { id: consumes, status: 'failed' }, { id: independentKey, status: 'ready' }],
+    });
+    expect(transformedStatus.candidate).toBeUndefined();
+    expect((transformedStatus.steps as { consumed?: unknown }[])[1]!.consumed).toBeUndefined();
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+
   } finally {
     client.stop(); wire.stop(); editorProjectStore.clear(); vi.unstubAllGlobals();
     await rm(dir, { force: true, recursive: true });
