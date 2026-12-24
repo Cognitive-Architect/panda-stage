@@ -763,8 +763,8 @@ it('recalls retained failed sequences across editor reopen, only from the origin
     await bind();
     const listed = await send({ kind: 'sequence-list' });
     expect(listed).toMatchObject({ ok: true, data: { status: 'sequence-list', unreadable: 0, rows: expect.arrayContaining([
-      expect.objectContaining({ setId: firstId, completed: 0 }),
-      expect.objectContaining({ setId: lastId, completed: 48 }),
+      expect.objectContaining({ setId: firstId, completed: 0, continuable: false }),
+      expect.objectContaining({ setId: lastId, completed: 48, continuable: true }),
     ]) } });
     expect(await send({ kind: 'sequence-status', setId: lastId })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
     const recoveredFirst = await send({ kind: 'sequence-recall', setId: firstId });
@@ -781,8 +781,10 @@ it('recalls retained failed sequences across editor reopen, only from the origin
     const replacement = { ...short, edit: { ...short.edit, timeMs: 542 } };
     const continueLast = () => send({ kind: 'sequence-continue', planId: corrected, setId: lastId,
       expectedReceiptId: recalled.data.sequence.receiptId, replacement });
-    expect(await send({ kind: 'sequence-continue', planId: randomUUID(), setId: firstId,
-      expectedReceiptId: recoveredFirst.data.sequence.receiptId, replacement })).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    const rejectedPlanId = randomUUID();
+    expect(await send({ kind: 'sequence-continue', planId: rejectedPlanId, setId: firstId,
+      expectedReceiptId: recoveredFirst.data.sequence.receiptId, replacement })).toMatchObject({ ok: false, code: 'UNAVAILABLE',
+        sequenceAdmission: { planId: rejectedPlanId, status: 'not-admitted' } });
     // A different stored tail (even with the exact same saved receipt ID)
     // must not inherit the old checkpoint. The prefix itself is Main-private.
     const savedDraftRoot = path.join(dir, 'rehearsal-drafts');

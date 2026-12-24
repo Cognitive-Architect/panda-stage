@@ -4324,39 +4324,44 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'rehearsal' && (command.action.kind === 'sequence-continue' || command.action.kind === 'sequence-prepare-new')) {
         const action = command.action;
+        // Only this Main pre-dispatch branch can certify that the requested
+        // new plan did not reach the native executor. Transport errors and
+        // generic status NOT_FOUND must never be interpreted as this proof.
+        const rejectAdmission = (result: DesktopAutomationResult) => reply(result.ok || action.kind !== 'sequence-continue' ? result :
+          { ...result, sequenceAdmission: { planId: action.planId, status: 'not-admitted' } });
         readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
-          if (!scope.ok) { reply(scope); return; }
+          if (!scope.ok) { rejectAdmission(scope); return; }
           if (socket.destroyed) return;
           const projectId = command.session.projectId;
           void (async () => {
             const prior = await rehearsalDrafts.readSequence(projectId, scope.root, action.setId).catch(() => undefined);
-            if (!prior) return reply(failure('NOT_FOUND', '当前工程及原目录下没有对应的失败计划。'));
+            if (!prior) return rejectAdmission(failure('NOT_FOUND', '当前工程及原目录下没有对应的失败计划。'));
             if (prior.receiptId !== action.expectedReceiptId || action.planId === action.setId)
-              return reply(failure('REVISION_CONFLICT', '原回执已变或未指定新的续排编号。'));
+              return rejectAdmission(failure('REVISION_CONFLICT', '原回执已变或未指定新的续排编号。'));
             let unavailableSequenceImages: string[] | undefined;
             if (action.kind === 'sequence-continue') {
-              if (prior.mixedRetryRequiresNewPlan || prior.mixedConflict) return reply(failure('REVISION_CONFLICT', '原续排存在同键手修冲突；请明确准备新计划，不直接继续旧步骤。'));
-              if (!prior.checkpoint && !prior.mixedCheckpoint) return reply(failure('UNAVAILABLE', '旧计划可查看，但没有可信的成功前缀。'));
+              if (prior.mixedRetryRequiresNewPlan || prior.mixedConflict) return rejectAdmission(failure('REVISION_CONFLICT', '原续排存在同键手修冲突；请明确准备新计划，不直接继续旧步骤。'));
+              if (!prior.checkpoint && !prior.mixedCheckpoint) return rejectAdmission(failure('UNAVAILABLE', '旧计划可查看，但没有可信的成功前缀。'));
               try {
                 if (prior.plan.steps && prior.mixedCheckpoint) unavailableSequenceImages = await rehearsalDrafts.unavailableGraphImages(projectId, scope.root, prior, action.replacement);
                 else if (prior.mixedCheckpoint) await rehearsalDrafts.assertCurrentSequenceImages(projectId, scope.root,
                   [...new Set(prior.mixedCheckpoint.steps.flatMap(step => step.assets.map(asset => asset.id)))]);
                 else await rehearsalDrafts.assertLiveArtwork(projectId, scope.root, prior.checkpoint!.assets);
               }
-              catch { return reply(failure('REVISION_CONFLICT', '原前缀引用的图片无法按原注册和内容核验；请核对后显式重排。')); }
+              catch { return rejectAdmission(failure('REVISION_CONFLICT', '原前缀引用的图片无法按原注册和内容核验；请核对后显式重排。')); }
             }
             const current = await rehearsalDrafts.readSequence(projectId, scope.root, action.setId);
             if (!isDeepStrictEqual(current, prior))
-              return reply(failure('REVISION_CONFLICT', '原续排回执在核对期间已变化。'));
+              return rejectAdmission(failure('REVISION_CONFLICT', '原续排回执在核对期间已变化。'));
             if (socket.destroyed) return;
             readObservationScope(readyWindow, command.session, action.expectedRevision, live => {
               if (socket.destroyed) return;
-              if (!live.ok) { reply(live); return; }
-              if (live.root !== scope.root) { reply(failure('STALE_SESSION', '工程目录已变化。')); return; }
+              if (!live.ok) { rejectAdmission(live); return; }
+              if (live.root !== scope.root) { rejectAdmission(failure('STALE_SESSION', '工程目录已变化。')); return; }
               dispatch(readyWindow, command, undefined, undefined, undefined, undefined, undefined, undefined,
                 undefined, undefined, undefined, undefined, undefined, prior, unavailableSequenceImages);
             });
-          })().catch(() => reply(failure('COMMAND_FAILED', '无法核对原计划回执；未执行任何排练步骤。')));
+          })().catch(() => rejectAdmission(failure('COMMAND_FAILED', '无法核对原计划回执；未执行任何排练步骤。')));
         });
         return;
       }

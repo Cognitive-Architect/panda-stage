@@ -188,6 +188,37 @@ it('explicitly pauses an active native dependency graph and resumes only the rem
     const resume = randomUUID();
     const continuation = { kind: 'sequence-continue', setId: planId, expectedReceiptId: recalled.receiptId, planId: resume, expectedRevision: revision() };
     expect(run({ ...continuation, replacement: operations[12] }, recalled)).toMatchObject({ ok: false });
+    // Fill the real native capacity with admitted private plans, without
+    // advancing the scheduler. Use schema-valid bounded native operations.
+    const filler = Array.from({ length: 32 }, () => ({ ...operations[0]!, edit: { kind: 'upsert-many',
+      keys: Array.from({ length: 100 }, (_, index) => ({ timeMs: frameTimeMs(index),
+        values: { 'transform.offsetX': index, 'transform.offsetY': -index } })) } }));
+    const admitted: string[] = [];
+    for (let n = 0; n < 128; n++) {
+      const id = randomUUID();
+      const outcome = run({ kind: 'start-sequence', planId: id, shotIds: [shot.id], goal: '容量占位',
+        expectedRevision: revision(), variant: { label: '未运行', operations: filler } });
+      if (!outcome.ok) {
+        expect(outcome).toMatchObject({ code: 'UNAVAILABLE', sequenceAdmission: { planId: id, status: 'not-admitted' } });
+        break;
+      }
+      admitted.push(id);
+    }
+    let rejected: string | undefined;
+    for (let n = 0; n < 128; n++) {
+      const id = randomUUID();
+      const outcome = run({ ...continuation, planId: id }, recalled);
+      if (!outcome.ok) {
+        expect(outcome).toMatchObject({ code: 'UNAVAILABLE', sequenceAdmission: { planId: id, status: 'not-admitted' } });
+        rejected = id;
+        break;
+      }
+      admitted.push(id);
+    }
+    expect(rejected).toBeDefined();
+    expect(run({ kind: 'sequence-status', setId: rejected })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    for (const setId of admitted) expect(run({ kind: 'release', setId })).toMatchObject({ ok: true });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     expect(run(continuation, recalled)).toMatchObject({ ok: true });
     await vi.advanceTimersByTimeAsync(96);
     const ready = run({ kind: 'sequence-status', setId: resume });

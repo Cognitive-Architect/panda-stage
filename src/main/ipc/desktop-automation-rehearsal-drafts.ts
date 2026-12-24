@@ -410,6 +410,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
           label: sequence.plan.variant.label, shotIds: sequence.plan.shotIds, completed: sequence.completed,
           total: sequence.plan.variant.operations.length, ...(sequence.paused && { paused: true }), failure: sequence.failure, reusablePrefix: sequence.plan.steps || sequence.mixedRetryRequiresNewPlan || sequence.mixedConflict ? 0 : sequence.mixedCheckpoint?.steps.length ?? (sequence.checkpoint ? sequence.completed : 0),
           ...(sequence.plan.steps && { reusableSteps: sequence.mixedRetryRequiresNewPlan || sequence.mixedConflict ? 0 : sequence.mixedCheckpoint?.steps.length ?? 0, steps: sequence.stepStates }),
+          continuable: !sequence.mixedRetryRequiresNewPlan && !sequence.mixedConflict && Boolean(sequence.checkpoint || sequence.mixedCheckpoint),
           ...(sequence.mixedRetryRequiresNewPlan && { requiresNewPlan: true }), ...(sequence.mixedConflict && { conflictStep: sequence.mixedConflict.step }) });
       }
       return { rows, unreadable: names.length - rows.length };

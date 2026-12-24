@@ -1707,7 +1707,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(graph && { stepStates: graph.map(step => ({ id: step.id, status: 'pending' })) }) };
       const set: Set = { id: planId, goal, base, revision, shotIds, scopeOptions: {}, sequence, candidates: new Map() };
       if (totalUse() + use(set) > CHANGE_BUDGET)
-        return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。' };
+        // Exact existing-ID/collision checks ran above; this synchronous
+        // failure occurs before sets.set or any scheduled native step.
+        return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。',
+          sequenceAdmission: { planId, status: 'not-admitted' } };
       const unavailableImages = new globalThis.Set(editor.unavailableSequenceImages);
       const savedSteps = new Map(mixed?.steps.map((entry, index) => [entry.stepIndex ?? index, entry]));
       const recalculated = new globalThis.Set<string>();
