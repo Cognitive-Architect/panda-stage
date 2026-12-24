@@ -1424,7 +1424,7 @@ it('asks Main for the native silhouette window by exact Parts and shows the miss
     await choose(tip!, ids[1]!);
     expect([...torso!.options].map(option => option.value)).toEqual([ids[0]]);
     await choose(torso!, ids[0]!);
-    const fields = host.querySelectorAll('input[type=number]');
+    const fields = host.querySelectorAll<HTMLInputElement>('input[type=number]');
     expect([fields[0]?.value, fields[1]?.value]).toEqual(['114', '129']);
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(fields[1], '128');
