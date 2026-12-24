@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -2792,7 +2792,7 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
   }));
   let holdRestoreProbe: ((result: DesktopAutomationResult) => Promise<DesktopAutomationResult>) | undefined;
   let liveCalls = 0, rendered = 0;
-  let concurrentExport: { setId: string; jobId: string } | undefined;
+  let concurrentExport: { setId: string; jobId: string; journalPath: string } | undefined;
   let claimedExportId: string | undefined;
   const raster = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
   const renderer: FrameRenderer = {
@@ -2808,11 +2808,12 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
       // The final media pin reads the project after the real durable
       // reservation is written. At that boundary another job owner claims ID.
       if (concurrentExport && !claimedExportId) {
-        const key = createHash('sha256').update(JSON.stringify([created.project.id, realpathSync(root)])).digest('hex');
-        const file = path.join(dir, 'rehearsal-drafts', key, 'screening-observation-' + concurrentExport.setId + '.json');
         try {
-          const journal = JSON.parse(readFileSync(file, 'utf8')) as { jobs: { jobId: string }[] };
-          if (journal.jobs.some(row => row.jobId === concurrentExport!.jobId)) claimedExportId = concurrentExport.jobId;
+          const journal = JSON.parse(readFileSync(concurrentExport.journalPath, 'utf8')) as {
+            projectId: string; setId: string; jobs: { jobId: string }[];
+          };
+          if (journal.projectId === created.project.id && journal.setId === concurrentExport.setId &&
+              journal.jobs.some(row => row.jobId === concurrentExport!.jobId)) claimedExportId = concurrentExport.jobId;
         } catch (error) {
           if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
         }
@@ -2923,6 +2924,15 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
     });
     const renderedBeforeRestart = rendered;
     expect(renderedBeforeRestart).toBeGreaterThan(0);
+    // Reusing an already admitted native observation ID is also rejected,
+    // independently of cumulative budget or an export owner's collision.
+    expect(active.observation.has(jobId)).toBe(true);
+    expect(await active.gui(observe)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(rendered).toBe(renderedBeforeRestart);
+    expect(await active.gui({ kind: 'batch-screening-observation', receiptId, jobId, expectedRevision: active.revision }))
+      .toMatchObject({ ok: true, data: { acquiredPictures: testAudio ? 4 : 2, jobs: [
+        { jobId: rejectedId, status: 'not-admitted' }, { jobId, status: 'historical-verified-bytes' },
+      ] } });
     const overBudget = randomUUID();
     expect(await active.gui({ ...observe, jobId: overBudget })).toMatchObject({ ok: false, code: 'UNAVAILABLE',
       screeningAdmission: { jobId: overBudget, status: 'not-admitted' } });
@@ -3033,13 +3043,41 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
     expect(await active.gui({ kind: 'batch-shortlist', setId: collisionSet, ranking, retainScreening: {
       receiptId: collisionReceipt, expectedRevision: active.revision,
     } })).toMatchObject({ ok: true });
-    concurrentExport = { setId: collisionSet, jobId: collisionJob };
+    // Resolve the actual recovery owner's directory using its settled
+    // receipt. Hashing realpathSync(root) guessed the file location and can
+    // differ from the asynchronous realpath used by the owner on Windows.
+    const draftDirectory = path.join(dir, 'rehearsal-drafts');
+    const receiptDirectories = (await Promise.all((await readdir(draftDirectory, { withFileTypes: true }))
+      .filter(entry => entry.isDirectory()).map(async entry => {
+        const directory = path.join(draftDirectory, entry.name);
+        return (await readdir(directory)).includes('screening-' + collisionReceipt + '.json') ? directory : undefined;
+      }))).filter((directory): directory is string => directory !== undefined);
+    expect(receiptDirectories).toHaveLength(1);
+    expect(JSON.parse(await readFile(path.join(receiptDirectories[0]!, 'screening-' + collisionReceipt + '.json'), 'utf8')))
+      .toMatchObject({ projectId: created.project.id, receiptId: collisionReceipt, setId: collisionSet });
+    const journalPath = path.join(receiptDirectories[0]!, 'screening-observation-' + collisionSet + '.json');
     const collision = { ...observe, setId: collisionSet, jobId: collisionJob, expectedRevision: active.revision,
       candidateIds: collisionIds, candidateVersions: collisionIds.map(id => ({ id, version: 1 })),
       screening: { ...observe.screening, receiptId: collisionReceipt } };
     const beforeCollision = rendered;
-    expect(await active.gui(collision)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
-    expect(claimedExportId).toBe(collisionJob);
+    // A job already owned by export must not reach native observation or
+    // create a durable reservation at all.
+    const synchronousCollision = randomUUID();
+    claimedExportId = synchronousCollision;
+    expect(await active.gui({ ...collision, jobId: synchronousCollision })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(active.observation.has(synchronousCollision)).toBe(false);
+    expect(rendered).toBe(beforeCollision);
+    expect(await persisted.readScreeningObservations(created.project.id, root, collisionSet)).toBeUndefined();
+    claimedExportId = undefined;
+    concurrentExport = { setId: collisionSet, jobId: collisionJob, journalPath };
+    const collisionResult = await active.gui(collision);
+    expect(claimedExportId, 'the competing export must actually claim the ID after durable reservation').toBe(collisionJob);
+    expect(collisionResult).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    // The durable reservation exists at the exact race boundary and remains
+    // unknown. It was not confused with export or a new native observation.
+    expect(await persisted.readScreeningObservations(created.project.id, root, collisionSet)).toMatchObject({
+      jobs: [{ jobId: collisionJob }],
+    });
     expect(active.observation.has(collisionJob)).toBe(false);
     expect(rendered).toBe(beforeCollision);
     concurrentExport = undefined;
