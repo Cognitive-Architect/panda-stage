@@ -674,6 +674,8 @@ function threeWay(current: Project, change: Pick<RehearsalChange, 'path' | 'befo
 }
 
 export function executeDesktopRehearsal({ session, action }: Command, editor: Editor): DesktopAutomationResult {
+  if (action.kind === 'occurrence-sound-ack')
+    return { ok: false, code: 'INVALID_REQUEST', message: '采纳回执只能由主进程核对。' };
   if (boundProject?.projectId !== session.projectId || boundProject?.instanceId !== session.instanceId || boundProject?.sessionId !== session.sessionId) {
     sets.clear();
     boundProject = session;
