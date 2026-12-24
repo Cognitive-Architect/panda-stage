@@ -1111,7 +1111,6 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           ?.occurrences.find(occurrence => occurrence.id === proposal.input.occurrenceId)?.takeId;
         return result({ status: 'occurrence-key-accepted', setId: set.id, ...proposal.accepted,
           currentRevision: editor.current.revision, currentPinMatches: currentPin === proposal.accepted.takeId,
-          ...(proposal.explicitAcceptedArchiveId && { explicitArchiveId: proposal.explicitAcceptedArchiveId }),
           ...(action.kind === 'occurrence-key-accept' && proposal.acceptedArchive ? { retainedDraft: proposal.acceptedArchive } : {}) });
       }
       if (action.expectedRevision !== editor.current.revision)
@@ -1166,7 +1165,6 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (action.expectedRevision !== editor.current.revision || action.candidateId !== set.id)
         return { ok: false, code: 'REVISION_CONFLICT', message: '请确认当前留档范围。' };
       const archive = occurrenceArchive(set, action.draftId ?? (set.occurrenceKey!.accepted ? set.id : crypto.randomUUID()));
-      if (set.occurrenceKey!.accepted) set.occurrenceKey!.explicitAcceptedArchiveId = archive.id;
       return result({ status: 'draft-ready', retainedDraft: archive, revision: editor.current.revision });
     }
     if (action.kind === 'release' && !action.candidateId && sets.get(action.setId)?.occurrenceKey) {

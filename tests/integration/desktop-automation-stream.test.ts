@@ -4105,7 +4105,7 @@ it.each(['rerank', 'capacity'])('preserves paid screening through exact archival
   }
 });
 
-it('archives an occurrence-key acceptance that settles after its CLI connection closes, without replay', async () => {
+it.each([false, true])('archives an occurrence-key acceptance that settles after its CLI connection closes, without replay (proposed ID already retained: %s)', async (proposedIdRetained) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-occurrence-accept-'));
   const root = path.join(dir, 'episode.pandastage');
   const projects = new ProjectService();
@@ -4168,6 +4168,8 @@ it('archives an occurrence-key acceptance that settles after its CLI connection 
     const reviewed = await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' });
     expect(reviewed).toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed', previewed: true } });
     const candidateTakeId = reviewed.data.candidateTakeId;
+    const proposedDraftId = proposedIdRetained ? setId : randomUUID();
+    expect(await send({ kind: 'retain', setId, candidateId: setId, draftId: proposedDraftId })).toMatchObject({ ok: true });
     socket.write(JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, credential, command: {
       name: 'rehearsal', session, action: { kind: 'occurrence-key-accept', setId, candidateTakeId, confirm: true,
         expectedRevision: editorProjectStore.getSnapshot()!.revision },
@@ -4181,24 +4183,63 @@ it('archives an occurrence-key acceptance that settles after its CLI connection 
     finishAccept!();
     await vi.waitFor(async () => expect(await send({ kind: 'list-drafts', offset: 0, limit: 24 }))
       .toMatchObject({ ok: true, data: { summaries: expect.arrayContaining([expect.objectContaining({
-        id: setId, occurrenceKeyArchive: expect.objectContaining({ decision: 'accepted', takeId: candidateTakeId, input: expect.any(Object) }),
+        id: setId, occurrenceKeyArchive: expect.objectContaining({ decision: proposedIdRetained ? 'proposed' : 'accepted',
+          ...(!proposedIdRetained && { takeId: candidateTakeId }), input: expect.any(Object) }),
       })]) } }));
     expect(dispatches).toBe(1);
-    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    await vi.waitFor(() => expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1));
     expect(await send({ kind: 'occurrence-key-review', setId }))
-      .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: candidateTakeId, currentPinMatches: true, archiveStatus: 'retained' } });
+      .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: candidateTakeId, currentPinMatches: true, archiveStatus: proposedIdRetained ? 'unavailable' : 'retained' } });
     expect(editorProjectStore.undo()).toBe(true);
     expect(await send({ kind: 'occurrence-key-review', setId, expectedRevision: editorProjectStore.getSnapshot()!.revision - 1 }))
       .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' }))
-      .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: candidateTakeId, currentPinMatches: false, archiveStatus: 'retained' } });
-    expect(await send({ kind: 'discard-draft', draftId: setId })).toMatchObject({ ok: true });
+      .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: candidateTakeId, currentPinMatches: false, archiveStatus: proposedIdRetained ? 'unavailable' : 'retained' } });
+    if (!proposedIdRetained) expect(await send({ kind: 'discard-draft', draftId: setId })).toMatchObject({ ok: true });
     expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'unavailable' } });
     const explicitDraftId = randomUUID();
     expect(await send({ kind: 'retain', setId, candidateId: setId, draftId: explicitDraftId })).toMatchObject({ ok: true, data: { draftId: explicitDraftId } });
     expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: explicitDraftId, currentPinMatches: false } });
-    expect(await send({ kind: 'retain', setId, candidateId: setId })).toMatchObject({ ok: true, data: { draftId: setId } });
-    expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: setId, currentPinMatches: false } });
+    expect(await send({ kind: 'retain', setId, candidateId: setId, draftId: proposedDraftId })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: explicitDraftId, currentPinMatches: false } });
+    if (!proposedIdRetained) {
+      expect(await send({ kind: 'discard-draft', draftId: proposedDraftId })).toMatchObject({ ok: true });
+      expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: explicitDraftId, currentPinMatches: false } });
+    }
+    const implicit = await send({ kind: 'retain', setId, candidateId: setId });
+    expect(implicit).toMatchObject({ ok: true, data: { draftId: proposedIdRetained ? explicitDraftId : setId } });
+    const savedDraftId = implicit.data.draftId;
+    expect(await send({ kind: 'retain', setId, candidateId: setId })).toMatchObject({ ok: true, data: { draftId: savedDraftId, reused: true } });
+    expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: savedDraftId, currentPinMatches: false } });
+    if (proposedIdRetained) {
+      expect(await send({ kind: 'resume', draftId: setId })).toMatchObject({ ok: true, data: { status: 'occurrence-key-archive', archive: { decision: 'proposed' } } });
+      // Another readable receipt for the same take at a different accepted
+      // revision must not satisfy the exact historical acceptance lookup.
+      const { createRehearsalDraftStore } = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+      const store = createRehearsalDraftStore(dir);
+      const accepted = await store.get(project.id, root, explicitDraftId);
+      expect(await store.retain(project.id, root, { ...accepted, id: candidateTakeId, occurrenceKeyArchive: {
+        ...accepted.occurrenceKeyArchive!, acceptedRevision: accepted.occurrenceKeyArchive!.acceptedRevision! + 1,
+      } })).toBe('stored');
+      expect(await send({ kind: 'discard-draft', draftId: explicitDraftId })).toMatchObject({ ok: true });
+      const absent = await send({ kind: 'occurrence-key-review', setId });
+      expect(absent).toMatchObject({ ok: true, data: { archiveStatus: 'unavailable' } });
+      expect(absent.data).not.toHaveProperty('draftId');
+      const [fallback, concurrent] = await Promise.all([
+        send({ kind: 'retain', setId, candidateId: setId }), send({ kind: 'retain', setId, candidateId: setId }),
+      ]);
+      expect(fallback).toMatchObject({ ok: true, data: { draftId: expect.any(String) } });
+      expect(concurrent).toMatchObject({ ok: true, data: { draftId: fallback.data.draftId } });
+      expect([fallback.data.reused, concurrent.data.reused].sort()).toEqual([false, true]);
+      const listed = await send({ kind: 'list-drafts', offset: 0, limit: 24 });
+      expect(listed.data.total).toBe(3); // the proposed archive, wrong-revision archive, and one exact fallback
+      expect([setId, candidateTakeId]).not.toContain(fallback.data.draftId);
+      expect(await send({ kind: 'retain', setId, candidateId: setId })).toMatchObject({ ok: true, data: { draftId: fallback.data.draftId, reused: true } });
+      expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: fallback.data.draftId } });
+      expect(dispatches).toBe(1);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      return;
+    }
     expect(dispatches).toBe(1);
     // Actual saved archive with both image/audio bytes, then Project disk
     // save and independent reopen. No old operation is replayed.

@@ -415,6 +415,31 @@ export async function startDesktopAutomation(options: {
     late?: { requestId: string; senderId: number; accept: (result: DesktopAutomationResult) => void } };
   const directorRevisions = new Map<string, DirectorRevisionEntry>();
   const rehearsalDrafts = createRehearsalDraftStore(options.userData, options.retainedVideoDecoder);
+  // Main owns retained facts. A failed explicit retain must not hide earlier
+  // successful archives, and a proposed archive is never an accepted receipt.
+  async function findOccurrenceAcceptedDraft(projectId: string, root: string, candidateId: string,
+    takeId: unknown, revision: unknown): Promise<string | undefined> {
+    const matches = (draft: Pick<RehearsalDraft, 'source' | 'occurrenceKeyArchive'>) =>
+      draft.source.candidateId === candidateId && draft.source.candidateVersion === 1 &&
+      draft.occurrenceKeyArchive?.decision === 'accepted' && draft.occurrenceKeyArchive.takeId === takeId &&
+      draft.occurrenceKeyArchive.acceptedRevision === revision;
+    const verify = async (id: string) => {
+      const stored = await rehearsalDrafts.get(projectId, root, id).catch(() => undefined);
+      return stored && matches(stored) ? id : undefined;
+    };
+    if (await verify(candidateId)) return candidateId;
+    const limit = 64;
+    for (let offset = 0; ; offset += limit) {
+      const page = await rehearsalDrafts.list(projectId, root, offset, limit);
+      for (const summary of page.summaries) {
+        if (!matches(summary)) continue;
+        const id = await verify(summary.id);
+        if (id) return id;
+      }
+      if (offset + limit >= page.total) return undefined;
+    }
+  }
+
   const repairBudget = createRepairBudgetStore(options.userData);
   function repairBudgetCounts({ consumed, known, stopped }: Awaited<ReturnType<typeof repairBudget.read>>) {
     return { consumed, known, ...(stopped && { stopped }) };
@@ -4721,8 +4746,10 @@ export async function startDesktopAutomation(options: {
             const { retainedDraft, ...data } = result.data;
             const draft = RehearsalDraftSchema.safeParse(retainedDraft);
             if (!draft.success || draft.data.id !== action.setId || draft.data.projectId !== command.session.projectId ||
-                draft.data.source.candidateId !== action.setId || draft.data.occurrenceKeyArchive?.decision !== 'accepted' ||
-                draft.data.occurrenceKeyArchive.takeId !== action.candidateTakeId || data.takeId !== action.candidateTakeId)
+                draft.data.source.candidateId !== action.setId || draft.data.source.candidateVersion !== 1 ||
+                draft.data.occurrenceKeyArchive?.decision !== 'accepted' ||
+                draft.data.occurrenceKeyArchive.takeId !== action.candidateTakeId || data.takeId !== action.candidateTakeId ||
+                draft.data.occurrenceKeyArchive.acceptedRevision !== data.revision)
               return { ok: true, data: { ...data, archiveStatus: 'unavailable' } };
             try {
               const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
@@ -4731,18 +4758,9 @@ export async function startDesktopAutomation(options: {
             } catch { return { ok: true, data: { ...data, archiveStatus: 'unavailable' } }; }
           } : action.kind === 'occurrence-key-review' ? async (result: DesktopAutomationResult): Promise<DesktopAutomationResult> => {
             if (!result.ok || result.data.status !== 'occurrence-key-accepted') return result;
-            let draftId: string | undefined;
-            const { explicitArchiveId, ...data } = result.data;
-            const explicit = z.uuid().safeParse(explicitArchiveId);
-            for (const id of new Set([action.setId, ...(explicit.success ? [explicit.data] : [])])) {
-              try {
-                const stored = await rehearsalDrafts.inspect(command.session.projectId, scope.root, id);
-                if (stored.id === id && stored.source.candidateId === action.setId &&
-                    stored.occurrenceKeyArchive?.decision === 'accepted' && stored.occurrenceKeyArchive.takeId === data.takeId) {
-                  draftId = id; break;
-                }
-              } catch { /* never synthesize or re-submit a missing archive */ }
-            }
+            const data = result.data;
+            const draftId = await findOccurrenceAcceptedDraft(command.session.projectId, scope.root, action.setId, data.takeId, data.revision)
+              .catch(() => undefined);
             return { ok: true, data: { ...data, archiveStatus: draftId ? 'retained' : 'unavailable',
               ...(draftId && { draftId }) } };
           } : undefined;
@@ -4827,10 +4845,36 @@ export async function startDesktopAutomation(options: {
                 return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal draft.');
               }
               try {
-                const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
+                let value = draft.data;
+                let saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, value);
+                // The usual implicit ID is stable, but may already belong to
+                // an immutable proposed archive. Never replace that history.
+                const archive = value.occurrenceKeyArchive;
+                if (saved === 'collision' && !action.draftId && archive?.decision === 'accepted') {
+                  const existing = await findOccurrenceAcceptedDraft(command.session.projectId, scope.root,
+                    value.source.candidateId, archive.takeId, archive.acceptedRevision);
+                  if (existing) {
+                    value = { ...value, id: existing };
+                    saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, value);
+                  }
+                  if (saved === 'collision') {
+                    value = { ...value, id: archive.takeId! };
+                    saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, value);
+                  }
+                  // Concurrent implicit retains must try the same fallback
+                  // IDs so the store's immutable write returns existing for
+                  // the second caller, rather than admitting duplicate facts.
+                  for (let attempt = 0; saved === 'collision' && attempt < 16; attempt++) {
+                    const hash = createHash('sha256').update(JSON.stringify(['occurrence-key-accepted', value.projectId,
+                      value.source.candidateId, archive.takeId, archive.acceptedRevision, attempt])).digest('hex');
+                    const id = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+                    value = { ...value, id };
+                    saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, value);
+                  }
+                }
                 if (saved === 'collision') return failure('REVISION_CONFLICT', 'This draft ID already belongs to different candidate data in this Project.');
-                const stored = await rehearsalDrafts.inspect(command.session.projectId, scope.root, draft.data.id);
-                return { ok: true, data: { status: 'retained', draftId: draft.data.id, revision: result.data.revision,
+                const stored = await rehearsalDrafts.inspect(command.session.projectId, scope.root, value.id);
+                return { ok: true, data: { status: 'retained', draftId: value.id, revision: result.data.revision,
                   reused: saved === 'existing', ...retainedRehearsalCoverage(stored) } };
               } catch {
                 return failure('COMMAND_FAILED', 'Could not retain the rehearsal draft. No formal Project edit was made.');
