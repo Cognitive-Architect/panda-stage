@@ -43,7 +43,7 @@ interface EditorTransportState {
   previewOpen: boolean;
   save: 'saved' | 'dirty' | 'saving' | 'failed';
 }
-type EditorState = { autoCameraEnabled?: boolean; readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean };
+type EditorState = { readPreviewGeneration?: () => number | undefined; autoCameraEnabled?: boolean; readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean };
 
 /** Commands share the live editor and wait for locally started gestures to finish. */
 export function useDesktopAutomation(state: EditorState): void {
@@ -102,7 +102,7 @@ export function useDesktopAutomation(state: EditorState): void {
         const asynchronous = request.command.name === 'rehearsal' && request.command.action.kind === 'confirm'
             && request.command.action.observeAfter && syncAssetImport
           ? (async () => {
-              const result = executeDesktopAutomationEdit(request, latest.current.previewDraft);
+              const result = executeDesktopAutomationEdit(request, latest.current.previewDraft, latest.current.readPreviewGeneration);
               const snapshot = editorProjectStore.getSnapshot();
               if (result.ok && result.data.status === 'confirmed' && snapshot && snapshot.revision === result.data.revision) {
                 try { await syncAssetImport(snapshot); } catch { /* Main still verifies the revision before capture. */ }
@@ -184,7 +184,7 @@ export function useDesktopAutomation(state: EditorState): void {
           });
           return;
         }
-        bridge?.respond({ requestId: request.requestId, result: executeDesktopAutomationEdit(request, latest.current.previewDraft) });
+        bridge?.respond({ requestId: request.requestId, result: executeDesktopAutomationEdit(request, latest.current.previewDraft, latest.current.readPreviewGeneration) });
       }
     }
 

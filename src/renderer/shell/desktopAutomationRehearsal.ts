@@ -125,6 +125,8 @@ type Set = {
   assemblyHandRepair?: Z.infer<typeof AssemblyHandRepairOperationGuardSchema>;
   assemblyHandPreviewed?: boolean;
   liveComicCue?: true;
+  soundTrial?: true;
+  soundTrialPreview?: number;
   comicChoiceHistory?: ComicChoiceHistory;
   comicLiveArtwork?: Map<string, NonNullable<RehearsalDraft['comicLiveArtwork']>>;
   comicChoiceHistoryUnavailable?: true;
@@ -163,6 +165,7 @@ type Editor = {
   mainRepairBudget?: MainRepairBudget;
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
   preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot' | 'project', startPausedAtMs?: number, verifyLiveSource?: true) => boolean;
+  readPreviewGeneration?: () => number | undefined;
   commit: (project: Project, label?: string) => number;
 };
 
@@ -685,6 +688,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   if (!occurrenceAction && action.kind !== 'retain' && !(action.kind === 'release' && !action.candidateId) &&
       stagedIds.some(id => sets.get(id)?.occurrenceKey))
     return { ok: false, code: 'INVALID_REQUEST', message: '此出场返工只允许按原授权复核、采纳或释放。' };
+
+  // The 07A comparison owns read-only sound candidates. Do not allow
+  // a generic combine/retain/confirm route to turn one into an edit.
+  if (stagedIds.some(id => sets.get(id)?.soundTrial) &&
+      (!['compare', 'observe', 'preview', 'release'].includes(action.kind) ||
+        action.kind === 'preview' && !action.currentCandidate))
+    return { ok: false, code: 'INVALID_REQUEST', message: '响点试演只允许核对当前版本、试听与释放，正式采纳另行授权。' };
 
   function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = [], compactId?: string, batchArtwork: readonly BatchArtworkBinding[] = [], explicitRetime?: RetimeBaseline[number]) {
     const locks = set.batch?.lockedPaths ?? set.crossBatchLocks;
@@ -1596,12 +1606,22 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           variant.operations[0].name !== 'shot.comic-cue' && !comicArtwork(variant.operations[0]) ||
           !('shotId' in variant.operations[0]) || variant.operations[0].shotId !== action.shotIds[0])))
         return { ok: false, code: 'INVALID_REQUEST', message: '同组喜剧节拍只比较同一镜头的独立完整演法。' };
+      const trialOps = action.variants.flatMap(variant => variant.operations.flatMap(op =>
+        op.name === 'shot.comic-cue' && op.input.soundTrial ? [op.input.soundTrial] : []));
+      if (trialOps.length) {
+        const identity = (row: typeof trialOps[number]) =>
+          JSON.stringify([row.cueId, row.clipId, row.takeId, row.sequenceId, row.occurrenceId]);
+        if (action.variants.length !== 3 || trialOps.length !== 3 ||
+            new globalThis.Set(trialOps.map(row => row.mode)).size !== 3 ||
+            trialOps.some(row => identity(row) !== identity(trialOps[0]!)))
+          return { ok: false, code: 'INVALID_REQUEST', message: '同组响点试听必须是同一授权音效的提前、正拍、静音三个独立选择。' };
+      }
       const scopeOptions: RehearsalScopeOptions = {
         allowSharedDefinitions: action.allowSharedDefinitions === true,
         allowSharedScenes: action.allowSharedScenes === true,
       };
       const set: Set = { id: crypto.randomUUID(), goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
-        revision: editor.current.revision, scopeOptions, candidates: new Map(), ...(comicCue && { liveComicCue: true as const }) };
+        revision: editor.current.revision, scopeOptions, candidates: new Map(), ...(comicCue && { liveComicCue: true as const }), ...(trialOps.length && { soundTrial: true as const }) };
       const limitations: string[] = [];
       const hasLocalSteps = comicCue || action.variants.some(variant => variant.operations.some(op => op.name === 'foot-contact.rehearse' || op.name === 'shot.artwork-return'));
       const handOperation = action.variants.flatMap(row => row.operations).find(op => op.name === 'character.part.instance.edit' &&
@@ -3602,6 +3622,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         });
       }
       case 'preview': {
+        if (set.soundTrial && !editor.readPreviewGeneration)
+          return { ok: false, code: 'UNAVAILABLE', message: '当前播放器无法核对试听状态，暂不能安全试听。' };
+        if (set.soundTrial && editor.readPreviewGeneration?.() !== undefined)
+          return { ok: false, code: 'INVALID_REQUEST', message: '请先关闭当前试听或预览窗口，再切换响点方案。' };
         const candidate = find(action.candidateId);
         const liveCandidate = action.currentCandidate;
         if (liveCandidate && (liveCandidate.revision !== editor.current.revision || liveCandidate.revision !== set.revision ||
@@ -3641,6 +3665,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         } : undefined, artworkReview || liveCandidate ? 'shot' : undefined, action.auditLocation?.timeMs, liveCandidate ? true : undefined)) {
           return { ok: false, code: 'COMMAND_FAILED', message: 'Select a Shot in this rehearsal and close any existing preview first.' };
         }
+        if (set.soundTrial) set.soundTrialPreview = editor.readPreviewGeneration?.();
         if (!action.auditLocation) set.voiceAudition?.previewed.add(candidate.id);
         if (set.assemblyHandRepair && set.revision === editor.current.revision) set.assemblyHandPreviewed = true;
         if (!action.auditLocation && repair && set.revision === editor.current.revision && action.shotId === repair.scope.shotId && candidate.changes.length) {
@@ -3986,6 +4011,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return result({ status: 'extracted', candidateId: candidate.id, revision, recipeId: recipe.id, presetId: motion.id });
       }
       case 'release':
+        if (set.soundTrial && set.soundTrialPreview !== undefined &&
+          (!editor.readPreviewGeneration || editor.readPreviewGeneration() === set.soundTrialPreview))
+          return { ok: false, code: 'INVALID_REQUEST', message: '请先关闭本组正在播放的试听窗口，再结束试演。' };
         if (action.candidateId) {
           set.candidates.delete(action.candidateId);
           const row = set.batch?.rows.find(row => row.id === action.candidateId);

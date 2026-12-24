@@ -4146,6 +4146,7 @@ export function EditorShell(): React.JSX.Element {
         return finishCloseProject(choice === 'save' ? 'save-and-close' : 'close-without-saving', before?.dirty ?? false, check);
       },
     },
+    readPreviewGeneration: () => productPreviewOpenRef.current ? productPreviewSessionRef.current : undefined,
     previewDraft: (project, shotId, range, geometry, retained) => {
       if (range && geometry?.readOnlySource) {
         const opened = openVerifiedLiveEditorialPreview(geometry.readOnlySource, shotId, geometry.startTimeMs ?? 0, project, range, geometry.takeAudition);

@@ -15,6 +15,9 @@ import type { TimelineEvent } from '../models/timeline-event';
 import { firstExportFrameTimeAtOrAfter, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import { deleteCharacterActionEvent, upsertCharacterActionEvent } from './CharacterActionEventService';
 import { DialogueService } from './DialogueService';
+import { planAlignAudioClipSyncPointToCue } from './EffectCueService';
+import { effectDriverTime } from '../models/effectCue';
+import { stagePickEditingScope } from './StagePickService';
 import { isNarratorDialogue } from '../models/dialogue';
 import { characterTemplateHeadParts } from './CharacterMotionTemplateService';
 import { upsertExpressionEventAtTime } from './ExpressionEventService';
@@ -153,11 +156,53 @@ function reeditComicCue(project: Project, shot: Shot, input: ComicPerfCue): Proj
   return rebuilt;
 }
 
-export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation, reeditCueId, listenerReaction }: ComicPerfCue,
+/** Audition only a known, unlocked SFX owned by exactly one action cue.
+ * Reuse the authored source sync point; never guess first onset or shift picture. */
+export function auditionComicSound(project: Project, shot: Shot, input: NonNullable<ComicPerfCue['soundTrial']>): Project {
+  const scope = stagePickEditingScope(project, shot.id);
+  const occurrence = scope.occurrences[0];
+  if (scope.takeId !== input.takeId || scope.sequenceId && (scope.occurrences.length !== 1 || !occurrence ||
+      input.sequenceId !== scope.sequenceId || input.occurrenceId !== occurrence.occurrenceId ||
+      occurrence.rate !== 1 || occurrence.reverse || occurrence.sourceInMs !== 0 || occurrence.sourceOutMs !== shot.durationMs) || !scope.sequenceId && (input.sequenceId || input.occurrenceId))
+    throw Error('出场演法或源时钟不明确，不能试演指定响点。');
+  const cue = shot.effectCues?.find(row => row.id === input.cueId);
+  const clip = shot.audioClips.find(row => row.id === input.clipId);
+  if (!cue || !clip || clip.role !== 'sfx' || clip.muted || clip.volume <= 0 ||
+      !['event', 'marker'].includes(cue.driver.kind) || !cue.audioClipIds.includes(clip.id) ||
+      effectDriverTime(shot, cue.driver) !== cue.lastDriverMs ||
+      cue.driver.kind === 'event' && !shot.timelineEvents.some(event => event.id === cue.driver.id &&
+        (event.type === 'character-action' || event.type === 'move')) ||
+      cue.lockedAudioClipIds?.includes(clip.id) ||
+      shot.effectCues?.some(row => row.id !== cue.id && row.audioClipIds.includes(clip.id) || row.driver.kind === 'audio' && row.driver.id === clip.id) ||
+      shot.dialogues.some(line => line.audioClipId === clip.id || line.voiceSplice?.clips.some(part => part.id === clip.id)))
+    throw Error('仅试听明确动作标记绑定的单一未锁音效，不改对白或其他声音。');
+  const source = project.assets.find(row => row.id === clip.assetId);
+  if (source?.kind !== 'audio' || !source.sha256 || source.durationMs === undefined || clip.endMs <= clip.startMs ||
+      clip.offsetMs + clip.endMs - clip.startMs > source.durationMs)
+    throw Error('源录音或裁切范围未核实。');
+  const inside = (row: typeof clip) => !occurrence || row.startMs >= occurrence.sourceInMs && row.endMs <= occurrence.sourceOutMs;
+  if (!inside(clip)) throw Error('原音效超出当前出场的源区间。');
+  const aligned = planAlignAudioClipSyncPointToCue(project, shot.id, cue.id, clip.id, {
+    cueOffsetMs: input.mode === 'early-three' ? -frameTimeMs(3, project.fps) : 0,
+  });
+  if (!aligned.ok) throw Error(aligned.reason || '不能对齐片内响点。');
+  if (input.mode === 'mute') return ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shot.id ? row : {
+    ...row, audioClips: row.audioClips.map(item => item.id === clip.id ? { ...item, muted: true } : item),
+  }) });
+  const shifted = aligned.project.shots.find(row => row.id === shot.id)?.audioClips.find(row => row.id === clip.id);
+  if (!shifted || !inside(shifted)) throw Error('对位后的音效超出当前出场。');
+  return aligned.project;
+}
+
+export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation, reeditCueId, listenerReaction, soundTrial }: ComicPerfCue,
   createId: () => string = () => crypto.randomUUID()): Project {
   const shot = project.shots.find(row => row.id === shotId);
   if (!shot || shot.sharedSceneLink) throw new Error('请选择有独立内容的镜头。');
   assertShotEditable(project, shotId);
+  if (soundTrial) {
+    if (cue || target || muteEffects || omitReactionEventId || linePresentation || reeditCueId || listenerReaction) throw Error('只选择一个响点试演。');
+    return auditionComicSound(project, shot, soundTrial);
+  }
   if (listenerReaction) {
     if (cue || target || muteEffects || omitReactionEventId || linePresentation || reeditCueId) throw Error('只选择一个听者反应。');
     const { dialogueId, listenerLayerId, eventId, mode } = listenerReaction;

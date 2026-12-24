@@ -12,6 +12,7 @@ import { ComicPerfCueSchema, type ComicPerfCue } from '../../src/domain/models/c
 import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProject';
 import { randomUUID } from 'node:crypto';
 import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../helpers/boneTreeFixtures';
+import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
 import { rehearseComicPerfCue } from "../../src/domain/services/ComicPerfCueService";
 
 function fixture() {
@@ -392,5 +393,99 @@ it('auditions only a listener’s owned temporary composite expression pair, pro
   }] });
   expect(() => plan(bound, 'delay-two')).toThrow(/知情/u);
   expect(() => plan(bound, 'omit')).toThrow(/知情/u);
+
+});
+
+it('tries exactly the native authored impact offset without changing any picture or other audio', async () => {
+  const base = buildProject();
+  const cueId = randomUUID(), marker = randomUUID(), clipId = randomUUID(), other = randomUUID(), asset = randomUUID();
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, { id: asset, name: 'Existing impact fixture', kind: 'audio',
+    mimeType: 'audio/wav', durationMs: 400, relativePath: 'sound.wav', sha256: 'b'.repeat(64) }],
+    shots: base.shots.map(shot => ({ ...shot, timelineMarkers: [{ id: marker, name: '撞击', timeMs: 800 }],
+      audioClips: [{ id: clipId, name: '拳声', assetId: asset, startMs: 700, endMs: 950, offsetMs: 50, syncPointSourceMs: 150, volume: .8, role: 'sfx' },
+        { id: other, name: '另一声', assetId: asset, startMs: 1000, endMs: 1150, offsetMs: 0, volume: .5, role: 'sfx' }],
+      effectCues: [{ id: cueId, name: '撞击响点', driver: { kind: 'marker', id: marker }, lastDriverMs: 800, layerIds: [], eventIds: [], audioClipIds: [clipId], audioSyncOffsets: [{ clipId, offsetMs: 0 }] }] })),
+  });
+  const shot = project.shots[0]!;
+  const build = (mode: 'early-three' | 'on-beat' | 'mute') => rehearseComicPerfCue(project, shot.id,
+    ComicPerfCueSchema.parse({ soundTrial: { cueId, clipId, mode, takeId: null } })).shots[0]!;
+  const early = build('early-three'), beat = build('on-beat'), muted = build('mute');
+  expect(early.audioClips[0]).toMatchObject({ startMs: 575, endMs: 825, offsetMs: 50, syncPointSourceMs: 150, volume: .8 });
+  expect(early.effectCues?.[0]?.audioSyncOffsets).toEqual([{ clipId, offsetMs: -125 }]);
+  expect(beat.audioClips[0]).toEqual(shot.audioClips[0]);
+  expect(muted.audioClips[0]).toEqual({ ...shot.audioClips[0], muted: true });
+  for (const row of [early, beat, muted]) {
+    expect(row.audioClips[1]).toEqual(shot.audioClips[1]);
+    expect(row.timelineEvents).toEqual(shot.timelineEvents);
+    expect(row.layers).toEqual(shot.layers);
+    expect(row.dialogues).toEqual(shot.dialogues);
+  }
+  const clock = (row: Shot) => resolveCompositionAudioClips(project, row);
+  expect(clock(early).find(row => row.id === clipId)).toMatchObject({ startMs: 575, endMs: 825, offsetMs: 50, volume: .8 });
+  expect(clock(muted).find(row => row.id === clipId)).toMatchObject({ volume: 0 });
+  expect(clock(muted).find(row => row.id === other)).toMatchObject({ startMs: 1000, endMs: 1150, volume: .5 });
+  expect(project.shots[0]).toEqual(shot);
+  const locked = ProjectSchema.parse({ ...project, shots: [{ ...shot, effectCues: [{ ...shot.effectCues![0], lockedAudioClipIds: [clipId] }] }] });
+  expect(() => rehearseComicPerfCue(locked, shot.id, ComicPerfCueSchema.parse({ soundTrial: { cueId, clipId, mode: 'mute', takeId: null } }))).toThrow();
+  const missing = ProjectSchema.parse({ ...project, shots: [{ ...shot, audioClips: shot.audioClips.map(row => row.id === clipId ? { ...row, syncPointSourceMs: undefined } : row) }] });
+  expect(() => rehearseComicPerfCue(missing, shot.id, ComicPerfCueSchema.parse({ soundTrial: { cueId, clipId, mode: 'on-beat', takeId: null } }))).toThrow(/响点/u);
+
+  const tooEarly = ProjectSchema.parse({ ...project, shots: [{ ...shot, timelineMarkers: [{ id: marker, name: '撞击', timeMs: 180 }],
+    effectCues: [{ ...shot.effectCues![0], lastDriverMs: 180 }] }] });
+  expect(() => rehearseComicPerfCue(tooEarly, shot.id, ComicPerfCueSchema.parse({ soundTrial: { cueId, clipId, mode: 'early-three', takeId: null } }))).toThrow(/前奏/u);
+
+  editorProjectStore.open('sound-trial.pandastage', project);
+  const before = editorProjectStore.getSnapshot()!, host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host), sessionId = randomUUID();
+  const session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const seen: Project[] = []; let latestSet = ''; let latestCandidate = ''; let task: Promise<void> | undefined;
+  let previewGeneration: number | undefined; let generation = 0;
+  const readPreviewGeneration = () => previewGeneration;
+  const preview = (model: Project) => {
+    if (previewGeneration !== undefined) return false;
+    previewGeneration = ++generation; seen.push(model); return true;
+  };
+  const run: Parameters<Parameters<Parameters<typeof ComicBeatControls>[0]['dispatch']>[0]>[0] = async action => {
+    const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(), appVersion: 'test',
+      deadlineMs: Date.now() + 5000, command: { name: 'rehearsal', session, action } }), preview, undefined, undefined, undefined, undefined, undefined, readPreviewGeneration);
+    if (!result.ok) throw Error(result.message);
+    if (action.kind === 'start') latestSet = String(result.data.setId);
+    if (action.kind === 'preview') latestCandidate = action.candidateId;
+    return result.data;
+  };
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  try {
+    await act(() => root.render(createElement(ComicBeatControls, { shot, project, revision: before.revision,
+      blocked: false, dispatch: work => { task = work(run); }, release: async id => { await run({ kind: 'release', setId: id }); } })));
+    const select = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith('已绑定的动作音效'))!.querySelector('select')!;
+    act(() => { select.value = cueId + ':' + clipId; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    const start = [...host.querySelectorAll('button')].find(node => node.textContent === '试听三个响点方案')!;
+    expect(start.disabled).toBe(false);
+    await act(async () => { start.click(); await task; });
+    for (const label of ['提前三帧', '正拍', '仅该音效静音']) {
+      const row = [...host.querySelectorAll('span')].find(node => node.textContent === label)!.parentElement!;
+      expect(row.textContent).not.toContain('采纳');
+      // The product player must be closed before switching audition versions.
+      previewGeneration = undefined;
+      await act(async () => { row.querySelector('button')!.click(); await task; });
+    }
+    expect(seen.map(model => model.shots[0])).toEqual([early, beat, muted]);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    // Even a direct Agent request cannot write a 07A audition.
+    const attempt = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(), appVersion: 'test',
+      deadlineMs: Date.now() + 5000, command: { name: 'rehearsal', session, action: { kind: 'confirm', setId: latestSet,
+        candidateId: latestCandidate, expectedRevision: before.revision } } }));
+    expect(attempt.ok).toBe(false);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    await expect(run({ kind: 'release', setId: latestSet })).rejects.toThrow(/关闭本组/u);
+    expect(previewGeneration).toBe(3);
+    await expect(run({ kind: 'preview', setId: latestSet, candidateId: latestCandidate, shotId: shot.id,
+      currentCandidate: { revision: before.revision, version: 1 } })).rejects.toThrow(/关闭当前/u);
+    expect(seen).toHaveLength(3);
+    // Explicitly closing this player permits release even if a different player opened subsequently.
+    previewGeneration = ++generation;
+    await act(async () => { [...host.querySelectorAll('button')].find(node => node.textContent === '保留原版／结束试演')!.click(); await task; });
+    expect(previewGeneration).toBe(4);
+  } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 
 });

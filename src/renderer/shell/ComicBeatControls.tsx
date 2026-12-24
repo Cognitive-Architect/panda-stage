@@ -5,6 +5,7 @@ import type { Shot } from '../../domain/models/shot';
 import type { ComicPerfCue } from '../../domain/models/comicPerfCue';
 import { canMuteComicEffect, comicInnerVoiceClip } from '../../domain/services/ComicPerfCueService';
 import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
+import { stagePickEditingScope } from '../../domain/services/StagePickService';
 import { Button } from '../ui';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
@@ -12,9 +13,10 @@ type Run = (action: Action) => Promise<Record<string, unknown>>;
 type Candidate = { id: string; version: number; label: string; changed: number };
 
 /** One explicit comic beat, three native rehearsal versions on the same shot clock. */
-export function ComicBeatControls({ shot, characters = [], revision, blocked, dispatch, release }: {
-  shot: Shot; characters?: Project['characters']; revision: number; blocked: boolean; dispatch: (task: (run: Run) => Promise<void>) => void; release: (setId: string) => Promise<void>;
+export function ComicBeatControls({ shot, project, characters = [], revision, blocked, dispatch, release }: {
+  shot: Shot; project?: Project; characters?: Project['characters']; revision: number; blocked: boolean; dispatch: (task: (run: Run) => Promise<void>) => void; release: (setId: string) => Promise<void>;
 }) {
+  const [soundSelection, setSoundSelection] = useState('');
   const [reeditId, setReeditId] = useState('');
   const [reactionId, setReaction] = useState('');
   const [listenLineId, setListenLine] = useState('');
@@ -34,7 +36,7 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
   const [face, setFace] = useState('');
   const [mouth, setMouth] = useState<'keep' | 'freeze-rest'>('keep');
   const [overlayScope, setOverlayScope] = useState<'eyes' | 'style' | 'spirit'>('spirit');
-  const [group, setGroup] = useState<{ id: string; revision: number; candidates: Candidate[]; listenerTrial?: boolean }>();
+  const [group, setGroup] = useState<{ id: string; revision: number; candidates: Candidate[]; listenerTrial?: boolean; soundTrial?: boolean }>();
   const [seen, setSeen] = useState<string[]>([]);
   const [notice, setNotice] = useState('');
   const [partial, setPartial] = useState<string>();
@@ -49,6 +51,15 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
       if (group) void group.release(group.id).catch(() => undefined);
     };
   }, []);
+  const soundScope = project && stagePickEditingScope(project, shot.id);
+  const soundOptions = (shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(id => {
+    const clip = shot.audioClips.find(row => row.id === id && row.role === 'sfx');
+    return clip ? [{ cue, clip, key: cue.id + ':' + clip.id }] : [];
+  }));
+  const selectedSound = soundOptions.find(row => row.key === soundSelection);
+  const actualOccurrence = soundScope?.occurrences[0];
+  const soundScopeReady = soundScope && (!soundScope.sequenceId || soundScope.occurrences.length === 1 &&
+    actualOccurrence?.rate === 1 && !actualOccurrence.reverse && actualOccurrence.sourceInMs === 0 && actualOccurrence.sourceOutMs === shot.durationMs);
   const line = shot.dialogues.find(row => row.id === dialogueId);
   const visualLine = shot.dialogues.find(row => row.id === visualDialogueId);
   const voiceClip = line && comicInnerVoiceClip(shot, line.id);
@@ -169,6 +180,28 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
         setGroup({ id, revision, candidates: data.candidates as Candidate[] });
         setSeen([]); setNotice(''); setPartial(undefined);
       })}>{reeditId ? '比较新触发与原版' : performanceMode ? '同场试播三种演法' : (hasQuietVariant ? '试播三版' : '试播两版') + (visual && visualLine ? '及仅反应' : '')}</Button>
+      {project && <details><summary>指定音效响点三版</summary>
+        <label>已绑定的动作音效<select value={soundSelection} onChange={event => setSoundSelection(event.target.value)}>
+          <option value="">选择明确的已授权音效</option>{soundOptions.map(({ cue, clip, key }) => <option key={key} value={key}>{cue.name} · {clip.name} · {clip.syncPointSourceMs === undefined ? '缺片内响点' : clip.syncPointSourceMs + 'ms'}{cue.lockedAudioClipIds?.includes(clip.id) ? ' · 锁定' : ''}</option>)}
+        </select></label>
+        {!soundScopeReady && <p>当前出场与演法不唯一、变速或片段裁切，不能试演。</p>}
+        <p>同画面、同原声底：提前三帧、正拍、仅静音所选音效。原版另供参照，不在此采纳。</p>
+        <Button disabled={blocked || !selectedSound || !soundScopeReady || selectedSound.clip.syncPointSourceMs === undefined || !!selectedSound.cue.lockedAudioClipIds?.includes(selectedSound.clip.id)}
+          onClick={() => dispatch(async run => {
+            if (!selectedSound || !soundScopeReady || !soundScope) return;
+            const source = { cueId: selectedSound.cue.id, clipId: selectedSound.clip.id, takeId: soundScope.takeId,
+              ...(actualOccurrence && { sequenceId: actualOccurrence.sequenceId, occurrenceId: actualOccurrence.occurrenceId }) };
+            const variants = [{ mode: 'early-three', label: '提前三帧' }, { mode: 'on-beat', label: '正拍' }, { mode: 'mute', label: '仅该音效静音' }] as const;
+            const data = await run({ kind: 'start', goal: '同画面指定音效响点试听', shotIds: [shot.id], expectedRevision: revision,
+              variants: variants.map(({ mode, label }) => ({ label, operations: [{ name: 'shot.comic-cue' as const, shotId: shot.id,
+                input: { soundTrial: { ...source, mode } } }] })) });
+            const id = String(data.setId);
+            if (!life.current) { await release(id); return; }
+            owned.current = { id, release };
+            setGroup({ id, revision, candidates: data.candidates as Candidate[], soundTrial: true });
+            setSeen([]); setNotice(''); setPartial(undefined);
+          })}>试听三个响点方案</Button>
+      </details>}
       <details><summary>听者反应三版</summary>
         <label>触发对白原声<select value={listenLineId} onChange={event => { setListenLine(event.target.value); setListenReaction(''); }}>
           <option value="">选择对白</option>{shot.dialogues.filter(row => row.speakerLayerId && row.audioClipId && !row.voiceSplice).map(row =>
@@ -199,6 +232,7 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
       </details>
     </> : <>
       <p>同一镜头起止与原时钟。试播不写工程；不自动选择版本。</p>
+      {group.soundTrial && <p>请先关闭当前试听窗口，再切换方案或结束试演。</p>}
       {group.candidates.map(candidate => <div key={candidate.id}>
         <span>{candidate.label}</span>
         <Button variant="secondary" disabled={blocked || revision !== group.revision} onClick={() => dispatch(async run => {
@@ -207,7 +241,7 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
           setPartial(undefined);
           if (result.status === 'previewed') setSeen(previous => [...previous, candidate.id]);
         })}>原速带声回看</Button>
-        {(candidate.changed > 0 || group.listenerTrial) && <Button disabled={blocked || revision !== group.revision || !seen.includes(candidate.id)}
+        {!group.soundTrial && (candidate.changed > 0 || group.listenerTrial) && <Button disabled={blocked || revision !== group.revision || !seen.includes(candidate.id)}
           onClick={() => dispatch(async run => {
             if (group.listenerTrial && candidate.changed === 0) {
               await run({ kind: 'release', setId: group.id });
