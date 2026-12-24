@@ -1,9 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { bindEffectCue } from '../../src/domain/services/EffectCueService';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { bindEffectCue } from '../../src/domain/services/EffectCueService';
 import { ProjectSchema } from '../../src/domain';
 import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
-import { applyShotTakeComposition, planShotTakeComposition } from '../../src/domain/services/ShotTakeComposeService';
+import {
+  applyShotTakeComposition,
+  planOccurrenceTakeComposition,
+  planShotTakeComposition,
+} from '../../src/domain/services/ShotTakeComposeService';
+import { editorialClock } from '../../src/domain/selectors/editorialClock';
+import { resolveEditorialAudioMix } from '../../src/domain/selectors/editorialMix';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -116,8 +124,10 @@ describe('cross-take partial composition (#2137)', () => {
     expect(plan.conflicts).toEqual([]);
     expect(plan.sources).toEqual({
       pauses: { takeId: f.takeAId, takeName: '原版', fellBackToBase: false },
+      voice: { takeId: f.takeAId, takeName: '原版', fellBackToBase: false },
       expressions: { takeId: f.takeCId, takeName: '变脸拳声晚三帧版', fellBackToBase: false },
       audio: { takeId: f.takeAId, takeName: '原版', fellBackToBase: false },
+      motion: { takeId: f.takeAId, takeName: '原版', fellBackToBase: false },
     });
     const composedShot = plan.candidateProject!.shots[0]!;
     expect(composedShot.timelineEvents.find(e => e.id === f.exprId)).toMatchObject({ startMs: 1333, endMs: 1333 });
@@ -193,4 +203,159 @@ describe('cross-take partial composition (#2137)', () => {
       editorProjectStore.clear();
     }
   });
+
+  it('scopes composition strictly to the second occurrence in 16 -> 17 -> 16 (120 frames), keeping F17 and cut points fixed while changing F89 (#2138)', () => {
+    const f = buildShot9ThreeTakesFixture();
+    const shot17Id = '50000000-0000-4000-8000-000000006017';
+    const seqId = '60000000-0000-4000-8000-000000006001';
+    const occ1Id = '60000000-0000-4000-8000-000000006011';
+    const occMidId = '60000000-0000-4000-8000-000000006012';
+    const occ2Id = '60000000-0000-4000-8000-000000006013';
+
+    const shot17 = {
+      ...f.project.shots[0]!,
+      id: shot17Id,
+      name: '17 藏了什么',
+      durationMs: 4000,
+      dialogues: [],
+      audioClips: [],
+      timelineEvents: [],
+    };
+    const project = ProjectSchema.parse({
+      ...f.project,
+      fps: 24,
+      shots: [f.project.shots[0]!, shot17],
+      activeEditorialSequenceId: seqId,
+      editorialSequences: [{
+        id: seqId,
+        name: '16-17-16 试剪',
+        occurrences: [
+          { id: occ1Id, shotId: f.shotId, sourceInMs: 0, sourceOutMs: 2000 },
+          { id: occMidId, shotId: shot17Id, sourceInMs: 1000, sourceOutMs: 3000, rate: 2 },
+          { id: occ2Id, shotId: f.shotId, sourceInMs: 0, sourceOutMs: 2000 },
+        ],
+      }],
+    });
+
+    const beforeClock = editorialClock(project);
+    expect(beforeClock.durationMs).toBe(5000); // 120 frames @ 24fps
+    expect(beforeClock.spans.map(s => [s.startMs, s.endMs])).toEqual([[0, 2000], [2000, 3000], [3000, 5000]]);
+
+    // Preview read-only first
+    const planned = planOccurrenceTakeComposition(project, {
+      sequenceId: seqId,
+      occurrenceId: occ2Id,
+      selections: { expressions: f.takeBId, audio: f.takeCId },
+      saveAsTakeName: '第二次出场独立合版',
+    });
+    expect(planned.plan.canApply).toBe(true);
+    expect(planned.candidateProject).not.toBeNull();
+
+    // Adopt as single undoable transaction
+    editorProjectStore.open('C:/synthetic-occ-compose.pandastage', project);
+    try {
+      const before = editorProjectStore.getSnapshot()!.project;
+      const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+      const expectedRevision = editorProjectStore.getSnapshot()!.revision;
+      const run = (kind: 'plan' | 'apply') => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        sessionId: session.sessionId, requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+        command: {
+          name: 'editorial.occurrence.compose.' + kind, session, expectedRevision, sequenceId: seqId, occurrenceId: occ2Id,
+          selections: { expressions: f.takeBId, audio: f.takeCId }, saveAsTakeName: '第二次出场独立合版',
+          ...(kind === 'plan' ? { previewInEditor: true } : {}),
+        },
+      }), (view, shotId, range, geometry) => {
+        expect([shotId, range, geometry?.startTimeMs]).toEqual([f.shotId, 'project', 3000]);
+        expect(resolveEditorialAudioMix(view)!.clips.filter(c => c.name === '拳').map(c => c.startMs)).toEqual([1417, 4542]);
+        return true;
+      });
+      expect(run('plan')).toMatchObject({ ok: true, data: { canApply: true, previewed: true } });
+      expect(editorProjectStore.getSnapshot()!.project).toBe(before);
+      expect(run('apply')).toMatchObject({ ok: true, data: { takeId: expect.any(String), sources: { audio: { takeId: f.takeCId } } } });
+
+      const adopted = editorProjectStore.getSnapshot()!.project;
+      const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(adopted)));
+      const afterClock = editorialClock(reopened);
+      // Cut points F47/48 (2000ms) and F71/72 (3000ms) remain fixed
+      expect(afterClock.durationMs).toBe(5000);
+      expect(afterClock.spans.map(s => [s.startMs, s.endMs])).toEqual([[0, 2000], [2000, 3000], [3000, 5000]]);
+      // First occurrence (F17) and live source shot stay unchanged (expr 1208ms, punch 1417ms)
+      expect(afterClock.spans[0]!.shot.timelineEvents.find(e => e.id === f.exprId)).toMatchObject({ startMs: 1208 });
+      expect(afterClock.spans[0]!.shot.audioClips.find(c => c.id === f.punchClipId)).toMatchObject({ startMs: 1417 });
+      expect(reopened.shots[0]!.timelineEvents.find(e => e.id === f.exprId)).toMatchObject({ startMs: 1208 });
+      // Second occurrence (F89) reflects ONLY the composed expression (1333ms) and single-offset punch (1542ms)
+      expect(afterClock.spans[2]!.shot.timelineEvents.find(e => e.id === f.exprId)).toMatchObject({ startMs: 1333 });
+      expect(afterClock.spans[2]!.shot.audioClips.find(c => c.id === f.punchClipId)).toMatchObject({ startMs: 1542 });
+      // Audio mix reflects different punch timestamps for occurrence 1 (1417ms) vs occurrence 2 (3000 + 1542 = 4542ms)
+      const mix = resolveEditorialAudioMix(reopened)!;
+      const punchClips = mix.clips.filter(c => c.name === '拳').sort((a, b) => a.startMs - b.startMs);
+      expect(punchClips.map(c => c.startMs)).toEqual([1417, 4542]);
+
+      // Single undo restores both occurrences and all source takes
+      expect(editorProjectStore.undo()).toBe(true);
+      expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(before.editorialSequences);
+      expect(listShotTakes(editorProjectStore.getSnapshot()!.project, f.shotId)!.length).toBe(3);
+    } finally {
+      editorProjectStore.clear();
+    }
+  });
+});
+
+it('combines recording and pause timing by dialogue ID (#2153 R4)', () => {
+  const f = buildShot9ThreeTakesFixture();
+  const plan = planShotTakeComposition(f.project, { shotId: f.shotId, baseTakeId: f.takeAId,
+    selections: { voice: f.takeBId, pauses: f.takeCId } });
+  const shot = plan.candidateProject!.shots[0]!;
+  const line = shot.dialogues.find(d => d.id === f.d2Id)!;
+  expect(line.startMs).toBe(2563);
+  expect(shot.audioClips.find(c => c.id === line.audioClipId)?.startMs).toBe(2563);
+});
+
+it.each(['missing', 'text', 'timing'])('keeps the locked second line when voice is %s (#2153 R5)', kind => {
+  const f = buildShot9ThreeTakesFixture();
+  const shot = f.project.shots[0]!;
+  const copy = structuredClone(shot);
+  const line = copy.dialogues.find(row => row.id === f.d2Id)!;
+  if (kind === 'missing') {
+    copy.dialogues = copy.dialogues.filter(row => row.id !== line.id);
+    copy.audioClips = copy.audioClips.filter(row => row.id !== line.audioClipId);
+  } else if (kind === 'text') line.text += '改';
+  else line.endMs += 125;
+  f.project.shotTakes![0]!.takes.find(row => row.id === f.takeBId)!.overrides = shotTakeOverrides(shot, copy);
+  const plan = planShotTakeComposition(f.project, { shotId: f.shotId, baseTakeId: f.takeAId,
+    selections: { voice: f.takeBId, expressions: f.takeCId }, lockedDialogueIds: [f.d2Id], fallbackConflictingChannels: true });
+  expect(plan.sources.voice.fellBackToBase).toBe(true);
+  expect(plan.sources.expressions.takeId).toBe(f.takeCId);
+  expect(plan.candidateProject!.shots[0]!.dialogues).toEqual(shot.dialogues);
+});
+
+it('reports the retained recording timing when pauses cannot fit (#2153 R4)', () => {
+  const f = buildShot9ThreeTakesFixture();
+  const shot = f.project.shots[0]!;
+  const copy = structuredClone(shot);
+  const line = copy.dialogues.find(row => row.id === f.d2Id)!;
+  line.endMs -= 80;
+  copy.audioClips.find(c => c.id === line.audioClipId)!.endMs -= 80;
+  f.project.shotTakes![0]!.takes.find(row => row.id === f.takeBId)!.overrides = shotTakeOverrides(shot, copy);
+  const plan = planShotTakeComposition(f.project, { shotId: f.shotId, selections: { voice: f.takeBId, pauses: f.takeCId },
+    fallbackConflictingChannels: true });
+  expect(plan.sources.pauses).toMatchObject({ takeId: f.takeBId, fellBackToBase: true });
+  expect(plan.conflicts).toMatchObject([{ channel: 'pauses', dialogueId: f.d2Id }]);
+  expect(plan.candidateProject!.shots[0]!.dialogues).toEqual(copy.dialogues);
+});
+
+it.each([true, false])('uses the actual pause source when base timing is explicitly selected: %s', explicit => {
+  const f = buildShot9ThreeTakesFixture();
+  const plan = planShotTakeComposition(f.project, {
+    shotId: f.shotId, baseTakeId: f.takeAId,
+    selections: { voice: f.takeCId, ...(explicit ? { pauses: f.takeAId } : {}) },
+  });
+  expect(plan.conflicts).toEqual([]);
+  const shot = plan.candidateProject!.shots[0]!;
+  const line = shot.dialogues.find(d => d.id === f.d2Id)!;
+  const start = explicit ? 2438 : 2563;
+  expect(line.startMs).toBe(start);
+  expect(shot.audioClips.find(c => c.id === line.audioClipId)?.startMs).toBe(start);
+  expect(plan.sources.pauses.takeId).toBe(explicit ? f.takeAId : f.takeCId);
+  expect(plan.sources.voice.takeId).toBe(f.takeCId);
 });

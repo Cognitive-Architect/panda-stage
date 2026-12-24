@@ -80,7 +80,7 @@ import { enterCompositionEditor, exitCompositionEditor } from './compositionEdit
 import { editNativeLibraryMode } from '../../domain/services/NativeResourceLibraryInstallation';
 import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceLibraryCharacterSync';
 import { shotApproval } from '../../domain/services/ShotFinalService';
-import { applyShotTakeComposition, planShotTakeComposition } from '../../domain/services/ShotTakeComposeService';
+import { applyOccurrenceTakeComposition, applyShotTakeComposition, planOccurrenceTakeComposition, planShotTakeComposition } from '../../domain/services/ShotTakeComposeService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
 import { directorKeyConflictValues, directorReverseGroups, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
@@ -2001,6 +2001,27 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '合成跨版创作方案');
       return outcome(current.revision, {
         command: command.name, shotId: command.shotId, takeId: appliedTakeId, sources: appliedSources,
+      });
+    }
+    if (command.name === 'editorial.occurrence.compose.plan') {
+      const planned = planOccurrenceTakeComposition(current.project, command);
+      const view = command.previewInEditor && planned.candidateProject && editorialView(planned.candidateProject, planned.sequenceId);
+      const span = view && editorialClock(view).spans.find(row => row.occurrence?.id === planned.occurrenceId);
+      return outcome(current.revision, {
+        ...(view && span ? { previewed: previewDraft(view, span.shot.id, 'project',
+          { width: view.width, height: view.height, fit: 'contain', startTimeMs: command.startTimeMs ?? span.startMs }) } : {}),
+        command: command.name, sequenceId: planned.sequenceId, occurrenceId: planned.occurrenceId,
+        shotId: planned.shotId, canApply: planned.plan.canApply, conflicts: planned.plan.conflicts, sources: planned.plan.sources,
+      });
+    }
+    if (command.name === 'editorial.occurrence.compose.apply') {
+      const applied = editorProjectStore.editProjectWithResult(project => {
+        const res = applyOccurrenceTakeComposition(project, command);
+        return { project: res.project, value: { takeId: res.takeId, sources: res.plan.sources } };
+      }, '仅对单次出场采纳合版');
+      return outcome(current.revision, {
+        command: command.name, sequenceId: command.sequenceId, occurrenceId: command.occurrenceId,
+        takeId: applied.value.takeId, sources: applied.value.sources,
       });
     }
     if (command.name === 'composition.list') return outcome(current.revision, {
