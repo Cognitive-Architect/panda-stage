@@ -168,13 +168,22 @@ it('pins a second occurrence sound while preserving source and follows exact off
     const guiSnapshot=editorProjectStore.getSnapshot()!;
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
     let unknown: 'not-sent' | 'accepted' | undefined = 'not-sent';
+    let acceptanceToken: string | undefined, acknowledgments = 0, settlementSetId: unknown;
     vi.stubGlobal('pandaStage',{desktopAutomation:{rehearsal: async (request: {name:string;action?:Record<string,unknown>}) => {
       if (request.name==='query') return {ok:true,data:{session}};
+      if (request.action?.kind==='occurrence-sound-ack') {
+        expect(request.action).toMatchObject({setId:settlementSetId,acceptanceReceipt:acceptanceToken});
+        acceptanceToken=undefined; acknowledgments++; return {ok:true,data:{status:'occurrence-sound-acknowledged'}};
+      }
       if (request.action?.kind==='occurrence-sound-accept' && unknown) {
+        acceptanceToken=crypto.randomUUID(); settlementSetId=request.action.setId;
         if (unknown==='accepted') expect(dispatch(request.action,soundId).ok).toBe(true);
         throw Error('transport disconnected');
       }
-      return dispatch(request.action!,soundId);
+      const result=dispatch(request.action!,soundId);
+      if (request.action?.kind==='occurrence-sound-find' && acceptanceToken && result.ok && result.data.setId===settlementSetId)
+        return {ok:true,data:{...result.data,acceptanceReceipt:acceptanceToken}};
+      return result;
     }}});
     const host=document.body.appendChild(document.createElement('div')),root=createRoot(host);
     const click=async(label:string)=>act(async()=>[...host.querySelectorAll('button')].find(button=>button.textContent===label)!.click());
@@ -211,6 +220,7 @@ it('pins a second occurrence sound while preserving source and follows exact off
       expect(editorialClock(editorProjectStore.getSnapshot()!.project).spans[1]!.shot.audioClips[0]!.startMs).toBe(325);
       expect(host.textContent).toContain('当前出场仍引用该演法');
       expect(host.textContent).toContain('已采纳响点');
+      expect(acknowledgments).toBe(2);
       expect(host.textContent).not.toContain(editorProjectStore.getSnapshot()!.project.editorialSequences![0]!.occurrences[1]!.takeId!);
     } finally { await act(async()=>root.unmount()); host.remove(); vi.unstubAllGlobals(); }
   } finally { editorProjectStore.clear(); }

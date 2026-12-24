@@ -699,6 +699,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
   const direction = z.string().trim().min(1).max(60);
   return z.strictObject({ name: z.literal('rehearsal'), ...scope, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('artwork-return-impact'), expectedRevision: TimeMsSchema, input: ShotArtworkReturnInputSchema }),
+    z.strictObject({ kind: z.literal('occurrence-sound-ack'), setId: z.uuid(), acceptanceReceipt: z.uuid() }),
     z.strictObject({ kind: z.literal('occurrence-sound-find'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid() }),
     z.strictObject({ kind: z.literal('occurrence-sound-start'), expectedRevision: TimeMsSchema,
       input: z.strictObject({ sequenceId: z.uuid(), occurrenceId: z.uuid(), cueId: z.uuid(), clipId: z.uuid(),

@@ -35,6 +35,11 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
     if (!reply.ok) throw Error(reply.message + (reply.outcomeUnknown ? ' 请找回本次核对结果，不要重复提交。' : ''));
     return reply.data;
   }
+  async function acknowledge(session: Command['session'], setId: string, reply: Record<string, unknown>) {
+    if (typeof reply.acceptanceReceipt !== 'string') return;
+    const ack = await command(session, { kind: 'occurrence-sound-ack', setId, acceptanceReceipt: reply.acceptanceReceipt });
+    if (ack.status !== 'occurrence-sound-acknowledged') throw Error('原采纳回执未核对，请重新找回。');
+  }
   async function currentSession() {
     const query = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
     if (!query.ok) throw Error(query.message);
@@ -53,6 +58,7 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
       setGroup(undefined); setViewed([]); return false;
     }
     if (reply.status !== 'occurrence-sound-found') throw Error('无法核对已有试听。');
+    await acknowledge(session, String(reply.setId), reply);
     setGroup({ session, setId: String(reply.setId), revision: Number(reply.revision), assetId: String(reply.assetId),
       choices: reply.choices as Choice[], unavailable: (reply.unavailable as Unavailable[] | undefined) ?? [], accepted: reply.accepted as { takeId: string; revision: number } | undefined });
     setViewed(unsettled ? [] : reply.viewed as string[]);
@@ -104,6 +110,7 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
             const reply = await command(group.session, { kind: 'occurrence-sound-accept', setId: group.setId, candidateTakeId: choice.takeId,
               expectedRevision: group.revision, sourceAssetId: group.assetId, confirm: true });
             if (reply.status !== 'occurrence-sound-accepted') throw Error('未确认采纳。');
+            await acknowledge(group.session, group.setId, reply);
             setGroup({ ...group, choices: [], accepted: { takeId: String(reply.takeId), revision: Number(reply.revision) } });
             setUnsettled(false); setViewed([]); setNotice('已仅采纳本次出场，可一次撤销。');
           })}>仅采纳此响点</Button>

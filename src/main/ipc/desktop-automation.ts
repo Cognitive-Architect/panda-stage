@@ -638,10 +638,11 @@ export async function startDesktopAutomation(options: {
   let productionGeneration: string | undefined;
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
-  type SoundAcceptance = { setId: string; session: { sessionId: string; projectId: string; instanceId: number } };
-  // A dispatched write stays owned until its reply is delivered or an exact
-  // fresh lookup reconciles it, including after its original socket closed.
-  const soundAcceptanceKey = (original: SoundAcceptance) =>
+  type SoundAcceptanceScope = { setId: string; session: { sessionId: string; projectId: string; instanceId: number } };
+  type SoundAcceptance = SoundAcceptanceScope & { candidateTakeId: string; receipt: string; resolved: boolean; rejected?: boolean };
+  // A dispatched write remains owned until the receiving caller acknowledges
+  // the exact acceptance or its fresh lookup; socket writes are not consumption.
+  const soundAcceptanceKey = (original: SoundAcceptanceScope) =>
     JSON.stringify([original.session.sessionId, original.session.projectId, original.session.instanceId, original.setId]);
   const unsettledSoundAcceptances = new Map<string, SoundAcceptance>();
   const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult, fromRenderer: boolean) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
@@ -1728,15 +1729,11 @@ export async function startDesktopAutomation(options: {
         try { return await work(); }
         finally { rehearsalPhasesMs[phase] = performance.now() - started; }
       };
-      const reply = (result: DesktopAutomationResult, delivered?: () => void) => {
+      const reply = (result: DesktopAutomationResult) => {
         activeRequestId = undefined;
         if (socket.destroyed) return;
         if (!stream) {
-          if (delivered) socket.write(`${JSON.stringify(result)}\n`, error => {
-            if (!error && !socket.destroyed) delivered();
-            socket.end();
-          });
-          else socket.end(`${JSON.stringify(result)}\n`);
+          socket.end(`${JSON.stringify(result)}\n`);
           return;
         }
         if (command.name === 'fla.graphic.import') socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
@@ -1750,13 +1747,22 @@ export async function startDesktopAutomation(options: {
         };
         socket.write(`${JSON.stringify({ id: stream.id, result, ...(timing ? { timing } : {}) })}\n`, error => {
           if (error || socket.destroyed) { socket.destroy(); return; }
-          delivered?.();
           socket.on('data', parseLine);
           socket.resume();
         });
       };
       if (command.name === 'rehearsal') {
         const action = command.action;
+        if (action.kind === 'occurrence-sound-ack') {
+          const key = soundAcceptanceKey({ session: command.session, setId: action.setId });
+          const original = unsettledSoundAcceptances.get(key);
+          if (!original?.resolved || original.receipt !== action.acceptanceReceipt ||
+              [...pending.values()].some(request => request.occurrenceSoundAcceptance === original)) {
+            reply(failure('UNAVAILABLE', '请先核对原响点采纳回执。')); return;
+          }
+          unsettledSoundAcceptances.delete(key);
+          reply({ ok: true, data: { status: 'occurrence-sound-acknowledged' } }); return;
+        }
         const unsettled = (action.kind === 'release' || action.kind === 'occurrence-sound-preview' || action.kind === 'occurrence-sound-accept') &&
           unsettledSoundAcceptances.has(soundAcceptanceKey({ session: command.session, setId: action.setId }));
         const blocked = unsettled || [...pending.values()].some(request => {
@@ -5221,8 +5227,9 @@ export async function startDesktopAutomation(options: {
         const soundLookupPending = soundLookupPendingSets();
         const soundLookupUnsettled = command.name === 'rehearsal' && command.action.kind === 'occurrence-sound-find'
           ? new Map(unsettledSoundAcceptances) : undefined;
-        const soundAcceptance = command.name === 'rehearsal' && command.action.kind === 'occurrence-sound-accept'
-          ? { setId: command.action.setId, session: command.session } : undefined;
+        const soundAcceptance: SoundAcceptance | undefined = command.name === 'rehearsal' && command.action.kind === 'occurrence-sound-accept'
+          ? { setId: command.action.setId, session: command.session, candidateTakeId: command.action.candidateTakeId,
+            receipt: randomUUID(), resolved: false } : undefined;
         if (soundAcceptance) unsettledSoundAcceptances.set(soundAcceptanceKey(soundAcceptance), soundAcceptance);
         const clearSoundAcceptance = (original: SoundAcceptance) => {
           const key = soundAcceptanceKey(original);
@@ -5267,9 +5274,12 @@ export async function startDesktopAutomation(options: {
           ...(releaseRepairScope && { collectRepairScope: true }),
           ...(collectGridRequest && { collectGridRequest }),
           onComplete: (result, fromRenderer) => {
-            let delivered: (() => void) | undefined;
-            if (soundAcceptance && (result.ok || !result.outcomeUnknown))
-              delivered = () => clearSoundAcceptance(soundAcceptance);
+            if (soundAcceptance && !result.ok && !result.outcomeUnknown) soundAcceptance.rejected = true;
+            if (soundAcceptance && result.ok && result.data.status === 'occurrence-sound-accepted' &&
+                result.data.takeId === soundAcceptance.candidateTakeId) {
+              soundAcceptance.resolved = true;
+              result = { ok: true, data: { ...result.data, acceptanceReceipt: soundAcceptance.receipt } };
+            }
             if (soundLookupPending && command.name === 'rehearsal' && result.ok &&
                 result.data.status === 'occurrence-sound-found' && typeof result.data.setId === 'string') {
               const key = soundAcceptanceKey({ session: command.session, setId: result.data.setId });
@@ -5277,7 +5287,15 @@ export async function startDesktopAutomation(options: {
               if (soundLookupPending.has(result.data.setId) || soundLookupPendingSets()?.has(result.data.setId) ||
                   unsettled && soundLookupUnsettled?.get(key) !== unsettled) {
                 result = failure('UNAVAILABLE', '原响点采纳仍在结算；请先核对原试听结果。');
-              } else if (unsettled) delivered = () => clearSoundAcceptance(unsettled);
+              } else if (unsettled) {
+                const accepted = result.data.accepted as { takeId?: unknown } | undefined;
+                if (!unsettled.rejected && accepted && accepted.takeId !== unsettled.candidateTakeId) {
+                  result = failure('UNAVAILABLE', '原响点采纳身份不匹配；请核对原试听结果。');
+                } else {
+                  unsettled.resolved = true;
+                  result = { ok: true, data: { ...result.data, acceptanceReceipt: unsettled.receipt } };
+                }
+              }
             }
             if (fromRenderer && command.name === 'query' && command.target.kind === 'project' && result.ok) {
               const current = result.data.session as SoundAcceptance['session'] | undefined;
@@ -5295,7 +5313,7 @@ export async function startDesktopAutomation(options: {
                 if (phase) rehearsalPhasesMs[phase] = rendererReceipt - sentAt;
               }
             }
-            if (!projectResult) { releaseRepairScope?.(); reply(result, delivered); return; }
+            if (!projectResult) { releaseRepairScope?.(); reply(result); return; }
             void Promise.resolve().then(() => projectResult(result)).then(value => {
               releaseRepairScope?.();
               if (value) reply(value);
