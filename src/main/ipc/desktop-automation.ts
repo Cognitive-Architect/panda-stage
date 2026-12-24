@@ -3497,17 +3497,30 @@ export async function startDesktopAutomation(options: {
                   // Use the original live pin when available. Across a clean saved
                   // project restart only, reconstruct the pin from exact managed
                   // bytes and restore native deltas through the existing owner.
+                  const epoch = observed?.epochCheckpoint;
+                  const predecessor = observed?.epochPredecessor?.screening;
+                  const saved = !scope.dirty && !live.dirty && options.readLiveProjectSnapshot?.(scope.root);
+                  const identity = (value: RetainedBatchScreening) => value.receiptId === prior.receiptId &&
+                    value.generation === prior.generation && value.requestDigest === prior.requestDigest &&
+                    value.setId === prior.setId && value.projectId === projectId;
+                  const recoveringPredecessor = !!(predecessor && identity(predecessor) && epoch && identity(epoch) && saved && !saved.dirty &&
+                    gridCatalogDigest(saved.project) === predecessor.baseline);
+                  const resume = recoveringPredecessor ? predecessor! : epoch && identity(epoch) && epoch.baseline === observed.baseline &&
+                    epoch.mediaDigest === observed.mediaDigest ? epoch : prior;
+                  let resumedJournal = observed;
+                  const epochCurrent = async () => resume === prior || isDeepStrictEqual(
+                    (await rehearsalDrafts.readScreeningObservations(projectId, scope.root, prior.setId))?.epochCheckpoint, resume);
                   const liveProof = gridProofs.get(prior.setId);
                   let proof = liveProof;
                   const receiptKey = JSON.stringify([projectId, scope.root, receiptId]);
-                  const restart = !!prior.checkpoint && !!prior.checkpointSession && prior.checkpointSession.appVersion === options.appVersion && !scope.dirty && !live.dirty &&
-                    (prior.checkpointSession.sessionId !== command.session.sessionId ||
-                     prior.checkpointSession.instanceId !== command.session.instanceId) &&
+                  const restart = !!resume.checkpoint && !!resume.checkpointSession && resume.checkpointSession.appVersion === options.appVersion && !scope.dirty && !live.dirty &&
+                    (resume.checkpointSession.sessionId !== command.session.sessionId ||
+                     resume.checkpointSession.instanceId !== command.session.instanceId) &&
                     (!liveProof || !sameProductionSession(liveProof.session, command.session));
-                  if ((!proof && !restart) || !prior.mediaDigest || !prior.selection || weights ||
-                      (!restart && (prior.sourceRevision !== expectedRevision || proof?.baseline !== prior.baseline ||
-                        gridMediaDigest(proof.media) !== prior.mediaDigest || proof.replacedArtwork !== prior.replacedArtwork ||
-                        !isDeepStrictEqual(proof.grid, prior.grid) || !isDeepStrictEqual(proof.shotIds, prior.shotIds))) ||
+                  if ((!proof && !restart) || !resume.mediaDigest || !resume.selection || weights ||
+                      (!restart && (resume.sourceRevision !== expectedRevision || proof?.baseline !== resume.baseline ||
+                        gridMediaDigest(proof.media) !== resume.mediaDigest || proof.replacedArtwork !== resume.replacedArtwork ||
+                        !isDeepStrictEqual(proof.grid, resume.grid) || !isDeepStrictEqual(proof.shotIds, resume.shotIds))) ||
                       gridBusy.has(prior.setId) || screeningBusy.has(receiptKey)) {
                     reply({ ok: true, data: historic }); return;
                   }
@@ -3515,26 +3528,36 @@ export async function startDesktopAutomation(options: {
                   screeningBusy.add(receiptKey);
                   void (async () => {
                     try {
-                      if (!await rehearsalDrafts.isLatestScreening(projectId, scope.root, prior)) {
+                      if (!await rehearsalDrafts.isLatestScreening(projectId, scope.root, prior) || (!recoveringPredecessor && !await epochCurrent())) {
                         reply({ ok: true, data: historic }); return;
                       }
                       if (restart) {
                         const snapshot = options.readLiveProjectSnapshot?.(scope.root);
                         if (!snapshot || snapshot.dirty || snapshot.project.id !== projectId ||
                             snapshot.openInstanceId !== command.session.instanceId || snapshot.revision !== expectedRevision ||
-                            gridCatalogDigest(snapshot.project) !== prior.baseline) {
+                            gridCatalogDigest(snapshot.project) !== resume.baseline) {
                           reply({ ok: true, data: historic }); return;
                         }
-                        const media = await pinGridMedia(scope.root, snapshot.project, prior.shotIds, prior.grid);
-                        if (!gridMediaReady(media) || gridMediaDigest(media) !== prior.mediaDigest) {
+                        const media = await pinGridMedia(scope.root, snapshot.project, resume.shotIds, resume.grid);
+                        if (!gridMediaReady(media) || gridMediaDigest(media) !== resume.mediaDigest) {
                           reply({ ok: true, data: historic }); return;
                         }
-                        proof = { session: command.session, root: scope.root, revision: expectedRevision, baseline: prior.baseline,
-                          grid: prior.grid, shotIds: prior.shotIds, media, catalogUpdatedAt: snapshot.project.updatedAt,
-                          ...(prior.replacedArtwork && { replacedArtwork: true }) };
+                        proof = { session: command.session, root: scope.root, revision: expectedRevision, baseline: resume.baseline,
+                          grid: resume.grid, shotIds: resume.shotIds, media, catalogUpdatedAt: snapshot.project.updatedAt,
+                          ...(resume.replacedArtwork && { replacedArtwork: true }) };
                       }
                       if (!proof || !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) || socket.destroyed) {
                         reply({ ok: true, data: historic }); return;
+                      }
+                      if (recoveringPredecessor) {
+                        if (!restart || !observed || !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) || socket.destroyed) {
+                          reply({ ok: true, data: historic }); return;
+                        }
+                        const recovered = await rehearsalDrafts.recoverPrecedingScreeningEpoch(projectId, scope.root, prior, observed);
+                        if (!recovered || !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) || socket.destroyed) {
+                          reply({ ok: true, data: historic }); return;
+                        }
+                        resumedJournal = recovered;
                       }
                       if (restart) {
                         const existing = screeningQuarantine.get(prior.setId);
@@ -3546,13 +3569,13 @@ export async function startDesktopAutomation(options: {
                       }
                       const probe = await new Promise<DesktopAutomationResult>(resolve => dispatch(readyWindow, {
                         name: 'rehearsal', session: command.session, action: { kind: 'batch-shortlist', setId: prior.setId,
-                          ranking: { ...prior.ranking, maxNewMeasurements: 0 }, ...prior.selection,
+                          ranking: { ...resume.ranking, maxNewMeasurements: 0 }, ...resume.selection,
                           verifyCachedBasis: true },
                       }, undefined, async result => { resolve(result); return undefined; },
                       undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
-                      restart ? prior : undefined));
+                      restart ? resume : undefined));
                       if (!probe.ok || probe.data.setId !== prior.setId || probe.data.revision !== expectedRevision ||
-                          probe.data.baselineDigest !== prior.baseline || probe.data.status !== 'batch-shortlist' || probe.data.autoStatus === 'running') {
+                          probe.data.baselineDigest !== resume.baseline || probe.data.status !== 'batch-shortlist' || probe.data.autoStatus === 'running') {
                         reply({ ok: true, data: historic }); return;
                       }
                       const parsed = z.object({ ranking: z.object({
@@ -3561,12 +3584,12 @@ export async function startDesktopAutomation(options: {
                         observationProposal: z.object({ stages: z.object({ preparation: RetainedBatchScreeningSchema.shape.preparation }) }),
                       }) }).safeParse(probe.data);
                       if (!parsed.success || parsed.data.ranking.measurement.newMeasurements !== 0 ||
-                          !isDeepStrictEqual(parsed.data.ranking.rows, prior.rows) ||
-                          !isDeepStrictEqual(parsed.data.ranking.measurement.remainingIds, prior.measurement.remainingIds) ||
-                          !isDeepStrictEqual(parsed.data.ranking.observationProposal.stages.preparation, prior.preparation) ||
+                          !isDeepStrictEqual(parsed.data.ranking.rows, resume.rows) ||
+                          !isDeepStrictEqual(parsed.data.ranking.measurement.remainingIds, resume.measurement.remainingIds) ||
+                          !isDeepStrictEqual(parsed.data.ranking.observationProposal.stages.preparation, resume.preparation) ||
                           !isDeepStrictEqual(await rehearsalDrafts.readScreening(projectId, scope.root, receiptId), prior) ||
                           !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) ||
-                          !await rehearsalDrafts.isLatestScreening(projectId, scope.root, prior) ||
+                          !await rehearsalDrafts.isLatestScreening(projectId, scope.root, prior) || !await epochCurrent() ||
                           socket.destroyed || gridProofs.get(prior.setId) !== liveProof) {
                         reply({ ok: true, data: historic }); return;
                       }
@@ -3575,21 +3598,21 @@ export async function startDesktopAutomation(options: {
                         // private group available to ordinary renderer actions.
                         const activated = await new Promise<DesktopAutomationResult>(resolve => dispatch(readyWindow, {
                           name: 'rehearsal', session: command.session, action: { kind: 'batch-shortlist', setId: prior.setId,
-                            ranking: { ...prior.ranking, maxNewMeasurements: 0 }, ...prior.selection, verifyCachedBasis: true },
+                            ranking: { ...resume.ranking, maxNewMeasurements: 0 }, ...resume.selection, verifyCachedBasis: true },
                         }, undefined, async result => { resolve(result); return undefined; },
                         undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
-                        prior, prior.receiptId));
+                        resume, prior.receiptId));
                         if (!activated.ok || activated.data.screeningActivated !== prior.receiptId ||
                             socket.destroyed || !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) ||
-                            !await rehearsalDrafts.isLatestScreening(projectId, scope.root, prior) || socket.destroyed || gridProofs.get(prior.setId) !== liveProof) {
+                            !await rehearsalDrafts.isLatestScreening(projectId, scope.root, prior) || !await epochCurrent() || socket.destroyed || gridProofs.get(prior.setId) !== liveProof) {
                           reply({ ok: true, data: historic }); return;
                         }
                         boundedBatchProof(gridProofs, prior.setId, proof);
                         screeningQuarantine.delete(prior.setId);
                       }
-                      reply({ ok: true, data: { ...historic, candidateAvailability: 'verified-current-grid',
+                      reply({ ok: true, data: { ...historic, ...(resumedJournal && { observationBudget: screeningBudgetView(resumedJournal) }), candidateAvailability: 'verified-current-grid',
                         resumeStatus: restart ? 'verified-restored-continuation-candidate' : 'verified-live-continuation-candidate',
-                        remainingIds: prior.measurement.remainingIds,
+                        remainingIds: resume.measurement.remainingIds,
                         newMeasurements: 0, requiresFreshReceipt: true, dispatchAuthorized: false } });
                     } catch { reply({ ok: true, data: historic }); }
                     finally { gridBusy.delete(prior.setId); screeningBusy.delete(receiptKey); }
@@ -3979,6 +4002,19 @@ export async function startDesktopAutomation(options: {
                       priorJournal.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission))) {
                     finish(failure('UNAVAILABLE', '初选观察原任务结果未知或旧预算依据不匹配；不得变更观察依据。')); return;
                   }
+                  // Keep the existing durable authority until Main has an exact
+                  // prepared successor. For a paid epoch the native command is
+                  // first a read-only preparation with the original receipt.
+                  const retained = priorJournal && await rehearsalDrafts.latestScreeningForSet(command.session.projectId, scope.root, id);
+                  const checkpoint = priorJournal?.epochCheckpoint;
+                  const preceding = checkpoint && retained && checkpoint.receiptId === retained.receiptId &&
+                    checkpoint.generation === retained.generation && checkpoint.baseline === existing!.baseline &&
+                    checkpoint.mediaDigest === gridMediaDigest(existing!.media) ? checkpoint : retained;
+                  if (priorJournal && (!retained || !preceding?.checkpoint || !preceding.selection ||
+                      !preceding.ranking.allPrepared || preceding.baseline !== existing!.baseline ||
+                      preceding.mediaDigest !== gridMediaDigest(existing!.media))) {
+                    finish(failure('REVISION_CONFLICT', '原初选续作依据尚未核对；保留原预算和计划。')); return;
+                  }
                   dispatch(readyWindow, command, undefined, async result => {
                     try {
                       if (!result.ok) return result;
@@ -3998,15 +4034,67 @@ export async function startDesktopAutomation(options: {
                       if (!resultRows.success || new Set([...resultRows.data.preservedIds, ...resultRows.data.invalidatedRows.map(row => row.id)]).size !== resultRows.data.total ||
                           resultRows.data.preservedIds.length + resultRows.data.invalidatedRows.length !== resultRows.data.total)
                         return failure('REVISION_CONFLICT', '无法核对新画稿保留与失效的候选编号。');
+                      let recovery: { prior: RetainedBatchScreening; preceding: RetainedBatchScreening; successor: RetainedBatchScreening } | undefined;
+                      if (retained && preceding) {
+                        const prepared = z.object({ status: z.literal('batch-shortlist'), setId: z.uuid(), revision: z.int().nonnegative(),
+                          baselineDigest: z.hash('sha256'), checkpoint: BatchScreeningCheckpointSchema, ranking: z.object({
+                            rows: RetainedBatchScreeningSchema.shape.rows, measurement: RetainedBatchScreeningSchema.shape.measurement,
+                            observationProposal: z.object({ stages: z.object({ preparation: RetainedBatchScreeningSchema.shape.preparation }) }),
+                          }), recommendations: z.array(z.object({ id: z.uuid() })).max(5) }).safeParse(result.data.epochScreening);
+                        if (!prepared.success || prepared.data.setId !== id || prepared.data.revision !== expectedRevision ||
+                            prepared.data.baselineDigest !== baseline || prepared.data.ranking.measurement.newMeasurements !== 0 ||
+                            !isDeepStrictEqual(prepared.data.checkpoint.rows.map(row => row.id).sort(),
+                              [...resultRows.data.preservedIds, ...resultRows.data.invalidatedRows.map(row => row.id)].sort()))
+                          return failure('REVISION_CONFLICT', '新画稿的续作 checkpoint 未核对；保留原计划。');
+                        const successor = RetainedBatchScreeningSchema.safeParse({
+                          ...preceding, sourceRevision: expectedRevision, baseline, mediaDigest: gridMediaDigest(media),
+                          replacedArtwork: true, grid, checkpoint: prepared.data.checkpoint,
+                          checkpointSession: { sessionId: command.session.sessionId, instanceId: command.session.instanceId, appVersion: options.appVersion },
+                          ranking: { ...preceding.ranking, maxNewMeasurements: 0 }, rows: prepared.data.ranking.rows,
+                          measurement: prepared.data.ranking.measurement,
+                          preparation: prepared.data.ranking.observationProposal.stages.preparation,
+                          recommendedIds: prepared.data.recommendations.map(row => row.id),
+                        });
+                        if (!successor.success || !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) ||
+                            gridProofs.get(id) !== existing || socket.destroyed)
+                          return failure('REVISION_CONFLICT', '新画稿的续作 checkpoint 已变化；保留原计划。');
+                        recovery = { prior: retained, preceding, successor: successor.data };
+                      }
                       const rotated = await rehearsalDrafts.rotateScreeningObservations(command.session.projectId, scope.root, id, priorJournal,
-                        { baseline, mediaDigest: gridMediaDigest(media) }, resultRows.data.preservedIds);
-                      if (!rotated || !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) || gridProofs.get(id) !== existing)
+                        { baseline, mediaDigest: gridMediaDigest(media) }, resultRows.data.preservedIds, recovery);
+                      if (!rotated) return failure('REVISION_CONFLICT', '初选预算的新依据未核对；保留原任务凭证，不重新预约。');
+                      if (recovery) {
+                        // The durable checkpoint and paid budget move in one
+                        // write. Until native activation is verified, the old
+                        // live grid stays quarantined and exact recall can
+                        // recover the new epoch even across close/reopen.
+                        screeningQuarantine.set(id, { receiptId: recovery.prior.receiptId, session: command.session });
+                      }
+                      if (!await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) ||
+                          gridProofs.get(id) !== existing || socket.destroyed)
                         return failure('REVISION_CONFLICT', '初选预算的新依据未核对；保留原任务凭证，不重新预约。');
+                      let committed: DesktopAutomationResult = result;
+                      if (recovery) {
+                        committed = await new Promise<DesktopAutomationResult>(resolve => dispatch(readyWindow, command, undefined, async value => {
+                          resolve(value); return undefined;
+                        }));
+                        if (!committed.ok || committed.data.status !== 'batch-artwork-replaced' ||
+                            committed.data.setId !== id || committed.data.revision !== expectedRevision ||
+                            committed.data.baselineDigest !== baseline ||
+                            !isDeepStrictEqual(committed.data.preservedIds, result.data.preservedIds) ||
+                            !isDeepStrictEqual(committed.data.invalidatedRows, result.data.invalidatedRows) ||
+                            !isDeepStrictEqual(committed.data.discardedDerivedIds, result.data.discardedDerivedIds) ||
+                            !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) ||
+                            gridProofs.get(id) !== existing || socket.destroyed)
+                          return failure('REVISION_CONFLICT', '新初选已留存，当前编辑器尚未核对；请恢复原编号。');
+                        screeningQuarantine.delete(id);
+                      }
                       gridProofs.set(id, proof);
-                      return gridReply(result, proof, true);
+                      return gridReply(committed, proof, true);
                     } catch { return failure('COMMAND_FAILED', '无法核对替换后的实际素材。'); }
                     finally { gridBusy.delete(id); }
-                  });
+                  }, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+                    undefined, undefined, preceding || undefined);
                   return;
                 }
                 if (gridRefresh) {

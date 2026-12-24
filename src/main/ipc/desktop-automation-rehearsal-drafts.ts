@@ -25,6 +25,23 @@ type ScreeningClaim = z.infer<typeof ScreeningClaimSchema>;
 const ScreeningRecordSchema = z.union([RetainedBatchScreeningSchema, ScreeningClaimSchema]);
 
 const MAX_SEQUENCE_BYTES = 256 * 1024;
+// The atomic epoch record can contain the original ledger and two separately
+// bounded checkpoints. This does not increase their individual limits.
+const MAX_SCREENING_OBSERVATION_BYTES = 3 * MAX_SEQUENCE_BYTES + 600 * 40 + 4096;
+function screeningLedgerDigest(value: ScreeningObservationJournal) {
+  return createHash('sha256').update(JSON.stringify([value.imageLimit, value.timeLimitMs, value.jobs])).digest('hex');
+}
+function screeningObservationPayload(value: ScreeningObservationJournal) {
+  const parsed = ScreeningObservationJournalSchema.parse(value);
+  const { epochCheckpoint, epochPredecessor, ...core } = parsed;
+  const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+  if (size(core) > MAX_SEQUENCE_BYTES || epochCheckpoint && size(epochCheckpoint) > MAX_SEQUENCE_BYTES ||
+      epochPredecessor && size(epochPredecessor.screening) > MAX_SEQUENCE_BYTES)
+    throw Error('Screening observation component size exceeded.');
+  const payload = JSON.stringify(parsed);
+  if (Buffer.byteLength(payload) > MAX_SCREENING_OBSERVATION_BYTES) throw Error('Screening observation size exceeded.');
+  return payload;
+}
 const MAX_RETAINED_SEQUENCES = 24;
 const MAX_PENDING_ADOPTION_BYTES = 64 * 1024;
 // The archive is bounded both on disk and before decoding. It retains exact
@@ -225,8 +242,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         if (names.filter(name => name.startsWith('screening-observation-') && name.endsWith('.json')).length >= MAX_RETAINED_SEQUENCES)
           throw Error('Screening observation storage full.');
       }
-      const payload = JSON.stringify(ScreeningObservationJournalSchema.parse(value));
-      if (Buffer.byteLength(payload) > MAX_SEQUENCE_BYTES) throw Error('Screening observation size exceeded.');
+      const payload = screeningObservationPayload(value);
       const temp = file + '.' + randomUUID() + '.tmp';
       const handle = await open(temp, 'wx', 0o600);
       try {
@@ -379,7 +395,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
       if (!handle) return;
       try {
         const details = await handle.stat();
-        if (!details.isFile() || details.size <= 0 || details.size > MAX_SEQUENCE_BYTES) throw Error('Invalid screening observation size.');
+        if (!details.isFile() || details.size <= 0 || details.size > MAX_SCREENING_OBSERVATION_BYTES) throw Error('Invalid screening observation size.');
         const bytes = Buffer.alloc(details.size + 1);
         let offset = 0;
         while (offset < bytes.length) {
@@ -390,6 +406,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         if (offset !== details.size) throw Error('Screening observation changed during read.');
         const value = ScreeningObservationJournalSchema.parse(JSON.parse(bytes.subarray(0, offset).toString('utf8')));
         if (value.projectId !== projectId || value.setId !== setId) throw Error('Wrong screening observation identity.');
+        screeningObservationPayload(value);
         return value;
       } finally { await handle.close(); }
     },
@@ -416,22 +433,62 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
     },
     async rotateScreeningObservations(projectId: string, root: string, setId: string,
       expected: ScreeningObservationJournal | undefined, next: Pick<ScreeningObservationJournal, 'baseline' | 'mediaDigest'>,
-      preservedIds: readonly string[]) {
+      preservedIds: readonly string[], recovery?: { prior: RetainedBatchScreening; preceding: RetainedBatchScreening; successor: RetainedBatchScreening }) {
       // The same writer/lock as reservation and terminal settlement. Never
       // rotate an unresolved claim or rewrite any historical job or cost.
       // Checking absence under the lock also catches a late first reservation.
       let absent = false;
-      const rotated = await writeScreeningObservations(projectId, root, setId, prior => {
+      const rotated = await writeScreeningObservations(projectId, root, setId, async prior => {
         if (!expected) { absent = !prior; return; }
         if (!prior || !isDeepStrictEqual(prior, expected) ||
             prior.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission)) return;
+        if (recovery && (!await store.isLatestScreening(projectId, root, recovery.prior) ||
+            recovery.prior.setId !== setId || recovery.prior.projectId !== projectId ||
+            recovery.preceding.receiptId !== recovery.prior.receiptId || recovery.preceding.generation !== recovery.prior.generation ||
+            recovery.preceding.baseline !== prior.baseline || recovery.preceding.mediaDigest !== prior.mediaDigest ||
+            !isDeepStrictEqual(recovery.preceding,
+              prior.epochCheckpoint?.receiptId === recovery.prior.receiptId ? prior.epochCheckpoint : recovery.prior) ||
+            recovery.successor.receiptId !== recovery.prior.receiptId || recovery.successor.setId !== setId ||
+            recovery.successor.projectId !== projectId || recovery.successor.generation !== recovery.prior.generation ||
+            recovery.successor.baseline !== next.baseline || recovery.successor.mediaDigest !== next.mediaDigest ||
+            !recovery.successor.checkpoint || !recovery.successor.checkpointSession)) return;
         const preserved = new Set(preservedIds);
         const invalidated = new Set(prior.invalidatedCandidateIds ?? []);
         for (const job of prior.jobs) for (const lane of job.evidence?.candidates ?? [])
           if (!preserved.has(lane.id)) invalidated.add(lane.id);
-        return { ...prior, ...next, invalidatedCandidateIds: [...invalidated] };
+        return { ...prior, ...next, invalidatedCandidateIds: [...invalidated], epochCheckpoint: recovery?.successor,
+          epochPredecessor: recovery && { screening: recovery.preceding, ledgerDigest: screeningLedgerDigest(prior), invalidatedCandidateIds: prior.invalidatedCandidateIds } };
       });
       return absent || !!rotated;
+    },
+    async recoverPrecedingScreeningEpoch(projectId: string, root: string, receipt: RetainedBatchScreening,
+      expected: ScreeningObservationJournal) {
+      // Main has matched the previous saved project and actual bytes. Only
+      // revert the epoch metadata, with the original paid ledger unchanged.
+      // A fresh receipt, later claim or concurrent edit to the journal wins.
+      return writeScreeningObservations(projectId, root, receipt.setId, async prior => {
+        const predecessor = prior?.epochPredecessor;
+        if (!prior || !predecessor || !isDeepStrictEqual(prior, expected) ||
+            !await store.isLatestScreening(projectId, root, receipt) ||
+            predecessor.screening.receiptId !== receipt.receiptId || predecessor.screening.generation !== receipt.generation ||
+            !prior.epochCheckpoint || prior.epochCheckpoint.receiptId !== receipt.receiptId ||
+            prior.epochCheckpoint.generation !== receipt.generation || prior.epochCheckpoint.baseline !== prior.baseline ||
+            prior.epochCheckpoint.mediaDigest !== prior.mediaDigest || predecessor.ledgerDigest !== screeningLedgerDigest(prior) ||
+            prior.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission) ||
+            !predecessor.screening.mediaDigest) return;
+        // Swap both exact checkpoints in one write. A second interruption
+        // after this CAS cannot destroy the other valid saved-source epoch.
+        return { ...prior, baseline: predecessor.screening.baseline, mediaDigest: predecessor.screening.mediaDigest,
+          epochCheckpoint: predecessor.screening, invalidatedCandidateIds: predecessor.invalidatedCandidateIds,
+          epochPredecessor: { screening: prior.epochCheckpoint, ledgerDigest: predecessor.ledgerDigest,
+            invalidatedCandidateIds: prior.invalidatedCandidateIds } };
+      });
+    },
+    async latestScreeningForSet(projectId: string, root: string, setId: string) {
+      const named = await filename(projectId, root, setId);
+      const { records, discardedIds } = await screeningRecords(projectId, path.dirname(named));
+      return records.find((row): row is RetainedBatchScreening => !('status' in row) && row.setId === setId &&
+        !discardedIds.has(row.receiptId) && latestScreening(row, records));
     },
     async listScreenings(projectId: string, root: string, shotId: string) {
       const named = await filename(projectId, root, projectId);

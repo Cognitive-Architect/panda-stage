@@ -2640,18 +2640,39 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           measurement.candidates.set(candidate, cached);
       }
       const discardedDerivedIds = [...set.candidates.keys()].filter(id => !batch.rows.some(row => row.id === id));
-      set.base = current;
-      set.revision = action.expectedRevision;
-      set.candidates = nextCandidates;
-      batch.rows = nextRows;
-      batch.grid = grid;
-      batch.gridCost = JSON.stringify(grid).length * 2;
-      batch.baselineDigest = batchBaselineDigest(current);
+      const nextBatch = { ...batch, rows: nextRows, grid, gridCost: JSON.stringify(grid).length * 2,
+        baselineDigest: batchBaselineDigest(current) };
+      const next: Set = { ...set, base: current, revision: action.expectedRevision,
+        candidates: nextCandidates, batch: nextBatch };
+      delete next.screeningActivated;
+      const replacement = { status: 'batch-artwork-replaced', ...batchProgress(next), invalidatedRows: affected.map(batchRow),
+        preservedIds: nextRows.filter(row => !affected.includes(row)).map(row => row.id), discardedDerivedIds };
+      // Main may ask the native owner to prepare the successor before the
+      // durable epoch moves. Nothing becomes live until the verified commit.
+      const prior = editor.retainedScreening;
+      if (prior) {
+        if (prior.setId !== set.id || prior.projectId !== session.projectId || prior.baseline !== action.expectedBaseline ||
+            !prior.checkpoint || !prior.selection || !prior.ranking.allPrepared ||
+            stableReceiptJson(prior.grid) !== stableReceiptJson(oldGrid))
+          return { ok: false, code: 'REVISION_CONFLICT', message: '没有可核对的原初选续作依据。' };
+        sets.set(set.id, next);
+        try {
+          const prepared = executeDesktopRehearsal({ session, name: 'rehearsal', action: {
+            kind: 'batch-shortlist', setId: set.id, ranking: { ...prior.ranking, maxNewMeasurements: 0 }, ...prior.selection,
+            retainScreening: { receiptId: prior.receiptId, expectedRevision: action.expectedRevision },
+          } }, { ...editor, retainedScreening: undefined });
+          if (!prepared.ok) return prepared;
+          return result({ ...replacement, epochScreening: prepared.data });
+        } finally { sets.set(set.id, set); }
+      }
+      set.base = next.base;
+      set.revision = next.revision;
+      set.candidates = next.candidates;
+      set.batch = nextBatch;
       // Old durable screening receipts and prior observation/approval are
       // revision-bound. They cannot authorize a new candidate or base.
       delete set.screeningActivated;
-      return result({ status: 'batch-artwork-replaced', ...batchProgress(set), invalidatedRows: affected.map(batchRow),
-        preservedIds: nextRows.filter(row => !affected.includes(row)).map(row => row.id), discardedDerivedIds });
+      return result(replacement);
     }
     if (action.kind === 'batch-refresh-media') {
       const batch = set.batch;

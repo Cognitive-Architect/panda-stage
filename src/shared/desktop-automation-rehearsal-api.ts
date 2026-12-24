@@ -485,6 +485,17 @@ export const ScreeningObservationJournalSchema = z.strictObject({
   // Old captured bytes remain a historical receipt and still consume the
   // original budget, even after a verified new artwork replaces their row.
   invalidatedCandidateIds: z.array(z.uuid()).max(600).refine(ids => new Set(ids).size === ids.length).optional(),
+  // The exact prepared successor is part of the same durable epoch boundary.
+  // Its receiptId still references the immutable original shortlist receipt;
+  // it is only a recovery checkpoint, never a new observation authorization.
+  epochCheckpoint: RetainedBatchScreeningSchema.optional(),
+  // Bounded prior epoch for exact saved-source recovery if the user never
+  // saved the replacement. It cannot be reactivated after a new receipt.
+  epochPredecessor: z.strictObject({
+    screening: RetainedBatchScreeningSchema,
+    ledgerDigest: z.hash('sha256'),
+    invalidatedCandidateIds: z.array(z.uuid()).max(600).optional(),
+  }).optional(),
   jobs: z.array(z.strictObject({
     jobId: z.uuid(), receiptId: z.uuid(), shotId: z.uuid(), pictures: z.int().positive(),
     frameIndexes: z.array(z.int().nonnegative()).min(1).max(24), continuous: z.boolean(),

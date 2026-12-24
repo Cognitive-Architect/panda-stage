@@ -1955,7 +1955,8 @@ it('invalidates only isolated changed grid artwork rows and preserves original i
   } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 });
 
-it('continues the same paid screening epoch after a verified artwork replacement without losing unaffected evidence', async () => {
+it.each(['success', 'interrupted-saved', 'interrupted-unsaved', 'interrupted-reverse'])('continues the same paid screening epoch after a verified artwork replacement without losing unaffected evidence, %s', async scenario => {
+  const interrupted = scenario !== 'success', reverse = scenario === 'interrupted-reverse', unsaved = scenario === 'interrupted-unsaved' || reverse;
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-screening-artwork-epoch-'));
   const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();
   const created = await projects.create(root, { name: '原预算继续' });
@@ -2001,7 +2002,23 @@ it('continues the same paid screening epoch after a verified artwork replacement
     const session = { sessionId: wire.sessionId, projectId: created.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
     return { wire, observation, session, gui: (action: object) => wire.rehearsal({ name: 'rehearsal', session, action }) };
   };
+  const draftsModule = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+  const createDrafts = draftsModule.createRehearsalDraftStore;
+  let rotated!: () => void, releaseRotation!: () => void;
+  const rotationReached = new Promise<void>(resolve => { rotated = resolve; });
+  const rotationGate = new Promise<void>(resolve => { releaseRotation = resolve; });
+  const spy = vi.spyOn(draftsModule, 'createRehearsalDraftStore').mockImplementationOnce(location => {
+    const store = createDrafts(location);
+    const realRotate = store.rotateScreeningObservations.bind(store);
+    store.rotateScreeningObservations = async (...args) => {
+      const result = await realRotate(...args);
+      if (interrupted && result && args[6]) { rotated(); await rotationGate; }
+      return result;
+    };
+    return store;
+  });
   let active = await reopen();
+  spy.mockRestore();
   const setId = randomUUID(), firstReceiptId = randomUUID(), nextReceiptId = randomUUID();
   const ranking = { allPrepared: true, maxNewMeasurements: 4,
     geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 0, y: 0 }, scalePx: 100, weight: 1 } };
@@ -2061,15 +2078,81 @@ it('continues the same paid screening epoch after a verified artwork replacement
         sha256: createHash('sha256').update(newBytes).digest('hex') }] });
     await writeFile(path.join(root, relativePath), newBytes);
     editorProjectStore.updateProject(updated, '登记新版本');
-    const replacement = await active.gui({ kind: 'batch-replace-artwork', setId, expectedRevision: revision(),
+    if (!unsaved) await projects.save(root, updated);
+    const replacing = active.gui({ kind: 'batch-replace-artwork', setId, expectedRevision: revision(),
       expectedBaseline: page.data.baselineDigest, oldAssetId: alternatives[0], newAssetId });
-    expect(replacement, JSON.stringify(replacement)).toMatchObject({ ok: true, data: {
+    if (interrupted) {
+      await rotationReached;
+      const saved = editorProjectStore.getSnapshot()!.project;
+      editorProjectStore.updateProject(ProjectSchema.parse({ ...saved, name: '后续编辑不得回滚', updatedAt: new Date().toISOString() }), '后续编辑');
+      releaseRotation();
+    }
+    const replacement = await replacing;
+    if (interrupted) {
+      expect(replacement).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      expect(editorProjectStore.getSnapshot()!.project.name).toBe('后续编辑不得回滚');
+    } else expect(replacement, JSON.stringify(replacement)).toMatchObject({ ok: true, data: {
       status: 'batch-artwork-replaced', preservedIds: preserved.map(row => row.id),
       invalidatedRows: affected.map(row => expect.objectContaining({ id: row.id, status: 'released' })),
     } });
-    if (!replacement.ok) throw Error(replacement.message);
+    // No new shortlist/checkpoint may be created before close/reopen.
+    active.wire.stop(); editorProjectStore.clear();
+    let reverseReached!: () => void, releaseReverse!: () => void;
+    const reverseReady = new Promise<void>(resolve => { reverseReached = resolve; });
+    const reverseGate = new Promise<void>(resolve => { releaseReverse = resolve; });
+    const reverseSpy = reverse ? vi.spyOn(draftsModule, 'createRehearsalDraftStore').mockImplementationOnce(location => {
+      const store = createDrafts(location);
+      const realRecover = store.recoverPrecedingScreeningEpoch.bind(store);
+      store.recoverPrecedingScreeningEpoch = async (...args) => {
+        const result = await realRecover(...args);
+        if (result) { reverseReached(); await reverseGate; }
+        return result;
+      };
+      return store;
+    }) : undefined;
+    active = await reopen(); reverseSpy?.mockRestore();
+    const recalling = active.gui({ kind: 'batch-screening-recall', receiptId: firstReceiptId, expectedRevision: revision(), verifyResume: true });
+    if (reverse) {
+      // The predecessor CAS itself completed, but the editor now explicitly
+      // saves the other exact source before Main's final revalidation.
+      await reverseReady;
+      try {
+        editorProjectStore.updateProject(updated, '重新选择新版本工程');
+        await projects.save(root, updated);
+      } finally { releaseReverse(); }
+    }
+    let epoch = await recalling;
+    if (reverse) {
+      expect(epoch).toMatchObject({ ok: true, data: { candidateAvailability: 'not-verified' } });
+      expect(editorProjectStore.getSnapshot()!.project).toEqual(updated);
+      active.wire.stop(); editorProjectStore.clear(); active = await reopen();
+      epoch = await active.gui({ kind: 'batch-screening-recall', receiptId: firstReceiptId, expectedRevision: revision(), verifyResume: true });
+    } else if (unsaved) {
+      // Explicit discard of the unsaved successor reopens the exact old
+      // source, not an attempted mutation of the later editor project.
+      expect(epoch, JSON.stringify(epoch)).toMatchObject({ ok: true, data: {
+        resumeStatus: 'verified-restored-continuation-candidate',
+        observationBudget: { reservedPictures: 2, acquiredPictures: 2, imageLimit: 3, jobs: before.data.jobs },
+      } });
+      if (!epoch.ok) throw Error(epoch.message);
+      expect((epoch.data.observationBudget as { invalidatedCandidateIds?: string[] }).invalidatedCandidateIds ?? []).toEqual([]);
+      expect(rendered).toBe(initialRendered);
+      editorProjectStore.updateProject(updated, '显式重新登记原替换版本');
+      const retried = await active.gui({ kind: 'batch-replace-artwork', setId, expectedRevision: revision(),
+        expectedBaseline: page.data.baselineDigest, oldAssetId: alternatives[0], newAssetId });
+      expect(retried).toMatchObject({ ok: true, data: { status: 'batch-artwork-replaced' } });
+      await projects.save(root, updated);
+      active.wire.stop(); editorProjectStore.clear(); active = await reopen();
+      epoch = await active.gui({ kind: 'batch-screening-recall', receiptId: firstReceiptId, expectedRevision: revision(), verifyResume: true });
+    }
+    expect(epoch, JSON.stringify(epoch)).toMatchObject({ ok: true, data: {
+      resumeStatus: 'verified-restored-continuation-candidate', requiresFreshReceipt: true,
+      observationBudget: { reservedPictures: 2, acquiredPictures: 2, imageLimit: 3, invalidatedCandidateIds: [affected[0]!.id], jobs: before.data.jobs },
+    } });
+    const restored = await active.gui({ kind: 'batch-status', setId });
+    if (!restored.ok) throw Error(restored.message);
     const rebuilt = await active.gui({ kind: 'batch-rebuild', setId, expectedRevision: revision(),
-      expectedBaseline: replacement.data.baselineDigest, number: affected[0]!.gridRow.number });
+      expectedBaseline: restored.data.baselineDigest, number: affected[0]!.gridRow.number });
     expect(rebuilt, JSON.stringify(rebuilt)).toMatchObject({ ok: true, data: { ready: 3, rows: [{ status: 'ready',
       gridRow: { number: affected[0]!.gridRow.number } }] } });
     if (!rebuilt.ok) throw Error(rebuilt.message);
@@ -2099,7 +2182,7 @@ it('continues the same paid screening epoch after a verified artwork replacement
       jobs: [...before.data.jobs as object[], { jobId: newJob, evidence: { candidates: [{ id: newId, version: 1, frames: [{ sha256: digest }] }] } }],
     } });
     expect(rendered).toBe(initialRendered + 1);
-  } finally { releaseCapture(); active.wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
+  } finally { releaseCapture(); releaseRotation(); active.wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 });
 
 it('pins grid registration to actual dependency bytes and refuses same-number rebuild after external replacement', async () => {
