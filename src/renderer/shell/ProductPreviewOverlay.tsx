@@ -332,9 +332,14 @@ export function ProductPreviewOverlay({
   const readMasterSnapshot = useCallback(
     (sampledAtMs: number) => {
       const anchor = playbackClockAnchorRef.current;
-      const masterStep = anchor
+      const sampled = anchor
         ? resolveProductPreviewClockTime(anchor, sampledAtMs, durationMs)
         : { timeMs: clampProductPreviewTime(timeMsRef.current, durationMs), ended: false };
+      const window = soundAudition?.window;
+      const masterStep = window ? {
+        timeMs: Math.max(window.startMs, Math.min(window.endMs, sampled.timeMs)),
+        ended: sampled.ended || sampled.timeMs >= window.endMs || sampled.timeMs < window.startMs,
+      } : sampled;
       const liveProjectPosition = range === 'project'
         ? mapProjectTime(listeningProject, masterStep.timeMs)
         : null;
@@ -358,15 +363,15 @@ export function ProductPreviewOverlay({
         volume: audioVolumeRef.current,
       };
     },
-    [listeningCurrentShot, durationMs, listeningProject, projectRoot, range],
+    [listeningCurrentShot, durationMs, listeningProject, projectRoot, range, soundAudition],
   );
   const audioSyncTick = Math.floor(displayedTimeMs / PRODUCT_PREVIEW_AUDIO_SYNC_INTERVAL_MS);
   const listeningVolume = muted || suppressAudio ? 0 : volume;
   const listeningShot = useMemo(() => range === 'project' ? mapProjectTime(listeningProject, displayedTimeMs).shot : listeningCurrentShot,
     [listeningProject, displayedTimeMs, range, listeningCurrentShot]);
   const audioInput = useMemo(
-    () => ({ projectRoot, project: listeningProject, shot: listeningShot, range, playing, seekRevision, syncTick: audioSyncTick, readMasterSnapshot, listeningVolume }),
-    [audioSyncTick, playing, listeningProject, projectRoot, range, readMasterSnapshot, seekRevision, listeningShot, listeningVolume],
+    () => ({ projectRoot, project: listeningProject, shot: listeningShot, range, playing, seekRevision, syncTick: audioSyncTick, readMasterSnapshot, listeningVolume, playbackWindow: soundAudition?.window }),
+    [audioSyncTick, playing, listeningProject, projectRoot, range, readMasterSnapshot, seekRevision, listeningShot, listeningVolume, soundAudition],
   );
   const audioInputRef = useRef(audioInput);
   audioInputRef.current = audioInput;

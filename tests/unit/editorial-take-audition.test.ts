@@ -171,6 +171,10 @@ it('local sound audition uses the same player and clock, bounded one-speed loop 
     expect(mount.querySelector('[aria-label="循环"]')!.getAttribute('aria-pressed')).toBe('true');
     await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="播放"]')!.click());
     await advance(100);
+    const input = sync.mock.calls.at(-1)![0];
+    expect(input.playbackWindow).toEqual(soundAudition.window);
+    // Sample the master independently without delivering the visual RAF.
+    expect(input.readMasterSnapshot(now + 500)).toMatchObject({ projectTimeMs: 650, playing: false });
     const at=time();
     expect(at).toBeGreaterThan(300);
     await act(async () => button('候选2').click());

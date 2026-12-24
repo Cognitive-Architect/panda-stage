@@ -120,6 +120,8 @@ export interface ProductPreviewAudioSyncInput {
   seekRevision: number;
   /** Quantized render-clock tick refreshes lookahead work; precise time comes from readMasterSnapshot. */
   syncTick?: number;
+  /** Optional half-open interval on the same master clock; bounds native sample scheduling. */
+  playbackWindow?: { startMs: number; endMs: number };
   readMasterSnapshot: (sampledAtMs: number) => ProductPreviewAudioMasterSnapshot;
 }
 
@@ -629,7 +631,8 @@ export class ProductPreviewAudioTransport {
       this.discardObsoleteReadWork();
     }
     if (projectChanged || selectedShotChanged || previous?.range !== input.range ||
-        previous?.seekRevision !== input.seekRevision || previous?.playing !== input.playing || snapshotOwnerChanged) {
+        previous?.seekRevision !== input.seekRevision || previous?.playing !== input.playing || snapshotOwnerChanged ||
+        previous?.playbackWindow?.startMs !== input.playbackWindow?.startMs || previous?.playbackWindow?.endMs !== input.playbackWindow?.endMs) {
       this.clearVoices();
     }
     if (projectChanged) this.clearRetainedBuffers();
@@ -851,8 +854,9 @@ export class ProductPreviewAudioTransport {
       }
       const snapshot = clockSample.snapshot;
       const position = this.masterPosition(snapshot, input);
-      if (position >= voice.clipEndMasterMs ||
-          position + PRODUCT_PREVIEW_AUDIO_LOOKAHEAD_MS < voice.clipStartMasterMs) {
+      if (!this.insidePlaybackWindow(position, input) || position >= voice.clipEndMasterMs ||
+          position + PRODUCT_PREVIEW_AUDIO_LOOKAHEAD_MS < voice.clipStartMasterMs ||
+          input.playbackWindow && voice.clipStartMasterMs >= input.playbackWindow.endMs) {
         voice.state = 'ended';
         return;
       }
@@ -885,8 +889,14 @@ export class ProductPreviewAudioTransport {
         const sourceTimeMs = deltaMs > 0 ? clip.offsetMs : productPreviewSourceTimeMs(shotLocalTime, clip, voice.selection.asset);
         offsetMs = Math.max(0, sourceTimeMs - record.sourceStartMs);
       }
+      // WebAudio duration is in source samples, not master-clock time. Even
+      // if the visual loop RAF is late, the native source must stop at the
+      // half-open local range end (also for retimed and reversed clips).
+      const remainingWindowMs = input.playbackWindow
+        ? input.playbackWindow.endMs - Math.max(position, voice.clipStartMasterMs) : Infinity;
       const durationMs = Math.min(
         (clip.endMs - activeFromMs) * clipRate,
+        remainingWindowMs * clipRate,
         buffer.duration * 1_000 - offsetMs,
       );
       if (durationMs <= 0) { voice.reversePcmBytes = undefined; voice.state = 'ended'; return; }
@@ -978,6 +988,7 @@ export class ProductPreviewAudioTransport {
         snapshot.projectRoot !== voice.projectRoot || snapshot.projectId !== voice.projectId ||
         snapshot.range !== voice.range || snapshot.clockGeneration !== voice.clockGeneration) return null;
     const position = this.masterPosition(snapshot, input);
+    if (!this.insidePlaybackWindow(position, input)) return null;
     if (input.range === 'shot') return snapshot.shotId === voice.shot.id ? sample : null;
     if (!input.project.shots.some((shot) => shot.id === voice.shot.id) ||
         position < voice.clipStartMasterMs - PRODUCT_PREVIEW_AUDIO_LOOKAHEAD_MS ||
@@ -1838,8 +1849,9 @@ export class ProductPreviewAudioTransport {
     freezeWaveStreamDecisions = true,
   ): PlannedVoice[] {
     const position = this.masterPosition(snapshot, input);
-    const horizon = position + lookaheadMs;
+    const horizon = Math.min(position + lookaheadMs, input.playbackWindow?.endMs ?? Infinity);
     const plan: PlannedVoice[] = [];
+    if (!this.insidePlaybackWindow(position, input)) return plan;
     if (input.range === 'shot') {
       const shot = input.shot;
       if (!shot) return plan;
@@ -2079,6 +2091,11 @@ export class ProductPreviewAudioTransport {
       projectTimeMs: position.projectTimeMs,
       playing: false,
     };
+  }
+
+  private insidePlaybackWindow(position: number, input: ProductPreviewAudioSyncInput): boolean {
+    const window = input.playbackWindow;
+    return !window || position >= window.startMs && position < window.endMs;
   }
 
   private masterPosition(snapshot: ProductPreviewAudioMasterSnapshot, input: ProductPreviewAudioSyncInput): number {
