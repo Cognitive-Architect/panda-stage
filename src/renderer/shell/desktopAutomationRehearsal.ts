@@ -2095,6 +2095,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       // rematerialize their project each read; pin native delta, not that object.
       const basis = ranking?.allPrepared ? rehearsalBatchMeasurementBasis(ranking) : undefined;
       let basisReset = false;
+      if (action.verifyCachedBasis && (basis === undefined || set.batch.measurement?.basis !== basis))
+        return { ok: false, code: 'REVISION_CONFLICT', message: '历史初选测量依据已不存在。' };
       if (basis !== undefined && set.batch.measurement?.basis !== basis) {
         const cost = 512 * set.batch.rows.length + basis.length * 2;
         if (totalUse() - (set.batch.measurement?.cost ?? 0) + cost > CHANGE_BUDGET)

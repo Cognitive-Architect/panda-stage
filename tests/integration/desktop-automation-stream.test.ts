@@ -1595,12 +1595,16 @@ it('pins grid registration to actual dependency bytes and refuses same-number re
   let lateReceipt: string | undefined, lateDispatches = 0, releaseLate: (() => void) | undefined;
   let delayGridProbe: ((request: DesktopAutomationRendererRequest) => Promise<DesktopAutomationResult>) | undefined;
   let delayGridMutation: typeof delayGridProbe;
+  let delayGridShortlist: typeof delayGridProbe;
   const wire = await openWire(dir, request => {
     if (delayGridProbe && request.command.name === 'rehearsal' && request.command.action.kind === 'batch-status') {
       const delayed = delayGridProbe; delayGridProbe = undefined; return delayed(request);
     }
     if (delayGridMutation && request.command.name === 'rehearsal' && request.command.action.kind === 'batch-advance') {
       const delayed = delayGridMutation; delayGridMutation = undefined; return delayed(request);
+    }
+    if (delayGridShortlist && request.command.name === 'rehearsal' && request.command.action.kind === 'batch-shortlist') {
+      const delayed = delayGridShortlist; delayGridShortlist = undefined; return delayed(request);
     }
     const result = executeDesktopAutomation(request, () => false);
     if (request.command.name === 'rehearsal' && request.command.action.kind === 'batch-shortlist' &&
@@ -1749,6 +1753,52 @@ it('pins grid registration to actual dependency bytes and refuses same-number re
       candidateAvailability: 'not-verified', resumeStatus: 'requires-live-plan-and-evidence-revalidation',
       receipt: { receiptId, setId, measurement: { newMeasurements: 1, status: 'paused-budget' },
         rows: expect.arrayContaining([expect.objectContaining({ status: 'scored' })]) } } });
+    const verify = { kind: 'batch-screening-recall', receiptId, expectedRevision: initial.revision, verifyResume: true };
+    let screeningProbeSeen!: () => void, finishProbe!: () => void;
+    const observedScreeningProbe = new Promise<void>(resolve => { screeningProbeSeen = resolve; });
+    delayGridShortlist = request => new Promise(resolve => {
+      finishProbe = () => resolve(executeDesktopAutomation(request, () => false));
+      screeningProbeSeen();
+    });
+    const verification = gui(verify);
+    await observedScreeningProbe;
+    try {
+      expect(await gui({ kind: 'batch-shortlist', setId, ranking: { ...selection.ranking, maxNewMeasurements: 0 } }))
+        .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+      expect(await gui({ kind: 'release', setId, candidateId: second.id }))
+        .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+      expect(await gui(rebuild)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    } finally { finishProbe(); }
+    expect(await verification)
+      .toMatchObject({ ok: true, data: { resumeStatus: 'verified-live-continuation-candidate',
+        candidateAvailability: 'verified-current-grid', newMeasurements: 0, requiresFreshReceipt: true, dispatchAuthorized: false,
+        remainingIds: expect.arrayContaining([expect.any(String)]) } });
+    // An ordinary shortlist can change the cache. A disconnected caller
+    // does not release its lock while the renderer still owns the request.
+    let ordinarySeen!: () => void, finishOrdinary!: () => void;
+    const observedOrdinary = new Promise<void>(resolve => { ordinarySeen = resolve; });
+    delayGridShortlist = request => new Promise(resolve => {
+      finishOrdinary = () => resolve(executeDesktopAutomation(request, () => false));
+      ordinarySeen();
+    });
+    const disconnectedShortlist = createConnection({ host: '127.0.0.1', port });
+    try {
+      disconnectedShortlist.write(JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, credential, stream: { id: randomUUID() },
+        command: { name: 'rehearsal', session, action: { kind: 'batch-shortlist', setId,
+          ranking: { ...selection.ranking, maxNewMeasurements: 0 } } } }) + '\n');
+      await observedOrdinary;
+      disconnectedShortlist.destroy();
+      expect(await gui(verify)).toMatchObject({ ok: true, data: {
+        resumeStatus: 'requires-live-plan-and-evidence-revalidation' } });
+      expect(await gui({ kind: 'release', setId, candidateId: second.id })).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+      finishOrdinary();
+      await vi.waitFor(async () => expect(await gui(verify)).toMatchObject({ ok: true, data: {
+        resumeStatus: 'verified-live-continuation-candidate' } }));
+    } finally { disconnectedShortlist.destroy(); }
+    await writeFile(file, alternate);
+    expect(await gui({ kind: 'batch-screening-recall', receiptId, expectedRevision: initial.revision, verifyResume: true }))
+      .toMatchObject({ ok: true, data: { resumeStatus: 'requires-live-plan-and-evidence-revalidation' } });
+    await writeFile(file, png);
     expect(await gui(selection)).toEqual(recalled);
     expect(await gui({ kind: 'batch-screening-recall', receiptId, expectedRevision: initial.revision, weights: { geometry: 2 } }))
       .toMatchObject({ ok: true, data: { newMeasurements: 0, historicalRescore: [expect.objectContaining({ geometry: expect.objectContaining({ status: 'checked' }) })] } });
@@ -1757,6 +1807,14 @@ it('pins grid registration to actual dependency bytes and refuses same-number re
     const { createRehearsalDraftStore } = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
     const reopened = createRehearsalDraftStore(dir);
     expect(await reopened.readScreening(initial.project.id, root, receiptId)).toEqual(recalled.ok && recalled.data.receipt);
+    // A separate explicitly authorized new receipt advances only the remaining
+    // live measurement; the historical receipt cannot be rebound afterwards.
+    expect(await gui({ ...selection, retainScreening: { ...selection.retainScreening, receiptId: randomUUID() } }))
+      .toMatchObject({ ok: true, data: { ranking: { measurement: {
+        newMeasurements: 1, reusedMeasurements: 1, status: 'eligible-complete',
+      } } } });
+    expect(await gui({ kind: 'batch-screening-recall', receiptId, expectedRevision: initial.revision, verifyResume: true }))
+      .toMatchObject({ ok: true, data: { resumeStatus: 'requires-live-plan-and-evidence-revalidation' } });
     if (!recalled.ok) throw Error(recalled.message);
     const requestDigest = (recalled.data.receipt as { requestDigest: string }).requestDigest;
     expect(await gui({ kind: 'batch-screening-discard', receiptId, expectedRevision: initial.revision, requestDigest: '0'.repeat(64) }))

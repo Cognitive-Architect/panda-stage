@@ -417,6 +417,21 @@ export async function startDesktopAutomation(options: {
   const gridProofs = new Map<string, GridProof>();
   const gridBusy = new Set<string>();
   const screeningBusy = new Set<string>();
+  const gridMediaDigest = (media: GridMediaPin) => createHash('sha256').update(stableReceiptJson(media)).digest('hex');
+  async function currentScreeningMedia(proof: GridProof, root: string, session: GridProof['session'], revision: number) {
+    const live = () => {
+      const snapshot = options.readLiveProjectSnapshot?.(root);
+      return snapshot?.openInstanceId === session.instanceId && snapshot.project.id === session.projectId &&
+        snapshot.revision === revision ? snapshot.project : undefined;
+    };
+    const project = live();
+    if (!project || proof.root !== root || proof.revision !== revision || !sameProductionSession(proof.session, session) ||
+        gridCatalogDigest(project) !== proof.baseline || !gridMediaReady(proof.media)) return false;
+    const media = await pinGridMedia(root, project, proof.shotIds, proof.grid).catch(() => undefined);
+    const current = live();
+    return !!media && gridMediaReady(media) && isDeepStrictEqual(media, proof.media) && !!current &&
+      gridCatalogDigest(current) === proof.baseline;
+  }
   function gridReply(result: DesktopAutomationResult, proof: GridProof | undefined, rechecked = false): DesktopAutomationResult {
     if (!result.ok || !proof) return result;
     return { ...result, data: { ...result.data, mediaEvidence: gridMediaReady(proof.media) ? 'actual-file-digests' : 'unverified-media',
@@ -3041,10 +3056,61 @@ export async function startDesktopAutomation(options: {
                           actualOffsetMs: row.sound.actualOffsetMs } : undefined,
                       }, ranking) }));
                   })();
-                  reply({ ok: true, data: { status: 'screening-recalled', receipt: prior,
+                  const historic = { status: 'screening-recalled', receipt: prior,
                     ...(historicalRescore && { historicalRescore, newMeasurements: 0 }),
                     evidenceScope: 'historical-registration-only', candidateAvailability: 'not-verified',
-                    resumeStatus: 'requires-live-plan-and-evidence-revalidation', pixelCapture: false, soundReview: 'not-listened' } });
+                    resumeStatus: 'requires-live-plan-and-evidence-revalidation', pixelCapture: false, soundReview: 'not-listened' };
+                  if (action.kind !== 'batch-screening-recall' || !action.verifyResume) {
+                    reply({ ok: true, data: historic }); return;
+                  }
+                  // A durable receipt is not a live plan. Rebind only when
+                  // the actual original Main pin and Renderer cached evidence
+                  // still agree; never measure or recreate rows here.
+                  const proof = gridProofs.get(prior.setId);
+                  const receiptKey = JSON.stringify([projectId, scope.root, receiptId]);
+                  if (!proof || !prior.mediaDigest || !prior.selection || weights ||
+                      prior.sourceRevision !== expectedRevision || proof.baseline !== prior.baseline ||
+                      gridMediaDigest(proof.media) !== prior.mediaDigest ||
+                      !isDeepStrictEqual(proof.grid, prior.grid) || !isDeepStrictEqual(proof.shotIds, prior.shotIds) ||
+                      gridBusy.has(prior.setId) || screeningBusy.has(receiptKey)) {
+                    reply({ ok: true, data: historic }); return;
+                  }
+                  gridBusy.add(prior.setId);
+                  screeningBusy.add(receiptKey);
+                  void (async () => {
+                    try {
+                      if (!await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) || socket.destroyed) {
+                        reply({ ok: true, data: historic }); return;
+                      }
+                      const probe = await new Promise<DesktopAutomationResult>(resolve => dispatch(readyWindow, {
+                        name: 'rehearsal', session: command.session, action: { kind: 'batch-shortlist', setId: prior.setId,
+                          ranking: { ...prior.ranking, maxNewMeasurements: 0 }, ...prior.selection,
+                          verifyCachedBasis: true },
+                      }, undefined, result => { resolve(result); return undefined; }));
+                      if (!probe.ok || probe.data.setId !== prior.setId || probe.data.revision !== expectedRevision ||
+                          probe.data.baselineDigest !== prior.baseline || probe.data.status !== 'batch-shortlist' || probe.data.autoStatus === 'running') {
+                        reply({ ok: true, data: historic }); return;
+                      }
+                      const parsed = z.object({ ranking: z.object({
+                        rows: RetainedBatchScreeningSchema.shape.rows,
+                        measurement: RetainedBatchScreeningSchema.shape.measurement,
+                        observationProposal: z.object({ stages: z.object({ preparation: RetainedBatchScreeningSchema.shape.preparation }) }),
+                      }) }).safeParse(probe.data);
+                      if (!parsed.success || parsed.data.ranking.measurement.newMeasurements !== 0 ||
+                          !isDeepStrictEqual(parsed.data.ranking.rows, prior.rows) ||
+                          !isDeepStrictEqual(parsed.data.ranking.measurement.remainingIds, prior.measurement.remainingIds) ||
+                          !isDeepStrictEqual(parsed.data.ranking.observationProposal.stages.preparation, prior.preparation) ||
+                          !isDeepStrictEqual(await rehearsalDrafts.readScreening(projectId, scope.root, receiptId), prior) ||
+                          !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) ||
+                          gridProofs.get(prior.setId) !== proof) {
+                        reply({ ok: true, data: historic }); return;
+                      }
+                      reply({ ok: true, data: { ...historic, candidateAvailability: 'verified-current-grid',
+                        resumeStatus: 'verified-live-continuation-candidate', remainingIds: prior.measurement.remainingIds,
+                        newMeasurements: 0, requiresFreshReceipt: true, dispatchAuthorized: false } });
+                    } catch { reply({ ok: true, data: historic }); }
+                    finally { gridBusy.delete(prior.setId); screeningBusy.delete(receiptKey); }
+                  })();
                 });
                 return;
               }
@@ -3061,7 +3127,9 @@ export async function startDesktopAutomation(options: {
               screeningBusy.add(receiptKey);
               const unknown: DesktopAutomationResult = { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
                 message: '初选已登记但结果未知；请查询原编号，不要重复执行。' };
+              let mediaVerified = false;
               try {
+                mediaVerified = await currentScreeningMedia(proof, scope.root, command.session, expectedRevision);
                 if (!await rehearsalDrafts.claimScreening(projectId, scope.root, { receiptId, projectId, setId: action.setId,
                   sourceRevision: expectedRevision, baseline: proof.baseline, requestDigest, status: 'outcome-unknown' })) {
                   gridBusy.delete(action.setId); screeningBusy.delete(receiptKey); reply(unknown); return;
@@ -3082,6 +3150,9 @@ export async function startDesktopAutomation(options: {
                     return unknown;
                   const receipt = RetainedBatchScreeningSchema.safeParse({ receiptId, projectId, setId: action.setId,
                     sourceRevision: expectedRevision, baseline: proof.baseline, requestDigest, ranking: action.ranking, grid: proof.grid, shotIds: proof.shotIds,
+                    ...(mediaVerified && await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) &&
+                      gridProofs.get(action.setId) === proof && { mediaDigest: gridMediaDigest(proof.media),
+                        selection: { ...(action.limit !== undefined && { limit: action.limit }), ...(action.preferredDirections && { preferredDirections: action.preferredDirections }) } }),
                     rows: shape.data.ranking.rows, measurement: shape.data.ranking.measurement,
                     preparation: shape.data.ranking.observationProposal.stages.preparation,
                     recommendedIds: shape.data.recommendations.map(row => row.id) });
@@ -3102,6 +3173,13 @@ export async function startDesktopAutomation(options: {
             })().catch(() => reply(failure('COMMAND_FAILED', '无法安全读取既有初选回执。')));
           });
           return;
+        }
+        // A screening rebind holds the same grid lock as registration and
+        // candidate preparation. Reject other live actions until its proof
+        // finishes; status remains read-only and historical recall is above.
+        if (('setId' in action && action.kind !== 'batch-status' && gridBusy.has(action.setId)) ||
+            (action.kind === 'start-batch' && gridBusy.has(action.planId))) {
+          reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return;
         }
         if (action.kind === 'style-gaze-start' || action.kind === 'style-sound-start' || action.kind === 'style-scene-start') {
           const expectedRevision = action.expectedRevision;
@@ -3302,18 +3380,19 @@ export async function startDesktopAutomation(options: {
           });
           return;
         }
-        if (action.kind === 'batch-status' || action.kind === 'batch-shortlist' ||
-            action.kind === 'release' && !action.candidateId) {
-          if (action.kind === 'release' && gridBusy.has(action.setId)) {
-            reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return;
-          }
+        if (action.kind === 'batch-status' || action.kind === 'batch-shortlist' || action.kind === 'release' ||
+            action.kind === 'derive' || action.kind === 'combine') {
           const proof = gridProofs.get(action.setId);
           if (proof && sameProductionSession(proof.session, command.session)) {
-            if (action.kind === 'release') gridBusy.add(action.setId);
+            const modifiesGrid = action.kind !== 'batch-status';
+            if (modifiesGrid) gridBusy.add(action.setId);
             dispatch(readyWindow, command, undefined, result => {
-              if (action.kind === 'release') gridBusy.delete(action.setId);
-              if (result.ok && action.kind === 'release') { if (gridProofs.get(action.setId) === proof) gridProofs.delete(action.setId); return result; }
-              return gridReply(result, proof);
+              if (modifiesGrid) gridBusy.delete(action.setId);
+              if (result.ok && action.kind === 'release' && !action.candidateId) {
+                if (gridProofs.get(action.setId) === proof) gridProofs.delete(action.setId);
+                return result;
+              }
+              return action.kind === 'batch-status' || action.kind === 'batch-shortlist' ? gridReply(result, proof) : result;
             });
             return;
           }
@@ -3991,10 +4070,11 @@ export async function startDesktopAutomation(options: {
         const prepareRehearsalConfirmation = rehearsalConfirmation === true;
         const collectRehearsalReceipt = command.name === 'rehearsal' && command.action.kind === 'confirm' && !prepareRehearsalConfirmation;
         const collectGridRequest = projectResult && command.name === 'rehearsal' && (
-          command.action.kind === 'batch-status' && gridBusy.has(command.action.setId) ? 'probe' as const :
+          (command.action.kind === 'batch-status' || command.action.kind === 'batch-shortlist' && command.action.verifyCachedBasis) && gridBusy.has(command.action.setId) ? 'probe' as const :
           command.action.kind === 'start-batch' && command.action.grid && gridBusy.has(command.action.planId) ||
           (command.action.kind === 'batch-rebuild' || command.action.kind === 'batch-advance' ||
-            command.action.kind === 'release' && !command.action.candidateId) && gridBusy.has(command.action.setId)
+            command.action.kind === 'batch-shortlist' || command.action.kind === 'derive' || command.action.kind === 'combine' ||
+            command.action.kind === 'release') && gridBusy.has(command.action.setId)
             ? 'mutation' as const : undefined);
         const timer = setTimeout(() => complete(requestId, bindLateDirector
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Review change status is not yet known. Recheck the same operation ID.' }
