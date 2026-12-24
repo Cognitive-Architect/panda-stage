@@ -32,7 +32,7 @@ import { RetainedBatchScreeningSchema, BatchScreeningCheckpointSchema, Screening
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
 import { verifyFaceRepairMedia } from '../services/FaceRepairMediaProof';
 import { RepairCurveFingerprintSchema, type FaceRepairScope, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
-import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
+import { createRehearsalDraftStore, ScreeningObservationCapacityError } from './desktop-automation-rehearsal-drafts';
 import { gridCatalogDigest, gridMediaConflict, gridMediaReady, isolatedGridMediaChanges, pinGridMedia, pinProjectMedia, pinProjectMediaForCommit, type GridMediaPin } from './desktop-automation-grid-media';
 import type { RehearsalBatchGridSchema } from '../../shared/desktop-automation-rehearsal-api';
 import type { DirectorStyleComparison, DirectorStyleGazeReceipt, DirectorStyleReactionReceipt } from '../../shared/director-intent-rehearsal-api';
@@ -4482,7 +4482,8 @@ export async function startDesktopAutomation(options: {
               if (invalid) return notAdmitted('INVALID_REQUEST', invalid);
               const durationMs = project.shots.find(shot => shot.id === action.shotId)!.durationMs;
               const pictures = frames * versions.length;
-              const reserved = await rehearsalDrafts.updateScreeningObservations(command.session.projectId, scope.root, receipt, prior => {
+              let reserved: ScreeningObservationJournal | undefined;
+              try { reserved = await rehearsalDrafts.updateScreeningObservations(command.session.projectId, scope.root, receipt, prior => {
                 // A replacement may already be checking absence of a first
                 // reservation. Do not admit against the old scope meanwhile.
                 if (gridBusy.has(action.setId) || gridProofs.get(action.setId) !== proof) return;
@@ -4500,6 +4501,11 @@ export async function startDesktopAutomation(options: {
                   sessionId: command.session.sessionId, instanceId: command.session.instanceId,
                   revision: action.expectedRevision }] };
               });
+              } catch (error) {
+                if (error instanceof ScreeningObservationCapacityError)
+                  return notAdmitted('UNAVAILABLE', '初选观察账本已满；请先归档一个明确已结算的计划再继续。');
+                throw error;
+              }
               if (!reserved) return notAdmitted('UNAVAILABLE', '初选观察预算已停止或原任务结果未知；不得重复取图。');
               const claimed = reserved.jobs.at(-1)!;
               // The terminal fact belongs to the native owner, not this socket

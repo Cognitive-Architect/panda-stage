@@ -3848,7 +3848,7 @@ it('projects partially overlapping retained shortlists onto only genuinely unobs
   }
 });
 
-it('archives superseded equal screening checkpoints without resetting a paid observation or replaying old IDs', async () => {
+it.each(['rerank', 'capacity'])('preserves paid screening through exact archival, %s', async scenario => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-screening-history-'));
   const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();
   const created = await projects.create(root, { name: '初选历史' });
@@ -3919,6 +3919,50 @@ it('archives superseded equal screening checkpoints without resetting a paid obs
       .toMatchObject({ ok: true, data: { reservedPictures: 1, acquiredPictures: 1 } });
     const original = await persisted.readScreening(created.project.id, root, receiptId);
     const originalBudget = await persisted.readScreeningObservations(created.project.id, root, setId);
+    if (scenario === 'capacity') {
+      if ('status' in original) throw Error('Expected retained receipt');
+      expect(await active.gui({ kind: 'batch-screening-discard', receiptId, expectedRevision: active.revision,
+        requestDigest: original.requestDigest, archiveOnly: true })).toMatchObject({ ok: true, data: { status: 'screening-archived' } });
+      if (!originalBudget) throw Error('Expected paid observation journal');
+      const [ownerFolder] = await readdir(path.join(dir, 'rehearsal-drafts'));
+      const ownerDir = path.join(dir, 'rehearsal-drafts', ownerFolder!);
+      // Seed previously settled independent plans using the actual persisted
+      // shape; the capacity transaction and retry use the real Main IPC path.
+      // Earlier retained receipts may still occupy active receipt slots;
+      // archive extra settled fixture receipts independently of observation slots.
+      const liveRoom = 24 - (await readdir(ownerDir)).filter(name => /^screening-[a-f0-9-]{36}\.json$/u.test(name)).length;
+      const archivedFixtures: { record: typeof original }[] = [];
+      const otherPlans = await Promise.all(Array.from({ length: 24 }, async (_, index) => {
+        const receipt = { ...original, setId: randomUUID(), receiptId: randomUUID(), generation: 1 };
+        const journal = { ...originalBudget, setId: receipt.setId, jobs: originalBudget.jobs.map(job => ({
+          ...job, jobId: randomUUID(), receiptId: receipt.receiptId,
+        })) };
+        if (index < liveRoom) await writeFile(path.join(ownerDir, 'screening-' + receipt.receiptId + '.json'), JSON.stringify(receipt), { flag: 'wx' });
+        else archivedFixtures.push({ record: receipt });
+        await writeFile(path.join(ownerDir, 'screening-observation-' + receipt.setId + '.json'), JSON.stringify(journal), { flag: 'wx' });
+        return receipt;
+      }));
+      const { gzipSync, gunzipSync } = await import('node:zlib');
+      const historyPath = path.join(ownerDir, 'screening-history.json.gz');
+      const history = JSON.parse(gunzipSync(await readFile(historyPath)).toString('utf8')) as unknown[];
+      await writeFile(historyPath, gzipSync(JSON.stringify([...history, ...archivedFixtures])));
+      const rejectedJob = randomUUID();
+      expect(await observe(receiptId, ids[1]!, rejectedJob)).toMatchObject({ ok: false, code: 'UNAVAILABLE',
+        screeningAdmission: { jobId: rejectedJob, status: 'not-admitted' } });
+      expect(await persisted.readScreeningObservations(created.project.id, root, setId)).toEqual(originalBudget);
+      expect(await active.gui({ kind: 'batch-screening-observation', receiptId: receiptId, jobId: rejectedJob,
+        expectedRevision: active.revision })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+      expect(await active.gui({ kind: 'batch-screening-discard', receiptId: otherPlans[0]!.receiptId,
+        requestDigest: otherPlans[0]!.requestDigest, archiveOnly: true, expectedRevision: active.revision }))
+        .toMatchObject({ ok: true, data: { status: 'screening-archived' } });
+      const resumedJob = randomUUID();
+      expect(await observe(receiptId, ids[1]!, resumedJob)).toMatchObject({ ok: true });
+      await active.observation.whenSettled(resumedJob);
+      expect(await active.gui({ kind: 'batch-screening-observation', receiptId: receiptId, jobId: resumedJob,
+        expectedRevision: active.revision })).toMatchObject({ ok: true, data: { reservedPictures: 2, acquiredPictures: 2,
+          jobs: [{ jobId: firstJob }, { jobId: resumedJob }] } });
+      return;
+    }
     const before = rendered;
     let latest = receiptId;
     // 25 weight-only reranks must not create 25 full checkpoint files.
@@ -3975,6 +4019,7 @@ it('archives superseded equal screening checkpoints without resetting a paid obs
     expect(await persisted.readScreeningObservations(created.project.id, root, setId)).toEqual(budgetAfter);
     expect(await active.gui({ ...oldRecall, receiptId: continuation, expectedRevision: active.revision }))
       .toMatchObject({ ok: true, data: { candidateAvailability: 'verified-current-grid' } });
+
   } finally {
     active.wire.stop(); editorProjectStore.clear();
     await rm(dir, { recursive: true, force: true });

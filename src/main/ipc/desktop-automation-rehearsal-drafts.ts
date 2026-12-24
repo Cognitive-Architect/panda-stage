@@ -43,6 +43,11 @@ function screeningObservationPayload(value: ScreeningObservationJournal) {
   return payload;
 }
 const MAX_RETAINED_SEQUENCES = 24;
+/** The new reservation was not written; unlike general I/O exceptions this
+ * is an authoritative pre-admission capacity denial. */
+export class ScreeningObservationCapacityError extends Error {
+  constructor() { super('Screening observation storage full.'); }
+}
 const MAX_PENDING_ADOPTION_BYTES = 64 * 1024;
 // The archive is bounded both on disk and before decoding. It retains exact
 // settled receipts, never a replacement authority or a second budget owner.
@@ -314,7 +319,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
           await removeObservationHistoryCopies(projectId, directory, history);
           names = await readdir(directory);
         }
-        if (liveCount(names) >= MAX_RETAINED_SEQUENCES) throw Error('Screening observation storage full.');
+        if (liveCount(names) >= MAX_RETAINED_SEQUENCES) throw new ScreeningObservationCapacityError();
       }
       if (archived) {
         // A resumed plan owns a normal live slot before any reservation.
