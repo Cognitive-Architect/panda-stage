@@ -91,6 +91,47 @@ it('never drops cancelled source changes, even when the next commit is docs-only
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+it('keeps cumulative coverage separate from a committed slice and a clean workspace', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-slice-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', [
+      '-c', 'user.name=CI Fixture', '-c', 'user.email=fixture@example.test', ...args,
+    ], { cwd: dir, encoding: 'utf8' }).trim();
+    git('init', '-q');
+    const script = join(dir, 'scripts', 'ci-routing.cjs');
+    mkdirSync(join(dir, 'scripts'));
+    copyFileSync('scripts/ci-routing.cjs', script);
+    const domain = join(dir, 'src', 'domain');
+    mkdirSync(domain, { recursive: true });
+    const commit = (message: string) => {
+      git('add', '.');
+      git('commit', '-qm', message);
+      return git('rev-parse', 'HEAD');
+    };
+    const base = commit('base');
+    for (let i = 0; i < 40; i++) writeFileSync(join(domain, `prior-${i}.ts`), 'export {};\n');
+    const sliceBase = commit('prior work');
+    writeFileSync(join(domain, 'latest.ts'), 'export const latest = true;\n');
+    const head = commit('latest slice');
+    const { validationPlan } = require(script);
+    const cumulative = validationPlan({ head, requested: base, event: 'pull_request', draft: true });
+    expect(cumulative.files).toHaveLength(41);
+    expect(cumulative.kind).toBe('full');
+    const slice = validationPlan({ head, requested: sliceBase, local: true });
+    expect(slice.files).toEqual(['src/domain/latest.ts']);
+    expect(slice.kind).toBe('related');
+
+    // A clean workspace alone cannot confirm coverage of the committed slice.
+    const clean = spawnSync(process.execPath, [script, 'local'], {
+      cwd: dir, encoding: 'utf8',
+      env: { ...process.env, BASE_SHA: '', HEAD_SHA: '', EXPECTED_PR_HEAD: '', CI_EVENT: '',
+        CI_FORCE_FULL: '', GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '' },
+    });
+    expect(clean.status).toBe(2);
+    expect(clean.stdout).toContain('selection: full');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 it('includes native source-inspection tests beyond the import graph', () => {
   const tests = sourceInspectionTests(['src/renderer/features/shots/ShotManager.tsx', 'src/renderer/features/timeline/TimelineDock.tsx']);
   expect(tests).toContain('tests/unit/editor-issue341-portrait-shot-inspector.test.ts');
