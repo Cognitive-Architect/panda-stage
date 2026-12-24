@@ -6,14 +6,15 @@ import { createPortal } from 'react-dom';
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import {
   DockviewDefaultTab, DockviewReact, themeDark,
-  type DockviewApi, type DockviewReadyEvent, type IDockviewHeaderActionsProps,
+  type SerializedDockview, type DockviewApi, type DockviewReadyEvent, type IDockviewHeaderActionsProps,
   type IDockviewPanelHeaderProps, type IDockviewPanelProps,
 } from 'dockview-react';
 import { Check, ChevronDown, ChevronUp } from 'lucide-react';
 import { Button, DecorativeIcon, IconButton } from '../ui';
 import { defaultWorkbenchLayout, addWorkbenchPanel, restoreWorkbenchLayout, saveWorkbenchLayout,
-  WORKBENCH_PANELS, WORKBENCH_TITLES, type WorkbenchPanel, type FoldState,
+  WORKBENCH_PANELS, WORKBENCH_TITLES, taskWorkbenchLayout, type WorkbenchTask, type WorkbenchPanel, type FoldState,
 } from './editorWorkbenchLayout';
+import { captureWorkbenchStagingContext, focusWorkbenchAudioTimeline } from './workbenchTaskContext';
 import 'dockview-react/dist/styles/dockview.css';
 
 export interface WorkbenchControls {
@@ -25,8 +26,9 @@ interface PanelMounts {
   nodes: Record<WorkbenchPanel, HTMLElement>;
   parking: HTMLElement | null;
   canHide(panel: WorkbenchPanel): boolean;
-  reportVisibility(panel: WorkbenchPanel, visible: boolean): void;
+  reportVisibility(panel: WorkbenchPanel, visible: boolean, source: IDockviewPanelProps<FoldState>['api']): void;
   close(panel: WorkbenchPanel): void;
+  persistLayout(api: DockviewApi): void;
 }
 
 const PanelContext = createContext<PanelMounts | null>(null);
@@ -43,13 +45,13 @@ function PanelSlot({ api, params }: IDockviewPanelProps<FoldState>) {
     host?.appendChild(content);
     return () => {
       if (content.parentNode !== host) return;
-      mounts.reportVisibility(id, false);
+      mounts.reportVisibility(id, false, api);
       if (mounts.parking) mounts.parking.appendChild(content);
       else content.remove();
     };
-  }, [content, id, mounts]);
+  }, [api, content, id, mounts]);
   useLayoutEffect(() => {
-    const report = () => mounts.reportVisibility(id, api.isVisible && params.folded !== true);
+    const report = () => mounts.reportVisibility(id, api.isVisible && params.folded !== true, api);
     report();
     const subscription = api.onDidVisibilityChange(report);
     return () => subscription.dispose();
@@ -94,7 +96,7 @@ function FoldControl({ activePanel, panels, containerApi }: IDockviewHeaderActio
           ? Math.round(containerApi.height * (fold.restoreFraction ?? 0.32))
           : 34 });
       }
-      saveWorkbenchLayout(containerApi);
+      mounts.persistLayout(containerApi);
     }} />;
 }
 
@@ -109,6 +111,12 @@ interface EditorWorkbenchProps {
 }
 
 export function EditorWorkbench({ controls, canHide, onPanelVisibilityChange, header, panels }: EditorWorkbenchProps) {
+  const [task, setTask] = useState<WorkbenchTask>('staging');
+  const taskRef = useRef<WorkbenchTask>('staging');
+  const stagingLayout = useRef<SerializedDockview | null>(null);
+  const layoutTransition = useRef(false);
+  const stagingContext = useRef<ReturnType<typeof captureWorkbenchStagingContext>>(null);
+  useEffect(() => () => stagingContext.current?.dispose(), []);
   const [shown, setShown] = useState<WorkbenchPanel[]>([]);
   const [api, setApi] = useState<DockviewApi | null>(null);
   const dock = useRef<DockviewApi>(null);
@@ -129,8 +137,15 @@ export function EditorWorkbench({ controls, canHide, onPanelVisibilityChange, he
     return {
       nodes,
       parking: null,
+      persistLayout: (current) => { if (taskRef.current === 'staging') saveWorkbenchLayout(current); },
       canHide: (panel) => hideGuard.current(panel),
-      reportVisibility: onPanelVisibilityChange,
+      reportVisibility: (id, visible, source) => {
+        // During a task topology replacement, Dockview destroys old slots before
+        // reattaching retained panels. Publish the final visibility, not that gap.
+        const current = dock.current?.getPanel(id);
+        if (layoutTransition.current || (current && current.api !== source)) return;
+        onPanelVisibilityChange(id, visible);
+      },
       close: (panel) => {
         if (!hideGuard.current(panel)) return;
         dock.current?.getPanel(panel)?.api.close();
@@ -178,11 +193,51 @@ export function EditorWorkbench({ controls, canHide, onPanelVisibilityChange, he
   useEffect(() => {
     if (!api) return;
     const layout = api.onDidLayoutChange(() => {
-      saveWorkbenchLayout(api);
+      mounts.persistLayout(api);
       setShown(WORKBENCH_PANELS.filter((id) => api.getPanel(id)));
     });
     return () => layout.dispose();
-  }, [api]);
+  }, [api, mounts]);
+
+  function replaceTaskGeometry(current: DockviewApi, rebuild: () => void) {
+    layoutTransition.current = true;
+    try { rebuild(); } finally { layoutTransition.current = false; }
+    for (const id of WORKBENCH_PANELS) {
+      const panel = current.getPanel(id);
+      onPanelVisibilityChange(id, Boolean(panel?.api.isVisible && !panel.params?.folded));
+    }
+  }
+
+  function switchTask(next: WorkbenchTask) {
+    const current = dock.current;
+    const previous = taskRef.current;
+    if (!current || previous === next || WORKBENCH_PANELS.some(id => !hideGuard.current(id))) return;
+    if (previous === 'staging') {
+      stagingLayout.current = current.toJSON();
+      stagingContext.current = captureWorkbenchStagingContext();
+    }
+    taskRef.current = next;
+    if (next === 'staging') {
+      replaceTaskGeometry(current, () => {
+        if (stagingLayout.current) current.fromJSON(stagingLayout.current);
+        else defaultWorkbenchLayout(current);
+      });
+      stagingLayout.current = null;
+      stagingContext.current?.restore();
+      stagingContext.current = null;
+    } else {
+      replaceTaskGeometry(current, () => taskWorkbenchLayout(current, next));
+    }
+    setTask(next);
+    if (next === 'audio') {
+      focusWorkbenchAudioTimeline();
+      // Scroll the actual timeline to the audio lanes without selecting a different layer.
+      requestAnimationFrame(() => {
+        if (taskRef.current === 'audio') mounts.nodes.timeline
+          .querySelector('[data-testid="timeline-audio-track"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      });
+    }
+  }
 
   return (
     <>
@@ -193,6 +248,13 @@ export function EditorWorkbench({ controls, canHide, onPanelVisibilityChange, he
           </Menu.Trigger>
           <Menu.Portal>
             <Menu.Content className="workbench-menu" sideOffset={4} align="start">
+              <Menu.RadioGroup value={task} onValueChange={(value) => switchTask(value as WorkbenchTask)}>
+                {([['staging', '排戏'], ['audio', '调音'], ['review', '看片']] as const).map(([id, label]) =>
+                  <Menu.RadioItem key={id} value={id} disabled={WORKBENCH_PANELS.some(panel => !canHide(panel))}>
+                    <Menu.ItemIndicator><DecorativeIcon icon={Check} /></Menu.ItemIndicator>{label}
+                  </Menu.RadioItem>)}
+              </Menu.RadioGroup>
+              <Menu.Separator />
               {WORKBENCH_PANELS.map((id) => <Menu.CheckboxItem key={id}
                 data-panel={id}
                 checked={shown.includes(id)}
@@ -201,10 +263,14 @@ export function EditorWorkbench({ controls, canHide, onPanelVisibilityChange, he
                 <Menu.ItemIndicator><DecorativeIcon icon={Check} /></Menu.ItemIndicator>{WORKBENCH_TITLES[id]}
               </Menu.CheckboxItem>)}
               <Menu.Separator />
-              <Menu.Item onSelect={() => {
-                if (!dock.current) return;
-                defaultWorkbenchLayout(dock.current);
-                saveWorkbenchLayout(dock.current);
+              <Menu.Item disabled={WORKBENCH_PANELS.some(panel => !canHide(panel))} onSelect={() => {
+                const current = dock.current;
+                if (!current || WORKBENCH_PANELS.some(id => !hideGuard.current(id))) return;
+                replaceTaskGeometry(current, () => {
+                  if (taskRef.current === 'staging') defaultWorkbenchLayout(current);
+                  else taskWorkbenchLayout(current, taskRef.current);
+                });
+                mounts.persistLayout(current);
               }}>恢复默认布局</Menu.Item>
             </Menu.Content>
           </Menu.Portal>

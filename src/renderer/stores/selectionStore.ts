@@ -101,7 +101,7 @@ export function timelineTimeSelectionKey(ref: TimelineTimeSelectionRef): string 
   }
 }
 
-function isTimelineTimeItemValidInShot(shot: Shot, ref: TimelineTimeSelectionRef): boolean {
+export function isTimelineTimeItemValidInShot(shot: Shot, ref: TimelineTimeSelectionRef): boolean {
   switch (ref.kind) {
     case 'property-key': {
       const layer = shot.layers.find((l) => l.id === ref.layerId);
@@ -552,6 +552,17 @@ export class LayerSelectionStore {
 
   /** Unified formal layer selection set (primary + multi-select; background is always singleton). */
   readonly getSelectedLayerIds = (): readonly string[] => this.selectedLayerIds;
+
+  /** The existing owner distinguishes occurrence-bound and ordinary source picks. */
+  readonly isLayerSelectionScopeBound = (): boolean => this.selectedContext?.scopeBound === true;
+
+  /** Restore a previously validated task return address using the same active owner. */
+  readonly restoreLayerSelection = (ids: readonly string[], primary: string, anchor: string | null, scopeBound: boolean): void => {
+    const context = this.currentContext();
+    if (!context || !ids.includes(primary) || !ids.every(id => context.shot.layers.some(layer => layer.id === id))) return;
+    if (ids.includes(context.shot.backgroundLayerId ?? '') && ids.length !== 1) return;
+    this.applySelection(ids, primary, anchor && anchor !== context.shot.backgroundLayerId && context.shot.layers.some(layer => layer.id === anchor) ? anchor : null, context, scopeBound);
+  };
 
   /** Stable range anchor for Shift+Click range selection. */
   readonly getSelectionAnchorLayerId = (): string | null => this.selectionAnchorLayerId;
