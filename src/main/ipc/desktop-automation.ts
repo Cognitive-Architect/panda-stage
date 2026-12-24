@@ -2508,7 +2508,8 @@ export async function startDesktopAutomation(options: {
         if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
         const { action } = command;
         const work = action.kind === 'inspect' ? service.inspectPortableCopy(action.packagePath, action.sha256)
-          : action.kind === 'read' ? service.readPortableCopyChunk(action) : service.receivePortableCopy(action);
+          : action.kind === 'read' ? service.readPortableCopyChunk(action) : action.kind === 'inspect-received'
+            ? service.inspectReceivedPortableCopy(action) : service.receivePortableCopy(action);
         void work.then(data => { if (!socket.destroyed) reply({ ok: true, data }); },
           () => { if (!socket.destroyed) reply(failure('COMMAND_FAILED', 'Package bytes, manifest, or destination could not be verified. No existing project was replaced.')); });
         return;

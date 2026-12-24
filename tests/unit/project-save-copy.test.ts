@@ -350,10 +350,69 @@ it('receives only exact sealed bytes as a new independent local project without 
   await expect(service.receivePortableCopy(request)).rejects.toThrow();
   expect((await service.openReadOnly(received.projectRoot)).project.id).toBe(received.projectId);
   expect((await service.openReadOnly(origin.projectRoot)).project).toEqual(origin.project);
+  const operationId = randomUUID();
+  const inspectReceived = { projectRoot: received.projectRoot, projectId: received.projectId, sha256: seal.sha256, operationIds: [operationId] };
+  expect(await new ProjectService().inspectReceivedPortableCopy(inspectReceived)).toMatchObject({
+    receipt: { recipientProjectId: received.projectId, originProjectId: origin.project.id, sourceRevision: 3 },
+    confirmed: ['local-package-and-receiver-id-match'], originalOperations: [{ operationId, status: 'unknown', next: 'query-original-owner-only' }],
+    notStartedByReceipt: ['automatic-operation-replay', 'automatic-payment'], authorization: 'not-established', resumeAvailable: false,
+  });
+  await expect(service.inspectReceivedPortableCopy({ ...inspectReceived, projectId: copy.project.id })).rejects.toThrow();
+  const target = (await service.openReadOnly(received.projectRoot)).project;
+  const shotId = target.shots[0]!.id;
+  await service.save(received.projectRoot, ProjectSchema.parse({ ...target, shots: target.shots.map(row =>
+    row.id === shotId ? { ...row, name: '乙机独立编排' } : row) }));
+  const updatedOrigin = await service.save(origin.projectRoot, ProjectSchema.parse({ ...origin.project, shots: origin.project.shots.map(row =>
+    row.id === shotId ? { ...row, name: '甲机迟到结果' } : row) }));
+  const lateCopy = await service.saveAsCopy({ projectRoot: updatedOrigin.projectRoot, parentDirectory: sourceParent,
+    projectName: 'LatePortable', project: updatedOrigin.project, revision: 4, openInstanceId: 1 }, () => undefined);
+  const lateSeal = await sealPortableProject(lateCopy.projectRoot, lateCopy.project, updatedOrigin.projectRoot, updatedOrigin.project, 4);
+  const latePath = join(recipient, 'late.json');
+  await writeFile(latePath, lateSeal.bytes);
+  const beforeTarget = (await service.openReadOnly(received.projectRoot)).project;
+  const compare = () => new ProjectService().inspectReceivedPortableCopy({ ...inspectReceived,
+    latePackage: { packagePath: latePath, sha256: lateSeal.sha256 } });
+  expect(await compare()).toMatchObject({ comparison: { shots: [expect.objectContaining({ shotId, status: 'conflict' })],
+    assets: fixture.assets.map(asset => ({ assetId: asset.id, status: 'unchanged' })), applied: false, authorization: 'not-established' } });
+  const changedAsset = fixture.assets[0]!;
+  await writeFile(join(received.projectRoot, changedAsset.relativePath), 'changed bytes');
+  expect(await compare()).toMatchObject({ comparison: { assets: expect.arrayContaining([{ assetId: changedAsset.id, status: 'unknown' }]) } });
+  expect((await service.openReadOnly(received.projectRoot)).project).toEqual(beforeTarget);
+  expect((await service.openReadOnly(origin.projectRoot)).project).toEqual(updatedOrigin.project);
+  // Actual independent save creates 65 records in each comparison collection;
+  // next offsets go through the same authenticated strict socket schema.
+  const extraShots = Array.from({ length: 65 - beforeTarget.shots.length }, (_, index) => ({
+    ...beforeTarget.shots[0]!, id: randomUUID(), name: '乙机新增镜头 ' + index, layers: [], backgroundLayerId: null,
+    timelineEvents: [], dialogues: [], audioClips: [],
+  }));
+  const extraAssets = Array.from({ length: 65 - beforeTarget.assets.length }, () => {
+    const id = randomUUID();
+    return { ...beforeTarget.assets[0]!, id, relativePath: 'assets/' + id + '.png', sha256: createHash('sha256').update(id).digest('hex') };
+  });
+  for (const asset of extraAssets) await writeFile(join(received.projectRoot, asset.relativePath), asset.id);
+  await service.save(received.projectRoot, ProjectSchema.parse({ ...beforeTarget, shots: [...beforeTarget.shots, ...extraShots],
+    assets: [...beforeTarget.assets, ...extraAssets] }));
+  const firstPage = await compare();
+  expect(firstPage.comparison).toMatchObject({ shotTotal: 65, assetTotal: 65, nextShotOffset: 64, nextAssetOffset: 64 });
+  expect(firstPage.comparison?.shots).toHaveLength(64);
+  expect(firstPage.comparison?.assets).toHaveLength(64);
+  const pageCommand = DesktopAutomationSocketCommandSchema.parse({ name: 'project.handoff', sessionId: randomUUID(), action: {
+    kind: 'inspect-received', ...inspectReceived, latePackage: { packagePath: latePath, sha256: lateSeal.sha256,
+      shotOffset: firstPage.comparison?.nextShotOffset, assetOffset: firstPage.comparison?.nextAssetOffset },
+  } });
+  if (pageCommand.name !== 'project.handoff' || pageCommand.action.kind !== 'inspect-received') throw Error('Expected parsed receipt command');
+  expect(await service.inspectReceivedPortableCopy(pageCommand.action)).toMatchObject({ comparison: {
+    shots: [{ shotId: extraShots.at(-1)!.id, status: 'local-only' }],
+    assets: [{ assetId: extraAssets.at(-1)!.id, status: 'local-only' }], nextShotOffset: null, nextAssetOffset: null,
+  } });
   const tamper = { ...JSON.parse(seal.bytes.toString()), entries: [] };
   const invalid = Buffer.from(JSON.stringify(tamper));
   await writeFile(file, invalid);
   await expect(service.inspectPortableCopy(file, seal.sha256)).rejects.toThrow();
+  // Receiver independently retains the validated base after the inbox changes.
+  expect(await new ProjectService().inspectReceivedPortableCopy(inspectReceived)).toMatchObject({
+    confirmed: ['local-package-and-receiver-id-match'], resumeAvailable: false,
+  });
   await expect(service.receivePortableCopy({ ...request, projectName: 'Invalid', sha256: createHash('sha256').update(invalid).digest('hex') })).rejects.toThrow();
   expect(existsSync(join(recipient, 'Invalid.pandastage'))).toBe(false);
   const traversal = Buffer.from(JSON.stringify({ ...JSON.parse(seal.bytes.toString()), entries: [
@@ -373,7 +432,16 @@ it('allows portable copy handoff only from the authenticated socket command sche
   const receive = { ...inspect, action: { ...inspect.action, kind: 'receive',
     parentDirectory: '/local/projects', projectName: 'Received' } };
   const read = { ...inspect, action: { ...inspect.action, kind: 'read', byteOffset: 3, byteLimit: 12 } };
-  for (const command of [inspect, receive, read]) {
+  const inspectReceived = { ...inspect, action: { kind: 'inspect-received', projectRoot: '/local/received.pandastage', projectId: randomUUID(), sha256: 'a'.repeat(64) } };
+  const late = { ...inspectReceived, action: { ...inspectReceived.action, latePackage: {
+    packagePath: '/local/new.json', sha256: 'b'.repeat(64), shotOffset: 64, assetOffset: 128 } } };
+  for (const field of ['shotOffset', 'assetOffset']) {
+    for (const invalid of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(DesktopAutomationSocketCommandSchema.safeParse({ ...late, action: { ...late.action,
+        latePackage: { ...late.action.latePackage, [field]: invalid } } }).success).toBe(false);
+    }
+  }
+  for (const command of [inspect, receive, read, inspectReceived, late]) {
     expect(DesktopAutomationSocketCommandSchema.safeParse(command).success).toBe(true);
     expect(DesktopRehearsalWorkbenchCommandSchema.safeParse(command).success).toBe(false);
   }

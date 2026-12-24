@@ -11,6 +11,7 @@ import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 // reference. No cache, recovery, account credentials or arbitrary files enter.
 const MAX_PACKAGE_BYTES = 8 * 1024 * 1024;
 const PACKAGE_FILENAME = 'portable-project-seal.json';
+const RECEIPT_FILENAME = 'portable-project-receipt.json';
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const key = (file: string) => process.platform === 'win32' ? file.toLowerCase() : file;
 const identity = (stat: BigIntStats) => stat.isFile() && stat.nlink === 1n
@@ -194,4 +195,80 @@ export async function readPortableProjectSealChunk(packagePath: string, sha256: 
   return { kind: 'project-package', sha256, originProjectId, sealedProjectId, revision, mimeType: 'application/json',
     byteOffset, byteCount: chunk.length, totalBytes: bytes.length,
     nextOffset: next < bytes.length ? next : null, chunkBase64: chunk.toString('base64') };
+}
+
+const ReceiveReceiptSchema = z.strictObject({
+  version: z.literal(1), kind: z.literal('local-project-receipt'), recipientProjectId: z.uuid(),
+  originProjectId: z.uuid(), sealedProjectId: z.uuid(), sourceRevision: z.int().nonnegative().safe(), sha256: z.hash('sha256'),
+});
+
+/** Local receipt and immutable base belong to the native receiving transaction.
+ * Neither is a signature, source operation journal, or cross-device consent. */
+export async function retainPortableReceiveReceipt(root: string, recipientProjectId: string, packagePath: string, sha256: string) {
+  const seal = await readVerifiedSeal(packagePath, sha256);
+  const canonical = await canonicalDirectory(root);
+  await publishPortableProjectSeal(canonical, seal);
+  const receipt = ReceiveReceiptSchema.parse({ version: 1, kind: 'local-project-receipt', recipientProjectId,
+    originProjectId: seal.originProjectId, sealedProjectId: seal.sealedProjectId, sourceRevision: seal.revision, sha256 });
+  const handle = await open(path.join(canonical, RECEIPT_FILENAME), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+  try { await handle.writeFile(JSON.stringify(receipt)); await handle.sync(); }
+  finally { await handle.close(); }
+  return receipt;
+}
+
+export async function readPortableReceiveReceipt(root: string, recipientProjectId: string, sha256: string) {
+  const canonical = await canonicalDirectory(root);
+  const receipt = ReceiveReceiptSchema.parse(JSON.parse((await readPortableFile(canonical, [RECEIPT_FILENAME], 8192)).toString('utf8')));
+  const base = await readVerifiedSeal(path.join(canonical, PACKAGE_FILENAME), sha256);
+  if (receipt.recipientProjectId !== recipientProjectId || receipt.sha256 !== sha256 ||
+      receipt.originProjectId !== base.originProjectId || receipt.sealedProjectId !== base.sealedProjectId ||
+      receipt.sourceRevision !== base.revision) throw denied();
+  return { receipt, base };
+}
+
+type PortableContent = Awaited<ReturnType<typeof readPortableProjectSeal>>;
+export async function comparePortableDependencies(root: string, current: Project, base: PortableContent, late: PortableContent,
+  shotOffset = 0, assetOffset = 0) {
+  const canonical = await canonicalDirectory(root);
+  if (late.originProjectId !== base.originProjectId || late.revision <= base.revision) throw denied();
+  // Actual managed bytes, with one shared bounded read budget. Unknown media
+  // stays unknown; a project metadata SHA never stands in for current bytes.
+  let remaining = MAX_PACKAGE_BYTES;
+  const assetBytes = async (asset: Project['assets'][number] | undefined) => {
+    if (!asset) return null;
+    try {
+      const bytes = await readPortableFile(canonical, portableParts(asset.relativePath.replace(/\\/gu, '/')), remaining);
+      remaining -= bytes.length;
+      const value = digest(bytes);
+      return asset.sha256 && asset.sha256 !== value ? undefined : value;
+    } catch { return undefined; }
+  };
+  const sealedAsset = (seal: typeof base, asset: Project['assets'][number] | undefined) => {
+    if (!asset) return null;
+    const bytes = seal.entries.get(asset.relativePath.replace(/\\/gu, '/'));
+    return bytes ? digest(bytes) : undefined;
+  };
+  const status = (before: unknown, local: unknown, incoming: unknown) =>
+    local === undefined || incoming === undefined || before === undefined ? 'unknown' :
+      local === before && incoming === before ? 'unchanged' :
+      local === incoming ? 'same-change' : local === before ? 'source-only' : incoming === before ? 'local-only' : 'conflict';
+  const ids = <T extends { id: string }>(a: readonly T[], b: readonly T[], c: readonly T[]) =>
+    [...new Set([...a, ...b, ...c].map(row => row.id))];
+  const shotIds = ids(base.project.shots, current.shots, late.project.shots);
+  const assetIds = ids(base.project.assets, current.assets, late.project.assets);
+  const page = 64;
+  const shots = shotIds.slice(shotOffset, shotOffset + page).map(shotId => {
+    const shot = (project: Project) => stableReceiptJson(project.shots.find(row => row.id === shotId) ?? null);
+    return { shotId, status: status(shot(base.project), shot(current), shot(late.project)) };
+  });
+  const assets = [];
+  for (const assetId of assetIds.slice(assetOffset, assetOffset + page)) {
+    const asset = (project: Project) => project.assets.find(row => row.id === assetId);
+    const before = sealedAsset(base, asset(base.project)), local = await assetBytes(asset(current)), incoming = sealedAsset(late, asset(late.project));
+    assets.push({ assetId, status: status(before, local, incoming) });
+  }
+  return { shots, assets, sourceRevision: late.revision, shotTotal: shotIds.length, assetTotal: assetIds.length,
+    nextShotOffset: shotOffset + shots.length < shotIds.length ? shotOffset + shots.length : null,
+    nextAssetOffset: assetOffset + assets.length < assetIds.length ? assetOffset + assets.length : null, applied: false, authorization: 'not-established',
+    scope: 'saved-shot-data-and-managed-asset-bytes', wholeProjectEquivalent: false };
 }

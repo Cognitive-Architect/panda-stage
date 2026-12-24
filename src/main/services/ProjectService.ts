@@ -4,7 +4,7 @@ import { normalizeSingleSeriesEpisodeOptions, type SeriesSingleEpisodeOptions } 
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { randomUUID } from 'node:crypto';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
-import { readPortableProjectSeal, readPortableProjectSealChunk } from './portable-project-seal';
+import { comparePortableDependencies, readPortableProjectSeal, readPortableProjectSealChunk, readPortableReceiveReceipt, retainPortableReceiveReceipt } from './portable-project-seal';
 import path from 'node:path';
 import { ZodError } from 'zod';
 import {
@@ -408,7 +408,7 @@ export class ProjectService {
     const document = await this.coordinator.runExclusive(destination, () =>
       this.writeNewProject(destination, () => this.createCopySnapshot(detached, request.projectName), undefined, {
         requireAllAssets: true, commitGuard: () => undefined,
-        verifyCopy: async () => {
+        verifyCopy: async snapshot => {
           for (const [relative, bytes] of sealed.entries) {
             const file = path.join(destination, ...relative.split('/'));
             await mkdir(path.dirname(file), { recursive: true });
@@ -416,11 +416,30 @@ export class ProjectService {
               throw Error('Receiving asset directory was redirected.');
             await writeFile(file, bytes, { flag: 'wx' });
           }
+          await retainPortableReceiveReceipt(destination, snapshot.id, request.packagePath, request.sha256);
         },
       }));
     return { projectRoot: document.projectRoot, projectId: document.project.id, originProjectId: sealed.originProjectId,
       sealedProjectId: sealed.sealedProjectId, sourceRevision: sealed.revision, sha256: sealed.sha256,
       productionState: 'not-transferred', operationState: 'unknown', resumeAvailable: false };
+  }
+
+  async inspectReceivedPortableCopy(request: { projectRoot: string; projectId: string; sha256: string; operationIds?: string[];
+    latePackage?: { packagePath: string; sha256: string; shotOffset?: number; assetOffset?: number } }) {
+    const root = this.resolveProjectRoot(request.projectRoot);
+    return this.coordinator.runExclusive(root, async () => {
+      const { project } = await this.openReadOnly(root);
+      if (project.id !== request.projectId) throw Error('Received project identity changed.');
+      const { receipt, base } = await readPortableReceiveReceipt(root, project.id, request.sha256);
+      const comparison = request.latePackage
+        ? await comparePortableDependencies(root, project, base,
+          await readPortableProjectSeal(request.latePackage.packagePath, request.latePackage.sha256),
+          request.latePackage.shotOffset, request.latePackage.assetOffset) : undefined;
+      return { receipt, confirmed: ['local-package-and-receiver-id-match'], operationState: 'unknown',
+        originalOperations: (request.operationIds ?? []).map(operationId => ({ operationId, status: 'unknown', next: 'query-original-owner-only' })),
+        notStartedByReceipt: ['automatic-operation-replay', 'automatic-payment'], productionState: 'not-transferred',
+        resumeAvailable: false, authorization: 'not-established', ...(comparison && { comparison }) };
+    });
   }
 
   private createCopySnapshot(project: Project, name: string): Project {
