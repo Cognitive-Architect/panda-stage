@@ -16,6 +16,7 @@ import { it, expect, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { GenesisScriptService } from '../../src/main/services/GenesisScriptService';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { projectEditorialPresentation } from '../../src/domain/services/EditorialPresentationService';
@@ -1405,6 +1406,25 @@ it('upgrades only explicitly selected unstarted episodes at a batch safe point, 
         expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(journalBytes);
       } finally { await writeFile(templateManifest, templateManifestBytes); }
       await expect(restarted.command({ ...copyRequest, newAssetId: scene.oldAssetId })).rejects.toThrow('重新预览');
+      // The canonical-path fix must not loosen source-byte verification at
+      // commit. Change only formatting once the candidate reaches its writer.
+      const originalWriter = ProjectFileSystemService.prototype.writeProjectFileAtomically;
+      const race = vi.spyOn(ProjectFileSystemService.prototype, 'writeProjectFileAtomically')
+        .mockImplementationOnce(async function (this: ProjectFileSystemService, ...args) {
+          await writeFile(path.join(originalRoot, 'project.json'), Buffer.concat([originalBytes, Buffer.from('\n')]));
+          return originalWriter.call(this, ...args);
+        });
+      try {
+        await expect(restarted.command(copyRequest)).rejects.toMatchObject({
+          cause: { cause: { message: '原分集在复制期间变化，未确认候选。' } },
+        });
+        expect(race).toHaveBeenCalledTimes(1);
+        expect(await readdir(root)).not.toContain('独立比较.pandastage');
+        expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(journalBytes);
+      } finally {
+        race.mockRestore();
+        await writeFile(path.join(originalRoot, 'project.json'), originalBytes);
+      }
       const copied = (await restarted.command(copyRequest)).templateSceneCopy!;
       expect(copied).toMatchObject({ originalWritten: false, qualification: 'isolated-editable-scene-not-rendered' });
       const independent = (await projects.openReadOnly(copied.candidateProjectRoot)).project;

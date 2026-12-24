@@ -108,6 +108,9 @@ const publicReceipt = (journal: Journal) => {
 };
 
 const portablePathKey = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+// Match fs.promises.realpath's native canonicalization inside synchronous
+// commit guards. The legacy JS realpathSync can retain Windows short names.
+const canonicalPathKeySync = (value: string) => portablePathKey(realpathSync.native(value));
 
 async function inspectPortableAsset(root: string, asset: Asset): Promise<
   { status: 'verified'; sha256: string } | { status: 'missing' | 'different' | 'not-verified' }> {
@@ -1025,15 +1028,15 @@ export class SeriesProductionService {
     };
     const originalMediaIdentity = mediaIdentity(targetMedia);
     const assertTarget = () => {
-      if (portablePathKey(realpathSync(action.templateRoot)) !== templateRoot ||
+      if (canonicalPathKeySync(action.templateRoot) !== portablePathKey(templateRoot) ||
           !readFileSync(templateFile).equals(templateBytes) ||
-          portablePathKey(realpathSync(path.join(templateRoot, targetAsset.relativePath))) !== portablePathKey(targetMedia) ||
+          canonicalPathKeySync(path.join(templateRoot, targetAsset.relativePath)) !== portablePathKey(targetMedia) ||
           mediaIdentity(targetMedia) !== originalMediaIdentity)
         throw new Error('新版模板或素材在复制期间变化，请重新预览。');
     };
     const local = new ProjectService({ coordinator: this.coordinator });
     const assertSource = () => {
-      if (this.editorOwns(root) || portablePathKey(realpathSync(root)) !== canonicalRoot || !readFileSync(file).equals(originalBytes))
+      if (this.editorOwns(root) || canonicalPathKeySync(root) !== portablePathKey(canonicalRoot) || !readFileSync(file).equals(originalBytes))
         throw new Error('原分集在复制期间变化，未确认候选。');
       assertTarget();
     };
@@ -1047,7 +1050,7 @@ export class SeriesProductionService {
         throw new Error('选定素材无法核对。');
       const guard = () => {
         assertSource();
-        if (portablePathKey(realpathSync(path.join(root, sourceAsset.relativePath))) !== portablePathKey(sourceMedia) ||
+        if (canonicalPathKeySync(path.join(root, sourceAsset.relativePath)) !== portablePathKey(sourceMedia) ||
             mediaIdentity(sourceMedia) !== sourceIdentity)
           throw new Error('原工程素材已变化，请重新预览。');
       };
