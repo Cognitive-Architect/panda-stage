@@ -126,11 +126,55 @@ describe('region occlusion inspection (#2139)', () => {
     expect(withOpaqueBounds.status).toBe('clear');
   });
 
-  it('marks complex camera or out-of-duration frames as unverified instead of passed, supports ignoring intentional occlusion, and invalidates digest after undoable tweak', () => {
+  it('does not report a rotated transparent corner or a lower drawing plane, and identifies the selected layers in the digest', () => {
+    const f = buildBagFlightFixture();
+    const rotated = ProjectSchema.parse({
+      ...f.project, shots: f.project.shots.map(shot => ({
+        ...shot, layers: shot.layers.map(layer => layer.id === f.bagLayerId
+          ? { ...layer, x: 500, y: 300, rotationDeg: 45, shotMotion: undefined } : layer),
+      })),
+    });
+    const input = { shotId: f.shotId, occluderLayerId: f.bagLayerId, firstFrame: 0, lastFrame: 0,
+      eyeRegion: { x: 620, y: 420, width: 10, height: 10 } };
+    // Within AABB but outside the true transformed quadrilateral.
+    expect(inspectRegionOcclusion(rotated, input).status).toBe('clear');
+    const crossing = { ...input, eyeRegion: { x: 495, y: 295, width: 10, height: 10 } };
+    const hit = inspectRegionOcclusion(rotated, crossing);
+    expect(hit.status).toBe('occluded');
+    const withSubject = inspectRegionOcclusion(rotated, { ...crossing, subjectLayerId: IDS.layerChar });
+    expect(withSubject.checkDigest).not.toBe(hit.checkDigest);
+    const behind = ProjectSchema.parse({
+      ...rotated, shots: rotated.shots.map(shot => ({
+        ...shot, layers: shot.layers.map(layer => layer.id === f.bagLayerId ? { ...layer, zIndex: 1 } :
+          layer.id === IDS.layerAsset ? { ...layer, zIndex: 3 } : layer),
+      })),
+    });
+    expect(inspectRegionOcclusion(behind, { ...crossing, subjectLayerId: IDS.layerChar }).status).toBe('clear');
+    expect(inspectRegionOcclusion(rotated, crossing, new Set([f.bagAssetId])).status).toBe('unverified');
+  });
+
+  it('keeps unmeasured actual replacement asset frames unknown rather than accepting an authored source bound', () => {
+    const f = buildBagFlightFixture();
+    const alternate = ProjectSchema.parse({
+      ...f.project, shots: f.project.shots.map(shot => ({
+        ...shot, timelineEvents: [{ id: '70000000-0000-4000-8000-000000000001', type: 'expression', layerId: IDS.layerChar,
+          expressionId: IDS.expressionAngry, startMs: frameTimeMs(1, 24), endMs: frameTimeMs(1, 24) }],
+      })),
+    });
+    const result = inspectRegionOcclusion(alternate, {
+      shotId: f.shotId, occluderLayerId: IDS.layerChar, firstFrame: 0, lastFrame: 2,
+      eyeRegion: { x: 490, y: 590, width: 20, height: 20 },
+      opaqueBoundsByAssetId: { [IDS.assetChar]: { x: 0, y: 0, width: 1, height: 1 } },
+    }, new Set());
+    expect(result.suspiciousFrames.map(row => row.frame)).toEqual([0]);
+    expect(result.unverifiedRanges).toEqual([{ firstFrame: 1, lastFrame: 2, reason: expect.stringContaining('透明边界') }]);
+  });
+
+  it('checks manual camera projection, bounds out-of-duration frames, supports intentional ignore, and invalidates digest after undoable tweak', () => {
     const f = buildBagFlightFixture();
     const eyeRegion = { x: 470, y: 270, width: 60, height: 60 };
 
-    // Complex camera -> unverified (never reports 'clear')
+    // The same world eye rectangle is projected through the formal manual camera.
     const withCam = ProjectSchema.parse({
       ...f.project,
       shots: f.project.shots.map(s => s.id !== f.shotId ? s : {
@@ -139,10 +183,16 @@ describe('region occlusion inspection (#2139)', () => {
       }),
     });
     const camReport = inspectRegionOcclusion(withCam, {
-      shotId: f.shotId, occluderLayerId: f.bagLayerId, eyeRegion, firstFrame: 0, lastFrame: 20,
+      shotId: f.shotId, occluderLayerId: f.bagLayerId, eyeRegion: { x: 756, y: 432, width: 72, height: 72 }, firstFrame: 0, lastFrame: 20,
     });
-    expect(camReport.status).toBe('unverified');
-    expect(camReport.unverifiedRanges).toEqual([{ firstFrame: 0, lastFrame: 20, reason: expect.stringContaining('机位') }]);
+    expect(camReport.status).toBe('occluded');
+    expect(camReport.mostObviousFrame?.frame).toBe(10);
+    expect(camReport.evidence).toBe('geometric-suspicion');
+    expect(camReport.unverifiedRanges).toEqual([]);
+    const long = inspectRegionOcclusion(f.project, {
+      shotId: f.shotId, occluderLayerId: f.bagLayerId, eyeRegion, firstFrame: 100, lastFrame: Number.MAX_SAFE_INTEGER,
+    });
+    expect(long.unverifiedRanges).toEqual([{ firstFrame: 100, lastFrame: Number.MAX_SAFE_INTEGER, reason: expect.stringContaining('超出') }]);
 
     // Intentional occlusion can be ignored without modifying animation
     const baseReport = inspectRegionOcclusion(f.project, {

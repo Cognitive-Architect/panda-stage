@@ -2,16 +2,44 @@ import { isNarratorDialogue, type AudioClip, type Dialogue, type Project, type S
 import { effectDriverTime } from '../models/effectCue';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { DialogueService } from '../services/DialogueService';
+import { applyRippleRangeEdit, resizeShotDurationNonDestructive } from '../services/TimelineIntelligenceService';
 import { planScriptLineRevision, type ScriptLineRevisionInput } from './scriptLineRevision';
 import { stableReceiptJson } from './stable-receipt-json';
 
+export type BorrowTailManualPolicy = 'keep-in-place' | 'follow-dialogue';
+export interface BorrowTailConflict {
+  kind: 'locked-dialogue' | 'reserved-tail-silence' | 'manual-mouth-pose' | 'expression-event' | 'uncertain-association';
+  severity: 'blocker' | 'warning';
+  dialogueId?: string;
+  dialogueText?: string;
+  eventId?: string;
+  startMs: number;
+  endMs: number;
+  label: string;
+}
 export interface ScriptLineVoiceRevisionInput extends ScriptLineRevisionInput {
   assetId: string;
   recordingStartMs?: number;
   sourceStartMs?: number;
   sourceEndMs?: number;
+  reservedTailSilenceMs?: number;
+  lockedDialogueIds?: readonly string[];
+  manualPerformancePolicy?: BorrowTailManualPolicy;
 }
-export type ScriptLineVoiceMode = 'keep' | 'adjust';
+export type ScriptLineVoiceMode = 'keep' | 'adjust' | 'borrow-tail';
+export interface ScriptLineVoiceBorrowTailSummary {
+  borrowMs: number;
+  rippleStartMs: number;
+  availableTailMs: number;
+  shortfallMs: number;
+  remainingTailMs: number;
+  reservedTailSilenceMs: number;
+  manualPerformancePolicy: BorrowTailManualPolicy;
+  movedDialogueIds: string[];
+  movedAudioClipIds: string[];
+  followedEventIds: string[];
+  conflicts: BorrowTailConflict[];
+}
 type Timing = { startMs: number; endMs: number };
 const timeSpan = (row: Timing): Timing => ({ startMs: row.startMs, endMs: row.endMs });
 export function overlapsNew(before: Timing, after: Timing, other: Timing) {
@@ -43,8 +71,10 @@ export function describeScriptLineVoiceTarget(project: Project, shotId: string) 
 }
 
 /** A whole-sentence replacement reuses the exact source-link and native binding
- * path. It never ripples another Dialogue, trims a new recording silently, or
- * claims that a candidate mouth draft has already been analyzed. */
+ * path. `keep` and `adjust` never ripple another Dialogue; explicit `borrow-tail`
+ * borrows remaining tail time within the same shot without changing shot duration,
+ * never silently trims a new recording, and never claims a candidate mouth draft
+ * has already been analyzed. */
 export function planScriptLineVoiceRevision(project: Project, input: ScriptLineVoiceRevisionInput) {
   const { shotId, dialogueId } = input;
   const revision = planScriptLineRevision(project, input);
@@ -80,28 +110,233 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
   if (occurrences.length > 1) common.push('镜头有多个作品出场，先选择独立演法，避免同时换录。');
   if (occurrences.some(row => recordingTiming.startMs < row.sourceInMs || recordingTiming.endMs > row.sourceOutMs))
     common.push('新录音超出当前作品出场范围，需先核对剪辑切点。');
-  const choices = (['keep', 'adjust'] as const).map(mode => {
+  const choices = (['keep', 'adjust', 'borrow-tail'] as const).map(mode => {
     const blockers = [...common];
     const dialogueTiming = mode === 'keep' ? oldTiming : recordingTiming;
     if (mode === 'keep' && recordingTiming.endMs > fixedEnd) blockers.push('新录音超出保留时段，不会自动截断。');
     const conflicts = shot.dialogues.filter(row => row.id !== dialogueId && row.endMs > row.startMs &&
       (overlapsNew(oldRecording, recordingTiming, row) || overlapsNew(oldTiming, dialogueTiming, row)))
       .map(row => ({ dialogueId: row.id, text: row.text, ...timeSpan(row) }));
-    if (conflicts.length) blockers.push('新录音或字幕会碰到所列对白，保留其他人的时段。');
-    const conflictingAudio = shot.audioClips.filter(row => row.role === 'dialogue' && row.id !== oldClip?.id &&
+    let conflictingAudio = shot.audioClips.filter(row => row.role === 'dialogue' && row.id !== oldClip?.id &&
       overlapsNew(oldRecording, recordingTiming, row)).map(row => ({ clipId: row.id, name: row.name, ...timeSpan(row) }));
-    if (conflictingAudio.length) blockers.push('新录音会碰到其他对白音轨，不移动其他录音。');
-    const caption = { startMs: input.recordingStartMs !== undefined && !line.subtitleWindow && mode === 'adjust' ? recordingStartMs : (line.subtitleWindow ?? oldTiming).startMs,
+    let borrowTail: ScriptLineVoiceBorrowTailSummary | undefined;
+    let borrowMovedDialogueIds = new Set<string>();
+    let borrowMovedClipIds = new Set<string>();
+    let borrowFollowedEventIds = new Set<string>();
+    const reservedTailSilenceMs = Math.max(0, Math.round(input.reservedTailSilenceMs ?? 0));
+    const manualPerformancePolicy: BorrowTailManualPolicy = input.manualPerformancePolicy ?? 'keep-in-place';
+    const explicitLockedDialogues = new Set(input.lockedDialogueIds ?? []);
+    const shortfallBlocker = (borrowMs: number, availableTailMs: number, shortfallMs: number) =>
+      `镜尾可用时间不足：需借 ${borrowMs}ms，镜尾仅余 ${availableTailMs}ms（差 ${shortfallMs}ms），保留原版。`;
+    if (mode === 'borrow-tail') {
+      const borrowConflicts: BorrowTailConflict[] = [];
+      const earlierConflicts = conflicts.filter(row => row.startMs < oldTiming.endMs);
+      const subsequentConflicts = conflicts.filter(row => row.startMs >= oldTiming.endMs);
+      if (earlierConflicts.length) blockers.push('新录音会碰到前序对白，无法通过借镜尾解决。');
+      if (!subsequentConflicts.length) {
+        const effectiveMaxEndMs = Math.max(0, shot.durationMs - reservedTailSilenceMs);
+        if (recordingTiming.endMs > effectiveMaxEndMs) {
+          const borrowMs = recordingTiming.endMs - oldTiming.endMs;
+          const rawAvailableTailMs = Math.max(0, shot.durationMs - oldTiming.endMs);
+          const availableTailMs = Math.max(0, rawAvailableTailMs - reservedTailSilenceMs);
+          const shortfallMs = Math.max(0, borrowMs - availableTailMs);
+          if (reservedTailSilenceMs > 0 && shortfallMs > 0) {
+            borrowConflicts.push({
+              kind: 'reserved-tail-silence', severity: 'blocker',
+              startMs: effectiveMaxEndMs, endMs: shot.durationMs,
+              label: `镜尾保护留白 ${reservedTailSilenceMs}ms 不可侵占（可用 ${availableTailMs}ms，差 ${shortfallMs}ms）`,
+            });
+          }
+          borrowTail = { borrowMs, rippleStartMs: oldTiming.endMs, availableTailMs, shortfallMs, remainingTailMs: 0,
+            reservedTailSilenceMs, manualPerformancePolicy, movedDialogueIds: [], movedAudioClipIds: [], followedEventIds: [], conflicts: borrowConflicts };
+          blockers.push(shortfallBlocker(borrowMs, availableTailMs, shortfallMs));
+        } else {
+          blockers.push('无需借用镜尾时间，请直接使用保留时段或调整时段。');
+        }
+      } else {
+        const rippleStartMs = Math.min(...subsequentConflicts.map(row => row.startMs));
+        const borrowMs = recordingTiming.endMs - rippleStartMs;
+        const movedDialogues = shot.dialogues.filter(row => row.id !== dialogueId && row.endMs > row.startMs && row.startMs >= rippleStartMs);
+        const movedDialogueIds = movedDialogues.map(row => row.id);
+        borrowMovedDialogueIds = new Set(movedDialogueIds);
+        const movedAudioClipIds: string[] = [];
+        const followedEventIdList: string[] = [];
+        const seenFollowableEvents = new Set<string>();
+        for (const row of movedDialogues) {
+          const movedSpeaker = resolveDialogueSpeakerLayer(shot, row);
+          if (explicitLockedDialogues.has(row.id) || movedSpeaker?.locked) {
+            const label = `后续对白“${row.text}”已锁定，不得顺延，保留原版。`;
+            blockers.push(label);
+            borrowConflicts.push({ kind: 'locked-dialogue', severity: 'blocker', dialogueId: row.id, dialogueText: row.text,
+              startMs: row.startMs, endMs: row.endMs, label });
+          } else if (!isNarratorDialogue(row) && !row.autoSpeechDisabled && row.speakerLayerId !== null && !movedSpeaker) {
+            const label = `后续对白“${row.text}”说话实例未确认，保留原版。`;
+            blockers.push(label);
+            borrowConflicts.push({ kind: 'uncertain-association', severity: 'blocker', dialogueId: row.id, dialogueText: row.text,
+              startMs: row.startMs, endMs: row.endMs, label });
+          }
+          if (row.voiceSplice || row.preparedAudio) {
+            const label = `后续对白“${row.text}”包含局部换录或待用录音，先在原对白工具处理。`;
+            blockers.push(label);
+            borrowConflicts.push({ kind: 'uncertain-association', severity: 'blocker', dialogueId: row.id, dialogueText: row.text,
+              startMs: row.startMs, endMs: row.endMs, label });
+          }
+          if (row.audioClipId) {
+            const boundClip = getClip(shot, row);
+            if (!boundClip || boundClip.role !== 'dialogue' || boundClip.startMs < rippleStartMs ||
+              shot.dialogues.some(other => other.id !== row.id && other.audioClipId === boundClip.id)) {
+              const label = `后续对白“${row.text}”绑定录音关联不确定，保留原版。`;
+              blockers.push(label);
+              borrowConflicts.push({ kind: 'uncertain-association', severity: 'blocker', dialogueId: row.id, dialogueText: row.text,
+                startMs: row.startMs, endMs: row.endMs, label });
+            } else {
+              movedAudioClipIds.push(boundClip.id);
+            }
+          }
+          for (const event of shot.timelineEvents) {
+            if (event.type === 'mouth-pose' && event.origin === 'manual' && event.dialogueId === row.id) {
+              if (!seenFollowableEvents.has(event.id)) {
+                seenFollowableEvents.add(event.id);
+                borrowConflicts.push({ kind: 'manual-mouth-pose', severity: 'warning', dialogueId: row.id, dialogueText: row.text,
+                  eventId: event.id, startMs: event.startMs, endMs: event.endMs,
+                  label: `后续对白“${row.text}”含手调口型（${event.startMs}–${event.endMs}ms）` + (manualPerformancePolicy === 'keep-in-place' && event.startMs < row.startMs + borrowMs ? '，保留原位将解除对白关联' : '') });
+                if (manualPerformancePolicy === 'follow-dialogue') followedEventIdList.push(event.id);
+              }
+            } else if (event.type === 'expression' && movedSpeaker && event.layerId === movedSpeaker.id &&
+              event.startMs >= row.startMs && event.startMs < row.endMs) {
+              if (!seenFollowableEvents.has(event.id)) {
+                seenFollowableEvents.add(event.id);
+                borrowConflicts.push({ kind: 'expression-event', severity: 'warning', dialogueId: row.id, dialogueText: row.text,
+                  eventId: event.id, startMs: event.startMs, endMs: event.endMs,
+                  label: `后续对白“${row.text}”含表情事件（${event.startMs}ms）` });
+                if (manualPerformancePolicy === 'follow-dialogue') followedEventIdList.push(event.id);
+              }
+            }
+          }
+        }
+        borrowMovedClipIds = new Set(movedAudioClipIds);
+        borrowFollowedEventIds = new Set(followedEventIdList);
+        for (const eventId of borrowFollowedEventIds) {
+          const event = shot.timelineEvents.find(row => row.id === eventId);
+          if (event && event.endMs + borrowMs > shot.durationMs) {
+            blockers.push('授权跟随的手调口型或表情会超出镜头时长，保留原版。');
+            break;
+          }
+        }
+        const unboundDialogueAudio = shot.audioClips.filter(row => row.role === 'dialogue' && row.id !== oldClip?.id && !borrowMovedClipIds.has(row.id) &&
+          (overlapsNew(oldRecording, recordingTiming, row) ||
+            movedDialogues.some(moved => row.endMs > moved.startMs + borrowMs && row.startMs < moved.endMs + borrowMs)));
+        conflictingAudio = unboundDialogueAudio.map(row => ({ clipId: row.id, name: row.name, ...timeSpan(row) }));
+        if (unboundDialogueAudio.length) {
+          blockers.push('后续存在未绑定到顺延对白的对白音轨，保留原版。');
+        }
+        const hasMovedAnchor = (shot.dialogueAnchors ?? []).some(anchor => borrowMovedDialogueIds.has(anchor.dialogueId));
+        const hasMovedCue = (shot.effectCues ?? []).some(cue =>
+          cue.dialogueIds?.some(id => borrowMovedDialogueIds.has(id)) ||
+          (cue.driver.kind === 'dialogue' && borrowMovedDialogueIds.has(cue.driver.id)) ||
+          cue.audioClipIds.some(id => borrowMovedClipIds.has(id)) ||
+          cue.lockedAudioClipIds?.some(id => borrowMovedClipIds.has(id)));
+        const hasMovedGeneratedMouth = shot.timelineEvents.some(event =>
+          event.type === 'mouth-pose' && event.origin === 'generated' && event.dialogueId !== undefined && borrowMovedDialogueIds.has(event.dialogueId));
+        if (hasMovedAnchor || hasMovedCue || hasMovedGeneratedMouth) {
+          blockers.push('后续对白包含关联动作提示或自动口型，需单独确认，保留原版。');
+        }
+        const maxAllowedEndMs = occurrences.length > 0 ? Math.min(shot.durationMs, ...occurrences.map(row => row.sourceOutMs)) : shot.durationMs;
+        const lastDialogueEndMs = Math.max(...movedDialogues.map(row => Math.max(row.endMs, row.subtitleWindow?.endMs ?? row.endMs, getClip(shot, row)?.endMs ?? row.endMs)));
+        const rawAvailableTailMs = Math.max(0, maxAllowedEndMs - lastDialogueEndMs);
+        const availableTailMs = Math.max(0, rawAvailableTailMs - reservedTailSilenceMs);
+        const shortfallMs = Math.max(0, borrowMs - availableTailMs);
+        const remainingTailMs = Math.max(0, rawAvailableTailMs - borrowMs);
+        if (reservedTailSilenceMs > 0 && shortfallMs > 0) {
+          borrowConflicts.push({
+            kind: 'reserved-tail-silence', severity: 'blocker',
+            startMs: Math.max(0, maxAllowedEndMs - reservedTailSilenceMs), endMs: maxAllowedEndMs,
+            label: `镜尾保护留白 ${reservedTailSilenceMs}ms 不可侵占（可用 ${availableTailMs}ms，需借 ${borrowMs}ms，差 ${shortfallMs}ms）`,
+          });
+        }
+        borrowTail = { borrowMs, rippleStartMs, availableTailMs, shortfallMs, remainingTailMs,
+          reservedTailSilenceMs, manualPerformancePolicy, movedDialogueIds, movedAudioClipIds,
+          followedEventIds: followedEventIdList, conflicts: borrowConflicts };
+        if (shortfallMs > 0) {
+          blockers.push(shortfallBlocker(borrowMs, availableTailMs, shortfallMs));
+        }
+      }
+    } else {
+      if (conflicts.length) blockers.push('新录音或字幕会碰到所列对白，保留其他人的时段。');
+      if (conflictingAudio.length) blockers.push('新录音会碰到其他对白音轨，不移动其他录音。');
+      if (mode === 'adjust' && reservedTailSilenceMs > 0 && recordingTiming.endMs > shot.durationMs - reservedTailSilenceMs) {
+        blockers.push(`新录音会侵占镜尾保护留白 ${reservedTailSilenceMs}ms，保留原版。`);
+      }
+    }
+    const caption = { startMs: input.recordingStartMs !== undefined && !line.subtitleWindow && mode !== 'keep' ? recordingStartMs : (line.subtitleWindow ?? oldTiming).startMs,
       endMs: line.subtitleWindow?.endMs ?? dialogueTiming.endMs };
     if (caption.startMs >= caption.endMs || caption.endMs > shot.durationMs) blockers.push('保留的字幕时段不再有效，请先调整字幕。');
     let candidate: Project | null = null;
     if (!blockers.length) {
       try {
         const dialogue = new DialogueService();
+        let baseForBind = revision.project;
+        if (mode === 'borrow-tail' && borrowTail) {
+          const detachedDialogueIds = new Map<string, string>();
+          const preparedForRipple: Project = {
+            ...baseForBind,
+            shots: baseForBind.shots.map(s => s.id !== shotId ? s : {
+              ...s,
+              timelineEvents: s.timelineEvents.map(event => {
+                if (event.type === 'mouth-pose' && event.origin === 'manual' && event.dialogueId && borrowMovedDialogueIds.has(event.dialogueId)) {
+                  detachedDialogueIds.set(event.id, event.dialogueId);
+                  const detached = { ...event };
+                  delete detached.dialogueId;
+                  return detached;
+                }
+                return event;
+              }),
+            }),
+          };
+          const rippled = applyRippleRangeEdit(preparedForRipple, {
+            shotId,
+            action: 'insert-gap',
+            startMs: borrowTail.rippleStartMs,
+            durationMs: borrowTail.borrowMs,
+            scope: { kind: 'tracks', includeDialogues: true },
+            alreadyMovedDialogueIds: new Set(shot.dialogues.filter(row => !borrowMovedDialogueIds.has(row.id)).map(row => row.id)),
+          });
+          const restored = resizeShotDurationNonDestructive(rippled.project, shotId, shot.durationMs);
+          if (restored.retainedCount > 0) throw new Error('恢复原镜长时存在越界内容，保留原版。');
+          baseForBind = {
+            ...restored.project,
+            shots: restored.project.shots.map(s => {
+              if (s.id !== shotId) return s;
+              const nextTimelineEvents = s.timelineEvents.map(event => {
+                const linked = detachedDialogueIds.get(event.id);
+                if (linked && !borrowFollowedEventIds.has(event.id) && event.type === 'mouth-pose') {
+                  const moved = s.dialogues.find(row => row.id === linked);
+                  return moved && event.startMs >= moved.startMs && event.endMs <= moved.endMs
+                    ? { ...event, dialogueId: linked } : event;
+                }
+                if (borrowFollowedEventIds.has(event.id)) {
+                  const restoredDialogueId = detachedDialogueIds.get(event.id);
+                  return {
+                    ...event,
+                    startMs: event.startMs + borrowTail.borrowMs,
+                    endMs: event.endMs + borrowTail.borrowMs,
+                    ...(restoredDialogueId ? { dialogueId: restoredDialogueId } : {}),
+                  };
+                }
+                return event;
+              });
+              return {
+                ...s,
+                timelineEvents: nextTimelineEvents,
+                ...(shot.retainedBeyondDuration ? { retainedBeyondDuration: shot.retainedBeyondDuration } : {}),
+              };
+            }),
+          };
+        }
         const arranged = line.endMs <= line.startMs && input.recordingStartMs !== undefined
-          ? dialogue.setTiming(revision.project, { shotId, dialogueId, ...recordingTiming }) : revision.project;
+          ? dialogue.setTiming(baseForBind, { shotId, dialogueId, ...recordingTiming }) : baseForBind;
         let next = dialogue.bindAudio(arranged, { shotId, dialogueId, assetId: asset.id, sourceStartMs, sourceEndMs,
-          recordingStartMs: input.recordingStartMs, durationPolicy: mode, preserveClipSettings: true });
+          recordingStartMs: input.recordingStartMs, durationPolicy: mode === 'keep' ? 'keep' : 'adjust', preserveClipSettings: true });
         let after = getShot(next, shotId), changed = getLine(after, dialogueId);
         // Keep the authored subtitle opening (or its explicitly independent
         // range). The optional verified actual-onset step follows later.
@@ -110,32 +345,57 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
           after = getShot(next, shotId); changed = getLine(after, dialogueId);
         }
         const newClip = getClip(after, changed);
+        const shiftFollowed = <T extends { id: string; startMs: number; endMs: number }>(row: T): T =>
+          mode === 'borrow-tail' && borrowTail && borrowFollowedEventIds.has(row.id)
+            ? { ...row, startMs: row.startMs + borrowTail.borrowMs, endMs: row.endMs + borrowTail.borrowMs }
+            : row;
         const originalManual = shot.timelineEvents.filter(event => event.type === 'mouth-pose' && event.origin === 'manual');
-        const originalOther = shot.timelineEvents.filter(event => event.type !== 'mouth-pose' || event.origin !== 'manual' && event.dialogueId !== dialogueId);
+        const originalOther = shot.timelineEvents
+          .filter(event => event.type !== 'mouth-pose' || event.origin !== 'manual' && event.dialogueId !== dialogueId)
+          .map(shiftFollowed);
         const nextOther = after.timelineEvents.filter(event => event.type !== 'mouth-pose' || event.origin !== 'manual' && event.dialogueId !== dialogueId);
         const manualGeometry = (row: typeof originalManual[number]) => row.type === 'mouth-pose' ? { ...row, dialogueId: undefined } : row;
         const sameManual = originalManual.every(row => {
+          const expected = shiftFollowed(row);
           const actual = after.timelineEvents.find(event => event.id === row.id && event.type === 'mouth-pose' && event.origin === 'manual');
-          return actual?.type === 'mouth-pose' && row.type === 'mouth-pose' &&
-            (actual.dialogueId === row.dialogueId || row.dialogueId === dialogueId && actual.dialogueId === undefined) &&
-            stableReceiptJson(manualGeometry(row)) === stableReceiptJson(manualGeometry(actual));
+          if (expected.type !== 'mouth-pose' || actual?.type !== 'mouth-pose') return false;
+          const allowedDetach = (expected.dialogueId === dialogueId || (mode === 'borrow-tail' && expected.dialogueId !== undefined && borrowMovedDialogueIds.has(expected.dialogueId))) && actual?.dialogueId === undefined;
+          return (actual.dialogueId === expected.dialogueId || allowedDetach) &&
+            stableReceiptJson(manualGeometry(expected)) === stableReceiptJson(manualGeometry(actual));
         });
-        if (!newClip || stableReceiptJson(timeSpan(newClip)) !== stableReceiptJson(recordingTiming) || stableReceiptJson(timeSpan(changed)) !== stableReceiptJson(dialogueTiming))
+        const expectedOtherDialogues = shot.dialogues.filter(row => row.id !== dialogueId).map(row => {
+          if (mode !== 'borrow-tail' || !borrowTail || !borrowMovedDialogueIds.has(row.id)) return row;
+          return {
+            ...row,
+            startMs: row.startMs + borrowTail.borrowMs,
+            endMs: row.endMs + borrowTail.borrowMs,
+            ...(row.subtitleWindow
+              ? { subtitleWindow: { startMs: row.subtitleWindow.startMs + borrowTail.borrowMs, endMs: row.subtitleWindow.endMs + borrowTail.borrowMs } }
+              : {}),
+          };
+        });
+        const expectedOtherAudio = shot.audioClips.filter(row => row.id !== oldClip?.id).map(row => {
+          if (mode !== 'borrow-tail' || !borrowTail || !borrowMovedClipIds.has(row.id)) return row;
+          return { ...row, startMs: row.startMs + borrowTail.borrowMs, endMs: row.endMs + borrowTail.borrowMs };
+        });
+        if (!newClip || after.durationMs !== shot.durationMs ||
+            stableReceiptJson(timeSpan(newClip)) !== stableReceiptJson(recordingTiming) ||
+            stableReceiptJson(timeSpan(changed)) !== stableReceiptJson(dialogueTiming))
           throw new Error('正式录音时段与所选方案不一致。');
         if (!sameManual || stableReceiptJson(originalOther) !== stableReceiptJson(nextOther) ||
             stableReceiptJson(shot.layers) !== stableReceiptJson(after.layers) || stableReceiptJson(shot.camera) !== stableReceiptJson(after.camera) ||
-            stableReceiptJson(shot.dialogues.filter(row => row.id !== dialogueId)) !== stableReceiptJson(after.dialogues.filter(row => row.id !== dialogueId)))
+            stableReceiptJson(expectedOtherDialogues) !== stableReceiptJson(after.dialogues.filter(row => row.id !== dialogueId)))
           throw new Error('时段调整涉及既有手调或关联动作，需要单独确认。');
         // A native cue may otherwise follow a changed source/time on commit.
         if (shot.effectCues?.some(cue => effectDriverTime(shot, cue.driver) !== effectDriverTime(after, cue.driver) ||
           (oldClip && (cue.audioClipIds.includes(oldClip.id) || cue.lockedAudioClipIds?.includes(oldClip.id)))))
           throw new Error('换录涉及已关联的声音提示，先单独确认其后续动作。');
-        if (stableReceiptJson(shot.audioClips.filter(row => row.id !== oldClip?.id)) !== stableReceiptJson(after.audioClips.filter(row => row.id !== newClip.id)))
+        if (stableReceiptJson(expectedOtherAudio) !== stableReceiptJson(after.audioClips.filter(row => row.id !== newClip.id)))
           throw new Error('换录会改变其他音轨，保留当前版本。');
         candidate = next;
       } catch (error) { blockers.push(error instanceof Error ? error.message : '无法安全绑定新录音。'); }
     }
-    return { mode, blockers, conflicts, conflictingAudio, dialogueTiming, recordingTiming, subtitleTiming: caption,
+    return { mode, blockers, conflicts, conflictingAudio, borrowTail, dialogueTiming, recordingTiming, subtitleTiming: caption,
       remainingSilenceMs: Math.max(0, dialogueTiming.endMs - recordingTiming.endMs), project: candidate };
   });
   return { sourceId: input.sourceId, shotId, dialogueId, currentText: line.text, newText: revision.impact.nextText,

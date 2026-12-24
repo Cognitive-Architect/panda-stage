@@ -62,7 +62,8 @@ export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSna
   if (!live()) throw new Error('工程已变化，未采纳新录音。');
   return { project: candidate, receipt: { shotId: plan.shotId, dialogueId: plan.dialogueId, target: plan.target, mode, assetId: plan.assetId,
     recordingTiming: choice.recordingTiming, dialogueTiming: choice.dialogueTiming,
-    subtitleTiming: { startMs: subtitleStartMs, endMs: choice.subtitleTiming.endMs }, mouth: plan.mouth, mouthPoseCount } };
+    subtitleTiming: { startMs: subtitleStartMs, endMs: choice.subtitleTiming.endMs },
+    borrowTail: choice.borrowTail, mouth: plan.mouth, mouthPoseCount } };
 }
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply' }>;

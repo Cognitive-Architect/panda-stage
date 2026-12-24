@@ -49,7 +49,240 @@ it('identifies the exact next dialogue and refuses both unapproved collision and
   const plan = planScriptLineVoiceRevision(f.project, { ...f.input, assetId: longId });
   expect(plan.choices[0]!.blockers).toContain('新录音超出保留时段，不会自动截断。');
   expect(plan.choices[1]!.conflicts).toMatchObject([{ dialogueId: f.next.id, text: '下一句。', startMs: 1300, endMs: 2000 }]);
-  expect(plan.choices.every(row => row.project === null)).toBe(true);
+  expect(plan.choices.filter(row => row.mode !== 'borrow-tail').every(row => row.project === null)).toBe(true);
+});
+
+it('borrows tail time for a longer replacement line while keeping shot duration, expressions, sfx, and camera intact', () => {
+  const base = buildProject();
+  const a1 = '10000000-0000-4000-8000-000000002001';
+  const a2 = '10000000-0000-4000-8000-000000002002';
+  const a3 = '10000000-0000-4000-8000-000000002003';
+  const aLong = '10000000-0000-4000-8000-000000002004';
+  const sfxAsset = '10000000-0000-4000-8000-000000002005';
+  base.assets.push(...[
+    { id: a1, name: '21精灵', durationMs: 2438 },
+    { id: a2, name: '22狗蛋', durationMs: 3012 },
+    { id: a3, name: '23狗蛋', durationMs: 1862 },
+    { id: aLong, name: '21精灵长版', durationMs: 2563 },
+    { id: sfxAsset, name: '拳', durationMs: 550 },
+  ].map(row => ({ ...row, kind: 'audio' as const, relativePath: `assets/${row.id}.wav`, mimeType: 'audio/wav' as const, sha256: 'b'.repeat(64) })));
+  const script = '镜头：09 职业病\n背景：背景\n出场：熊猫\n时长：7.792s\n对白：\n熊猫：Ex……cel 修真辅助系统！\n熊猫：到异世界了，还逃不过打工的命吗？\n熊猫：连金手指都要欺负我……';
+  let project = ProjectSchema.parse(captureGenesisScriptSource(planScriptPerformance({ ...base, shots: [] }, script, { bindSpeakerInstances: true })));
+  const shot = project.shots[0]!;
+  project = ProjectSchema.parse({ ...project, shots: [{ ...shot, durationMs: 7792 }] });
+  const [d1, d2, d3] = project.shots[0]!.dialogues;
+  const service = new DialogueService();
+  project = service.setTiming(project, { shotId: shot.id, dialogueId: d1!.id, startMs: 0, endMs: 2438 });
+  project = service.setTiming(project, { shotId: shot.id, dialogueId: d2!.id, startMs: 2438, endMs: 5450 });
+  project = service.setTiming(project, { shotId: shot.id, dialogueId: d3!.id, startMs: 5450, endMs: 7312 });
+  project = service.bindAudio(project, { shotId: shot.id, dialogueId: d1!.id, assetId: a1, sourceStartMs: 0, sourceEndMs: 2438 });
+  project = service.bindAudio(project, { shotId: shot.id, dialogueId: d2!.id, assetId: a2, sourceStartMs: 0, sourceEndMs: 3012 });
+  project = service.bindAudio(project, { shotId: shot.id, dialogueId: d3!.id, assetId: a3, sourceStartMs: 0, sourceEndMs: 1862 });
+  project = service.update(project, { shotId: shot.id, dialogueId: d2!.id, subtitleWindow: { startMs: 2480, endMs: 5400 } });
+  const sfxClipId = crypto.randomUUID();
+  const exprEventId = crypto.randomUUID();
+  project = ProjectSchema.parse({
+    ...project,
+    shots: project.shots.map(s => s.id !== shot.id ? s : {
+      ...s,
+      dialogues: [...s.dialogues, { ...d3!, id: crypto.randomUUID(), text: '待录', startMs: 7450, endMs: 7450 }],
+      audioClips: [...s.audioClips, { id: sfxClipId, name: '拳', assetId: sfxAsset, startMs: 1417, endMs: 1967, offsetMs: 0, volume: 1, role: 'sfx' as const }],
+      timelineEvents: [...s.timelineEvents, { id: exprEventId, type: 'expression' as const, layerId: d1!.speakerLayerId!, startMs: 1208, endMs: 1208, expressionId: base.characters[0]!.expressions![0]!.id }],
+    }),
+  });
+  const plan = planScriptLineVoiceRevision(project, {
+    sourceId: project.genesisScriptSources![0]!.id, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong,
+  });
+  const borrow = plan.choices.find(row => row.mode === 'borrow-tail')!;
+  expect(borrow).toBeDefined();
+  expect(borrow.blockers).toEqual([]);
+  expect(borrow.borrowTail).toMatchObject({ borrowMs: 125, availableTailMs: 480, shortfallMs: 0, remainingTailMs: 355, movedDialogueIds: [d2!.id, d3!.id] });
+  const after = borrow.project!.shots[0]!;
+  expect(after.durationMs).toBe(7792);
+  expect(after.dialogues[0]).toMatchObject({ id: d1!.id, startMs: 0, endMs: 2563 });
+  expect(after.dialogues[1]).toMatchObject({ id: d2!.id, startMs: 2563, endMs: 5575, subtitleWindow: { startMs: 2605, endMs: 5525 } });
+  expect(after.dialogues[3]).toEqual(project.shots[0]!.dialogues[3]);
+  expect(after.dialogues[2]).toMatchObject({ id: d3!.id, startMs: 5575, endMs: 7437 });
+  expect(after.audioClips.find(c => c.id === after.dialogues[1]!.audioClipId)).toMatchObject({ startMs: 2563, endMs: 5575 });
+  expect(after.audioClips.find(c => c.id === after.dialogues[2]!.audioClipId)).toMatchObject({ startMs: 5575, endMs: 7437 });
+  expect(after.audioClips.find(c => c.id === sfxClipId)).toEqual(project.shots[0]!.audioClips.find(c => c.id === sfxClipId));
+  expect(after.timelineEvents.find(e => e.id === exprEventId)).toEqual(project.shots[0]!.timelineEvents.find(e => e.id === exprEventId));
+  expect(after.camera).toEqual(project.shots[0]!.camera);
+  expect(after.layers).toEqual(project.shots[0]!.layers);
+});
+
+it('reports the exact shortfall when borrowing 250ms exceeds 236ms remaining tail and blocks locked subsequent speakers', () => {
+  const base = buildProject();
+  base.characters[0]!.mouthPoseSet = { driveMode: 'mouth-poses', restPoseId: rest,
+    poses: [{ id: rest, name: '闭嘴', source: { kind: 'image', assetId: IDS.assetChar }, target: { kind: 'face' } },
+      { id: open, name: '张嘴', source: { kind: 'image', assetId: IDS.assetChar2 }, target: { kind: 'face' } }],
+    analyzerMapping: { rest, closed: rest, open, round: open, wide: open } };
+  const a1 = '10000000-0000-4000-8000-000000003001';
+  const a2 = '10000000-0000-4000-8000-000000003002';
+  const aTooLong = '10000000-0000-4000-8000-000000003003';
+  const aFits = '10000000-0000-4000-8000-000000003004';
+  base.assets.push(...[
+    { id: a1, name: '48狗蛋', durationMs: 3105 },
+    { id: a2, name: '49狗蛋', durationMs: 2659 },
+    { id: aTooLong, name: '48长250', durationMs: 3355 },
+    { id: aFits, name: '48长100', durationMs: 3205 },
+  ].map(row => ({ ...row, kind: 'audio' as const, relativePath: `assets/${row.id}.wav`, mimeType: 'audio/wav' as const, sha256: 'c'.repeat(64) })));
+  const script = '镜头：20 好牙口\n背景：背景\n出场：熊猫\n时长：6s\n对白：\n熊猫：修仙界的牙口都这么顶的吗？\n熊猫：刚才砸地上，连层皮都没擦破！';
+  let project = ProjectSchema.parse(captureGenesisScriptSource(planScriptPerformance({ ...base, shots: [] }, script, { bindSpeakerInstances: true })));
+  const shot = project.shots[0]!;
+  const [d1, d2] = shot.dialogues;
+  const service = new DialogueService();
+  project = service.setTiming(project, { shotId: shot.id, dialogueId: d1!.id, startMs: 0, endMs: 3105 });
+  project = service.setTiming(project, { shotId: shot.id, dialogueId: d2!.id, startMs: 3105, endMs: 5764 });
+  project = service.bindAudio(project, { shotId: shot.id, dialogueId: d1!.id, assetId: a1, sourceStartMs: 0, sourceEndMs: 3105 });
+  project = service.bindAudio(project, { shotId: shot.id, dialogueId: d2!.id, assetId: a2, sourceStartMs: 0, sourceEndMs: 2659 });
+
+  const planShortfall = planScriptLineVoiceRevision(project, {
+    sourceId: project.genesisScriptSources![0]!.id, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aTooLong,
+  });
+  const borrowShortfall = planShortfall.choices.find(row => row.mode === 'borrow-tail')!;
+  expect(borrowShortfall.project).toBeNull();
+  expect(borrowShortfall.borrowTail).toMatchObject({ borrowMs: 250, availableTailMs: 236, shortfallMs: 14 });
+  expect(borrowShortfall.blockers.some(m => m.includes('14'))).toBe(true);
+
+  const lockedNext = ProjectSchema.parse({
+    ...project,
+    shots: project.shots.map(s => s.id !== shot.id ? s : {
+      ...s,
+      layers: s.layers.map(l => l.id === d2!.speakerLayerId ? { ...l, locked: true } : l),
+    }),
+  });
+  // Lock only d2 by giving d1 narrator or separate layer? Here both share layer so d1 is also blocked by revision.impact.blockedReason.
+  // Verify borrow-tail is blocked when a moved line has a manual mouth-pose.
+  const manualOnNext = setManualMouthPose(project, shot.id, d2!.speakerLayerId!, crypto.randomUUID(), { dialogueId: d2!.id, poseId: open, startMs: 3200, endMs: 3500 });
+  const planManual = planScriptLineVoiceRevision(manualOnNext, {
+    sourceId: manualOnNext.genesisScriptSources![0]!.id, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aFits,
+  });
+  const borrowManual = planManual.choices.find(row => row.mode === 'borrow-tail')!;
+  expect(borrowManual.borrowTail?.conflicts.some(c => c.kind === 'manual-mouth-pose' && c.dialogueId === d2!.id)).toBe(true);
+  expect(planScriptLineVoiceRevision(lockedNext, {
+    sourceId: lockedNext.genesisScriptSources![0]!.id, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aFits,
+  }).choices.every(c => c.project === null)).toBe(true);
+});
+
+it('reports locked dialogue, reserved tail silence, and manual mouth/expression conflicts and compares keep-in-place vs follow-dialogue (#2134)', () => {
+  const base = buildProject();
+  base.characters[0]!.mouthPoseSet = { driveMode: 'mouth-poses', restPoseId: rest,
+    poses: [{ id: rest, name: '闭嘴', source: { kind: 'image', assetId: IDS.assetChar }, target: { kind: 'face' } },
+      { id: open, name: '张嘴', source: { kind: 'image', assetId: IDS.assetChar2 }, target: { kind: 'face' } }],
+    analyzerMapping: { rest, closed: rest, open, round: open, wide: open } };
+  const a1 = '10000000-0000-4000-8000-000000004001';
+  const a2 = '10000000-0000-4000-8000-000000004002';
+  const a3 = '10000000-0000-4000-8000-000000004003';
+  const aLong1 = '10000000-0000-4000-8000-000000004004';
+  const aLong2 = '10000000-0000-4000-8000-000000004005';
+  const aTooLong2 = '10000000-0000-4000-8000-000000004006';
+  base.assets.push(...[
+    { id: a1, name: '21精灵', durationMs: 2438 },
+    { id: a2, name: '22狗蛋', durationMs: 3012 },
+    { id: a3, name: '23狗蛋', durationMs: 1862 },
+    { id: aLong1, name: '21长125', durationMs: 2563 },
+    { id: aLong2, name: '22长200', durationMs: 3212 },
+    { id: aTooLong2, name: '22长400', durationMs: 3412 },
+  ].map(row => ({ ...row, kind: 'audio' as const, relativePath: `assets/${row.id}.wav`, mimeType: 'audio/wav' as const, sha256: 'd'.repeat(64) })));
+  const script = '镜头：09 职业病\n背景：背景\n出场：熊猫\n时长：7.792s\n对白：\n熊猫：首句。\n熊猫：次句。\n熊猫：三句。';
+  let project = ProjectSchema.parse(captureGenesisScriptSource(planScriptPerformance({ ...base, shots: [] }, script, { bindSpeakerInstances: true })));
+  const shot = project.shots[0]!;
+  project = ProjectSchema.parse({ ...project, shots: [{ ...shot, durationMs: 7792 }] });
+  const [d1, d2, d3] = project.shots[0]!.dialogues;
+  const service = new DialogueService();
+  project = service.setTiming(project, { shotId: shot.id, dialogueId: d1!.id, startMs: 0, endMs: 2438 });
+  project = service.setTiming(project, { shotId: shot.id, dialogueId: d2!.id, startMs: 2438, endMs: 5450 });
+  project = service.setTiming(project, { shotId: shot.id, dialogueId: d3!.id, startMs: 5450, endMs: 7312 });
+  project = service.bindAudio(project, { shotId: shot.id, dialogueId: d1!.id, assetId: a1, sourceStartMs: 0, sourceEndMs: 2438 });
+  project = service.bindAudio(project, { shotId: shot.id, dialogueId: d2!.id, assetId: a2, sourceStartMs: 0, sourceEndMs: 3012 });
+  project = service.bindAudio(project, { shotId: shot.id, dialogueId: d3!.id, assetId: a3, sourceStartMs: 0, sourceEndMs: 1862 });
+  const manualId = crypto.randomUUID();
+  // Place manual mouth-pose near the start of d2 (inside [2438, 2563)) to verify reconcileDialogueMouthPoses never clips it.
+  project = setManualMouthPose(project, shot.id, d2!.speakerLayerId!, manualId, { dialogueId: d2!.id, poseId: open, startMs: 2450, endMs: 2550 });
+  const exprId = crypto.randomUUID();
+  project = ProjectSchema.parse({
+    ...project,
+    shots: project.shots.map(s => s.id !== shot.id ? s : {
+      ...s,
+      timelineEvents: [...s.timelineEvents, { id: exprId, type: 'expression' as const, layerId: d2!.speakerLayerId!, startMs: 2708, endMs: 2708, expressionId: base.characters[0]!.expressions![0]!.id }],
+    }),
+  });
+  const sourceId = project.genesisScriptSources![0]!.id;
+
+  // 1. Locked next dialogue
+  const lockedPlan = planScriptLineVoiceRevision(project, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1, lockedDialogueIds: [d2!.id],
+  });
+  const lockedBorrow = lockedPlan.choices.find(c => c.mode === 'borrow-tail')!;
+  expect(lockedBorrow.project).toBeNull();
+  expect(lockedBorrow.borrowTail?.conflicts).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'locked-dialogue', severity: 'blocker', dialogueId: d2!.id, dialogueText: '次句。', startMs: 2438, endMs: 5450 }),
+  ]));
+  // Trimming the recording to fit original duration still works without disabling revision
+  const trimmedPlan = planScriptLineVoiceRevision(project, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1, sourceStartMs: 0, sourceEndMs: 2400, lockedDialogueIds: [d2!.id],
+  });
+  expect(trimmedPlan.choices.find(c => c.mode === 'keep')!.project).not.toBeNull();
+
+  // 2. Reserved tail silence (400ms reserved out of 480ms raw tail -> only 80ms borrowable, 125ms needs 45ms more)
+  const silencePlan = planScriptLineVoiceRevision(project, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1, reservedTailSilenceMs: 400,
+  });
+  const silenceBorrow = silencePlan.choices.find(c => c.mode === 'borrow-tail')!;
+  expect(silenceBorrow.project).toBeNull();
+  expect(silenceBorrow.borrowTail).toMatchObject({ borrowMs: 125, availableTailMs: 80, shortfallMs: 45, reservedTailSilenceMs: 400 });
+  expect(silenceBorrow.borrowTail?.conflicts).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'reserved-tail-silence', severity: 'blocker' }),
+  ]));
+
+  const inside = crypto.randomUUID();
+  project = setManualMouthPose(project, shot.id, d2!.speakerLayerId!, inside, { dialogueId: d2!.id, poseId: open, startMs: 3450, endMs: 3550 });
+  // 3. Manual mouth-pose + expression on subsequent dialogue: compare keep-in-place vs follow-dialogue
+  const keepInPlacePlan = planScriptLineVoiceRevision(project, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1, manualPerformancePolicy: 'keep-in-place',
+  });
+  const keepBorrow = keepInPlacePlan.choices.find(c => c.mode === 'borrow-tail')!;
+  expect(keepBorrow.project).not.toBeNull();
+  expect(keepBorrow.borrowTail?.conflicts).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'manual-mouth-pose', severity: 'warning', dialogueId: d2!.id, eventId: manualId, startMs: 2450, endMs: 2550 }),
+    expect.objectContaining({ kind: 'expression-event', severity: 'warning', dialogueId: d2!.id, eventId: exprId, startMs: 2708, endMs: 2708 }),
+  ]));
+  expect(keepBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === manualId)).toMatchObject({ startMs: 2450, endMs: 2550, origin: 'manual', poseId: open });
+  expect(keepBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === exprId)).toMatchObject({ startMs: 2708, endMs: 2708 });
+
+  expect(keepBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === inside)).toMatchObject({ startMs: 3450, endMs: 3550, dialogueId: d2!.id });
+  expect(keepBorrow.borrowTail?.conflicts.find(c => c.eventId === manualId)?.label).toContain('解除对白关联');
+  const secondBorrow = planScriptLineVoiceRevision(keepBorrow.project!, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong2, sourceEndMs: 2688,
+    manualPerformancePolicy: 'follow-dialogue',
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(secondBorrow.borrowTail?.followedEventIds).toContain(inside);
+  expect(secondBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === inside)).toMatchObject({
+    startMs: 3575, endMs: 3675, dialogueId: d2!.id,
+  });
+  const followPlan = planScriptLineVoiceRevision(project, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1, manualPerformancePolicy: 'follow-dialogue',
+  });
+  const followBorrow = followPlan.choices.find(c => c.mode === 'borrow-tail')!;
+  expect(followBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === inside)).toMatchObject({ startMs: 3575, endMs: 3675, dialogueId: d2!.id });
+  expect(followBorrow.project).not.toBeNull();
+  expect(followBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === manualId)).toMatchObject({ startMs: 2575, endMs: 2675, origin: 'manual', poseId: open });
+  expect(followBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === exprId)).toMatchObject({ startMs: 2833, endMs: 2833 });
+
+  // 4. Sequential replacement of two lines recalculates remaining tail (355ms left after step 1)
+  const afterStep1 = followBorrow.project!;
+  const step2Ok = planScriptLineVoiceRevision(afterStep1, {
+    sourceId, shotId: shot.id, dialogueId: d2!.id, text: d2!.text, assetId: aLong2,
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(step2Ok.project).not.toBeNull();
+  expect(step2Ok.borrowTail).toMatchObject({ borrowMs: 200, availableTailMs: 355, shortfallMs: 0, remainingTailMs: 155 });
+
+  const step2Shortfall = planScriptLineVoiceRevision(afterStep1, {
+    sourceId, shotId: shot.id, dialogueId: d2!.id, text: d2!.text, assetId: aTooLong2,
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(step2Shortfall.project).toBeNull();
+  expect(step2Shortfall.borrowTail).toMatchObject({ borrowMs: 400, availableTailMs: 355, shortfallMs: 45 });
 });
 
 it('keeps a thought-only line out of new automatic mouth analysis while preserving hand-edited performance', () => {

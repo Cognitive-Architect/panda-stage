@@ -4,7 +4,8 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
-import { AudioClipService } from '../../src/domain/services/AudioClipService';
+import { useImpactTrim } from '../../src/renderer/features/timeline/useImpactTrim';
+import { AudioClipService, ImpactTrimConflict } from '../../src/domain/services/AudioClipService';
 import { setEffectCueAudioTiming } from '../../src/domain/services/EffectCueService';
 import { EffectCueControls } from '../../src/renderer/features/tools/EffectCueControls';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
@@ -140,6 +141,91 @@ it('keeps a surviving sound draft usable after one sound is detached and another
     ]);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(4);
     expect(after).toEqual(preview.mock.calls[0]![0].shots[0]);
+  } finally {
+    await act(async () => root.unmount());
+    editorProjectStore.clear();
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('retains a draft across gain edits but invalidates it when the clip timing changes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const base = buildProject(), markerId = randomUUID(), clipId = randomUUID(), assetId = randomUUID();
+  const project = ProjectSchema.parse({ ...base,
+    assets: [...base.assets, { id: assetId, name: '砰', kind: 'audio', durationMs: 500, relativePath: 'hit.wav', mimeType: 'audio/wav' }],
+    shots: [{ ...base.shots[0]!, timelineMarkers: [{ id: markerId, name: '着地', timeMs: 500 }],
+      effectCues: [{ id: randomUUID(), name: '撞击', driver: { kind: 'marker', id: markerId }, lastDriverMs: 500,
+        layerIds: [], eventIds: [], audioClipIds: [clipId] }],
+      audioClips: [{ id: clipId, assetId, name: '砰', role: 'sfx', startMs: 380, endMs: 780, offsetMs: 0, volume: 1 }],
+    }] });
+  const field = () => container.querySelector<HTMLInputElement>('details input[type=number]')!;
+  const shot = project.shots[0]!;
+  const render = async () => act(async () => root.render(createElement(EffectCueControls, { shot, onPreview: vi.fn() })));
+  try {
+    editorProjectStore.open('impact-draft.pandastage', structuredClone(project));
+    await render();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field(), '120');
+      field().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(field().value).toBe('120');
+    shot.audioClips[0]!.volume = 0.5;
+    await render();
+    expect(field().value).toBe('120');
+    shot.audioClips[0]!.offsetMs = 20;
+    await render();
+    expect(field().value).toBe('20');
+  } finally {
+    await act(async () => root.unmount());
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([false, true])('rechecks only the trim target when confirming a new impact, timing edit: %s', async timingEdit => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const base = buildProject(), assetId = randomUUID(), clipId = randomUUID();
+  const project = ProjectSchema.parse({ ...base,
+    assets: [...base.assets, { id: assetId, name: '音效', kind: 'audio', durationMs: 500, relativePath: 'hit.wav', mimeType: 'audio/wav' }],
+    shots: [{ ...base.shots[0]!, audioClips: [{ id: clipId, assetId, name: '砰', role: 'sfx',
+      startMs: 380, endMs: 780, offsetMs: 0, volume: 1, syncPointSourceMs: 120 }] }] });
+  const shot = project.shots[0]!;
+  const target = { shotId: shot.id, clipId };
+  const error = vi.fn();
+  function Host() {
+    const { resolveTrim, confirmDialog } = useImpactTrim(shot.id, shot.audioClips[0]!, error);
+    return createElement('div', null, createElement('button', {
+      onClick: () => void resolveTrim(new ImpactTrimConflict(150, 250, '重选')),
+    }, '裁切'), confirmDialog);
+  }
+  try {
+    editorProjectStore.open('trim-draft.pandastage', project);
+    await act(async () => root.render(createElement(Host)));
+    await act(async () => container.querySelector('button')!.click());
+    const replacement = document.querySelector<HTMLInputElement>('input[type=number]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(replacement, '180');
+      replacement.dispatchEvent(new Event('input', { bubbles: true }));
+      const audio = new AudioClipService();
+      editorProjectStore.editProject(p => timingEdit
+        ? audio.trimEnd(p, { ...target, endMs: 760 })
+        : audio.setVolume(p, { ...target, volume: 0.5 }), '调整音效');
+    });
+    await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === '重选并裁切')!.click());
+    const clip = editorProjectStore.getSnapshot()!.project.shots[0]!.audioClips[0]!;
+    if (timingEdit) {
+      expect(error).toHaveBeenCalledOnce();
+      expect(clip).toMatchObject({ endMs: 760, offsetMs: 0, syncPointSourceMs: 120 });
+    } else {
+      expect(error).not.toHaveBeenCalled();
+      expect(clip).toMatchObject({ volume: 0.5, offsetMs: 150, syncPointSourceMs: 180 });
+    }
   } finally {
     await act(async () => root.unmount());
     editorProjectStore.clear();

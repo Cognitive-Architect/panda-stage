@@ -55,7 +55,7 @@ it.each([false,true])('from the selected line compares timing, previews without 
     if (withTakes) {
       expect(rootNode.textContent).toContain('当前编辑演法：B');
       expect(rootNode.textContent).toContain('正片 · 原版（与当前编辑不一致）');
-      await choose(short); await click('比较两种时段');
+      await choose(short); await click('比较时段方案');
       expect(button('听原版').disabled).toBe(true);
       expect(button('试听保留版').disabled).toBe(true);
       expect(button('采纳保留版').disabled).toBe(true);
@@ -65,10 +65,17 @@ it.each([false,true])('from the selected line compares timing, previews without 
       expect(before.project.shotTakes![0]!.activeId).toBe(aId);
       expect(rootNode.textContent).toContain('当前编辑演法：原版');
     }
-    await choose(long); await click('比较两种时段');
+    await choose(long); await click('比较时段方案');
     expect(rootNode.textContent).toContain('相邻对白：下一句。');
     expect(button('采纳保留版').disabled).toBe(true); expect(button('采纳调整版').disabled).toBe(true);
-    await choose(short); await click('比较两种时段');
+    expect(button('试听借尾版').disabled).toBe(false); expect(button('采纳借尾版').disabled).toBe(false);
+    await click('试听借尾版');
+    expect(preview).toHaveBeenCalledOnce();
+    expect(preview.mock.calls[0]![0].shots[0]!.dialogues[0]).toMatchObject({ startMs: 0, endMs: 1500 });
+    expect(preview.mock.calls[0]![0].shots[0]!.dialogues[1]).toMatchObject({ startMs: 1500, endMs: 2300 });
+    expect(editor.getSnapshot()).toBe(before);
+    preview.mockClear();
+    await choose(short); await click('比较时段方案');
     expect(button('采纳保留版').disabled).toBe(false); expect(button('采纳调整版').disabled).toBe(false);
     await click('试听保留版');
     expect(preview).toHaveBeenCalledOnce();
