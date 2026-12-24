@@ -164,6 +164,8 @@ it('pins a second occurrence sound while preserving source and follows exact off
       await click('仅采纳此响点');
       expect(editorialClock(editorProjectStore.getSnapshot()!.project).spans[1]!.shot.audioClips[0]!.startMs).toBe(325);
       expect(host.textContent).toContain('已仅采纳本次出场');
+      expect(host.textContent).toContain('已采纳响点');
+      expect(host.textContent).not.toContain(editorProjectStore.getSnapshot()!.project.editorialSequences![0]!.occurrences[1]!.takeId!);
     } finally { await act(async()=>root.unmount()); host.remove(); vi.unstubAllGlobals(); }
   } finally { editorProjectStore.clear(); }
 
