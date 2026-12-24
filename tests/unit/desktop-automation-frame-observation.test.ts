@@ -660,8 +660,13 @@ describe('formal desktop frame observation', () => {
       let begin!: () => void, finish!: (value: boolean) => void;
       const started = new Promise<void>(resolve => { begin = resolve; });
       const pending = new Promise<boolean>(resolve => { finish = resolve; });
+      let settlements = 0;
       expect(observation.requestRehearsal(action, request.session, root, [{ id: setId, version: 1, label: '原版', changes: [] }],
-        undefined, async read => { expect(await read(scope)).toMatchObject({ status: 'completed' }); begin(); return pending; }).ok).toBe(true);
+        undefined, async read => {
+          expect(await read(scope)).toMatchObject({ status: 'completed' });
+          if (settlements++ > 0) return true;
+          begin(); return pending;
+        }).ok).toBe(true);
       try {
         await started;
         expect(data(observation.inspect({ name: 'job.status', jobId }))).toMatchObject({ status: 'running', screeningSettlement: 'settling' });
@@ -677,9 +682,10 @@ describe('formal desktop frame observation', () => {
         expect(await observation.waitForScreeningSettlement()).toBe(false);
         expect(await observation.screeningEvidence(jobId, scope)).toMatchObject({ status: 'completed',
           candidates: [{ id: setId, frames: [{ timeMs: 0, sha256: expect.stringMatching(/^[a-f0-9]{64}$/) }] }] });
-        expect(await observation.reconcileScreeningEvidence(jobId, async read => !!await read({ ...scope, receiptId: randomUUID() }))).toBe(false);
+        expect(await observation.reconcileScreeningEvidence(jobId, { ...scope, receiptId: randomUUID() })).toBe(false);
         expect(await observation.waitForScreeningSettlement()).toBe(false);
-        expect(await observation.reconcileScreeningEvidence(jobId, async read => !!await read(scope))).toBe(true);
+        expect(await observation.reconcileScreeningEvidence(jobId, scope)).toBe(true);
+        expect(settlements).toBe(2);
         expect(await observation.waitForScreeningSettlement()).toBe(true);
         expect(data(observation.inspect({ name: 'job.status', jobId }))).toMatchObject({ screeningSettlement: 'durable' });
       } finally { finish(false); }

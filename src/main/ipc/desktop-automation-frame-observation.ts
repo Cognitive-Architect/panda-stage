@@ -494,6 +494,7 @@ type Batch = {
   assessment: { id: string; version: number; label: string; job?: Job; error?: string; diffFromFirst?: Difference }[];
   cancelling: boolean; completion?: Promise<void>; expiry?: ReturnType<typeof setTimeout>;
   screeningSettlement?: 'settling' | 'durable' | 'outcome-unknown';
+  screeningProof?: { assets: readonly Asset[]; fps: number; settle?: SettleScreening };
   frozenMedia: FrozenObservationMedia; cancelPreparation?: (id: string) => void;
 };
 
@@ -545,9 +546,9 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
     return true;
   }
 
-  matchesScreeningPin(root: string, project: Project, pin: readonly { assetId: string; sha256?: string }[]) {
+  matchesScreeningPin(root: string, assets: readonly Asset[], pin: readonly { assetId: string; sha256?: string }[]) {
     if (!this.fingerprints || pin.length && !this.fingerprints.size) return false;
-    const expected = new Map(project.assets.flatMap(asset => {
+    const expected = new Map(assets.flatMap(asset => {
       const digest = pin.find(row => row.assetId === asset.id)?.sha256;
       return digest ? [[this.key(root, asset), digest] as const] : [];
     }));
@@ -1847,6 +1848,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return ok(describeConsumer(inFlight, action.jobId));
     }
     const batch: Batch = { editorialSequenceId, editorialReview, ...(initialEditorialSupport && { editorialSupport: initialEditorialSupport }), mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, snapshotDirty: baseline.dirty, scope: { root: projectRoot, session, setId: action.setId, shotId: action.shotId }, status: 'running', cancelling: false,
+      ...(action.screening && { screeningProof: { assets: baseline.project.assets, fps: baseline.project.fps, settle: settleScreening } }),
       projectTimeline, assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
       silhouette, sharedKey, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette || action.screening)),
     };
@@ -3156,41 +3158,51 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return ok({ ...describeProgress(job), accepted });
   }
 
-  async function readScreeningEvidence(batch: Batch | undefined, jobId: string, scope: ScreeningEvidenceScope,
-    terminal: Batch['status']): Promise<ScreeningObservationEvidence | undefined> {
-    const current = getSnapshot(scope.root);
-    if (!batch || !current || current.project.id !== scope.session.projectId ||
-        current.openInstanceId !== scope.session.instanceId || current.revision !== scope.revision ||
+  function exactScreeningRequest(batch: Batch, jobId: string, scope: Omit<ScreeningEvidenceScope, 'pin'>) {
+    if (!batch.screeningProof || accessibleBatch(jobId) !== batch || batch.id !== jobId ||
         batch.scope.root !== scope.root || !isDeepStrictEqual(batch.scope.session, scope.session) ||
         batch.scope.setId !== scope.setId || batch.scope.shotId !== scope.shotId || batch.revision !== scope.revision ||
-        terminal === 'running' || batch.invalidated || batch.progress?.settledMs === undefined ||
-        !isDeepStrictEqual(batch.assessment.map(({ id, version }) => ({ id, version })), scope.candidateVersions) ||
-        !batch.frozenMedia.matchesScreeningPin(scope.root, current.project, scope.pin)) return;
-    const request = JSON.parse(consumers.get(jobId)?.signature ?? batch.signature)[0] as ObserveRehearsalAction;
+        !isDeepStrictEqual(batch.assessment.map(({ id, version }) => ({ id, version })), scope.candidateVersions)) return false;
+    const request = JSON.parse(batch.signature)[0] as ObserveRehearsalAction;
     const requestedFrames = request.samples?.kind === 'frames' ? request.samples.frameIndexes :
       request.continuous ? Array.from({ length: request.continuous.endFrame - request.continuous.startFrame + 1 },
         (_, index) => request.continuous!.startFrame + index) : [];
-    if (request.jobId !== jobId || request.screening?.receiptId !== scope.receiptId ||
-        !!request.continuous !== scope.continuous || !isDeepStrictEqual(requestedFrames, scope.frameIndexes)) return;
+    return request.jobId === jobId && request.screening?.receiptId === scope.receiptId &&
+      !!request.continuous === scope.continuous && isDeepStrictEqual(requestedFrames, scope.frameIndexes);
+  }
+
+  async function readScreeningEvidence(batch: Batch | undefined, jobId: string, scope: ScreeningEvidenceScope,
+    terminal: Batch['status']): Promise<ScreeningObservationEvidence | undefined> {
+    if (!batch?.screeningProof || !exactScreeningRequest(batch, jobId, scope) ||
+        terminal === 'running' || batch.progress?.settledMs === undefined ||
+        !batch.frozenMedia.matchesScreeningPin(scope.root, batch.screeningProof.assets, scope.pin)) return;
+    // These are historical facts about the original paid request, not current
+    // presentation. Read its native owned files, never the current live grid.
+    const times = new Set(scope.frameIndexes.map(index => frameTimeMs(index, batch.screeningProof!.fps)));
     const candidates: ScreeningObservationEvidence['candidates'] = [];
     for (const lane of batch.assessment) {
       const frames: ScreeningObservationEvidence['candidates'][number]['frames'] = [];
-      const available = batch.continuousRows?.has(lane.id)
-        ? [...retainedContinuousFrames(batch, lane.id).values()]
-        : lane.job?.frames?.map(frame => ({ frame, job: lane.job! })) ?? [];
-      for (const { frame, job } of available) {
+      const row = batch.continuousRows?.get(lane.id);
+      if (row?.borrowedFrames?.size || row?.peerFrames?.size) return;
+      const owned = row?.jobs ?? (lane.job ? [lane.job] : []);
+      const seen = new Set<number>();
+      for (const job of owned) for (const frame of job.frames ?? []) {
+        if (!times.has(frame.shotTimeMs) || seen.has(frame.shotTimeMs)) return;
         const bytes = await readCapturedFrame(job, frame.path, batch);
-        if (bytes && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])))
-          frames.push({ timeMs: frame.shotTimeMs, sha256: createHash('sha256').update(bytes).digest('hex') });
+        if (!bytes || !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return;
+        seen.add(frame.shotTimeMs);
+        frames.push({ timeMs: frame.shotTimeMs, sha256: createHash('sha256').update(bytes).digest('hex') });
       }
-      const sound = batch.continuousRows?.get(lane.id)?.soundtrack;
+      if (terminal === 'completed' && seen.size !== times.size) return;
+      const sound = row?.soundtrack;
       const wave = sound && await readCapturedFrame(sound.owner, sound.path, batch);
       const metadata = wave && readWaveMetadata(wave);
+      if (sound && (!wave || !metadata || metadata.durationSeconds <= 0)) return;
       candidates.push({ id: lane.id, version: lane.version, frames,
-        ...(wave && metadata && metadata.durationSeconds > 0 && { sound: { status: 'retained-not-listened',
+        ...(wave && metadata && { sound: { status: 'retained-not-listened',
           durationMs: metadata.durationSeconds * 1000, sha256: createHash('sha256').update(wave).digest('hex') } }) });
     }
-    if (!sameSnapshot(getSnapshot(scope.root), current) || accessibleBatch(jobId) !== batch || batch.invalidated) return;
+    if (!exactScreeningRequest(batch, jobId, scope)) return;
     return { elapsedMs: batch.progress.settledMs, status: terminal, candidates };
   }
 
@@ -3201,10 +3213,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     },
     /** A successful trusted reconciliation of this exact terminal owner
      * releases the native close warning. Failed/unknown retries do not. */
-    async reconcileScreeningEvidence(jobId: string, settle: SettleScreening): Promise<boolean> {
+    async reconcileScreeningEvidence(jobId: string, claim: Omit<ScreeningEvidenceScope, 'pin'>): Promise<boolean> {
       const batch = accessibleBatch(jobId);
       if (!batch || batch.status === 'running' || batch.screeningSettlement === 'durable') return false;
-      if (!await settle(scope => readScreeningEvidence(batch, jobId, scope, batch.status)) ||
+      const settle = exactScreeningRequest(batch, jobId, claim) ? batch.screeningProof?.settle : undefined;
+      if (!settle || !await settle(scope => readScreeningEvidence(batch, jobId, scope, batch.status)) ||
           accessibleBatch(jobId) !== batch) return false;
       batch.screeningSettlement = 'durable';
       return true;

@@ -3398,6 +3398,141 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
   }
 });
 
+it.each(['unrelated-edit', 'source-changed', 'corrupt-artifact', 'retry-history'] as const)(
+  'settles the exact historical screening capture during %s without making it current', async mode => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-screening-historical-'));
+    const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();
+    const created = await projects.create(root, { name: '原初选' });
+    const fixture = buildProject();
+    const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(180) });
+    const assets = await Promise.all(fixture.assets.map(async asset => {
+      const relativePath = 'assets/' + asset.relativePath;
+      await writeFile(path.join(root, relativePath), png);
+      return { ...asset, relativePath, width: 2, height: 2, sha256: createHash('sha256').update(png).digest('hex') };
+    }));
+    await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets }));
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const initial = editorProjectStore.getSnapshot()!, revision = initial.revision;
+    const readLive = (currentRoot: string) => currentRoot === root ? {
+      ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!,
+    } : null;
+    let rendered = 0;
+    const renderer: FrameRenderer = {
+      loadProbe: async () => { throw Error('expected formal capture'); },
+      loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
+      renderFrame: async request => { rendered++; return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(png) }; },
+      cancelJob: () => true,
+    };
+    const observation = createDesktopFrameObservationJobs(new ExportService(renderer, new FileSystemService(dir)), readLive, dir);
+    let entered!: () => void, release!: () => void;
+    const settling = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const original = observation.requestRehearsal;
+    let attempts = 0;
+    // Hold the actual native evidence reader at the Main settlement seam,
+    // after real capture and before Main publishes the durable terminal CAS.
+    // This intentionally uses no timers to manufacture the interleaving.
+    observation.requestRehearsal = (...args) => {
+      const settle = args[5];
+      if (settle) args[5] = async read => {
+        if (mode === 'retry-history' && attempts++ === 0) {
+          entered();
+          await gate;
+          return false;
+        }
+        return settle(async scope => {
+          if (mode === 'corrupt-artifact') {
+            entered();
+            await gate;
+            return read(scope);
+          }
+          const evidence = await read(scope);
+          entered();
+          await gate;
+          return evidence;
+        });
+      };
+      return original(...args);
+    };
+    const wire = await openWire(dir, request => {
+      const result = executeDesktopAutomation(request, () => false);
+      if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+        hasProject: true, dirty: editorProjectStore.getSnapshot()!.dirty, paused: false, busy: false, navigationBlocked: false,
+        lifecycleAvailable: true, visualAvailable: true,
+      };
+      return result;
+    }, undefined, () => true, readLive, undefined, undefined, observation);
+    const session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const gui = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action });
+    const setId = randomUUID(), receiptId = randomUUID(), jobId = randomUUID();
+    try {
+      expect(await gui({ kind: 'start-batch', planId: setId, expectedRevision: revision, goal: '原历史取图',
+        shotIds: [IDS.shot], grid: { version: 1, labelPrefix: '位移', axes: [{ kind: 'layer-root-key', label: '横向',
+          shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 500, property: 'transform.offsetX', values: [10, 20] }] } }))
+        .toMatchObject({ ok: true });
+      const page = await gui({ kind: 'batch-status', setId });
+      if (!page.ok) throw Error(page.message);
+      const ids = (page.data.rows as { id: string }[]).map(row => row.id);
+      expect(await gui({ kind: 'batch-advance', setId, expectedRevision: revision, candidateIds: ids }))
+        .toMatchObject({ ok: true, data: { ready: 2 } });
+      const shortlist = await gui({ kind: 'batch-shortlist', setId, ranking: { allPrepared: true, maxNewMeasurements: 12,
+        geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 0, y: 0 }, scalePx: 100, weight: 1 } },
+        retainScreening: { receiptId, expectedRevision: revision } });
+      expect(shortlist).toMatchObject({ ok: true, data: { restartCheckpoint: 'retained' } });
+      const observe = { kind: 'observe', setId, shotId: IDS.shot, jobId, expectedRevision: revision,
+        candidateIds: [ids[0]], candidateVersions: [{ id: ids[0], version: 1 }],
+        samples: { kind: 'frames', frameIndexes: [12] }, output: { width: 2, height: 2 },
+        screening: { receiptId, imageLimit: 2, timeLimitMs: 60_000 } };
+      expect(await gui(observe)).toMatchObject({ ok: true });
+      await settling;
+      expect(rendered).toBe(1);
+      if (mode === 'corrupt-artifact') {
+        const native = observation.inspect({ name: 'job.status', jobId });
+        if (!native.ok) throw Error(native.message);
+        const captured = (native.data.candidates as { frames?: { path: string }[] }[])[0]!.frames?.[0]?.path;
+        expect(captured).toBeTruthy();
+        await writeFile(captured!, 'changed captured bytes');
+      } else {
+        if (mode === 'source-changed') {
+          const originalAsset = assets.find(asset => asset.id === IDS.assetBg)!;
+          await writeFile(path.join(root, originalAsset.relativePath), 'changed managed bytes');
+        }
+        const edited = { ...initial.project, name: '无关新名字' };
+        editorProjectStore.updateProject(edited, '无关工程改名');
+      }
+      release();
+      await observation.whenSettled(jobId);
+      const now = editorProjectStore.getSnapshot()!;
+      if (mode === 'retry-history') expect(await observation.waitForScreeningSettlement()).toBe(false);
+      const history = { kind: 'batch-screening-observation', receiptId, jobId, expectedRevision: now.revision };
+      const result = await gui(history);
+      if (mode === 'corrupt-artifact') {
+        expect(result).toMatchObject({ ok: true, data: { reservedPictures: 1, acquiredPictures: 0, stopReason: 'outcome-unknown',
+          jobs: [{ jobId, status: 'outcome-unknown' }] } });
+        expect(await observation.waitForScreeningSettlement()).toBe(false);
+      } else {
+        expect(now.revision).not.toBe(revision);
+        expect(now.project.name).toBe('无关新名字');
+        expect(result).toMatchObject({ ok: true, data: { reservedPictures: 1, acquiredPictures: 1, stopReason: 'ready',
+          jobs: [{ jobId, status: 'historical-verified-bytes', evidence: { status: 'completed',
+            candidates: [{ id: ids[0], version: 1, frames: [{ sha256: createHash('sha256').update(png).digest('hex') }] }] } }] } });
+        expect(await gui(history)).toEqual(result);
+        expect(await observation.waitForScreeningSettlement()).toBe(true);
+        expect(await wire.observationControl({ operation: 'status', jobId, session, expectedRevision: now.revision }))
+          .toMatchObject({ ok: false });
+        expect(await gui({ kind: 'batch-screening-recall', receiptId, expectedRevision: now.revision, verifyResume: true }))
+          .toMatchObject({ ok: true, data: { evidenceScope: 'historical-registration-only',
+            candidateAvailability: 'not-verified', resumeStatus: 'requires-live-plan-and-evidence-revalidation' } });
+        expect(await gui({ ...observe, jobId: randomUUID(), expectedRevision: now.revision })).toMatchObject({ ok: false });
+      }
+      expect(await gui({ ...observe, expectedRevision: now.revision })).toMatchObject({ ok: false });
+      expect(rendered).toBe(1);
+    } finally {
+      release(); wire.stop(); observation.cancelActiveCapture(); editorProjectStore.clear();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
 it('projects partially overlapping retained shortlists onto only genuinely unobserved candidates', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-screening-overlap-'));
   const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();

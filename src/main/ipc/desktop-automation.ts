@@ -485,14 +485,16 @@ export async function startDesktopAutomation(options: {
   }
   async function settleNativeScreening(setId: string, session: GridProof['session'], root: string, proof: GridProof,
     job: ScreeningObservationJournal['jobs'][number], read: ReadScreeningEvidence) {
-    const current = () => gridProofs.get(setId) === proof && currentScreeningMedia(proof, root, session, job.revision);
-    if (job.sessionId !== session.sessionId || job.instanceId !== session.instanceId || !await current()) return;
+    // Admission sealed this claim against the live grid. Settlement accounts
+    // for that exact original request, not the later presentation revision.
+    if (job.sessionId !== session.sessionId || job.instanceId !== session.instanceId ||
+        proof.root !== root || proof.revision !== job.revision || !sameProductionSession(proof.session, session) ||
+        !gridMediaReady(proof.media)) return;
     const raw = await read({ root, session, setId, shotId: job.shotId, revision: job.revision,
       receiptId: job.receiptId, frameIndexes: job.frameIndexes, continuous: job.continuous,
       candidateVersions: job.candidateVersions, pin: proof.media.rows });
     const evidence = ScreeningObservationEvidenceSchema.safeParse(raw);
-    if (!evidence.success || evidence.data.candidates.reduce((n, lane) => n + lane.frames.length, 0) > job.pictures ||
-        !await current() || gridProofs.get(setId) !== proof) return;
+    if (!evidence.success || evidence.data.candidates.reduce((n, lane) => n + lane.frames.length, 0) > job.pictures) return;
     return rehearsalDrafts.settleScreeningObservation(session.projectId, root, setId, job,
       { baseline: proof.baseline, mediaDigest: gridMediaDigest(proof.media) }, evidence.data);
   }
@@ -3405,22 +3407,20 @@ export async function startDesktopAutomation(options: {
               const job = journal?.jobs.find(row => row.jobId === action.jobId);
               if (!journal || !job) { reply(failure('NOT_FOUND', '没有该初选观察预约。')); return; }
               if (!job.evidence && !job.rejectedBeforeAdmission) {
-                const proof = gridProofs.get(receipt.setId);
-                if (proof && journal.baseline === proof.baseline && journal.mediaDigest === gridMediaDigest(proof.media) &&
-                    job.revision === action.expectedRevision) {
-                  const native = options.frameObservation;
-                  const settle = (read: ReadScreeningEvidence) =>
-                    settleNativeScreening(receipt.setId, command.session, scope.root, proof, job, read);
-                  let updated: ScreeningObservationJournal | undefined;
-                  if (native?.reconcileScreeningEvidence) {
-                    await native.reconcileScreeningEvidence(job.jobId, async read => {
-                      updated = await settle(read);
-                      return !!updated;
-                    });
-                  } else {
-                    updated = await settle(async input => native?.screeningEvidence?.(job.jobId, input));
+                const native = options.frameObservation;
+                if (native?.reconcileScreeningEvidence) {
+                  await native.reconcileScreeningEvidence(job.jobId, { root: scope.root,
+                    session: { sessionId: job.sessionId, projectId, instanceId: job.instanceId },
+                    setId: receipt.setId, shotId: job.shotId, revision: job.revision, receiptId: job.receiptId,
+                    frameIndexes: job.frameIndexes, continuous: job.continuous, candidateVersions: job.candidateVersions });
+                } else {
+                  const proof = gridProofs.get(receipt.setId);
+                  if (proof && journal.baseline === proof.baseline && journal.mediaDigest === gridMediaDigest(proof.media) &&
+                      job.revision === action.expectedRevision) {
+                    const updated = await settleNativeScreening(receipt.setId, command.session, scope.root, proof, job,
+                      async input => native?.screeningEvidence?.(job.jobId, input));
+                    if (updated) { reply({ ok: true, data: screeningBudgetView(updated) }); return; }
                   }
-                  if (updated) { reply({ ok: true, data: screeningBudgetView(updated) }); return; }
                 }
               }
               // The native terminal callback may have settled while this
