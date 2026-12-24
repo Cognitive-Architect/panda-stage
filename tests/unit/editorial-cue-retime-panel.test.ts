@@ -9,7 +9,7 @@ import { buildProject, IDS } from './domain/testProject';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { bindEffectCue, setEffectMarker } from '../../src/domain/services/EffectCueService';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
-import { planOccurrenceSound, planEditorialCueRetime } from '../../src/domain/services/EditorialCueRetimeService';
+import { planOccurrenceSound, planEditorialCueRetime, withdrawEditorialCueRetime } from '../../src/domain/services/EditorialCueRetimeService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 
@@ -86,9 +86,20 @@ it('pins a second occurrence sound while preserving source and follows exact off
   expect(later.audioClips.slice(1)).toEqual(second.audioClips.slice(1));
   expect(later.dialogues).toEqual(second.dialogues);
   expect(later.timelineEvents[0]!.startMs).toBeGreaterThan(500);
-  const detached=planOccurrenceSound(moved.project,{...input,takeId:moved.takeId,mode:'detach'});
+  // Existing retime receipt still owns this pin. Another sound action cannot
+  // silently erase its formal withdrawal history, even after reopening.
+  const movedReopened=ProjectSchema.parse(JSON.parse(JSON.stringify(moved.project)));
+  const priorSelection=movedReopened.editorialSequences![0]!.occurrences[1]!.cueRetimeSelection;
+  expect(priorSelection).toMatchObject({takeId:moved.takeId,previousTakeId:adopted.takeId});
+  for(const mode of ['early-three','on-beat','mute','detach'] as const)
+    expect(()=>planOccurrenceSound(movedReopened,{...input,takeId:moved.takeId,mode})).toThrow(/改时/u);
+  expect(movedReopened.editorialSequences![0]!.occurrences[1]!.cueRetimeSelection).toEqual(priorSelection);
+  const withdrawn=withdrawEditorialCueRetime(movedReopened,sequenceId,input.occurrenceId,moved.takeId);
+  expect(editorialClock(withdrawn).spans[1]!.shot).toEqual(second);
+  expect(withdrawn.shotTakes).toEqual(movedReopened.shotTakes);
+  const detached=planOccurrenceSound(withdrawn,{...input,takeId:adopted.takeId,mode:'detach'});
   const fixed=editorialClock(detached.project).spans[1]!.shot;
-  expect(fixed.audioClips).toEqual(later.audioClips);
+  expect(fixed.audioClips).toEqual(second.audioClips);
   expect(fixed.effectCues?.some(cue=>cue.audioClipIds.includes(clipId))).not.toBe(true);
   // Formal renderer dispatch uses the same planner and requires a fresh verified source.
   editorProjectStore.open('/sound-occurrence-fixture',bound.project);

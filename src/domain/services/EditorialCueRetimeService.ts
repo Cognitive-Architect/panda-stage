@@ -291,6 +291,10 @@ export type OccurrenceSoundInput = { sequenceId: string; occurrenceId: string; c
 export function planOccurrenceSound(project: Project, input: OccurrenceSoundInput, createId = () => crypto.randomUUID()) {
   const { sequence, span, picked, original, existing, sourceMin, sourceMax } =
     resolveOccurrenceExclusiveBounds(project, input.sequenceId, input.occurrenceId);
+  // The retime receipt owns a specific Take and dependency digest. Rebinding
+  // it to this new sound Take would invalidate its withdrawal contract.
+  if (picked.cueRetimeSelection)
+    throw Error('此出场已有改时记录；请先核对并明确撤回该改时，再调整响点。');
   const cue = span.shot.effectCues?.find(row => row.id === input.cueId);
   const clip = span.shot.audioClips.find(row => row.id === input.clipId);
   const asset = project.assets.find(row => row.id === clip?.assetId);
@@ -322,7 +326,7 @@ export function planOccurrenceSound(project: Project, input: OccurrenceSoundInpu
   const withTake = { ...project, shotTakes: [...(project.shotTakes ?? []).filter(row => row.shotId !== original.id),
     { ...set, takes: [...takes, { id: takeId, name, overrides: shotTakeOverrides(original, alternate) }] }] };
   const candidate = saveEditorialSequence(withTake, { ...sequence, occurrences: sequence.occurrences.map(row =>
-    row.id === picked.id ? { ...row, takeId, cueRetimeSelection: undefined } : row) });
+    row.id === picked.id ? { ...row, takeId } : row) });
   return { project: candidate, takeId, shotId: original.id, sourceAssetId: asset.id, sourceSha256: asset.sha256,
     startMs: span.startMs, clip: alternate.audioClips.find(row => row.id === clip.id)! };
 }
