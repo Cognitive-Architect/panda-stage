@@ -2467,10 +2467,15 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'export.prepare' || command.name === 'export.start' || command.name === 'export.mode' ||
         command.name === 'observe.clip' || command.name === 'project.save-as') {
         const jobs = options.exportJobs;
+        const canSealPackage = () => ![...production.values()].some(job => !job.result || (!job.result.ok && job.result.outcomeUnknown) ||
+          job.steps?.some(step => step.status === 'unknown'));
+        if (command.name === 'project.save-as' && command.sealPackage && !canSealPackage()) {
+          reply(failure('UNAVAILABLE', 'Settle active production before sealing a saved copy.')); return;
+        }
         if (!jobs) reply(failure('UNAVAILABLE', 'Formal export is unavailable.'));
         else authorizeProject(readyWindow, command.session, 'expectedRevision' in command ? command.expectedRevision : undefined,
           root => options.frameObservation?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to frame observation.')
-            : jobs.request(command, root));
+            : jobs.request(command, root, false, canSealPackage));
         return;
       }
       if (command.name === 'asset.import' && !options.importAssets) {

@@ -305,6 +305,45 @@ it('copies a native Project through Main with the full source media closure and 
 
   expect((await projects.openReadOnly(output)).project.id).toBe(reopened.project.id);
 
+  // Only an explicitly authorized, saved idle copy is eligible for a package.
+  const packaged = { ...command, jobId: randomUUID(), projectName: '交接 封存', sealPackage: true as const };
+  expect(jobs.request(packaged, source, false, () => true)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+  await writeFile(path.join(source, 'project.json'), JSON.stringify(fixture));
+  snapshot.dirty = false;
+  expect(jobs.request(packaged, source, false, () => false)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+  expect(jobs.request(packaged, source, false, () => true)).toMatchObject({ ok: true });
+  const sealed = await settledStatus(packaged.jobId);
+  expect(sealed).toMatchObject({ ok: true, data: { status: 'completed', packageRef: { kind: 'project-package', sha256: expect.any(String) } } });
+  if (!sealed.ok) throw Error(sealed.message);
+  const packageRef = sealed.data.packageRef as { sha256: string; totalBytes: number };
+  const packageRequest = DesktopVideoResultReadCommandSchema.parse({ name: 'job.result.read', session: command.session,
+    expectedRevision: 5, kind: 'project-package', jobId: packaged.jobId, sha256: packageRef.sha256, byteLimit: 1024 });
+  const chunks: Buffer[] = [];
+  for (let offset: number | null = 0; offset !== null;) {
+    const result = await jobs.readPublishedVideo({ ...packageRequest, byteOffset: offset }, source);
+    if (!result.ok) throw Error(result.message);
+    chunks.push(Buffer.from(result.data.chunkBase64 as string, 'base64'));
+    offset = result.data.nextOffset as number | null;
+  }
+  const bytes = Buffer.concat(chunks);
+  expect(bytes.length).toBe(packageRef.totalBytes);
+  const { createHash } = await import('node:crypto');
+  expect(createHash('sha256').update(bytes).digest('hex')).toBe(packageRef.sha256);
+  const envelope = JSON.parse(bytes.toString('utf8'));
+  const copy = await projects.openReadOnly(path.join(dir, '交接 封存.pandastage'));
+  expect(envelope).toMatchObject({ originProjectId: fixture.id, projectId: copy.project.id, revision: 5 });
+  expect(envelope.entries.map((entry: { relativePath: string }) => entry.relativePath)).toEqual(['project.json', ...fixture.assets.map(asset => asset.relativePath)]);
+  expect(JSON.parse(Buffer.from(envelope.entries[0].bytesBase64, 'base64').toString())).toEqual(copy.project);
+  expect(bytes.toString('utf8')).not.toContain(dir);
+  expect(await jobs.readPublishedVideo(packageRequest, output)).toMatchObject({ ok: false, code: 'STALE_SESSION' });
+  expect(await jobs.readPublishedVideo({ ...packageRequest, sha256: '0'.repeat(64) }, source)).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+  const changed = { ...packaged, jobId: randomUUID(), projectName: '旧清单' };
+  await writeFile(path.join(source, 'project.json'), JSON.stringify({ ...fixture, name: '命名变化' }));
+  jobs.request(changed, source, false, () => true);
+  expect(await settledStatus(changed.jobId)).toMatchObject({ ok: true, data: { status: 'failed' } });
+  snapshot.dirty = true;
+  await writeFile(path.join(source, 'project.json'), before);
+
   await rm(path.join(source, fixture.assets[0]!.relativePath));
   const missing = { ...command, jobId: randomUUID(), projectName: '缺素材' };
   jobs.request(missing, source);
