@@ -22,7 +22,7 @@ import { normalizeSingleSeriesEpisodeOptions } from '../../domain/models/seriesT
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
-import { RetainedBatchScreeningSchema, RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
+import { RetainedBatchScreeningSchema, BatchScreeningCheckpointSchema, MAX_REHEARSAL_DRAFT_BYTES, type RetainedBatchScreening, RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
   RetainedRehearsalImageRequestSchema, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
 import { RepairCurveFingerprintSchema, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
@@ -432,12 +432,16 @@ export async function startDesktopAutomation(options: {
     const pin = await pinProjectMedia(proof.root, project, new Set(proof.media.rows.map(row => row.assetId))).catch(() => undefined);
     return !!pin && isDeepStrictEqual(pin, proof.media) && !!batchMediaLive(proof, session);
   }
-  function boundedBatchProof(map: Map<string, BatchMediaProof>, id: string, proof: BatchMediaProof) {
+  function boundedBatchProof<T extends BatchMediaProof>(map: Map<string, T>, id: string, proof: T) {
     map.set(id, proof);
     if (map.size > 128) map.delete(map.keys().next().value!);
   }
   const gridBusy = new Set<string>();
   const screeningBusy = new Set<string>();
+  // Renderer restoration mutates a private candidate owner. Until Main's
+  // final byte/receipt verification succeeds, never route that ID through
+  // the ordinary rehearsal fallback (including disconnected activations).
+  const screeningQuarantine = new Map<string, { receiptId: string; session: GridProof['session'] }>();
   const gridMediaDigest = (media: GridMediaPin) => createHash('sha256').update(stableReceiptJson(media)).digest('hex');
   async function currentScreeningMedia(proof: GridProof, root: string, session: GridProof['session'], revision: number) {
     const live = () => {
@@ -3175,6 +3179,29 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'rehearsal') {
         const action = command.action;
+        const referencedSets = [
+          ...('setId' in action ? [action.setId] : []),
+          ...('planId' in action ? [action.planId] : []),
+          ...(action.kind === 'combine-batches' ? action.picks.map(row => row.setId) : []),
+          ...(action.kind === 'repair-batch' ? action.items.map(row => row.setId) : []),
+        ];
+        if (referencedSets.some(id => screeningQuarantine.has(id))) {
+          // Explicitly release an entire quarantined group only. Keep the
+          // tombstone for uncertain release; a fresh ID remains available.
+          if (action.kind === 'release' && !action.candidateId && !gridBusy.has(action.setId)) {
+            const quarantine = screeningQuarantine.get(action.setId)!;
+            if (sameProductionSession(quarantine.session, command.session)) {
+              gridBusy.add(action.setId);
+              dispatch(readyWindow, command, undefined, result => {
+                gridBusy.delete(action.setId);
+                if (result.ok && result.data.status === 'released' && screeningQuarantine.get(action.setId) === quarantine) screeningQuarantine.delete(action.setId);
+                return result;
+              });
+              return;
+            }
+          }
+          reply(failure('REVISION_CONFLICT', '留存网格尚未通过实际素材及回执核对；请重新核对原初选回执。')); return;
+        }
         if (action.kind === 'batch-screening-discard' || action.kind === 'batch-screening-recall' || action.kind === 'batch-shortlist' && action.retainScreening) {
           const expectedRevision = action.kind !== 'batch-shortlist' ? action.expectedRevision : action.retainScreening!.expectedRevision;
           const receiptId = action.kind !== 'batch-shortlist' ? action.receiptId : action.retainScreening!.receiptId;
@@ -3196,7 +3223,7 @@ export async function startDesktopAutomation(options: {
                 try {
                   const removed = await rehearsalDrafts.discardScreening(projectId, scope.root, receiptId, action.requestDigest);
                   reply(removed ? { ok: true, data: { status: 'screening-discarded', receiptId } } :
-                    failure('REVISION_CONFLICT', '初选回执已变更。'));
+                    failure('REVISION_CONFLICT', '初选回执已变更或仍有更早回执；请先清理更早回执。'));
                 } finally { screeningBusy.delete(receiptKey); }
                 return;
               }
@@ -3225,22 +3252,30 @@ export async function startDesktopAutomation(options: {
                           actualOffsetMs: row.sound.actualOffsetMs } : undefined,
                       }, ranking) }));
                   })();
-                  const historic = { status: 'screening-recalled', receipt: prior,
+                  const { checkpoint, checkpointSession: _checkpointSession, ...publicReceipt } = prior;
+                  void _checkpointSession;
+                  const historic = { status: 'screening-recalled', receipt: publicReceipt,
+                    restartCheckpoint: checkpoint ? 'retained' : 'not-retained',
                     ...(historicalRescore && { historicalRescore, newMeasurements: 0 }),
                     evidenceScope: 'historical-registration-only', candidateAvailability: 'not-verified',
                     resumeStatus: 'requires-live-plan-and-evidence-revalidation', pixelCapture: false, soundReview: 'not-listened' };
                   if (action.kind !== 'batch-screening-recall' || !action.verifyResume) {
                     reply({ ok: true, data: historic }); return;
                   }
-                  // A durable receipt is not a live plan. Rebind only when
-                  // the actual original Main pin and Renderer cached evidence
-                  // still agree; never measure or recreate rows here.
-                  const proof = gridProofs.get(prior.setId);
+                  // Use the original live pin when available. Across a clean saved
+                  // project restart only, reconstruct the pin from exact managed
+                  // bytes and restore native deltas through the existing owner.
+                  const liveProof = gridProofs.get(prior.setId);
+                  let proof = liveProof;
                   const receiptKey = JSON.stringify([projectId, scope.root, receiptId]);
-                  if (!proof || !prior.mediaDigest || !prior.selection || weights ||
-                      prior.sourceRevision !== expectedRevision || proof.baseline !== prior.baseline ||
-                      gridMediaDigest(proof.media) !== prior.mediaDigest ||
-                      !isDeepStrictEqual(proof.grid, prior.grid) || !isDeepStrictEqual(proof.shotIds, prior.shotIds) ||
+                  const restart = !!prior.checkpoint && !!prior.checkpointSession && prior.checkpointSession.appVersion === options.appVersion && !scope.dirty && !live.dirty &&
+                    (prior.checkpointSession.sessionId !== command.session.sessionId ||
+                     prior.checkpointSession.instanceId !== command.session.instanceId) &&
+                    (!liveProof || !sameProductionSession(liveProof.session, command.session));
+                  if ((!proof && !restart) || !prior.mediaDigest || !prior.selection || weights ||
+                      (!restart && (prior.sourceRevision !== expectedRevision || proof?.baseline !== prior.baseline ||
+                        gridMediaDigest(proof.media) !== prior.mediaDigest ||
+                        !isDeepStrictEqual(proof.grid, prior.grid) || !isDeepStrictEqual(proof.shotIds, prior.shotIds))) ||
                       gridBusy.has(prior.setId) || screeningBusy.has(receiptKey)) {
                     reply({ ok: true, data: historic }); return;
                   }
@@ -3248,14 +3283,41 @@ export async function startDesktopAutomation(options: {
                   screeningBusy.add(receiptKey);
                   void (async () => {
                     try {
-                      if (!await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) || socket.destroyed) {
+                      if (!await rehearsalDrafts.isLatestScreening(projectId, scope.root, prior)) {
                         reply({ ok: true, data: historic }); return;
+                      }
+                      if (restart) {
+                        const snapshot = options.readLiveProjectSnapshot?.(scope.root);
+                        if (!snapshot || snapshot.dirty || snapshot.project.id !== projectId ||
+                            snapshot.openInstanceId !== command.session.instanceId || snapshot.revision !== expectedRevision ||
+                            gridCatalogDigest(snapshot.project) !== prior.baseline) {
+                          reply({ ok: true, data: historic }); return;
+                        }
+                        const media = await pinGridMedia(scope.root, snapshot.project, prior.shotIds, prior.grid);
+                        if (!gridMediaReady(media) || gridMediaDigest(media) !== prior.mediaDigest) {
+                          reply({ ok: true, data: historic }); return;
+                        }
+                        proof = { session: command.session, root: scope.root, revision: expectedRevision, baseline: prior.baseline,
+                          grid: prior.grid, shotIds: prior.shotIds, media };
+                      }
+                      if (!proof || !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) || socket.destroyed) {
+                        reply({ ok: true, data: historic }); return;
+                      }
+                      if (restart) {
+                        const existing = screeningQuarantine.get(prior.setId);
+                        if (existing && sameProductionSession(existing.session, command.session) && existing.receiptId !== prior.receiptId ||
+                            !existing && screeningQuarantine.size >= 128) {
+                          reply({ ok: true, data: historic }); return;
+                        }
+                        screeningQuarantine.set(prior.setId, { receiptId: prior.receiptId, session: command.session });
                       }
                       const probe = await new Promise<DesktopAutomationResult>(resolve => dispatch(readyWindow, {
                         name: 'rehearsal', session: command.session, action: { kind: 'batch-shortlist', setId: prior.setId,
                           ranking: { ...prior.ranking, maxNewMeasurements: 0 }, ...prior.selection,
                           verifyCachedBasis: true },
-                      }, undefined, async result => { resolve(result); return undefined; }));
+                      }, undefined, async result => { resolve(result); return undefined; },
+                      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+                      restart ? prior : undefined));
                       if (!probe.ok || probe.data.setId !== prior.setId || probe.data.revision !== expectedRevision ||
                           probe.data.baselineDigest !== prior.baseline || probe.data.status !== 'batch-shortlist' || probe.data.autoStatus === 'running') {
                         reply({ ok: true, data: historic }); return;
@@ -3271,11 +3333,30 @@ export async function startDesktopAutomation(options: {
                           !isDeepStrictEqual(parsed.data.ranking.observationProposal.stages.preparation, prior.preparation) ||
                           !isDeepStrictEqual(await rehearsalDrafts.readScreening(projectId, scope.root, receiptId), prior) ||
                           !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) ||
-                          gridProofs.get(prior.setId) !== proof) {
+                          !await rehearsalDrafts.isLatestScreening(projectId, scope.root, prior) ||
+                          socket.destroyed || gridProofs.get(prior.setId) !== liveProof) {
                         reply({ ok: true, data: historic }); return;
                       }
+                      if (restart) {
+                        // Only Main's second phase may make the restored
+                        // private group available to ordinary renderer actions.
+                        const activated = await new Promise<DesktopAutomationResult>(resolve => dispatch(readyWindow, {
+                          name: 'rehearsal', session: command.session, action: { kind: 'batch-shortlist', setId: prior.setId,
+                            ranking: { ...prior.ranking, maxNewMeasurements: 0 }, ...prior.selection, verifyCachedBasis: true },
+                        }, undefined, async result => { resolve(result); return undefined; },
+                        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+                        prior, prior.receiptId));
+                        if (!activated.ok || activated.data.screeningActivated !== prior.receiptId ||
+                            socket.destroyed || !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) ||
+                            !await rehearsalDrafts.isLatestScreening(projectId, scope.root, prior) || socket.destroyed || gridProofs.get(prior.setId) !== liveProof) {
+                          reply({ ok: true, data: historic }); return;
+                        }
+                        boundedBatchProof(gridProofs, prior.setId, proof);
+                        screeningQuarantine.delete(prior.setId);
+                      }
                       reply({ ok: true, data: { ...historic, candidateAvailability: 'verified-current-grid',
-                        resumeStatus: 'verified-live-continuation-candidate', remainingIds: prior.measurement.remainingIds,
+                        resumeStatus: restart ? 'verified-restored-continuation-candidate' : 'verified-live-continuation-candidate',
+                        remainingIds: prior.measurement.remainingIds,
                         newMeasurements: 0, requiresFreshReceipt: true, dispatchAuthorized: false } });
                     } catch { reply({ ok: true, data: historic }); }
                     finally { gridBusy.delete(prior.setId); screeningBusy.delete(receiptKey); }
@@ -3313,7 +3394,7 @@ export async function startDesktopAutomation(options: {
                   const data = result.data;
                   const shape = z.object({ ranking: z.object({ rows: z.unknown(), measurement: z.unknown(),
                     observationProposal: z.object({ stages: z.object({ preparation: z.unknown() }) }) }),
-                    recommendations: z.array(z.object({ id: z.uuid() })).max(5) }).safeParse(data);
+                    recommendations: z.array(z.object({ id: z.uuid() })).max(5), checkpoint: BatchScreeningCheckpointSchema.optional() }).safeParse(data);
                   if (!shape.success || data.setId !== action.setId || data.revision !== expectedRevision ||
                       data.baselineDigest !== proof.baseline || data.status !== 'batch-shortlist')
                     return unknown;
@@ -3329,12 +3410,26 @@ export async function startDesktopAutomation(options: {
                   const live = await new Promise<Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean }>(resolve =>
                     readObservationScope(readyWindow, command.session, expectedRevision, resolve));
                   if (!live.ok || live.root !== scope.root) return unknown;
+                  if (!live.dirty && !scope.dirty && receipt.data.mediaDigest && shape.data.checkpoint) {
+                    receipt.data.checkpoint = shape.data.checkpoint;
+                    receipt.data.checkpointSession = { sessionId: command.session.sessionId, instanceId: command.session.instanceId, appVersion: options.appVersion };
+                    // Preserve historical measurement even when a complex
+                    // native checkpoint does not fit the existing disk budget.
+                    if (Buffer.byteLength(JSON.stringify(receipt.data)) > MAX_REHEARSAL_DRAFT_BYTES - 128) {
+                      delete receipt.data.checkpoint;
+                      delete receipt.data.checkpointSession;
+                    }
+                  }
                   if (!await rehearsalDrafts.retainScreening(projectId, scope.root, receipt.data))
                     return failure('REVISION_CONFLICT', '初选回执编号冲突。');
-                  const registered = gridReply(result, proof);
+                  // Internal native deltas belong to the recovery owner, not
+                  // the everyday shortlist response.
+                  const { checkpoint: _checkpoint, ...publicData } = result.data;
+                  void _checkpoint;
+                  const registered = gridReply({ ...result, data: publicData }, proof);
                   if (!registered.ok) return registered;
                   return { ok: true, data: { ...registered.data, screeningReceiptId: receiptId,
-                    persistedEvidenceScope: 'historical-registration-only' } };
+                    persistedEvidenceScope: 'historical-registration-only', restartCheckpoint: receipt.data.checkpoint ? 'retained' : 'not-retained' } };
                 } catch {
                   return unknown;
                 } finally { gridBusy.delete(action.setId); screeningBusy.delete(receiptKey); }
@@ -4387,12 +4482,13 @@ export async function startDesktopAutomation(options: {
         flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
         rehearsalDraft?: RehearsalDraft, rehearsalConfirmation?: true | string,
         bindLateDirector?: (requestId: string, senderId: number) => void,
-        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget, releaseRepairScope?: () => void, retainedSequence?: RetainedRehearsalSequence, unavailableSequenceImages?: string[]): void {
+        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget, releaseRepairScope?: () => void, retainedSequence?: RetainedRehearsalSequence, unavailableSequenceImages?: string[], retainedScreening?: RetainedBatchScreening, activateScreening?: string): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const prepareRehearsalConfirmation = rehearsalConfirmation === true;
         const collectRehearsalReceipt = command.name === 'rehearsal' && command.action.kind === 'confirm' && !prepareRehearsalConfirmation;
         const collectGridRequest = projectResult && command.name === 'rehearsal' && (
+          retainedScreening ? 'mutation' as const :
           (command.action.kind === 'batch-status' || command.action.kind === 'batch-shortlist' && command.action.verifyCachedBasis) && gridBusy.has(command.action.setId) ? 'probe' as const :
           command.action.kind === 'start-batch' && gridBusy.has(command.action.planId) ||
           command.action.kind === 'combine-batches' && command.action.picks.some(row => gridBusy.has(row.setId)) ||
@@ -4455,6 +4551,8 @@ export async function startDesktopAutomation(options: {
             ...(cameraBorrowReference ? { cameraBorrowReference } : {}),
             ...(mainRepairBudget ? { mainRepairBudget } : {}),
             ...(retainedSequence ? { retainedSequence } : {}),
+            ...(retainedScreening ? { retainedScreening } : {}),
+            ...(activateScreening ? { activateScreening } : {}),
             ...(unavailableSequenceImages ? { unavailableSequenceImages } : {}),
           });
         } catch {

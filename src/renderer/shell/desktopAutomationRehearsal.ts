@@ -40,7 +40,7 @@ import { assessCastingAudition, auditionReferenceContext } from '../../domain/se
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
-import { ComicChoiceHistorySchema, type ComicChoiceHistory, MAX_GRID_CANDIDATES, MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { type RetainedBatchScreening, type BatchScreeningCheckpoint, ComicChoiceHistorySchema, type ComicChoiceHistory, MAX_GRID_CANDIDATES, MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { captureStyleOccurrence, directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -124,6 +124,8 @@ type Set = {
   explicitBatchArtwork?: true;
   crossBatchLocks?: RehearsalSelector[][];
   castingOnly?: true;
+  screeningStage?: string;
+  screeningActivated?: string;
   voiceAudition?: { level: 'matched-copy' | 'manual-copy'; evidence: Map<string, ReturnType<typeof buildVoiceAudition>[number]['evidence']>; previewed: globalThis.Set<string> };
   originalAudioIds?: ReadonlySet<string>;
   repairReadOnly?: true;
@@ -141,6 +143,8 @@ type Editor = {
   readLive?: () => (Editor['current'] & { instanceId: number }) | undefined;
   verifiedDraft?: RehearsalDraft;
   retainedSequence?: RetainedRehearsalSequence;
+  retainedScreening?: RetainedBatchScreening;
+  activateScreening?: string;
   unavailableSequenceImages?: readonly string[];
   retainFailedSequence?: (setId: string, revision: number) => Promise<boolean>;
   stagedMixed?: NonNullable<RetainedRehearsalSequence['mixedCheckpoint']>;
@@ -637,6 +641,12 @@ function compactCandidate(base: Project, options: RehearsalScopeOptions, fields:
   } };
 }
 
+const screeningSignature = (candidate: Candidate) => {
+    const ordered = candidate.changes.map(change => [pathKey(change.path), change.after !== undefined, change.after] as const)
+      .sort(([first], [second]) => first < second ? -1 : first === second ? 0 : 1);
+    return bytesToHex(sha256(JSON.stringify(ordered)));
+  };
+
 function threeWay(current: Project, change: Pick<RehearsalChange, 'path' | 'before' | 'after'>) {
   const actual = readRehearsalValue(current, change.path);
   return { path: change.path, before: change.before, current: actual.value, after: change.after,
@@ -649,6 +659,17 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     sets.clear();
     boundProject = session;
   }
+  const stagedIds = [
+    ...('setId' in action ? [action.setId] : []),
+    ...('planId' in action ? [action.planId] : []),
+    ...(action.kind === 'combine-batches' ? action.picks.map(row => row.setId) : []),
+    ...(action.kind === 'repair-batch' ? action.items.map(row => row.setId) : []),
+  ];
+  if (stagedIds.some(id => sets.get(id)?.screeningStage) &&
+      !(action.kind === 'release' && !action.candidateId) &&
+      !(action.kind === 'batch-shortlist' && action.verifyCachedBasis &&
+        editor.retainedScreening?.receiptId === sets.get(action.setId)?.screeningStage))
+    return { ok: false, code: 'REVISION_CONFLICT', message: '留存候选尚未通过正式素材核对。' };
 
   function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = [], compactId?: string, batchArtwork: readonly BatchArtworkBinding[] = [], explicitRetime?: RetimeBaseline[number]) {
     const locks = set.batch?.lockedPaths ?? set.crossBatchLocks;
@@ -2039,8 +2060,85 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (!keep) sets.delete(bridge.id);
       }
     }
+    // An explicitly requested Main-verified restart restores only the native
+    // immutable deltas and the measured evidence which actually survived.
+    // Do not call build/edit or any rendering/measurement service for these rows.
+    if (action.kind === 'batch-shortlist' && action.verifyCachedBasis && editor.retainedScreening && !sets.has(action.setId)) {
+      const saved = editor.retainedScreening, checkpoint = saved.checkpoint;
+      if (!checkpoint || saved.setId !== action.setId || saved.projectId !== session.projectId ||
+          !action.ranking || rehearsalBatchMeasurementBasis(action.ranking) !== rehearsalBatchMeasurementBasis(saved.ranking) ||
+          batchBaselineDigest(editor.current.project) !== saved.baseline)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '留存初选的冻结工程或测量依据已变化。' };
+      const variants = expandBatchGrid(saved.grid);
+      if (variants.length !== checkpoint.rows.length) throw Error('留存网格行数与原参数不符。');
+      const basis = rehearsalBatchMeasurementBasis(saved.ranking);
+      const measurement = { basis, cost: 512 * variants.length + basis.length * 2,
+        candidates: new WeakMap<Candidate, { version: number; signature: string; value: RehearsalBatchMeasurement }>() };
+      const rows: BatchRow[] = variants.map(({ label, direction, gridRow, operations }, i) => {
+        const { id, attempts, status, error } = checkpoint.rows[i]!;
+        const row = { id, attempts, status, error, label, direction, gridRow, cost: 0 };
+        const pending = status === 'pending' || status === 'failed';
+        return { ...row, cost: retainedBatchRowCost(row) + (direction?.length ?? 0) * 2 + (pending ? JSON.stringify(operations).length * 2 : 0),
+          ...(pending && { operations }) };
+      });
+      const restored: Set = { id: saved.setId, screeningStage: saved.receiptId, goal: checkpoint.goal, shotIds: saved.shotIds, base: editor.current.project,
+        revision: editor.current.revision, scopeOptions: {}, candidates: new Map(), batch: {
+          rows, signature: 'retained:' + saved.requestDigest, lockedPaths: checkpoint.lockedPaths,
+          grid: saved.grid, gridCost: JSON.stringify(saved.grid).length * 2, baselineDigest: saved.baseline, measurement,
+        } };
+      for (const [i, row] of rows.entries()) {
+        const entry = checkpoint.rows[i]!.candidate;
+        if (!entry) continue;
+        const { version, changes, followingPaths, artwork } = entry;
+        const native = compactCandidate(restored.base, {}, {
+          id: row.id, label: row.label, version, changes, followingPaths, parentIds: [],
+          cost: JSON.stringify(changes).length * 2 + JSON.stringify(followingPaths).length * 2 + 256,
+          artworkVersions: artwork.map(item => item.version), batchArtworkBindings: artwork,
+        });
+        const project = ProjectSchema.parse(native.project);
+        const nativeChange = ({ path, before, after }: RehearsalChange) => ({ path, before, after });
+        if (changedRehearsalLocks(restored.base, project, checkpoint.lockedPaths ?? []).length ||
+            stableReceiptJson(rehearsalChanges(restored.base, project, restored.shotIds).map(nativeChange)) !==
+            stableReceiptJson(changes.map(nativeChange)))
+          throw Error('留存候选不能原样还原。');
+        restored.candidates.set(row.id, native);
+        const observed = saved.rows.find(item => item.id === row.id);
+        if (observed?.status === 'scored' || observed?.status === 'insufficient-evidence') {
+          if (observed.version !== version) throw Error('留存测量不属于同一候选版本。');
+          measurement.candidates.set(native, { version, signature: screeningSignature(native), value: {
+            point: observed.geometry?.status === 'checked' ? observed.geometry.point : undefined,
+            sound: observed.sound?.status === 'checked' ? { frame: observed.sound.frame, cueTimeMs: observed.sound.cueTimeMs,
+              actualOffsetMs: observed.sound.actualOffsetMs } : undefined,
+          } });
+        }
+      }
+      if (totalUse() + use(restored) > CHANGE_BUDGET) throw Error('排练容量不足，无法恢复留存网格。');
+      sets.set(restored.id, restored);
+      let keep = false;
+      try {
+        const verified = executeDesktopRehearsal({ session, name: 'rehearsal', action }, { ...editor, activateScreening: undefined });
+        if (!verified.ok) return verified;
+        const audit = verified.data.ranking as { rows?: unknown; measurement?: { remainingIds?: unknown; newMeasurements?: unknown };
+          observationProposal?: { stages?: { preparation?: unknown } } } | undefined;
+        if (!audit || audit.measurement?.newMeasurements !== 0 || stableReceiptJson(audit.rows) !== stableReceiptJson(saved.rows) ||
+            stableReceiptJson(audit.measurement.remainingIds) !== stableReceiptJson(saved.measurement.remainingIds) ||
+            stableReceiptJson(audit.observationProposal?.stages?.preparation) !== stableReceiptJson(saved.preparation))
+          throw Error('留存候选与原筛选测量结果不一致。');
+        keep = true;
+        return verified;
+      } finally { if (!keep) sets.delete(restored.id); }
+    }
     const set = sets.get(action.setId);
     if (!set) return { ok: false, code: 'NOT_FOUND', message: 'This rehearsal is released or belongs to another Project instance.' };
+    if (editor.activateScreening) {
+      if (action.kind !== 'batch-shortlist' || !action.verifyCachedBasis || editor.retainedScreening?.receiptId !== editor.activateScreening ||
+          (set.screeningStage !== editor.activateScreening && set.screeningActivated !== editor.activateScreening) || set.revision !== editor.current.revision ||
+          batchBaselineDigest(editor.current.project) !== editor.retainedScreening.baseline)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '留存网格未处于原核对阶段。' };
+      delete set.screeningStage;
+      set.screeningActivated = editor.activateScreening;
+      return result({ status: 'screening-activated', setId: set.id, screeningActivated: editor.activateScreening });
+    }
     if (set.crossBatchLocks && action.kind === 'batch-status')
       return result({ status: 'batch-status', setId: set.id, crossBatchBridge: true, revision: set.revision });
     if (set.crossBatchLocks && !['combine', 'compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind))
@@ -2135,17 +2233,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const retained = basis !== undefined ? set.batch.measurement : undefined;
       const maxNewMeasurements = ranking?.maxNewMeasurements ?? MAX_GRID_CANDIDATES;
       let newMeasurements = 0, reusedMeasurements = 0;
+      let stopReason: 'measurement-count' | 'measurement-time' | 'sufficient-benefit' | undefined;
+      const measurementStarted = performance.now();
       const remainingIds: string[] = [];
       const limit = action.limit ?? 5;
       const preferred = new Map((action.preferredDirections ?? []).map((label, index) => [label, index]));
       const priority = (row: BatchRow) => row.direction ? preferred.get(row.direction) ?? preferred.size : preferred.size + 1;
       const ready = scoped.filter(row => row.status === 'ready').sort((first, second) => priority(first) - priority(second));
       const signatures = new Map<string, string>();
-      const signatureOf = (candidate: Candidate) => {
-        const ordered = candidate.changes.map(change => [pathKey(change.path), change.after !== undefined, change.after] as const)
-          .sort(([first], [second]) => first < second ? -1 : first === second ? 0 : 1);
-        return bytesToHex(sha256(JSON.stringify(ordered)));
-      };
       const candidateSignatures = new Map<string, string>();
       if (ranking) {
         // A measured representative belongs to an exact live candidate and
@@ -2157,7 +2252,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           if (row.status !== 'ready') continue;
           const candidate = set.candidates.get(row.id);
           if (!candidate?.changes.length) continue;
-          const signature = signatureOf(candidate);
+          const signature = screeningSignature(candidate);
           candidateSignatures.set(row.id, signature);
           const cached = retained?.candidates.get(candidate);
           const measured = !!cached && cached.version === candidate.version && cached.signature === signature;
@@ -2189,7 +2284,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           continue;
         }
         // Deduplicate actual native differences before any optional timing triage.
-        const signature = candidateSignatures.get(row.id) ?? signatureOf(candidate);
+        const signature = candidateSignatures.get(row.id) ?? screeningSignature(candidate);
         const duplicateOf = signatures.get(signature);
         if (duplicateOf && duplicateOf !== row.id) {
           duplicates++;
@@ -2206,7 +2301,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               reusedMeasurements++;
               score = weightRehearsalBatchMeasurement(cached.value, ranking);
             } else {
-              if (newMeasurements >= maxNewMeasurements) {
+              const reason = newMeasurements >= maxNewMeasurements ? 'measurement-count' :
+                ranking.maxMeasurementMs !== undefined && performance.now() - measurementStarted >= ranking.maxMeasurementMs ? 'measurement-time' :
+                ranking.stopAtError !== undefined && ranked.filter(item => item.error !== undefined && item.error <= ranking.stopAtError!).length >= limit ?
+                  'sufficient-benefit' : undefined;
+              if (reason) {
+                stopReason ??= reason;
                 remainingIds.push(row.id);
                 evidence.push({ id: row.id, version: candidate.version, status: 'not-measured-budget' });
                 continue;
@@ -2393,7 +2493,18 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }),
         ...(soundProposal && { continuousSound: soundProposal }),
       };
-      return result({ status: 'batch-shortlist', ...batchProgress(set),
+      const checkpoint: BatchScreeningCheckpoint | undefined = action.retainScreening && retained && set.batch.grid &&
+        !set.batch.runner && ![...set.candidates.keys()].some(id => !set.batch!.rows.some(row => row.id === id)) &&
+        set.batch.rows.every(row => row.status !== 'ready' || set.candidates.has(row.id)) ? {
+          version: 1, goal: set.goal, lockedPaths: set.batch.lockedPaths,
+          rows: set.batch.rows.map(row => {
+            const candidate = row.status === 'ready' ? set.candidates.get(row.id) : undefined;
+            return { id: row.id, attempts: row.attempts, status: row.status, error: row.error,
+              ...(candidate && { candidate: { version: candidate.version, changes: candidate.changes,
+                followingPaths: candidate.followingPaths, artwork: candidate.batchArtworkBindings ?? [] } }) };
+          }),
+        } : undefined;
+      return result({ status: 'batch-shortlist', ...batchProgress(set), ...(checkpoint && { checkpoint }),
         basis: ranking ? 'weighted-stage-point-and-optional-authored-clock' :
           contactSound ? 'declared-direction-exact-native-delta-and-authored-clock' : 'declared-direction-and-exact-native-delta',
         duplicates, unchanged, recommendations,
@@ -2404,6 +2515,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           candidatesScored: ranked.length, rows: evidence,
           ...(retained && { measurement: { scope: 'current-session', maxNewMeasurements, newMeasurements, reusedMeasurements,
             basisReset, remainingIds, status: remainingIds.length ? 'paused-budget' : 'eligible-complete',
+            ...(stopReason && { stopReason }), ...(ranking.maxMeasurementMs !== undefined && { elapsedMeasurementMs: performance.now() - measurementStarted }),
             provisional: remainingIds.length > 0 || scoped.some(row => row.status === 'pending') } }),
           ...(screening && { screening, observationProposal, scope: ranking.allPrepared ? 'all-prepared-in-plan' : 'explicit-list',
             ...(diverse && { diversity: { ...diverse, selectedDirections: directions.size, requestedDirections: limit,

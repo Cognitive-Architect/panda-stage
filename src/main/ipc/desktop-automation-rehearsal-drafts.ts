@@ -18,7 +18,7 @@ import { RetainedBatchScreeningSchema, type RetainedBatchScreening, MAX_REHEARSA
 import { RetainedRehearsalSequenceSchema, type RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
 const ScreeningClaimSchema = RetainedBatchScreeningSchema.pick({
-  receiptId: true, projectId: true, setId: true, sourceRevision: true, baseline: true, requestDigest: true,
+  receiptId: true, projectId: true, setId: true, sourceRevision: true, baseline: true, requestDigest: true, generation: true,
 }).extend({ status: z.literal('outcome-unknown') });
 type ScreeningClaim = z.infer<typeof ScreeningClaimSchema>;
 const ScreeningRecordSchema = z.union([RetainedBatchScreeningSchema, ScreeningClaimSchema]);
@@ -205,12 +205,41 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         return value;
       } finally { await handle.close(); }
     },
+    async isLatestScreening(projectId: string, root: string, receipt: RetainedBatchScreening) {
+      const named = await filename(projectId, root, receipt.receiptId);
+      if (!receipt.generation) return false;
+      const directory = path.dirname(named);
+      const names = (await readdir(directory)).filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name));
+      if (names.length > MAX_RETAINED_SEQUENCES) return false;
+      let found = false;
+      for (const name of names) {
+        const record = await store.readScreening(projectId, root, name.slice('screening-'.length, -'.json'.length));
+        if (record.receiptId === receipt.receiptId) {
+          if (!isDeepStrictEqual(record, receipt)) return false;
+          found = true;
+        }
+        // A newer unknown claim may already have consumed work. Never restore
+        // an older cursor as if it were the most recent settled checkpoint.
+        if (record.setId === receipt.setId && record.receiptId !== receipt.receiptId &&
+          (record.generation ?? Infinity) >= receipt.generation) return false;
+      }
+      return found;
+    },
     async discardScreening(projectId: string, root: string, id: string, requestDigest: string) {
       const named = await filename(projectId, root, id);
       const file = path.join(path.dirname(named), 'screening-' + path.basename(named));
       return writes.runExclusive(path.dirname(file), async () => {
         const prior = await store.readScreening(projectId, root, id);
         if ('status' in prior || prior.requestDigest !== requestDigest) return false;
+        // Do not erase the high-water record while older receipts remain:
+        // otherwise an older cursor would acquire authorization after restart.
+        const names = (await readdir(path.dirname(file))).filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name));
+        for (const name of names) {
+          const otherId = name.slice('screening-'.length, -'.json'.length);
+          if (otherId === id) continue;
+          const other = await store.readScreening(projectId, root, otherId);
+          if (other.setId === prior.setId && (prior.generation ?? 0) > (other.generation ?? 0)) return false;
+        }
         await unlink(file);
         return true;
       });
@@ -228,8 +257,14 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         if (prior) return false;
         await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
         const names = await readdir(path.dirname(file));
-        if (names.filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name)).length >= MAX_RETAINED_SEQUENCES)
-          throw Error('Screening storage full.');
+        const screenings = names.filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name));
+        if (screenings.length >= MAX_RETAINED_SEQUENCES) throw Error('Screening storage full.');
+        let generation = 0;
+        for (const name of screenings) {
+          const entry = await store.readScreening(projectId, root, name.slice('screening-'.length, -'.json'.length));
+          if (entry.setId === value.setId) generation = Math.max(generation, entry.generation ?? 0);
+        }
+        value.generation = generation + 1;
         const temp = file + '.' + randomUUID() + '.tmp';
         const handle = await open(temp, 'wx', 0o600);
         try {
@@ -249,14 +284,15 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
       if (value.projectId !== projectId) throw Error('Wrong Project.');
       const named = await filename(projectId, root, value.receiptId);
       const file = path.join(path.dirname(named), 'screening-' + path.basename(named));
-      const payload = JSON.stringify(value);
-      if (Buffer.byteLength(payload) > MAX_SEQUENCE_BYTES) throw Error('Screening storage exceeded.');
       return writes.runExclusive(path.dirname(file), async () => {
         const prior = await store.readScreening(projectId, root, value.receiptId);
+        if (prior.generation !== undefined) value.generation = prior.generation;
         if (!('status' in prior)) return isDeepStrictEqual(value, prior);
+        const payload = JSON.stringify(value);
+        if (Buffer.byteLength(payload) > MAX_SEQUENCE_BYTES) throw Error('Screening storage exceeded.');
         if (!isDeepStrictEqual(prior, ScreeningClaimSchema.parse({
           receiptId: value.receiptId, projectId, setId: value.setId, sourceRevision: value.sourceRevision,
-          baseline: value.baseline, requestDigest: value.requestDigest, status: 'outcome-unknown',
+          baseline: value.baseline, requestDigest: value.requestDigest, ...(value.generation && { generation: value.generation }), status: 'outcome-unknown',
         }))) return false;
         const temp = file + '.' + randomUUID() + '.tmp';
         const handle = await open(temp, 'wx', 0o600);

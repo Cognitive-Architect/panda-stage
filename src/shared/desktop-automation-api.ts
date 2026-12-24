@@ -71,7 +71,7 @@ import { IdleModeSchema, IdleRenderActionSchema } from './export-idle';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
 import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSilhouetteProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
-import { makeDesktopRehearsalSchema, rehearseSequenceStart, RehearsalDraftSchema, ShotArtworkReturnInputSchema } from './desktop-automation-rehearsal-api';
+import { makeDesktopRehearsalSchema, rehearseSequenceStart, RetainedBatchScreeningSchema, RehearsalDraftSchema, ShotArtworkReturnInputSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
 import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema, FlaShapeTweenTrajectorySchema } from '../domain/models/flaShapeTween';
 import { FlaGraphicTransformEasingSchema } from '../domain/models/flaGraphicTimelineSchema';
@@ -2126,6 +2126,8 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   directorReceipt: DirectorReceiptSchema.optional(),
   rehearsalDraft: RehearsalDraftSchema.optional(),
   retainedSequence: RetainedRehearsalSequenceSchema.optional(),
+  retainedScreening: RetainedBatchScreeningSchema.optional(),
+  activateScreening: z.uuid().optional(),
   unavailableSequenceImages: z.array(z.uuid()).max(6144).optional(),
   prepareRehearsalConfirmation: z.literal(true).optional(),
   rehearsalConfirmationId: z.uuid().optional(),

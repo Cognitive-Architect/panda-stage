@@ -160,6 +160,10 @@ export const RehearsalBatchRankingSchema = z.strictObject({
   candidateIds: z.array(z.uuid()).min(1).max(12).refine(ids => new Set(ids).size === ids.length).optional(),
   allPrepared: z.literal(true).optional(),
   maxNewMeasurements: z.int().min(0).max(MAX_GRID_CANDIDATES).optional(),
+  // Explicit per-turn native measurement budget. A single native evaluation
+  // is atomic; time is checked at the next safe candidate boundary.
+  maxMeasurementMs: z.int().min(0).max(10_000).optional(),
+  stopAtError: z.number().min(0).max(100_000).optional(),
   // A direction label alone cannot prove an actually different performance.
   diversity: z.strictObject({ minimumDistancePx: z.number().positive().max(100_000),
     minimumOffsetMs: z.number().positive().max(20_000).optional() }).optional(),
@@ -172,7 +176,9 @@ export const RehearsalBatchRankingSchema = z.strictObject({
     shotId: z.uuid(), scaleMs: z.number().min(0.01).max(20_000), weight: BatchRankWeight,
   }).optional(),
 }).refine(row => Boolean(row.candidateIds) !== Boolean(row.allPrepared) &&
-  (!row.diversity?.minimumOffsetMs || !!row.sound) && (row.maxNewMeasurements === undefined || !!row.allPrepared), 'Choose a bounded explicit list or all prepared rows; sound separation requires a sound clock, and a measurement budget requires all prepared rows.');
+  (!row.diversity?.minimumOffsetMs || !!row.sound) &&
+  (row.maxNewMeasurements === undefined && row.maxMeasurementMs === undefined && row.stopAtError === undefined || !!row.allPrepared) &&
+  (row.stopAtError === undefined || !row.diversity), 'Choose a bounded explicit list or all prepared rows; sound separation requires a sound clock, and a measurement budget requires all prepared rows.');
 export type RehearsalBatchRanking = z.infer<typeof RehearsalBatchRankingSchema>;
 const GridAxisFields = { label: z.string().trim().min(1).max(32), shotId: z.uuid() };
 const gridValues = <T extends z.ZodType<number | string>>(value: T) => z.array(value).min(2).max(MAX_GRID_CANDIDATES)
@@ -210,36 +216,6 @@ export const RehearsalBatchGridSchema = z.strictObject({
         case 'artwork-source': return JSON.stringify([axis.kind, axis.shotId, axis.layerId]);
       }
     })).size === axes.length, 'Choose a unique label and native target for each axis.');
-// Historical screening evidence only. It cannot confer candidate liveness,
- // media authorization, or permission to dispatch an old observation.
-const ScreeningPoint = z.strictObject({ x: z.number(), y: z.number() });
-const ScreeningRow = z.strictObject({ id: z.uuid(), status: z.enum(['scored', 'insufficient-evidence', 'not-measured-budget', 'candidate-unavailable', 'unchanged', 'duplicate']),
-  version: z.int().positive().optional(), duplicateOf: z.uuid().optional(), error: z.number().nonnegative().optional(),
-  geometry: z.discriminatedUnion('status', [
-    z.strictObject({ status: z.literal('checked'), point: ScreeningPoint, distancePx: z.number().nonnegative() }),
-    z.strictObject({ status: z.literal('unavailable') }),
-  ]).optional(),
-  sound: z.discriminatedUnion('status', [
-    z.strictObject({ status: z.literal('checked'), frame: TimeMsSchema, cueTimeMs: TimeMsSchema, actualOffsetMs: z.number(), errorMs: z.number().nonnegative() }),
-    z.strictObject({ status: z.literal('unavailable') }),
-  ]).optional(),
-});
-export const RetainedBatchScreeningSchema = z.strictObject({
-  receiptId: z.uuid(), projectId: z.uuid(), setId: z.uuid(), sourceRevision: TimeMsSchema, baseline: z.hash('sha256'),
-  requestDigest: z.hash('sha256'), ranking: RehearsalBatchRankingSchema,
-  mediaDigest: z.hash('sha256').optional(),
-  selection: z.strictObject({ limit: z.int().min(1).max(5).optional(),
-    preferredDirections: z.array(z.string()).max(5).optional() }).optional(),
-  grid: RehearsalBatchGridSchema, shotIds: z.array(z.uuid()).min(1).max(32),
-  rows: z.array(ScreeningRow).max(MAX_GRID_CANDIDATES),
-  measurement: z.object({ maxNewMeasurements: z.int().nonnegative(), newMeasurements: z.int().nonnegative(),
-    reusedMeasurements: z.int().nonnegative(), remainingIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES),
-    status: z.enum(['paused-budget', 'eligible-complete']), provisional: z.boolean() }),
-  preparation: z.object({ readyIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES), failedIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES),
-    pendingIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES), releasedIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES) }),
-  recommendedIds: z.array(z.uuid()).max(5),
-});
-export type RetainedBatchScreening = z.infer<typeof RetainedBatchScreeningSchema>;
 const ALLOWED_ROOT_FIELDS = new Set(['shots', 'characters', 'voiceProfiles', 'sharedScenes', 'subtitleStyles']);
 export const RehearsalChangeSchema = z.strictObject({
   path: z.array(RehearsalSelectorSchema).min(1).max(32),
@@ -263,6 +239,58 @@ export const RehearsalChangeSchema = z.strictObject({
     return owner && 'field' in owner && owner.field === 'tracks';
   });
 }, 'The receipt must target an existing Shot or authorized shared definition.');
+// Historical evidence only until Main independently verifies the saved
+// Project and managed media bytes. A checkpoint is native preparation, not
+// authorization to dispatch an old visual/audio observation.
+export const BatchScreeningCheckpointSchema = z.strictObject({
+  version: z.literal(1), goal: z.string().min(1).max(240),
+  lockedPaths: z.array(z.array(RehearsalSelectorSchema).min(3).max(32)).max(32).optional(),
+  rows: z.array(z.strictObject({
+    id: z.uuid(), attempts: z.int().nonnegative(),
+    status: z.enum(['pending', 'ready', 'failed', 'released']), error: z.string().max(240).optional(),
+    candidate: z.strictObject({
+      version: z.int().positive(), changes: z.array(RehearsalChangeSchema),
+      followingPaths: z.array(z.array(RehearsalSelectorSchema).min(1).max(32)),
+      artwork: z.array(z.strictObject({ layerId: z.uuid(), version: ShotArtworkVersionsSchema })).max(128),
+    }).optional(),
+  }).refine(row => (row.status === 'ready') === !!row.candidate)).min(1).max(MAX_GRID_CANDIDATES)
+    .refine(rows => new Set(rows.map(row => row.id)).size === rows.length),
+});
+export type BatchScreeningCheckpoint = z.infer<typeof BatchScreeningCheckpointSchema>;
+const ScreeningPoint = z.strictObject({ x: z.number(), y: z.number() });
+const ScreeningRow = z.strictObject({ id: z.uuid(), status: z.enum(['scored', 'insufficient-evidence', 'not-measured-budget', 'candidate-unavailable', 'unchanged', 'duplicate']),
+  version: z.int().positive().optional(), duplicateOf: z.uuid().optional(), error: z.number().nonnegative().optional(),
+  geometry: z.discriminatedUnion('status', [
+    z.strictObject({ status: z.literal('checked'), point: ScreeningPoint, distancePx: z.number().nonnegative() }),
+    z.strictObject({ status: z.literal('unavailable') }),
+  ]).optional(),
+  sound: z.discriminatedUnion('status', [
+    z.strictObject({ status: z.literal('checked'), frame: TimeMsSchema, cueTimeMs: TimeMsSchema, actualOffsetMs: z.number(), errorMs: z.number().nonnegative() }),
+    z.strictObject({ status: z.literal('unavailable') }),
+  ]).optional(),
+});
+export const RetainedBatchScreeningSchema = z.strictObject({
+  receiptId: z.uuid(), projectId: z.uuid(), setId: z.uuid(), sourceRevision: TimeMsSchema, baseline: z.hash('sha256'),
+  requestDigest: z.hash('sha256'), ranking: RehearsalBatchRankingSchema,
+  mediaDigest: z.hash('sha256').optional(),
+  // Only clean saved projects may acquire a restart checkpoint.
+  generation: z.int().positive().optional(),
+  checkpoint: BatchScreeningCheckpointSchema.optional(),
+  checkpointSession: z.strictObject({ sessionId: z.uuid(), instanceId: z.int().positive(), appVersion: z.string() }).optional(),
+  selection: z.strictObject({ limit: z.int().min(1).max(5).optional(),
+    preferredDirections: z.array(z.string()).max(5).optional() }).optional(),
+  grid: RehearsalBatchGridSchema, shotIds: z.array(z.uuid()).min(1).max(32),
+  rows: z.array(ScreeningRow).max(MAX_GRID_CANDIDATES),
+  measurement: z.object({ maxNewMeasurements: z.int().nonnegative(), newMeasurements: z.int().nonnegative(),
+    reusedMeasurements: z.int().nonnegative(), remainingIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES),
+    status: z.enum(['paused-budget', 'eligible-complete']), provisional: z.boolean(),
+    stopReason: z.enum(['measurement-count', 'measurement-time', 'sufficient-benefit']).optional(),
+    elapsedMeasurementMs: z.number().nonnegative().optional() }),
+  preparation: z.object({ readyIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES), failedIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES),
+    pendingIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES), releasedIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES) }),
+  recommendedIds: z.array(z.uuid()).max(5),
+});
+export type RetainedBatchScreening = z.infer<typeof RetainedBatchScreeningSchema>;
 export const MAX_REHEARSAL_DRAFT_BYTES = 256 * 1024;
 const RehearsalDraftIdSchema = z.uuid().transform(value => value.toLowerCase());
 const DraftSourceSchema = z.strictObject({ candidateId: z.uuid(), candidateVersion: z.number().int().positive() });

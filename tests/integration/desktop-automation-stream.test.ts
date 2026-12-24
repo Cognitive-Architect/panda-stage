@@ -2061,7 +2061,12 @@ it('pins grid registration to actual dependency bytes and refuses same-number re
     expect(await gui({ ...selection, ranking: { ...selection.ranking, maxNewMeasurements: 2 } })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     const { createRehearsalDraftStore } = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
     const reopened = createRehearsalDraftStore(dir);
-    expect(await reopened.readScreening(initial.project.id, root, receiptId)).toEqual(recalled.ok && recalled.data.receipt);
+    const persisted = await reopened.readScreening(initial.project.id, root, receiptId);
+    if (!recalled.ok) throw Error(recalled.message);
+    expect(persisted).toMatchObject(recalled.data.receipt);
+    expect(persisted).toHaveProperty('checkpoint.rows');
+    expect(recalled.data.receipt).not.toHaveProperty('checkpoint');
+    expect(recalled.data.receipt).not.toHaveProperty('checkpointSession');
     // A separate explicitly authorized new receipt advances only the remaining
     // live measurement; the historical receipt cannot be rebound afterwards.
     expect(await gui({ ...selection, retainScreening: { ...selection.retainScreening, receiptId: randomUUID() } }))
@@ -2529,6 +2534,156 @@ it('dispatches a formal prop revision write only after Main checks both managed 
     client.stop();
     wire.stop();
     editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('restores a saved hundred-candidate screening after a new desktop session without repeating its measured prefix', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-screening-restart-'));
+  const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();
+  const created = await projects.create(root, { name: '百版初选' });
+  const fixture = buildProject();
+  const png = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  const assets = await Promise.all(fixture.assets.map(async asset => {
+    const relativePath = 'assets/' + asset.relativePath;
+    await writeFile(path.join(root, relativePath), png);
+    return { ...asset, relativePath, sha256: createHash('sha256').update(png).digest('hex') };
+  }));
+  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets }));
+  let holdRestoreProbe: ((result: DesktopAutomationResult) => Promise<DesktopAutomationResult>) | undefined;
+  let liveCalls = 0;
+  const reopen = async () => {
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const wire = await openWire(dir, request => {
+      if (request.command.name === 'rehearsal') liveCalls++;
+      const result = executeDesktopAutomation(request, () => false);
+      if (holdRestoreProbe && request.retainedScreening && !request.activateScreening) {
+        const hold = holdRestoreProbe; holdRestoreProbe = undefined;
+        return hold(result);
+      }
+      if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+        hasProject: true, dirty: false, paused: false, busy: false,
+        navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+      };
+      return result;
+    }, undefined, () => true, currentRoot => currentRoot === root ? {
+      ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
+    } : null);
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const session = { sessionId: wire.sessionId, projectId: snapshot.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    return { wire, revision: snapshot.revision, gui: (action: object) => wire.rehearsal({ name: 'rehearsal', session, action }) };
+  };
+  let active = await reopen();
+  const setId = randomUUID(), receiptId = randomUUID();
+  const ranking = { allPrepared: true, maxNewMeasurements: 12,
+    geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 0, y: 0 }, scalePx: 100, weight: 1 } };
+  try {
+    expect(await active.gui({ kind: 'start-batch', planId: setId, expectedRevision: active.revision, goal: '百版独立位移',
+      shotIds: [IDS.shot], grid: { version: 1, labelPrefix: '位移', axes: [{ kind: 'layer-root-key', label: '横向',
+        shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 500, property: 'transform.offsetX',
+        values: Array.from({ length: 100 }, (_, i) => 101 + i) }] } })).toMatchObject({ ok: true, data: { total: 100, pending: 100 } });
+    const ids: string[] = [];
+    for (let offset = 0; offset < 100; offset += 32) {
+      const page = await active.gui({ kind: 'batch-status', setId, limit: 32, offset });
+      if (!page.ok) throw Error(page.message);
+      ids.push(...(page.data.rows as { id: string }[]).map(row => row.id));
+    }
+    expect(ids).toHaveLength(100);
+    for (let offset = 0; offset < ids.length; offset += 8)
+      expect(await active.gui({ kind: 'batch-advance', setId, candidateIds: ids.slice(offset, offset + 8), expectedRevision: active.revision }))
+        .toMatchObject({ ok: true });
+    const retained = await active.gui({ kind: 'batch-shortlist', setId, ranking, retainScreening: { receiptId, expectedRevision: active.revision } });
+    expect(retained, JSON.stringify(retained)).toMatchObject({ ok: true, data: { ready: 100, ranking: { measurement: {
+      newMeasurements: 12, reusedMeasurements: 0, remainingIds: ids.slice(12),
+    } } } });
+    active.wire.stop();
+    editorProjectStore.clear();
+    active = await reopen();
+    const recall = { kind: 'batch-screening-recall', receiptId, expectedRevision: active.revision, verifyResume: true };
+    // Different bytes at the same managed path must not acquire old authorization.
+    const media = path.join(root, assets[0]!.relativePath);
+    await writeFile(media, encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(13, 24, 255, 255) }));
+    expect(await active.gui(recall)).toMatchObject({ ok: true, data: { candidateAvailability: 'not-verified' } });
+    await writeFile(media, png);
+    // Renderer restoration finished but Main's final pin is not settled.
+    // Changing actual bytes here must not publish an orphan set.
+    let probeReady!: () => void, completeProbe!: () => void;
+    const ready = new Promise<void>(resolve => { probeReady = resolve; });
+    holdRestoreProbe = result => new Promise(resolve => {
+      completeProbe = () => resolve(result);
+      probeReady();
+    });
+    const pendingRecall = active.gui(recall);
+    await ready;
+    await writeFile(media, encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(24, 13, 255, 255) }));
+    completeProbe();
+    expect(await pendingRecall).toMatchObject({ ok: true, data: { candidateAvailability: 'not-verified' } });
+    const beforeBlocked = liveCalls;
+    for (const action of [
+      { kind: 'batch-status', setId },
+      { kind: 'batch-shortlist', setId, ranking },
+      { kind: 'derive', setId, candidateId: ids[0], variant: { label: '不得派生', operations: [
+        { name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset, edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 5 } } },
+      ] } },
+      { kind: 'combine', setId, label: '不得合版', picks: [{ candidateId: ids[0], scope: { layerIds: [IDS.layerAsset] } }] },
+      { kind: 'preview', setId, candidateId: ids[0], shotId: IDS.shot },
+      { kind: 'batch-advance', setId, candidateIds: [ids[0]], expectedRevision: active.revision },
+    ]) {
+      expect(await active.gui(action)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    }
+    expect(liveCalls).toBe(beforeBlocked);
+    await writeFile(media, png);
+    const resumed = await active.gui(recall);
+    expect(resumed, JSON.stringify(resumed)).toMatchObject({ ok: true, data: {
+      resumeStatus: 'verified-restored-continuation-candidate', newMeasurements: 0, remainingIds: ids.slice(12), dispatchAuthorized: false,
+    } });
+    if (!resumed.ok) throw Error(resumed.message);
+    expect(resumed.data.receipt).not.toHaveProperty('checkpoint');
+    expect(resumed.data.receipt).not.toHaveProperty('checkpointSession');
+    expect(await active.gui({ kind: 'batch-shortlist', setId, ranking: { ...ranking, maxNewMeasurements: 0,
+      geometry: { ...ranking.geometry, weight: 2 } } })).toMatchObject({ ok: true, data: { ranking: { measurement: {
+      newMeasurements: 0, reusedMeasurements: 12, remainingIds: ids.slice(12),
+    } } } });
+    expect(await active.gui({ kind: 'batch-shortlist', setId, ranking: { ...ranking, maxMeasurementMs: 0 } }))
+      .toMatchObject({ ok: true, data: { ranking: { measurement: {
+        newMeasurements: 0, reusedMeasurements: 12, stopReason: 'measurement-time', remainingIds: ids.slice(12),
+      } } } });
+    expect(await active.gui({ kind: 'batch-shortlist', setId, ranking: { ...ranking, stopAtError: 100_000 } }))
+      .toMatchObject({ ok: true, data: { ranking: { measurement: {
+        newMeasurements: 0, reusedMeasurements: 12, stopReason: 'sufficient-benefit', remainingIds: ids.slice(12),
+      } } } });
+    const nextReceipt = randomUUID();
+    expect(await active.gui({ kind: 'batch-shortlist', setId, ranking,
+      retainScreening: { receiptId: nextReceipt, expectedRevision: active.revision } })).toMatchObject({ ok: true, data: {
+      ranking: { measurement: { newMeasurements: 12, reusedMeasurements: 12, remainingIds: ids.slice(24) } },
+    } });
+    expect(editorProjectStore.getSnapshot()?.revision).toBe(active.revision);
+    const newer = await active.gui({ kind: 'batch-screening-recall', receiptId: nextReceipt, expectedRevision: active.revision });
+    if (!newer.ok) throw Error(newer.message);
+    expect(await active.gui({ kind: 'batch-screening-discard', receiptId: nextReceipt, expectedRevision: active.revision,
+      requestDigest: (newer.data.receipt as { requestDigest: string }).requestDigest })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    // A newer settled checkpoint owns the cursor; an old receipt cannot roll it back.
+    active.wire.stop();
+    editorProjectStore.clear();
+    active = await reopen();
+    expect(await active.gui({ ...recall, expectedRevision: active.revision })).toMatchObject({ ok: true, data: {
+      candidateAvailability: 'not-verified',
+    } });
+    expect(await active.gui({ ...recall, receiptId: nextReceipt, expectedRevision: active.revision })).toMatchObject({ ok: true, data: {
+      resumeStatus: 'verified-restored-continuation-candidate', remainingIds: ids.slice(24), newMeasurements: 0,
+    } });
+    const { createRehearsalDraftStore } = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+    const persisted = createRehearsalDraftStore(dir);
+    const newerRecord = await persisted.readScreening(created.project.id, root, nextReceipt);
+    expect(await persisted.claimScreening(created.project.id, root, {
+      receiptId: randomUUID(), projectId: created.project.id, setId, sourceRevision: active.revision,
+      baseline: newerRecord.baseline, requestDigest: 'a'.repeat(64), status: 'outcome-unknown',
+    })).toBe(true);
+    expect(await active.gui({ ...recall, receiptId: nextReceipt, expectedRevision: active.revision })).toMatchObject({ ok: true, data: {
+      candidateAvailability: 'not-verified',
+    } });
+  } finally {
+    active.wire.stop(); editorProjectStore.clear();
     await rm(dir, { recursive: true, force: true });
   }
 });
