@@ -147,3 +147,39 @@ it('keeps a surviving sound draft usable after one sound is detached and another
     vi.unstubAllGlobals();
   }
 });
+
+it('retains a draft across gain edits but invalidates it when the clip timing changes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const base = buildProject(), markerId = randomUUID(), clipId = randomUUID(), assetId = randomUUID();
+  const project = ProjectSchema.parse({ ...base,
+    assets: [...base.assets, { id: assetId, name: '砰', kind: 'audio', durationMs: 500, relativePath: 'hit.wav', mimeType: 'audio/wav' }],
+    shots: [{ ...base.shots[0]!, timelineMarkers: [{ id: markerId, name: '着地', timeMs: 500 }],
+      effectCues: [{ id: randomUUID(), name: '撞击', driver: { kind: 'marker', id: markerId }, lastDriverMs: 500,
+        layerIds: [], eventIds: [], audioClipIds: [clipId] }],
+      audioClips: [{ id: clipId, assetId, name: '砰', role: 'sfx', startMs: 380, endMs: 780, offsetMs: 0, volume: 1 }],
+    }] });
+  const field = () => container.querySelector<HTMLInputElement>('details input[type=number]')!;
+  const shot = project.shots[0]!;
+  const render = async () => act(async () => root.render(createElement(EffectCueControls, { shot, onPreview: vi.fn() })));
+  try {
+    editorProjectStore.open('impact-draft.pandastage', structuredClone(project));
+    await render();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field(), '120');
+      field().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(field().value).toBe('120');
+    shot.audioClips[0]!.volume = 0.5;
+    await render();
+    expect(field().value).toBe('120');
+    shot.audioClips[0]!.offsetMs = 20;
+    await render();
+    expect(field().value).toBe('20');
+  } finally {
+    await act(async () => root.unmount());
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
+  }
+});
