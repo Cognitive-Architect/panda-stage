@@ -246,3 +246,41 @@ export function withdrawMuseCausalShorten(project: Project, sourceId: string, op
   return ProjectSchema.parse({ ...next, genesisScriptSources: next.genesisScriptSources!.map(row => row.id === sourceId
     ? { ...row, causalCuts: row.causalCuts?.filter(item => item !== receipt && item.request.operationId !== operationId) } : row) });
 }
+
+/** The structural plan does not prove managed bytes. Collect every picture
+ * locator in the original cut review, as well as any later confirmed picture
+ * belonging to this sequence (including other authors on withdrawal). Look
+ * at both the live and proposed structures, never a caller's old preview. */
+export function museCausalCutPicturePins(before: Project, after: Project, request: MuseCausalShorten) {
+  const pictures = new Map<string, string>();
+  for (const project of [before, after]) {
+    const sequence = editorialSequence(project, request.review.sequenceId);
+    if (!sequence?.occurrences.length) throw Error('作品序列已变化，无法核对原著图片。');
+    const occurrences = new Set(sequence.occurrences.map(row => row.id));
+    const affected = request.review.affectedOccurrenceIds.filter(id => occurrences.has(id));
+    const affectedOccurrenceIds = affected.length ? affected : [sequence.occurrences[0]!.id];
+    for (const source of project.genesisScriptSources ?? []) {
+      const owner = source.id === request.sourceId;
+      const savedPictures = source.causalBindings?.some(row => row.request.sequenceId === sequence.id && row.channel === 'picture');
+      if (!owner && !savedPictures) continue;
+      if (!source.adaptation) throw Error('原著图片来源已变化。');
+      const report = previewMuseCausalReview(project, source, {
+        ...request.review, sourceVersion: owner ? request.review.sourceVersion : source.adaptation.version,
+        affectedOccurrenceIds,
+        bindings: owner ? request.review.bindings.filter(row => occurrences.has(row.occurrenceId)) : [],
+      });
+      if (owner && report.unresolved.some(row => row.channel === 'picture'))
+        throw Error('原著图片线索尚未核实。');
+      for (const row of report.rows) {
+        if (row.channel !== 'picture') continue;
+        if (row.status !== 'located' || !('pictureAsset' in row) || !row.pictureAsset)
+          throw Error('应保留的原著图片线索已失联。');
+        const { assetId, sha256 } = row.pictureAsset;
+        const old = pictures.get(assetId);
+        if (old && old !== sha256) throw Error('原著图片登记版本不一致。');
+        pictures.set(assetId, sha256);
+      }
+    }
+  }
+  return pictures;
+}

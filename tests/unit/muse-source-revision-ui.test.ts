@@ -470,37 +470,40 @@ it('previews exact source revision, lists original-shot prop review only, and se
   expect(() => planMuseCausalShorten(differentTail, deleteRequest)).toThrow(/相同/);
   editorProjectStore.open('causal-cut.pandastage', simple);
   const sessionId = crypto.randomUUID();
-  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+  const run = (action: unknown, name = 'script.causal-cut') => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
     sessionId, requestId: crypto.randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
-    command: { name: 'script.causal-cut', expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    command: { name, expectedRevision: editorProjectStore.getSnapshot()!.revision,
       session: { sessionId, projectId: simple.id, instanceId: editorProjectStore.getProjectInstanceId()! }, action },
   }), () => false);
   const initialSnapshot = editorProjectStore.getSnapshot()!;
   expect(run({ kind: 'plan', request })).toMatchObject({ ok: true, data: { status: 'preview-only', receipt: preview.receipt } });
   expect(editorProjectStore.getSnapshot()).toBe(initialSnapshot);
-  expect(run({ kind: 'apply', request, expectedDigest: preview.receipt.beforeDigest })).toMatchObject({ ok: true });
+  expect(run({ kind: 'apply', request, expectedDigest: preview.receipt.beforeDigest })).toMatchObject({ ok: false, code:'INVALID_REQUEST' });
+  expect(editorProjectStore.getSnapshot()).toBe(initialSnapshot);
+  expect(run({ kind: 'apply', request, expectedDigest: preview.receipt.beforeDigest },'script.causal-cut.verified')).toMatchObject({ ok: true });
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
-  expect(run({ kind: 'apply', request, expectedDigest: preview.receipt.beforeDigest })).toMatchObject({ ok: true });
+  expect(run({ kind: 'apply', request, expectedDigest: preview.receipt.beforeDigest },'script.causal-cut.verified')).toMatchObject({ ok: true });
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
-  expect(run({ kind: 'withdraw', sourceId, operationId: request.operationId, confirm: true })).toMatchObject({ ok: true });
+  expect(run({ kind: 'withdraw', sourceId, operationId: request.operationId, confirm: true })).toMatchObject({ ok: false, code:'INVALID_REQUEST' });
+  expect(run({ kind: 'withdraw', sourceId, operationId: request.operationId, confirm: true },'script.causal-cut.verified')).toMatchObject({ ok: true });
   expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(simple.editorialSequences);
   editorProjectStore.open('causal-derived.pandastage', derived);
   const beforeDerived = editorProjectStore.getSnapshot()!;
   expect(run({ kind: 'plan', request: deleteRequest })).toMatchObject({ ok: false, message: expect.stringContaining('派生作品') });
-  expect(run({ kind: 'apply', request: deleteRequest, expectedDigest: deletePlan.receipt.beforeDigest })).toMatchObject({ ok: false });
+  expect(run({ kind: 'apply', request: deleteRequest, expectedDigest: deletePlan.receipt.beforeDigest },'script.causal-cut.verified')).toMatchObject({ ok: false });
   expect(editorProjectStore.getSnapshot()).toBe(beforeDerived);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   editorProjectStore.open('causal-delete.pandastage', duplicateTail);
   const beforeDelete = editorProjectStore.getSnapshot()!;
   expect(run({ kind: 'plan', request: deleteRequest })).toMatchObject({ ok: true, data: { status: 'preview-only', receipt: deletePlan.receipt } });
   expect(editorProjectStore.getSnapshot()).toBe(beforeDelete);
-  expect(run({ kind: 'apply', request: deleteRequest, expectedDigest: '0'.repeat(64) })).toMatchObject({ ok: false });
+  expect(run({ kind: 'apply', request: deleteRequest, expectedDigest: '0'.repeat(64) },'script.causal-cut.verified')).toMatchObject({ ok: false });
   expect(editorProjectStore.getSnapshot()).toBe(beforeDelete);
-  expect(run({ kind: 'apply', request: deleteRequest, expectedDigest: deletePlan.receipt.beforeDigest })).toMatchObject({ ok: true });
+  expect(run({ kind: 'apply', request: deleteRequest, expectedDigest: deletePlan.receipt.beforeDigest },'script.causal-cut.verified')).toMatchObject({ ok: true });
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
-  expect(run({ kind: 'apply', request: deleteRequest, expectedDigest: deletePlan.receipt.beforeDigest })).toMatchObject({ ok: true });
+  expect(run({ kind: 'apply', request: deleteRequest, expectedDigest: deletePlan.receipt.beforeDigest },'script.causal-cut.verified')).toMatchObject({ ok: true });
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
-  expect(run({ kind: 'withdraw', sourceId, operationId: deleteRequest.operationId, confirm: true })).toMatchObject({ ok: true });
+  expect(run({ kind: 'withdraw', sourceId, operationId: deleteRequest.operationId, confirm: true },'script.causal-cut.verified')).toMatchObject({ ok: true });
   expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(duplicateTail.editorialSequences);
 
 
@@ -574,8 +577,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
       sessionId: guiSessionId, requestId: crypto.randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
       command: command.name === 'script.prop-revision' && command.action.kind !== 'plan' ? { ...command, name: 'script.prop-revision.verified' } :
         command.name === 'script.causal-binding' && command.action.kind === 'confirm' ? { ...command, name: 'script.causal-binding.verified' } :
-          command.name === 'script.causal-cut' && command.action.kind === 'apply' && command.action.request.migration
-            ? { ...command, name: 'script.causal-cut.verified' } : command,
+        command.name === 'script.causal-cut' && command.action.kind !== 'plan' ? { ...command, name: 'script.causal-cut.verified' } : command,
     }), () => false);
     if (result.ok && command.name === 'query' && command.target.kind === 'script-source') {
       const target = command.target;
@@ -583,6 +585,8 @@ it('previews exact source revision, lists original-shot prop review only, and se
       return { ...result, data: { ...result.data, causalReview: museAdaptationScene.previewMuseCausalReview(current.project, source,
         target.causalReview, false, new Map(current.project.assets.flatMap(asset => asset.sha256 ? [[asset.id, asset.sha256] as const] : []))) } };
     }
+    if (result.ok && command.name === 'script.causal-cut' && command.action.kind !== 'plan')
+      return {...result,data:{...result.data,mediaFilesChecked:true,pictureAssetsChecked:1}};
     return result;
   });
   vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: guiBridge } });
@@ -844,9 +848,11 @@ it('previews exact source revision, lists original-shot prop review only, and se
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     await renderProject(ProjectSchema.parse(JSON.parse(JSON.stringify(accepted))), 'gui-cut-accepted.pandastage');
     const reverseButton = [...host.querySelectorAll('button')].find(row => row.textContent?.startsWith('撤回缩短 ·'))!;
-    act(() => reverseButton.click());
+    await act(async () => reverseButton.click());
     expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(simple.editorialSequences);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(guiBridge).toHaveBeenCalledWith(expect.objectContaining({name:'script.causal-cut',action:expect.objectContaining({kind:'apply'})}));
+    expect(guiBridge).toHaveBeenCalledWith(expect.objectContaining({name:'script.causal-cut',action:expect.objectContaining({kind:'withdraw'})}));
 
     // A real migration can settle after an uncertain response and a workbench
     // unmount. Preserve the exact admitted ID, not a new random request.

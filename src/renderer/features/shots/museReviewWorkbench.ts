@@ -230,9 +230,11 @@ export async function invokeCausalCut(snapshot:EditorProjectSnapshot,action:Desk
   return invoke(snapshot,session=>DesktopMuseCausalCutCommandSchema.parse({
     name:'script.causal-cut',session,expectedRevision:snapshot.revision,action,
   }),isCurrent,action.kind==='plan'?undefined:data=>{
+    if(typeof data.pictureAssetsChecked!=='number'||!Number.isSafeInteger(data.pictureAssetsChecked)||
+        data.pictureAssetsChecked<0||data.mediaFilesChecked!==(data.pictureAssetsChecked>0)) throw new UncertainMuseWrite();
     if(action.kind==='apply'){
       const parsed=MuseCausalCutReceiptSchema.safeParse(data.receipt);
-      if(data.status!=='applied'||data.mediaFilesChecked!==true||!parsed.success||
+      if(data.status!=='applied'||!parsed.success||
           parsed.data.projectId!==snapshot.project.id||parsed.data.beforeDigest!==action.expectedDigest||
           stableReceiptJson(parsed.data.request)!==stableReceiptJson(action.request)) throw new UncertainMuseWrite();
     } else if(action.kind==='withdraw'&&data.status!=='withdrawn') throw new UncertainMuseWrite();

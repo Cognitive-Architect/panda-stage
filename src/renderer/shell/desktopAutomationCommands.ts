@@ -1352,24 +1352,20 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'script.causal-cut.verified') {
       const {action}=command;
-      if (!action.request.migration) return fail('INVALID_REQUEST','未指定需核验的迁移。');
+      if (action.kind==='withdraw') {
+        editorProjectStore.editProject(()=>withdrawMuseCausalShorten(current.project,action.sourceId,action.operationId),'撤回原著因果剪法');
+        return outcome(current.revision,{status:'withdrawn'});
+      }
       const result=applyMuseCausalShorten(current.project,action.request,action.expectedDigest);
-      if (result.project!==current.project) editorProjectStore.editProject(()=>result.project,'采纳原著删场因果迁移');
-      return outcome(current.revision,{status:'applied',mediaFilesChecked:true,receipt:result.receipt});
+      if (result.project!==current.project) editorProjectStore.editProject(()=>result.project,action.request.migration?'采纳原著删场因果迁移':
+        action.request.removeOccurrence?'删除原著重复末场':'采纳原著因果缩短');
+      return outcome(current.revision,{status:'applied',receipt:result.receipt});
     }
     if (command.name === 'script.causal-cut') {
       if (command.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
       const { action } = command;
-      if (action.kind === 'withdraw') {
-        editorProjectStore.editProject(() => withdrawMuseCausalShorten(current.project, action.sourceId, action.operationId), '撤回原著因果剪法');
-        return outcome(current.revision, { status: 'withdrawn' });
-      }
-      if (action.kind==='apply'&&action.request.migration) return fail('INVALID_REQUEST','迁移须由 Main 核验实际素材。');
-      const result = action.kind === 'plan' ? planMuseCausalShorten(current.project, action.request) :
-        applyMuseCausalShorten(current.project, action.request, action.expectedDigest);
-      if (action.kind === 'apply' && result.project !== current.project)
-        editorProjectStore.editProject(() => result.project, action.request.removeOccurrence ? '删除原著重复末场' : '采纳原著因果缩短');
-      return outcome(current.revision, { status: action.kind === 'plan' ? 'preview-only' : 'applied', receipt: result.receipt });
+      if (action.kind !== 'plan') return fail('INVALID_REQUEST','采纳或撤回须由 Main 核验实际素材。');
+      return outcome(current.revision,{status:'preview-only',receipt:planMuseCausalShorten(current.project,action.request).receipt});
     }
     if (command.name === 'script.rule-upgrade.apply') {
       const result = applyMuseRuleUpgrade(current.project, command.sourceId, command.ruleUpgrade);

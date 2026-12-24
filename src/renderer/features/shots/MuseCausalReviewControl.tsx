@@ -1,4 +1,4 @@
-import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../../domain/scene/museCausalCut';
+import { planMuseCausalShorten } from '../../../domain/scene/museCausalCut';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { MuseCausalReviewSchema, MusePropRevisionReviewSchema, type MuseCausalReview, type MusePropRevisionReview, type MusePropRevisionRequest, type MuseCausalBindingReceipt } from '../../../domain/models/museAdaptation';
 import { isNarratorDialogue } from '../../../domain/models/dialogue';
@@ -279,16 +279,12 @@ function Review({ snapshot, source, disabled }: {
         const sequence = project.editorialSequences?.find(item => item.id === receipt.request.review.sequenceId);
         const occurrence = receipt.removedOccurrence ?? sequence?.occurrences.find(row => row.id === receipt.request.review.affectedOccurrenceIds[0]);
         const shot = project.shots.find(row => row.id === occurrence?.shotId);
-        return <Button key={receipt.request.operationId} variant="secondary" disabled={unknown} onClick={() => {
-          try {
-            actual();
-            if(getPendingMuseWrite(snapshot, source.id)) throw new UncertainMuseWrite();
-            if(receipt.bindingMigration){void run(async()=>{await invokeCausalCut(snapshot,{kind:'withdraw',sourceId:source.id,
-            operationId:receipt.request.operationId,confirm:true},isCurrent);invalidate();});return;}
-          editorProjectStore.editProject(() => withdrawMuseCausalShorten(project, source.id, receipt.request.operationId), '撤回原著因果缩短');
-            invalidate();
-          } catch (failure) { fail(failure, '无法撤回。'); }
-        }}>撤回{receipt.request.removeOccurrence ? '删场' : '缩短'} · {sequence?.name ?? '原序列'} · {shot?.name ?? '原镜头'} · 记录 {index + 1}（原源尾 {receipt.priorOutMs}ms）</Button>;
+        return <Button key={receipt.request.operationId} variant="secondary" disabled={unknown} onClick={() => void run(async () => {
+          if (getPendingMuseWrite(snapshot, source.id)) throw new UncertainMuseWrite();
+          actual();
+          await invokeCausalCut(snapshot,{kind:'withdraw',sourceId:source.id,operationId:receipt.request.operationId,confirm:true},isCurrent);
+          invalidate();
+        })}>撤回{receipt.request.removeOccurrence ? '删场' : '缩短'} · {sequence?.name ?? '原序列'} · {shot?.name ?? '原镜头'} · 记录 {index + 1}（原源尾 {receipt.priorOutMs}ms）</Button>;
       })}
       {!!source.causalBindings?.length && <fieldset><legend>已确认的原著因果绑定</legend>
         {source.causalBindings.map((receipt, index) => {
@@ -425,8 +421,7 @@ function Review({ snapshot, source, disabled }: {
               actual();
               if (report.unresolved.length) throw Error('原著依据已变化，请重新比较。');
               if(getPendingMuseWrite(snapshot, source.id)) throw new UncertainMuseWrite();
-              if(cut.request.migration) await invokeCausalCut(snapshot,{kind:'apply',request:cut.request,expectedDigest:cut.beforeDigest},isCurrent);
-              else editorProjectStore.editProject(() => applyMuseCausalShorten(project, cut.request, cut.beforeDigest).project, '采纳原著因果缩短');
+              await invokeCausalCut(snapshot,{kind:'apply',request:cut.request,expectedDigest:cut.beforeDigest},isCurrent);
               invalidate();
             })}>采纳{cut.request.migration?'迁移并删除末场':cut.request.removeOccurrence ? '删除重复末场' : '安全缩短'}</Button>
             <Button variant="secondary" onClick={() => setCut(undefined)}>取消本次剪辑预览</Button>

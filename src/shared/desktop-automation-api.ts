@@ -2142,7 +2142,10 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   deadlineMs: z.number().int().positive(),
   command: z.discriminatedUnion('name', [...DesktopAutomationCommandSchema.options,
     z.strictObject({name:z.literal('script.causal-cut.verified'),...Scene,expectedRevision:TimeMsSchema,
-      action:z.strictObject({kind:z.literal('apply'),request:MuseCausalShortenSchema,expectedDigest:z.hash('sha256')})}),
+      action:z.discriminatedUnion('kind',[
+        z.strictObject({kind:z.literal('apply'),request:MuseCausalShortenSchema,expectedDigest:z.hash('sha256')}),
+        z.strictObject({kind:z.literal('withdraw'),sourceId:z.uuid(),operationId:z.uuid(),confirm:z.literal(true)}),
+      ])}),
     z.strictObject({ name: z.literal('script.causal-binding.verified'), ...Scene, expectedRevision: TimeMsSchema,
       action: z.strictObject({ kind: z.literal('confirm'), request: MuseCausalBindingRequestSchema, expectedProof: z.hash('sha256'), confirm: z.literal(true) }) }),
     z.strictObject({ name: z.literal('script.prop-revision.verified'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [

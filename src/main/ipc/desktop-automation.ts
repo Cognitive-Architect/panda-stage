@@ -1,4 +1,4 @@
-import { applyMuseCausalShorten } from '../../domain/scene/museCausalCut';
+import { applyMuseCausalShorten, museCausalCutPicturePins, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { planMuseCausalBinding } from '../../domain/scene/museCausalBinding';
 import { frameTimeMs } from '../../domain/timeline/frame-grid';
 import type { LocalDialogueRecognition } from '../services/LocalDialogueRecognition';
@@ -2666,7 +2666,7 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
-      if (command.name==='script.causal-cut'&&command.action.kind==='apply'&&command.action.request.migration) {
+      if (command.name==='script.causal-cut'&&command.action.kind!=='plan') {
         if (!readyWindow) {reply(failure('UNAVAILABLE','正式工程窗口不可用。'));return;}
         const action=command.action;
         readObservationScope(readyWindow,command.session,command.expectedRevision,scope=>{
@@ -2679,19 +2679,25 @@ export async function startDesktopAutomation(options: {
           void(async()=>{
             const project=live();
             if(!project){reply(failure('STALE_SESSION','工程已切换。'));return;}
-            const {receipt}=applyMuseCausalShorten(project,action.request,action.expectedDigest);
-            const asset=receipt.bindingMigration?.after.pictureAsset;
-            if(!asset){reply(failure('INVALID_REQUEST','迁移素材未核实。'));return;}
-            const pin=await pinProjectMedia(scope.root,project,new Set([asset.assetId]));
-            if(!gridMediaReady(pin)||pin.rows[0]?.sha256!==asset.sha256){reply(failure('REVISION_CONFLICT','原著实际图片已变化或不可读。'));return;}
+            const request=action.kind==='apply'?action.request:project.genesisScriptSources?.find(row=>row.id===action.sourceId)
+              ?.causalCuts?.find(row=>row.request.operationId===action.operationId)?.request;
+            if(!request){reply(failure('INVALID_REQUEST','未找到原剪法记录。'));return;}
+            const candidate=action.kind==='apply'?applyMuseCausalShorten(project,action.request,action.expectedDigest).project:
+              withdrawMuseCausalShorten(project,action.sourceId,action.operationId);
+            const pictures=museCausalCutPicturePins(project,candidate,request);
+            const pin=await pinProjectMedia(scope.root,project,new Set(pictures.keys()));
+            if(!gridMediaReady(pin)||pin.rows.length!==pictures.size||pin.rows.some(row=>pictures.get(row.assetId)!==row.sha256)){
+              reply(failure('REVISION_CONFLICT','应保留或恢复的原著实际图片已变化或不可读。'));return;
+            }
             readObservationScope(readyWindow,command.session,command.expectedRevision,current=>{
               if(!current.ok){reply(current);return;}
               if(current.root!==scope.root||!isDeepStrictEqual(live(),project)||socket.destroyed){
                 if(!socket.destroyed)reply(failure('STALE_SESSION','工程已切换。'));return;
               }
-              dispatch(readyWindow,{...command,name:'script.causal-cut.verified',action});
+              dispatch(readyWindow,{...command,name:'script.causal-cut.verified',action},undefined,result=>result.ok
+                ? {...result,data:{...result.data,mediaFilesChecked:pictures.size>0,pictureAssetsChecked:pictures.size}}:result);
             });
-          })().catch(error=>{if(!socket.destroyed)reply(failure('COMMAND_FAILED',error instanceof Error?error.message:'迁移核验失败。'));});
+          })().catch(error=>{if(!socket.destroyed)reply(failure('COMMAND_FAILED',error instanceof Error?error.message:'原著剪法核验失败。'));});
         });
         return;
       }
