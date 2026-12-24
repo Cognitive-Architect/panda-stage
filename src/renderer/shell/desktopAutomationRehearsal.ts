@@ -140,6 +140,7 @@ type Editor = {
   readLive?: () => (Editor['current'] & { instanceId: number }) | undefined;
   verifiedDraft?: RehearsalDraft;
   retainedSequence?: RetainedRehearsalSequence;
+  unavailableSequenceImages?: readonly string[];
   retainFailedSequence?: (setId: string, revision: number) => Promise<boolean>;
   stagedMixed?: NonNullable<RetainedRehearsalSequence['mixedCheckpoint']>;
   stagedMixedReceipt?: string;
@@ -1666,6 +1667,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const set: Set = { id: planId, goal, base, revision, shotIds, scopeOptions: {}, sequence, candidates: new Map() };
       if (totalUse() + use(set) > CHANGE_BUDGET)
         return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。' };
+      const unavailableImages = new globalThis.Set(editor.unavailableSequenceImages);
       const savedSteps = new Map(mixed?.steps.map((entry, index) => [entry.stepIndex ?? index, entry]));
       const recalculated = new globalThis.Set<string>();
       let firstGraphFailure: SequencePlan['failure'];
@@ -1691,6 +1693,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             const oldStep = savedSteps.get(index);
             try {
               let updated: Project | undefined;
+              if (node && unavailableImages.size && mixedStepScope(draft, operation)?.assets.some(asset => unavailableImages.has(asset.id)))
+                throw new Error('该步骤依赖的正式图片未通过内容核验；请补齐素材。');
               if (oldStep) {
                 const current = mixedStepScope(draft, operation);
                 if (!current) throw new Error('该原生关键帧依赖已失效，请重新定位目标。');
@@ -2048,6 +2052,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'UNAVAILABLE', message: '这一组没有可留存的失败计划。' };
       return result({ status: 'sequence-retention-ready', sequence: set.sequence.retained, revision: editor.current.revision });
     }
+    // Main probes batch-status before observing or confirming. A native
+    // sequence is not a batch, including after successful graph continuation.
+    if (action.kind === 'batch-status' && !set.batch)
+      return { ok: false, code: 'INVALID_REQUEST', message: '此排练没有分批计划。' };
     if (set.sequence && set.sequence.status !== 'ready' && (action.kind !== 'release' || action.candidateId))
       return { ok: false, code: 'UNAVAILABLE', message: '整段排练尚无完整候选，不能回看或采纳局部结果。' };
     if (set.sequence?.mixed && !['compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind))

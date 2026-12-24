@@ -612,7 +612,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           return retained.ok && retained.data.status === 'sequence-retained' && retained.data.setId === setId &&
             retained.data.revision === expectedRevision;
         } : undefined,
-      verifiedDraft: request.rehearsalDraft, retainedSequence: request.retainedSequence, prepareConfirmation: request.prepareRehearsalConfirmation,
+      verifiedDraft: request.rehearsalDraft, retainedSequence: request.retainedSequence, unavailableSequenceImages: request.unavailableSequenceImages, prepareConfirmation: request.prepareRehearsalConfirmation,
       confirmationId: request.rehearsalConfirmationId, voiceLevelVerified, mainRepairBudget: request.mainRepairBudget,
       edit: (project, operation) => {
         const scope = { session: command.session, expectedRevision: current.revision };

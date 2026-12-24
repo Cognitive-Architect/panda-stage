@@ -3518,11 +3518,13 @@ export async function startDesktopAutomation(options: {
             if (!prior) return reply(failure('NOT_FOUND', '当前工程及原目录下没有对应的失败计划。'));
             if (prior.receiptId !== action.expectedReceiptId || action.planId === action.setId)
               return reply(failure('REVISION_CONFLICT', '原回执已变或未指定新的续排编号。'));
+            let unavailableSequenceImages: string[] | undefined;
             if (action.kind === 'sequence-continue') {
               if (prior.mixedRetryRequiresNewPlan || prior.mixedConflict) return reply(failure('REVISION_CONFLICT', '原续排存在同键手修冲突；请明确准备新计划，不直接继续旧步骤。'));
               if (!prior.checkpoint && !prior.mixedCheckpoint) return reply(failure('UNAVAILABLE', '旧计划可查看，但没有可信的成功前缀。'));
               try {
-                if (prior.mixedCheckpoint) await rehearsalDrafts.assertCurrentSequenceImages(projectId, scope.root,
+                if (prior.plan.steps && prior.mixedCheckpoint) unavailableSequenceImages = await rehearsalDrafts.unavailableGraphImages(projectId, scope.root, prior, action.replacement);
+                else if (prior.mixedCheckpoint) await rehearsalDrafts.assertCurrentSequenceImages(projectId, scope.root,
                   [...new Set(prior.mixedCheckpoint.steps.flatMap(step => step.assets.map(asset => asset.id)))]);
                 else await rehearsalDrafts.assertLiveArtwork(projectId, scope.root, prior.checkpoint!.assets);
               }
@@ -3537,7 +3539,7 @@ export async function startDesktopAutomation(options: {
               if (!live.ok) { reply(live); return; }
               if (live.root !== scope.root) { reply(failure('STALE_SESSION', '工程目录已变化。')); return; }
               dispatch(readyWindow, command, undefined, undefined, undefined, undefined, undefined, undefined,
-                undefined, undefined, undefined, undefined, undefined, prior);
+                undefined, undefined, undefined, undefined, undefined, prior, unavailableSequenceImages);
             });
           })().catch(() => reply(failure('COMMAND_FAILED', '无法核对原计划回执；未执行任何排练步骤。')));
         });
@@ -3983,7 +3985,7 @@ export async function startDesktopAutomation(options: {
         flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
         rehearsalDraft?: RehearsalDraft, rehearsalConfirmation?: true | string,
         bindLateDirector?: (requestId: string, senderId: number) => void,
-        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget, releaseRepairScope?: () => void, retainedSequence?: RetainedRehearsalSequence): void {
+        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget, releaseRepairScope?: () => void, retainedSequence?: RetainedRehearsalSequence, unavailableSequenceImages?: string[]): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const prepareRehearsalConfirmation = rehearsalConfirmation === true;
@@ -4049,6 +4051,7 @@ export async function startDesktopAutomation(options: {
             ...(cameraBorrowReference ? { cameraBorrowReference } : {}),
             ...(mainRepairBudget ? { mainRepairBudget } : {}),
             ...(retainedSequence ? { retainedSequence } : {}),
+            ...(unavailableSequenceImages ? { unavailableSequenceImages } : {}),
           });
         } catch {
           complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));

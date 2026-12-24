@@ -2087,6 +2087,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   directorReceipt: DirectorReceiptSchema.optional(),
   rehearsalDraft: RehearsalDraftSchema.optional(),
   retainedSequence: RetainedRehearsalSequenceSchema.optional(),
+  unavailableSequenceImages: z.array(z.uuid()).max(6144).optional(),
   prepareRehearsalConfirmation: z.literal(true).optional(),
   rehearsalConfirmationId: z.uuid().optional(),
   mainRepairBudget: MainRepairBudgetSchema.optional(),

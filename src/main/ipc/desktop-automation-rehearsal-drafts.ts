@@ -11,6 +11,7 @@ import { ProjectService } from '../services/ProjectService';
 import { CANVAS_IMAGE_MAX_BYTES } from '../../shared/asset-canvas-image-api';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
+import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import type { Asset, VideoAsset } from '../../domain/models/asset';
 import { RetainedBatchScreeningSchema, type RetainedBatchScreening, MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 
@@ -370,6 +371,43 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
       const wanted = new Set(ids);
       const current = project.assets.filter(asset => wanted.has(asset.id) && asset.kind === 'image');
       await store.assertLiveArtwork(projectId, root, current.map(asset => ({ id: asset.id, sha256: asset.sha256!, relativePath: asset.relativePath })));
+    },
+    /** Only the explicit native graph has independent failure semantics. Verify
+     * registered current media for its target layers once, with the existing
+     * aggregate budget. Do not treat unrelated graph branches as broken. */
+    async unavailableGraphImages(projectId: string, root: string, sequence: RetainedRehearsalSequence,
+      replacement?: RetainedRehearsalSequence['plan']['variant']['operations'][number]) {
+      const { project } = await projects.openReadOnly(root);
+      if (project.id !== projectId) throw new Error('Sequence Project changed.');
+      const wanted = new Set(sequence.mixedCheckpoint?.steps.flatMap(step => step.assets.map(asset => asset.id)));
+      const operations = [...sequence.plan.variant.operations];
+      if (replacement) operations[sequence.failure.step - 1] = replacement;
+      const targets = new Set<string>();
+      for (const operation of operations) {
+        if (!('shotId' in operation) || !('layerId' in operation)) continue;
+        const key = operation.shotId + ':' + operation.layerId;
+        if (targets.has(key)) continue;
+        targets.add(key);
+        const shot = project.shots.find(row => row.id === operation.shotId);
+        if (!shot?.layers.some(layer => layer.id === operation.layerId)) continue;
+        const media = collectExportPreparationMedia({ ...project, shots: [shot] }, operation.layerId, undefined, []);
+        // The native graph's existing proof cannot admit a larger scope.
+        if (media.length <= 16) for (const { asset } of media) wanted.add(asset.id);
+      }
+      const unavailable: string[] = [];
+      let remaining = mediaBudget;
+      for (const asset of project.assets.filter(row => wanted.has(row.id))) {
+        try {
+          if (asset.kind !== 'image' || !asset.sha256) throw new Error('Unverified image.');
+          const size = await reader.getByteLength(root, asset);
+          if (size > remaining) throw new Error('Image budget exceeded.');
+          remaining -= size;
+          const { bytes } = await reader.read(root, project, asset);
+          remaining -= Math.max(0, bytes.byteLength - size);
+          if (remaining < 0) throw new Error('Image budget exceeded.');
+        } catch { unavailable.push(asset.id); }
+      }
+      return unavailable;
     },
     async unavailableLiveAudio(projectId: string, root: string, requested: readonly { id: string; sha256: string }[]) {
       if (!requested.length) return [];

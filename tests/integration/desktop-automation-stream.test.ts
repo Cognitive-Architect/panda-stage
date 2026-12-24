@@ -1354,7 +1354,10 @@ it('resumes a watched projection from its verified base after starting a fresh C
 });
 
 
-it('reuses mixed native key steps after saved takeover, recomputes affected scope and adopts once', async () => {
+it.each([
+  { label: 'reuses mixed native key steps after saved takeover, recomputes affected scope and adopts once', damagedImage: false },
+  { label: 'isolates a corrupt retained graph image and resumes independent steps after repair', damagedImage: true },
+])('$label', async ({ damagedImage }) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-mixed-sequence-'));
   const root = path.join(dir, 'original.pandastage');
   const projects = new ProjectService();
@@ -1404,6 +1407,47 @@ it('reuses mixed native key steps after saved takeover, recomputes affected scop
       edit: { kind: 'upsert', timeMs: 500, values: { 'transform.rotationDeg': 20 } } };
     const face = { name: 'character.face.keyframe', shotId: IDS.shot, layerId: IDS.layerChar,
       edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 15 } } };
+    if (damagedImage) {
+      // Retained independent branches survive one corrupt registered image.
+      // Continuing does not bypass material verification or expose a candidate.
+      await reopen(); await bind();
+      const mediaGraphId = randomUUID(), rootStep = randomUUID(), childStep = randomUUID(), faceStep = randomUUID(), badStep = randomUUID();
+      const mediaSteps = [{ id: rootStep, dependsOn: [] }, { id: childStep, dependsOn: [rootStep] },
+        { id: faceStep, dependsOn: [] }, { id: badStep, dependsOn: [] }];
+      expect(await send({ kind: 'start-sequence', planId: mediaGraphId, goal: '局部缺件续排', shotIds: [IDS.shot],
+        steps: mediaSteps, variant: { label: '素材依赖', operations: [rootKey,
+          { ...rootKey, edit: { ...rootKey.edit, timeMs: 1000 } }, face, { ...bone, layerId: randomUUID() }] } })).toMatchObject({ ok: true });
+      expect(await readStatus(mediaGraphId, 'failed')).toMatchObject({ completed: 3, failureRetention: 'retained' });
+      const firstRecall = await send({ kind: 'sequence-recall', setId: mediaGraphId });
+      if (!firstRecall.ok) throw Error(firstRecall.message);
+      const sourceLayer = project.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!;
+      if (sourceLayer.source.kind !== 'asset') throw Error('fixture source');
+      const assetId = sourceLayer.source.assetId;
+      const imagePath = path.join(root, project.assets.find(asset => asset.id === assetId)!.relativePath);
+      const imageBytes = await readFile(imagePath);
+      await writeFile(imagePath, Buffer.from('damaged content'));
+      await reopen(); await bind();
+      const damagedResume = randomUUID();
+      expect(await send({ kind: 'sequence-continue', setId: mediaGraphId,
+        expectedReceiptId: (firstRecall.data.sequence as { receiptId: string }).receiptId, planId: damagedResume, replacement: bone })).toMatchObject({ ok: true });
+      expect(await readStatus(damagedResume, 'failed')).toMatchObject({ completed: 2, reusedSteps: 1, failureRetention: 'retained',
+        steps: [{ id: rootStep, status: 'failed' }, { id: childStep, status: 'blocked' },
+          { id: faceStep, status: 'ready' }, { id: badStep, status: 'ready' }] });
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      const secondRecall = await send({ kind: 'sequence-recall', setId: damagedResume });
+      if (!secondRecall.ok) throw Error(secondRecall.message);
+      await writeFile(imagePath, imageBytes);
+      await reopen(); await bind();
+      const repairedResume = randomUUID();
+      expect(await send({ kind: 'sequence-continue', setId: damagedResume, planId: repairedResume,
+        expectedReceiptId: (secondRecall.data.sequence as { receiptId: string }).receiptId })).toMatchObject({ ok: true });
+      const repaired = await readStatus(repairedResume, 'ready');
+      expect(repaired).toMatchObject({ completed: 4, reusedSteps: 2, recalculatedSteps: 2 });
+      expect(await send({ kind: 'confirm', setId: repairedResume, candidateId: (repaired.candidate as { id: string }).id }))
+        .toMatchObject({ ok: true, data: { status: 'confirmed', changed: true } });
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      return;
+    }
     const operations = [...Array.from({length: 11}, (_, i) => ({ ...rootKey, edit: { ...rootKey.edit,
       values: { 'transform.offsetX': i + 1 } } })), bone, face, { ...bone, layerId: randomUUID() },
       { ...face, edit: { ...face.edit, timeMs: 1000 } }];
@@ -1526,6 +1570,7 @@ it('reuses mixed native key steps after saved takeover, recomputes affected scop
     expect(await send({ kind: 'confirm', setId: graphResume, candidateId: (graphReady.candidate as { id: string }).id }))
       .toMatchObject({ ok: true, data: { status: 'confirmed', changed: true } });
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
   } finally {
     client.stop(); wire.stop(); editorProjectStore.clear(); vi.unstubAllGlobals();
     await rm(dir, { force: true, recursive: true });
