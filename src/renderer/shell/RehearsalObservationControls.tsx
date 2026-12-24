@@ -81,6 +81,11 @@ const PriorityPreview = z.object({
 function PriorityPresentation({ value }: { value: z.infer<typeof PriorityPreview> }) {
   const surface = useRef<HTMLDivElement>(null);
   const [loaded, setLoaded] = useState<ReadonlySet<string>>(new Set());
+  const [decoded, setDecoded] = useState<ReadonlySet<string>>(new Set());
+  const decodeEpochs = useRef(new Map<string, number>());
+  const decodeSerial = useRef(0);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; decodeEpochs.current.clear(); }; }, []);
   const [presented, setPresented] = useState(false);
   useEffect(() => {
     if (loaded.size !== value.rows.length) return;
@@ -117,15 +122,31 @@ function PriorityPresentation({ value }: { value: z.infer<typeof PriorityPreview
   }, [loaded, value.rows.length]);
   return <section aria-label="优先画格呈现状态">
     <span role="status">{presented ? '全部优先画格已加载，视口相交并经过绘制机会（裁剪、遮挡和实际显示未核验）'
-      : 'Main 画格已可读；客户端呈现未证实'}</span>
+      : 'Main 画格已可读；客户端呈现未证实'} · 客户端明确解码 {decoded.size}/{value.rows.length} 张；不等于实际显示。</span>
     <div ref={surface} className="rehearsal-priority-previews" aria-label={'F' + value.frameIndex + ' 版本对照'}>
       {value.rows.map(row => <figure key={row.id}>
         <img src={'data:image/png;base64,' + row.pngBase64} alt={row.label + ' · F' + value.frameIndex}
           onLoad={event => {
-            if (event.currentTarget.naturalWidth !== row.width || event.currentTarget.naturalHeight !== row.height) return;
+            const image = event.currentTarget;
+            if (image.naturalWidth !== row.width || image.naturalHeight !== row.height) return;
             setLoaded(prior => new Set([...prior, row.id]));
+            const generation = ++decodeSerial.current;
+            decodeEpochs.current.set(row.id, generation);
+            setDecoded(prior => new Set([...prior].filter(id => id !== row.id)));
+            const source = image.currentSrc || image.src;
+            try {
+              if (typeof image.decode === 'function') void image.decode().then(() => {
+                if (!mounted.current || decodeEpochs.current.get(row.id) !== generation || !image.isConnected ||
+                    (image.currentSrc || image.src) !== source || image.naturalWidth !== row.width || image.naturalHeight !== row.height) return;
+                setDecoded(prior => new Set([...prior, row.id]));
+              }).catch(() => undefined);
+            } catch { /* Load alone is not an explicit decode receipt. */ }
           }}
-          onError={() => { setPresented(false); setLoaded(prior => new Set([...prior].filter(id => id !== row.id))); }} />
+          onError={() => {
+            decodeEpochs.current.set(row.id, ++decodeSerial.current);
+            setPresented(false); setLoaded(prior => new Set([...prior].filter(id => id !== row.id)));
+            setDecoded(prior => new Set([...prior].filter(id => id !== row.id)));
+          }} />
         <figcaption>{row.label}</figcaption>
       </figure>)}
     </div>
