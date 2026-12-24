@@ -906,7 +906,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { project, ...plan } = result;
       if (command.name === 'character.reach.plan') {
         const previewed = command.previewInEditor ? previewDraft(project, command.shotId, 'shot',
-          { width: project.width, height: project.height, fit: 'contain', startTimeMs: frameTimeMs(command.input.approachFrame, project.fps) }) : false;
+          { width: project.width, height: project.height, fit: 'contain', startTimeMs: frameTimeMs(plan.walk?.startFrame ?? command.input.approachFrame, project.fps) }) : false;
         return { ok: true, data: { ...plan, previewed, revision: current.revision } };
       }
       if (project !== current.project) editorProjectStore.updateProject(project, '编排伸手取物');

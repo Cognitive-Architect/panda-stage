@@ -1,3 +1,4 @@
+import type { CharacterPart, CharacterBone } from '../../src/domain/models/character';
 import { characterEndEffectorLayerStageMatrix } from '../../src/domain/character-end-effector-lock';
 import { createCharacterPartAnimationClip } from '../../src/domain/character-part-animation';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
@@ -49,4 +50,42 @@ export function characterReachFixture(delta: { x: number; y: number }) {
   const input: CharacterReachInput = { shotId, layerId, handBoneId: REACH_HAND, sourceEventId, targetLayerId: GRIP_LAYER, gripMarkId: GRIP_MARK,
     approachFrame: 2, contactFrame: 6, recoveryFrame: 10, posture: 'standing' };
   return { project, input, sample, hand, foot, seat: fixture.input };
+}
+
+export function walkingReachFixture() {
+  const far = characterReachFixture({ x: 30, y: 0 });
+  const shot = far.project.shots[0]!;
+  const layer = shot.layers.find(row => row.id === far.input.layerId)!;
+  if (layer.source.kind !== 'character') throw Error('fixture');
+  const actorId = layer.source.characterId;
+  const actor = far.project.characters.find(row => row.id === actorId)!;
+  if (actor.mode !== 'adaptive-parts') throw Error('fixture');
+  const root = actor.bones!.find(bone => bone.parentBoneId === null)!;
+  const image = far.project.assets.find(row => row.kind === 'image')!;
+  if (image.kind !== 'image') throw Error('fixture');
+  const id = (n: number) => 'bd060000-0000-4000-8000-' + String(n).padStart(12, '0');
+  const legAssets = [70, 20].map((height, i) => ({ ...image, id: id(i + 1), name: 'Leg ' + height,
+    relativePath: 'assets/reach-leg-' + height + '.png', width: 24, height }));
+  const parts: CharacterPart[] = Array.from({ length: 6 }, (_, i) => {
+    const segment = i % 3;
+    return { partId: id(10 + i), assetId: legAssets[segment === 2 ? 1 : 0]!.id,
+      source: { kind: 'manual', sourceId: 'bound-leg:' + i }, drawOrder: actor.parts.length + i, visible: true,
+      imageMapping: { sourceWidth: 640, sourceHeight: 640, crop: { x: 0, y: 0, width: 24, height: segment === 2 ? 20 : 70 }, exportScale: 1 },
+      restTransform: { a: 1, b: 0, c: 0, d: 1, tx: root.restLocal.x + (i < 3 ? -22 : 23), ty: root.restLocal.y + [0,59,119][segment]! } };
+  });
+  const bones: CharacterBone[] = parts.map((part, i) => {
+    const segment = i % 3;
+    return { id: id(20 + i), parentBoneId: segment === 0 ? root.id : id(19 + i), partId: part.partId,
+      semanticSlot: (['upperLeg','lowerLeg','foot'][segment] + (i < 3 ? '.L' : '.R')) as CharacterBone['semanticSlot'],
+      restLocal: { x: segment === 0 ? (i < 3 ? -22 : 23) : 0, y: segment === 0 ? 0 : 59, rotationDeg: 0 } };
+  });
+  const project = ProjectSchema.parse({ ...far.project, assets: [...far.project.assets, ...legAssets],
+    characters: far.project.characters.map(row => row.id === actorId ? { ...actor,
+      parts: [...actor.parts, ...parts], bones: [...actor.bones!.map(bone => bone.id === FOOT ? { ...bone, semanticSlot: undefined } : bone), ...bones],
+      actions: actor.actions?.map(action => 'kind' in action ? { ...action, boneTracks: [{ ...action.boneTracks![0]!, boneId: REACH_UPPER }] } : action),
+    } : row),
+    shots: far.project.shots.map(s => ({ ...s, layers: s.layers.map(row => row.id === layer.id ? { ...row, shotMotion: undefined, endEffectorLocks: undefined } : row) })) });
+  const input = { ...far.input, approachFrame: 14, contactFrame: 18, recoveryFrame: 22,
+    walkApproach: { startFrame: 0, endFrame: 40, distance: 30 } };
+  return { project, input, layerId: layer.id };
 }

@@ -14,7 +14,7 @@ import { useTimelineUi } from '../timeline/timelineUiStore';
 
 type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean; onPreview?: (project: Project, startMs: number) => void };
 type Plan = ReturnType<typeof planCharacterReach>;
-const tiers = { contact: '原手已达', forearm: '前臂微调', arm: '手臂调整', shoulder: '肩臂调整', body: '保脚重心调整' };
+const tiers = { contact: '原手已达', forearm: '前臂微调', arm: '手臂调整', shoulder: '肩臂调整', body: '保脚重心调整', walk: '走近、伸手并返回（落地待验）' };
 const supports = { 'foot-locks-preserved': '保留脚锁', 'seat-binding-preserved': '保留原座面绑定', 'seat-and-foot-locks-preserved': '保留座面绑定与脚锁', unknown: '支撑未确认' };
 
 export function CharacterReachControl({ snapshot, shot, layer, suspended, onPreview }: Props) {
@@ -31,6 +31,7 @@ export function CharacterReachControl({ snapshot, shot, layer, suspended, onPrev
   const parent = shot.layers.find(row => row.id === parentId);
   const [posture, setPosture] = useState<'standing' | 'seated'>(() => parent?.contactMarks?.some(mark => mark.kind === 'seat') ? 'seated' : 'standing');
   const [shift, setShift] = useState(0);
+  const [walkDistance, setWalkDistance] = useState(0);
   const [prepared, setPrepared] = useState<{ snapshot: EditorProjectSnapshot; plan: Plan }>();
   const [error, setError] = useState('');
   const actorId = layer.source.kind === 'character' ? layer.source.characterId : undefined;
@@ -53,7 +54,8 @@ export function CharacterReachControl({ snapshot, shot, layer, suspended, onPrev
     try {
       const plan = planCharacterReach(snapshot.project, { shotId: shot.id, layerId: layer.id, handBoneId: selectedHand.id,
         targetLayerId: selectedMark.layerId, gripMarkId: selectedMark.markId, sourceEventId: selectedEvent.id, posture,
-        maxBodyShift: shift, ...frames });
+        maxBodyShift: shift, ...frames, ...(posture === 'standing' && walkDistance > 0 && { walkApproach: {
+          startFrame: Math.max(0, frames.approachFrame - 12), endFrame: Math.min(max, frames.recoveryFrame + 13), distance: walkDistance } }) });
       setPrepared({ snapshot, plan });
     } catch (cause) { setError(cause instanceof Error ? cause.message : '无法试算握点。'); }
   };
@@ -80,12 +82,15 @@ export function CharacterReachControl({ snapshot, shot, layer, suspended, onPrev
         </div>)}
         {posture === 'standing' && <NumericField scope="reach-shift" label="允许重心移动" scrubLabel="调整重心移动限度" value={String(shift)} min={0} max={240} step={1}
           onCommit={value => { setShift(Math.max(0, Math.min(240, value))); reset(); }} />}
+        {posture === 'standing' && <NumericField scope="reach-walk" label="允许走近距离（0 不迈步）" scrubLabel="调整走近距离"
+          value={String(walkDistance)} min={0} max={240} step={1}
+          onCommit={value => { setWalkDistance(Math.max(0, Math.min(240, value))); reset(); }} />}
       </details>
       <Button variant="secondary" disabled={!selectedHand || !selectedMark || !selectedEvent} onClick={inspect}>检查伸手</Button>
       {plan?.status === 'constraint' && <span role="status">{supports[plan.support]} · {plan.message}</span>}
       {plan?.status === 'planned' && <>
         <span role="status">{tiers[plan.tier]} · {supports[plan.support]}</span>
-        {onPreview && <Button variant="secondary" onClick={() => { if (live()) onPreview(plan.project, frameTimeMs(frames.approachFrame, fps)); }}>原速预览伸手</Button>}
+        {onPreview && <Button variant="secondary" onClick={() => { if (live()) onPreview(plan.project, frameTimeMs(plan.walk?.startFrame ?? frames.approachFrame, fps)); }}>原速预览伸手</Button>}
         {plan.project !== snapshot.project && <Button onClick={() => {
           if (!live()) return;
           try { editorProjectStore.updateProject(plan.project, '编排伸手取物'); reset(); }
