@@ -1,5 +1,6 @@
 import { OccurrenceKeyReworkInputSchema, type OccurrenceKeyReworkInput } from '../../domain/models/occurrenceKeyRework';
 import { resolveGripSlipVersions } from '../../domain/services/GripSlipCheckService';
+import { visibleHandRegistrationAssetIds } from '../../domain/services/ReviewMarkService';
 import { OcclusionPictureReferenceSchema } from '../../domain/models/reviewMark';
 import { applyMuseCausalShorten, museCausalCutPicturePins, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { planMuseCausalBinding } from '../../domain/scene/museCausalBinding';
@@ -4789,7 +4790,15 @@ export async function startDesktopAutomation(options: {
               if (asset?.kind !== 'image' || !asset.sha256) { reply(failure('REVISION_CONFLICT', '手或道具实际素材不可核验。')); return; }
               expected.set(asset.id, asset.sha256);
             }
-            const pin = await pinProjectMediaForCommit(scope.root, project, new Set(expected.keys()));
+            const registered = visibleHandRegistrationAssetIds(project, input.shotId, grip.visibleHandMarkId, {
+              sequenceId: input.sequenceId, occurrenceId: input.occurrenceId, candidateTakeId: grip.candidateTakeId,
+              handLayerId: grip.handPoint.layerId, propLayerId: grip.propPoint.layerId, timeMs: input.keyTimeMs,
+            });
+            if (registered) for (const id of registered) {
+              const asset = project.assets.find(row => row.id === id);
+              if (asset?.kind === 'image' && asset.sha256) expected.set(id, asset.sha256);
+            }
+            const pin = registered && await pinProjectMediaForCommit(scope.root, project, new Set([...expected.keys(), ...registered]));
             if (socket.destroyed) return;
             if (!pin || !gridMediaReady(pin.pin) || pin.pin.rows.length !== expected.size ||
                 pin.pin.rows.some(row => row.sha256 !== expected.get(row.assetId)) ||
@@ -4797,7 +4806,7 @@ export async function startDesktopAutomation(options: {
               // Ask the existing owner to invalidate any viewed candidate;
               // there is no new proposal state or retry ledger in Main.
               if (action.kind !== 'occurrence-key-start') send();
-              else reply(failure('REVISION_CONFLICT', '手或道具实际素材已变化、无法核验。'));
+              else reply(failure('REVISION_CONFLICT', '可见手框相关实际素材已变化、无法核验。'));
               return;
             }
             // No further await or renderer round trip between pin and dispatch.

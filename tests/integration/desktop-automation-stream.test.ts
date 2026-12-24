@@ -4380,7 +4380,7 @@ it.each(['disconnect while pending', 'disconnect with unread reply'])('keeps the
   } finally { socket.destroy(); wire.stop(); await rm(dir, { recursive: true, force: true }); }
 });
 
-it('rechecks only the actual held-hand and prop bytes at proof-bound start, review and acceptance', async () => {
+it('rechecks the hand, prop and registered ROI media bytes at proof-bound start, review and acceptance', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-visible-grip-pin-'));
   const root = path.join(dir, 'episode.pandastage');
   const projects = new ProjectService();
@@ -4431,7 +4431,21 @@ it('rechecks only the actual held-hand and prop bytes at proof-bound start, revi
     subjectLayerId: handLayer, occluderLayerId: propLayer, regionKind: 'hand', eyeRegion: { x: 300, y: 300, width: 1, height: 1 },
   }, png, 'static');
   expect(contour?.exposedPixels).toBe(1);
-  const project = recordRetainedOcclusionPicture(scoped, { ...contour!, timeMs: 1208, sourceTimeMs: peak, jobId: randomUUID(),
+  // The retained two-layer frame is unchanged by this transparent foreground,
+  // but the current registration also binds the overlapping third image.
+  const foregroundAsset = randomUUID(), distantAsset = randomUUID();
+  const foregroundPath = path.join(root, 'assets/foreground.png'), distantPath = path.join(root, 'assets/distant.png');
+  const transparent = encodeRgbaPng({ width: 100, height: 100, data: new Uint8Array(40000) });
+  await writeFile(foregroundPath, transparent); await writeFile(distantPath, transparent);
+  const withForeground = ProjectSchema.parse({ ...scoped,
+    assets: [...scoped.assets,
+      { ...source, id: foregroundAsset, relativePath: 'assets/foreground.png', usage: 'prop', width: 100, height: 100, sha256: hash(transparent) },
+      { ...source, id: distantAsset, relativePath: 'assets/distant.png', usage: 'prop', width: 100, height: 100, sha256: hash(transparent) }],
+    shots: scoped.shots.map(shot => ({ ...shot, layers: [...shot.layers,
+      { ...shot.layers[0]!, id: randomUUID(), zIndex: 2, x: 300, y: 300, source: { kind: 'asset', assetId: foregroundAsset } },
+      { ...shot.layers[0]!, id: randomUUID(), zIndex: 3, x: 600, y: 400, source: { kind: 'asset', assetId: distantAsset } }] })),
+  });
+  const project = recordRetainedOcclusionPicture(withForeground, { ...contour!, timeMs: 1208, sourceTimeMs: peak, jobId: randomUUID(),
     projectId: scoped.id, shotId: IDS.shot, sequenceId, occurrenceId: second, takeId: candidateTakeId, candidateId: randomUUID(),
     candidateVersion: 1, revision: 1, subjectLayerId: handLayer, occluderLayerId: propLayer, regionKind: 'hand' }, 'visible-hand');
   const markId = project.shots[0]!.reviewMarks![0]!.id;
@@ -4461,12 +4475,19 @@ it('rechecks only the actual held-hand and prop bytes at proof-bound start, revi
     await writeFile(handPath, propPng);
     expect(await send({ kind: 'occurrence-key-start', input })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     await writeFile(handPath, handPng);
+    await writeFile(foregroundPath, handPng);
+    expect(await send({ kind: 'occurrence-key-start', input })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(foregroundPath, transparent);
+    await writeFile(distantPath, handPng);
     const proposed = await send({ kind: 'occurrence-key-start', input });
     expect(proposed).toMatchObject({ ok: true, data: { status: 'occurrence-key-proposed' } });
     const setId = proposed.data.setId;
     await writeFile(propPath, handPng);
     expect(await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     await writeFile(propPath, propPng);
+    await writeFile(foregroundPath, handPng);
+    expect(await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(foregroundPath, transparent);
     const reviewed = await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' });
     expect(reviewed).toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed', previewed: true } });
     await writeFile(handPath, propPng);
@@ -4478,7 +4499,15 @@ it('rechecks only the actual held-hand and prop bytes at proof-bound start, revi
       .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     const refreshed = await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' });
     expect(refreshed).toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed' } });
+    await writeFile(foregroundPath, handPng);
     expect(await send({ kind: 'occurrence-key-accept', setId, candidateTakeId: refreshed.data.candidateTakeId, confirm: true }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(foregroundPath, transparent);
+    expect(await send({ kind: 'occurrence-key-accept', setId, candidateTakeId: refreshed.data.candidateTakeId, confirm: true }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    const reviewedAgain = await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' });
+    expect(reviewedAgain).toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed' } });
+    expect(await send({ kind: 'occurrence-key-accept', setId, candidateTakeId: reviewedAgain.data.candidateTakeId, confirm: true }))
       .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted' } });
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }

@@ -76,7 +76,8 @@ export function createPickedReviewMark(project: Project, shotId: string, instanc
 
 // Bind author intent to native registered inputs, never infer a visible
 // pixel from this receipt. Unknown formats remain explicitly unverified.
-function occlusionRegistration(project: Project, source: Shot, mark: ReviewMark, retainedPicture?: OcclusionPictureReference) {
+function occlusionRegistration(project: Project, source: Shot, mark: ReviewMark, retainedPicture?: OcclusionPictureReference,
+  onMedia?: (frame: number, assetIds: readonly string[]) => void) {
   if (!mark.occurrence || !mark.target || !['ellipse', 'box'].includes(mark.tool)) return;
   let resolved: ReturnType<typeof resolveStagePickOccurrence>;
   try { resolved = resolveStagePickOccurrence(project, source.id, mark.occurrence); } catch { return; }
@@ -194,6 +195,7 @@ function occlusionRegistration(project: Project, source: Shot, mark: ReviewMark,
       const media = layers.map(layer => project.assets.find(asset => asset.id === layer.assetId));
       if (media.some(asset => asset?.kind !== 'image' || !asset.sha256 || asset.flaGraphicFrame ||
           !['image/png', 'image/jpeg', 'image/webp', 'image/bmp'].includes(asset.mimeType))) return { frame, digest: null };
+      onMedia?.(frame, media.map(asset => asset!.id));
       return { frame, digest: digest({ camera: cameraAt(timeMs), alternateLegacyCamera: alternativeCameraAt(timeMs), layers,
         media: media.map(asset => asset && { id: asset.id, sha256: asset.sha256, relativePath: asset.relativePath,
           kind: asset.kind, mimeType: asset.mimeType, width: asset.kind === 'image' ? asset.width : undefined, height: asset.kind === 'image' ? asset.height : undefined }) }) };
@@ -308,24 +310,41 @@ export function recordRetainedOcclusionPicture(project: Project, picture: Occlus
   return editReviewMarks(next, shot.id, { action: purpose === 'visible-hand' ? 'record-visible-hand' : 'recognize-occlusion', id: mark.id, retainedPicture: picture });
 }
 
-/** A stored native visible hand box must still match the exact candidate
- * occurrence and the actual world grip point projected into the verified ROI.
- * A marked box is not evidence of finger contact. */
-export function verifyVisibleHandMark(project: Project, shotId: string, markId: string, input: {
+type VisibleHandMarkScope = {
   sequenceId: string; occurrenceId: string; candidateTakeId: string; handLayerId: string;
-  propLayerId: string; timeMs: number; hand: { x: number; y: number };
-}): boolean {
+  propLayerId: string; timeMs: number;
+};
+
+/** Exact asset dependencies of the current frame of a matching visible hand
+ * registration. Main uses these ids for actual byte verification; this is
+ * still only a model registration, not a file or pixel check. */
+export function visibleHandRegistrationAssetIds(project: Project, shotId: string, markId: string, input: VisibleHandMarkScope): readonly string[] | undefined {
   const shot = project.shots.find(row => row.id === shotId);
   const mark = shot?.reviewMarks?.find(row => row.id === markId), saved = mark?.visibleHand;
-  if (!shot || !mark || !saved) return false;
+  if (!shot || !mark || !saved) return;
   const p = saved.retainedPicture;
   if (p.regionKind !== 'hand' || p.coveredPixels || p.unknownPixels || !p.exposedPixels ||
       p.sequenceId !== input.sequenceId || p.occurrenceId !== input.occurrenceId || p.takeId !== input.candidateTakeId ||
-      p.subjectLayerId !== input.handLayerId || p.occluderLayerId !== input.propLayerId || p.sourceTimeMs !== input.timeMs) return false;
-  const now = occlusionRegistration(project, shot, mark, p);
+      p.subjectLayerId !== input.handLayerId || p.occluderLayerId !== input.propLayerId || p.sourceTimeMs !== input.timeMs) return;
   const frame = frameIndexForTimeMs(input.timeMs, project.fps);
+  let ids: readonly string[] | undefined;
+  const now = occlusionRegistration(project, shot, mark, p, (registeredFrame, assetIds) => {
+    if (registeredFrame === frame) ids = assetIds;
+  });
   const digest = saved.frames.find(row => row.frame === frame)?.digest;
-  if (!now || now.scope !== saved.scope || !digest || now.frames.find(row => row.frame === frame)?.digest !== digest) return false;
+  if (now && now.scope === saved.scope && digest && now.frames.find(row => row.frame === frame)?.digest === digest) return ids;
+}
+
+/** A stored native visible hand box must still match the exact candidate
+ * occurrence and the actual world grip point projected into the verified ROI.
+ * A marked box is not evidence of finger contact. */
+export function verifyVisibleHandMark(project: Project, shotId: string, markId: string, input: VisibleHandMarkScope & {
+  hand: { x: number; y: number };
+}): boolean {
+  if (!visibleHandRegistrationAssetIds(project, shotId, markId, input)) return false;
+  const shot = project.shots.find(row => row.id === shotId)!;
+  const mark = shot.reviewMarks!.find(row => row.id === markId)!;
+  const p = mark.visibleHand!.retainedPicture;
   const actual = resolveShotForMark(project, shot, mark.occurrence);
   const hand = evaluateShotAtTime(actual, input.timeMs, project).layers.find(layer => layer.id === input.handLayerId);
   if (!hand || !hand.visible || hand.opacity !== 1) return false;
