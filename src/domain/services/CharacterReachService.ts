@@ -1,5 +1,5 @@
 import { evaluateAnimationTrackAtTime } from '../evaluate-animation-core';
-import { invertAffineMatrix } from '../../shared/affine-matrix';
+import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { characterBoneProtectedPartIds, resolveCharacterBoneTree } from '../character-bone-pose';
 import { contactHandBones } from '../character-semantic-slots';
 import { applyCharacterEndEffectorLocks, characterEndEffectorLayerStageMatrix, characterEndEffectorLockActiveAt,
@@ -28,7 +28,7 @@ type Support = 'foot-locks-preserved' | 'seat-binding-preserved' | 'seat-and-foo
 type ReachPlan = { status: 'constraint'; support: Support; frame: number; target: Point; current: Point;
   distance: number; message: string; alternatives: string[] } |
   { status: 'planned'; tier: Tier; support: Support; project: Project; contactFrame: number; changedBones: string[]; eventId?: string;
-    walk?: NonNullable<CharacterReachInput['walkApproach']> & { direction: 1 | -1; landingEvidence: 'native-inferred-not-verified' } };
+    walk?: NonNullable<CharacterReachInput['walkApproach']> & { direction: 1 | -1; landingEvidence: 'native-inferred-not-verified' | 'marked-landing-geometry-verified' } };
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 const ease = (u: number) => u * u * (3 - 2 * u);
 const mix = (a: Point, b: Point, u: number) => ({ x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u });
@@ -316,11 +316,69 @@ export function planCharacterReach(saved: Project, raw: CharacterReachInput, cre
       return { evaluated, performer, legParts: visual.parts.filter(part => 'characterPartId' in part.source &&
         legBones.some(bone => bone?.partId === ('characterPartId' in part.source ? part.source.characterPartId : undefined))) };
     };
+    const ground = walk.ground;
+    const surfaceLayer = shot.layers.find(row => row.id === ground?.layerId);
+    const surfaceMark = surfaceLayer?.contactMarks?.find(row => row.id === ground?.markId && row.kind === 'ground');
+    if (ground && (!surfaceLayer || surfaceLayer.id === layerId || surfaceLayer.source.kind !== 'asset' ||
+        !surfaceMark?.end || surfaceMark.anchorBoneId ||
+        !saved.assets.some(asset => asset.id === (surfaceLayer.source.kind === 'asset' && surfaceLayer.source.assetId) && asset.kind === 'image')))
+      return blocked('请选择独立的显式地面接触线。');
+    const sole = new Map<'left' | 'right', { points: Point[]; assetId: string }>();
+    const checkSole = (side: 'left' | 'right', sample: ReturnType<typeof read>) => {
+      const foot = sample.legParts.filter(part => part.source.kind === 'adaptive-part' && part.source.characterPartId === parts[side].foot);
+      const part = foot[0];
+      if (foot.length !== 1 || !part?.imageTransform || part.bitmapSkin || part.vectorSkin || part.compositionClips?.length ||
+          part.source.kind !== 'adaptive-part') throw Error('脚部不是可核对的独立刚性鞋图。');
+      const matrix = multiplyAffineMatrices(evaluatedLayerWorldMatrix(sample.performer), part.imageTransform);
+      const inverse = invertAffineMatrix(matrix);
+      if (!inverse) throw Error('脚部变换不可逆。');
+      return { matrix, inverse, part, assetId: part.source.assetId };
+    };
+    const originalMarkers = new Set(shot.timelineMarkers?.map(row => row.id));
+    const landings = changedShot.timelineMarkers?.filter(row => !originalMarkers.has(row.id) &&
+      row.footContact?.layerId === layerId && row.footContact.phase === 'landing' &&
+      row.footContact.source.kind === 'gait-action') ?? [];
+    if (ground && landings.length !== 4) return blocked('无法核对四个原生落地帧。');
     const movingFeet = new Set<string>();
     for (const frame of windowFrames) {
       const before = read(saved, shot, prepared, frame), after = read(reach.project, changedShot, preparedWalk, frame);
       if (after.legParts.length !== 6 || after.legParts.some(part => part.visible === false || (part.opacity ?? 1) <= .01 || !part.imageTransform))
         return blocked('正式视觉求值无法证明六个腿部映射。');
+      if (ground && surfaceMark?.end && surfaceLayer) {
+        const surface = after.evaluated.layers.find(row => row.id === surfaceLayer.id);
+        if (!usable(surface) || Math.abs((surface.effectiveDepth ?? 0) - (after.performer.effectiveDepth ?? 0)) > 1e-6 ||
+            surface.pinWarp || !invertAffineMatrix(evaluatedLayerWorldMatrix(surface)))
+          return blocked('地面不可见、深度不一致或变换不可核对。');
+        const surfaceMatrix = evaluatedLayerWorldMatrix(surface);
+        const a = point(surfaceMatrix, surfaceMark.start), b = point(surfaceMatrix, surfaceMark.end);
+        for (const side of ['left', 'right'] as const) {
+          if (frame === walk.startFrame) {
+            const marker = shot.timelineMarkers?.find(row => row.id === (side === 'left' ? ground.leftMarkerId : ground.rightMarkerId));
+            const mark = marker?.footContact;
+            if (!marker || !mark?.heel || !mark.forefoot || mark.layerId !== layerId || mark.side !== side || marker.timeMs !== windowStart ||
+                !['support', 'landing', 'pause'].includes(mark.phase) || !['manual', 'observed'].includes(mark.origin) ||
+                mark.intentionalAirborne || distance(mark.heel, mark.forefoot) < 1)
+              return blocked('走近起始帧需要同一角色左右脚各自手标的鞋跟和前掌。');
+            const foot = checkSole(side, before);
+            const coordinates = [mark.heel, mark.forefoot].map(p => point(foot.inverse, p));
+            const bounds = foot.part.localRect;
+            if (coordinates.some(p => p.x < bounds.x - TOLERANCE || p.y < bounds.y - TOLERANCE ||
+                p.x > bounds.x + bounds.width + TOLERANCE || p.y > bounds.y + bounds.height + TOLERANCE))
+              return blocked('手标鞋底超出所选鞋图。');
+            sole.set(side, { points: coordinates, assetId: foot.assetId });
+          }
+          const foot = checkSole(side, after), contactPoints = sole.get(side)!;
+          if (foot.assetId !== contactPoints.assetId) return blocked('走近过程中鞋图变化，无法使用原鞋底标记。');
+          const landing = landings.some(row => row.timeMs === time(frame) && row.footContact?.side === side);
+          const standing = frame === walk.startFrame || frame === walk.endFrame || frame >= approachFrame && frame <= recoveryFrame;
+          if (landing || standing) {
+            const onGround = contactPoints.points.map(p => point(foot.matrix, p)).map(p =>
+              distance(p, projectPointOnContactLine(p, a, b)) <= TOLERANCE);
+            if (standing ? !onGround.every(Boolean) : !onGround.some(Boolean))
+              return blocked(`第 ${frame} 帧${side === 'left' ? '左' : '右'}脚标记未落在选定地面线上。`);
+          }
+        }
+      }
       if (frame < approachFrame || frame > recoveryFrame) {
         for (const part of after.legParts) {
           const prior = before.legParts.find(row => row.partId === part.partId);
@@ -339,9 +397,9 @@ export function planCharacterReach(saved: Project, raw: CharacterReachInput, cre
         return blocked('走近影响无关图层的正式求值。');
     }
     if (movingFeet.size !== 2) return blocked('现行步态在该骨骼映射下没有实际腿部图像变化。');
-    // Native gait markers are inferred timing, not proof of ground contact.
+    // Marked geometry checks only named landing and standing frames, not pixel contact or continuous no-slip support.
     return { ...reach, tier: 'walk' as Tier, support: 'unknown' as const,
-      walk: { ...walk, direction, landingEvidence: 'native-inferred-not-verified' as const } };
+      walk: { ...walk, direction, landingEvidence: ground ? 'marked-landing-geometry-verified' as const : 'native-inferred-not-verified' as const } };
   } catch (cause) {
     return blocked(cause instanceof Error ? cause.message : '无法生成原生步态候选。');
   }

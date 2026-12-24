@@ -116,3 +116,33 @@ it('preserves authored layer transform keys inside a walk even when the endpoint
   expect(planCharacterReach(keyed, input)).toMatchObject({ status: 'constraint', message: expect.stringContaining('手修根图层') });
   expect(keyed.shots[0]!.timelineEvents.filter(event => event.type === 'move')).toHaveLength(0);
 });
+
+
+it('checks explicitly marked soles against a finite ground line at native landings and standing frames', () => {
+  const { project, input, layerId } = walkingReachFixture();
+  const shot = project.shots[0]!;
+  const prop = shot.layers.find(row => row.id === input.targetLayerId)!;
+  const id = (n: number) => 'aacd0000-0000-4000-8000-' + String(n).padStart(12, '0');
+  const surfaceId = id(1), markId = id(2), left = id(3), right = id(4);
+  const grounded = (y: number, end: number) => ProjectSchema.parse({ ...project, shots: [{ ...shot,
+    layers: [...shot.layers, { ...prop, id: surfaceId, x: 0, y, contactMarks: [
+      { id: markId, name: '地面', kind: 'ground', start: { x: 250, y: 0 }, end: { x: end, y: 0 } },
+    ] }],
+    timelineMarkers: [...(shot.timelineMarkers ?? []), ...([['left', left, 378], ['right', right, 423]] as const).map(([side, markerId, x]) => ({
+      id: markerId, name: side, timeMs: 0, footContact: { layerId, side, phase: 'support', occurrence: 1, origin: 'manual',
+        source: { version: 'sole calibration', frame: 0, fps: 24 }, heel: { x, y: 519 }, forefoot: { x: x + 24, y: 519 } },
+    }))],
+  }] });
+  const request = { ...input, walkApproach: { ...input.walkApproach, ground: { layerId: surfaceId, markId, leftMarkerId: left, rightMarkerId: right } } };
+  const valid = grounded(519, 700);
+  const plan = planCharacterReach(valid, request);
+  if (plan.status !== 'planned') throw Error(plan.message);
+  expect(plan.walk?.landingEvidence).toBe('marked-landing-geometry-verified');
+  expect(plan.support).toBe('unknown'); // no claim of continuous support or visible pixel contact
+  for (const invalid of [grounded(525, 700), grounded(519, 407)]) {
+    expect(planCharacterReach(invalid, request)).toMatchObject({ status: 'constraint', message: expect.stringContaining('地面线') });
+    expect(invalid.shots[0]!.timelineEvents.filter(event => event.type === 'move')).toHaveLength(0);
+  }
+  expect(planCharacterReach(valid, { ...request, walkApproach: { ...request.walkApproach,
+    ground: { ...request.walkApproach.ground, leftMarkerId: right } } })).toMatchObject({ status: 'constraint', message: expect.stringContaining('手标') });
+});
