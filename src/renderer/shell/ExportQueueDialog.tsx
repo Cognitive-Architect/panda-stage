@@ -3,6 +3,7 @@ import type { ActorDeliverySegment } from '../../shared/actor-delivery';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
 import { ExportTimingDetails, RasterDecisionList, SegmentEvidenceList, SegmentRecoveryRangeList, segmentRedrawLabels } from './ExportRecoveryRanges';
 import { DeliveryPointReview } from './DeliveryPointReview';
+import { DeliveryRangeReview } from './DeliveryRangeReview';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import type { DeliveryProvenanceResult } from '../../shared/delivery-provenance';
 import { queueProblem, queueStateLabels } from './exportTaskState';
@@ -170,6 +171,8 @@ function ReviewTools({ item, previous, choose, run, pending, currentProjectId, o
       onClick={() => derive({ kind: 'still', timeMs })}>取画格</Button>
     <ShowFrozenSource key={String(timeMs)} jobId={item.jobId} timeMs={timeMs} currentProjectId={currentProjectId} openDraft={openDraft} openImpact={openImpact}
       disabled={pending || !position || !Number.isSafeInteger(timeMs) || timeMs < 0 || timeMs >= item.media.durationMs} />
+    <DeliveryRangeReview key={[item.jobId, item.capturedAt, item.revision].join(':')} item={item} disabled={pending}
+      jump={ms => setPosition(String(ms / 1000))} />
     <Button variant="secondary" disabled={pending} onClick={() => choose(item.jobId === previous?.jobId ? undefined : item)}>
       {item.jobId === previous?.jobId ? '取消选定' : '设为旧版'}</Button>
     {previous && previous.jobId !== item.jobId && <Button disabled={pending}

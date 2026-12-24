@@ -1,6 +1,6 @@
 import type { DeliveryAudioWindowEvidence, SeriesArtifactInspection } from '../../shared/series-delivery-response';
-import type { DeliveryProvenanceAction, DeliveryProvenanceResult } from '../../shared/delivery-provenance';
-import { freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeliveryProvenance } from './delivery-provenance';
+import { DELIVERY_REVIEW_RANGE_CAPACITY, DELIVERY_REVIEW_RANGE_PAGE, type DeliveryProvenanceAction, type DeliveryProvenanceResult } from '../../shared/delivery-provenance';
+import { freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeclaredDeliveryRanges, locateDeliveryProvenance } from './delivery-provenance';
 import type { DeliveryAudioWindow, SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -158,8 +158,9 @@ export class ExportQueue {
   private receipt(item: QueueItem) {
     const active = this.current?.id === item.jobId && this.current.nativeId;
     const live = active && this.exporter.getJob(active);
-    const { signature, sourceIdentity, work, ...result } = item;
+    const { signature, sourceIdentity, work, deliveryRangeReview, ...result } = item;
     void work;
+    void deliveryRangeReview;
     void signature;
     return { ...result, ...(sourceIdentity && item.media && { canReview: true }), ...(live && item.state === 'running' && { phase: live.phase,
       totalFrames: live.totalFrames, completedFrames: live.completedFrames }) };
@@ -473,7 +474,7 @@ export class ExportQueue {
     }
   }
 
-  async provenance({ jobId, timeMs, reviewPoints }: DeliveryProvenanceAction): Promise<DeliveryProvenanceResult> {
+  async provenance({ jobId, timeMs, reviewPoints, reviewRanges, includeStoredReviewRanges, expectedReviewRangeVersion, reviewRangePatch, reviewRangeOffset }: DeliveryProvenanceAction): Promise<DeliveryProvenanceResult> {
     await this.pending;
     const item = find(this.index, jobId);
     if (!item) throw new QueueCommandError('UNKNOWN_JOB');
@@ -492,11 +493,51 @@ export class ExportQueue {
     })));
     if (result.status === 'frozen' && reviewPoints)
       result.reviewCoverage = locateDeclaredDeliveryReview(archive, reviewPoints, item.media);
+    if (reviewRangePatch && (reviewRanges || expectedReviewRangeVersion === undefined))
+      throw new QueueCommandError('INVALID_REVIEW_RANGE');
+    const stored = item.deliveryRangeReview?.declarations ?? [];
+    let declarations = reviewRanges ?? stored;
+    if (reviewRangePatch?.kind === 'append') declarations = [...stored, ...reviewRangePatch.declarations];
+    if (reviewRangePatch?.kind === 'remove') {
+      const removed = new Set(reviewRangePatch.indexes);
+      if (removed.size !== reviewRangePatch.indexes.length || reviewRangePatch.indexes.some(index => index >= stored.length))
+        throw new QueueCommandError('INVALID_REVIEW_RANGE');
+      declarations = stored.filter((_, index) => !removed.has(index));
+    }
+    if (declarations.length > DELIVERY_REVIEW_RANGE_CAPACITY) throw new QueueCommandError('REVIEW_RANGE_CAPACITY');
+    if (result.status === 'frozen' && (reviewRanges || includeStoredReviewRanges || reviewRangePatch))
+      result.reviewRangeCoverage = locateDeclaredDeliveryRanges(archive, declarations, item.media, item.deliveryRangeReview?.version ?? 0);
     // Verify the current published file last; a slow local draft lookup must
     // not let the UI present old evidence for a replacement written meanwhile.
     const current = await readDeliveryIdentity(item.outputPath).catch(() => null);
     if (!sameTargetIdentity(item.sourceIdentity, current) || !sameTargetIdentity(item.sourceIdentity, find(this.index, jobId)?.sourceIdentity ?? null)) {
       return { status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' };
+    }
+    if (expectedReviewRangeVersion !== undefined) {
+      if ((!reviewRanges && !reviewRangePatch) || result.status !== 'frozen' || !result.reviewRangeCoverage || this.stopped)
+        throw new QueueCommandError('INVALID_REVIEW_RANGE');
+      const coverage = result.reviewRangeCoverage;
+      if (coverage.ranges.some(row => row.status !== 'bound')) throw new QueueCommandError('INVALID_REVIEW_RANGE');
+      const version = await this.change(index => {
+        const latest = find(index, jobId);
+        if (!latest || latest.state !== 'completed' || latest.capturedAt !== item.capturedAt ||
+          latest.revision !== item.revision || latest.attempts !== item.attempts ||
+          !sameTargetIdentity(item.sourceIdentity!, latest.sourceIdentity ?? null) ||
+          (latest.deliveryRangeReview?.version ?? 0) !== expectedReviewRangeVersion)
+          throw new QueueCommandError('STALE_REVIEW_RANGE');
+        latest.deliveryRangeReview = { version: expectedReviewRangeVersion + 1, declarations };
+        return latest.deliveryRangeReview.version;
+      });
+      coverage.recordVersion = version;
+      const after = await readDeliveryIdentity(item.outputPath).catch(() => null);
+      if (!sameTargetIdentity(item.sourceIdentity, after) ||
+        !sameTargetIdentity(item.sourceIdentity, find(this.index, jobId)?.sourceIdentity ?? null))
+        return { status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' };
+    }
+    if (result.status === 'frozen' && result.reviewRangeCoverage) {
+      const coverage = result.reviewRangeCoverage;
+      coverage.rangeOffset = Math.min(reviewRangeOffset ?? 0, Math.max(0, Math.floor((coverage.rangeTotal - 1) / DELIVERY_REVIEW_RANGE_PAGE) * DELIVERY_REVIEW_RANGE_PAGE));
+      coverage.ranges = coverage.ranges.slice(coverage.rangeOffset, coverage.rangeOffset + DELIVERY_REVIEW_RANGE_PAGE);
     }
     return result;
   }
