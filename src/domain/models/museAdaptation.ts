@@ -112,6 +112,13 @@ export const MuseCausalCutReceiptSchema = z.strictObject({
   beforeDigest: z.hash('sha256'), afterDigest: z.hash('sha256'),
 });
 
+/** One explicitly selected existing prop; no inference from names or source text. */
+export const MusePropRevisionReviewSchema = z.strictObject({
+  causalReview: MuseCausalReviewSchema, compare: MuseSourceRevisionSchema,
+  occurrenceId: z.uuid(), targetId: z.uuid(), sourceAssetId: z.uuid(), replacementAssetId: z.uuid(),
+});
+export type MusePropRevisionReview = z.infer<typeof MusePropRevisionReviewSchema>;
+
 export const MuseAdaptationReportQuerySchema = z.strictObject({
   kind: z.literal('script-source'), sourceId: z.uuid(),
   text: z.string().trim().min(1).max(120).optional(), shotId: z.uuid().optional(), dialogueId: z.uuid().optional(),
@@ -119,11 +126,14 @@ export const MuseAdaptationReportQuerySchema = z.strictObject({
   compare: MuseSourceRevisionSchema.optional(),
   ruleUpgrade: MuseRuleUpgradeSchema.optional(),
   causalReview: MuseCausalReviewSchema.optional(),
+  propRevisionReview: MusePropRevisionReviewSchema.optional(),
 }).refine(row => !row.dialogueId && row.bindingIndex === undefined || !!row.shotId, 'Specify the formal Shot to inspect a Dialogue or adaptation link.')
-  .refine(row => !row.ruleUpgrade || (!row.compare && !row.shotId && !row.dialogueId && row.bindingIndex === undefined && !row.text),
+  .refine(row => !row.ruleUpgrade || (!row.propRevisionReview && !row.compare && !row.shotId && !row.dialogueId && row.bindingIndex === undefined && !row.text),
     'Compare proposed rules separately from excerpt revisions and text queries.')
-  .refine(row => !row.causalReview || (!row.ruleUpgrade && !row.compare && !row.shotId && !row.dialogueId && row.bindingIndex === undefined && !row.text),
-    'Review causal bindings separately from source revisions and filtered excerpts.');
+  .refine(row => !row.causalReview || (!row.propRevisionReview && !row.ruleUpgrade && !row.compare && !row.shotId && !row.dialogueId && row.bindingIndex === undefined && !row.text),
+    'Review causal bindings separately from source revisions and filtered excerpts.')
+  .refine(row => !row.propRevisionReview || (!row.causalReview && !row.ruleUpgrade && !row.compare && !row.shotId && !row.dialogueId && row.bindingIndex === undefined && !row.text),
+    'Review one explicit prop revision separately.');
 export type MuseAdaptationReportQuery = z.infer<typeof MuseAdaptationReportQuerySchema>;
 
 /** A new adaptation explicitly selects saved excerpts and newly authored links.

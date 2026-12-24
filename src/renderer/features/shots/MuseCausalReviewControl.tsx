@@ -1,8 +1,8 @@
 import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../../domain/scene/museCausalCut';
 import { useState } from 'react';
-import { MuseCausalReviewSchema } from '../../../domain/models/museAdaptation';
+import { MuseCausalReviewSchema, MusePropRevisionReviewSchema } from '../../../domain/models/museAdaptation';
 import type { GenesisScriptSource } from '../../../domain/models/genesisScriptSource';
-import { previewMuseCausalReview } from '../../../domain/scene/museAdaptation';
+import { previewMuseCausalReview, previewMusePropRevision } from '../../../domain/scene/museAdaptation';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
@@ -19,6 +19,8 @@ export function MuseCausalReviewControl({ snapshot, source, disabled }: {
   const [input, setInput] = useState('');
   const [error, setError] = useState('');
   const [out, setOut] = useState('');
+  const [propInput, setPropInput] = useState('');
+  const [propPreview, setPropPreview] = useState<{ snapshot: EditorProjectSnapshot; report: ReturnType<typeof previewMusePropRevision> }>();
   const [cut, setCut] = useState<{ snapshot: EditorProjectSnapshot; input: string; out: string;
     receipt: ReturnType<typeof planMuseCausalShorten>['receipt'] }>();
   const [preview, setPreview] = useState<{ snapshot: EditorProjectSnapshot; input: string;
@@ -56,6 +58,19 @@ export function MuseCausalReviewControl({ snapshot, source, disabled }: {
           setError('');
         } catch (failure) { setError(failure instanceof Error ? failure.message : '无法撤回。'); }
       }}>撤回缩短 {receipt.request.review.affectedOccurrenceIds[0]}</Button>)}
+    <details><summary>原著修订与道具候选</summary>
+      <label>明确版本与道具选择 JSON<textarea value={propInput} disabled={disabled} maxLength={75000}
+        placeholder='{"causalReview":{...},"compare":{...},"occurrenceId":"…","targetId":"…","sourceAssetId":"…","replacementAssetId":"…"}'
+        onChange={event => { setPropInput(event.target.value); setPropPreview(undefined); }} /></label>
+      <Button variant="secondary" disabled={disabled || !propInput.trim()} onClick={() => {
+        try {
+          const request = MusePropRevisionReviewSchema.parse(JSON.parse(propInput));
+          setPropPreview({ snapshot, report: previewMusePropRevision(snapshot.project, source, request) }); setError('');
+        } catch (failure) { setPropPreview(undefined); setError(failure instanceof Error ? failure.message : '无法定位候选。'); }
+      }}>比较道具修订</Button>
+      {propPreview?.snapshot === snapshot && <p>{propPreview.report.status === 'native-candidate-unverified' ? '原生可比候选，素材未核验' : '保留原版'} ·
+        {propPreview.report.impactedClues.join(' / ')} · 同名未绑定 {propPreview.report.unboundSameName.length} · {propPreview.report.reasons.join(' / ')} · {propPreview.report.note}</p>}
+    </details>
     {error && <p role="alert">{error}</p>}
     {preview && live && <>
       <label>普通末次出镜缩短至源时刻（毫秒）<input value={out} onChange={event => { setOut(event.target.value); setCut(undefined); }} /></label>

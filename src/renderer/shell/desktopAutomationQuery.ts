@@ -230,7 +230,7 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget, guar
       return { ok: false, code: 'REVISION_CONFLICT', message: 'The selected Project snapshot has changed.' };
     }
   }
-  if (target.kind === 'script-source-selection' && guard?.revision === undefined || target.kind === 'script-source' && (!guard || target.causalReview && guard.revision === undefined)) {
+  if (target.kind === 'script-source-selection' && guard?.revision === undefined || target.kind === 'script-source' && (!guard || (target.causalReview || target.propRevisionReview) && guard.revision === undefined)) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'Choose the active Project snapshot explicitly before reading source excerpts.' };
   }
   if (!snapshot || instanceId === null) {

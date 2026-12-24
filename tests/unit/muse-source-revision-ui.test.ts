@@ -55,6 +55,46 @@ it('previews exact source revision, lists original-shot prop review only, and se
   const canonical = ProjectSchema.parse({ ...project, shots: [simpleShot] });
   const simple = ProjectSchema.parse({ ...canonical, genesisScriptSources: project.genesisScriptSources!.map(row =>
     ({ ...row, shots: row.shots.map(entry => ({ ...entry, snapshot: stableReceiptJson(canonical.shots[0]!) })) })) });
+  // Explicit original-version prop cue, one isolated occurrence and a separately
+  // registered same-size replacement: native feasibility without a Project write.
+  const replacementAsset = crypto.randomUUID();
+  const prop = { ...simpleShot.layers.find(row => row.id === originalProp.id)!, source: { kind: 'asset' as const, assetId: propAsset } };
+  const intendedShot = { ...simpleShot, layers: [simpleShot.layers.find(row => row.id === simpleShot.backgroundLayerId)!, prop, { ...prop, id: manualProp, zIndex: 40 }] };
+  const rawPropCandidate = ProjectSchema.parse({ ...project,
+    assets: [...project.assets.map(row => row.id === propAsset ? { ...row, sha256: 'a'.repeat(64) } : row),
+      { ...project.assets.find(row => row.id === propAsset)!, id: replacementAsset, sha256: 'b'.repeat(64) }],
+    shots: [intendedShot], editorialSequences: [{ id: sequenceId, name: '单次出镜', occurrences: [
+      { id: duplicateOccurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 500 },
+    ] }],
+    genesisScriptSources: project.genesisScriptSources!.map(row => ({ ...row, adaptation: {
+      ...row.adaptation!, clues: row.adaptation!.clues.map(clue => ({ ...clue, cues: clue.cues.map(cue => ({ ...cue, atMs: 200 })) })) } })),
+  });
+  const propProject = ProjectSchema.parse({ ...rawPropCandidate, genesisScriptSources: rawPropCandidate.genesisScriptSources!.map(row =>
+    ({ ...row, shots: row.shots.map(entry => ({ ...entry, snapshot: stableReceiptJson(rawPropCandidate.shots[0]!) })) })) });
+  const propRequest = { compare: { workId, version: 'V2', replacements: [{ key: 'ledger', at, text: '她翻出收据。' }], removedKeys: [] },
+    causalReview: { ...causal, bindings: [{ ...causal.bindings[1]!, role: 'prop' as const }] },
+    occurrenceId: duplicateOccurrenceId, targetId: prop.id, sourceAssetId: propAsset, replacementAssetId: replacementAsset };
+  const beforeProp = stableReceiptJson(propProject);
+  const comparison = readMuseAdaptation(propProject, { kind: 'script-source', sourceId, propRevisionReview: propRequest })!.propRevisionReview!;
+  expect(comparison).toMatchObject({ status: 'native-candidate-unverified', applied: false, mediaFilesChecked: false,
+    candidate: { source: { assetId: replacementAsset } }, impactedClues: ['clue'],
+    unboundSameName: [{ shotId: shot.id, layerId: manualProp }] });
+  expect(stableReceiptJson(propProject)).toBe(beforeProp);
+  const manualChanged = ProjectSchema.parse({ ...propProject, shots: propProject.shots.map(row =>
+    ({ ...row, layers: row.layers.map(layer => layer.id === prop.id ? { ...layer, name: 'later manual edit' } : layer) })) });
+  expect(readMuseAdaptation(manualChanged, { kind: 'script-source', sourceId, propRevisionReview: propRequest })!.propRevisionReview)
+    .toMatchObject({ status: 'preserve-original', applied: false });
+  expect(() => readMuseAdaptation(propProject, { kind: 'script-source', sourceId,
+    propRevisionReview: { ...propRequest, targetId: manualProp } })).toThrow(/明确绑定/);
+  editorProjectStore.open('prop-candidate.pandastage', propProject);
+  const propSnapshot = editorProjectStore.getSnapshot()!;
+  const propSession = crypto.randomUUID();
+  expect(executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: propSession, requestId: crypto.randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+    command: { name: 'query', snapshot: { sessionId: propSession, projectId: propProject.id, instanceId: editorProjectStore.getProjectInstanceId()!, revision: propSnapshot.revision }, target: { kind: 'script-source', sourceId, propRevisionReview: propRequest } },
+  }), () => false)).toMatchObject({ ok: true, data: { propRevisionReview: { status: 'native-candidate-unverified', applied: false } } });
+  expect(editorProjectStore.getSnapshot()).toBe(propSnapshot);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   const request = { sourceId, review: causal, operationId: crypto.randomUUID(), sourceOutMs: 450 };
   // Updating the authored baseline makes these features formal, rather than merely
   // testing the pre-existing manual-edit protection. The new cut must still reject.
@@ -179,5 +219,13 @@ it('previews exact source revision, lists original-shot prop review only, and se
     await act(async () => button('预览差异').click());
     expect(actions.plan).toHaveBeenLastCalledWith(expect.objectContaining({update:{sourceId,sourceRevision:{workId,version:'V2',replacements:[],removedKeys:['ledger']}}}));
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    editorProjectStore.open('prop-review-gui.pandastage', propProject);
+    const uiPropSnapshot = editorProjectStore.getSnapshot()!;
+    await act(async () => root.render(createElement(GenesisScriptUpdatePanel,{snapshot:uiPropSnapshot,actions,disabled:false,initialScript:'镜头：镜头\n对白：\n熊猫：收据。',back:()=>{},done:()=>{}})));
+    select('作品', sourceId);
+    edit('明确版本与道具选择 JSON', JSON.stringify(propRequest)); act(() => button('比较道具修订').click());
+    expect(host.textContent).toContain('原生可比候选，素材未核验');
+    expect(host.textContent).toContain('同名未绑定 1');
+    expect(editorProjectStore.getSnapshot()).toBe(uiPropSnapshot);
   } finally { await act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });
