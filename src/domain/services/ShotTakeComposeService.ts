@@ -175,7 +175,10 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
       sources.voice = { takeId: baseResolved.take.id, takeName: baseResolved.take.name, fellBackToBase: true };
     }
   }
-  if (requested.pauses !== baseTakeId) {
+  if (input.selections.pauses === undefined) {
+    // With no separate timing choice the selected recording supplies both clocks.
+    sources.pauses = { ...sources.voice };
+  } else if (requested.pauses !== sources.voice.takeId) {
     const pausesShot = resolvedMap.pauses.shot;
     const pauseConflicts: ShotTakeComposeConflict[] = [];
     for (const baseLine of baseShot.dialogues) {

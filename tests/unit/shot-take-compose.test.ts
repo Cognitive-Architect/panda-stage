@@ -343,3 +343,19 @@ it('reports the retained recording timing when pauses cannot fit (#2153 R4)', ()
   expect(plan.conflicts).toMatchObject([{ channel: 'pauses', dialogueId: f.d2Id }]);
   expect(plan.candidateProject!.shots[0]!.dialogues).toEqual(copy.dialogues);
 });
+
+it.each([true, false])('uses the actual pause source when base timing is explicitly selected: %s', explicit => {
+  const f = buildShot9ThreeTakesFixture();
+  const plan = planShotTakeComposition(f.project, {
+    shotId: f.shotId, baseTakeId: f.takeAId,
+    selections: { voice: f.takeCId, ...(explicit ? { pauses: f.takeAId } : {}) },
+  });
+  expect(plan.conflicts).toEqual([]);
+  const shot = plan.candidateProject!.shots[0]!;
+  const line = shot.dialogues.find(d => d.id === f.d2Id)!;
+  const start = explicit ? 2438 : 2563;
+  expect(line.startMs).toBe(start);
+  expect(shot.audioClips.find(c => c.id === line.audioClipId)?.startMs).toBe(start);
+  expect(plan.sources.pauses.takeId).toBe(explicit ? f.takeAId : f.takeCId);
+  expect(plan.sources.voice.takeId).toBe(f.takeCId);
+});
