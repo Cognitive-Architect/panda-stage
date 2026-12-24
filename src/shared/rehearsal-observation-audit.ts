@@ -1,4 +1,4 @@
-import { IntentionalMissScopeSchema } from '../domain/models/editorialSequence';
+import { IntentionalMissScopeSchema, IntentionalMissWindowSchema } from '../domain/models/editorialSequence';
 import { z } from 'zod';
 import { ExportObservationRegionSchema } from './desktop-frame-observation';
 
@@ -26,7 +26,7 @@ const EditorialTechniqueEvidence = z.strictObject({
   kind: z.enum(['intentional-airborne','intentional-miss']), status: z.enum(['declared-in-window', 'outside-window', 'unavailable']),
   sourceStartMs: Frame.optional(), sourceEndMs: Frame.optional(), recorded: z.literal(true).optional(),
   reason: z.string().optional(),
-  relation: IntentionalMissScopeSchema.optional(), geometry: z.literal('unverified').optional(),
+  relation: IntentionalMissWindowSchema.optional(), geometry: z.literal('unverified').optional(),
 });
 const SeamEndpointSchema = z.strictObject({
   occurrenceId:z.uuid(),shotId:z.uuid(),takeId:z.uuid().nullable(),actorLayerId:z.uuid(),boneId:z.uuid(),

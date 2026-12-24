@@ -1,3 +1,4 @@
+import { verifyEditorialMissMedia } from './desktop-automation-miss-media';
 import { readRehearsalPerformanceReview } from './desktop-automation-performance-review';
 import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
@@ -481,6 +482,7 @@ type Batch = {
   continuousRows?: Map<string, { characterId?: string; contacts?: FootContactObservation[]; jobs: Job[]; regions: (ExportObservationRegion | null)[];
     borrowedFrames?: Map<number, Job>; peerFrames?: Map<number, { frame: ObservedFrame; job: Job }>; soundtrack?: Soundtrack; prefixSoundtrack?: Soundtrack; intermediateSoundtrack?: Soundtrack;
     editorialPosition?: ReturnType<typeof editorialReviewPosition>;
+    editorialMissMediaReady?: boolean;
     editorialContinuity?: ReturnType<typeof editorialContinuityEvidence>;
     editorialTechniqueSamples?: ReturnType<typeof editorialTechniqueSamples>;
     audioError?: string; prefixAudioError?: string; auditAudio?: AuditAudioClock; finalShotFrame?: number; noteSources?: Set<string>; performanceReview?: RehearsalPerformanceReview }>;
@@ -2536,6 +2538,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 continuous.editorialPosition = editorialReviewPosition(editorial.audition, action.shotId, editorialReview);
                 continuous.editorialContinuity = editorialContinuityEvidence(editorial.audition,editorialReview);
                 continuous.editorialTechniqueSamples = editorialTechniqueSamples(editorial.audition, action.shotId, editorialReview, frameIndexes!);
+                if (editorialReview.technique?.kind==='intentional-miss') {
+                  // One exact managed-byte verification per frozen lane, including hidden prop/actor registrations.
+                  continuous.editorialMissMediaReady ??= await verifyEditorialMissMedia(projectRoot,editorial.audition,action.shotId,editorialReview);
+                  if (!continuous.editorialMissMediaReady) {
+                    const position=continuous.editorialPosition;
+                    if (position?.technique) continuous.editorialPosition={...position,authored:'unavailable',
+                      technique:{...position.technique,status:'unavailable'}};
+                    continuous.editorialTechniqueSamples=continuous.editorialTechniqueSamples?.map(sample=>sample.technique
+                      ? {...sample,status:'unavailable',technique:{...sample.technique,status:'unavailable'}} : sample);
+                  }
+                }
               }
               if (editorial && !batch.editorialSupport?.blockedRanges.length) {
                 const candidateSupport = inspectEditorialRangeSupport(editorial.audition, frameIndexes![0]!, frameIndexes!.at(-1)!, action.shotId, editorialOccurrenceId);

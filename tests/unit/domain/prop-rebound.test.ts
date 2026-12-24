@@ -1,11 +1,18 @@
 import { buildProjectWithAnimation } from './testProject';
 import { EditorialReviewClueSchema, EditorialReviewEvidenceSchema } from '../../../src/shared/rehearsal-observation-audit';
-import { editorialReviewPosition, editorialTechniqueSamples, saveIntentionalMiss } from '../../../src/shared/rehearsal-editorial-observation';
+import { editorialMissMediaIds, editorialReviewPosition, editorialTechniqueSamples, saveIntentionalMiss } from '../../../src/shared/rehearsal-editorial-observation';
 import { rehearsalAuditReport, type AuditSample } from '../../../src/domain/services/rehearsalObservationAudit';
 import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../../src/shared/desktop-automation-api';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { encodeRgbaPng } from '../../../src/main/services/sprite-sheet-atlas';
+import { verifyEditorialMissMedia } from '../../../src/main/ipc/desktop-automation-miss-media';
+import { stableReceiptJson } from '../../../src/domain/scene/stable-receipt-json';
+import { resolveActiveSkinIdAtTime } from '../../../src/domain/selectors/layerCharacterAppearance';
 import { characterEndEffectorLayerStageMatrix } from '../../../src/domain/character-end-effector-lock';
 import { createCharacterPartAnimationClip } from '../../../src/domain/character-part-animation';
 import { pointThroughContactMatrix } from '../../../src/domain/services/LayerContactMarkService';
@@ -287,6 +294,125 @@ describe('explicitly authored missed hand in the native rebound path', () => {
       expect(editorProjectStore.undo()).toBe(true);
       expect(editorProjectStore.getSnapshot()!.project.editorialSequences![0]!.occurrences[0]!.intentionalMisses).toBeUndefined();
     } finally { editorProjectStore.clear(); }
+  });
+
+  it('moves the exact saved miss window with its occurrence, not with global frames or unrelated picture/audio edits', () => {
+    const {initial,command,receiver,donor}=setup();
+    const result=planPropRebound(initial,command);
+    if (result.status!=='planned') throw Error('missing candidate');
+    const sequenceId=randomUUID(),occurrenceId=randomUUID(),repeatId=randomUUID();
+    const occurrence={id:occurrenceId,shotId:command.shotId,sourceInMs:0,sourceOutMs:2000};
+    const project=ProjectSchema.parse({...result.project,assets:result.project.assets.map(asset=>({...asset,sha256:'a'.repeat(64)})),
+      editorialSequences:[{id:sequenceId,name:'两次出镜',occurrences:[occurrence,{...occurrence,id:repeatId}]}],activeEditorialSequenceId:sequenceId});
+    const relation={propLayerId:command.layerId,handId:command.intentionalMiss.handId,gripMarkId:command.intentionalMiss.gripMarkId,startFrame:11,endFrame:14};
+    const clue=EditorialReviewClueSchema.parse({occurrenceId,frame:12,category:'binding',layerId:receiver.id,
+      expectation:'漏接',note:'导演明确漏接',technique:{kind:'intentional-miss',relation}});
+    const saved=ProjectSchema.parse(JSON.parse(JSON.stringify(saveIntentionalMiss(project,sequenceId,command.shotId,clue,null))));
+    const declaration=saved.editorialSequences![0]!.occurrences[0]!.intentionalMisses![0]!;
+    expect(declaration.sourceWindow).toEqual({startMs:exportFrameTimeMs(11),endMs:exportFrameTimeMs(14)});
+    const audioId=randomUUID();
+    const edited=ProjectSchema.parse({...saved,assets:[...saved.assets,{id:audioId,kind:'audio',name:'无关音轨',relativePath:'other.wav',
+      mimeType:'audio/wav',durationMs:500,usage:'sfx',keywords:[]}],shots:saved.shots.map(shot=>({...shot,
+      layers:shot.layers.map(layer=>layer.id===donor.id?{...layer,x:layer.x+90}:layer),
+      audioClips:[...shot.audioClips,{id:randomUUID(),name:'无关音轨',assetId:audioId,role:'sfx',startMs:300,endMs:800,offsetMs:0,volume:.5}]})),
+      editorialSequences:saved.editorialSequences!.map(sequence=>({...sequence,
+        occurrences:[{...occurrence,id:randomUUID(),sourceOutMs:1100},...sequence.occurrences]}))});
+    // Non-grid prior duration shifts the absolute output samples. Read their
+    // actual source clocks, not an assumed fixed frame offset.
+    const window=declaration.sourceWindow!;
+    const frames=Array.from({length:120},(_,frame)=>frame).filter(frame=>{
+      const mapped=mapProjectTime(edited,exportFrameTimeMs(frame));
+      return mapped.occurrenceId===occurrenceId&&mapped.shotLocalTimeMs>=window.startMs&&mapped.shotLocalTimeMs<window.endMs;
+    });
+    const movedClue={...clue,frame:frames[0]!,technique:{kind:'intentional-miss' as const,relation:{...relation,startFrame:frames[0]!,endFrame:frames.at(-1)!+1}}};
+    expect(editorialReviewPosition(edited,command.shotId,movedClue)?.technique).toMatchObject({recorded:true,status:'declared-in-window',
+      sourceStartMs:window.startMs,sourceEndMs:window.endMs,relation:movedClue.technique!.relation});
+    expect(editorialTechniqueSamples(edited,command.shotId,movedClue,[frames[0]!-1,frames[0]!,frames.at(-1)!+1])?.map(row=>row.status))
+      .toEqual(['outside-window','declared-in-window','outside-window']);
+    expect(editorialReviewPosition(edited,command.shotId,{...movedClue,frame:frames[0]!+48,occurrenceId:repeatId})?.technique)
+      .toMatchObject({status:'unavailable'});
+    const retimed=ProjectSchema.parse({...edited,editorialSequences:edited.editorialSequences!.map(sequence=>({...sequence,
+      occurrences:sequence.occurrences.map(row=>row.id===occurrenceId?{...row,rate:2}:row)}))});
+    const fastFrames=Array.from({length:120},(_,frame)=>frame).filter(frame=>{
+      const mapped=mapProjectTime(retimed,exportFrameTimeMs(frame));
+      return mapped.occurrenceId===occurrenceId&&mapped.shotLocalTimeMs>=window.startMs&&mapped.shotLocalTimeMs<window.endMs;
+    });
+    const fastClue={...movedClue,frame:fastFrames[0]!,technique:{kind:'intentional-miss' as const,
+      relation:{...relation,startFrame:fastFrames[0]!,endFrame:fastFrames.at(-1)!+1}}};
+    expect(editorialReviewPosition(retimed,command.shotId,fastClue)?.technique).toMatchObject({recorded:true,status:'declared-in-window'});
+    const changed=ProjectSchema.parse({...retimed,shots:retimed.shots.map(shot=>({...shot,layers:shot.layers.map(layer=>layer.id!==command.layerId?layer:{...layer,x:layer.x+1})}))});
+    expect(editorialReviewPosition(changed,command.shotId,fastClue)?.technique).toMatchObject({recorded:true,status:'unavailable'});
+    // Slow legal output may exceed the authoring frame limit, without growing
+    // the request or clipping the saved source window.
+    const longClue={...clue,technique:{kind:'intentional-miss' as const,relation:{...relation,startFrame:2,endFrame:42}}};
+    const longSaved=saveIntentionalMiss(project,sequenceId,command.shotId,longClue,null);
+    const slow=ProjectSchema.parse({...longSaved,editorialSequences:longSaved.editorialSequences!.map(sequence=>({...sequence,
+      occurrences:sequence.occurrences.map(row=>row.id===occurrenceId?{...row,rate:.125}:row)}))});
+    const slice={...longClue,frame:100,technique:{kind:'intentional-miss' as const,relation:{...relation,startFrame:95,endFrame:105}}};
+    const slowEvidence=editorialReviewPosition(slow,command.shotId,slice)!;
+    expect(slowEvidence.technique).toMatchObject({recorded:true,status:'declared-in-window'});
+    expect(slowEvidence.technique).toMatchObject({relation:{startFrame:expect.any(Number),endFrame:expect.any(Number)}});
+    const outputRelation=slowEvidence.technique&&'relation' in slowEvidence.technique?slowEvidence.technique.relation:undefined;
+    expect(outputRelation!.endFrame-outputRelation!.startFrame).toBeGreaterThan(288);
+    expect(EditorialReviewEvidenceSchema.safeParse({...slowEvidence,picture:'incomplete',sound:'not-captured'}).success).toBe(true);
+
+    const parented=new LayerService().setParent(project,command.shotId,receiver.id,donor.id,0);
+    const parentBound=saveIntentionalMiss(parented,sequenceId,command.shotId,clue,null);
+    const parentChanged=ProjectSchema.parse({...parentBound,shots:parentBound.shots.map(shot=>({...shot,layers:shot.layers.map(layer=>
+      layer.id===donor.id?{...layer,x:layer.x+10}:layer)}))});
+    expect(editorialReviewPosition(parentChanged,command.shotId,clue)?.technique).toMatchObject({recorded:true,status:'unavailable'});
+
+    const trimmed=ProjectSchema.parse({...retimed,editorialSequences:retimed.editorialSequences!.map(sequence=>({...sequence,
+      occurrences:sequence.occurrences.map(row=>row.id===occurrenceId?{...row,sourceInMs:window.startMs+1}:row)}))});
+    const historic={...clue,frame:Math.ceil(1100*project.fps/1000)};
+    expect(editorialReviewPosition(trimmed,command.shotId,historic)?.technique).toMatchObject({recorded:true,status:'unavailable'});
+
+    // Real old receipt hash, from its original absolute-window contract. No
+    // guessed rebase of legacy records without a persisted source window.
+    const shot=saved.shots[0]!,actor=shot.layers.find(row=>row.id===receiver.id)!,prop=shot.layers.find(row=>row.id===command.layerId)!;
+    const character=saved.characters.find(row=>row.id===declaration.characterId)!;
+    const media=[...editorialMissMediaIds(saved,command.shotId,clue)!].sort().map(id=>saved.assets.find(asset=>asset.id===id));
+    const skins=[11,12,13].map(frame=>resolveActiveSkinIdAtTime(character,actor,shot.timelineEvents,exportFrameTimeMs(frame)));
+    const identity=createHash('sha256').update(stableReceiptJson({relation,actor,prop,context:shot,character,media,skins,
+      fps:saved.fps,firstSource:exportFrameTimeMs(11),lastSource:exportFrameTimeMs(13),takeId:null})).digest('hex');
+    const legacy=ProjectSchema.parse({...saved,editorialSequences:saved.editorialSequences!.map(sequence=>({...sequence,
+      occurrences:sequence.occurrences.map(row=>row.id===occurrenceId?{...row,intentionalMisses:[{...declaration,sourceWindow:undefined,identity}]}:row)}))});
+    expect(editorialReviewPosition(legacy,command.shotId,clue)?.technique).toMatchObject({recorded:true,status:'declared-in-window'});
+    const movedLegacy=ProjectSchema.parse({...legacy,editorialSequences:legacy.editorialSequences!.map(sequence=>({...sequence,
+      occurrences:[{...occurrence,id:randomUUID()},...sequence.occurrences]}))});
+    expect(editorialReviewPosition(movedLegacy,command.shotId,{...clue,frame:60})?.technique).toMatchObject({recorded:true,status:'unavailable'});
+  });
+
+  it('checks the actual managed bytes of the selected miss prop even when it is hidden', async () => {
+    const {initial,command,receiver}=setup();
+    const planned=planPropRebound(initial,command);
+    if (planned.status!=='planned') throw Error('missing candidate');
+    const root=await mkdtemp(path.join(tmpdir(),'panda-miss-media-'));
+    try {
+      await mkdir(path.join(root,'assets'));
+      const assets=await Promise.all(planned.project.assets.map(async (asset,i)=>{
+        if (asset.kind!=='image') return asset;
+        const bytes=encodeRgbaPng({width:asset.width,height:asset.height,data:Buffer.alloc(asset.width*asset.height*4,Buffer.from([i+20,40,60,255]))});
+        const relativePath=`assets/${asset.id}.png`;
+        await writeFile(path.join(root,relativePath),bytes);
+        return {...asset,relativePath,sha256:createHash('sha256').update(bytes).digest('hex')};
+      }));
+      const sequenceId=randomUUID(),occurrenceId=randomUUID();
+      const project=ProjectSchema.parse({...planned.project,assets,shots:planned.project.shots.map(shot=>({...shot,layers:shot.layers.map(layer=>
+        layer.id===command.layerId?{...layer,visible:false}:layer)})),editorialSequences:[{id:sequenceId,name:'隐藏道具',
+        occurrences:[{id:occurrenceId,shotId:command.shotId,sourceInMs:0,sourceOutMs:2000}]}],activeEditorialSequenceId:sequenceId});
+      const clue=EditorialReviewClueSchema.parse({occurrenceId,frame:12,category:'binding',layerId:receiver.id,expectation:'漏接',note:'导演明确漏接',
+        technique:{kind:'intentional-miss',relation:{propLayerId:command.layerId,handId:command.intentionalMiss.handId,
+          gripMarkId:command.intentionalMiss.gripMarkId,startFrame:11,endFrame:14}}});
+      const saved=saveIntentionalMiss(project,sequenceId,command.shotId,clue,null);
+      const prop=saved.shots[0]!.layers.find(layer=>layer.id===command.layerId)!;
+      if (prop.source.kind!=='asset') throw Error('fixture');
+      const asset=assets.find(row=>row.id===(prop.source.kind==='asset'&&prop.source.assetId))!;
+      expect(await verifyEditorialMissMedia(root,saved,command.shotId,clue)).toBe(true);
+      await writeFile(path.join(root,asset.relativePath),'wrong bytes');
+      expect(editorialReviewPosition(saved,command.shotId,clue)?.technique).toMatchObject({recorded:true,status:'declared-in-window'});
+      expect(await verifyEditorialMissMedia(root,saved,command.shotId,clue)).toBe(false);
+    } finally {await rm(root,{recursive:true,force:true});}
   });
 
   it('keeps the missed prop unowned across a real editable source cut and landing', () => {
