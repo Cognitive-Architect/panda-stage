@@ -272,6 +272,21 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       pairs: [], unmatchedFirst: [{ beatLabel: '落地' }], unmatchedCandidate: [{ beatLabel: '起跳' }],
     });
     expect(sheet.candidates[4].status).toBe('failed');
+    const mixedCaptureCount = renderedTimes.length;
+    const mixedStatus = { name: 'job.status' as const, jobId: beats.jobId };
+    const mixedDiagnostic = (await run('job.status', { jobId: beats.jobId, receiptMode: 'diagnostic' })).data;
+    expect(mixedDiagnostic).toMatchObject({ jobId: beats.jobId, status: 'partial', completedCandidates: 4,
+      candidates: [...candidateIds.slice(0, 4).map((id: string) => ({ id, status: 'completed',
+        totalFrames: 1, frames: [{ available: true }] })), { id: candidateIds[4], status: 'failed' }],
+      evidenceSummary: { candidateCount: 5, requestedFrames: null, knownRequestedFrames: 4, unknownRequestedCandidates: 1,
+        frameReceipts: 4, readableFrames: 4, unreadableFrameReceipts: 0, knownUnverifiedFrames: 0 },
+      evidenceChecks: { picture: 'partially-readable' },
+    });
+    const mixedBrief = (await run('job.status', { jobId: beats.jobId, receiptMode: 'brief' })).data;
+    expect(mixedBrief.candidates).toEqual(mixedDiagnostic.candidates);
+    expect((await run('job.status', { jobId: beats.jobId, receiptMode: 'standard' })).data).toEqual(sheet);
+    expect(observation.inspect({ ...mixedStatus, receiptMode: 'diagnostic' })).toEqual({ ok: true, data: mixedDiagnostic });
+    expect(renderedTimes).toHaveLength(mixedCaptureCount);
     expect(await readFile(sheet.contactSheetPath, 'utf8')).toContain('落地');
     expect(JSON.parse(await readFile(sheet.manifestPath, 'utf8')).candidates[2].id).toBe(candidateIds[2]);
     const count = loads.length;

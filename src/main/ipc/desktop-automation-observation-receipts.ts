@@ -135,8 +135,25 @@ function batchCandidate(row: Row) {
 export function batchObservationStatusView(data: Row, mode?: ReceiptMode) {
   if (!mode || mode === 'standard') return data;
   const candidates = rows(data.candidates);
-  const frameLists = candidates?.flatMap(candidate => { const frames = rows(candidate.frames); return frames ? [frames] : []; });
+  // An unstarted/failed candidate may have no native subjob or frame list.
+  // Its omitted receipts cannot reduce the requested scope to the successful
+  // subset. Before native planning, totalFrames may legitimately be unknown.
+  const lanes = candidates?.map(candidate => {
+    const count = candidate.totalFrames;
+    const requested = typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : null;
+    const frames = rows(candidate.frames);
+    const readable = frames?.filter(frame => presence(frame, 'path')).length ?? 0;
+    return { requested, frames, readable };
+  });
+  const frameLists = lanes?.flatMap(lane => lane.frames ? [lane.frames] : []);
   const frames = frameLists?.length ? frameLists.flat() : undefined;
+  const knownLanes = lanes?.flatMap(lane => lane.requested === null ? [] : [{ ...lane, requested: lane.requested }]);
+  const knownRequestedFrames = knownLanes?.length ? knownLanes.reduce((sum, lane) => sum + lane.requested, 0) : null;
+  const unknownRequestedCandidates = lanes?.filter(lane => lane.requested === null).length ?? null;
+  const requestedFrames = unknownRequestedCandidates === 0 ? knownRequestedFrames : null;
+  const allRequestedReadable = lanes?.length && lanes.every(lane => lane.requested !== null && lane.requested > 0 &&
+    lane.frames?.length === lane.requested && lane.readable === lane.requested);
+
   const silhouetteSamples = rows(data.frameSamples);
   const common = () => ({
     ...pick(data, ['jobId', 'kind', 'status', 'revision', 'setId', 'shotId', 'mode', 'queued', 'waitingForRenderer',
@@ -180,14 +197,18 @@ export function batchObservationStatusView(data: Row, mode?: ReceiptMode) {
     nextAction: { name: 'job.status', jobId: data.jobId, receiptMode: 'standard' },
   });
   const readable = frames?.filter(frame => presence(frame, 'path')).length;
-  const evidenceSummary = () => ({ candidateCount: candidates?.length ?? null, frameReceipts: frames?.length ?? null,
-    readableFrames: readable ?? null, silhouetteSamples: silhouetteSamples?.length ?? null,
+  const evidenceSummary = () => ({ candidateCount: candidates?.length ?? null, requestedFrames, knownRequestedFrames,
+    unknownRequestedCandidates, frameReceipts: frames?.length ?? null, readableFrames: readable ?? null,
+    unreadableFrameReceipts: frames && readable !== undefined ? frames.length - readable : null,
+    knownUnverifiedFrames: knownLanes?.length
+      ? knownLanes.reduce((sum, lane) => sum + Math.max(0, lane.requested - lane.readable), 0) : null,
+    silhouetteSamples: silhouetteSamples?.length ?? null,
     measuredSamples: data.measuredSamples ?? null,
     unknownSamples: silhouetteSamples?.filter(sample => sample.status !== 'measured').length ?? null });
   return projectReceiptView(mode === 'detailed' ? { ...data, nextAction: { name: 'job.status', jobId: data.jobId, receiptMode: 'standard' } } : data, mode, {
     brief: common, diagnosticData: common, evidenceSummary,
     evidenceChecks: () => ({
-      picture: frames?.length ? readable === frames.length ? 'verified-readable'
+      picture: frames?.length ? allRequestedReadable ? 'verified-readable'
         : readable ? 'partially-readable' : 'unavailable' : 'not-reported',
       silhouette: silhouetteSamples ? data.mediaFreshness ?? 'not-reported' : 'not-reported',
       failureDetails: data.sheetError !== undefined || data.error !== undefined || data.reason !== undefined ||
