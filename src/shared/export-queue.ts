@@ -51,6 +51,8 @@ export const QueueItemSchema = z.strictObject({
     sourceMode: z.enum(['frozen', 'reprepare']), state: z.enum(['applying', 'applied', 'failed']),
     sourceUpdatedAt: z.string().optional(), message: z.string().optional(),
   })).max(32).optional(),
+  preparationFailures: z.array(z.strictObject({ reason: z.string().max(500),
+    recoveredAt: z.string().datetime() })).optional(),
   released: z.boolean().optional(), attempts: z.number().int().nonnegative(), reason: z.string().max(500).optional(),
   hasStarted: z.boolean().optional(),
   work: ReviewWorkSchema.optional(), sourceJobId: z.uuid().optional(), review: ReviewResultSchema.optional(),

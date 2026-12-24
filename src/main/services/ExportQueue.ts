@@ -350,10 +350,16 @@ export class ExportQueue {
     return { deliveries };
   }
 
+  /** Only the explicitly confirmed, same-source supplemental request may
+   * freeze a known failed preparation again. Ordinary submission is idempotent. */
+  async recoverRedelivery(root: string, snapshot: TrackedProjectSnapshot, request: QueueSubmission) {
+    return this.submit(root, snapshot, request, undefined, true);
+  }
+
   /** Capturing a snapshot does not reserve the renderer. A preparing receipt
    * is never proof of a durable, runnable task. */
   async submit(root: string, snapshot: TrackedProjectSnapshot, request: QueueSubmission,
-    batch?: Batch) {
+    batch?: Batch, recover = false) {
     if (this.stopped) throw new QueueCommandError('QUEUE_STOPPED');
     const { jobId, target } = request;
     const signature = createHash('sha256').update(JSON.stringify([root, snapshot.project.id, snapshot.openInstanceId,
@@ -363,8 +369,14 @@ export class ExportQueue {
       const previous = find(draft, jobId);
       if (previous) {
         if (previous.signature !== signature) throw new QueueCommandError('JOB_ID_CONFLICT');
-        return { item: previous, created: false };
-      }
+        if (!recover) return { item: previous, created: false };
+        if (!request.series?.redeliveryOf || previous.state !== 'attention' || previous.hasStarted !== false ||
+            previous.snapshotId || previous.work || previous.sourceIdentity || previous.media || previous.completedAt ||
+            previous.attempts !== 0 || previous.released ||
+            !previous.reason || previous.reason === 'SUBMIT_AGAIN' || previous.retargets?.length ||
+            this.freezing.has(jobId) || this.current?.id === jobId)
+          throw new QueueCommandError('REDELIVERY_PREPARATION_NOT_RECOVERABLE');
+      } else if (recover) throw new QueueCommandError('UNKNOWN_JOB');
       if (request.series && draft.items.some(item => item.series?.batchId === request.series!.batchId &&
         item.series.requestFingerprint !== request.series!.requestFingerprint))
         throw new QueueCommandError('JOB_ID_CONFLICT');
@@ -374,10 +386,17 @@ export class ExportQueue {
             original.series.batchId !== request.series.batchId || !original.series.mediaFingerprint ||
             original.series.mediaFingerprint !== request.series.mediaFingerprint ||
             original.series.sourceSignature !== request.series.sourceSignature ||
-            draft.items.some(item => item.series?.redeliveryOf === original.jobId ||
+            draft.items.some(item => item.jobId !== jobId && (item.series?.redeliveryOf === original.jobId ||
               (process.platform === 'win32' ? path.resolve(item.outputPath).toLowerCase() === path.resolve(request.outputPath).toLowerCase()
-                : path.resolve(item.outputPath) === path.resolve(request.outputPath))))
+                : path.resolve(item.outputPath) === path.resolve(request.outputPath)))))
           throw new QueueCommandError('JOB_ID_CONFLICT');
+      }
+      if (previous) {
+        previous.preparationFailures = [...(previous.preparationFailures ?? []),
+          { reason: previous.reason!, recoveredAt: new Date().toISOString() }];
+        previous.state = 'preparing';
+        delete previous.reason;
+        return { item: previous, created: true };
       }
       const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0, hasStarted: false,
         projectId: snapshot.project.id, projectName: snapshot.project.name, revision: snapshot.revision,

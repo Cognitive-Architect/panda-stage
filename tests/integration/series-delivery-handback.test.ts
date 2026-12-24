@@ -54,7 +54,7 @@ it('keeps real local film and editable project verification separate for each fr
         const sourceHash = createHash('sha256').update(await readFile(legacyAudio)).digest('hex');
         sourceMediaFingerprint = createHash('sha256').update(JSON.stringify([[assetId, sourceHash]])).digest('hex');
         withShot = { ...withShot, assets: [...withShot.assets, { id: assetId, kind: 'audio', name: 'legacy',
-          relativePath: 'assets/legacy.wav', mimeType: 'audio/wav', durationMs: 2000 }],
+          relativePath: 'assets/legacy.wav', mimeType: 'audio/wav', durationMs: 2000, sha256: sourceHash }],
           shots: withShot.shots.map(shot => ({ ...shot, audioClips: [{ id: randomUUID(), name: 'legacy', role: 'sfx',
             assetId, startMs: 0, endMs: 2000, offsetMs: 0, volume: 1 }] })) };
       }
@@ -188,7 +188,9 @@ it('keeps real local film and editable project verification separate for each fr
     const legacy = uncovered.legacyAudio!;
     const unchangedJson = await readFile(uncovered.projectFile);
     await rename(uncovered.outputPath, uncovered.outputPath + '.retained');
-    await exec(paths.ffmpegPath, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=880:duration=2', legacy]);
+    const originalAudio = await readFile(legacy);
+    const retainedOriginalFilm = await readFile(uncovered.outputPath + '.retained');
+    await rm(legacy);
     expect(await readFile(uncovered.projectFile)).toEqual(unchangedJson);
     const wrongMedia = { ...redelivery, jobId: uncovered.row.jobId, newJobId: randomUUID(),
       expectedSourceSignature: uncovered.row.series!.sourceSignature, outputPath: path.join(directory, 'Wrong-media.mp4') };
@@ -196,6 +198,42 @@ it('keeps real local film and editable project verification separate for each fr
     await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId: wrongMedia.newJobId }))
       .toMatchObject({ state: 'attention', reason: 'REQUIRED_MEDIA_UNAVAILABLE' }));
     expect(await queue.command({ kind: 'status', jobId: wrongMedia.newJobId })).not.toHaveProperty('snapshotId');
+    const failed = await queue.command({ kind: 'status', jobId: wrongMedia.newJobId });
+    const recover = { kind: 'retry-item' as const, jobId: wrongMedia.newJobId, batchId };
+    // Ordinary duplicate submissions are still read-only, not implicit retries.
+    expect(await service.command(wrongMedia)).toEqual(failed);
+    await expect(service.command({ ...wrongMedia, newJobId: randomUUID() })).rejects.toThrow('已有补交记录');
+    await exec(paths.ffmpegPath, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=880:duration=2', legacy]);
+    expect(await service.command(recover)).toMatchObject({ jobId: wrongMedia.newJobId });
+    await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId: wrongMedia.newJobId }))
+      .toMatchObject({ state: 'attention', reason: 'REQUIRED_MEDIA_UNAVAILABLE',
+        preparationFailures: [{ reason: 'REQUIRED_MEDIA_UNAVAILABLE' }] }));
+    await writeFile(legacy, originalAudio);
+    expect(await readFile(uncovered.projectFile)).toEqual(unchangedJson);
+    // Neither the original delivery nor the new target can be overwritten.
+    await writeFile(uncovered.outputPath, retainedOriginalFilm);
+    await expect(service.command(recover)).rejects.toThrow('缺失');
+    expect(await readFile(uncovered.outputPath)).toEqual(retainedOriginalFilm);
+    await rm(uncovered.outputPath);
+    await writeFile(wrongMedia.outputPath, retainedOriginalFilm);
+    await expect(service.command(recover)).rejects.toThrow('目标');
+    expect(await readFile(wrongMedia.outputPath)).toEqual(retainedOriginalFilm);
+    await rm(wrongMedia.outputPath);
+    expect(await service.command(recover)).toMatchObject({ jobId: wrongMedia.newJobId });
+    await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId: wrongMedia.newJobId }))
+      .toMatchObject({ state: 'queued', snapshotId: expect.any(String), attempts: 0,
+        preparationFailures: [{ reason: 'REQUIRED_MEDIA_UNAVAILABLE' }, { reason: 'REQUIRED_MEDIA_UNAVAILABLE' }] }));
+    const recovered = (await store.load()).items.find(item => item.jobId === wrongMedia.newJobId)!;
+    const frozen = await store.acquire(recovered.snapshotId!, recovered.jobId);
+    expect(frozen.candidate.mediaManifest).toEqual([expect.objectContaining({
+      sha256: createHash('sha256').update(originalAudio).digest('hex'),
+    })]);
+    expect(recovered.series?.mediaFingerprint).toBe(uncovered.row.series!.mediaFingerprint);
+    expect(recovered).not.toHaveProperty('reason');
+    expect((await store.load()).items.filter(item => item.series?.redeliveryOf === uncovered.row.jobId)).toHaveLength(1);
+    expect(await readFile(uncovered.outputPath + '.retained')).toEqual(retainedOriginalFilm);
+    await expect(readFile(wrongMedia.outputPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(service.command(recover)).rejects.toThrow('只允许重试');
     // A stale archive pin also stops a successful native freeze before publication.
     await rename(stalePin.outputPath, stalePin.outputPath + '.retained');
     const mismatchedPin = { ...redelivery, jobId: stalePin.row.jobId, newJobId: randomUUID(),

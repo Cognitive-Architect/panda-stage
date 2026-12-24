@@ -307,6 +307,9 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
         {receipt?.series && <button type="button" disabled={busy} onClick={() => inspect()}>核对本集交回</button>}
         {receipt?.series && receipt.state === 'completed' && tailEnd > 0 &&
           <button type="button" disabled={busy} onClick={() => inspect({ startMs: Math.max(0, tailEnd - 1000), endMs: tailEnd })}>核对最后一秒声音</button>}
+        {receipt?.preparationFailures?.length ? <details><summary>已保留的补交准备失败记录（{receipt.preparationFailures.length} 次）</summary>
+          {receipt.preparationFailures.map((entry, index) => <p key={index}>{queueProblem(entry.reason)}</p>)}
+        </details> : null}
         {receipt?.seriesUrgentNext && <span> · 下一个同批安全机会优先</span>}
         {receipt?.series && receipt.state === 'queued' && receipt.snapshotId &&
           <button type="button" disabled={busy} onClick={() => void operate(async () => {
@@ -322,12 +325,14 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
             if (!('capturedAt' in value) || value.jobId !== receipt.jobId) throw new Error('任务已变化，请重新核对。');
             setResults(results.map(item => item.jobId === value.jobId ? value : item));
           })}>取消这一份</button>}
-        {receipt?.snapshotId && ['failed', 'attention'].includes(receipt.state) &&
+        {receipt && (receipt.snapshotId || (receipt.series?.redeliveryOf && receipt.state === 'attention' &&
+          receipt.hasStarted === false && receipt.reason && receipt.reason !== 'SUBMIT_AGAIN')) &&
+          ['failed', 'attention'].includes(receipt.state) &&
           <button type="button" disabled={busy} onClick={() => void operate(async () => {
             const value = await run({ kind: 'retry-item', jobId: receipt.jobId, batchId });
             if (!('capturedAt' in value) || value.jobId !== receipt.jobId) throw new Error('未收到重试回执。');
             setResults(results.map(item => item.jobId === value.jobId ? value : item));
-          })}>只重试这一份冻结稿</button>}
+          })}>{receipt.snapshotId ? '只重试这一份冻结稿' : '恢复原素材并重试这一份补交'}</button>}
         {inspection?.jobId === row.jobId && <p>{inspection.verification === 'verified' && inspection.media
           ? `${inspection.media.width}×${inspection.media.height} · ${inspection.media.fps} fps · ${inspection.media.durationMs / 1000} 秒 · ${inspection.media.frames ?? '未知'} 帧 · ${inspection.media.audio ?? '无音轨'} · 原交付文件身份已核对`
           : inspection.verification === 'changed-or-unavailable' ? '当前文件已更换、丢失或不可读，实际媒体未知。'
