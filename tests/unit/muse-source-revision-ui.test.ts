@@ -12,6 +12,7 @@ import { buildProject, IDS } from './domain/testProject';
 it('previews exact source revision, lists original-shot prop review only, and sends the same revision to the existing plan without committing', async () => {
   const base = buildProject(), sourceId = crypto.randomUUID(), workId = crypto.randomUUID(), lineId = crypto.randomUUID();
   const manualProp = crypto.randomUUID(), propAsset = crypto.randomUUID();
+  const sequenceId = crypto.randomUUID(), occurrenceId = crypto.randomUUID(), duplicateOccurrenceId = crypto.randomUUID();
   const at = { chapter: '第80章', start: 80, end: 80 };
   const line = { id: lineId, characterId: IDS.character, voiceProfileId: IDS.voiceProfile, subtitleStyleId: IDS.subtitle,
     startMs: 100, endMs: 300, text: '账本。' };
@@ -19,6 +20,10 @@ it('previews exact source revision, lists original-shot prop review only, and se
   const shot = { ...base.shots[0]!, dialogues: [line], layers: base.shots[0]!.layers.map(row => row.id === originalProp.id ? originalProp : row) };
   const project = ProjectSchema.parse({ ...base, assets: [...base.assets, { ...base.assets[0]!, id: propAsset, kind: 'image', usage: 'prop', name: '账本' }],
     shots: [{ ...shot, layers: [...shot.layers, { ...originalProp, id: manualProp, name: '后来手加道具', zIndex: 40 }] }],
+    editorialSequences: [{ id: sequenceId, name: '重复出镜', occurrences: [
+      { id: occurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 500 },
+      { id: duplicateOccurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 500 },
+    ] }],
     genesisScriptSources: [{ id: sourceId, name: '旧剧本', shots: [{ shotId: shot.id, scriptName: shot.name, name: shot.name,
       durationMs: shot.durationMs, stagingIntent: '旧走位', layerIds: shot.layers.map(row => row.id),
       dialogues: [{ dialogueId: lineId, text: line.text, startMs: line.startMs, endMs: line.endMs, characterId: line.characterId,
@@ -26,10 +31,48 @@ it('previews exact source revision, lists original-shot prop review only, and se
       adaptation: { workId, version: 'V1', title: '原著', readThrough: at,
         excerpts: [{ key: 'ledger', at, text: '她翻出账本。' }], claims: [{ key: 'fact', kind: 'fact', sourceKeys: ['ledger'], text: '父亲曾来修表' }],
         clues: [{ key:'clue', text:'旧表刻痕', claimKeys:['fact'], occurred:35, sourceReveal:80, adaptationRevealMs:900,
-          knowledge: [{actor:'妹妹',atMs:500,opportunity:'看到怀表'}],cues:[] }],
+          knowledge: [{actor:'妹妹',atMs:500,opportunity:'看到怀表'}],cues:[
+            { channel:'dialogue', atMs:200, reference:'作者选择本句', disposition:'check' },
+            { channel:'picture', atMs:700, reference:'第二出镜道具', disposition:'intentional-early' },
+          ] }],
         links: [{ block: 1, dialogueOrdinal: 1, sourceKeys: ['ledger'], clueKeys: ['clue'], action: 'keep', reason: '保留原句' }] },
       adaptationBindings: [{ index: 0, shotId: shot.id, dialogueId: lineId }],
     }] });
+  const causal = { sourceVersion: 'V1', sequenceId, affectedOccurrenceIds: [duplicateOccurrenceId], operation: 'delete-scene' as const,
+    bindings: [
+      { clueKey: 'clue', cueIndex: 0, occurrenceId, shotId: shot.id, takeId: null, targetId: lineId,
+        role: 'knowledge' as const, mustKeep: true, reason: '作者明确选择这句' },
+      { clueKey: 'clue', cueIndex: 1, occurrenceId: duplicateOccurrenceId, shotId: shot.id, takeId: null, targetId: originalProp.id,
+        role: 'payoff' as const, mustKeep: true, reason: '作者选择第二次出镜道具' },
+    ] };
+  const causalQuery = {kind:'script-source' as const, sourceId, causalReview: causal};
+  const original = structuredClone(project);
+  expect(readMuseAdaptation(project, causalQuery)?.causalReview).toMatchObject({
+    applied: false, rows: [
+      { status: 'located', locator: { occurrenceId, shotTimeMs: 200 } },
+      { status: 'located', locator: { occurrenceId: duplicateOccurrenceId, shotTimeMs: 200 }, disposition: 'intentional-early' },
+    ], options: [{kind:'migrate', required:[{ occurrenceId:duplicateOccurrenceId }]},{kind:'shorten'},{kind:'retain'}], unresolved: [],
+  });
+  expect(readMuseAdaptation(project, { ...causalQuery, causalReview: { ...causal, bindings: [
+    { ...causal.bindings[1]!, occurrenceId },
+  ] } })?.causalReview).toMatchObject({ rows:[{ status:'unknown' }], unresolved:[{cueIndex:0},{cueIndex:1}] });
+  expect(() => readMuseAdaptation(project, { ...causalQuery, causalReview:{ ...causal, sourceVersion:'wrong' } })).toThrow(/版本/);
+  const digest = 'a'.repeat(64);
+  const savedProtection = ProjectSchema.parse({ ...project, shotFinals: [{ shotId: shot.id, shot: digest,
+    assets: digest, cast: digest, dialogue: digest, scene: digest }], genesisScriptSources: project.genesisScriptSources!.map(row => ({
+      ...row, adaptation: { ...row.adaptation!, links: [...row.adaptation!.links,
+        { block: 1, sourceKeys:['ledger'], action:'keep', reason:'结局必须保留',
+          actionOutcome:{label:'交接', original:'hit', mustKeep:true} }] },
+      adaptationBindings: [...row.adaptationBindings!, {index:1,shotId:shot.id}],
+    })) });
+  const expectedProtection = { occurrenceId: duplicateOccurrenceId, finalized:true,
+    actions: expect.arrayContaining([expect.objectContaining({ protectedOutcome:true, outcome:{label:'交接',original:'hit',mustKeep:true} })]) };
+  for (const bindings of [[], causal.bindings.map(row => ({ ...row, mustKeep:false }))]) {
+    expect(readMuseAdaptation(savedProtection, {...causalQuery, causalReview:{ ...causal, bindings }})?.causalReview)
+      .toMatchObject({ protectedOccurrences:[expectedProtection], options:[
+        {kind:'migrate',protectedOccurrences:[expectedProtection]},{kind:'shorten',protectedOccurrences:[expectedProtection]},{kind:'retain'}] });
+  }
+  expect(project).toEqual(original);
   editorProjectStore.open('source-revision.pandastage', project);
   const snapshot = editorProjectStore.getSnapshot()!;
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
@@ -48,7 +91,12 @@ it('previews exact source revision, lists original-shot prop review only, and se
   const check = (prefix:string) => act(() => [...host.querySelectorAll('label')].find(row => row.textContent?.includes(prefix))!.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
   try {
     await act(async () => root.render(createElement(GenesisScriptUpdatePanel,{snapshot,actions,disabled:false,initialScript:'镜头：镜头\n对白：\n熊猫：收据。',back:()=>{},done:()=>{}})));
-    select('作品', sourceId); check('按原著新版本返工');
+    select('作品', sourceId);
+    edit('作者明确因果选择 JSON', JSON.stringify(causal)); act(() => button('比较迁移、缩短、保留').click());
+    expect(host.textContent).toContain('必须保留');
+    expect(host.textContent).toContain('未定位 0 条线索提示');
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    check('按原著新版本返工');
     expect(button('预览差异').disabled).toBe(true);
     select('原段落','ledger'); edit('新版本','V2'); edit('新版本原文','她翻出收据。');
     act(() => button('比较原著版本影响').click());

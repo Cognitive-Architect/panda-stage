@@ -1,3 +1,4 @@
+import { MuseCausalReviewControl } from './MuseCausalReviewControl';
 import { MuseSourceRevisionControl } from './MuseSourceRevisionControl';
 import { MuseReadingArchiveControl } from './MuseReadingArchiveControl';
 import { RecordingReviewControl } from './RecordingReviewControl';
@@ -245,6 +246,7 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
         clue.channels.reduce((sum, channel) => sum + channel.early.length, 0)} 处，未标注通道 {
         clue.channels.filter(channel => channel.coverage === 'unknown').length} 个。</p>)}
     </details>}
+    {source && <MuseCausalReviewControl key={'causal:' + source.id + ':' + source.adaptation?.version + ':' + instanceId} snapshot={snapshot} source={source} disabled={busy || disabled} />}
     <textarea aria-label="更新后的剧本" className="auto-scene-input" rows={8} value={script}
       onChange={event => { if (!operation.current) { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: request.sourceId, scope: request.scope, sourceRevision: request.sourceRevision }); setScript(event.target.value); } }}
       readOnly={busy || disabled} />

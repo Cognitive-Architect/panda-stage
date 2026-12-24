@@ -86,15 +86,34 @@ export const MuseSourceRevisionSchema = z.strictObject({
 export const MuseRuleUpgradeSchema = z.strictObject({ mode: intent, shotIds: z.array(z.uuid()).min(1).max(32)
   .refine(unique, 'Specify each Shot once.') });
 export type MuseRuleUpgrade = z.infer<typeof MuseRuleUpgradeSchema>;
+/** Explicit author-selected evidence for structural review. No target is inferred
+ * from a name, matching text, or approximate clock. */
+export const MuseCausalReviewSchema = z.strictObject({
+  sourceVersion: key,
+  sequenceId: z.uuid(),
+  affectedOccurrenceIds: z.array(z.uuid()).min(1).max(2048).refine(unique),
+  operation: z.enum(['delete-scene', 'merge-role']),
+  bindings: z.array(z.strictObject({
+    clueKey: key, cueIndex: z.int().nonnegative().max(23),
+    occurrenceId: z.uuid(), shotId: z.uuid(), takeId: z.uuid().nullable(),
+    targetId: z.uuid(), role: z.enum(['motivation', 'prop', 'knowledge', 'payoff']),
+    mustKeep: z.boolean(), reason: note,
+  })).max(64).refine(rows => unique(rows.map(row => row.clueKey + '/' + row.cueIndex + '/' + row.occurrenceId + '/' + row.targetId + '/' + row.role))),
+});
+export type MuseCausalReview = z.infer<typeof MuseCausalReviewSchema>;
+
 export const MuseAdaptationReportQuerySchema = z.strictObject({
   kind: z.literal('script-source'), sourceId: z.uuid(),
   text: z.string().trim().min(1).max(120).optional(), shotId: z.uuid().optional(), dialogueId: z.uuid().optional(),
   bindingIndex: z.int().nonnegative().max(39).optional(),
   compare: MuseSourceRevisionSchema.optional(),
   ruleUpgrade: MuseRuleUpgradeSchema.optional(),
+  causalReview: MuseCausalReviewSchema.optional(),
 }).refine(row => !row.dialogueId && row.bindingIndex === undefined || !!row.shotId, 'Specify the formal Shot to inspect a Dialogue or adaptation link.')
   .refine(row => !row.ruleUpgrade || (!row.compare && !row.shotId && !row.dialogueId && row.bindingIndex === undefined && !row.text),
-    'Compare proposed rules separately from excerpt revisions and text queries.');
+    'Compare proposed rules separately from excerpt revisions and text queries.')
+  .refine(row => !row.causalReview || (!row.ruleUpgrade && !row.compare && !row.shotId && !row.dialogueId && row.bindingIndex === undefined && !row.text),
+    'Review causal bindings separately from source revisions and filtered excerpts.');
 export type MuseAdaptationReportQuery = z.infer<typeof MuseAdaptationReportQuerySchema>;
 
 /** A new adaptation explicitly selects saved excerpts and newly authored links.

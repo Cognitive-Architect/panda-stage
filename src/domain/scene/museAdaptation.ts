@@ -1,3 +1,7 @@
+import { editorialClock, editorialView, editorialSequence } from '../selectors/editorialClock';
+import { mapProjectTime } from '../selectors/projectTime';
+import { isNarratorDialogue } from '../models/dialogue';
+import type { MuseCausalReview } from '../models/museAdaptation';
 import { stableReceiptJson } from './stable-receipt-json';
 import type { ScriptReworkScope } from '../models/scriptRework';
 import { MuseAdaptationSchema, MuseChannelSchema, MuseRuleUpgradeSchema, type MuseSourceSelectionQuery, type MuseAdaptation, type MuseAdaptationReportQuery, type MuseRecordedAdaptation, type MuseRuleUpgrade } from '../models/museAdaptation';
@@ -272,6 +276,7 @@ export function readMuseAdaptation(project: Project, query: MuseAdaptationReport
   }
   return { sourceId: source.id, workId: adaptation.workId, title: adaptation.title, version: adaptation.version,
     readThrough: adaptation.readThrough, beyondReadThrough: 'unknown', mode: query.shotId ? effectiveMuseAdaptationMode(source, query.shotId) : adaptation.mode, excerpts, claims, clues, bindings,
+    ...(query.causalReview && { causalReview: previewMuseCausalReview(project, source, query.causalReview) }),
     ...(effectiveEvidence && { effectiveEvidence: effectiveEvidence.filter(row => !search || visibleKeys.has(row.sourceKey)) }), impact };
 }
 
@@ -302,4 +307,101 @@ export function selectMuseSourceForNewScript(project: Project, query: MuseSource
   });
   return MuseAdaptationSchema.parse({ workId: source.workId, title: source.title, version: source.version, readThrough: source.readThrough,
     mode: query.mode, excerpts, claims: [], clues: [], links: query.links });
+}
+
+/** Read-only author proposal, not a structural edit or verified visual/audio result. */
+export function previewMuseCausalReview(project: Project, source: GenesisScriptSource, request: MuseCausalReview) {
+  const adaptation = source.adaptation;
+  if (!adaptation || adaptation.version !== request.sourceVersion) throw Error('原著版本已经变化，请重新选择依据。');
+  const sequence = editorialSequence(project, request.sequenceId);
+  if (!sequence || request.affectedOccurrenceIds.some(id => !sequence.occurrences.some(row => row.id === id)))
+    throw Error('所选作品出镜已经变化。');
+  const view = editorialView(project, sequence.id);
+  const spans = editorialClock(view).spans;
+  const rows = request.bindings.map(binding => {
+    const clue = adaptation.clues.find(item => item.key === binding.clueKey);
+    const cue = clue?.cues[binding.cueIndex];
+    if (!clue || !cue) throw Error('只可使用留存版本中的确切线索提示。');
+    const related = adaptation.claims.filter(row => clue.claimKeys.includes(row.key));
+    const sourceKeys = [...new Set(related.flatMap(row => row.sourceKeys))];
+    const span = spans.find(row => row.occurrence?.id === binding.occurrenceId);
+    const base = { ...binding, channel: cue.channel, sourceKeys, sourceOccurred: clue.occurred,
+      sourceReveal: clue.sourceReveal, knowledge: clue.knowledge, disposition: cue.disposition, atMs: cue.atMs };
+    const declared = (source.adaptationBindings ?? []).filter(row => row.shotId === binding.shotId &&
+      adaptation.links[row.index]?.clueKeys?.includes(clue.key));
+    const baseline = source.shots.find(item => item.shotId === binding.shotId);
+    const versionChanged = baseline?.dialogues.some(row => row.sourceRevision &&
+      row.sourceRevision.version !== adaptation.version);
+    const unknown = (reason: string) => ({ ...base, status: 'unknown' as const, reasonUnknown: reason });
+    if (!declared.length || !baseline || versionChanged) return unknown('源绑定缺失或该镜头已采用不同版本。');
+    if (!span || span.shot.id !== binding.shotId || span.occurrence?.exchange?.gap)
+      return unknown('出镜或镜头身份不符。');
+    const activeTake = project.shotTakes?.find(row => row.shotId === span.shot.id)?.activeId ?? null;
+    const takeId = span.occurrence?.takeId ?? activeTake;
+    if (binding.takeId !== takeId) return unknown('演法身份不符。');
+    const position = mapProjectTime(view, cue.atMs);
+    if (cue.atMs < span.startMs || cue.atMs >= span.endMs || position.occurrenceId !== binding.occurrenceId ||
+        position.transition || span.occurrence?.dialogueOffsetMs || span.reverse || span.rate !== 1)
+      return unknown('当前提示时刻不在该单独可核的出镜范围内。');
+    const local = position.shotLocalTimeMs;
+    const line = span.shot.dialogues.find(row => row.id === binding.targetId);
+    const clip = span.shot.audioClips.find(row => row.id === binding.targetId);
+    const layer = span.shot.layers.find(row => row.id === binding.targetId);
+    const inRange = (row: { startMs: number; endMs: number } | undefined, time: number) =>
+      !!row && row.startMs <= time && time < row.endMs;
+    const matches = cue.channel === 'picture' ? !!layer && layer.visible && baseline.layerIds.includes(layer.id)
+      : cue.channel === 'dialogue' || cue.channel === 'narration'
+        ? !!line && declared.some(row => row.dialogueId === line.id) && inRange(line, local) &&
+          isNarratorDialogue(line) === (cue.channel === 'narration')
+        : cue.channel === 'subtitle' ? inRange(sequence.subtitleCues?.find(row => row.id === binding.targetId), cue.atMs)
+        : !sequence.audioMix && !!clip && !clip.muted && clip.volume > 0 && inRange(clip, local);
+    if (!matches) return unknown('原生对象或提示区间未核实。');
+    if (binding.role === 'prop') {
+      const assetId = layer?.source.kind === 'asset' ? layer.source.assetId : undefined;
+      if (cue.channel !== 'picture' || !assetId || !project.assets.some(row =>
+        row.id === assetId && row.kind === 'image' && row.usage === 'prop'))
+        return unknown('没有明确选择正式道具图层。');
+    }
+    return { ...base, status: 'located' as const, locator: { sequenceId: sequence.id, occurrenceId: binding.occurrenceId,
+      shotId: span.shot.id, takeId, projectTimeMs: cue.atMs, shotTimeMs: local,
+      // Editor's native Shot navigation is not a player for inactive Takes.
+      canOpenShot: activeTake === takeId } };
+  });
+  const affected = new Set(request.affectedOccurrenceIds);
+  const affectedBindings = rows.filter(row => affected.has(row.occurrenceId));
+  // Existing formal protections do not depend on the new author selection.
+  // A caller cannot hide a finalized/manual Shot or override a saved outcome
+  // merely by omitting bindings or setting mustKeep false.
+  const protectedOccurrences = sequence.occurrences.filter(row => affected.has(row.id)).map(occurrence => {
+    const live = project.shots.find(shot => shot.id === occurrence.shotId);
+    const baseline = source.shots.find(shot => shot.shotId === occurrence.shotId);
+    const mode = effectiveMuseAdaptationMode(source, occurrence.shotId) ?? null;
+    const actions = (source.adaptationBindings ?? []).filter(binding => binding.shotId === occurrence.shotId)
+      .flatMap(binding => {
+        const link = adaptation.links[binding.index];
+        if (!link) return [];
+        const outcome = link.actionOutcome;
+        return [{ bindingIndex: binding.index, sourceKeys: link.sourceKeys, clueKeys: link.clueKeys ?? [],
+          dialogueId: binding.dialogueId, action: link.action,
+          protection: link.action !== 'keep' ? 'keep-intentional' as const : 'review-authored' as const,
+          ...(outcome && { outcome, protectedOutcome: outcome.mustKeep === true || mode !== 'free' }) }];
+      });
+    const finalized = Boolean(project.shotFinals?.some(row => row.shotId === occurrence.shotId));
+    const baselineState = !live ? 'missing-shot' : !baseline?.snapshot ? 'unknown-baseline' :
+      baseline.snapshot === stableReceiptJson(live) ? 'unchanged' : 'keep-manual';
+    return { occurrenceId: occurrence.id, shotId: occurrence.shotId,
+      finalized, baselineState, actions, mode,
+      otherSourceBinding: Boolean(project.genesisScriptSources?.some(row => row.id !== source.id &&
+        row.adaptationBindings?.some(binding => binding.shotId === occurrence.shotId))) };
+  });
+  const unresolved = adaptation.clues.flatMap(clue => clue.cues.flatMap((cue, index) =>
+    rows.some(row => row.clueKey === clue.key && row.cueIndex === index && row.status === 'located')
+      ? [] : [{ clueKey: clue.key, cueIndex: index, channel: cue.channel }]));
+  return { sourceId: source.id, sourceVersion: adaptation.version, operation: request.operation,
+    applied: false, basis: 'author-selected-native-locators', rows, unresolved, protectedOccurrences,
+    options: [
+      { kind: 'migrate', status: 'requires-target-and-confirmation', required: affectedBindings.filter(row => row.mustKeep), protectedOccurrences },
+      { kind: 'shorten', status: 'requires-range-and-confirmation', required: affectedBindings.filter(row => row.mustKeep), protectedOccurrences },
+      { kind: 'retain', status: 'unchanged' },
+    ], affectedOccurrenceIds: request.affectedOccurrenceIds };
 }
