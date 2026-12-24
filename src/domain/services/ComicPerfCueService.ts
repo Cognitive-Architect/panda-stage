@@ -1,5 +1,10 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { setManualMouthPose } from './mouthPoses';
-import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
+import { resolveActiveSkinIdAtTime, resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
+import { resolveCharacterPartVisualSource, type MouthPoseSource } from '../models/character';
+import { listTalkingAnimationImageIds, resolveCharacterFaceSourceOrNull } from '../selectors/characterFaceSource';
 import { projectShotMouth } from '../selectors/temporalRender';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import type { ComicPerfCue } from '../models/comicPerfCue';
@@ -45,11 +50,112 @@ export function resolveComicCueTimes(shot: Shot, fps: number, cue: NonNullable<C
   return { line, startMs, endMs };
 }
 
-export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation }: ComicPerfCue,
+const digest = (value: unknown) => bytesToHex(sha256(stableReceiptJson(value)));
+const dialogueIdentity = (line: { id: string; text: string; startMs: number; endMs: number }) =>
+  digest([line.id, line.text, line.startMs, line.endMs]);
+const isVisualCueEvent = (event: TimelineEvent) => event.type === 'expression' || event.type === 'visibility';
+const eventIdentity = (event: TimelineEvent) => {
+  if (event.type !== 'expression' && event.type !== 'visibility') return event;
+  const native = { ...event };
+  delete native.comicCue;
+  return native;
+};
+
+const targetIdentity = (project: Project, shot: Shot, layer: Shot['layers'][number], target: NonNullable<ComicPerfCue['target']>,
+  begin: TimelineEvent, restore: TimelineEvent) => {
+  const source = layer.source;
+  const asset = (id: string | undefined) => project.assets.find(row => row.id === id);
+  if (target.kind !== 'expression') return digest([source, source.kind === 'asset' ? asset(source.assetId) : undefined]);
+  if (source.kind !== 'character' || begin.type !== 'expression' || restore.type !== 'expression') return;
+  const definition = project.characters.find(row => row.id === source.characterId);
+  // Compare the actual face binding and the selected *and restored* source at
+  // every effective skin transition; unrelated motion/action tracks play no
+  // part in the ownership identity.
+  const sourceProof = (visual: MouthPoseSource | undefined) => {
+    if (!visual) return;
+    const face = resolveCharacterFaceSourceOrNull(project, visual);
+    if (!face) return;
+    const ids = [...new Set([...(face.assetId ? [face.assetId] : []), ...(face.flaGraphic?.resourceAssetIds ?? [])])].sort();
+    if (ids.some(id => !asset(id))) return;
+    const animation = visual.kind === 'fla-graphic' ? project.animations.find(row => row.id === visual.animationId) : undefined;
+    return [visual, animation, ids.map(asset)];
+  };
+  const times = [begin.startMs, ...shot.timelineEvents.filter(event => event.type === 'character-skin' && event.layerId === layer.id &&
+    event.startMs > begin.startMs && event.startMs < restore.startMs).map(event => event.startMs), restore.startMs].sort((a, b) => a - b);
+  const signatures: string[] = [];
+  for (const at of times) {
+    const actor = resolveLayerCharacter(project, layer, resolveActiveSkinIdAtTime(definition, layer, shot.timelineEvents, at));
+    if (!actor) return;
+    const expressionProof = (id: string) => {
+      const expr = actor.expressions?.find(row => row.id === id);
+      return expr && sourceProof(expr.visualSource ?? (expr.assetId ? { kind: 'image', assetId: expr.assetId } : undefined));
+    };
+    const expressions = [expressionProof(begin.expressionId), expressionProof(restore.expressionId)];
+    if (expressions.some(proof => !proof)) return;
+    const faceParts = actor.mode === 'adaptive-parts' && actor.faceBinding
+      ? actor.parts.filter(part => [actor.faceBinding!.targetPartId, ...actor.faceBinding!.replacePartIds].includes(part.partId))
+        .map(part => {
+          const visual = resolveCharacterPartVisualSource(part);
+          if (visual.kind === 'image') return { part, proof: asset(visual.assetId) };
+          const animation = project.animations.find(row => row.id === visual.animationId);
+          const resources = animation && [...listTalkingAnimationImageIds(animation)].sort().map(asset);
+          return { part, proof: animation && resources?.every(Boolean) ? [animation, resources] : undefined };
+        }) : [];
+    if (faceParts.some(({ proof }) => !proof)) return;
+    const faceBinding = actor.mode === 'adaptive-parts' ? actor.faceBinding
+      : actor.mode === 'composite' ? [actor.facePlacement, actor.head, asset(actor.head?.assetId), asset(actor.baseAssetId)]
+        : [actor.singleImageFraming, asset(actor.baseAssetId)];
+    const signature = digest([actor.mode, faceBinding, faceParts, expressions]);
+    if (signatures.at(-1) !== signature) signatures.push(signature);
+  }
+  return digest([source, signatures]);
+};
+
+function reeditComicCue(project: Project, shot: Shot, input: ComicPerfCue): Project {
+  const begin = shot.timelineEvents.find(event => event.id === input.reeditCueId);
+  if (!begin || (begin.type !== 'visibility' && begin.type !== 'expression') || !begin.comicCue)
+    throw Error('旧触发没有可核对的生成身份；请选择新的独立排演，不猜测历史。');
+  const owned = begin.comicCue, restore = shot.timelineEvents.find(event => event.id === owned.restoreEventId);
+  const cue = input.cue!, target = input.target!;
+  const layer = shot.layers.find(row => row.id === owned.target.layerId);
+  const line = shot.dialogues.find(row => row.id === owned.cue.dialogueId);
+  if (owned.shotId !== shot.id || owned.fps !== project.fps || !restore || !isVisualCueEvent(restore) ||
+      restore.id === begin.id || !layer || !line || dialogueIdentity(line) !== owned.dialogueDigest ||
+      targetIdentity(project, shot, layer, target, begin, restore) !== owned.targetDigest || digest(target) !== digest(owned.target) ||
+      cue.dialogueId !== owned.cue.dialogueId || digest([eventIdentity(begin), eventIdentity(restore)]) !== owned.eventDigest)
+    throw Error('触发绑定或生成键已改变；保留现有手修，请重新比较。');
+  const ids = new Set([begin.id, restore.id]);
+  if (shot.timelineEvents.some(event => !ids.has(event.id) && event.layerId === layer.id &&
+      event.type === target.kind && event.startMs >= begin.startMs && event.startMs <= restore.startMs) ||
+      shot.dialogueAnchors?.some(anchor => anchor.target.kind === 'event' && ids.has(anchor.target.eventId)) ||
+      shot.effectCues?.some(effect => effect.eventIds.some(id => ids.has(id)) || effect.driver.kind === 'event' && ids.has(effect.driver.id)) ||
+      shot.layers.some(row => row.animationTimeLink?.eventId && ids.has(row.animationTimeLink.eventId) ||
+        row.parkedRigActionLink?.eventId && ids.has(row.parkedRigActionLink.eventId)))
+    throw Error('原触发区间存在独立手修或联动；不移动生成键。');
+  if (digest(cue) === digest(owned.cue)) return project;
+  const clean = ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id === shot.id
+    ? { ...row, timelineEvents: row.timelineEvents.filter(event => !ids.has(event.id)) } : row) });
+  const queue = [begin.id, restore.id];
+  const rebuilt = rehearseComicPerfCue(clean, shot.id, { cue, target }, () => {
+    const id = queue.shift();
+    if (!id) throw Error('重编不能新增未拥有的键。');
+    return id;
+  });
+  const verified = rebuilt.shots.find(row => row.id === shot.id)?.timelineEvents.find(event => event.id === begin.id);
+  if (queue.length || !verified || (verified.type !== 'expression' && verified.type !== 'visibility') || !verified.comicCue || verified.comicCue.targetDigest !== owned.targetDigest)
+    throw Error('重编不能精确恢复拥有的两个生成键；保留原版。');
+  return rebuilt;
+}
+
+export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation, reeditCueId }: ComicPerfCue,
   createId = () => crypto.randomUUID()): Project {
   const shot = project.shots.find(row => row.id === shotId);
   if (!shot || shot.sharedSceneLink) throw new Error('请选择有独立内容的镜头。');
   assertShotEditable(project, shotId);
+  if (reeditCueId) {
+    if (!cue || !target || muteEffects || omitReactionEventId || linePresentation) throw Error('只重编选中的视觉触发。');
+    return reeditComicCue(project, shot, { cue, target, reeditCueId });
+  }
   const muted = new Set(muteEffects);
   if ([...muted].some(id => !canMuteComicEffect(shot, id))) {
     throw new Error('只能静音选中的非对白音效，保留锁定音效与联动的触发源。');
@@ -82,7 +188,7 @@ export function rehearseComicPerfCue(project: Project, shotId: string, { cue, ta
     }
   }
   if (target && cue) {
-    const { startMs, endMs } = resolveComicCueTimes(shot, project.fps, cue);
+    const { line, startMs, endMs } = resolveComicCueTimes(shot, project.fps, cue);
     const layer = shot.layers.find(row => row.id === target.layerId);
     if (!layer || layer.locked || layer.id === shot.backgroundLayerId || layer.source.kind === 'composition')
       throw new Error('不能覆盖已锁定、背景或子合成层。');
@@ -133,6 +239,26 @@ export function rehearseComicPerfCue(project: Project, shotId: string, { cue, ta
       }) });
       if (stateAt(next, startMs)?.visible !== target.visible || stateAt(next, endMs)?.visible !== restore.visible)
         throw new Error('正式采样未能精确切入与恢复该显隐。');
+    }
+    // A receipt is only emitted for a complete independently generated pair.
+    // Freeze-rest still has an extra manual mouth event; do not claim ownership
+    // of a retimable pair that cannot preserve that third native event.
+    if (target.kind !== 'expression' || target.mouth !== 'freeze-rest') {
+      const generated = next.shots.find(row => row.id === shotId)!.timelineEvents
+        .filter(event => event.type === target.kind && event.layerId === layer.id && !shot.timelineEvents.some(old => old.id === event.id))
+        .sort((a, b) => a.startMs - b.startMs);
+      const [begin, restoreEvent] = generated;
+      if (generated.length === 2 && begin?.startMs === startMs && restoreEvent?.startMs === endMs) {
+        const targetDigest = targetIdentity(project, shot, layer, target, begin, restoreEvent);
+        if (targetDigest) {
+          const comicCue = { shotId, cue, target, fps: project.fps, restoreEventId: restoreEvent.id,
+            dialogueDigest: dialogueIdentity(line), targetDigest,
+            eventDigest: digest(generated.map(eventIdentity)) };
+          next = ProjectSchema.parse({ ...next, shots: next.shots.map(row => row.id !== shotId ? row : {
+            ...row, timelineEvents: row.timelineEvents.map(event => event.id === begin.id ? { ...event, comicCue } : event),
+          }) });
+        }
+      }
     }
   }
   return muted.size ? ProjectSchema.parse({ ...next, shots: next.shots.map(row => row.id !== shotId ? row : {

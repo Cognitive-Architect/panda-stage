@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
+import { rehearseComicPerfCue } from '../../src/domain/services/ComicPerfCueService';
 import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
@@ -165,6 +166,35 @@ it.each(['replacement', 'no-gag', 'quiet', 'changed-original', 'replacement-only
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(live.shots);
     const reopened = editorProjectStore.getSnapshot()!.project, history = list.summaries[0].comicChoiceHistory;
     expect(locateComicChoiceHistory(reopened, history)).toBe(583);
+    if (selected === 'no-gag') {
+      const originalEvents = reopened.shots[0]!.timelineEvents;
+      const begin = originalEvents.find(event => event.type === 'visibility' && event.comicCue)!;
+      if (begin.type !== 'visibility' || !begin.comicCue) throw Error('No owned cue after reopening');
+      const reedit = { reeditCueId: begin.id, cue: { ...cue, token: '这顿', offsetFrames: 3, durationFrames: 2 }, target: begin.comicCue.target };
+      const start = await submit({ kind: 'start', shotIds: [shot.id], goal: '重编已采纳触发',
+        variants: [{ label: '改时', operations: [{ name: 'shot.comic-cue', shotId: shot.id, input: reedit }] }] });
+      expect(editorProjectStore.getSnapshot()!.project).toEqual(reopened);
+      expect(await submit({ kind: 'confirm', setId: start.setId, candidateId: start.candidates[1].id })).toMatchObject({ status: 'confirmed', changed: true });
+      const retimed = editorProjectStore.getSnapshot()!.project;
+      expect(retimed.shots[0]!.timelineEvents).toMatchObject([{ id: begin.id, startMs: 625, comicCue: { cue: reedit.cue } },
+        { id: begin.comicCue.restoreEventId, startMs: 708 }]);
+      expect(retimed.shots[0]!.audioClips).toEqual(reopened.shots[0]!.audioClips);
+      expect(retimed.shots[0]!.dialogues).toEqual(reopened.shots[0]!.dialogues);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(editorProjectStore.undo()).toBe(true);
+      expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(reopened.shots);
+      await submit({ kind: 'release', setId: start.setId });
+      const manual = ProjectSchema.parse({ ...reopened, shots: [{ ...reopened.shots[0]!,
+        timelineEvents: originalEvents.map(event => event.id === begin.id && event.type === 'visibility'
+          ? { ...event, visible: !event.visible } : event) }] });
+      expect(() => rehearseComicPerfCue(manual, shot.id, reedit)).toThrow(/手修/u);
+      const legacy = ProjectSchema.parse({ ...reopened, shots: [{ ...reopened.shots[0]!,
+        timelineEvents: originalEvents.map(event => event.id === begin.id && event.type === 'visibility'
+          ? { ...event, comicCue: undefined } : event) }] });
+      expect(() => rehearseComicPerfCue(legacy, shot.id, reedit)).toThrow(/生成身份/u);
+      expect(() => rehearseComicPerfCue(reopened, shot.id, { ...reedit, cue: { ...cue, offsetFrames: 1000 } })).toThrow(/触发帧/u);
+
+    }
     const changed = { ...reopened, shots: reopened.shots.map(shot => ({ ...shot, dialogues: shot.dialogues.map(line => ({ ...line, text: '不一样的我请' })) })) };
     expect(locateComicChoiceHistory(changed, history)).toBeUndefined();
     const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;

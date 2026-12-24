@@ -1,3 +1,4 @@
+import { ComicCueOwnershipSchema } from './comicPerfCue';
 import { z } from 'zod';
 import { AnimationCurveSchema, AnimationInterpolationSchema } from './animationCore';
 import { AnimationSourceRangeSchema } from './animationSourceRange';
@@ -99,6 +100,7 @@ const ExpressionEventV22Schema = z
     type: z.literal('expression'),
     switchClock: z.literal('frame').optional(),
     expressionId: IdSchema,
+    comicCue: ComicCueOwnershipSchema.optional(),
     localControllerBakeId: IdSchema.optional(),
   })
   .strict();
@@ -118,6 +120,7 @@ const VisibilityEventV22Schema = z
     type: z.literal('visibility'),
     switchClock: z.literal('frame').optional(),
     visible: z.boolean(),
+    comicCue: ComicCueOwnershipSchema.optional(),
   })
   .strict();
 

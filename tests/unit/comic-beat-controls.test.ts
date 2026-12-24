@@ -240,6 +240,22 @@ it('auditions native cold-face, temporary expression and independent spirit on o
     expect(editorProjectStore.getSnapshot()).toBe(before);
     await act(async () => { [...expressionRow.querySelectorAll('button')].find(node => node.textContent === '采纳此版')!.click(); await task; });
     expect(editorProjectStore.getSnapshot()!.project.shots[0]).toEqual(seen[0]!.shots[0]);
+    const accepted = editorProjectStore.getSnapshot()!;
+    const begin = accepted.project.shots[0]!.timelineEvents.find(event => event.type === 'expression' && event.comicCue)!;
+    expect(begin).toBeDefined();
+    await act(() => root.render(createElement(ComicBeatControls, { shot: accepted.project.shots[0]!, characters: project.characters,
+      revision: accepted.revision, blocked: false, dispatch, release: async id => { await run({ kind: 'release', setId: id }); } })));
+    select('已采纳的视觉触发', begin.id);
+    value('相对对白起点', '3'); value('恢复偏移', '5');
+    const edit = [...host.querySelectorAll('button')].find(node => node.textContent === '比较新触发与原版')!;
+    expect(edit.disabled).toBe(false);
+    await act(async () => { edit.click(); await task; });
+    expect(calls.at(-1)).toMatchObject({ kind: 'start', variants: [{ operations: [{ input: { reeditCueId: begin.id,
+      cue: { offsetFrames: 3, durationFrames: 2 } } }] }] });
+    await preview('B ·');
+    expect(seen.at(-1)!.shots[0]!.timelineEvents.filter(event => event.type === 'expression').map(event => event.startMs)).toEqual([625, 708]);
+    expect(editorProjectStore.getSnapshot()).toBe(accepted);
+
     expect(spiritRow.textContent).toContain('灵魂出窍');
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);

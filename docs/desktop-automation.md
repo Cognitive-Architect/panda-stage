@@ -134,6 +134,8 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 普通对白可设置逐字字幕：检查器「字幕时间」或 `dialogue.edit` 的 `edit:{kind:"subtitle",revealMs:350}`（1–10000 毫秒，`null` 关闭）。首个字符随字幕出现，按完整字形推进；较短字幕窗口会提前展开完，留至少约两成时长阅读。预览和烧录成片沿同一字幕时钟；不改对白或配音时间，也不改导入的 SRT 字幕轨。
 
 已有关联的喜剧节拍也可先留版：`rehearsal.start / derive` 的变体可用 `effects.marker.set`（必填既有 `markerId`）挪普通时间标记，并用 `effects.audio.timing`（`cueId / clipId / mode`）让某条声音跟随、固定或解除关联。先比较并试听实际联动，确认后一次采纳；不会把固定声音跟着挪。 回执的 `fixedSoundTimings` 和排练面板列出本次受影响关联中确实没有前后移时的固定音轨；单独手改过时点的声音不列在这里。落脚仍用专门的落脚入口；选用的事件标记和关联须先存在。
+已采纳的独立视觉喜剧触发（原生 expression / visibility 完整切入及恢复键）可在排练工作台选择「已采纳的视觉触发」，或从正式镜头的生成起点事件读取 `comicCue` 与该事件的 ID。新 `rehearsal.start` 变体仍用 `shot.comic-cue`，在 `input` 带 `reeditCueId`（原起点事件 ID）、原 `target` 和修改后的 `cue`（同一对白 ID、唯一触发字、帧偏移及持续帧）。原有两键身份保留，仅重编该对视觉键；原声、口型及无关表演保持。旧工程无生成身份、任一生成键已改、对白/素材绑定已变、帧超范围或存在联动时拒绝，先保留原版。额外冻结嘴部的三事件组合当前不提供此重编入口。确认一次写入，取消不写。
+
 
 脚步声绑定使用既有 `effects.bind`：用 `driver: {kind:"marker", id:<落脚标记编号>}` 与普通 `audioClipIds`，保留片段相对于落脚的现有偏移。只改腿而未移落脚不重排声音。`effects.audio.timing` 使用 `cueId / clipId / mode`，可锁定这一段时间（`lock`）、从当前偏移恢复跟随（`follow`），或只断开这一段声音（`detach`）；不会删片段或断开其他关联。将 `effects.marker.foot-contact` 作为排练候选操作，可在「视图 → 排练」试听同一音轨，候选回执区分 `directPaths / followingPaths`，列出 `linkedSoundChanges` 的前后时刻。关闭预览不写工程；采纳和撤销沿用正式工程事务。声音轨上可手动调偏移与音量，也可用 `audio.edit` 的 `replace-source`（`assetId`）更换现有片段素材、用 `mute`（`muted`）独立静音而保留原音量。替换素材不丢失原片段编号和关联，例如可选不同材质、力度或距离录制的脚步声。可在素材库给录音添加 `材质:木板`、`力度:轻`、`距离:近` 等关键词（也支持 `material:`、`force:`、`distance:`）；绑定行的「按录音属性换声」可独立筛选三项再选实际录音，找不到则保持原声。
 
