@@ -1,3 +1,4 @@
+import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../../domain/scene/museCausalCut';
 import { useState } from 'react';
 import { MuseCausalReviewSchema } from '../../../domain/models/museAdaptation';
 import type { GenesisScriptSource } from '../../../domain/models/genesisScriptSource';
@@ -17,6 +18,9 @@ export function MuseCausalReviewControl({ snapshot, source, disabled }: {
 }) {
   const [input, setInput] = useState('');
   const [error, setError] = useState('');
+  const [out, setOut] = useState('');
+  const [cut, setCut] = useState<{ snapshot: EditorProjectSnapshot; input: string; out: string;
+    receipt: ReturnType<typeof planMuseCausalShorten>['receipt'] }>();
   const [preview, setPreview] = useState<{ snapshot: EditorProjectSnapshot; input: string;
     report: ReturnType<typeof previewMuseCausalReview> }>();
   const live = preview?.snapshot === snapshot && preview.input === input;
@@ -44,8 +48,35 @@ export function MuseCausalReviewControl({ snapshot, source, disabled }: {
         setPreview({ snapshot, input, report: previewMuseCausalReview(snapshot.project, source, request) }); setError('');
       } catch (failure) { setPreview(undefined); setError(failure instanceof Error ? failure.message : '无法定位所选依据。'); }
     }}>比较迁移、缩短、保留</Button>
+    {source.causalCuts?.map(receipt => <Button key={receipt.request.operationId} variant="secondary" disabled={disabled}
+      onClick={() => {
+        try {
+          if (editorProjectStore.getSnapshot() !== snapshot) throw Error('工程已变化。');
+          editorProjectStore.editProject(() => withdrawMuseCausalShorten(snapshot.project, source.id, receipt.request.operationId), '撤回原著因果缩短');
+          setError('');
+        } catch (failure) { setError(failure instanceof Error ? failure.message : '无法撤回。'); }
+      }}>撤回缩短 {receipt.request.review.affectedOccurrenceIds[0]}</Button>)}
     {error && <p role="alert">{error}</p>}
     {preview && live && <>
+      <label>普通末次出镜缩短至源时刻（毫秒）<input value={out} onChange={event => { setOut(event.target.value); setCut(undefined); }} /></label>
+      <Button variant="secondary" disabled={disabled || !/^\d+$/u.test(out)} onClick={() => {
+        try {
+          const request = { sourceId: source.id, review: MuseCausalReviewSchema.parse(JSON.parse(input)),
+            operationId: crypto.randomUUID(), sourceOutMs: Number(out) };
+          const result = planMuseCausalShorten(snapshot.project, request);
+          setCut({ snapshot, input, out, receipt: result.receipt }); setError('');
+        } catch (failure) { setCut(undefined); setError(failure instanceof Error ? failure.message : '保留原版。'); }
+      }}>预览安全缩短</Button>
+      {cut?.snapshot === snapshot && cut.input === input && cut.out === out && <>
+        <p>末次出镜源尾 {cut.receipt.priorOutMs}ms → {cut.receipt.request.sourceOutMs}ms，已核定位不变；待导演审片。</p>
+        <Button disabled={disabled} onClick={() => {
+          try {
+            if (editorProjectStore.getSnapshot() !== snapshot) throw Error('工程已变化。');
+            editorProjectStore.editProject(() => applyMuseCausalShorten(snapshot.project, cut.receipt.request, cut.receipt.beforeDigest).project, '采纳原著因果缩短');
+            setCut(undefined); setError('');
+          } catch (failure) { setError(failure instanceof Error ? failure.message : '无法采纳。'); }
+        }}>采纳安全缩短</Button>
+      </>}
       <p>未定位 {preview.report.unresolved.length} 条线索提示；迁移、缩短需另行指定目标与确认，保留原版。</p>
       {preview.report.protectedOccurrences.map(row => <div key={row.occurrenceId}>
         {row.occurrenceId} · {row.finalized ? '保留定稿' : '未记录定稿'} · {row.baselineState === 'keep-manual' ? '保留手修' :

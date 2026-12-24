@@ -931,3 +931,5 @@ DX07 分段排练同期声（#2068）：普通连续单镜、共同帧边界与 
 **当前同基线跨批合版（F-P4 局部）**：`rehearsal` 的 `action.kind:"combine-batches"` 传 `expectedRevision,label,picks`；每项为 `{setId,candidateVersion,pick:{candidateId,paths|scope,retime?}}`，至少两组不同的已就绪普通显式批次原始候选。要求同工程实例、完全相同的当前基线及镜头范围，继承所有来源批次的锁，走原有合版冲突报告和随动求值；回执标明来源批次、候选与版本。正式工程不因合版而改写；返回独立 `setId` 后使用既有 compare/preview/observe/confirm/release，原批不被迁移或释放。跨批只对应当前正式版本，不留存或派生旧授权；当前不接素材换源、网格或特殊授权候选，媒体证据仅目录基线，非实际字节/像素/有声验收。原单批合版行为照旧。
 
 全组初选的阶段回执（#2182）：在原有 allPrepared 或 diversity 排名返回的 screening 之外，observationProposal 分列准备、原生测量与观察阶段的编号，包内 pixelCheckedIds / audioListenedIds 不冒充实际取图或试听。nextKeyframe 是对已选候选的同一正式 observe 命令参数建议（需要调用者提供新 jobId，按当前 revision 和 candidateVersions 核对，不自动执行），每版只建议一个确切采样帧。接触声仍以原排程为证；continuousSound 明示尚未指定连续窗口或试听，不能由时间测量推断实际听感。
+
+原著因果缩短：`script.causal-cut` 同一 session/revision，`action:{kind:"plan",request:{sourceId,review,operationId,sourceOutMs}}` 使用已明确选择的原著 review，返回只读 receipt。当前仅普通末次出镜、全部既有线索/揭晓/知情时间不动、无独立手修/定稿/复杂时钟或受保护声画事件时支持缩短；迁移与并角不猜目标。明确采纳用同一 request、`kind:"apply",expectedDigest:receipt.beforeDigest`。撤回 `kind:"withdraw",sourceId,operationId,confirm:true` 校验留存记录及现有剪法，保护后续手修；原镜头不删除，保留原版或未通过预检均不写。真实媒体与导演验收独立。

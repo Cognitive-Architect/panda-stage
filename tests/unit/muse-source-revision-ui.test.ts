@@ -2,6 +2,9 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { applyMuseCausalShorten, planMuseCausalShorten, withdrawMuseCausalShorten } from '../../src/domain/scene/museCausalCut';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { ProjectSchema } from '../../src/domain';
 import { readMuseAdaptation } from '../../src/domain/scene/museAdaptation';
 import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
@@ -47,6 +50,60 @@ it('previews exact source revision, lists original-shot prop review only, and se
     ] };
   const causalQuery = {kind:'script-source' as const, sourceId, causalReview: causal};
   const original = structuredClone(project);
+  const simpleShot = { ...project.shots[0]!, timelineEvents: [], layers: project.shots[0]!.layers.map(layer =>
+    ({ ...layer, locked: false, shotMotion: undefined })), audioClips: [], dialogueAnchors: [], effectCues: [] };
+  const canonical = ProjectSchema.parse({ ...project, shots: [simpleShot] });
+  const simple = ProjectSchema.parse({ ...canonical, genesisScriptSources: project.genesisScriptSources!.map(row =>
+    ({ ...row, shots: row.shots.map(entry => ({ ...entry, snapshot: stableReceiptJson(canonical.shots[0]!) })) })) });
+  const request = { sourceId, review: causal, operationId: crypto.randomUUID(), sourceOutMs: 450 };
+  // Updating the authored baseline makes these features formal, rather than merely
+  // testing the pre-existing manual-edit protection. The new cut must still reject.
+  const withTimedShot = (patch: Partial<typeof simple.shots[number]>) => {
+    const candidate = ProjectSchema.parse({ ...simple, shots: [{ ...simple.shots[0]!, ...patch }] });
+    return ProjectSchema.parse({ ...candidate, genesisScriptSources: candidate.genesisScriptSources!.map(row =>
+      ({ ...row, shots: row.shots.map(entry => ({ ...entry, snapshot: stableReceiptJson(candidate.shots[0]!) })) })) });
+  };
+  const timedLayer = (patch: Partial<typeof simple.shots[number]['layers'][number]>) => simple.shots[0]!.layers.map(layer =>
+    layer.id === IDS.layerChar ? { ...layer, ...patch } : layer);
+  for (const candidate of [
+    withTimedShot({ camera: { mode: 'manual', keys: [{ timeMs: 500, centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'step' }] } }),
+    withTimedShot({ camera: { mode: 'hybrid', keys: [], overrides: [{ id: crypto.randomUUID(), startMs: 375, endMs: 500, blendInMs: 0, blendOutMs: 0 }] } }),
+    withTimedShot({ layers: timedLayer({ depthKeys: [{ timeMs: 500, value: 1, interpolationToNext: 'step' }] }) }),
+    withTimedShot({ layers: timedLayer({ parentKeys: [{ timeMs: 500, parentLayerId: null }] }) }),
+    withTimedShot({ layers: timedLayer({ creativeActionBindings: [{ id: crypto.randomUUID(), name: '动作', sourceName: '来源', requestedStartMs: 400, requestedEndMs: 500,
+      steps: [{ kind: 'keyframes', name: '动作', startMs: 400, endMs: 450, restoreAtMs: 500 }] }] }) }),
+    withTimedShot({ creativeIntents: [{ kind: 'sfx', id: crypto.randomUUID(), name: '音效', startMs: 400, endMs: 500 }] }),
+  ]) expect(() => planMuseCausalShorten(candidate, request)).toThrow(/创作时间/);
+  const preview = planMuseCausalShorten(simple, request);
+  expect(simple.editorialSequences![0]!.occurrences[1]!.sourceOutMs).toBe(500);
+  const adopted = applyMuseCausalShorten(simple, request, preview.receipt.beforeDigest).project;
+  expect(adopted.editorialSequences![0]!.occurrences.map(row => row.sourceOutMs)).toEqual([500,450]);
+  expect(adopted.shots).toEqual(simple.shots);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(adopted)));
+  expect(applyMuseCausalShorten(reopened, request, preview.receipt.beforeDigest).project).toBe(reopened);
+  const withdrawn = withdrawMuseCausalShorten(reopened, sourceId, request.operationId);
+  expect(withdrawn.editorialSequences).toEqual(simple.editorialSequences);
+  expect(withdrawn.genesisScriptSources![0]!.causalCuts).toEqual([]);
+  expect(() => planMuseCausalShorten(simple, { ...request, sourceOutMs: 350 })).toThrow(/丢失/);
+  expect(() => planMuseCausalShorten(simple, { ...request, review: { ...causal, bindings: [] } })).toThrow(/未核/);
+  expect(() => applyMuseCausalShorten(simple, request, '0'.repeat(64))).toThrow(/预览/);
+  editorProjectStore.open('causal-cut.pandastage', simple);
+  const sessionId = crypto.randomUUID();
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId, requestId: crypto.randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+    command: { name: 'script.causal-cut', expectedRevision: editorProjectStore.getSnapshot()!.revision,
+      session: { sessionId, projectId: simple.id, instanceId: editorProjectStore.getProjectInstanceId()! }, action },
+  }), () => false);
+  const initialSnapshot = editorProjectStore.getSnapshot()!;
+  expect(run({ kind: 'plan', request })).toMatchObject({ ok: true, data: { status: 'preview-only', receipt: preview.receipt } });
+  expect(editorProjectStore.getSnapshot()).toBe(initialSnapshot);
+  expect(run({ kind: 'apply', request, expectedDigest: preview.receipt.beforeDigest })).toMatchObject({ ok: true });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(run({ kind: 'apply', request, expectedDigest: preview.receipt.beforeDigest })).toMatchObject({ ok: true });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(run({ kind: 'withdraw', sourceId, operationId: request.operationId, confirm: true })).toMatchObject({ ok: true });
+  expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(simple.editorialSequences);
+
   expect(readMuseAdaptation(project, causalQuery)?.causalReview).toMatchObject({
     applied: false, rows: [
       { status: 'located', locator: { occurrenceId, shotTimeMs: 200 } },

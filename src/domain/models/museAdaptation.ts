@@ -102,6 +102,16 @@ export const MuseCausalReviewSchema = z.strictObject({
 });
 export type MuseCausalReview = z.infer<typeof MuseCausalReviewSchema>;
 
+export const MuseCausalShortenSchema = z.strictObject({
+  sourceId: z.uuid(), review: MuseCausalReviewSchema, operationId: z.uuid(),
+  sourceOutMs: beat,
+});
+export type MuseCausalShorten = z.infer<typeof MuseCausalShortenSchema>;
+export const MuseCausalCutReceiptSchema = z.strictObject({
+  request: MuseCausalShortenSchema, projectId: z.uuid(), priorOutMs: beat,
+  beforeDigest: z.hash('sha256'), afterDigest: z.hash('sha256'),
+});
+
 export const MuseAdaptationReportQuerySchema = z.strictObject({
   kind: z.literal('script-source'), sourceId: z.uuid(),
   text: z.string().trim().min(1).max(120).optional(), shotId: z.uuid().optional(), dialogueId: z.uuid().optional(),

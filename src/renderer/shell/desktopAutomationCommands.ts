@@ -1,3 +1,4 @@
+import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { editFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
 import { saveIntentionalAirborne } from '../../shared/rehearsal-editorial-observation';
 import { applyMuseRuleUpgrade } from '../../domain/scene/museAdaptation';
@@ -1306,6 +1307,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const batch = planStoryboardDurations(current.project, action.updates);
       if (action.commit && batch.project !== current.project) editorProjectStore.editProject(() => batch.project, '批量调整分镜时长');
       return outcome(current.revision, { rows: batch.rows, committed: action.commit && batch.project !== current.project });
+    }
+    if (command.name === 'script.causal-cut') {
+      if (command.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      const { action } = command;
+      if (action.kind === 'withdraw') {
+        editorProjectStore.editProject(() => withdrawMuseCausalShorten(current.project, action.sourceId, action.operationId), '撤回原著因果缩短');
+        return outcome(current.revision, { status: 'withdrawn' });
+      }
+      const result = action.kind === 'plan' ? planMuseCausalShorten(current.project, action.request) :
+        applyMuseCausalShorten(current.project, action.request, action.expectedDigest);
+      if (action.kind === 'apply' && result.project !== current.project)
+        editorProjectStore.editProject(() => result.project, '采纳原著因果缩短');
+      return outcome(current.revision, { status: action.kind === 'plan' ? 'preview-only' : 'applied', receipt: result.receipt });
     }
     if (command.name === 'script.rule-upgrade.apply') {
       const result = applyMuseRuleUpgrade(current.project, command.sourceId, command.ruleUpgrade);

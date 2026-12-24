@@ -1213,6 +1213,13 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       rows.push({ ...row, status: 'conflict', details: ['镜头含人工改动或存在未解决的镜头对应，保留作品。'] });
       continue;
     }
+    // Whole-Shot removal must not leave saved original-work evidence orphaned.
+    // The causal review path can shorten a verified occurrence, but does not
+    // infer a replacement target for an authored adaptation link.
+    if (project.genesisScriptSources?.some(item => item.adaptationBindings?.some(binding => binding.shotId === live.id))) {
+      rows.push({ ...row, status: 'conflict', details: ['镜头仍有原著依据绑定；请先明确合法迁移目标，保留原版。'] });
+      continue;
+    }
     try {
       next = shots.remove(next, live.id);
       nextSource.shots = nextSource.shots.filter(item => item.shotId !== live.id);
