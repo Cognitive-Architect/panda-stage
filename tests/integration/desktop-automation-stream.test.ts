@@ -3807,10 +3807,19 @@ it('projects partially overlapping retained shortlists onto only genuinely unobs
     ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
   } : null;
   let rendered = 0;
+  const outputs = new Map<string, { width: number; height: number }>();
   const renderer: FrameRenderer = {
     loadProbe: async () => { throw Error('expected formal capture'); },
-    loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
-    renderFrame: async request => { rendered++; return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(png) }; },
+    loadFormal: async request => {
+      const { width, height } = request.renderSettings!;
+      outputs.set(request.jobId, { width, height });
+      return { jobId: request.jobId, acknowledged: true };
+    },
+    renderFrame: async request => {
+      rendered++;
+      const { width, height } = outputs.get(request.jobId)!;
+      return { ...request, width, height, pngBytes: encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4).fill(180) }) };
+    },
     cancelJob: () => true,
   };
   const observation = createDesktopFrameObservationJobs(new ExportService(renderer, new FileSystemService(dir)), readLive, dir);
@@ -3831,7 +3840,7 @@ it('projects partially overlapping retained shortlists onto only genuinely unobs
     retainScreening: { receiptId, expectedRevision: revision },
   });
   const capture = (action: object, receiptId: string, jobId: string) => gui({
-    ...action, jobId, output: { width: 2, height: 2 }, screening: { receiptId, imageLimit: 12, timeLimitMs: 60_000 },
+    ...action, jobId, screening: { receiptId, imageLimit: 12, timeLimitMs: 60_000 },
   });
   try {
     expect(await gui({ kind: 'start-batch', planId: setId, expectedRevision: revision, goal: '七版重叠初选',
@@ -3877,11 +3886,19 @@ it('projects partially overlapping retained shortlists onto only genuinely unobs
       { jobId: firstJob, pictures: 5 }, { jobId: secondJob, pictures: 2 },
     ] } });
     expect(rendered).toBe(7);
-    const third = await rank(570, randomUUID(), 0);
+    const thirdReceipt = randomUUID(), third = await rank(570, thirdReceipt, 0);
     if (!third.ok) throw Error(third.message);
     expect(proposalOf(third.data)).not.toHaveProperty('nextKeyframe');
     expect(new Set(proposalOf(third.data).stages.observation.pixelCheckedIds)).toEqual(new Set(ids.slice(2)));
     expect(rendered).toBe(7);
+    // Paid small output must not be confused with this exact default output.
+    const differentJob = randomUUID();
+    const differentlySized = { ...secondProposal.nextKeyframe!.action, output: { width: 2, height: 2 } };
+    expect(await capture(differentlySized, thirdReceipt, differentJob)).toMatchObject({ ok: true });
+    await observation.whenSettled(differentJob);
+    expect(rendered).toBe(9);
+    expect(await capture(differentlySized, thirdReceipt, randomUUID())).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(rendered).toBe(9);
     expect(editorProjectStore.getSnapshot()).toBe(initial);
   } finally {
     wire.stop(); observation.cancelActiveCapture(); editorProjectStore.clear();

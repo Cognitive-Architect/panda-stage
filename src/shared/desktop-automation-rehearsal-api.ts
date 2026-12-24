@@ -513,6 +513,7 @@ export const ScreeningObservationJournalSchema = z.strictObject({
   jobs: z.array(z.strictObject({
     jobId: z.uuid(), receiptId: z.uuid(), shotId: z.uuid(), pictures: z.int().positive(),
     frameIndexes: z.array(z.int().nonnegative()).min(1).max(24), continuous: z.boolean(),
+    observationScope: z.hash('sha256').optional(),
     candidateVersions: z.array(z.strictObject({ id: z.uuid(), version: z.int().positive() })).min(1).max(5),
     sessionId: z.uuid(), instanceId: z.int().nonnegative(), revision: z.int().nonnegative(),
     evidence: ScreeningObservationEvidenceSchema.optional(),

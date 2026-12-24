@@ -1,3 +1,7 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import { stableReceiptJson } from '../domain/scene/stable-receipt-json';
+import { DEFAULT_OBSERVATION_OUTPUT_SIZE } from './desktop-frame-observation';
 import { frameTimeMs } from '../domain/timeline/frame-grid';
 import type { ObserveRehearsalAction, ScreeningObservationEvidence } from './desktop-automation-rehearsal-api';
 
@@ -9,10 +13,28 @@ export type ScreeningCoverageLedger = {
     shotId?: string;
     frameIndexes?: readonly number[];
     continuous?: boolean;
+    observationScope?: string;
     candidateVersions?: readonly CandidateVersion[];
     evidence?: ScreeningObservationEvidence;
   }[];
 };
+
+/** Exact native request context for historical coverage, excluding the sampled
+ * frame/window and candidate lane identity checked separately below. */
+export function screeningObservationScope(action: ObserveRehearsalAction) {
+  const modifiers = Object.fromEntries(Object.entries(action.continuous ?? {}).filter(([key]) => key !== 'startFrame' && key !== 'endFrame'));
+  return bytesToHex(sha256(stableReceiptJson({
+    output: { width: action.output?.width ?? DEFAULT_OBSERVATION_OUTPUT_SIZE.width,
+      height: action.output?.height ?? DEFAULT_OBSERVATION_OUTPUT_SIZE.height,
+      fit: action.output?.fit ?? 'fit', transparent: action.output?.transparent ?? false },
+    cameraMode: action.cameraMode ?? 'static', delivery: action.delivery ?? 'png',
+    region: action.region, layerIds: action.layerIds, reachProbe: action.reachProbe,
+    includeTrajectory: action.includeTrajectory, includeContactSheet: action.includeContactSheet,
+    modifiers,
+    ...(action.continuous?.audit?.gripSlip || action.continuous?.methodTrial || action.continuous?.alignFootContactLayerId
+      ? { comparison: action.candidateVersions } : {}),
+  })));
+}
 
 export function screeningCoverage(action: ObserveRehearsalAction, ledger: ScreeningCoverageLedger, fps: number, durationMs: number) {
   const continuous = action.continuous;
@@ -21,13 +43,14 @@ export function screeningCoverage(action: ObserveRehearsalAction, ledger: Screen
   const versions = action.candidateVersions ?? [];
   const checkedIds: string[] = [], overlappingIds: string[] = [];
   if (!frames.length || !versions.length) return { checkedIds, overlappingIds };
+  const scope = screeningObservationScope(action);
   const invalidated = new Set(ledger.invalidatedCandidateIds);
   const times = frames.map(frame => frameTimeMs(frame, fps));
   const audioDuration = continuous && Math.min(durationMs, frameTimeMs(continuous.endFrame + 1, fps)) - times[0]!;
   for (const version of versions) {
     if (invalidated.has(version.id)) continue;
     const lanes = ledger.jobs.flatMap(job => {
-      if (job.shotId !== action.shotId || !job.evidence || !job.frameIndexes ||
+      if (job.shotId !== action.shotId || job.observationScope !== scope || !job.evidence || !job.frameIndexes ||
           !job.candidateVersions?.some(row => row.id === version.id && row.version === version.version)) return [];
       const lane = job.evidence.candidates.find(row => row.id === version.id && row.version === version.version);
       return lane ? [{ job, lane }] : [];

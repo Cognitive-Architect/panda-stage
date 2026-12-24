@@ -5,7 +5,7 @@ import type { LocalDialogueRecognition } from '../services/LocalDialogueRecognit
 import { previewMuseCausalReview } from '../../domain/scene/museAdaptation';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { weightRehearsalBatchMeasurement } from '../../shared/rehearsal-batch-measurement';
-import { missingScreeningObservation, screeningCoverage } from '../../shared/screening-observation-coverage';
+import { missingScreeningObservation, screeningCoverage, screeningObservationScope } from '../../shared/screening-observation-coverage';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
 import { createMuseReadingArchive } from './desktop-muse-reading-archive';
@@ -479,8 +479,8 @@ export async function startDesktopAutomation(options: {
       invalidatedCandidateIds: journal.invalidatedCandidateIds ?? [],
       stopReason: journal.jobs.some(job => !job.evidence && !screeningObservationUnstarted(job)) ? 'outcome-unknown' : reservedPictures >= journal.imageLimit ? 'image-budget' :
         elapsedMs >= journal.timeLimitMs ? 'time-budget' : 'ready',
-      jobs: journal.jobs.map(({ jobId, shotId, candidateVersions, frameIndexes, continuous, pictures, evidence, rejectedBeforeAdmission, cancelledBeforeStart }) => ({
-        jobId, shotId, candidateVersions, frameIndexes, continuous, pictures: screeningObservationUnstarted({ rejectedBeforeAdmission, cancelledBeforeStart }) ? 0 : pictures, status: cancelledBeforeStart ? 'cancelled-before-start' : rejectedBeforeAdmission ? 'not-admitted' : evidence?.candidates.some(lane => lane.frames.length || lane.sound) ? 'historical-verified-bytes' : evidence ? 'settled-no-verified-artifacts' : 'outcome-unknown', evidence,
+      jobs: journal.jobs.map(({ jobId, shotId, candidateVersions, frameIndexes, continuous, observationScope, pictures, evidence, rejectedBeforeAdmission, cancelledBeforeStart }) => ({
+        jobId, shotId, candidateVersions, frameIndexes, continuous, observationScope, pictures: screeningObservationUnstarted({ rejectedBeforeAdmission, cancelledBeforeStart }) ? 0 : pictures, status: cancelledBeforeStart ? 'cancelled-before-start' : rejectedBeforeAdmission ? 'not-admitted' : evidence?.candidates.some(lane => lane.frames.length || lane.sound) ? 'historical-verified-bytes' : evidence ? 'settled-no-verified-artifacts' : 'outcome-unknown', evidence,
       })), retainedArtifacts: 'not-revalidated', listening: 'not-claimed' };
   }
   async function settleNativeScreening(setId: string, session: GridProof['session'], root: string, proof: GridProof,
@@ -491,7 +491,7 @@ export async function startDesktopAutomation(options: {
         proof.root !== root || proof.revision !== job.revision || !sameProductionSession(proof.session, session) ||
         !gridMediaReady(proof.media)) return;
     const raw = await read({ root, session, setId, shotId: job.shotId, revision: job.revision,
-      receiptId: job.receiptId, frameIndexes: job.frameIndexes, continuous: job.continuous,
+      receiptId: job.receiptId, frameIndexes: job.frameIndexes, continuous: job.continuous, observationScope: job.observationScope,
       candidateVersions: job.candidateVersions, pin: proof.media.rows });
     if (raw && 'cancelledBeforeStart' in raw && raw.cancelledBeforeStart === true) {
       return rehearsalDrafts.settleScreeningObservation(session.projectId, root, setId, job,
@@ -3419,7 +3419,7 @@ export async function startDesktopAutomation(options: {
                   await native.reconcileScreeningEvidence(job.jobId, { root: scope.root,
                     session: { sessionId: job.sessionId, projectId, instanceId: job.instanceId },
                     setId: receipt.setId, shotId: job.shotId, revision: job.revision, receiptId: job.receiptId,
-                    frameIndexes: job.frameIndexes, continuous: job.continuous, candidateVersions: job.candidateVersions });
+                    frameIndexes: job.frameIndexes, continuous: job.continuous, observationScope: job.observationScope, candidateVersions: job.candidateVersions });
                 } else {
                   const proof = gridProofs.get(receipt.setId);
                   if (proof && journal.baseline === proof.baseline && journal.mediaDigest === gridMediaDigest(proof.media) &&
@@ -4497,7 +4497,7 @@ export async function startDesktopAutomation(options: {
                     value.jobs.reduce((n, job) => n + (screeningObservationUnstarted(job) ? 0 : job.pictures), 0) + pictures > value.imageLimit ||
                     value.jobs.reduce((n, job) => n + (job.evidence?.elapsedMs ?? 0), 0) >= value.timeLimitMs) return;
                 return { ...value, jobs: [...value.jobs, { jobId: action.jobId, receiptId: plan.receiptId, shotId: action.shotId,
-                  pictures, frameIndexes, continuous: !!action.continuous, candidateVersions: versions,
+                  pictures, frameIndexes, continuous: !!action.continuous, observationScope: screeningObservationScope(action), candidateVersions: versions,
                   sessionId: command.session.sessionId, instanceId: command.session.instanceId,
                   revision: action.expectedRevision }] };
               });

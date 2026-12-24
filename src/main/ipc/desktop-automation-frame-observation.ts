@@ -38,6 +38,7 @@ import {
   resolveExportFrameAuthoringTime, resolveLayerCameraTransform, type Asset, type Project, type Shot,
 } from '../../domain';
 import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/RehearsalChanges';
+import { screeningObservationScope } from '../../shared/screening-observation-coverage';
 import type { ScreeningObservationEvidence, ScreeningObservationTerminalProof, ObserveRehearsalAction, RehearsalFollowMethod, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
 import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand, DesktopRehearsalFrameSummaryCommand } from '../../shared/desktop-automation-api';
@@ -501,7 +502,7 @@ type Batch = {
 };
 
 type ScreeningEvidenceScope = { root: string; session: ObservationCommand['session']; setId: string;
-  shotId: string; revision: number; receiptId: string; frameIndexes: readonly number[]; continuous: boolean;
+  shotId: string; revision: number; receiptId: string; frameIndexes: readonly number[]; continuous: boolean; observationScope?: string;
   candidateVersions: readonly { id: string; version: number }[];
   pin: readonly { assetId: string; sha256?: string }[] };
 type ScreeningTerminal = Exclude<Batch['status'], 'running'>;
@@ -3195,7 +3196,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       request.continuous ? Array.from({ length: request.continuous.endFrame - request.continuous.startFrame + 1 },
         (_, index) => request.continuous!.startFrame + index) : [];
     return request.jobId === jobId && request.screening?.receiptId === scope.receiptId &&
-      !!request.continuous === scope.continuous && isDeepStrictEqual(requestedFrames, scope.frameIndexes);
+      !!request.continuous === scope.continuous && (!scope.observationScope || screeningObservationScope(request) === scope.observationScope) &&
+      isDeepStrictEqual(requestedFrames, scope.frameIndexes);
   }
 
   async function readScreeningEvidence(batch: Batch | undefined, jobId: string, scope: ScreeningEvidenceScope,

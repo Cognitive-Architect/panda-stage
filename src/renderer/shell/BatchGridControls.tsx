@@ -22,7 +22,7 @@ const BudgetView = z.object({ imageLimit: z.int().positive(), timeLimitMs: z.int
   elapsedMs: z.number().nonnegative(), stopReason: z.string(),
   invalidatedCandidateIds: z.array(z.uuid()).optional(),
   jobs: z.array(z.object({ jobId: z.uuid(), status: z.string(), shotId: z.uuid().optional(),
-    frameIndexes: z.array(z.int().nonnegative()).optional(), continuous: z.boolean().optional(),
+    frameIndexes: z.array(z.int().nonnegative()).optional(), continuous: z.boolean().optional(), observationScope: z.hash('sha256').optional(),
     candidateVersions: z.array(z.object({ id: z.uuid(), version: z.int().positive() })).optional(),
     evidence: ScreeningObservationEvidenceSchema.optional() })).max(120) });
 const SavedPlans = z.array(z.object({ receiptId: z.uuid(), setId: z.uuid(), goal: z.string(),
