@@ -224,7 +224,9 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
     }}>已存动作</Button>
     {open && <>
       {reviews.map(review => <div className="rehearsal-workbench-row" key={review.reviewId}>
-        <span>{review.title}{review.styleChoice && <> · {review.styleChoice.label} · {review.styleChoice.startMs}–{review.styleChoice.endMs} ms</>}{review.savedPerformance && <>
+        <span>{review.title}{review.styleChoice && <> · {review.styleChoice.label} · {review.styleChoice.startMs}–{review.styleChoice.endMs} ms
+          {review.styleChoice.soundLocation && <> · 已采纳声音位置 {review.styleChoice.soundLocation.startMs}–{review.styleChoice.soundLocation.endMs} ms
+            {!!review.styleChoice.soundLocation.anchorVoiceParts?.length && <> · 对白原声 {review.styleChoice.soundLocation.anchorVoiceParts.map(part => part.name + ' ' + part.startMs + '–' + part.endMs + ' ms').join('、')}</>}</>}</>}{review.savedPerformance && <>
           {review.savedPerformance.timeMs !== undefined && ' · 第 ' + frameIndexForTimeMs(review.savedPerformance.timeMs) + ' 帧'}
           {' · ' + new Date(review.savedPerformance.savedAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric',
             hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}

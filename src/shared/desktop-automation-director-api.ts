@@ -58,16 +58,16 @@ const StyleRevisionScopeSchema = z.strictObject({
 }).refine(row => row.startMs <= row.endMs && row.occurrence.sourceInMs <= row.startMs &&
   row.startMs < row.occurrence.sourceOutMs && row.endMs <= row.occurrence.sourceOutMs);
 
-/** A native Shot edit is not an occurrence-local edit. Only attribute it to
- * one editorial appearance when that appearance alone uses the Shot, has
- * the active native take, and contains the complete chosen source segment. */
-export function captureStyleOccurrence(project: Project, scope: { shotId: string; startMs: number; endMs: number },
+/** Read-only locator: an exact active native Take and chosen source segment.
+ * It may be one of several appearances; this does not authorize a native edit. */
+export function locateStyleOccurrence(project: Project, scope: { shotId: string; startMs: number; endMs: number },
   requested: { shotId: string; sequenceId: string; occurrenceId: string }): StyleOccurrence | undefined {
   if (scope.shotId !== requested.shotId) return;
   const rows = (project.editorialSequences ?? []).flatMap(sequence =>
     sequence.occurrences.filter(row => row.shotId === scope.shotId).map(row => ({ row, sequenceId: sequence.id })));
-  if (rows.length !== 1) return;
-  const { row, sequenceId } = rows[0]!;
+  const matched = rows.find(({ row, sequenceId }) => sequenceId === requested.sequenceId && row.id === requested.occurrenceId);
+  if (!matched) return;
+  const { row, sequenceId } = matched;
   const takeSet = project.shotTakes?.find(set => set.shotId === scope.shotId);
   const nativeTakeId = takeSet?.activeId ?? null;
   if (sequenceId !== requested.sequenceId || row.id !== requested.occurrenceId ||
@@ -76,6 +76,14 @@ export function captureStyleOccurrence(project: Project, scope: { shotId: string
       scope.startMs < row.sourceInMs || scope.endMs > row.sourceOutMs || scope.startMs >= row.sourceOutMs) return;
   return { sequenceId, occurrenceId: row.id, takeId: row.takeId ?? null, nativeTakeId,
     sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs };
+}
+
+/** Native source-wide adoption remains distinct from read-only location. */
+export function captureStyleOccurrence(project: Project, scope: { shotId: string; startMs: number; endMs: number },
+  requested: { shotId: string; sequenceId: string; occurrenceId: string }): StyleOccurrence | undefined {
+  const uses = (project.editorialSequences ?? []).reduce((count, sequence) =>
+    count + sequence.occurrences.filter(row => row.shotId === scope.shotId).length, 0);
+  return uses === 1 ? locateStyleOccurrence(project, scope, requested) : undefined;
 }
 
 const DirectorRevisionSchema = z.strictObject({
@@ -103,6 +111,15 @@ export const DirectorReceiptSchema = z.strictObject({
     source: z.string().min(1).max(500), ruleId: z.string().min(1).max(120).optional(), label: z.string().min(1).max(160),
     candidateId: z.uuid(), candidateVersion: z.int().positive(),
     occurrence: StyleOccurrenceSchema.optional(),
+    soundLocation: z.strictObject({ clipId: z.uuid(), assetId: z.uuid(), anchorDialogueId: z.uuid(),
+      anchorVoiceClipId: z.uuid(), startMs: z.int().nonnegative(), endMs: z.int().positive(), offsetMs: z.int().nonnegative(),
+      anchorVoiceParts: z.array(z.strictObject({ clipId: z.uuid(), assetId: z.uuid(), name: z.string().min(1).max(200), startMs: z.int().nonnegative(),
+        endMs: z.int().positive(), offsetMs: z.int().nonnegative() })).min(1).max(3).optional() })
+      .refine(row => row.endMs > row.startMs && (!row.anchorVoiceParts ||
+        row.anchorVoiceParts[0]?.clipId === row.anchorVoiceClipId &&
+        new Set(row.anchorVoiceParts.map(part => part.clipId)).size === row.anchorVoiceParts.length &&
+        row.anchorVoiceParts.every((part, index) => part.endMs > part.startMs &&
+          (index === 0 || row.anchorVoiceParts![index - 1]!.endMs <= part.startMs)))).optional(),
     shotId: z.uuid(), startMs: z.int().nonnegative(), endMs: z.int().nonnegative(),
   }).refine(row => row.startMs <= row.endMs && (!row.occurrence ||
     row.occurrence.sourceInMs <= row.startMs && row.startMs < row.occurrence.sourceOutMs &&
@@ -125,6 +142,16 @@ export const DirectorReceiptSchema = z.strictObject({
     receipt.shotIds[0] === receipt.styleRevisionScope.shotId && !receipt.sharedScope,
     'An occurrence-bound style revision must stay in its original native Shot.').refine(receipt => !receipt.styleChoice || (!receipt.revisionOf && receipt.shotIds.length === 1 &&
     receipt.shotIds[0] === receipt.styleChoice.shotId && !receipt.sharedScope &&
+    (!receipt.styleChoice.soundLocation || (
+      (receipt.styleChoice.mode === 'style-sound' || receipt.styleChoice.mode === 'style-scene') &&
+      receipt.styleChoice.soundLocation.startMs >= receipt.styleChoice.startMs &&
+      receipt.styleChoice.soundLocation.endMs <= receipt.styleChoice.endMs &&
+      receipt.changes.some(({ path }) => {
+        const [, shot, channel, clip] = path;
+        return shot && 'id' in shot && shot.id === receipt.styleChoice!.shotId &&
+          channel && 'field' in channel && channel.field === 'audioClips' &&
+          clip && 'id' in clip && clip.id === receipt.styleChoice!.soundLocation!.clipId;
+      }))) &&
     (receipt.styleChoice.references?.every(reference => receipt.changes.some(({ path }) => {
       const channel = path[2];
       return channel && 'field' in channel && channel.field === (reference.channel === 'gaze' ? 'layers' : 'audioClips');

@@ -3594,6 +3594,30 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         // actual rebased picture, not inferred from a source name or playhead.
         const requestedLocation = action.reviewOccurrence;
         const styleSegment = set.intent?.styleReaction?.segment ?? set.intent?.styleGaze?.segment;
+        const reaction = set.intent?.styleReaction;
+        const ownsReaction = reaction && candidate.changes.some(({ path: [, shot, field, member] }) =>
+          shot && 'id' in shot && shot.id === reaction.shotId && field && 'field' in field && field.field === 'audioClips' &&
+          member && 'id' in member && member.id === reaction.clipId);
+        const resolvedAnchor = (project: Project) => {
+          if (!reaction) return;
+          const shot = project.shots.find(item => item.id === reaction.shotId);
+          const line = shot?.dialogues.find(item => item.id === reaction.dialogueId);
+          if (!shot || !line?.audioClipId) return;
+          const parts = resolveDialogueVoiceParts(shot, line, id => project.assets.find(item => item.id === id));
+          if (parts.length !== (line.voiceSplice?.clips.length ?? 1) ||
+              parts.some(part => part.clip.muted || !part.clip.volume || !part.asset.durationMs) ||
+              Math.max(...parts.map(part => part.endMs)) !== reaction.sourceExitMs) return;
+          return { primaryId: line.audioClipId, parts: parts.map(part => ({ clipId: part.clip.id,
+            assetId: part.asset.id, name: part.clip.name, startMs: part.startMs, endMs: part.endMs, offsetMs: part.clip.offsetMs })),
+            identity: parts.map(part => [part.clip.id, part.asset.id, part.startMs, part.endMs, part.clip.offsetMs,
+              part.clip.volume, part.asset.sha256, part.asset.durationMs]) };
+        };
+        const anchor = ownsReaction ? resolvedAnchor(rebased.project) : undefined;
+        const priorAnchor = ownsReaction ? resolvedAnchor(set.base) : undefined;
+        if (ownsReaction && (!anchor || anchor.primaryId !== priorAnchor?.primaryId ||
+          stableReceiptJson(anchor.identity) !== stableReceiptJson(priorAnchor?.identity)))
+          return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
+            message: '反应声所依据的对白录音片段已变化，请重新试演。' });
         const styleScope = set.intent?.mode ? {
           shotId: set.shotIds[0]!,
           startMs: styleSegment?.startMs ?? set.intent.styleCameraTimeMs!,
@@ -3603,7 +3627,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           ? captureStyleOccurrence(rebased.project, styleScope, requestedLocation) : undefined;
         if (styleScope && requestedLocation && !styleOccurrence)
           return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
-            message: '此原生镜头不能仅归属于选中的出镜或戏段；未采纳。' });
+            message: '此原生镜头不能仅归属于选中的出镜或戏段；重复出镜的独立方案尚不可采纳，未修改源镜头。' });
         const candidateKeys = candidate.changes.flatMap(change => {
           const key = directorMotionKeyLocator(change.path);
           return key ? [key] : [];
@@ -3684,9 +3708,19 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           ] as const).flatMap(([channel, field, reference]) => reference &&
             preparedReceipt.changes.some(({ path }) => path[2] && 'field' in path[2] && path[2].field === field)
             ? [{ channel, selection: reference.selection, relationship: reference.relationship }] : []);
+          const sound = set.intent?.styleReaction;
+          const changedShot = sound && rebased.project.shots.find(shot => shot.id === sound.shotId);
+          const clip = changedShot?.audioClips.find(clip => clip.id === sound?.clipId);
+          const line = changedShot?.dialogues.find(line => line.id === sound?.dialogueId);
+          const soundLocation = clip && line && anchor && preparedReceipt.changes.some(({ path: [, shot, field, member] }) =>
+            shot && 'id' in shot && shot.id === sound?.shotId && field && 'field' in field && field.field === 'audioClips' &&
+            member && 'id' in member && member.id === clip.id)
+            ? { clipId: clip.id, assetId: clip.assetId, anchorDialogueId: line.id, anchorVoiceClipId: anchor.primaryId, anchorVoiceParts: anchor.parts,
+              startMs: clip.startMs, endMs: clip.endMs, offsetMs: clip.offsetMs } : undefined;
           const styleChoice = style && {
             ...(references.length && { references }),
             ...(styleOccurrence && { occurrence: styleOccurrence }),
+            ...(soundLocation && { soundLocation }),
             mode: style, source: set.goal, ruleId: set.intent?.styleRuleId ?? set.intent?.styleReaction?.inheritedStyleId ?? set.intent?.styleGaze?.inheritedStyleId, label: candidate.label, candidateId: candidate.id,
             candidateVersion: candidate.version, ...styleScope!,
           };
