@@ -497,7 +497,7 @@ export async function startDesktopAutomation(options: {
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
   const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult, fromRenderer: boolean) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
-    fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true; collectRehearsalReceipt?: true; collectRepairScope?: true }>();
+    fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true; collectRehearsalReceipt?: true; collectRepairScope?: true; collectGridRequest?: 'probe' | 'mutation' }>();
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
     ? options.flaInspection?.hasVideo === true : name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
     ? options.flaInspection?.hasFrameSequence === true : name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
@@ -1390,6 +1390,14 @@ export async function startDesktopAutomation(options: {
         if ([...pending.values()].filter(row => row.collectRepairScope && row.socket?.destroyed).length <= server.maxConnections) return;
         complete(activeRequestId, { ok: false, code: 'TIMEOUT', outcomeUnknown: true,
           message: '原试修连接已断开，未能核对结果。' });
+        return;
+      }
+      // Preserve the grid lock until a dispatched mutation settles (or its
+      // original deadline expires). A disconnected read-only probe has no
+      // side effect and can release immediately through its normal callback.
+      if (request?.collectGridRequest === 'mutation') return;
+      if (request?.collectGridRequest === 'probe') {
+        complete(activeRequestId, failure('UNAVAILABLE', '原网格查询连接已断开。'));
         return;
       }
       if (request) clearTimeout(request.timer);
@@ -3035,6 +3043,50 @@ export async function startDesktopAutomation(options: {
             return;
           }
         }
+        // The automatic runner can build private native deltas without reading
+        // media. Before a known grid is actually observed or retained/adopted,
+        // verify its original file proof instead of treating readiness as evidence.
+        if (action.kind === 'preview' || action.kind === 'observe' || action.kind === 'retain' || action.kind === 'confirm') {
+          const proof = gridProofs.get(action.setId);
+          if (proof) {
+            const scope = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+              readObservationScope(readyWindow, command.session, proof.revision, resolve));
+            if (!scope.ok) { reply(scope); return; }
+            const live = () => {
+              const snapshot = options.readLiveProjectSnapshot?.(scope.root);
+              return snapshot?.openInstanceId === command.session.instanceId && snapshot.project.id === command.session.projectId &&
+                snapshot.revision === proof.revision ? snapshot.project : undefined;
+            };
+            const project = live();
+            if (!sameProductionSession(proof.session, command.session) || scope.root !== proof.root ||
+                !project || gridCatalogDigest(project) !== proof.baseline || !gridMediaReady(proof.media)) {
+              reply(failure('REVISION_CONFLICT', '原网格实际素材证明不可用，请重新登记。')); return;
+            }
+            const media = await pinGridMedia(scope.root, project, proof.shotIds, proof.grid).catch(() => undefined);
+            const current = live();
+            if (!media || !gridMediaReady(media) || !isDeepStrictEqual(proof.media, media) || !current ||
+                gridCatalogDigest(current) !== proof.baseline || gridProofs.get(action.setId) !== proof) {
+              reply(failure('REVISION_CONFLICT', media && gridMediaConflict(proof.media, media) || '原网格实际素材已变化，请重新登记。')); return;
+            }
+            if (socket.destroyed) return;
+          } else {
+            const id = action.setId;
+            if (gridBusy.has(id)) { reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return; }
+            gridBusy.add(id);
+            const page = await new Promise<DesktopAutomationResult>(resolve => dispatch(readyWindow,
+              { name: 'rehearsal', session: command.session, action: { kind: 'batch-status', setId: id, limit: 1 } },
+              undefined, async result => { gridBusy.delete(id); resolve(result); return undefined; }));
+            if (socket.destroyed) return;
+            if (page.ok && (page.data.status !== 'batch-status' || page.data.setId !== id ||
+                'gridVersion' in page.data || 'baselineDigest' in page.data)) {
+              reply(failure('REVISION_CONFLICT', '原网格实际素材证明已不存在，请重新登记。')); return;
+            }
+            // Non-batch rehearsals have no batch page. Leave their original
+            // media/confirmation handlers in charge; transport failures must
+            // not bypass the proof check.
+            if (!page.ok && page.code !== 'INVALID_REQUEST' && page.code !== 'NOT_FOUND') { reply(page); return; }
+          }
+        }
         const gridStart = action.kind === 'start-batch' && action.grid ? action : undefined;
         const gridRebuild = action.kind === 'batch-rebuild' ? action : undefined;
         // A row may be prepared well after registration. A known file pin
@@ -3099,11 +3151,11 @@ export async function startDesktopAutomation(options: {
                       const proof: GridProof = { session: command.session, root: scope.root, revision: expectedRevision, baseline, shotIds, grid, media };
                       gridProofs.set(id, proof);
                       if (gridProofs.size > 128) gridProofs.delete(gridProofs.keys().next().value!);
-                      return gridReply(result, proof, true);
+                      return gridReply(result, proof, !gridStart.autoAdvance);
                     }
                     // Existing plans without their original Main receipt
                     // cannot claim a file version after an eviction or retry.
-                    return gridReply(result, gridProofs.get(id) === existing ? existing : undefined, true);
+                    return gridReply(result, gridProofs.get(id) === existing ? existing : undefined, !gridStart.autoAdvance);
                   }
                   return gridReply(result, existing, true);
                 });
@@ -3114,7 +3166,28 @@ export async function startDesktopAutomation(options: {
           });
           return;
         }
-        if (action.kind === 'batch-status' || action.kind === 'batch-advance' || action.kind === 'batch-shortlist' ||
+        // A live renderer can retain a grid after Main evicts its bounded
+        // proof. Ask its read-only owner before dispatching an otherwise
+        // ordinary advance; never recreate that missing proof from today's
+        // bytes. Serialize with grid registration/release until the reply.
+        if (action.kind === 'batch-advance') {
+          const id = action.setId;
+          if (gridBusy.has(id)) { reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return; }
+          gridBusy.add(id);
+          dispatch(readyWindow, { name: 'rehearsal', session: command.session,
+            action: { kind: 'batch-status', setId: id, limit: 1 } }, undefined, async result => {
+            if (!result.ok || result.data.setId !== id || result.data.status !== 'batch-status' ||
+                'gridVersion' in result.data || 'baselineDigest' in result.data) {
+              gridBusy.delete(id);
+              return result.ok ? failure('REVISION_CONFLICT', '原网格实际素材证明已不存在，请重新登记。') : result;
+            }
+            if (socket.destroyed) { gridBusy.delete(id); return undefined; }
+            dispatch(readyWindow, command, undefined, advanced => { gridBusy.delete(id); return advanced; });
+            return undefined;
+          });
+          return;
+        }
+        if (action.kind === 'batch-status' || action.kind === 'batch-shortlist' ||
             action.kind === 'release' && !action.candidateId) {
           if (action.kind === 'release' && gridBusy.has(action.setId)) {
             reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return;
@@ -3796,6 +3869,12 @@ export async function startDesktopAutomation(options: {
         const deadlineMs = Date.now() + timeoutMs;
         const prepareRehearsalConfirmation = rehearsalConfirmation === true;
         const collectRehearsalReceipt = command.name === 'rehearsal' && command.action.kind === 'confirm' && !prepareRehearsalConfirmation;
+        const collectGridRequest = projectResult && command.name === 'rehearsal' && (
+          command.action.kind === 'batch-status' && gridBusy.has(command.action.setId) ? 'probe' as const :
+          command.action.kind === 'start-batch' && command.action.grid && gridBusy.has(command.action.planId) ||
+          (command.action.kind === 'batch-rebuild' || command.action.kind === 'batch-advance' ||
+            command.action.kind === 'release' && !command.action.candidateId) && gridBusy.has(command.action.setId)
+            ? 'mutation' as const : undefined);
         const timer = setTimeout(() => complete(requestId, bindLateDirector
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Review change status is not yet known. Recheck the same operation ID.' }
           : collectRehearsalReceipt
@@ -3818,6 +3897,7 @@ export async function startDesktopAutomation(options: {
           ...(bindLateDirector && { recoverDirector: true }),
           ...(collectRehearsalReceipt && { collectRehearsalReceipt: true }),
           ...(releaseRepairScope && { collectRepairScope: true }),
+          ...(collectGridRequest && { collectGridRequest }),
           onComplete: (result, fromRenderer) => {
             if (fromRenderer && authenticated !== undefined) {
               rendererReceipt = performance.now();

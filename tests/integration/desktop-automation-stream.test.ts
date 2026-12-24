@@ -1546,7 +1546,15 @@ it('pins grid registration to actual dependency bytes and refuses same-number re
   editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
   const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
   let lateReceipt: string | undefined, lateDispatches = 0, releaseLate: (() => void) | undefined;
+  let delayGridProbe: ((request: DesktopAutomationRendererRequest) => Promise<DesktopAutomationResult>) | undefined;
+  let delayGridMutation: typeof delayGridProbe;
   const wire = await openWire(dir, request => {
+    if (delayGridProbe && request.command.name === 'rehearsal' && request.command.action.kind === 'batch-status') {
+      const delayed = delayGridProbe; delayGridProbe = undefined; return delayed(request);
+    }
+    if (delayGridMutation && request.command.name === 'rehearsal' && request.command.action.kind === 'batch-advance') {
+      const delayed = delayGridMutation; delayGridMutation = undefined; return delayed(request);
+    }
     const result = executeDesktopAutomation(request, () => false);
     if (request.command.name === 'rehearsal' && request.command.action.kind === 'batch-shortlist' &&
         request.command.action.retainScreening?.receiptId === lateReceipt && lateReceipt) {
@@ -1570,12 +1578,90 @@ it('pins grid registration to actual dependency bytes and refuses same-number re
     const start = { kind: 'start-batch', planId: setId, expectedRevision: initial.revision, goal: '实际素材版本', shotIds: [IDS.shot],
       grid: { version: 1, labelPrefix: '网格位移', axes: [{ kind: 'layer-root-key', label: '横向', shotId: IDS.shot,
         layerId: IDS.layerAsset, timeMs: 500, property: 'transform.offsetX', values: [10, 20] }] } };
+    const autoId = randomUUID();
+    expect(await gui({ ...start, planId: autoId, autoAdvance: true })).toMatchObject({ ok: true, data: {
+      autoStatus: 'running', mediaEvidenceScope: 'registration-only',
+    } });
+    await vi.waitFor(async () => expect(await gui({ kind: 'batch-status', setId: autoId })).toMatchObject({ ok: true, data: {
+      autoStatus: 'completed', ready: 2, mediaEvidenceScope: 'registration-only',
+    } }));
+    const autoPage = await gui({ kind: 'batch-status', setId: autoId });
+    if (!autoPage.ok) throw Error(autoPage.message);
+    const autoRow = (autoPage.data.rows as { id: string }[])[0]!;
+    const autoFile = path.join(root, assets.find(asset => asset.id === IDS.assetBg)!.relativePath);
+    await writeFile(autoFile, encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(14, 80, 255, 255) }));
+    expect(await gui({ kind: 'preview', setId: autoId, candidateId: autoRow.id, shotId: IDS.shot }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(autoFile, png);
+    expect(await gui({ kind: 'release', setId: autoId })).toMatchObject({ ok: true });
+    // Simulate a resident renderer plan whose original Main proof was
+    // evicted. Never silently reconstruct its file identity on advance.
+    const orphanId = randomUUID();
+    const orphan = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId: session.sessionId, deadlineMs: Date.now() + 5000,
+      appVersion: 'test', command: { name: 'rehearsal', session, action: { ...start, planId: orphanId } },
+    }), () => false);
+    expect(orphan).toMatchObject({ ok: true, data: { registration: 'new' } });
+    const orphanPage = await gui({ kind: 'batch-status', setId: orphanId });
+    if (!orphanPage.ok) throw Error(orphanPage.message);
+    const orphanRow = (orphanPage.data.rows as { id: string }[])[0]!;
+    expect(await gui({ kind: 'preview', setId: orphanId, candidateId: orphanRow.id, shotId: IDS.shot }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await gui({ kind: 'batch-advance', setId: orphanId, expectedRevision: initial.revision, candidateIds: [orphanRow.id] }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await gui({ kind: 'batch-status', setId: orphanId })).toMatchObject({ ok: true, data: {
+      rows: [expect.objectContaining({ status: 'pending', attempts: 0 }), expect.anything()],
+    } });
+    // Lose the requester while its read-only probe is in flight. Its grid
+    // lock must settle even without an editor response or a live socket.
+    let probeSeen!: () => void;
+    const observedProbe = new Promise<void>(resolve => { probeSeen = resolve; });
+    let resumeProbe!: () => void;
+    delayGridProbe = request => new Promise(resolve => {
+      resumeProbe = () => resolve(executeDesktopAutomation(request, () => false));
+      probeSeen();
+    });
+    const { port, credential } = JSON.parse(await readFile(wire.file, 'utf8'));
+    const disconnected = createConnection({ host: '127.0.0.1', port });
+    try {
+      disconnected.write(JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, credential, stream: { id: randomUUID() },
+        command: { name: 'rehearsal', session, action: { kind: 'batch-advance', setId: orphanId,
+          expectedRevision: initial.revision, candidateIds: [orphanRow.id] } } }) + '\n');
+      await observedProbe;
+      disconnected.destroy();
+      await vi.waitFor(async () => expect(await gui({ kind: 'batch-advance', setId: orphanId,
+        expectedRevision: initial.revision, candidateIds: [orphanRow.id] })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' }));
+      resumeProbe();
+    } finally { disconnected.destroy(); }
+    expect(await gui({ kind: 'release', setId: orphanId })).toMatchObject({ ok: true });
     const started = (await client.send({ name: 'rehearsal', session, action: start })).result;
     expect(started, JSON.stringify(started)).toMatchObject({ ok: true, data: { setId } });
     const page = await gui({ kind: 'batch-status', setId });
     if (!page.ok) throw Error(page.message);
     const first = (page.data.rows as { id: string }[])[0]!;
-    expect(await gui({ kind: 'batch-advance', setId, expectedRevision: initial.revision, candidateIds: [first.id] })).toMatchObject({ ok: true });
+    let mutationSeen!: () => void;
+    const observedMutation = new Promise<void>(resolve => { mutationSeen = resolve; });
+    let resumeMutation!: () => void;
+    delayGridMutation = request => new Promise(resolve => {
+      resumeMutation = () => resolve(executeDesktopAutomation(request, () => false));
+      mutationSeen();
+    });
+    const mutationSocket = createConnection({ host: '127.0.0.1', port });
+    const advance = { kind: 'batch-advance', setId, expectedRevision: initial.revision, candidateIds: [first.id] };
+    try {
+      mutationSocket.write(JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, credential, stream: { id: randomUUID() },
+        command: { name: 'rehearsal', session, action: advance } }) + '\n');
+      await observedMutation;
+      mutationSocket.destroy();
+      // A disconnected mutation still owns the original prepare until its
+      // collected receipt arrives. A competing advance cannot begin.
+      expect(await gui(advance)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+      resumeMutation();
+      await vi.waitFor(async () => expect(await gui({ kind: 'batch-status', setId })).toMatchObject({ ok: true, data: {
+        rows: [expect.objectContaining({ id: first.id, status: 'ready', attempts: 1 }), expect.anything()],
+      } }));
+    } finally { mutationSocket.destroy(); }
+
     expect(await gui({ kind: 'release', setId, candidateId: first.id })).toMatchObject({ ok: true });
     const rebuild = { kind: 'batch-rebuild', setId, expectedRevision: initial.revision,
       expectedBaseline: page.data.baselineDigest, number: 1 };
