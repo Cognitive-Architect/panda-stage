@@ -203,13 +203,19 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     const candidateIds = started.candidates.map((candidate: { id: string }) => candidate.id);
     const action = { kind: 'observe', setId: started.setId, shotId: IDS.shot, candidateIds, expectedRevision: revision,
       jobId, samples: { kind: 'sequence', startFrame: 0, count: 12 }, output: { width: 2, height: 2, transparent: true } };
-    const accepted = (await run('rehearsal', { session, action })).data;
+    const candidateVersions = started.candidates.map(({ id, version }: { id: string; version: number }) => ({ id, version }));
+    const pinned = { ...action, candidateVersions };
+    await expect(run('rehearsal', { session, action: { ...pinned, candidateVersions: candidateVersions.map((row: { id: string; version: number }, index: number) =>
+      index === 0 ? { ...row, version: row.version + 1 } : row) } })).rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
+    expect(loads).toHaveLength(0);
+    const accepted = (await run('rehearsal', { session, action: pinned })).data;
     expect(accepted).toMatchObject({ jobId, status: 'running', kind: 'rehearsal-observation' });
     expect(accepted.candidates.map((candidate: { id: string }) => candidate.id)).toEqual(candidateIds);
     expect(accepted).not.toHaveProperty('variants');
     await observation.whenSettled(jobId);
     const completed = (await run('job.status', { jobId })).data;
-    expect(completed).toMatchObject({ status: 'completed', completedCandidates: 5, reusedFrozenImageReads: 4 });
+    expect(completed).toMatchObject({ status: 'completed', jobId, setId: started.setId, shotId: IDS.shot, revision, completedCandidates: 5, reusedFrozenImageReads: 4,
+      candidates: candidateVersions.map((row: { id: string; version: number }) => ({ ...row, retainedFrameCount: 12 })) });
     expect(loads).toHaveLength(5);
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);

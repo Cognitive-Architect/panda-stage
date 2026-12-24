@@ -936,6 +936,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       batch.assessment.every(row => batch.priorityFrames!.every(frame => retained.get(row.id)?.has(frame))));
     const description = {
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
+    setId: batch.scope.setId, shotId: batch.scope.shotId,
     ...(waitingForTurn(batch) && { queued: true, waitingForRenderer: true }),
     ...(batch.replacesJobId && { replacesJobId: batch.replacesJobId }),
     ...(batch.replacedByJobId && { replacedByJobId: batch.replacedByJobId }),
@@ -1031,14 +1032,15 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       // Candidate captures are private subjobs. Do not duplicate the full
       // evaluation state over the CLI; comparisons need exact pixel paths.
       const read = verifiedFrameReader(job);
+      const frames = job.status === 'completed' && job.frames?.map(({ path, width, height, shotTimeMs, anomalies }, i) =>
+        ({ path: read(path), width, height, shotTimeMs, beatLabel: job.beatLabels?.[i], ...(anomalies.length && { anomalies }) }));
       return { id, version, label, ...(rasterWork && { rasterWork }), status: job.status, totalFrames: job.count,
         completedFrames: exporter.getJob(job.nativeJobId ?? '')?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
         ...(job.status === 'completed' && {
           ...(job.geometry && { geometry: job.geometry }),
           ...(job.beatLabels && { beatLabels: job.beatLabels }),
           ...(diffFromFirst && { diffFromFirst }),
-          ...(job.frames && { frames: job.frames.map(({ path, width, height, shotTimeMs, anomalies }, i) =>
-            ({ path: read(path), width, height, shotTimeMs, beatLabel: job.beatLabels?.[i], ...(anomalies.length && { anomalies }) })) }),
+          ...(frames && { retainedFrameCount: frames.filter(frame => Boolean(frame.path)).length, frames }),
         }),
         ...(job.error && { error: job.error }), ...(job.issues && { issues: job.issues }), ...mediaWarnings(job),
       };
@@ -1471,6 +1473,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (variants.length !== action.candidateIds.length || variants.some((variant, i) => variant.id !== action.candidateIds[i] ||
         (action.continuous && variant.id === action.setId && variant.changes.length !== 0))) {
       return fail('COMMAND_FAILED', 'The Editor did not return the selected rehearsal candidates.');
+    }
+    if (action.candidateVersions?.some((row, i) => row.id !== variants[i]?.id || row.version !== variants[i]?.version)) {
+      return fail('REVISION_CONFLICT', 'The selected candidate version changed before observation admission.');
     }
     const editorialSequenceId = action.continuous?.editorialSequenceId;
     const editorialOccurrenceId = action.continuous?.editorialOccurrenceId;

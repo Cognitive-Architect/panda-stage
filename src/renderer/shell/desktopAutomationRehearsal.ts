@@ -2315,6 +2315,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(recommendations.length && {
           nextKeyframe: { action: { kind: 'observe', setId: set.id, expectedRevision: set.revision,
             shotId: ranking.geometry.shotId, candidateIds: recommendations.map(row => row.id),
+            candidateVersions: recommendations.map(({ id, version }) => ({ id, version })),
             samples: { kind: 'frames', frameIndexes: [ranking.geometry.frameIndex] } },
             candidateVersions: recommendations.map(({ id, version }) => ({ id, version })),
             requiresNewJobId: true, maximumPictures: recommendations.length,
@@ -2755,6 +2756,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           if (!range.shots.some(shot => shot.id === action.shotId)) {
             return { ok: false, code: 'INVALID_REQUEST', message: '作品选段须包含本次排练的镜头。' };
           }
+        }
+        if (action.candidateVersions?.some(({ id, version }) =>
+          (action.continuous && id === set.id ? 1 : set.candidates.get(id)?.version) !== version)) {
+          return { ok: false, code: 'REVISION_CONFLICT', message: 'The proposed candidate version changed. Compare the shortlist again before observation.' };
         }
         if (action.candidateIds.some(id => {
           if (action.continuous && id === set.id) return false;

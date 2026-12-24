@@ -943,3 +943,5 @@ DX07 分段排练同期声（#2068）：普通连续单镜、共同帧边界与 
 **初选检查点（#2190 局部）**：当前已登记网格的全组 `batch-shortlist` 可明确传 `retainScreening:{receiptId,expectedRevision}`。同一工程实际目录通过现有排练草稿存储保存原基线、候选测量、当前预算/待测和准备进度；先持久登记结果未知的编号，再执行测量；超时、失联或留存失败后，同编号不可重测，结果未知的记录不能删除或当作成功。已完成的同编号不同请求拒绝，完全相同的重试只读历史。重开后用 `batch-screening-recall:{receiptId,expectedRevision}` 查询；可选 `weights:{geometry,sound?}` 对原来实测或证据不足的点/声钟按原测量重新算权重（非重新测量，不产生新的五版名单）。历史记录不证明素材当前仍有效、不恢复实时候选、不运行观察、不试听、不能采纳；继续正式测量仍需当前有效网格和来源核验。每工程沿用有界草稿存储责任，独立的初选回执最多24个，每个256 KiB；明确不再需要历史回执时，使用 `batch-screening-discard` 加原 requestDigest 释放对应空间。
 
 原著道具修订只读比较（#2195 局部）：`query` 的 `kind:"script-source"` 可独立传 `propRevisionReview:{causalReview,compare,occurrenceId,targetId,sourceAssetId,replacementAssetId}`，选择原保存版本中作者明确关联的 picture/prop cue。返回改动摘录与关联伏笔、已明确绑定影响、未绑定同名 ID、原生换源候选（普通单次出镜、同尺寸已登记道具）或保护原因。界面原著因果面板同用此比较；目录摘要不是实际文件证明，当前不持久化新绑定或替换正式图层，不推进原著版本。
+
+**初选观察交付（#2182）**：初选 `nextKeyframe.action` 现直接包含与 candidateIds 同序的 candidateVersions；填入新的 jobId 后提交正式 observe，编辑器与 Main 都核对候选版本，过期不进入采集。查询原 jobId，正式观察回执包含 setId、shotId、revision、逐版版本及经文件身份核对的离散 retainedFrameCount，缺失文件不计。这是原任务留档证据，非人工查看、实际显示或听感证明；不自动查阅/采纳，不恢复已经释放的候选。

@@ -438,6 +438,7 @@ export { RehearsalFollowMethodSchema, type RehearsalFollowMethod } from '../doma
 const ObserveRehearsalActionSchema = z.strictObject({
   kind: z.literal('observe'), setId: z.uuid(), shotId: z.uuid(), jobId: z.uuid(), expectedRevision: z.int().nonnegative(),
   candidateIds: z.array(z.uuid()).min(1).max(5).refine(ids => new Set(ids).size === ids.length),
+  candidateVersions: z.array(z.strictObject({ id: z.uuid(), version: z.int().positive() })).min(1).max(5).optional(),
   samples: ObservationSamplesSchema.optional(),
   continuous: z.strictObject({
     projectTimeline: z.literal(true).optional(),
@@ -491,6 +492,8 @@ const ObserveRehearsalActionSchema = z.strictObject({
   continuous ? !samples && !per
     : per ? !samples && per.length === candidateIds.length && candidateIds.every(id => per.some(row => row.candidateId === id)) : !!samples,
 'Choose continuous frames, common samples or one sample plan for each candidate.')
+  .refine(a => !a.candidateVersions || (a.candidateVersions.length === a.candidateIds.length &&
+    a.candidateVersions.every((row, i) => row.id === a.candidateIds[i])), 'Match the selected candidate IDs and versions exactly.')
   .refine(a => !a.continuous || (a.delivery !== 'geometry' && !a.region &&
     (a.continuous.audit?.notes?.every(note => a.candidateIds.includes(note.candidateId)) ?? true) &&
     (() => {

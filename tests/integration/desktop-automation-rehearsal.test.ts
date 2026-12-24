@@ -855,6 +855,7 @@ it('screens every prepared batch beyond twelve and does not rename near-identica
     sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
     command: { name: 'rehearsal', session, action: { ...proposal.nextKeyframe.action, jobId: randomUUID() } },
   }).success).toBe(true);
+  expect(run({ ...proposal.nextKeyframe.action, jobId: randomUUID() })).toMatchObject({ ok: true, data: { status: 'observation-ready', variants: [0,12,13,14,15].map(i => ({ id: ids[i] })) } });
   // An omitted candidate remains in the same native batch and can be reviewed again.
   expect(run({ kind: 'compare', setId, candidateIds: [ids[1]] })).toMatchObject({ ok: true });
   for (const id of [ids[14], ids[15]]) expect(run({ kind: 'release', setId, candidateId: id })).toMatchObject({ ok: true });
