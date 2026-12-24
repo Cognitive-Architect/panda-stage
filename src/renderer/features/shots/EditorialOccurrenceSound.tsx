@@ -91,7 +91,7 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
       <Button disabled={disabled || pending || !option} onClick={() => void start(false)}>试听三个出场方案</Button>
       <Button disabled={disabled || pending || !option} onClick={() => void start(true)}>核对解绑固定</Button>
     </> : <>
-      <p>保留源镜及其他出场，试听不写入。请先关闭当前试听窗口，再切换、采纳或释放。</p>
+      <p>保留源镜及其他出场，试听不写入。可在同一窗口切换对照；若最终选择另一方案，请关闭窗口后从该方案的试听入口核对，再关闭窗口采纳或释放。</p>
       {group.accepted && <p role="status">已采纳响点；{span.occurrence?.takeId === group.accepted.takeId
         ? '当前出场仍引用该演法。' : '当前出场引用已变化，原采纳记录只供核对。'}</p>}
       {unsettled && <p role="status">采纳结果尚未确认，请找回原试听核对。</p>}
