@@ -8,6 +8,8 @@ function isDocsOnly(files) {
   return files.length > 0 && files.every(file => /^(?:(?:README|AGENTS|DESIGN)\.md|docs\/.+\.md)$/.test(file.replaceAll('\\', '/')));
 }
 
+function isMarkdown(file) { return /\.md$/i.test(file); }
+
 function git(args) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
 }
@@ -57,11 +59,11 @@ function checkDocs(base, head) {
 function checkDocFiles(files, deleted = []) {
   const errors = [];
   const changed = files.filter(file => isDocsOnly([file]));
-  const removed = new Set(changed.filter(file => deleted.includes(file) || !existsSync(path.join(root, file))).map(file => path.resolve(root, file)));
+  const removed = new Set([...deleted, ...files.filter(file => !existsSync(path.join(root, file)))].map(file => path.resolve(root, file)));
   // Removing/renaming a documentation target can break a link in an unchanged
   // document. Only check incoming links to these removed targets, not unrelated debt.
-  const tracked = removed.size ? execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(file => isDocsOnly([file])) : [];
-  for (const file of new Set([...changed, ...tracked])) {
+  const tracked = removed.size ? execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(isMarkdown) : [];
+  for (const file of new Set([...changed, ...tracked, ...(removed.size ? files.filter(isMarkdown) : [])])) {
     if (deleted.includes(file) || !existsSync(path.join(root, file))) continue;
     const text = readFileSync(path.join(root, file), 'utf8');
     for (const match of text.matchAll(/\[[^\]]*\]\(([^)\s]+)(?:\s+['"][^'"]*['"])?\)/g)) {
@@ -118,11 +120,50 @@ function relatedEarlierFiles(sliceFiles, files) {
       const stem = path.basename(to).replace(/\.tsx?$/, '');
       return contents.get(from)?.includes(to) || contents.get(from)?.includes(stem);
     };
+    // Walk explicit relative imports/re-exports through unchanged modules as
+    // well. Routing runs before dependency install; do not require TypeScript.
+    // This stays a conservative early hint, not authoritative compiler coverage.
+    const deps = new Map();
+    const localModule = (file, specifier) => {
+      const base = path.posix.normalize(path.posix.join(path.posix.dirname(file), specifier));
+      const stem = base.replace(/\.(?:m?js|cjs|jsx)$/, '');
+      return [base, stem + '.ts', stem + '.tsx', stem + '.js', stem + '.jsx',
+        ...['index.ts', 'index.tsx', 'index.js', 'index.jsx'].map(name => base + '/' + name)]
+        .find(candidate => /^(?:src|tests)\//.test(candidate) && /\.[cm]?[jt]sx?$/.test(candidate) &&
+          existsSync(path.join(root, candidate)) && lstatSync(path.join(root, candidate)).isFile());
+    };
+    const closure = file => {
+      if (!deps.has(file)) {
+        const seen = new Set([file]);
+        const queue = [file];
+        while (queue.length) {
+          if (seen.size > 512) throw Error('Related module traversal is too broad');
+          const current = queue.pop();
+          const body = contents.get(current) ?? readFileSync(path.join(root, current), 'utf8');
+          for (const match of body.matchAll(/(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)['"]([^'"\n]+)['"]/g)) {
+            if (!match[1].startsWith('.')) continue;
+            const target = localModule(current, match[1]);
+            if (!target) {
+              // A transitive source graph we cannot resolve must not exclude
+              // earlier possible dependencies when claiming related feedback.
+              if (!/\.(?:json|css|svg|png|jpg|webp|woff2?|wasm)(?:\?|$)/i.test(match[1])) throw Error('Unresolved local module');
+              continue;
+            }
+            if (seen.has(target)) continue;
+            seen.add(target);
+            queue.push(target);
+          }
+        }
+        deps.set(file, seen);
+      }
+      return deps.get(file);
+    };
     let changed = true;
     while (changed) {
       changed = false;
       for (const file of source) {
-        if (!selected.has(file) && [...selected].some(other => references(file, other) || references(other, file))) {
+        if (!selected.has(file) && [...selected].some(other => !isDocsOnly([other]) &&
+            (references(file, other) || references(other, file) || closure(file).has(other) || closure(other).has(file)))) {
           selected.add(file);
           changed = true;
         }
@@ -132,7 +173,7 @@ function relatedEarlierFiles(sliceFiles, files) {
   } catch { return files; }
 }
 
-function validationPlan({ head, requested, sliceRequested, event, draft, local, force, expectedHead }) {
+function validationPlan({ head, requested, sliceRequested, event, draft, local, force, expectedHead, cumulativeRangeKnown = true }) {
   const resolvedBase = resolveCommit(requested);
   const base = containedCommit(head, resolvedBase);
   const diffBase = base || diagnosticBase(head);
@@ -158,9 +199,9 @@ function validationPlan({ head, requested, sliceRequested, event, draft, local, 
   const feedback = { base: narrow ? sliceBase : diffBase, files: selectedFiles,
     kind: narrow ? feedbackKind(selectedFiles) : (sliceDeleted.some(file => !isDocsOnly([file])) ? 'full' : kind),
     reason: narrow ? 'Slice selection; cumulative coverage still pending' : 'Cumulative or expanded selection' };
-  const pendingFiles = feedback.kind === 'full' ? files : files.filter(file => !feedback.files.includes(file));
-  return { mode, base: diffBase, trustedDiff: Boolean(base), sourceHead: expectedHead || null, head, tree: git(['rev-parse', `${head}^{tree}`]),
-    docsOnly: !full && isDocsOnly(files), docsCheck: Boolean(base) && files.some(file => isDocsOnly([file])), kind, files, deleted, local,
+  const pendingFiles = !cumulativeRangeKnown || !base ? null : feedback.kind === 'full' ? files : files.filter(file => !feedback.files.includes(file));
+  return { mode, base: diffBase, cumulativeRangeKnown: Boolean(base && cumulativeRangeKnown), trustedDiff: Boolean(base), sourceHead: expectedHead || null, head, tree: git(['rev-parse', `${head}^{tree}`]),
+    docsOnly: !full && isDocsOnly(files), docsCheck: Boolean(base) && (files.some(file => isDocsOnly([file])) || deleted.length > 0), kind, files, deleted, local,
     feedback, pendingFiles, reason: full ? (!base ? 'Unknown comparison; full verification required' : 'Full request or final main candidate') : 'Cumulative difference; no prior result reused' };
 }
 
@@ -234,7 +275,7 @@ function runFeedback(plan, stamp) {
   const selection = plan.feedback;
   const identity = { base: plan.base, sourceHead: plan.sourceHead, head: plan.head, tree: plan.tree,
     sliceBase: selection.base, scope: selection.kind, selectedFiles: selection.files,
-    pendingFiles: plan.pendingFiles, cumulativePassed: false };
+    pendingFiles: plan.pendingFiles, cumulativeRangeKnown: plan.cumulativeRangeKnown, cumulativePassed: false };
   const indexConflicts = plan.local ? stagedWorktreeConflict() : [];
   const startedAt = new Date().toISOString();
   let status = 'passed';
@@ -242,6 +283,13 @@ function runFeedback(plan, stamp) {
     if (plan.local) {
       for (const args of [['diff', '--check', plan.base], ['diff', '--cached', '--check', plan.base], ['diff', '--check']])
         execFileSync('git', args, { cwd: root, stdio: 'inherit' });
+      // Git diff ignores untracked paths. Compare each new file against Git's
+      // empty side without writing the real index; exit 1 is a clean difference.
+      const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
+      for (const file of untracked) {
+        const result = spawnSync('git', ['diff', '--no-index', '--check', '--', '/dev/null', file], { cwd: root, stdio: 'inherit' });
+        if (result.error || ![0, 1].includes(result.status)) throw result.error || Error(`Whitespace check failed: ${file}`);
+      }
     } else execFileSync('git', ['diff', '--check', plan.base, plan.head], { cwd: root, stdio: 'inherit' });
     // Validate cumulative links even when a later slice changes only code.
     try { checkPlanDocs(plan); }
@@ -299,11 +347,11 @@ function runCli() {
   if (!['scope', 'feedback', 'local'].includes(command)) throw Error(`Unknown command: ${command}`);
   const stamp = local ? workspaceStamp() : null;
   const plan = validationPlan({ head, requested, event: process.env.CI_EVENT, draft: process.env.PR_DRAFT === 'true',
-    local, sliceRequested: process.env.SLICE_BASE_SHA, force: process.env.CI_FORCE_FULL === 'true', expectedHead: process.env.EXPECTED_PR_HEAD });
+    local, cumulativeRangeKnown: !local || Boolean(process.env.BASE_SHA), sliceRequested: process.env.SLICE_BASE_SHA, force: process.env.CI_FORCE_FULL === 'true', expectedHead: process.env.EXPECTED_PR_HEAD });
   const summary = [
     '## CI scope', '', `Mode: ${plan.mode}; comparison: ${plan.base} → ${plan.head}; tree: ${plan.tree}`,
     `${plan.reason}; selection: ${plan.feedback.kind}`,
-    `Feedback comparison: ${plan.feedback.base}; ${plan.feedback.reason}; cumulative selection: ${plan.kind}; pending paths: ${plan.pendingFiles.length}`,
+    `Feedback comparison: ${plan.feedback.base}; ${plan.feedback.reason}; cumulative selection: ${plan.kind}; pending paths: ${plan.pendingFiles?.length ?? 'unknown (supply BASE_SHA)'}`,
     plan.docsOnly ? 'Docs only: diff check + relative links.' : 'Core: diff check, typecheck, lint, unit, integration, build.',
     ...plan.files.map(file => `- ${JSON.stringify(file)}`),
   ].join('\n') + '\n';

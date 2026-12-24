@@ -293,3 +293,76 @@ it('detects newly broken incoming links after removing a previously tracked docu
     expect(result.stderr).not.toContain('invalid link old.md');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+it('checks incoming links from any tracked Markdown to removed code targets without reviving old debt', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-incoming-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], { cwd: dir, encoding: 'utf8' }).trim();
+    git('init', '-q'); mkdirSync(join(dir, 'scripts')); mkdirSync(join(dir, 'src'));
+    const script = join(dir, 'scripts/ci-routing.cjs');
+    copyFileSync('scripts/ci-routing.cjs', script);
+    writeFileSync(join(dir, 'CONTRIBUTING.md'), '[guide](src/guide.ts)\n[old](old.md)');
+    writeFileSync(join(dir, 'src/guide.ts'), 'export {};');
+    git('add', '.'); git('commit', '-qm', 'base'); const base = git('rev-parse', 'HEAD');
+    git('mv', 'src/guide.ts', 'src/new.ts'); git('commit', '-qm', 'rename');
+    const head = git('rev-parse', 'HEAD');
+    const { validationPlan, checkDocs, checkPlanDocs } = require(script);
+    const plan = validationPlan({ head, requested: base, event: 'pull_request', draft: true });
+    expect(plan).toMatchObject({ docsCheck: true, docsOnly: false });
+    expect(() => checkDocs(base, head)).toThrow(/CONTRIBUTING.md: invalid link src\/guide.ts/);
+    expect(() => checkPlanDocs(plan)).toThrow(/CONTRIBUTING.md: invalid link src\/guide.ts/);
+    writeFileSync(join(dir, 'CONTRIBUTING.md'), '[guide](src/new.ts)\n[old](old.md)');
+    git('commit', '-qam', 'repair');
+    expect(() => checkDocs(base, git('rev-parse', 'HEAD'))).not.toThrow();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('labels cumulative scope unknown with only a local slice checkpoint', () => {
+  withSliceHistory(1, ({ dir, script, base, head }) => {
+    mkdirSync(join(dir, 'docs')); writeFileSync(join(dir, 'docs/latest.md'), '# latest\n');
+    const run = (cumulative: string) => spawnSync(process.execPath, [script, 'local'], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, BASE_SHA: cumulative, SLICE_BASE_SHA: head, HEAD_SHA: 'HEAD' },
+    });
+    const single = run('');
+    expect(single.stdout).toContain('"cumulativeRangeKnown":false');
+    expect(single.stdout).toContain('"pendingFiles":null');
+    const dual = run(base);
+    expect(dual.stdout).toContain('"cumulativeRangeKnown":true');
+    expect(dual.stdout).toContain('"pendingFiles":["src/domain/latest.ts","src/domain/prior-0.ts"]');
+  });
+});
+
+it('includes an earlier changed module reached through an unchanged re-export', () => {
+  withSliceHistory(1, ({ domain, git, validationPlan }) => {
+    writeFileSync(join(domain, 'price.ts'), 'export const amount = 1;\n');
+    writeFileSync(join(domain, 'bridge.ts'), "export { amount } from './price';\n");
+    writeFileSync(join(domain, 'cart.ts'), "import { amount } from './bridge';\nexport const total = amount;\n");
+    git('add', '.'); git('commit', '-qm', 'bridge baseline'); const base = git('rev-parse', 'HEAD');
+    writeFileSync(join(domain, 'price.ts'), 'export const amount = 2;\n');
+    writeFileSync(join(domain, 'prior-0.ts'), 'export const independent = true;\n');
+    git('commit', '-qam', 'prior edits'); const sliceBase = git('rev-parse', 'HEAD');
+    writeFileSync(join(domain, 'cart.ts'), "import { amount } from './bridge';\nexport const total = amount * 2;\n");
+    git('commit', '-qam', 'latest'); const head = git('rev-parse', 'HEAD');
+    const plan = validationPlan({ head, requested: base, sliceRequested: sliceBase, local: true });
+    expect(plan.feedback.files).toEqual(['src/domain/cart.ts', 'src/domain/price.ts']);
+    expect(plan.pendingFiles).toEqual(['src/domain/prior-0.ts']);
+  });
+});
+
+it('checks untracked whitespace without modifying the real index', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-untracked-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], { cwd: dir, encoding: 'utf8' }).trim();
+    git('init', '-q'); mkdirSync(join(dir, 'scripts')); mkdirSync(join(dir, 'docs'));
+    const script = join(dir, 'scripts/ci-routing.cjs'); copyFileSync('scripts/ci-routing.cjs', script);
+    git('add', '.'); git('commit', '-qm', 'base'); const base = git('rev-parse', 'HEAD');
+    const doc = join(dir, 'docs/new.md'); writeFileSync(doc, 'test   \n');
+    const run = () => spawnSync(process.execPath, [script, 'local'], { cwd: dir, encoding: 'utf8', env: { ...process.env, BASE_SHA: base, SLICE_BASE_SHA: '', HEAD_SHA: 'HEAD' } });
+    const prior = git('status', '--porcelain');
+    expect(run().status).toBe(1);
+    expect(git('status', '--porcelain')).toBe(prior);
+    git('add', 'docs/new.md'); expect(run().status).toBe(1);
+    git('commit', '-qm', 'bad whitespace'); expect(run().status).toBe(1);
+    writeFileSync(doc, 'test\n'); git('commit', '-qam', 'repair whitespace'); expect(run().status).toBe(0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
