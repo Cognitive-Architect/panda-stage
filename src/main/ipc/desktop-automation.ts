@@ -410,9 +410,10 @@ export async function startDesktopAutomation(options: {
     shotIds: string[]; grid: z.infer<typeof RehearsalBatchGridSchema>; media: GridMediaPin };
   const gridProofs = new Map<string, GridProof>();
   const gridBusy = new Set<string>();
-  function gridReply(result: DesktopAutomationResult, proof: GridProof | undefined): DesktopAutomationResult {
+  function gridReply(result: DesktopAutomationResult, proof: GridProof | undefined, rechecked = false): DesktopAutomationResult {
     if (!result.ok || !proof) return result;
     return { ...result, data: { ...result.data, mediaEvidence: gridMediaReady(proof.media) ? 'actual-file-digests' : 'unverified-media',
+      mediaEvidenceScope: rechecked ? 'checked-for-this-request' : 'registration-only',
       mediaIssues: proof.media.rows.filter(row => row.health !== 'ready').map(({ assetId, health }) => ({ assetId, health })),
       unresolvedMediaDependencies: proof.media.unresolved, ...(proof.media.truncated && { mediaProofTruncated: true }) } };
   }
@@ -2904,12 +2905,16 @@ export async function startDesktopAutomation(options: {
         }
         const gridStart = action.kind === 'start-batch' && action.grid ? action : undefined;
         const gridRebuild = action.kind === 'batch-rebuild' ? action : undefined;
-        if (gridStart || gridRebuild) {
-          const expectedRevision = (gridStart ?? gridRebuild)!.expectedRevision;
+        // A row may be prepared well after registration. A known file pin
+        // must not certify later preparation against silently replaced bytes.
+        const gridAdvance = action.kind === 'batch-advance' &&
+          gridProofs.has(action.setId) ? action : undefined;
+        if (gridStart || gridRebuild || gridAdvance) {
+          const expectedRevision = (gridStart ?? gridRebuild ?? gridAdvance)!.expectedRevision;
           if (command.session.sessionId !== sessionId) {
             reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.')); return;
           }
-          const id = gridStart?.planId ?? gridRebuild!.setId;
+          const id = gridStart?.planId ?? (gridRebuild ?? gridAdvance)!.setId;
           if (gridBusy.has(id)) { reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return; }
           gridBusy.add(id);
           const finish = (result: DesktopAutomationResult) => { gridBusy.delete(id); reply(result); };
@@ -2927,8 +2932,8 @@ export async function startDesktopAutomation(options: {
                 const baseline = gridCatalogDigest(project);
                 const stored = gridProofs.get(id);
                 const existing = stored && sameProductionSession(stored.session, command.session) && stored.root === scope.root ? stored : undefined;
-                if (gridRebuild && (!existing || existing.revision !== expectedRevision ||
-                    existing.baseline !== baseline || gridRebuild.expectedBaseline !== baseline)) {
+                if ((gridRebuild || gridAdvance) && (!existing || existing.revision !== expectedRevision ||
+                    existing.baseline !== baseline || gridRebuild && gridRebuild.expectedBaseline !== baseline)) {
                   finish(failure('REVISION_CONFLICT', '原网格实际素材版本无法核对；原编号只作历史，须重新登记。')); return;
                 }
                 const shotIds = gridStart?.shotIds ?? existing!.shotIds;
@@ -2962,13 +2967,13 @@ export async function startDesktopAutomation(options: {
                       const proof: GridProof = { session: command.session, root: scope.root, revision: expectedRevision, baseline, shotIds, grid, media };
                       gridProofs.set(id, proof);
                       if (gridProofs.size > 128) gridProofs.delete(gridProofs.keys().next().value!);
-                      return gridReply(result, proof);
+                      return gridReply(result, proof, true);
                     }
                     // Existing plans without their original Main receipt
                     // cannot claim a file version after an eviction or retry.
-                    return gridReply(result, gridProofs.get(id) === existing ? existing : undefined);
+                    return gridReply(result, gridProofs.get(id) === existing ? existing : undefined, true);
                   }
-                  return gridReply(result, existing);
+                  return gridReply(result, existing, true);
                 });
               } catch {
                 finish(failure('COMMAND_FAILED', '无法安全核对网格素材版本，未重建原方案。'));

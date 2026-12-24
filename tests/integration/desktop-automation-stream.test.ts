@@ -1577,6 +1577,12 @@ it('pins grid registration to actual dependency bytes and refuses same-number re
     expect(initial.project.assets.find(asset => asset.id === IDS.assetBg)?.sha256).toBeUndefined();
     const alternate = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(17, 99, 233, 255) });
     await writeFile(file, alternate);
+    const second = (page.data.rows as { id: string }[])[1]!;
+    expect(await gui({ kind: 'batch-advance', setId, expectedRevision: initial.revision, candidateIds: [second.id] }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining(IDS.assetBg) });
+    expect(await gui({ kind: 'batch-status', setId })).toMatchObject({ ok: true, data: {
+      mediaEvidenceScope: 'registration-only', rows: [expect.anything(), { id: second.id, status: 'pending', attempts: 0 }],
+    } });
     // Registration may be retried, but it must not re-pin the current bytes.
     expect(await gui(rebuild)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining(IDS.assetBg) });
     expect(await gui(start)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
@@ -1586,6 +1592,8 @@ it('pins grid registration to actual dependency bytes and refuses same-number re
     await rm(file);
     expect(await gui(rebuild)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining(IDS.assetBg) });
     await writeFile(file, png);
+    expect(await gui({ kind: 'batch-advance', setId, expectedRevision: initial.revision, candidateIds: [second.id] }))
+      .toMatchObject({ ok: true, data: { mediaEvidenceScope: 'checked-for-this-request', rows: [{ id: second.id, status: 'ready' }] } });
     expect(await gui(rebuild)).toMatchObject({ ok: true, data: { mediaEvidence: 'actual-file-digests', rows: [
       expect.objectContaining({ status: 'ready', id: expect.not.stringContaining(first.id), gridRow: expect.objectContaining({ number: 1 }) }),
     ] } });
