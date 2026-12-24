@@ -25,7 +25,14 @@ type AttemptTiming = {
   finishedAttemptMs: number; interruptedAttemptMs: number; skippedOrFailedMs: number; lastInterruptDrainMs?: number;
 };
 type Prediction = { pending: Map<number, IdlePredictionEvent>; hitSlots: number; hitFrames: number; unusedSlots: number; unusedFrames: number };
+type PressureSample = { memoryBytes: number | null; diskBytes: number | null };
+type PressureState = 'normal' | 'low-memory' | 'low-disk' | 'unknown' | 'recovering';
 type Task = Work & {
+  pressure?: PressureSample & { state: PressureState };
+  pressureHeld?: boolean;
+  lastPressureAt?: number;
+  pressureChecking?: boolean;
+  pressureSequence?: number;
   prediction?: Prediction;
   phase: Phase; interruptions: number; completedFrames: number; totalFrames: number;
   result?: IdleRenderResult; reason?: string; evidence?: ScopeEvidence; retainedFrames?: number; checkpointIdentity?: string;
@@ -47,7 +54,8 @@ export class IdleRenderService {
 
   constructor(private readonly render: Render,
     private readonly canStart: (mode: NonNullable<IdleRenderPlan['mode']>) => boolean,
-    private readonly getSnapshot?: ExportPreparationServiceOptions['getCurrentProjectSnapshot']) {}
+    private readonly getSnapshot?: ExportPreparationServiceOptions['getCurrentProjectSnapshot'],
+    private readonly samplePressure?: () => Promise<PressureSample>) {}
 
   private scopeEvidence(work: Work, revision: number): ScopeEvidence | undefined {
     const { scope, edition } = work.plan;
@@ -104,6 +112,7 @@ export class IdleRenderService {
       ...(task.plan.hints && { hints: task.plan.hints }),
       completedFrames: task.completedFrames, totalFrames: task.totalFrames, interruptions: task.interruptions,
       timing: { ...task.timing },
+      ...(task.pressure && { pressure: task.pressure }),
       ...(task.prediction && { prediction: {
         limit: this.predictionLimit(task), pendingSlots: task.prediction.pending.size,
         hitSlots: task.prediction.hitSlots, hitFrames: task.prediction.hitFrames,
@@ -187,7 +196,7 @@ export class IdleRenderService {
   // observed benefit; it doesn't assert the underlying bytes were deleted.
   private predictionLimit(task: Task) {
     const prediction = task.prediction;
-    if (!prediction) return 0;
+    if (!prediction || task.pressureHeld) return 0;
     const excess = Math.max(0, prediction.unusedSlots - prediction.hitSlots);
     return excess >= 2 ? 0 : excess === 1 ? 1 : 2;
   }
@@ -256,6 +265,25 @@ export class IdleRenderService {
     }
   }
 
+  // Sample only at existing idle admission and render progress events.
+  // Unknown telemetry never masquerades as zero capacity. Reserve more space
+  // on recovery than on entry; explicit foreground/export is not throttled.
+  private async checkPressure(task: Task, current = () => true): Promise<boolean> {
+    if (!this.samplePressure) return true;
+    const sequence = task.pressureSequence = (task.pressureSequence ?? 0) + 1;
+    const observed = await this.samplePressure().catch(() => ({ memoryBytes: null, diskBytes: null }));
+    if (this.task !== task || task.pressureSequence !== sequence || !current()) return false;
+    const valid = (value: number | null) => value !== null && Number.isSafeInteger(value) && value >= 0 ? value : null;
+    const memoryBytes = valid(observed.memoryBytes), diskBytes = valid(observed.diskBytes);
+    const MiB = 1024 * 1024;
+    const state: PressureState = memoryBytes === null || diskBytes === null ? 'unknown'
+      : diskBytes < 512 * MiB ? 'low-disk' : memoryBytes < 512 * MiB ? 'low-memory'
+      : task.pressureHeld && (diskBytes < 768 * MiB || memoryBytes < 768 * MiB) ? 'recovering' : 'normal';
+    task.pressure = { memoryBytes, diskBytes, state };
+    task.pressureHeld = state !== 'normal';
+    return !task.pressureHeld;
+  }
+
   private arm() {
     const task = this.task;
     if (!task || this.running || task.phase !== 'waiting' ||
@@ -266,7 +294,14 @@ export class IdleRenderService {
       this.timer = undefined;
       if (this.task !== task || task.phase !== 'waiting') return;
       if (!this.canStart(mode)) { this.arm(); return; }
-      void this.run(task);
+      if (!this.samplePressure) { void this.run(task); return; }
+      // A late probe cannot admit a replaced task or overlap another attempt.
+      void this.checkPressure(task).then(safe => {
+        if (this.task !== task || task.phase !== 'waiting' || this.running || this.timer ||
+            (this.foreground && same(this.foreground, task))) return;
+        if (!safe || !this.canStart(mode)) { this.arm(); return; }
+        void this.run(task);
+      });
     }, idleMs[mode]);
     this.timer.unref?.();
   }
@@ -294,6 +329,14 @@ export class IdleRenderService {
         // ExportService reports only after the candidate is frozen. The first
         // capture can already be in flight with no completed frames or writes.
         task.phase = 'rendering';
+        if (this.samplePressure && !task.pressureChecking && (task.lastPressureAt === undefined || performance.now() - task.lastPressureAt >= 2000)) {
+          task.lastPressureAt = performance.now();
+          task.pressureChecking = true;
+          void this.checkPressure(task, () => this.running === controller && !signal.aborted && task.phase === 'rendering').then(safe => {
+            if (!safe && this.task === task && this.running === controller && !signal.aborted &&
+                task.phase === 'rendering') this.activity();
+          }).finally(() => { task.pressureChecking = false; });
+        }
         if (sealedSegments !== undefined) task.sealedSegments = sealedSegments;
         if (completed === 0 && retained === undefined && sealedSegments === undefined) return;
         // Refeeding the encoder starts at zero. Keep only the already verified

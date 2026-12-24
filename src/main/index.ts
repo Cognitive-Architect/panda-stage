@@ -1,6 +1,6 @@
 import { AssetFolderRelinkService } from './services/AssetFolderRelinkService';
 import { randomUUID } from 'node:crypto';
-import { availableParallelism, freemem } from 'node:os';
+import { availableParallelism, freemem, tmpdir } from 'node:os';
 import { createMuseResourceSearch } from './ipc/muse-resource-search';
 import { createRehearsalDraftStore } from './ipc/desktop-automation-rehearsal-drafts';
 import { LocalOnnxRuntimeService } from './services/autorig/LocalOnnxRuntimeService';
@@ -19,7 +19,7 @@ import {
   type BrowserWindow,
   type IpcMainEvent,
 } from 'electron';
-import { lstat, mkdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, statfs, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { registerIpcHandlers } from './ipc/register-ipc-handlers';
 import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/export-types';
@@ -643,7 +643,13 @@ async function initialize(): Promise<void> {
     idleRendering = new IdleRenderService(idleRenderer(preparationOptions, exportService), mode =>
       Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCurrentlyAudible() &&
         !frameObservationJobs?.hasActiveCapture() && !exportService?.getActiveJobId() &&
-        (mode !== 'quiet' || !powerMonitor.isOnBatteryPower())), preparationOptions.getCurrentProjectSnapshot);
+        (mode !== 'quiet' || !powerMonitor.isOnBatteryPower())), preparationOptions.getCurrentProjectSnapshot, async () => {
+      const volumes = await Promise.all([tmpdir(), path.dirname(path.dirname(visualIntermediate.checkpointDirectory))]
+        .map(directory => statfs(directory).catch(() => undefined)));
+      const diskBytes = volumes.every(volume => volume !== undefined)
+        ? Math.min(...volumes.map(volume => volume!.bavail * volume!.bsize)) : null;
+      return { diskBytes, memoryBytes: freemem() };
+    });
   }
   try {
     const profile = app.getPath('userData');

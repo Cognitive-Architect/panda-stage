@@ -424,3 +424,45 @@ it('charges only sealed predicted slots, shrinks after unused windows, and resum
   expect(status(service)).toMatchObject({ phase: 'ready', prediction: { limit: 0, unusedSlots: 2 } });
   service.stop();
 });
+
+it('holds idle prediction on low or unknown resources, drains safely and resumes above recovery threshold', async () => {
+  vi.useFakeTimers();
+  const mib = 1024 * 1024;
+  let diskBytes: number | null = null;
+  let memoryBytes = 1024 * mib;
+  let progress!: IdleProgress;
+  let signal!: AbortSignal;
+  let settle!: () => void;
+  const render = vi.fn(async (_work, current: AbortSignal, report: IdleProgress) => {
+    signal = current; progress = report;
+    await new Promise<void>(resolve => { settle = resolve; });
+    return ready;
+  });
+  const service = new IdleRenderService(render, () => true, undefined, async () => ({ diskBytes, memoryBytes }));
+  service.command(target, schedule);
+  await vi.advanceTimersByTimeAsync(400);
+  expect(status(service)).toMatchObject({ phase: 'waiting', pressure: { state: 'unknown', diskBytes: null } });
+  expect(render).not.toHaveBeenCalled();
+  diskBytes = 400 * mib;
+  await vi.advanceTimersByTimeAsync(400);
+  expect(status(service)).toMatchObject({ pressure: { state: 'low-disk' } });
+  diskBytes = 600 * mib;
+  await vi.advanceTimersByTimeAsync(400);
+  expect(status(service)).toMatchObject({ pressure: { state: 'recovering' } });
+  diskBytes = 900 * mib;
+  await vi.advanceTimersByTimeAsync(400);
+  expect(render).toHaveBeenCalledTimes(1);
+  memoryBytes = 400 * mib;
+  progress(7, 90);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(status(service)).toMatchObject({ phase: 'waiting', pressure: { state: 'low-memory' }, completedFrames: 0 });
+  expect(signal.aborted).toBe(true);
+  memoryBytes = 900 * mib;
+  await vi.advanceTimersByTimeAsync(800);
+  expect(render).toHaveBeenCalledTimes(1);
+  settle();
+  await vi.advanceTimersByTimeAsync(400);
+  expect(render).toHaveBeenCalledTimes(2);
+  service.stop();
+  settle();
+});
