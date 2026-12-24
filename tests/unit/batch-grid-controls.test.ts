@@ -14,8 +14,8 @@ it('registers, advances, releases and rebuilds the same plan number through the 
   editorProjectStore.open('batch-grid-controls.pandastage', project);
   const snapshot = editorProjectStore.getSnapshot()!;
   const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
-  const submitObservation = vi.fn(async (_action: Parameters<NonNullable<ComponentProps<typeof BatchGridControls>['submitObservation']>>[0]) =>
-    ({ ok: true as const, data: { revision: snapshot.revision, status: 'completed', playbackAvailable: false, candidates: [] } }));
+  const submitObservation = vi.fn<NonNullable<ComponentProps<typeof BatchGridControls>['submitObservation']>>().mockResolvedValue(
+    { ok: true, data: { revision: snapshot.revision, status: 'completed', playbackAvailable: false, candidates: [] } });
   let preview: Project | undefined;
   let setId: string | undefined;
   const replies: Record<string, unknown>[] = [];
