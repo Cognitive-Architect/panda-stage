@@ -35,6 +35,7 @@ export function captureWorkbenchStagingContext({ editor, shots, selection, timel
   const timeAnchor = selection.getTimeSelectionAnchorId();
   const time = timeline.getSnapshot();
   const view = viewport.getSnapshot();
+  let focusedTrackLayerId = time.focusedTrackLayerId;
   let valid = true;
   function currentShot() {
     const current = editor.getEditingSnapshot();
@@ -47,6 +48,7 @@ export function captureWorkbenchStagingContext({ editor, shots, selection, timel
     const shot = currentShot();
     if (!shot) { valid = false; return; }
     if (anchor && (shot.backgroundLayerId === anchor || !shot.layers.some(layer => layer.id === anchor))) anchor = null;
+    if (focusedTrackLayerId && !shot.layers.some(layer => layer.id === focusedTrackLayerId)) focusedTrackLayerId = null;
     timeItems = timeItems.filter(item => isTimelineTimeItemValidInShot(shot, item));
   };
   const unsubscribeEditor = editor.subscribe(invalidate);
@@ -74,6 +76,9 @@ export function captureWorkbenchStagingContext({ editor, shots, selection, timel
       timeline.seek(time.currentTimeMs, shot.durationMs);
       timeline.setZoom(time.zoom, time.scrollPx);
       timeline.setExpanded(time.expanded);
+      timeline.setTrackFilter(time.trackFilter);
+      timeline.setTrackSearchQuery(time.trackSearchQuery);
+      timeline.setFocusedTrackLayerId(shot.layers.some(layer => layer.id === focusedTrackLayerId) ? focusedTrackLayerId : null);
       if (viewport.getSnapshot().mode !== view.mode) viewport.setMode(view.mode);
       viewport.navigate(view.navigation.zoom, view.navigation.pan);
       return true;

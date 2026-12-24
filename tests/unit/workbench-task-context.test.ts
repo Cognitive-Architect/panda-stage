@@ -25,15 +25,21 @@ function fixture() {
 describe('temporary workbench task context', () => {
   it('returns to the shared staging selection and original viewport without editing project', () => {
     const stores = fixture();
+    stores.timeline.setTrackFilter('animated');
+    stores.timeline.setTrackSearchQuery('原轨道');
+    stores.timeline.setFocusedTrackLayerId(IDS.layerChar);
     const before = stores.editor.getSnapshot();
     const restore = captureWorkbenchStagingContext(stores)!;
     stores.selection.clear();
     stores.timeline.seek(750, 3000);
     stores.timeline.setZoom(4, 100);
+    stores.timeline.setTrackFilter('all');
+    stores.timeline.setTrackSearchQuery('调音');
+    stores.timeline.setFocusedTrackLayerId(IDS.layerAsset);
     stores.viewport.navigate(1, { x: 0, y: 0 });
     expect(restore.restore()).toBe(true);
     expect(stores.selection.getSelectedLayerId()).toBe(IDS.layerAsset);
-    expect(stores.timeline.getSnapshot()).toMatchObject({ currentTimeMs: 250, zoom: 2, scrollPx: 60 });
+    expect(stores.timeline.getSnapshot()).toMatchObject({ currentTimeMs: 250, zoom: 2, scrollPx: 60, trackFilter: 'animated', trackSearchQuery: '原轨道', focusedTrackLayerId: IDS.layerChar });
     expect(stores.viewport.getSnapshot().navigation).toMatchObject({ zoom: 1.6, pan: { x: 20, y: -25 } });
     expect(stores.editor.getSnapshot()).toBe(before);
   });
@@ -83,6 +89,25 @@ describe('temporary workbench task context', () => {
     stores.editor.updateProject(project);
     expect(parkedAgain.restore()).toBe(true);
     expect(stores.selection.getSelectionAnchorLayerId()).toBeNull();
+  });
+
+  it('drops a deleted parked track focus even if its ID returns, preserving other parked state', () => {
+    const stores = fixture();
+    stores.timeline.setFocusedTrackLayerId(IDS.layerChar);
+    stores.timeline.setTrackFilter('selected');
+    stores.timeline.setTrackSearchQuery('演法');
+    const restore = captureWorkbenchStagingContext(stores)!;
+    const original = stores.editor.getSnapshot()!.project;
+    stores.editor.updateProject({ ...original, shots: original.shots.map(shot => ({
+      ...shot, layers: shot.layers.filter(layer => layer.id !== IDS.layerChar),
+    })) });
+    stores.editor.updateProject(original);
+    stores.timeline.setFocusedTrackLayerId(IDS.layerAsset);
+    expect(restore.restore()).toBe(true);
+    expect(stores.timeline.getSnapshot()).toMatchObject({
+      trackFilter: 'selected', trackSearchQuery: '演法', focusedTrackLayerId: null,
+    });
+    expect(stores.selection.getSelectedLayerId()).toBe(IDS.layerAsset);
   });
 
   it('does not resurrect a deleted parked object even if Undo makes its ID available again', () => {
