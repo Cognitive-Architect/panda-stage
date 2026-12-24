@@ -1955,7 +1955,7 @@ it('invalidates only isolated changed grid artwork rows and preserves original i
   } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 });
 
-it('settles a paid native queue cancellation before start and restores an exact zero-cost budget', async () => {
+it.each(['queue-cancel', 'before-dispatch'])('settles exact unstarted screening at zero cost, %s', async mode => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-screening-queued-cancel-'));
   const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();
   const created = await projects.create(root, { name: '原预算继续' });
@@ -2002,7 +2002,23 @@ it('settles a paid native queue cancellation before start and restores an exact 
     const session = { sessionId: wire.sessionId, projectId: created.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
     return { wire, observation, session, gui: (action: object) => wire.rehearsal({ name: 'rehearsal', session, action }) };
   };
+  let claimed!: () => void, releaseClaim!: () => void;
+  const claimReached = new Promise<void>(resolve => { claimed = resolve; });
+  const claimGate = new Promise<void>(resolve => { releaseClaim = resolve; });
+  const draftsModule = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+  const createDrafts = draftsModule.createRehearsalDraftStore;
+  const spy = mode === 'before-dispatch' ? vi.spyOn(draftsModule, 'createRehearsalDraftStore').mockImplementationOnce(location => {
+    const store = createDrafts(location);
+    const reserve = store.updateScreeningObservations.bind(store);
+    store.updateScreeningObservations = async (...args) => {
+      const value = await reserve(...args);
+      if (value) { claimed(); await claimGate; }
+      return value;
+    };
+    return store;
+  }) : undefined;
   let active = await reopen();
+  spy?.mockRestore();
   const setId = randomUUID(), firstReceiptId = randomUUID();
   const ranking = { allPrepared: true, maxNewMeasurements: 4,
     geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 0, y: 0 }, scalePx: 100, weight: 1 } };
@@ -2029,6 +2045,31 @@ it('settles a paid native queue cancellation before start and restores an exact 
     expect(await active.gui({ kind: 'batch-advance', setId, expectedRevision: revision(), candidateIds: rows.map(row => row.id) }))
       .toMatchObject({ ok: true, data: { ready: 4 } });
     expect(await shortlist(firstReceiptId)).toMatchObject({ ok: true, data: { screeningReceiptId: firstReceiptId, restartCheckpoint: 'retained' } });
+    if (mode === 'before-dispatch') {
+      const jobId = randomUUID(), assetFile = path.join(root, assets.find(asset => asset.id === IDS.assetBg)!.relativePath);
+      const submitting = observe(jobId, firstReceiptId, [rows[0]!.id]);
+      await claimReached;
+      // Exact reservation exists, but native has not been called. Invalidate
+      // the final actual-media check deterministically, then restore bytes.
+      await writeFile(assetFile, raster);
+      releaseClaim();
+      expect(await submitting).toMatchObject({ ok: false, code: 'REVISION_CONFLICT',
+        screeningAdmission: { jobId, status: 'not-admitted' } });
+      expect(active.observation.has(jobId)).toBe(false);
+      expect(rendered).toBe(0);
+      expect(await inspect(firstReceiptId, jobId)).toMatchObject({ ok: true, data: { reservedPictures: 0,
+        acquiredPictures: 0, stopReason: 'ready', jobs: [{ jobId, status: 'not-admitted', pictures: 0 }] } });
+      await writeFile(assetFile, originalPng);
+      expect(await observe(jobId, firstReceiptId, [rows[0]!.id])).toMatchObject({ ok: false });
+      const fresh = randomUUID();
+      expect(await observe(fresh, firstReceiptId, [rows[0]!.id])).toMatchObject({ ok: true });
+      releaseCapture();
+      await active.observation.whenSettled(fresh);
+      expect(await inspect(firstReceiptId, fresh)).toMatchObject({ ok: true, data: { reservedPictures: 1,
+        acquiredPictures: 1, jobs: [{ jobId, status: 'not-admitted' }, { jobId: fresh, status: 'historical-verified-bytes' }] } });
+      expect(rendered).toBe(1);
+      return;
+    }
     const holder = randomUUID(), cancelledJob = randomUUID();
     const first = rows[0]!.id, second = rows[1]!.id;
     expect(await active.gui({ kind: 'observe', setId, shotId: IDS.shot, jobId: holder,
@@ -2059,7 +2100,7 @@ it('settles a paid native queue cancellation before start and restores an exact 
       stopReason: 'image-budget', jobs: [{ jobId: cancelledJob, pictures: 0, status: 'cancelled-before-start' },
         { jobId: nextJob, pictures: 1, status: 'historical-verified-bytes' }] } });
     expect(rendered).toBe(2);
-  } finally { releaseCapture(); active.wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
+  } finally { releaseClaim(); releaseCapture(); active.wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 });
 
 it.each(['success', 'interrupted-saved', 'interrupted-unsaved', 'interrupted-reverse', 'consecutive-unsaved'])('continues the same paid screening epoch after a verified artwork replacement without losing unaffected evidence, %s', async scenario => {

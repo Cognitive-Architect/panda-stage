@@ -482,7 +482,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
     async settleScreeningObservation(projectId: string, root: string, setId: string,
       claim: ScreeningObservationJournal['jobs'][number],
       scope: Pick<ScreeningObservationJournal, 'baseline' | 'mediaDigest'>,
-      evidence: ScreeningObservationTerminalProof) {
+      evidence: ScreeningObservationTerminalProof | { notAdmitted: true }) {
       // Unlike admission, settlement does not need the latest ranking receipt:
       // a newer ranking of the same group cannot orphan a paid native capture.
       // Only the exact reserved job and original media epoch can be settled.
@@ -490,7 +490,8 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         if (!prior || prior.baseline !== scope.baseline || prior.mediaDigest !== scope.mediaDigest ||
             claim.evidence || screeningObservationUnstarted(claim) ||
             !isDeepStrictEqual(prior.jobs.filter(row => row.jobId === claim.jobId), [claim])) return;
-        return { ...prior, jobs: prior.jobs.map(row => row.jobId === claim.jobId ? { ...row, ...('cancelledBeforeStart' in evidence ? { cancelledBeforeStart: true as const } : { evidence }) } : row) };
+        return { ...prior, jobs: prior.jobs.map(row => row.jobId === claim.jobId ? { ...row, ...('cancelledBeforeStart' in evidence ? { cancelledBeforeStart: true as const } :
+          'notAdmitted' in evidence ? { rejectedBeforeAdmission: true as const } : { evidence }) } : row) };
       });
     },
     async rotateScreeningObservations(projectId: string, root: string, setId: string,

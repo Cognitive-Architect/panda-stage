@@ -4512,23 +4512,30 @@ export async function startDesktopAutomation(options: {
               // or a later explicit status query. Only the exact durable claim
               // captured at admission can be settled.
               settleScreening = async read => !!await settleNativeScreening(action.setId, command.session, scope.root, proof, claimed, read);
-              settleRejected = () => rehearsalDrafts.updateScreeningObservations(command.session.projectId, scope.root, receipt, prior => {
-                if (!prior || !isDeepStrictEqual(prior.jobs.find(job => job.jobId === action.jobId), claimed)) return;
-                return { ...prior, jobs: prior.jobs.map(job => job.jobId === action.jobId ? { ...job, rejectedBeforeAdmission: true } : job) };
-              });
+              // Main's own pre-dispatch denial is an exact terminal fact,
+              // independent of whether a newer ranking or live revision arrived.
+              // Keep cross-owner collisions and uncertain CAS/IO conservative.
+              settleRejected = () => rehearsalDrafts.settleScreeningObservation(command.session.projectId, scope.root, action.setId,
+                claimed, { baseline: receipt.baseline, mediaDigest: receipt.mediaDigest! }, { notAdmitted: true });
               if (socket.destroyed || gridProofs.get(action.setId) !== proof ||
                   !await currentScreeningMedia(proof, scope.root, command.session, action.expectedRevision) ||
                   !await rehearsalDrafts.isLatestScreening(command.session.projectId, scope.root, receipt) ||
-                  gridProofs.get(action.setId) !== proof)
+                  gridProofs.get(action.setId) !== proof) {
+                if (!options.exportJobs?.has(action.jobId) && !options.frameObservation?.has(action.jobId) && await settleRejected())
+                  return notAdmitted('REVISION_CONFLICT', '观察预约后授权变化，原任务未执行；请重新核对当前候选。');
                 return failure('REVISION_CONFLICT', '观察预约后授权变化；请查询原任务，不重放。');
+              }
             }
             // No await between these final ownership checks and admission.
             // Settlement/pinning can yield to a different public job owner;
             // the durable reservation remains unknown rather than replayable.
             if (options.exportJobs?.has(action.jobId))
               return failure('INVALID_REQUEST', 'This jobId belongs to another command.');
-            if (socket.destroyed && (action.screening || action.continuous?.replaceQueuedJobId))
+            if (socket.destroyed && (action.screening || action.continuous?.replaceQueuedJobId)) {
+              if (settleRejected && !options.frameObservation?.has(action.jobId) && await settleRejected())
+                return notAdmitted('UNAVAILABLE', 'The observation requester disconnected before admission.');
               return failure('UNAVAILABLE', 'The observation requester disconnected before admission.');
+            }
             if (action.screening && options.frameObservation?.has(action.jobId))
               return failure('REVISION_CONFLICT', '观察编号已存在；请核对原任务，不重新预约。');
             const admitted = requestRehearsal(action, command.session, scope.root, parsed.data.variants, undefined, settleScreening);
