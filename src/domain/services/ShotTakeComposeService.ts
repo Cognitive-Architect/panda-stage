@@ -445,6 +445,42 @@ export function applyOccurrenceTakeComposition(
   return { project: planned.candidateProject, takeId: planned.takeId, plan: planned.plan };
 }
 
+/** R11: the ordinary root horizontal key owns only its neighboring segments.
+ * Retain every other current field; allow independent Y and distant X keys
+ * only on ordinary unbaked root tracks with unchanged anchor bindings. Grip
+ * proof still demands the original exact layer because it certifies geometry. */
+function sameOrdinaryReworkBasis(original: Shot['layers'][number] | undefined, current: Shot['layers'][number],
+  keyTimeMs: number, gripProof: boolean) {
+  if (!original) return false;
+  if (stableReceiptJson(original) === stableReceiptJson(current)) return true;
+  if (gripProof || !original.shotMotion || !current.shotMotion) return false;
+  const split = ({ shotMotion, ...layer }: Shot['layers'][number]) => ({ layer,
+    basis: { ...shotMotion, tracks: undefined },
+    tracks: shotMotion?.tracks ?? [] });
+  const old = split(original), live = split(current);
+  if (stableReceiptJson([old.layer, old.basis]) !== stableReceiptJson([live.layer, live.basis]) ||
+    original.shotMotion.graphicBasis || original.shotMotion.adaptiveBasis || original.shotMotion.nodeBases) return false;
+  const isIndependent = (track: typeof old.tracks[number]) => track.target.kind === 'layer' &&
+    track.target.layerId === current.id && !track.localControllerBakeId &&
+    (track.property === 'transform.offsetX' || track.property === 'transform.offsetY');
+  // Other tracks are still exact dependencies; no arbitrary target additions.
+  if (stableReceiptJson(old.tracks.filter(track => !isIndependent(track))) !==
+      stableReceiptJson(live.tracks.filter(track => !isIndependent(track)))) return false;
+  const select = (tracks: typeof old.tracks) => tracks.filter(isIndependent);
+  const oldTracks = select(old.tracks), liveTracks = select(live.tracks);
+  if (stableReceiptJson(oldTracks.map(({ target, property }) => ({ target, property }))) !==
+      stableReceiptJson(liveTracks.map(({ target, property }) => ({ target, property })))) return false;
+  const anchors = (tracks: typeof old.tracks) => tracks.map(track => track.keys.filter(key => !!key.dialogueAnchorId));
+  if (stableReceiptJson(anchors(oldTracks)) !== stableReceiptJson(anchors(liveTracks))) return false;
+  function neighborhood(tracks: typeof old.tracks) {
+    const keys = tracks.find(track => track.property === 'transform.offsetX')?.keys;
+    const i = keys?.findIndex(key => key.timeMs === keyTimeMs) ?? -1;
+    return keys && i > 0 && i < keys.length - 1 ? keys.slice(i - 1, i + 2) : undefined;
+  }
+  const originalKeys = neighborhood(oldTracks);
+  return !!originalKeys && stableReceiptJson(originalKeys) === stableReceiptJson(neighborhood(liveTracks));
+}
+
 /** Source-local half-open permission, interpreted using the pinned output occurrence clock.
  * Read-only, explicitly authorized adjustment of an existing ordinary
  * horizontal motion key in one occurrence. The frozen project is the
@@ -488,7 +524,7 @@ export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: 
         row.animationTimeLink?.sourceLayerId === layer.id ||
         row.contactPasses?.some(pass => pass.handoffLink?.rightPropId === layer.id || pass.handoffSource?.propId === layer.id)) ||
         shot.effectCues?.some(cue => cue.layerIds.includes(layer.id) || cue.sourceLayerId === layer.id || cue.anchorLayerId === layer.id)) ||
-      stableReceiptJson(originalLayer) !== stableReceiptJson(layer)) return conflict('对象或动作相关依赖已变更，或当前路径不支持。');
+      !sameOrdinaryReworkBasis(originalLayer, layer, input.keyTimeMs, !!input.gripProof)) return conflict('对象或动作相关依赖已变更，或当前路径不支持。');
     const assetId = layer.source.assetId;
     const asset = current.assets.find(row => row.id === assetId);
     const oldAsset = frozen.assets.find(row => row.id === asset?.id);

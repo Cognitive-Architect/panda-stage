@@ -415,6 +415,26 @@ it('rebuilds an old permitted second appearance key on the latest take, preservi
       keys: track.keys.map(key => key.timeMs === 500 ? { ...key, value: 450 } : key) }] } } : layer),
   }) });
   expect(planOccurrenceKeyRework(scoped, collision, request)).toMatchObject({ status: 'conflict' });
+  const verticalTrack = { ...track, property: 'transform.offsetY' as const };
+  const withTracks = (project: Project, tracks: typeof track[] | (typeof track | typeof verticalTrack)[]) => ProjectSchema.parse({
+    ...project, shots: project.shots.map(shot => shot.id !== shotId ? shot : { ...shot,
+      layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, shotMotion: { tracks } } : layer),
+    }),
+  });
+  const oldMulti = withTracks(scoped, [track, verticalTrack]);
+  const liveX = { ...track, keys: track.keys.map(key => key.timeMs === 2000 ? { ...key, timeMs: 1917, value: 490 } : key) };
+  const liveY = { ...verticalTrack, keys: verticalTrack.keys.map(key => key.timeMs === 708 ? { ...key, value: 470 } : key) };
+  const independent = withTracks(edited, [liveX, liveY]);
+  const rebased = planOccurrenceKeyRework(oldMulti, independent, request);
+  if (rebased.status !== 'ready') throw Error(rebased.reason);
+  const rebasedShot = editorialClock(rebased.candidateProject).spans[2]!.shot;
+  expect(rebasedShot.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks).toEqual([
+    { ...liveX, keys: liveX.keys.map(key => key.timeMs === 708 ? { ...key, value: 460 } : key) }, liveY,
+  ]);
+  expect(editorialClock(rebased.candidateProject).spans[0]!.shot).toEqual(independent.shots[0]);
+  const insertedNeighbor = { ...track, keys: [...track.keys, { timeMs: 625, value: 441, interpolationToNext: 'linear' as const }]
+    .sort((a, b) => a.timeMs - b.timeMs) };
+  expect(planOccurrenceKeyRework(oldMulti, withTracks(edited, [insertedNeighbor, liveY]), request)).toMatchObject({ status: 'conflict' });
   const pinned = crypto.randomUUID(), active = crypto.randomUUID();
   const scopedPin = ProjectSchema.parse({ ...scoped, shotTakes: [{ shotId, activeId: active,
     takes: [{ id: active, name: '原版', overrides: [] }, { id: pinned, name: '第二出场', overrides: [] }] }],
