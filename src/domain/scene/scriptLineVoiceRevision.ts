@@ -33,7 +33,7 @@ export interface ScriptLineVoiceRevisionInput extends ScriptLineRevisionInput {
   followGeneratedDialogueIds?: readonly string[];
   followPerformanceEventIds?: readonly string[];
 }
-export type ScriptLineVoiceMode = 'keep' | 'adjust' | 'borrow-tail';
+export type ScriptLineVoiceMode = 'keep' | 'adjust' | 'borrow-tail' | 'borrow-pause';
 export interface ScriptLineVoiceBorrowTailSummary {
   borrowMs: number;
   rippleStartMs: number;
@@ -46,6 +46,9 @@ export interface ScriptLineVoiceBorrowTailSummary {
   movedAudioClipIds: string[];
   followedEventIds: string[];
   conflicts: BorrowTailConflict[];
+  /** An internal, explicitly authorized half-open pause consumed instead of the shot tail. */
+  borrowedPause?: Timing;
+  availablePauseMs?: number;
 }
 type Timing = { startMs: number; endMs: number };
 export type SoundCuePolicy = { cueId: string; clipId: string; mode: 'follow' | 'lock' };
@@ -116,7 +119,7 @@ export function describeScriptLineVoiceTarget(project: Project, shotId: string) 
 
 /** A whole-sentence replacement reuses the exact source-link and native binding
  * path. `keep` and `adjust` never ripple another Dialogue; explicit `borrow-tail`
- * borrows remaining tail time within the same shot without changing shot duration,
+ * or `borrow-pause` borrows legal space within the same shot without changing shot duration,
  * never silently trims a new recording, and never claims a candidate mouth draft
  * has already been analyzed. */
 export function planScriptLineVoiceRevision(project: Project, input: ScriptLineVoiceRevisionInput) {
@@ -167,7 +170,9 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
   if (occurrences.length > 1) common.push('镜头有多个作品出场，先选择独立演法，避免同时换录。');
   if (occurrences.some(row => recordingTiming.startMs < row.sourceInMs || recordingTiming.endMs > row.sourceOutMs))
     common.push('新录音超出当前作品出场范围，需先核对剪辑切点。');
-  const choices = (['keep', 'adjust', 'borrow-tail'] as const).map(mode => {
+  const modes: ScriptLineVoiceMode[] = ['keep', 'adjust', 'borrow-tail', 'borrow-pause'];
+  const choices = modes.map(mode => {
+    const isBorrow = mode === 'borrow-tail' || mode === 'borrow-pause';
     const blockers = [...common];
     const dialogueTiming = mode === 'keep' ? oldTiming : recordingTiming;
     if (mode === 'keep' && recordingTiming.endMs > fixedEnd) blockers.push('新录音超出保留时段，不会自动截断。');
@@ -187,12 +192,14 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
     const explicitLockedDialogues = new Set(input.lockedDialogueIds ?? []);
     const shortfallBlocker = (borrowMs: number, availableTailMs: number, shortfallMs: number) =>
       `镜尾可用时间不足：需借 ${borrowMs}ms，镜尾仅余 ${availableTailMs}ms（差 ${shortfallMs}ms），保留原版。`;
-    if (mode === 'borrow-tail') {
+    if (isBorrow) {
       const borrowConflicts: BorrowTailConflict[] = [];
       const earlierConflicts = conflicts.filter(row => row.startMs < oldTiming.endMs);
       const subsequentConflicts = conflicts.filter(row => row.startMs >= oldTiming.endMs);
       if (earlierConflicts.length) blockers.push('新录音会碰到前序对白，无法通过借镜尾解决。');
-      if (!subsequentConflicts.length) {
+      if (!subsequentConflicts.length && mode === 'borrow-pause') {
+        blockers.push('没有需顺延的后句；直接比较合法调整或短录。');
+      } else if (!subsequentConflicts.length) {
         const effectiveMaxEndMs = Math.max(0, maxAllowedEndMs - reservedTailSilenceMs);
         if (recordingTiming.endMs > effectiveMaxEndMs || recordingTiming.endMs - oldTiming.endMs > continuousBorrow(oldTiming.endMs, effectiveMaxEndMs, borrowableRanges, protectedRanges)) {
           const borrowMs = recordingTiming.endMs - oldTiming.endMs;
@@ -218,7 +225,33 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
       } else {
         const rippleStartMs = Math.min(...subsequentConflicts.map(row => row.startMs));
         const borrowMs = recordingTiming.endMs - rippleStartMs;
-        const movedDialogues = shot.dialogues.filter(row => row.id !== dialogueId && row.endMs > row.startMs && row.startMs >= rippleStartMs);
+        const subsequent = shot.dialogues.filter(row => row.id !== dialogueId && row.endMs > row.startMs && row.startMs >= rippleStartMs);
+        let movedDialogues = subsequent;
+        let borrowedPause: Timing | undefined;
+        let availablePauseMs = 0;
+        if (mode === 'borrow-pause') {
+          // Only consume a confirmed gap between dialogue envelopes in the
+          // current shot. Moving the preceding group uniformly preserves its
+          // internal timing; later lines and the tail are not moved.
+          const ordered = [...subsequent].sort((a, b) => a.startMs - b.startMs);
+          let groupEnd = recordingTiming.endMs - borrowMs;
+          for (let i = 0; borrowableRanges && i + 1 < ordered.length; i++) {
+            const row = ordered[i]!;
+            groupEnd = Math.max(groupEnd, row.endMs, row.subtitleWindow?.endMs ?? row.endMs, getClip(shot, row)?.endMs ?? row.endMs);
+            const remaining = ordered.slice(i + 1);
+            const nextStart = Math.min(...remaining.map(next => Math.min(next.startMs, next.subtitleWindow?.startMs ?? next.startMs,
+              getClip(shot, next)?.startMs ?? next.startMs)));
+            const available = continuousBorrow(groupEnd, Math.min(nextStart, maxAllowedEndMs - reservedTailSilenceMs), borrowableRanges, protectedRanges);
+            availablePauseMs = Math.max(availablePauseMs, available);
+            if (borrowMs > 0 && available >= borrowMs) {
+              borrowedPause = { startMs: groupEnd, endMs: groupEnd + borrowMs };
+              const group = new Set(ordered.slice(0, i + 1).map(item => item.id));
+              movedDialogues = subsequent.filter(item => group.has(item.id));
+              break;
+            }
+          }
+          if (!borrowedPause) blockers.push('没有足够的明确获准内部停顿，保留原版；请选择实际短录或其他方案。');
+        }
         const movedDialogueIds = movedDialogues.map(row => row.id);
         borrowMovedDialogueIds = new Set(movedDialogueIds);
         const movedAudioClipIds: string[] = [];
@@ -282,6 +315,11 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
         borrowFollowedEventIds = new Set(followedEventIdList);
         for (const eventId of borrowFollowedEventIds) {
           const event = shot.timelineEvents.find(row => row.id === eventId);
+          if (event && borrowedPause && (event.endMs + borrowMs > borrowedPause.endMs ||
+            (event.startMs === event.endMs && event.startMs + borrowMs >= borrowedPause.endMs))) {
+            blockers.push('授权跟随的手调表现会越过内部停顿的批准范围，保留原位或重新选择方案。');
+            break;
+          }
           if (event && (event.endMs + borrowMs > maxAllowedEndMs ||
             (occurrences.length > 0 && event.startMs === event.endMs && event.startMs + borrowMs >= maxAllowedEndMs))) {
             blockers.push(maxAllowedEndMs < shot.durationMs ? '授权跟随的手调口型或表情会跨越作品出场切点，保留原版。' :
@@ -318,26 +356,27 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
           blockers.push('后续对白包含未支持的关联动作或绑定录音组，需单独确认，保留原版。');
         }
         const lastDialogueEndMs = Math.max(...movedDialogues.map(row => Math.max(row.endMs, row.subtitleWindow?.endMs ?? row.endMs, getClip(shot, row)?.endMs ?? row.endMs)));
-        const rawAvailableTailMs = Math.max(0, maxAllowedEndMs - lastDialogueEndMs);
-        const availableTailMs = continuousBorrow(lastDialogueEndMs, maxAllowedEndMs - reservedTailSilenceMs, borrowableRanges, protectedRanges);
-        const shortfallMs = Math.max(0, borrowMs - availableTailMs);
-        const remainingTailMs = Math.max(0, rawAvailableTailMs - borrowMs);
-        if (reservedTailSilenceMs > 0 && borrowMs > Math.max(0, rawAvailableTailMs - reservedTailSilenceMs)) {
+        const shotDialogueEndMs = Math.max(lastDialogueEndMs, ...subsequent.map(row => Math.max(row.endMs, row.subtitleWindow?.endMs ?? row.endMs, getClip(shot, row)?.endMs ?? row.endMs)));
+        const rawAvailableTailMs = Math.max(0, maxAllowedEndMs - shotDialogueEndMs);
+        const availableTailMs = continuousBorrow(shotDialogueEndMs, maxAllowedEndMs - reservedTailSilenceMs, borrowableRanges, protectedRanges);
+        const shortfallMs = Math.max(0, borrowMs - (mode === 'borrow-pause' ? availablePauseMs : availableTailMs));
+        const remainingTailMs = mode === 'borrow-pause' ? rawAvailableTailMs : Math.max(0, rawAvailableTailMs - borrowMs);
+        if (mode !== 'borrow-pause' && reservedTailSilenceMs > 0 && borrowMs > Math.max(0, rawAvailableTailMs - reservedTailSilenceMs)) {
           borrowConflicts.push({
             kind: 'reserved-tail-silence', severity: 'blocker',
             startMs: Math.max(0, maxAllowedEndMs - reservedTailSilenceMs), endMs: maxAllowedEndMs,
             label: `镜尾保护留白 ${reservedTailSilenceMs}ms 不可侵占（预留后最多 ${Math.max(0, rawAvailableTailMs - reservedTailSilenceMs)}ms，需借 ${borrowMs}ms）`,
           });
         }
-        if (shortfallMs > 0 && availableTailMs < Math.max(0, rawAvailableTailMs - reservedTailSilenceMs)) {
+        if (mode !== 'borrow-pause' && shortfallMs > 0 && availableTailMs < Math.max(0, rawAvailableTailMs - reservedTailSilenceMs)) {
           borrowConflicts.push({ kind: 'borrowable-range', severity: 'blocker', startMs: lastDialogueEndMs,
             endMs: Math.max(lastDialogueEndMs, maxAllowedEndMs - reservedTailSilenceMs),
             label: `作者连续可借范围仅余 ${availableTailMs}ms，保护或未经授权的区间不能借用。` });
         }
         borrowTail = { borrowMs, rippleStartMs, availableTailMs, shortfallMs, remainingTailMs,
           reservedTailSilenceMs, manualPerformancePolicy, movedDialogueIds, movedAudioClipIds,
-          followedEventIds: followedEventIdList, conflicts: borrowConflicts };
-        if (shortfallMs > 0) {
+          followedEventIds: followedEventIdList, conflicts: borrowConflicts, ...(mode === 'borrow-pause' && { availablePauseMs, borrowedPause }) };
+        if (mode !== 'borrow-pause' && shortfallMs > 0) {
           blockers.push(shortfallBlocker(borrowMs, availableTailMs, shortfallMs));
         }
       }
@@ -376,7 +415,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
       const newEnd = Math.max(dialogueTiming.endMs, recordingTiming.endMs, caption.endMs);
       // In a ripple, an existing internal pause before the next dialogue is
       // still content. It cannot be consumed just because the tail is approved.
-      const limit = mode === 'borrow-tail' && borrowTail ? Math.min(newEnd, borrowTail.rippleStartMs) : newEnd;
+      const limit = isBorrow && borrowTail ? Math.min(newEnd, borrowTail.rippleStartMs) : newEnd;
       const needed = Math.max(0, limit - originalEnd);
       const available = continuousBorrow(originalEnd, maxAllowedEndMs - reservedTailSilenceMs, borrowableRanges, protectedRanges);
       if (needed > available)
@@ -390,7 +429,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
       try {
         const dialogue = new DialogueService();
         let baseForBind = revision.project;
-        if (mode === 'borrow-tail' && borrowTail) {
+        if (isBorrow && borrowTail) {
           const detachedDialogueIds = new Map<string, string>();
           const preparedForRipple: Project = {
             ...baseForBind,
@@ -467,7 +506,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
         }
         const newClip = getClip(after, changed);
         const shiftFollowed = <T extends { id: string; startMs: number; endMs: number }>(row: T): T =>
-          mode === 'borrow-tail' && borrowTail && borrowFollowedEventIds.has(row.id)
+          isBorrow && borrowTail && borrowFollowedEventIds.has(row.id)
             ? { ...row, startMs: row.startMs + borrowTail.borrowMs, endMs: row.endMs + borrowTail.borrowMs }
             : row;
         const originalManual = shot.timelineEvents.filter(event => event.type === 'mouth-pose' && event.origin === 'manual');
@@ -480,12 +519,12 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
           const expected = shiftFollowed(row);
           const actual = after.timelineEvents.find(event => event.id === row.id && event.type === 'mouth-pose' && event.origin === 'manual');
           if (expected.type !== 'mouth-pose' || actual?.type !== 'mouth-pose') return false;
-          const allowedDetach = (expected.dialogueId === dialogueId || (mode === 'borrow-tail' && expected.dialogueId !== undefined && borrowMovedDialogueIds.has(expected.dialogueId))) && actual?.dialogueId === undefined;
+          const allowedDetach = (expected.dialogueId === dialogueId || (isBorrow && expected.dialogueId !== undefined && borrowMovedDialogueIds.has(expected.dialogueId))) && actual?.dialogueId === undefined;
           return (actual.dialogueId === expected.dialogueId || allowedDetach) &&
             stableReceiptJson(manualGeometry(expected)) === stableReceiptJson(manualGeometry(actual));
         });
         const expectedOtherDialogues = shot.dialogues.filter(row => row.id !== dialogueId).map(row => {
-          if (mode !== 'borrow-tail' || !borrowTail || !borrowMovedDialogueIds.has(row.id)) return row;
+          if (!isBorrow || !borrowTail || !borrowMovedDialogueIds.has(row.id)) return row;
           return {
             ...row,
             startMs: row.startMs + borrowTail.borrowMs,
@@ -496,7 +535,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
           };
         });
         const expectedOtherAudio = shot.audioClips.filter(row => row.id !== oldClip?.id).map(row => {
-          if (mode !== 'borrow-tail' || !borrowTail || !borrowMovedClipIds.has(row.id)) return row;
+          if (!isBorrow || !borrowTail || !borrowMovedClipIds.has(row.id)) return row;
           return { ...row, startMs: row.startMs + borrowTail.borrowMs, endMs: row.endMs + borrowTail.borrowMs };
         });
         if (!newClip || after.durationMs !== shot.durationMs ||
@@ -583,4 +622,17 @@ export function describeScriptLineVoiceRevision(plan: ScriptLineVoiceRevisionPla
     sourceStartMs: plan.sourceStartMs, sourceEndMs: plan.sourceEndMs, oldRecording: plan.oldRecording, oldTiming: plan.oldTiming,
     protectedRanges: plan.protectedRanges, borrowableRanges: plan.borrowableRanges, unassociatedSounds: plan.unassociatedSounds,
     choices: plan.choices.map(({ project, ...choice }) => ({ ...choice, canApply: project !== null })) };
+}
+
+/** A shorter recording is only a candidate when the director explicitly names
+ * that different imported recording for this line. Never infer equivalence from
+ * similar names or durations and never crop a recording to make it fit. */
+export function planShortScriptLineVoiceAlternative(project: Project, input: ScriptLineVoiceRevisionInput,
+  primary: ScriptLineVoiceRevisionPlan, shortAssetId: string) {
+  const asset = project.assets.find(row => row.id === shortAssetId);
+  if (shortAssetId === primary.assetId || asset?.kind !== 'audio' || asset.durationMs === undefined ||
+    asset.durationMs >= primary.sourceEndMs - primary.sourceStartMs)
+    throw new Error('请选择另一份实际时长更短的完整录音。');
+  const alternateInput = { ...input, assetId: shortAssetId, sourceStartMs: 0, sourceEndMs: asset.durationMs };
+  return { input: alternateInput, plan: planScriptLineVoiceRevision(project, alternateInput) };
 }

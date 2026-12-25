@@ -98,13 +98,20 @@ it.each([false,true])('from the selected line compares timing, previews without 
     expect(preview.mock.calls[0]![0].shots[0]!.audioClips.find(row => row.id === sfxId)).toMatchObject({ startMs: 850, endMs: 950, volume: 0.8 });
     expect(editor.getSnapshot()).toBe(before);
     preview.mockClear();
-    await choose(short); await click('比较时段方案');
-    expect(button('采纳保留版').disabled).toBe(false); expect(button('采纳调整版').disabled).toBe(false);
-    await click('试听保留版');
+    // Compare an explicitly chosen shorter take alongside the longer recording.
+    // Its audition must use that actual asset rather than cropping the long take.
+    await act(() => {
+      const alternate = rootNode.querySelector<HTMLSelectElement>('select[aria-label="选择已确认的短录"]')!;
+      alternate.value = short; alternate.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await click('比较时段方案');
+    expect(button('采纳保留版').disabled).toBe(true);
+    expect(button('采纳短录保留版').disabled).toBe(false);
+    await click('试听短录保留版');
     expect(preview).toHaveBeenCalledOnce();
     expect(preview.mock.calls[0]![0].shots[0]!.audioClips[0]).toMatchObject({ assetId: short, startMs: 0, endMs: 200 });
     expect(editor.getSnapshot()).toBe(before);
-    await click('采纳保留版');
+    await click('采纳短录保留版');
     expect(editor.getSnapshot()!.project.shots[0]!.dialogues[0]).toMatchObject({ text: '新句。', startMs: 0, endMs: 1000 });
     expect(editor.getSnapshot()!.project.shots[0]!.dialogues[1]).toEqual(before.project.shots[0]!.dialogues[1]);
     expect(editor.history.getSnapshot().undoCount).toBe(withTakes ? 2 : 1);

@@ -177,7 +177,7 @@ it.skipIf(!hasFFmpeg).each([false,true])('verifies replacement audio and opening
   } finally { editor.clear(); await rm(dir, { recursive: true, force: true }); }
 }, 40_000);
 
-it('borrows tail time via desktop automation, previews read-only, saves/reopens, and restores in a single undo', async () => {
+it.each(['borrow-tail', 'borrow-pause'] as const)('borrows authorized %s via desktop automation, previews read-only, saves/reopens, and restores in a single undo', async mode => {
   const dir = await mkdtemp(path.join(tmpdir(), 'script-line-voice-borrow-'));
   const root = path.join(dir, 'borrow.pandastage');
   try {
@@ -197,13 +197,14 @@ it('borrows tail time via desktop automation, previews read-only, saves/reopens,
     const base = buildProject();
     const model = ProjectSchema.parse(captureGenesisScriptSource(planScriptPerformance({ ...base, id: empty.id,
       assets: [...base.assets, oldAsset!, nextAsset!, longAsset!], shots: [] },
-    '镜头：09 职业病\n背景：背景\n出场：熊猫\n时长：4s\n对白：\n熊猫：首句。\n熊猫：次句。', { bindSpeakerInstances: true })));
-    const source = model.genesisScriptSources![0]!, shot = model.shots[0]!, [line1, line2] = shot.dialogues;
+    '镜头：09 职业病\n背景：背景\n出场：熊猫\n时长：4s\n对白：\n熊猫：首句。\n熊猫：次句。' + (mode === 'borrow-pause' ? '\n熊猫：后面一句。' : ''), { bindSpeakerInstances: true })));
+    const source = model.genesisScriptSources![0]!, shot = model.shots[0]!, [line1, line2, line3] = shot.dialogues;
     const service = new DialogueService();
     let project = service.setTiming(model, { shotId: shot.id, dialogueId: line1!.id, startMs: 0, endMs: 600 });
     project = service.setTiming(project, { shotId: shot.id, dialogueId: line2!.id, startMs: 600, endMs: 1100 });
     project = service.bindAudio(project, { shotId: shot.id, dialogueId: line1!.id, assetId: oldAsset!.id, sourceStartMs: 0, sourceEndMs: 600 });
     project = service.bindAudio(project, { shotId: shot.id, dialogueId: line2!.id, assetId: nextAsset!.id, sourceStartMs: 0, sourceEndMs: 500 });
+    if (line3) project = service.setTiming(project, { shotId: shot.id, dialogueId: line3.id, startMs: 1300, endMs: 3960 });
     project = service.update(project, { shotId: shot.id, dialogueId: line2!.id, subtitleWindow: { startMs: 620, endMs: 1080 } });
     const sfxClipId = randomUUID(), independentClipId = randomUUID(), cueId = randomUUID();
     project = ProjectSchema.parse({ ...project, shots: project.shots.map(s => s.id !== shot.id ? s : {
@@ -225,21 +226,22 @@ it('borrows tail time via desktop automation, previews read-only, saves/reopens,
       const request = DesktopAutomationRendererRequestSchema.parse({
         sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 30_000, appVersion: 'test',
         command: { session, sourceId: source.id, shotId: shot.id, dialogueId: line1!.id, text: '首句。', expectedCurrentText: '首句。',
-          assetId: longAsset!.id, mode: 'borrow-tail', subtitleOpening: 'keep', expectedRevision: before.revision, name, protectedRanges, borrowableRanges, ...(authorized ? { soundCuePolicies: [{ cueId, clipId: sfxClipId, mode: 'follow' }] } : {}) },
+          assetId: longAsset!.id, mode, subtitleOpening: 'keep', expectedRevision: before.revision, name, protectedRanges, borrowableRanges, ...(authorized ? { soundCuePolicies: [{ cueId, clipId: sfxClipId, mode: 'follow' }] } : {}) },
       });
       const command = request.command;
       if (command.name !== 'dialogue.script-line.voice.preview' && command.name !== 'dialogue.script-line.voice.apply') throw Error('Invalid');
       return executeDesktopScriptLineVoiceRevision(request, command, api, () => true, candidate => { seen = candidate; return true; });
     }
-    expect(await call('dialogue.script-line.voice.apply', [], [{ startMs: 1100, endMs: 1211 }])).toMatchObject({ ok: false, message: expect.stringContaining('差 14ms') });
+    expect(await call('dialogue.script-line.voice.apply', [], [{ startMs: 1100, endMs: 1211 }])).toMatchObject({ ok: false, message: expect.stringContaining(mode === 'borrow-tail' ? '差 14ms' : '明确获准内部停顿') });
     expect(await call('dialogue.script-line.voice.apply', [{ startMs: 700, endMs: 710 }])).toMatchObject({ ok: false, message: expect.stringContaining('作者保护区间') });
     expect(editor.getSnapshot()).toBe(before);
     expect(editor.history.getSnapshot().undoCount).toBe(0);
     expect(await call('dialogue.script-line.voice.apply', [], [{startMs: 1100, endMs: 1300}], false)).toMatchObject({ ok: false });
     expect(editor.getSnapshot()).toBe(before);
     const previewRes = await call('dialogue.script-line.voice.preview');
-    expect(previewRes).toMatchObject({ ok: true, data: { changed: false, mode: 'borrow-tail', borrowTail: { borrowMs: 125, shortfallMs: 0 } } });
+    expect(previewRes).toMatchObject({ ok: true, data: { changed: false, mode, borrowTail: { borrowMs: 125, shortfallMs: 0 } } });
     expect(seen?.shots[0]!.dialogues[1]).toMatchObject({ startMs: 725, endMs: 1225, subtitleWindow: { startMs: 745, endMs: 1205 } });
+    if (line3) expect(seen?.shots[0]!.dialogues[2]).toEqual(before.project.shots[0]!.dialogues[2]);
     expect(seen?.shots[0]!.audioClips.find(row => row.id === sfxClipId)).toMatchObject({ startMs: 425, endMs: 625, volume: 0.7, offsetMs: 0 });
     expect(seen?.shots[0]!.audioClips.find(row => row.id === independentClipId)).toMatchObject({ startMs: 100, endMs: 300, volume: 0.6 });
     expect(editor.getSnapshot()).toBe(before);
@@ -254,9 +256,13 @@ it('borrows tail time via desktop automation, previews read-only, saves/reopens,
     expect(editor.history.getSnapshot().undoCount).toBe(0);
     await writeFile(path.join(root, nextAsset!.relativePath), nextBytes);
     const applyRes = await call('dialogue.script-line.voice.apply');
-    expect(applyRes).toMatchObject({ ok: true, data: { changed: true, mode: 'borrow-tail' } });
+    expect(applyRes).toMatchObject({ ok: true, data: { changed: true, mode } });
     const accepted = editor.getSnapshot()!.project;
     expect(accepted.shots[0]!.durationMs).toBe(4000);
+    if (line3) {
+      expect(previewRes).toMatchObject({ ok: true, data: { borrowTail: { borrowedPause: { startMs: 1100, endMs: 1225 } } } });
+      expect(accepted.shots[0]!.dialogues[2]).toEqual(before.project.shots[0]!.dialogues[2]);
+    }
     expect(accepted.shots[0]!.audioClips.find(row => row.id === sfxClipId)).toEqual(seen?.shots[0]!.audioClips.find(row => row.id === sfxClipId));
     expect(accepted.shots[0]!.effectCues![0]!.lastDriverMs).toBe(725);
     expect(accepted.shots[0]!.dialogues[0]).toMatchObject({ startMs: 0, endMs: 725 });
