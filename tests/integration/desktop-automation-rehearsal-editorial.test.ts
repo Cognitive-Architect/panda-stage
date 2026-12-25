@@ -184,8 +184,8 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     const picture = async (files: { path: string }[]) => Promise.all(files.map(async frame => decodeRgbaPng(await readFile(frame.path)).data[0]));
     expect(await picture(original.frames)).toEqual([10, 20, 20, 20, 10, 10]);
     expect(await picture(edited.frames)).toEqual([10, 60, 60, 60, 10, 10]);
-    // Same public request, new receipt: the ordinary review action borrows
-    // both lanes but prepares audio for its own receipt.
+    // Same public request, new receipt: both picture lanes and the independently
+    // verified exact-window PCM can borrow the existing artifacts.
     sequenceCaptures.length = 0;
     const repeat = { ...request, jobId: randomUUID() };
     expect((await run('rehearsal', { session, action: repeat })).ok).toBe(true);
@@ -193,9 +193,11 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     const repeated = (await run('job.status', { jobId: repeat.jobId })).data;
     expect(repeated.status).toBe('completed');
     expect(sequenceCaptures).toEqual([]);
+    expect(repeated.progress.soundtrackStages).toEqual(expect.arrayContaining(
+      repeated.candidates.map((lane: { id: string }) => expect.objectContaining({ candidateId: lane.id, stage: 'full', outcome: 'reused' }))));
     for (const [index, lane] of repeated.candidates.entries()) {
       expect(await picture(lane.frames)).toEqual(await picture(result.candidates[index].frames));
-      expect(lane.audioPath).not.toBe(result.candidates[index].audioPath);
+      expect(lane.audioPath).toBe(result.candidates[index].audioPath);
       expect(await readFile(lane.audioPath)).toEqual(await readFile(result.candidates[index].audioPath));
     }
     const shifted = { ...request, jobId: randomUUID(),
@@ -204,6 +206,9 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     await observation.whenSettled(shifted.jobId);
     const shiftedResult = (await run('job.status', { jobId: shifted.jobId })).data;
     expect(shiftedResult.status).toBe('completed');
+    for (const [index, lane] of shiftedResult.candidates.entries()) {
+      expect(lane.audioPath).not.toBe(result.candidates[index].audioPath);
+    }
     // Candidate now borrows the unchanged F1 (41 ms) of shot1 (which carries
     // an audio clip and visibility event) directly from Original via editorialShotPoseProof.
     expect(sequenceCaptures).toEqual([41]);
