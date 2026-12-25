@@ -200,7 +200,7 @@ const SEQUENCE_STEPS_PER_TURN = 12;
 // Per-turn work stays on the native Project operations; do not accidentally
 // admit an operation that starts its own background, history or media workflow.
 const SEQUENCE_OPERATIONS = new Set<Variant['operations'][number]['name']>([
-  'layer.controller.create-and-bind', 'layer.edit', 'layer.keyframe', 'camera.edit',
+  'layer.controller.create-and-bind', 'layer.place', 'layer.edit', 'layer.keyframe', 'camera.edit',
   'character.bone.keyframe', 'character.face.keyframe', 'character.part.keyframe',
   'audio.place', 'audio.edit', 'effects.marker.set', 'effects.audio.timing',
 ]);
@@ -875,6 +875,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
 
   function build(set: Set, variant: Variant, parent?: Candidate, compactId?: string) {
+    if (variant.operations.some(operation => operation.name === 'layer.place'))
+      throw new Error('新道具产物须使用明确的原生依赖续排计划。');
     if (set.comicOccurrenceScope) {
       const op = variant.operations[0];
       if (parent || compactId || variant.operations.length !== 1 || op?.name !== 'shot.comic-cue' ||
@@ -2044,6 +2046,17 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           if (index === failedIndex && action.replacement &&
               stableReceiptJson(operation) !== stableReceiptJson(before.plan.variant.operations[index])) {
             if (current?.length === 0) continue;
+            // The corrected key may explicitly consume a private prop that
+            // does not exist in the official baseline yet. Its declared
+            // producer's own admission check guards the reserved identity.
+            const input = graph?.[index]?.input;
+            const producerIndex = graph?.findIndex(row => row.id === input?.producerStepId) ?? -1;
+            const producer = operations[producerIndex];
+            if (current === undefined && operation.name === 'layer.keyframe' &&
+                input?.property === 'propLayerId' && producerIndex >= 0 && producerIndex < index &&
+                producer?.name === 'layer.place' && producer.shotId === operation.shotId &&
+                producer.layerId === operation.layerId &&
+                mixedTargetKeys(editor.current.project, producer)?.length === 0) continue;
           } else if (current && original && stableReceiptJson(current) === stableReceiptJson(original)) continue;
           else if (index === failedIndex && action.replacement && current?.length === 0 && original == null) continue;
           else if (graph && !retainedSteps.has(index) && original == null && (current === undefined || current.length === 0)) continue;
@@ -2081,6 +2094,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const invalid = sequenceDeclarationError(editor.current.project, action);
       if (invalid) return { ok: false, code: 'INVALID_REQUEST', message: invalid };
       const graph = action.steps;
+      if (variant.operations.some(operation => operation.name === 'layer.place')) {
+        if (!graph)
+          return { ok: false, code: 'INVALID_REQUEST', message: '新道具产物须声明原生依赖步骤。' };
+        if (!editor.unavailableSequenceImages)
+          return { ok: false, code: 'UNAVAILABLE', message: '新道具产物须通过正式图片内容核验。' };
+      }
       if (graph && !variant.operations.every(isMixedSequenceStep))
         return { ok: false, code: 'UNAVAILABLE', message: '依赖续排目前仅支持可独立证明的原生关键帧。' };
       const base = editor.current.project;
@@ -2173,17 +2192,30 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               let updated: Project | undefined;
               let consumed: NonNullable<SequencePlan['stepStates']>[number]['consumed'];
               let consumedValue: number | string | undefined;
-              if (node && operation.name==='layer.edit' && node.input?.property!=='controllerLayerId')
-                throw new Error('控制层消费必须引用明确上游原生控制层输出。');
+              if (node && operation.name==='layer.edit' && !['controllerLayerId', 'propLayerId'].includes(node.input?.property ?? ''))
+                throw new Error('位置消费必须引用明确上游原生对象输出。');
               if (node && operation.name==='layer.controller.create-and-bind' && node.outputProperty!=='controllerLayerId')
                 throw new Error('必须声明实际创建控制层的输出槽。');
+              if (node && operation.name === 'layer.place' && node.outputProperty !== 'propLayerId')
+                throw new Error('必须声明实际创建道具的输出槽。');
               if (node?.input) {
                 const input = node.input;
                 const producerIndex = graph!.findIndex(row => row.id === input.producerStepId);
                 const produced = sequence.stepStates![producerIndex]?.output;
                 const producerOperation=variant.operations[producerIndex]!;
                 const actual = sequenceKeyOutput(draft, producerOperation, input.property);
-                if (typeof actual?.value === 'string' && input.property === 'controllerLayerId' &&
+                const propKey = operation.name === 'layer.keyframe' && operation.edit.kind === 'upsert' &&
+                  Object.keys(operation.edit.values).every(key => ['transform.offsetX', 'transform.offsetY'].includes(key));
+                const propPosition = operation.name === 'layer.edit' && operation.edit.kind === 'transform' &&
+                  operation.edit.scope === 'base' && operation.edit.mode === 'absolute' &&
+                  Object.keys(operation.edit.transform).every(key => ['x', 'y'].includes(key));
+                if (typeof actual?.value === 'string' && input.property === 'propLayerId' &&
+                    produced?.version === actual.version && (propKey || propPosition) && 'layerId' in operation &&
+                    operation.layerId === actual.value && producerOperation.name === 'layer.place' &&
+                    producerOperation.shotId === operation.shotId) {
+                  consumed = { producerStepId: input.producerStepId, property: input.property, version: actual.version };
+                  consumedValue = actual.value;
+                } else if (typeof actual?.value === 'string' && input.property === 'controllerLayerId' &&
                     produced?.version === actual.version && operation.name === 'layer.edit' &&
                     operation.edit.kind === 'transform' && operation.layerId === actual.value &&
                     'shotId' in producerOperation && producerOperation.shotId === operation.shotId) {
@@ -2202,6 +2234,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                 consumedValue = actual.value;
                 }
               }
+              if (node && 'layerId' in operation && operation.name !== 'layer.place' &&
+                  variant.operations.slice(0, index).some(prior => prior.name === 'layer.place' &&
+                    prior.shotId === operation.shotId && prior.layerId === operation.layerId) &&
+                  consumed?.property !== 'propLayerId')
+                throw new Error('新道具的消费者必须明确引用该原生输出。');
               if (node && unavailableImages.size && mixedStepScope(draft, operation)?.assets.some(asset => unavailableImages.has(asset.id)))
                 throw new Error('该步骤依赖的正式图片未通过内容核验；请补齐素材。');
               if (oldStep) {
@@ -2234,18 +2271,29 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                 sequence.recalculatedSteps = (sequence.recalculatedSteps ?? 0) + 1;
               }
               updated ??= editor.edit(draft, operation);
+              if (consumed?.property === 'propLayerId') {
+                const layer = 'shotId' in operation && updated.shots.find(row => row.id === operation.shotId)?.layers
+                  .find(row => row.id === consumedValue && row.source.kind === 'asset');
+                if (!layer || (operation.name === 'layer.keyframe' && operation.edit.kind === 'upsert'
+                  ? Object.entries(operation.edit.values).some(([property, value]) =>
+                    sequenceKeyOutput(updated!, operation, property)?.value !== value)
+                  : operation.name !== 'layer.edit' || operation.edit.kind !== 'transform' ||
+                    Object.entries(operation.edit.transform).some(([key, value]) =>
+                      (key !== 'x' && key !== 'y') || layer[key] !== value)))
+                  throw new Error('道具消费者的实际原生键或位置与请求不同。');
+              }
               const controllerShotId = operation.name === 'layer.edit' && operation.edit.kind === 'transform' ? operation.shotId : undefined;
               const verifiedController = typeof consumedValue === 'string' && controllerShotId !== undefined
                 ? updated.shots.find(row => row.id === controllerShotId)?.layers.find(row =>
                   row.id === consumedValue && row.source.kind === 'control') : undefined;
-              if (consumed && (typeof consumedValue === 'string'
+              if (consumed && consumed.property !== 'propLayerId' && (typeof consumedValue === 'string'
                   ? !verifiedController || operation.name !== 'layer.edit' || operation.edit.kind !== 'transform' ||
                     Object.entries(operation.edit.transform).some(([key,value]) =>
                       (key !== 'x' && key !== 'y') || verifiedController[key] !== value)
                   : sequenceKeyOutput(updated, operation, consumed.property)?.value !== consumedValue))
                 throw new Error('消费者实际原生键值与上游不同（转换、约束或无键），请核对键入范围。');
               const output = node?.outputProperty ? sequenceKeyOutput(updated, operation, node.outputProperty) : undefined;
-              if (node?.outputProperty && !output) throw new Error('步骤未产生指定的原生数值关键帧。');
+              if (node?.outputProperty && !output) throw new Error('步骤未产生指定的原生产物。');
               if (journal) {
                 let entry: ReturnType<typeof mixedStepProof>;
                 try { entry = mixedStepProof(draft, updated, operation); } catch { /* an unprovable operation may still be rehearsed normally */ }

@@ -4693,6 +4693,27 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
+      if (command.name === 'rehearsal' && command.action.kind === 'start-sequence' &&
+          command.action.steps && command.action.variant.operations.some(operation => operation.name === 'layer.place')) {
+        const action = command.action;
+        const rejectAdmission = (result: DesktopAutomationResult) => reply({ ...result,
+          sequenceAdmission: { planId: action.planId, status: 'not-admitted' } });
+        readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+          if (!scope.ok) { rejectAdmission(scope); return; }
+          void rehearsalDrafts.unavailableGraphImages(command.session.projectId, scope.root, { plan: action })
+            .then(unavailable => {
+              if (socket.destroyed) return;
+              readObservationScope(readyWindow, command.session, action.expectedRevision, live => {
+                if (socket.destroyed) return;
+                if (!live.ok) { rejectAdmission(live); return; }
+                if (live.root !== scope.root) { rejectAdmission(failure('STALE_SESSION', '工程目录已变化。')); return; }
+                dispatch(readyWindow, command, undefined, undefined, undefined, undefined, undefined, undefined,
+                  undefined, undefined, undefined, undefined, undefined, undefined, unavailable);
+              });
+            }).catch(() => rejectAdmission(failure('COMMAND_FAILED', '无法核对新道具素材，未执行排练步骤。')));
+        });
+        return;
+      }
       if (command.name === 'rehearsal' && (command.action.kind === 'sequence-continue' || command.action.kind === 'sequence-prepare-new')) {
         const action = command.action;
         // Only this Main pre-dispatch branch can certify that the requested

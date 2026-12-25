@@ -17,8 +17,9 @@ export interface LayerPlacementOptions {
 
 /** Compose creation and precise initial staging without committing any intermediate Project. */
 export function placeLayerWithOptions(project: Project, shotId: string, source: LayerPlacementSource,
-  options: LayerPlacementOptions, assertAssetAvailable: (id: string) => void, layers = new LayerService()): CreateLayerResult {
+  options: LayerPlacementOptions, assertAssetAvailable: (id: string) => void, layers = new LayerService(), requestedImageLayerId?: string): CreateLayerResult {
   assertShotEditable(project, shotId);
+  if (requestedImageLayerId && (source.kind !== 'image' || source.asBackground)) throw Error('Only a normal image may reserve this Layer ID.');
   const shot = project.shots.find(item => item.id === shotId);
   if (!shot) throw Error('请选择要放入的镜头。');
   const { initialScale, depth, cameraSpace } = options;
@@ -40,7 +41,7 @@ export function placeLayerWithOptions(project: Project, shotId: string, source: 
         return layers.createControl(project, shotId);
       case 'image':
         assertAssetAvailable(source.assetId);
-        return layers.createFromAsset(project, shotId, { version: 2, type: 'asset-image', assetId: source.assetId, position });
+        return layers.createFromAsset(project, shotId, { version: 2, type: 'asset-image', assetId: source.assetId, position }, requestedImageLayerId);
       case 'animation':
         return layers.createFromAnimation(project, shotId, { animationId: source.animationId, startTimeMs: source.startTimeMs, position });
       case 'character': {

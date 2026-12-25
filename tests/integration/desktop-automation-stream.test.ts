@@ -1372,9 +1372,10 @@ it('resumes a watched projection from its verified base after starting a fresh C
 
 
 it.each([
-  { label: 'reuses mixed native key steps after saved takeover, recomputes affected scope and adopts once', damagedImage: false },
-  { label: 'isolates a corrupt retained graph image and resumes independent steps after repair', damagedImage: true },
-])('$label', async ({ damagedImage }) => {
+  { label: 'reuses mixed native key steps after saved takeover, recomputes affected scope and adopts once', damagedImage: false, propGraph: false },
+  { label: 'isolates a corrupt retained graph image and resumes independent steps after repair', damagedImage: true, propGraph: false },
+  { label: 'reuses native placed prop output by exact ID after media repair and protects unrelated native work', damagedImage: false, propGraph: true },
+])('$label', async ({ damagedImage, propGraph }) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-mixed-sequence-'));
   const root = path.join(dir, 'original.pandastage');
   const projects = new ProjectService();
@@ -1424,6 +1425,108 @@ it.each([
       edit: { kind: 'upsert', timeMs: 500, values: { 'transform.rotationDeg': 20 } } };
     const face = { name: 'character.face.keyframe', shotId: IDS.shot, layerId: IDS.layerChar,
       edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 15 } } };
+    if (propGraph) {
+      const assetId = randomUUID(), propId = randomUUID(), producer = randomUUID(), consumer = randomUUID(), independent = randomUUID();
+      const media = encodeRgbaPng({ width: 4, height: 4, data: new Uint8Array(64).fill(255) });
+      const sha256 = createHash('sha256').update(media).digest('hex');
+      const relativePath = 'assets/prop-sequence.png';
+      const base = ProjectSchema.parse({ ...project, assets: [...project.assets, {
+        id: assetId, kind: 'image', name: '道具', usage: 'prop', keywords: [], relativePath, sha256,
+        width: 4, height: 4, mimeType: 'image/png',
+      }] });
+      await projects.save(root, base); await reopen(); await bind();
+      const steps = [{ id: producer, dependsOn: [], outputProperty: 'propLayerId' },
+        { id: consumer, dependsOn: [producer], input: { producerStepId: producer, property: 'propLayerId' } },
+        { id: independent, dependsOn: [] }];
+      const place = { name: 'layer.place', shotId: IDS.shot, layerId: propId,
+        source: { kind: 'image', assetId }, sourceSha256: sha256, position: { x: 320, y: 420 } };
+      const key = { ...rootKey, layerId: propId, edit: { ...rootKey.edit, values: { 'transform.offsetX': 60 } } };
+      const startGraph = (planId: string, operations: object[]) => send({ kind: 'start-sequence',
+        planId, goal: '补道具文件后续排', shotIds: [IDS.shot], steps, variant: { label: '新道具原生键', operations } });
+      const first = randomUUID();
+      expect(await startGraph(first, [place, key, face])).toMatchObject({ ok: true });
+      expect(await readStatus(first, 'failed')).toMatchObject({ completed: 1, failureRetention: 'retained', steps: [
+        { id: producer, status: 'failed' }, { id: consumer, status: 'blocked' }, { id: independent, status: 'ready' },
+      ] });
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      await writeFile(path.join(root, relativePath), media);
+      await reopen(); await bind();
+      const recall = await send({ kind: 'sequence-recall', setId: first });
+      const next = randomUUID();
+      expect(await send({ kind: 'sequence-continue', setId: first, planId: next,
+        expectedReceiptId: recall.data.sequence.receiptId })).toMatchObject({ ok: true });
+      const ready = await readStatus(next, 'ready');
+      expect(ready).toMatchObject({ completed: 3, reusedSteps: 1, recalculatedSteps: 2, steps: [
+        { id: producer, status: 'ready', output: { property: 'propLayerId', value: propId, version: expect.any(String) } },
+        { id: consumer, status: 'ready', consumed: { producerStepId: producer, property: 'propLayerId', version: expect.any(String) } },
+        { id: independent, status: 'ready' },
+      ] });
+      expect(ready.steps[0].output.version).toBe(ready.steps[1].consumed.version);
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.some(row => row.id === propId)).toBe(false);
+      const original = editorProjectStore.getSnapshot()!.project;
+      await writeFile(path.join(root, relativePath), Buffer.from('changed after rehearsal'));
+      expect(await send({ kind: 'confirm', setId: next, candidateId: ready.candidate.id })).toMatchObject({ ok: false });
+      expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(original.shots);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      await writeFile(path.join(root, relativePath), media);
+      expect(await send({ kind: 'confirm', setId: next, candidateId: ready.candidate.id })).toMatchObject({ ok: true, data: { changed: true } });
+      const layers = editorProjectStore.getSnapshot()!.project.shots[0]!.layers;
+      expect(layers.find(row => row.id === propId)).toMatchObject({ x: 320, y: 420, source: { kind: 'asset', assetId },
+        shotMotion: { tracks: expect.arrayContaining([expect.objectContaining({ property: 'transform.offsetX', keys: expect.arrayContaining([
+          expect.objectContaining({ timeMs: 500, value: 60 })]) })]) } });
+      expect(layers.find(row => row.id === IDS.layerAsset)).toEqual(original.shots[0]!.layers.find(row => row.id === IDS.layerAsset));
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(editorProjectStore.undo()).toBe(true);
+      expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(original.shots);
+      // A successful native producer can be retained when its consumer fails.
+      // A same-name existing prop is not the produced object.
+      await reopen(); await bind();
+      const failedPlan = randomUUID();
+      expect(await startGraph(failedPlan, [place, { ...key, layerId: IDS.layerAsset }, face])).toMatchObject({ ok: true });
+      const failed = await readStatus(failedPlan, 'failed');
+      expect(failed).toMatchObject({ completed: 2, failureRetention: 'retained', steps: [
+        { id: producer, status: 'ready', output: { value: propId } }, { id: consumer, status: 'failed' },
+        { id: independent, status: 'ready' },
+      ] });
+      expect(failed.steps[1].consumed).toBeUndefined();
+      await reopen(); await bind();
+      const retained = await send({ kind: 'sequence-recall', setId: failedPlan });
+      expect(retained).toMatchObject({ ok: true, data: { reusableSteps: 2 } });
+      const collision = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({
+        ...shot, layers: [...shot.layers, { ...shot.layers.find(row => row.id === IDS.layerAsset)!, id: propId }],
+      })) });
+      await projects.save(root, collision); await reopen(); await bind();
+      expect(await send({ kind: 'sequence-continue', setId: failedPlan, planId: randomUUID(),
+        expectedReceiptId: retained.data.sequence.receiptId, replacement: key }))
+        .toMatchObject({ ok: true, data: { status: 'sequence-suffix-conflict', step: 1 } });
+      expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(collision.shots);
+      // Use the real output, not a newly created or similarly named one.
+      await projects.save(root, base); await reopen(); await bind();
+      const finish = randomUUID();
+      expect(await send({ kind: 'sequence-continue', setId: failedPlan, planId: finish,
+        expectedReceiptId: retained.data.sequence.receiptId, replacement: key })).toMatchObject({ ok: true });
+      const finished = await readStatus(finish, 'ready');
+      expect(finished).toMatchObject({ completed: 3, reusedSteps: 2, recalculatedSteps: 1 });
+      expect(finished.steps[0].output).toEqual(failed.steps[0].output);
+      expect(finished.steps[1].consumed.version).toBe(finished.steps[0].output.version);
+      expect(await send({ kind: 'release', setId: finish })).toMatchObject({ ok: true });
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(base.shots);
+      const positionedPlan = randomUUID();
+      expect(await startGraph(positionedPlan, [place, {
+        name: 'layer.edit', shotId: IDS.shot, layerId: propId,
+        edit: { kind: 'transform', mode: 'absolute', scope: 'base', transform: { x: 720, y: 360 } },
+      }, face])).toMatchObject({ ok: true });
+      const positioned = await readStatus(positionedPlan, 'ready');
+      expect(positioned.steps[1].consumed.version).toBe(positioned.steps[0].output.version);
+      expect(await send({ kind: 'confirm', setId: positionedPlan, candidateId: positioned.candidate.id }))
+        .toMatchObject({ ok: true, data: { changed: true } });
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === propId))
+        .toMatchObject({ source: { kind: 'asset', assetId }, x: 720, y: 360 });
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(editorProjectStore.undo()).toBe(true);
+      return;
+    }
     if (damagedImage) {
       // Retained independent branches survive one corrupt registered image.
       // Continuing does not bypass material verification or expose a candidate.

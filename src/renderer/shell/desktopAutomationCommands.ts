@@ -689,6 +689,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           case 'dialogue.edit':
           case 'mouth.cue':
             return applyDesktopSoundEdit(project, { ...scope, ...operation }, checkAsset).project;
+          case 'layer.place': {
+            const asset = project.assets.find(row => row.id === operation.source.assetId);
+            if (asset?.kind !== 'image' || asset.usage !== 'prop' || asset.sha256 !== operation.sourceSha256)
+              throw new Error('道具图片的原生素材登记或版本已改变。');
+            return applyDesktopStagingEdit(project, { ...scope, name: operation.name, shotId: operation.shotId,
+              source: operation.source, position: operation.position }, checkAsset, operation.layerId).project;
+          }
           case 'layer.controller.create-and-bind': {
             const { shotId, timeMs, actors, controllerLayerId } = operation;
             const shot = project.shots.find(row => row.id === shotId);
