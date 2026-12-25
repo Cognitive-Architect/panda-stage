@@ -81,13 +81,18 @@ type SilhouetteMeasurement = {
   outsideTorsoPixels: number | null;
   visibleAlphaFraction: number | null;
   visibilityBreakdown?: { scope: 'in-stage-alpha-only'; stageClipping: 'unknown'; fullContourVisibleFraction: null;
-    maskLossFraction: number | null; foregroundLossFraction: number | null; visibleFraction: number | null };
+    maskLossFraction: number | null; foregroundLossFraction: number | null; visibleFraction: number | null } |
+    { scope: 'full-contour-alpha'; stageClipping: 'measured'; fullContourVisibleFraction: number | null;
+      outOfStageLossFraction: number; selfClipLossFraction: number | null; selfOcclusionLossFraction: number | null;
+      maskLossFraction: number | null; foregroundLossFraction: number | null; visibleFraction: number | null;
+      fullContourAlpha: number; inStageContourAlpha: number };
   protrusionPx?: number | null;
   farthestTipPixel?: { x: number; y: number } | null;
 };
 
 export function measureSilhouetteAlpha(width: number, height: number, tipPng: Uint8Array, torsoPng: Uint8Array, frontPng: Uint8Array | undefined,
-  includeProtrusion = false, clippedTipPng?: Uint8Array): SilhouetteMeasurement {
+  includeProtrusion = false, clippedTipPng?: Uint8Array,
+  complete?: { offset: { x: number; y: number }; png?: Uint8Array; contributionKnown: boolean }): SilhouetteMeasurement {
   const tip = readAlpha(tipPng, width, height), torso = readAlpha(torsoPng, width, height);
   const front = frontPng && readAlpha(frontPng, width, height);
   const clippedTip = clippedTipPng && readAlpha(clippedTipPng, width, height);
@@ -113,12 +118,45 @@ export function measureSilhouetteAlpha(width: number, height: number, tipPng: Ui
   const protrusion = bounds ? tipPixels && torsoPixels && outsideTorsoPixels
     ? farthestOutsidePixel(tip, torso, width, bounds)
     : { protrusionPx: tipPixels && torsoPixels ? 0 : null, farthestTipPixel: null } : undefined;
+  let breakdown: SilhouetteMeasurement['visibilityBreakdown'] = {
+    scope: 'in-stage-alpha-only', stageClipping: 'unknown', fullContourVisibleFraction: null,
+    maskLossFraction: tipAlpha ? (tipAlpha - clippedAlpha) / tipAlpha : null,
+    foregroundLossFraction: tipAlpha ? (255 * clippedAlpha - transmittedAlpha) / (255 * tipAlpha) : null,
+    visibleFraction: tipAlpha ? transmittedAlpha / (255 * tipAlpha) : null,
+  };
+  if (complete) {
+    try {
+      const { x: dx, y: dy } = complete.offset;
+      const relocated = complete.png ? readAlpha(complete.png, width, height) : dx === 0 && dy === 0 ? tip : undefined;
+      if (!relocated || !Number.isSafeInteger(dx) || !Number.isSafeInteger(dy)) throw Error('No aligned complete contour.');
+      let fullAlpha = 0;
+      // Proof is on the actual native pixels at the *same* stage coordinates.
+      // A pan may reveal previously clipped pixels, but it must reproduce every
+      // original in-stage pixel exactly. No cross-raster alpha multiplication.
+      for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+        const index = 4 * (y * width + x) + 3;
+        fullAlpha += relocated[index]!;
+        const tx = x + dx, ty = y + dy;
+        if (tip[index] !== (tx >= 0 && ty >= 0 && tx < width && ty < height
+          ? relocated[4 * (ty * width + tx) + 3] : 0)) throw Error('Complete contour grid changed.');
+      }
+      if (fullAlpha > 0 && fullAlpha >= tipAlpha) {
+        const contribution = complete.contributionKnown ? transmittedAlpha / (255 * fullAlpha) : null;
+        breakdown = { scope: 'full-contour-alpha', stageClipping: 'measured', fullContourVisibleFraction: contribution,
+          fullContourAlpha: fullAlpha, inStageContourAlpha: tipAlpha,
+          outOfStageLossFraction: (fullAlpha - tipAlpha) / fullAlpha,
+          // Flat PNGs have no internal compositing crop or self-occlusion.
+          // Part isolation proves its contour only, not these causes.
+          selfClipLossFraction: complete.contributionKnown ? 0 : null,
+          selfOcclusionLossFraction: complete.contributionKnown ? 0 : null,
+          maskLossFraction: complete.contributionKnown ? (tipAlpha - clippedAlpha) / fullAlpha : null,
+          foregroundLossFraction: complete.contributionKnown ? (255 * clippedAlpha - transmittedAlpha) / (255 * fullAlpha) : null,
+          visibleFraction: contribution };
+      }
+    } catch { /* A failed full-grid proof cannot invalidate the in-stage contour. */ }
+  }
   return { tipPixels, torsoPixels, outsideTorsoPixels: tipPixels && torsoPixels ? outsideTorsoPixels : null,
-    visibleAlphaFraction: tipAlpha ? transmittedAlpha / (255 * tipAlpha) : null,
-    visibilityBreakdown: { scope: 'in-stage-alpha-only', stageClipping: 'unknown', fullContourVisibleFraction: null,
-      maskLossFraction: tipAlpha ? (tipAlpha - clippedAlpha) / tipAlpha : null,
-      foregroundLossFraction: tipAlpha ? (255 * clippedAlpha - transmittedAlpha) / (255 * tipAlpha) : null,
-      visibleFraction: tipAlpha ? transmittedAlpha / (255 * tipAlpha) : null }, ...protrusion };
+    visibleAlphaFraction: tipAlpha ? transmittedAlpha / (255 * tipAlpha) : null, visibilityBreakdown: breakdown, ...protrusion };
 }
 
 type SampleEvidence = { shotTimeMs: number; status: string; outsideTorsoPixels?: number | null; visibleAlphaFraction?: number | null };

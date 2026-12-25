@@ -126,3 +126,19 @@ it('isolates explicit adaptive Parts without changing source pivot or pose and r
     characterPartOverrides: { [ids[1]!]: { visible: false } } }] }] });
   expect(planFlatSilhouette(hidden, hidden.shots[0]!, probe, [0])).toBeUndefined();
 });
+
+it('proves complete raster alpha with integer pan, and rejects mismatched grid evidence', () => {
+  const tip = png([[0, 2], [1, 2]]), torso = png([[0, 2]]), front = png([[0, 2], [1, 2, 128]]);
+  const complete = png([[1, 2], [2, 2], [3, 2], [4, 2]]);
+  const evidence = { offset: { x: 3, y: 0 }, png: complete, contributionKnown: true };
+  const result = measureSilhouetteAlpha(width, height, tip, torso, front, false, undefined, evidence);
+  expect(result.visibilityBreakdown).toMatchObject({ scope: 'full-contour-alpha', outOfStageLossFraction: 0.5,
+    fullContourAlpha: 1020, inStageContourAlpha: 510, maskLossFraction: 0,
+    foregroundLossFraction: (255 + 128) / 1020, fullContourVisibleFraction: 127 / 1020 });
+  expect(measureSilhouetteAlpha(width, height, tip, torso, front, false, undefined,
+    { ...evidence, offset: { x: 2, y: 0 } }).visibilityBreakdown?.scope).toBe('in-stage-alpha-only');
+  expect(measureSilhouetteAlpha(width, height, tip, torso, front, false, undefined,
+    { ...evidence, contributionKnown: false }).visibilityBreakdown).toMatchObject({
+      scope: 'full-contour-alpha', outOfStageLossFraction: 0.5, fullContourVisibleFraction: null,
+      selfOcclusionLossFraction: null, foregroundLossFraction: null });
+});

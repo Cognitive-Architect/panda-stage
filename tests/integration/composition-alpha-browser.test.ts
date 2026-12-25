@@ -181,10 +181,25 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     const clipped = measureSilhouetteAlpha(1920, 1080, pixelsOf('unclippedTip'), torso, undefined, true, pixelsOf('clippedTip'));
     expect(clipped).toMatchObject({ tipPixels: 480, outsideTorsoPixels: 240, protrusionPx: 12, visibleAlphaFraction: 0 });
     expect(measureSilhouetteAlpha(1920, 1080, tip, torso, pixelsOf('clippedForeground')).visibleAlphaFraction).toBe(1);
-    const { partSilhouette } = JSON.parse(report!) as { partSilhouette: Record<string, string> };
+    const { offstageSilhouette } = JSON.parse(report!) as { offstageSilhouette: {
+      offset: { x: number; y: number }; tip: string; complete: string; front: string } };
+    const offstageBytes = (key: 'tip' | 'complete' | 'front') => Buffer.from(offstageSilhouette[key].split(',')[1]!, 'base64');
+    const full = measureSilhouetteAlpha(1920, 1080, offstageBytes('tip'), torso, offstageBytes('front'), true,
+      undefined, { offset: offstageSilhouette.offset, png: offstageBytes('complete'), contributionKnown: true });
+    expect(full.visibilityBreakdown).toMatchObject({ scope: 'full-contour-alpha', stageClipping: 'measured',
+      fullContourAlpha: 480 * 255, inStageContourAlpha: 360 * 255, outOfStageLossFraction: 0.25,
+      selfClipLossFraction: 0, selfOcclusionLossFraction: 0, maskLossFraction: 0 });
+    expect(full.visibilityBreakdown?.fullContourVisibleFraction).toBeCloseTo(0.375, 2);
+    const { partSilhouette } = JSON.parse(report!) as { partSilhouette: Record<string, string> & { completeOffset?: { x: number; y: number } } };
     const partBytes = (id: string) => Buffer.from(partSilhouette[id]!.split(',')[1]!, 'base64');
     const nativeParts = measureSilhouetteAlpha(1920, 1080, partBytes('tip'), partBytes('torso'), undefined, true);
     expect(nativeParts.tipPixels).toBe(480);
+    expect(partSilhouette.completeOffset).toEqual({ x: 0, y: 0 });
+    const completePart = measureSilhouetteAlpha(1920, 1080, partBytes('tip'), partBytes('torso'), undefined,
+      true, undefined, { offset: partSilhouette.completeOffset!, contributionKnown: false });
+    expect(completePart.visibilityBreakdown).toMatchObject({ scope: 'full-contour-alpha', fullContourAlpha: 480 * 255,
+      outOfStageLossFraction: 0, fullContourVisibleFraction: null, selfOcclusionLossFraction: null });
+
     expect(nativeParts.torsoPixels).toBe(240);
     expect(nativeParts.outsideTorsoPixels).toBeGreaterThan(240);
     expect(nativeParts.protrusionPx).toBeGreaterThan(12);

@@ -36,6 +36,8 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     const persisted = JSON.stringify(project);
     let snapshot = { project, revision: 2, dirty: false, openInstanceId: 1 };
     let loaded: ExportLoadFormalRequest | undefined;
+    let fullContourCaptureParent: string | undefined;
+    const seenCaptureParents = new Set<string>();
     const observedLayers: string[][] = [];
     const parts = [randomUUID(), randomUUID()];
     let resume!: () => void;
@@ -44,6 +46,10 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
       loadProbe: async () => { throw new Error('Must use formal capture.'); },
       loadFormal: async request => {
         loaded = request;
+        for (const name of await readdir(temp)) if (name.startsWith('panda-observe-') && !seenCaptureParents.has(name)) {
+          seenCaptureParents.add(name);
+          if (request.project.shots[0]!.camera?.mode === 'manual') fullContourCaptureParent = name;
+        }
         return { jobId: request.jobId, acknowledged: true };
       },
       renderFrame: async request => {
@@ -57,7 +63,15 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
         const actor = captured.shots[0]!.layers.find(layer => layer.source.kind === 'character');
         const x = layerIds.includes(torso.id) || actor?.characterPartOverrides?.[parts[1]!]?.visible === false ? 0 :
           (request.shotLocalTimeMs ?? 0) < 1 ? 1 : 2;
-        if (layerIds.length && !layerIds.includes(matte.id) &&
+        const camera = captured.shots[0]!.camera;
+        if (camera?.mode === 'manual') {
+          const key = camera.keys[0]!;
+          const shiftedX = x + captured.width / 2 - key.centerX;
+          const shiftedY = captured.height / 2 - key.centerY;
+          data[4 * (shiftedY * captured.width + shiftedX) + 3] = 255;
+          // Complete lane contains a second pixel beyond the original left edge.
+          data[4 * (shiftedY * captured.width) + 3] = 255;
+        } else if (layerIds.length && !layerIds.includes(matte.id) &&
             (!layerIds.includes(tip.id) || request.shotLocalTimeMs !== 83)) data[4 * x + 3] = 255;
         return { ...request, width: captured.width, height: captured.height,
           pngBytes: Uint8Array.from(encodeRgbaPng({ width: captured.width, height: captured.height, data })) };
@@ -187,13 +201,37 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     await observations.whenSettled(breakdownId);
     expect(await observations.inspectAuthorized({ name: 'job.status', jobId: breakdownId })).toMatchObject({ ok: true,
       data: { mediaFreshness: 'verified-current', frameSamples: [{ status: 'measured', visibilityBreakdown: {
-        scope: 'in-stage-alpha-only', stageClipping: 'unknown', fullContourVisibleFraction: null,
-        foregroundLossFraction: 0, visibleFraction: 1 } }] } });
+        scope: 'full-contour-alpha', stageClipping: 'measured', fullContourVisibleFraction: 1,
+        foregroundLossFraction: 0, outOfStageLossFraction: 0, fullContourAlpha: 255, inStageContourAlpha: 255,
+        selfClipLossFraction: 0, selfOcclusionLossFraction: 0, visibleFraction: 1 } }] } });
+    // A complete contour needs a recentered optional raster. Its eviction
+    // must not erase valid in-stage geometry, alpha or contiguous coverage.
+    const offstage = ProjectSchema.parse({ ...noFront, shots: [{ ...noFront.shots[0]!,
+      timelineEvents: [], layers: noFront.shots[0]!.layers.map(layer => layer.id === tip.id ? { ...layer, x: 0 } : layer),
+    }] });
+    snapshot = { ...snapshot, project: offstage, revision: 9 };
+    const offstageId = randomUUID();
+    observations.request({ ...cmd, jobId: offstageId, expectedRevision: 9, silhouetteProbe: { ...cmd.silhouetteProbe!,
+      includeVisibilityBreakdown: true }, samples: { kind: 'times', timesMs: [0] } }, root);
+    await observations.whenSettled(offstageId);
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: offstageId })).toMatchObject({ ok: true,
+      data: { mediaFreshness: 'verified-current', fullContourOutsideStage: 'see-frame-breakdown', measuredSamples: 1,
+        frameSamples: [{ status: 'measured', visibleAlphaFraction: 1, visibilityBreakdown: {
+          scope: 'full-contour-alpha', fullContourAlpha: 510, inStageContourAlpha: 255,
+          outOfStageLossFraction: 0.5, fullContourVisibleFraction: 0.5 } }] } });
+    expect(fullContourCaptureParent).toBeDefined();
+    await unlink(path.join(temp, fullContourCaptureParent!, 'frames', 'frame_000000.png'));
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: offstageId })).toMatchObject({ ok: true,
+      data: { mediaFreshness: 'verified-current', fullContourOutsideStage: 'unknown', status: 'completed', measuredSamples: 1,
+        coverage: { requestedSamples: 1, unknownTimesMs: [], measuredIntervals: [{ samples: 1 }] },
+        frameSamples: [{ status: 'measured', visibleAlphaFraction: 1, protrusionPx: 1, visibilityBreakdown: {
+          scope: 'in-stage-alpha-only', stageClipping: 'unknown', fullContourVisibleFraction: null,
+          maskLossFraction: 0, foregroundLossFraction: 0, visibleFraction: 1 } }] } });
     await writeFile(asset, encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(0, 0, 0, 128) }));
-    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: breakdownId })).toMatchObject({ ok: true,
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: offstageId })).toMatchObject({ ok: true,
       data: { mediaFreshness: 'unverified-current', measuredSamples: 0, frameSamples: [{ status: 'unknown' }] } });
-    snapshot = { ...snapshot, revision: 9 };
-    expect(observations.inspect({ name: 'job.status', jobId: breakdownId })).toMatchObject({ ok: true,
+    snapshot = { ...snapshot, revision: 10 };
+    expect(observations.inspect({ name: 'job.status', jobId: offstageId })).toMatchObject({ ok: true,
       data: { measuredSamples: 0, frameSamples: [{ status: 'unknown' }] } });
     observations.cancelActiveCapture();
   } finally {

@@ -437,8 +437,8 @@ async function verify() {
   const lanes = planFlatSilhouette(flat, flat.shots[0]!, probe)!;
   const plane = (plan: typeof lanes, role: typeof lanes.lanes[number]['role']) => plan.lanes.find(lane => lane.role === role)!.layers;
   let captureIndex = 0;
-  async function captureFlat(model: typeof flat, layerIds: Set<string>, time: number, partIds?: ReadonlySet<string>, urls = { [mediaIds[0]!]: redPng }) {
-    const project = flatSilhouetteProjection(model, shotId, layerIds, partIds);
+  async function captureFlat(model: typeof flat, layerIds: Set<string>, time: number, partIds?: ReadonlySet<string>, urls = { [mediaIds[0]!]: redPng }, offset?: { x: number; y: number }) {
+    const project = flatSilhouetteProjection(model, shotId, layerIds, partIds, offset);
     const { evaluatedShot } = evaluateFormalExportFrame(project, project.shots[0]!, time, []);
     return new Promise<string>((resolve, reject) => flushSync(() => tree.render(<StageRenderer
       project={project} evaluatedShot={evaluatedShot} camera={prepareShotCamera(project, project.shots[0]!, 'static')(time)} caption={null} assetUrls={urls}
@@ -459,6 +459,16 @@ async function verify() {
     clippedTip: await captureFlat(maskedTip, plane(tipLanes, 'clipped-tip'), 0),
     unclippedTip: await captureFlat(maskedTip, plane(tipLanes, 'tip'), 0),
     clippedForeground: await captureFlat(maskedFront, plane(frontLanes, 'front'), 0) };
+  const offstage = ProjectSchema.parse({ ...flat, shots: [{ ...flat.shots[0]!, timelineEvents: [],
+    layers: flat.shots[0]!.layers.map(layer => layer.id === tip!.id || layer.id === front!.id ? { ...layer, x: 6,
+      ...(layer.id === front!.id && { opacity: 0.5 }) } : layer) }] });
+  const offstagePlan = planFlatSilhouette(offstage, offstage.shots[0]!, { ...probe, includeVisibilityBreakdown: true }, [0])!;
+  const completeLane = offstagePlan.lanes.find(lane => lane.role === 'full-tip')!;
+  if (!completeLane?.offset) throw new Error('Bounded native full contour pan unavailable.');
+  const offstageSilhouette = { offset: completeLane.offset,
+    tip: await captureFlat(offstage, plane(offstagePlan, 'tip'), 0),
+    complete: await captureFlat(offstage, completeLane.layers, 0, undefined, undefined, completeLane.offset),
+    front: await captureFlat(offstage, plane(offstagePlan, 'front'), 0) };
   // Two explicit Parts in one native Character, equal RGB and a recessed
   // torso alpha contour. No geometry rectangle may stand in for these pixels.
   const actor = fixture.shots[0]!.layers.find(layer => layer.source.kind === 'character')!;
@@ -476,10 +486,10 @@ async function verify() {
   pixelContext.fillRect(0, 0, 24, 4); pixelContext.fillRect(0, 16, 24, 4); pixelContext.fillRect(0, 4, 4, 12);
   const concavePng = pixel.toDataURL('image/png');
   const partProbe = { tipLayerId: actor.id, torsoLayerId: actor.id, tipPartId: partIds[1]!, torsoPartIds: [partIds[0]!], includeProtrusion: true as const };
-  const partPlan = planFlatSilhouette(partProject, partProject.shots[0]!, partProbe, [0])!;
+  const partPlan = planFlatSilhouette(partProject, partProject.shots[0]!, { ...partProbe, includeVisibilityBreakdown: true }, [0])!;
   if (!partPlan?.verifiedPartTimes?.has(0)) throw Error('Native part isolation is not proven');
   const partUrls = { [mediaIds[0]!]: concavePng, [mediaIds[1]!]: redPng };
-  const partSilhouette = { tip: await captureFlat(partProject, partPlan.lanes[0]!.layers, 0, partPlan.lanes[0]!.parts, partUrls),
+  const partSilhouette = { completeOffset: partPlan.fullContourOffset, tip: await captureFlat(partProject, partPlan.lanes[0]!.layers, 0, partPlan.lanes[0]!.parts, partUrls),
     torso: await captureFlat(partProject, partPlan.lanes[1]!.layers, 0, partPlan.lanes[1]!.parts, partUrls) };
   // A real two-bone bitmap wrist, with authored source alpha retained through
   // the formal native mesh painter and the same raw/isolated evaluation path.
@@ -736,7 +746,7 @@ async function verify() {
           resolve({ count, same, blocked, width: box.width, height: box.height });
         } catch (error) { reject(error); }
       }} />)));
-  output.textContent = JSON.stringify({ ...alpha, pathGlow, adjustmentRevision, silhouette, partSilhouette, bentSilhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, watermarkPixels, actorReport, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  output.textContent = JSON.stringify({ ...alpha, pathGlow, adjustmentRevision, silhouette, offstageSilhouette, partSilhouette, bentSilhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, watermarkPixels, actorReport, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

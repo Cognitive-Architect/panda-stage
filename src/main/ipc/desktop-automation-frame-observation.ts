@@ -1216,12 +1216,27 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       current.revision === batch.revision && current.dirty === batch.snapshotDirty;
     const stale = !currentVersion || mediaFreshness === 'unverified-current';
     const frameSamples = times.map(shotTimeMs => {
-      const read = !stale ? samples?.get(shotTimeMs) : undefined;
-      const valid = read && batch.assessment.every(({ job }) => {
+      let read = !stale ? samples?.get(shotTimeMs) : undefined;
+      const retained = (job: Job | undefined) => {
         const frame = job?.frames?.find(row => row.shotTimeMs === shotTimeMs);
-        return job && frame && verifiedFrameReader(job)(frame.path);
-      });
+        return !!(job && frame && verifiedFrameReader(job)(frame.path));
+      };
+      const valid = read && batch.assessment.every(({ job }, index) =>
+        silhouette.plan.lanes[index]?.role === 'full-tip' || retained(job));
       if (!valid || !read) return { shotTimeMs, status: 'unknown' as const };
+      const full = read.visibilityBreakdown;
+      const optional = silhouette.plan.lanes.findIndex(lane => lane.role === 'full-tip');
+      if (full?.scope === 'full-contour-alpha' && optional >= 0 && !retained(batch.assessment[optional]?.job)) {
+        // The native in-stage lanes are still retained. Withdraw only the
+        // optional complete-grid proof, restoring the original denominator.
+        const inStage = (fraction: number | null) => fraction === null || !full.inStageContourAlpha
+          ? null : Math.min(1, Math.max(0, fraction * full.fullContourAlpha / full.inStageContourAlpha));
+        read = { ...read, visibilityBreakdown: silhouette.plan.verifiedPartTimes ? undefined : {
+          scope: 'in-stage-alpha-only', stageClipping: 'unknown', fullContourVisibleFraction: null,
+          maskLossFraction: inStage(full.maskLossFraction), foregroundLossFraction: inStage(full.foregroundLossFraction),
+          visibleFraction: read.visibleAlphaFraction,
+        } };
+      }
       if (read.outsideTorsoPixels === null) return { shotTimeMs, status: 'unknown' as const, ...read };
       return { shotTimeMs, status: 'measured' as const, ...read };
     });
@@ -1237,7 +1252,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return { jobId: batch.id, kind: 'silhouette-observation', status, revision: batch.revision,
       ...(waitingForTurn(batch) && { queued: true, waitingForRenderer: true }), temporary: true, retentionMs, ...probe,
       basis: 'native-transparent-source-over', measuredSamples, frameSamples, mediaFreshness,
-      contourGrid: 'in-stage-only', fullContourOutsideStage: 'unknown',
+      contourGrid: 'in-stage-only', fullContourOutsideStage:
+        frameSamples.some(sample => 'visibilityBreakdown' in sample && sample.visibilityBreakdown?.scope === 'full-contour-alpha')
+          ? 'see-frame-breakdown' : 'unknown',
       ...(stale && { invalidation: currentVersion ? 'current-media-not-verified' : 'project-version-changed' }),
       coverage: summarizeSilhouetteCoverage(frameSamples, silhouette.fps),
       ...(silhouette.plan.hasTipMask && { tipVisibilityBasis: 'formal-coverage-mask' }),
@@ -1931,7 +1948,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       const plan = planFlatSilhouette(snapshot.project, shot, cmd.silhouetteProbe, times);
       if (plan) {
-        const labels = { tip: '指尖', torso: '躯干', front: '前景', 'clipped-tip': '遮罩后的指尖' };
+        const labels = { tip: '指尖', torso: '躯干', front: '前景', 'clipped-tip': '遮罩后的指尖', 'full-tip': '完整指尖轮廓' };
         const lanes = plan.lanes.map(({ role }) => ({ id: randomUUID(), version: 1, label: labels[role], changes: [] }));
         return requestRehearsal({ kind: 'observe', setId: cmd.jobId, shotId: cmd.shotId, jobId: cmd.jobId,
           expectedRevision: cmd.expectedRevision, candidateIds: lanes.map(lane => lane.id), samples: { kind: 'times', timesMs: times },
@@ -2345,7 +2362,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (silhouette) {
         const lane = silhouette.plan.lanes[action.candidateIds.indexOf(variant.id)];
         if (!lane) throw new Error('The planned silhouette lane is unavailable.');
-        preview = flatSilhouetteProjection(frozenBaseline.project, action.shotId, lane.layers, lane.parts);
+        preview = flatSilhouetteProjection(frozenBaseline.project, action.shotId, lane.layers, lane.parts, lane.offset);
       } else if (variant.comicListenerOccurrence) {
         const occurrence = variant.comicListenerOccurrence;
         if (editorialSequenceId !== occurrence.scope.sequenceId || editorialOccurrenceId !== occurrence.scope.occurrenceId)
@@ -3312,9 +3329,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               if (tip && torso && (!silhouette.plan.hasFront || front) && (!silhouette.plan.hasTipMask || clippedTip) &&
                   !batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
                 const measured = measureSilhouetteAlpha(renderSettings.width, renderSettings.height,
-                  tip, torso, front, silhouette.probe.includeProtrusion, clippedTip);
+                  tip, torso, front, silhouette.probe.includeProtrusion, clippedTip,
+                  silhouette.plan.fullContourOffset && {
+                    offset: silhouette.plan.fullContourOffset, png: byRole.get('full-tip'), contributionKnown: !silhouette.plan.verifiedPartTimes,
+                  });
                 const visibilityKnown = !silhouette.plan.verifiedPartTimes;
-                samples.set(time, visibilityKnown ? measured : { ...measured, visibleAlphaFraction: null, visibilityBreakdown: undefined });
+                samples.set(time, visibilityKnown ? measured : { ...measured, visibleAlphaFraction: null,
+                  visibilityBreakdown: measured.visibilityBreakdown?.scope === 'full-contour-alpha' ? measured.visibilityBreakdown : undefined });
               }
             } catch { /* No pixel receipt for a missing or invalid frame. */ }
           }
