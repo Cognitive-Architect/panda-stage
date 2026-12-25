@@ -1643,7 +1643,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       if (job.cancelling) return;
       // Each admitted still independently freezes its actual media. Only a request
-      // admitted during the other capture may borrow a verified matching result.
+      // admitted while its matching owner is pending may borrow a verified result.
       if (job.stillScope && job.stillEpoch && job.stillEpoch === readVisualEpoch?.() &&
           !frozen.candidate.stageSize && frozen.media.every(isFrozenStill)) {
         const candidate = frozen.candidate;
@@ -1965,11 +1965,18 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (epoch) {
         job.stillEpoch = epoch;
         job.stillScope = JSON.stringify([projectRoot, cmd.session.sessionId, snapshot.revision, snapshot.dirty, comparisonKey]);
-        if (active?.stillScope === job.stillScope && active.stillEpoch === epoch &&
-            active.status === 'running' && !active.cancelling) {
-          job.stillSource = active;
-          active.stillConsumers = (active.stillConsumers ?? 0) + 1;
-          comparisonUses.set(active, (comparisonUses.get(active) ?? 0) + 1);
+        // An urgent still can arrive while another native lane owns the turn.
+        // Keep the earliest compatible queued owner, not a chain of borrowers;
+        // all consumers still independently freeze and verify actual bytes.
+        const compatibleOwner = (owner: Job | undefined): owner is Job => Boolean(owner &&
+          !owner.stillSource && owner.stillScope === job.stillScope && owner.stillEpoch === epoch &&
+          owner.status === 'running' && !owner.cancelling);
+        const source = compatibleOwner(active) ? active : [...waiting.keys()].find(
+          (owner): owner is Job => !('assessment' in owner) && compatibleOwner(owner));
+        if (source) {
+          job.stillSource = source;
+          source.stillConsumers = (source.stillConsumers ?? 0) + 1;
+          comparisonUses.set(source, (comparisonUses.get(source) ?? 0) + 1);
         }
       }
     }
@@ -2006,7 +2013,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (job.stillSource) {
           const source = job.stillSource;
           source.stillConsumers = (source.stillConsumers ?? 1) - 1;
-          if (source.consumerCancelled && source.stillConsumers === 0 && source.status === 'running') {
+          if (source.consumerCancelled && source.stillConsumers === 0 && source.status === 'running' && !cancelWaiting(source)) {
             source.cancelling = true;
             source.waitingForRenderer?.abort();
             if (source.nativeJobId) exporter.cancelJob(source.nativeJobId);
