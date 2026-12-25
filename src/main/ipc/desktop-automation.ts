@@ -4696,7 +4696,7 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'rehearsal' && command.action.kind === 'start-sequence' &&
           command.action.steps && command.action.variant.operations.some(operation => operation.name === 'layer.place')) {
         const action = command.action;
-        const rejectAdmission = (result: DesktopAutomationResult) => reply({ ...result,
+        const rejectAdmission = (result: DesktopAutomationResult) => reply(result.ok ? result : { ...result,
           sequenceAdmission: { planId: action.planId, status: 'not-admitted' } });
         readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
           if (!scope.ok) { rejectAdmission(scope); return; }
