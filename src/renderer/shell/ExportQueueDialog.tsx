@@ -81,9 +81,25 @@ function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> 
 }
 
 export type DeliveryDraftLocator = { projectId: string; shotId: string; draftId: string };
-type DraftNavigation = { currentProjectId?: string; openDraft?: (locator: DeliveryDraftLocator) => void; openImpact?: (entry: ImpactReworkEntry) => void };
+type DraftNavigation = { currentProjectId?: string; openDraft?: (locator: DeliveryDraftLocator) => void; openImpact?: (entry: ImpactReworkEntry) => boolean };
+
+/** The selected frozen occurrence, not the first picture in a transition,
+ * owns the locator and its archived sound choices. */
+function deliveryImpact(trace: Extract<DeliveryProvenanceResult, { status: 'frozen' }>, occurrenceId: string): ImpactReworkEntry | undefined {
+  const shot = trace.picture.find(row => row.occurrenceId === occurrenceId);
+  if (!shot?.contentSha256) return;
+  return { locator: { projectId: trace.projectId, sequenceId: trace.sequenceId, occurrenceId: shot.occurrenceId, shotId: shot.shotId, takeId: shot.takeId, contentSha256: shot.contentSha256,
+    sequenceTimeMs: trace.sequenceTimeMs, sourceTimeMs: shot.sourceTimeMs, startMs: shot.startMs, endMs: shot.endMs,
+    sourceInMs: shot.sourceInMs, sourceOutMs: shot.sourceOutMs, rate: shot.rate, reverse: shot.reverse },
+    jobId: trace.jobId, outputTimeMs: trace.outputTimeMs,
+    sounds: trace.sound.flatMap(sound => sound.role === 'sfx' && sound.origin.kind === 'occurrence' &&
+      sound.origin.occurrenceId === shot.occurrenceId && !sound.origin.instancePath?.length
+      ? [{ clipId: sound.origin.clipId, assetId: sound.assetId, assetSha256: sound.assetSha256, name: sound.name }] : []),
+  };
+}
 
 function FrozenSourceDetails({ trace, currentProjectId, openDraft, openImpact }: { trace: DeliveryProvenanceResult } & DraftNavigation) {
+  const [reworkError, setReworkError] = useState('');
   if (trace.status === 'unknown') {
     return <p role="status">{trace.reason === 'OUTPUT_CHANGED' ? '成片已移动或替换，无法确认旧来源。'
       : trace.reason === 'TIME_OUTSIDE' ? '此时刻不在交付区间内。' : '这条交付没有可核实的留档来源。'}</p>;
@@ -99,15 +115,11 @@ function FrozenSourceDetails({ trace, currentProjectId, openDraft, openImpact }:
         {shot.rehearsalDraftId && <Button variant="secondary" disabled={!openDraft || currentProjectId !== trace.projectId}
           title={currentProjectId === trace.projectId ? undefined : '先打开本交付的原工程'}
           onClick={() => openDraft?.({ projectId: trace.projectId, shotId: shot.shotId, draftId: shot.rehearsalDraftId! })}>打开关联排练</Button>}
-        {shot.contentSha256 && openImpact && currentProjectId === trace.projectId && <Button variant="secondary" onClick={() => openImpact({
-          locator: { projectId: trace.projectId, sequenceId: trace.sequenceId, occurrenceId: shot.occurrenceId, shotId: shot.shotId, takeId: shot.takeId, contentSha256: shot.contentSha256,
-            sequenceTimeMs: trace.sequenceTimeMs, sourceTimeMs: shot.sourceTimeMs, startMs: shot.startMs, endMs: shot.endMs,
-            sourceInMs: shot.sourceInMs, sourceOutMs: shot.sourceOutMs, rate: shot.rate, reverse: shot.reverse },
-          jobId: trace.jobId, outputTimeMs: trace.outputTimeMs,
-          sounds: trace.sound.flatMap(sound => sound.role === 'sfx' && sound.origin.kind === 'occurrence' &&
-            sound.origin.occurrenceId === shot.occurrenceId && !sound.origin.instancePath?.length
-            ? [{ clipId: sound.origin.clipId, assetId: sound.assetId, assetSha256: sound.assetSha256, name: sound.name }] : []),
-        })}>返工这次出镜</Button>}</span>
+        {shot.contentSha256 && openImpact && currentProjectId === trace.projectId && <Button variant="secondary" onClick={() => {
+          const entry = deliveryImpact(trace, shot.occurrenceId);
+          if (!entry || !openImpact(entry)) setReworkError('该出镜的返工定位已变化，请核对本版成片。');
+          else setReworkError('');
+        }}>返工这次出镜</Button>}</span>
     </div>)}
     {trace.sound.length > 0 && <span>{trace.audioEvidence === 'unverified' ? '混音安排（未验证输出音轨）' : '输出音轨存在；下列为此刻的混音安排，不代表已回听。'}</span>}
     {trace.sound.map(sound => <div key={sound.id}>
@@ -125,6 +137,7 @@ function FrozenSourceDetails({ trace, currentProjectId, openDraft, openImpact }:
     {!trace.sound.length && <span>{trace.audioEvidence === 'stream-absent' ? '交付成片没有音轨。' : '此时刻没有安排混音片段。'}</span>}
     {trace.omittedSounds > 0 && <span>另有 {trace.omittedSounds} 段同期声音未显示。</span>}
     {!trace.picture.some(shot => shot.rehearsalDraftId) && <span>此时刻没有可核实的排练留档。</span>}
+    {reworkError && <p role="status">{reworkError}</p>}
   </section>;
 }
 
@@ -172,7 +185,11 @@ function ReviewTools({ item, previous, choose, run, pending, currentProjectId, o
     <ShowFrozenSource key={String(timeMs)} jobId={item.jobId} timeMs={timeMs} currentProjectId={currentProjectId} openDraft={openDraft} openImpact={openImpact}
       disabled={pending || !position || !Number.isSafeInteger(timeMs) || timeMs < 0 || timeMs >= item.media.durationMs} />
     <DeliveryRangeReview key={[item.jobId, item.capturedAt, item.revision].join(':')} item={item} previous={previous} disabled={pending}
-      jump={ms => setPosition(String(ms / 1000))} />
+      jump={ms => setPosition(String(ms / 1000))}
+      rework={openImpact && currentProjectId === item.projectId ? (trace, occurrenceId) => {
+        const entry = deliveryImpact(trace, occurrenceId);
+        return !!entry && openImpact(entry);
+      } : undefined} />
     <Button variant="secondary" disabled={pending} onClick={() => choose(item.jobId === previous?.jobId ? undefined : item)}>
       {item.jobId === previous?.jobId ? '取消选定' : '设为旧版'}</Button>
     {previous && previous.jobId !== item.jobId && <Button disabled={pending}

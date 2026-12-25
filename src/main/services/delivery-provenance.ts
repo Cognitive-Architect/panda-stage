@@ -272,14 +272,75 @@ export function equivalentDeliveryScope(a: DeliveryProvenanceArchive, b: Deliver
   return JSON.stringify(scope(a)) === JSON.stringify(scope(b));
 }
 
-/** Ordinary frozen occurrence grid only. Content and take identity may differ,
- * but a declaration must still refer to the same output and source clock. */
+/** Same frozen output clock, not yet a proof of source binding, picture or
+ * sound. Individual occurrences or transitions may have changed locally. */
 export function equivalentDecodedDeliveryScope(a: DeliveryProvenanceArchive, b: DeliveryProvenanceArchive): boolean {
-  if ([...a.picture, ...b.picture].some(row => row.transitionMs > 0 || row.transition)) return false;
-  const grid = (archive: DeliveryProvenanceArchive) => [archive.projectId, archive.projectRoot,
-    archive.sequenceId, archive.startMs, archive.endMs, archive.fps, archive.picture.map(row =>
-      [row.occurrenceId, row.shotId, row.index, row.startMs, row.endMs, row.sourceInMs, row.sourceOutMs, row.rate, row.reverse])];
-  return JSON.stringify(grid(a)) === JSON.stringify(grid(b));
+  const scope = (archive: DeliveryProvenanceArchive) => [archive.projectId, archive.projectRoot,
+    archive.sequenceId, archive.startMs, archive.endMs, archive.fps];
+  return JSON.stringify(scope(a)) === JSON.stringify(scope(b));
+}
+
+/** Bind each decoded sample to the actual frozen source clock on both sides
+ * of a transition. Comparing pixels alone cannot prove a cut: on uniform
+ * footage two different transitions may decode exactly alike. A changed
+ * transition style does not by itself invalidate matching PCM evidence. */
+export function equivalentDeliveryFrameClocks(a: DeliveryProvenanceArchive, b: DeliveryProvenanceArchive, frames: number) {
+  const binding = Array<boolean>(frames).fill(false), picture = Array<boolean>(frames).fill(false);
+  if (!equivalentDecodedDeliveryScope(a, b) || frames !== exportFrameIndexAtOrAfter(a.endMs - a.startMs, a.fps))
+    return { binding, picture };
+  // An edit can move an exact half-open cut within a single sample interval
+  // while leaving both sampled source times unchanged. Preserve all distant
+  // frames, but explicitly invalidate the frame intervals touching the changed
+  // edges before the ordinary immediate-neighbor guard is applied.
+  const changedEdges = new Uint8Array(frames);
+  const markEdge = (old: number, next: number) => {
+    const from = Math.max(0, Math.floor((Math.min(old, next) - a.startMs) * a.fps / 1000));
+    const to = Math.min(frames, Math.floor((Math.max(old, next) - a.startMs) * a.fps / 1000) + 1);
+    if (from < to) changedEdges.fill(1, from, to);
+  };
+  const markInterval = (start: number, end: number) => {
+    const from = Math.max(0, Math.floor((start - a.startMs) * a.fps / 1000));
+    const to = Math.min(frames, Math.ceil((end - a.startMs) * a.fps / 1000));
+    if (end > start && from < to) changedEdges.fill(1, from, to);
+  };
+  const oldIds = new Set(a.picture.map(span => span.occurrenceId));
+  const nextSpans = new Map(b.picture.map(span => [span.occurrenceId, span]));
+  // An inserted/deleted one-millisecond occurrence or blend may contain no
+  // sampled frame at all. Its exact output interval is still a changed cut.
+  for (const span of b.picture) if (!oldIds.has(span.occurrenceId)) markInterval(span.startMs, span.endMs);
+  for (const span of a.picture) {
+    const next = nextSpans.get(span.occurrenceId);
+    if (!next) { markInterval(span.startMs, span.endMs); continue; }
+    if (span.shotId !== next.shotId || span.rate !== next.rate || span.reverse !== next.reverse) {
+      markInterval(Math.min(span.startMs, next.startMs), Math.max(span.endMs, next.endMs));
+      continue;
+    }
+    if (span.startMs !== next.startMs || (span.reverse ? span.sourceOutMs : span.sourceInMs) !==
+      (next.reverse ? next.sourceOutMs : next.sourceInMs)) markEdge(span.startMs, next.startMs);
+    if (span.endMs !== next.endMs || (span.reverse ? span.sourceInMs : span.sourceOutMs) !==
+      (next.reverse ? next.sourceInMs : next.sourceOutMs)) markEdge(span.endMs, next.endMs);
+    if (span.startMs + span.transitionMs !== next.startMs + next.transitionMs)
+      markEdge(span.startMs + span.transitionMs, next.startMs + next.transitionMs);
+    if (JSON.stringify(span.transition) !== JSON.stringify(next.transition)) {
+      markInterval(span.startMs, span.startMs + span.transitionMs);
+      markInterval(next.startMs, next.startMs + next.transitionMs);
+    }
+  }
+  const before = { ...a, sound: [] }, after = { ...b, sound: [] };
+  const sourceKey = (trace: Extract<DeliveryProvenanceResult, { status: 'frozen' }>) => JSON.stringify(trace.picture.map(row =>
+    [row.occurrenceId, row.shotId, row.index, row.sourceTimeMs, row.role, row.rate, row.reverse]));
+  const transitionKey = (trace: Extract<DeliveryProvenanceResult, { status: 'frozen' }>) => {
+    const transition = trace.transition;
+    return transition ? JSON.stringify([transition.kind, transition.direction, transition.durationMs, transition.preserveTiming, transition.progress]) : undefined;
+  };
+  for (let frame = 0; frame < frames; frame++) {
+    const time = exportFrameTimeMs(frame, a.fps);
+    const old = locateDeliveryProvenance(before, time), next = locateDeliveryProvenance(after, time);
+    if (old.status !== 'frozen' || next.status !== 'frozen' || old.frameIndex !== frame || next.frameIndex !== frame) continue;
+    binding[frame] = sourceKey(old) === sourceKey(next);
+    picture[frame] = binding[frame]! && changedEdges[frame] === 0 && transitionKey(old) === transitionKey(next);
+  }
+  return { binding, picture };
 }
 
 /** Known authored coverage for local PCM comparisons. A gap between frozen
@@ -342,11 +403,14 @@ export function equivalentDeliveryAudioFrames(before: PcmProof | null, after: Pc
 
 /** Retain only complete subintervals with equal decoded pixels and proof of
  * their immediate neighbor frames. The entire audio clock and samples must
- * already have been proven equal. The frozen occurrence grid is unchanged. */
+ * already have been proven equal. Optional pictureClock binds decoded frames
+ * to their equal source/transition clock, including the immediate neighbors. */
 export function equivalentDeliveryRanges(declarations: readonly Range[], before: readonly string[], after: readonly string[],
-  stored: readonly Range[] = [], capacity = DELIVERY_REVIEW_RANGE_CAPACITY, soundFrames?: readonly boolean[], requiresSoundForCuts = false): Range[] | undefined {
-  if (before.length !== after.length || stored.length > capacity) return undefined;
-  const equal = (frame: number) => frame < 0 || frame >= before.length || before[frame] === after[frame];
+  stored: readonly Range[] = [], capacity = DELIVERY_REVIEW_RANGE_CAPACITY, soundFrames?: readonly boolean[], requiresSoundForCuts = false,
+  pictureClock?: readonly boolean[]): Range[] | undefined {
+  if (before.length !== after.length || stored.length > capacity || (pictureClock && pictureClock.length !== before.length)) return undefined;
+  const equal = (frame: number) => frame < 0 || frame >= before.length ||
+    ((!pictureClock || pictureClock[frame] === true) && before[frame] === after[frame]);
   const proven: (Frames & { picture: boolean; sound: boolean })[] = [];
   for (let frame = 0; frame < before.length; frame++) {
     const picture = equal(frame - 1) && equal(frame) && equal(frame + 1);

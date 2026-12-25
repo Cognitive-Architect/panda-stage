@@ -563,6 +563,80 @@ it.each([2, 5])('inherits only decoded equal half-open review intervals after a 
           expect(gaps.some(range => range.startFrame <= quiet && quiet < range.endFrame)).toBe(false);
         }
       }
+      // The same five-second output with a real frozen overlap. Uniform decoded
+      // pictures make a changed transition invisible to pixel hashes alone:
+      // only the actual clock/transition dependency can protect that cut.
+      const withTransition = ProjectSchema.parse({ ...saved.project,
+        shots: saved.project.shots.map(shot => ({ ...shot, durationMs: 2750 })),
+        editorialSequences: saved.project.editorialSequences!.map(sequence => ({ ...sequence,
+          occurrences: sequence.occurrences.map((row, index) => ({ ...row, sourceOutMs: 2750,
+            ...(index === 1 ? { transitionIn: { kind: 'dissolve', durationMs: 500 } } : {}) })),
+        })) });
+      const oldBlend = randomUUID(), newBlendSound = randomUUID(), changedBlend = randomUUID();
+      for (const [jobId, name, revision] of [[oldBlend, 'transition-old.mp4', 6],
+        [newBlendSound, 'transition-changed-audio.mp4', 7], [changedBlend, 'transition-changed.mp4', 8]] as const) {
+        const version = await service.save(root, ProjectSchema.parse({ ...withTransition,
+          editorialSequences: withTransition.editorialSequences!.map(sequence => ({ ...sequence,
+            ...(jobId === newBlendSound ? { audioMix: { clips: sequence.audioMix!.clips!.map(clip => ({ ...clip, gain: 0.5 })) } } : {}),
+            occurrences: sequence.occurrences.map((row, i) => jobId === changedBlend && i === 1
+              ? { ...row, transitionIn: { kind: 'wipe', durationMs: 500, direction: 'right' } } : row),
+          })) }), revision);
+        await queue.submit(root, { project: version.project, revision, dirty: false, openInstanceId: 1 }, {
+          jobId, outputPath: path.join(folder, name), target: { format: 'mp4', scope: { kind: 'sequence', sequenceId } },
+        });
+        await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId })).toMatchObject({ state: 'completed', released: true }),
+          { timeout: 10_000, interval: 25 });
+      }
+      const blendDeclarations = declarations.map((row, i) => ({ ...row, startFrame: i === 0 ? 0 : 54, endFrame: i === 0 ? 66 : 120 }));
+      await queue.provenance({ kind: 'provenance', jobId: oldBlend, timeMs: 0,
+        reviewRangePatch: { kind: 'append', declarations: blendDeclarations }, expectedReviewRangeVersion: 0 });
+      const blendResult = await queue.provenance({ kind: 'provenance', jobId: newBlendSound, timeMs: 0,
+        inheritReviewFromJobId: oldBlend, expectedReviewRangeVersion: 0 });
+      expect(blendResult).toMatchObject({ reviewInheritance: { status: 'partial-inherited' }, reviewRangeCoverage: {
+        wholeFilm: 'not-certified', occurrences: [{ occurrenceId: first, unchecked: { picture: [], subtitles: [] } },
+          { occurrenceId: repeat, unchecked: { picture: [], subtitles: [] } }],
+      } });
+      const cutResult = await queue.provenance({ kind: 'provenance', jobId: changedBlend, timeMs: 0,
+        inheritReviewFromJobId: oldBlend, expectedReviewRangeVersion: 0 });
+      expect(cutResult).toMatchObject({ reviewInheritance: { status: 'partial-inherited' }, reviewRangeCoverage: {
+        wholeFilm: 'not-certified', occurrences: [
+          { occurrenceId: first, unchecked: { picture: [{ startFrame: 53, endFrame: 66 }], subtitles: [{ startFrame: 53, endFrame: 66 }],
+            cuts: [{ startFrame: 53, endFrame: 66 }], sound: [] } },
+          { occurrenceId: repeat, unchecked: { picture: [{ startFrame: 54, endFrame: 67 }], subtitles: [{ startFrame: 54, endFrame: 67 }],
+            cuts: [{ startFrame: 54, endFrame: 67 }], sound: [] } },
+        ],
+      } });
+      // A 1 ms cut move that is invisible even to exact sampled source times:
+      // F24 is still the first appearance; from F25 onward the extra 1 ms trim
+      // offsets the shifted cut. The actual half-open edge must still be reviewed.
+      const oldCut = randomUUID(), newCut = randomUUID();
+      for (const [jobId, name, revision] of [[oldCut, 'subframe-old.mp4', 9], [newCut, 'subframe-edited.mp4', 10]] as const) {
+        const changed = jobId === newCut;
+        const version = await service.save(root, ProjectSchema.parse({ ...saved.project,
+          shots: saved.project.shots.map(shot => ({ ...shot, durationMs: 4000 })),
+          editorialSequences: saved.project.editorialSequences!.map(sequence => ({ ...sequence,
+            occurrences: sequence.occurrences.map((row, index) => index === 0
+              ? { ...row, sourceOutMs: changed ? 1002 : 1001 }
+              : { ...row, sourceInMs: changed ? 1 : 0, sourceOutMs: 3999 }),
+          })) }), revision);
+        await queue.submit(root, { project: version.project, revision, dirty: false, openInstanceId: 1 }, {
+          jobId, outputPath: path.join(folder, name), target: { format: 'mp4', scope: { kind: 'sequence', sequenceId } },
+        });
+        await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId })).toMatchObject({ state: 'completed', released: true }),
+          { timeout: 10_000, interval: 25 });
+      }
+      await queue.provenance({ kind: 'provenance', jobId: oldCut, timeMs: 0,
+        reviewRangePatch: { kind: 'append', declarations: declarations.map((row, i) => ({ ...row,
+          startFrame: i === 0 ? 0 : 25, endFrame: i === 0 ? 25 : 120 })) }, expectedReviewRangeVersion: 0 });
+      expect(await queue.provenance({ kind: 'provenance', jobId: newCut, timeMs: 0,
+        inheritReviewFromJobId: oldCut, expectedReviewRangeVersion: 0 })).toMatchObject({ reviewInheritance: { status: 'partial-inherited' }, reviewRangeCoverage: {
+        wholeFilm: 'not-certified', occurrences: [
+          { occurrenceId: first, unchecked: { picture: [{ startFrame: 23, endFrame: 25 }], subtitles: [{ startFrame: 23, endFrame: 25 }],
+            cuts: [{ startFrame: 23, endFrame: 25 }], sound: [] } },
+          { occurrenceId: repeat, unchecked: { picture: [{ startFrame: 25, endFrame: 26 }], subtitles: [{ startFrame: 25, endFrame: 26 }],
+            cuts: [{ startFrame: 25, endFrame: 26 }], sound: [] } },
+        ],
+      } });
     }
     for (const jobId of [...(seconds === 2 ? [audioId] : []), shortId, unknownId]) {
       expect(await queue.provenance({ kind: 'provenance', jobId, timeMs: 0, inheritReviewFromJobId: oldId,

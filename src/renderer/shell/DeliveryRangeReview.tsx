@@ -15,7 +15,8 @@ const sound = {
 } as const;
 
 /** Stored delivery declarations stay attached to one archived delivery, not the live project. */
-export function DeliveryRangeReview({ item, previous, disabled, jump }: { item: QueueReceipt; previous?: QueueReceipt; disabled: boolean; jump: (ms: number) => void }) {
+export function DeliveryRangeReview({ item, previous, disabled, jump, rework }: { item: QueueReceipt; previous?: QueueReceipt;
+  disabled: boolean; jump: (ms: number) => void; rework?: (trace: Frozen, occurrenceId: string) => boolean }) {
   const [coverage, setCoverage] = useState<Coverage>();
   const [selection, setSelection] = useState<Declaration>();
   const [pending, setPending] = useState(false);
@@ -46,6 +47,24 @@ export function DeliveryRangeReview({ item, previous, disabled, jump }: { item: 
     setSelection({ occurrenceId, ...range, note: '', disposition: 'unresolved',
       pictureViewed: false, soundListened: false, subtitlesChecked: false, cutsChecked: false });
     if (coverage) jump(exportFrameTimeMs(range.startFrame, coverage.fps));
+  }
+  async function openRework(declaration: Declaration) {
+    if (pending || disabled || !coverage || !rework || !Number.isSafeInteger(declaration.startFrame) ||
+        declaration.startFrame < 0 || declaration.startFrame >= coverage.expectedFrames) return;
+    const token = ++request.current;
+    setPending(true); setError('');
+    try {
+      const timeMs = exportFrameTimeMs(declaration.startFrame, coverage.fps);
+      const reply = await window.pandaStage.exportPreparation.queue({ kind: 'provenance', jobId: item.jobId, timeMs });
+      if (token !== request.current) return;
+      const trace = reply.ok && 'status' in reply.data && reply.data.status === 'frozen' ? reply.data : undefined;
+      if (!trace || trace.jobId !== item.jobId || trace.projectId !== item.projectId || trace.revision !== item.revision ||
+          trace.capturedAt !== item.capturedAt || trace.frameIndex !== declaration.startFrame || trace.outputTimeMs !== timeMs ||
+          !trace.picture.some(row => row.occurrenceId === declaration.occurrenceId && row.contentSha256) ||
+          !rework(trace, declaration.occurrenceId)) setError('该出镜的返工定位已变化，请核对本版成片。');
+    } catch {
+      if (token === request.current) setError('无法核对返工位置。');
+    } finally { if (token === request.current) setPending(false); }
   }
   return <details>
     <summary>成片范围核验</summary>
@@ -84,6 +103,8 @@ export function DeliveryRangeReview({ item, previous, disabled, jump }: { item: 
           || selection.startFrame < 0 || selection.endFrame <= selection.startFrame}
           onClick={() => void read({ kind: 'append', declarations: [{ ...selection, note: selection.note.trim() }] }, Math.floor(coverage.rangeTotal / DELIVERY_REVIEW_RANGE_PAGE) * DELIVERY_REVIEW_RANGE_PAGE)}>记录本段</Button>
       </fieldset>}
+      {selection && rework && <Button variant="secondary" disabled={disabled || pending}
+        onClick={() => void openRework(selection)}>返工选中出镜</Button>}
       <div>声明 {coverage.rangeTotal} 条
         <Button variant="secondary" disabled={pending || disabled || coverage.rangeOffset === 0}
           onClick={() => void read(undefined, Math.max(0, coverage.rangeOffset - DELIVERY_REVIEW_RANGE_PAGE))}>上一页</Button>

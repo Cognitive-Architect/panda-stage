@@ -4,7 +4,7 @@ import { resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/ser
 import { matchesLiveEditorialPreview, type LiveEditorialPreviewSource } from '../../shared/rehearsal-editorial-observation';
 import { createPreviewSceneCutEditor } from './previewSceneCutEditor';
 import type { NativeCloseSyncRequest } from '../../shared/native-close-sync';
-import type { ImpactReworkEntry } from './ImpactReworkControls';
+import { selectDeliveryImpactOccurrence, type ImpactReworkEntry } from './ImpactReworkControls';
 import { PerformanceNotesDialog } from './PerformanceNotesDialog';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { RehearsalWorkbench, type ActorStanceDraft, type SequenceRun } from './RehearsalWorkbench';
@@ -4670,15 +4670,13 @@ export function EditorShell(): React.JSX.Element {
           if (editorProjectStore.getSnapshot() !== captured || editorProjectStore.getProjectInstanceId() !== instance) throw Error('PROJECT_SNAPSHOT_CHANGED');
           return { revision: captured.revision, openInstanceId: instance, dialogueSilence: silence };
         }} openImpact={entry => {
-          const current = editorProjectStore.getEditingSnapshot();
-          const instanceId = editorProjectStore.getProjectInstanceId();
-          if (!current || instanceId === null || instanceId !== openInstanceId || current.project.id !== entry.locator.projectId ||
-            !current.project.shots.some(shot => shot.id === entry.locator.shotId)) return;
-          shotStore.select(entry.locator.shotId);
+          const instanceId = selectDeliveryImpactOccurrence(entry.locator, openInstanceId);
+          if (instanceId === undefined) return false;
           setDeliveryDraft(undefined);
           setImpactEntry({ ...entry, instanceId });
           setExportQueueOpen(false);
           setRehearsalOpen(true);
+          return true;
         }} openDraft={locator => {
           const current = editorProjectStore.getEditingSnapshot();
           const instanceId = editorProjectStore.getProjectInstanceId();

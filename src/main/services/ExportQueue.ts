@@ -1,6 +1,6 @@
 import type { DeliveryAudioWindowEvidence, SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import { DELIVERY_REVIEW_RANGE_CAPACITY, DELIVERY_REVIEW_RANGE_PAGE, type DeliveryProvenanceAction, type DeliveryProvenanceResult } from '../../shared/delivery-provenance';
-import { equivalentDeliveryRanges, equivalentDeliveryScope, equivalentDecodedDeliveryScope, equivalentDeliveryAudioFrames, simpleDeliverySoundFrames, freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeclaredDeliveryRanges, locateDeliveryProvenance } from './delivery-provenance';
+import { equivalentDeliveryRanges, equivalentDeliveryScope, equivalentDecodedDeliveryScope, equivalentDeliveryFrameClocks, equivalentDeliveryAudioFrames, simpleDeliverySoundFrames, freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeclaredDeliveryRanges, locateDeliveryProvenance } from './delivery-provenance';
 import type { DeliveryAudioWindow, SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -605,11 +605,15 @@ export class ExportQueue {
                 const source = previous.deliveryRangeReview.declarations;
                 const knownSound = archive.fps === item.media.fps && oldMedia.soundLayout !== null && oldMedia.soundLayout === newMedia.soundLayout;
                 const frames = oldMedia.frames.length;
+                const clock = equivalentDeliveryFrameClocks(sourceArchive, archive, frames);
                 const oldCoverage = simpleDeliverySoundFrames(sourceArchive, frames);
                 const newCoverage = simpleDeliverySoundFrames(archive, frames);
+                const bound = (frame: number) => frame < 0 || frame >= frames || clock.binding[frame] === true;
                 const soundFrames = knownSound ? equivalentDeliveryAudioFrames(oldMedia.pcm, newMedia.pcm, item.media.fps, frames)
-                  .map((equal, frame) => equal && oldCoverage[frame] === true && newCoverage[frame] === true) : [];
-                const inherited = equivalentDeliveryRanges(source, oldMedia.frames, newMedia.frames, stored, DELIVERY_REVIEW_RANGE_CAPACITY, soundFrames, Boolean(oldMedia.hasAudio || newMedia.hasAudio || previous.media.audio || item.media.audio));
+                  .map((equal, frame) => equal && oldCoverage[frame] === true && newCoverage[frame] === true &&
+                    bound(frame - 1) && bound(frame) && bound(frame + 1)) : [];
+                const inherited = equivalentDeliveryRanges(source, oldMedia.frames, newMedia.frames, stored, DELIVERY_REVIEW_RANGE_CAPACITY,
+                  soundFrames, Boolean(oldMedia.hasAudio || newMedia.hasAudio || previous.media.audio || item.media.audio), clock.picture);
                 if (inherited?.length) {
                   declarations = [...stored, ...inherited];
                   inheritedSource = previous;
