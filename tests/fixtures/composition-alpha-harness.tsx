@@ -11,6 +11,9 @@ import { ProjectSchema } from '../../src/domain/models/project';
 import { LayerSchema } from '../../src/domain/models/layer';
 import { addCompositionInstance, createBlankComposition, saveCompositionContent, setCompositionCrop } from '../../src/domain/services/CompositionService';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
+import { CharacterBitmapSkinService } from '../../src/domain/services/CharacterBitmapSkinService';
+import { CharacterBoneService } from '../../src/domain/services/CharacterBoneService';
+import { prepareShotCamera } from '../../src/domain/shot-camera';
 import { evaluateExportShotAtTime, evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { setParticleEmitter } from '../../src/domain/services/ParticleEmitterService';
 import { resolveLayerVisualParts } from '../../src/domain/selectors/visualParts';
@@ -438,7 +441,7 @@ async function verify() {
     const project = flatSilhouetteProjection(model, shotId, layerIds, partIds);
     const { evaluatedShot } = evaluateFormalExportFrame(project, project.shots[0]!, time, []);
     return new Promise<string>((resolve, reject) => flushSync(() => tree.render(<StageRenderer
-      project={project} evaluatedShot={evaluatedShot} caption={null} assetUrls={urls}
+      project={project} evaluatedShot={evaluatedShot} camera={prepareShotCamera(project, project.shots[0]!, 'static')(time)} caption={null} assetUrls={urls}
       drawMode="explicit-sync" showStageLabel={false} onError={reject} renderToken={'silhouette-' + ++captureIndex}
       onReady={ready => resolve(captureExportStageCanvas(ready).canvas.toDataURL('image/png'))} />)));
   }
@@ -478,6 +481,63 @@ async function verify() {
   const partUrls = { [mediaIds[0]!]: concavePng, [mediaIds[1]!]: redPng };
   const partSilhouette = { tip: await captureFlat(partProject, partPlan.lanes[0]!.layers, 0, partPlan.lanes[0]!.parts, partUrls),
     torso: await captureFlat(partProject, partPlan.lanes[1]!.layers, 0, partPlan.lanes[1]!.parts, partUrls) };
+  // A real two-bone bitmap wrist, with authored source alpha retained through
+  // the formal native mesh painter and the same raw/isolated evaluation path.
+  const [rootBone, wristBone, armPartId] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+  let bent = ProjectSchema.parse({ ...partProject, characters: partProject.characters.map(character => character.mode !== 'adaptive-parts' ? character : ({
+    ...character, parts: [...character.parts, { ...character.parts[1]!, partId: armPartId,
+      source: { kind: 'source-instance', sourceId: armPartId, sourcePoseFrame: 0, effectiveFrame: 0 },
+      restTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 8 }, drawOrder: 2 }], bones: [
+      { id: rootBone, name: 'Wrist base', parentBoneId: null, restLocal: { x: 12, y: 0, rotationDeg: 0 } },
+      { id: wristBone, name: 'Wrist bend', parentBoneId: rootBone, restLocal: { x: 12, y: 10, rotationDeg: 0 } },
+    ],
+  })), shots: [{ ...partProject.shots[0]!, durationMs: 6000, camera: { mode: 'manual', keys: [
+    { timeMs: 0, centerX: 80, centerY: 50, zoom: 2, rotationDeg: 0, interpolationToNext: 'linear' },
+  ] } }] });
+  const vertices = [0, 12, 24].flatMap(u => [0, 20].map(v => ({ x: 12 + u, y: v, u, v })));
+  bent = new CharacterBitmapSkinService().attachSkin(bent, bent.characters[0]!.id, {
+    id: crypto.randomUUID(), partId: partIds[1]!, mode: 'flexible', vertices,
+    triangles: [[0, 2, 3], [0, 3, 1], [2, 4, 5], [2, 5, 3]],
+    weights: vertices.map(({ u }, vertexIndex) => ({ vertexIndex, influences: [
+      { boneId: u === 24 ? wristBone! : rootBone!, weight: 1 },
+    ] })),
+    bindBones: [{ boneId: rootBone!, restWorld: { a: 1, b: 0, c: 0, d: 1, tx: 12, ty: 0 } },
+      { boneId: wristBone!, restWorld: { a: 1, b: 0, c: 0, d: 1, tx: 24, ty: 10 } }],
+  });
+  bent = new CharacterBoneService().applyBonePose(bent, { shotId, layerId: actor.id, boneId: wristBone!,
+    timeMs: 5000 }, { 'transform.rotationDeg': 40 });
+  const bentAt = 5000, bentShot = bent.shots[0]!;
+  const bentOwner = evaluateFormalExportFrame(bent, bentShot, bentAt, []).evaluatedShot.layers.find(layer => layer.id === actor.id)!;
+  const bentPart = resolveLayerVisualParts(bent, bentShot, bentOwner, bentAt).parts.find(part =>
+    part.source.kind === 'adaptive-part' && part.source.characterPartId === partIds[1]!)!;
+  if (!bentPart.bitmapSkinStatus?.deformed || !bentPart.bitmapSkin || bentPart.bitmapSkinStatus.fallback || bentPart.bitmapSkin.flippedTriangleCount) {
+    throw new Error('Bent bitmap mesh fixture did not reach the real deformed path.');
+  }
+  const bentPlan = planFlatSilhouette(bent, bentShot, partProbe, [bentAt]);
+  if (!bentPlan?.verifiedPartTimes?.has(bentAt)) throw new Error('Bent wrist native fixed-camera isolation is not proven.');
+  for (const lane of bentPlan.lanes) {
+    const projected = flatSilhouetteProjection(bent, shotId, lane.layers, lane.parts);
+    if (projected.shots[0]!.layers[0]!.characterPartOverrides?.[armPartId!]?.visible !== false) {
+      throw new Error('Unselected arm was retained in the contour lane.');
+    }
+  }
+  // A singular bind matrix still has a known source image, but the native
+  // evaluator falls back to rigid art. Never present that as a skinned contour.
+  const fallback = ProjectSchema.parse({ ...bent, characters: bent.characters.map(character =>
+    character.mode !== 'adaptive-parts' ? character : { ...character,
+      bitmapSkins: character.bitmapSkins?.map(skin => ({ ...skin,
+        bindBones: skin.bindBones.map(bind => bind.boneId !== wristBone ? bind : { ...bind,
+          restWorld: { ...bind.restWorld, a: 0, b: 0, c: 0, d: 0 } }) })),
+    }) });
+  if (planFlatSilhouette(fallback, fallback.shots[0]!, partProbe, [bentAt])) {
+    throw new Error('Rigid fallback was accepted as native bitmap skin contour evidence.');
+  }
+
+  const bentSilhouette = {
+    tip: await captureFlat(bent, bentPlan.lanes[0]!.layers, bentAt, bentPlan.lanes[0]!.parts, partUrls),
+    torso: await captureFlat(bent, bentPlan.lanes[1]!.layers, bentAt, bentPlan.lanes[1]!.parts, partUrls),
+    straight: await captureFlat(bent, bentPlan.lanes[0]!.layers, 0, bentPlan.lanes[0]!.parts, partUrls),
+  };
   // Real shared StageRenderer caption pixels followed by the same output crop.
   const origin = buildProject(), firstShot = origin.shots[0]!, bg = firstShot.layers.find(layer => layer.id === firstShot.backgroundLayerId)!;
   const id = crypto.randomUUID(), spec = crypto.randomUUID();
@@ -676,7 +736,7 @@ async function verify() {
           resolve({ count, same, blocked, width: box.width, height: box.height });
         } catch (error) { reject(error); }
       }} />)));
-  output.textContent = JSON.stringify({ ...alpha, pathGlow, adjustmentRevision, silhouette, partSilhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, watermarkPixels, actorReport, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  output.textContent = JSON.stringify({ ...alpha, pathGlow, adjustmentRevision, silhouette, partSilhouette, bentSilhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, watermarkPixels, actorReport, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

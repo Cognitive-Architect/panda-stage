@@ -46,6 +46,8 @@ it('reports no protrusion when the tip is inside, and unknown if either contour 
 import { ProjectSchema, evaluateShotAtTime } from '../../src/domain';
 import { flatSilhouetteProjection, planFlatSilhouette } from '../../src/domain/services/FlatSilhouetteObservation';
 import { resolveLayerVisualParts } from '../../src/domain/selectors/visualParts';
+import { prepareShotCamera } from '../../src/domain/shot-camera';
+import { resizeShotDurationNonDestructive } from '../../src/domain/services/TimelineIntelligenceService';
 import { buildProject, IDS } from './domain/testProject';
 
 it('isolates explicit adaptive Parts without changing source pivot or pose and rejects ambiguous selection', () => {
@@ -83,6 +85,42 @@ it('isolates explicit adaptive Parts without changing source pivot or pose and r
   const transformed = ProjectSchema.parse({ ...project, shots: [{ ...shot, layers: [{ ...shot.layers[0]!, scaleX: 0.5, scaleY: 0.5, rotationDeg: 25 }] }] });
   expect(planFlatSilhouette(transformed, transformed.shots[0]!, { ...probe, includeVisibilityBreakdown: true }, [0]))
     .toMatchObject({ hasFront: false, lanes: [{ role: 'tip' }, { role: 'torso' }], verifiedPartTimes: new Set([0]) });
+  const withCamera = (camera: NonNullable<typeof shot.camera>) => ProjectSchema.parse({
+    ...project, shots: [{ ...shot, camera }],
+  });
+  const staticCamera = withCamera({ mode: 'static', keys: [] });
+  expect(planFlatSilhouette(staticCamera, staticCamera.shots[0]!, probe, [0, 42])?.verifiedPartTimes).toEqual(new Set([0, 42]));
+  const fixedCamera = withCamera({ mode: 'manual', keys: [{ timeMs: 0, centerX: 400, centerY: 300,
+    zoom: 1.25, rotationDeg: 12, interpolationToNext: 'linear' }] });
+  const fixedPlan = planFlatSilhouette(fixedCamera, fixedCamera.shots[0]!, probe, [0, 42]);
+  expect(fixedPlan?.verifiedPartTimes).toEqual(new Set([0, 42]));
+  expect(flatSilhouetteProjection(fixedCamera, shot.id, fixedPlan!.lanes[0]!.layers, fixedPlan!.lanes[0]!.parts)
+    .shots[0]!.camera).toEqual(fixedCamera.shots[0]!.camera);
+  const movingCamera = withCamera({ mode: 'manual', keys: [
+    { timeMs: 0, centerX: 400, centerY: 300, zoom: 1.25, rotationDeg: 12, interpolationToNext: 'linear' },
+    { timeMs: 42, centerX: 500, centerY: 300, zoom: 1.25, rotationDeg: 12, interpolationToNext: 'linear' },
+  ] });
+  expect(planFlatSilhouette(movingCamera, movingCamera.shots[0]!, probe, [0, 42])).toBeUndefined();
+  // Shortening preserves the first authored future camera key as the native
+  // interpolation endpoint. One visible key does not prove a fixed camera.
+  const shortenedCamera = (successorCenterX: number) => resizeShotDurationNonDestructive(
+    withCamera({ mode: 'manual', keys: [
+      { timeMs: 0, centerX: 400, centerY: 300, zoom: 1.25, rotationDeg: 12, interpolationToNext: 'linear' },
+      { timeMs: 2000, centerX: successorCenterX, centerY: 300, zoom: 1.25, rotationDeg: 12, interpolationToNext: 'linear' },
+    ] }), shot.id, 1000).project;
+  const shortenedMoving = shortenedCamera(500);
+  const shortenedMovingShot = shortenedMoving.shots[0]!;
+  expect(shortenedMovingShot.camera!.keys).toHaveLength(1);
+  expect(shortenedMovingShot.retainedBeyondDuration!.cameraKeys[0]).toMatchObject({ timeMs: 2000, centerX: 500 });
+  expect(prepareShotCamera(shortenedMoving, shortenedMovingShot, 'static')(500)?.centerX).toBe(425);
+  expect(planFlatSilhouette(shortenedMoving, shortenedMovingShot, probe, [0, 500])).toBeUndefined();
+  const shortenedFixed = shortenedCamera(400);
+  expect(shortenedFixed.shots[0]!.retainedBeyondDuration!.cameraKeys).toHaveLength(1);
+  expect(planFlatSilhouette(shortenedFixed, shortenedFixed.shots[0]!, probe, [0, 500])?.verifiedPartTimes).toEqual(new Set([0, 500]));
+  const autoCamera = withCamera({ mode: 'speaker-focus', keys: [] });
+  expect(planFlatSilhouette(autoCamera, autoCamera.shots[0]!, probe, [0])).toBeUndefined();
+  const hybrid = withCamera({ mode: 'hybrid', keys: [] });
+  expect(planFlatSilhouette(hybrid, hybrid.shots[0]!, probe, [0])).toBeUndefined();
   expect(planFlatSilhouette(project, shot, { ...probe, tipPartId: 'missing' }, [0])).toBeUndefined();
   const hidden = ProjectSchema.parse({ ...project, shots: [{ ...shot, layers: [{ ...shot.layers[0]!,
     characterPartOverrides: { [ids[1]!]: { visible: false } } }] }] });

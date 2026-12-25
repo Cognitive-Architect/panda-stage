@@ -221,7 +221,9 @@ it('retains a native F114–128 Part window, exposes lost F120 and measures a fr
           assetId: base.assets[0]!.id, imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 },
           restTransform: { a: 1, b: 0, c: 0, d: 1, tx: index, ty: 0 },
           staticAdjustment: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0 }, drawOrder: index, visible: true })),
-      }], shots: [{ ...base.shots[0]!, backgroundLayerId: null, durationMs: 6000,
+      }], shots: [{ ...base.shots[0]!, backgroundLayerId: null, durationMs: 6000, camera: { mode: 'manual', keys: [{
+          timeMs: 0, centerX: 500, centerY: 350, zoom: 1.2, rotationDeg: 12, interpolationToNext: 'linear',
+        }] },
         layers: [{ ...actor, source: { kind: 'character', characterId: IDS.character } }], timelineEvents: [], dialogues: [], audioClips: [] }] });
     const snapshot = { project, revision: 2, dirty: false, openInstanceId: 1 };
     let loaded: ExportLoadFormalRequest | undefined;
@@ -229,6 +231,7 @@ it('retains a native F114–128 Part window, exposes lost F120 and measures a fr
     const renderer: FrameRenderer = {
       loadProbe: async () => { throw new Error('Must use formal capture.'); },
       loadFormal: async request => {
+        expect(request.project.shots[0]!.camera).toEqual(project.shots[0]!.camera);
         loaded = request;
         return { jobId: request.jobId, acknowledged: true };
       },
