@@ -32,6 +32,7 @@ export interface Point2D {
 export interface GripFrameSample {
   frame: number;
   timeMs: number;
+  baselineTimeMs?: number;
   baseline: { hand: Point2D; prop: Point2D; offset: { dx: number; dy: number } };
   candidate: { hand: Point2D; prop: Point2D; offset: { dx: number; dy: number } };
   addedSlipPx: number;
@@ -50,6 +51,7 @@ export interface GripSlipCheckReport {
   shotId: string;
   gripStartFrame: number;
   releaseFrame: number;
+  baselineFrameOffset?: number;
   slipThresholdPx: number;
   status: 'clear' | 'slip-detected' | 'partial-unverifiable' | 'unverifiable';
   checkDigest: string;
@@ -126,8 +128,12 @@ export function inspectGripSlipVersions(
   baseline: { id: string; shot: Shot; project: Project },
   candidate: { id: string; shot: Shot; project: Project },
   input: GripSlipCheckInput,
+  alignment?: { baselineFrameOffset: number },
 ): GripSlipCheckReport {
   const project = candidate.project;
+  const baselineFrameOffset = alignment?.baselineFrameOffset ?? 0;
+  if (!Number.isSafeInteger(baselineFrameOffset) || input.gripStartFrame + baselineFrameOffset < 0)
+    throw Error('对齐后的原版握持帧须在有效时间域内。');
   if (baseline.id === candidate.id || baseline.project.id !== project.id || baseline.project.fps !== project.fps ||
       baseline.shot.id !== input.shotId || candidate.shot.id !== input.shotId) {
     throw new Error('两份独立版本须使用同一镜头及时间基准。');
@@ -159,11 +165,12 @@ export function inspectGripSlipVersions(
   const unverifiableEntries: { frame: number; reason: string }[] = [];
 
   // Find the first frame outside either version, without scanning arbitrary out-of-shot requests.
-  const duration = Math.min(baselineShot.durationMs, candidateShot.durationMs);
+  const fits = (frame: number) => frameTimeMs(frame, project.fps) < candidateShot.durationMs &&
+    frameTimeMs(frame + baselineFrameOffset, project.fps) < baselineShot.durationMs;
   let lo = input.gripStartFrame, hi = input.releaseFrame;
   while (lo < hi) {
     const mid = lo + Math.floor((hi - lo) / 2);
-    if (frameTimeMs(mid, project.fps) < duration) lo = mid + 1;
+    if (fits(mid)) lo = mid + 1;
     else hi = mid;
   }
   const endFrame = lo;
@@ -174,8 +181,9 @@ export function inspectGripSlipVersions(
       unverifiableEntries.push({ frame, reason: '握点被遮挡，请回到真实画面查看。' });
       continue;
     }
-    const bh = sampleGripPoint(baseline.project, baselineShot, input.handPoint, timeMs);
-    const bp = sampleGripPoint(baseline.project, baselineShot, input.propPoint, timeMs);
+    const baselineMs = frameTimeMs(frame + baselineFrameOffset, project.fps);
+    const bh = sampleGripPoint(baseline.project, baselineShot, input.handPoint, baselineMs);
+    const bp = sampleGripPoint(baseline.project, baselineShot, input.propPoint, baselineMs);
     const ch = sampleGripPoint(project, candidateShot, input.handPoint, timeMs);
     const cp = sampleGripPoint(project, candidateShot, input.propPoint, timeMs);
     if (!bh.position || !bp.position || !ch.position || !cp.position) {
@@ -193,6 +201,7 @@ export function inspectGripSlipVersions(
     const sample: GripFrameSample = {
       frame,
       timeMs,
+      ...(baselineFrameOffset !== 0 && { baselineTimeMs: baselineMs }),
       baseline: { hand: baseHand, prop: baseProp, offset: baseOffset },
       candidate: { hand: candHand, prop: candProp, offset: candOffset },
       addedSlipPx,
@@ -218,7 +227,7 @@ export function inspectGripSlipVersions(
     fps: project.fps, shotId: input.shotId, handPoint: input.handPoint, propPoint: input.propPoint,
     baselineTakeId: baseline.id, candidateTakeId: candidate.id,
     gripStartFrame: input.gripStartFrame, releaseFrame: input.releaseFrame, slipThresholdPx,
-    samples, assetIdentities, unverifiableRanges,
+    ...(baselineFrameOffset !== 0 && { baselineFrameOffset }), samples, assetIdentities, unverifiableRanges,
   }))));
   const status = slipFrames.length > 0
     ? 'slip-detected'
@@ -230,6 +239,7 @@ export function inspectGripSlipVersions(
     shotId: input.shotId,
     gripStartFrame: input.gripStartFrame,
     releaseFrame: input.releaseFrame,
+    ...(baselineFrameOffset !== 0 && { baselineFrameOffset }),
     slipThresholdPx,
     status,
     checkDigest,

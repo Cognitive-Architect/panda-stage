@@ -134,7 +134,7 @@ it('real overlay keeps one clock and switches the audio transport to the selecte
   } finally { await act(async () => root.unmount()); mount.remove(); editorProjectStore.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
 });
 
-it('local sound audition uses the same player and clock, bounded one-speed loop and lane switch', async () => {
+it.each([false, true])('local sound audition uses the same player and clock, bounded one-speed and lane switch (voice revision: %s)', async (voiceRevision) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('pandaStage', { assets: { readCanvasImage: vi.fn(async ({ assetId }: { assetId: string }) =>
     assetId === IDS.assetBg ? ({ ok: false, error: { code: 'ASSET_CANVAS_IMAGE_READ_FAILED', message: 'missing candidate image', assetId } }) :
@@ -157,36 +157,70 @@ it('local sound audition uses the same player and clock, bounded one-speed loop 
   const overlay = () => mount.querySelector('[data-preview-playing]')!;
   const button = (label: string) => [...mount.querySelectorAll('button')].find(item => item.textContent?.trim() === label)!;
   const time = () => Number(overlay().getAttribute('data-preview-time'));
-  const variants = planEditorialTakeAudition(f.project, f.request).variants.slice(1);
-  const soundAudition = {initialTakeId:variants[0]!.id,window:{startMs:300,endMs:650},reason:'局部响点',variants};
+  const variants = planEditorialTakeAudition(f.project, f.request).variants.slice(1).map((row, index) => ({
+    ...row, ...(voiceRevision ? { window: { startMs: 300, endMs: index === 0 ? 650 : 350 } } : {}),
+  }));
+  const soundAudition = {initialTakeId:variants[0]!.id,window:{startMs:300,endMs:650},reason:'局部响点',variants,
+    ...(voiceRevision ? { kind: 'voice-revision' as const } : {})};
+  const validateSoundAudition = vi.fn<(id: string) => Promise<void>>(async () => undefined);
   try {
     await act(async () => root.render(createElement(ProductPreviewOverlay, { projectRoot: '/preview', project: f.project, draftProject: variants[0]!.project,
-      shotId: IDS.shot, initialRange: 'project', initialTimeMs: 300, surfaceActive: true, soundAudition,
+      shotId: IDS.shot, initialRange: voiceRevision ? 'shot' : 'project', initialTimeMs: 300, surfaceActive: true, soundAudition,
+      ...(voiceRevision ? { validateSoundAudition } : {}),
       autoCameraEnabled: false, onAutoCameraChange: vi.fn(), onHandoffReady: vi.fn(), onClose })));
     for (let i = 0; i < 30 && overlay().getAttribute('data-preview-surface') !== 'active'; i++) await advance();
     expect(overlay().getAttribute('data-preview-surface')).toBe('active');
     const scrubber=mount.querySelector<HTMLInputElement>('[data-testid="product-preview-scrubber"]')!;
     expect([scrubber.min,scrubber.max]).toEqual(['300','649']);
     expect(mount.querySelector<HTMLSelectElement>('[aria-label="播放倍速"]')!.disabled).toBe(true);
-    expect(mount.querySelector('[aria-label="循环"]')!.getAttribute('aria-pressed')).toBe('true');
+    if (voiceRevision) expect(mount.querySelector('[aria-label="循环"]')).toBeNull();
+    else expect(mount.querySelector('[aria-label="循环"]')!.getAttribute('aria-pressed')).toBe('true');
     await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="播放"]')!.click());
     await advance(100);
     const input = sync.mock.calls.at(-1)![0];
     expect(input.playbackWindow).toEqual(soundAudition.window);
     // Sample the master independently without delivering the visual RAF.
-    expect(input.readMasterSnapshot(now + 500)).toMatchObject({ projectTimeMs: 650, playing: false });
+    expect(input.readMasterSnapshot(now + 500)).toMatchObject(voiceRevision ? { timeMs: 650, playing: false } : { projectTimeMs: 650, playing: false });
     const at=time();
     expect(at).toBeGreaterThan(300);
     await act(async () => button('候选2').click());
     expect(overlay().getAttribute('data-preview-playing')).toBe('false');
-    expect(time()).toBe(at);
+    expect(time()).toBe(voiceRevision ? 349 : at);
     expect(sync.mock.calls.at(-1)?.[0].project).toBe(variants[1]!.project);
     for (let i = 0; i < 30 && overlay().getAttribute('data-preview-readiness') !== 'ready'; i++) await advance();
-    await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="播放"]')!.click());
-    await advance(500);
-    expect(time()).toBe(300);
+    if (voiceRevision) {
+      expect(scrubber.max).toBe('349');
+      expect(sync.mock.calls.at(-1)?.[0].playbackWindow).toEqual({ startMs: 300, endMs: 350 });
+      // A held native validation from this version must not start the next one.
+      let finish!: () => void;
+      validateSoundAudition.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+      await act(async () => mount.querySelector<HTMLButtonElement>('[aria-label="首帧"]')!.click());
+      await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="播放"]')!.click());
+      await act(async () => button('候选1').click());
+      await act(async () => finish());
+      expect(overlay().getAttribute('data-preview-playing')).toBe('false');
+      for (let i = 0; i < 30 && overlay().getAttribute('data-preview-readiness') !== 'ready'; i++) await advance();
+      validateSoundAudition.mockRejectedValueOnce(new Error('录音版本不符'));
+      await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="播放"]')!.click());
+      expect(mount.querySelector('[role="alert"]')?.textContent).toBe('录音版本不符');
+      expect(overlay().getAttribute('data-preview-playing')).toBe('false');
+      await act(async () => button('候选2').click());
+      for (let i = 0; i < 30 && overlay().getAttribute('data-preview-readiness') !== 'ready'; i++) await advance();
+      await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="播放"]')!.click());
+      await advance(500);
+      expect(overlay().getAttribute('data-preview-playing')).toBe('false');
+      // No automatic loop can start a second, no-longer-verified iteration.
+      validateSoundAudition.mockRejectedValueOnce(new Error('录音版本不符'));
+      await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="播放"]')!.click());
+      expect(mount.querySelector('[role="alert"]')?.textContent).toBe('录音版本不符');
+      expect(overlay().getAttribute('data-preview-playing')).toBe('false');
+    } else {
+      await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="播放"]')!.click());
+      await advance(500);
+      expect(time()).toBe(300);
+    }
     await act(async () => mount.querySelector<HTMLButtonElement>('[aria-label="末帧"]')!.click());
-    expect(time()).toBe(649);
+    expect(time()).toBe(voiceRevision ? 349 : 649);
     await act(async () => mount.querySelector<HTMLButtonElement>('[aria-label="首帧"]')!.click());
     expect(time()).toBe(300);
     await act(async () => mount.querySelector<HTMLButtonElement>('[data-testid="product-preview-close"]')!.click());

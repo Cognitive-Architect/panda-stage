@@ -35,12 +35,12 @@ const positionTrack = (layer: Layer, axis: Axis) =>
   layer.shotMotion?.tracks.find(track => track.target.kind === 'layer' && track.target.layerId === layer.id && track.property === axis);
 
 type Address = Pick<ContactPass, 'kind' | 'shotId' | 'layerId' | 'startMs' | 'endMs'>;
-export function clearGeneratedContactPass(project: Project, address: Address): Project {
+function verifyGeneratedContactPass(project: Project, address: Address) {
   const shot = sourceShot(project, address.shotId);
   const owner = shot.layers.find(layer => layer.id === address.layerId)!;
   const passes = owner.contactPasses?.filter(pass => pass.kind === address.kind &&
     pass.startMs < address.endMs && address.startMs < pass.endMs) ?? [];
-  if (!passes.length) return project;
+  if (!passes.length) return;
   if (passes.length !== 1) throw conflict();
   const pass = passes[0]!;
   if (pass.shotId !== shot.id || pass.layerId !== owner.id || owner.locked) throw conflict();
@@ -62,6 +62,19 @@ export function clearGeneratedContactPass(project: Project, address: Address): P
   });
   // If a whole authored track disappeared, its exact generated keys are no
   // longer present; restoreKeys has already refused that stale receipt.
+  return { shot, owner, pass, locks, parentKeys, tracks };
+}
+
+/** A cheap explicit object receipt check reuses the exact restoration guards
+ * without re-parsing or constructing a revised Project during a read. */
+export function hasCurrentGeneratedContactPass(project: Project, address: Address) {
+  try { return verifyGeneratedContactPass(project, address) !== undefined; } catch { return false; }
+}
+
+export function clearGeneratedContactPass(project: Project, address: Address): Project {
+  const proof = verifyGeneratedContactPass(project, address);
+  if (!proof) return project;
+  const { shot, owner, pass, locks, parentKeys, tracks } = proof;
   const remaining = owner.contactPasses!.filter(item => item !== pass);
   return ProjectSchema.parse(writeShot(project, shot, layer => {
     const removedLocks = locks.get(layer.id);

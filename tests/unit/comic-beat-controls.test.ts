@@ -2,19 +2,45 @@
 import { ProjectSchema, upsertCharacterActionEvent, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { RehearsalDraftSchema } from '../../src/shared/desktop-automation-rehearsal-api';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
-import { ComicBeatControls } from '../../src/renderer/shell/ComicBeatControls';
+import { ComicBeatControls, type ComicListenerObservationGroup } from '../../src/renderer/shell/ComicBeatControls';
+import { RehearsalObservationControls } from '../../src/renderer/shell/RehearsalObservationControls';
 import type { Shot } from '../../src/domain/models/shot';
 import { ComicPerfCueSchema, type ComicPerfCue } from '../../src/domain/models/comicPerfCue';
 import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProject';
 import { randomUUID } from 'node:crypto';
+import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
+import { setParticleEmitter } from '../../src/domain/services/ParticleEmitterService';
 import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../helpers/boneTreeFixtures';
 import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
-import { rehearseComicPerfCue } from "../../src/domain/services/ComicPerfCueService";
+import { createCharacterPartAnimationClip } from '../../src/domain/character-part-animation';
+import { upsertTargetKeyValues } from '../../src/domain/animation-track-ops';
+import { comicListenerEnsembleObservation, rehearseComicPerfCue } from "../../src/domain/services/ComicPerfCueService";
+
+function expectRejectedEnsemble(project: Project, shotId: string, alternatives: unknown[], reason: RegExp) {
+  editorProjectStore.open('protected-ensemble.pandastage', project);
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const sessionId = randomUUID(), session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const preview = vi.fn(() => true);
+  try {
+    const response = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId, requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: { name: 'rehearsal', session, action: { kind: 'start', goal: '未选粒子留存', shotIds: [shotId],
+        expectedRevision: snapshot.revision, variants: alternatives.map((listenerEnsemble, index) => ({
+          label: String(index), operations: [{ name: 'shot.comic-cue', shotId, input: { listenerEnsemble } }],
+        })) } },
+    }), preview);
+    expect(response.ok).toBe(false);
+    if (!response.ok) expect(response.message).toMatch(reason);
+    expect(preview).not.toHaveBeenCalled();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  } finally { editorProjectStore.clear(); }
+}
 
 function fixture() {
   const base = buildProject().shots[0]!;
@@ -300,6 +326,46 @@ it('delays or omits an explicit independent listener reaction on the same record
     eventTrigger: { kind: 'action', eventId: triggerId }, knowledge: 'saw', mode: 'delay-two' } });
   expect(actionTrial.shots[0]).toEqual({ ...actionTrigger.shots[0], timelineEvents: actionTrigger.shots[0]!.timelineEvents.map(row =>
     row.id === event.id ? { ...row, startMs: 583, endMs: 833 } : row) });
+  const otherListener = randomUUID();
+  const secondLayer = { ...shot.layers.find(row => row.id === listener)!, id: otherListener, shotMotion: undefined, endEffectorLocks: undefined, contactPasses: undefined };
+  const ensembleSource = upsertCharacterActionEvent(ProjectSchema.parse({ ...base, shots: [{ ...shot, layers: [...shot.layers, secondLayer] }] }),
+    shot.id, otherListener, { actionId, startMs: 500, endMs: 750 });
+  const secondEvent = ensembleSource.shots[0]!.timelineEvents.find(row => row.layerId === otherListener && row.type === 'character-action')!;
+  const ensembleReaction = rehearseComicPerfCue(ensembleSource, shot.id, ComicPerfCueSchema.parse({
+    listenerEnsemble: { dialogueId, scope: { sequenceId: null, occurrenceId: null, takeId: null, sourceFps: 24 }, members: [
+      { channel: 'reaction', listenerLayerId: listener, eventId: event.id, knowledge: 'heard', offsetFrames: 1 },
+      { channel: 'reaction', listenerLayerId: otherListener, eventId: secondEvent.id, knowledge: 'misread', offsetFrames: 4 },
+    ] },
+  }));
+  expect(ensembleReaction.shots[0]!.timelineEvents).toEqual(ensembleSource.shots[0]!.timelineEvents.map(row =>
+    row.id === event.id ? { ...row, startMs: 542, endMs: 792 } : row.id === secondEvent.id ? { ...row, startMs: 667, endMs: 917 } : row));
+  expect(ensembleReaction.shots[0]!.layers).toEqual(ensembleSource.shots[0]!.layers);
+  const ensemblePlan = (model: Project) => rehearseComicPerfCue(model, shot.id, ComicPerfCueSchema.parse({
+    listenerEnsemble: { dialogueId, scope: { sequenceId: null, occurrenceId: null, takeId: null, sourceFps: 24 }, members: [
+      { channel: 'reaction', listenerLayerId: listener, eventId: event.id, knowledge: 'heard', offsetFrames: 1 },
+      { channel: 'reaction', listenerLayerId: otherListener, eventId: secondEvent.id, knowledge: 'misread', offsetFrames: 4 },
+    ] },
+  }));
+  const particle = (partId: string, driver?: { kind: 'event'; id: string; edge: 'start' | 'end' }) =>
+    setParticleEmitter(ensembleSource, shot.id, { emitter: {
+      ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ff0000' }, space: 'world',
+      startMs: 625, lifetimeMs: 1000, anchor: { layerId: listener, target: { kind: 'part', partId } }, driver,
+    } }).project;
+  const anchoredHead = particle(head);
+  const anchoredBefore = structuredClone(anchoredHead);
+  expect(() => ensemblePlan(anchoredHead)).toThrow(/粒子.*部件/);
+  expect(anchoredHead).toEqual(anchoredBefore);
+  const unrelated = particle(body);
+  expect(ensemblePlan(unrelated).shots[0]!.layers).toEqual(unrelated.shots[0]!.layers);
+  const driven = particle(body, { kind: 'event', id: event.id, edge: 'start' });
+  expect(() => ensemblePlan(driven)).toThrow(/粒子.*时间驱动/);
+  expect(driven.shots[0]!.timelineEvents).toEqual(ensembleSource.shots[0]!.timelineEvents);
+  const reactionVariants = [1, 4].map(offset => ({ dialogueId, scope: { sequenceId: null, occurrenceId: null, takeId: null, sourceFps: 24 }, members: [
+    { channel: 'reaction', listenerLayerId: listener, eventId: event.id, knowledge: 'heard', offsetFrames: offset },
+    { channel: 'reaction', listenerLayerId: otherListener, eventId: secondEvent.id, knowledge: 'misread', offsetFrames: 5 - offset },
+  ].sort((a,b) => a.offsetFrames - b.offsetFrames) }));
+  expectRejectedEnsemble(anchoredHead, shot.id, reactionVariants, /粒子.*部件/);
+  expectRejectedEnsemble(driven, shot.id, reactionVariants, /粒子.*时间驱动/);
   const apply = (candidate: Project) => rehearseComicPerfCue(candidate, IDS.shot, ComicPerfCueSchema.parse({ listenerReaction: { ...reaction, mode: 'omit' } }));
   const fullBody = ProjectSchema.parse({ ...base, characters: base.characters.map(character => character.id !== fixture.characterId ? character : {
     ...character, actions: [{ id: actionId, name: '仍叫偏头', kind: 'layered', headAnchorPartId: head, tracks: [track, { ...track, partId: body }] }],
@@ -836,4 +902,388 @@ it('does not manufacture a visible adaptive expression from an intentionally hid
   expect(() => apply(held)).toThrow(/脸部|表情/u);
   expect(hidden.shots[0]!.timelineEvents).toEqual(source.shots[0]!.timelineEvents);
   expect(transparent.shots[0]!.timelineEvents).toEqual(source.shots[0]!.timelineEvents);
+});
+
+it('plans ordered independent listeners at one exact SFX anchor without touching unparticipating actors or source sound', async () => {
+  const { buildBoneFixture } = await import('../helpers/boneTreeFixtures');
+  const fixture = buildBoneFixture(), [eye, head, other] = fixture.partIds;
+  const late = randomUUID(), silent = randomUUID(), sfxId = randomUUID(), assetId = randomUUID();
+  const occurrenceId = randomUUID(), sequenceId = randomUUID();
+  const initialProject = ProjectSchema.parse({ ...fixture.project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '独立完整出场', occurrences: [{
+      id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: fixture.project.shots[0]!.durationMs,
+    }] }],
+    characters: fixture.project.characters.map(row => row.id === fixture.characterId ? { ...row, headMotionBinding: { partIds: [head] } } : row),
+    assets: [...fixture.project.assets, { id: assetId, kind: 'audio', name: '指定响点', relativePath: 'assets/event.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+    shots: fixture.project.shots.map(shot => ({ ...shot, camera: { mode: 'static', keys: [] },
+      layers: [...shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: 1300, y: 450, source: { kind: 'asset', assetId: IDS.assetChar } } : layer),
+        ...[late, silent].map(id => ({ ...shot.layers.find(row => row.id === fixture.layerId)!, id, name: id }))],
+      audioClips: [{ id: sfxId, role: 'sfx', assetId, startMs: 400, endMs: 700, name: '碰撞', syncPointSourceMs: 100, offsetMs: 0, volume: 1 }],
+      timelineEvents: [{ id: randomUUID(), layerId: IDS.layerAsset, type: 'move', startMs: 500, endMs: 750,
+        from: { x: 1300, y: 450 }, to: { x: 1300, y: 550 } }],
+    })),
+  });
+  const authored = createCharacterPartAnimationClip(initialProject, IDS.shot, late);
+  const handEditedTarget = { kind: 'character-part' as const, layerId: late, partId: other! };
+  const manualTracks = upsertTargetKeyValues(upsertTargetKeyValues(authored.tracks, handEditedTarget, 542,
+    { 'transform.rotationDeg': 15 }), handEditedTarget, 625, { 'transform.rotationDeg': 24 });
+  const project = ProjectSchema.parse({ ...initialProject, shots: initialProject.shots.map(row => ({ ...row, layers: row.layers.map(layer =>
+    layer.id === late ? { ...layer, shotMotion: { ...authored, tracks: manualTracks } } : layer) })) });
+  const shot = project.shots[0]!, scope = { sequenceId, occurrenceId, takeId: null, sourceFps: 24 };
+  const shared = { channel: 'gaze', targetLayerId: IDS.layerAsset, originPartId: head!, eyePartId: eye!, travel: 6, holdFrames: 4 };
+  const first = { ...shared, listenerLayerId: fixture.layerId, knowledge: 'saw', offsetFrames: 0 };
+  const second = { ...shared, listenerLayerId: late, knowledge: 'heard', offsetFrames: 3 };
+  const third = { channel: 'none', listenerLayerId: silent, knowledge: 'unaware' };
+  const plan = (members: unknown[], model = project, selectedScope = scope) => rehearseComicPerfCue(model, shot.id,
+    ComicPerfCueSchema.parse({ listenerEnsemble: { scope: selectedScope, eventTrigger: { kind: 'sfx', clipId: sfxId, anchor: 'sync-point' }, members } }));
+  const keys = (model: Project, layerId: string) => model.shots[0]!.layers.find(row => row.id === layerId)!.shotMotion?.tracks.find(row =>
+    row.target.kind === 'character-part' && row.target.partId === eye && row.property === 'transform.offsetX')!.keys;
+  const forward = plan([first, second, third]);
+  const withParticle = (partId: string) => setParticleEmitter(project, shot.id, { emitter: {
+    ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ff0000' }, space: 'world',
+    startMs: 625, lifetimeMs: 1000, anchor: { layerId: late, target: { kind: 'part', partId } },
+  } }).project;
+  const movingEye = withParticle(eye!);
+  const frozenEye = structuredClone(movingEye);
+  expect(() => plan([first, second, third], movingEye)).toThrow(/粒子.*部件/);
+  expect(movingEye).toEqual(frozenEye);
+  expectRejectedEnsemble(movingEye, shot.id, [[first, second, third], [{ ...second, offsetFrames: 0 }, { ...first, offsetFrames: 3 }, third]]
+    .map(members => ({ scope, eventTrigger: { kind: 'sfx', clipId: sfxId, anchor: 'sync-point' }, members })), /粒子.*部件/);
+  const unrelated = withParticle(other!);
+  const unrelatedCandidate = plan([first, second, third], unrelated);
+  expect(unrelatedCandidate.shots[0]!.layers.find(row => row.particleEmitter)).toEqual(unrelated.shots[0]!.layers.find(row => row.particleEmitter));
+  const reverse = plan([{ ...second, offsetFrames: 0 }, { ...first, offsetFrames: 3 }, third]);
+  const declarations = [[first, second, third], [{ ...second, offsetFrames: 0 }, { ...first, offsetFrames: 3 }, third]].map(members =>
+    ComicPerfCueSchema.parse({ listenerEnsemble: { scope, eventTrigger: { kind: 'sfx', clipId: sfxId, anchor: 'sync-point' }, members } }).listenerEnsemble!);
+  expect(comicListenerEnsembleObservation(project, shot, declarations)).toEqual({ fromMs: 400, toMs: 833, targetMs: 750 });
+  // Only an actual registered native cue plus source digest uses the bound
+  // beat shortcut. The unbound SFX still plays in native complete context.
+  const cueId = randomUUID(), markerId = randomUUID();
+  const bound = ProjectSchema.parse({ ...project, assets: project.assets.map(row => row.id === assetId ? { ...row, sha256: 'a'.repeat(64) } : row),
+    shots: [{ ...shot, timelineMarkers: [{ id: markerId, name: '碰撞', timeMs: 500 }],
+      effectCues: [{ id: cueId, name: '碰撞', driver: { kind: 'marker', id: markerId }, lastDriverMs: 500,
+        layerIds: [], eventIds: [], audioClipIds: [sfxId] }] }] });
+  expect(comicListenerEnsembleObservation(bound, bound.shots[0]!, declarations)).toEqual({ fromMs: 400, toMs: 833, targetMs: 750,
+    beat: { cueId, clipId: sfxId } });
+
+  expect(keys(forward, fixture.layerId)?.find(row => row.timeMs === 500)?.value).toBeGreaterThan(0);
+  expect(keys(forward, late)?.find(row => row.timeMs === 583)?.value).toBe(0);
+  expect(keys(forward, late)?.find(row => row.timeMs === 625)?.value).toBeGreaterThan(0);
+  expect(keys(reverse, late)?.find(row => row.timeMs === 500)?.value).toBeGreaterThan(0);
+  expect(keys(reverse, fixture.layerId)?.find(row => row.timeMs === 625)?.value).toBeGreaterThan(0);
+  for (const candidate of [forward, reverse]) {
+    expect(candidate.shots[0]!.audioClips).toEqual(shot.audioClips);
+    expect(candidate.shots[0]!.timelineEvents).toEqual(shot.timelineEvents);
+    expect(candidate.shots[0]!.layers.filter(row => ![fixture.layerId, late].includes(row.id))).toEqual(
+      shot.layers.filter(row => ![fixture.layerId, late].includes(row.id)));
+    expect(candidate.editorialSequences).toEqual(project.editorialSequences);
+  }
+  expect(() => plan([first, { ...second, listenerLayerId: fixture.layerId }])).toThrow();
+  expect(() => plan([first, second], project, { ...scope, occurrenceId: randomUUID() })).toThrow();
+  expect(() => plan([first, { ...second, targetLayerId: randomUUID() }, third])).toThrow();
+  const repeated = ProjectSchema.parse({ ...project, editorialSequences: [{ ...project.editorialSequences![0]!,
+    occurrences: [project.editorialSequences![0]!.occurrences[0]!, {
+      ...project.editorialSequences![0]!.occurrences[0]!, id: randomUUID(),
+    }] }] });
+  expect(() => plan([first, second, third], repeated)).toThrow(/共用或变速裁切/u);
+  const protectedMember = ProjectSchema.parse({ ...project, shots: [{ ...shot, layers: shot.layers.map(row =>
+    row.id === late ? { ...row, locked: true } : row) }] });
+  const beforeRejected = JSON.stringify(protectedMember);
+  expect(() => plan([first, second, third], protectedMember)).toThrow();
+  expect(JSON.stringify(protectedMember)).toBe(beforeRejected);
+  // Real Command + GUI entry. Neither opening the group nor preview writes the
+  // source; one confirmation is one native History transaction.
+  editorProjectStore.open('ensemble-release.pandastage', project);
+  const before = editorProjectStore.getSnapshot()!, sessionId = randomUUID();
+  const session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const previews: Project[] = [], receipts: Record<string, unknown>[] = [];
+  const run: Parameters<Parameters<Parameters<typeof ComicBeatControls>[0]['dispatch']>[0]>[0] = async action => {
+    const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(), appVersion: 'test',
+      deadlineMs: Date.now() + 5000, command: { name: 'rehearsal', session, action } }), model => { previews.push(model); return true; });
+    if (!result.ok) throw Error(result.message);
+    receipts.push(result.data);
+    return result.data;
+  };
+  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host);
+  let task: Promise<void> | undefined;
+  const dispatch: Parameters<typeof ComicBeatControls>[0]['dispatch'] = work => { task = work(run); };
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  try {
+    const beat = { scope, eventTrigger: { kind: 'sfx' as const, clipId: sfxId, anchor: 'sync-point' as const } };
+    const start = (alternative: unknown[], baseline: unknown[] = [first, second, third]) => run({ kind: 'start', goal: '同一锚点不同反应先后', shotIds: [shot.id], expectedRevision: before.revision,
+      variants: [baseline, alternative].map((members, index) => ({ label: String(index + 1), operations: [
+        { name: 'shot.comic-cue', shotId: shot.id, input: ComicPerfCueSchema.parse({ listenerEnsemble: { ...beat, members } }) },
+      ] })) });
+    await expect(start([first, second, third])).rejects.toThrow(/同组/u);
+    await expect(start([third, first, second])).rejects.toThrow(/同组/u);
+    const simultaneous = { ...second, offsetFrames: 0 };
+    await expect(start([simultaneous, first, third], [first, simultaneous, third])).rejects.toThrow(/同组/u);
+    await expect(start([{ ...second, offsetFrames: 0, knowledge: 'misread' }, { ...first, offsetFrames: 3 }, third])).rejects.toThrow(/同组/u);
+    const orderSet = await start([{ ...second, offsetFrames: 0 }, { ...first, offsetFrames: 3 }, third]);
+    expect(orderSet.candidates).toEqual(expect.arrayContaining([
+      expect.objectContaining({ comicListenerEnsemble: expect.objectContaining({ members: expect.arrayContaining([
+        expect.objectContaining({ listenerLayerId: late, offsetFrames: 0 }),
+      ]) }) }),
+    ]));
+    const setId = String(orderSet.setId);
+    const parents = (orderSet.candidates as Array<{ id: string; version: number; changed: number }>).filter(row => row.changed);
+    await run({ kind: 'preview', setId, candidateId: parents[1]!.id, shotId: shot.id, currentCandidate: {
+      revision: before.revision, version: parents[1]!.version } });
+    const localRequest = { kind: 'comic-listener-local', setId, expectedRevision: before.revision,
+      candidateId: parents[1]!.id, candidateVersion: parents[1]!.version, listenerLayerId: late, channel: 'gaze' } as const;
+    const requestLocal = (request = localRequest) => run(request as Parameters<typeof run>[0]);
+    await expect(requestLocal({ ...localRequest, candidateVersion: 999 })).rejects.toThrow(/版本/u);
+    await expect(requestLocal({ ...localRequest, listenerLayerId: silent })).rejects.toThrow(/通道/u);
+    const local = (await requestLocal()).candidate as { id: string; version: number; comicListenerLocal: unknown };
+    const orphan = (await requestLocal({ ...localRequest, candidateId: parents[0]!.id,
+      candidateVersion: parents[0]!.version })).candidate as { id: string; version: number };
+    await run({ kind: 'release', setId, candidateId: parents[0]!.id });
+    await expect(run({ kind: 'preview', setId, candidateId: orphan.id, shotId: shot.id, currentCandidate: {
+      revision: before.revision, version: orphan.version } })).rejects.toThrow(/版本/u);
+    expect(local.comicListenerLocal).toMatchObject({ candidateId: parents[1]!.id, candidateVersion: parents[1]!.version,
+      listenerLayerId: late, channel: 'gaze' });
+    const adopt = () => run({ kind: 'confirm', setId, candidateId: local.id, expectedRevision: before.revision });
+    await expect(adopt()).rejects.toThrow(/局部.*试听|局部.*预演/u);
+    const observed = await run({ kind: 'observe', setId, shotId: shot.id, jobId: randomUUID(), expectedRevision: before.revision,
+      candidateIds: [setId, local.id], candidateVersions: [{ id: setId, version: 1 }, { id: local.id, version: local.version }],
+      continuous: { startFrame: 10, endFrame: 20, priorityFrames: [16], previewInitialPlayback: true }, output: { width: 640, height: 360 } });
+    expect(observed.status).toBe('observation-ready');
+    // Admission of a real render is not evidence of the candidate's actual
+    // preview. The exact native preview must be launched before confirmation.
+    await expect(adopt()).rejects.toThrow(/局部.*试听|局部.*预演/u);
+    await expect(run({ kind: 'preview', setId, candidateId: local.id, shotId: shot.id, currentCandidate: {
+      revision: before.revision, version: local.version + 1 } })).rejects.toThrow(/版本/u);
+    await run({ kind: 'preview', setId, candidateId: local.id, shotId: shot.id, currentCandidate: {
+      revision: before.revision, version: local.version } });
+    const localView = previews.at(-1)!;
+    expect(keys(localView, late)?.find(row => row.timeMs === 500)?.value).toBeGreaterThan(0);
+    expect(localView.shots[0]!.layers.filter(row => row.id !== late)).toEqual(shot.layers.filter(row => row.id !== late));
+    expect(localView.shots[0]!.audioClips).toEqual(shot.audioClips);
+    const manual = (model: Project) => model.shots[0]!.layers.find(row => row.id === late)!.shotMotion?.tracks.filter(track =>
+      track.target.kind === 'character-part' && track.target.partId === other);
+    expect(manual(localView)).toEqual(manual(project));
+    expect(manual(project)?.[0]?.keys.map(key => key.value)).toEqual([0, 15, 24]);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    await expect(run({ kind: 'confirm', setId, candidateId: local.id, expectedRevision: before.revision,
+      acceptPartialMedia: true })).rejects.toThrow(/局部/u);
+    const prepared = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(),
+      appVersion: 'test', deadlineMs: Date.now() + 5000, prepareRehearsalConfirmation: true,
+      command: { name: 'rehearsal', session, action: { kind: 'confirm', setId, candidateId: local.id, expectedRevision: before.revision } },
+    }), () => true);
+    if (!prepared.ok) throw Error(prepared.message);
+    expect(prepared.data.status).toBe('confirmation-draft-ready');
+    expect(RehearsalDraftSchema.parse(prepared.data.retainedDraft).comicListenerLocal).toEqual(local.comicListenerLocal);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect((await adopt()).status).toBe('confirmed');
+    expect(manual(editorProjectStore.getSnapshot()!.project)).toEqual(manual(project));
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.filter(row => row.id !== late)).toEqual(shot.layers.filter(row => row.id !== late));
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true); expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);
+    expect(editorProjectStore.redo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.filter(row => row.id !== late)).toEqual(shot.layers.filter(row => row.id !== late));
+    await expect(requestLocal()).rejects.toThrow(/变|版本|改动/u);
+    await run({ kind: 'release', setId });
+    // A fresh session for the existing GUI test, preserving its original revision.
+    editorProjectStore.clear(); editorProjectStore.open('ensemble-release.pandastage', project);
+    session.instanceId = editorProjectStore.getProjectInstanceId()!;
+    const guiBefore = editorProjectStore.getSnapshot()!;
+    const observationGroups: Array<ComicListenerObservationGroup | undefined> = [];
+    const onObserveGroup = (group: ComicListenerObservationGroup | undefined) => observationGroups.push(group);
+    await act(() => root.render(createElement(ComicBeatControls, { shot, project, revision: guiBefore.revision,
+      blocked: false, dispatch, onObserveGroup, release: async id => { await run({ kind: 'release', setId: id }); } })));
+    const select = (label: string, value: string) => {
+      const node = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!.querySelector('select')!;
+      act(() => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); });
+    };
+    const click = async (label: string) => {
+      const node = [...host.querySelectorAll('button')].find(row => row.textContent === label)!;
+      expect(node.disabled).toBe(false);
+      await act(async () => { node.click(); await task; });
+    };
+    select('触发对白原声', 'sfx-sync:' + sfxId);
+    for (const [listener, knowledge] of [[fixture.layerId, 'saw'], [late, 'heard']]) {
+      select('作者知情标记', knowledge!); select('听者', listener!); select('目光目标', IDS.layerAsset);
+      select('头部参考', head!); select('独立眼睛', eye!);
+      if (listener === late) {
+        const field = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith('反应偏移'))!.querySelector('input')!;
+        act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '3');
+          field.dispatchEvent(new Event('input', { bubbles: true })); });
+      }
+      await click('加入所选眼神／偏头');
+    }
+    select('作者知情标记', 'unaware'); select('不参与者', silent); await click('加入不参与者');
+    await click('试演多人反应');
+    const rows = receipts.at(-1)?.candidates as Array<{ id: string; comicListenerEnsemble?: { members: Record<string, unknown>[] } }>;
+    expect(rows).toHaveLength(3);
+    expect(rows[1]?.comicListenerEnsemble?.members.map(member => [member.listenerLayerId, member.offsetFrames, member.knowledge]))
+      .toEqual([[fixture.layerId, 0, 'saw'], [late, 3, 'heard'], [silent, undefined, 'unaware']]);
+    expect(observationGroups.at(-1)?.candidates.map(row => row.id)).toEqual([rows[1]!.id, rows[2]!.id]);
+    const candidateRow = [...host.querySelectorAll('span')].find(node => node.textContent === '反向反应候选')!.parentElement!;
+    await act(async () => { [...candidateRow.querySelectorAll('button')].find(node => node.textContent === '原速带声回看')!.click(); await task; });
+    expect(previews.at(-1)!.shots[0]!.audioClips).toEqual(shot.audioClips);
+    expect(keys(previews.at(-1)!, late)?.find(key => key.timeMs === 500)?.value).toBeGreaterThan(0);
+    await act(async () => { [...candidateRow.querySelectorAll('button')].find(node => node.textContent === '仅试演 ' + late + ' · 眼神 · 晚 0 帧')!.click(); await task; });
+    const scoped = observationGroups.at(-1)!;
+    expect(scoped.candidates).toHaveLength(1);
+    expect(scoped.candidates[0]!.comicListenerLocal).toMatchObject({ candidateId: rows[2]!.id, listenerLayerId: late, channel: 'gaze' });
+    const localRow = [...host.querySelectorAll('span')].find(node => node.textContent === late + ' · 局部眼神')!.parentElement!;
+    const localAccept = [...localRow.querySelectorAll('button')].find(node => node.textContent === '采纳此版')!;
+    expect(localAccept.disabled).toBe(true);
+    // Same formal observation control submits the local candidate/version with
+    // the shared full context; no unrelated preview is reused as permission.
+    const observerHost = document.createElement('div'); document.body.append(observerHost);
+    const observer = createRoot(observerHost);
+    const submit = vi.fn(async action => {
+      expect((await run(action)).status).toBe('observation-ready');
+      return { ok: true as const, data: { status: 'completed', revision: guiBefore.revision, candidates: [], playbackAvailable: false } };
+    });
+    try {
+      await act(() => observer.render(createElement(RehearsalObservationControls, {
+        setId: scoped.setId, shotId: shot.id, revision: guiBefore.revision, session, candidates: scoped.candidates,
+        currentFrame: 18, frameCount: 48, output: { width: 640, height: 360 }, submit,
+        comicBeatComparison: { editorialSequenceId: sequenceId, editorialOccurrenceId: occurrenceId,
+          startFrame: 9, endFrame: 19, priorityFrames: [18], previewInitialPlayback: true },
+        editorialObservation: { id: sequenceId, label: '独立完整出场', frameCount: 48, fps: 24,
+          reviewOccurrences: [{ id: occurrenceId, label: '独立', first: 0, last: 47 }] },
+      })));
+      await act(async () => [...observerHost.querySelectorAll('button')].find(node => node.textContent === '原版与候选共同节拍对照')!.click());
+      expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+        candidateIds: [scoped.setId, scoped.candidates[0]!.id],
+        candidateVersions: [{ id: scoped.setId, version: 1 }, { id: scoped.candidates[0]!.id, version: scoped.candidates[0]!.version }],
+        continuous: expect.objectContaining({ editorialOccurrenceId: occurrenceId, startFrame: 9, endFrame: 19 }),
+      }));
+    } finally { act(() => observer.unmount()); observerHost.remove(); }
+    expect(localAccept.disabled).toBe(true);
+    await act(async () => { [...localRow.querySelectorAll('button')].find(node => node.textContent === '原速带声回看')!.click(); await task; });
+    expect(previews.at(-1)!.shots[0]!.layers.filter(row => row.id !== late)).toEqual(shot.layers.filter(row => row.id !== late));
+    expect(editorProjectStore.getSnapshot()).toBe(guiBefore);
+    await act(async () => { localAccept.click(); await task; });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.filter(row => row.id !== late)).toEqual(shot.layers.filter(row => row.id !== late));
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);
+  } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
+});
+
+it('keeps the native comic, ordinary and actor stance observation owners independently selectable without losing full/local jobs', async () => {
+  const { buildBoneFixture } = await import('../helpers/boneTreeFixtures');
+  const { RehearsalWorkbench } = await import('../../src/renderer/shell/RehearsalWorkbench');
+  const { createDirectorReceiptChecks } = await import('../../src/renderer/shell/directorReceiptChecks');
+  const { useState, useSyncExternalStore } = await import('react');
+  const fixture = buildBoneFixture(), [eye, head] = fixture.partIds;
+  const late = randomUUID(), sfxId = randomUUID(), assetId = randomUUID();
+  const project = ProjectSchema.parse({ ...fixture.project,
+    characters: fixture.project.characters.map(row => row.id === fixture.characterId ? { ...row, headMotionBinding: { partIds: [head] } } : row),
+    assets: [...fixture.project.assets, { id: assetId, kind: 'audio', name: '响点', relativePath: 'assets/event.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+    shots: fixture.project.shots.map(row => ({ ...row, camera: { mode: 'static', keys: [] },
+      layers: [...row.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: 1300, y: 450, source: { kind: 'asset', assetId: IDS.assetChar } } : layer),
+        { ...row.layers.find(layer => layer.id === fixture.layerId)!, id: late, name: '第二听者' }],
+      audioClips: [{ id: sfxId, role: 'sfx', assetId, startMs: 400, endMs: 700, name: '撞击', syncPointSourceMs: 100, offsetMs: 0, volume: 1 }],
+    })),
+  });
+  editorProjectStore.open('ensemble-workbench.pandastage', project);
+  const before = editorProjectStore.getSnapshot()!, sessionId = randomUUID(), instanceId = editorProjectStore.getProjectInstanceId()!;
+  const receiptChecks = createDirectorReceiptChecks(instanceId);
+  const requests: Record<string, unknown>[] = [], controls: Record<string, unknown>[] = [], cancelled = new Set();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { desktopAutomation: {
+    rehearsal: async (command: { name: string; action?: Record<string, unknown> }) => {
+      if (command.action?.kind === 'list-drafts') return { ok: true, data: { summaries: [], total: 0 } };
+      if (command.action) requests.push(command.action);
+      return executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        sessionId, requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+      }), () => true);
+    },
+    rehearsalObservationControl: async (control: Record<string, unknown>) => {
+      controls.push(control);
+      if (control.operation === 'cancel') cancelled.add(control.jobId);
+      return { ok: true, data: { jobId: control.jobId, revision: before.revision,
+        status: cancelled.has(control.jobId) ? 'cancelled' : 'running', candidates: [], playbackAvailable: false } };
+    },
+  } });
+  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host);
+  const Harness = () => {
+    const [stanceDrafts, setStanceDrafts] = useState<import('../../src/renderer/shell/RehearsalWorkbench').ActorStanceDraft[]>([]);
+    const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot)!;
+    const current = snapshot.project;
+    return createElement(RehearsalWorkbench, { projectId: current.id, characters: current.characters, assets: current.assets, shots: current.shots,
+      shot: current.shots[0]!, revision: snapshot.revision, visible: true, onClose: () => undefined, receiptChecks, stanceDrafts, setStanceDrafts });
+  };
+  const activeObservation = () => [...host.querySelectorAll('[aria-label="连续对照"]')].find(node => !node.closest('[hidden]'));
+  const button = (text: string, owner: ParentNode = host) => [...owner.querySelectorAll('button')].find(row => !row.closest('[hidden]') && row.textContent?.trim() === text)!;
+  const click = async (text: string, owner: ParentNode = host) => {
+    const target = button(text, owner); expect(target).toBeDefined(); expect(target.disabled).toBe(false);
+    await act(async () => target.click());
+  };
+  const select = async (label: string, value: string, owner: ParentNode = host) => {
+    const node = [...owner.querySelectorAll('label')].find(row => [...row.childNodes].filter(child => child.nodeType === Node.TEXT_NODE)
+      .map(child => child.textContent).join('').startsWith(label))!.querySelector('select')!;
+    await act(async () => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); });
+  };
+  const input = async (label: string, value: string, owner: ParentNode = host) => {
+    const node = [...owner.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!.querySelector('input')!;
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value);
+      node.dispatchEvent(new Event('input', { bubbles: true })); });
+  };
+  try {
+    await act(async () => root.render(createElement(Harness)));
+    const comic = [...host.querySelectorAll('summary')].find(row => row.textContent?.startsWith('包袱节拍'))!.parentElement!;
+    await select('触发对白原声', 'sfx-sync:' + sfxId, comic);
+    for (const listener of [fixture.layerId, late]) {
+      await select('作者知情标记', 'heard', comic); await select('听者', listener, comic); await select('目光目标', IDS.layerAsset, comic);
+      await select('头部参考', head!, comic); await select('独立眼睛', eye!, comic);
+      if (listener === late) await input('反应偏移', '3', comic);
+      await click('加入所选眼神／偏头', comic);
+    }
+    await click('试演多人反应', comic);
+    expect(activeObservation()?.textContent).toContain('多人反应候选');
+    await click('原版与候选共同节拍对照', activeObservation()!);
+    const full = requests.filter(row => row.kind === 'observe').at(-1)!;
+    expect(full.candidateIds).toHaveLength(3);
+    await input('候选标题', '另一普通排练');
+    await click('试演新版本');
+    expect(activeObservation()?.textContent).not.toContain('多人反应候选');
+    expect(activeObservation()?.textContent).toContain('临时试演');
+    const stance = [...host.querySelectorAll('summary')].find(row => row.textContent === '双人站位试排')!.parentElement as HTMLDetailsElement;
+    await act(async () => { stance.open = true; stance.dispatchEvent(new Event('toggle', { bubbles: true })); });
+    await select('演员 1', fixture.layerId, stance); await select('演员 2', late, stance);
+    await input('演员 1 横移', '20', stance);
+    await click('生成双人候选', stance);
+    expect(activeObservation()?.textContent).not.toContain('多人反应候选');
+    expect(activeObservation()?.textContent).toContain('双人');
+    await click('观察当前候选');
+    expect(activeObservation()?.textContent).toContain('临时试演');
+    await click('观察双人候选');
+    expect(activeObservation()?.textContent).toContain('双人');
+    await click('观察多人候选');
+    expect(activeObservation()?.textContent).toContain('多人反应候选');
+    const reverseRow = [...comic.querySelectorAll('span')].find(node => node.textContent === '反向反应候选')!.parentElement!;
+    await click('仅试演 第二听者 · 眼神 · 晚 0 帧', reverseRow);
+    expect(activeObservation()?.textContent).toContain('第二听者 · 局部眼神');
+    await click('原版与候选共同节拍对照', activeObservation()!);
+    const local = requests.filter(row => row.kind === 'observe').at(-1)!;
+    expect(local.candidateIds).toHaveLength(2);
+    expect(local.jobId).not.toBe(full.jobId);
+    await click('返回多人方案对照', comic);
+    expect(activeObservation()?.textContent).toContain('多人反应候选');
+    await click('停止取帧', activeObservation()!);
+    expect(controls.filter(row => row.operation === 'cancel').at(-1)).toMatchObject({ operation: 'cancel', jobId: full.jobId });
+    await click('仅试演 第二听者 · 眼神 · 晚 0 帧', reverseRow);
+    await click('停止取帧', activeObservation()!);
+    expect(controls.filter(row => row.operation === 'cancel').at(-1)).toMatchObject({ operation: 'cancel', jobId: local.jobId });
+    expect(requests.filter(row => row.kind === 'observe')).toHaveLength(2);
+    // The authored comic preset is an explicit comparison, never a substitute
+    // for A3's live timeline position on an independent target-only action.
+    await act(async () => timelineUiStore.seek(250, project.shots[0]!.durationMs));
+    await click('先看当前拍附近', activeObservation()!);
+    expect(requests.filter(row => row.kind === 'observe').at(-1)?.continuous).toMatchObject({ priorityFrames: [6], previewInitialPlayback: 'target' });
+    const targetButton = [...host.querySelectorAll('button')].find(node => node.textContent === '观察当前候选')!;
+    await act(async () => targetButton.click());
+    const countAtSwitch = requests.filter(row => row.kind === 'observe').length;
+    await act(async () => timelineUiStore.seek(375, project.shots[0]!.durationMs));
+    await act(async () => { await new Promise(resolve => window.requestAnimationFrame(resolve)); });
+    expect(requests.filter(row => row.kind === 'observe')).toHaveLength(countAtSwitch);
+    expect(requests.filter(row => row.kind === 'release')).toHaveLength(0);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+  } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });

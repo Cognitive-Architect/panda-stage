@@ -4,8 +4,10 @@ import { readShotTake } from '../services/RehearsalChanges';
 import { replaceEditorialOccurrences } from '../services/EditorialSequenceService';
 import { assertShotEditable } from '../models/shotFinal';
 import { effectDriverTime } from '../models/effectCue';
+import { assertUnchangedParticleDriverClocks, findParticleAnchoredToParts } from '../models/particleEmitter';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { followEffectCues, setEffectCueAudioTiming } from '../services/EffectCueService';
+import { followDialogueAnchors } from '../services/DialogueAnchorService';
 import { DialogueService } from '../services/DialogueService';
 import { applyRippleRangeEdit, resizeShotDurationNonDestructive } from '../services/TimelineIntelligenceService';
 import { planScriptLineRevision, type ScriptLineRevisionInput } from './scriptLineRevision';
@@ -76,6 +78,34 @@ export function scriptLineSoundCueOptions(project: Project, shotId: string) {
       driver: cue.driver, fixed: Boolean(cue.lockedAudioClipIds?.includes(clip!.id)) }));
   });
 }
+/** An emitter can depend on a moved native action's Part pose at birth
+ * (or throughout local-space playback), even with an unchanged driver clock.
+ * Keep the narrow independent layered action proof used by head reactions;
+ * unknown/bone-driven action ancestry is not an authorization to move a dependent emitter. */
+export function assertUnchangedVoiceParticleDependencies(project: Project, before: Shot, after: Shot) {
+  assertUnchangedParticleDriverClocks(before, after, '换录');
+  for (const event of before.timelineEvents) {
+    if (event.type !== 'character-action') continue;
+    const next = after.timelineEvents.find(row => row.id === event.id);
+    if (next?.startMs === event.startMs && next.endMs === event.endMs) continue;
+    const actor = before.layers.find(layer => layer.id === event.layerId);
+    const characterId = actor?.source.kind === 'character' ? actor.source.characterId : undefined;
+    const actions = project.characters.find(row => row.id === characterId)?.actions ?? [];
+    const action = actions.find(row => row.id === event.actionId);
+    // Mixing can propagate a plain Part track through another action's
+    // head/bone/pivot basis. Do not assume the moved event alone owns pose.
+    const hasComplexContributor = [...before.timelineEvents, ...after.timelineEvents].some(row => {
+      if (row.type !== 'character-action' || row.layerId !== event.layerId) return false;
+      const contributor = actions.find(item => item.id === row.actionId);
+      return !contributor || !('kind' in contributor) || !!contributor.boneTracks?.length ||
+        !!contributor.headAnchorPartId || ('partPivotOffsets' in contributor && Boolean(contributor.partPivotOffsets));
+    });
+    const dependent = action && 'kind' in action && !hasComplexContributor
+      ? findParticleAnchoredToParts(before, event.layerId, new Set(action.tracks.map(track => track.partId)))
+      : before.layers.find(layer => layer.particleEmitter?.anchor?.layerId === event.layerId);
+    if (dependent) throw Error('粒子“' + dependent.name + '”绑定到将改变的表演部件；其出生姿态或尾部无法可靠保持，请单独确认。');
+  }
+}
 function validateRanges(ranges: readonly Timing[] | undefined, shot: Shot): Timing[] {
   if (!ranges) return [];
   if (ranges.length > 100 || ranges.some(row => !Number.isSafeInteger(row.startMs) || !Number.isSafeInteger(row.endMs) ||
@@ -130,6 +160,26 @@ export function describeScriptLineVoiceTarget(project: Project, shotId: string) 
  * or `borrow-pause` borrows legal space within the same shot without changing shot duration,
  * never silently trims a new recording, and never claims a candidate mouth draft
  * has already been analyzed. */
+/** A stored event anchor (not proximity or an inferred speaker) is the
+ * narrow native relation we can verify. Motion groups/cameras and other
+ * controller/compound anchors remain on their existing dedicated editor. */
+export function scriptLinePerformanceAnchorOptions(project: Project, shotId: string) {
+  const shot = project.shots.find(row => row.id === shotId);
+  if (!shot) return [];
+  return (shot.dialogueAnchors ?? []).flatMap(anchor => {
+    if (anchor.target.kind !== 'event') return [];
+    const eventId = anchor.target.eventId;
+    const event = shot.timelineEvents.find(row => row.id === eventId);
+    const layer = event && shot.layers.find(row => row.id === event.layerId);
+    const line = shot.dialogues.find(row => row.id === anchor.dialogueId);
+    if (!event || (event.type !== 'expression' && event.type !== 'character-action') || !layer || layer.locked || !line ||
+        event.startMs - (anchor.edge === 'start' ? line.startMs : line.endMs) !== anchor.offsetMs ||
+        (shot.effectCues ?? []).some(cue => cue.eventIds.includes(eventId))) return [];
+    return [{ anchorId: anchor.id, dialogueId: line.id, dialogueText: line.text, eventId, layerName: layer.name,
+      timing: timeSpan(event), edge: anchor.edge }];
+  });
+}
+
 function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoiceRevisionInput) {
   const { shotId, dialogueId } = input;
   const revision = planScriptLineRevision(project, input);
@@ -143,9 +193,10 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
       (row.mode !== 'follow' && row.mode !== 'lock'))) throw new Error('声音授权与当前正式关联不一致。');
   const followGeneratedDialogueIds = new Set(input.followGeneratedDialogueIds ?? []);
   if (input.followGeneratedDialogueIds?.some(id => id === dialogueId || !shot.dialogues.some(row => row.id === id))) throw new Error('自动口型跟随授权对白已失效。');
+  const performanceAnchorOptions = scriptLinePerformanceAnchorOptions(project, shotId);
   const followPerformanceEventIds = new Set(input.followPerformanceEventIds ?? []);
   if (input.followPerformanceEventIds?.some(id => !shot.timelineEvents.some(event => event.id === id &&
-    (event.type === 'expression' || (event.type === 'mouth-pose' && event.origin === 'manual'))))) throw new Error('手调表现授权事件已失效。');
+    (event.type === 'expression' || (event.type === 'mouth-pose' && event.origin === 'manual') || performanceAnchorOptions.some(option => option.eventId === id))))) throw new Error('手调表现授权事件已失效。');
   const oldClip = getClip(shot, line);
   const asset = project.assets.find(row => row.id === input.assetId);
   if (asset?.kind !== 'audio' || !asset.sha256 || asset.durationMs === undefined || asset.metadata?.status === 'error')
@@ -194,6 +245,8 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
     let borrowMovedClipIds = new Set<string>();
     let borrowFollowedEventIds = new Set<string>();
     const generatedFollowedIds = new Set<string>();
+    const nativeAnchorEventIds = new Set<string>();
+    const approvedAnchorIds = new Set<string>();
     let soundChanges: SoundChange[] = [];
     const reservedTailSilenceMs = Math.max(0, Math.round(input.reservedTailSilenceMs ?? 0));
     const manualPerformancePolicy: BorrowTailManualPolicy = input.manualPerformancePolicy ?? 'keep-in-place';
@@ -338,6 +391,14 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
         }
         borrowMovedClipIds = new Set(movedAudioClipIds);
         borrowFollowedEventIds = new Set(followedEventIdList);
+        for (const option of performanceAnchorOptions) {
+          if (!borrowMovedDialogueIds.has(option.dialogueId) || manualPerformancePolicy !== 'follow-dialogue' ||
+            !followPerformanceEventIds.has(option.eventId)) continue;
+          approvedAnchorIds.add(option.anchorId);
+          nativeAnchorEventIds.add(option.eventId);
+          if (!borrowFollowedEventIds.has(option.eventId)) followedEventIdList.push(option.eventId);
+          borrowFollowedEventIds.add(option.eventId);
+        }
         for (const eventId of borrowFollowedEventIds) {
           const event = shot.timelineEvents.find(row => row.id === eventId);
           if (event && borrowedPause && (event.endMs + borrowMs > borrowedPause.endMs ||
@@ -359,7 +420,17 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
         if (unboundDialogueAudio.length) {
           blockers.push('后续存在未绑定到顺延对白的对白音轨，保留原版。');
         }
-        const hasMovedAnchor = (shot.dialogueAnchors ?? []).some(anchor => borrowMovedDialogueIds.has(anchor.dialogueId));
+        const unsupportedMovedAnchors = (shot.dialogueAnchors ?? []).filter(anchor => borrowMovedDialogueIds.has(anchor.dialogueId) && !approvedAnchorIds.has(anchor.id));
+        const hasMovedAnchor = unsupportedMovedAnchors.length > 0;
+        for (const anchor of unsupportedMovedAnchors) {
+          const relatedLine = getLine(shot, anchor.dialogueId);
+          const target = anchor.target;
+          const event = target.kind === 'event' ? shot.timelineEvents.find(row => row.id === target.eventId) : undefined;
+          const label = '后续对白“' + relatedLine.text + '”的' + (event ? '关联表演 ' + event.startMs + 'ms' : anchor.target.kind === 'camera' ? '关联运镜' : '关联动作关键帧') + '未获确切跟随授权或超出支持范围，保留原版。';
+          blockers.push(label);
+          borrowConflicts.push({ kind: 'uncertain-association', severity: 'blocker', dialogueId: relatedLine.id,
+            dialogueText: relatedLine.text, ...(event && { eventId: event.id }), ...(event ? timeSpan(event) : timeSpan(relatedLine)), label });
+        }
         const hasMovedCue = (shot.effectCues ?? []).some(cue =>
           cue.dialogueIds?.some(id => borrowMovedDialogueIds.has(id)) ||
           cue.audioClipIds.some(id => borrowMovedClipIds.has(id)) ||
@@ -375,7 +446,7 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
             borrowFollowedEventIds.add(event.id); generatedFollowedIds.add(event.id); followedEventIdList.push(event.id);
           }
         }
-        const hasOwnedFollowEvent = (shot.dialogueAnchors ?? []).some(anchor => anchor.target.kind === 'event' && borrowFollowedEventIds.has(anchor.target.eventId)) ||
+        const hasOwnedFollowEvent = (shot.dialogueAnchors ?? []).some(anchor => anchor.target.kind === 'event' && borrowFollowedEventIds.has(anchor.target.eventId) && !approvedAnchorIds.has(anchor.id)) ||
           (shot.effectCues ?? []).some(cue => cue.eventIds.some(id => borrowFollowedEventIds.has(id)));
         if (hasMovedAnchor || hasMovedCue || hasOwnedFollowEvent) {
           blockers.push('后续对白包含未支持的关联动作或绑定录音组，需单独确认，保留原版。');
@@ -495,7 +566,7 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
                   return moved && event.startMs >= moved.startMs && event.endMs <= moved.endMs
                     ? { ...event, dialogueId: linked } : event;
                 }
-                if (borrowFollowedEventIds.has(event.id)) {
+                if (borrowFollowedEventIds.has(event.id) && !nativeAnchorEventIds.has(event.id)) {
                   const restoredDialogueId = detachedDialogueIds.get(event.id);
                   return {
                     ...event,
@@ -520,6 +591,15 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
               };
             }),
           };
+          if (approvedAnchorIds.size) {
+            // Ripple owns the dialogue/recording positions. The native anchor
+            // owner follows the proven events once using the original anchor
+            // and the actual new line clock, not an independently copied key.
+            const anchored = followDialogueAnchors(baseForBind, shot, getShot(baseForBind, shotId));
+            baseForBind = { ...baseForBind, shots: baseForBind.shots.map(row => row.id === shotId ? anchored : row) };
+            if (stableReceiptJson(anchored.dialogueAnchors) !== stableReceiptJson(shot.dialogueAnchors))
+              throw new Error('关联表演不能保持原锚点偏移，请独立核对。');
+          }
         }
         const arranged = line.endMs <= line.startMs && input.recordingStartMs !== undefined
           ? dialogue.setTiming(baseForBind, { shotId, dialogueId, ...recordingTiming }) : baseForBind;
@@ -627,6 +707,7 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
           (shot.effectCues ?? []).some(cue => !activeCueDeltas.has(cue.id) &&
             stableReceiptJson(cue) !== stableReceiptJson(settledShot.effectCues?.find(row => row.id === cue.id))))
           throw new Error('声音提示联动改变了未授权关联，保留原版。');
+        assertUnchangedVoiceParticleDependencies(project, shot, settledShot);
         soundChanges = changedSounds;
         next = settled;
         candidate = next;
@@ -646,6 +727,7 @@ type VoiceChoice = ReturnType<typeof planScriptLineVoiceRevisionCore>['choices']
   extension?: ScriptLineVoiceExtensionSummary;
 };
 interface ScriptLineVoiceExtensionSummary {
+  purpose: 'cover-shortfall' | 'preserve-tail';
   addedMs: number;
   legalShortfallMs: number;
   executableWhenAuthorized: boolean;
@@ -662,10 +744,10 @@ interface ScriptLineVoiceExtensionSummary {
 /** An extension is a separate explicitly approved candidate, not an automatic
  * fallback. Keep the formal shot/sequence editors as owners of duration and
  * occurrence placement; never rewrite a timed external relation. */
-export function planScriptLineVoiceRevision(project: Project, input: ScriptLineVoiceRevisionInput) {
+function planScriptLineVoiceRevisionChoices(project: Project, input: ScriptLineVoiceRevisionInput) {
   const base = planScriptLineVoiceRevisionCore(project, input);
   const choices: VoiceChoice[] = [...base.choices];
-  if (choices.some(choice => choice.project)) return { ...base, choices };
+  const hasOrdinaryChoice = choices.some(choice => choice.project);
   const shot = getShot(project, input.shotId);
   const borrow = base.choices.find(choice => choice.mode === 'borrow-tail')!;
   const futureEnds = (borrow.borrowTail?.movedDialogueIds ?? []).map(id => {
@@ -706,8 +788,21 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
     ? [event.endMs + (event.startMs === event.endMs && base.target.occurrences.length > 0 ? 1 : 0)] : []);
   // Reserved tail silence is an audio constraint; a following visual expression
   // can continue through that quiet interval but cannot cross the shot boundary.
-  const requiredEnd = Math.max(Math.max(borrow.recordingTiming.endMs, borrow.subtitleTiming.endMs, ...futureEnds, ...followingSoundEnds) + reserve,
+  const minimumEnd = Math.max(Math.max(borrow.recordingTiming.endMs, borrow.subtitleTiming.endMs, ...futureEnds, ...followingSoundEnds) + reserve,
     ...followingEventEnds);
+  // If borrowing already fits, an explicitly selected extension can keep the
+  // old tail rather than consume it. A last-line legal adjustment likewise
+  // can keep the old tail when a longer real recording expands its envelope.
+  // This is independent of the minimum shortfall candidate, not a fictitious deficit.
+  const oldEnvelopeEnd = Math.max(base.oldTiming.endMs, base.oldRecording.endMs, originalLine.subtitleWindow?.endMs ?? 0);
+  const adjustment = choices.find(choice => choice.mode === 'adjust' && choice.project);
+  const noLaterLine = !shot.dialogues.some(row => row.id !== originalLine.id && row.endMs > oldEnvelopeEnd);
+  const preserveTailMs = borrow.project && delta > 0 ? delta : adjustment && noLaterLine
+    ? Math.max(0, adjustment.recordingTiming.endMs - oldEnvelopeEnd) : 0;
+  if (hasOrdinaryChoice && !preserveTailMs && delta <= 0 && borrow.recordingTiming.endMs <= oldEnvelopeEnd)
+    return { ...base, choices };
+  const preserveTail = hasOrdinaryChoice && minimumEnd <= shot.durationMs && preserveTailMs > 0;
+  const requiredEnd = preserveTail ? Math.max(minimumEnd, shot.durationMs + preserveTailMs) : minimumEnd;
   const addedMs = requiredEnd - shot.durationMs;
   if (addedMs <= 0 || !Number.isSafeInteger(addedMs)) return { ...base, choices };
 
@@ -748,9 +843,10 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
     const affectedGainBuses = sequence?.audioMix?.buses
       ? Object.entries(sequence.audioMix.buses).flatMap(([name, bus]) => bus?.keys?.some(key => key.timeMs >= changedFrom) ? [name] : [])
       : [];
-    const legalShortfallMs = Math.max(addedMs, borrow.borrowTail?.shortfallMs ?? 0);
+    const legalShortfallMs = Math.max(0, minimumEnd - shot.durationMs, borrow.borrowTail?.shortfallMs ?? 0);
     extension.extension = {
       affectedAudio, affectedGainBuses,
+      purpose: preserveTail ? 'preserve-tail' : 'cover-shortfall',
       addedMs, legalShortfallMs, executableWhenAuthorized: false,
       shotBeforeMs: shot.durationMs, shotAfterMs: requiredEnd,
       episodeBeforeMs: before.durationMs, episodeAfterMs: after.durationMs, sequenceName: sequence?.name,
@@ -830,6 +926,65 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
     Object.assign(extension, { ...candidate, mode: 'extend', extension: extension.extension });
   } catch (error) { return fail(error instanceof Error ? error.message : '不能安全延长镜头。'); }
   return { ...base, choices };
+}
+
+export interface ScriptLineVoiceTimingImpact {
+  kind: 'dialogue' | 'subtitle' | 'recording' | 'mouth' | 'performance' | 'sound';
+  id: string;
+  label: string;
+  disposition: 'fixed' | 'follow' | 'changed' | 'removed' | 'added' | 'detached';
+  before?: Timing;
+  after?: Timing;
+}
+
+/** Derive the preview receipt from the actual formal candidate, never a
+ * proposed delta that was rejected by the native editor. Shot-local ms. */
+export function scriptLineVoiceTimingImpact(base: Project, candidate: Project, shotId: string, dialogueId: string): ScriptLineVoiceTimingImpact[] {
+  const oldShot = getShot(base, shotId), nextShot = getShot(candidate, shotId);
+  const rows: ScriptLineVoiceTimingImpact[] = [];
+  const add = (kind: ScriptLineVoiceTimingImpact['kind'], id: string, label: string, before?: Timing, after?: Timing,
+    changed = false, detached = false) => {
+    if (!before && !after) return;
+    const displacement = before && after ? after.startMs - before.startMs : 0;
+    const disposition = !before ? 'added' : !after ? 'removed' : detached ? 'detached' : changed ? 'changed' :
+      displacement && after.endMs - before.endMs === displacement ? 'follow' :
+      stableReceiptJson(timeSpan(before)) === stableReceiptJson(timeSpan(after)) ? 'fixed' : 'changed';
+    rows.push({ kind, id, label, disposition, ...(before && { before: timeSpan(before) }), ...(after && { after: timeSpan(after) }) });
+  };
+  for (const row of oldShot.dialogues) {
+    const next = nextShot.dialogues.find(item => item.id === row.id);
+    add('dialogue', row.id, row.text, row, next, row.id === dialogueId && row.text !== next?.text);
+    add('subtitle', row.id, row.text, row.subtitleHidden ? undefined : row.subtitleWindow ?? row,
+      !next || next.subtitleHidden ? undefined : next.subtitleWindow ?? next);
+    const before = getClip(oldShot, row), after = next && getClip(nextShot, next);
+    add('recording', row.id, row.text, before, after, row.id === dialogueId && (before?.assetId !== after?.assetId || before?.offsetMs !== after?.offsetMs));
+  }
+  for (const clip of oldShot.audioClips.filter(row => row.role !== 'dialogue')) {
+    const next = nextShot.audioClips.find(row => row.id === clip.id);
+    add('sound', clip.id, clip.name, clip, next);
+  }
+  const nextEvents = new Map(nextShot.timelineEvents.map(event => [event.id, event]));
+  const anchoredEvents = new Set((oldShot.dialogueAnchors ?? []).flatMap(anchor => anchor.target.kind === 'event' ? [anchor.target.eventId] : []));
+  for (const event of oldShot.timelineEvents) {
+    const next = nextEvents.get(event.id);
+    nextEvents.delete(event.id);
+    if (event.type !== 'mouth-pose' && event.type !== 'expression' && event.type !== 'character-action' && !anchoredEvents.has(event.id)) continue;
+    const label = oldShot.layers.find(row => row.id === event.layerId)?.name ?? '表演';
+    const detached = event.type === 'mouth-pose' && next?.type === 'mouth-pose' && !!event.dialogueId && !next.dialogueId;
+    add(event.type === 'mouth-pose' ? 'mouth' : 'performance', event.id,
+      label + (event.type === 'mouth-pose' ? event.origin === 'manual' ? ' · 手调口型' : ' · 自动口型' : ' · 表演'),
+      event, next, false, detached);
+  }
+  for (const event of nextEvents.values()) if (event.type === 'mouth-pose') {
+    add('mouth', event.id, (nextShot.layers.find(row => row.id === event.layerId)?.name ?? '表演') + ' · 自动口型', undefined, event);
+  }
+  return rows;
+}
+
+export function planScriptLineVoiceRevision(project: Project, input: ScriptLineVoiceRevisionInput) {
+  const plan = planScriptLineVoiceRevisionChoices(project, input);
+  return { ...plan, choices: plan.choices.map(choice => ({ ...choice,
+    timingImpact: choice.project ? scriptLineVoiceTimingImpact(project, choice.project, input.shotId, input.dialogueId) : undefined })) };
 }
 
 export type ScriptLineVoiceRevisionPlan = ReturnType<typeof planScriptLineVoiceRevision>;

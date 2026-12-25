@@ -29,7 +29,7 @@ const motion = new LayerMotionService();
 const pose = (project: Project, shot: Shot, timeMs: number, outputFrame = false) =>
   projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, timeMs, project, outputFrame
     ? { graphicFrameTimeMs: resolveExportFrameAuthoringTime(timeMs, shot.durationMs) } : undefined)).layers;
-const propCopies = (shot: Shot, prop: Layer) => new Set(shot.layers.filter(row =>
+export const propCopies = (shot: Shot, prop: Layer) => new Set(shot.layers.filter(row =>
   prop.source.kind === 'asset' && row.source.kind === 'asset' && row.source.assetId === prop.source.assetId).map(row => row.id));
 
 function assertSingleVisibleProp(sample: ReturnType<typeof pose>, copies: ReadonlySet<string>, expectedId: string, where: string,

@@ -1,4 +1,4 @@
-import type { ExportSegmentEvidence, ExportCaptureWork, ExportDeliveryTiming, ExportFrameWork, RasterDecisions, SegmentRecoveryRange } from '../../shared/export-production-check';
+import type { EditorialSegmentConservativeReason, ExportSegmentEvidence, ExportCaptureWork, ExportDeliveryTiming, ExportFrameWork, RasterDecisions, SegmentRecoveryRange } from '../../shared/export-production-check';
 
 export const segmentRedrawLabels: Record<string, string> = {
   'no-indexed-match': '没有匹配的留存片段', 'unverified-mixed-media': '混合媒体片段未证明可复用', 'unverified-editorial-transition': '转场片段未证明可复用', 'slot-budget': '缓存额度不足',
@@ -29,9 +29,20 @@ const segmentDifferenceLabels: Record<string, string> = {
   'segment-boundary-clock': '片段边界时间槽变化', 'boundary-drawing': '边界画格求值依据变化',
   'previous-not-retained': '前次已知未留存', 'previous-retained-not-indexed': '前次已留存，本次未找到索引',
 };
+const editorialConservativeLabels: Record<EditorialSegmentConservativeReason, string> = {
+  'sequence-captions': '作品字幕', presentation: '交付构图', 'unresolved-occurrence': '出场范围未核实',
+  'unresolved-take': '演法未核实', dialogue: '对白', 'shared-scene': '共享场景', 'effect-cue': '接点绑定',
+  'recurring-rule': '重复规则', 'retained-duration': '保留的镜头内容', camera: '运镜',
+  'complex-timeline-event': '复杂动作', 'complex-layer': '复杂图层', 'audio-driven-particle': '音频驱动粒子',
+  'visual-manifest-unavailable': '画面依赖未核实',
+};
 export function SegmentEvidenceList({ evidence }: { evidence: ExportSegmentEvidence }) {
+  const conservative = evidence.segments.filter(row => row.editorial?.identityBasis === 'conservative-document');
+  const exclusions = [...new Set(conservative.flatMap(row => row.editorial!.conservativeReasons))];
   const target = evidence.targetVideoBitrateKbps === undefined ? '自动质量' : evidence.targetVideoBitrateKbps + ' kbps';
   return <><p>编码目标：{target} · 成片探测视频流均值：{evidence.outputAverageVideoBitrateKbps?.toFixed(1) ?? '未知'} {evidence.outputAverageVideoBitrateKbps !== undefined && 'kbps'}</p>
+    {conservative.length > 0 && <p>部分片段采用整份作品核对{exclusions.length > 0 &&
+      '（' + exclusions.map(reason => editorialConservativeLabels[reason]).join('、') + '）'}，这不代表画面实际变化。</p>}
     <ul>{evidence.segments.map(row => <li key={row.fromFrame}>
       {row.shotName ?? '输出区间'} · {exportFrameRange(row.fromFrame, row.endFrameExclusive)} ·
       {' '}{row.estimated === 'retained' ? '预计复用留存' : row.estimated === 'same-job' ? '预计本次复用' : segmentRedrawLabels[row.estimated]} ·

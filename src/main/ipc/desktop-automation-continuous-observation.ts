@@ -451,7 +451,8 @@ const playOpening=byId('play-opening');
 let queuedFullPlay=false;
 function updatePlayControls(){
   const canQueue=awaitingTail&&!loop.checked&&direction.value==='forward';
-  playOpening.hidden=!canQueue||playing;
+  playOpening.hidden=targetInvalid||!canQueue||playing;
+  playOpening.disabled=targetInvalid;
   play.textContent=playing?'暂停':queuedFullPlay?'取消等待':canQueue?'整段连播':'播放';
   play.disabled=targetInvalid;
 }
@@ -462,6 +463,7 @@ function cancelQueuedPlay(){
   updatePlayControls();
 }
 let heldAtFrontier=false, tailAudio, audioBase=candidates, audioFrontier=length, audioReadyLength=length, playedOnce=false, pendingReplay=false;
+let warmReplayRequestedAt=null,warmReplayStartMs=null;
 function createLaneRun(){return {displayed:new Set(),undecoded:new Set(),skipped:new Set(),audioAdvancedMs:null,beatCrossed:null,tailCrossed:null,jointReady:null,playAcknowledgedMs:null};}
 function createRun(number){return {number,started:false,selection:listen.value,direction:direction.value,rate:playRate(),aligned:alignedView(),lanes:columns.map(createLaneRun),allDisplayed:new Set(),failed:false};}
 let run=createRun(0), lastRun=null;
@@ -635,6 +637,7 @@ function renderMetrics(){
       m.lanes.map(l=>l.label+' 已备 '+l.preparedCount+'/'+length+' 画布绘制 '+l.displayedCount+'/未解 '+l.undecodedCount+'/跳 '+l.skippedCount).join(' / ')
     :m.undecodedCount?' · 未解 '+m.undecodedCount+' 帧':'';
   metricsBody.textContent='自打开页：首画布 '+fmt(m.firstFrameDisplayedMs)+' · 首声轨起播 '+fmt(m.firstAudibleStartMs)+' · 尾段备齐 '+fmt(m.fullReadyAtMs)+' · 重播 '+fmt(m.replayStartedMs)+
+    (warmReplayStartMs!==null?' · 页内暖重播起播 '+fmt(warmReplayStartMs):'')+
     ' · 已备 '+m.preparedCount+'/'+length+' 帧 · 画布绘制 '+m.displayedCount+' 帧 · 跳 '+m.skippedCount+' 帧'+prev+' · 停顿 '+m.stallCount+' 次/'+m.stallMs+' ms · 最大音画差 '+m.maxAudioDriftMs+' ms'+detail+
     ' · 客户端 '+(client.frame===null?'拖动待定':'F'+client.frame)+' · 明确解码 '+client.decoded+'/'+client.expected+
     '（独立源 '+(client.uniqueDecoded??0)+'） · 当前各版画布提交 '+client.drawSubmitted+'/'+columns.length+
@@ -650,7 +653,7 @@ function renderMetrics(){
       basis:'player-page-performance-now',physicalDisplay:'unknown',physicalHearing:'unknown',
       targetFrame:observationDiagnostic.targetFrame,targetPairDrawMs,firstJointReadyMs:metrics.firstJointReadyMs,
       firstJointReadyFrame:metrics.firstJointReadyFrame,firstJointReadyOrigin,
-      firstMediaPlayAcknowledgedMs:m.firstAudibleStartMs,firstMediaPlayOrigin,
+      firstMediaPlayAcknowledgedMs:m.firstAudibleStartMs,firstMediaPlayOrigin,warmReplayStartMs,
       currentRun:{number:run.number,started:run.started,selection:run.selection,direction:run.direction,rate:run.rate,aligned:run.aligned},
       previousRun:lastRun,
       fullReadyAtMs:m.fullReadyAtMs,stallCount:m.stallCount,stallMs:m.stallMs,visibility:client.visibility,
@@ -767,6 +770,11 @@ function loopWrapPositions(backwards){
 }
 function updateWindow(){
   activeSrcs.clear();
+  if(targetInvalid){
+    for(const entry of imagePool.values())releaseSharedImage(entry);
+    decodeQueue.length=0;
+    return;
+  }
   for(const src of boundarySrcs)activeSrcs.add(src);
   if(canIdlePrewarm()){
     for(const src of idlePrewarmed)if(imagePool.has(src))activeSrcs.add(src);
@@ -841,7 +849,15 @@ function updateWindow(){
   decodeQueue=warmList;
   pumpDecodeQueue();
 }
+function markPendingSeek(){
+  const frame=columns[0]?.frames[pendingSeek]?.frameIndex;
+  for(const column of columns)column.status.textContent='旧画格 · 等待定位 '+(frame===undefined?'—':'F'+frame);
+}
 function render(){
+  // A late image decode/tail notification must not resubmit the old frame
+  // during the pending native drag. Keep the last picture explicitly old
+  // until the single coalesced animation frame commits the requested index.
+  if(pendingSeek!==null){markPendingSeek();renderMetrics();return;}
   const frameIndex=columns[0]?.frames[index]?.frameIndex;
   renderReference();
   if(pendingSeek===null)seek.value=String(index);
@@ -892,13 +908,27 @@ function render(){
   if(playing&&drawnAll&&sharedFrameId!==undefined)run.allDisplayed.add(sharedFrameId);
   renderOverlay();renderMetrics();
 }
-function failTargetPlayback(){
-  if(!targetLocal||targetInvalid)return;
+function invalidatePlayback(){
+  if(targetInvalid)return;
   targetInvalid=true;
   run.failed=true;
   stop();interruptRun('target-invalid');
   audio.removeAttribute('src');audio.load();
-  audioStatus.textContent='目标附近共同画声已失效，请重新观察';renderMetrics();
+  audioStatus.textContent=targetLocal?'目标附近共同画声已失效（旧画格），请重新观察':'观察已失效（旧画格），请重新观察';
+  if(opening)opening.textContent='已失效 · 旧画格';
+  renderMetrics();
+}
+function failTargetPlayback(){if(targetLocal)invalidatePlayback();}
+function replayVerifiedWindow(){
+  if(targetInvalid||!length)return;
+  // Keep the existing bounded decoded resources and current listening lane;
+  // resetting the media clock is not a new decoder or a new WAV load.
+  const requestedAt=performance.now();
+  interruptRun('replay');
+  move(direction.value==='reverse'?lastFrame():firstFrame(),true);
+  warmReplayRequestedAt=requestedAt;
+  warmReplayStartMs=null;
+  startPlayback(targetLocal);
 }
 function invalidateClock(){
   if(!heldAtFrontier)finishStall();
@@ -915,6 +945,7 @@ function startClock(epoch,position=index){
   if(!playing||epoch!==audioEpoch)return;
   finishStall();
   playedOnce=true;
+  if(warmReplayRequestedAt!==null){warmReplayStartMs=performance.now()-warmReplayRequestedAt;warmReplayRequestedAt=null;}
   if(pendingReplay){
     pendingReplay=false;
     if(metrics.replayStartedMs===null)metrics.replayStartedMs=performance.now();
@@ -961,8 +992,8 @@ function beginAudioPlayback(epoch,openingReady){
       if(prefixEnd&&scheduled===null)startClock(epoch,audio.currentTime*fps);
     };
     audio.play().then(()=>{
-      if(targetInvalid){audio.pause();return;}
-      if(epoch!==audioEpoch||!playing)return;
+      if(targetInvalid||!playing){audio.pause();return;}
+      if(epoch!==audioEpoch)return;
       const now=performance.now();
       const lane=run.lanes[Number(listen.value)];
       if(lane)lane.playAcknowledgedMs??=now;
@@ -994,7 +1025,7 @@ function beginAudioPlayback(epoch,openingReady){
 }
 function syncAudio(waitForOpening){
   cancelQueuedPlay();
-  if(targetInvalid){audioStatus.textContent='目标附近共同画声已失效，请重新观察';return;}
+  if(targetInvalid)return;
   const muted=listen.value==='mute', selected=selectedSound(index);
   const src=selected?.audioSrc;
   const epoch=invalidateClock();
@@ -1042,6 +1073,7 @@ function stop(preserveWarm=false){
   cancelQueuedPlay();
   playing=false;
   pendingReplay=false;
+  warmReplayRequestedAt=null;
   decodeQueue.length=0;
   if(preserveWarm&&canIdlePrewarm()){
     idlePaused=false;
@@ -1065,7 +1097,7 @@ function move(value,preserveWarm=false){
   render();
 }
 function queueSeek(){
-  pendingSeek=Number(seek.value);stop();interruptRun('seek');renderMetrics();
+  pendingSeek=Number(seek.value);stop();interruptRun('seek');markPendingSeek();renderMetrics();
   if(seekRedraw===null)seekRedraw=requestAnimationFrame(()=>{
     seekRedraw=null;
     if(pendingSeek!==null)move(pendingSeek);
@@ -1291,7 +1323,7 @@ updatePlayControls();syncAudio();renderLoop();render();scheduleIdlePrewarm();
 if(awaitingTail)opening.textContent='可先看已核验的开头。后续补齐时在本窗口继续。';
 let decodingTail=false, queuedTail;
 function receiveTail(update){
-  if(!awaitingTail)return;
+  if(!awaitingTail||targetInvalid)return;
   if(decodingTail){queuedTail={update};return;}
   const failTail=()=>{
     awaitingTail=false;
@@ -1316,6 +1348,7 @@ function receiveTail(update){
   const wholeTail=update.progressiveAudio||candidates.some(lane=>lane.follow)||audioBase.some(lane=>lane.audioSrc)||update.lanes.some(lane=>lane.audioSrc);
   let published=0;
   function publishReady(){
+    if(targetInvalid)return;
     let end=published;
     while(remaining[end]===0)end++;
     // Audio and tracked crops switch as a full interval. Only plain silent
@@ -1372,15 +1405,21 @@ function receiveTail(update){
   };
   for(const lane of rows)for(const [position,row] of lane.entries()){
     row.image.onload=()=>{
+      if(targetInvalid){row.image.onload=row.image.onerror=null;row.image.removeAttribute('src');return;}
       if(!row.image.naturalWidth||!row.image.naturalHeight){invalidImage();return;}
       row.image.onload=null;
       if(--remaining[position]===0)publishReady();
     };
-    row.image.onerror=invalidImage;
+    row.image.onerror=()=>{if(targetInvalid){row.image.onload=row.image.onerror=null;row.image.removeAttribute('src');return;}invalidImage();};
     row.image.src=row.src;
   }
 }
 if(targetLocal&&!targetInvalid)globalThis.rehearsalPlayback.onTail(()=>failTargetPlayback());
 else if(awaitingTail)globalThis.rehearsalPlayback.onTail(receiveTail);
+globalThis.rehearsalPlayback?.onControl?.(control=>{
+  if(control==='invalidate')invalidatePlayback();
+  else if(control==='replay')replayVerifiedWindow();
+  else if(control==='pause'&&!targetInvalid){stop(true);interruptRun('pause');renderMetrics();}
+});
 </script></html>`;
 }

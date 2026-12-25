@@ -51,6 +51,15 @@ const ObservationReceipt = z.object({
     openingSoundReadyMs: z.number().nonnegative().optional(), firstPlayableMs: z.number().nonnegative().optional(),
     firstAudiblePlayableMs: z.number().nonnegative().optional(), fullReadyMs: z.number().nonnegative().optional(),
     settledMs: z.number().nonnegative().optional(),
+    queuedMs: z.number().nonnegative().optional(), projectionMs: z.number().nonnegative().optional(),
+    visualProofMs: z.number().nonnegative().optional(), pictureFreezeMs: z.number().nonnegative().optional(),
+    pictureCaptureMs: z.number().nonnegative().optional(), pictureVerifyMs: z.number().nonnegative().optional(),
+    publicationMs: z.number().nonnegative().optional(),
+    soundtrackStages: z.array(z.object({ candidateId: z.uuid(), stage: z.enum(['opening', 'full']),
+      outcome: z.enum(['mixed', 'reused', 'unavailable']), sourceVerifyMs: z.number().nonnegative().optional(),
+      preparationMs: z.number().nonnegative().optional(), sourcePreparationMs: z.number().nonnegative().optional(),
+      mixMs: z.number().nonnegative().optional(), pcmVerifyMs: z.number().nonnegative().optional(),
+      filePublishMs: z.number().nonnegative().optional() })).optional(),
     lanes: z.array(z.object({ candidateId: z.uuid(), targetPngReadableMs: z.number().nonnegative().optional(),
       openingSoundReadyMs: z.number().nonnegative().optional(), openingSound: z.enum(['verified-waveform', 'explicit-silent', 'unavailable']).optional() })).optional(),
   }).optional(),
@@ -87,6 +96,9 @@ type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; subm
 // Order responses by when status was requested, not when a prior file read began.
 function applyReceipt(entry: ObservationEntry, next: Receipt, order: number): ObservationEntry {
   if (order <= (entry.receiptOrder ?? 0) || next.revision !== entry.receipt.revision ||
+      (next.jobId !== undefined && next.jobId !== entry.action.jobId) ||
+      (entry.action.continuous?.previewInitialPlayback === 'target' && next.status !== 'cancelled' &&
+        JSON.stringify(next.priorityFrames) !== JSON.stringify(entry.action.continuous.priorityFrames)) ||
       (entry.receipt.status !== 'running' && next.status === 'running')) return entry;
   return { ...entry, receipt: next, receiptOrder: order, statusError: undefined };
 }
@@ -100,6 +112,13 @@ function ObservationStageTimings({ receipt }: { receipt: Receipt }) {
     <summary>观察阶段统计</summary>
     <p>自 Main 受理：目标 PNG 齐 {ms(timings.targetReadableMs)} · 节拍画格齐 {ms(timings.openingPicturesReadableMs)} · 各版节拍同期声准备 {ms(timings.openingSoundReadyMs)} · 可播文件 {ms(timings.firstPlayableMs)} · 完整就绪 {ms(timings.fullReadyMs)}</p>
     {timings.lanes?.map(lane => <p key={lane.candidateId}>{receipt.candidates.find(row => row.id === lane.candidateId)?.label ?? '候选'} · 目标 PNG {ms(lane.targetPngReadableMs)} · {lane.openingSound === 'explicit-silent' ? '明确静音' : lane.openingSound === 'verified-waveform' ? '同期声文件已核验' : lane.openingSound === 'unavailable' ? '同期声不可用' : '同期声待核对'} {ms(lane.openingSoundReadyMs)}</p>)}
+    {timings.queuedMs !== undefined && <p>Main 累计分阶段（不相加）：排队 {ms(timings.queuedMs)} · 投影 {ms(timings.projectionMs)} · 画面复用证明 {ms(timings.visualProofMs)} · 冻结 {ms(timings.pictureFreezeMs)} · 捕获/写盘 {ms(timings.pictureCaptureMs)} · 画格核验 {ms(timings.pictureVerifyMs)} · 发布 {ms(timings.publicationMs)}</p>}
+    {timings.soundtrackStages?.map((stage, index) => <p key={stage.candidateId + ':' + stage.stage + ':' + index}>
+      {receipt.candidates.find(row => row.id === stage.candidateId)?.label ?? '候选'} · {stage.stage === 'opening' ? '短片' : '整段'} · {stage.outcome === 'mixed' ? '重新混音' : stage.outcome === 'reused' ? '复用同期声' : '同期声不可用'}
+      {' · '}{[['源字节核验', stage.sourceVerifyMs], ['冻结准备', stage.preparationMs], ['源准备', stage.sourcePreparationMs],
+        ['混音', stage.mixMs], ['PCM 核验', stage.pcmVerifyMs], ['文件发布', stage.filePublishMs]]
+        .filter(([, value]) => value !== undefined).map(([label, value]) => label + ' ' + ms(value as number)).join(' · ')}
+    </p>)}
     <p>客户端画布、媒体时钟与掉帧见同一观察的回放统计；不等于实际显示或导演听感。</p>
   </details>;
 }
@@ -411,6 +430,7 @@ export interface RehearsalObservationControlsProps {
   candidates: readonly { id: string; label: string; version?: number }[];
   reachBones?: readonly { key: string; label: string; layerId: string; boneId: string }[];
   currentFrame: number;
+  targetFollowingDisabled?: boolean;
   frameCount: number;
   output: NonNullable<ObserveRehearsalAction['output']>;
   stageSize?: { width: number; height: number };
@@ -433,6 +453,8 @@ export interface RehearsalObservationControlsProps {
   declareAirborne?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId: string | null) => void;
   jumpToContact?: (target: ObservedContactTarget, kind: ContactJump, receiptRevision: number) => void;
   shortlistActions?: readonly { label: string; action: ObserveRehearsalAction }[];
+  comicBeatGroup?: boolean;
+  comicBeatComparison?: NonNullable<ObserveRehearsalAction['continuous']>;
   screeningOnly?: boolean;
   submit: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
 }
@@ -450,7 +472,7 @@ function FollowAdviceConfirmation({ condition, advice, disabled }: { condition: 
 }
 
 export function RehearsalObservationControls({
-  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, stageSize, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, jumpToEyeLocation, declareAirborne, jumpToContact, shortlistActions, screeningOnly, submit,
+  setId, shotId, revision, session, candidates, currentFrame, targetFollowingDisabled, frameCount, output: defaultOutput, stageSize, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, jumpToEyeLocation, declareAirborne, jumpToContact, shortlistActions, comicBeatGroup, comicBeatComparison, screeningOnly, submit,
 }: RehearsalObservationControlsProps) {
   const [first, setFirst] = useState(currentFrame);
   const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
@@ -519,11 +541,12 @@ export function RehearsalObservationControls({
   const [seqOccBinding, setSeqOccBinding] = useState<{ scope: string; occurrenceId: string }>();
   const seqOccurrences = editorial?.reviewOccurrences ?? [];
   const selectedSeqOccurrence = (seqOccBinding?.scope === clueScope
-    ? seqOccurrences.find(row => row.id === seqOccBinding.occurrenceId) : undefined) ?? seqOccurrences[0];
+    ? seqOccurrences.find(row => row.id === seqOccBinding.occurrenceId) : undefined) ?? seqOccurrences.find(row => row.id === comicBeatComparison?.editorialOccurrenceId) ?? seqOccurrences[0];
   const manualOccurrence = editorial?.fps ? selectedSeqOccurrence : undefined;
-  const targetScope = JSON.stringify([clueScope, manualOccurrence?.id, manualOccurrence?.takeId]);
+  const comicSelectionScope = comicBeatGroup ? JSON.stringify(candidates.map(candidate => [candidate.id, candidate.version])) : '';
+  const targetScope = JSON.stringify([clueScope, manualOccurrence?.id, manualOccurrence?.takeId, comicSelectionScope]);
   const [targetDraft, setTargetDraft] = useState<{ scope: string; frame: string }>();
-  const targetText = targetDraft?.scope === targetScope ? targetDraft.frame : String(manualOccurrence?.first ?? 0);
+  const targetText = targetDraft?.scope === targetScope ? targetDraft.frame : String(comicBeatComparison?.editorialSequenceId ? comicBeatComparison.priorityFrames?.[0] ?? manualOccurrence?.first ?? 0 : manualOccurrence?.first ?? 0);
   const targetFrame = targetText.trim() ? Number(targetText) : NaN;
   const targetValid = !!manualOccurrence && Number.isSafeInteger(targetFrame) &&
     targetFrame >= manualOccurrence.first && targetFrame <= manualOccurrence.last;
@@ -535,7 +558,9 @@ export function RehearsalObservationControls({
   const editorialInvalid = outsideOccurrence || !editorial || !sequenceRange.first.trim() || !sequenceRange.last.trim() ||
     !Number.isSafeInteger(firstInSequence) || !Number.isSafeInteger(lastInSequence) ||
     firstInSequence < 0 || lastInSequence < firstInSequence || lastInSequence >= editorial.frameCount || lastInSequence - firstInSequence >= MAX_PROJECT_REHEARSAL_FRAMES;
-  const [choice, setChoice] = useState<ReadonlySet<string> | null>(null);
+  const [choice, updateChoice] = useState<{ scope: string; ids: ReadonlySet<string> | null }>();
+  const currentChoice = choice?.scope === comicSelectionScope ? choice.ids : null;
+  const setChoice = (ids: ReadonlySet<string> | null) => updateChoice({ scope: comicSelectionScope, ids });
   const [format, setFormat] = useState<'default' | '720p' | 'native'>('default');
   const [cropWidth, setCropWidth] = useState<number>();
   const [cropHeight, setCropHeight] = useState<number>();
@@ -558,7 +583,14 @@ export function RehearsalObservationControls({
     torsoBox: torsoBone && { layerId: torsoBone.layerId, boneId: torsoBone.boneId, x: boxX, y: boxY, width: boxW, height: boxH } });
   const reachWindow = ObservationSamplesSchema.safeParse({ kind: 'reach-window', startFrame: first, endFrame: last,
     omitFrames: reachOmit.trim() ? numbers(reachOmit) : undefined });
-  const [jobId, setJobId] = useState<string>();
+  const [requestedJobId, setJobId] = useState<string>();
+  // A deliberate comic comparison can target its authored beat without moving
+  // the timeline. Its authority ends as soon as live position or lanes change.
+  const presetContext = JSON.stringify([scope, comicSelectionScope, currentFrame, targetFollowingDisabled]);
+  const [presetTarget, setPresetTarget] = useState<{ jobId: string; context: string }>();
+  useLayoutEffect(() => {
+    if (presetTarget && presetTarget.context !== presetContext) setPresetTarget(undefined);
+  }, [presetTarget, presetContext]);
   const [contactLayerId, setContactLayerId] = useState('');
   const [followMethodText, setFollowMethodText] = useState('');
   const [methodCondition, setMethodCondition] = useState('');
@@ -594,8 +626,17 @@ export function RehearsalObservationControls({
   const [supportKey, setSupportKey] = useState('');
   const [loopSeam, setLoopSeam] = useState(false);
   const [intentionalSlide, setIntentionalSlide] = useState(false);
-  const [soundKey, setSoundKey] = useState('');
-  const [beatTail, setBeatTail] = useState('');
+  const [soundKey, setSoundKey] = useState(comicBeatComparison?.beatAnchor ? comicBeatComparison.beatAnchor.cueId + ':' + comicBeatComparison.beatAnchor.clipId : '');
+  const [beatTail, setBeatTail] = useState(comicBeatComparison?.beatAnchor?.tailMs?.toString() ?? '');
+  const previousComicSelection = useRef(comicSelectionScope);
+  useLayoutEffect(() => {
+    if (previousComicSelection.current === comicSelectionScope) return;
+    previousComicSelection.current = comicSelectionScope;
+    if (!comicBeatGroup) return;
+    const beat = comicBeatComparison?.beatAnchor;
+    setSoundKey(beat ? beat.cueId + ':' + beat.clipId : '');
+    setBeatTail(beat?.tailMs?.toString() ?? '');
+  }, [comicBeatGroup, comicSelectionScope, comicBeatComparison]);
   const [overlapDraft, setOverlapDraft] = useState({ scope: '', first: '', second: '', reason: '' });
   const [expectedOffset, setExpectedOffset] = useState(0);
   const [noteCategory, setNoteCategory] = useState<keyof typeof AuthoredReviewIssueLabels>('seam');
@@ -609,7 +650,7 @@ export function RehearsalObservationControls({
     handLayer: '', handPart: '', handPoint: '', propLayer: '', propPart: '', propPoint: '', gripStart: '', release: '', occluded: '', intentional: '' });
   const [noteFrame, setNoteFrame] = useState(currentFrame);
   const [noteCandidate, setNoteCandidate] = useState('');
-  const chosen = candidates.filter((candidate, i) => choice ? choice.has(candidate.id) : i < 2);
+  const chosen = candidates.filter((candidate, i) => currentChoice ? currentChoice.has(candidate.id) : i < 2);
   const pickedSource = auditSources?.find(row => row.kind + ':' + row.id === noteSource);
   const regionValues = pictureRegion.trim().split(/[,，]/u).map(text => text.trim() === '' ? NaN : Number(text));
   const regionParsed = ReviewPixelRegionSchema.safeParse({ x: regionValues[0], y: regionValues[1], width: regionValues[2], height: regionValues[3] });
@@ -661,7 +702,15 @@ export function RehearsalObservationControls({
   const overlapRequested = Boolean(overlap.first || overlap.second || overlap.reason.trim());
   const overlapValid = overlap.first !== overlap.second && Boolean(overlap.reason.trim()) &&
     [overlap.first, overlap.second].every(id => auditLayers?.some(layer => layer.id === id));
-  const entries = history?.scope === scope ? history.entries : [];
+  const allEntries = history?.scope === scope ? history.entries : [];
+  // Same rehearsal owner, different exact visible subset. Keep every
+  // accepted job in the existing bounded history and expose only jobs for
+  // the current candidates; returning to full/local resumes its own status.
+  const entries = comicBeatGroup ? allEntries.filter(entry => entry.action.candidateIds.every(id =>
+    id === setId || candidates.some(candidate => candidate.id === id &&
+      (!entry.action.candidateVersions || entry.action.candidateVersions.some(row => row.id === id && row.version === candidate.version))))) : allEntries;
+  const jobId = comicBeatGroup && !entries.some(entry => entry.action.jobId === requestedJobId)
+    ? entries.at(-1)?.action.jobId : requestedJobId;
   const selected = entries.find(entry => entry.action.jobId === jobId);
   const expired = selected?.expired;
   const receipt = expired ? undefined : selected?.receipt;
@@ -710,6 +759,8 @@ export function RehearsalObservationControls({
           retry('原观察回执的任务或版本不匹配。'); return;
         }
         transportDelay = 300;
+        if (targetQueued.current?.jobId === jobId && next.jobId === jobId && !next.queued)
+          targetQueued.current = undefined;
         updateEntry(jobId, entry => applyReceipt(entry, next, order));
         if (next.status === 'running') timer = window.setTimeout(poll, 300);
       } catch {
@@ -736,8 +787,38 @@ export function RehearsalObservationControls({
     } catch { /* An unavailable status channel does not establish expiry. */ }
   }
 
-  async function perform(action: ObserveRehearsalAction, verifySource?: () => Promise<boolean>, originSupport?: Receipt['editorialSupport']) {
-    if (busy) return;
+  // Only an explicitly requested target-local comparison follows scrubbing.
+  // Keep one latest not-yet-submitted intent, with at most one admission IPC
+  // in flight. Main retains the actual observation work and its ownership.
+  const targetIntent = useRef<{ mode: 'project' | 'editorial'; context: string; key: string; generation: number } | undefined>(undefined);
+  const targetGeneration = useRef(0);
+  const pendingTarget = useRef<{ action: ObserveRehearsalAction; generation: number } | undefined>(undefined);
+  const targetAdmission = useRef(false);
+  const targetRaf = useRef<number | undefined>(undefined);
+  const targetQueued = useRef<{ context: string; jobId: string } | undefined>(undefined);
+  const clearTargetIntent = () => {
+    targetIntent.current = undefined;
+    ++targetGeneration.current;
+    pendingTarget.current = undefined;
+    targetQueued.current = undefined;
+    if (targetRaf.current !== undefined) window.cancelAnimationFrame(targetRaf.current);
+    targetRaf.current = undefined;
+  };
+  useLayoutEffect(() => () => {
+    targetIntent.current = undefined;
+    ++targetGeneration.current;
+    pendingTarget.current = undefined;
+    targetQueued.current = undefined;
+    if (targetRaf.current !== undefined) window.cancelAnimationFrame(targetRaf.current);
+  }, []);
+
+  async function perform(action: ObserveRehearsalAction, verifySource?: () => Promise<boolean>, originSupport?: Receipt['editorialSupport'], target?: { generation: number; context: string }) {
+    const current = () => !target || targetIntent.current?.generation === target.generation;
+    if (!target) {
+      if (busy) return;
+      clearTargetIntent();
+    }
+    if (!current()) return;
     setBusy(true);
     setSubmissionError(undefined);
     try {
@@ -752,19 +833,36 @@ export function RehearsalObservationControls({
       }
       if (verifySource && !await verifySource()) return;
       const submittedAt = performance.now();
-      const response = await submit(action);
+      const replacement = target && targetQueued.current?.context === target.context ? targetQueued.current.jobId : undefined;
+      if (target) targetQueued.current = undefined;
+      let response = await submit(replacement ? { ...action, continuous: { ...action.continuous!, replaceQueuedJobId: replacement } } : action);
+      // A queue status may have changed since admission (started, completed,
+      // shared, or retired). The latest valid intent still needs admission;
+      // do not cancel an admitted background context on a failed replacement.
+      if (replacement && !response.ok && response.code === 'INVALID_REQUEST' && current()) response = await submit(action);
       if (!response.ok) {
+        if (!current()) return;
         setSubmissionError({ scope, message: response.message });
         const source = action.continuous?.retryOf ?? action.continuous?.reuseOf;
         if (source && (response.code === 'INVALID_REQUEST' || response.code === 'NOT_FOUND')) void checkExpired(source);
         return;
       }
       const receipt = ObservationReceipt.parse(response.data);
+      if (target && (receipt.revision !== action.expectedRevision ||
+          receipt.jobId !== undefined && receipt.jobId !== action.jobId ||
+          JSON.stringify(receipt.priorityFrames) !== JSON.stringify(action.continuous?.priorityFrames)))
+        throw Error('目标观察回执不匹配。');
+      if (target && receipt.queued && receipt.status === 'running' && targetIntent.current?.context === target.context)
+        targetQueued.current = { context: target.context, jobId: action.jobId };
+      if (!current() && targetIntent.current?.context !== target?.context) return;
+      // An admitted older running context remains intentionally inspectable
+      // in history; it must never become the current target result.
+      if (!current()) revokedTargetViewers.current.add(action.jobId);
       setHistory(previous => ({ scope, entries: [
         ...(previous?.scope === scope ? previous.entries.slice(-11) : []), { action, receipt, submittedAt, ...(originSupport ? { originSupport } : {}) },
       ] }));
-      setJobId(action.jobId);
-    } catch { setSubmissionError({ scope, message: '无法开始观察，请重新选择画格。' }); }
+      if (current()) setJobId(action.jobId);
+    } catch { if (current()) setSubmissionError({ scope, message: '无法开始观察，请重新选择画格。' }); }
     finally { setBusy(false); }
   }
 
@@ -932,29 +1030,82 @@ export function RehearsalObservationControls({
     });
   }
 
-  function watchCut(targetLocal = false) {
+  function buildCut(targetLocal = false): ObserveRehearsalAction | undefined {
     if (!projectWindow || targetLocal && beatTailInvalid) return;
     const { first, after, total, fps } = projectWindow;
     const { startFrame, endFrame, pose } = computeCutWindow(total, fps, first, after, first + currentFrame, 5);
-    return perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
+    return { kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
       candidateIds: selectedCandidates, output, continuous: {
         projectTimeline: true, startFrame, endFrame, priorityFrames: [pose], previewInitialPlayback: targetLocal ? 'target' : true,
         ...(targetLocal && beatAnchor && { beatAnchor }),
-      } });
+      } };
   }
 
-  function watchEditorialCut(targetSeconds: 3 | 5, targetLocal = false) {
+  function buildEditorialCut(targetSeconds: 3 | 5, targetLocal = false): ObserveRehearsalAction | undefined {
     if (!editorial?.fps || !selectedSeqOccurrence || editorial.frameCount <= 0 || !targetValid || targetLocal && beatTailInvalid) return;
     const { first, last } = selectedSeqOccurrence;
     const { startFrame, endFrame, pose } = computeCutWindow(
       editorial.frameCount, editorial.fps, first, last + 1, targetFrame, targetSeconds,
     );
-    return perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
+    return { kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
       candidateIds: selectedCandidates, output, continuous: {
         editorialSequenceId: editorial.id, editorialOccurrenceId: selectedSeqOccurrence.id,
         startFrame, endFrame, priorityFrames: [pose, pose - 1, pose + 1].filter(frame => frame >= startFrame && frame <= endFrame), previewInitialPlayback: targetLocal ? 'target' : true,
         ...(targetLocal && beatAnchor && { beatAnchor }),
-      } });
+      } };
+  }
+
+  // Context changes (including candidate version, occurrence, source anchor
+  // and project generation) disarm following, never silently observe another
+  // creative choice. A new explicit target action can arm the new context.
+  const targetContext = (mode: 'project' | 'editorial') => JSON.stringify([scope, mode, output, selectedCandidates, targetFollowingDisabled,
+    candidates.map(row => [row.id, row.version]), beatAnchor, beatTailInvalid,
+    mode === 'project' ? projectWindow : [editorial?.id, editorial?.fps, editorial?.frameCount, selectedSeqOccurrence]]);
+  const targetKey = (mode: 'project' | 'editorial') => JSON.stringify([targetContext(mode), mode === 'project' ? currentFrame : targetFrame]);
+
+  async function flushTarget() {
+    const pending = pendingTarget.current, intent = targetIntent.current;
+    if (targetAdmission.current || !pending || !intent || pending.generation !== intent.generation) return;
+    pendingTarget.current = undefined;
+    targetAdmission.current = true;
+    try { await perform(pending.action, undefined, undefined, intent); }
+    finally {
+      targetAdmission.current = false;
+      if (pendingTarget.current && targetRaf.current === undefined) {
+        targetRaf.current = window.requestAnimationFrame(() => { targetRaf.current = undefined; void flushTarget(); });
+      }
+    }
+  }
+  function armTarget(mode: 'project' | 'editorial', action: ObserveRehearsalAction) {
+    if (targetFollowingDisabled) return;
+    clearTargetIntent();
+    const generation = ++targetGeneration.current;
+    targetIntent.current = { mode, context: targetContext(mode), key: targetKey(mode), generation };
+    pendingTarget.current = { action, generation };
+    void flushTarget();
+  }
+  useLayoutEffect(() => {
+    const intent = targetIntent.current;
+    if (!intent) return;
+    if (intent.context !== targetContext(intent.mode)) { clearTargetIntent(); return; }
+    const key = targetKey(intent.mode);
+    if (key === intent.key) return;
+    const generation = ++targetGeneration.current;
+    targetIntent.current = { ...intent, key, generation };
+    const action = intent.mode === 'project' ? buildCut(true) : buildEditorialCut(5, true);
+    pendingTarget.current = action ? { action, generation } : undefined;
+    if (targetRaf.current === undefined) targetRaf.current = window.requestAnimationFrame(() => {
+      targetRaf.current = undefined;
+      void flushTarget();
+    });
+  });
+  function watchCut(targetLocal = false) {
+    const action = buildCut(targetLocal);
+    if (action) return targetLocal ? armTarget('project', action) : perform(action);
+  }
+  function watchEditorialCut(targetSeconds: 3 | 5, targetLocal = false) {
+    const action = buildEditorialCut(targetSeconds, targetLocal);
+    if (action) return targetLocal ? armTarget('editorial', action) : perform(action);
   }
 
   function retry() {
@@ -976,6 +1127,7 @@ export function RehearsalObservationControls({
   const actionPriority = acceptedAction?.continuous?.priorityFrames?.[0];
   const editorialPriority = acceptedAction?.continuous?.editorialSequenceId;
   const expectedPose = editorialPriority ? targetFrame
+    : presetTarget && presetTarget.jobId === jobId && presetTarget.context === presetContext ? actionPriority
     : acceptedAction?.continuous?.projectTimeline && projectWindow ? projectWindow.first + currentFrame : currentFrame;
   const expectedLanes = acceptedAction?.continuous?.flatMotionReuse
     ? [motionTarget?.id] : acceptedAction?.shotId !== shotId ? [setId] : selectedCandidates;
@@ -1007,7 +1159,7 @@ export function RehearsalObservationControls({
   // loses authority. Full saved context and the running capture are retained.
   const revokedTargetViewers = useRef(new Set<string>());
   const targetViewer = useRef<{ binding: string; jobId: string; session: typeof session; revision: number } | undefined>(undefined);
-  const targetPreviewApplicable = priorityApplicable && !beatTailInvalid &&
+  const targetPreviewApplicable = priorityApplicable && !targetFollowingDisabled && !beatTailInvalid &&
     JSON.stringify(acceptedAction?.continuous?.beatAnchor) === JSON.stringify(beatAnchor);
   const targetViewerBinding = targetPreviewApplicable ? JSON.stringify([scope, jobId, actionPriority, targetFrame, expectedPose, beatAnchor,
     editorialPriority, acceptedAction?.continuous?.editorialOccurrenceId, output, expectedLanes, candidates.map(row => [row.id, row.version])]) : undefined;
@@ -1142,6 +1294,7 @@ export function RehearsalObservationControls({
 
   async function control(operation: 'open' | 'open-target-preview' | 'cancel') {
     if (!jobId || expired) return;
+    if (operation === 'cancel') { clearTargetIntent(); revokeTargetViewer(); }
     const targetOpen = operation === 'open-target-preview' || operation === 'open' && !receipt?.playbackAvailable &&
       acceptedAction?.continuous?.previewInitialPlayback === 'target';
     if (targetOpen && (!targetPreviewApplicable || revokedTargetViewers.current.has(jobId))) return;
@@ -1174,7 +1327,7 @@ export function RehearsalObservationControls({
         action.shotId !== shotId || !action.candidateVersions?.every(row => candidates.some(candidate =>
           candidate.id === row.id && candidate.version === row.version))}
       onClick={() => void perform({ ...action, jobId: crypto.randomUUID() })}>{label}</Button>)}
-    {entries.length > 1 && <label>原观察任务<select value={jobId} disabled={busy} onChange={event => setJobId(event.target.value)}>
+    {entries.length > 1 && <label>原观察任务<select value={jobId} disabled={busy} onChange={event => { clearTargetIntent(); setJobId(event.target.value); }}>
       {entries.map(({ action, receipt: recorded }, i) => <option key={action.jobId} value={action.jobId}>
         第 {i + 1} 组 · {recorded.screeningSettlement === 'durable' ? '已结算' : recorded.status === 'running' ? '待结算' : '结果待核验'}
       </option>)}
@@ -1211,6 +1364,25 @@ export function RehearsalObservationControls({
             candidateIds: selectedCandidates, samples: reachWindow.data, delivery: 'geometry', reachProbe: reachProbe.data }); }}>只测几何外伸</Button>
     </details>}
 
+    {comicBeatComparison && <Button disabled={busy || !candidates.length || candidates.some(row => row.version === undefined)}
+      onClick={() => {
+        setChoice(null);
+        if (comicBeatComparison.editorialOccurrenceId) {
+          setSeqOccBinding({ scope: clueScope, occurrenceId: comicBeatComparison.editorialOccurrenceId });
+          const appearance = seqOccurrences.find(row => row.id === comicBeatComparison.editorialOccurrenceId);
+          const boundScope = JSON.stringify([clueScope, appearance?.id, appearance?.takeId, comicSelectionScope]);
+          setTargetDraft({ scope: boundScope, frame: String(comicBeatComparison.priorityFrames?.[0] ?? appearance?.first ?? 0) });
+        }
+        const beat = comicBeatComparison.beatAnchor;
+        setSoundKey(beat ? beat.cueId + ':' + beat.clipId : '');
+        setBeatTail(beat?.tailMs?.toString() ?? '');
+        const comparisonJobId = crypto.randomUUID();
+        if (!comicBeatComparison.editorialSequenceId) setPresetTarget({ jobId: comparisonJobId, context: presetContext });
+        void perform({ kind: 'observe', setId, shotId, jobId: comparisonJobId, expectedRevision: revision,
+          candidateIds: [setId, ...candidates.map(row => row.id)],
+          candidateVersions: [{ id: setId, version: 1 }, ...candidates.map(row => ({ id: row.id, version: row.version! }))],
+          continuous: comicBeatComparison, output });
+      }}>原版与候选共同节拍对照</Button>}
     {shortlistActions?.length ? <section aria-label="初选后续正式观察">
       <p>按初选给出的精确候选版本与画格取证；不自动开始，不把声画采样当作审片结论。</p>
       {shortlistActions.map(({ label, action }) => <Button key={label} disabled={busy || action.setId !== setId ||
@@ -1237,7 +1409,7 @@ export function RehearsalObservationControls({
       {beatSound && <label>必要尾音（毫秒） <input type="number" min={1} max={30000} placeholder="全部尾音" value={beatTail} disabled={busy}
         onChange={event => setBeatTail(event.target.value)} /></label>}
       {projectWindow && projectWindow.after > projectWindow.first && <>
-        <Button variant="secondary" onClick={() => void watchCut(true)} disabled={busy || !chosen.length || beatTailInvalid}>先看当前拍附近</Button>
+        <Button variant="secondary" onClick={() => void watchCut(true)} disabled={busy || targetFollowingDisabled || !chosen.length || beatTailInvalid}>先看当前拍附近</Button>
         <Button variant="secondary" onClick={() => void watchCut()} disabled={busy || !chosen.length}>
           {projectWindow.total >= 5 * projectWindow.fps && 5 * projectWindow.fps <= MAX_PROJECT_REHEARSAL_FRAMES ? '连看 5 秒' : '连看前后'}
         </Button></>}
@@ -1248,11 +1420,13 @@ export function RehearsalObservationControls({
         ? <Button variant="secondary" disabled={busy} onClick={() => void startFlatMotion(true)}>沿用相同画格</Button>
         : <Button variant="secondary" disabled={busy} onClick={() => void startFlatMotion(false)}>留存此版画格依据</Button>)}
       {entries.length > 1 && <label>观察任务 <select value={jobId} disabled={busy}
-        onChange={event => setJobId(event.target.value)}>
+        onChange={event => { clearTargetIntent(); setJobId(event.target.value); }}>
         {entries.map(({ action, expired }, index) => <option key={action.jobId} value={action.jobId}>
           第 {index + 1} 组 · {action.continuous?.editorialSequenceId ? '作品序列 · ' : action.continuous?.projectTimeline ? '全片 · ' : ''}F{action.continuous?.startFrame}–{action.continuous?.endFrame}{expired && ' · 已过期'}
         </option>)}
       </select></label>}
+      {acceptedAction?.continuous?.previewInitialPlayback === 'target' && !targetPreviewApplicable &&
+        <span role="status">旧目标观察（非当前落点）；已停止旧目标试听，仍可查看完整上下文。</span>}
       {receipt?.queued && running && <span role="status">已受理，等待取帧</span>}
       {receipt && running && !receipt.queued && !receipt.candidates.length && <span role="status">已受理</span>}
       {running && <Button onClick={() => void control('cancel')}>停止取帧</Button>}
@@ -1305,7 +1479,7 @@ export function RehearsalObservationControls({
           </select></label>}
           {editorial.frameCount >= 3 * editorial.fps && <Button variant="secondary" disabled={busy || !chosen.length || !targetValid}
             onClick={() => void watchEditorialCut(3)}>连看 3 秒</Button>}
-          <Button variant="secondary" disabled={busy || !chosen.length || !targetValid || beatTailInvalid}
+          <Button variant="secondary" disabled={busy || targetFollowingDisabled || !chosen.length || !targetValid || beatTailInvalid}
             onClick={() => void watchEditorialCut(5, true)}>先看目标附近</Button>
           <Button variant="secondary" disabled={busy || !chosen.length || !targetValid}
             onClick={() => void watchEditorialCut(5)}>
@@ -1319,7 +1493,9 @@ export function RehearsalObservationControls({
         <label>序列结束帧 <input type="number" min={0} max={editorial.frameCount - 1} value={sequenceRange.last}
           onChange={event => setEditorialDraft({ ...sequenceRange, sequenceId: editorial.id, last: event.target.value })} disabled={busy} /></label>
         {manualOccurrence && <label>目标序列帧 <input type="number" min={manualOccurrence.first} max={manualOccurrence.last} value={targetText}
-          onChange={event => setTargetDraft({ scope: targetScope, frame: event.target.value })} disabled={busy} /></label>}
+          onChange={event => setTargetDraft({ scope: targetScope, frame: event.target.value })}
+          disabled={busy && !(targetAdmission.current && targetIntent.current?.mode === 'editorial' &&
+            targetIntent.current.context === targetContext('editorial'))} /></label>}
         {outsideOccurrence && <span role="status">选段需包含所选出镜的画格。</span>}
         <Button disabled={busy || !chosen.length || editorialInvalid} onClick={() => void perform({
           kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision, candidateIds: selectedCandidates, output,

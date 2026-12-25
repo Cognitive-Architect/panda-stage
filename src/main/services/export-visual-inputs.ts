@@ -1,3 +1,5 @@
+import { hasVerifiedEffectCues } from '../../domain/models/effectCue';
+import { hasAudioDrivenParticleClock } from '../../domain/models/particleEmitter';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { editorialSpeechTimings } from '../../domain/selectors/editorialSpeech';
 import { editorialSequence } from '../../domain/selectors/editorialClock';
@@ -184,4 +186,93 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
   ]);
   return { common, visualShots, images, fontSession, complex: hasDialogue || shots.some(shot =>
     shot.layers.some(layer => layer.source.kind !== 'asset')) };
+}
+
+
+/** A full resolved editorial picture identity for settled sound edits.
+ * In addition to the effective Take, keep the original Shot: the formal
+ * Stage's visual-part resolver also looks up the source Shot by ID. This is
+ * deliberately not an occurrence-local pose equivalence proof. All authored
+ * visual data (including complex layers, followers, camera and captions),
+ * the formal catalog and verified image bytes remain part of the identity.
+ */
+export function resolvedEditorialPictureInputs(candidate: FrozenExportInput['candidate'],
+  view: Project, resolved: readonly Shot[], fontEnvironment?: string, occurrenceId?: string) {
+  const sequence = editorialSequence(view);
+  if (!sequence || resolved.length !== sequence.occurrences.length ||
+      sequence.occurrences.some(row => row.takeId && !view.shotTakes?.some(set =>
+        set.shotId === row.shotId && set.takes.some(take => take.id === row.takeId)))) return;
+  const selectedIndex = occurrenceId === undefined ? -1 : sequence.occurrences.findIndex(row => row.id === occurrenceId);
+  if (occurrenceId !== undefined && selectedIndex < 0) return;
+  const sourceIds = new Set(sequence.occurrences.map(row => row.shotId));
+  const sources = view.shots.filter(shot => sourceIds.has(shot.id));
+  if (sources.length !== sourceIds.size) return;
+  const allShots = [...sources, ...resolved];
+  if (allShots.some(shot => shot.sharedSceneLink || shot.projectedCompositionId ||
+      shot.retainedBeyondDuration || shot.recurringRules?.length || !hasVerifiedEffectCues(shot) ||
+      shot.effectCues?.some(cue => cue.driver.kind === 'audio') ||
+      // A bitmap particle layer may read the clip's start/end directly via
+      // sampleAttachedParticles, even without an EffectCue or any dialogue.
+      hasAudioDrivenParticleClock(shot))) return;
+
+  // The existing formal visual manifest verifies the supported still-media
+  // contract and evaluates the actual source/occurrence speech and caption
+  // projection. The full resolved fallback below also retains the raw
+  // protected voice and declaration inputs rather than treating a waveform
+  // change as inherently invisible.
+  let shots = allShots;
+  let scopedCandidate = candidate;
+  if (selectedIndex >= 0) {
+    // This deliberately narrow local proof keeps both the source Shot and
+    // the actual resolved Take. Bitmap-only scenes with no dialogue or
+    // crosscut speech/captions have no dependence on another occurrence's
+    // pose. Everything else retains the exact whole-picture proof.
+    if (sequence.subtitleCues?.length || sequence.subtitleViewport ||
+        sequence.occurrences.some(row => row.dialogueOffsetMs !== undefined)) return;
+    shots = [sources.find(shot => shot.id === sequence.occurrences[selectedIndex]!.shotId)!, resolved[selectedIndex]!];
+    if (allShots.some(shot => shot.dialogues.length) || shots.some(shot => shot.camera || shot.audioClips.some(clip => clip.role !== 'sfx' && clip.role !== 'bgm') ||
+        shot.layers.some(layer => layer.source.kind !== 'asset' || layer.visualPlaceholder ||
+          layer.parentLayerId || layer.parentKeys?.length || layer.parentAttachment || layer.animationTimeLink ||
+          layer.maskTargets?.length || layer.visualEffects || layer.effectStack?.length || layer.adjustment ||
+          layer.pinWarp || layer.particleEmitter || layer.proceduralMotion || layer.contactMarks ||
+          layer.contactPasses?.length || layer.endEffectorLocks || layer.controllerTracks?.length ||
+          layer.shotMotion) ||
+        !shot.timelineEvents.every(event => ['visibility', 'flip', 'move'].includes(event.type)))) return;
+    const ids = new Set(shots.flatMap(shot =>
+      collectExportPreparationMedia({ ...view, shots: [shot] }, undefined, undefined, [])
+        .filter(row => row.asset.kind === 'image').map(row => row.asset.id)));
+    const mediaManifest = candidate.mediaManifest.filter(row => row.kind !== 'image' || ids.has(row.assetId));
+    if ([...ids].some(id => !mediaManifest.some(row => row.assetId === id && row.kind === 'image'))) return;
+    scopedCandidate = { ...candidate, mediaManifest };
+  }
+  const visual = visualManifest({ ...scopedCandidate, project: view }, shots, fontEnvironment);
+  if (visual.reason) return;
+  const protectedAudioAssets = new Set<string>();
+  const projectPictureShot = (shot: Shot) => {
+    const voiceIds = new Set(shot.dialogues.flatMap(line =>
+      [line.audioClipId, ...(line.voiceSplice?.clips.map(clip => clip.id) ?? [])]));
+    const audibleOnly = new Set(shot.audioClips.filter(row =>
+      (row.role === 'sfx' || row.role === 'bgm') && !voiceIds.has(row.id)).map(row => row.id));
+    const audioClips = shot.audioClips.filter(row => !audibleOnly.has(row.id));
+    audioClips.forEach(row => protectedAudioAssets.add(row.assetId));
+    return { ...shot, audioClips,
+      // These offsets adjust only already-bound non-voice recordings. Keep
+      // every cue's driver, live anchor, visual targets and all other fields,
+      // including binding membership, so visual cue edits still invalidate.
+      effectCues: shot.effectCues?.map(cue => {
+        const protectedOffsets = cue.audioSyncOffsets?.filter(row => !audibleOnly.has(row.clipId));
+        return { ...cue, audioSyncOffsets: protectedOffsets?.length ? protectedOffsets : undefined };
+      }) };
+  };
+  const pictureShots = shots.map(projectPictureShot);
+  const sequenceInputs = { ...sequence, range: undefined, occurrences: sequence.occurrences.map(row => ({
+    ...row, takeId: undefined,
+    // The selection receipt controls later explicit transaction reversal,
+    // not drawing. The actual changed source/Take and clock remain bound.
+    ...(selectedIndex >= 0 ? { cueRetimeSelection: undefined } : {}),
+  })) };
+  return [visual.common, pictureShots, sequenceInputs,
+    view.assets.filter(asset => protectedAudioAssets.has(asset.id)),
+    stableFrozenMediaManifest(scopedCandidate).filter(row => protectedAudioAssets.has(row.assetId)),
+    candidate.dialogueSilence, candidate.presentationId, candidate.cameraMode, candidate.audioBus, candidate.mutedRoles];
 }

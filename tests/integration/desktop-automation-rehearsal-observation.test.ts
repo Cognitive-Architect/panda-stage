@@ -17,7 +17,7 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { readWaveMetadata } from '../../src/shared/wave-audio-metadata';
-import type { RehearsalPlaybackTail } from '../../src/shared/rehearsal-playback';
+import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../src/shared/rehearsal-playback';
 import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
@@ -182,9 +182,11 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       byteLength: png.length, bytes: Uint8Array.from(png) };
   });
   let openedTail: Promise<RehearsalPlaybackTail | null> | undefined;
+  let openedSource: RehearsalPlaybackSource | undefined;
   const intermediateTails: RehearsalPlaybackTail[] = [];
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir, appVersion: 'test',
     openRehearsalObservation: async (_file, tail) => {
+      openedSource = tail;
       openedTail = tail?.(update => intermediateTails.push(update));
       return '';
     },
@@ -512,6 +514,10 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       expect(scoped).toMatchObject({ ok: true, data: { playbackAvailable: true } });
       expect(scoped).not.toHaveProperty('data.playbackPath');
       expect(scoped).not.toHaveProperty('data.candidates.0.frames');
+      expect(observation.controls(partialId, root, session, revision, 'open')).toMatchObject({ ok: true, data: { playbackPath: partial.playbackPath } });
+      const partialViewer = observation.playbackTail(partialId, root, session, revision, partial.playbackPath)!;
+      expect(partialViewer.isCurrent?.()).toBe(true);
+      expect(partialViewer.isLive?.()).toBe(true);
       const retry = { ...continuousAction, jobId: randomUUID(), continuous: { ...continuousAction.continuous, retryOf: partialId } };
       const different = { ...retry, jobId: randomUUID(), continuous: { ...retry.continuous, startFrame: 21, follow: undefined } };
       await expect(run('rehearsal', { session, action: different })).rejects.toThrow('原观察已不可重取');
@@ -920,6 +926,16 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
         expect(next.audioPath).toEqual(expect.any(String));
         expect((await sound.probeAudioFile(next.audioPath)).durationSeconds).toBeCloseTo(8 / project.fps, 2);
       }
+    }
+
+    if (!testAudio) {
+      // The original streaming page really received its final tail. Damage
+      // one of those appended frames, not merely its initial prefix.
+      expect(openedSource?.isCurrent?.()).toBe(true);
+      expect(openedSource?.isLive?.()).toBe(true);
+      await unlink(fromOpening(tail!.lanes[0]!.frames.at(-1)!.src));
+      expect(Array.from({ length: 3 }, () => openedSource?.isLive?.()).some(valid => valid === false)).toBe(true);
+      expect(openedSource?.isCurrent?.()).toBe(false);
     }
 
     const trackedId = randomUUID();
@@ -1374,6 +1390,52 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
     unblock();
     await done;
     expect(captures.slice(4)).toEqual([1, 5, 6, 7, 4, 8, 3].map(frame => frameTimeMs(frame, project.fps)));
+    // A background context already owns its first native turn. Admit target
+    // intents via the GUI and Agent while it is blocked; only the newest
+    // exclusive queued target should capture, before the old full tail.
+    held = true;
+    waiting = new Promise(resolve => { onWait = resolve; });
+    const context = { ...action, jobId: randomUUID(), candidateIds: [started.setId],
+      continuous: { startFrame: 20, endFrame: 24, priorityFrames: [20] } };
+    const target = (frame: number) => ({ ...action, jobId: randomUUID(), candidateIds: [started.setId],
+      continuous: { startFrame: 21, endFrame: 24, priorityFrames: [frame], previewInitialPlayback: 'target' as const } });
+    await run('rehearsal', { session, action: context });
+    const backgroundLease = await waiting;
+    const oldTarget = target(21), latestTarget = target(23);
+    expect(await submit(event, { name: 'rehearsal', session, action: oldTarget }))
+      .toEqual({ ok: true, data: { admitted: true, queued: true } });
+    expect(await submit(event, { name: 'rehearsal', session, action: { ...latestTarget,
+      continuous: { ...latestTarget.continuous, replaceQueuedJobId: oldTarget.jobId } } }))
+      .toEqual({ ok: true, data: { admitted: true, queued: true } });
+    expect(backgroundLease.aborted).toBe(false);
+    const beforeLatest = captures.length;
+    unblock();
+    await Promise.all([observation.whenSettled(context.jobId), observation.whenSettled(latestTarget.jobId)]);
+    expect(captures.slice(beforeLatest, beforeLatest + 2)).toEqual([20, 23].map(frame => frameTimeMs(frame, project.fps)));
+    expect((await run('job.status', { jobId: oldTarget.jobId })).data.status).toBe('cancelled');
+    expect((await run('job.status', { jobId: context.jobId })).data.status).toBe('completed');
+    expect((await run('job.status', { jobId: latestTarget.jobId })).data.status).toBe('completed');
+
+    // A second consumer retains the original queued target while this
+    // editor replaces only its handle. Agent and GUI use the same ownership.
+    held = true;
+    waiting = new Promise(resolve => { onWait = resolve; });
+    const sharedBlock = at(25), sharedOld = target(21), sharedOther = randomUUID(), sharedNew = target(24);
+    await run('rehearsal', { session, action: sharedBlock });
+    const sharedLease = await waiting;
+    await run('rehearsal', { session, action: sharedOld });
+    await run('rehearsal', { session, action: { ...sharedOld, jobId: sharedOther } });
+    expect(await submit(event, { name: 'rehearsal', session, action: { ...sharedNew,
+      continuous: { ...sharedNew.continuous, replaceQueuedJobId: sharedOld.jobId } } }))
+      .toEqual({ ok: true, data: { admitted: true, queued: true } });
+    expect((await run('job.status', { jobId: sharedOld.jobId })).data.status).toBe('cancelled');
+    expect((await run('job.status', { jobId: sharedOther })).data).toMatchObject({ status: 'running', queued: true });
+    expect(sharedLease.aborted).toBe(false);
+    unblock();
+    await Promise.all([observation.whenSettled(sharedBlock.jobId), observation.whenSettled(sharedOther), observation.whenSettled(sharedNew.jobId)]);
+    expect((await run('job.status', { jobId: sharedOther })).data.status).toBe('completed');
+    expect((await run('job.status', { jobId: sharedNew.jobId })).data.status).toBe('completed');
+
     // Both existing review services are returned through the same native
     // observation receipt and bounded Agent summary, with no new command.
     const review = { ...action, jobId: randomUUID(), continuous: { startFrame: 10, endFrame: 11, audit: {

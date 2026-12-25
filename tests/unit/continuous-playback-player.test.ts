@@ -25,6 +25,7 @@ const flushMicrotasks = async (turns = 64) => {
 
 function mountPlayer(html: string, options?: { withTail?: boolean }) {
   let tailHandler: ((update: unknown) => void) | undefined;
+  let controlHandler: ((control: string) => void) | undefined;
   let rafId = 1;
   const rafQueue = new Map<number, FrameRequestCallback>();
   let nowMs = 100;
@@ -46,6 +47,7 @@ function mountPlayer(html: string, options?: { withTail?: boolean }) {
       onTail: (handler: (update: unknown) => void) => {
         tailHandler = handler;
       },
+      onControl: (handler: (control: string) => void) => { controlHandler = handler; },
     });
   }
 
@@ -208,6 +210,7 @@ function mountPlayer(html: string, options?: { withTail?: boolean }) {
     advanceNow: (deltaMs: number) => { nowMs += deltaMs; },
     readMetricsText,
     deliverTail: (update: unknown) => tailHandler?.(update),
+    deliverControl: (control: string) => controlHandler?.(control),
     cleanup,
   };
 }
@@ -247,6 +250,36 @@ it('does not start target-local sound when a required lane fails or its scoped v
     await flushMicrotasks();
     expect(player.audio.paused).toBe(true);
     expect(player.audio.hasAttribute('src')).toBe(false);
+  } finally { player.cleanup(); }
+});
+
+it('replays a verified short window without reloading decoded pictures or its same-source WAV and stops on invalidation', async () => {
+  const lanes = ['a', 'b'].map(label => ({ label, audioPath: '/tmp/out/' + label + '.wav',
+    frames: Array.from({ length: 3 }, (_, i) => ({ frameIndex: 86 + i, path: '/tmp/out/' + label + i + '.png', region: null })) }));
+  const player = mountPlayer(comparisonHtml('/tmp/out', 24, lanes, undefined, { endFrame: 119, targetLocal: true }));
+  try {
+    player.loadAllAssignedImages();
+    document.getElementById('play')!.click();
+    for (let turn = 0; turn < 20 && !vi.mocked(player.audio.play).mock.calls.length; turn++) {
+      player.loadAllAssignedImages(); await flushMicrotasks();
+    }
+    player.audio.triggerMetadata(); player.audio.resolvePlay(); await flushMicrotasks();
+    const decoded = player.images.reduce((sum, image) => sum + image.decodeCalls, 0);
+    const loadCount = vi.mocked(player.audio.load).mock.calls.length;
+    player.deliverControl('replay');
+    await waitMicrotasks(() => vi.mocked(player.audio.play).mock.calls.length === 2);
+    expect(player.audio.play).toHaveBeenCalledTimes(2);
+    expect(player.images.reduce((sum, image) => sum + image.decodeCalls, 0)).toBe(decoded);
+    expect(player.audio.load).toHaveBeenCalledTimes(loadCount);
+    expect(player.audio.getAttribute('src')).toBe('a.wav');
+    expect(document.getElementById('frame')?.textContent).toBe('F86');
+    player.deliverControl('invalidate');
+    player.audio.resolvePlay(); await flushMicrotasks();
+    expect(player.audio.paused).toBe(true);
+    expect(player.audio.hasAttribute('src')).toBe(false);
+    expect(document.getElementById('audio-status')?.textContent).toContain('旧画格');
+    player.deliverControl('replay');
+    expect(player.audio.play).toHaveBeenCalledTimes(2);
   } finally { player.cleanup(); }
 });
 

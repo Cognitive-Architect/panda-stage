@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, unlink } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import path from 'node:path';
@@ -10,27 +10,30 @@ import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { approvedShotIds } from '../../domain/services/ShotFinalService';
 import type { Shot } from '../../domain/models';
+import { hasAudioDrivenParticleClock } from '../../domain/models/particleEmitter';
 import type { IdleShotHints } from '../../shared/export-idle';
-import { MAX_VERIFIED_WEBM_SEGMENT_FRAMES, type ExportSegmentEvidence, type SegmentEvidenceRow, type SegmentRecoveryRange, type SegmentRedrawReasons } from '../../shared/export-production-check';
+import { MAX_VERIFIED_WEBM_SEGMENT_FRAMES, type EditorialSegmentConservativeReason, type ExportSegmentEvidence, type SegmentEvidenceRow, type SegmentRecoveryRange, type SegmentRedrawReasons } from '../../shared/export-production-check';
 import type { ProjectFrameScheduleEntry } from '../../shared/export-types';
+import type { ExportAudioMixPlan } from '../../shared/audio-mix-types';
 import type { ExportOutputFps } from '../../shared/export-output-profile';
 import type { FrameFileSystem } from './FileSystemService';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import type { FrozenExportInput } from './ExportPreparationService';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
+import { soundtrackKey } from './export-edition-checkpoint';
 import {
   existingCacheFolder, MAX_EXPORT_SEGMENTS as maximumSegments, readSegmentSlots, SEGMENT_CACHE_BYTES as segmentCacheBytes,
 } from './export-cache-budget';
 import { isFrozenStill } from './export-still-shot';
 import { frameIndexForTimeMs, resolveExportFrameAuthoringTime } from '../../domain/timeline/frame-grid';
-import { frozenVisualInputs, pictureSettings, shotVisualCommon, stableFrozenMediaManifest, visualManifest } from './export-visual-inputs';
+import { frozenVisualInputs, pictureSettings, resolvedEditorialPictureInputs, shotVisualCommon, stableFrozenMediaManifest, visualManifest } from './export-visual-inputs';
 import { prepareRepeatFrame } from './export-repeat-frame';
 import { planEditorialSegmentQualification } from './export-editorial-segment-plan';
 import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
 
 export type SegmentDecoderProof = { decoder: string; averageVideoBitrateKbps?: number };
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
-type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean; cacheable?: false; ineligibleReason?: 'unverified-editorial-transition'; comparisonBasis?: SegmentEvidenceRow['comparisonBasis']; outputSpecKey?: string };
+type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean; cacheable?: false; ineligibleReason?: 'unverified-editorial-transition'; comparisonBasis?: SegmentEvidenceRow['comparisonBasis']; editorial?: SegmentEvidenceRow['editorial']; editorialDependencies?: ExportSegmentEvidence['editorialDependencies']; outputSpecKey?: string };
 type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; raw?: boolean; rgb24?: boolean };
 type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
 export class IndependentMp4Error extends Error {
@@ -40,6 +43,15 @@ export class IndependentMp4Error extends Error {
 }
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+// Keep these small receipt-only comparisons local to one Main process and
+// Project. Do not expose source paths, raw content digests or reusable keys.
+const editorialDiagnosticSession = randomUUID();
+const editorialDiagnosticSecret = randomBytes(32);
+function editorialDiagnosticToken(projectId: string, role: string, value: unknown) {
+  return createHmac('sha256', editorialDiagnosticSecret)
+    .update(JSON.stringify([projectId, role, value])).digest('hex').slice(0, 24);
+}
 
 /** A root key can affect both adjacent intervals. Compare the actual values
  * on the formal shot clock. Keep all authored keys for cameras and bindings
@@ -210,16 +222,21 @@ export async function planMixedMp4Segments(input: FrozenExportInput, frames: Ite
   return plan?.some(chunk => chunk.cacheable !== false) && plan.some(chunk => chunk.cacheable === false) ? plan : undefined;
 }
 
-/** Opt-in saved editorial stills. R5 supplies the exact global frame clock.
+/** Qualified saved editorial stills. R5 supplies the exact global frame clock.
  * For independent plain-image shots, bind the resolved shot and the remaining
  * frozen catalog instead of unrelated shot contents. Complex/retimed groups
- * keep their conservative full-document identity; transitions remain private. */
+ * use the verified resolved picture document when its sound-only dependencies
+ * are provable, otherwise keep the conservative document identity. Transitions remain private. */
 export async function planEditorialMp4Segments(input: FrozenExportInput,
   frameCount: number, route: string, encoder: string, signal?: AbortSignal,
-  fontEnvironment?: string): Promise<Layout[] | undefined> {
+  fontEnvironment?: string, audioMixPlan?: ExportAudioMixPlan | null): Promise<Layout[] | undefined> {
   const { candidate } = input;
-  const scope = candidate.scope;
-  if (scope?.kind !== 'sequence' || scope.profileId || candidate.dirtyAtCapture !== false ||
+  const scope = candidate.scope ?? { kind: 'project' as const };
+  // Legacy full-Project and explicit project use the same formal floor
+  // sample grid (iterateFormalProjectFrameSchedule / iterateScopedExportFrames).
+  const sequenceId = scope.kind === 'sequence' && !scope.profileId ? scope.sequenceId
+    : (scope.kind === 'project' || scope.kind === 'range' && scope.sampleDurationMs === undefined) ? candidate.project.activeEditorialSequenceId : undefined;
+  if (!sequenceId || candidate.dirtyAtCapture !== false ||
       candidate.actorDelivery || candidate.stageSize || candidate.composition ||
       input.media.some(row => row.kind === 'video')) return;
   const settings = pictureSettings(candidate.renderSettings);
@@ -244,40 +261,87 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
   if (new Set(images.map(row => row[0])).size !== images.length ||
       candidate.mediaManifest.filter(row => row.kind === 'image').length !== images.length) return;
   const stableMedia = stableFrozenMediaManifest(candidate);
-  const identity = hash(['editorial-still-segments-v2', route, encoder, candidate.project, scope,
+  images.sort(([a], [b]) => a.localeCompare(b));
+  // Only serialize the old whole-document fallback if a row actually needs
+  // it. The verified resolved-picture route has its own explicit inputs.
+  let identity: string | undefined;
+  const conservativeIdentity = () => identity ??= hash(['editorial-still-segments-v2', route, encoder, candidate.project, scope,
     candidate.cameraMode, candidate.presentationId, candidate.dialogueSilence, candidate.audioBus, candidate.mutedRoles,
-    stableMedia, images.sort(([a], [b]) => a.localeCompare(b)), settings, fontEnvironment]);
-  // Only separate sound from pictures when *every* resolved occurrence is a
-  // local plain bitmap scene. Use the actual selected Take, not the enclosing
-  // Shot or the take ID alone. Crosscut captions, cue-driven visuals and other
-  // complex dependencies retain their conservative whole-document identity.
-  const view = editorialView(candidate.project, scope.sequenceId);
+    stableMedia, images, settings, fontEnvironment]);
+  // Report conservative dependencies separately from the actual verified
+  // source/Take proof. Never infer visual independence from a Take ID.
+  const view = editorialView(candidate.project, sequenceId);
+  const pictureCandidate = { ...candidate, scope: { kind: 'sequence' as const, sequenceId } };
   const sequence = editorialSequence(view)!;
   const spans = editorialClock(view).spans;
   const bitmapIds = new Set(images.map(([id]) => id));
-  const local = !sequence.subtitleCues?.length && !sequence.subtitleViewport &&
-    !candidate.presentationId && spans.length === sequence.occurrences.length &&
-    sequence.occurrences.every(row => !row.takeId || candidate.project.shotTakes?.some(set =>
-      set.shotId === row.shotId && set.takes.some(take => take.id === row.takeId))) &&
-    spans.every(({ shot }) => !shot.dialogues.length && !shot.sharedSceneLink && !shot.effectCues?.length &&
-      !shot.recurringRules?.length && !shot.retainedBeyondDuration && !shot.camera &&
-      shot.timelineEvents.every(event => ['visibility', 'flip', 'move'].includes(event.type)) &&
-      shot.layers.every(layer => layer.source.kind === 'asset' && bitmapIds.has(layer.source.assetId) &&
+  // Legacy preparation freezes source Shots, not the selected Take list.
+  // A source-only manifest cannot qualify a resolved occurrence with a
+  // missing image/video dependency. Do not manufacture a missing material
+  // or treat an ordinary fallback's pixels as a verified segment.
+  if (!candidate.scope) {
+    try {
+      const actualVisualSources = collectExportPreparationMedia({ ...view, shots: spans.map(span => span.shot) }, undefined, undefined, []);
+      if (actualVisualSources.some(({ asset }) => asset.kind !== 'image' || !bitmapIds.has(asset.id))) return;
+    } catch { return; }
+  }
+
+  const conservativeReasons = new Set<EditorialSegmentConservativeReason>();
+  if (sequence.subtitleCues?.length || sequence.subtitleViewport) conservativeReasons.add('sequence-captions');
+  if (candidate.presentationId) conservativeReasons.add('presentation');
+  if (spans.length !== sequence.occurrences.length) conservativeReasons.add('unresolved-occurrence');
+  if (!sequence.occurrences.every(row => !row.takeId || candidate.project.shotTakes?.some(set =>
+    set.shotId === row.shotId && set.takes.some(take => take.id === row.takeId)))) conservativeReasons.add('unresolved-take');
+  // The formal Stage also resolves the original source Shot by ID. A
+  // private Take can override/remove a particle declaration while the
+  // original bitmap still consumes the recording clock in visualParts.
+  const sourceIds = new Set(sequence.occurrences.map(row => row.shotId));
+  if (view.shots.some(shot => sourceIds.has(shot.id) && hasAudioDrivenParticleClock(shot)) ||
+      spans.some(({ shot }) => hasAudioDrivenParticleClock(shot))) conservativeReasons.add('audio-driven-particle');
+  for (const { shot } of spans) {
+    if (shot.dialogues.length) conservativeReasons.add('dialogue');
+    if (shot.sharedSceneLink) conservativeReasons.add('shared-scene');
+    if (shot.effectCues?.length) conservativeReasons.add('effect-cue');
+    if (shot.recurringRules?.length) conservativeReasons.add('recurring-rule');
+    if (shot.retainedBeyondDuration) conservativeReasons.add('retained-duration');
+    if (shot.camera) conservativeReasons.add('camera');
+    if (!shot.timelineEvents.every(event => ['visibility', 'flip', 'move'].includes(event.type)))
+      conservativeReasons.add('complex-timeline-event');
+    if (!shot.layers.every(layer => layer.source.kind === 'asset' && bitmapIds.has(layer.source.assetId) &&
         !layer.visualPlaceholder && !layer.shotMotion && !layer.parentLayerId && !layer.parentKeys?.length &&
         !layer.parentAttachment && !layer.animationTimeLink && !layer.maskTargets?.length &&
         !layer.visualEffects && !layer.effectStack?.length && !layer.adjustment && !layer.pinWarp &&
         !layer.particleEmitter && !layer.proceduralMotion && !layer.contactMarks &&
-        !layer.contactPasses?.length && !layer.endEffectorLocks && !layer.controllerTracks?.length));
-  const pictures = local ? visualManifest({ ...candidate, project: view }, spans.map(span => span.shot), fontEnvironment) : undefined;
-  const occurrencePictures = new Map(spans.map((span, index) => [span.occurrence?.id,
-    pictures && !pictures.reason ? pictures.visualShots[index] : undefined]));
-  const localIdentity = pictures && !pictures.reason ? hash(['editorial-still-local-v2', route, encoder,
-    pictures.common, scope, images, settings, fontEnvironment]) : undefined;
-  // Retimed or reversed groups keep the entire resolved visual document, not
-  // per-Shot independence. A pure soundtrack edit still cannot change this
-  // key. Exact frame sampling is bound below; blend spans stay private.
-  const pictureIdentity = localIdentity && pictures && !pictures.reason
-    ? hash(['editorial-still-complete-picture-v1', localIdentity, pictures.visualShots]) : undefined;
+        !layer.contactPasses?.length && !layer.endEffectorLocks && !layer.controllerTracks?.length))
+      conservativeReasons.add('complex-layer');
+  }
+  // The full resolved document is the only fallback picture proof. In
+  // particular, never strip sound on an effective Take alone when the
+  // original source or its visual media cannot be established as well.
+  let resolvedIdentity: string | undefined;
+  try {
+    const resolvedInputs = resolvedEditorialPictureInputs(pictureCandidate, view, spans.map(span => span.shot), fontEnvironment);
+    if (resolvedInputs) resolvedIdentity = hash(['editorial-still-resolved-picture-v2', route, encoder,
+      pictureCandidate.scope, settings, resolvedInputs]);
+  } catch { /* A missing visual dependency cannot authorize reuse. */ }
+  if (!resolvedIdentity && !conservativeReasons.size) conservativeReasons.add('visual-manifest-unavailable');
+  const audioSources = stableMedia.filter(row => row.kind === 'audio')
+    .map(row => [row.assetId, row.mimeType, row.sha256] as const).sort(([a], [b]) => a.localeCompare(b));
+  const frozenAudioSources = audioSources.length;
+  const token = (role: string, value: unknown) => editorialDiagnosticToken(candidate.projectId, role, value);
+  // Same actual frozen mixer identity as the edition checkpoint, excluding
+  // per-Job staging paths. When no mixer plan was supplied, leave it unknown.
+  const mixKey = audioMixPlan ? soundtrackKey(audioMixPlan, stableMedia, encoder) : undefined;
+  const editorialDependencies: NonNullable<ExportSegmentEvidence['editorialDependencies']> = {
+    sessionId: editorialDiagnosticSession,
+    scope: token('scope', [candidate.scope ?? 'legacy-project', scope.kind === 'sequence' && scope.selectedRange ? sequence.range : undefined]),
+    visualSources: token('image-source', images),
+    soundSources: token('audio-source', audioSources),
+    renderer: token('renderer', [route, fontEnvironment]),
+    encoder: token('encoder', encoder),
+    ...(audioMixPlan === null ? { soundMix: 'none' as const } : mixKey ? { soundMix: token('mix', mixKey) } : {}),
+  };
+  const localResolved = new Map<string, string | undefined>();
   let next = 0;
   const layout: Layout[] = [];
   for (const row of plan.rows) {
@@ -285,13 +349,25 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
     if (row.fromFrame !== next || count < 3 || count > settings.fps * 2) return;
     next += count;
     const clock = clocks.get(row.fromFrame);
-    const shot = occurrencePictures.get(row.occurrenceId);
-    const scoped = localIdentity && clock && shot && !row.outgoingOccurrenceId
-      ? row.rate === 1 && !row.reverse
-        ? hash([localIdentity, row.occurrenceId, row.fromFrame, count, clock, shot])
-        : hash([pictureIdentity, row.occurrenceId, row.fromFrame, count, clock])
-      : undefined;
-    layout.push({ from: row.fromFrame, count, cacheKey: scoped ?? hash([identity, row]),
+    if (!localResolved.has(row.occurrenceId)) {
+      try {
+        const proof = resolvedEditorialPictureInputs(pictureCandidate, view, spans.map(span => span.shot), fontEnvironment, row.occurrenceId);
+        localResolved.set(row.occurrenceId, proof && hash(['editorial-occurrence-picture-v1', route, encoder,
+          pictureCandidate.scope, settings, proof]));
+      } catch { localResolved.set(row.occurrenceId, undefined); }
+    }
+    const localProof = localResolved.get(row.occurrenceId);
+    const pictureProof = localProof ?? resolvedIdentity;
+    const scoped = pictureProof && clock && !row.outgoingOccurrenceId
+      ? hash([pictureProof, row.occurrenceId, count, clock]) : undefined;
+    layout.push({ from: row.fromFrame, count, cacheKey: scoped ?? hash([conservativeIdentity(), row]), editorialDependencies,
+      editorial: { sequenceId: plan.sequenceId, occurrenceId: row.occurrenceId, shotId: row.shotId, takeId: row.takeId,
+        sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs, firstSourceMs: row.firstSourceMs,
+        lastSourceMs: row.lastSourceMs, rate: row.rate, reverse: row.reverse,
+        identityBasis: row.outgoingOccurrenceId ? 'private-transition' : scoped
+          ? localProof ? 'resolved-occurrence-picture' : 'resolved-sequence-picture'
+          : 'conservative-document',
+        conservativeReasons: scoped ? [] : [...conservativeReasons], frozenImageSources: images.length, frozenAudioSources },
       ...(row.outgoingOccurrenceId && { cacheable: false as const, ineligibleReason: 'unverified-editorial-transition' as const }),
       name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
   }
@@ -690,6 +766,7 @@ export async function runIndependentMp4<T>(options: {
             ...range, estimated: repeatOf !== undefined ? 'same-job' : hit ? 'retained' : miss ?? 'no-indexed-match',
             outcome: restored ? repeatOf === undefined ? 'retained' : 'same-job' : 'encoded',
             cacheIdentity: key, ...(chunk.comparisonBasis && { comparisonBasis: chunk.comparisonBasis }),
+            ...(chunk.editorial && { editorial: chunk.editorial }),
             retention: chunk.cacheable === false ? 'not-eligible' :
               slotIndex < 0 ? 'slot-budget' : 'cache-unavailable',
           };
@@ -828,6 +905,7 @@ export async function runIndependentMp4<T>(options: {
     const segmentEvidence: ExportSegmentEvidence = {
       ...(profile.videoBitrateKbps !== undefined && { targetVideoBitrateKbps: profile.videoBitrateKbps }),
       segmentByteLimit: segmentCacheBytes, profileKey: hash([profile, reordered, layout[0]?.outputSpecKey]),
+      ...(layout[0]?.editorialDependencies && { editorialDependencies: layout[0].editorialDependencies }),
       segments: [...evidenceRows.values()].sort((a, b) => a.fromFrame - b.fromFrame),
     };
     if (options.previousEvidence) compareSegmentHistory(segmentEvidence, options.previousEvidence);

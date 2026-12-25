@@ -8,7 +8,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ProjectSchema, type Project } from '../../src/domain';
 import { planOccurrenceKeyRework } from '../../src/domain/services/ShotTakeComposeService';
 import { editorialClock, editorialView } from '../../src/domain/selectors/editorialClock';
-import { inspectGripSlip } from '../../src/domain/services/GripSlipCheckService';
+import { inspectGripSlip, inspectGripSlipVersions } from '../../src/domain/services/GripSlipCheckService';
 import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -463,4 +463,22 @@ it('uses a synthetic retained visible hand pixel at the eight-pixel slip peak an
   const shiftedGrip = { ...grip, handPoint: { ...grip.handPoint, x: 0.6 } };
   expect(planOccurrenceKeyRework(marked, marked, { ...request, gripProof: { ...request.gripProof, ...shiftedGrip,
     checkDigest: inspectGripSlip(marked, { ...shiftedGrip, shotId: f.shotId }).checkDigest } }).status).toBe('conflict');
+});
+
+it('compares real grip samples by explicitly aligned phase rather than charging the old released frame to a shifted hold', () => {
+  const f = buildHeldBagFixture(), before = f.project.shots.find(shot => shot.id === f.shotId)!;
+  const shifted = ProjectSchema.parse({ ...f.project, shots: f.project.shots.map(shot => shot.id !== f.shotId ? shot : {
+    ...shot, layers: shot.layers.map(layer => ![f.handLayerId, f.bagLayerId].includes(layer.id) ? layer : {
+      ...layer, shotMotion: { ...layer.shotMotion!, tracks: layer.shotMotion!.tracks.map(track => ({ ...track,
+        keys: [track.keys[0]!, ...track.keys.map(key => ({ ...key, timeMs: frameTimeMs(Math.round(key.timeMs * 24 / 1000) + 2, 24) }))] })) },
+    }),
+  }) });
+  const after = shifted.shots.find(shot => shot.id === f.shotId)!;
+  const report = inspectGripSlipVersions({ id: 'before', project: f.project, shot: before },
+    { id: 'shifted', project: shifted, shot: after }, { shotId: f.shotId, handPoint: f.handPoint, propPoint: f.propPoint,
+      gripStartFrame: 2, releaseFrame: 12 }, { baselineFrameOffset: -2 });
+  expect(report.status).toBe('clear');
+  expect(report.baselineFrameOffset).toBe(-2);
+  expect(report.samples.map(row => row.baselineTimeMs)).toEqual(Array.from({ length: 10 }, (_, frame) => frameTimeMs(frame, 24)));
+  expect(report.samples.every(row => row.frame < 12)).toBe(true);
 });

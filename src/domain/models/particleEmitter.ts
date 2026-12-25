@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { AnimationCurveSchema, AnimationInterpolationSchema } from './animationKeys';
-import { EffectDriverSchema } from './effectCue';
+import { EffectDriverSchema, effectDriverTime } from './effectCue';
+import type { Shot } from './shot';
 
 export const MAX_LIVE_PARTICLES = 512;
 const ms = z.number().int().nonnegative().max(120_000);
@@ -105,3 +106,28 @@ export const DEFAULT_PARTICLE_EMITTER: Readonly<ParticleEmitter> = Object.freeze
   speedVariation: 0.35, startMs: 0, delayMs: 0, durationMs: 1800, lifetimeMs: 900, lifetimeVariation: 0.2,
   size: 0.25, sizeVariation: 0.3, seed: 42, end: 'drain',
 });
+
+
+/** The formal particle sampler reads these recording clocks even when an
+ * ordinary bitmap emitter has no EffectCue. */
+export function hasAudioDrivenParticleClock(shot: Pick<Shot, 'layers'>): boolean {
+  return shot.layers.some(layer => layer.particleEmitter?.driver?.kind === 'audio');
+}
+
+/** A Part-local edit does not own separate emitters attached to those native
+ * Parts. Body/other Part anchors are outside this exact reverse dependency. */
+export function findParticleAnchoredToParts(shot: Pick<Shot, 'layers'>, layerId: string, movingPartIds: ReadonlySet<string>) {
+  return shot.layers.find(layer => {
+    const anchor = layer.particleEmitter?.anchor;
+    return anchor?.layerId === layerId && anchor.target.kind === 'part' && movingPartIds.has(anchor.target.partId);
+  });
+}
+
+/** Standalone emitters evaluate a native driver even without an EffectCue. */
+export function assertUnchangedParticleDriverClocks(before: Shot, after: Shot, operationLabel: string) {
+  for (const layer of before.layers) {
+    const driver = layer.particleEmitter?.driver;
+    if (driver && effectDriverTime(before, driver) !== effectDriverTime(after, driver))
+      throw new Error(`${operationLabel}会改变未授权粒子发射器「${layer.name}」的时间驱动，需单独确认。`);
+  }
+}

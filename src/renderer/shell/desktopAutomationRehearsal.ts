@@ -55,7 +55,7 @@ import { resolveCompositionAudioClips } from '../../domain/composition-playback'
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
 import { measureRehearsalBatchCandidate, rehearsalBatchMeasurementBasis, scoreRehearsalBatchCandidate, weightRehearsalBatchMeasurement, type RehearsalBatchMeasurement } from './rehearsalBatchRanking';
 import type { Project } from '../../domain/models/project';
-import type { ComicListenerTrialAuthorization, ComicListenerTrialReceipt } from '../../domain/models/comicPerfCue';
+import type { ComicListenerTrialAuthorization, ComicListenerTrialReceipt, ComicListenerEnsemble, ComicListenerLocalReceipt } from '../../domain/models/comicPerfCue';
 import { followEffectCues } from '../../domain/services/EffectCueService';
 import {
   analyzeRehearsalSharedImpact,
@@ -89,7 +89,7 @@ type BatchArtworkBinding = { layerId: string; version: ShotArtworkVersions };
 type AdoptionGate = NonNullable<RehearsalDraft['adoptionGate']>;
 type RetimeBaseline = NonNullable<RehearsalDraft['retimeBaseline']>;
 type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[];
-  comicListenerTrial?: ComicListenerTrialReceipt; adoptionGate?: AdoptionGate; followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; retimeBaseline?: RetimeBaseline; combined?: true };
+  comicListenerTrial?: ComicListenerTrialReceipt; comicListenerEnsemble?: ComicListenerEnsemble; comicListenerLocal?: ComicListenerLocalReceipt; localListenerPreviewed?: true; adoptionGate?: AdoptionGate; followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; retimeBaseline?: RetimeBaseline; combined?: true };
 
 type BatchRow = { id: string; label: string; direction?: string; gridRow?: GridRow; operations?: Variant['operations']; cost: number; attempts: number;
   status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
@@ -129,6 +129,7 @@ type Set = {
   assemblyHandPreviewed?: boolean;
   liveComicCue?: true;
   comicListenerTrial?: ComicListenerTrialAuthorization;
+  listenerEnsembleTrial?: true;
   soundTrial?: true;
   soundTrialPreview?: number;
   occurrenceSound?: { sourceAssetId: string; sequenceId: string; occurrenceId: string; cueId: string; clipId: string; unavailable: { mode: OccurrenceSoundInput['mode']; reason: string }[]; accepted?: { takeId: string; revision: number }; choices: Map<string, { mode: OccurrenceSoundInput['mode']; plan: ReturnType<typeof planOccurrenceSound> }>; viewed: globalThis.Set<string> };
@@ -465,6 +466,8 @@ function summary(candidate: Candidate, projectForImpact: Project) {
   return {
     id: candidate.id, version: candidate.version, label: candidate.label, parentIds: candidate.parentIds,
     ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
+    ...(candidate.comicListenerEnsemble && { comicListenerEnsemble: candidate.comicListenerEnsemble }),
+    ...(candidate.comicListenerLocal && { comicListenerLocal: candidate.comicListenerLocal }),
     changed: candidate.changes.length, paths: candidate.changes.map(change => change.path),
     ...(reportsCueImpact(candidate) ? candidateImpact(projectForImpact, candidate.project, candidate.changes, candidate.followingPaths) : {}),
     ...(impact.hasSharedChanges ? { sharedImpact: impact } : {}),
@@ -1820,6 +1823,25 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             trialOps.some(row => identity(row) !== identity(trialOps[0]!)))
           return { ok: false, code: 'INVALID_REQUEST', message: '同组响点试听必须是同一授权音效的提前、正拍、静音三个独立选择。' };
       }
+      const ensembleOps = action.variants.flatMap(variant => variant.operations.flatMap(op =>
+        op.name === 'shot.comic-cue' && op.input.listenerEnsemble ? [op.input.listenerEnsemble] : []));
+      if (ensembleOps.length) {
+        // Every alternative in one group belongs to the same explicit beat,
+        // actors and channels. Timing is the only independent comparison axis
+        // here; a changed selection requires a separate native rehearsal.
+        const identity = ({ members, ...beat }: ComicListenerEnsemble) => stableReceiptJson({
+          ...beat, members: members.map(member => {
+            if (member.channel === 'none') return member;
+            const { offsetFrames: ignored, ...selection } = member; void ignored; return selection;
+          }).sort((a, b) => a.listenerLayerId.localeCompare(b.listenerLayerId)),
+        });
+        if (ensembleOps.length !== action.variants.length || ensembleOps.length > 2 ||
+            new globalThis.Set(ensembleOps.map(row => stableReceiptJson({ ...row,
+              members: [...row.members].sort((a, b) => a.listenerLayerId.localeCompare(b.listenerLayerId)),
+            }))).size !== ensembleOps.length ||
+            ensembleOps.some(row => identity(row) !== identity(ensembleOps[0]!)))
+          return { ok: false, code: 'INVALID_REQUEST', message: '多人节拍同组须对应同一明确触发、对象、知情及通道。' };
+      }
       const listenerOps = action.variants.flatMap(variant => variant.operations.flatMap(op => {
         if (op.name !== 'shot.comic-cue') return [];
         const gaze = op.input.listenerGaze, reaction = op.input.listenerReaction, expression = op.input.listenerExpression;
@@ -1849,7 +1871,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         allowSharedScenes: action.allowSharedScenes === true,
       };
       const set: Set = { id: crypto.randomUUID(), goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
-        revision: editor.current.revision, scopeOptions, candidates: new Map(), ...(comicCue && { liveComicCue: true as const }), ...(listenerAuthorization && { comicListenerTrial: listenerAuthorization }), ...(trialOps.length && { soundTrial: true as const }) };
+        revision: editor.current.revision, scopeOptions, candidates: new Map(), ...(comicCue && { liveComicCue: true as const }), ...(listenerAuthorization && { comicListenerTrial: listenerAuthorization }), ...(ensembleOps.length && { listenerEnsembleTrial: true as const }), ...(trialOps.length && { soundTrial: true as const }) };
       const limitations: string[] = [];
       const hasLocalSteps = comicCue || action.variants.some(variant => variant.operations.some(op => op.name === 'foot-contact.rehearse' || op.name === 'shot.artwork-return'));
       const handOperation = action.variants.flatMap(row => row.operations).find(op => op.name === 'character.part.instance.edit' &&
@@ -1872,6 +1894,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         try {
           const candidate = build(set, variant);
           if (listenerAuthorization) candidate.comicListenerTrial = listenerOps[index];
+          if (ensembleOps.length) candidate.comicListenerEnsemble = ensembleOps[index];
           candidates.push(summary(candidate, set.base));
         } catch (error) {
           const step = variant.operations.length === 1 ? variant.operations[0] : undefined;
@@ -3237,6 +3260,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const find = (id: string) => {
       const candidate = set.candidates.get(id);
       if (!candidate) throw new Error('Candidate not found in this rehearsal.');
+      if (candidate.comicListenerLocal &&
+          set.candidates.get(candidate.comicListenerLocal.candidateId)?.version !== candidate.comicListenerLocal.candidateVersion)
+        throw new Error('局部候选所依据的完整版本已释放或变化，请重新试演。');
       return candidate;
     };
     function projectWithRetainedImages(candidate: Candidate) {
@@ -3373,6 +3399,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(beforeConfirmation ? { retainedForConfirmation: true } : {}),
         ...(set.liveComicCue ? { liveComicCue: true } : {}),
         ...(beforeConfirmation && candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
+        ...(beforeConfirmation && candidate.comicListenerEnsemble && { comicListenerEnsemble: candidate.comicListenerEnsemble }),
+        ...(beforeConfirmation && candidate.comicListenerLocal && { comicListenerLocal: candidate.comicListenerLocal }),
         ...(comic && { comicChoiceHistory: comic }),
         ...(beforeConfirmation && set.comicLiveArtwork?.has(candidate.id) && { comicLiveArtwork: set.comicLiveArtwork.get(candidate.id) }),
         ...(set.intent?.styleReaction && { styleReaction: set.intent.styleReaction }),
@@ -3394,6 +3422,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     if (set.liveComicCue && (action.kind === 'combine' || action.kind === 'derive' || action.kind === 'retain' ||
         action.kind === 'confirm' && action.directorNote))
       return { ok: false, code: 'INVALID_REQUEST', message: '喜剧节拍须整段在当前工程采纳；不拆开切入／恢复，也不生成跨版本草稿或分项导演回执。' };
+    if (set.listenerEnsembleTrial && !['comic-listener-local', 'compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind))
+      return { ok: false, code: 'INVALID_REQUEST', message: '多人节拍仅允许实际观察、明确局部重排练与正式采纳。' };
     if (set.liveComicCue && set.revision !== editor.current.revision && action.kind !== 'release')
       return { ok: false, code: 'REVISION_CONFLICT', message: '原现场已改动，请重新核对对白和音效后再试演。' };
     switch (action.kind) {
@@ -3488,6 +3518,53 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         } else repair.stopped = action.verdict;
         return result({ status: repair.stopped ? 'repair-stopped' : 'repair-reviewed',
           setId: set.id, candidateId: candidate.id, reason: repair.stopped, role: 'director-judgment', ...repairReceipt() });
+      }
+      case 'comic-listener-local': {
+        if (!set.listenerEnsembleTrial || action.expectedRevision !== set.revision)
+          return { ok: false, code: 'REVISION_CONFLICT', message: '原多人节拍版本已变化，请重新试演。' };
+        const source = set.candidates.get(action.candidateId);
+        if (!source?.comicListenerEnsemble || source.comicListenerLocal || source.version !== action.candidateVersion)
+          return { ok: false, code: 'REVISION_CONFLICT', message: '选择当前完整多人候选版本。' };
+        const declaration = source.comicListenerEnsemble;
+        const selected = declaration.members.find(member => member.listenerLayerId === action.listenerLayerId && member.channel === action.channel);
+        if (!selected)
+          return { ok: false, code: 'INVALID_REQUEST', message: '局部通道须属于刚才实际声明的候选。' };
+        const receipt: ComicListenerLocalReceipt = { candidateId: source.id, candidateVersion: source.version,
+          listenerLayerId: action.listenerLayerId, channel: action.channel };
+        const existing = [...set.candidates.values()].find(candidate =>
+          candidate.comicListenerLocal && stableReceiptJson(candidate.comicListenerLocal) === stableReceiptJson(receipt));
+        if (existing) return result({ setId: set.id, candidate: summary(existing, set.base) });
+        const shotId = set.shotIds[0]!;
+        const original = set.base.shots.find(row => row.id === shotId)!;
+        const actor = original.layers.find(row => row.id === selected.listenerLayerId)!;
+        const local: ComicListenerEnsemble = { ...declaration, members: declaration.members.map(member =>
+          member.listenerLayerId === selected.listenerLayerId ? member :
+            { channel: 'none', listenerLayerId: member.listenerLayerId, knowledge: member.knowledge }) };
+        // Generate on the original frozen project, not the full candidate.
+        // Do not split an already generated motion or accept generic path picks.
+        const candidate = build(set, { label: actor.name + ' · 局部' + (selected.channel === 'gaze' ? '眼神' :
+          selected.channel === 'head' ? '偏头' : '头部动作'), operations: [
+          { name: 'shot.comic-cue', shotId, input: { listenerEnsemble: local } },
+        ] });
+        const belongs = ({ path }: RehearsalChange) => {
+          const [root, owner, collection, item, property] = path;
+          return root && 'field' in root && root.field === 'shots' && owner && 'id' in owner && owner.id === shotId &&
+            collection && 'field' in collection && item && 'id' in item &&
+            (selected.channel === 'reaction'
+              ? collection.field === 'timelineEvents' && item.id === selected.eventId
+              : collection.field === 'layers' && item.id === selected.listenerLayerId &&
+                property && 'field' in property && property.field === 'shotMotion');
+        };
+        const expected = source.changes.filter(belongs);
+        if (!candidate.changes.length || candidate.changes.some(change => !belongs(change)) ||
+            stableReceiptJson(candidate.changes) !== stableReceiptJson(expected)) {
+          set.candidates.delete(candidate.id);
+          return { ok: false, code: 'INVALID_REQUEST', message: '原候选此通道无变化或不能独立保持实际结果；保留原版。' };
+        }
+        candidate.comicListenerEnsemble = local;
+        candidate.comicListenerLocal = receipt;
+        candidate.parentIds = [source.id];
+        return result({ setId: set.id, candidate: summary(candidate, set.base) });
       }
       case 'derive':
         return result({ setId: set.id, candidate: summary(build(set, action.variant, action.candidateId ? find(action.candidateId) : undefined), set.base) });
@@ -3893,6 +3970,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return { ok: false, code: 'INVALID_REQUEST', message: '请先关闭当前试听或预览窗口，再切换响点方案。' };
         const candidate = find(action.candidateId);
         const liveCandidate = action.currentCandidate;
+        if (candidate.comicListenerLocal && (!liveCandidate ||
+            set.candidates.get(candidate.comicListenerLocal.candidateId)?.version !== candidate.comicListenerLocal.candidateVersion))
+          return { ok: false, code: 'INVALID_REQUEST', message: '局部候选须从当前完整候选版本实际原速试听。' };
         if (liveCandidate && (liveCandidate.revision !== editor.current.revision || liveCandidate.revision !== set.revision ||
             liveCandidate.version !== candidate.version))
           return { ok: false, code: 'REVISION_CONFLICT', message: '候选或工程版本已变化，请重新试排。' };
@@ -3930,6 +4010,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         } : undefined, artworkReview || liveCandidate ? 'shot' : undefined, action.auditLocation?.timeMs, liveCandidate ? true : undefined)) {
           return { ok: false, code: 'COMMAND_FAILED', message: 'Select a Shot in this rehearsal and close any existing preview first.' };
         }
+        if (candidate.comicListenerLocal && !action.auditLocation) candidate.localListenerPreviewed = true;
         if (set.soundTrial) set.soundTrialPreview = editor.readPreviewGeneration?.();
         if (!action.auditLocation) set.voiceAudition?.previewed.add(candidate.id);
         if (set.assemblyHandRepair && set.revision === editor.current.revision) set.assemblyHandPreviewed = true;
@@ -3937,7 +4018,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           repair.previewed.set(candidate.id, { version: candidate.version, revision: editor.current.revision });
         }
         return result({ status: 'previewed', candidateId: candidate.id, version: candidate.version, shotId: action.shotId,
-          revision: editor.current.revision, ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }), ...(action.auditLocation ? { auditLocation: action.auditLocation } : {}),
+          revision: editor.current.revision, ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
+          ...(candidate.comicListenerEnsemble && { comicListenerEnsemble: candidate.comicListenerEnsemble }),
+          ...(candidate.comicListenerLocal && { comicListenerLocal: candidate.comicListenerLocal }), ...(action.auditLocation ? { auditLocation: action.auditLocation } : {}),
           ...(retained ? retainedRehearsalCoverage(retained) : {}) });
       }
       case 'retain': {
@@ -3995,6 +4078,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return { ok: false, code: 'REVISION_CONFLICT', message: 'The prepared rehearsal changed. Review the current candidate before confirming.' };
         }
         const candidate = prepared ?? find(action.candidateId);
+        if (candidate.comicListenerLocal && (!candidate.localListenerPreviewed || action.acceptPartialMedia ||
+            set.candidates.get(candidate.comicListenerLocal.candidateId)?.version !== candidate.comicListenerLocal.candidateVersion))
+          return { ok: false, code: 'INVALID_REQUEST', message: '局部候选须先实际原速试听，原候选与来源版本仍须有效。' };
         const current = editor.current.project;
         if (set.sequence?.mixed && (set.revision !== editor.current.revision || !set.sequence.media))
           return result({ status: 'conflict', revision: editor.current.revision, message: '混合续排基准已变，请重新续排。' });
@@ -4152,7 +4238,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }
         if (editor.prepareConfirmation) {
           if (rebased.project === current) return result({ status: 'confirmed', candidateId: candidate.id,
-            revision: editor.current.revision, changed: false, ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }) });
+            revision: editor.current.revision, changed: false, ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
+            ...(candidate.comicListenerEnsemble && { comicListenerEnsemble: candidate.comicListenerEnsemble }),
+            ...(candidate.comicListenerLocal && { comicListenerLocal: candidate.comicListenerLocal }) });
           if (adoption?.mode === 'produce' && proof) candidate.adoptionGate = { required: adoption.required, proof, deferred };
           const changes = withSources(rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.changes);
           const confirmationId = preparedConfirmations.get(candidate) ?? crypto.randomUUID();
@@ -4250,6 +4338,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return result({
           status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
           ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
+          ...(candidate.comicListenerEnsemble && { comicListenerEnsemble: candidate.comicListenerEnsemble }),
+          ...(candidate.comicListenerLocal && { comicListenerLocal: candidate.comicListenerLocal }),
           ...(reportsCueImpact(candidate) ? candidateImpact(current, rebased.project,
             rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.followingPaths) : {}),
           ...(sharedImpact.hasSharedChanges ? { sharedImpact } : {}),

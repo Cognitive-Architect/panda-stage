@@ -1473,7 +1473,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     manualPerformancePolicy: z.enum(['keep-in-place', 'follow-dialogue']).optional() }),
   z.strictObject({ name: z.literal('dialogue.script-line.voice.preview'), ...GuardedScene,
     sourceId: z.uuid(), dialogueId: z.uuid(), text: z.string().trim().min(1).max(8_000),
-    assetId: z.uuid(), sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional(),
+    assetId: z.uuid(), shortAssetId: z.uuid().optional(), initialRecording: z.enum(['original', 'primary', 'short']).optional(), sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional(),
     allowExtendShot: z.boolean().optional(), reservedTailSilenceMs: TimeMsSchema.optional(), lockedDialogueIds: z.array(z.uuid()).max(100).optional(),
     protectedRanges: z.array(z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema })).max(100).optional(),
     borrowableRanges: z.array(z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema })).max(100).optional(),

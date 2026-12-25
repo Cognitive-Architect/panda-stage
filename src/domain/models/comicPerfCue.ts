@@ -50,6 +50,36 @@ export const ComicListenerTrialReceiptSchema = z.strictObject({ authorization: C
   ? row.mode === 'delay-two' || row.mode === 'omit' : row.mode === 'immediate' || row.mode === 'pause-two'));
 export type ComicListenerTrialAuthorization = z.infer<typeof ComicListenerTrialAuthorizationSchema>;
 export type ComicListenerTrialReceipt = z.infer<typeof ComicListenerTrialReceiptSchema>;
+/** A single author-declared beat with independent member channels on the
+ * editable source clock. Non-participation is not omission of authored keys. */
+const ensembleIdentity = { listenerLayerId: IdSchema, knowledge: EditorialCharacterKnowledgeStateSchema };
+const ensembleLook = { ...ensembleIdentity, targetLayerId: IdSchema, originPartId: IdSchema,
+  holdFrames: z.int().min(1).max(120), travel: z.number().positive().max(200), offsetFrames: z.int().min(0).max(120) };
+export const ComicListenerEnsembleSchema = z.strictObject({
+  ...listenerTriggerShape,
+  scope: z.strictObject({ sequenceId: IdSchema.nullable(), occurrenceId: IdSchema.nullable(), takeId: IdSchema.nullable(),
+    sourceFps: z.number().positive() }).refine(row => !row.occurrenceId || !!row.sequenceId),
+  members: z.array(z.discriminatedUnion('channel', [
+    z.strictObject({ ...ensembleLook, channel: z.literal('gaze'), eyePartId: IdSchema }),
+    z.strictObject({ ...ensembleLook, channel: z.literal('head') }),
+    z.strictObject({ ...ensembleIdentity, channel: z.literal('reaction'), eventId: IdSchema, offsetFrames: z.int().min(0).max(120) }),
+    z.strictObject({ ...ensembleIdentity, channel: z.literal('none') }),
+  ])).min(2).max(8),
+}).refine(row => Boolean(row.dialogueId) !== Boolean(row.eventTrigger), '选择同一个明确节拍。')
+  .refine(row => {
+    const active = row.members.filter(member => member.channel !== 'none');
+    return new Set(row.members.map(member => member.listenerLayerId)).size === row.members.length &&
+      active.length > 0 && active.every((member, i) => i === 0 || member.offsetFrames >= active[i - 1]!.offsetFrames);
+  }, '每名听者只声明一次，按反应先后排列。');
+export type ComicListenerEnsemble = z.infer<typeof ComicListenerEnsembleSchema>;
+/** The parent ensemble candidate is not permission to adopt its subset. */
+export const ComicListenerLocalReceiptSchema = z.strictObject({
+  candidateId: IdSchema, candidateVersion: z.int().positive(), listenerLayerId: IdSchema,
+  channel: z.enum(['gaze', 'head', 'reaction']),
+});
+export type ComicListenerLocalReceipt = z.infer<typeof ComicListenerLocalReceiptSchema>;
+
+
 export const ComicPerfCueSchema = z.strictObject({
   cue: ComicCueTimingSchema.optional(), target: ComicCueTargetSchema.optional(),
   reeditCueId: IdSchema.optional(),
@@ -57,14 +87,18 @@ export const ComicPerfCueSchema = z.strictObject({
   soundTrial: z.strictObject({ cueId: IdSchema, clipId: IdSchema, takeId: IdSchema.nullable(),
     sequenceId: IdSchema.optional(), occurrenceId: IdSchema.optional(), mode: z.enum(['early-three', 'on-beat', 'mute'])
   }).refine(row => Boolean(row.sequenceId) === Boolean(row.occurrenceId)).optional(),
+  listenerEnsemble: ComicListenerEnsembleSchema.optional(),
   listenerGaze: ComicListenerGazeSchema.optional(),
   listenerReaction: ComicListenerReactionSchema.optional(),
   listenerExpression: ComicListenerExpressionSchema.optional(),
   linePresentation: z.strictObject({ dialogueId: IdSchema, subtitleHidden: z.boolean().optional(),
     muteInnerVoice: z.literal(true).optional() }).refine(row => row.subtitleHidden !== undefined || row.muteInnerVoice === true).optional(),
   muteEffects: z.array(IdSchema).min(1).max(12).refine(ids => new Set(ids).size === ids.length).optional(),
-}).refine(input => Boolean(input.cue) === Boolean(input.target) && Boolean(input.target || input.muteEffects || input.omitReactionEventId || input.linePresentation || input.listenerReaction || input.listenerGaze || input.listenerExpression || input.soundTrial),
+}).refine(input => Boolean(input.cue) === Boolean(input.target) && Boolean(input.target || input.muteEffects || input.omitReactionEventId || input.linePresentation || input.listenerReaction || input.listenerGaze || input.listenerExpression || input.soundTrial || input.listenerEnsemble),
   'Choose an explicit dialogue cue for a visual beat, or the effects to mute.')
+  .refine(input => !input.listenerEnsemble || !input.cue && !input.target && !input.muteEffects && !input.omitReactionEventId &&
+    !input.linePresentation && !input.reeditCueId && !input.listenerGaze && !input.listenerReaction && !input.listenerExpression && !input.soundTrial,
+    '多人节拍只试演明确声明的独立通道。')
   .refine(input => !input.soundTrial || !input.cue && !input.target && !input.reeditCueId && !input.omitReactionEventId && !input.muteEffects && !input.linePresentation && !input.listenerReaction && !input.listenerGaze && !input.listenerExpression, '只试演一个明确绑定的音效。')
   .refine(input => {
     const channels = [input.listenerReaction, input.listenerGaze, input.listenerExpression].filter(row => row !== undefined);

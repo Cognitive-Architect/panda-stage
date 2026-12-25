@@ -12,7 +12,9 @@ import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION, ExportRende
 import { ExportReuseEstimateSchema } from '../../src/shared/export-production-check';
 import { iterateScopedExportFrames } from '../../src/shared/export-types';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
-import { buildProject } from './domain/testProject';
+import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
+import { bindEffectCue, setEffectMarker } from '../../src/domain/services/EffectCueService';
+import { buildProject, IDS } from './domain/testProject';
 
 it('qualifies exact global output samples across repeated source, reverse trim and transition, without authorizing reuse', async () => {
   const base = buildProject(), sequenceId = randomUUID();
@@ -97,8 +99,8 @@ it('retains qualified picture dependencies across an audio-only take but not cha
   const mediaManifest = images.map(image => ({ assetId: image.assetId, kind: image.kind, mimeType: image.mimeType,
     sha256: createHash('sha256').update(image.bytes).digest('hex') }));
   const scope = { kind: 'sequence', sequenceId } as const;
-  const frozen = (project: typeof source) => ({ media: images, candidate: { project, projectId: project.id,
-    projectRoot: '/test', dirtyAtCapture: false, cameraMode: 'static', scope, mediaManifest,
+  const frozen = (project: typeof source) => ({ media: images.map(row => ({ ...row })), candidate: { project, projectId: project.id,
+    projectRoot: '/test', dirtyAtCapture: false, cameraMode: 'static', scope, mediaManifest: mediaManifest.map(row => ({ ...row })),
     renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fps: 24 }, 'mp4'),
   } } as unknown as FrozenExportInput);
   const layout = async (project = source) => {
@@ -111,9 +113,196 @@ it('retains qualified picture dependencies across an audio-only take but not cha
   const revised = await layout(selected(picture));
   expect(revised[0]).toBe(original[0]);
   expect(revised.slice(1).every((key, i) => key !== original[i + 1])).toBe(true);
+  const proof = async (input = frozen(source), renderer = 'renderer', encoder = 'encoder') => {
+    const plan = await planEditorialMp4Segments(input, 120, renderer, encoder, undefined, 'fonts');
+    expect(plan).toHaveLength(3);
+    return plan![0]!.editorialDependencies!;
+  };
+  const initialProof = await proof();
+  expect(initialProof.visualSources).toMatch(/^[a-f0-9]{24}$/u);
+  const same = await proof(frozen(selected(sound)));
+  expect(same.visualSources).toBe(initialProof.visualSources);
+  expect((await proof(frozen(source), 'renderer-changed')).renderer).not.toBe(initialProof.renderer);
+  expect((await proof(frozen(source), 'renderer', 'encoder-changed')).encoder).not.toBe(initialProof.encoder);
   const changedBytes = frozen(selected(sound));
   expect(changedBytes.media[0]?.kind).toBe('image');
   const replaced = { ...changedBytes, media: changedBytes.media.map((image, i) => i === 0 && image.kind === 'image' ? { ...image,
     bytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(1) })) } : image) };
   expect(await planEditorialMp4Segments(replaced, 120, 'renderer', 'encoder', undefined, 'fonts')).toBeUndefined();
+  // Same media count but a verified replacement image must have a different
+  // source proof. A stale manifest was rejected above, not cosmetically relabelled.
+  const image = replaced.media[0]!;
+  if (image.kind !== 'image') throw Error('expected image fixture');
+  const verified = { ...replaced, candidate: { ...replaced.candidate,
+    mediaManifest: replaced.candidate.mediaManifest.map(row => row.assetId === image.assetId
+      ? { ...row, sha256: createHash('sha256').update(image.bytes).digest('hex') } : row) } };
+  const replacedProof = await proof(verified);
+  expect(replacedProof.visualSources).not.toBe(initialProof.visualSources);
+  expect(replacedProof.renderer).toBe(initialProof.renderer);
+  expect(replacedProof.encoder).toBe(initialProof.encoder);
+  // The planner receives an already frozen input. Identical audio counts
+  // with different frozen source digests distinguish real source changes.
+  const frozenSound = (sample: number) => {
+    const input = frozen(source);
+    const wave = Buffer.alloc(44 + 14400 * 2);
+    wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
+    wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
+    wave.writeUInt32LE(48000, 24); wave.writeUInt32LE(96000, 28); wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34);
+    wave.write('data', 36); wave.writeUInt32LE(wave.length - 44, 40); wave.writeInt16LE(sample, 44);
+    input.media.push({ assetId: soundId, kind: 'audio', mimeType: 'audio/wav', bytes: Uint8Array.from(wave) });
+    input.candidate.mediaManifest.push({ assetId: soundId, kind: 'audio', mimeType: 'audio/wav',
+      sha256: createHash('sha256').update(wave).digest('hex') } as FrozenExportInput['candidate']['mediaManifest'][number]);
+    return input;
+  };
+  const audioA = await proof(frozenSound(1000)), audioB = await proof(frozenSound(2000));
+  expect(audioA.soundSources).not.toBe(audioB.soundSources);
+  expect(audioA.visualSources).toBe(audioB.visualSources);
+  // Planner-only calls don't have the actual prepared mixer plan.
+  expect(audioA.soundMix).toBeUndefined();
+
+  // Full-document proof keeps complex, resolved authored visuals and the
+  // real voice data, while only proven non-voice sync timing is stripped.
+  const voiceId = randomUUID(), dialogueId = randomUUID(), mouthId = randomUUID(), captionId = randomUUID();
+  const complex = ProjectSchema.parse({ ...source,
+    shots: [{ ...source.shots[0]!, layers: base.shots[0]!.layers,
+      dialogues: [{ id: dialogueId, speakerType: 'character', characterId: IDS.character, speakerLayerId: IDS.layerChar,
+        voiceProfileId: IDS.voiceProfile, text: 'Original line', subtitleStyleId: IDS.subtitle,
+        audioClipId: voiceId, startMs: 650, endMs: 950 }],
+      audioClips: [...source.shots[0]!.audioClips,
+        { id: voiceId, name: 'Voice', role: 'dialogue', assetId: soundId, startMs: 650, endMs: 950, offsetMs: 0, volume: 1 }],
+      timelineEvents: [{ id: mouthId, type: 'mouth-cue', layerId: IDS.layerChar, startMs: 700, endMs: 700, state: 'open' }],
+      camera: { mode: 'manual', keys: [{ timeMs: 0, centerX: 960, centerY: 540, rotationDeg: 0, zoom: 1, interpolationToNext: 'linear' }] },
+    }],
+    editorialSequences: source.editorialSequences!.map(seq => ({ ...seq,
+      subtitleCues: [{ id: captionId, startMs: 650, endMs: 950, text: 'Original caption' }] })),
+  });
+  const marked = setEffectMarker(complex, shot.id, { name: 'impact', timeMs: 300 });
+  const bound = bindEffectCue(marked.project, shot.id, { name: 'impact', driver: { kind: 'marker', id: marked.marker.id },
+    layerIds: [IDS.layerAsset], eventIds: [], audioClipIds: [clipId] });
+  const settled = bound.project;
+  const exact = settled.shots[0]!;
+  const pinned = (alternate: typeof exact) => ProjectSchema.parse({ ...settled,
+    shotTakes: [{ shotId: shot.id, activeId, takes: [{ id: activeId, name: 'Original', overrides: [] },
+      { id: alternateId, name: 'Alternate', overrides: shotTakeOverrides(exact, alternate) }] }],
+    editorialSequences: settled.editorialSequences!.map(seq => ({ ...seq, occurrences: seq.occurrences.map((row, i) =>
+      i === 1 ? { ...row, takeId: alternateId } : row) })),
+  });
+  const frozenComplex = (project: typeof settled) => {
+    const input = frozenSound(1000);
+    input.candidate.project = project;
+    return input;
+  };
+  const rows = async (project: typeof settled, input = frozenComplex(project), renderer = 'renderer', encoder = 'encoder') => {
+    const plan = await planEditorialMp4Segments(input, 120, renderer, encoder, undefined, 'fonts');
+    expect(plan).toHaveLength(3);
+    return plan!;
+  };
+  const keys = (plan: Awaited<ReturnType<typeof rows>>) => plan.map(row => row.cacheKey);
+  const unchanged = await rows(settled);
+  expect(unchanged.every(row => row.editorial?.identityBasis === 'resolved-sequence-picture')).toBe(true);
+  const shifted = { ...exact, audioClips: exact.audioClips.map(row => row.id === clipId
+    ? { ...row, startMs: row.startMs + 125, endMs: row.endMs + 125 } : row),
+    effectCues: exact.effectCues!.map(cue => ({ ...cue, audioSyncOffsets: [{ clipId, offsetMs: 125 }] })) };
+  expect(keys(await rows(pinned(shifted)))).toEqual(keys(unchanged));
+
+  // Different source/Take data for a speaker, mouth controller, authored cue,
+  // camera, caption or cut cannot inherit an old qualified encoded picture.
+  const variants = [
+    pinned({ ...shifted, audioClips: shifted.audioClips.map(row => row.id === voiceId
+      ? { ...row, startMs: 675, endMs: 975 } : row) }),
+    pinned({ ...shifted, timelineEvents: shifted.timelineEvents.map(row => row.type === 'mouth-cue'
+      ? { ...row, state: 'rest' as const } : row) }),
+    pinned({ ...shifted, camera: { ...shifted.camera!, keys: shifted.camera!.keys.map(key => ({ ...key, zoom: 1.5 })) } }),
+    pinned({ ...shifted, layers: shifted.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: layer.x + 10 } : layer) }),
+    ProjectSchema.parse({ ...settled, editorialSequences: settled.editorialSequences!.map(seq => ({ ...seq,
+      subtitleCues: seq.subtitleCues!.map(caption => ({ ...caption, text: 'Revised caption' })) })) }),
+    ProjectSchema.parse({ ...settled, editorialSequences: settled.editorialSequences!.map(seq => ({ ...seq,
+      occurrences: seq.occurrences.map((row, i) => i === 1 ? { ...row, sourceInMs: 125, sourceOutMs: 3625 } : row) })) }),
+  ];
+  for (const variant of variants) expect(keys(await rows(variant))).not.toEqual(keys(unchanged));
+
+  const stale = pinned({ ...shifted, timelineMarkers: shifted.timelineMarkers!.map(marker => ({ ...marker, timeMs: 325 })) });
+  expect((await rows(stale)).every(row => row.editorial?.identityBasis === 'conservative-document')).toBe(true);
+  const driven = bindEffectCue(complex, shot.id, { name: 'Audio driver', driver: { kind: 'audio', id: clipId, edge: 'start' },
+    layerIds: [IDS.layerAsset], eventIds: [], audioClipIds: [] }).project;
+  const drivenRows = await rows(driven);
+  expect(drivenRows.every(row => row.editorial?.identityBasis === 'conservative-document')).toBe(true);
+  const shiftedDriver = ProjectSchema.parse({ ...driven, shots: driven.shots.map(row => ({ ...row,
+    audioClips: row.audioClips.map(clip => clip.id === clipId ? { ...clip, startMs: 325, endMs: 625 } : clip),
+    effectCues: row.effectCues?.map(cue => ({ ...cue, lastDriverMs: 325 })),
+    layers: row.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: layer.x + 10 } : layer),
+  })) });
+  expect(keys(await rows(shiftedDriver))).not.toEqual(keys(drivenRows));
+
+  // An ordinary bitmap's emitter can read an audio clip directly, without
+  // any EffectCue. Changing only its recording time is a visual edit.
+  const particle = ProjectSchema.parse({ ...complex, shots: complex.shots.map(row => ({ ...row,
+    layers: row.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer,
+      particleEmitter: { ...DEFAULT_PARTICLE_EMITTER, driver: { kind: 'audio', id: clipId, edge: 'start' } } } : layer),
+  })) });
+  const particleRows = await rows(particle);
+  const particleShift = ProjectSchema.parse({ ...particle, shots: particle.shots.map(row => ({ ...row,
+    audioClips: row.audioClips.map(clip => clip.id === clipId ? { ...clip, startMs: 325, endMs: 625 } : clip),
+  })) });
+  expect(keys(await rows(particleShift))).not.toEqual(keys(particleRows));
+  expect(particleRows.every(row => row.editorial?.identityBasis === 'conservative-document' &&
+    row.editorial.conservativeReasons.includes('audio-driven-particle'))).toBe(true);
+  // The Stage also resolves the original source layer. A private Take that
+  // replaces the emitter declaration must not escape the source-clock guard,
+  // even when all resolved appearances satisfy the formerly plain local proof.
+  const rawParticle = ProjectSchema.parse({ ...source, shots: source.shots.map(row => ({ ...row,
+    layers: row.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, particleEmitter: {
+      ...DEFAULT_PARTICLE_EMITTER, driver: { kind: 'audio', id: clipId, edge: 'start' },
+    } } : layer),
+  })) });
+  const rawShot = rawParticle.shots[0]!;
+  const withoutEmitter = { ...rawShot, layers: rawShot.layers.map(layer => ({ ...layer, particleEmitter: undefined })) };
+  const allPinned = ProjectSchema.parse({ ...rawParticle,
+    shotTakes: [{ shotId: rawShot.id, activeId, takes: [{ id: activeId, name: 'Original', overrides: [] },
+      { id: alternateId, name: 'Override', overrides: shotTakeOverrides(rawShot, withoutEmitter) }] }],
+    editorialSequences: rawParticle.editorialSequences!.map(seq => ({ ...seq,
+      occurrences: seq.occurrences.map(row => ({ ...row, takeId: alternateId })) })),
+  });
+  const pinnedParticleRows = await rows(allPinned);
+  const pinnedParticleShift = ProjectSchema.parse({ ...allPinned, shots: allPinned.shots.map(row => ({ ...row,
+    audioClips: row.audioClips.map(clip => clip.id === clipId ? { ...clip, startMs: 325, endMs: 625 } : clip),
+  })) });
+  expect(keys(await rows(pinnedParticleShift))).not.toEqual(keys(pinnedParticleRows));
+  expect(pinnedParticleRows.every(row => row.editorial?.identityBasis === 'conservative-document' &&
+    row.editorial.conservativeReasons.includes('audio-driven-particle'))).toBe(true);
+
+  // An omitted-scope freeze can contain only the raw source bitmap, while
+  // a pinned private Take has an additional actual character resource.
+  // The legacy route must not qualify independent encoded segments.
+  const privateCharacter = ProjectSchema.parse({ ...source,
+    shotTakes: [{ shotId: shot.id, activeId, takes: [
+      { id: activeId, name: 'Base', overrides: [] },
+      { id: alternateId, name: 'Private character', overrides: shotTakeOverrides(source.shots[0]!,
+        { ...source.shots[0]!, layers: base.shots[0]!.layers }) },
+    ] }],
+    editorialSequences: source.editorialSequences!.map(seq => ({ ...seq,
+      occurrences: seq.occurrences.map((row, i) => i === 1 ? { ...row, takeId: alternateId } : row) })),
+  });
+  const sourceOnly = frozen(privateCharacter);
+  delete sourceOnly.candidate.scope;
+  sourceOnly.media = sourceOnly.media.filter(row => row.assetId === IDS.assetBg);
+  sourceOnly.candidate.mediaManifest = sourceOnly.candidate.mediaManifest.filter(row => row.assetId === IDS.assetBg);
+  expect(await planEditorialMp4Segments(sourceOnly, 120, 'renderer', 'encoder', undefined, 'fonts')).toBeUndefined();
+  const omittedComplete = frozen(privateCharacter);
+  delete omittedComplete.candidate.scope;
+  expect(await planEditorialMp4Segments(omittedComplete, 120, 'renderer', 'encoder', undefined, 'fonts')).toHaveLength(3);
+
+  const changedImage = frozenComplex(settled);
+  const changedImageAsset = changedImage.media[0]!;
+  if (changedImageAsset.kind !== 'image') throw Error('expected image fixture');
+  changedImageAsset.bytes = Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(2) }));
+  changedImage.candidate.mediaManifest.find(row => row.assetId === changedImageAsset.assetId)!.sha256 =
+    createHash('sha256').update(changedImageAsset.bytes).digest('hex');
+  expect(keys(await rows(settled, changedImage))).not.toEqual(keys(unchanged));
+  const resizedComplex = frozenComplex(settled);
+  resizedComplex.candidate.renderSettings = ExportRenderSettingsSchema.parse({ ...resizedComplex.candidate.renderSettings,
+    width: resizedComplex.candidate.renderSettings.width + 2 });
+  expect(keys(await rows(settled, resizedComplex))).not.toEqual(keys(unchanged));
+  expect(keys(await rows(settled, frozenComplex(settled), 'renderer-changed'))).not.toEqual(keys(unchanged));
+  expect(keys(await rows(settled, frozenComplex(settled), 'renderer', 'encoder-changed'))).not.toEqual(keys(unchanged));
 });

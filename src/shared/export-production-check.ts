@@ -190,6 +190,21 @@ const SegmentComparisonBasisSchema = z.strictObject({
   shotId: z.uuid(), localStartMs: z.number().nonnegative(), sourceShotStartMs: z.number().nonnegative(), cameraKey: z.string().regex(/^[a-f0-9]{64}$/u),
   clockKey: z.string().regex(/^[a-f0-9]{64}$/u), boundaryDrawingKey: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
 });
+// These are the actual planner exclusions, not a claim of changed pixels.
+const EditorialSegmentConservativeReasonSchema = z.enum([
+  'sequence-captions', 'presentation', 'unresolved-occurrence', 'unresolved-take', 'dialogue',
+  'shared-scene', 'effect-cue', 'recurring-rule', 'retained-duration', 'camera',
+  'complex-timeline-event', 'complex-layer', 'audio-driven-particle', 'visual-manifest-unavailable',
+]);
+export type EditorialSegmentConservativeReason = z.infer<typeof EditorialSegmentConservativeReasonSchema>;
+const EditorialSegmentEvidenceSchema = z.strictObject({
+  sequenceId: z.uuid(), occurrenceId: z.uuid(), shotId: z.uuid(), takeId: z.uuid().nullable(),
+  sourceInMs: Count, sourceOutMs: Count, firstSourceMs: Count, lastSourceMs: Count,
+  rate: z.number().positive(), reverse: z.boolean(),
+  identityBasis: z.enum(['resolved-occurrence-picture', 'resolved-sequence-picture', 'conservative-document', 'private-transition']),
+  conservativeReasons: z.array(EditorialSegmentConservativeReasonSchema).max(EditorialSegmentConservativeReasonSchema.options.length),
+  frozenImageSources: Count, frozenAudioSources: Count,
+});
 const SegmentEvidenceRowSchema = SegmentRangeBase.extend({
   estimated: z.enum(['retained', 'same-job', 'no-indexed-match', 'slot-budget', 'unverified-mixed-media', 'unverified-editorial-transition']),
   outcome: z.enum(['encoded', 'retained', 'same-job']),
@@ -200,17 +215,31 @@ const SegmentEvidenceRowSchema = SegmentRangeBase.extend({
   retention: SegmentRetentionSchema,
   legacyMigration: z.enum(['write-budget', 'written', 'write-failed']).optional(),
   comparisonBasis: SegmentComparisonBasisSchema.optional(),
+  editorial: EditorialSegmentEvidenceSchema.optional(),
   history: z.strictObject({ previousCacheIdentity: z.string().max(128), previousRetention: SegmentRetentionSchema,
     previousFromFrame: Count, previousEndFrameExclusive: Count,
     differences: z.array(SegmentHistoryDifferenceSchema).max(7),
     previousTargetVideoBitrateKbps: z.number().int().positive().optional(),
   }).optional(),
 }).refine(row => row.endFrameExclusive > row.fromFrame);
+// Bounded process-local diagnostic tokens. Equality describes each observed
+// input basis, not decoded-picture equivalence or permission to restore.
+const EditorialDiagnosticToken = z.string().regex(/^[a-f0-9]{24}$/u);
+const EditorialDependencyEvidenceSchema = z.strictObject({
+  sessionId: z.uuid(),
+  scope: EditorialDiagnosticToken,
+  visualSources: EditorialDiagnosticToken,
+  soundSources: EditorialDiagnosticToken,
+  renderer: EditorialDiagnosticToken,
+  encoder: EditorialDiagnosticToken,
+  soundMix: z.union([EditorialDiagnosticToken, z.literal('none')]).optional(),
+});
 export const ExportSegmentEvidenceSchema = z.strictObject({
   targetVideoBitrateKbps: z.number().int().positive().optional(),
   outputAverageVideoBitrateKbps: z.number().positive().optional(),
   segmentByteLimit: Count.positive(),
   profileKey: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  editorialDependencies: EditorialDependencyEvidenceSchema.optional(),
   segments: z.array(SegmentEvidenceRowSchema).min(1).max(MAX_EXPORT_SEGMENT_COUNT),
 });
 export type ExportSegmentEvidence = z.infer<typeof ExportSegmentEvidenceSchema>;

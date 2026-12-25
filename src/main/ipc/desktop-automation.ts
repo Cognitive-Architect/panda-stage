@@ -5577,7 +5577,11 @@ export async function startDesktopAutomation(options: {
           // The workbench uses a separately scoped status channel. File paths
           // belong to Main and the authorized desktop automation client only.
           resolve(result.ok && command.data.name === 'rehearsal' && command.data.action.kind === 'observe'
-            ? { ok: true, data: { admitted: true } } : result);
+            ? { ok: true, data: { admitted: true,
+              // A target's next drag may replace this exact still-queued
+              // admission. Return only its queue fact, never paths/artifacts.
+              ...(command.data.action.continuous?.previewInitialPlayback === 'target' &&
+                { queued: result.data.queued === true }) } } : result);
         }
         catch {
           const request = command.data;
@@ -5651,6 +5655,7 @@ export async function startDesktopAutomation(options: {
     const file = outcome.data.playbackPath;
     if (typeof file !== 'string' || !options.openRehearsalObservation) return failure('UNAVAILABLE', '无法打开对照播放。');
     const tail = options.frameObservation?.playbackTail?.(jobId, scoped.root, requested, expectedRevision, file);
+    if (options.frameObservation?.playbackTail && !tail) return failure('NOT_FOUND', '观察播放来源已失效，请重新观察。');
     const error = await options.openRehearsalObservation(file, tail, window).catch(() => 'unavailable');
     if (error) return failure('UNAVAILABLE', '无法打开对照播放。');
     options.frameObservation?.recordPlaybackOpened?.(jobId, scoped.root, requested, expectedRevision, file);
