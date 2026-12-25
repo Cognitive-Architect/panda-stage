@@ -211,7 +211,7 @@ it('retains qualified picture dependencies across an audio-only take but not cha
     pinned({ ...shifted, audioClips: shifted.audioClips.map(row => row.id === voiceId
       ? { ...row, startMs: 675, endMs: 975 } : row) }),
     pinned({ ...shifted, timelineEvents: shifted.timelineEvents.map(row => row.type === 'mouth-cue'
-      ? { ...row, state: 'closed' as const } : row) }),
+      ? { ...row, state: 'rest' as const } : row) }),
     pinned({ ...shifted, camera: { ...shifted.camera!, keys: shifted.camera!.keys.map(key => ({ ...key, zoom: 1.5 })) } }),
     pinned({ ...shifted, layers: shifted.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: layer.x + 10 } : layer) }),
     ProjectSchema.parse({ ...settled, editorialSequences: settled.editorialSequences!.map(seq => ({ ...seq,
