@@ -514,6 +514,25 @@ export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: 
       input.startMs < live.span.sourceInMs || input.endMs > live.span.sourceOutMs) return conflict('出场或剪辑时钟已变化。');
     const getLayer = (shot: Shot) => shot.layers.find(layer => layer.id === input.layerId);
     const originalLayer = getLayer(old.span.shot), layer = getLayer(live.span.shot);
+    // A marker clocks its sound independently of a root X value. Compare the
+    // resolved take, including the actual recording and its per-take offset.
+    const soundBasis = (project: Project, shot: Shot) => (shot.effectCues ?? [])
+      .filter(cue => cue.layerIds.includes(input.layerId) || cue.sourceLayerId === input.layerId || cue.anchorLayerId === input.layerId)
+      .map(cue => {
+        const marker = shot.timelineMarkers?.find(row => row.id === cue.driver.id);
+        if (input.gripProof || cue.driver.kind !== 'marker' || !marker || marker.footContact ||
+            !cue.audioClipIds.length || cue.parentKeys?.length || cue.eventIds.length)
+          throw Error(`「${cue.name}」涉及动作依赖，仅支持标记驱动的音效。`);
+        const audio = cue.audioClipIds.map(id => {
+          const clip = shot.audioClips.find(row => row.id === id);
+          const asset = project.assets.find(row => row.id === clip?.assetId);
+          if (!clip || asset?.kind !== 'audio') throw Error(`「${cue.name}」缺少音效片段或素材。`);
+          return { clip, asset };
+        });
+        return { cue, marker, audio };
+      });
+    if (stableReceiptJson(soundBasis(frozen, old.span.shot)) !== stableReceiptJson(soundBasis(current, live.span.shot)))
+      return conflict(`「${layer?.name}」的联动标记、音效绑定或录音已变化。`);
     if (!layer || layer.locked || layer.source.kind !== 'asset' || layer.parentLayerId || layer.parentKeys?.length ||
       layer.animationTimeLink || layer.maskTargets !== undefined || layer.pinWarp || layer.particleEmitter ||
       layer.parentSpaceOffset || layer.parentAttachment || layer.proceduralMotion || layer.effectStack?.length || layer.visualEffects ||
@@ -523,9 +542,9 @@ export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: 
         row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id) ||
         row.maskTargets?.includes(layer.id) || row.particleEmitter?.anchor?.layerId === layer.id ||
         row.animationTimeLink?.sourceLayerId === layer.id ||
-        row.contactPasses?.some(pass => pass.handoffLink?.rightPropId === layer.id || pass.handoffSource?.propId === layer.id)) ||
-        shot.effectCues?.some(cue => cue.layerIds.includes(layer.id) || cue.sourceLayerId === layer.id || cue.anchorLayerId === layer.id)) ||
-      !sameOrdinaryReworkBasis(originalLayer, layer, input.keyTimeMs, !!input.gripProof)) return conflict('对象或动作相关依赖已变更，或当前路径不支持。');
+        row.contactPasses?.some(pass => pass.handoffLink?.rightPropId === layer.id || pass.handoffSource?.propId === layer.id)))) return conflict('对象或动作相关依赖已变更，或当前路径不支持。');
+    if (!sameOrdinaryReworkBasis(originalLayer, layer, input.keyTimeMs, !!input.gripProof))
+      return conflict(`「${layer.name}」横移 ${input.keyTimeMs} ms 的原键、相邻插值或对象依赖已变更。`);
     const assetId = layer.source.assetId;
     const asset = current.assets.find(row => row.id === assetId);
     const oldAsset = frozen.assets.find(row => row.id === asset?.id);
@@ -534,11 +553,16 @@ export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: 
     const track = layer.shotMotion?.tracks.find(row => row.target.kind === 'layer' && row.target.layerId === layer.id && row.property === input.property);
     const index = track?.keys.findIndex(key => key.timeMs === input.keyTimeMs) ?? -1;
     const key = track?.keys[index], before = track?.keys[index - 1], after = track?.keys[index + 1];
+    const keyLabel = `「${layer.name}」横移 ${input.keyTimeMs} ms`;
     if (!key || !before || !after || key.dialogueAnchorId || before.timeMs < input.startMs || after.timeMs >= input.endMs)
-      return conflict('关键帧的相邻插值范围超出授权，或者缺少稳定原键。');
-    if (input.protectedRanges?.some(range => range.endMs > live.span.shot.durationMs ||
-      range.startMs <= after.timeMs && range.endMs > before.timeMs))
-      return conflict('关键帧的相邻插值与导演保护区间重叠。');
+      return conflict(keyLabel + ' 的相邻插值范围超出授权，或者缺少稳定原键。');
+    const protection = input.protectedRanges?.find(range => range.endMs > live.span.shot.durationMs ||
+      range.startMs <= after.timeMs && range.endMs > before.timeMs);
+    if (protection) {
+      const range = `导演保护区间 ${protection.startMs}–${protection.endMs} ms`;
+      return conflict(keyLabel + (protection.endMs > live.span.shot.durationMs
+        ? '：' + range + ' 超出镜头时长。' : ' 的相邻插值与' + range + ' 重叠。'));
+    }
     const grip = input.gripProof;
     if (grip) {
       if (grip.propPoint.layerId !== layer.id || grip.propPoint.partId !== layer.id + ':whole-image' ||

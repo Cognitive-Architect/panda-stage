@@ -95,6 +95,7 @@ it('Agent preview is read-only, adopts as one Undo; GUI consumes the same select
   try {
     expect(command(true).ok).toBe(true);
     expect(editor.getSnapshot()!.project).toEqual(project);
+    expect(selectionStore.getSelectedLayerIds()).toEqual(layers.slice(0, 2));
     expect(command(false).ok).toBe(true);
     expect(editor.history.getSnapshot().undoCount).toBe(1);
     const adopted = editor.getSnapshot()!.project;
@@ -257,4 +258,87 @@ it('actual curve panel adopts occurrence group, then selects one private Take ra
     expect(selectionStore.getSelectedLayerIds()).toEqual([]);
     expect(selectionStore.getSelectedTimeItems()).toEqual([]);
   } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
+});
+
+it('retimes both axes of open flights together and keeps the authored stagger', () => {
+  const base = fixture();
+  const project = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => {
+      const i = layers.findIndex(id => id === layer.id);
+      if (i < 0 || i > 1) return layer;
+      const times = i ? [0, 458, 792, 1125, 1292, 1667] : [0, 375, 708, 1042, 1208, 1542];
+      return { ...layer, name: '孢子', shotMotion: { tracks: [property, 'transform.offsetY'].map((axis, y) => ({
+        target: { kind: 'layer', layerId: layer.id }, property: axis, keys: times.map((timeMs, k) => ({
+          timeMs, interpolationToNext: 'linear',
+          value: (y ? [0, 0, -118, 44, -29, i ? 88 : 70] : [0, 0, 186, 312, 377, i ? 539 : 452])[k],
+        })),
+      })) } };
+    }),
+  })) });
+  const entries = layers.slice(0, 2).flatMap((layerId, i) =>
+    project.shots[0]!.layers.find(l => l.id === layerId)!.shotMotion!.tracks.map(track => ({
+      layerId, property: track.property as typeof property | 'transform.offsetY',
+      expectedKeys: track.keys.slice(1), offsetFrames: i * 2, frames: 26,
+    })));
+  const input = { sequenceId, occurrenceId: secondOccurrence, startMs: 0, endMs: 2000, entries };
+  const plan = planOrdinaryPositionGroupRetime(project, IDS.shot, input);
+  expect(plan.entries.map(e => [e.keys[0]!.timeMs, e.keys.at(-1)!.timeMs])).toEqual(
+    [[375, 1458], [375, 1458], [542, 1625], [542, 1625]]);
+  expect(plan.entries.map(e => e.keys.map(k => k.value))).toEqual(entries.map(e => e.expectedKeys.map(k => k.value)));
+  expect(plan.project.shots).toEqual(project.shots);
+  const nudged = planOrdinaryPositionGroupRetime(plan.project, IDS.shot, { ...input,
+    entries: plan.entries.slice(0, 2).map(({ layerId, property, keys }) =>
+      ({ layerId, property, expectedKeys: keys, offsetFrames: 1 })) });
+  expect(nudged.entries.map(e => e.keys[0]!.timeMs)).toEqual([417, 417]);
+
+  const secondY = entries[3]!;
+  const changeLast = (change: Partial<typeof secondY>) => [...entries.slice(0, 3), { ...secondY, ...change }];
+  const rejects = (change: Partial<typeof secondY>, reason: RegExp) =>
+    expect(() => planOrdinaryPositionGroupRetime(project, IDS.shot, { ...input, entries: changeLast(change) })).toThrow(reason);
+  rejects({ offsetFrames: 1 }, /孢子.*Y 轴.*起点偏移/);
+  rejects({ frames: 25 }, /Y 轴.*时长/);
+  expect(() => planOrdinaryPositionGroupRetime(project, IDS.shot, { ...input,
+    entries: entries.map(entry => ({ ...entry, frames: 2 })) })).toThrow(/孢子.*X 轴.*375–1542.*关键帧/);
+  const resting = structuredClone(project);
+  resting.shots[0]!.layers.find(l => l.id === secondY.layerId)!.shotMotion!.tracks[1]!.keys[0]!.interpolationToNext = 'step';
+  expect(planOrdinaryPositionGroupRetime(resting, IDS.shot, input).entries).toEqual(plan.entries);
+  rejects({ offsetFrames: 12 }, /Y 轴.*终点/);
+  rejects({ offsetFrames: -11 }, /Y 轴.*起点/);
+  const invalid = structuredClone(entries);
+  invalid[3]!.expectedKeys[1]!.value++;
+  rejects(invalid[3]!, /Y 轴.*选段已变更/);
+  for (const problem of ['step', 'ease-in', 'anchor', 'next'] as const) {
+    const changed = structuredClone(project);
+    const keys = changed.shots[0]!.layers.find(l => l.id === secondY.layerId)!.shotMotion!.tracks[1]!.keys;
+    if (problem === 'next') keys.push({ ...keys[5]!, timeMs: 1875, value: 100 });
+    else if (problem === 'anchor') keys[2]!.dialogueAnchorId = randomUUID();
+    else keys[2]!.interpolationToNext = problem;
+    expect(() => planOrdinaryPositionGroupRetime(changed, IDS.shot, { ...input,
+      entries: changeLast({ expectedKeys: keys.slice(1, 6) }) })).toThrow(problem === 'next' ? /Y 轴.*后键/ : /Y 轴.*锁点或非线性/);
+  }
+  editor.open('/tmp/open-flight.pandastage', project);
+  shotStore.select(IDS.shot);
+  selectionStore.setSelectedLayerIds(layers.slice(0, 2), layers[0]!);
+  const sessionId = randomUUID();
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  try {
+    const state = run({ name: 'state' });
+    if (!state.ok) throw Error(state.message);
+    const command = (preview: boolean, rows = entries) => run({ name: 'layer.keyframe', shotId: IDS.shot,
+      session: state.data.session, expectedRevision: editor.getSnapshot()!.revision, layerId: layers[0],
+      edit: { kind: 'retime-position-group', preview, ...input, entries: rows } });
+    expect(selectionStore.getSelectedLayerIds()).toEqual(layers.slice(0, 2));
+    expect(command(false, changeLast({ offsetFrames: 1 })).ok).toBe(false);
+    expect(command(false, invalid).ok).toBe(false);
+    expect(command(true).ok).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(project);
+    expect(selectionStore.getSelectedLayerIds()).toEqual(layers.slice(0, 2));
+    expect(command(false).ok).toBe(true);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(project);
+    expect(selectionStore.getSelectedLayerIds()).toEqual(layers.slice(0, 2));
+  } finally { editor.clear(); }
 });

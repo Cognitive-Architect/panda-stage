@@ -1,3 +1,4 @@
+import { planEditorialCueRetime } from '../../src/domain/services/EditorialCueRetimeService';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -373,8 +374,12 @@ it('rebuilds an old permitted second appearance key on the latest take, preservi
   const property = 'transform.offsetX' as const;
   const track = { target: { kind: 'layer' as const, layerId: IDS.layerAsset }, property,
     keys: [0, 500, 708, 1000, 2000].map(timeMs => ({ timeMs, value: 440, interpolationToNext: 'linear' as const })) };
+  const marker = { id: crypto.randomUUID(), name: '落地', timeMs: 1417 };
+  const cue = { id: crypto.randomUUID(), name: '砸门板', driver: { kind: 'marker', id: marker.id },
+    lastDriverMs: marker.timeMs, layerIds: [IDS.layerAsset], eventIds: [], audioClipIds: [f.punchClipId],
+    audioSyncOffsets: [{ clipId: f.punchClipId, offsetMs: 0 }] };
   const live = ProjectSchema.parse({ ...f.project, shotTakes: [], shots: [
-    { ...f.project.shots[0]!, layers: f.project.shots[0]!.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, shotMotion: { tracks: [track] } } : layer) },
+    { ...f.project.shots[0]!, timelineMarkers: [marker], effectCues: [cue], layers: f.project.shots[0]!.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, shotMotion: { tracks: [track] } } : layer) },
     { ...f.project.shots[0]!, id: crypto.randomUUID(), name: '17' },
   ] });
   const shotId = live.shots[0]!.id;
@@ -407,6 +412,17 @@ it('rebuilds an old permitted second appearance key on the latest take, preservi
   if (result.status !== 'ready') throw Error('expected rebase');
   const spans = editorialClock(result.candidateProject).spans;
   expect(spans[0]!.shot).toEqual(edited.shots[0]);
+  expect(spans[2]!.shot.effectCues).toEqual(edited.shots[0]!.effectCues);
+  expect(spans[2]!.shot.audioClips).toEqual(edited.shots[0]!.audioClips);
+  for (const change of ['marker', 'clip', 'offset', 'unbind']) {
+    const modified = structuredClone(edited);
+    const shot = modified.shots[0]!;
+    if (change === 'marker') shot.timelineMarkers![0]!.timeMs = 1500;
+    if (change === 'clip') shot.audioClips.find(c => c.id === f.punchClipId)!.startMs = 1500;
+    if (change === 'offset') shot.effectCues![0]!.audioSyncOffsets![0]!.offsetMs = -125;
+    if (change === 'unbind') shot.effectCues = [];
+    expect(planOccurrenceKeyRework(scoped, modified, request)).toMatchObject({ status: 'conflict', reason: expect.stringContaining('联动') });
+  }
   expect(spans[2]!.shot.timelineEvents).toEqual(edited.shots[0]!.timelineEvents);
   expect(spans[2]!.shot.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks[0]?.keys[2]?.value).toBe(460);
   expect(edited.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks[0]?.keys[2]?.value).toBe(440);
@@ -451,13 +467,31 @@ it('rebuilds an old permitted second appearance key on the latest take, preservi
   expect(pinnedSpans[0]!.shot).toEqual(scoped.shots[0]);
   expect(pinnedSpans[2]!.shot.timelineEvents).toEqual(edited.shots[0]!.timelineEvents);
   expect(pinnedResult.candidateProject.shotTakes!.find(set => set.shotId === shotId)?.takes.slice(0, 2)).toEqual(pinnedLive.shotTakes![0]!.takes);
+  // Earlier takes stored the early clip placement but inherited the source offset.
+  const sound = structuredClone(scopedPin);
+  const original = sound.shots[0]!;
+  original.layers.find(row => row.id === IDS.layerAsset)!.shotMotion!.tracks[0]!.keys.at(-1)!.timeMs = 1292;
+  const clip = original.audioClips.find(row => row.id === f.punchClipId)!;
+  Object.assign(clip, { startMs: 838, endMs: 1258, syncPointSourceMs: 120 });
+  original.timelineMarkers![0]!.timeMs = original.effectCues![0]!.lastDriverMs = 958;
+  const early = structuredClone(original);
+  Object.assign(early.audioClips.find(row => row.id === clip.id)!, { startMs: 713, endMs: 1133 });
+  sound.shotTakes![0]!.takes[1]!.overrides = shotTakeOverrides(original, early);
+  const repaired = planOccurrenceKeyRework(sound, sound, request);
+  if (repaired.status !== 'ready') throw Error(repaired.reason);
+  const moved = planEditorialCueRetime(repaired.candidateProject, { sequenceId, occurrenceId: last, cueId: cue.id, deltaFrames: 1 });
+  const shifted = editorialClock(moved.project).spans[2]!.shot;
+  expect(shifted.timelineMarkers![0]!.timeMs).toBe(1000);
+  expect(shifted.audioClips.find(row => row.id === clip.id)).toMatchObject({ startMs: 755, syncPointSourceMs: 120 });
+  expect(editorialClock(moved.project).spans[0]!.shot).toEqual(original);
   const sameKey = ProjectSchema.parse({ ...edited, shots: edited.shots.map(shot => shot.id !== shotId ? shot : {
     ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, shotMotion: { tracks: [{ ...track,
       keys: track.keys.map(key => key.timeMs === 708 ? { ...key, value: 470 } : key) }] } } : layer),
   }) });
   expect(planOccurrenceKeyRework(scoped, sameKey, request)).toMatchObject({ status: 'conflict' });
   expect(planOccurrenceKeyRework(scoped, edited, { ...request, startMs: 600 })).toMatchObject({ status: 'conflict' });
-  expect(planOccurrenceKeyRework(scoped, edited, { ...request, protectedRanges: [{ startMs: 750, endMs: 775 }] })).toMatchObject({ status: 'conflict' });
+  expect(planOccurrenceKeyRework(scoped, edited, { ...request, protectedRanges: [{ startMs: 750, endMs: 775 }] }))
+    .toMatchObject({ status: 'conflict', reason: expect.stringMatching(/「.+」横移 708 ms.*保护区间 750–775 ms.*重叠/) });
   expect(planOccurrenceKeyRework(scoped, edited, { ...request, protectedRanges: [{ startMs: 1100, endMs: 1200 }] })).toMatchObject({ status: 'ready' });
   const folder = await mkdtemp(join(tmpdir(), 'panda-occurrence-rework-'));
   editorProjectStore.open(folder, scoped);
