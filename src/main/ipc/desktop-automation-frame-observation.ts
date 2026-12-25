@@ -1,6 +1,8 @@
+import { planRehearsalBeatWindow, rehearsalBeatLane, type BeatLane, type BeatWindowPlan } from '../../domain/services/RehearsalBeatObservation';
 import { verifyEditorialMissMedia } from './desktop-automation-miss-media';
 import { readRigidOcclusionContour } from './desktop-automation-occlusion-contour';
-import { readEditorialEyeReview, readRehearsalPerformanceReview } from './desktop-automation-performance-review';
+import { matchingIntentionalOcclusion } from '../../domain/services/ReviewMarkService';
+import { applyConfirmedEyeIntent, readEditorialEyeReview, readRehearsalPerformanceReview } from './desktop-automation-performance-review';
 import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
 import { batchObservationStatusView } from './desktop-automation-observation-receipts';
@@ -445,6 +447,10 @@ type Batch = {
     projectionReuses: number;
     firstReadableFrameMs?: number;
     targetReadableMs?: number;
+    openingPicturesReadableMs?: number;
+    openingSoundReadyMs?: number;
+    lanes?: { candidateId: string; targetPngReadableMs?: number;
+      openingSoundReadyMs?: number; openingSound?: 'verified-waveform' | 'explicit-silent' | 'unavailable' }[];
     prioritiesReadableMs?: number;
     firstPlayableMs?: number;
     firstAudiblePlayableMs?: number;
@@ -473,8 +479,13 @@ type Batch = {
   snapshotDirty: boolean;
   continuousFrames?: number[];
   priorityFrames?: number[];
+  beatWindow?: BeatWindowPlan;
+  beatLanes?: Map<string, BeatLane>;
+  beatPrefixFailure?: 'frames-missing' | 'sound-unavailable' | 'publication-failed';
+  beatUsesFullContext?: true;
   picturePairs?: Awaited<ReturnType<typeof captureRehearsalPixelPairs>>;
   audit?: { rules: RehearsalObservationAudit; shotId: string };
+  occlusionFullOutput?: true;
   alignment?: { referenceId: string; layerId: string };
   prefixPlayback?: { owner: Job; path: string; frames: number[]; soundtracks: Soundtrack[]; silentPath?: string;
     candidates: Parameters<typeof comparisonHtml>[2]; variants: Map<string, string>; targetLocal?: true };
@@ -1027,8 +1038,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const reference = comparison?.candidateId === id && batch.assessment.find(row => row.id === comparison.referenceId);
     const performance = continuous.performanceReview;
     const eye = performance?.eye;
-    const performanceReview = eye?.contourSamples ? { ...performance, eye: { ...eye,
-      contourSamples: eye.contourSamples.filter(sample => available.has(sample.frame)) } } : performance;
+    const performanceReview = eye?.contourSamples ? { ...performance, eye: applyConfirmedEyeIntent({ ...eye,
+      contourSamples: eye.contourSamples.filter(sample => available.has(sample.frame)) }, new Set(available.keys()), batch.fps!) } : performance;
     return { ...report, ...(performanceReview && { performanceReview }), authoredNotes: report.authoredNotes.map(note => ({
       ...note, evidence: {
         candidateVersion: lane.version,
@@ -1090,12 +1101,35 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const playback = verifiedPlayback(batch, retained);
     const progress = batch.progress && (({ admittedAt: _, ...evidence }) => {
       void _;
-      return { basis: 'main-admission-to-verified-artifacts' as const, ...evidence,
+      return { basis: 'main-admission-to-verified-artifacts' as const, ...evidence, observationId: batch.id,
         clientPresentation: 'not-observed-by-main' as const };
     })(batch.progress);
     const motionEpoch = batch.motionCandidateId && batch.status === 'completed' ? readVisualEpoch?.() : undefined;
     const priorityFramesReady = !batch.priorityFrames || (batch.assessment.length > 0 &&
       batch.assessment.every(row => batch.priorityFrames!.every(frame => retained.get(row.id)?.has(frame))));
+    const beatPreview = batch.progress?.lanes && (() => {
+      const plan = batch.beatWindow;
+      if (batch.invalidated || batch.cancelling || batch.status === 'cancelled')
+        return { status: 'unavailable', reason: batch.invalidated ? 'stale-observation' : 'cancelled' };
+      if (!plan) return batch.status === 'running' ? { status: 'pending' } : { status: 'unavailable', reason: 'not-planned' };
+      if (plan.status === 'unavailable') return plan;
+      const lost = (!prefix?.file && batch.prefixPlayback) || (batch.beatUsesFullContext && batch.playback && !playback);
+      const terminal = batch.status !== 'running';
+      const allPictures = batch.assessment.every(row => {
+        const frames = retained.get(row.id);
+        return frames && (batch.beatUsesFullContext ? frames.size === batch.continuousFrames!.length
+          : Array.from({ length: plan.endFrame - plan.startFrame + 1 }, (_, i) => i + plan.startFrame).every(frame => frames.has(frame)));
+      });
+      const fullSoundMissing = batch.beatUsesFullContext && terminal && batch.progress!.lanes!.some(row => row.openingSoundReadyMs === undefined);
+      const reason = lost ? 'retained-evidence-lost' : batch.beatPrefixFailure ??
+        (terminal && !allPictures ? 'frames-missing' : fullSoundMissing ? 'sound-unavailable' :
+          terminal && !(batch.beatUsesFullContext ? playback : prefix?.file) ? 'publication-failed' : undefined);
+      return { startFrame: plan.startFrame, endFrame: plan.endFrame,
+        status: reason ? 'unavailable' : batch.beatUsesFullContext ? 'full-context' : prefix?.file ? 'available' : 'pending',
+        ...(reason && { reason }),
+        lanes: [...batch.beatLanes ?? []].map(([candidateId, evidence]) => ({ candidateId, ...evidence })),
+      };
+    })();
     const description = {
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
     setId: batch.scope.setId, shotId: batch.scope.shotId,
@@ -1120,6 +1154,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ...(!gui && playback && { playbackPath: playback }),
       ...(prefix?.file && { prefixPlaybackFrames: prefix.frames, ...(!gui && { prefixPlaybackPath: prefix.file }) }),
       ...(prefix?.audioUnavailable && { prefixAudioUnavailable: true }) }),
+    ...(beatPreview && { beatPreview }),
     ...(batch.sheet && !invalidateFlatReuse(batch) && { contactSheetPath: verifiedFrameReader(batch.sheet.owner)(batch.sheet.contactSheetPath),
       manifestPath: verifiedFrameReader(batch.sheet.owner)(batch.sheet.manifestPath) }),
     ...(batch.sheetError && { sheetError: gui && batch.invalidated ? '工程或打开实例已变化，请重新观察。' : gui ? '暂时无法生成同步播放，可以重新生成。' : batch.sheetError }),
@@ -1899,6 +1934,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         widthRatio: portableFollow.width / renderSettings.width, heightRatio: portableFollow.height / renderSettings.height };
     }
     if (action.continuous?.audit) batch.audit = { rules: action.continuous.audit, shotId: shot.id };
+    if (batch.audit?.rules.eyeOcclusion && !action.region && !action.layerIds && !action.continuous?.follow &&
+      renderSettings.width === baseline.project.width && renderSettings.height === baseline.project.height) batch.occlusionFullOutput = true;
     if (frameIndexes) {
       batch.fps = baseline.project.fps;
       batch.continuousFrames = frameIndexes;
@@ -2108,19 +2145,21 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       replaced.replacedByJobId = batch.id;
       batch.replacesJobId = replaceQueuedId;
     }
-    if (frameIndexes || action.screening) batch.progress = { admittedAt: performance.now(), projectionBuilds: 0, projectionReuses: 0 };
+    if (frameIndexes || action.screening) batch.progress = { admittedAt: performance.now(), projectionBuilds: 0, projectionReuses: 0,
+      ...(action.continuous?.beatAnchor && { lanes: variants.map(variant => ({ candidateId: variant.id })) }) };
     batches.set(batch.id, batch);
     if (sharedKey) {
       batch.consumers = new Set([batch.id]);
       consumers.set(batch.id, { batch, signature });
     }
     const targetLocalPlayback = action.continuous?.previewInitialPlayback === 'target';
+    const beatAnchor = action.continuous?.beatAnchor;
     // A bounded joint lead-in ends around the target rather than at the
     // beginning of the context. Keep the full request and output clock intact.
-    const targetOffset = targetLocalPlayback ? Math.max(0, Math.min(
+    let targetOffset = targetLocalPlayback ? Math.max(0, Math.min(
       (frameIndexes?.length ?? 0) - MAX_OBSERVATION_SAMPLES,
       frameIndexes!.indexOf(action.continuous!.priorityFrames![0]!) - 6)) : 0;
-    const openingFrames = frameIndexes?.slice(targetOffset, targetOffset + MAX_OBSERVATION_SAMPLES);
+    let openingFrames = frameIndexes?.slice(targetOffset, targetOffset + MAX_OBSERVATION_SAMPLES);
 
     batch.completion = geometryOnly ? runCandidates(baseline) : enqueueRender(batch, async () => {
       activeBatch = batch;
@@ -2129,7 +2168,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
 
     async function runCandidates(frozenBaseline: Snapshot) {
       const priority = new Set(batch.priorityFrames?.map(frame => sampleTime(frame, frozenBaseline.project.fps)));
-      const prefixTimes = action.continuous?.previewInitialPlayback && !batch.alignment && !batch.audit &&
+      let prefixTimes = action.continuous?.previewInitialPlayback && !batch.alignment && !batch.audit &&
         common && common.length > MAX_OBSERVATION_SAMPLES ? new Set(common.slice(targetOffset, targetOffset + MAX_OBSERVATION_SAMPLES)) : undefined;
       // Split the remainder into two possible common rounds, keeping the same
       // captures and pixel budget. Following crops need later frame evidence.
@@ -2153,6 +2192,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         variants.map((variant, index) => ({ variant, index, stage }));
       const schedule = [
         ...(priority.size ? rows('priority') : []),
+        ...(beatAnchor ? [{ stage: 'plan-beat' } as const] : []),
         ...(prefixTimes ? [...rows('prefix'), { stage: 'publish' } as const] : []),
         ...(intermediateCount ? [...rows('intermediate'), { stage: 'publish-intermediate' } as const] : []),
         ...rows('remainder'),
@@ -2218,6 +2258,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (!progress || !batch.priorityFrames?.length || batch.cancelling || invalidateStaleContinuous(batch)) return;
         const target = batch.priorityFrames[0]!;
         const retained = batch.assessment.map(row => retainedContinuousFrames(batch, row.id));
+        for (const lane of progress.lanes ?? []) {
+          const index = batch.assessment.findIndex(row => row.id === lane.candidateId);
+          if (retained[index]?.has(target)) lane.targetPngReadableMs ??= elapsed();
+        }
         // First requested priority is the director's target, not the entire
         // target-plus-neighbor group. Record the first verified observation
         // at a stage boundary, never a guessed per-frame completion time.
@@ -2226,6 +2270,24 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           progress.prioritiesReadableMs ??= elapsed();
       }
 
+      // These are stage-boundary observations of actual verified artifacts,
+      // not an estimate of the cost of an individual render or a display claim.
+      function markBeatPicturesReadable() {
+        if (!progress?.lanes || batch.beatWindow?.status !== 'planned' || batch.cancelling || invalidateStaleContinuous(batch)) return;
+        if (batch.assessment.every(row => {
+          const retained = retainedContinuousFrames(batch, row.id);
+          return openingFrames!.every(frame => retained.has(frame));
+        })) progress.openingPicturesReadableMs ??= elapsed();
+      }
+      function markBeatAudio(candidateId: string, state: NonNullable<NonNullable<NonNullable<Batch['progress']>['lanes']>[number]['openingSound']>) {
+        if (!progress?.lanes || batch.beatWindow?.status !== 'planned' || batch.cancelling || invalidateStaleContinuous(batch)) return;
+        const lane = progress.lanes.find(row => row.candidateId === candidateId);
+        if (!lane || lane.openingSound !== undefined) return;
+        lane.openingSound = state;
+        if (state !== 'unavailable') lane.openingSoundReadyMs = elapsed();
+        if (progress.openingPicturesReadableMs !== undefined && progress.lanes.every(row => row.openingSoundReadyMs !== undefined))
+          progress.openingSoundReadyMs ??= elapsed();
+      }
       async function borrowVerifiedFlatFrames(source: Batch) {
         if (!admittedFlatEpoch || readVisualEpoch?.() !== admittedFlatEpoch) {
           const result = { status: 'fresh', reason: 'renderer-epoch-not-verified' } as const;
@@ -2537,6 +2599,31 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             if (batch.cancelling || invalidateStaleContinuous(batch)) break;
           }
           ranStage = true;
+          if (entry.stage === 'plan-beat') {
+            // The explicit target stills are already captured. Resolve the
+            // selected native cue separately in each frozen lane, then choose
+            // one shared range without altering the full request or its clock.
+            const evidence = variants.map(variant => {
+              try {
+                const prepared = prepareVariant(variant);
+                return rehearsalBeatLane(prepared.preview, prepared.target, beatAnchor!, Boolean(acrossShots), editorialOccurrenceId);
+              } catch { return undefined; }
+            });
+            const planned = planRehearsalBeatWindow(frameIndexes!, fps, batch.priorityFrames![0]!, evidence,
+              MAX_OBSERVATION_SAMPLES, 2 * MAX_OBSERVATION_SAMPLES, sampleTime);
+            batch.beatWindow = planned;
+            if (planned.status === 'planned') {
+              batch.beatLanes = new Map(variants.map((variant, index) => [variant.id, evidence[index]!]));
+              targetOffset = planned.startFrame - frameIndexes![0]!;
+              openingFrames = frameIndexes!.slice(targetOffset, targetOffset + planned.endFrame - planned.startFrame + 1);
+              if (openingFrames.length === frameIndexes!.length) {
+                batch.beatUsesFullContext = true;
+                prefixTimes = undefined;
+              } else prefixTimes = new Set(common!.slice(targetOffset, targetOffset + openingFrames.length));
+            } else prefixTimes = undefined;
+            continue;
+          }
+          if (beatAnchor && !prefixTimes && (entry.stage === 'prefix' || entry.stage === 'publish')) continue;
           if (entry.stage === 'publish') {
             // Publish an immutable playable prefix while capture continues.
             if (sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
@@ -2553,7 +2640,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                     }
                   }
                 }
-              } catch { /* Full playback is unaffected. */ }
+              } catch { if (beatAnchor) batch.beatPrefixFailure = 'publication-failed'; /* Full playback is unaffected. */ }
               if (progressiveEligible && progressiveLanes.size > 0 && variants.every(variant => silentLanes.has(variant.id) || progressiveLanes.has(variant.id))) batch.progressiveAudio = true;
               useIntermediate = Boolean(batch.prefixPlayback) && (silentLanes.size === variants.length || batch.progressiveAudio === true);
               if (!useIntermediate) signalIntermediate?.(0);
@@ -2695,6 +2782,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 if (job.error) row.error = job.error;
               }
               if (priorityOnly) continue;
+              const beatStage = stage === 'prefix' || (batch.beatUsesFullContext && stage === 'remainder');
+              if (beatStage) markBeatPicturesReadable();
               if (stage === 'intermediate') {
                 if (batch.progressiveAudio && progressiveLanes.has(variant.id)) {
                   try {
@@ -2717,6 +2806,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 continuous.peerFrames?.values().next().value?.job;
               const initial = stage === 'prefix';
               const audibleFrames = initial ? openingFrames! : frameIndexes!;
+              if (beatStage && !initial && continuous.soundtrack &&
+                  verifiedFrameReader(continuous.soundtrack.owner)(continuous.soundtrack.path) &&
+                  retainedContinuousFrames(batch, variant.id).size === audibleFrames.length)
+                markBeatAudio(variant.id, 'verified-waveform');
               if (owner && (initial || !continuous.soundtrack) && !batch.cancelling) {
                 try {
                   // Bound audio on disk, not just with the player's RAF. A
@@ -2727,7 +2820,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                     ? selectExportAudioGroups(audible.audition, audible.range).some(group => group.clips.length) ? audible : undefined
                     : continuousSoundtrack(preview, target, initial ? times[targetOffset]! : times[0]!, audibleFrames.at(-1)!);
                   if (!mix && !(initial && progressiveEligible)) {
-                    if (initial && targetLocalPlayback) continuous.targetSoundReady = true;
+                    if (initial && targetLocalPlayback) {
+                      if (batch.beatLanes?.get(variant.id)?.sound === 'scheduled') throw new Error('Selected beat soundtrack missing.');
+                      continuous.targetSoundReady = true;
+                    }
+                    if (beatStage && batch.beatLanes?.get(variant.id)) markBeatAudio(variant.id,
+                      batch.beatLanes.get(variant.id)!.sound === 'silent' ? 'explicit-silent' : 'unavailable');
                     continue;
                   }
                   const retained = retainedContinuousFrames(batch, variant.id);
@@ -2735,6 +2833,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                     const message = '本版画格不齐，完整同期声不可试听。';
                     if (initial) continuous.prefixAudioError = message;
                     else continuous.audioError = message;
+                    if (beatStage) markBeatAudio(variant.id, 'unavailable');
                     continue;
                   }
                   if (initial && progressiveEligible && frameTimeMs(frameIndexes!.at(-1)! + 1, fps) <= target.durationMs && !silentLanes.has(variant.id)) {
@@ -2762,7 +2861,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                     // Verify exactly the playable range on the same PCM clock.
                     clipObservationPcmPrefix(bytes, audibleFrames.length, fps, audibleFrames.length);
                     continuous.targetSoundReady = true;
-                  }
+                    if (beatStage) markBeatAudio(variant.id, 'verified-waveform');
+                  } else if (beatStage) markBeatAudio(variant.id,
+                    soundtrack && verifiedFrameReader(owner)(soundtrack) ? 'verified-waveform' : 'unavailable');
                   if (soundtrack) {
                     if (initial) continuous.prefixSoundtrack = { owner, path: soundtrack };
                     else continuous.soundtrack = { owner, path: soundtrack };
@@ -2773,6 +2874,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                       ? error.message : '这个候选的同期声暂不可用。画格仍可对照。';
                     if (initial) continuous.prefixAudioError = message;
                     else continuous.audioError = message;
+                    if (beatStage) markBeatAudio(variant.id, 'unavailable');
                   }
                 }
               }
@@ -2807,7 +2909,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           } catch (error) {
             row.error = error instanceof Error ? error.message : 'The rehearsal candidate could not be rendered.';
           } finally {
-            if (priorityOnly && index === variants.length - 1) markPrioritiesReadable();
+            if (priorityOnly && (progress?.lanes || index === variants.length - 1)) markPrioritiesReadable();
           }
         }
         if (silhouette && !batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
@@ -2863,6 +2965,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 if (renderSettings.width !== preview.width || renderSettings.height !== preview.height) continue;
                 const selected = eye.peakPictureFrames?.map(item => item.frame) ?? batch.priorityFrames ?? frameIndexes.slice(0, 1);
                 const samples: NonNullable<NonNullable<RehearsalPerformanceReview['eye']>['contourSamples']> = [];
+                const confirmedFrames: number[] = [];
                 const retained = retainedContinuousFrames(batch, variant.id);
                 for (const frame of selected.slice(0, 3)) {
                   const capture = retained.get(frame);
@@ -2876,11 +2979,25 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   if (!bytes || retainedContinuousFrames(batch, variant.id, frame).get(frame)?.frame !== capture.frame) continue;
                   const result = await readRigidOcclusionContour(projectRoot, batch.frozenMedia, preview,
                     mapped?.shot ?? target, mapped?.shotLocalTimeMs ?? timeMs, frame, contourRule, bytes, action.cameraMode ?? 'static');
-                  if (result) samples.push({ ...result, timeMs, ...(mapped && {
-                    nativeMarkClock: isValidFrameTime(mapped.shotLocalTimeMs, preview.fps) ? 'exact' : 'off-grid',
-                  }) });
+                  if (result) {
+                    samples.push({ ...result, timeMs, ...(mapped && {
+                      nativeMarkClock: isValidFrameTime(mapped.shotLocalTimeMs, preview.fps) ? 'exact' : 'off-grid',
+                    }) });
+                    // Only the original lane is an editable current Take. A
+                    // candidate's projection cannot inherit its acceptance.
+                    const scope = eye.outputScope;
+                    if (scope && mapped && variant.id === batch.scope.setId &&
+                      matchingIntentionalOcclusion(frozenBaseline.project, { ...result, timeMs, sourceTimeMs: mapped.shotLocalTimeMs,
+                        jobId: batch.id, projectId: frozenBaseline.project.id, shotId: batch.scope.shotId, revision: batch.revision,
+                        sequenceId: scope.sequenceId, occurrenceId: scope.occurrenceId, takeId: scope.takeId,
+                        candidateId: variant.id, candidateVersion: scope.candidateVersion, subjectLayerId: contourRule.subjectLayerId,
+                        occluderLayerId: contourRule.occluderLayerId, regionKind: contourRule.regionKind })) confirmedFrames.push(frame);
+                  }
                 }
-                if (samples.length && !batch.cancelling && !invalidateStaleContinuous(batch)) eye.contourSamples = samples;
+                if (samples.length && !batch.cancelling && !invalidateStaleContinuous(batch)) {
+                  eye.contourSamples = samples;
+                  if (confirmedFrames.length) eye.intentionalOcclusionFrames = confirmedFrames;
+                }
               } catch { /* Actual retained images remain available even if contour cannot be verified. */ }
             }
           }
@@ -2936,7 +3053,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 frameIndex: batch.continuousFrames![i]!, path: frame.path, region: 'region' in frame ? frame.region : null,
               })) : [],
             })), (file, identity) => { owned.files.set(file, identity); },
-              batch.borrowedJobs?.has(owner) ? batch.id : undefined, referenceLane, undefined, batch.editorialReview?.frame ?? (targetLocalPlayback ? batch.priorityFrames?.[0] : undefined));
+              batch.borrowedJobs?.has(owner) ? batch.id : undefined, referenceLane, undefined, batch.editorialReview?.frame ?? (targetLocalPlayback ? batch.priorityFrames?.[0] : undefined),
+              playbackDiagnostic(batch.continuousFrames![0]!));
             if (!batch.cancelling && !invalidateFlatReuse(batch)) {
               const audible = new Map(rows.flatMap(row => {
                 const soundtrack = batch.continuousRows!.get(row.id)?.soundtrack;
@@ -2996,16 +3114,37 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
     }
 
+    function playbackDiagnostic(firstFrame: number) {
+      if (!beatAnchor || !batch.progress) return undefined;
+      const { admittedAt, ...evidence } = batch.progress;
+      void admittedAt;
+      return { jobId: batch.id, targetFrame: batch.priorityFrames?.[0],
+        main: evidence, fallback: batch.beatWindow?.status === 'unavailable' ? batch.beatWindow.reason : batch.beatPrefixFailure ??
+          (batch.beatUsesFullContext && batch.progress.lanes?.some(row => row.openingSoundReadyMs === undefined) ? 'sound-unavailable' : undefined),
+        lanes: batch.assessment.map(row => {
+          const lane = batch.beatLanes?.get(row.id);
+          const startMs = sampleTime(firstFrame, batch.fps!);
+          return { candidateId: row.id, ...(lane && { sound: lane.sound,
+            onsetOffsetMs: lane.onsetMs - startMs, tailEndOffsetMs: lane.tailEndMs - startMs }) };
+        }) };
+    }
+
     async function writePlayablePrefix(currentBatch: Batch) {
       const requested = currentBatch.continuousFrames!;
       const lanes = currentBatch.assessment.map(row => ({
         id: row.id, label: row.label, captures: retainedContinuousFrames(currentBatch, row.id), row: currentBatch.continuousRows!.get(row.id)!,
       }));
       const frames = openingFrames!;
-      if (targetLocalPlayback && lanes.some(lane => !lane.row.targetSoundReady || lane.row.prefixAudioError)) return;
-      if (lanes.some(lane => frames.some(frame => !lane.captures.has(frame)))) return;
+      if (lanes.some(lane => frames.some(frame => !lane.captures.has(frame)))) {
+        if (beatAnchor) currentBatch.beatPrefixFailure = 'frames-missing';
+        return;
+      }
+      if (targetLocalPlayback && lanes.some(lane => !lane.row.targetSoundReady || lane.row.prefixAudioError)) {
+        if (beatAnchor) currentBatch.beatPrefixFailure = 'sound-unavailable';
+        return;
+      }
       const owner = lanes[0]?.captures.get(frames[0]!)?.job;
-      if (!owner?.owned) return;
+      if (!owner?.owned) { if (beatAnchor) currentBatch.beatPrefixFailure = 'publication-failed'; return; }
       const owned = owner.owned;
       const soundtracks = lanes.flatMap(lane => lane.row.prefixSoundtrack ? [lane.row.prefixSoundtrack] : []);
       const candidates = lanes.map(lane => ({
@@ -3017,7 +3156,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const register = (file: string, identity: BigIntStats) => { owned.files.set(file, identity); };
       const prefix = { endFrame: requested.at(-1)!, ...(targetLocalPlayback && { targetLocal: true as const }) };
       const playbackPath = await writeContinuousComparison(owned.directory, currentBatch.fps!, candidates,
-        register, currentBatch.id + '-start', undefined, prefix);
+        register, currentBatch.id + '-start', undefined, prefix, undefined, playbackDiagnostic(frames[0]!));
       const record: NonNullable<Batch['prefixPlayback']> = { owner, path: playbackPath, frames, soundtracks, candidates, variants: new Map(), ...(targetLocalPlayback && { targetLocal: true }) };
       currentBatch.prefixPlayback = record;
       if (soundtracks.length && !targetLocalPlayback) {
@@ -3467,7 +3606,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }));
     },
     async readOcclusionPicture(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number,
-      candidateId: string, candidateVersion: number, frameIndex: number): Promise<DesktopAutomationResult> {
+      candidateId: string, candidateVersion: number, frameIndex: number, problem = false): Promise<DesktopAutomationResult> {
       const batch = accessibleBatch(jobId);
       if (!batch || batch.status === 'running' || !matchesObservationScope(batch, root, session, expectedRevision) ||
           candidateId !== batch.scope.setId || batch.assessment.find(row => row.id === candidateId)?.version !== candidateVersion) {
@@ -3479,19 +3618,32 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const eye = batch.continuousRows?.get(candidateId)?.performanceReview?.eye;
       const scope = eye?.outputScope, sample = eye?.contourSamples?.find(item => item.frame === frameIndex);
       const captured = retainedContinuousFrames(batch, candidateId, frameIndex).get(frameIndex);
-      if (!scope || !sample || !captured || !eye || scope.candidateId !== candidateId || scope.candidateVersion !== candidateVersion ||
-          captured.frame.editorial?.occurrenceId !== scope.occurrenceId || captured.frame.editorial.timeMs !== sample.timeMs) {
-        return fail('NOT_FOUND', '该出镜的真实轮廓或画格不可核对。');
+      if (!scope || !captured || !eye || scope.candidateId !== candidateId || scope.candidateVersion !== candidateVersion ||
+          !scope.exclusiveFrames.includes(frameIndex) || captured.frame.editorial?.occurrenceId !== scope.occurrenceId ||
+          captured.frame.editorial.timeMs !== exportFrameTimeMs(frameIndex, snapshot.project.fps)) {
+        return fail('NOT_FOUND', '该出镜的真实画格不可核对。');
       }
-      const { nativeMarkClock, ...picture } = sample;
-      if (nativeMarkClock === 'off-grid' || !isValidFrameTime(captured.frame.shotTimeMs, snapshot.project.fps))
+      if (sample?.nativeMarkClock === 'off-grid' || !isValidFrameTime(captured.frame.shotTimeMs, snapshot.project.fps))
         return fail('UNAVAILABLE', '此画格未与原生批注帧对齐，仍可查看留档，但不能关联批注。');
+      const region = eye.input.eyeRegion;
+      if (!sample && (!problem || eye.input.eyeRegionSpace === 'subject-head' || captured.frame.width !== snapshot.project.width ||
+        captured.frame.height !== snapshot.project.height || !batch.occlusionFullOutput || ![region.x, region.y, region.width, region.height].every(Number.isSafeInteger) ||
+        region.x < 0 || region.y < 0 || region.x + region.width > snapshot.project.width || region.y + region.height > snapshot.project.height)) {
+        return fail('NOT_FOUND', '没有可关联的完整原生画格或像素区域。');
+      }
       const bytes = await readCapturedFrame(captured.job, captured.frame.path, batch);
-      if (!bytes || createHash('sha256').update(bytes).digest('hex') !== sample.pngSha256 ||
+      const sha = bytes && createHash('sha256').update(bytes).digest('hex');
+      if (!sha || sample && (sha !== sample.pngSha256 || sample.timeMs !== captured.frame.editorial.timeMs) ||
           !sameSnapshot(getSnapshot(root), snapshot) || accessibleBatch(jobId) !== batch ||
           retainedContinuousFrames(batch, candidateId, frameIndex).get(frameIndex)?.frame !== captured.frame) {
         return fail('NOT_FOUND', '原始留档或工程版本已变化。');
       }
+      // A genuine retained picture may still have no supported contour. It
+      // can be marked as a problem, never accepted as a measured occlusion.
+      const picture = sample ? { frame: sample.frame, timeMs: sample.timeMs, region: sample.region, pngSha256: sample.pngSha256,
+        coveredPixels: sample.coveredPixels, exposedPixels: sample.exposedPixels, unknownPixels: sample.unknownPixels }
+        : { frame: frameIndex, timeMs: captured.frame.editorial.timeMs, region, pngSha256: sha,
+          coveredPixels: 0, exposedPixels: 0, unknownPixels: region.width * region.height };
       return ok({ jobId, projectId: session.projectId, shotId: batch.scope.shotId, sequenceId: scope.sequenceId, occurrenceId: scope.occurrenceId,
         ...(scope.takeId && { takeId: scope.takeId }), candidateId, candidateVersion, revision: expectedRevision,
         sourceTimeMs: captured.frame.shotTimeMs, subjectLayerId: eye.input.subjectLayerId, occluderLayerId: eye.input.occluderLayerId,

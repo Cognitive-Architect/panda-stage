@@ -7,8 +7,8 @@ import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { exportFrameIndexAtOrAfter, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
-import { reviewPosition, intentionalOcclusionStatus } from '../../domain/services/ReviewMarkService';
-import { buildStagePickToken, describeStageLayerTarget, resolveStagePickOccurrence, resolveStagePickStack } from '../../domain/services/StagePickService';
+import { reviewPosition, intentionalOcclusionStatus, locateReviewMarkPicture } from '../../domain/services/ReviewMarkService';
+import { buildStagePickToken, describeStageLayerTarget, resolveStagePickOccurrence, resolveStagePickStack, stagePickSelectionLocation, stagePickEditingScope, stagePickGroupCandidates } from '../../domain/services/StagePickService';
 import { inspectSharedSceneViews, previewSharedDoorContinuation, previewSharedScenePush, sharedSceneChangedShots } from '../../domain/services/SharedSceneContinuityService';
 import { updateSharedSceneDefaultCamera, updateSharedSceneMember } from '../../domain/services/SharedSceneService';
 import { inspectProductionCheck } from '../../domain/scene/productionCheck';
@@ -19,6 +19,7 @@ import { readDesktopActionSource } from './desktopAutomationActionSource';
 import { readDesktopGraphicShape } from './desktopAutomationGraphicShape';
 import { readDesktopGraphicNodeState } from './desktopAutomationGraphicNodeAuthoring';
 import { summarizeDesktopLayerVisual } from './desktopAutomationLayerVisual';
+import { inspectInstanceCapabilities } from '../../domain/services/ActorPerformanceService';
 import { inspectDesktopActorPerformance } from './desktopAutomationActorPerformance';
 import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomationGraphic';
 import { CharacterEndEffectorLockService } from '../../domain/services/CharacterEndEffectorLockService';
@@ -357,7 +358,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
           ? { ...need, casting: casting(need) } : need) });
     }
     case 'production-context': {
-      const { shots, characters, assets, assetReferences, layers, dialogues, events } = target.sections ?? { shots: {} };
+      const { shots, characters, assets, assetReferences, layers, dialogues, events, shotPages } = target.sections ?? { shots: {} };
       const reads = [
         ...(shots ? [{ key: 'shots', target: { limit: 10, ...shots, kind: 'shots' as const } }] : []),
         ...(characters ? [{ key: 'characters', target: { limit: 10, ...characters, kind: 'characters' as const } }] : []),
@@ -365,6 +366,9 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         ...(layers ? [{ key: 'layers', target: { limit: 10, ...layers, kind: 'layers' as const } }] : []),
         ...(dialogues ? [{ key: 'dialogues', target: { limit: 10, ...dialogues, kind: 'dialogues' as const } }] : []),
         ...(events ? [{ key: 'events', target: { limit: 10, ...events, kind: 'timeline-events' as const } }] : []),
+        ...(shotPages ?? []).map(page => ({
+          key: 'shot-page:' + page.kind + ':' + page.shotId, target: { limit: 10, ...page },
+        })),
       ];
       const sections: Record<string, unknown> = Object.fromEntries(reads.map(({ key, target: part }) => {
         const result = readSnapshot(sessionId, snapshot, instanceId, part);
@@ -469,7 +473,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       const marks = (shot.reviewMarks ?? []).filter(mark => (!target.layerId || mark.target?.layerId === target.layerId) &&
         intersects(mark.range ?? { startMs: mark.timeMs, endMs: mark.timeMs }, target));
       return ok({ shotId: shot.id, ...projectPage(marks, target, mark => [mark.target?.name, mark.text].join(' '),
-        mark => ({ ...mark, frame: frameIndexForTimeMs(mark.timeMs), ...reviewPosition(project, shot, mark), occlusionIntentStatus: intentionalOcclusionStatus(project, shot, mark) })) });
+        mark => ({ ...mark, frame: frameIndexForTimeMs(mark.timeMs), ...reviewPosition(project, shot, mark), occlusionIntentStatus: intentionalOcclusionStatus(project, shot, mark), pictureLocation: locateReviewMarkPicture(project, shot, mark) })) });
     }
     case 'part-motion':
       try { return ok(readPartMotion(project, target)); }
@@ -621,6 +625,11 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   if (!('shotId' in target)) return { ok: false, code: 'NOT_FOUND', message: 'Query target not found.' };
   const shot = project.shots.find(({ id }) => id === target.shotId);
   if (!shot) return { ok: false, code: 'NOT_FOUND', message: 'Shot not found in this Project.' };
+  if (target.kind === 'instance-capabilities') {
+    if (target.timeMs >= shot.durationMs) return { ok: false, code: 'INVALID_REQUEST', message: 'Choose a playable Shot time.' };
+    const capability = inspectInstanceCapabilities(project, shot, target.timeMs, target.subject);
+    return capability ? ok(capability) : { ok: false, code: 'NOT_FOUND', message: 'Exact instance not found in the specified Shot.' };
+  }
   if (target.kind === 'shot') {
     return ok({ shot: { id: shot.id, name: shot.name, durationMs: shot.durationMs,
       ...(project.shotTakes && { takes: listShotTakes(project, shot.id) }),
@@ -637,8 +646,26 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     } });
   }
   if (target.kind === 'layers') {
-    return ok({ shotId: shot.id, ...page(shot.layers.map(({ id, name, zIndex, source, locked, visible }) =>
-      ({ id, name, zIndex, source, locked, visible })), target) });
+    const time = target.timeMs;
+    if (time !== undefined && time >= shot.durationMs)
+      return { ok: false, code: 'INVALID_REQUEST', message: 'The queried frame is not in the Shot.' };
+    const location = time === undefined ? undefined : stagePickSelectionLocation(project, shot.id, time);
+    const scope = location ?? (target.takeId !== undefined ? stagePickEditingScope(project, shot.id) : undefined);
+    if (target.takeId !== undefined && target.takeId !== scope?.takeId)
+      return { ok: false, code: 'INVALID_REQUEST', message: 'The requested Take is not the active editing Take.' };
+    if (target.occurrenceId !== undefined && (location?.represented?.occurrenceId !== target.occurrenceId ||
+        location?.represented?.sequenceId !== target.sequenceId))
+      return { ok: false, code: 'INVALID_REQUEST', message: 'The queried frame does not represent the requested occurrence.' };
+    const evaluated = time !== undefined ? new Map(stagePickGroupCandidates(project, shot, time).map(row => [row.id, row])) : undefined;
+    const layers = shot.layers.filter(row => (!target.layerIds || target.layerIds.includes(row.id)) && (!evaluated || evaluated.has(row.id)));
+    return ok({ shotId: shot.id, ...(time !== undefined && { timeMs: time, timeDomain: 'shot-local', takeId: location?.takeId,
+      occurrenceStatus: location?.occurrenceStatus, ...(location?.represented && { sequenceId: location.represented.sequenceId,
+        occurrenceId: location.represented.occurrenceId }) }),
+      ...page(layers.map(({ id, name, zIndex, source, locked, visible }) => {
+        const atTime = evaluated?.get(id);
+        return { id, name, zIndex, source, locked, visible: atTime?.visible ?? visible,
+          ...(atTime && { authoredVisible: visible, opacity: atTime.opacity }) };
+      }), target) });
   }
   if (target.kind === 'dialogues' || target.kind === 'timeline-events' || target.kind === 'audio-clips' || target.kind === 'dialogue-anchors') {
     const { fromMs, toMs } = target;

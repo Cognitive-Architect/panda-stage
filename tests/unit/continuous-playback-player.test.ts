@@ -1211,3 +1211,153 @@ it.each(['already-ready', 'buffered-before-drag', 'buffered-before-step'] as con
     if (scenario === 'buffered-before-drag') expect(player.readMetricsText()).not.toContain('首次共同可播 F114');
   } finally { player.cleanup(); }
 });
+
+it('requires the expanded target-local tail beyond 12 frames before starting synchronized sound', async () => {
+  const lanes = ['a', 'b'].map(label => ({ label, audioPath: '/tmp/out/' + label + '.wav',
+    frames: Array.from({ length: 15 }, (_, i) => ({ frameIndex: 86 + i,
+      path: '/tmp/out/' + (label === 'b' && i === 14 ? 'required-tail.png' : label + '-same.png'), region: null })) }));
+  const player = mountPlayer(comparisonHtml('/tmp/out', 24, lanes, undefined, { endFrame: 119, targetLocal: true }));
+  try {
+    let releaseTail: (() => void) | undefined;
+    const proto = Object.getPrototypeOf(player.images[0]!);
+    proto.decode = function(this: { _src: string }) {
+      return this._src === 'required-tail.png' ? new Promise<void>(resolve => { releaseTail = resolve; }) : Promise.resolve();
+    };
+    player.loadAllAssignedImages();
+    document.getElementById('play')!.click();
+    for (let turn = 0; turn < 20 && !releaseTail; turn++) { player.loadAllAssignedImages(); await flushMicrotasks(); }
+    expect(releaseTail).toBeDefined();
+    expect(player.audio.play).not.toHaveBeenCalled();
+    releaseTail!();
+    await waitMicrotasks(() => vi.mocked(player.audio.play).mock.calls.length > 0);
+    expect(player.audio.play).toHaveBeenCalledTimes(1);
+  } finally { player.deliverTail(null); player.cleanup(); }
+});
+
+it('ties actual canvas submissions and native media crossing samples to the same beat observation without manufacturing physical evidence', async () => {
+  const lanes = ['准点', '提前'].map((label, lane) => ({ label, audioPath: '/tmp/out/lane' + lane + '.wav',
+    frames: Array.from({ length: 12 }, (_, i) => ({ frameIndex: 86 + i, path: '/tmp/out/' + lane + '-same.png', region: null })) }));
+  const diagnostic = { jobId: 'fixed-observation', targetFrame: 89,
+    main: { targetReadableMs: 230, openingPicturesReadableMs: 500, openingSoundReadyMs: 700 },
+    lanes: [{ candidateId: 'correct', sound: 'scheduled' as const, onsetOffsetMs: 375, tailEndOffsetMs: 495 },
+      { candidateId: 'early', sound: 'scheduled' as const, onsetOffsetMs: 250, tailEndOffsetMs: 370 }] };
+  const player = mountPlayer(comparisonHtml('/tmp/out', 24, lanes, undefined, { endFrame: 119, targetLocal: true }, undefined, diagnostic));
+  try {
+    player.loadAllAssignedImages();
+    expect(document.getElementById('playback-metrics-body')?.dataset.observationJob).toBe('fixed-observation');
+    const before = player.readMetricsText();
+    expect(before).toContain('目标 PNG 齐 230 ms · 节拍画格齐 500 ms · 节拍同期声准备 700 ms');
+    expect(before).toContain('本页目标共同画布 F89 —');
+    expect(before).toContain('准点 计划响点 375 ms · 媒体前进 — · 响点穿越 —');
+    document.getElementById('play')!.click();
+    player.audio.triggerMetadata();
+    for(let turn=0; turn<20 && !vi.mocked(player.audio.play).mock.calls.length; turn++) {
+      player.loadAllAssignedImages(); await flushMicrotasks();
+    }
+    player.audio.resolvePlay(); await flushMicrotasks();
+    expect(player.readMetricsText()).toContain('响点穿越 —'); // play() acceptance is not a traversal.
+    Object.defineProperty(player.audio, 'duration', { value: 0.5 });
+    Object.defineProperty(player.audio, 'buffered', { value: { length: 1, start: () => 0, end: () => 0.5 } });
+    player.audio._readyState=3;
+    player.audio.dispatchEvent(new Event('progress'));
+    for(let i=1;i<=9;i++) {
+      player.audio._currentTime=i/24;
+      player.stepRaf(1000/24+0.001);
+    }
+    let report=player.readMetricsText();
+    expect(report).toMatch(/本页目标共同画布 F89 \d+ ms/);
+    expect(report).toMatch(/准点 计划响点 375 ms · 媒体前进 \d+ ms · 响点穿越 \d+ ms（媒体 333–375 ms）/);
+    expect(report).toContain('提前 计划响点 250 ms · 媒体前进 — · 响点穿越 —');
+    expect(report).toContain('与本页计时不相加');
+    expect(report).toContain('未核验具体波形、物理呈现或听感');
+    const observed=JSON.parse(document.getElementById('playback-metrics-body')!.dataset.observationClientTiming!);
+    expect(observed).toMatchObject({ jobId: diagnostic.jobId, basis: 'player-page-performance-now',
+      physicalDisplay: 'unknown', physicalHearing: 'unknown', targetFrame: 89, targetPairDrawMs: expect.any(Number),
+      lanes: [{ candidateId: 'correct', beatCrossed: { atMs: expect.any(Number) }, tailCrossed: null },
+        { candidateId: 'early', beatCrossed: null, tailCrossed: null }] });
+    player.audio._currentTime=0.499;player.stepRaf(124);
+    expect(player.readMetricsText()).toMatch(/尾音边界穿越 \d+ ms（媒体 375–499 ms）/);
+    // Jumping the unplayed lane past its anchor must not report a crossing.
+    const listen=document.getElementById('listen') as HTMLSelectElement;
+    listen.value='1';listen.dispatchEvent(new Event('change'));
+    player.audio.triggerMetadata();
+    await flushMicrotasks();player.audio.resolvePlay();await flushMicrotasks();
+    player.audio._currentTime=0.45;
+    player.stepRaf(42);
+    report=player.readMetricsText();
+    expect(report).toMatch(/提前 计划响点 250 ms · 媒体前进 (?:—|\d+ ms) · 响点穿越 —/);
+    const readDiagnostic=()=>JSON.parse(document.getElementById('playback-metrics-body')!.dataset.observationClientTiming!);
+    const switched=readDiagnostic();
+    expect(switched.firstMediaPlayOrigin).toMatchObject({ candidateId: 'correct', runNumber: 1 });
+    expect(switched.firstJointReadyOrigin).toMatchObject({ candidateId: 'correct', runNumber: 1 });
+    expect(switched.previousRun).toMatchObject({ number: 1, endReason: 'candidate', lanes: [
+      { candidateId: 'correct', jointReady: { atMs: expect.any(Number) }, playAcknowledgedMs: expect.any(Number), beatCrossed: { atMs: expect.any(Number) } },
+      { candidateId: 'early', playAcknowledgedMs: null, beatCrossed: null },
+    ]});
+    expect(switched.lanes[1].playAcknowledgedMs).toEqual(expect.any(Number));
+    expect(report).toContain('本页首次起播归属 准点 / 第 1 段播放');
+    // Pausing, moving, and changing rate must not combine disconnected segments.
+    const play=document.getElementById('play')!;
+    play.click();
+    const seek=document.getElementById('seek') as HTMLInputElement;
+    seek.value='2';seek.dispatchEvent(new Event('change'));
+    const speed=document.getElementById('speed') as HTMLSelectElement;
+    speed.value='.5';speed.dispatchEvent(new Event('change'));
+    const prepared=readDiagnostic();
+    expect(prepared.currentRun).toMatchObject({ started: false, rate: 0.5 });
+    expect(prepared.previousRun).toMatchObject({ number: switched.currentRun.number, endReason: 'pause' });
+    expect(prepared.lanes).toMatchObject([{displayedCount:0,beatCrossed:null},{displayedCount:0,beatCrossed:null}]);
+    play.click();await flushMicrotasks();player.audio.resolvePlay();await flushMicrotasks();
+    player.audio._currentTime=0.35;player.stepRaf(100);
+    const resumed=readDiagnostic();
+    expect(resumed.currentRun).toMatchObject({ started:true,rate:0.5 });
+    expect(resumed.currentRun.number).not.toBe(switched.currentRun.number);
+    expect(resumed.lanes).toMatchObject([{beatCrossed:null,tailCrossed:null},{beatCrossed:null,tailCrossed:null}]);
+    expect(resumed.previousRun.number).toBe(switched.currentRun.number);
+  } finally { player.deliverTail(null); player.cleanup(); }
+});
+
+it('archives a failed mid-window beat run and does not combine it with an audio retry', async () => {
+  const frames=Array.from({ length:12 },(_,i)=>({ frameIndex:86+i,path:'/tmp/out/beat'+i+'.png',region:null }));
+  const diagnostic={ jobId:'audio-retry',targetFrame:89,main:{},lanes:[
+    {candidateId:'one',sound:'scheduled' as const,onsetOffsetMs:125,tailEndOffsetMs:167},
+  ]};
+  const player=mountPlayer(comparisonHtml('/tmp/out',24,[{label:'候选',audioPath:'/tmp/out/a.wav',frames}],undefined,undefined,undefined,diagnostic));
+  try {
+    const play=document.getElementById('play')!;
+    const read=()=>{player.readMetricsText();return JSON.parse(document.getElementById('playback-metrics-body')!.dataset.observationClientTiming!);};
+    player.loadAllAssignedImages();
+    play.click();player.audio.triggerMetadata();
+    await waitMicrotasks(()=>{player.loadAllAssignedImages();return vi.mocked(player.audio.play).mock.calls.length===1;});
+    expect(player.audio.play).toHaveBeenCalledTimes(1);
+    player.audio.resolvePlay();await flushMicrotasks();
+    player.audio._currentTime=1/24;player.stepRaf(1000/24+1);
+    player.audio._currentTime=5/24;player.stepRaf(4000/24+1);
+    const failedFrame=document.getElementById('frame')!.textContent;
+    expect(failedFrame).toBe('F91');
+    const prior=read();
+    expect(prior.lanes[0]).toMatchObject({displayedCount:expect.any(Number),skippedCount:expect.any(Number),
+      beatCrossed:{atMs:expect.any(Number)},tailCrossed:{atMs:expect.any(Number)},playAcknowledgedMs:expect.any(Number)});
+    expect(prior.lanes[0].displayedCount).toBeGreaterThan(1);
+    expect(prior.lanes[0].skippedCount).toBeGreaterThan(0);
+    player.audio._error={code:4} as MediaError;
+    player.audio.dispatchEvent(new Event('error'));
+    expect(document.getElementById('audio-status')!.textContent).toContain('同期声无法播放');
+    const failure=read();
+    expect(failure.previousRun).toMatchObject({number:prior.currentRun.number,endReason:'audio-failed',failed:true});
+    expect(failure.previousRun.lanes[0]).toMatchObject({beatCrossed:prior.lanes[0].beatCrossed,tailCrossed:prior.lanes[0].tailCrossed,displayedCount:prior.lanes[0].displayedCount,skippedCount:prior.lanes[0].skippedCount,playAcknowledgedMs:prior.lanes[0].playAcknowledgedMs});
+    expect(failure.currentRun).toMatchObject({started:false});
+    expect(failure.lanes[0]).toMatchObject({displayedCount:0,skippedCount:0,beatCrossed:null,tailCrossed:null,playAcknowledgedMs:null});
+    play.click();player.audio.triggerMetadata();
+    await waitMicrotasks(()=>{player.loadAllAssignedImages();return vi.mocked(player.audio.play).mock.calls.length===2;});
+    expect(player.audio.play).toHaveBeenCalledTimes(2);
+    expect(read().lanes[0].playAcknowledgedMs).toBeNull();
+    player.audio.resolvePlay();await flushMicrotasks();
+    expect(document.getElementById('frame')!.textContent).toBe(failedFrame);
+    const retry=read();
+    expect(retry.currentRun.number).not.toBe(prior.currentRun.number);
+    expect(retry.previousRun).toEqual(failure.previousRun);
+    expect(retry.lanes[0]).toMatchObject({displayedCount:1,skippedCount:0,beatCrossed:null,tailCrossed:null,playAcknowledgedMs:expect.any(Number)});
+    expect(retry.lanes[0].playAcknowledgedMs).toBeGreaterThan(prior.lanes[0].playAcknowledgedMs);
+  } finally {player.cleanup();}
+});

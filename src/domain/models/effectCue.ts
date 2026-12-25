@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ComicInstanceSchema } from './comicInstance';
 import { IdSchema, NameSchema } from './common';
 import { dialogueAnchorTargetTimes } from './dialogueAnchor';
 import type { Shot } from './shot';
@@ -35,7 +36,7 @@ export const FootContactEditSchema = FootContactSchema.extend({
 });
 export type FootContactEdit = z.infer<typeof FootContactEditSchema>;
 export type FootContact = z.infer<typeof FootContactSchema>;
-export const TimelineMarkerSchema = z.strictObject({ id: IdSchema, name: NameSchema, timeMs: ms, footContact: FootContactSchema.optional() });
+export const TimelineMarkerSchema = z.strictObject({ id: IdSchema, name: NameSchema, timeMs: ms, footContact: FootContactSchema.optional(), comicInstance: ComicInstanceSchema.optional() });
 export const EffectCueSchema = z.strictObject({
   id: IdSchema,
   name: NameSchema,

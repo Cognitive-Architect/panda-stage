@@ -165,6 +165,24 @@ it('keeps frozen A isolated from live B and protects the playable old film throu
     const oldVoice = await frames(filmB, '0:a:0');
     const oldPixels = frameHashes(await frames(filmB, '0:v:0'));
     expect(old.probe).toMatchObject({ frameCount: 72, hasAudio: true });
+    expect(old.exportStats).toMatchObject({ renderedFrames: 72, encoderInputFrames: 72, encodedReuseFrames: 0,
+      executionWork: { encoder: 'software', foregroundYield: { resumedTurns: 0 },
+        renderPressure: { peakPendingWrites: expect.any(Number), mainMemory: { rssPeak: expect.any(Number) } },
+        ffmpegProcessSamples: { stages: { 'drawing-encoding': { count: expect.any(Number), sampledPeak: expect.any(Number) },
+          verification: { count: expect.any(Number), sampledPeak: expect.any(Number) } } } },
+      intervals: { independentSegmentsMs: expect.any(Number), probeMs: expect.any(Number) } });
+    const coldPressure = old.exportStats!.executionWork!;
+    expect(coldPressure.renderPressure!.peakPendingWrites).toBeGreaterThan(0);
+    const memory = coldPressure.renderPressure!.mainMemory;
+    expect(memory.rssPeak).toBeGreaterThanOrEqual(Math.max(memory.rssStart, memory.rssEnd));
+    expect(memory.heapUsedPeak).toBeGreaterThanOrEqual(Math.max(memory.heapUsedStart, memory.heapUsedEnd));
+    const samples = coldPressure.ffmpegProcessSamples!;
+    const sampledStages = Object.values(samples.stages!);
+    expect(samples.count).toBe(sampledStages.reduce((sum, stage) => sum + stage.count, 0));
+    expect(samples.sampledPeak).toBe(Math.max(...sampledStages.map(stage => stage.sampledPeak)));
+    // This cold delivery either uses an independently measured mix + mux,
+    // or a combined operation; never invent an independent mix measurement.
+    expect(samples.stages?.['audio-composition'] ?? samples.stages?.['audio-mix']).toBeDefined();
     await editAndSave(a, aImage, audioA, 2);
     const inFlight = await start(filmA, new Promise<void>(resolve => { captureStarted = resolve; }));
     expect(inFlight.frozen.candidate).toMatchObject({ revision: 2, project: { name: 'A' } });
@@ -175,7 +193,8 @@ it('keeps frozen A isolated from live B and protects the playable old film throu
     const done = await inFlight.completion;
     expect(capturedA).toBe(true);
     expect(done.probe).toMatchObject({ frameCount: 72, hasAudio: true, audioCodecName: 'aac' });
-    expect(done.exportStats, done.diagnostics?.join('；')).toMatchObject({ route: 'segments', encodedReuseFrames: 48, renderedFrames: 24 });
+    expect(done.exportStats, done.diagnostics?.join('；')).toMatchObject({ route: 'segments', encodedReuseFrames: 48, renderedFrames: 24,
+      executionWork: { encoder: 'software-and-reuse' } });
     const aPixels = frameHashes(await frames(filmA, '0:v:0'));
     expect(aPixels).toHaveLength(72);
     expect(aPixels.slice(0, 48)).toEqual(oldPixels.slice(0, 48));
@@ -295,7 +314,7 @@ it('keeps frozen A isolated from live B and protects the playable old film throu
       project: snapshot.project, revision: snapshot.revision, dirty: false, cameraMode: 'static',
       scope: { kind: 'sequence', sequenceId }, output: { ...options, width: 32, height: 18 } });
     if (prepared.status !== 'PREPARATION_READY') throw new Error(JSON.stringify(prepared));
-    await queue.accept(await preparation.acquireCandidateForExport(prepared.candidate.snapshotId), undefined, undefined, portraitId, ['gif', 'png-sequence']);
+    await queue.accept(await preparation.acquireCandidateForExport(prepared.candidate.snapshotId), undefined, undefined, portraitId, ['gif', 'png-sequence'], 'delivery');
     await preparation.finalizeCandidateExport(prepared.candidate.snapshotId);
     await vi.waitFor(async () => {
       const page = await queue!.command({ kind: 'list' });
@@ -303,8 +322,18 @@ it('keeps frozen A isolated from live B and protects the playable old film throu
       const pair = page.items.filter(row => [horizontal, vertical, gif, png].includes(row.outputPath));
       expect(pair).toHaveLength(4);
       expect(new Set(pair.map(row => row.jobId)).size).toBe(4);
-      expect(pair.every(row => row.revision === 9)).toBe(true);
+      expect(pair.every(row => row.revision === 9 && row.purpose === 'delivery' && row.deliverySpec?.scope.kind === 'sequence')).toBe(true);
+      expect(new Set(pair.map(row => row.snapshotId)).size).toBe(4);
+      expect(pair.find(row => row.outputPath === horizontal)?.deliverySpec?.renderSettings).toMatchObject({ width: 32, height: 18, fps: 24 });
+      expect(pair.find(row => row.outputPath === vertical)?.deliverySpec).toMatchObject({ presentationId: portraitId, renderSettings: { width: 18, height: 32, fps: 24 } });
+      expect(pair.find(row => row.outputPath === gif)?.deliverySpec?.renderSettings).toMatchObject({ audio: false });
+      expect(pair.find(row => row.outputPath === png)?.deliverySpec?.renderSettings).toMatchObject({ audio: false });
       expect(pair.every(row => row.state === 'completed')).toBe(true);
+      expect(pair.find(row => row.outputPath === horizontal)?.stats?.executionWork).toMatchObject({
+        encoder: expect.any(String), hardwareEvaluation: expect.any(String),
+        ffmpegProcessSamples: { count: expect.any(Number), sampledPeak: expect.any(Number), stages: { verification: { count: expect.any(Number) } } },
+        renderPressure: { peakPendingWrites: expect.any(Number), mainMemory: { rssPeak: expect.any(Number) } },
+      });
       expect(pair.find(row => row.outputPath === horizontal)?.media).toMatchObject({ width: 32, height: 18, audio: 'aac', frames: 72 });
       expect(pair.find(row => row.outputPath === vertical)?.media).toMatchObject({ width: 18, height: 32, audio: 'aac', frames: 72 });
       expect(pair.find(row => row.outputPath === gif)?.media).toMatchObject({ width: 32, height: 18, frames: 72 });
@@ -321,14 +350,14 @@ it('keeps frozen A isolated from live B and protects the playable old film throu
     const oldGif = await readFile(gif), shortSequence = path.join(root, 'short-frames');
     const scope = { kind: 'shot' as const, shotId: firstShot.id };
     const jobs = [randomUUID(), randomUUID()];
-    await queue.submitMany(projectRoot, snapshot, [
+    const { deliveries } = await queue.submitMany(projectRoot, snapshot, [
       { jobId: jobs[0]!, outputPath: gif, target: { format: 'gif', scope, output: { ...options, audio: false } } },
       { jobId: jobs[1]!, outputPath: shortSequence, target: { format: 'png-sequence', scope,
         options: { shotId: firstShot.id, transparent: false }, output: { ...options, audio: false } } },
     ]);
+    expect(deliveries[0]).toMatchObject({ ok: false, reason: 'OUTPUT_TARGET_CHANGED' });
+    expect(deliveries[1]).toMatchObject({ ok: true });
     await vi.waitFor(async () => {
-      const failed = QueueReceiptSchema.parse(await queue!.command({ kind: 'status', jobId: jobs[0]! }));
-      expect(['failed', 'attention']).toContain(failed.state);
       expect(QueueReceiptSchema.parse(await queue!.command({ kind: 'status', jobId: jobs[1]! }))).toMatchObject({ state: 'completed', completedFrames: 48 });
     }, { timeout: 10_000 });
     expect(await readFile(gif)).toEqual(oldGif);

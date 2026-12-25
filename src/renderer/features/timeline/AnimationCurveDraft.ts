@@ -1,4 +1,4 @@
-import { createContext } from 'react';
+import { createContext, useCallback, useState } from 'react';
 import type { Project } from '../../../domain';
 
 export interface AnimationCurveDraft {
@@ -8,6 +8,43 @@ export interface AnimationCurveDraft {
   shotId: string;
   layerId: string;
   timeMs: number;
+  /** Only the new private source amplitude competes directly with the docked preview. */
+  owner?: 'character-source-amplitude' | 'native-amplitude';
 }
 
 export const AnimationCurveDraftDispatch = createContext<((draft: AnimationCurveDraft | null) => void) | undefined>(undefined);
+
+/** The shared visible draft owner; conditional clear never erases a replacement preview. */
+export const AnimationCurveDraftOwnership = createContext<{ current: AnimationCurveDraft | null; clearIfCurrent: (draft: AnimationCurveDraft) => void } | undefined>(undefined);
+
+/** Keep the established general source-over-dock precedence (template, arm,
+ * etc.). Only private source amplitude participates in mutual replacement;
+ * docked amplitude checks the actual effective canvas owner before adoption. */
+export function useExclusiveAnimationCurveDrafts() {
+  const [drafts, setDrafts] = useState<{ source: AnimationCurveDraft | null; docked: AnimationCurveDraft | null }>({ source: null, docked: null });
+  const publishSource = useCallback((draft: AnimationCurveDraft | null) => {
+    setDrafts(current => {
+      if (draft?.owner === 'character-source-amplitude') {
+        // A previously published template/arm/etc. has no new ownership
+        // contract. Don't hide that still-actionable candidate.
+        if ((current.source && current.source.owner !== 'character-source-amplitude') ||
+            (current.docked && current.docked.owner !== 'native-amplitude')) return current;
+        return { source: draft, docked: null };
+      }
+      return { ...current, source: draft };
+    });
+  }, []);
+  const publishDocked = useCallback((draft: AnimationCurveDraft | null) => {
+    setDrafts(current => ({
+      source: draft && current.source?.owner === 'character-source-amplitude' ? null : current.source,
+      docked: draft,
+    }));
+  }, []);
+  const clearIfCurrent = useCallback((draft: AnimationCurveDraft) => {
+    setDrafts(current => current.source !== draft && current.docked !== draft ? current : ({
+      source: current.source === draft ? null : current.source,
+      docked: current.docked === draft ? null : current.docked,
+    }));
+  }, []);
+  return { ...drafts, publishSource, publishDocked, clearIfCurrent };
+}

@@ -1,3 +1,4 @@
+import type { OccurrenceReviewRequest } from '../features/shots/EditorialSequencePanel';
 import type { CharacterAppearanceLaunch } from '../features/actions/actionWorkbench';
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import type { CreateGenesisActor } from '../features/characters/createGenesisActor';
@@ -62,6 +63,7 @@ export type ResourceActivity = 'shots' | 'assets' | 'characters';
 
 export interface ResourceCommands {
   openAssetLibrary?(): void;
+  openOccurrenceReview?(request: OccurrenceReviewRequest): boolean;
   importAssets(kind: 'files' | 'fla' | 'project'): void;
   openActionLibrary(): void;
   openCharacterAppearance(target: CharacterAppearanceLaunch): void;
@@ -141,6 +143,7 @@ export function ResourceActivityDock({
   const characterLibraryBrowseState = useRef<CharacterLibraryBrowseState | null>(null);
   const approvedPendingExit = useRef(false);
   const [shotView, setShotView] = useState<ShotWorkspaceView>('list');
+  const [occurrenceReview, setOccurrenceReview] = useState<OccurrenceReviewRequest>();
   // The Shot workspace is mounted on first visit and then kept alive (hidden)
   // while another activity shows, so the auto-scene script/config/preview-shot
   // draft survives an activity switch. Return/取消 still unmounts it.
@@ -317,6 +320,14 @@ export function ResourceActivityDock({
 
   const [actionLibraryRequest, setActionLibraryRequest] = useState(0);
   useImperativeHandle(commandsRef, () => ({
+    openOccurrenceReview(request) {
+      // Never discard an unsaved character-assembly or scene draft merely
+      // because a review requested a different resource activity.
+      if (flaCharacterImportCommittingRef.current || hasPendingAssemblyExit() || shotView !== 'list') return false;
+      setOccurrenceReview(request);
+      setActiveActivity('shots');
+      return true;
+    },
     openAssetLibrary() {
       if (flaCharacterImportCommittingRef.current) return;
       leaveCharacterActivity(() => {
@@ -488,6 +499,7 @@ export function ResourceActivityDock({
               >
                 <ShotManager
                   active={activeActivity === 'shots'}
+                  occurrenceReview={occurrenceReview}
                   hideHeading
                   onViewChange={setShotView}
                   panelVisible={panelVisible}

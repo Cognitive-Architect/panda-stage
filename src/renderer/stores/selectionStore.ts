@@ -20,7 +20,9 @@ import {
   type SemanticSelectionKind,
   type SemanticSelectionOptions,
   type Shot,
+  type Project,
 } from '../../domain';
+import { stagePickGroupCandidates } from '../../domain/services/StagePickService';
 import { adaptivePartIdForNodeId, characterPartNodeId, resolveCharacterView, type CharacterNodeId } from '../features/characters/characterView';
 import type { FlaGraphicEditScopeState } from '../features/canvas/flaGraphicEditScope';
 import {
@@ -167,6 +169,31 @@ interface SelectionContext {
   materializedBaseTakeId?: string;
   /** Explicit appearance/group selection; ordinary single picks remain source-layer selection. */
   scopeBound?: boolean;
+}
+
+/** A single remembered group per shot in the current editor instance.
+ * This is a return address owned by the selection store, never another
+ * editable selection or persistent project record. */
+export interface RememberedLayerGroup {
+  readonly layerIds: readonly string[];
+  readonly primaryLayerId: string;
+  readonly anchorLayerId: string | null;
+  readonly timeItems: readonly TimelineTimeSelectionRef[];
+  readonly timeAnchorId: string | null;
+  readonly timeMs: number;
+  readonly takeId: string | null;
+}
+type RememberedGroupRecord = { context: SelectionContext; group: RememberedLayerGroup };
+
+function timelineItemBelongsToLayer(ref: TimelineTimeSelectionRef, layerIds: readonly string[]) {
+  return 'layerId' in ref && ref.layerId !== undefined && layerIds.includes(ref.layerId);
+}
+
+function groupCandidateIds(project: Project, shot: Shot, timeMs: number): ReadonlySet<string> {
+  try { return new Set(stagePickGroupCandidates(project, shot, timeMs).map(row => row.id)); }
+  // An unresolvable evaluated address is not safe to restore; it must not
+  // interrupt the ordinary editor's actual Project update.
+  catch { return new Set(); }
 }
 
 export interface CharacterInstanceEditScope {
@@ -502,6 +529,7 @@ export class LayerSelectionStore {
   private selectedFlaShapeVertex: FlaShapeVertexTarget | null = null;
   private flaShapeTweenHintEditActive = false;
   private selectedLayerId: string | null = null;
+  private readonly rememberedLayerGroups = new Map<string, RememberedGroupRecord>();
   private selectedLayerIds: readonly string[] = [];
   private selectionAnchorLayerId: string | null = null;
   private selectedContext: SelectionContext | null = null;
@@ -524,6 +552,10 @@ export class LayerSelectionStore {
   ) {
     this.observeEditingScope(this.currentContext());
     this.unsubscribeEditor = editorStore.subscribeChanges(change => {
+      const allGroups = change.instanceChanged || change.shotListChanged ||
+        change.changedFields.some(field => field === 'shotTakes' || field === 'editorialSequences' || field === 'activeEditorialSequenceId' ||
+          field === 'characters' || field === 'animations' || field === 'assets' || field === 'compositions' || field === 'sharedScenes');
+      this.reconcileRememberedGroups(allGroups ? undefined : change.changedShotIds);
       const shotId = currentShot.getCurrentShotId();
       if (change.instanceChanged || change.shotListChanged ||
           (shotId !== null && change.changedShotIds.includes(shotId)) ||
@@ -563,6 +595,84 @@ export class LayerSelectionStore {
     if (ids.includes(context.shot.backgroundLayerId ?? '') && ids.length !== 1) return;
     this.applySelection(ids, primary, anchor && anchor !== context.shot.backgroundLayerId && context.shot.layers.some(layer => layer.id === anchor) ? anchor : null, context, scopeBound);
   };
+
+  readonly getRememberedLayerGroup = (): RememberedLayerGroup | null => {
+    if (!this.rememberedLayerGroups.size) return null;
+    const context = this.currentContext();
+    if (!context) return null;
+    const saved = this.rememberedLayerGroups.get(context.shotId);
+    return saved && saved.context.projectInstanceId === context.projectInstanceId &&
+      saved.context.editingScope === context.editingScope ? saved.group : null;
+  };
+
+  /** Store only the explicitly selected content instances and their still
+   * valid native time items. A same-name query never creates a group. */
+  readonly rememberLayerGroup = (timeMs: number): RememberedLayerGroup | null => {
+    const context = this.currentContext();
+    if (!context || !Number.isSafeInteger(timeMs) || timeMs < 0 || timeMs > context.shot.durationMs) return null;
+    const project = this.editorStore.getEditingSnapshot()?.project;
+    if (!project) return null;
+    const candidates = groupCandidateIds(project, context.shot, timeMs);
+    const layerIds = this.selectedLayerIds.filter(id => candidates.has(id));
+    const primaryLayerId = this.selectedLayerId && layerIds.includes(this.selectedLayerId) ? this.selectedLayerId : layerIds.at(-1);
+    if (!primaryLayerId) return null;
+    const timeItems = this.selectedTimeItems.filter(item => timelineItemBelongsToLayer(item, layerIds) &&
+      isTimelineTimeItemValidInShot(context.shot, item));
+    const group: RememberedLayerGroup = { layerIds, primaryLayerId,
+      anchorLayerId: this.selectionAnchorLayerId && candidates.has(this.selectionAnchorLayerId) ? this.selectionAnchorLayerId : null,
+      timeItems, timeAnchorId: timeItems.some(item => timelineTimeSelectionKey(item) === this.timeSelectionAnchorId)
+        ? this.timeSelectionAnchorId : null,
+      timeMs, takeId: context.takeId };
+    const address: SelectionContext = { projectInstanceId: context.projectInstanceId, projectId: context.projectId,
+      projectRoot: context.projectRoot, shotId: context.shotId, editingScope: context.editingScope, takeId: context.takeId };
+    this.rememberedLayerGroups.set(context.shotId, { context: address, group });
+    for (const listener of this.listeners) listener();
+    return group;
+  };
+
+  /** Recall with the same validation and owner as normal GUI selection.
+   * No cross-Take inference or write; a deleted member is not resurrected. */
+  readonly recallLayerGroup = (): RememberedLayerGroup | null => {
+    const shotId = this.currentShot.getCurrentShotId();
+    if (shotId) this.reconcileRememberedGroups([shotId]);
+    const group = this.getRememberedLayerGroup();
+    if (!group) return null;
+    this.restoreLayerSelection(group.layerIds, group.primaryLayerId, group.anchorLayerId, true);
+    this.selectTimeItems(group.timeItems, { anchorId: group.timeAnchorId });
+    return group;
+  };
+
+  private reconcileRememberedGroups(changedShotIds?: readonly string[]) {
+    if (!this.rememberedLayerGroups.size || changedShotIds?.length === 0) return;
+    const snapshot = this.editorStore.getEditingSnapshot();
+    const instance = this.editorStore.getProjectInstanceId();
+    let changed = false;
+    for (const [id, saved] of this.rememberedLayerGroups) {
+      if (changedShotIds && !changedShotIds.includes(id)) continue;
+      const shot = snapshot?.project.shots.find(row => row.id === id);
+      if (!snapshot || !shot || saved.context.projectInstanceId !== instance ||
+          saved.context.projectRoot !== snapshot.projectRoot ||
+          stagePickEditingScope(snapshot.project, id).key !== saved.context.editingScope ||
+          saved.group.timeMs > shot.durationMs) {
+        this.rememberedLayerGroups.delete(id); changed = true; continue;
+      }
+      const { group } = saved;
+      const candidates = groupCandidateIds(snapshot.project, shot, group.timeMs);
+      const valid = (layerId: string) => candidates.has(layerId);
+      const layerIds = group.layerIds.filter(valid);
+      if (!layerIds.length) { this.rememberedLayerGroups.delete(id); changed = true; continue; }
+      const anchorLayerId = group.anchorLayerId && valid(group.anchorLayerId) ? group.anchorLayerId : null;
+      const timeItems = group.timeItems.filter(ref => timelineItemBelongsToLayer(ref, layerIds) && isTimelineTimeItemValidInShot(shot, ref));
+      if (layerIds.length === group.layerIds.length && timeItems.length === group.timeItems.length &&
+          anchorLayerId === group.anchorLayerId) continue;
+      changed = true;
+      this.rememberedLayerGroups.set(id, { ...saved, group: { ...group, layerIds,
+        primaryLayerId: layerIds.includes(group.primaryLayerId) ? group.primaryLayerId : layerIds.at(-1)!,
+        anchorLayerId, timeItems, timeAnchorId: timeItems.some(item => timelineTimeSelectionKey(item) === group.timeAnchorId) ?
+          group.timeAnchorId : null } });
+    }
+    if (changed) for (const listener of this.listeners) listener();
+  }
 
   /** Stable range anchor for Shift+Click range selection. */
   readonly getSelectionAnchorLayerId = (): string | null => this.selectionAnchorLayerId;
@@ -610,7 +720,7 @@ export class LayerSelectionStore {
       : this.selectionAnchorLayerId && context.shot.layers.some(({ id }) => id === this.selectionAnchorLayerId && id !== context.shot.backgroundLayerId)
         ? this.selectionAnchorLayerId
         : nextPrimary;
-    this.applySelection(nextIds, nextPrimary, nextAnchor, context);
+    this.applySelection(nextIds, nextPrimary, nextAnchor, context, this.selectedContext?.scopeBound);
   };
 
   /**
@@ -821,7 +931,7 @@ export class LayerSelectionStore {
       this.selectedLayerId && nextIds.includes(this.selectedLayerId)
         ? this.selectedLayerId
         : nextIds[nextIds.length - 1]!;
-    this.applySelection(nextIds, nextPrimary, nextPrimary, context);
+    this.applySelection(nextIds, nextPrimary, nextPrimary, context, mode !== 'replace' && this.selectedContext?.scopeBound);
     return this.selectedLayerIds;
   };
 
@@ -1304,12 +1414,12 @@ export class LayerSelectionStore {
       this.selectedCharacterNodeId = null;
       this.selectedBoneId = null;
     }
-    // Removing a member from the layer group while keeping its primary
-    // also withdraws that member's selected property keys. Do not constrain
-    // deliberate key-only groups spanning tracks outside the layer group.
-    if (setChanged && !primaryChanged) {
+    // A withdrawn member must not contribute native time objects even
+    // when it was primary. Keep deliberately selected key-only tracks outside
+    // the former layer group, and do not narrow unrelated audio selections.
+    if (setChanged && (this.selectedLayerIds.length > 1 || !primaryChanged)) {
       const removed = this.selectedLayerIds.filter(id => !layerIds.includes(id));
-      const remaining = this.selectedTimeItems.filter(ref => ref.kind !== 'property-key' || !removed.includes(ref.layerId));
+      const remaining = this.selectedTimeItems.filter(ref => !timelineItemBelongsToLayer(ref, removed));
       if (remaining.length !== this.selectedTimeItems.length) {
         this.selectedTimeItems = remaining;
         if (!remaining.some(ref => timelineTimeSelectionKey(ref) === this.timeSelectionAnchorId)) this.timeSelectionAnchorId = null;

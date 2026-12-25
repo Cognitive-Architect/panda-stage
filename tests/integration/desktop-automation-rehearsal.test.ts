@@ -43,6 +43,18 @@ it('compares five isolated variants, derives and combines edits, then commits ex
   expect(new Set(candidates.map(row => row.id)).size).toBe(5);
   expect(run({ kind: 'compare', setId, candidateIds: candidates.map(row => row.id) }).candidates).toHaveLength(5);
   expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(run({ kind: 'preview', setId, candidateId: a!.id, shotId: IDS.shot }).status).toBe('previewed');
+  const firstPrepared = preview!;
+  expect(run({ kind: 'preview', setId, candidateId: b!.id, shotId: IDS.shot }).status).toBe('previewed');
+  const secondPrepared = preview!;
+  expect(firstPrepared.assets).toBe(initial.project.assets);
+  expect(secondPrepared.assets).toBe(initial.project.assets);
+  expect(firstPrepared.characters).toBe(initial.project.characters);
+  expect(secondPrepared.characters).toBe(initial.project.characters);
+  expect(firstPrepared.animations).toBe(secondPrepared.animations);
+  expect(firstPrepared.shots[0]).not.toBe(secondPrepared.shots[0]);
+  expect(firstPrepared.shots[0]?.name).toBe('A');
+  expect(secondPrepared.shots[0]?.name).toBe(initial.project.shots[0]?.name);
   const derived = run({ kind: 'derive', setId, candidateId: a!.id, variant: { label: 'A2', operations: [rename('A2')] } });
   expect(derived.candidate).toMatchObject({ version: 2, parentIds: [a!.id] });
   const pick = (row: typeof a) => ({ candidateId: row!.id, paths: row!.paths });

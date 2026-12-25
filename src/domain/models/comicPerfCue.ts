@@ -14,18 +14,36 @@ export const ComicCueOwnershipSchema = z.strictObject({
   fps: z.number().positive(), dialogueDigest: z.hash('sha256'), targetDigest: z.hash('sha256'), eventDigest: z.hash('sha256'),
 });
 
+const ComicListenerEventTriggerSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('action'), eventId: IdSchema }),
+  z.strictObject({ kind: z.literal('sfx'), clipId: IdSchema, anchor: z.enum(['clip-start', 'sync-point']) }),
+]);
+export type ComicListenerEventTrigger = z.infer<typeof ComicListenerEventTriggerSchema>;
+const listenerTriggerShape = { dialogueId: IdSchema.optional(), eventTrigger: ComicListenerEventTriggerSchema.optional() };
+const explicitListenerTrigger = (input: { dialogueId?: string; eventTrigger?: ComicListenerEventTrigger; knowledge?: unknown }) =>
+  Boolean(input.dialogueId) !== Boolean(input.eventTrigger) && (!input.eventTrigger || !!input.knowledge);
+
 export const ComicListenerGazeSchema = z.strictObject({
-  dialogueId: IdSchema, listenerLayerId: IdSchema, targetLayerId: IdSchema, originPartId: IdSchema,
+  ...listenerTriggerShape, listenerLayerId: IdSchema, targetLayerId: IdSchema, originPartId: IdSchema,
   eyePartId: IdSchema.optional(), knowledge: EditorialCharacterKnowledgeStateSchema,
   holdFrames: z.int().min(1).max(120), travel: z.number().positive().max(200),
   mode: z.enum(['immediate', 'pause-two']),
 });
-const ComicListenerReactionSchema = z.strictObject({ dialogueId: IdSchema, listenerLayerId: IdSchema, eventId: IdSchema,
+export const ComicGazeOwnershipSchema = z.strictObject({
+  id: IdSchema, shotId: IdSchema, input: ComicListenerGazeSchema, fps: z.number().positive(),
+  digest: z.hash('sha256'),
+});
+export type ComicGazeOwnership = z.infer<typeof ComicGazeOwnershipSchema>;
+const ComicListenerReactionSchema = z.strictObject({ ...listenerTriggerShape, listenerLayerId: IdSchema, eventId: IdSchema,
   knowledge: EditorialCharacterKnowledgeStateSchema.optional(), mode: z.enum(['delay-two', 'omit']) });
+const ComicListenerExpressionSchema = z.strictObject({ ...listenerTriggerShape, listenerLayerId: IdSchema,
+  expressionId: IdSchema, knowledge: EditorialCharacterKnowledgeStateSchema, holdFrames: z.int().min(1).max(120),
+  mode: z.enum(['immediate', 'pause-two']) });
 export const ComicListenerTrialAuthorizationSchema = z.discriminatedUnion('channel', [
   z.strictObject({ channel: z.literal('reaction'), shotId: IdSchema, selection: ComicListenerReactionSchema.omit({ mode: true }) }),
   z.strictObject({ channel: z.literal('gaze'), shotId: IdSchema, selection: ComicListenerGazeSchema.omit({ mode: true }) }),
-]);
+  z.strictObject({ channel: z.literal('expression'), shotId: IdSchema, selection: ComicListenerExpressionSchema.omit({ mode: true }) }),
+]).refine(row => explicitListenerTrigger(row.selection), '选择一个明确的听者触发源。');
 export const ComicListenerTrialReceiptSchema = z.strictObject({ authorization: ComicListenerTrialAuthorizationSchema,
   mode: z.enum(['original', 'delay-two', 'omit', 'immediate', 'pause-two']),
 }).refine(row => row.mode === 'original' || (row.authorization.channel === 'reaction'
@@ -41,13 +59,17 @@ export const ComicPerfCueSchema = z.strictObject({
   }).refine(row => Boolean(row.sequenceId) === Boolean(row.occurrenceId)).optional(),
   listenerGaze: ComicListenerGazeSchema.optional(),
   listenerReaction: ComicListenerReactionSchema.optional(),
+  listenerExpression: ComicListenerExpressionSchema.optional(),
   linePresentation: z.strictObject({ dialogueId: IdSchema, subtitleHidden: z.boolean().optional(),
     muteInnerVoice: z.literal(true).optional() }).refine(row => row.subtitleHidden !== undefined || row.muteInnerVoice === true).optional(),
   muteEffects: z.array(IdSchema).min(1).max(12).refine(ids => new Set(ids).size === ids.length).optional(),
-}).refine(input => Boolean(input.cue) === Boolean(input.target) && Boolean(input.target || input.muteEffects || input.omitReactionEventId || input.linePresentation || input.listenerReaction || input.listenerGaze || input.soundTrial),
+}).refine(input => Boolean(input.cue) === Boolean(input.target) && Boolean(input.target || input.muteEffects || input.omitReactionEventId || input.linePresentation || input.listenerReaction || input.listenerGaze || input.listenerExpression || input.soundTrial),
   'Choose an explicit dialogue cue for a visual beat, or the effects to mute.')
-  .refine(input => !input.soundTrial || !input.cue && !input.target && !input.reeditCueId && !input.omitReactionEventId && !input.muteEffects && !input.linePresentation && !input.listenerReaction && !input.listenerGaze, '只试演一个明确绑定的音效。')
-  .refine(input => !(input.listenerReaction || input.listenerGaze) || !input.cue && !input.target && !input.reeditCueId && !input.omitReactionEventId && !input.muteEffects && !input.linePresentation && !(input.listenerReaction && input.listenerGaze), '仅试演一个明确的听者反应。')
+  .refine(input => !input.soundTrial || !input.cue && !input.target && !input.reeditCueId && !input.omitReactionEventId && !input.muteEffects && !input.linePresentation && !input.listenerReaction && !input.listenerGaze && !input.listenerExpression, '只试演一个明确绑定的音效。')
+  .refine(input => {
+    const channels = [input.listenerReaction, input.listenerGaze, input.listenerExpression].filter(row => row !== undefined);
+    return !channels.length || channels.length === 1 && explicitListenerTrigger(channels[0]!) && !input.cue && !input.target && !input.reeditCueId && !input.omitReactionEventId && !input.muteEffects && !input.linePresentation;
+  }, '仅试演一个明确触发的独立听者通道。')
   .refine(input => !input.reeditCueId || !!input.cue && !!input.target && !input.muteEffects && !input.omitReactionEventId && !input.linePresentation,
     'Re-edit only the selected cue and its owned visual keys.');
 export type ComicPerfCue = z.infer<typeof ComicPerfCueSchema>;

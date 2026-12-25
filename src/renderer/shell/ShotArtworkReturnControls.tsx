@@ -2,7 +2,7 @@ import { ArtworkCalibrationSchema } from '../../domain/models/artworkRegistratio
 import { useState } from 'react';
 import type { z } from 'zod';
 import type { Project } from '../../domain/models/project';
-import type { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
+import { groupArtworkReturnMatches, type planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
 import { Button } from '../ui';
 
@@ -39,6 +39,7 @@ export function ShotArtworkReturnControls({ assets, revision, pending, handle }:
   }
   const key = (row: Impact['rows'][number]) => row.shotId + '/' + row.layerId + '/' + (row.partId ?? '');
   const selected = [...shotRows].filter(([, rows]) => rows.some(row => chosen.includes(key(row)))).map(([id]) => id);
+  const selectionPlan = groupArtworkReturnMatches((impact?.rows ?? []).filter(row => chosen.includes(key(row))), input);
   const toggle = (rows: Impact['rows'], checked: boolean) => {
     setReview(undefined);
     setNotice('');
@@ -73,6 +74,9 @@ export function ShotArtworkReturnControls({ assets, revision, pending, handle }:
     </details>
     {impact && <p>{impact.rows.length ? '画幅 ' + impact.dimensions.old.join(' × ') + ' → ' +
       impact.dimensions.new.join(' × ') + '。看片时核对朝向、遮挡、关节和握点。' : '没有可在此入口换源的同源镜头。'}</p>}
+    {impact && impact.rows.some(row => !row.blocked) && <Button variant="secondary" disabled={pending}
+      onClick={() => toggle(impact.rows, true)}>选择所有可返工匹配项</Button>}
+    {selectionPlan.status === 'split-required' && <p role="status">所选范围过大，请缩小镜头或部件选择，原画保留。</p>}
     {[...shotRows].map(([id, rows]) => <div className="rehearsal-workbench-row" key={id}>
       <label><input type="checkbox" checked={rows.some(row => !row.blocked) && rows.every(row => row.blocked || chosen.includes(key(row)))}
         disabled={pending || !rows.some(row => !row.blocked)}
@@ -96,12 +100,10 @@ export function ShotArtworkReturnControls({ assets, revision, pending, handle }:
         })}>{label}</Button>)}
     </div>)}
     {impact?.referenceOnly.map(shot => <small key={shot.shotId}>{shot.shotName}：仅引用，原样保留</small>)}
-    {impact && selected.length > 0 && !review && <Button variant="secondary" disabled={pending || selected.length > 32}
+    {impact && selected.length > 0 && !review && <Button variant="secondary" disabled={pending || selectionPlan.status !== 'ready'}
       onClick={() => handle(async run => {
-        const result = await run({ kind: 'start', expectedRevision: revision, shotIds: selected,
-          goal: '让新画稿回到选中旧镜', variants: [{ label: '新画稿', operations: selected.map(shotId => ({ name: 'shot.artwork-return', shotId, input: { ...input,
-              targets: shotRows.get(shotId)!.filter(row => chosen.includes(key(row))).map(({ layerId, partId }) => ({ layerId, partId })),
-            } })) }] });
+        const result = await run({ kind: 'start', expectedRevision: revision, shotIds: selectionPlan.shotIds,
+          goal: '让新画稿回到选中旧镜', variants: [{ label: '新画稿', operations: selectionPlan.operations }] });
         const [original, candidate] = result.candidates as { id: string }[];
         if (!original || !candidate) throw Error('未建立原画与新画稿试演。');
         setReview({ setId: String(result.setId), candidateId: candidate.id, originalId: original.id, seen: [] });

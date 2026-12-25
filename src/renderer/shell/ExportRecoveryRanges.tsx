@@ -79,7 +79,7 @@ const captureStageLabels: Record<keyof ExportCaptureWork['stages'], string> = {
 const intervalLabels: Record<string, string> = {
   prepareMs: '开始输出准备', mediaPreparationMs: '音视频素材准备', renderAndStreamMs: '绘制与流式送编',
   independentSegmentsMs: '独立片段处理', encoderTailMs: '编码收尾等待', encodeMs: '帧序列编码',
-  mixSoundtrackMs: '混音', muxMs: '音画封装', probeMs: '成片探测',
+  mixSoundtrackMs: '独立混音', muxMs: '音画处理合计', composeSoundtrackMs: '独立声轨封装', audioCompositionMs: '混音和封装（未单独计时）', probeMs: '成片探测',
   cleanupAndPublishMs: '收尾与发布',
 };
 const durationLabel = (ms: number) => (ms / 1000).toFixed(2) + ' 秒';

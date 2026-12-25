@@ -1,3 +1,6 @@
+import { searchEditorialStory, resolveEditorialStory } from '../../domain/selectors/editorialStoryLocator';
+import { inspectLocalSfxGains, isolateLocalSfxGain, localSfxGainClips, saveLocalSfxGain } from '../../domain/services/LocalSfxGainService';
+import { planComicInstanceEdit } from '../../domain/actions/comic-instance';
 import { planMuseCausalBinding, confirmMuseCausalBinding, withdrawMuseCausalBinding } from '../../domain/scene/museCausalBinding';
 import { planMusePropRevision, applyMusePropRevision, withdrawMusePropRevision } from '../../domain/scene/musePropRevision';
 import { directorStyleOccurrenceScope } from '../../shared/desktop-automation-director-api';
@@ -10,7 +13,7 @@ import { PropGroupService } from '../../domain/services/PropGroupService';
 import { planCrowdReaction } from '../../domain/actions/crowd-reaction';
 import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
 import { applyScriptLineRevision, planScriptLineRevision } from '../../domain/scene/scriptLineRevision';
-import { describeScriptLineVoiceRevision, planScriptLineVoiceRevision } from '../../domain/scene/scriptLineVoiceRevision';
+import { describeScriptLineVoiceRevision, planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative } from '../../domain/scene/scriptLineVoiceRevision';
 import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/ensemble-rhythm';
 import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../domain/services/EditorialVoiceGuard';
 import { editorialCueRetimeAlternativeDigest, planEditorialCueRetime, planEditorialCueRetimeBatch, withdrawEditorialCueRetime } from '../../domain/services/EditorialCueRetimeService';
@@ -28,6 +31,7 @@ import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
 import { forkVerticalCut, planVerticalInsert, removeVerticalInsert, verticalCutDigest, verticalCutPreview } from '../../domain/services/VerticalCutService';
 import { kneeAuditionReceipt, planKneeAudition } from '../../domain/services/KneeAuditionService';
+import { directorCameraDigest, planDirectorCamera } from '../../domain/services/DirectorCameraTakeService';
 import { editSceneCut, loadSceneCutComparison, locateSceneCut, planSceneCuts, sceneCutPlanDigest } from '../../domain/services/EditorialCameraCutService';
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
@@ -68,12 +72,13 @@ import { setAdjustmentLayer } from '../../domain/services/AdjustmentLayerService
 import { editLayerEffectStack } from '../../domain/services/LayerEffectStackService';
 import { evaluateLayerEffectStack } from '../../domain/layer-effect-stack';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
+import { stagePickGroupCandidates } from '../../domain/services/StagePickService';
 import { sampleAttachedParticles } from '../../domain/particle-attachment';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
 import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeService';
 import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact';
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
-import { createPickedReviewMark, editReviewMarks, intentionalOcclusionStatus } from '../../domain/services/ReviewMarkService';
+import { createPickedReviewMark, editReviewMarks, intentionalOcclusionStatus, locateReviewMarkPicture, recordRetainedOcclusionPicture } from '../../domain/services/ReviewMarkService';
 import { readShotTake } from '../../domain/services/RehearsalChanges';
 import { inspectRegionOcclusion } from '../../domain/services/RegionOcclusionCheckService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, planAlignAudioClipSyncPointToCue, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
@@ -134,7 +139,7 @@ import { characterAppearanceSlots } from '../../domain/services/CharacterAppeara
 import { planCharacterSteps } from '../../domain/services/CharacterGaitService';
 import { transformActionPresetApplication } from '../features/actions/actionPresetStore';
 import { clampTime, snapToFrame } from '../features/timeline/timeGeometry';
-import { timelineUiStore } from '../features/timeline/timelineUiStore';
+import { timelineUiStore, rememberTimelineLayerGroup, recallTimelineLayerGroup } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { repeatCommandStore } from '../stores/repeatCommandStore';
 import { selectionStore } from '../stores/selectionStore';
@@ -194,6 +199,7 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
       takeId: selectionScope?.takeId ?? null, occurrenceStatus: selectedOccurrence ? 'unique' : selectionScope?.occurrenceStatus === 'ambiguous' ? 'ambiguous' : 'source-only',
       ...(selectedOccurrence && { sequenceId: selectedOccurrence.sequenceId, occurrenceId: selectedOccurrence.occurrenceId }),
       focusTracks: timelineUiStore.getSnapshot().trackFilter } : null,
+    rememberedLayerGroup: selectionStore.getRememberedLayerGroup(),
     history: editorProjectStore.history.getSnapshot(),
     presets: ACTION_PRESETS.map(({ id, label }) => ({ id, label })),
     recipes: project.actionRecipes ?? [],
@@ -877,7 +883,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           });
         return { ok: true, data: { ...receipt, previewed, revision: current.revision } };
       }
-      editorProjectStore.updateProject(project, receipt.generatedFlight ? '采纳飞行接住' : '采纳已对齐的道具接住');
+      if (command.input.holdRepair && !command.input.holdRepair.reviewedVisible)
+        throw Error('握持修复仅为原生几何候选；实际画面确认无未知遮挡或有意滑动后才能采纳。');
+      editorProjectStore.updateProject(project, receipt.holdRepair ? '采纳局部握持修复' : receipt.generatedFlight ? '采纳飞行接住' : '采纳已对齐的道具接住');
       return outcome(current.revision, { ...receipt, status: 'applied' });
     }
     if (command.name === 'prop.handoff.plan' || command.name === 'prop.handoff.apply') {
@@ -1006,7 +1014,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const plan = planDialogueVoiceSplice(current.project, { ...command.selection, shotId: command.shotId, dialogueId: command.dialogueId });
       return outcome(current.revision, describeDialogueVoiceSplice(plan));
     }
-    if (command.name === 'dialogue.script-line.voice.plan') return outcome(current.revision, describeScriptLineVoiceRevision(planScriptLineVoiceRevision(current.project, command)));
+    if (command.name === 'dialogue.script-line.voice.plan') {
+      const plan = planScriptLineVoiceRevision(current.project, command);
+      if (!command.shortAssetId) return outcome(current.revision, describeScriptLineVoiceRevision(plan));
+      try {
+        const short = planShortScriptLineVoiceAlternative(current.project, command, plan, command.shortAssetId);
+        return outcome(current.revision, { ...describeScriptLineVoiceRevision(plan), shortRecording: describeScriptLineVoiceRevision(short.plan) });
+      } catch (error) {
+        return outcome(current.revision, { ...describeScriptLineVoiceRevision(plan),
+          shortRecordingUnavailable: error instanceof Error ? error.message : '短录不可用。' });
+      }
+    }
     if (command.name === 'dialogue.script-line.voice.preview' || command.name === 'dialogue.script-line.voice.apply')
       return fail('UNAVAILABLE', '单句换录需要正式桌面录音分析和校验。');
     if (command.name === 'dialogue.script-line.plan' || command.name === 'dialogue.script-line.apply') {
@@ -1162,6 +1180,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'editorial.camera-cut') {
       const { action } = command;
+      if (action.kind === 'director.plan' || action.kind === 'director.apply') {
+        const digest = directorCameraDigest(current.revision, action.request, command.session);
+        if (action.kind === 'director.apply' && action.expectedDigest !== digest)
+          return fail('REVISION_CONFLICT', '已检查的摄影范围有变，请重新试拍。');
+        const { project, ...receipt } = planDirectorCamera(current.project, action.request);
+        if (action.kind === 'director.apply') {
+          editorProjectStore.updateProject(project, '采纳独立导演机位');
+          return outcome(current.revision, { ...receipt, status: 'applied' });
+        }
+        return { ok: true, data: { ...receipt, status: 'planned', planDigest: digest, revision: current.revision,
+          previewed: !!action.preview && previewDraft(editorialView(project, receipt.sequenceId), receipt.shotId, 'project',
+            { width: project.width, height: project.height, fit: 'contain', startTimeMs: receipt.startAtMs }) } };
+      }
       if (action.kind === 'cut.apply') {
         const { project, ...receipt } = editSceneCut(current.project, action.request);
         editorProjectStore.updateProject(project, '写入摄影切点');
@@ -1219,12 +1250,26 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (!sequence) return fail('INVALID_REQUEST', '找不到要混音的作品序列。');
       if (action.kind === 'inspect') {
         const view = editorialView(project, sequence.id), at = action.atMs;
-        return outcome(current.revision, { mix: sequence.audioMix, clips: editorialMixClips(view)?.slice(0, 128).map(clip => ({
+        return outcome(current.revision, { mix: sequence.audioMix, localSfxClips: localSfxGainClips(project, sequence.id), localSfxGains: inspectLocalSfxGains(project, sequence.id), clips: editorialMixClips(view)?.slice(0, 128).map(clip => ({
           id: clip.id, assetId: clip.assetId, role: clip.role, startMs: clip.startMs, endMs: clip.endMs,
           ...(at === undefined ? {} : { playing: clip.startMs <= at && at < clip.endMs, gain: clip.volume * gainEnvelopeAt(clip.gainEnvelope, at) }),
         })) });
       }
       if (action.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'local-gain.save' || action.kind === 'local-gain.preview') {
+        const proposed = saveLocalSfxGain(project, sequence.id, action.input);
+        if (action.kind === 'local-gain.save') {
+          editorProjectStore.editProject(() => proposed, '局部压低音效');
+          return outcome(current.revision, { sequenceId: sequence.id, clipId: action.input.clipId });
+        }
+        const clip = localSfxGainClips(project, sequence.id).find(row => row.id === action.input.clipId)!;
+        const source = action.candidate ? proposed : project;
+        const view = action.isolated ? isolateLocalSfxGain(source, sequence.id, clip.id) : editorialView(source, sequence.id);
+        const first = editorialClock(view).spans[0];
+        return outcome(current.revision, { previewed: !!first && previewDraft(view, first.shot.id, 'project',
+          { width: project.width, height: project.height, fit: 'contain', startTimeMs: clip.startMs + action.input.startMs - Math.min(300, clip.startMs + action.input.startMs),
+            readOnlySource: project }), clipId: clip.id });
+      }
       editorProjectStore.editProject(() => saveEditorialSequence(project, { ...sequence, audioMix: action.mix }), '编辑作品混音');
       return outcome(current.revision, { sequenceId: sequence.id });
     }
@@ -1232,6 +1277,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { action } = command, project = current.project;
       if ('expectedRevision' in action && action.expectedRevision !== current.revision)
         return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'story.search') {
+        const hits = searchEditorialStory(project, action.text), offset = action.offset ?? 0;
+        return outcome(current.revision, { hits: hits.slice(offset, offset + 50), total: hits.length,
+          nextOffset: offset + 50 < hits.length ? offset + 50 : null });
+      }
+      if (action.kind === 'story.preview') {
+        const target = resolveEditorialStory(project, action.target);
+        if (!target) return fail('NOT_FOUND', '当前正式版本已不包含该次出镜或事件，请重新查找。');
+        return outcome(current.revision, { target, previewed: previewDraft(project, target.shotId, 'project',
+          { width: project.width, height: project.height, fit: 'contain', startTimeMs: target.outputTimeMs }) });
+      }
       if (action.kind === 'miss.declare') {
         const next = saveIntentionalMiss(project,action.sequenceId,action.shotId,action.clue,action.expectedTakeId);
         editorProjectStore.editProject(() => next, '保存有意漏接声明');
@@ -1680,6 +1736,23 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (!shot || (command.layerId && !shot.layers.some(({ id }) => id === command.layerId))) {
         return fail('NOT_FOUND', 'The requested Shot or Layer is not in the current Project.');
       }
+      if (command.groupAction === 'restore') {
+        const saved = shotStore.getCurrentShotId() === shot.id ? selectionStore.getRememberedLayerGroup() : null;
+        if (!saved || saved.takeId !== command.takeId)
+          return fail('INVALID_REQUEST', 'There is no remembered group in this active Shot and Take.');
+        const scope = stagePickSelectionLocation(current.project, shot.id, saved.timeMs);
+        if (command.occurrenceId !== undefined && (!scope.represented ||
+            scope.represented.occurrenceId !== command.occurrenceId || scope.represented.sequenceId !== command.sequenceId))
+          return fail('INVALID_REQUEST', 'The remembered group does not represent that occurrence.');
+        const group = recallTimelineLayerGroup(shot.durationMs);
+        if (!group) return fail('INVALID_REQUEST', 'The remembered group is no longer valid.');
+        if (command.focusTracks) timelineUiStore.setTrackFilter(command.focusTracks);
+        return outcome(current.revision, { command: command.name, shotId: shot.id, groupAction: command.groupAction,
+          takeId: group.takeId, occurrenceStatus: scope.occurrenceStatus,
+          ...(scope.represented && { sequenceId: scope.represented.sequenceId, occurrenceId: scope.represented.occurrenceId }),
+          layerId: selectionStore.getSelectedLayerId(), layerIds: group.layerIds, timeItems: group.timeItems,
+          timeMs: timelineUiStore.getSnapshot().currentTimeMs, focusTracks: timelineUiStore.getSnapshot().trackFilter });
+      }
       // Group navigation is the same transient selection/filter used by the
       // GUI. Validate the whole request before moving even the playhead.
       if (command.layerIds) {
@@ -1698,9 +1771,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         if (command.occurrenceId !== undefined && !selectionLocation.represented) {
           return fail('INVALID_REQUEST', 'The target frame is outside the occurrence source range.');
         }
-        const evaluated = evaluateShotAtTime(shot, timeMs, current.project).layers;
-        if (command.layerIds.some(id => id === shot.backgroundLayerId || !evaluated.some(row =>
-          row.id === id && row.visible && row.opacity > 0))) {
+        const evaluated = stagePickGroupCandidates(current.project, shot, timeMs);
+        if (command.layerIds.some(id => !evaluated.some(row => row.id === id))) {
           return fail('INVALID_REQUEST', 'A requested group layer is missing, hidden or transparent at the target frame.');
         }
         shotStore.select(shot.id);
@@ -1711,8 +1783,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           timelineUiStore.setTrackFilter(command.focusTracks);
           if (command.focusTracks === 'selected') timelineUiStore.setTrackSearchQuery('');
         }
+        const remembered = command.groupAction === 'remember' ? rememberTimelineLayerGroup() : null;
         return outcome(current.revision, { command: command.name, shotId: shot.id, takeId,
-          occurrenceStatus: selectionLocation.occurrenceStatus,
+          ...(remembered && { rememberedGroup: remembered }), occurrenceStatus: selectionLocation.occurrenceStatus,
           ...(selectionLocation.represented && { sequenceId: selectionLocation.represented.sequenceId,
             occurrenceId: selectionLocation.represented.occurrenceId }),
           layerId: selectionStore.getSelectedLayerId(), layerIds: selectionStore.getSelectedLayerIds(),
@@ -2080,15 +2153,22 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'review.mark.occlusion-note' || command.name === 'review.mark.occlusion-note.verified') {
       if (command.name === 'review.mark.occlusion-note' && (command.observation || command.purpose)) return fail('INVALID_REQUEST', '真实留档须经 Main 核验。');
       const { shotId, markId } = command;
-      const next = editorProjectStore.editProject(project => editReviewMarks(project, shotId, command.name === 'review.mark.occlusion-note.verified' && command.purpose === 'visible-hand'
-          ? { action: 'record-visible-hand', id: markId, retainedPicture: command.retainedPicture }
-          : { action: 'recognize-occlusion', id: markId,
-            ...(command.name === 'review.mark.occlusion-note.verified' && { retainedPicture: command.retainedPicture }) }),
-        command.purpose === 'visible-hand' ? '记录可见手框与真实留档' : '记录有意遮挡');
+      const verified = command.name === 'review.mark.occlusion-note.verified' ? command.retainedPicture : undefined;
+      if (verified && verified.shotId !== shotId) return fail('NOT_FOUND', '留档不是该镜头。');
+      if (!markId && (!verified || command.purpose !== 'problem')) return fail('INVALID_REQUEST', '需要原批注。');
+      const next = editorProjectStore.editProject(project => !markId && verified ? recordRetainedOcclusionPicture(project, verified, 'problem') :
+        editReviewMarks(project, shotId, verified && command.purpose === 'problem'
+          ? { action: 'record-problem', id: markId!, retainedPicture: verified }
+          : verified && command.purpose === 'visible-hand' ? { action: 'record-visible-hand', id: markId!, retainedPicture: verified }
+          : { action: 'recognize-occlusion', id: markId!, ...(verified && { retainedPicture: verified }) }),
+        command.purpose === 'problem' ? '记录真实画格返修批注' : command.purpose === 'visible-hand' ? '记录可见手框与真实留档' : '记录有意遮挡');
       const shot = next.shots.find(row => row.id === shotId);
-      const mark = shot?.reviewMarks?.find(row => row.id === markId);
-      if (!shot || !mark || (command.purpose === 'visible-hand' ? !mark.visibleHand : !mark.intentionalOcclusion?.length)) return fail('NOT_FOUND', '找不到批注。');
-      return outcome(current.revision, { command: command.name, shotId, markId, mark, occlusionIntentStatus: intentionalOcclusionStatus(next, shot, mark) });
+      const mark = shot?.reviewMarks?.find(row => markId ? row.id === markId : row.retainedProblem?.retainedPicture.jobId === verified?.jobId &&
+        row.retainedProblem?.retainedPicture.frame === verified?.frame);
+      if (!shot || !mark || (command.purpose === 'problem' ? !mark.retainedProblem : command.purpose === 'visible-hand' ? !mark.visibleHand : !mark.intentionalOcclusion?.length))
+        return fail('NOT_FOUND', '找不到批注。');
+      return outcome(current.revision, { command: command.name, shotId, markId: mark.id, mark, occlusionIntentStatus: intentionalOcclusionStatus(next, shot, mark),
+        pictureLocation: locateReviewMarkPicture(next, shot, mark) });
     }
     if (command.name === 'review.rework.plan' || command.name === 'review.rework.apply') {
       const plan = planReviewDelayRework(current.project, {
@@ -2418,6 +2498,14 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: next, value: command.recipeId ?? next.actionRecipes?.at(-1)?.id };
       }, '保存多人表演配方');
       return outcome(current.revision, { command: command.name, recipeId: changed.value });
+    }
+    if (command.name === 'recipe.comic-instance.preview' || command.name === 'recipe.comic-instance.apply') {
+      const { project: next, ...report } = planComicInstanceEdit(current.project, command.edit);
+      if (command.name === 'recipe.comic-instance.preview')
+        return outcome(current.revision, { command: command.name, ...report,
+          previewed: report.changed && previewDraft(next, command.edit.shotId, 'shot') });
+      if (report.changed) editorProjectStore.editProject(() => next, '独立调整包袱拍');
+      return outcome(current.revision, { command: command.name, ...report });
     }
     if (command.name === 'recipe.ensemble.preview' || command.name === 'recipe.ensemble.apply') {
       const draft = applyEnsembleRecipe(current.project, command.run);

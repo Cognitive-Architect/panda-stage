@@ -1,10 +1,11 @@
+import { resolveEditorialStory, type StoryLocation } from '../../domain/selectors/editorialStoryLocator';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import { projectActorDelivery } from '../../shared/actor-delivery';
 import { resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
 import { matchesLiveEditorialPreview, type LiveEditorialPreviewSource } from '../../shared/rehearsal-editorial-observation';
 import { createPreviewSceneCutEditor } from './previewSceneCutEditor';
 import type { NativeCloseSyncRequest } from '../../shared/native-close-sync';
-import type { ImpactReworkEntry } from './ImpactReworkControls';
+import { selectDeliveryImpactOccurrence, type ImpactReworkEntry } from './ImpactReworkControls';
 import { PerformanceNotesDialog } from './PerformanceNotesDialog';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { RehearsalWorkbench, type ActorStanceDraft, type SequenceRun } from './RehearsalWorkbench';
@@ -45,6 +46,7 @@ import type {
   AutosaveUpdateResponse,
   RecoveryAcknowledgeResponse,
   RecoveryCandidate,
+  RecoveryEditingContext,
   RecoveryDetectResponse,
   RecoveryDiscardResponse,
   RecoveryError,
@@ -96,7 +98,7 @@ import { selectionStore } from '../stores/selectionStore';
 import { characterAssemblySessionStore } from '../stores/characterAssemblySessionStore';
 import { characterStore } from '../stores/characterStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
-import { AnimationCurveDraftDispatch, type AnimationCurveDraft } from '../features/timeline/AnimationCurveDraft';
+import { AnimationCurveDraftDispatch, AnimationCurveDraftOwnership, useExclusiveAnimationCurveDrafts } from '../features/timeline/AnimationCurveDraft';
 import { CharacterArmToolProvider } from '../features/canvas/CharacterArmTool';
 import { CharacterAssemblyWorkbench } from '../features/characters/CharacterAssemblyWorkbench';
 import {
@@ -165,6 +167,7 @@ import { ProductPreviewOverlay, type ProductPreviewMediaSource } from './Product
 import { createRetainedProductPreviewAudioSource } from './productPreviewAudio';
 import { ProjectCenterScreen } from './ProjectCenterScreen';
 import { RecoveryCandidateBanner } from './RecoveryCandidateBanner';
+import { bindBrowserWorkbenchReturnAddresses, captureRecoveryEditingContext, latestBrowserRecoveryReturnAddress, restoreRecoveryEditingContext } from './workbenchTaskContext';
 import { RightInspector, focusLayerParentBinding } from './RightInspector';
 import { RightWorkspace, type RightWorkspaceHandle } from './RightWorkspace';
 import type { WorkbenchPanel } from './editorWorkbenchLayout';
@@ -352,6 +355,9 @@ export interface EditorShellSessionDependencies {
   autosaveApi: AutosaveShellApi;
   recoveryApi: RecoveryShellApi;
   projectSaveApi: ProjectSaveApi;
+  captureEditingContext?: typeof captureRecoveryEditingContext;
+  restoreEditingContext?: typeof restoreRecoveryEditingContext;
+  resolveRecoveryContext?: (candidate: RecoveryCandidate) => RecoveryEditingContext | undefined;
   createController?: (
     api: ProjectSessionApi,
     store: EditorProjectStore,
@@ -364,6 +370,9 @@ export class EditorShellSession {
   private readonly autosaveApi: AutosaveShellApi;
   private readonly recoveryApi: RecoveryShellApi;
   private readonly projectSaveApi: ProjectSaveApi;
+  private readonly captureEditingContext?: EditorShellSessionDependencies['captureEditingContext'];
+  private readonly restoreEditingContext?: EditorShellSessionDependencies['restoreEditingContext'];
+  private readonly resolveRecoveryContext?: EditorShellSessionDependencies['resolveRecoveryContext'];
   private autosaveErrorUnsubscribe: (() => void) | null = null;
   private lastAutosaveSnapshot: EditorProjectSnapshot | null = null;
   private lastAutosaveBaseline: AutosaveAcknowledgedBaseline | null = null;
@@ -385,6 +394,7 @@ export class EditorShellSession {
     autosaveApi,
     recoveryApi,
     projectSaveApi,
+    captureEditingContext, restoreEditingContext, resolveRecoveryContext,
     createController = (api, projectStore) =>
       new ProjectSessionController(api, projectStore),
   }: EditorShellSessionDependencies) {
@@ -392,6 +402,9 @@ export class EditorShellSession {
     this.autosaveApi = autosaveApi;
     this.recoveryApi = recoveryApi;
     this.projectSaveApi = projectSaveApi;
+    this.captureEditingContext = captureEditingContext;
+    this.restoreEditingContext = restoreEditingContext;
+    this.resolveRecoveryContext = resolveRecoveryContext;
     this.controller = createController(sessionApi, store);
   }
 
@@ -452,8 +465,10 @@ export class EditorShellSession {
     if (snapshot === this.lastAutosaveSnapshot && adoptedRecovery === null) return null;
     this.lastQueuedAutosaveSnapshot = snapshot;
     const openInstanceId = this.store.getProjectInstanceId();
+    const editingContext: RecoveryEditingContext | undefined = this.captureEditingContext?.(snapshot.project);
     const request = {
       ...snapshot,
+      ...(editingContext ? { editingContext } : {}),
       ...(openInstanceId === null ? {} : { openInstanceId }),
       ...(adoptedRecovery
         ? {
@@ -472,7 +487,7 @@ export class EditorShellSession {
         const patch = buildAutosaveShotUpdate(this.lastAutosaveBaseline, snapshot, openInstanceId);
         if (patch) {
           try {
-            const response = await this.autosaveApi.updateShots(patch);
+            const response = await this.autosaveApi.updateShots({ ...patch, ...(editingContext ? { editingContext } : {}) });
             if (response.ok) return response;
           } catch {
             // An absent method or a lost acknowledgement is safe to
@@ -697,7 +712,9 @@ export class EditorShellSession {
       };
     }
 
+    const editingContext = this.resolveRecoveryContext?.(response.candidate) ?? response.candidate.editingContext;
     this.store.restore(response.candidate.project);
+    if (editingContext) this.restoreEditingContext?.(response.candidate.project, editingContext);
     const restoredSnapshot = this.store.getSnapshot();
     if (restoredSnapshot) {
       this.pendingAdoptedRecovery = {
@@ -892,6 +909,10 @@ function createBrowserSession(): EditorShellSession {
     autosaveApi: window.pandaStage.autosave,
     recoveryApi: window.pandaStage.recovery,
     projectSaveApi: window.pandaStage.project,
+    captureEditingContext: captureRecoveryEditingContext,
+    restoreEditingContext: restoreRecoveryEditingContext,
+    resolveRecoveryContext: candidate =>
+      latestBrowserRecoveryReturnAddress(candidate.projectRoot, candidate.project, candidate.savedAtMs),
   });
 }
 
@@ -991,6 +1012,7 @@ export function EditorShell(): React.JSX.Element {
     return () => { off(); window.clearTimeout(timer); };
   }, [currentShotId, openInstanceId]);
   const [session] = useState(createBrowserSession);
+  useEffect(() => bindBrowserWorkbenchReturnAddresses(), []);
   const [genesisCreate] = useState(() => new GenesisActorCreationController());
   const createGenesisActor = useCallback<CreateGenesisActor>(async (input, present) => {
     session.assertNoControllerTransition();
@@ -1127,6 +1149,7 @@ export function EditorShell(): React.JSX.Element {
   const [newProjectStatus, setNewProjectStatus] = useState('');
   const [productPreviewOpen, setProductPreviewOpen] = useState(false);
   const [rehearsalOpen, setRehearsalOpen] = useState(false);
+  const [storyHistory, setStoryHistory] = useState<{ target: StoryLocation; revision: number; instanceId: number }>();
   const [stanceDrafts, setStanceDrafts] = useState<ActorStanceDraft[]>([]);
   const [sequenceRun, setSequenceRun] = useState<SequenceRun>();
   useEffect(() => {
@@ -1179,8 +1202,8 @@ export function EditorShell(): React.JSX.Element {
   const [builtinActionDraft, setBuiltinActionDraft] = useState<BuiltinActionDraft | null>(null);
   const [curveMotionStageDraft, setCurveMotionStageDraft] = useState<CurveMotionStageDraft | null>(null);
   const [layerEffectPreview, setLayerEffectPreview] = useState<LayerEffectPreview | null>(null);
-  const [animationCurveDraft, setAnimationCurveDraft] = useState<AnimationCurveDraft | null>(null);
-  const [dockedCurveDraft, setDockedCurveDraft] = useState<AnimationCurveDraft | null>(null);
+  const { source: animationCurveDraft, docked: dockedCurveDraft, publishSource: setAnimationCurveDraft,
+    publishDocked: setDockedCurveDraft, clearIfCurrent: clearCurveDraftIfCurrent } = useExclusiveAnimationCurveDrafts();
   const productPreviewOpenRef = useRef(false);
   const productPreviewSessionRef = useRef(0);
   const productPreviewFocusRestoreFrameRef = useRef<number | null>(null);
@@ -2694,6 +2717,7 @@ export function EditorShell(): React.JSX.Element {
     projectSnapshot?.project.shots.find(shot => shot.id === currentShotId),
     openInstanceId, editorPlaybackAvailable, timelineAuditionStop);
   const editorPlaybackActive = editorPlayback.status !== 'idle';
+  const visibleAnimationCurveDraft = editorPlaybackActive ? null : animationCurveDraft ?? (panelVisibility.curve ? dockedCurveDraft : null);
   const openProductPreview = (): void => {
     if (productPreviewOpenRef.current) return;
     editorPlayback.stop();
@@ -2829,6 +2853,7 @@ export function EditorShell(): React.JSX.Element {
 
   const genesisScriptActions = useMemo<GenesisScriptActions | null>(() =>
     typeof window.pandaStage?.assets?.planGenesisScript === 'function' ? {
+      previewOpen: productPreviewOpen,
       async plan(request) {
         return window.pandaStage.assets.planGenesisScript(request);
       },
@@ -2904,7 +2929,7 @@ export function EditorShell(): React.JSX.Element {
       preview: (draft, shotId, range, geometry) => geometry?.takeAudition && geometry.readOnlySource
         ? openVerifiedLiveEditorialPreview(geometry.readOnlySource, shotId, geometry.startTimeMs ?? 0, draft, 'project', geometry.takeAudition)
         : openGenesisPreview.current(draft, shotId, range, geometry),
-    } : null, [genesisCreate, session]);
+    } : null, [genesisCreate, session, productPreviewOpen]);
   const closeCreativeDraft = () => {
     clearCreativeStagePick();
     setBuiltinActionDraft(null);
@@ -4034,7 +4059,7 @@ export function EditorShell(): React.JSX.Element {
         setRecoveryNotice(null);
         setPendingRestoreConflict(null);
         setConfirmingDiscardRecovery(null);
-        setStatus('已放弃该历史恢复快照，当前正式工程未受影响。');
+        setStatus('已放弃该历史恢复快照，当前正式工程未受影响。' + (response.removedArtifactBytes === undefined ? '' : `已清理快照文件共 ${response.removedArtifactBytes} 字节（非磁盘释放量）。`));
       } else {
         setConfirmingDiscardRecovery(null);
         const formatted = formatRecoveryError(
@@ -4420,7 +4445,7 @@ export function EditorShell(): React.JSX.Element {
                           autoCameraEnabled={autoCameraEnabled}
                           rigToolsSuspended={panelVisibility.stage === false || panelVisibility.props === false || productPreviewOpen || assemblyActive || Boolean(characterFloatMode)}
                           onCharacterPartSelected={() => workbench.current?.show('props')}
-                          curveDraft={editorPlaybackActive ? null : animationCurveDraft ?? (panelVisibility.curve ? dockedCurveDraft : null)}
+                          curveDraft={visibleAnimationCurveDraft}
                           curveMotionDraft={!creativeToolSuspended ? curveMotionStageDraft : null}
                           staticArrayDraft={!creativeToolSuspended ? staticArrayDraft : null}
                           dynamicToolGuide={!creativeToolSuspended && !creativeStagePick ? dynamicToolGuide : undefined} />
@@ -4488,7 +4513,21 @@ export function EditorShell(): React.JSX.Element {
               impactEntry={impactEntry?.instanceId === openInstanceId && impactEntry?.locator.shotId === currentShotId ? impactEntry : undefined}
               onImpactPreview={(draft, shotId) => openGenesisPreview.current(draft, shotId, 'project')}
               onEditorialPreview={openVerifiedLiveEditorialPreview}
-              onClose={() => { setRehearsalOpen(false); setDeliveryDraft(undefined); setImpactEntry(undefined); }} />
+              storyHistory={storyHistory?.instanceId === openInstanceId && storyHistory.revision === projectSnapshot.revision &&
+                storyHistory.target.shotId === currentShotId && resolveEditorialStory(projectSnapshot.project, storyHistory.target) ? storyHistory.target : undefined}
+              onStoryHistory={(target, observedRevision) => {
+                const current = editorProjectStore.getSnapshot(), instanceId = editorProjectStore.getProjectInstanceId();
+                if (!current || instanceId === null || current.revision !== observedRevision || !resolveEditorialStory(current.project, target)) return false;
+                setStoryHistory({ target, revision: observedRevision, instanceId });
+                shotStore.select(target.shotId);
+                return true;
+              }}
+              onClearStoryHistory={() => setStoryHistory(undefined)}
+              onOccurrenceReview={(picture, instanceId, revision) => {
+                workbench.current?.show('assets');
+                return resourceCommands.current?.openOccurrenceReview?.({ picture, instanceId, revision }) ?? false;
+              }}
+              onClose={() => { setRehearsalOpen(false); setStoryHistory(undefined); setDeliveryDraft(undefined); setImpactEntry(undefined); }} />
           )}
           {productPreviewOpen && !staleEditorialPreview ? (
             <ProductPreviewOverlay
@@ -4665,15 +4704,13 @@ export function EditorShell(): React.JSX.Element {
           if (editorProjectStore.getSnapshot() !== captured || editorProjectStore.getProjectInstanceId() !== instance) throw Error('PROJECT_SNAPSHOT_CHANGED');
           return { revision: captured.revision, openInstanceId: instance, dialogueSilence: silence };
         }} openImpact={entry => {
-          const current = editorProjectStore.getEditingSnapshot();
-          const instanceId = editorProjectStore.getProjectInstanceId();
-          if (!current || instanceId === null || instanceId !== openInstanceId || current.project.id !== entry.locator.projectId ||
-            !current.project.shots.some(shot => shot.id === entry.locator.shotId)) return;
-          shotStore.select(entry.locator.shotId);
+          const instanceId = selectDeliveryImpactOccurrence(entry.locator, openInstanceId);
+          if (instanceId === undefined) return false;
           setDeliveryDraft(undefined);
           setImpactEntry({ ...entry, instanceId });
           setExportQueueOpen(false);
           setRehearsalOpen(true);
+          return true;
         }} openDraft={locator => {
           const current = editorProjectStore.getEditingSnapshot();
           const instanceId = editorProjectStore.getProjectInstanceId();
@@ -4691,10 +4728,12 @@ export function EditorShell(): React.JSX.Element {
     <LayerEffectPreviewDispatch.Provider value={setLayerEffectPreview}>
       <LayerEffectPreviewContext.Provider value={layerEffectPreview}>
         <AnimationCurveDraftDispatch.Provider value={setAnimationCurveDraft}>
+          <AnimationCurveDraftOwnership.Provider value={{ current: visibleAnimationCurveDraft, clearIfCurrent: clearCurveDraftIfCurrent }}>
           <ExportForegroundPlaybackProvider projectRoot={projectSnapshot?.projectRoot} projectId={projectSnapshot?.project.id}
             openInstanceId={openInstanceId} editorPlaybackActive={editorPlaybackActive}>
             <CharacterArmToolProvider><GenesisScriptContext.Provider value={genesisScriptActions}>{surface}</GenesisScriptContext.Provider></CharacterArmToolProvider>
           </ExportForegroundPlaybackProvider>
+          </AnimationCurveDraftOwnership.Provider>
         </AnimationCurveDraftDispatch.Provider>
       </LayerEffectPreviewContext.Provider>
     </LayerEffectPreviewDispatch.Provider>

@@ -170,3 +170,49 @@ it('reports shared-scene restrictions by actor segment instead of asking for ano
     expect(JSON.stringify(project)).toBe(original);
   } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
+
+it('shows the exact proof preset before queueing separate editions, with no implicit change to the formal output', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = buildProject(), shot = project.shots[0]!, original = JSON.stringify(project);
+  const onExport = vi.fn(), host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(() => root.render(createElement(ExportOptionsDialog, { project, shot, selectedLayerId: IDS.layerChar,
+      initial: DEFAULT_EXPORT_PREFERENCES, playheadMs: 0, projectRoot: 'D:/scene', initialPreviewRange: 'shot', autoCameraEnabled: false,
+      onCancel: () => undefined, onExport })));
+    const purpose = [...host.querySelectorAll<HTMLLabelElement>('label')].find(row => row.textContent?.startsWith('输出用途'))!.querySelector('select')!;
+    await act(() => { purpose.value = 'delivery'; purpose.dispatchEvent(new Event('change', { bubbles: true })); });
+    const proof = [...host.querySelectorAll<HTMLLabelElement>('label')].find(row => row.textContent?.startsWith('另存审片版'))!;
+    expect(proof.textContent).toContain('960×540 · 24 fps · 较小体积');
+    await act(() => proof.querySelector('input')!.click());
+    await act(() => host.querySelector<HTMLButtonElement>('button[type=submit]')!.click());
+    expect(onExport.mock.calls[0]).toMatchObject([{ format: 'mp4' }, undefined, { kind: 'shot', shotId: IDS.shot },
+      { width: 1920, height: 1080, fps: 24, quality: 'standard' }, { purpose: 'delivery', copies: ['proof'] }]);
+    expect(JSON.stringify(project)).toBe(original);
+  } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('preserves ordinary direct export by default and queues explicitly chosen formal delivery with its purpose', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = buildProject(), shot = project.shots[0]!;
+  const onExport = vi.fn(), host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(() => root.render(createElement(ExportOptionsDialog, { project, shot, selectedLayerId: IDS.layerChar,
+      initial: DEFAULT_EXPORT_PREFERENCES, playheadMs: 0, projectRoot: 'D:/scene', initialPreviewRange: 'shot', autoCameraEnabled: false,
+      onCancel: () => undefined, onExport })));
+    const purpose = [...host.querySelectorAll<HTMLLabelElement>('label')].find(row => row.textContent?.startsWith('输出用途'))!.querySelector('select')!;
+    expect(purpose.value).toBe('unlabelled');
+    const submit = host.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    expect(submit.textContent).toBe('选择输出位置');
+    await act(() => { purpose.value = 'delivery'; purpose.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(submit.textContent).toContain('并排队');
+    await act(() => submit.click());
+    expect(onExport.mock.calls[0]).toMatchObject([{ format: 'mp4' }, undefined, { kind: 'shot', shotId: IDS.shot },
+      { width: 1920, height: 1080, fps: 24, quality: 'standard' }, { purpose: 'delivery', copies: [] }]);
+    await act(() => { purpose.value = 'unlabelled'; purpose.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(submit.textContent).toBe('选择输出位置');
+    await act(() => submit.click());
+    expect(onExport.mock.calls[1]).toHaveLength(4);
+  } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});

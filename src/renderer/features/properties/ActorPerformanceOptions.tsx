@@ -19,7 +19,7 @@ export function ActorPerformanceOptions({ snapshot, shot, layer, suspended }: {
   const { currentTimeMs } = useTimelineUi();
   const workbench = useActionWorkbench();
   const instance = editorProjectStore.getProjectInstanceId();
-  const fit = open ? inspectActorPerformance(snapshot.project, shot, layer, { timeMs: currentTimeMs }) : undefined;
+  const fit = open ? inspectActorPerformance(snapshot.project, shot, layer, { timeMs: currentTimeMs, includeRehearsalPlan: true }) : undefined;
   const live = () => !suspended && editorProjectStore.getProjectInstanceId() === instance &&
     editorProjectStore.getEditingSnapshot() === snapshot && shotStore.getCurrentShotId() === shot.id &&
     selectionStore.getSelectedLayerId() === layer.id && timelineUiStore.getSnapshot().currentTimeMs === currentTimeMs;
@@ -31,6 +31,8 @@ export function ActorPerformanceOptions({ snapshot, shot, layer, suspended }: {
         : `有效部件 ${fit.structure.partCount} · 骨骼 ${fit.structure.boneCount}`}</p>
       <p>{!fit.structure.hands.length ? '缺明确手部握点，相关持握演法待补。' : fit.structure.hands.some(hand => hand.chain === 'incomplete')
         ? '手部骨链不完整，只暂停需要这条骨链的动作。' : '有可试演的手部骨链；仍需核对接触点和实际画面。'}</p>
+      {fit.rehearsalPlan.status === 'blocked' &&
+        <p>自动两版试演未就绪：请核对现有动作、关联对象与可用时段；原表演保留。</p>}
       {workbench && <div className="fla-subtree-action-row">
         <Button variant="secondary" disabled={blocked} onClick={() => { if (live()) workbench.openPreset('enter-left', layer.id, currentTimeMs); }}>左侧入场试演</Button>
         <Button variant="secondary" disabled={blocked} onClick={() => { if (live()) workbench.openPreset('enter-right', layer.id, currentTimeMs); }}>右侧入场试演</Button>

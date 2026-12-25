@@ -1,3 +1,8 @@
+import type { StoryLocation } from '../../domain/models/editorialStoryLocation';
+import { EditorialStorySearch } from './EditorialStorySearch';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
+import { isReviewMarkOnlyChange, locateRetainedReviewPicture } from '../../domain/services/ReviewMarkService';
+import type { OcclusionPictureReference } from '../../domain/models/reviewMark';
 import { locateComicChoiceHistory } from '../../shared/rehearsal-comic-history';
 import { EnsembleRhythmRehearsalControls } from './EnsembleRhythmRehearsalControls';
 import { ComicArtworkChoiceControls } from './ComicArtworkChoiceControls';
@@ -5,7 +10,7 @@ import { ANY_EVENT_TYPE_LABEL } from '../../domain/services/TimelineEventBatchSe
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
 import { RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
-import { editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, saveIntentionalAirborne, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
+import { editorialContinuityChoices, editorialContinuityDetailChoices, editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, saveIntentionalAirborne, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
 import { directorMotionKeyLocator, type DirectorReviewLocation } from '../../shared/desktop-automation-director-api';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
@@ -49,6 +54,20 @@ type Command = z.infer<typeof DesktopRehearsalSchema>;
 type Action = Command['action'];
 type ImpactItem = { label: string; beforeMs?: number; afterMs?: number };
 type Candidate = { id: string; label: string; version: number; changed: number; paths?: RehearsalSelector[][]; directEdits?: ImpactItem[]; followingEffects?: ImpactItem[]; fixedSoundTimings?: { label: string; atMs: number }[]; historicalOnly?: true; alreadyPresent?: true; castingOnly?: true; sharedImpact?: { affectedShotIds: string[] } };
+type RepairCause = RepairAttempt['cause'];
+type RepairOutcome = { cause: RepairCause; attempt: RepairAttempt; status: 'candidate' | 'failed' | 'stopped' | 'unknown'; message: string };
+const repairCauseLabels: Record<RepairCause, string> = { ground: '试校地面', 'alternate-support': '试换支点' };
+function makeRepairAttempt(motion: Pick<RepairAttempt, 'heelLiftDeg' | 'delayFrames'>, cause: RepairCause, groundLocalYOffset: number): RepairAttempt {
+  return { ...motion, cause, ...(cause === 'ground' && groundLocalYOffset && { groundLocalYOffset }) };
+}
+function sameRepairAttempt(a: RepairAttempt, b: RepairAttempt) {
+  return a.cause === b.cause && a.heelLiftDeg === b.heelLiftDeg && a.delayFrames === b.delayFrames &&
+    (a.groundLocalYOffset ?? 0) === (b.groundLocalYOffset ?? 0);
+}
+function trustedAttemptCount(value: unknown, minimum: number, maximum: number): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum && value <= maximum;
+}
+
 export type ActorStanceDraft = {
   shotId: string; setId: string; candidate: Candidate;
   basis: EditorProjectSnapshot; instanceId: number; previewed: boolean;
@@ -103,10 +122,12 @@ export type SequenceRun = { planId: string; revision: number; session: Command['
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
-export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview, onEditorialPreview, stanceDrafts = [], setStanceDrafts, sequenceRun, setSequenceRun }: {
+export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview, onEditorialPreview, onOccurrenceReview, storyHistory, onStoryHistory, onClearStoryHistory, stanceDrafts = [], setStanceDrafts, sequenceRun, setSequenceRun }: {
   projectId: string; shot: Shot; characters: Project["characters"]; assets: Project["assets"]; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks; deliveryDraftId?: string;
   impactEntry?: ImpactReworkEntry; onImpactPreview?: (project: Project, shotId: string) => boolean;
+  storyHistory?: StoryLocation; onStoryHistory?: (target: StoryLocation, revision: number) => boolean; onClearStoryHistory?: () => void;
   onEditorialPreview?: (project: Project, shotId: string, timeMs: number) => boolean;
+  onOccurrenceReview?: (picture: OcclusionPictureReference, instanceId: number, currentRevision: number) => boolean;
   stanceDrafts?: ActorStanceDraft[]; setStanceDrafts?: Dispatch<SetStateAction<ActorStanceDraft[]>>;
   sequenceRun?: SequenceRun; setSequenceRun?: Dispatch<SetStateAction<SequenceRun | undefined>>;
 }) {
@@ -124,7 +145,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [observedStanceId, setObservedStanceId] = useState<string>();
   const [repair, setRepair] = useState<{ scope: RepairScope; motion: Pick<RepairAttempt, 'heelLiftDeg' | 'delayFrames'>;
-    attempts: number; stopped?: boolean; reviewed?: string; previewed?: ReadonlyMap<string, { version: number; revision: number }> }>();
+    attempts: number; attemptsUnconfirmed?: boolean; outcomes?: RepairOutcome[]; successfulAttempts?: RepairAttempt[]; stopped?: boolean; reviewed?: string; previewed?: ReadonlyMap<string, { version: number; revision: number }> }>();
   const [repairReadOnly, setRepairReadOnly] = useState(false);
   const [groundLocalYOffset, setGroundLocalYOffset] = useState(0);
   const [audition, setAudition] = useState<CastingAuditionReceipt>();
@@ -212,6 +233,17 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     ? { id: workingSequence.id, label: workingSequence.name, frameCount: exportFrameIndexAtOrAfter(workingClock.durationMs, currentProject.fps),
       fps: currentProject.fps,
       reviewOccurrences: editorialReviewOccurrences(currentProject, shot.id),
+      beatAnchors: (occurrenceId: string) => {
+        const span = workingClock.spans.find(row => row.occurrence?.id === occurrenceId && row.shot.id === shot.id);
+        if (!span || span.occurrence?.takeId && !currentProject.shotTakes?.some(set => set.shotId === shot.id &&
+            set.takes.some(take => take.id === span.occurrence!.takeId))) return [];
+        return (span.shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(clipId => {
+          const clip = span.shot.audioClips.find(row => row.id === clipId && row.role === 'sfx');
+          return clip ? [{ cueId: cue.id, clipId, label: cue.name + ' · ' + clip.name }] : [];
+        })).slice(0, 128);
+      },
+      continuityChoices: (occurrenceId:string, frame:number, actorLayerId:string) => editorialContinuityChoices(currentProject,occurrenceId,frame,actorLayerId),
+      continuityDetails: (rule:NonNullable<EditorialReviewClue['continuity']>,frame:number) => editorialContinuityDetailChoices(currentProject,rule,frame),
       reviewTargets: (occurrenceId: string, frame: number, takeId: string | null, layerId?: string) =>
         editorialReviewTargets(currentProject, shot.id, occurrenceId, frame, takeId, layerId) }
     : undefined;
@@ -318,18 +350,18 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     } catch (error) { setError(error instanceof Error ? error.message : '未保存声明。'); }
   }
 
-  function jumpToEditorialClue(sequenceId: string, clue: EditorialReviewClue, observedRevision: number, expectedTakeId?: string | null) {
+  function jumpToEditorialClue(sequenceId: string, clue: EditorialReviewClue, observedRevision: number, expectedTakeId?: string | null, endpointShotId?: string) {
     const current = editorProjectStore.getSnapshot();
     if (!session || !visible || !current || current.project.id !== session.projectId ||
         current.revision !== observedRevision || current.revision !== revision ||
         editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shot.id) {
       setError('工程或镜头已变更，请重新定位。'); return;
     }
-    const position = locateLiveEditorialReview(current.project, sequenceId, shot.id, clue, expectedTakeId);
+    const position = locateLiveEditorialReview(current.project, sequenceId, endpointShotId ?? shot.id, clue, expectedTakeId, endpointShotId ? 'effective' : 'occurrence');
     if (!position) {
       setError('当前序列未找到该次出镜、指定版本或同一对象／事件；未跳到同源镜。'); return;
     }
-    if (!onEditorialPreview?.(current.project, shot.id, position.timeMs)) {
+    if (!onEditorialPreview?.(current.project, endpointShotId ?? shot.id, position.timeMs)) {
       setError('暂时不能打开当前序列播放器。'); return;
     }
     setError('');
@@ -346,6 +378,25 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       setError('当前出镜已改动或不再包含该关键帧，未跳到其他出镜。'); return;
     }
     jumpToEditorialClue(exact.sequenceId, { ...exact.clue, ...(appearance.clue.source && { source: appearance.clue.source }) }, observedRevision, exact.takeId);
+  }
+
+  function jumpToEyeLocation(picture: OcclusionPictureReference, saved?: { before: EditorProjectSnapshot; after: EditorProjectSnapshot; markId: string }) {
+    const current = editorProjectStore.getEditingSnapshot();
+    const retained = current?.project.shots.find(row => row.id === picture.shotId)?.reviewMarks?.find(mark => mark.id === saved?.markId)?.retainedProblem?.retainedPicture;
+    const liveBasis = saved ? saved.before.revision === revision && saved.after === current &&
+      saved.after.revision === saved.before.revision + (saved.after.project === saved.before.project ? 0 : 1) &&
+      stableReceiptJson(retained) === stableReceiptJson(picture) && isReviewMarkOnlyChange(saved.before.project, saved.after.project, picture.shotId)
+      : current?.revision === revision;
+    if (!session || !visible || !current || !liveBasis || picture.revision !== revision ||
+        current.project.id !== session.projectId || picture.projectId !== session.projectId || picture.shotId !== shot.id ||
+        editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shot.id ||
+        picture.candidateId !== observationSetId || !locateRetainedReviewPicture(current.project, picture)) {
+      setError('画格或原出场已变化，请重新观察。'); return;
+    }
+    if (!onOccurrenceReview?.(picture, session.instanceId, current.revision)) {
+      setError('暂不能打开该次出场的局部返工；未跳到共享源镜。'); return;
+    }
+    onClose();
   }
 
   function jumpToAudit(shotId: string, finding: RehearsalAuditLocator, observedRevision: number, candidateId: string, observedCandidateVersion?: number) {
@@ -646,24 +697,88 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     setCandidates(nextCandidates);
   }
 
-  function deriveRepairs(run: Run, reasons: RepairAttempt['cause'][]) {
-    return (async () => {
-      if (!repair || !setId) return;
-      const forCause = (cause: RepairAttempt['cause']): RepairAttempt => ({ ...repair.motion, cause,
-        ...(cause === 'ground' && groundLocalYOffset && { groundLocalYOffset }) });
-      const data: Record<string, unknown>[] = reasons.length === 1
-        ? [await run({ kind: 'repair-derive', setId, expectedRevision: revision, attempt: forCause(reasons[0]!) })]
-        : ((await run({ kind: 'repair-batch', expectedRevision: revision,
-          items: reasons.map(cause => ({ setId, attempt: forCause(cause) })) })).items as {
-            result: { ok: true; data: Record<string, unknown> } | { ok: false; message: string };
-          }[]).map(row => row.result.ok ? row.result.data : { message: row.result.message });
-      const additions = data.flatMap(row => row.status === 'repair-candidate' ? [row.candidate as Candidate] : []);
-      showCandidates(setId, previous => [...previous, ...additions]);
-      const status = data.at(-1);
-      setRepair({ ...repair, attempts: Number(status?.attempts ?? repair.attempts), stopped: status?.status === 'repair-stopped' && status.reason !== 'attempt-cap' });
-      if (status?.status === 'repair-stopped') setNotice('本处停止：' + String(status.reason) + '。已有候选与未查范围保留。');
-      else if (typeof status?.message === 'string') setNotice(status.message);
-    })();
+  async function deriveRepairs(run: Run, reasons: RepairCause[]) {
+    if (!repair || !setId || !reasons.length) return;
+    const forCause = (cause: RepairCause) => makeRepairAttempt(repair.motion, cause, groundLocalYOffset);
+    // Repeating the exact known-successful candidate isn't a continuation.
+    // A creator may explicitly choose different native parameters instead.
+    reasons = reasons.filter(cause => {
+      const prior = repair.outcomes?.find(row => row.cause === cause);
+      return prior?.status !== 'unknown' && !repair.successfulAttempts?.some(attempt => sameRepairAttempt(attempt, forCause(cause)));
+    });
+    if (!reasons.length) return;
+    // Keep the existing single-attempt/durable-budget workflow intact. The
+    // grouped receipt state is only needed for the non-durable batch and its
+    // explicitly selected incomplete causes.
+    if (reasons.length === 1 && !repair.outcomes) {
+      const data = await run({ kind: 'repair-derive', setId, expectedRevision: revision, attempt: forCause(reasons[0]!) });
+      if (data.status === 'repair-candidate') showCandidates(setId, previous => [...previous, data.candidate as Candidate]);
+      setRepair({ ...repair, attempts: trustedAttemptCount(data.attempts, repair.attempts, repair.scope.maxAttempts) ? data.attempts : repair.attempts,
+        stopped: data.status === 'repair-stopped' && data.reason !== 'attempt-cap' });
+      if (data.status === 'repair-stopped') setNotice('本处停止：' + String(data.reason) + '。已有候选与未查范围保留。');
+      else if (typeof data.message === 'string') setNotice(data.message);
+      return;
+    }
+    type Item = { setId: string; cause: RepairCause; attempts?: number;
+      result: { ok: true; data: Record<string, unknown> } | { ok: false; message: string } };
+    let items: Item[] = [];
+    let missingMessage = '结果未知，请先核对原候选，不要重复试修。';
+    try {
+      // A continuation of a batch remains a batch even with only one item.
+      // The outer call settles, while each nested rejection keeps its exact
+      // status and authoritative cumulative count.
+      const reply = await run({ kind: 'repair-batch', expectedRevision: revision,
+        items: reasons.map(cause => ({ setId, attempt: forCause(cause) })) });
+      if (reply.status === 'repair-batch' && Array.isArray(reply.items)) items = reply.items as Item[];
+    } catch (cause) {
+      missingMessage = '结果未知：' + (cause instanceof Error ? cause.message : String(cause)) + '。请先核对原候选，不要重复试修。';
+    }
+    const additions: Candidate[] = [];
+    const successfulAttempts = [...(repair.successfulAttempts ?? [])];
+    const outcomes = new Map((repair.outcomes ?? []).map(row => [row.cause, row]));
+    let attempts = repair.attempts, attemptsUnconfirmed = true, stopped = repair.stopped;
+    for (const reason of reasons) {
+      const matches = items.filter(row => row?.setId === setId && row.cause === reason);
+      const row = matches.length === 1 ? matches[0] : undefined;
+      const data = row?.result?.ok === true ? row.result.data : undefined;
+      const count = row?.attempts ?? data?.attempts;
+      attemptsUnconfirmed = !trustedAttemptCount(count, attempts, repair.scope.maxAttempts);
+      if (!attemptsUnconfirmed) attempts = count as number;
+      let outcome: RepairOutcome;
+      if (row?.result?.ok === false && typeof row.result.message === 'string') {
+        outcome = { cause: reason, attempt: forCause(reason), status: 'failed', message: row.result.message };
+      } else if (data?.status === 'repair-candidate' && data.candidate && typeof data.candidate === 'object' &&
+          typeof (data.candidate as Candidate).id === 'string') {
+        additions.push(data.candidate as Candidate);
+        if (!successfulAttempts.some(attempt => sameRepairAttempt(attempt, forCause(reason)))) successfulAttempts.push(forCause(reason));
+        outcome = { cause: reason, attempt: forCause(reason), status: 'candidate', message: '已有候选，待看片。' };
+      } else if (data?.status === 'repair-no-candidate') {
+        outcome = { cause: reason, attempt: forCause(reason), status: 'failed', message: typeof data.message === 'string' ? data.message : '未生成候选。' };
+      } else if (data?.status === 'repair-stopped') {
+        stopped ||= data.reason !== 'attempt-cap';
+        outcome = { cause: reason, attempt: forCause(reason), status: 'stopped', message: '本处停止：' + String(data.reason) + '。已有候选与未查范围保留。' };
+      } else {
+        outcome = { cause: reason, attempt: forCause(reason), status: 'unknown', message: missingMessage };
+      }
+      outcomes.set(reason, outcome);
+    }
+    if (additions.length) showCandidates(setId, previous =>
+      [...new Map([...previous, ...additions].map(candidate => [candidate.id, candidate])).values()]);
+    setRepair({ ...repair, attempts, attemptsUnconfirmed, stopped, outcomes: [...outcomes.values()], successfulAttempts });
+  }
+
+  async function recheckRepair(run: Run) {
+    if (!repair || !setId || !candidates.length || repair.scope.durableLocalBudget) return;
+    const reply = await run({ kind: 'compare', setId, candidateIds: candidates.map(candidate => candidate.id) });
+    const status = reply.repairStatus as { attempts?: unknown; stopped?: unknown; candidates?: Candidate[] } | undefined;
+    if (reply.baseRevision !== revision || reply.currentRevision !== revision ||
+        !status || !trustedAttemptCount(status.attempts, repair.attempts, repair.scope.maxAttempts) || !Array.isArray(status.candidates)) {
+      setNotice('无法核对这次试修，请保留已有候选，不要重复提交未知项。');
+      return;
+    }
+    showCandidates(setId, status.candidates);
+    setRepair({ ...repair, attempts: status.attempts, attemptsUnconfirmed: false, stopped: repair.stopped || Boolean(status.stopped) });
+    setNotice('已核对当前计次与候选；未收到的逐项结果仍未知，不会自动重试。');
   }
 
   function derive(run: Run, parent?: Candidate, sameBase = false) {
@@ -882,16 +997,30 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       })} />
     {repair && <section aria-label="单次脚部复查">
       <h3>限定范围 · F{repair.scope.range.startFrame}–F{repair.scope.range.endFrame}</h3>
-      <p>{repair.attempts}/{repair.scope.maxAttempts} 次本地试修{repair.scope.durableLocalBudget ? '已占用（结果未知仍计次）' : ''}。未自动判断听感或观感，未查范围不计为通过。</p>
-      {!repair.stopped && repair.attempts < repair.scope.maxAttempts && ['trial', 'local', 'continuous'].includes(repair.scope.tier) && <div className="rehearsal-workbench-row">
+      <p>{repair.attemptsUnconfirmed ? '至少 ' : ''}{repair.attempts}/{repair.scope.maxAttempts} 次本地试修{repair.attemptsUnconfirmed ? '（最新计次待核对）' : ''}{repair.scope.durableLocalBudget ? '已占用（结果未知仍计次）' : ''}。未自动判断听感或观感，未查范围不计为通过。</p>
+      {repair.outcomes?.map(row => <p key={row.cause} role={row.status === 'candidate' ? undefined : 'status'}>
+        {repairCauseLabels[row.cause]}：{row.message}</p>)}
+      {(repair.attemptsUnconfirmed || repair.outcomes?.some(row => row.status === 'unknown')) && !repair.scope.durableLocalBudget &&
+        <Button variant="secondary" disabled={pending} onClick={() => handle(recheckRepair)}>核对当前计次与候选</Button>}
+      {!repair.stopped && !repair.attemptsUnconfirmed && repair.attempts < repair.scope.maxAttempts && ['trial', 'local', 'continuous'].includes(repair.scope.tier) && <div className="rehearsal-workbench-row">
         <label>{repair.scope.ground ? '地面局部 Y 偏移' : '舞台 Y 偏移'} <input type="number" min={-32} max={32} value={groundLocalYOffset}
           onChange={event => setGroundLocalYOffset(Number(event.target.value))} /></label>
-        <Button variant="secondary" disabled={pending || Math.abs(groundLocalYOffset) > 32}
+        <Button variant="secondary" disabled={pending || Math.abs(groundLocalYOffset) > 32 ||
+          repair.outcomes?.some(row => row.cause === 'ground' && row.status === 'unknown') ||
+          repair.successfulAttempts?.some(attempt => sameRepairAttempt(attempt, makeRepairAttempt(repair.motion, 'ground', groundLocalYOffset)))}
           onClick={() => handle(run => deriveRepairs(run, ['ground']))}>试校地面</Button>
-        {repair.scope.alternate && <Button variant="secondary" disabled={pending}
+        {repair.scope.alternate && <Button variant="secondary" disabled={pending ||
+          repair.outcomes?.some(row => row.cause === 'alternate-support' && row.status === 'unknown') ||
+          repair.successfulAttempts?.some(attempt => sameRepairAttempt(attempt, makeRepairAttempt(repair.motion, 'alternate-support', groundLocalYOffset)))}
           onClick={() => handle(run => deriveRepairs(run, ['alternate-support']))}>试换支点</Button>}
-        {repair.scope.alternate && repair.scope.tier === 'continuous' && !repair.scope.durableLocalBudget && <Button variant="secondary" disabled={pending || Math.abs(groundLocalYOffset) > 32}
-          onClick={() => handle(run => deriveRepairs(run, ['ground', 'alternate-support']))}>同时试修两种原因</Button>}
+        {repair.scope.alternate && repair.scope.tier === 'continuous' && !repair.scope.durableLocalBudget && (() => {
+          const remaining = (['ground', 'alternate-support'] as const).filter(cause =>
+            !repair.outcomes?.some(row => row.cause === cause && row.status !== 'failed') &&
+            !repair.successfulAttempts?.some(attempt => sameRepairAttempt(attempt, makeRepairAttempt(repair.motion, cause, groundLocalYOffset))));
+          return remaining.length > 0 && <Button variant="secondary" disabled={pending || remaining.includes('ground') && Math.abs(groundLocalYOffset) > 32}
+            onClick={() => handle(run => deriveRepairs(run, remaining))}>
+            {remaining.length === 2 ? '同时试修两种原因' : '仅重试未完成原因'}</Button>;
+        })()}
       </div>}
     </section>}
     <ReferencePhaseControls shot={shot} shots={shots} characters={characters} disabled={!session || pending || !visible}
@@ -1054,6 +1183,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           ...(shot.timelineMarkers ?? []).slice(0, 50).map(row => ({ kind: 'marker' as const, id: row.id, label: '标记 · ' + row.name })),
         ]}
         jumpToAudit={jumpToAudit}
+        jumpToEyeLocation={onOccurrenceReview ? jumpToEyeLocation : undefined}
         jumpToEditorialClue={onEditorialPreview ? jumpToEditorialClue : undefined}
         declareAirborne={declareAirborne}
         jumpToContact={jumpToContact}
@@ -1135,7 +1265,15 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       }} />}
     {session && <ShotArtworkReturnControls key={session.projectId + ':' + session.instanceId}
       assets={editorProjectStore.getSnapshot()?.project.assets ?? []} revision={revision} pending={pending || !visible} handle={handle} />}
-    {session && <DirectorSelectionHistory session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} receiptChecks={receiptChecks} locateDeferredBeat={jumpToDeferredBeat}
+    {session && currentProject?.id === projectId && onEditorialPreview && <EditorialStorySearch
+      project={currentProject} revision={revision} blocked={pending || !visible} openHistory={onStoryHistory}
+      preview={(target, observedRevision) => {
+        const now = editorProjectStore.getSnapshot();
+        return !!now && now.project === currentProject && now.revision === observedRevision &&
+          editorProjectStore.getProjectInstanceId() === session.instanceId &&
+          onEditorialPreview(now.project, target.shotId, target.outputTimeMs);
+      }} />}
+    {session && <DirectorSelectionHistory storyTarget={storyHistory} onClearStoryTarget={onClearStoryHistory} onResumeStoryDraft={resumeDraft} session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} receiptChecks={receiptChecks} locateDeferredBeat={jumpToDeferredBeat}
       rootNavigation={onEditorialPreview && currentProject?.id === projectId ? { options: (key, recorded) => directorReviewOccurrences(currentProject, key, recorded), jump: jumpToDirectorKey } : undefined} />}
     {error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null}
   </dialog>{confirmDialog}</>;

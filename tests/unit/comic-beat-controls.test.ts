@@ -293,6 +293,13 @@ it('delays or omits an explicit independent listener reaction on the same record
   const plan = (mode: 'delay-two' | 'omit') => rehearseComicPerfCue(base, IDS.shot, ComicPerfCueSchema.parse({ listenerReaction: { ...reaction, mode } }));
   expect(plan('delay-two').shots[0]).toEqual({ ...shot, timelineEvents: shot.timelineEvents.map(row => row.id === event.id ? { ...row, startMs: 583, endMs: 833 } : row) });
   expect(plan('omit').shots[0]).toEqual({ ...shot, timelineEvents: shot.timelineEvents.filter(row => row.id !== event.id) });
+  const triggerId = randomUUID();
+  const actionTrigger = ProjectSchema.parse({ ...base, shots: [{ ...shot, timelineEvents: [...shot.timelineEvents,
+    { id: triggerId, type: 'move', layerId: IDS.layerAsset, startMs: 500, endMs: 625, from: { x: 0, y: 0 }, to: { x: 20, y: 0 } }] }, ...base.shots.slice(1)] });
+  const actionTrial = rehearseComicPerfCue(actionTrigger, IDS.shot, { listenerReaction: { listenerLayerId: listener, eventId: event.id,
+    eventTrigger: { kind: 'action', eventId: triggerId }, knowledge: 'saw', mode: 'delay-two' } });
+  expect(actionTrial.shots[0]).toEqual({ ...actionTrigger.shots[0], timelineEvents: actionTrigger.shots[0]!.timelineEvents.map(row =>
+    row.id === event.id ? { ...row, startMs: 583, endMs: 833 } : row) });
   const apply = (candidate: Project) => rehearseComicPerfCue(candidate, IDS.shot, ComicPerfCueSchema.parse({ listenerReaction: { ...reaction, mode: 'omit' } }));
   const fullBody = ProjectSchema.parse({ ...base, characters: base.characters.map(character => character.id !== fixture.characterId ? character : {
     ...character, actions: [{ id: actionId, name: '仍叫偏头', kind: 'layered', headAnchorPartId: head, tracks: [track, { ...track, partId: body }] }],
@@ -639,4 +646,194 @@ it('compares author-marked independent pupil gaze and neutral two-frame pause on
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);
     expect(ProjectSchema.parse(JSON.parse(JSON.stringify(adopted))).shots[0]).toEqual(adopted.shots[0]);
   } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
+});
+
+it('uses explicitly authored action and SFX anchors for independent listener channels without changing speech, camera or sound', async () => {
+  const { buildBoneFixture } = await import('../helpers/boneTreeFixtures');
+  const fixture = buildBoneFixture(), [eye, head] = fixture.partIds;
+  const triggerId = randomUUID(), dialogueId = randomUUID(), assetId = randomUUID(), clipId = randomUUID(), sfxId = randomUUID();
+  const occurrenceId = randomUUID(), sequenceId = randomUUID();
+  const project = ProjectSchema.parse({ ...fixture.project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '实际完整出场', occurrences: [{
+      id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: fixture.project.shots[0]!.durationMs,
+    }] }],
+    characters: fixture.project.characters.map(row => row.id === fixture.characterId ? { ...row, headMotionBinding: { partIds: [head] } } : row),
+    assets: [...fixture.project.assets, { id: assetId, kind: 'audio', name: '原声', relativePath: 'assets/voice.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+    shots: fixture.project.shots.map(shot => ({ ...shot, camera: { mode: 'static', keys: [] },
+      layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: 1300, y: 450, source: { kind: 'asset', assetId: IDS.assetChar } } : layer),
+      timelineEvents: [{ id: triggerId, layerId: IDS.layerAsset, type: 'move', startMs: 500, endMs: 625, from: { x: 1300, y: 450 }, to: { x: 1250, y: 450 } }],
+      dialogues: [{ id: dialogueId, text: '原对白', startMs: 400, endMs: 1000, speakerLayerId: IDS.layerChar, characterId: IDS.character,
+        voiceProfileId: IDS.voiceProfile, subtitleStyleId: IDS.subtitle, audioClipId: clipId }],
+      audioClips: [{ id: clipId, role: 'dialogue', assetId, startMs: 400, endMs: 1000, name: '原声', offsetMs: 0, volume: 1 },
+        { id: sfxId, role: 'sfx', assetId, startMs: 450, endMs: 700, name: '拟音', offsetMs: 0, volume: 1, syncPointSourceMs: 100 }],
+    })),
+  });
+  const shot = project.shots[0]!;
+  const selection = { listenerLayerId: fixture.layerId, targetLayerId: IDS.layerAsset,
+    originPartId: head!, eyePartId: eye!, knowledge: 'heard', holdFrames: 4, travel: 6 };
+  const trial = (trigger: Record<string, unknown>, mode: string, model = project) => rehearseComicPerfCue(model, shot.id,
+    ComicPerfCueSchema.parse({ listenerGaze: { ...selection, eventTrigger: trigger, mode } }));
+  const immediate = trial({ kind: 'action', eventId: triggerId }, 'immediate');
+  const delayed = trial({ kind: 'sfx', clipId: sfxId, anchor: 'sync-point' }, 'pause-two');
+  const x = (value: Project) => value.shots[0]!.layers.find(row => row.id === fixture.layerId)?.shotMotion?.tracks.find(row =>
+    row.target.kind === 'character-part' && row.target.partId === eye && row.property === 'transform.offsetX')!.keys;
+  expect(x(immediate)?.find(row => row.timeMs === 500)?.value).toBeGreaterThan(0);
+  expect(x(delayed)?.find(row => row.timeMs === 625)?.value).toBe(0); // 550 ms snaps to F14 (583 ms), two-frame delay begins F16 (667 ms)
+  expect(x(delayed)?.find(row => row.timeMs === 667)?.value).toBeGreaterThan(0);
+  const withRate = (patch: Partial<NonNullable<Project['editorialSequences']>[number]['occurrences'][number]>) =>
+    ProjectSchema.parse({ ...project, editorialSequences: project.editorialSequences!.map(sequence => ({
+      ...sequence, occurrences: sequence.occurrences.map(row => ({ ...row, ...patch })),
+    })) });
+  const explicit = withRate({ rate: 1 });
+  expect(project.editorialSequences![0]!.occurrences[0]!.rate).toBeUndefined();
+  expect(x(trial({ kind: 'action', eventId: triggerId }, 'immediate', explicit))).toEqual(x(immediate));
+  expect(x(trial({ kind: 'sfx', clipId: sfxId, anchor: 'sync-point' }, 'pause-two', explicit))).toEqual(x(delayed));
+  const sequence = project.editorialSequences![0]!, occurrence = sequence.occurrences[0]!;
+  const anotherTake = randomUUID(), activeTake = randomUUID();
+  const blocked = [
+    withRate({ rate: 2 }), withRate({ reverse: true }), withRate({ sourceInMs: 42 }),
+    withRate({ sourceOutMs: shot.durationMs - 42 }),
+    ProjectSchema.parse({ ...project, editorialSequences: [{ ...sequence, occurrences: [occurrence, { ...occurrence, id: randomUUID() }] }] }),
+    ProjectSchema.parse({ ...project, editorialSequences: [sequence, { ...sequence, id: randomUUID(), name: '另一部成片', occurrences: [{ ...occurrence, id: randomUUID() }] }] }),
+    ProjectSchema.parse({ ...project, shotTakes: [{ shotId: shot.id, activeId: activeTake, takes: [
+      { id: activeTake, name: '当前', overrides: [] }, { id: anotherTake, name: '另版', overrides: [] },
+    ] }] }),
+  ];
+  for (const unsafe of blocked) {
+    const before = JSON.stringify(unsafe);
+    expect(() => trial({ kind: 'action', eventId: triggerId }, 'immediate', unsafe)).toThrow(/共用或变速裁切/u);
+    expect(() => trial({ kind: 'sfx', clipId: sfxId, anchor: 'sync-point' }, 'pause-two', unsafe)).toThrow(/共用或变速裁切/u);
+    expect(JSON.stringify(unsafe)).toBe(before);
+  }
+  for (const value of [immediate, delayed]) {
+    expect(value.shots[0]!.audioClips).toEqual(shot.audioClips);
+    expect(value.shots[0]!.dialogues).toEqual(shot.dialogues);
+    expect(value.shots[0]!.camera).toEqual(shot.camera);
+    expect(value.shots[0]!.timelineEvents).toEqual(shot.timelineEvents);
+    expect(value.shots[0]!.layers.filter(layer => layer.id !== fixture.layerId)).toEqual(shot.layers.filter(layer => layer.id !== fixture.layerId));
+  }
+  const handEdited = ProjectSchema.parse({ ...project, shots: project.shots.map(row => ({ ...row, timelineEvents: [
+    ...row.timelineEvents, { id: randomUUID(), layerId: fixture.layerId, type: 'move',
+      startMs: 500, endMs: 750, from: { x: 650, y: 450 }, to: { x: 660, y: 450 } },
+  ] })) });
+  const untouched = JSON.stringify(handEdited);
+  expect(() => trial({ kind: 'action', eventId: triggerId }, 'immediate', handEdited)).toThrow(/保护范围/u);
+  expect(JSON.stringify(handEdited)).toBe(untouched);
+  expect(() => trial({ kind: 'sfx', clipId, anchor: 'clip-start' }, 'immediate')).toThrow();
+  expect(() => trial({ kind: 'action', eventId: randomUUID() }, 'immediate')).toThrow();
+  expect(ComicPerfCueSchema.safeParse({ listenerGaze: { ...selection, dialogueId, eventTrigger: { kind: 'action', eventId: triggerId }, mode: 'immediate' } }).success).toBe(false);
+});
+
+it('creates immediate and delayed expression candidates from a named SFX anchor, previews and adopts only the selected listener channel', async () => {
+  const base = buildProject(), listener = randomUUID(), dialogueId = randomUUID(), assetId = randomUUID(), clipId = randomUUID(), sfxId = randomUUID();
+  const occurrenceId = randomUUID(), sequenceId = randomUUID();
+  const source = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId, editorialSequences: [{
+    id: sequenceId, name: '实际完整出场', occurrences: [{
+      id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: base.shots[0]!.durationMs,
+    }],
+  }], characters: base.characters.map(row => ({ ...row, mode: 'composite',
+    bodyAssetId: IDS.assetBg, facePlacement: { offsetX: 0, offsetY: 0, scale: 1 } })),
+    assets: [...base.assets, { id: assetId, kind: 'audio', name: '原声', relativePath: 'assets/speech.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+    shots: base.shots.map(shot => ({ ...shot, camera: { mode: 'static', keys: [] }, layers: [...shot.layers, { ...shot.layers.find(layer => layer.id === IDS.layerChar)!, id: listener, name: '听者' }],
+      dialogues: [{ id: dialogueId, text: '原对白', startMs: 400, endMs: 1000, speakerLayerId: IDS.layerChar, characterId: IDS.character,
+        voiceProfileId: IDS.voiceProfile, subtitleStyleId: IDS.subtitle, audioClipId: clipId }],
+      audioClips: [{ id: clipId, role: 'dialogue', assetId, startMs: 400, endMs: 1000, name: '原声', offsetMs: 0, volume: 1 },
+        { id: sfxId, role: 'sfx', assetId, startMs: 400, endMs: 700, syncPointSourceMs: 100, offsetMs: 0, volume: 1, name: '指定声' }]
+    })) });
+  const shot = source.shots[0]!, selection = { eventTrigger: { kind: 'sfx' as const, clipId: sfxId, anchor: 'sync-point' as const },
+    listenerLayerId: listener, expressionId: IDS.expressionAngry, knowledge: 'heard' as const, holdFrames: 4 };
+  const trial = (mode: 'immediate' | 'pause-two', model = source) => rehearseComicPerfCue(model, shot.id, { listenerExpression: { ...selection, mode } });
+  expect(trial('immediate').shots[0]!.timelineEvents.map(row => row.startMs)).toEqual([500, 667]);
+  expect(trial('pause-two').shots[0]!.timelineEvents.map(row => row.startMs)).toEqual([583, 750]);
+  const occurrence = source.editorialSequences![0]!.occurrences[0]!;
+  const explicit = ProjectSchema.parse({ ...source, editorialSequences: [{ ...source.editorialSequences![0]!, occurrences: [{ ...occurrence, rate: 1 }] }] });
+  expect(occurrence.rate).toBeUndefined();
+  expect(trial('pause-two', explicit).shots[0]!.timelineEvents.map(row => row.startMs)).toEqual(trial('pause-two').shots[0]!.timelineEvents.map(row => row.startMs));
+  expect(() => rehearseComicPerfCue(source, shot.id, { listenerExpression: { ...selection, listenerLayerId: IDS.layerChar, mode: 'immediate' } })).toThrow(/口型|表演/u);
+  expect(() => rehearseComicPerfCue(source, shot.id, { listenerExpression: { ...selection, expressionId: IDS.expressionNormal, mode: 'immediate' } })).toThrow(/不同/u);
+  editorProjectStore.open('event-expression.pandastage', source);
+  const before = editorProjectStore.getSnapshot()!, sessionId = randomUUID();
+  const session = { sessionId, projectId: source.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host), seen: Project[] = [];
+  const run: Parameters<Parameters<Parameters<typeof ComicBeatControls>[0]['dispatch']>[0]>[0] = async action => {
+    const response = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(), appVersion: 'test',
+      deadlineMs: Date.now() + 5000, command: { name: 'rehearsal', session, action } }), model => { seen.push(model); return true; });
+    if (!response.ok) throw Error(response.message);
+    return response.data;
+  };
+  let task: Promise<void> | undefined;
+  const dispatch: Parameters<typeof ComicBeatControls>[0]['dispatch'] = work => { task = work(run); };
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  try {
+    await expect(run({ kind: 'start', goal: '触发错配', shotIds: [shot.id], expectedRevision: before.revision,
+      variants: (['immediate', 'pause-two'] as const).map((mode, index) => ({ label: mode, operations: [{ name: 'shot.comic-cue', shotId: shot.id,
+        input: { listenerExpression: { ...selection, eventTrigger: { ...selection.eventTrigger, anchor: index ? 'clip-start' : 'sync-point' }, mode } } }] })) })).rejects.toThrow(/同组听者试演/u);
+    await act(() => root.render(createElement(ComicBeatControls, { shot, project: source, characters: source.characters, revision: before.revision,
+      blocked: false, dispatch, release: async id => { await run({ kind: 'release', setId: id }); } })));
+    const select = (label: string, value: string) => {
+      const node = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!.querySelector('select')!;
+      act(() => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); });
+    };
+    select('触发对白原声', 'sfx-sync:' + sfxId); select('作者知情标记', 'heard');
+    select('表情听者', listener); select('听者表情', IDS.expressionAngry);
+    const start = [...host.querySelectorAll('button')].find(node => node.textContent === '匿名比较三版')!;
+    expect(start.disabled).toBe(false);
+    await act(async () => { start.click(); await task; });
+    const rows = [...host.querySelectorAll('span')].filter(node => /^方案 [123]$/u.test(node.textContent ?? '')).map(node => node.parentElement!);
+    expect(rows).toHaveLength(3);
+    let delayed: HTMLElement | undefined;
+    for (const row of rows) {
+      await act(async () => { [...row.querySelectorAll('button')].find(node => node.textContent === '原速带声回看')!.click(); await task; });
+      if (seen.at(-1)?.shots[0]!.timelineEvents.some(event => event.layerId === listener && event.startMs === 583)) delayed = row;
+    }
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(delayed).toBeDefined();
+    await act(async () => { [...delayed!.querySelectorAll('button')].find(node => node.textContent === '采纳此版')!.click(); await task; });
+    const accepted = editorProjectStore.getSnapshot()!.project.shots[0]!;
+    expect(accepted.timelineEvents).toEqual([expect.objectContaining({ layerId: listener, startMs: 583, type: 'expression', expressionId: IDS.expressionAngry }),
+      expect.objectContaining({ layerId: listener, startMs: 750, type: 'expression', expressionId: IDS.expressionNormal })]);
+    expect({ ...accepted, timelineEvents: [] }).toEqual(shot);
+    expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(source.editorialSequences);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(source.shots);
+    expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(source.editorialSequences);
+  } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
+});
+
+it('does not manufacture a visible adaptive expression from an intentionally hidden or transparent native face Part', async () => {
+  const { buildBoneFixture } = await import('../helpers/boneTreeFixtures');
+  const { CharacterMotionService } = await import('../../src/domain/services/CharacterMotionService');
+  const fixture = buildBoneFixture(), facePart = fixture.partIds.at(-1)!;
+  const normal = randomUUID(), angry = randomUUID(), trigger = randomUUID();
+  const source = ProjectSchema.parse({ ...fixture.project,
+    characters: fixture.project.characters.map(row => row.id === fixture.characterId ? { ...row,
+      expressions: [{ id: normal, name: '平静', assetId: IDS.assetChar }, { id: angry, name: '皱脸', assetId: IDS.assetChar2 }],
+      defaultExpressionId: normal,
+      faceBinding: { targetPartId: facePart, replacePartIds: [], anchorRect: { x: 0, y: 0, width: 640, height: 640 },
+        placement: { scale: 1, offsetX: 0, offsetY: 0, rotationDeg: 0, flipX: false } },
+    } : row),
+    shots: fixture.project.shots.map(shot => ({ ...shot, timelineEvents: [{ id: trigger, type: 'move', layerId: IDS.layerAsset,
+      startMs: 500, endMs: 625, from: { x: 0, y: 0 }, to: { x: 10, y: 0 } }],
+      layers: shot.layers.map(layer => layer.id === fixture.layerId ? { ...layer, source: { kind: 'character', characterId: fixture.characterId, expressionId: normal } } : layer),
+    })) });
+  const apply = (candidate: Project) => rehearseComicPerfCue(candidate, IDS.shot, { listenerExpression: {
+    eventTrigger: { kind: 'action', eventId: trigger }, listenerLayerId: fixture.layerId, expressionId: angry,
+    knowledge: 'saw', holdFrames: 4, mode: 'immediate',
+  } });
+  expect(apply(source).shots[0]!.timelineEvents).toEqual(expect.arrayContaining([expect.objectContaining({ layerId: fixture.layerId, type: 'expression', expressionId: angry })]));
+  const motion = new CharacterMotionService(), target = { shotId: IDS.shot, layerId: fixture.layerId, partId: facePart, editScope: 'instance' as const };
+  // Old authored appearance can predate the formal face binding. New edits
+  // are correctly blocked for a bound face, so author in the original model.
+  const unbound = ProjectSchema.parse({ ...source, characters: source.characters.map(row => row.id === fixture.characterId ? { ...row, faceBinding: undefined } : row) });
+  const bind = (model: Project) => ProjectSchema.parse({ ...model, characters: source.characters });
+  const hidden = bind(motion.editPartAppearance(unbound, { ...target, timeMs: 0, autoKey: false, appearance: { visible: false } }));
+  expect(() => apply(hidden)).toThrow(/脸部|表情/u);
+  const transparent = bind(motion.editPartAppearance(unbound, { ...target, timeMs: 0, autoKey: false, appearance: { opacity: 0 } }));
+  expect(() => apply(transparent)).toThrow(/脸部|表情/u);
+  // The native opacity can disappear in the middle of an otherwise visible hold.
+  const held = bind(motion.editPartAppearance(unbound, { ...target, timeMs: 583, autoKey: true, appearance: { opacity: 0 } }));
+  expect(() => apply(held)).toThrow(/脸部|表情/u);
+  expect(hidden.shots[0]!.timelineEvents).toEqual(source.shots[0]!.timelineEvents);
+  expect(transparent.shots[0]!.timelineEvents).toEqual(source.shots[0]!.timelineEvents);
 });

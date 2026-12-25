@@ -7,6 +7,7 @@ import { editorProjectStore } from '../stores/EditorProjectStore';
 import { scenePreviewStore, useScenePreview } from '../stores/scenePreviewStore';
 import { Button, DecorativeIcon, IconButton } from '../ui';
 import { reverseDirectorReview } from './desktopAutomationDirector';
+import type { DirectorReviewEdit } from './directorReceiptChecks';
 
 interface Props {
   instanceId: number;
@@ -15,10 +16,11 @@ interface Props {
   reviewId: string;
   receipt?: DirectorReceipt;
   pending: boolean;
+  action?: DirectorReviewEdit;
   onConfirm: () => void;
 }
 
-export function SavedPerformanceComparison({ instanceId, shotId, revision, reviewId, receipt, pending, onConfirm }: Props) {
+export function SavedPerformanceComparison({ instanceId, shotId, revision, reviewId, receipt, pending, action, onConfirm }: Props) {
   const [showOld, setShowOld] = useState(true);
   const active = useScenePreview();
   const playhead = useTimelineUi().currentTimeMs;
@@ -28,11 +30,12 @@ export function SavedPerformanceComparison({ instanceId, shotId, revision, revie
         current?.revision !== revision || editorProjectStore.getProjectInstanceId() !== instanceId) return;
     const shot = current.project.shots.find(s => s.id === shotId);
     if (!shot) return;
-    const previous = reverseDirectorReview(current.project, receipt);
+    const previous = reverseDirectorReview(current.project, receipt, action?.kind === 'reverse' ? action.groups : undefined,
+      action?.kind === 'reverse' ? action.selection : undefined, action?.kind === 'reverse' ? action.preserveConflicts : undefined);
     if (previous.conflicts.length || previous.project === current.project) return;
     return { project: previous.project, current: current.project, title: receipt.title,
       duration: shot.durationMs, time: receipt.savedPerformance.timeMs };
-  }, [receipt, reviewId, revision, instanceId, shotId]);
+  }, [receipt, reviewId, revision, instanceId, shotId, action]);
 
   useLayoutEffect(() => {
     if (take?.time !== undefined) timelineUiStore.seek(take.time, take.duration);
@@ -60,6 +63,6 @@ export function SavedPerformanceComparison({ instanceId, shotId, revision, revie
         disabled={playhead >= take.duration} onClick={() => timelineUiStore.stepFrame(1, take.duration)} />
     </div>
     <Button variant="secondary" onClick={() => setShowOld(value => !value)}>{showOld ? '看现在' : '看改前'}</Button>
-    <Button variant="primary" disabled={pending} onClick={onConfirm}>取回旧动作</Button>
+    <Button variant="primary" disabled={pending} onClick={onConfirm}>{action?.kind === 'reverse' && action.groups?.some(group => group.kind === 'sound') ? '取回旧声音' : '取回旧动作'}</Button>
   </>;
 }

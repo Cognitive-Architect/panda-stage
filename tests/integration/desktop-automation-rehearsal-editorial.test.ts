@@ -1946,5 +1946,123 @@ it('retains a verified native contour through the original occurrence ReviewMark
     expect(handSaved.data.mark.visibleHand.retainedPicture).toMatchObject({ regionKind: 'hand', exposedPixels: 1, pngSha256: hash(png) });
     expect(handSaved.data.mark.intentionalOcclusion).toBeUndefined();
 
+    // A direct problem annotation uses the actual original frame without a
+    // caller-provided mark or a false acceptance. Reopening the observation
+    // after intentional acknowledgement suppresses only the matching frame.
+    async function observeMouth() {
+      const state = (await run('query', { target: { kind: 'project' } })).data;
+      const rehearsal = (await run('rehearsal', { session: state.session, action: { kind: 'start', goal: '原框返修',
+        expectedRevision: state.revision, shotIds: [IDS.shot], variants: [{ label: '另一版', operations: [{ name: 'layer.keyframe',
+          shotId: IDS.shot, layerId: IDS.layerAsset, edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': 4 } } }] }] } })).data;
+      const job = randomUUID();
+      await run('rehearsal', { session: state.session, action: { kind: 'observe', setId: rehearsal.setId, shotId: IDS.shot, jobId: job,
+        expectedRevision: state.revision, candidateIds: [rehearsal.setId], output: { width: project.width, height: project.height },
+        continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: second, startFrame: 27, endFrame: 30, priorityFrames: [27],
+          audit: { eyeOcclusion: { occluderLayerId: IDS.layerAsset, subjectLayerId: IDS.layerBg, regionKind: 'mouth',
+            eyeRegion: { x: 100, y: 100, width: 4, height: 4 } } } } } });
+      await observation.whenSettled(job);
+      const receipt = (await run('job.status', { jobId: job })).data.candidates[0];
+      return { eye: receipt.audit.performanceReview.eye, request: { session: state.session, expectedRevision: state.revision,
+        shotId: IDS.shot, confirm: true, observation: { jobId: job, candidateId: rehearsal.setId, candidateVersion: receipt.version, frameIndex: 27 } } };
+    }
+    const problemReview = await observeMouth();
+    const problem = await run('review.mark.occlusion-note', { ...problemReview.request, purpose: 'problem' });
+    expect(problem.data.mark.retainedProblem.retainedPicture).toMatchObject({ regionKind: 'mouth', occurrenceId: second, frame: 27 });
+    expect(problem.data.mark.intentionalOcclusion).toBeUndefined();
+    expect(problem.data.pictureLocation).toMatchObject({ occurrenceId: second, frame: 27, sourceTimeMs: 125, sourceEditable: false });
+    await expect(run('review.mark.occlusion-note', { ...problemReview.request, purpose: 'problem' })).rejects.toThrow();
+    const intentionReview = await observeMouth();
+    await run('review.mark.occlusion-note', { ...intentionReview.request, markId: problem.data.markId });
+    const confirmed = await observeMouth();
+    expect(confirmed.eye.intentionalOcclusionFrames).toEqual([27]);
+    expect(confirmed.eye.contourSamples).toEqual(expect.arrayContaining([expect.objectContaining({ frame: 27, coveredPixels: 15 })]));
+    expect(confirmed.eye.suspiciousRanges).toMatchObject([{ peakFrame: 29 }, { peakFrame: 30 }]);
+    expect(confirmed.eye.peak?.frame).toBe(29);
+    expect(confirmed.eye.peakPictureFrames.map((row: { frame: number }) => row.frame)).toEqual([29, 28, 30]);
+    // F30 was retained but is outside the measured three contour samples.
+    // It remains a valid problem reference, with unknown pixels and no proof
+    // of intentional occlusion or independent source editing.
+    const unknownRequest = { ...confirmed.request, observation: { ...confirmed.request.observation, frameIndex: 30 } };
+    await expect(run('review.mark.occlusion-note', { ...unknownRequest, markId })).rejects.toThrow();
+    const unknown = await run('review.mark.occlusion-note', { ...unknownRequest, purpose: 'problem' });
+    expect(unknown.data.mark.retainedProblem.retainedPicture).toMatchObject({ frame: 30, unknownPixels: 16, coveredPixels: 0 });
+    expect(unknown.data.mark.intentionalOcclusion).toBeUndefined();
+
+
   } finally { observation.cancelActiveCapture(); close(); editorProjectStore.clear(); await rm(directory, { recursive: true, force: true }); }
 }, 20_000);
+
+it('publishes one explicit F86–97 beat window for both mapped occurrence sounds and retains the full context', async () => {
+  const cueId = randomUUID(), markerId = randomUUID();
+  const ctx = await setupComplexEditorialFixture({ customizeShot1: (ids, shot) => ({ ...shot,
+    audioClips: shot.audioClips.map(clip => clip.id === ids.sfxClipId ? { ...clip, startMs: 838, endMs: 1078, syncPointSourceMs: 120 } : clip),
+    timelineMarkers: [{ id: markerId, name: '接点', timeMs: 958 }],
+    effectCues: [{ id: cueId, name: '接点', driver: { kind: 'marker', id: markerId }, lastDriverMs: 958,
+      layerIds: [], eventIds: [], audioClipIds: [ids.sfxClipId] }],
+  }) });
+  try {
+    const { run, session, start, shot1, sfxClipId, sequenceId, occ3, whenSettled } = ctx;
+    const { revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const early = (await run('rehearsal', { session, action: { kind: 'derive', setId: start.setId,
+      variant: { label: '提前3帧', operations: [{ name: 'audio.edit', shotId: shot1.id, clipId: sfxClipId,
+        edit: { kind: 'move', startMs: 713 } }] } } })).data.candidate.id;
+    const jobId = randomUUID();
+    const continuous = { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119,
+      priorityFrames: [89, 88, 90], previewInitialPlayback: 'target', beatAnchor: { cueId, clipId: sfxClipId } };
+    const action = { kind: 'observe', setId: start.setId, shotId: shot1.id, jobId, expectedRevision: revision,
+      candidateIds: [start.setId, early], output: { width: 2, height: 2 }, continuous };
+    expect((await run('rehearsal', { session, action })).ok).toBe(true);
+    await whenSettled(jobId);
+    const status = (await run('job.status', { jobId })).data;
+    expect(status).toMatchObject({ status: 'completed', priorityFramesReady: true, playbackAvailable: true,
+      prefixPlaybackFrames: Array.from({ length: 12 }, (_, index) => 86 + index),
+      beatPreview: { status: 'available', startFrame: 86, endFrame: 97, lanes: [
+        { onsetMs: 3958, tailEndMs: 4078, sound: 'scheduled' }, { onsetMs: 3833, tailEndMs: 3953, sound: 'scheduled' },
+      ] }, progress: { targetReadableMs: expect.any(Number), openingPicturesReadableMs: expect.any(Number),
+        openingSoundReadyMs: expect.any(Number), firstPlayableMs: expect.any(Number), fullReadyMs: expect.any(Number),
+        lanes: [
+          { candidateId: start.setId, targetPngReadableMs: expect.any(Number), openingSoundReadyMs: expect.any(Number), openingSound: 'verified-waveform' },
+          { candidateId: early, targetPngReadableMs: expect.any(Number), openingSoundReadyMs: expect.any(Number), openingSound: 'verified-waveform' },
+        ], clientPresentation: 'not-observed-by-main' }, candidates: [{ completedFrames: 120 }, { completedFrames: 120 }] });
+    expect(status.progress.openingPicturesReadableMs).toBeGreaterThanOrEqual(status.progress.targetReadableMs);
+    expect(status.progress.openingSoundReadyMs).toBeGreaterThanOrEqual(status.progress.openingPicturesReadableMs);
+    expect(status.progress.firstPlayableMs).toBeGreaterThanOrEqual(status.progress.openingSoundReadyMs);
+    expect(status.progress.fullReadyMs).toBeGreaterThanOrEqual(status.progress.firstPlayableMs);
+    const page = await readFile(status.prefixPlaybackPath, 'utf8');
+    expect(page).toContain('"jobId":"'+jobId+'"');
+    expect(page).toContain('"onsetOffsetMs":375');
+    expect(page).toContain('"onsetOffsetMs":250');
+    const tracks = [...page.matchAll(/"audioSrc":"([^"]+\.wav)"/gu)].map(match =>
+      path.resolve(path.dirname(status.prefixPlaybackPath), decodeURIComponent(match[1]!)));
+    expect(tracks).toHaveLength(2);
+    for (const track of tracks) {
+      const wave = readWaveMetadata(await readFile(track))!;
+      expect(wave.dataBytes / wave.blockAlign).toBe(24000);
+    }
+    // If the declared context itself is the common beat window, the full
+    // publication still measures the exact same artifact stages without a fake prefix.
+    const fullJob = randomUUID();
+    expect((await run('rehearsal', { session, action: { ...action, jobId: fullJob, continuous: {
+      ...continuous, startFrame: 86, endFrame: 97,
+    } } })).ok).toBe(true);
+    await whenSettled(fullJob);
+    const full = (await run('job.status', { jobId: fullJob })).data;
+    expect(full).toMatchObject({ status: 'completed', playbackAvailable: true,
+      beatPreview: { status: 'full-context', startFrame: 86, endFrame: 97 }, progress: {
+        observationId: fullJob, openingPicturesReadableMs: expect.any(Number), openingSoundReadyMs: expect.any(Number),
+        fullReadyMs: expect.any(Number), lanes: [{ openingSound: 'verified-waveform' }, { openingSound: 'verified-waveform' }],
+      } });
+    expect(full).not.toHaveProperty('prefixPlaybackFrames');
+    const invalidJob = randomUUID();
+    expect((await run('rehearsal', { session, action: { ...action, jobId: invalidJob, continuous: {
+      ...continuous, startFrame: 83, endFrame: 94,
+    } } })).ok).toBe(true);
+    await whenSettled(invalidJob);
+    const invalid = (await run('job.status', { jobId: invalidJob })).data;
+    expect(invalid).toMatchObject({ status: 'completed', priorityFramesReady: true, playbackAvailable: true,
+      beatPreview: { status: 'unavailable', reason: 'outside-context' } });
+    expect(invalid).not.toHaveProperty('prefixPlaybackFrames');
+    expect(invalid.progress).not.toHaveProperty('openingSoundReadyMs');
+    expect(editorProjectStore.getSnapshot()?.revision).toBe(revision);
+  } finally { await ctx.cleanup(); }
+}, 30_000);

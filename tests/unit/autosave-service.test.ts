@@ -11,7 +11,7 @@ import exampleProject from '../../demo-project/project-v1.example.json';
 import { migrateProject } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 
-const PROJECT_ROOT = 'D:\\projects\\autosave.pandastage';
+const PROJECT_ROOT = path.resolve('projects', 'autosave.pandastage');
 
 function project(name: string): Project {
   return migrateProject({ ...structuredClone(exampleProject), name });
@@ -278,7 +278,7 @@ describe('AutosaveService', () => {
       revision: 0,
     });
     service.track({
-      projectRoot: 'D:\\projects\\second.pandastage',
+      projectRoot: path.resolve('projects', 'second.pandastage'),
       project: project('Second'),
       dirty: false,
       revision: 0,
@@ -360,7 +360,7 @@ describe('AutosaveService', () => {
     const writeSessionRecovery = vi.fn().mockResolvedValue({
       candidate: {
         projectRoot: PROJECT_ROOT,
-        recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${sessionFileName}`,
+        recoveryFilePath: path.join(PROJECT_ROOT, 'recovery', sessionFileName),
         projectId: base.id,
         savedAtMs: 4_102_444_830_000,
         project: base,
@@ -408,15 +408,16 @@ describe('AutosaveService', () => {
   it('scopes rotation, undo cleanup, and save settlement strictly to session-owned or adopted files (#1610 R01/R03)', async () => {
     const base = project('Base');
     const historicalName = `${base.id}.4102444800000.recovery.json`;
-    const historicalPath = `${PROJECT_ROOT}\\recovery\\${historicalName}`;
+    const historicalPath = path.join(PROJECT_ROOT, 'recovery', historicalName);
     const b1Name = `${base.id}.4102444830000.recovery.json`;
     const b2Name = `${base.id}.4102444860000.recovery.json`;
+    const restoredName = `${base.id}.4102444890000.recovery.json`;
     const writeSessionRecovery = vi
       .fn()
       .mockResolvedValueOnce({
         candidate: {
           projectRoot: PROJECT_ROOT,
-          recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${b1Name}`,
+          recoveryFilePath: path.join(PROJECT_ROOT, 'recovery', b1Name),
           projectId: base.id,
           savedAtMs: 4_102_444_830_000,
           project: base,
@@ -427,12 +428,23 @@ describe('AutosaveService', () => {
       .mockResolvedValueOnce({
         candidate: {
           projectRoot: PROJECT_ROOT,
-          recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${b2Name}`,
+          recoveryFilePath: path.join(PROJECT_ROOT, 'recovery', b2Name),
           projectId: base.id,
           savedAtMs: 4_102_444_860_000,
           project: base,
         },
         removedFileNames: [b1Name],
+        cleanupFailures: [],
+      })
+      .mockResolvedValueOnce({
+        candidate: {
+          projectRoot: PROJECT_ROOT,
+          recoveryFilePath: path.join(PROJECT_ROOT, 'recovery', restoredName),
+          projectId: base.id,
+          savedAtMs: 4_102_444_890_000,
+          project: project('Restored A'),
+        },
+        removedFileNames: [b2Name],
         cleanupFailures: [],
       });
     const cleanupAfterFormalSave = vi.fn().mockResolvedValue(undefined);
@@ -478,6 +490,8 @@ describe('AutosaveService', () => {
       PROJECT_ROOT,
       expect.objectContaining({ name: 'Edit B1' }),
       new Set(),
+      undefined, // no checkpoint returned by this historical mock
+      undefined, // no editor context supplied
     );
 
     // Second session tick passes ONLY B1 -> rotates B1 without touching historical A.
@@ -493,6 +507,8 @@ describe('AutosaveService', () => {
       PROJECT_ROOT,
       expect.objectContaining({ name: 'Edit B2' }),
       new Set([b1Name]),
+      undefined, // no checkpoint returned by this historical mock
+      undefined, // no editor context supplied
     );
     expect(service.getSessionWrittenRecoveryFileNames(PROJECT_ROOT)).toEqual(
       new Set([b2Name]),
@@ -531,7 +547,13 @@ describe('AutosaveService', () => {
       service.getSettledRecoveryFileNames(PROJECT_ROOT, 'explicit-save'),
     ).toEqual(new Set([b2Name, historicalName]));
 
+    // Adopting a recovery is now an important checkpoint; stopping settles
+    // that exact revision without treating the adopted historical file as owned.
     await service.stop(PROJECT_ROOT);
+    expect(writeSessionRecovery).toHaveBeenNthCalledWith(
+      3, PROJECT_ROOT, expect.objectContaining({ name: 'Restored A' }),
+      new Set([b2Name]), undefined, undefined,
+    );
   });
 
   it('registers B2 and retains failed B1 for retry when superseded rotation cleanup fails (#1611 R07)', async () => {
@@ -544,7 +566,7 @@ describe('AutosaveService', () => {
       .mockResolvedValueOnce({
         candidate: {
           projectRoot: PROJECT_ROOT,
-          recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${b1Name}`,
+          recoveryFilePath: path.join(PROJECT_ROOT, 'recovery', b1Name),
           projectId: base.id,
           savedAtMs: 4_102_444_830_000,
           project: base,
@@ -555,7 +577,7 @@ describe('AutosaveService', () => {
       .mockResolvedValueOnce({
         candidate: {
           projectRoot: PROJECT_ROOT,
-          recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${b2Name}`,
+          recoveryFilePath: path.join(PROJECT_ROOT, 'recovery', b2Name),
           projectId: base.id,
           savedAtMs: 4_102_444_860_000,
           project: base,
@@ -571,7 +593,7 @@ describe('AutosaveService', () => {
       .mockResolvedValueOnce({
         candidate: {
           projectRoot: PROJECT_ROOT,
-          recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${b3Name}`,
+          recoveryFilePath: path.join(PROJECT_ROOT, 'recovery', b3Name),
           projectId: base.id,
           savedAtMs: 4_102_444_890_000,
           project: base,
@@ -633,6 +655,8 @@ describe('AutosaveService', () => {
       PROJECT_ROOT,
       expect.objectContaining({ name: 'Edit B3' }),
       new Set([b1Name, b2Name]),
+      undefined, // no checkpoint returned by this historical mock
+      undefined, // no editor context supplied
     );
     expect(service.getSessionWrittenRecoveryFileNames(PROJECT_ROOT)).toEqual(
       new Set([b3Name]),
@@ -644,9 +668,9 @@ describe('AutosaveService', () => {
   it('verifies adoption claims via Main-issued single-use receipts and locally rejects invalid claims without blocking autosave (#1611 R10)', async () => {
     const base = project('Base');
     const histAName = `${base.id}.4102444800000.recovery.json`;
-    const histAPath = `${PROJECT_ROOT}\\recovery\\${histAName}`;
+    const histAPath = path.join(PROJECT_ROOT, 'recovery', histAName);
     const histXName = `${base.id}.4102444700000.recovery.json`;
-    const histXPath = `${PROJECT_ROOT}\\recovery\\${histXName}`;
+    const histXPath = path.join(PROJECT_ROOT, 'recovery', histXName);
     const service = new AutosaveService({
       recoveryService: {
         writeRecovery: vi.fn().mockResolvedValue({}),
@@ -817,7 +841,7 @@ describe('AutosaveService', () => {
     expect(
       service.issueRestoreAdoptionToken(PROJECT_ROOT, {
         projectRoot: PROJECT_ROOT,
-        recoveryFilePath: `${PROJECT_ROOT}\\..\\other.recovery.json`,
+        recoveryFilePath: path.join(PROJECT_ROOT, '..', 'other.recovery.json'),
         projectId: base.id,
         savedAtMs: 4_102_444_800_000,
         project: project('Traversal'),
@@ -841,7 +865,7 @@ describe('AutosaveService', () => {
     const shot = base.shots[0]!;
     const layer = shot.layers[0]!;
     const histAName = `${base.id}.4102444800000.recovery.json`;
-    const histAPath = `${PROJECT_ROOT}\\recovery\\${histAName}`;
+    const histAPath = path.join(PROJECT_ROOT, 'recovery', histAName);
     // Build a recovery snapshot whose layer source changed relative to `base` while carrying stale FLA transform overrides that EditorProjectStore.restore() strips.
     const alternateImageAsset = base.assets.find(
       (asset) =>

@@ -41,6 +41,8 @@ export interface RippleRangeEditInput {
   readonly scope?: RippleScope;
   /** Default true: independent BGM clips (`role === 'bgm'`) stay untouched (Q47/U10). */
   readonly protectBgm?: boolean;
+  /** Scoped gap closing can release time at the shot tail without changing its editorial duration. */
+  readonly preserveShotDuration?: true;
   /** Optional already-moved IDs to prevent double-shifting anchored items. */
   readonly alreadyMovedEventIds?: ReadonlySet<string>;
   readonly alreadyMovedDialogueIds?: ReadonlySet<string>;
@@ -600,7 +602,7 @@ export function applyRippleRangeEdit(
   });
 
   // Update shot duration when shrinking via delete/close-gap if safe
-  if (input.action !== 'insert-gap') {
+  if (input.action !== 'insert-gap' && !input.preserveShotDuration) {
     const contentMax = Math.max(
       SHOT_MIN_DURATION_MS,
       ...nextEvents.map((e) => e.endMs),

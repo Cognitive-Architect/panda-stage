@@ -21,6 +21,7 @@ type ReviewEdit =
   | (Pick<ReviewMark, 'tool' | 'points' | 'timeMs' | 'range' | 'camera' | 'occurrence' | 'text'> & { action: 'add'; layerId?: string })
   | { action: 'recognize-occlusion'; id: string; retainedPicture?: OcclusionPictureReference }
   | { action: 'record-visible-hand'; id: string; retainedPicture: OcclusionPictureReference }
+  | { action: 'record-problem'; id: string; retainedPicture: OcclusionPictureReference }
   | { action: 'text'; id: string; text: string }
   | { action: 'target'; id: string; layerId: string }
   | { action: 'remove'; id: string };
@@ -263,6 +264,15 @@ export function editReviewMarks(project: Project, shotId: string, edit: ReviewEd
       if (previous.length >= 16) throw Error('该批注已保留16次记录，请新建批注以保留历史。');
       const updated = ReviewMarkSchema.parse({ ...found, intentionalOcclusion: [...previous, registration] });
       reviewMarks = original.map(mark => mark === found ? updated : mark);
+    } else if (edit.action === 'record-problem') {
+      const picture = edit.retainedPicture;
+      const registration = occlusionRegistration(project, shot, found, picture);
+      if (!registration || !registration.frames.some(row => frameTimeMs(row.frame, project.fps) === picture.sourceTimeMs &&
+        (row.digest || picture.unknownPixels === picture.region.width * picture.region.height)))
+        throw Error('无法核对当前出场的原始画格与批注。');
+      const updated = ReviewMarkSchema.parse({ ...found, retainedProblem: { ...registration, evidence: 'author-observed-problem-registration', retainedPicture: picture } });
+      if (stableReceiptJson(found) === stableReceiptJson(updated)) return project;
+      reviewMarks = original.map(mark => mark === found ? updated : mark);
     } else if (edit.action === 'record-visible-hand') {
       const picture = edit.retainedPicture;
       const registration = occlusionRegistration(project, shot, found, picture);
@@ -295,19 +305,100 @@ export function editReviewMarks(project: Project, shotId: string, edit: ReviewEd
 
 /** Confirm the exact original retained frame once, with the existing ReviewMark
  * owner. A new mark is only created when author explicitly chooses the box. */
-export function recordRetainedOcclusionPicture(project: Project, picture: OcclusionPictureReference, purpose: 'occlusion' | 'visible-hand' = 'occlusion') {
+export function recordRetainedOcclusionPicture(project: Project, picture: OcclusionPictureReference, purpose: 'occlusion' | 'visible-hand' | 'problem' = 'occlusion') {
   const shot = project.shots.find(row => row.id === picture.shotId);
   if (!shot) throw Error('源镜已不存在。');
-  const matches = shot.reviewMarks?.filter(mark => canAttachOcclusionPicture(project, shot, mark, picture)) ?? [];
+  const matches = shot.reviewMarks?.filter(mark => purpose === 'problem' && picture.unknownPixels === picture.region.width * picture.region.height
+    ? Boolean(occlusionRegistration(project, shot, mark, picture)) : canAttachOcclusionPicture(project, shot, mark, picture)) ?? [];
   if (matches.length > 1) throw Error('存在多条相同框选批注，请指定原批注。');
-  if (matches.length === 1) return editReviewMarks(project, shot.id, { action: purpose === 'visible-hand' ? 'record-visible-hand' : 'recognize-occlusion', id: matches[0]!.id, retainedPicture: picture });
+  const action = purpose === 'problem' ? 'record-problem' : purpose === 'visible-hand' ? 'record-visible-hand' : 'recognize-occlusion';
+  if (matches.length === 1) return editReviewMarks(project, shot.id, { action, id: matches[0]!.id, retainedPicture: picture });
   const { x, y, width, height } = picture.region;
   const next = editReviewMarks(project, shot.id, { action: 'add', timeMs: picture.sourceTimeMs,
     tool: 'box', points: [{ x, y }, { x: x + width, y: y + height }], layerId: picture.subjectLayerId, camera: true,
     occurrence: { sequenceId: picture.sequenceId, occurrenceId: picture.occurrenceId, takeId: picture.takeId } });
   const mark = next.shots.find(row => row.id === shot.id)?.reviewMarks?.at(-1);
   if (!mark || next === project) throw Error('指定出镜的批注已不可用。');
-  return editReviewMarks(next, shot.id, { action: purpose === 'visible-hand' ? 'record-visible-hand' : 'recognize-occlusion', id: mark.id, retainedPicture: picture });
+  return editReviewMarks(next, shot.id, { action, id: mark.id, retainedPicture: picture });
+}
+
+/** Locate the exact editorial image back to its native layer identities. A
+ * repeated source or an inactive Take is not authorized for shared editing. */
+export function locateRetainedReviewPicture(project: Project, picture: OcclusionPictureReference) {
+  try {
+    if (project.id !== picture.projectId || exportFrameTimeMs(picture.frame, project.fps) !== picture.timeMs) return;
+    const { shot, occurrence } = resolveStagePickOccurrence(project, picture.shotId, picture);
+    const mapped = mapProjectTime(editorialView(project, picture.sequenceId), picture.timeMs);
+    if (!occurrence || occurrence.takeId !== picture.takeId || mapped.transition || mapped.occurrenceId !== picture.occurrenceId ||
+        mapped.shot?.id !== shot.id || mapped.shotLocalTimeMs !== picture.sourceTimeMs ||
+        frameTimeMs(frameIndexForTimeMs(picture.sourceTimeMs, project.fps), project.fps) !== picture.sourceTimeMs) return;
+    const targets = [picture.subjectLayerId, picture.occluderLayerId].map(layerId => describeStageLayerTarget({
+      project, shotId: picture.shotId, layerId, timeMs: picture.sourceTimeMs, throughCamera: true, location: picture,
+    }).description);
+    const references = project.editorialSequences?.flatMap(seq => seq.occurrences.filter(row => row.shotId === shot.id)) ?? [];
+    const sourceEditable = !picture.unknownPixels && project.activeEditorialSequenceId === picture.sequenceId && references.length === 1 &&
+      stagePickTakeId(project, shot.id) === picture.takeId && targets.some(row => row.editable);
+    return { shotId: shot.id, sequenceId: picture.sequenceId, occurrenceId: picture.occurrenceId, takeId: picture.takeId,
+      frame: picture.frame, timeMs: picture.timeMs, sourceTimeMs: picture.sourceTimeMs, region: picture.region,
+      sourceEditable, targets };
+  } catch { return; }
+}
+
+function hasCurrentRegistration(project: Project, shot: Shot, mark: ReviewMark,
+  saved: NonNullable<ReviewMark['intentionalOcclusion']>[number] | NonNullable<ReviewMark['retainedProblem']>, sourceTimeMs = saved.retainedPicture?.sourceTimeMs) {
+  const picture = saved.retainedPicture;
+  if (!picture || sourceTimeMs === undefined) return false;
+  const now = occlusionRegistration(project, shot, mark, picture);
+  const frame = frameIndexForTimeMs(sourceTimeMs, project.fps);
+  const digest = saved.frames.find(row => row.frame === frame)?.digest;
+  return !!digest && now?.scope === saved.scope && now.frames.find(row => row.frame === frame)?.digest === digest;
+}
+
+/** A just-written problem mark can carry its original picture into the next
+ * revision only if canonical commit changed the target shot's review ink, not
+ * the authored content, Take bindings or any other shot. Reuse identity for
+ * unchanged large fields; compare canonical values only where needed. */
+export function isReviewMarkOnlyChange(before: Project, after: Project, shotId: string) {
+  const sameFields = (a: object, b: object, ignored: readonly string[]) =>
+    [...new Set([...Object.keys(a), ...Object.keys(b)])].every(key => ignored.includes(key) ||
+      Reflect.get(a, key) === Reflect.get(b, key) || stableReceiptJson(Reflect.get(a, key)) === stableReceiptJson(Reflect.get(b, key)));
+  return before.id === after.id && before.shots.length === after.shots.length &&
+    sameFields(before, after, ['shots', 'updatedAt']) && before.shots.every((shot, index) => {
+      const next = after.shots[index]!;
+      return shot === next || sameFields(shot, next, shot.id === shotId && next.id === shotId ? ['reviewMarks'] : []);
+    });
+}
+
+/** Historical marks may be browsed, but stale dependencies never locate a
+ * current editable pixel target or approve a new frame. */
+export function locateReviewMarkPicture(project: Project, shot: Shot, mark: ReviewMark) {
+  const saved = mark.retainedProblem ?? mark.intentionalOcclusion?.at(-1);
+  const picture = saved?.retainedPicture;
+  if (!saved || !picture) return;
+  return hasCurrentRegistration(project, shot, mark, saved) ? locateRetainedReviewPicture(project, picture) : undefined;
+}
+
+/** A fresh native contour is required: the identical accepted image or a
+ * newly measured frame inside an explicitly registered unchanged range,
+ * with the same pair, region and occurrence. Do not infer intent from geometric boxes, missing
+ * pixels, changed sources or a merely similar candidate name. */
+export function matchingIntentionalOcclusion(project: Project, fresh: OcclusionPictureReference) {
+  if (fresh.regionKind === 'hand' || fresh.unknownPixels || !fresh.coveredPixels || !locateRetainedReviewPicture(project, fresh)) return;
+  const shot = project.shots.find(row => row.id === fresh.shotId);
+  if (!shot) return;
+  for (const mark of shot.reviewMarks ?? []) {
+    const saved = mark.intentionalOcclusion?.at(-1), old = saved?.retainedPicture;
+    if (!saved || !old || old.regionKind === 'hand' || old.unknownPixels || !old.coveredPixels ||
+      old.projectId !== fresh.projectId || old.sequenceId !== fresh.sequenceId || old.occurrenceId !== fresh.occurrenceId ||
+      old.regionKind !== fresh.regionKind || old.takeId !== fresh.takeId ||
+      old.subjectLayerId !== fresh.subjectLayerId || old.occluderLayerId !== fresh.occluderLayerId ||
+      stableReceiptJson(old.region) !== stableReceiptJson(fresh.region)) continue;
+    if (old.sourceTimeMs === fresh.sourceTimeMs) {
+      if (old.frame !== fresh.frame || old.timeMs !== fresh.timeMs || old.pngSha256 !== fresh.pngSha256 ||
+        old.coveredPixels !== fresh.coveredPixels || old.exposedPixels !== fresh.exposedPixels) continue;
+    } else if (!mark.range || fresh.sourceTimeMs < mark.range.startMs || fresh.sourceTimeMs >= mark.range.endMs) continue;
+    if (hasCurrentRegistration(project, shot, mark, saved, fresh.sourceTimeMs)) return mark.id;
+  }
 }
 
 type VisibleHandMarkScope = {

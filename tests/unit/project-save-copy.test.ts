@@ -346,13 +346,14 @@ it('receives only exact sealed bytes as a new independent local project without 
   await expect(service.inspectPortableCopy(join(redirectedRecipient, 'package.json'), seal.sha256)).rejects.toThrow();
   expect(await service.inspectPortableCopy(file, seal.sha256)).toMatchObject({
     originProjectId: origin.project.id, sealedProjectId: copy.project.id, revision: 3,
+    purpose: 'editable-handoff', authorization: 'not-established', missingManagedFiles: 0, dependencyState: 'sealed-assets-present',
     productionState: 'not-transferred', operationState: 'unknown', resumeAvailable: false,
   });
   const request = { packagePath: file, sha256: seal.sha256, parentDirectory: recipient, projectName: 'Received' };
   const received = await service.receivePortableCopy(request);
   expect(received.projectId).not.toBe(copy.project.id);
   expect(received.projectId).not.toBe(origin.project.id);
-  expect(received).toMatchObject({ sha256: seal.sha256, operationState: 'unknown', resumeAvailable: false });
+  expect(received).toMatchObject({ sha256: seal.sha256, purpose: 'editable-handoff', authorization: 'not-established', sourceRevision: 3, operationState: 'unknown', resumeAvailable: false });
   expect((await service.openReadOnly(received.projectRoot)).project.id).toBe(received.projectId);
   for (const asset of fixture.assets) expect(await readFile(join(received.projectRoot, asset.relativePath), 'utf8')).toBe(asset.id);
   await expect(service.receivePortableCopy(request)).rejects.toThrow();
@@ -361,7 +362,7 @@ it('receives only exact sealed bytes as a new independent local project without 
   const operationId = randomUUID();
   const inspectReceived = { projectRoot: received.projectRoot, projectId: received.projectId, sha256: seal.sha256, operationIds: [operationId] };
   expect(await new ProjectService().inspectReceivedPortableCopy(inspectReceived)).toMatchObject({
-    receipt: { recipientProjectId: received.projectId, originProjectId: origin.project.id, sourceRevision: 3 },
+    purpose: 'editable-handoff', receipt: { recipientProjectId: received.projectId, originProjectId: origin.project.id, sourceRevision: 3 },
     confirmed: ['local-package-and-receiver-id-match'], originalOperations: [{ operationId, status: 'unknown', next: 'query-original-owner-only' }],
     notStartedByReceipt: ['automatic-operation-replay', 'automatic-payment'], authorization: 'not-established', resumeAvailable: false,
   });
@@ -653,7 +654,7 @@ it('receives the native split manifest without pretending missing dependencies a
   expect(manifest.length).toBeLessThan(8 * 1024 * 1024);
   expect(JSON.parse(manifest.toString())).toMatchObject({ version: 2, entries: [{ relativePath: 'project.json' }],
     managed: assets.map((asset, index) => ({ relativePath: asset.relativePath, sha256: asset.sha256, byteCount: [large, small][index]!.length })) });
-  expect(await projects.inspectPortableCopy(sourcePackage, sha256)).toMatchObject({ format: 'split-manifest', assetFiles: 2,
+  expect(await projects.inspectPortableCopy(sourcePackage, sha256)).toMatchObject({ format: 'split-manifest', assetFiles: 2, purpose: 'editable-handoff', authorization: 'not-established', missingManagedFiles: 2,
     embeddedAssetFiles: 0, mediaEvidence: 'sealed-manifest-digest-only' });
   const localPackage = join(receiverParent, 'incoming.json');
   await writeFile(localPackage, manifest);

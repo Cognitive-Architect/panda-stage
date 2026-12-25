@@ -282,6 +282,19 @@ it('retimes both axes of open flights together and keeps the authored stagger', 
     })));
   const input = { sequenceId, occurrenceId: secondOccurrence, startMs: 0, endMs: 2000, entries };
   const plan = planOrdinaryPositionGroupRetime(project, IDS.shot, input);
+  const sound = project.shots[0]!.audioClips[0]!;
+  const chosenAnchor = entries[0]!.expectedKeys[1]!;
+  const withSound = planOrdinaryPositionGroupRetime(project, IDS.shot, { ...input,
+    soundGroup: { eventMapping: 'selected-key', anchor: { layerId: entries[0]!.layerId, property: entries[0]!.property,
+      timeMs: chosenAnchor.timeMs }, clips: [{ expected: sound, mode: 'follow' }], markers: [] } });
+  const mapped = plan.entries[0]!.keys[1]!.timeMs;
+  expect(withSound.entries).toEqual(plan.entries);
+  expect(withSound.soundGroup?.eventMapping).toEqual({ beforeMs: chosenAnchor.timeMs, afterMs: mapped });
+  const occurrenceShot = editorialClock(withSound.project).spans[1]!.shot;
+  expect(occurrenceShot.audioClips[0]).toEqual({ ...sound, startMs: sound.startMs + mapped - chosenAnchor.timeMs,
+    endMs: sound.endMs + mapped - chosenAnchor.timeMs });
+  expect(occurrenceShot.layers.find(row => row.id === layers[2])).toEqual(project.shots[0]!.layers.find(row => row.id === layers[2]));
+  expect(withSound.project.shots).toEqual(project.shots);
   expect(plan.entries.map(e => [e.keys[0]!.timeMs, e.keys.at(-1)!.timeMs])).toEqual(
     [[375, 1458], [375, 1458], [542, 1625], [542, 1625]]);
   expect(plan.entries.map(e => e.keys.map(k => k.value))).toEqual(entries.map(e => e.expectedKeys.map(k => k.value)));
@@ -341,4 +354,204 @@ it('retimes both axes of open flights together and keeps the authored stagger', 
     expect(editor.getSnapshot()!.project).toEqual(project);
     expect(selectionStore.getSelectedLayerIds()).toEqual(layers.slice(0, 2));
   } finally { editor.clear(); }
+});
+
+it('moves selected occurrence X/Y and exact sound once when explicitly selected and marker-followed', async () => {
+  const source = fixture();
+  const shot = source.shots[0]!;
+  const clip = { ...shot.audioClips[0]!, startMs: 713, endMs: 963, offsetMs: 0, syncPointSourceMs: 120 };
+  const sameName = { ...clip, id: randomUUID() };
+  const mark = { id: randomUUID(), name: '击中', timeMs: 958 };
+  const cue = { id: randomUUID(), name: '击中声', driver: { kind: 'marker' as const, id: mark.id },
+    lastDriverMs: mark.timeMs, layerIds: [], eventIds: [], audioClipIds: [clip.id],
+    audioSyncOffsets: [{ clipId: clip.id, offsetMs: -125 }] };
+  const p = ProjectSchema.parse({ ...source, shots: [{ ...shot, audioClips: [clip, sameName], timelineMarkers: [mark], effectCues: [cue],
+    layers: shot.layers.map(layer => layer.id !== layers[0] ? layer : { ...layer,
+      shotMotion: { tracks: [layer.shotMotion!.tracks[0]!, { ...layer.shotMotion!.tracks[0]!, property: 'transform.offsetY' }] } }) }] });
+  const keys = nativeKeys(p, layers[0]!).slice(1, 4);
+  const entries = [property, 'transform.offsetY' as const].map(property => ({ layerId: layers[0]!, property,
+    expectedKeys: keys, offsetFrames: -2 }));
+  const input = { sequenceId, occurrenceId: secondOccurrence, startMs: frameTimeMs(2), endMs: 1200, entries,
+    soundGroup: { anchor: { layerId: layers[0]!, property, timeMs: keys[1]!.timeMs },
+      clips: [{ expected: clip, mode: 'follow' as const }], markers: [mark] } };
+  const planned = planOrdinaryPositionGroupRetime(p, IDS.shot, input);
+  const [a, b] = editorialClock(planned.project).spans;
+  const delta = frameTimeMs(6) - frameTimeMs(8);
+  expect(planned.project.shots).toEqual(p.shots);
+  expect(a!.shot).toEqual(p.shots[0]);
+  expect(b!.shot.audioClips).toEqual([{ ...clip, startMs: clip.startMs + delta, endMs: clip.endMs + delta }, sameName]);
+  expect(b!.startMs + b!.shot.timelineMarkers![0]!.timeMs).toBe(3875);
+  expect(b!.startMs + b!.shot.audioClips[0]!.startMs + 120).toBe(3750);
+  expect(b!.shot.timelineMarkers).toEqual([{ ...mark, timeMs: mark.timeMs + delta }]);
+  expect(b!.shot.effectCues![0]!.lastDriverMs).toBe(mark.timeMs + delta);
+  expect(b!.shot.layers.find(row => row.id === layers[2])).toEqual(p.shots[0]!.layers.find(row => row.id === layers[2]));
+  const fixedPlan = planOrdinaryPositionGroupRetime(p, IDS.shot, { ...input, soundGroup: { ...input.soundGroup,
+    clips: [{ expected: clip, mode: 'fixed' }] } });
+  const fixedShot = editorialClock(fixedPlan.project).spans[1]!.shot;
+  expect(fixedShot.audioClips).toEqual(p.shots[0]!.audioClips);
+  expect(fixedShot.effectCues![0]!.lockedAudioClipIds).toEqual([clip.id]);
+  const markerOnly = planOrdinaryPositionGroupRetime(p, IDS.shot, { ...input, soundGroup: { ...input.soundGroup, clips: [] } });
+  expect(editorialClock(markerOnly.project).spans[1]!.shot.audioClips).toEqual(b!.shot.audioClips);
+  expect(() => planOrdinaryPositionGroupRetime(p, IDS.shot, { ...input, soundGroup: { ...input.soundGroup,
+    markers: [] } })).toThrow(/关联|接点/);
+  expect(() => planOrdinaryPositionGroupRetime(p, IDS.shot, { ...input, soundGroup: { ...input.soundGroup,
+    clips: [{ expected: { ...clip, startMs: clip.startMs + 1 }, mode: 'follow' }] } })).toThrow(/变化/);
+  expect(() => planOrdinaryPositionGroupRetime(p, IDS.shot, { ...input,
+    protectedRanges: [{ startMs: clip.startMs - 30, endMs: clip.startMs + 1 }] })).toThrow(/保护/);
+
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  editor.open('/tmp/sound-group.pandastage', p);
+  shotStore.select(IDS.shot);
+  selectionStore.setSelectedLayerIds([layers[0]!], layers[0]!);
+  const selected = [...entries.flatMap(row => row.expectedKeys.map(key => ({
+    kind: 'property-key' as const, target: { kind: 'layer' as const, layerId: row.layerId },
+    layerId: row.layerId, property: row.property, timeMs: key.timeMs,
+  }))), { kind: 'clip' as const, clipKind: 'sfx' as const, clipId: clip.id }];
+  selectionStore.selectTimeItems(selected);
+  const sessionId = randomUUID();
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const onDraft = vi.fn();
+  const change = async (el: HTMLInputElement | HTMLSelectElement, value: string) => act(async () => {
+    if (el instanceof HTMLInputElement) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    } else el.value = value;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  try {
+    const state = run({ name: 'state' });
+    if (!state.ok) throw Error(state.message);
+    const command = (preview: boolean) => run({ name: 'layer.keyframe', shotId: IDS.shot, layerId: layers[0],
+      session: state.data.session, expectedRevision: editor.getSnapshot()!.revision,
+      edit: { kind: 'retime-position-group', preview, ...input } });
+    const probe = command(true);
+    expect(probe.ok).toBe(true);
+    if (probe.ok) expect(probe.data.soundGroup).toMatchObject({ clips: [{ id: clip.id, markerFollow: true, explicit: true }] });
+    expect(editor.getSnapshot()!.project).toEqual(p);
+    expect(command(false).ok).toBe(true);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editorialClock(editor.getSnapshot()!.project).spans[1]!.shot.audioClips).toEqual(b!.shot.audioClips);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(p);
+    selectionStore.selectTimeItems(selected);
+    await act(async () => root.render(createElement(OrdinaryGroupRetimeControls, {
+      snapshot: editor.getSnapshot()!, shot: p.shots[0]!, layerId: layers[0]!, selected, onDraft,
+    })));
+    await change(host.querySelector<HTMLSelectElement>('select')!, sequenceId + ':' + secondOccurrence);
+    const markerLabel = [...host.querySelectorAll('label')].find(row => row.textContent?.includes(mark.name))!;
+    await act(async () => markerLabel.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    await change(host.querySelector<HTMLSelectElement>('[data-testid=group-retime-protection]')!, 'none');
+    await change(host.querySelector<HTMLSelectElement>('[data-testid=group-retime-sound-anchor]')!, layers[0] + ':' + property + ':' + keys[1]!.timeMs);
+    const offset = [...host.querySelectorAll('label')].find(row => row.textContent === '移动（帧）')!;
+    await change(offset.querySelector<HTMLInputElement>('input')!, '-2');
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(host.textContent).not.toContain('请明确');
+    expect(onDraft.mock.lastCall?.[0]?.project.shots[0]?.audioClips).toEqual(b!.shot.audioClips);
+    expect(editor.getSnapshot()!.project).toEqual(p);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-adopt]')!.click());
+    expect(editorialClock(editor.getSnapshot()!.project).spans[1]!.shot.audioClips).toEqual(b!.shot.audioClips);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(p);
+  } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
+});
+
+it('maps a selected native event through a mixed retime while preserving the sound source and shifted marker', async () => {
+  const source = fixture();
+  const shot = source.shots[0]!;
+  const clip = { ...shot.audioClips[0]!, startMs: 500, endMs: 750, offsetMs: 25, syncPointSourceMs: 145 };
+  const sameName = { ...clip, id: randomUUID() };
+  const marker = { id: randomUUID(), name: '击中', timeMs: 745 };
+  const cue = { id: randomUUID(), name: '击中声', driver: { kind: 'marker' as const, id: marker.id },
+    lastDriverMs: marker.timeMs, layerIds: [], eventIds: [], audioClipIds: [clip.id],
+    audioSyncOffsets: [{ clipId: clip.id, offsetMs: -125 }] };
+  const p = ProjectSchema.parse({ ...source, shots: [{ ...shot, audioClips: [clip, sameName], timelineMarkers: [marker], effectCues: [cue],
+    layers: shot.layers.map(layer => layer.id !== layers[0] ? layer : { ...layer,
+      shotMotion: { tracks: [layer.shotMotion!.tracks[0]!, { ...layer.shotMotion!.tracks[0]!, property: 'transform.offsetY' }] } }) }] });
+  const keys = nativeKeys(p, layers[0]!).slice(1, 4);
+  const entries = [property, 'transform.offsetY' as const].map(property => ({ layerId: layers[0]!, property,
+    expectedKeys: keys, offsetFrames: 2, frames: 16 }));
+  const input = { sequenceId, occurrenceId: secondOccurrence, startMs: frameTimeMs(3), endMs: 1400, entries,
+    soundGroup: { eventMapping: 'selected-key' as const, anchor: { layerId: layers[0]!, property, timeMs: keys[1]!.timeMs },
+      clips: [{ expected: clip, mode: 'follow' as const }], markers: [marker] } };
+  const result = planOrdinaryPositionGroupRetime(p, IDS.shot, input);
+  const delta = frameTimeMs(14) - frameTimeMs(8);
+  expect(result.entries.map(row => row.keys.map(key => key.timeMs))).toEqual([['6','14','22'], ['6','14','22']].map(row => row.map(frame => frameTimeMs(Number(frame)))));
+  expect(result.soundGroup).toMatchObject({ deltaMs: delta, eventMapping: { beforeMs: frameTimeMs(8), afterMs: frameTimeMs(14) } });
+  const [a, b] = editorialClock(result.project).spans;
+  expect(a!.shot).toEqual(p.shots[0]);
+  expect(b!.shot.audioClips).toEqual([{ ...clip, startMs: clip.startMs + delta, endMs: clip.endMs + delta }, sameName]);
+  expect(b!.shot.timelineMarkers).toEqual([{ ...marker, timeMs: marker.timeMs + delta }]);
+  expect(b!.shot.audioClips[0]!.startMs + clip.syncPointSourceMs! - clip.offsetMs - b!.shot.timelineMarkers![0]!.timeMs).toBe(-125);
+  expect(b!.shot.layers.find(row => row.id === layers[2])).toEqual(p.shots[0]!.layers.find(row => row.id === layers[2]));
+  expect(() => planOrdinaryPositionGroupRetime(p, IDS.shot, { ...input, soundGroup: { ...input.soundGroup, eventMapping: undefined } })).toThrow(/映射/);
+  expect(() => planOrdinaryPositionGroupRetime(p, IDS.shot, { ...input, entries: [entries[0]!, { ...entries[1]!, frames: 18 }] })).toThrow();
+  expect(() => planOrdinaryPositionGroupRetime(p, IDS.shot, { ...input, startMs: 0, protectedRanges: [{ startMs: 800, endMs: 850 }] })).toThrow(/保护/);
+  const unchangedAnchor = planOrdinaryPositionGroupRetime(p, IDS.shot, { ...input,
+    entries: entries.map(row => ({ ...row, offsetFrames: 0 })),
+    soundGroup: { ...input.soundGroup, anchor: { ...input.soundGroup.anchor, timeMs: keys[0]!.timeMs } } });
+  expect(unchangedAnchor.soundGroup?.deltaMs).toBe(0);
+  expect(editorialClock(unchangedAnchor.project).spans[1]!.shot.audioClips).toEqual(p.shots[0]!.audioClips);
+
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  editor.open('/tmp/sound-scale.pandastage', p);
+  shotStore.select(IDS.shot);
+  selectionStore.setSelectedLayerIds([layers[0]!], layers[0]!);
+  const selected = [...entries.flatMap(row => row.expectedKeys.map(key => ({
+    kind: 'property-key' as const, target: { kind: 'layer' as const, layerId: row.layerId },
+    layerId: row.layerId, property: row.property, timeMs: key.timeMs,
+  }))), { kind: 'clip' as const, clipKind: 'sfx' as const, clipId: clip.id }];
+  selectionStore.selectTimeItems(selected);
+  const sessionId = randomUUID();
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const onDraft = vi.fn();
+  const change = async (el: HTMLInputElement | HTMLSelectElement, value: string) => act(async () => {
+    if (el instanceof HTMLInputElement) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    } else el.value = value;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  try {
+    const state = run({ name: 'state' });
+    if (!state.ok) throw Error(state.message);
+    const command = (preview: boolean) => run({ name: 'layer.keyframe', shotId: IDS.shot, layerId: layers[0],
+      session: state.data.session, expectedRevision: editor.getSnapshot()!.revision,
+      edit: { kind: 'retime-position-group', preview, ...input } });
+    const probe = command(true);
+    expect(probe.ok).toBe(true);
+    if (probe.ok) expect(probe.data.soundGroup).toMatchObject({ eventMapping: { beforeMs: frameTimeMs(8), afterMs: frameTimeMs(14) } });
+    expect(editor.getSnapshot()!.project).toEqual(p);
+    expect(command(false).ok).toBe(true);
+    expect(editorialClock(editor.getSnapshot()!.project).spans[1]!.shot.audioClips).toEqual(b!.shot.audioClips);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(p);
+    selectionStore.selectTimeItems(selected);
+    await act(async () => root.render(createElement(OrdinaryGroupRetimeControls, {
+      snapshot: editor.getSnapshot()!, shot: p.shots[0]!, layerId: layers[0]!, selected, onDraft,
+    })));
+    await change(host.querySelector<HTMLSelectElement>('select')!, sequenceId + ':' + secondOccurrence);
+    const markerLabel = [...host.querySelectorAll('label')].find(row => row.textContent?.includes(marker.name))!;
+    await act(async () => markerLabel.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    await change(host.querySelector<HTMLSelectElement>('[data-testid=group-retime-protection]')!, 'none');
+    await change(host.querySelector<HTMLSelectElement>('[data-testid=group-retime-sound-anchor]')!, layers[0] + ':' + property + ':' + keys[1]!.timeMs);
+    const duration = [...host.querySelectorAll('label')].find(row => row.textContent === '新时长（0 保持）')!;
+    await change(duration.querySelector<HTMLInputElement>('input')!, '16');
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(onDraft.mock.lastCall?.[0]?.project.shots[0]?.audioClips).toEqual(b!.shot.audioClips);
+    expect(host.textContent).toContain('拟音保持原速');
+    expect(editor.getSnapshot()!.project).toEqual(p);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-adopt]')!.click());
+    expect(editorialClock(editor.getSnapshot()!.project).spans[1]!.shot.audioClips).toEqual(b!.shot.audioClips);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(p);
+  } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
 });

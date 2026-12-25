@@ -10,6 +10,18 @@ import { NumericField } from '../ui/NumericField';
 
 export type ImpactReworkEntry = { locator: ImpactReworkLocator; jobId: string; outputTimeMs: number;
   sounds: Array<{ clipId: string; assetId: string; assetSha256: string; name: string }> };
+
+/** Select only after the live project instance and exact frozen occurrence
+ * have passed the same domain locator used for planning the actual repair. */
+export function selectDeliveryImpactOccurrence(locator: ImpactReworkLocator, expectedInstanceId: number | null): number | undefined {
+  const current = editorProjectStore.getEditingSnapshot();
+  const instanceId = editorProjectStore.getProjectInstanceId();
+  if (!current || instanceId === null || instanceId !== expectedInstanceId) return;
+  try { resolveImpactOccurrence(current.project, locator); }
+  catch { return; }
+  shotStore.select(locator.shotId);
+  return instanceId;
+}
 type Plan = ReturnType<typeof planImpactRework>;
 type Choice = { id: string; label: string };
 

@@ -1,13 +1,13 @@
 import type { DeliveryAudioWindowEvidence, SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import { DELIVERY_REVIEW_RANGE_CAPACITY, DELIVERY_REVIEW_RANGE_PAGE, type DeliveryProvenanceAction, type DeliveryProvenanceResult } from '../../shared/delivery-provenance';
-import { equivalentDeliveryRanges, equivalentDeliveryScope, equivalentDecodedDeliveryScope, equivalentDeliveryAudioFrames, simpleDeliverySoundFrames, freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeclaredDeliveryRanges, locateDeliveryProvenance } from './delivery-provenance';
+import { equivalentDeliveryRanges, equivalentDeliveryScope, equivalentDecodedDeliveryScope, equivalentDeliveryFrameClocks, equivalentDeliveryAudioFrames, simpleDeliverySoundFrames, freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeclaredDeliveryRanges, locateDeliveryProvenance } from './delivery-provenance';
 import type { DeliveryAudioWindow, SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { createReadStream } from 'node:fs';
 import { claimLocalProfileLease } from './local-profile-lease';
 import { z } from 'zod';
-import { CopyNames, deliveryPicture, type DeliveryCopy, type DeliveryFormat, type DeliveryOptions } from '../../shared/export-delivery';
+import { CopyNames, deliveryPicture, proofDeliveryOutput, type DeliveryCopy, type DeliveryFormat, type DeliveryOptions, type DeliveryPurpose } from '../../shared/export-delivery';
 import { QueueSubmissionSchema, type QueueAction, type QueueIndex, type QueueItem, type QueueSubmission } from '../../shared/export-queue';
 import { type DeliveryProcessor, derivativeExtension } from './delivery-processor';
 import { DeliveryError } from './delivery-review';
@@ -248,7 +248,28 @@ export class ExportQueue {
     return this.receipt(result);
   }
 
-  async accept(source: FrozenExportInput, edition?: DeliveryOptions, copies?: DeliveryCopy[], portraitProfileId?: string, formats?: DeliveryFormat[]) {
+  private deliverySpec(candidate: FrozenExportInput['candidate']): NonNullable<QueueItem['deliverySpec']> {
+    return { scope: candidate.scope ?? (candidate.pngSequence ? { kind: 'shot', shotId: candidate.pngSequence.shotId } : { kind: 'project' }),
+      renderSettings: candidate.renderSettings,
+      cameraMode: candidate.cameraMode, ...(candidate.presentationId && { presentationId: candidate.presentationId }),
+      ...(candidate.pngSequence && { pngSequence: candidate.pngSequence }),
+      ...(candidate.composition && { composition: candidate.composition }),
+      ...(candidate.audioBus && { audioBus: candidate.audioBus }),
+      ...(candidate.mutedRoles?.length && { mutedRoles: candidate.mutedRoles }),
+      mediaFiles: candidate.mediaManifest.length };
+  }
+
+  // Jobs identify different frozen editions, not interchangeable file names.
+  private assertSeparateOutput(index: QueueIndex, jobId: string, targetPath: string, purpose?: DeliveryPurpose) {
+    // Explicit editions remain distinct; preserve the earlier deliberate
+    // overwrite/retry contract for unlabelled native jobs.
+    const key = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+    if (index.items.some(row => (purpose || row.purpose) && row.jobId !== jobId && row.state !== 'cancelled' && key(row.outputPath) === key(targetPath)))
+      throw new QueueCommandError('OUTPUT_TARGET_CHANGED');
+  }
+
+  async accept(source: FrozenExportInput, edition?: DeliveryOptions, copies?: DeliveryCopy[], portraitProfileId?: string, formats?: DeliveryFormat[], purpose?: DeliveryPurpose) {
+    purpose ??= copies?.length ? 'delivery' : undefined;
     const mutedRoles = [...new Set([...source.candidate.mutedRoles ?? [], ...edition?.mutedRoles ?? []])];
     const input = edition ? { ...source, candidate: { ...source.candidate,
       project: deliveryPicture(source.candidate.project, edition), ...(mutedRoles.length ? { mutedRoles } : {}) } } : source;
@@ -273,7 +294,7 @@ export class ExportQueue {
       additions.push({ jobId: randomUUID(), outputPath: path.join(dir, name + '-竖版.mp4'),
         target: { format: 'mp4', scope: { ...scope, profileId: portrait.id }, output: withPresentationViewport({
           width, height, fit, fps, audio, transparent, background, cropPosition, quality, videoBitrateKbps }, portrait) },
-        cameraMode: input.candidate.cameraMode });
+        cameraMode: input.candidate.cameraMode, purpose });
     }
     if (formats?.length) {
       if (pngSequence || format !== 'mp4' || !('fit' in renderSettings) || input.candidate.presentationId ||
@@ -289,7 +310,7 @@ export class ExportQueue {
         additions.push({ jobId: randomUUID(), outputPath: path.join(dir, name + suffix),
           target: target === 'gif' ? { format: 'gif', scope, output: { ...output, fps: fps > 30 ? 30 : fps } } :
             { format: 'png-sequence', scope, options: { shotId: firstShot.id, transparent: false }, output },
-          cameraMode: input.candidate.cameraMode });
+          cameraMode: input.candidate.cameraMode, purpose });
       }
     }
     if (copies?.length) {
@@ -297,13 +318,12 @@ export class ExportQueue {
       const { width, height, fit, fps, audio, transparent, background, cropPosition, quality, videoBitrateKbps } = renderSettings;
       const { dir, name } = path.parse(outputIntent.targetPath);
       for (const cut of new Set(copies)) {
-        const scale = cut === 'proof' ? Math.min(1, 960 / Math.max(width, height)) : 1;
-        const resize = (pixels: number) => Math.max(2, Math.round((pixels * scale) / 2) * 2);
+        const config = { width, height, fit, fps, audio, transparent, background, cropPosition, quality, videoBitrateKbps };
+        const output = cut === 'proof' ? proofDeliveryOutput(config) : config;
         additions.push({ jobId: randomUUID(), outputPath: path.join(dir, name + '-' + CopyNames[cut] + '.mp4'),
           target: { format: 'mp4', scope: input.candidate.scope ?? { kind: 'project' },
-            output: { width: resize(width), height: resize(height), fit, fps, audio, transparent, background, cropPosition,
-              quality: cut === 'proof' ? 'compact' : quality, videoBitrateKbps: cut === 'proof' ? undefined : videoBitrateKbps } },
-          cameraMode: input.candidate.cameraMode, edition: {
+            output },
+          cameraMode: input.candidate.cameraMode, purpose: cut === 'proof' ? 'review' : purpose, edition: {
             ...(cut === 'clean' ? { hideSubtitles: true } : {}),
             mutedRoles: cut === 'unvoiced' ? [...new Set([...mutedRoles, 'dialogue' as const])] : mutedRoles,
           } });
@@ -313,10 +333,11 @@ export class ExportQueue {
     try {
       const item = await this.change(index => {
         if (find(index, jobId)) throw new QueueCommandError('JOB_ID_CONFLICT');
+        this.assertSeparateOutput(index, jobId, outputIntent.targetPath, purpose);
         const entry: QueueItem = { jobId, snapshotId, projectId: project.id, projectName: project.name, dirty,
           signature: createHash('sha256').update(snapshotId).digest('hex'), revision, capturedAt, format,
           submittedAt: input.candidate.preparationTiming?.submittedAt ?? new Date().toISOString(),
-          outputPath: outputIntent.targetPath, attempts: 0, hasStarted: false, state: 'queued' };
+          outputPath: outputIntent.targetPath, ...(purpose && { purpose }), deliverySpec: this.deliverySpec(input.candidate), attempts: 0, hasStarted: false, state: 'queued' };
         index.items.push(entry);
         return entry;
       });
@@ -398,7 +419,8 @@ export class ExportQueue {
         delete previous.reason;
         return { item: previous, created: true };
       }
-      const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0, hasStarted: false,
+      this.assertSeparateOutput(draft, jobId, request.outputPath, request.purpose);
+      const item: QueueItem = { jobId, signature, ...(request.purpose && { purpose: request.purpose }), state: 'preparing', attempts: 0, hasStarted: false,
         projectId: snapshot.project.id, projectName: snapshot.project.name, revision: snapshot.revision,
         dirty: snapshot.dirty, capturedAt: new Date().toISOString(), submittedAt: new Date().toISOString(), outputPath: request.outputPath, format: request.series?.audioStem ? 'wav' : target.format,
         ...(request.series ? { series: request.series } : {}), ...(request.actorDelivery ? { actorDelivery: request.actorDelivery, actorProjectRoot: root, actorOutput: request.target.output } : {}) };
@@ -429,7 +451,9 @@ export class ExportQueue {
         const item = find(index, id);
         if (!item || item.state === 'cancelled') return false;
         item.state = request.startPaused ? 'paused' : 'queued';
+        if (!item.series?.audioStem) this.assertSeparateOutput(index, id, candidate.outputIntent.targetPath, item.purpose);
         item.snapshotId = candidate.snapshotId;
+        item.deliverySpec = this.deliverySpec(candidate);
         item.capturedAt = candidate.capturedAt;
         if (!item.series?.audioStem) item.outputPath = candidate.outputIntent.targetPath;
         if (item.series) item.series.mediaFingerprint = mediaFingerprint(candidate.mediaManifest);
@@ -499,6 +523,7 @@ export class ExportQueue {
         current.projectName = prepared!.projectName;
         current.capturedAt = prepared!.capturedAt;
         current.dirty = prepared!.dirtyAtCapture;
+        current.deliverySpec = this.deliverySpec(prepared!);
         if (renewed?.submission.series) current.series = { ...renewed.submission.series,
           mediaFingerprint: mediaFingerprint(prepared!.mediaManifest) };
         current.state = 'queued';
@@ -605,11 +630,15 @@ export class ExportQueue {
                 const source = previous.deliveryRangeReview.declarations;
                 const knownSound = archive.fps === item.media.fps && oldMedia.soundLayout !== null && oldMedia.soundLayout === newMedia.soundLayout;
                 const frames = oldMedia.frames.length;
+                const clock = equivalentDeliveryFrameClocks(sourceArchive, archive, frames);
                 const oldCoverage = simpleDeliverySoundFrames(sourceArchive, frames);
                 const newCoverage = simpleDeliverySoundFrames(archive, frames);
+                const bound = (frame: number) => frame < 0 || frame >= frames || clock.binding[frame] === true;
                 const soundFrames = knownSound ? equivalentDeliveryAudioFrames(oldMedia.pcm, newMedia.pcm, item.media.fps, frames)
-                  .map((equal, frame) => equal && oldCoverage[frame] === true && newCoverage[frame] === true) : [];
-                const inherited = equivalentDeliveryRanges(source, oldMedia.frames, newMedia.frames, stored, DELIVERY_REVIEW_RANGE_CAPACITY, soundFrames, Boolean(oldMedia.hasAudio || newMedia.hasAudio || previous.media.audio || item.media.audio));
+                  .map((equal, frame) => equal && oldCoverage[frame] === true && newCoverage[frame] === true &&
+                    bound(frame - 1) && bound(frame) && bound(frame + 1)) : [];
+                const inherited = equivalentDeliveryRanges(source, oldMedia.frames, newMedia.frames, stored, DELIVERY_REVIEW_RANGE_CAPACITY,
+                  soundFrames, Boolean(oldMedia.hasAudio || newMedia.hasAudio || previous.media.audio || item.media.audio), clock.picture);
                 if (inherited?.length) {
                   declarations = [...stored, ...inherited];
                   inheritedSource = previous;

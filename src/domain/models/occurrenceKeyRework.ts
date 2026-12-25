@@ -18,7 +18,7 @@ export const OccurrenceGripProofSchema = z.strictObject({
 export type OccurrenceGripProof = z.infer<typeof OccurrenceGripProofSchema>;
 
 /** Source-local timing; an exact editorial occurrence fixes its output mapping. */
-export const OccurrenceKeyReworkInputSchema = z.strictObject({
+export const OccurrenceSingleKeyReworkInputSchema = z.strictObject({
   projectId: z.uuid(),
   sequenceId: z.uuid(),
   occurrenceId: z.uuid(),
@@ -32,4 +32,27 @@ export const OccurrenceKeyReworkInputSchema = z.strictObject({
   gripProof: OccurrenceGripProofSchema.optional(),
   protectedRanges: z.array(ProtectedRange).max(100).optional(),
 }).refine(scope => scope.endMs > scope.startMs, '授权区间需要正时长。');
+export type OccurrenceSingleKeyReworkInput = z.infer<typeof OccurrenceSingleKeyReworkInputSchema>;
+
+const MotionReworkItem = z.strictObject({
+  kind: z.literal('motion'), layerId: z.uuid(),
+  keys: z.array(z.strictObject({ timeMs: MillisecondsSchema, value: z.number().finite() })).min(1).max(24)
+    .refine(keys => keys.every((key, i) => i === 0 || key.timeMs > keys[i - 1]!.timeMs)),
+});
+const ExpressionReworkItem = z.strictObject({
+  kind: z.literal('expression'), layerId: z.uuid(), eventId: z.uuid(), expressionId: z.uuid(),
+});
+export const OccurrenceSelectionReworkInputSchema = z.strictObject({
+  projectId: z.uuid(), sequenceId: z.uuid(), occurrenceId: z.uuid(), shotId: z.uuid(),
+  property: z.literal('selection'), layerId: z.uuid(), keyTimeMs: MillisecondsSchema,
+  startMs: MillisecondsSchema, endMs: MillisecondsSchema,
+  protectedRanges: z.array(ProtectedRange).max(100).optional(),
+  gripProof: z.never().optional(), value: z.never().optional(),
+  items: z.array(z.discriminatedUnion('kind', [MotionReworkItem, ExpressionReworkItem])).min(1).max(8),
+}).refine(scope => scope.endMs > scope.startMs && scope.keyTimeMs >= scope.startMs && scope.keyTimeMs < scope.endMs &&
+  scope.items.some(item => item.layerId === scope.layerId) && new Set(scope.items.map(item =>
+    item.kind === 'motion' ? 'motion:' + item.layerId : 'expression:' + item.eventId)).size === scope.items.length,
+'请选择不重复的确切对象和授权区间。');
+export type OccurrenceSelectionReworkInput = z.infer<typeof OccurrenceSelectionReworkInputSchema>;
+export const OccurrenceKeyReworkInputSchema = z.union([OccurrenceSingleKeyReworkInputSchema, OccurrenceSelectionReworkInputSchema]);
 export type OccurrenceKeyReworkInput = z.infer<typeof OccurrenceKeyReworkInputSchema>;

@@ -44,7 +44,10 @@ it('distinguishes requested, returned and readable frame counts, and certifies o
 
 it('retains target-ready timing separately from all priorities without claiming client presentation', () => {
   const progress = { basis: 'main-admission-to-verified-artifacts', targetReadableMs: 800,
-    prioritiesReadableMs: 1200, clientPresentation: 'not-observed-by-main' };
+    prioritiesReadableMs: 1200, openingPicturesReadableMs: 1500, openingSoundReadyMs: 2000, observationId: 'owner',
+    lanes: [{ candidateId: 'a', targetPngReadableMs: 600, openingSoundReadyMs: 1800, openingSound: 'verified-waveform' },
+      { candidateId: 'b', targetPngReadableMs: 800, openingSoundReadyMs: 2000, openingSound: 'explicit-silent' }],
+    clientPresentation: 'not-observed-by-main' };
   expect(batchObservationStatusView({ jobId: 'batch', kind: 'rehearsal-observation', progress, candidates: [] }, 'diagnostic'))
     .toMatchObject({ progress });
 });

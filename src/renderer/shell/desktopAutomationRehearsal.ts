@@ -38,7 +38,7 @@ import { planDirectorIntentTrials, silentIntentPreview } from '../../domain/serv
 import type { DirectorStyleGazeReceipt, DirectorStyleReactionReceipt, IntentNote } from '../../shared/director-intent-rehearsal-api';
 import { assertShotEditable } from '../../domain/models/shotFinal';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
-import { artworkReturnShotBlock, planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
+import { artworkReturnShotBlock, groupArtworkReturnMatches, planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { repairNativeDelta, repairPermits, repairSource } from '../../domain/services/RehearsalRepairPolicy';
 import { planRehearsalFaceRepair } from '../../domain/services/RehearsalFaceRepairPolicy';
 import type { MainRepairBudget, RehearsalRepairScope } from '../../shared/rehearsal-repair-api';
@@ -716,6 +716,19 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       throw new Error('候选改动了导演锁定的内容。');
     }
     const changes = withSources(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), origin);
+    // rehearsalChanges has already checked locked catalog equality and
+    // emitted every changed shared-definition path. Reuse those proven
+    // immutable catalogs so candidate evaluation shares prepared lookup
+    // indexes without another scan/hash; changed Character definitions
+    // remain private to the candidate.
+    if (project !== set.base) {
+      const charactersChanged = changes.some(change => {
+        const root = change.path[0];
+        return root && 'field' in root && root.field === 'characters';
+      });
+      project = { ...project, assets: set.base.assets, animations: set.base.animations,
+        characters: charactersChanged ? project.characters : set.base.characters };
+    }
     const followingPaths = changes.flatMap(change => inherited.has(pathKey(change.path)) ? [change.path] : []);
     const cost = JSON.stringify(changes).length * 2 + JSON.stringify(followingPaths).length * 2 + 256;
     const used = totalUse() + (sets.get(set.id) === set ? 0 : use(set));
@@ -927,12 +940,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const baseline = reviewed?.viewed && !proposal.conflict ? reviewed.source : set.base;
     const span = editorialClock(editorialView(baseline, proposal.input.sequenceId)).spans.find(row => row.occurrence?.id === proposal.input.occurrenceId);
     if (original.status !== 'ready' || !span) throw Error('原授权资料不可留存。');
+    const selected = proposal.conflict ? undefined : reviewed?.viewed ? reviewed.plan.items : original.items;
     const facts = RehearsalDraftSchema.parse({ version: 1, id: draftId,
       projectId: session.projectId, projectSchemaVersion: editor.current.project.schemaVersion, source: { candidateId: set.id, candidateVersion: 1 },
       goal: set.goal, label: '限定出场 · 返工事实', shotIds: set.shotIds,
       changes: nativeReceiptChanges(reviewed?.viewed && !proposal.conflict ? reviewed.plan.changes : original.changes), baselineShots: [span.shot], historicalConflict: true,
       occurrenceKeyArchive: { input: proposal.input, baselineRevision: reviewed?.viewed && !proposal.conflict ? reviewed.revision : set.revision,
         decision: proposal.accepted ? 'accepted' : proposal.conflict ? 'conflict' : 'proposed',
+        ...(selected && { selectionItems: selected.map(({ kind, layerId, eventId, startMs, endMs, status, reason }) =>
+          ({ kind, layerId, eventId, startMs, endMs, status, ...(reason && { reason: reason.slice(0,500) }) })) }),
         ...(proposal.conflict && { conflict: proposal.conflict.slice(0, 500) }),
         ...(proposal.accepted && { takeId: proposal.accepted.takeId, acceptedRevision: proposal.accepted.revision }) },
     });
@@ -1004,14 +1020,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     if (action.kind === 'occurrence-sound-find') {
       if (action.expectedRevision !== editor.current.revision)
         return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新读取。' };
-      const row = [...sets.values()].find(set => set.occurrenceSound?.sequenceId === action.sequenceId &&
-        set.occurrenceSound.occurrenceId === action.occurrenceId);
+      const row = [...sets.values()].find(set => (!action.expectedSetId || set.id === action.expectedSetId) &&
+        set.occurrenceSound?.sequenceId === action.sequenceId && set.occurrenceSound.occurrenceId === action.occurrenceId);
       const proposal = row?.occurrenceSound;
       if (!row || !proposal) return result({ status: 'occurrence-sound-not-found' });
       const currentTakeId = editor.current.project.editorialSequences?.find(sequence => sequence.id === proposal.sequenceId)
         ?.occurrences.find(occurrence => occurrence.id === proposal.occurrenceId)?.takeId;
       return result({ status: 'occurrence-sound-found', setId: row.id, revision: row.revision, assetId: proposal.sourceAssetId,
         cueId: proposal.cueId, clipId: proposal.clipId, viewed: [...proposal.viewed], unavailable: proposal.unavailable,
+        recoveryState: proposal.accepted ? currentTakeId === proposal.accepted.takeId ? 'accepted' : 'conflict'
+          : row.base === editor.current.project && row.revision === editor.current.revision ? 'not-executed' : 'conflict',
         choices: [...proposal.choices].map(([takeId, choice]) => ({ takeId, mode: choice.mode, startMs: choice.plan.clip.startMs, endMs: choice.plan.clip.endMs })),
         ...(proposal.accepted && { accepted: proposal.accepted, currentPinMatches: currentTakeId === proposal.accepted.takeId }) });
     }
@@ -1095,7 +1113,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不用的候选。' };
       sets.set(set.id, set);
       return result({ status: 'occurrence-key-proposed', setId: set.id, revision: set.revision, scope: set.occurrenceKey!.input,
-        changes: plan.changes, preserved: plan.preserved });
+        changes: plan.changes, preserved: plan.preserved, ...(plan.items && { items: plan.items }) });
     }
     if (action.kind === 'occurrence-key-review' || action.kind === 'occurrence-key-accept') {
       const set = sets.get(action.setId), proposal = set?.occurrenceKey;
@@ -1138,7 +1156,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const review = proposal.review;
         let previewed: boolean | undefined;
         if (action.preview) {
-          const view = editorialView(action.preview === 'candidate' ? review.plan.candidateProject : review.source, proposal.input.sequenceId);
+          const view = editorialView(action.preview === 'candidate' ? review.plan.candidateProject :
+            action.preview === 'original' && proposal.input.property === 'selection' ? set.base : review.source, proposal.input.sequenceId);
           const span = editorialClock(view).spans.find(row => row.occurrence?.id === proposal.input.occurrenceId);
           if (!span) throw Error('当前出场已失效。');
           previewed = editor.preview(view, proposal.input.shotId, undefined, 'project',
@@ -1147,7 +1166,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }
         return result({ status: 'occurrence-key-reviewed', revision: review.revision, setId: set.id,
           candidateTakeId: review.plan.takeId, scope: proposal.input, candidatePreviewRequested: review.viewed,
-          changes: review.plan.changes, preserved: review.plan.preserved, ...(previewed !== undefined && { previewed }) });
+          changes: review.plan.changes, preserved: review.plan.preserved, ...(review.plan.items && { items: review.plan.items }), ...(previewed !== undefined && { previewed }) });
       }
       const review = proposal.review;
       if (!review || review.source !== editor.current.project || review.revision !== editor.current.revision ||
@@ -1175,8 +1194,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     }
     if (action.kind === 'artwork-return-impact') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请重新检查画稿。' };
-      const { rows, referenceOnly, dimensions, referenceCount } = planShotArtworkReturn(editor.current.project, action.input);
-      return result({ rows, referenceOnly, dimensions, referenceCount, revision: editor.current.revision });
+      const { rows, referenceOnly, dimensions, referenceCount } = planShotArtworkReturn(editor.current.project, action.input, undefined, action.scopeShotIds);
+      const { comicChoice, ...input } = action.input;
+      return result({ rows, referenceOnly, dimensions, referenceCount, revision: editor.current.revision,
+        ...(!comicChoice && { matchPlan: groupArtworkReturnMatches(rows, input) }) });
     }
     if (action.kind === 'repair-start') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请重新确认对象范围。' };
@@ -1241,10 +1262,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (action.items.some(item => sets.get(item.setId)?.repair?.scope.durableLocalBudget))
         return { ok: false, code: 'INVALID_REQUEST', message: '已记账的事项每次只接受一项试修，不通过批量执行。' };
       return result({ status: 'repair-batch', revision: editor.current.revision, items: action.items.map(({ setId, attempt }) => {
-        const tier = sets.get(setId)?.repair?.scope.tier;
-        return { setId, result: tier !== 'continuous'
+        const repair = sets.get(setId)?.repair;
+        const outcome = repair?.scope.tier !== 'continuous'
           ? { ok: false, code: 'INVALID_REQUEST', message: '连续批量试修需要该项的连续授权。' }
-          : executeDesktopRehearsal({ name: 'rehearsal', session, action: { kind: 'repair-derive', setId, expectedRevision: action.expectedRevision, attempt } }, editor) };
+          : executeDesktopRehearsal({ name: 'rehearsal', session, action: { kind: 'repair-derive', setId, expectedRevision: action.expectedRevision, attempt } }, editor);
+        // The exact session's existing budget owner is authoritative even
+        // when a failed individual command has no attempts field.
+        return { setId, cause: attempt.cause, ...(repair && { attempts: repair.attempts }), result: outcome };
       }) });
     }
     if (action.kind === 'voice-sample-search' || action.kind === 'voice-audition') {
@@ -1798,9 +1822,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       const listenerOps = action.variants.flatMap(variant => variant.operations.flatMap(op => {
         if (op.name !== 'shot.comic-cue') return [];
-        const gaze = op.input.listenerGaze, reaction = op.input.listenerReaction;
+        const gaze = op.input.listenerGaze, reaction = op.input.listenerReaction, expression = op.input.listenerExpression;
         if (gaze) { const { mode, ...selection } = gaze; return [{ mode, authorization: {
           channel: 'gaze' as const, shotId: op.shotId, selection,
+        } } as ComicListenerTrialReceipt]; }
+        if (expression) { const { mode, ...selection } = expression; return [{ mode, authorization: {
+          channel: 'expression' as const, shotId: op.shotId, selection,
         } } as ComicListenerTrialReceipt]; }
         if (reaction) { const { mode, ...selection } = reaction; return [{ mode, authorization: {
           channel: 'reaction' as const, shotId: op.shotId, selection,
@@ -1816,7 +1843,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           action.variants.length !== 2 || listenerOps.length !== 2 ||
           listenerOps[0]!.mode === listenerOps[1]!.mode ||
           stableReceiptJson(listenerAuthorization) !== stableReceiptJson(listenerOps[1]!.authorization)))
-        return { ok: false, code: 'INVALID_REQUEST', message: '同组听者试演须对应同一知情标记、对白、对象及独立通道的两个不同选择。' };
+        return { ok: false, code: 'INVALID_REQUEST', message: '同组听者试演须对应同一知情标记、明确触发、对象及独立通道的两个不同选择。' };
       const scopeOptions: RehearsalScopeOptions = {
         allowSharedDefinitions: action.allowSharedDefinitions === true,
         allowSharedScenes: action.allowSharedScenes === true,
@@ -3467,6 +3494,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       case 'compare': {
         let remaining = 64 * 1024;
         return result({ setId: set.id, goal: set.goal, ...(set.comicListenerTrial && { comicListenerTrial: set.comicListenerTrial }), shotIds: set.shotIds, baseRevision: set.revision, currentRevision: editor.current.revision,
+          // Read-only recovery for a lost batch receipt. A candidate can be
+          // compared again; its uncertain attempt must not be executed again.
+          ...(repair && !repair.scope.durableLocalBudget && { repairStatus: {
+            ...repairReceipt(), stopped: repair.stopped, candidates: [...set.candidates.values()].map(candidate => summary(candidate, set.base)),
+          } }),
           candidates: action.candidateIds.map(id => {
             const candidate = find(id);
             const details = [];

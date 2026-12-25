@@ -394,11 +394,14 @@ export class ProjectService {
   async inspectPortableCopy(packagePath: string, sha256: string, assetOffset?: number) {
     const seal = await readPortableProjectSeal(packagePath, sha256);
     const { entries, managed, splitManifest, project, progress, ...identity } = seal;
-    return { ...identity, assetFiles: managed.size, shotCount: project.shots.length,
+    return { ...identity, purpose: 'editable-handoff' as const, authorization: 'not-established' as const,
+      assetFiles: managed.size, shotCount: project.shots.length,
+      ...(splitManifest ? { missingManagedFiles: managed.size - entries.size, dependencyState: 'missing-until-explicitly-restored' }
+        : { missingManagedFiles: 0, dependencyState: 'sealed-assets-present' }),
       ...(splitManifest && { format: 'split-manifest', embeddedAssetFiles: entries.size, mediaEvidence: 'sealed-manifest-digest-only',
         managedManifest: portableManagedManifestPage(seal, assetOffset) }),
       productionState: progress ? 'source-progress-only' : 'not-transferred', operationState: 'unknown', resumeAvailable: false,
-      ...(progress && { sourceProgress: progress, authorization: 'not-established' }) };
+      ...(progress && { sourceProgress: progress }) };
   }
 
   async readPortableCopyChunk(request: { packagePath: string; sha256: string; byteOffset?: number; byteLimit?: number }) {
@@ -434,6 +437,7 @@ export class ProjectService {
       }));
     return { projectRoot: document.projectRoot, projectId: document.project.id, originProjectId: sealed.originProjectId,
       sealedProjectId: sealed.sealedProjectId, sourceRevision: sealed.revision, sha256: sealed.sha256,
+      purpose: 'editable-handoff' as const, authorization: 'not-established' as const,
       ...(sealed.splitManifest && { format: 'split-manifest', missingManagedFiles: sealed.managed.size, dependencyState: 'missing-until-explicitly-restored' }),
       productionState: sealed.progress ? 'source-progress-only' : 'not-transferred', operationState: 'unknown', resumeAvailable: false };
   }
@@ -452,7 +456,7 @@ export class ProjectService {
       const managedRead = base.splitManifest ? await createPortableManagedReadCache(root, base) : undefined;
       const sourceProgress = await inspectPortableProgress(root, project, base, managedRead);
       const managedDependencies = base.splitManifest ? await inspectPortableManagedPage(root, project, base, request.assetOffset, managedRead) : undefined;
-      return { receipt, confirmed: ['local-package-and-receiver-id-match'], operationState: 'unknown',
+      return { receipt, purpose: 'editable-handoff' as const, confirmed: ['local-package-and-receiver-id-match'], operationState: 'unknown',
         originalOperations: (request.operationIds ?? []).map(operationId => ({ operationId, status: operationId === sourceProgress?.operationId ? 'source-progress-only' : 'unknown', next: 'query-original-owner-only' })),
         ...(sourceProgress && { sourceProgress }), ...(managedDependencies && { managedDependencies }),
         notStartedByReceipt: ['automatic-operation-replay', 'automatic-payment'], productionState: sourceProgress ? 'source-progress-only' : 'not-transferred',

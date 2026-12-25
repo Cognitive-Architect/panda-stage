@@ -1,3 +1,4 @@
+import type { Asset } from './models/asset';
 import type { AudioClip } from './models/audio';
 
 export function audioClipDurationMs(
@@ -28,6 +29,18 @@ export function audioClipSourceTimeMs(
   timeMs: number,
 ): number {
   return clip.offsetMs + timeMs - clip.startMs;
+}
+
+/** Native product-preview accepts only identified WAV/MP3 assets with a known
+ * duration. This structural preflight never verifies bytes or decoding. */
+export function inspectPreviewAudioAsset(asset: Asset | undefined) {
+  if (!asset || asset.kind !== 'audio') return { ok: false, reason: 'audio-source-unavailable' } as const;
+  if (asset.durationMs === undefined) return { ok: false, reason: 'audio-duration-required' } as const;
+  if (!asset.sha256) return { ok: false, reason: 'audio-hash-required' } as const;
+  if (asset.mimeType !== 'audio/mpeg' && asset.mimeType !== 'audio/wav') {
+    return { ok: false, reason: 'audio-format-not-supported' } as const;
+  }
+  return { ok: true, asset } as const;
 }
 
 /** Linear amplitude, not HTMLMediaElement.volume (which cannot exceed 1). */

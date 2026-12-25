@@ -7,7 +7,7 @@ export const OcclusionPictureReferenceSchema = z.strictObject({
   jobId: IdSchema, projectId: IdSchema, shotId: IdSchema, sequenceId: IdSchema, occurrenceId: IdSchema, takeId: IdSchema.optional(),
   candidateId: IdSchema, candidateVersion: z.int().positive(), revision: z.int().nonnegative(),
   frame: z.int().nonnegative(), timeMs: MillisecondsSchema, sourceTimeMs: MillisecondsSchema,
-  subjectLayerId: IdSchema, occluderLayerId: IdSchema, regionKind: z.enum(['eye', 'hand']).optional(),
+  subjectLayerId: IdSchema, occluderLayerId: IdSchema, regionKind: z.enum(['eye', 'hand', 'mouth']).optional(),
   region: z.strictObject({ x: z.int().nonnegative(), y: z.int().nonnegative(), width: z.int().positive(), height: z.int().positive() }),
   pngSha256: z.hash('sha256'), coveredPixels: z.int().nonnegative(), exposedPixels: z.int().nonnegative(), unknownPixels: z.int().nonnegative(),
 }).refine(row => row.subjectLayerId !== row.occluderLayerId &&
@@ -44,6 +44,9 @@ export const ReviewMarkSchema = z.strictObject({
   target: z.strictObject({ layerId: IdSchema, name: z.string(), position: point }).optional(),
   // A human-authored intent note, not a pixel or geometric pass certificate.
   intentionalOcclusion: z.array(OcclusionRegistrationSchema).min(1).max(16).optional(),
+  // Actual output-frame problem markup is deliberately not an occlusion exemption.
+  retainedProblem: OcclusionRegistrationSchema.extend({ evidence: z.literal('author-observed-problem-registration'),
+    retainedPicture: OcclusionPictureReferenceSchema }).optional(),
   visibleHand: OcclusionRegistrationSchema.extend({ evidence: z.literal('author-visible-hand-registration'),
     retainedPicture: OcclusionPictureReferenceSchema }).optional(),
   occurrence: z.strictObject({ sequenceId: IdSchema, occurrenceId: IdSchema, takeId: IdSchema.optional() }).optional(),

@@ -65,6 +65,7 @@ import {
   clampTimelineLabelWidth,
   isFlaGraphicInternalTimelineInteractive,
   timelineUiStore,
+  rememberTimelineLayerGroup, recallTimelineLayerGroup,
   useTimelineUi,
   type TimelineTrackFilter,
 } from './timelineUiStore';
@@ -204,6 +205,7 @@ export function TimelineDock({
     selectionStore.getBatchLayerIds,
   );
   const ui = useTimelineUi();
+  const rememberedGroup = useSyncExternalStore(selectionStore.subscribe, selectionStore.getRememberedLayerGroup);
   const instanceScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
   const instanceSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
   const formalTimeSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedTimeItems);
@@ -631,11 +633,8 @@ export function TimelineDock({
     const position = timelineUiStore.getSnapshot().currentTimeMs;
     if (!scrubAudio || productPreviewOpen || playbackActive || position === lastAudition.current) return;
     lastAudition.current = position;
-    const samples = timelineAudio.samples;
-    if (samples && rulerDragRef.current) {
-      rulerDragRef.current.stopAudition = () => samples.stop();
-    }
-    void samples?.audition(position).catch(() => undefined);
+    if (rulerDragRef.current) rulerDragRef.current.stopAudition = timelineAudio.stopScrubAudition;
+    timelineAudio.auditionScrub(position, durationMs);
   };
 
   const handleRulerPointerDown = (event: React.PointerEvent<HTMLDivElement>): void => {
@@ -1274,19 +1273,18 @@ export function TimelineDock({
           inert={playbackActive || undefined}
         />
         {playbackWarning && <span role="status" className="timeline-audio-notice">{playbackWarning}</span>}
-        {focusedAudio && ui.expanded && !productPreviewOpen && !playbackActive ? (
-          timelineAudio.status === 'unavailable' ? (
-            <span role="status" className="timeline-audio-notice">这段音频无法解码</span>
-          ) : timelineAudio.status === 'capacity' ? (
-            <span role="status" className="timeline-audio-notice">音频容量不足，波形与试听暂不可用</span>
-          ) : (
-            <button type="button" className="timeline-scrub-audio" aria-pressed={scrubAudio}
-              title="拖动播放头时试听附近声音"
-              onClick={() => {
-                timelineAudio.samples?.stop();
-                setScrubAudio(!scrubAudio);
-              }}>擦听</button>
-          )) : null}
+        {!!shot?.audioClips.length && ui.expanded && !productPreviewOpen && !playbackActive ? (
+          <button type="button" className="timeline-scrub-audio" aria-pressed={scrubAudio}
+            title="拖动播放头时试听已就绪的附近声音"
+            onClick={() => {
+              timelineAudio.stopScrubAudition();
+              setScrubAudio(!scrubAudio);
+            }}>擦听</button>
+        ) : null}
+        {focusedAudio && ui.expanded && !productPreviewOpen && !playbackActive && timelineAudio.status === 'unavailable' &&
+          <span role="status" className="timeline-audio-notice">这段音频无法解码</span>}
+        {focusedAudio && ui.expanded && !productPreviewOpen && !playbackActive && timelineAudio.status === 'capacity' &&
+          <span role="status" className="timeline-audio-notice">音频容量不足，波形与试听暂不可用</span>}
         {selectedAudioClip && ui.expanded && !productPreviewOpen && !playbackActive ? (
           <StandaloneAudioControls
             key={`${editorProjectStore.getProjectInstanceId()}:${selectedAudioClip.id}`}
@@ -1450,6 +1448,16 @@ export function TimelineDock({
                 {label}
               </button>
             ))}
+          </div>
+          <div className="timeline-filter-pills" role="group" aria-label="选组记忆">
+            <button type="button" className="timeline-filter-pill" data-testid="timeline-remember-group"
+              disabled={clipGesturesSuspended || batchLayerIds.length === 0 || !!instanceScope}
+              title="记住当前镜头、演法、对象和已选择的时间项"
+              onClick={() => rememberTimelineLayerGroup()}>记住选组</button>
+            {rememberedGroup && <button type="button" className="timeline-filter-pill" data-testid="timeline-recall-group"
+              disabled={clipGesturesSuspended || !!instanceScope}
+              title="恢复同一演法下仍合法的选组与时间位置"
+              onClick={() => recallTimelineLayerGroup(durationMs)}>恢复选组 ({rememberedGroup.layerIds.length})</button>}
           </div>
           <div className="timeline-track-search">
             <Search size={12} aria-hidden="true" />

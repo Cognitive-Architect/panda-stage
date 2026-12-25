@@ -555,12 +555,13 @@ async function initialize(): Promise<void> {
         );
         if (settled) {
           if (settled.size > 0) {
-            await recoveryService.cleanupAfterFormalSave(
+            const protectedNames = await recoveryService.cleanupAfterFormalSave(
               projectRoot,
               project.id,
               { onlyFileNames: settled },
             );
-            autosaveService?.markRecoverySettled(editorRoot, settled);
+            autosaveService?.markRecoverySettled(editorRoot, new Set([...settled].filter(name => !protectedNames.has(name))));
+            autosaveService?.retainHistoricalRecoveryFiles(editorRoot, protectedNames);
           }
         } else if (source === 'explicit-save') {
           await recoveryService.cleanupAfterFormalSave(

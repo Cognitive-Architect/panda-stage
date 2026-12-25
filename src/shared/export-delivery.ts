@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ExportOutputConfiguration } from './export-output-profile';
 import type { ActorDeliveryBatch } from './actor-delivery';
 import type { Project, Shot } from '../domain/models';
 import { readShotTake, shotTakeOverrides } from '../domain/services/RehearsalChanges';
@@ -6,6 +7,15 @@ import { AudioClipRoleSchema } from '../domain/models/audio';
 import { DialogueSchema } from '../domain/models/dialogue';
 
 export const CopyNames = { clean: '无字幕', unvoiced: '无配音', proof: '审片' } as const;
+export const DeliveryPurposeSchema = z.enum(['review', 'delivery']);
+export type DeliveryPurpose = z.infer<typeof DeliveryPurposeSchema>;
+/** Existing proof copy preset, shared by preview of the requested settings and Main. */
+export function proofDeliveryOutput(output: ExportOutputConfiguration): ExportOutputConfiguration {
+  const scale = Math.min(1, 960 / Math.max(output.width, output.height));
+  const resize = (pixels: number) => Math.max(2, Math.round((pixels * scale) / 2) * 2);
+  return { ...output, width: resize(output.width), height: resize(output.height), quality: 'compact', videoBitrateKbps: undefined };
+}
+
 export const DeliveryCopySchema = z.enum(['clean', 'unvoiced', 'proof']);
 export type DeliveryCopy = z.infer<typeof DeliveryCopySchema>;
 export const DeliveryFormatSchema = z.enum(['gif', 'png-sequence']);
@@ -22,7 +32,7 @@ export const DeliveryOptionsSchema = z.strictObject({
 const TakeDialoguesSchema = z.array(DialogueSchema);
 
 export type DeliveryOptions = z.infer<typeof DeliveryOptionsSchema>;
-export interface EditorDelivery { edition?: DeliveryOptions; copies?: DeliveryCopy[]; portraitProfileId?: string; formats?: DeliveryFormat[]; actorBatch?: ActorDeliveryBatch }
+export interface EditorDelivery { purpose?: DeliveryPurpose; edition?: DeliveryOptions; copies?: DeliveryCopy[]; portraitProfileId?: string; formats?: DeliveryFormat[]; actorBatch?: ActorDeliveryBatch }
 
 /** Project a live preview or a particular cut of the captured content.
  * Formal deliveries apply muted roles separately in the mixer. */

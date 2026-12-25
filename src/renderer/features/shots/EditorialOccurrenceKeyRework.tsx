@@ -1,8 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
+import { OccurrenceSelectionReworkControls } from './OccurrenceSelectionReworkControls';
+import type { OccurrenceReworkItemReceipt } from '../../../domain/services/ShotTakeComposeService';
+import type { OcclusionPictureReference } from '../../../domain/models/reviewMark';
+import { selectionStore } from '../../stores/selectionStore';
+import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
+import { audioClipSelectionStore } from '../../stores/audioClipSelectionStore';
+import { shotStore } from '../../stores/shotStore';
+import { timelineUiStore } from '../timeline/timelineUiStore';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import type { RehearsalDraftSchema } from '../../../shared/desktop-automation-rehearsal-api';
 import type { DesktopAutomationRendererRequest } from '../../../shared/desktop-automation-api';
-import { verifyVisibleHandMark } from '../../../domain/services/ReviewMarkService';
+import { locateRetainedReviewPicture, verifyVisibleHandMark } from '../../../domain/services/ReviewMarkService';
 import { inspectGripSlip } from '../../../domain/services/GripSlipCheckService';
 import { frameTimeMs } from '../../../domain/timeline/frame-grid';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
@@ -11,14 +19,14 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
 type Scope = { session: Command['session']; setId: string };
 type Input = Extract<Command['action'], { kind: 'occurrence-key-start' }>['input'];
-type Props = { snapshot: EditorProjectSnapshot; sequenceId: string; occurrenceId: string };
+type Props = { snapshot: EditorProjectSnapshot; sequenceId: string; occurrenceId: string; reviewPicture?: OcclusionPictureReference; reviewRevision?: number };
 
 export function EditorialOccurrenceKeyRework(props: Props) {
   return <ScopedOccurrenceKeyRework key={JSON.stringify([editorProjectStore.getProjectInstanceId(),
     props.snapshot.project.id, props.sequenceId, props.occurrenceId])} {...props} />;
 }
 
-function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props) {
+function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId, reviewPicture, reviewRevision }: Props) {
   const span = editorialClock(editorialView(snapshot.project, sequenceId)).spans.find(row => row.occurrence?.id === occurrenceId);
   const options = span ? span.shot.layers.flatMap(layer => {
     if (layer.locked || layer.source.kind !== 'asset') return [];
@@ -30,6 +38,8 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
       return [{ id: layer.id + ':' + key.timeMs, layer, key, startMs: before.timeMs, endMs: after.timeMs + 1 }];
     }) ?? [];
   }) : [];
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [itemReceipts, setItemReceipts] = useState<OccurrenceReworkItemReceipt[]>([]);
   const [gripMode, setGripMode] = useState(false);
   const [grip, setGrip] = useState({ baseline: '', hand: '', handX: '', handY: '', propX: '', propY: '', start: '', release: '' });
   const [visibleHandMarkId, setVisibleHandMarkId] = useState('');
@@ -71,6 +81,15 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
     };
   }, []);
   const chosen = chosenRevision === snapshot.revision ? options.find(option => option.id === selected) : undefined;
+  const photoLocation = reviewPicture && (reviewRevision ?? reviewPicture.revision) === snapshot.revision && reviewPicture.sequenceId === sequenceId &&
+    reviewPicture.occurrenceId === occurrenceId ? locateRetainedReviewPicture(snapshot.project, reviewPicture) : undefined;
+  const reviewDetails = useRef<HTMLDetailsElement>(null);
+  useLayoutEffect(() => { if (reviewPicture && reviewDetails.current) reviewDetails.current.open = true; }, [reviewPicture]);
+  const choose = (option: typeof options[number] | undefined) => {
+    setGripProof(undefined); setVisibleHandMarkId(''); setSelected(option?.id ?? ''); setValue(option ? String(option.key.value) : '');
+    setChosenRevision(snapshot.revision); setProtectionChoice('');
+  };
+
   const validProtection = protectionChoice === 'none' || protectionChoice === 'range' && protectStart.trim() && protectEnd.trim() &&
     Number.isSafeInteger(Number(protectStart)) && Number.isSafeInteger(Number(protectEnd)) &&
     Number(protectStart) >= 0 && Number(protectEnd) > Number(protectStart);
@@ -100,7 +119,26 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
       action: { kind: 'release', setId: current.setId } });
     if (!reply.ok && reply.code !== 'NOT_FOUND') throw Error(reply.message);
     owner.current = undefined;
-    if (alive.current) { setScope(undefined); setReview(undefined); setLiveScope(undefined); setFound([]); setUnsettled(false); }
+    if (alive.current) { setScope(undefined); setReview(undefined); setLiveScope(undefined); setFound([]); setItemReceipts([]); setUnsettled(false); }
+  };
+  const startProposal = async (input: Input) => {
+    if (editorProjectStore.getSnapshot() !== snapshot) throw Error('工程已修改，请重新选择。');
+    const queried = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
+    if (!queried.ok) throw Error(queried.message);
+    const session = queried.data.session as Command['session'] | undefined;
+    if (!session || session.projectId !== snapshot.project.id || session.instanceId !== editorProjectStore.getProjectInstanceId() ||
+      editorProjectStore.getSnapshot() !== snapshot || !alive.current) throw Error('工程已变化，请重新选择。');
+    const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: {
+      kind: 'occurrence-key-start', expectedRevision: snapshot.revision, input,
+    } });
+    if (!reply.ok) throw Error(reply.message);
+    if (alive.current && editorProjectStore.getSnapshot() === snapshot)
+      setItemReceipts(Array.isArray(reply.data.items) ? reply.data.items as OccurrenceReworkItemReceipt[] : []);
+    if (reply.data.status !== 'occurrence-key-proposed' || typeof reply.data.setId !== 'string')
+      throw Error(String(reply.data.reason ?? '无法建立本次局部返工。'));
+    const next = { session, setId: reply.data.setId };
+    if (!alive.current) return;
+    owner.current = next; setScope(next); setLiveScope(reply.data.scope as Input);
   };
   const inspectArchives = async (offset: number) => {
     const queried = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
@@ -138,18 +176,47 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
       if (occurrencePreview && result.data.previewed !== true) setMessage(String(result.data.reason ?? '请先关闭其他预览。'));
       setArchiveDetails('原作值：' + changes.map(change => String(change.before) + ' → ' + String(change.after)).join('、') +
       ' · 授权 ' + archive.input.startMs + '–' + archive.input.endMs + 'ms' +
-      (archive.conflict ? ' · ' + archive.conflict : '') + ' · 旧记录仅供查看，不重放。' +
+      (archive.conflict ? ' · ' + archive.conflict : '') +
+      (archive.selectionItems ? ' · ' + archive.selectionItems.map(item => {
+        const layerName = span?.shot.layers.find(layer => layer.id === item.layerId)?.name ?? '原对象';
+        return layerName + ' ' + item.startMs + '–' + item.endMs + 'ms ' +
+          (item.status === 'conflict' ? '保留冲突：' + item.reason : item.status === 'ready' ? '可用项' : '未变更');
+      }).join('、') : '') + ' · 旧记录仅供查看，不重放。' +
       (result.data.previewAvailable === false ? ' ' + String(result.data.reason ?? '比较不可用。') : ''));
     }
   };
   if (!span) return null;
-  return <details>
+  return <details ref={reviewDetails}>
     <summary>本次出场局部返工</summary>
+    {photoLocation && reviewPicture && <div>
+      <p>作品 F{photoLocation.frame} · 源镜 F{Math.round(photoLocation.sourceTimeMs * snapshot.project.fps / 1000)} · {reviewPicture.unknownPixels ? '部分或全部像素未知；下列对象是明确选择，非自动识别。' : '已核对原框实际像素。'}</p>
+      {photoLocation.targets.map(target => {
+        const option = options.find(row => row.layer.id === target.layerId && row.key.timeMs === photoLocation.sourceTimeMs);
+        return <p key={target.layerId}>{target.name}
+          {option && !scope && <button type="button" disabled={pending} onClick={() => {
+            if (editorProjectStore.getSnapshot() !== snapshot) return;
+            choose(option);
+          }}>选中此出场横移键</button>}
+          {photoLocation.sourceEditable && target.editable && <button type="button" disabled={pending || Boolean(scope)} onClick={() => {
+            if (editorProjectStore.getSnapshot() !== snapshot) return;
+            shotStore.select(photoLocation.shotId);
+            dialogueSelectionStore.clear(); audioClipSelectionStore.clear(); selectionStore.clear(); selectionStore.select(target.layerId);
+            timelineUiStore.seek(photoLocation.sourceTimeMs, span.shot.durationMs);
+          }}>定位源镜对象及时间</button>}
+          {!option && !photoLocation.sourceEditable && ' · 此位置没有可直接选择的独立横移键；不会跳到共享源镜。'}</p>;
+      })}
+    </div>}
+
     {!scope ? <>
+      <label><input type="checkbox" checked={selectionMode} disabled={pending} onChange={event => {
+        setSelectionMode(event.target.checked); setItemReceipts([]);
+      }} />短段／独立表情</label>
+      {selectionMode ? <OccurrenceSelectionReworkControls key={snapshot.revision} project={snapshot.project} shot={span.shot}
+        sequenceId={sequenceId} occurrenceId={occurrenceId} sourceInMs={span.sourceInMs} sourceOutMs={span.sourceOutMs}
+        pending={pending} onSubmit={input => void run(() => startProposal(input))} /> : <>
       <label>横移关键帧<select value={chosen ? selected : ''} disabled={pending} onChange={event => {
         const option = options.find(row => row.id === event.target.value);
-        setGripProof(undefined); setVisibleHandMarkId(''); setSelected(event.target.value); setValue(option ? String(option.key.value) : '');
-        setChosenRevision(snapshot.revision); setProtectionChoice('');
+        choose(option);
       }}><option value="">选择对象和关键帧</option>
         {options.map(option => <option key={option.id} value={option.id}>{option.layer.name} · {option.key.timeMs}ms</option>)}
       </select></label>
@@ -205,31 +272,17 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
           <label>保护终点（源毫秒，不含）<input type="number" value={protectEnd} onChange={event => setProtectEnd(event.target.value)} /></label></>}</>}
       <button type="button" disabled={pending || !chosen || !validProtection || gripMode && !gripProof || !value.trim() || !Number.isFinite(Number(value))} onClick={() => void run(async () => {
         if (!chosen || !validProtection || editorProjectStore.getSnapshot() !== snapshot) throw Error('工程已修改，请重新选择。');
-        const queried = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
-        if (!queried.ok) throw Error(queried.message);
-        const session = queried.data.session as Command['session'] | undefined;
-        if (!session || session.projectId !== snapshot.project.id || session.instanceId !== editorProjectStore.getProjectInstanceId() ||
-          editorProjectStore.getSnapshot() !== snapshot || !alive.current) throw Error('工程已变化，请重新选择。');
-        const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: {
-          kind: 'occurrence-key-start', expectedRevision: snapshot.revision, input: { projectId: snapshot.project.id,
-            sequenceId, occurrenceId, shotId: span.shot.id, layerId: chosen.layer.id, property: 'transform.offsetX',
-            keyTimeMs: chosen.key.timeMs, startMs: chosen.startMs, endMs: chosen.endMs, value: Number(value),
-            ...(gripMode && gripProof ? { gripProof } : {}),
-            protectedRanges: protectionChoice === 'range' ? [{ startMs: Number(protectStart), endMs: Number(protectEnd) }] : [] },
-        } });
-        if (!reply.ok) throw Error(reply.message);
-        if (reply.data.status !== 'occurrence-key-proposed' || typeof reply.data.setId !== 'string')
-          throw Error(String(reply.data.reason ?? '无法建立本次局部返工。'));
-        const next = { session, setId: reply.data.setId };
-        if (!alive.current) return; // recover by exact occurrence lookup
-        owner.current = next; setScope(next); setLiveScope(reply.data.scope as Input);
-      })}>建立只读返工候选</button>
+        await startProposal({ projectId: snapshot.project.id, sequenceId, occurrenceId, shotId: span.shot.id, layerId: chosen.layer.id,
+          property: 'transform.offsetX', keyTimeMs: chosen.key.timeMs, startMs: chosen.startMs, endMs: chosen.endMs, value: Number(value),
+          ...(gripMode && gripProof ? { gripProof } : {}),
+          protectedRanges: protectionChoice === 'range' ? [{ startMs: Number(protectStart), endMs: Number(protectEnd) }] : [] });
+      })}>建立只读返工候选</button></>}
       <button type="button" disabled={pending} onClick={() => void run(reconnect)}>查找未释放候选</button>
       {found.map(row => <button type="button" key={row.owner.setId} disabled={pending} onClick={() => {
-        owner.current = row.owner; setScope(row.owner); setLiveScope(row.scope); setReview(undefined); setUnsettled(true);
-      }}>恢复 · {row.scope.keyTimeMs}ms → {row.scope.value}</button>)}
+        owner.current = row.owner; setScope(row.owner); setLiveScope(row.scope); setReview(undefined); setItemReceipts([]); setUnsettled(true);
+      }}>恢复 · {row.scope.property === 'selection' ? row.scope.items.length + ' 项选段' : row.scope.keyTimeMs + 'ms → ' + row.scope.value}</button>)}
     </> : <>
-      {liveScope && <p>授权：{liveScope.keyTimeMs}ms 横移至 {liveScope.value}；{liveScope.startMs}–{liveScope.endMs}ms（不含终点）；
+      {liveScope && <p>授权：{liveScope.property === 'selection' ? liveScope.items.length + ' 项独立选择' : liveScope.keyTimeMs + 'ms 横移至 ' + liveScope.value}；{liveScope.startMs}–{liveScope.endMs}ms（不含终点）；
         {liveScope.protectedRanges?.length ? liveScope.protectedRanges.map(range => '保护 ' + range.startMs + '–' + range.endMs).join('、') : '无额外保护区间'}</p>}
       {unsettled && <button type="button" disabled={pending} onClick={() => void run(async () => {
         const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: scope.session,
@@ -240,16 +293,17 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
         else throw Error('仍无法核对原请求，请勿重复提交。');
         setReview(undefined); setUnsettled(false);
       })}>核对原候选状态</button>}
-      {(['original', 'candidate'] as const).map(preview => <button key={preview} type="button" disabled={pending || unsettled} onClick={() => void run(async () => {
+      {(liveScope?.property === 'selection' ? ['original', 'current', 'candidate'] as const : ['original', 'candidate'] as const).map(preview => <button key={preview} type="button" disabled={pending || unsettled} onClick={() => void run(async () => {
         const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: scope.session,
           action: { kind: 'occurrence-key-review', setId: scope.setId, expectedRevision: snapshot.revision, preview } });
         if (!reply.ok) throw Error(reply.message);
+        if (alive.current) setItemReceipts(Array.isArray(reply.data.items) ? reply.data.items as OccurrenceReworkItemReceipt[] : []);
         if (reply.data.status === 'occurrence-key-accepted') { showAccepted(reply.data); setReview(undefined); return; }
         if (reply.data.status !== 'occurrence-key-reviewed' || typeof reply.data.candidateTakeId !== 'string' ||
           typeof reply.data.revision !== 'number') { setReview(undefined); throw Error(String(reply.data.reason ?? '需重新建立候选。')); }
         if (alive.current) setReview({ candidateTakeId: reply.data.candidateTakeId, revision: reply.data.revision, viewed: reply.data.candidatePreviewRequested === true });
         if (reply.data.previewed !== true) throw Error('请先关闭其他预览。');
-      })}>{preview === 'original' ? '原版' : '按最新版本试看候选'}</button>)}
+      })}>{preview === 'original' ? '原版' : preview === 'current' ? '当前版' : '按最新版本试看候选'}</button>)}
       <button type="button" disabled={pending || unsettled || !review?.viewed || review.revision !== snapshot.revision} onClick={() => void run(async () => {
         if (!review) return;
         setReview(undefined); setUnsettled(true);
@@ -260,7 +314,7 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
         if (!reply.ok) throw Error(reply.message + '；请核对原候选状态。');
         if (reply.data.status !== 'occurrence-key-accepted') throw Error('采纳未确认，请核对原候选，勿重复提交。');
         if (alive.current) { setUnsettled(false); showAccepted(reply.data); }
-      })}>采纳此出场</button>
+      })}>{liveScope?.property === 'selection' ? '采纳可用项，保留冲突项' : '采纳此出场'}</button>
       <button type="button" disabled={pending} onClick={() => void run(async () => {
         const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: scope.session,
           action: { kind: 'retain', setId: scope.setId, candidateId: scope.setId, expectedRevision: snapshot.revision } });
@@ -270,6 +324,25 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
       })}>保留返工记录</button>
       <button type="button" disabled={pending || unsettled} onClick={() => void run(release)}>取消／释放</button>
     </>}
+    {itemReceipts.length > 0 && <ul aria-label="逐项三方差异">
+      {itemReceipts.map((row, index) => {
+        const name = span.shot.layers.find(layer => layer.id === row.layerId)?.name ?? '原对象';
+        const label = (raw: unknown) => {
+          if (Array.isArray(raw)) return raw.map(key => key.timeMs + 'ms: ' + key.value).join('、');
+          const id = typeof raw === 'string' ? raw : raw && typeof raw === 'object' && 'expressionId' in raw ? raw.expressionId : undefined;
+          if (typeof id === 'string') {
+            const layer = span.shot.layers.find(item => item.id === row.layerId);
+            const characterId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+            return snapshot.project.characters.find(item => item.id === characterId)?.expressions?.find(item => item.id === id)?.name ?? '表情不可核对';
+          }
+          return '不可核对';
+        };
+        return <li key={index}>{name} · {row.kind === 'motion' ? '横移' : '表情'} · {row.startMs}–{row.endMs}ms（不含终点）
+          <div>原版：{label(row.original)}</div><div>候选：{label(row.candidate)}</div><div>当前：{label(row.current)}</div>
+          <div>声音：{row.sounds.length ? row.sounds.join('、') : '无登记联动'}；保持当前录音</div>
+          <strong>{row.status === 'ready' ? '可采纳' : row.status === 'unchanged' ? '未变更' : '保留当前 · ' + row.reason}</strong></li>;
+      })}
+    </ul>}
     <details><summary>已保存的返工事实</summary>
       <button type="button" disabled={pending} onClick={() => void run(() => inspectArchives(0))}>查看留档</button>
       {archives.map(row => <button type="button" key={row.id} disabled={pending} onClick={() => void run(() => inspectArchive(row.id))}>

@@ -30,22 +30,29 @@ const EditorialTechniqueEvidence = z.strictObject({
 });
 const SeamEndpointSchema = z.strictObject({
   occurrenceId:z.uuid(),shotId:z.uuid(),takeId:z.uuid().nullable(),actorLayerId:z.uuid(),boneId:z.uuid(),
-  prop:z.strictObject({layerId:z.uuid(),gripMarkId:z.uuid()}).optional(),
+  prop:z.strictObject({layerId:z.uuid(),gripMarkId:z.uuid(),expectedOwner:z.enum(['selected-actor','unowned']).optional()}).optional(),
+  gaze:z.strictObject({headBoneId:z.uuid(),targetLayerId:z.uuid(),axisDeg:z.number().finite().min(-360).max(360)}).optional(),
 });
+const SeamDifferenceSchema=z.enum(['joint-displacement','prop-displacement','grip-offset','ownership','gaze-heading']);
 export const EditorialContinuitySchema = z.strictObject({
   left:SeamEndpointSchema,right:SeamEndpointSchema,tolerancePx:z.number().positive().max(100).optional(),
-}).refine(row=>row.left.occurrenceId!==row.right.occurrenceId && Boolean(row.left.prop)===Boolean(row.right.prop));
+  gazeToleranceDeg:z.number().positive().max(180).optional(),
+  intentionalJump:z.strictObject({metric:SeamDifferenceSchema,reason:z.string().trim().min(1).max(180)}).optional(),
+}).refine(row=>row.left.occurrenceId!==row.right.occurrenceId && Boolean(row.left.prop)===Boolean(row.right.prop) && Boolean(row.left.gaze)===Boolean(row.right.gaze));
 const SeamPointSchema=z.strictObject({x:z.number().finite(),y:z.number().finite()});
 const SeamSampleSchema=z.strictObject({
   occurrenceId:z.uuid(),shotId:z.uuid(),takeId:z.uuid().nullable(),frame:Frame,timeMs:Frame,sourceTimeMs:Frame,
-  joint:SeamPointSchema,prop:z.strictObject({grip:SeamPointSchema,owner:z.enum(['selected-actor','unowned','other-layer'])}).optional(),
+  joint:SeamPointSchema,prop:z.strictObject({grip:SeamPointSchema,owner:z.enum(['selected-actor','unowned','other-layer']),expectedOwner:z.enum(['selected-actor','unowned']).optional()}).optional(),
+  gaze:z.strictObject({head:SeamPointSchema,target:SeamPointSchema,headingErrorDeg:z.number().nonnegative(),basis:z.literal('calibrated-head-axis-not-eye-pixels')}).optional(),
 });
 export const EditorialContinuityEvidenceSchema=z.strictObject({
-  status:z.enum(['within-tolerance','difference','unavailable']),evidence:z.literal('authored-stage-world-seam'),
+  status:z.enum(['within-tolerance','difference','intentional-jump','unavailable']),evidence:z.literal('authored-stage-world-seam'),
   leftFrame:Frame,rightFrame:Frame,reason:z.string().optional(),
   left:SeamSampleSchema.optional(),right:SeamSampleSchema.optional(),
   jointDistancePx:z.number().nonnegative().optional(),gripOffsetDeltaPx:z.number().nonnegative().optional(),
   propDistancePx:z.number().nonnegative().optional(),tolerancePx:z.number().positive(),
+  differences:z.array(SeamDifferenceSchema).optional(),
+  exempted:z.strictObject({metric:SeamDifferenceSchema,reason:z.string()}).optional(),
 });
 export type EditorialContinuityEvidence=z.infer<typeof EditorialContinuityEvidenceSchema>;
 export const EditorialReviewClueSchema = z.strictObject({
@@ -92,7 +99,7 @@ const MarkedGripPoint = z.strictObject({ layerId: z.uuid(), partId: z.string().m
 export const RehearsalOcclusionRuleSchema = z.strictObject({
   occluderLayerId: z.uuid(), subjectLayerId: z.uuid(), eyeRegion: EyeRegion,
   eyeRegionSpace: z.enum(['display', 'subject-head']).optional(),
-  regionKind: z.enum(['eye', 'hand']).optional(),
+  regionKind: z.enum(['eye', 'hand', 'mouth']).optional(),
   ignoredFrames: z.array(Frame).max(24).optional(),
 }).refine(row => row.occluderLayerId !== row.subjectLayerId);
 export const RehearsalGripRuleSchema = z.strictObject({
@@ -122,6 +129,8 @@ export const RehearsalPerformanceReviewSchema = z.strictObject({
       pngSha256: ReviewDigest, coveredPixels: Frame, exposedPixels: Frame, unknownPixels: Frame,
       // Clock eligibility only, not a guarantee that an authored box matches this picture.
       nativeMarkClock: z.enum(['exact', 'off-grid']).optional() })).max(3).optional(),
+    // Fresh, identical retained pixel proof matched an author registration.
+    intentionalOcclusionFrames: z.array(Frame).max(3).optional(),
     checkDigest: ReviewDigest.optional(),
     peak: NativePeak.extend({ overlapRatio: z.number().min(0).max(1), adjacentFrames: z.tuple([Frame, Frame]) }).optional(),
     /** Exact source-clock locators for retained picture inspection, not pixel conclusions. */

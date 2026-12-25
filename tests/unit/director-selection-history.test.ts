@@ -352,3 +352,84 @@ it('distinguishes missing writes, omitted old actions and unreadable rows from a
     expect(editorProjectStore.getSnapshot()!.dirty).toBe(true);
   } finally { await act(async () => root.unmount()); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });
+
+it('compares the selected sound-only restoration without undoing later motion, then restores in one Undo', async () => {
+  const { ProjectSchema } = await import('../../src/domain');
+  const { SavedPerformanceComparison } = await import('../../src/renderer/shell/SavedPerformanceComparison');
+  const { reverseDirectorReview } = await import('../../src/renderer/shell/desktopAutomationDirector');
+  const base = buildProject(), assetId = crypto.randomUUID(), clipId = crypto.randomUUID();
+  const before = ProjectSchema.parse({ ...base, assets: [...base.assets, {
+    id: assetId, kind: 'audio', name: '门响', relativePath: 'assets/door.wav', mimeType: 'audio/wav', durationMs: 1000,
+  }], shots: [{ ...base.shots[0]!, audioClips: [{ id: clipId, name: '门响', role: 'sfx', assetId, startMs: 100, endMs: 800, offsetMs: 0, volume: 0.8 }] }] });
+  const adopted = structuredClone(before);
+  adopted.shots[0]!.audioClips[0]!.volume = 0.5;
+  adopted.shots[0]!.layers[0]!.x += 15;
+  const receipt = { ...prepareDirectorReview(before, adopted, [IDS.shot], '门响和动作'), savedPerformance: {
+    savedAt: 1000, layerId: adopted.shots[0]!.layers[0]!.id, kind: 'motion' as const, timeMs: 250,
+  } };
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(adopted)));
+  reopened.shots[0]!.layers[0]!.x += 22;
+  editorProjectStore.open('/sound', reopened);
+  const revision = editorProjectStore.getSnapshot()!.revision;
+  const instanceId = editorProjectStore.getProjectInstanceId()!;
+  const group = { shotId: IDS.shot, kind: 'sound' as const };
+  const host = document.createElement('div'), root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  try {
+    await act(async () => root.render(createElement(SavedPerformanceComparison, { instanceId, shotId: IDS.shot, revision, reviewId: receipt.id,
+      receipt, pending: false, action: { kind: 'reverse', reviewId: receipt.id, preview: true, groups: [group] },
+      onConfirm: () => editorProjectStore.editProject(project => reverseDirectorReview(project, receipt, [group]).project, '声音恢复') })));
+    const preview = scenePreviewStore.getSnapshot()?.previewProject;
+    expect(preview?.shots[0]!.audioClips[0]!.volume).toBe(0.8);
+    expect(preview?.shots[0]!.layers).toEqual(reopened.shots[0]!.layers);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(reopened);
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '取回旧声音')!.click());
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.audioClips[0]!.volume).toBe(0.8);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(reopened);
+  } finally { await act(async () => root.unmount()); editorProjectStore.clear(); vi.unstubAllGlobals(); }
+});
+
+it('uses the explicit story target for the consolidated review and retained draft scope', async () => {
+  const draftId = crypto.randomUUID(), otherDraftId = crypto.randomUUID(), operationId = crypto.randomUUID(), generation = crypto.randomUUID();
+  const session = { projectId: crypto.randomUUID(), sessionId: crypto.randomUUID(), instanceId: 2 };
+  const target = { kind: 'dialogue' as const, eventId: crypto.randomUUID(), content: '第二次剧情', shotId: IDS.shot, shotName: '事件镜头',
+    sequenceId: crypto.randomUUID(), occurrenceId: crypto.randomUUID(), takeId: crypto.randomUUID(), takeName: '正式版本',
+    sourceTimeMs: 250, outputTimeMs: 1250, available: true };
+  const send = vi.fn(async ({ action }: Command): Promise<DesktopAutomationResult> => {
+    expect(action.kind).toBe('story-context');
+    if (action.kind !== 'story-context') throw Error('unexpected action');
+    expect(action.target).toEqual(target);
+    return { ok: true, data: { projectSave: { revision: 5, dirty: true, status: 'unsaved' }, production: { total: 1, operations: [
+      { ok: true, data: { operationId, generation, status: 'unknown', steps: [{ id: 'motion', status: 'running' }, { id: 'sound', status: 'blocked', dependency: 'motion' }],
+        recoveryTarget: { nextStep: 'Use production.reconcile' }, nextAction: { name: 'production.status', operationId, generation } } },
+    ] }, reviews: { reviews: [{
+      status: 'recorded', reviewId: crypto.randomUUID(), title: '正确采纳', storyScope: 'same-appearance', shotIds: [IDS.shot],
+    }] }, drafts: { total: 2, offset: 0, unreadableCount: 0, summaries: [
+      { id: draftId, label: '同次留档', storyScope: 'same-appearance-and-take' },
+      { id: otherDraftId, label: '另一出镜', storyScope: 'other-appearance' },
+    ] } } };
+  });
+  const resume = vi.fn(), host = document.createElement('div'), root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: send } });
+  try {
+    await act(async () => root.render(createElement(DirectorSelectionHistory, { session, revision: 5, shotId: IDS.shot,
+      storyTarget: target, onResumeStoryDraft: resume, receiptChecks: createDirectorReceiptChecks(session.instanceId), blocked: false })));
+    expect(host.textContent).toContain('正确采纳');
+    expect(host.textContent).toContain('同次出镜同版本');
+    expect(host.textContent).toContain('出镜 1250 ms');
+    expect(host.textContent).toContain('有未保存修改');
+    expect(host.textContent).toContain('未知，勿重放');
+    expect(host.textContent).toContain('sound：阻塞（前置 motion）');
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '读取原操作状态')!.click());
+    expect(send.mock.calls.at(-1)?.[0].action).toMatchObject({ kind: 'story-context', productionOperationId: operationId, productionGeneration: generation });
+    const { DesktopRehearsalWorkbenchCommandSchema } = await import('../../src/shared/desktop-automation-api');
+    expect(DesktopRehearsalWorkbenchCommandSchema.safeParse({ name: 'director.review', session, expectedRevision: 5,
+      action: { kind: 'story-context', target, productionOperationId: operationId, productionGeneration: generation } }).success).toBe(true);
+    const buttons = [...host.querySelectorAll('button')].filter(button => button.textContent === '打开原留档');
+    expect(buttons[1]!.disabled).toBe(true);
+    await act(async () => buttons[0]!.click());
+    expect(resume).toHaveBeenCalledWith(draftId);
+  } finally { await act(async () => root.unmount()); vi.unstubAllGlobals(); }
+});

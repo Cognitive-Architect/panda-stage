@@ -24,6 +24,8 @@ export interface EditorialPreviewGeometry {
 }
 
 export interface GenesisScriptActions {
+  /** Existing workbench preview lifecycle, not a second playback state. */
+  previewOpen?: boolean;
   plan(request: GenesisScriptPlanRequest): Promise<GenesisScriptPlanResponse>;
   commit(request: GenesisScriptCommitRequest, label: string,
     present: (shotId: string, project: Project) => boolean,

@@ -506,3 +506,52 @@ describe('#1636 Dope Sheet selection scaling', () => {
     }
   });
 });
+
+it('remembers a same-name group on the real timeline and recalls only legal members without a project edit', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = buildTwoAnimatedImageLayersProject();
+  const shot = project.shots[0]!;
+  const a = shot.layers.find(row => row.id === IDS.layerAsset)!;
+  const b = shot.layers.find(row => row.id === LAYER_B_ID)!;
+  a.name = b.name = '孢子';
+  const c = { ...structuredClone(b), id: '00000000-0000-4000-8000-0000000000bc', zIndex: b.zIndex + 1, shotMotion: undefined };
+  shot.layers.push(c);
+  editorProjectStore.open('D:/remember-group.pandastage', project);
+  shotStore.select(IDS.shot);
+  selectionStore.setSelectedLayerIds([a.id, b.id], b.id);
+  const items = [
+    { kind: 'property-key' as const, layerId: a.id, target: { kind: 'layer' as const, layerId: a.id }, property: 'transform.offsetX' as const, timeMs: 42 },
+    { kind: 'property-key' as const, layerId: a.id, target: { kind: 'layer' as const, layerId: a.id }, property: 'transform.offsetX' as const, timeMs: 500 },
+    { kind: 'property-key' as const, layerId: b.id, target: { kind: 'layer' as const, layerId: b.id }, property: 'transform.rotationDeg' as const, timeMs: 500 },
+  ];
+  selectionStore.selectTimeItems(items);
+  timelineUiStore.seek(500, shot.durationMs);
+  const before = editorProjectStore.getSnapshot();
+  const history = editorProjectStore.history.getSnapshot();
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const control = (id: string) => host.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)!;
+  try {
+    await act(async () => root.render(createElement(PendingDialoguePlacementProvider, null, createElement(TimelineDock))));
+    await act(async () => control('timeline-remember-group').click());
+    expect(control('timeline-recall-group').textContent).toContain('2');
+    await act(async () => { selectionStore.toggleLayerSelection(b.id); timelineUiStore.seek(750, shot.durationMs); });
+    expect(selectionStore.getSelectedTimeItems()).toEqual(items.slice(0, 2));
+    expect(selectionStore.getSelectedLayerIds()).toEqual([a.id]);
+    await act(async () => control('timeline-recall-group').click());
+    expect(selectionStore.getSelectedLayerIds()).toEqual([a.id, b.id]);
+    expect(selectionStore.getSelectedTimeItems()).toEqual(items);
+    expect(timelineUiStore.getSnapshot()).toMatchObject({ currentTimeMs: 500, focusedTrackLayerId: b.id, trackFilter: 'selected' });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot()).toBe(history);
+    // Removing primary B cannot leave its native time key in the actual
+    // selection submitted to a real Dope Sheet edit.
+    await act(async () => selectionStore.toggleLayerSelection(b.id));
+    const untouchedB = editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === b.id);
+    const untouchedC = editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === c.id);
+    await act(async () => control('timeline-selection-scale-double').click());
+    const after = editorProjectStore.getSnapshot()!.project.shots[0]!;
+    expect(after.layers.find(row => row.id === b.id)).toEqual(untouchedB);
+    expect(after.layers.find(row => row.id === c.id)).toEqual(untouchedC);
+    expect(after.layers.find(row => row.id === a.id)).not.toEqual(a);
+  } finally { await act(async () => root.unmount()); host.remove(); }
+});

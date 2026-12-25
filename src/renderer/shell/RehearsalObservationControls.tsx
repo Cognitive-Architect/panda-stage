@@ -1,10 +1,11 @@
-import { OcclusionPictureReferenceSchema } from '../../domain/models/reviewMark';
-import { recordRetainedOcclusionPicture } from '../../domain/services/ReviewMarkService';
+import { OcclusionPictureReferenceSchema, type OcclusionPictureReference } from '../../domain/models/reviewMark';
+import { isReviewMarkOnlyChange, recordRetainedOcclusionPicture } from '../../domain/services/ReviewMarkService';
 import { ExportRasterWorkSchema } from '../../shared/export-production-check';
-import { editorProjectStore } from '../stores/EditorProjectStore';
+import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { editFollowMethodLibrary, followMethodProcedure, readFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
 import type { FollowMethodAction } from '../../domain/models/rehearsalFollowMethod';
-import { EditorialRangeSupportSchema, formatEditorialFrameSpan, type editorialReviewTargets } from '../../shared/rehearsal-editorial-observation';
+import { EditorialRangeSupportSchema, formatEditorialFrameSpan, type editorialReviewTargets, type editorialContinuityChoices, type editorialContinuityDetailChoices } from '../../shared/rehearsal-editorial-observation';
 import { DEFAULT_OBSERVATION_OUTPUT_SIZE, MAX_PROJECT_REHEARSAL_FRAMES, ObservationReachProbeSchema, ObservationSamplesSchema, observationRegionFits } from '../../shared/desktop-frame-observation';
 import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, EditorialReviewClueSchema, EditorialReviewEvidenceSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, RehearsalOcclusionRuleSchema, RehearsalGripRuleSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
@@ -43,6 +44,21 @@ const ObservationReceipt = z.object({
   playbackAvailable: z.boolean(),
   prefixPlaybackFrames: z.array(z.int().nonnegative()).optional(),
   prefixAudioUnavailable: z.literal(true).optional(),
+  progress: z.object({ basis: z.literal('main-admission-to-verified-artifacts'), observationId: z.uuid().optional(),
+    clientPresentation: z.literal('not-observed-by-main'),
+    firstReadableFrameMs: z.number().nonnegative().optional(), targetReadableMs: z.number().nonnegative().optional(),
+    prioritiesReadableMs: z.number().nonnegative().optional(), openingPicturesReadableMs: z.number().nonnegative().optional(),
+    openingSoundReadyMs: z.number().nonnegative().optional(), firstPlayableMs: z.number().nonnegative().optional(),
+    firstAudiblePlayableMs: z.number().nonnegative().optional(), fullReadyMs: z.number().nonnegative().optional(),
+    settledMs: z.number().nonnegative().optional(),
+    lanes: z.array(z.object({ candidateId: z.uuid(), targetPngReadableMs: z.number().nonnegative().optional(),
+      openingSoundReadyMs: z.number().nonnegative().optional(), openingSound: z.enum(['verified-waveform', 'explicit-silent', 'unavailable']).optional() })).optional(),
+  }).optional(),
+  beatPreview: z.object({ status: z.enum(['pending', 'available', 'unavailable', 'full-context']),
+    reason: z.enum(['anchor-unverified', 'outside-context', 'short-window-budget', 'frames-missing', 'sound-unavailable', 'publication-failed', 'retained-evidence-lost', 'stale-observation', 'cancelled', 'not-planned']).optional(),
+    startFrame: z.int().nonnegative().optional(), endFrame: z.int().nonnegative().optional(),
+    lanes: z.array(z.object({ candidateId: z.uuid(), driverMs: z.number(), onsetMs: z.number(), tailEndMs: z.number(), sound: z.enum(['scheduled', 'silent']) })).optional(),
+  }).optional(),
   queued: z.boolean().optional(),
   reusableFollowMethod: RehearsalFollowMethodSchema.optional(),
   methodTrial: z.literal('preview-only').optional(),
@@ -67,12 +83,25 @@ const ObservationReceipt = z.object({
 type Receipt = z.infer<typeof ObservationReceipt>;
 const verifiedMotionCandidate = (receipt: Receipt, candidateId: string) =>
   receipt.status === 'completed' && receipt.candidates.some(row => row.id === candidateId && row.verifiedMotionFrames && !row.missing.length);
-type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; receiptOrder?: number; statusError?: string; controlError?: string; expired?: true; originSupport?: Receipt['editorialSupport'] };
+type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; submittedAt?: number; receiptOrder?: number; statusError?: string; controlError?: string; expired?: true; originSupport?: Receipt['editorialSupport'] };
 // Order responses by when status was requested, not when a prior file read began.
 function applyReceipt(entry: ObservationEntry, next: Receipt, order: number): ObservationEntry {
   if (order <= (entry.receiptOrder ?? 0) || next.revision !== entry.receipt.revision ||
       (entry.receipt.status !== 'running' && next.status === 'running')) return entry;
   return { ...entry, receipt: next, receiptOrder: order, statusError: undefined };
+}
+
+/** Same Main observation timings are useful on demand; never infer actual
+ * presentation or hearing from an artifact's readiness. */
+function ObservationStageTimings({ receipt }: { receipt: Receipt }) {
+  const timings = receipt.progress!;
+  const ms = (value: number | undefined) => value === undefined ? '—' : Math.round(value) + ' ms';
+  return <details data-observation-job={timings.observationId ?? receipt.jobId}>
+    <summary>观察阶段统计</summary>
+    <p>自 Main 受理：目标 PNG 齐 {ms(timings.targetReadableMs)} · 节拍画格齐 {ms(timings.openingPicturesReadableMs)} · 各版节拍同期声准备 {ms(timings.openingSoundReadyMs)} · 可播文件 {ms(timings.firstPlayableMs)} · 完整就绪 {ms(timings.fullReadyMs)}</p>
+    {timings.lanes?.map(lane => <p key={lane.candidateId}>{receipt.candidates.find(row => row.id === lane.candidateId)?.label ?? '候选'} · 目标 PNG {ms(lane.targetPngReadableMs)} · {lane.openingSound === 'explicit-silent' ? '明确静音' : lane.openingSound === 'verified-waveform' ? '同期声文件已核验' : lane.openingSound === 'unavailable' ? '同期声不可用' : '同期声待核对'} {ms(lane.openingSoundReadyMs)}</p>)}
+    <p>客户端画布、媒体时钟与掉帧见同一观察的回放统计；不等于实际显示或导演听感。</p>
+  </details>;
 }
 
 const PriorityPreview = z.object({
@@ -85,11 +114,11 @@ const PriorityPreview = z.object({
 
 type PictureMarkerSource = { jobId: string; frameIndex: number; id: string; version: number; label: string };
 
-function PriorityPresentation({ value, laneOrder, eyeMarker }: {
-  value: z.infer<typeof PriorityPreview>; laneOrder: readonly string[];
-  eyeMarker?: { width: number; height: number; mark: (region: string, kind: 'eye' | 'hand', source: PictureMarkerSource) => void };
+function PriorityPresentation({ value, laneOrder, eyeMarker, submittedAt }: {
+  value: z.infer<typeof PriorityPreview>; laneOrder: readonly string[]; submittedAt?: number;
+  eyeMarker?: { width: number; height: number; mark: (region: string, kind: 'eye' | 'hand' | 'mouth', source: PictureMarkerSource) => void };
 }) {
-  const [marker, setMarker] = useState<{ id: string; kind: 'eye' | 'hand'; first?: { x: number; y: number } }>();
+  const [marker, setMarker] = useState<{ id: string; kind: 'eye' | 'hand' | 'mouth'; first?: { x: number; y: number } }>();
 
   const surface = useRef<HTMLDivElement>(null);
   const [loaded, setLoaded] = useState<ReadonlySet<string>>(new Set());
@@ -99,6 +128,7 @@ function PriorityPresentation({ value, laneOrder, eyeMarker }: {
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; decodeEpochs.current.clear(); }; }, []);
   const mountedAt = useRef(performance.now());
+  const submissionToMountMs = submittedAt === undefined ? undefined : Math.max(0, mountedAt.current - submittedAt);
   const [decodedAtMs, setDecodedAtMs] = useState<number>();
   const [viewportAtMs, setViewportAtMs] = useState<number>();
   const [presented, setPresented] = useState(false);
@@ -148,9 +178,14 @@ function PriorityPresentation({ value, laneOrder, eyeMarker }: {
     data-observation-viewport-opportunity={presented ? "observed" : "unknown"}
     data-observation-timing-basis="priority-component-mount"
     data-observation-decode-ms={!value.missingRows?.length && decoded.size === value.rows.length ? decodedAtMs : undefined}
-    data-observation-viewport-opportunity-ms={presented ? viewportAtMs : undefined}>
+    data-observation-viewport-opportunity-ms={presented ? viewportAtMs : undefined}
+    data-observation-submit-to-decode-ms={submissionToMountMs !== undefined && decodedAtMs !== undefined &&
+      !value.missingRows?.length && decoded.size === value.rows.length ? Math.round(submissionToMountMs + decodedAtMs) : undefined}
+    data-observation-submit-to-viewport-opportunity-ms={submissionToMountMs !== undefined && presented && viewportAtMs !== undefined
+      ? Math.round(submissionToMountMs + viewportAtMs) : undefined}>
     <span role="status">{presented ? '全部优先画格已加载，视口相交并经过绘制机会（裁剪、遮挡和实际显示未核验）'
       : 'Main 画格已可读；客户端呈现未证实'} · 客户端明确解码 {decoded.size}/{value.rows.length} 张；不等于实际显示。</span>
+    {submissionToMountMs !== undefined && <details><summary>客户端画格耗时</summary><p>自提交（含等待和打开优先画格）：明确解码齐 {decodedAtMs !== undefined && !value.missingRows?.length && decoded.size === value.rows.length ? Math.round(submissionToMountMs + decodedAtMs) + ' ms' : '—'} · 视口绘制机会 {presented && viewportAtMs !== undefined ? Math.round(submissionToMountMs + viewportAtMs) + ' ms' : '—'}；物理显示未知。</p></details>}
     <div ref={surface} className="rehearsal-priority-previews" aria-label={'F' + value.frameIndex + ' 版本对照'}>
       {laneOrder.map(id => {
         const row = value.rows.find(item => item.id === id);
@@ -201,8 +236,10 @@ function PriorityPresentation({ value, laneOrder, eyeMarker }: {
             <><Button variant="secondary" onClick={() => setMarker(marker?.id === row.id && marker.kind === 'eye' ? undefined : { id: row.id, kind: 'eye' })}>
               {marker?.id === row.id && marker.kind === 'eye' ? '取消标注眼框' : '在 ' + row.label + ' 图上标注眼框'}</Button>
               <Button variant="secondary" onClick={() => setMarker(marker?.id === row.id && marker.kind === 'hand' ? undefined : { id: row.id, kind: 'hand' })}>
-                {marker?.id === row.id && marker.kind === 'hand' ? '取消标注手框' : '在 ' + row.label + ' 图上标注手框'}</Button></>}
-          {marker?.id === row.id && <span role="status">{marker.first ? '点选另一角' : marker.kind === 'hand' ? '点选手框一角' : '点选眼框一角'}</span>}
+                {marker?.id === row.id && marker.kind === 'hand' ? '取消标注手框' : '在 ' + row.label + ' 图上标注手框'}</Button>
+              <Button variant="secondary" onClick={() => setMarker(marker?.id === row.id && marker.kind === 'mouth' ? undefined : { id: row.id, kind: 'mouth' })}>
+                {marker?.id === row.id && marker.kind === 'mouth' ? '取消标注嘴框' : '在 ' + row.label + ' 图上标注嘴框'}</Button></>}
+          {marker?.id === row.id && <span role="status">{marker.first ? '点选另一角' : marker.kind === 'hand' ? '点选手框一角' : marker.kind === 'mouth' ? '点选嘴框一角' : '点选眼框一角'}</span>}
         </figure>;
       })}
     </div>
@@ -216,7 +253,8 @@ const AUDIT_LABEL: Record<RehearsalAuditFinding['code'], string> = {
   'off-canvas': '锚点出画', 'invisible-layer': '图层不可见', 'missing-asset': '未求出素材', 'parent-fallback': '装配回退',
   'layer-overlap': '锚点接近', 'support-drift': '固定支撑点位移', 'loop-seam': '循环端点骨点偏差', 'contact-sound-clock': '接触声时序偏移',
 };
-function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, eyeReferenceJump, selectEyePicture, eyePictureAvailable, approvePicture }: { report: RehearsalAuditReport;
+function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, eyeReferenceJump, selectEyePicture, eyePictureAvailable, approvePicture, problemPicture, locatePicture, preferredFrame }: { report: RehearsalAuditReport;
+  problemPicture?: (frame: number) => void; locatePicture?: (frame: number) => void; preferredFrame?: number;
   approvePicture?: (frame: number) => void;
   selectEyePicture?: (frame: number) => void; eyePictureAvailable?: (frame: number) => boolean;
   jump?: (finding: RehearsalAuditLocator) => void; referenceJump?: (finding: RehearsalAuditLocator) => void; performanceReferenceJump?: (finding: RehearsalAuditLocator) => void; eyeReferenceJump?: (finding: RehearsalAuditLocator) => void }) {
@@ -242,10 +280,14 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
     {report.performanceReview?.eye && (() => {
       const eye = report.performanceReview.eye, peak = eye.peak;
       const retained = peak && report.retainedFrames.some(range => peak.frame >= range.startFrame && peak.frame <= range.endFrame);
+      const exactFrames = eye.outputScope?.exclusiveFrames ?? [];
+      const reviewFrames = eye.peakPictureFrames?.map(row => row.frame) ?? (preferredFrame !== undefined ? [preferredFrame] : []);
+      const links = reviewFrames.filter(frame => exactFrames.includes(frame) && report.retainedFrames.some(range => frame >= range.startFrame && frame <= range.endFrame));
       return <section aria-label="眼部遮挡几何疑点">
-        <p>{eye.outputScope ? '指定出镜 · 作品帧钟 · ' : ''}{eye.input.regionKind === 'hand' ? '手部' : '眼部'}遮挡几何疑点（非像素裁判） · {{ clear: '未见几何疑点', occluded: '发现几何疑点', unverified: '未能核对' }[eye.status]}</p>
+        <p>{eye.outputScope ? '指定出镜 · 作品帧钟 · ' : ''}{eye.input.regionKind === 'hand' ? '手部' : eye.input.regionKind === 'mouth' ? '嘴部' : '眼部'}遮挡几何疑点（非像素裁判） · {{ clear: '未见几何疑点', occluded: '发现几何疑点', unverified: '未能核对' }[eye.status]}</p>
         <p>已核几何：{eye.checkedRanges.map(range => 'F' + range.firstFrame + '–F' + range.lastFrame).join('、') || '无'}。</p>
         {eye.input.ignoredFrames?.length ? <p>声明故意遮眼 F{eye.input.ignoredFrames.join('、F')}；实际几何相叠但略过提示 F{eye.ignoredFrames.join('、F') || '无'}。</p> : null}
+        {!!eye.intentionalOcclusionFrames?.length && <p>已认可的原框遮挡 F{eye.intentionalOcclusionFrames.join('、F')}：仅解除对应几何提示，保留实际像素核对和其余疑点。</p>}
         {eye.unverifiedRanges.map(range => <p key={range.firstFrame}>未查 F{range.firstFrame}–F{range.lastFrame}：{range.reason}</p>)}
         {peak && <p>峰帧 F{peak.frame} · {(peak.overlapRatio * 100).toFixed(1)}% 几何眼框相叠
           {jump && retained && <Button variant="secondary" onClick={() => jump({ timeMs: peak.timeMs, layerIds: [eye.input.occluderLayerId, eye.input.subjectLayerId] })}>定位遮挡峰帧</Button>}{eyeReferenceJump && <Button variant="secondary" onClick={() => eyeReferenceJump({ timeMs: peak.timeMs, layerIds: [eye.input.occluderLayerId, eye.input.subjectLayerId] })}>回原版同帧</Button>}{!retained && ' · 对应成像缺失'}</p>}
@@ -257,6 +299,9 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
           {approvePicture && sample.nativeMarkClock === 'exact' && eye.input.regionKind !== 'hand' && <Button variant="secondary" onClick={() => approvePicture(sample.frame)}>记录此框有意遮挡并关联留档</Button>}
           {approvePicture && sample.nativeMarkClock === 'exact' && eye.input.regionKind === 'hand' && !sample.coveredPixels && !sample.unknownPixels && sample.exposedPixels > 0 &&
             <Button variant="secondary" onClick={() => approvePicture(sample.frame)}>记下此可见手框用于握点返工</Button>}</p>)}
+        {(problemPicture || locatePicture) && links.map(frame => <p key={'link-' + frame}>F{frame} · 所选出场与原框
+          {problemPicture && <Button variant="secondary" onClick={() => problemPicture(frame)}>{locatePicture ? '记下返修框并定位' : '记下返修框'}</Button>}
+          {locatePicture && <Button variant="secondary" onClick={() => locatePicture(frame)}>定位此出场与对象</Button>}</p>)}
         {eye.peakPictureFrames?.length ? <div>
           <p>峰帧与邻帧留档（{eye.contourSamples?.length ? '未核部分仍未知，请对照实际画格' : '像素是否挡眼仍未知，请对照实际画格'}）</p>
           {eye.peakPictureFrames.map(frame => {
@@ -374,13 +419,17 @@ export interface RehearsalObservationControlsProps {
   projectWindow?: { first: number; after: number; total: number; fps: number };
   editorialObservation?: { id: string; label: string; frameCount: number; fps?: number;
     reviewOccurrences?: readonly { id: string; label: string; first: number; last: number; takeId?: string }[];
-    reviewTargets?: (occurrenceId: string, frame: number, takeId: string | null, layerId?: string) => ReturnType<typeof editorialReviewTargets> };
+    continuityDetails?: (rule:NonNullable<z.infer<typeof EditorialReviewClueSchema>['continuity']>,frame:number) => ReturnType<typeof editorialContinuityDetailChoices>;
+    continuityChoices?: (occurrenceId:string,frame:number,actorLayerId:string) => ReturnType<typeof editorialContinuityChoices>;
+    reviewTargets?: (occurrenceId: string, frame: number, takeId: string | null, layerId?: string) => ReturnType<typeof editorialReviewTargets>;
+    beatAnchors?: (occurrenceId: string) => readonly { cueId: string; clipId: string; label: string }[] };
   contactLayers?: readonly { id: string; label: string }[];
   auditSources?: readonly (AuthoredReviewSource & { label: string })[];
   auditLayers?: readonly { id: string; label: string }[];
   soundChecks?: readonly { cueId: string; clipId: string; label: string }[];
   jumpToAudit?: (shotId: string, finding: RehearsalAuditLocator, revision: number, candidateId: string, observedCandidateVersion?: number) => void;
-  jumpToEditorialClue?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId?: string | null) => void;
+  jumpToEyeLocation?: (picture: OcclusionPictureReference, saved?: { before: EditorProjectSnapshot; after: EditorProjectSnapshot; markId: string }) => void;
+  jumpToEditorialClue?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId?: string | null, endpointShotId?: string) => void;
   declareAirborne?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId: string | null) => void;
   jumpToContact?: (target: ObservedContactTarget, kind: ContactJump, receiptRevision: number) => void;
   shortlistActions?: readonly { label: string; action: ObserveRehearsalAction }[];
@@ -401,7 +450,7 @@ function FollowAdviceConfirmation({ condition, advice, disabled }: { condition: 
 }
 
 export function RehearsalObservationControls({
-  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, stageSize, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, declareAirborne, jumpToContact, shortlistActions, screeningOnly, submit,
+  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, stageSize, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, jumpToEyeLocation, declareAirborne, jumpToContact, shortlistActions, screeningOnly, submit,
 }: RehearsalObservationControlsProps) {
   const [first, setFirst] = useState(currentFrame);
   const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
@@ -421,6 +470,11 @@ export function RehearsalObservationControls({
   const [clueLayer, setClueLayer] = useState('');
   const [clueSource, setClueSource] = useState('');
   const [clueAirborne, setClueAirborne] = useState(false);
+  const [continuityChoice, setContinuityChoice] = useState('');
+  const [seamDetailsDraft, setSeamDetailsDraft] = useState({prop:'',head:'',target:'',leftOwner:'selected-actor' as 'selected-actor'|'unowned',
+    rightOwner:'selected-actor' as 'selected-actor'|'unowned',leftAxis:'',rightAxis:'',
+    exemption:'' as ''|'joint-displacement'|'prop-displacement'|'grip-offset'|'ownership'|'gaze-heading'});
+  const resetSeamDetails=()=>setSeamDetailsDraft({prop:'',head:'',target:'',leftOwner:'selected-actor',rightOwner:'selected-actor',leftAxis:'',rightAxis:'',exemption:''});
   const [cluePage, setCluePage] = useState(0);
   const clueAppearance = clueSelection || undefined;
   const requestedClueFrame = clueFrame.trim() ? Number(clueFrame) : NaN;
@@ -434,13 +488,33 @@ export function RehearsalObservationControls({
   const visibleCluePage = Math.min(cluePage, maxCluePage);
   const clueOptions = clueSources.slice(visibleCluePage * REVIEW_PAGE_SIZE, (visibleCluePage + 1) * REVIEW_PAGE_SIZE);
   if (clueNative && !clueOptions.includes(clueNative)) clueOptions.unshift(clueNative);
+  const seamChoices=frameInAppearance&&clueOccurrence&&clueLayer ? editorial?.continuityChoices?.(clueOccurrence,requestedClueFrame,clueLayer)??[] : [];
+  const seamChoiceKey=(entry:NonNullable<typeof seamChoices>[number])=>JSON.stringify([clueScope,requestedClueFrame,entry.value]);
+  const seam=seamChoices.find(entry=>seamChoiceKey(entry)===continuityChoice);
+  const details=seam&&editorial?.continuityDetails?.(seam.value,requestedClueFrame);
+  const detailKey=(value:{left:unknown,right:unknown})=>JSON.stringify([continuityChoice,value.left,value.right]);
+  const seamProp=details?.props.find(row=>detailKey(row)===seamDetailsDraft.prop);
+  const head=details?.heads.find(row=>detailKey(row)===seamDetailsDraft.head);
+  const target=details?.targets.find(row=>detailKey(row)===seamDetailsDraft.target);
+  const gazeRequested=!!(seamDetailsDraft.head||seamDetailsDraft.target||seamDetailsDraft.leftAxis||seamDetailsDraft.rightAxis);
+  const leftAxis=seamDetailsDraft.leftAxis.trim()?Number(seamDetailsDraft.leftAxis):NaN;
+  const rightAxis=seamDetailsDraft.rightAxis.trim()?Number(seamDetailsDraft.rightAxis):NaN;
+  const seamDetailValid=!seam||(!seamDetailsDraft.prop||seamProp)&&(!gazeRequested||head&&target&&Number.isFinite(leftAxis)&&Number.isFinite(rightAxis));
+  const seamValue=seam&&{
+    left:{...seam.value.left,...(seamProp&&{prop:{...seamProp.left,expectedOwner:seamDetailsDraft.leftOwner}}),
+      ...(head&&target&&{gaze:{headBoneId:head.left,targetLayerId:target.left,axisDeg:leftAxis}})},
+    right:{...seam.value.right,...(seamProp&&{prop:{...seamProp.right,expectedOwner:seamDetailsDraft.rightOwner}}),
+      ...(head&&target&&{gaze:{headBoneId:head.right,targetLayerId:target.right,axisDeg:rightAxis}})},
+    ...(seamDetailsDraft.exemption&&{intentionalJump:{metric:seamDetailsDraft.exemption,reason:clueNote}}),
+  };
   const clue = EditorialReviewClueSchema.safeParse({
     occurrenceId: clueOccurrence, frame: requestedClueFrame, category: clueCategory,
     expectation: clueExpectation, note: clueNote, layerId: clueLayer || undefined,
     source: clueNative && { kind: clueNative.kind, id: clueNative.id },
+    continuity: seamValue,
     technique: clueAirborne && clueLayer && clueNative?.kind === 'timeline-event' ? { kind: 'intentional-airborne' } : undefined,
   });
-  const clueValid = clue.success && frameInAppearance && (!editorial?.reviewTargets || clueTargets) &&
+  const clueValid = clue.success && seamDetailValid && frameInAppearance && (!editorial?.reviewTargets || clueTargets) &&
     (!clueSource || clueNative) && (!clueLayer || clueTargets && clueTargets.layers.some(row => row.id === clueLayer));
   const [seqOccBinding, setSeqOccBinding] = useState<{ scope: string; occurrenceId: string }>();
   const seqOccurrences = editorial?.reviewOccurrences ?? [];
@@ -521,6 +595,7 @@ export function RehearsalObservationControls({
   const [loopSeam, setLoopSeam] = useState(false);
   const [intentionalSlide, setIntentionalSlide] = useState(false);
   const [soundKey, setSoundKey] = useState('');
+  const [beatTail, setBeatTail] = useState('');
   const [overlapDraft, setOverlapDraft] = useState({ scope: '', first: '', second: '', reason: '' });
   const [expectedOffset, setExpectedOffset] = useState(0);
   const [noteCategory, setNoteCategory] = useState<keyof typeof AuthoredReviewIssueLabels>('seam');
@@ -545,6 +620,17 @@ export function RehearsalObservationControls({
     (!!noteCandidate && !chosen.some(candidate => candidate.id === noteCandidate)));
   const support = followTargets?.find(target => target.boneId && target.layerId + ':' + target.boneId === supportKey);
   const sound = soundChecks?.find(item => item.cueId + ':' + item.clipId === soundKey);
+  const occurrenceBeats = manualOccurrence && editorial?.beatAnchors ? editorial.beatAnchors(manualOccurrence.id) : undefined;
+  // Preserve the lawful source-Shot contact audit choices. A source-only
+  // cue remains explicitly labelled; the occurrence planner will not infer
+  // a match on a different Take.
+  const beatOptions = occurrenceBeats ? [...occurrenceBeats, ...(soundChecks ?? []).filter(row =>
+    !occurrenceBeats.some(beat => beat.cueId === row.cueId && beat.clipId === row.clipId))
+    .map(row => ({ ...row, label: '源镜 · ' + row.label }))] : soundChecks;
+  const beatSound = beatOptions?.find(item => item.cueId + ':' + item.clipId === soundKey);
+  const beatTailMs = beatTail.trim() ? Number(beatTail) : undefined;
+  const beatTailInvalid = !!beatSound && beatTailMs !== undefined && (!Number.isInteger(beatTailMs) || beatTailMs <= 0 || beatTailMs > 30_000);
+  const beatAnchor = beatSound && !beatTailInvalid ? { cueId: beatSound.cueId, clipId: beatSound.clipId, ...(beatTailMs !== undefined && { tailMs: beatTailMs }) } : undefined;
   const overlapScope = JSON.stringify([scope, shotId, first, last, output.width, output.height, chosen.map(row => [row.id, row.version]), targetScope, targetFrame]);
   const perf = performanceDraft.scope === overlapScope ? performanceDraft : { scope: overlapScope, eyeLayer: '', subject: '', region: '', ignored: '',
     handLayer: '', handPart: '', handPoint: '', propLayer: '', propPart: '', propPoint: '', gripStart: '', release: '', occluded: '', intentional: '' };
@@ -553,7 +639,7 @@ export function RehearsalObservationControls({
     setPerformanceDraft({ ...perf, [key]: value });
     if (key === 'region') { setPictureMarker(undefined); setRegionKindDraft(undefined); }
   };
-  const [regionKindDraft, setRegionKindDraft] = useState<{ scope: string; kind: 'eye' | 'hand' }>();
+  const [regionKindDraft, setRegionKindDraft] = useState<{ scope: string; kind: 'eye' | 'hand' | 'mouth' }>();
   const regionKind = regionKindDraft?.scope === overlapScope ? regionKindDraft.kind : undefined;
   const optionalNumbers = (value: string) => value.trim() ? numbers(value) : [];
   const regionParts = optionalNumbers(perf.region), hand = optionalNumbers(perf.handPoint), prop = optionalNumbers(perf.propPoint);
@@ -665,6 +751,7 @@ export function RehearsalObservationControls({
         action = { ...action, candidateVersions: versions as { id: string; version: number }[] };
       }
       if (verifySource && !await verifySource()) return;
+      const submittedAt = performance.now();
       const response = await submit(action);
       if (!response.ok) {
         setSubmissionError({ scope, message: response.message });
@@ -674,7 +761,7 @@ export function RehearsalObservationControls({
       }
       const receipt = ObservationReceipt.parse(response.data);
       setHistory(previous => ({ scope, entries: [
-        ...(previous?.scope === scope ? previous.entries.slice(-11) : []), { action, receipt, ...(originSupport ? { originSupport } : {}) },
+        ...(previous?.scope === scope ? previous.entries.slice(-11) : []), { action, receipt, submittedAt, ...(originSupport ? { originSupport } : {}) },
       ] }));
       setJobId(action.jobId);
     } catch { setSubmissionError({ scope, message: '无法开始观察，请重新选择画格。' }); }
@@ -846,17 +933,18 @@ export function RehearsalObservationControls({
   }
 
   function watchCut(targetLocal = false) {
-    if (!projectWindow) return;
+    if (!projectWindow || targetLocal && beatTailInvalid) return;
     const { first, after, total, fps } = projectWindow;
     const { startFrame, endFrame, pose } = computeCutWindow(total, fps, first, after, first + currentFrame, 5);
     return perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
       candidateIds: selectedCandidates, output, continuous: {
         projectTimeline: true, startFrame, endFrame, priorityFrames: [pose], previewInitialPlayback: targetLocal ? 'target' : true,
+        ...(targetLocal && beatAnchor && { beatAnchor }),
       } });
   }
 
   function watchEditorialCut(targetSeconds: 3 | 5, targetLocal = false) {
-    if (!editorial?.fps || !selectedSeqOccurrence || editorial.frameCount <= 0 || !targetValid) return;
+    if (!editorial?.fps || !selectedSeqOccurrence || editorial.frameCount <= 0 || !targetValid || targetLocal && beatTailInvalid) return;
     const { first, last } = selectedSeqOccurrence;
     const { startFrame, endFrame, pose } = computeCutWindow(
       editorial.frameCount, editorial.fps, first, last + 1, targetFrame, targetSeconds,
@@ -865,6 +953,7 @@ export function RehearsalObservationControls({
       candidateIds: selectedCandidates, output, continuous: {
         editorialSequenceId: editorial.id, editorialOccurrenceId: selectedSeqOccurrence.id,
         startFrame, endFrame, priorityFrames: [pose, pose - 1, pose + 1].filter(frame => frame >= startFrame && frame <= endFrame), previewInitialPlayback: targetLocal ? 'target' : true,
+        ...(targetLocal && beatAnchor && { beatAnchor }),
       } });
   }
 
@@ -918,7 +1007,9 @@ export function RehearsalObservationControls({
   // loses authority. Full saved context and the running capture are retained.
   const revokedTargetViewers = useRef(new Set<string>());
   const targetViewer = useRef<{ binding: string; jobId: string; session: typeof session; revision: number } | undefined>(undefined);
-  const targetViewerBinding = priorityApplicable ? JSON.stringify([scope, jobId, actionPriority, targetFrame, expectedPose,
+  const targetPreviewApplicable = priorityApplicable && !beatTailInvalid &&
+    JSON.stringify(acceptedAction?.continuous?.beatAnchor) === JSON.stringify(beatAnchor);
+  const targetViewerBinding = targetPreviewApplicable ? JSON.stringify([scope, jobId, actionPriority, targetFrame, expectedPose, beatAnchor,
     editorialPriority, acceptedAction?.continuous?.editorialOccurrenceId, output, expectedLanes, candidates.map(row => [row.id, row.version])]) : undefined;
   const revokeTargetViewer = useCallback(() => {
     const viewer = targetViewer.current;
@@ -1004,36 +1095,56 @@ export function RehearsalObservationControls({
     finally { if (current()) setReadingPriority(false); }
   }
 
-  async function approveOcclusionPicture(frameIndex: number, candidateVersion: number) {
+  async function approveOcclusionPicture(frameIndex: number, candidateVersion: number, action: 'approve' | 'problem' | 'locate' = 'approve') {
     if (!jobId || expired || !scopeApplicable || busy) return;
     const generation = priorityGeneration.current;
     const snapshot = editorProjectStore.getSnapshot();
+    const eye = receipt?.candidates.find(row => row.id === setId && row.version === candidateVersion)?.audit?.performanceReview?.eye;
+    const outputScope = eye?.outputScope;
     if (!snapshot || snapshot.project.id !== projectId || snapshot.revision !== revision ||
-      editorProjectStore.getProjectInstanceId() !== instanceId) return;
+      editorProjectStore.getProjectInstanceId() !== instanceId || !eye || !outputScope?.exclusiveFrames.includes(frameIndex)) return;
     try {
       const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
         operation: 'read-occlusion-picture', jobId, session, expectedRevision: revision,
-        candidateId: setId, candidateVersion, frameIndex,
+        candidateId: setId, candidateVersion, frameIndex, ...(action !== 'approve' && { problem: true }),
       });
       if (!result.ok) throw Error(result.message);
       const picture = OcclusionPictureReferenceSchema.parse(result.data);
       if (latestPriority.current !== priorityBinding || priorityGeneration.current !== generation ||
-        picture.jobId !== jobId || picture.shotId !== shotId || picture.candidateId !== setId ||
-        picture.candidateVersion !== candidateVersion || picture.frame !== frameIndex ||
+        picture.jobId !== jobId || picture.projectId !== projectId || picture.revision !== revision || picture.shotId !== shotId ||
+        picture.candidateId !== setId || picture.candidateVersion !== candidateVersion || picture.frame !== frameIndex ||
+        picture.sequenceId !== outputScope.sequenceId || picture.occurrenceId !== outputScope.occurrenceId || picture.takeId !== outputScope.takeId ||
+        picture.subjectLayerId !== eye.input.subjectLayerId || picture.occluderLayerId !== eye.input.occluderLayerId ||
+        picture.regionKind !== eye.input.regionKind || !(['x', 'y', 'width', 'height'] as const).every(key => picture.region[key] === eye.input.eyeRegion[key]) ||
         editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instanceId) return;
-      editorProjectStore.editProject(project => recordRetainedOcclusionPicture(project, picture, picture.regionKind === 'hand' ? 'visible-hand' : 'occlusion'),
-        picture.regionKind === 'hand' ? '记录可见手框与真实留档' : '记录有意遮挡与真实留档');
+      if (action === 'locate') { jumpToEyeLocation?.(picture); return; }
+      const saved = editorProjectStore.editProject(project => recordRetainedOcclusionPicture(project, picture, action === 'problem' ? 'problem' : picture.regionKind === 'hand' ? 'visible-hand' : 'occlusion'), {
+        label: action === 'problem' ? '记录真实画格返修批注' : picture.regionKind === 'hand' ? '记录可见手框与真实留档' : '记录有意遮挡与真实留档',
+        guard: { snapshot, projectInstanceId: instanceId, onStale: () => Error('工程已变化，请重新观察。') },
+      });
+      // The old observation scope is invalid as soon as the mark increments
+      // revision. Only carry this exact author-selected picture through its
+      // own mark-only commit, using the returned canonical project.
+      if (action === 'problem' && jumpToEyeLocation) {
+        const after = editorProjectStore.getSnapshot();
+        const marks = saved.shots.find(shot => shot.id === picture.shotId)?.reviewMarks?.filter(mark =>
+          stableReceiptJson(mark.retainedProblem?.retainedPicture) === stableReceiptJson(picture)) ?? [];
+        if (after?.project !== saved || editorProjectStore.getProjectInstanceId() !== instanceId ||
+          after.revision !== snapshot.revision + (saved === snapshot.project ? 0 : 1) || marks.length !== 1 ||
+          !isReviewMarkOnlyChange(snapshot.project, after.project, shotId)) return;
+        jumpToEyeLocation(picture, { before: snapshot, after, markId: marks[0]!.id });
+      }
     } catch (error) {
       if (latestPriority.current === priorityBinding && priorityGeneration.current === generation)
         updateEntry(jobId, entry => ({ ...entry, controlError: error instanceof Error ? error.message : '无法关联此留档。' }));
     }
   }
 
-  async function control(operation: 'open' | 'cancel') {
-    if (!jobId || expired || (operation === 'open' && !receipt?.playbackAvailable &&
-        acceptedAction?.continuous?.previewInitialPlayback === 'target' && (!priorityApplicable || revokedTargetViewers.current.has(jobId)))) return;
-    const targetOpen = operation === 'open' && !receipt?.playbackAvailable &&
+  async function control(operation: 'open' | 'open-target-preview' | 'cancel') {
+    if (!jobId || expired) return;
+    const targetOpen = operation === 'open-target-preview' || operation === 'open' && !receipt?.playbackAvailable &&
       acceptedAction?.continuous?.previewInitialPlayback === 'target';
+    if (targetOpen && (!targetPreviewApplicable || revokedTargetViewers.current.has(jobId))) return;
     if (targetOpen && targetViewerBinding) {
       targetViewer.current = { binding: targetViewerBinding, jobId, session, revision };
     }
@@ -1118,8 +1229,15 @@ export function RehearsalObservationControls({
         {contactLayers.map(layer => <option key={layer.id} value={layer.id}>{layer.label}</option>)}
       </select></label>}
       <Button onClick={() => void start()} disabled={busy || !chosen.length || invalid || followInvalid}>连续对照</Button>
+      {!!beatOptions?.length && <label>关联拟音 <select aria-label="关联拟音" value={beatSound ? soundKey : ''} disabled={busy}
+        onChange={event => { setSoundKey(event.target.value); setBeatTail(''); }}><option value="">不指定响点</option>
+        {beatOptions.map(({ cueId, clipId, label }) =>
+          <option key={cueId + ':' + clipId} value={cueId + ':' + clipId}>{label}</option>)}
+      </select></label>}
+      {beatSound && <label>必要尾音（毫秒） <input type="number" min={1} max={30000} placeholder="全部尾音" value={beatTail} disabled={busy}
+        onChange={event => setBeatTail(event.target.value)} /></label>}
       {projectWindow && projectWindow.after > projectWindow.first && <>
-        <Button variant="secondary" onClick={() => void watchCut(true)} disabled={busy || !chosen.length}>先看当前拍附近</Button>
+        <Button variant="secondary" onClick={() => void watchCut(true)} disabled={busy || !chosen.length || beatTailInvalid}>先看当前拍附近</Button>
         <Button variant="secondary" onClick={() => void watchCut()} disabled={busy || !chosen.length}>
           {projectWindow.total >= 5 * projectWindow.fps && 5 * projectWindow.fps <= MAX_PROJECT_REHEARSAL_FRAMES ? '连看 5 秒' : '连看前后'}
         </Button></>}
@@ -1149,9 +1267,25 @@ export function RehearsalObservationControls({
         {shownPreview ? '收起优先画格' : '查看 F' + priorityFrame + ' 对照'}
       </Button>}
       {(receipt?.playbackAvailable || (receipt?.prefixPlaybackFrames?.length &&
-        (acceptedAction?.continuous?.previewInitialPlayback !== 'target' || priorityApplicable && !revokedTargetViewers.current.has(jobId!)))) ?
+        (acceptedAction?.continuous?.previewInitialPlayback !== 'target' || targetPreviewApplicable && !revokedTargetViewers.current.has(jobId!)))) ?
         <Button onClick={() => void control('open')}>{receipt.playbackAvailable ? '播放对照'
           : acceptedAction?.continuous?.previewInitialPlayback === 'target' ? '播放目标附近' : receipt.prefixAudioUnavailable ? '静音看开头' : '先看开头'}</Button> : null}
+      {receipt?.playbackAvailable && receipt.prefixPlaybackFrames?.length && acceptedAction?.continuous?.beatAnchor &&
+        targetPreviewApplicable && !revokedTargetViewers.current.has(jobId!) &&
+        <Button variant="secondary" onClick={() => void control('open-target-preview')}>重看节拍短片</Button>}
+      {receipt?.beatPreview?.status === 'available' && targetPreviewApplicable && !revokedTargetViewers.current.has(jobId!) && <span role="status">节拍范围 F{receipt.beatPreview.startFrame}–F{receipt.beatPreview.endFrame}；
+        {receipt.beatPreview.lanes?.some(lane => lane.sound === 'silent')
+          ? '明确静音的拟音：' + receipt.beatPreview.lanes.filter(lane => lane.sound === 'silent').map(lane => receipt.candidates.find(row => row.id === lane.candidateId)?.label ?? '候选').join('、') + '。'
+          : '同期声已备妥。'}需原速试听。</span>}
+      {receipt?.beatPreview?.status === 'full-context' && <span role="status">节拍需要完整选段，保留完整播放。</span>}
+      {receipt?.beatPreview?.status === 'unavailable' && <span role="status">{({
+        'anchor-unverified': '所选拟音和动作接点尚不能核实。', 'outside-context': '所选响点或尾音超出完整选段。',
+        'short-window-budget': '必要尾音需要更长选段。', 'frames-missing': '共同节拍画格不全。',
+        'sound-unavailable': '同期声未能核实，并非静音。', 'publication-failed': '局部播放未能生成。',
+        'retained-evidence-lost': '局部声画已失效。', 'stale-observation': '工程或观察范围已失效。',
+        'cancelled': '观察已停止。', 'not-planned': '节拍计划未能完成。',
+      })[receipt.beatPreview.reason ?? 'publication-failed']} 可查看目标静帧或完整选段。</span>}
+      {receipt?.progress && acceptedAction?.continuous?.beatAnchor && <ObservationStageTimings receipt={receipt} />}
       {receipt?.prefixAudioUnavailable && !receipt.playbackAvailable &&
         <span role="status">开头同期声已失效。</span>}
       {receipt && !running && !priorRange?.editorialSequenceId &&
@@ -1171,7 +1305,7 @@ export function RehearsalObservationControls({
           </select></label>}
           {editorial.frameCount >= 3 * editorial.fps && <Button variant="secondary" disabled={busy || !chosen.length || !targetValid}
             onClick={() => void watchEditorialCut(3)}>连看 3 秒</Button>}
-          <Button variant="secondary" disabled={busy || !chosen.length || !targetValid}
+          <Button variant="secondary" disabled={busy || !chosen.length || !targetValid || beatTailInvalid}
             onClick={() => void watchEditorialCut(5, true)}>先看目标附近</Button>
           <Button variant="secondary" disabled={busy || !chosen.length || !targetValid}
             onClick={() => void watchEditorialCut(5)}>
@@ -1200,13 +1334,13 @@ export function RehearsalObservationControls({
           <label>疑点出镜 <select value={clueOccurrence} onChange={event => {
             const appearance = editorial.reviewOccurrences?.find(row => row.id === event.target.value);
             setClueBinding(appearance ? { scope: clueScope, occurrenceId: appearance.id, takeId: appearance.takeId ?? null } : undefined);
-            setClueLayer(''); setClueSource(''); setClueAirborne(false); setCluePage(0);
+            setClueLayer(''); setClueSource(''); setClueAirborne(false); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
             setClueFrame(appearance ? String(appearance.first) : '');
           }} disabled={busy}><option value="">选择实际出镜</option>
             {editorial.reviewOccurrences.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>
           <label>疑点序列帧 <input type="number" min={clueAppearance?.first} max={clueAppearance?.last} value={clueFrame}
             onChange={event => {
-              setClueFrame(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0);
+              setClueFrame(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
             }} disabled={busy || !clueAppearance} /></label>
           <label>核对层次 <select value={clueCategory} onChange={event => {
             const category = event.target.value;
@@ -1215,9 +1349,44 @@ export function RehearsalObservationControls({
             <option value="composition">实播构图与遮挡</option></select></label>
           {clueTargets && <p>本次出镜源时刻：{clueTargets.sourceTimeMs} ms。</p>}
           {clueTargets && !!clueTargets.layers.length && <label>疑点对象 <select value={clueLayer} onChange={event => {
-            setClueLayer(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0);
+            setClueLayer(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
           }} disabled={busy}>
             <option value="">不指定图层</option>{clueTargets.layers.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>}
+          {seamChoices.length > 0 && <label>切前后关节 <select value={seam?continuityChoice:''} disabled={busy}
+            onChange={event=>{setContinuityChoice(event.target.value);resetSeamDetails();}}>
+            <option value="">不检查关节连续性</option>{seamChoices.map(entry=><option key={seamChoiceKey(entry)} value={seamChoiceKey(entry)}>{entry.label}</option>)}
+          </select></label>}
+          {seam && <details><summary>道具与校准头向（可选）</summary>
+            {!!details?.props.length && <label>切前后道具与握点 <select value={seamProp?seamDetailsDraft.prop:''} disabled={busy}
+              onChange={event=>setSeamDetailsDraft(prev=>({...prev,prop:event.target.value,exemption:''}))}>
+              <option value="">不检查道具</option>{details.props.map(row=><option key={detailKey(row)} value={detailKey(row)}>{row.label}</option>)}
+            </select></label>}
+            {seamProp && (['leftOwner','rightOwner'] as const).map(side=><label key={side}>{side==='leftOwner'?'切前':'切后'}预期绑定
+              <select value={seamDetailsDraft[side]} disabled={busy}
+                onChange={event=>setSeamDetailsDraft(prev=>({...prev,[side]:event.target.value==='unowned'?'unowned':'selected-actor'}))}>
+                <option value="selected-actor">随指定角色</option><option value="unowned">已释放（无父级）</option>
+              </select></label>)}
+            {!!details?.heads.length&&!!details.targets.length&&<>
+              <label>校准头部 <select value={head?seamDetailsDraft.head:''} disabled={busy}
+                onChange={event=>setSeamDetailsDraft(prev=>({...prev,head:event.target.value,exemption:'',...(!event.target.value&&{target:'',leftAxis:'',rightAxis:''})}))}>
+                <option value="">不检查头向</option>{details.heads.map(row=><option key={detailKey(row)} value={detailKey(row)}>{row.label}</option>)}
+              </select></label>
+              {head&&<><label>切前后明确目标 <select value={target?seamDetailsDraft.target:''} disabled={busy}
+                onChange={event=>setSeamDetailsDraft(prev=>({...prev,target:event.target.value}))}>
+                <option value="">选择目标</option>{details.targets.map(row=><option key={detailKey(row)} value={detailKey(row)}>{row.label}</option>)}
+              </select></label>
+              {(['leftAxis','rightAxis'] as const).map(side=><label key={side}>{side==='leftAxis'?'切前':'切后'}头部局部正向角（度）
+                <input type="number" min={-360} max={360} value={seamDetailsDraft[side]} disabled={busy}
+                  onChange={event=>setSeamDetailsDraft(prev=>({...prev,[side]:event.target.value}))}/></label>)}</>}
+            </>}
+            <label>故意跳切仅豁免 <select value={seamDetailsDraft.exemption} disabled={busy}
+              onChange={event=>setSeamDetailsDraft(prev=>({...prev,exemption:event.target.value as typeof prev.exemption}))}>
+              <option value="">不豁免</option><option value="joint-displacement">关节跳位</option>
+              {seamProp&&<><option value="prop-displacement">道具跳位</option><option value="grip-offset">握点偏移</option><option value="ownership">持有或释放状态</option></>}
+              {head&&target&&<option value="gaze-heading">校准头向</option>}
+            </select></label>
+            {seamDetailsDraft.exemption&&<p>理由填写在疑点记录；其他差异仍保留。</p>}
+          </details>}
           {clueOptions.length > 0 && <label>疑点原生事件 <select value={clueSource} onChange={event => {
             setClueSource(event.target.value); setClueAirborne(false);
           }} disabled={busy}>
@@ -1341,6 +1510,7 @@ export function RehearsalObservationControls({
     </details>
     {!expired && priorityError?.binding === priorityContextBinding && <span role="alert">{priorityError.message}</span>}
     {shownPreview && acceptedAction && <PriorityPresentation key={priorityBinding} value={shownPreview} laneOrder={acceptedAction.candidateIds}
+      submittedAt={selected?.submittedAt}
       eyeMarker={stageSize && acceptedAction.shotId === shotId && scopeApplicable && !!auditLayers?.length && !busy && !acceptedAction.region &&
         !acceptedAction.continuous?.follow && !acceptedAction.continuous?.projectTimeline &&
         (!acceptedAction.continuous?.editorialSequenceId || acceptedAction.continuous.editorialOccurrenceId === manualOccurrence?.id && priorityFrame === targetFrame) &&
@@ -1410,11 +1580,6 @@ export function RehearsalObservationControls({
           }}>查所选出镜眼框与真实画格</Button>}
         {performanceInvalid && <p role="alert">请选择有效的图层、框或握点及窗口；握持比较至少需一个候选。</p>}
       </details>}
-      {!!soundChecks?.length && <label>接触声 <select value={sound ? soundKey : ''} disabled={busy}
-        onChange={event => setSoundKey(event.target.value)}><option value="">不核排程</option>
-        {soundChecks.map(({ cueId, clipId, label }) =>
-          <option key={cueId + ':' + clipId} value={cueId + ':' + clipId}>{label}</option>)}
-      </select></label>}
       {sound && <label>预期声画偏移（毫秒） <input type="number" min={-20000} max={20000} disabled={busy}
         value={Number.isNaN(expectedOffset) ? '' : expectedOffset} onChange={event => setExpectedOffset(event.target.valueAsNumber)} /></label>}
       <label>与原版逐帧比像素<select value={pictureCandidate} onChange={event => setPictureCandidate(event.target.value)} disabled={busy}>
@@ -1544,17 +1709,45 @@ export function RehearsalObservationControls({
               'outside-occurrence': '其他出镜', unavailable: '未知', 'frame-missing': '缺帧' })[sample.status]).join('；') + '（不豁免其他检查）')}
           {row.editorialEvidence.continuity && (' · 相邻出镜场景坐标核对：' +
             (row.editorialEvidence.continuity.status === 'unavailable' ? row.editorialEvidence.continuity.reason ?? '未核实' :
-              (row.editorialEvidence.continuity.status === 'difference' ? '有差异待导演核对' : '在指定容差内') +
+              (row.editorialEvidence.continuity.status === 'difference' ? '有差异待导演核对' : row.editorialEvidence.continuity.status === 'intentional-jump' ? '本项故意跳切' : '在指定容差内') +
               '；关节位移 ' + row.editorialEvidence.continuity.jointDistancePx?.toFixed(2) + ' px' +
               (row.editorialEvidence.continuity.gripOffsetDeltaPx === undefined ? '' :
                 '；握点相对关节差 ' + row.editorialEvidence.continuity.gripOffsetDeltaPx.toFixed(2) + ' px')) +
             '（非实际接触或听感证明）')}
+          {row.editorialEvidence.continuity?.differences?.length ? ' · 待核：' +
+            row.editorialEvidence.continuity.differences.map(metric => ({
+              'joint-displacement':'关节跳位','prop-displacement':'道具跳位','grip-offset':'握点偏移','ownership':'持有或释放状态','gaze-heading':'校准头向',
+            })[metric]).join('、') : null}
+          {row.editorialEvidence.continuity?.exempted && (' · 局部豁免：' + row.editorialEvidence.continuity.exempted.reason + '（其他差异不豁免）')}
+          {row.editorialEvidence.continuity?.left?.gaze && row.editorialEvidence.continuity.right?.gaze &&
+            ' · 校准头向距目标：' + row.editorialEvidence.continuity.left.gaze.headingErrorDeg.toFixed(1) + '° → ' +
+            row.editorialEvidence.continuity.right.gaze.headingErrorDeg.toFixed(1) + '°（非眼睛像素判断）'}
+          {row.editorialEvidence.continuity?.left?.prop && row.editorialEvidence.continuity.right?.prop &&
+            ' · 道具绑定：' + [row.editorialEvidence.continuity.left.prop.owner,row.editorialEvidence.continuity.right.prop.owner]
+              .map(owner => ({'selected-actor':'随指定角色','other-layer':'随其他图层','unowned':'无父级'})[owner]).join(' → ') +
+              '（非接触证明）'}
+          {row.editorialEvidence.continuity && priorRange?.editorialSequenceId && priorRange.editorialReview?.continuity &&
+            receipt.revision === revision && priorRange.editorialSequenceId === editorial?.id && row.id === setId &&
+            (['left', 'right'] as const).map(side => {
+              const endpoint = row.editorialEvidence?.continuity?.[side];
+              const selected = priorRange.editorialReview!.continuity![side];
+              return endpoint && jumpToEditorialClue && <Button key={side} variant="secondary" disabled={busy}
+                onClick={() => jumpToEditorialClue(priorRange.editorialSequenceId!, {
+                  occurrenceId: endpoint.occurrenceId, frame: endpoint.frame, layerId: selected.actorLayerId,
+                  category: 'binding', expectation: priorRange.editorialReview!.expectation, note: priorRange.editorialReview!.note,
+                }, receipt.revision, endpoint.takeId, endpoint.shotId)}>{side === 'left' ? '切前' : '切后'} F{endpoint.frame} · 源镜 {endpoint.sourceTimeMs} ms</Button>;
+            })}
           {' · '}{row.editorialEvidence.picture === 'retained' ? '邻帧已取得，未判断构图' : '画格不全'}
           {' · '}{({ 'retained-not-listened': '同期声可试听，未判断听感', unavailable: '缺可核验同期声', 'not-captured': '未取得同期声' })[row.editorialEvidence.sound]}
         </p>}
         {!running && row.audit && <AuditReadout report={row.audit}
           approvePicture={row.id === setId && row.version && scopeApplicable && !expired && !busy && row.audit.performanceReview?.eye?.outputScope
             ? frame => void approveOcclusionPicture(frame, row.version!) : undefined}
+          problemPicture={row.id === setId && row.version && scopeApplicable && !expired && !busy && row.audit.performanceReview?.eye?.outputScope
+            ? frame => void approveOcclusionPicture(frame, row.version!, 'problem') : undefined}
+          locatePicture={jumpToEyeLocation && row.id === setId && row.version && scopeApplicable && !expired && !busy && row.audit.performanceReview?.eye?.outputScope
+            ? frame => void approveOcclusionPicture(frame, row.version!, 'locate') : undefined}
+          preferredFrame={acceptedAction?.continuous?.priorityFrames?.[0]}
           selectEyePicture={scopeApplicable && !expired && jobId ? frame => setPrioritySelection({ jobId, frame, audit: true }) : undefined}
           eyePictureAvailable={frame => receipt.candidates.some(candidate => candidate.audit?.retainedFrames.some(range => frame >= range.startFrame && frame <= range.endFrame))}
           jump={jumpToAudit && !row.audit.performanceReview?.eye?.outputScope ? finding =>

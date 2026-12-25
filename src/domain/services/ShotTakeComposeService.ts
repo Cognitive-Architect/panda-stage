@@ -1,4 +1,4 @@
-import { OccurrenceKeyReworkInputSchema, type OccurrenceKeyReworkInput } from '../models/occurrenceKeyRework';
+import { OccurrenceKeyReworkInputSchema, OccurrenceSingleKeyReworkInputSchema, type OccurrenceSingleKeyReworkInput, type OccurrenceSelectionReworkInput, type OccurrenceKeyReworkInput } from '../models/occurrenceKeyRework';
 export type { OccurrenceKeyReworkInput } from '../models/occurrenceKeyRework';
 import { verifyVisibleHandMark } from './ReviewMarkService';
 import { inspectGripSlip, inspectGripSlipVersions, resolveGripSlipVersions } from './GripSlipCheckService';
@@ -11,7 +11,7 @@ import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { resolveOccurrenceExclusiveBounds } from './EditorialCueRetimeService';
 import { editAnimationPropertyKey } from './AnimationPropertyCurveService';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
-import { applyRehearsalChanges, rehearsalChanges, readShotTake, shotTakeOverrides } from './RehearsalChanges';
+import { applyRehearsalChanges, rehearsalChanges, readShotTake, shotTakeOverrides, type RehearsalChange } from './RehearsalChanges';
 
 export type ShotTakeComposeChannel = 'pauses' | 'voice' | 'expressions' | 'audio' | 'motion';
 
@@ -487,13 +487,13 @@ function sameOrdinaryReworkBasis(original: Shot['layers'][number] | undefined, c
  * horizontal motion key in one occurrence. The frozen project is the
  * proposal's original basis, never substituted with a current scalar value.
  * Adoption/version ownership belongs to the existing editor transaction. */
-export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: OccurrenceKeyReworkInput,
+function planOccurrenceSingleKeyRework(frozen: Project, current: Project, raw: OccurrenceSingleKeyReworkInput,
   createId = () => crypto.randomUUID()) {
   const conflict = (reason: string) => ({ status: 'conflict' as const, reason,
     occurrenceId: raw.occurrenceId, layerId: raw.layerId, property: raw.property,
     startMs: raw.startMs, endMs: raw.endMs });
   try {
-    const input = OccurrenceKeyReworkInputSchema.parse(raw);
+    const input = OccurrenceSingleKeyReworkInputSchema.parse(raw);
     if (frozen.id !== input.projectId || current.id !== input.projectId || input.property !== 'transform.offsetX' ||
       ![input.keyTimeMs, input.startMs, input.endMs, input.value].every(Number.isFinite) ||
       input.startMs >= input.endMs) return conflict('缺少明确的出场、对象、属性或时间授权。');
@@ -656,4 +656,198 @@ export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: 
     return { status: 'ready' as const, candidateProject, takeId, changes, occurrenceId: input.occurrenceId,
       preserved: '当前其它对象及其手调、其它出场与原源镜保持不变' };
   } catch (error) { return conflict(error instanceof Error ? error.message : '候选无法重建。'); }
+}
+
+export interface OccurrenceReworkItemReceipt {
+  kind: 'motion' | 'expression';
+  layerId: string;
+  eventId?: string;
+  startMs: number;
+  endMs: number;
+  original: unknown;
+  candidate: unknown;
+  current: unknown;
+  sounds: string[];
+  status: 'ready' | 'conflict' | 'unchanged';
+  reason?: string;
+}
+
+/** Independent chosen items; a short continuous range is one atomic member.
+ * The legacy native single-key validator still owns interpolation, dependency
+ * and marker/SFX protections for every constituent key. */
+function planOccurrenceSelectionRework(frozen: Project, current: Project, input: OccurrenceSelectionReworkInput,
+  createId: () => string) {
+  const items: OccurrenceReworkItemReceipt[] = [];
+  const conflict = (reason: string) => ({ status: 'conflict' as const, reason, items,
+    occurrenceId: input.occurrenceId, layerId: input.layerId, property: input.property, startMs: input.startMs, endMs: input.endMs });
+  try {
+    if (frozen.id !== input.projectId || current.id !== input.projectId) return conflict('工程身份已变化。');
+    const resolve = (project: Project) => {
+      const bounds = resolveOccurrenceExclusiveBounds(project, input.sequenceId, input.occurrenceId);
+      const { span, picked, existing, sourceMin, sourceMax } = bounds;
+      if (span.shot.id !== input.shotId || input.startMs < sourceMin || input.endMs > sourceMax ||
+          picked.cueRetimeSelection || picked.intentionalAirborne?.length || picked.intentionalMisses?.length)
+        throw Error('出场或授权区间不适用。');
+      return { ...bounds, basis: [span.startMs, span.endMs, span.sourceInMs, span.sourceOutMs, span.rate,
+        picked.takeId ?? existing?.activeId, picked, sourceMin, sourceMax] };
+    };
+    const old = resolve(frozen), live = resolve(current);
+    if (stableReceiptJson(old.basis) !== stableReceiptJson(live.basis)) return conflict('出场或剪辑时钟已变化。');
+    assertShotEditable(current, input.shotId);
+    const materialize = (project: Project, shot: Shot): Project =>
+      ({ ...project, shots: project.shots.map(row => row.id === shot.id ? shot : row) });
+    const base = materialize(frozen, old.span.shot), latest = materialize(current, live.span.shot);
+    let edited = latest;
+    const changes: RehearsalChange[] = [];
+    const protectedAt = (start: number, end: number) => input.protectedRanges?.some(range =>
+      range.endMs > live.span.shot.durationMs || range.startMs < end && range.endMs > start);
+    for (const item of input.items) {
+      const getLayer = (shot: Shot) => shot.layers.find(layer => layer.id === item.layerId);
+      const oldLayer = getLayer(old.span.shot), liveLayer = getLayer(live.span.shot);
+      const soundNames = (shot: Shot) => (shot.effectCues ?? []).filter(cue => cue.layerIds.includes(item.layerId) ||
+        cue.sourceLayerId === item.layerId || cue.anchorLayerId === item.layerId ||
+        item.kind === 'expression' && cue.eventIds.includes(item.eventId))
+         .flatMap(cue => cue.audioClipIds.map(id => {
+          const clip = shot.audioClips.find(clip => clip.id === id);
+          return clip ? clip.name + ' ' + clip.startMs + '–' + clip.endMs + 'ms（源偏移 ' + clip.offsetMs + 'ms）' : '音效不可核对';
+        }));
+      const receipt: OccurrenceReworkItemReceipt = { kind: item.kind, layerId: item.layerId,
+        ...(item.kind === 'expression' && { eventId: item.eventId }),
+        startMs: input.startMs, endMs: input.endMs, original: null, candidate: null, current: null,
+        sounds: [...new Set([...soundNames(old.span.shot), ...soundNames(live.span.shot)])], status: 'conflict' };
+      items.push(receipt);
+      try {
+        if (!oldLayer || !liveLayer || liveLayer.locked) throw Error('对象不存在或已锁定。');
+        let memberChanges: RehearsalChange[] = [];
+        if (item.kind === 'motion') {
+          const getKeys = (layer: typeof oldLayer) => layer?.shotMotion?.tracks.find(row =>
+            row.target.kind === 'layer' && row.target.layerId === item.layerId && row.property === 'transform.offsetX')?.keys ?? [];
+          const prior = getKeys(oldLayer), now = getKeys(liveLayer);
+          const first = prior.findIndex(key => key.timeMs === item.keys[0]!.timeMs);
+          const last = first + item.keys.length - 1;
+          receipt.original = prior.slice(Math.max(0, first - 1), last + 2);
+          receipt.current = now.filter(key => key.timeMs >= (prior[first - 1]?.timeMs ?? input.startMs) &&
+            key.timeMs <= (prior[last + 1]?.timeMs ?? input.endMs));
+          receipt.candidate = prior.slice(Math.max(0, first - 1), last + 2).map(key => {
+            const selected = item.keys.find(row => row.timeMs === key.timeMs);
+            return selected ? { ...key, value: selected.value } : key;
+          });
+          if (first <= 0 || last >= prior.length - 1 || !item.keys.every((key, i) => prior[first + i]?.timeMs === key.timeMs))
+            throw Error('短段必须是原生轨连续中间键。');
+          receipt.startMs = prior[first - 1]!.timeMs;
+          receipt.endMs = prior[last + 1]!.timeMs + 1;
+          if (receipt.startMs < input.startMs || receipt.endMs > input.endMs || protectedAt(receipt.startMs, receipt.endMs))
+            throw Error('短段前后插值越过授权或保护区间。');
+          for (const key of item.keys) {
+            const original = prior.find(row => row.timeMs === key.timeMs)!;
+            if (key.value === original.value) continue;
+            const result = planOccurrenceSingleKeyRework(frozen, current, {
+              projectId: input.projectId, sequenceId: input.sequenceId, occurrenceId: input.occurrenceId, shotId: input.shotId,
+              layerId: item.layerId, property: 'transform.offsetX', keyTimeMs: key.timeMs,
+              value: key.value, startMs: receipt.startMs, endMs: receipt.endMs, protectedRanges: input.protectedRanges,
+            });
+            if (result.status !== 'ready') throw Error(result.reason);
+            memberChanges.push(...result.changes);
+          }
+          // A no-op constituent is nevertheless a protected neighbor of any
+          // changed key; compare the full selected interpolation corridor.
+          if (stableReceiptJson(receipt.original) !== stableReceiptJson(receipt.current))
+            throw Error('短段或相邻插值已由导演修改，保留整段当前版。');
+        } else {
+          const find = (shot: Shot) => shot.timelineEvents.find(row => row.id === item.eventId);
+          const previous = find(old.span.shot), now = find(live.span.shot);
+          receipt.original = previous; receipt.current = now; receipt.candidate = item.expressionId;
+          if (previous?.type !== 'expression' || now?.type !== 'expression' || previous.layerId !== item.layerId ||
+              stableReceiptJson(previous) !== stableReceiptJson(now) || previous.comicCue || previous.localControllerBakeId || previous.switchClock === 'frame' ||
+              previous.startMs !== previous.endMs || liveLayer.source.kind !== 'character' || oldLayer.source.kind !== 'character' ||
+              stableReceiptJson(oldLayer) !== stableReceiptJson(liveLayer))
+            throw Error('原表情事件或角色绑定已变化。');
+          const layerEvents = (shot: Shot) => shot.timelineEvents.filter(row => row.layerId === item.layerId && row.type === 'expression');
+          const next = (shot: Shot) => layerEvents(shot).filter(row => row.startMs > previous.startMs).sort((a,b) => a.startMs - b.startMs)[0];
+          const oldNext = next(old.span.shot), liveNext = next(live.span.shot);
+          receipt.startMs = previous.startMs; receipt.endMs = oldNext?.startMs ?? old.span.shot.durationMs;
+          // An authored event is not necessarily an effective restore: baked
+          // switches may be skipped by the evaluator and frame-clock switches
+          // may be sampled later than the millisecond start. Only the unique
+          // ordinary point switch can prove this bounded influence interval.
+          if (stableReceiptJson(oldNext) !== stableReceiptJson(liveNext) ||
+              oldNext && (oldNext.type !== 'expression' || oldNext.localControllerBakeId || oldNext.switchClock === 'frame' ||
+                oldNext.comicCue || oldNext.startMs !== oldNext.endMs) ||
+              [old.span.shot, live.span.shot].some(shot => layerEvents(shot).filter(row => row.startMs === previous.startMs).length !== 1 ||
+                oldNext && layerEvents(shot).filter(row => row.startMs === oldNext.startMs).length !== 1) ||
+              receipt.startMs < input.startMs || receipt.endMs > input.endMs || protectedAt(receipt.startMs, receipt.endMs))
+            throw Error('表情持续范围或相邻恢复点越过授权、保护区间，或已变化。');
+          const characterId = liveLayer.source.characterId;
+          const character = current.characters.find(row => row.id === characterId);
+          const originalCharacter = frozen.characters.find(row => row.id === characterId);
+          if (character?.mode !== 'single-image' || liveLayer.characterAppearance || character.defaultSkinId ||
+              stableReceiptJson(character) !== stableReceiptJson(originalCharacter) ||
+              !character.expressions?.some(row => row.id === item.expressionId) ||
+              [previous.expressionId, item.expressionId, ...(oldNext?.type === 'expression' ? [oldNext.expressionId] : [])].some(id => {
+                const assetId = character.expressions?.find(row => row.id === id)?.assetId;
+                const asset = current.assets.find(row => row.id === assetId);
+                return !asset || asset.kind !== 'image' || stableReceiptJson(asset) !==
+                  stableReceiptJson(frozen.assets.find(row => row.id === assetId));
+              }))
+            throw Error('目标表情或角色素材已变化。');
+          // Independent whole-expression switch only: do not override mouth
+          // tracks, actor actions, cue ownership or attached object geometry.
+          const dependent = (shot: Shot) => shot.recurringRules?.length ||
+            shot.layers.some(row => row.parentLayerId === item.layerId || row.parentKeys?.some(key => key.parentLayerId === item.layerId) ||
+              row.maskTargets?.includes(item.layerId) || row.animationTimeLink?.sourceLayerId === item.layerId ||
+              row.particleEmitter?.anchor?.layerId === item.layerId ||
+              row.contactPasses?.some(pass => pass.handoffLink?.rightPropId === item.layerId || pass.handoffSource?.propId === item.layerId)) ||
+            shot.effectCues?.some(cue => cue.layerIds.includes(item.layerId) || cue.sourceLayerId === item.layerId ||
+              cue.anchorLayerId === item.layerId || cue.eventIds.includes(item.eventId)) ||
+            shot.dialogueAnchors?.some(anchor => anchor.target.kind === 'event' && anchor.target.eventId === item.eventId) ||
+            shot.dialogues.some(line => (resolveDialogueSpeakerLayer(shot,line)?.id === item.layerId ||
+                line.speakerLayerId === undefined && line.characterId === characterId) &&
+              line.startMs < receipt.endMs && line.endMs > receipt.startMs) ||
+            shot.timelineEvents.some(row => row.layerId === item.layerId && (row.type === 'character-action' || row.type === 'mouth-cue'));
+          if (liveLayer.parentLayerId || liveLayer.parentKeys?.length || liveLayer.animationTimeLink ||
+              liveLayer.parentAttachment || liveLayer.parentSpaceOffset || liveLayer.maskTargets !== undefined ||
+              liveLayer.contactMarks || liveLayer.contactPasses?.length || liveLayer.endEffectorLocks || liveLayer.controllerTracks?.length || liveLayer.controllerUnboundRanges?.length ||
+              liveLayer.doorGrip || liveLayer.proceduralMotion || liveLayer.pinWarp || liveLayer.effectStack?.length ||
+              liveLayer.visualEffects || liveLayer.adjustment || liveLayer.creativeActionBindings?.length ||
+              [old.span.shot,live.span.shot].some(dependent))
+            throw Error('表情依赖声音、口型或其他对象；须用原编辑入口。');
+          if (item.expressionId !== previous.expressionId) {
+            const proposed = materialize(frozen, { ...old.span.shot, timelineEvents: old.span.shot.timelineEvents.map(row =>
+              row.id === previous.id ? { ...previous, expressionId: item.expressionId } : row) });
+            memberChanges = rehearsalChanges(base, proposed, [input.shotId]);
+          }
+        }
+        if (!memberChanges.length) { receipt.status = 'unchanged'; continue; }
+        const rebased = applyRehearsalChanges(edited, memberChanges, { requireSemanticBaseline: true });
+        if (rebased.conflicts.length) throw Error('选中项原值或语义依赖已变化。');
+        edited = rebased.project;
+        receipt.status = 'ready';
+        changes.push(...memberChanges);
+      } catch (error) { receipt.reason = error instanceof Error ? error.message : '选中项不可重建。'; }
+    }
+    if (!changes.length) return conflict('没有可安全采纳的独立差异。');
+    const source = live.original, alternate = edited.shots.find(row => row.id === input.shotId)!;
+    const set = live.existing ?? { shotId: source.id, activeId: createId(), takes: [] };
+    const prior = set.takes.length ? set.takes : [{ id: set.activeId, name: '原版', overrides: [] }];
+    const takeId = createId();
+    const candidateProject = ProjectSchema.parse({ ...current,
+      shotTakes: [...(current.shotTakes ?? []).filter(row => row.shotId !== source.id),
+        { ...set, takes: [...prior, { id: takeId, name: '选段返工 ' + takeId, overrides: shotTakeOverrides(source, alternate) }] }],
+      editorialSequences: current.editorialSequences!.map(sequence => sequence.id !== input.sequenceId ? sequence : {
+        ...sequence, occurrences: sequence.occurrences.map(row => row.id !== input.occurrenceId ? row : { ...row, takeId }),
+      }),
+    });
+    return { status: 'ready' as const, candidateProject, takeId, changes, occurrenceId: input.occurrenceId, items,
+      preserved: '冲突项、未选择项、声音、其他出场与源镜均保留当前版。' };
+  } catch (error) { return conflict(error instanceof Error ? error.message : '候选无法重建。'); }
+}
+
+export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: OccurrenceKeyReworkInput,
+  createId = () => crypto.randomUUID()) {
+  const parsed = OccurrenceKeyReworkInputSchema.safeParse(raw);
+  if (!parsed.success) return { status: 'conflict' as const, reason: '缺少明确的出场、对象、属性或时间授权。',
+    occurrenceId: raw.occurrenceId, layerId: raw.layerId, property: raw.property, startMs: raw.startMs, endMs: raw.endMs,
+    items: undefined };
+  return parsed.data.property === 'selection' ? planOccurrenceSelectionRework(frozen,current,parsed.data,createId) :
+    { ...planOccurrenceSingleKeyRework(frozen,current,parsed.data,createId), items: undefined };
 }

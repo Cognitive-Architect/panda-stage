@@ -944,7 +944,10 @@ describe('ExportService', () => {
       await rm(root, { recursive: true, force: true });
     }
     if (!cancel) {
-      expect(await outcome).toMatchObject({ result: { completedFrames: 12 } });
+      expect(await outcome).toMatchObject({ result: { completedFrames: 12, exportStats: { executionWork: {
+        encoder: 'software', foregroundYield: { resumedTurns: 1,
+          requestWaitMs: expect.any(Number), foregroundHoldMs: expect.any(Number), resumePreparationMs: expect.any(Number) },
+      } } } });
       expect(warmTurns).toBe(0);
       expect(renderer.formalLoads.map(load => load.jobId)).toEqual([job.jobId, observedJobId, job.jobId]);
       expect(renderer.requests.filter(request => request.jobId === job.jobId).map(request => request.frameIndex))
@@ -1545,6 +1548,24 @@ describe('ExportService', () => {
         audioStartSeconds: -0.007,
       } : {}),
     };
+    // Model the real adapter's async preflight before process spawn and
+    // child exit before its promise resolves. Edges alone only see zero.
+    let observedLiveMux = false;
+    const nativeMux = media.muxAudioMix.bind(media);
+    const processCounter = vi.spyOn(media, 'getActiveProcessCount').mockImplementation(() => {
+      if (media.activeProcesses === 1) observedLiveMux = true;
+      return media.activeProcesses;
+    });
+    vi.spyOn(media, 'muxAudioMix').mockImplementation(async (request, signal) => {
+      await Promise.resolve();
+      media.activeProcesses = 1;
+      try {
+        await vi.waitFor(() => expect(observedLiveMux).toBe(true), { timeout: 1000, interval: 10 });
+      } finally {
+        media.activeProcesses = 0;
+      }
+      await nativeMux(request, signal);
+    });
     const audioAssetId = '10000000-0000-4000-8000-000000000021';
     const audioClipId = '70000000-0000-4000-8000-000000000021';
     const audioBytes = new Uint8Array([4, 5, 6]);
@@ -1648,6 +1669,12 @@ describe('ExportService', () => {
         ],
       },
     });
+    expect(result.exportStats?.executionWork?.ffmpegProcessSamples?.stages?.['audio-composition'])
+      .toMatchObject({ sampledPeak: 1 });
+    // Samplers are scoped to the operation and must stop after it settles.
+    const callsAfterCompletion = processCounter.mock.calls.length;
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(processCounter.mock.calls).toHaveLength(callsAfterCompletion);
     expect(result.totalFrames).toBe(216);
     expect(renderer.requests.find((request) => request.frameIndex === 72)).toMatchObject({
       timeMs: 3_000,

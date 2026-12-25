@@ -365,6 +365,9 @@ it('navigates only the exact visible group in the active occurrence/take, withou
   const second = { ...structuredClone(first), id: '12900000-0000-4000-8000-000000000071', zIndex: 91 };
   const third = { ...structuredClone(first), id: '12900000-0000-4000-8000-000000000072', zIndex: 92, visible: false };
   shot.layers.push(second, third);
+  shot.timelineEvents.push({ id: '12900000-0000-4000-8000-000000000077', type: 'visibility',
+    layerId: third.id, startMs: 750, endMs: 750, visible: true, switchClock: 'frame' });
+
   const withTake = editShotTake(project, shot.id, { kind: 'fork', name: '第二次' });
   const takeId = withTake.shotTakes![0]!.activeId;
   const otherTake = withTake.shotTakes![0]!.takes.find(take => take.id !== takeId)!.id;
@@ -409,6 +412,40 @@ it('navigates only the exact visible group in the active occurrence/take, withou
     expect(outside.data).not.toHaveProperty('occurrenceId');
 
     expect(command(request)).toMatchObject({ ok: true });
+    expect(command({ name: 'query', target: { kind: 'layers', shotId: shot.id, search: '孢子', timeMs: 500,
+      takeId, sequenceId, occurrenceId } })).toMatchObject({ ok: true, data: {
+      takeId, occurrenceId, total: 2, items: [{ id: first.id }, { id: second.id }],
+    } });
+    expect(command({ name: 'query', target: { kind: 'layers', shotId: shot.id, layerIds: [third.id], timeMs: 500,
+      takeId, sequenceId, occurrenceId } })).toMatchObject({ ok: true, data: { total: 0 } });
+    expect(command({ name: 'query', target: { kind: 'layers', shotId: shot.id, layerIds: [third.id], timeMs: 750,
+      takeId, sequenceId, occurrenceId } })).toMatchObject({ ok: true, data: { total: 1, items: [{
+      id: third.id, visible: true, authoredVisible: false, opacity: 1,
+    }] } });
+    expect(command({ name: 'query', target: { kind: 'layers', shotId: shot.id, layerIds: [third.id] } })).toMatchObject({
+      ok: true, data: { items: [{ id: third.id, visible: false }] },
+    });
+    expect(command({ name: 'query', target: { kind: 'layers', shotId: shot.id, search: '孢子', timeMs: 500,
+      takeId, sequenceId, occurrenceId: otherOccurrenceId } })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(command({ ...request, groupAction: 'remember' })).toMatchObject({ ok: true, data: {
+      rememberedGroup: { layerIds: [first.id, second.id], timeMs: 500 },
+    } });
+    expect(command({ ...request, layerIds: [first.id], timeMs: 750 })).toMatchObject({ ok: true });
+    const recall = { name: 'navigate', session, shotId: shot.id, takeId, sequenceId, occurrenceId, groupAction: 'restore' };
+    expect(command({ ...recall, occurrenceId: otherOccurrenceId })).toMatchObject({ ok: false });
+    expect(selectionStore.getSelectedLayerIds()).toEqual([first.id]);
+    expect(command(recall)).toMatchObject({ ok: true, data: { changed: false, layerIds: [first.id, second.id],
+      timeMs: 500, focusTracks: 'selected' } });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot()).toBe(history);
+    editorProjectStore.updateProject(ProjectSchema.parse({ ...scoped, shots: scoped.shots.map(row => row.id !== shot.id ? row : {
+      ...row, timelineEvents: [...row.timelineEvents, { id: '12900000-0000-4000-8000-000000000078',
+        type: 'visibility', layerId: second.id, visible: false, startMs: 500, endMs: 500, switchClock: 'frame' }],
+    }) }));
+    expect(command(recall)).toMatchObject({ ok: true, data: { layerIds: [first.id] } });
+    editorProjectStore.updateProject(scoped);
+    expect(command(recall)).toMatchObject({ ok: true, data: { layerIds: [first.id] } });
+    timelineUiStore.setTrackFilter('all');
     timelineUiStore.setFocusedTrackLayerId(first.id);
     const replacementId = '12900000-0000-4000-8000-000000000076';
     const replacement = { ...occurrence, id: replacementId };
@@ -419,6 +456,7 @@ it('navigates only the exact visible group in the active occurrence/take, withou
     expect(selectionStore.getSelectedLayerIds()).toEqual([]);
     expect(timelineUiStore.getSnapshot()).toMatchObject({ focusedTrackLayerId: null, currentTimeMs: 500, trackFilter: 'all' });
     expect(command(request)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(command(recall)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
     const gap = { ...occurrence, exchange: { gap: true } };
     editorProjectStore.updateProject(ProjectSchema.parse({ ...scoped, editorialSequences: [{
       id: sequenceId, name: '新出场与空段', occurrences: [gap, replacement],
@@ -679,4 +717,29 @@ it('corrects a saved foot contact from the desktop contract without claiming ano
   });
   expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toEqual(before.project.shots[0]!.timelineEvents);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+});
+
+it('story search previews the explicit second editorial occurrence and refuses stale identity without editing', () => {
+  const project = new DialogueService({ createId: () => dialogueId }).create(buildProject(), {
+    shotId: IDS.shot, text: '第二次台词', pointTimeMs: 250, speakerType: 'narrator',
+  });
+  const sequenceId = crypto.randomUUID();
+  const occurrences = [crypto.randomUUID(), crypto.randomUUID()].map(id => ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 }));
+  const edited = ProjectSchema.parse({ ...project, activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '重复', occurrences }] });
+  editorProjectStore.open('C:/tmp/story.pandastage', edited);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const session = state.data.session;
+  const expectedRevision = editorProjectStore.getSnapshot()!.revision;
+  const perform = (action: unknown) => command({ name: 'editorial.sequence', session, action });
+  const found = perform({ kind: 'story.search', text: '第二次台词', expectedRevision });
+  expect(found.ok).toBe(true);
+  if (!found.ok) throw new Error(found.message);
+  const hits = found.data.hits as { occurrenceId: string; outputTimeMs: number }[];
+  expect(hits.map(hit => hit.occurrenceId)).toEqual(occurrences.map(row => row.id));
+  expect(perform({ kind: 'story.preview', target: hits[1], expectedRevision })).toMatchObject({ ok: true, data: { previewed: true } });
+  expect(preview.mock.calls.at(-1)).toMatchObject([edited, IDS.shot, 'project', { startTimeMs: hits[1]!.outputTimeMs }]);
+  expect(perform({ kind: 'story.preview', target: { ...hits[1], occurrenceId: occurrences[0]!.id }, expectedRevision }))
+    .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+  expect(editorProjectStore.getSnapshot()!.revision).toBe(expectedRevision);
 });

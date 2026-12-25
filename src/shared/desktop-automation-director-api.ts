@@ -1,3 +1,4 @@
+import { StoryLocationSchema } from '../domain/models/editorialStoryLocation';
 import { MuseHistorySelectionSchema } from './muse-search-api';
 import { ReceiptModeSchema } from './receipt-mode';
 import { z } from 'zod';
@@ -44,7 +45,7 @@ export const DirectorReviewLocationSchema = z.strictObject({
   contextEventIds: z.array(z.uuid()).max(128),
 });
 export type DirectorReviewLocation = z.infer<typeof DirectorReviewLocationSchema>;
-const DirectorReverseGroupSchema = z.strictObject({ shotId: z.uuid(), kind: z.enum(['title', 'content', 'shared']) });
+const DirectorReverseGroupSchema = z.strictObject({ shotId: z.uuid(), kind: z.enum(['title', 'content', 'shared', 'sound']) });
 export type DirectorReverseGroup = z.infer<typeof DirectorReverseGroupSchema>;
 const DirectorReverseGroupsSchema = z.array(DirectorReverseGroupSchema).min(1).max(64)
   .refine(groups => new Set(groups.map(({ shotId, kind }) => `${shotId}:${kind}`)).size === groups.length, 'Reverse groups must be unique.');
@@ -197,7 +198,10 @@ export const DesktopDirectorCommandSchema = z.strictObject({
   name: z.literal('director.review'), session, expectedRevision: z.number().int().nonnegative(),
   action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('list'), afterReviewId: z.uuid().optional(),
-      savedShotId: z.uuid().optional(), limit: z.number().int().min(1).max(20).optional() }),
+      savedShotId: z.uuid().optional(), storyTarget: StoryLocationSchema.optional(), content: z.string().trim().min(1).max(200).optional(), limit: z.number().int().min(1).max(20).optional() }),
+    z.strictObject({ kind: z.literal('story-context'), target: StoryLocationSchema,
+      draftOffset: z.int().nonnegative().optional(), afterReviewId: z.uuid().optional(), productionOperationId: z.uuid().optional(),
+      productionGeneration: z.uuid().optional() }).refine(action => !action.productionGeneration || !!action.productionOperationId),
     z.strictObject({ kind: z.literal('retry-saved'), shotId: z.uuid() }),
     z.strictObject({ kind: z.literal('confirmation'), selection: ConfirmedRehearsalSchema,
       afterReviewId: z.uuid().optional(), limit: z.int().min(1).max(20).optional() }),

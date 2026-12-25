@@ -5,16 +5,20 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { act, createElement } from 'react';
+import { act, createElement, Fragment, useCallback } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
-import { CharacterEndEffectorLockService, LayerService, ProjectSchema, ShotService, evaluateShotAtTime, resizeShotDurationNonDestructive } from '../../src/domain';
-import { duplicateCharacterActionForInstance, resolveCharacterActionInstanceEditForInput, retimeCharacterActionInstanceSourceGroup } from '../../src/domain/services/CharacterActionCopyService';
+import { CharacterEndEffectorLockService, LayerService, ProjectSchema, ShotService, evaluateShotAtTime, resolveLayerVisualParts, resizeShotDurationNonDestructive } from '../../src/domain';
+import { duplicateCharacterActionForInstance, resolveCharacterActionInstanceEditForInput, retimeCharacterActionInstanceSourceGroup, refineCharacterActionInstanceSourceAmplitude } from '../../src/domain/services/CharacterActionCopyService';
 import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { CharacterActionSourceGroupControls } from '../../src/renderer/features/timeline/CharacterActionSourceGroupControls';
+import { CharacterMotionTemplateControl } from '../../src/renderer/features/properties/CharacterMotionTemplateControl';
+import { DockedAnimationCurve } from '../../src/renderer/features/timeline/DockedAnimationCurve';
+import { CharacterActionSourceAmplitudeControls } from '../../src/renderer/features/timeline/CharacterActionSourceAmplitudeControls';
+import { AnimationCurveDraftDispatch, AnimationCurveDraftOwnership, useExclusiveAnimationCurveDrafts, type AnimationCurveDraft } from '../../src/renderer/features/timeline/AnimationCurveDraft';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
@@ -351,4 +355,162 @@ it('maps exact Shot-clock source and independent node keys in one edit and rejec
     expect(editor.undo()).toBe(true);
     expect(editor.getSnapshot()!.project.shots).toEqual(project.shots);
   } finally { editor.clear(); }
+});
+
+it('private actual part and bone source amplitude Agent preview and adoption preserve endpoints, shared definition and one Undo', () => {
+  const f = fixture();
+  const keys = [0,250,500,750,1000].map((timeMs,i) => ({timeMs,value:[0,10,30,20,40][i]!,interpolationToNext:'linear' as const}));
+  const project = ProjectSchema.parse({...f.project,characters:f.project.characters.map(character => character.id !== f.characterId ? character : {
+    ...character,actions:character.actions?.map(action => action.id !== f.privateId || !('kind' in action) || action.kind !== 'layered' ? action : {
+      ...action,tracks:action.tracks.map(track=>track.partId === f.part ? {...track,keys}:track),boneTracks:action.boneTracks?.map(track=>({...track,keys})),
+    }),
+  })});
+  editor.open('private-source.pandastage',project);
+  try {
+    const sessionId=randomUUID();
+    const session={sessionId,projectId:project.id,instanceId:editor.getProjectInstanceId()!};
+    const run=(preview:boolean)=>executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId:randomUUID(),sessionId,appVersion:'test',deadlineMs:Date.now()+5000,
+      command:{name:'action.source.edit',session,expectedRevision:editor.getSnapshot()!.revision,shotId:f.shotId,layerId:f.layerId,eventId:f.eventId,expectedActionId:f.privateId,
+        edit:{kind:'keys.refine-amplitude',preview,entries:[
+          {target:{kind:'character-part',layerId:f.layerId,partId:f.part},property:'transform.offsetX',expectedKeys:keys.slice(1,4),factor:2},
+          {target:{kind:'character-bone',layerId:f.layerId,boneId:f.boneId},property:'transform.rotationDeg',expectedKeys:keys.slice(1,4),factor:0.5},
+        ]}
+      }
+    }),()=>false);
+    const before=editor.getSnapshot();
+    const preview=run(true); expect(preview).toMatchObject({ok:true}); expect(editor.getSnapshot()).toBe(before);
+    expect(run(false)).toMatchObject({ok:true});
+    const edited=editor.getSnapshot()!.project;
+    expect(edited.shots).toEqual(project.shots);
+    const actions=edited.characters.find(row=>row.id===f.characterId)!.actions!;
+    expect(actions.find(row=>row.id===f.original.id)).toEqual(f.original);
+    expect(actions.find(row=>row.id===f.privateId)).toMatchObject({
+      tracks:[{partId:f.part,property:'transform.offsetX',keys:keys.map((key,i)=>i===2?{...key,value:45}:key)},f.original.tracks[1]],
+      boneTracks:[{boneId:f.boneId,property:'transform.rotationDeg',keys:keys.map((key,i)=>i===2?{...key,value:22.5}:key)}],
+    });
+    expect(editor.history.getSnapshot().undoCount).toBe(1); expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(project);
+  } finally {editor.clear();}
+});
+
+it('private source GUI previews actual selected part and bone ranges, then adopts one Undo', async () => {
+  const f=fixture(),host=document.body.appendChild(document.createElement('div')),root=createRoot(host),dispatch=vi.fn();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
+  const keys=[0,250,500,750,1000].map((timeMs,i)=>({timeMs,value:[0,10,30,20,40][i]!,interpolationToNext:'linear' as const}));
+  const project=ProjectSchema.parse({...f.project,shots:f.project.shots.map(shot=>shot.id!==f.shotId?shot:{...shot,layers:shot.layers.map(layer=>layer.id!==f.layerId?layer:{
+    ...layer,shotMotion:{tracks:[{target:{kind:'layer',layerId:f.layerId},property:'transform.offsetX',keys}]}
+  })}),characters:f.project.characters.map(character=>character.id!==f.characterId?character:{
+    ...character,actions:character.actions?.map(action=>action.id!==f.privateId||!('kind' in action)||action.kind!=='layered'?action:{
+      ...action,tracks:action.tracks.map(track=>track.partId===f.part?{...track,keys}:track),boneTracks:action.boneTracks?.map(track=>({...track,keys})),
+    }),
+  })});
+  try {
+    editor.open('source-amplitude.pandastage',project);shotStore.select(f.shotId);selectionStore.select(f.layerId);
+    const snapshot=editor.getSnapshot()!;
+    const edit=resolveCharacterActionInstanceEditForInput(project,{shotId:f.shotId,layerId:f.layerId,timeMs:750,
+      actionEdit:{actionId:f.privateId,eventId:f.eventId,sourceTimeMs:500,localTimeMs:500}})!;
+    let currentDraft: AnimationCurveDraft|null = null;
+    const Harness=()=>{
+      const {source,docked,publishSource,publishDocked,clearIfCurrent}=useExclusiveAnimationCurveDrafts();
+      const current=source??docked;currentDraft=current;
+      const publish=useCallback((draft:AnimationCurveDraft|null)=>{dispatch(draft);publishSource(draft);},[publishSource]);
+      const shot=snapshot.project.shots.find(row=>row.id===f.shotId)!;
+      const layer=shot.layers.find(row=>row.id===f.layerId)!;
+      return createElement(AnimationCurveDraftDispatch.Provider,{value:publish},
+        createElement(AnimationCurveDraftOwnership.Provider,{value:{current,clearIfCurrent}},
+          createElement(Fragment,null,
+            createElement(CharacterActionSourceAmplitudeControls,{snapshot,instanceId:editor.getProjectInstanceId(),shotId:f.shotId,edit,disabled:false}),
+            createElement(DockedAnimationCurve,{onDraft:publishDocked}),
+            createElement('div',{id:'existing-template'},createElement(CharacterMotionTemplateControl,{snapshot,shot,layer,embedded:true})))));
+    };
+    await act(()=>root.render(createElement(Harness)));
+    const details=host.querySelector<HTMLDetailsElement>('[data-testid="source-amplitude-controls"]')!;
+    const rows=[...details.querySelectorAll('div.animation-curve-fields')].filter(row=>row.textContent?.includes('位置 X')||row.textContent?.includes('旋转'));
+    expect(rows).toHaveLength(2);
+    await act(()=>{details.open=true;rows.forEach(row=>row.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());});
+    for (const row of rows){
+      const [start,end]=row.querySelectorAll<HTMLSelectElement>('select');
+      await act(()=>{start!.value='250';start!.dispatchEvent(new Event('change',{bubbles:true}));end!.value='750';end!.dispatchEvent(new Event('change',{bubbles:true}));});
+    }
+    const field=details.querySelector<HTMLInputElement>('input:not([type=checkbox])')!;
+    await act(()=>{field.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(field,'2');field.dispatchEvent(new Event('input',{bubbles:true}));field.dispatchEvent(new Event('change',{bubbles:true}));field.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));});
+    const btn=(name:string)=>[...details.querySelectorAll('button')].find(row=>row.textContent===name)!;
+    expect(btn('预览动作源幅度').disabled).toBe(false);await act(()=>btn('预览动作源幅度').click());
+    const preview=dispatch.mock.lastCall?.[0]?.project;
+    expect(preview.characters.find((row: {id:string})=>row.id===f.characterId).actions.find((row:{id:string})=>row.id===f.privateId)).toMatchObject({
+      tracks:[{partId:f.part,property:'transform.offsetX',keys:keys.map((key,i)=>i===2?{...key,value:45}:key)},f.original.tracks[1]],
+      boneTracks:[{boneId:f.boneId,property:'transform.rotationDeg',keys:keys.map((key,i)=>i===2?{...key,value:45}:key)}],
+    });
+    expect(editor.getSnapshot()).toBe(snapshot);
+    // Actual docked native curve route replaces the private source preview.
+    const native=host.querySelector<HTMLDetailsElement>('[data-testid="character-amplitude-controls"]')!;
+    expect(native).toBeTruthy();
+    await act(()=>{native.open=true;native.parentElement!.closest('details')!.open=true;});
+    const nativeRange=async (id:string,value:string)=>act(()=>{
+      const el=host.querySelector<HTMLSelectElement>('[data-testid="'+id+'"]')!;
+      el.value=value;el.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    await nativeRange('retime-range-start','250');await nativeRange('retime-range-end','750');
+    const nativeField=native.querySelector<HTMLInputElement>('input:not([type=checkbox])')!;
+    await act(()=>{nativeField.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(nativeField,'2');nativeField.dispatchEvent(new Event('input',{bubbles:true}));nativeField.dispatchEvent(new Event('change',{bubbles:true}));nativeField.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));});
+    const nativeBtn=(name:string)=>[...native.querySelectorAll('button')].find(row=>row.textContent===name)!;
+    await act(()=>nativeBtn('预览幅度').click());
+    expect(btn('采纳动作源幅度')).toBeUndefined();
+    expect(nativeBtn('采纳幅度')).toBeTruthy();
+    expect((currentDraft as AnimationCurveDraft|null)?.project.shots).not.toEqual(project.shots);
+    expect(editor.getSnapshot()).toBe(snapshot);
+    // Reverse direction: replacement of docked preview by a fresh source
+    // candidate must leave the old native candidate impossible to adopt.
+    await act(()=>btn('预览动作源幅度').click());
+    expect(nativeBtn('采纳幅度')).toBeUndefined();
+    expect((currentDraft as AnimationCurveDraft|null)?.project).toEqual(preview);
+    expect(editor.getSnapshot()).toBe(snapshot);
+    // Established template preview keeps source precedence even when a docked
+    // native amplitude requests preview. Its existing Apply remains visible.
+    const template=host.querySelector('#existing-template')!;
+    const templateBtn=(name:string)=>[...template.querySelectorAll('button')].find(row=>row.textContent===name)!;
+    await act(()=>templateBtn('预览').click());
+    const templateDraft=currentDraft as AnimationCurveDraft|null;
+    expect(templateDraft).toBeTruthy();expect(templateDraft?.owner).toBeUndefined();
+    expect(templateBtn('应用')).toBeTruthy();expect(btn('采纳动作源幅度')).toBeUndefined();
+    await act(()=>nativeBtn('预览幅度').click());
+    expect(currentDraft).toBe(templateDraft);
+    expect(templateBtn('应用')).toBeTruthy();expect(nativeBtn('采纳幅度')).toBeUndefined();
+    await act(()=>btn('预览动作源幅度').click());
+    expect(currentDraft).toBe(templateDraft);expect(btn('采纳动作源幅度')).toBeUndefined();
+    await act(()=>templateBtn('取消预览').click());
+    expect(currentDraft).toBeNull();expect(nativeBtn('采纳幅度')).toBeUndefined();
+    await act(()=>btn('预览动作源幅度').click());
+    await act(()=>btn('采纳动作源幅度').click());
+    expect(editor.getSnapshot()!.project).toEqual(preview);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);expect(editor.undo()).toBe(true);expect(editor.getSnapshot()!.project).toEqual(project);
+  } finally {await act(()=>root.unmount());host.remove();editor.clear();vi.unstubAllGlobals();}
+});
+
+it('additive source reference inside changed interval is rejected atomically, outside reference preserves evaluated boundary poses', () => {
+  const f=fixture();
+  const keys=[0,250,500,750,1000].map((timeMs,i)=>({timeMs,value:[0,10,30,20,40][i]!,interpolationToNext:'linear' as const}));
+  const make=(referenceTimeMs:number)=>ProjectSchema.parse({...f.project,
+    characters:f.project.characters.map(character=>character.id!==f.characterId?character:{
+      ...character,actions:character.actions?.map(action=>action.id!==f.privateId||!('kind' in action)||action.kind!=='layered'?action:{
+        ...action,tracks:action.tracks.map(track=>track.partId===f.part?{...track,keys}:track),
+      }),
+    }),
+    shots:f.project.shots.map(shot=>shot.id!==f.shotId?shot:{...shot,timelineEvents:shot.timelineEvents.map(event=>event.id!==f.eventId?event:{...event,blendMode:'additive',referenceTimeMs})}),
+  });
+  const resolve=(project:ReturnType<typeof make>)=>resolveCharacterActionInstanceEditForInput(project,{shotId:f.shotId,layerId:f.layerId,timeMs:750,
+    actionEdit:{actionId:f.privateId,eventId:f.eventId,sourceTimeMs:500,localTimeMs:500}})!;
+  const entries=[{target:{kind:'character-part' as const,layerId:f.layerId,partId:f.part},property:'transform.offsetX' as const,expectedKeys:keys.slice(1,4),factor:2}];
+  const pose=(project:ReturnType<typeof make>,timeMs:number)=>{
+    const shot=project.shots.find(shot=>shot.id===f.shotId)!;
+    const layer=evaluateShotAtTime(shot,timeMs,project).layers.find(row=>row.id===f.layerId)!;
+    return resolveLayerVisualParts(project,shot,layer,timeMs).parts;
+  };
+  const unsafe=make(500), before=JSON.stringify(unsafe);
+  expect(()=>refineCharacterActionInstanceSourceAmplitude(unsafe,resolve(unsafe),entries)).toThrow(/参考姿势/u);
+  expect(JSON.stringify(unsafe)).toBe(before);
+  const safe=make(0), edited=refineCharacterActionInstanceSourceAmplitude(safe,resolve(safe),entries);
+  expect(pose(edited,750)).not.toEqual(pose(safe,750));
+  for(const time of [250,375,500,1000,1125,1200])expect(pose(edited,time)).toEqual(pose(safe,time));
 });

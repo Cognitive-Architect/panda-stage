@@ -163,3 +163,66 @@ it('exposes the exact catch route with only one actor and one grip without expos
     vi.unstubAllGlobals();
   }
 });
+
+it('never silently downgrades a selected primary hand switch after the receiving hand disappears', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  try {
+    const { project, shotId, input } = handoffFixture();
+    editor.open('/primary-switch-stale.pandastage', project);
+    shotStore.select(shotId);
+    selectionStore.setSelectedLayerIds([input.propId], input.propId);
+    timelineUiStore.seek(frameTimeMs(12), project.shots.find(row => row.id === shotId)!.durationMs);
+    const render = async () => {
+      const snapshot = editor.getEditingSnapshot()!;
+      const shot = snapshot.project.shots.find(row => row.id === shotId)!;
+      const layer = shot.layers.find(row => row.id === input.propId)!;
+      await act(async () => root.render(createElement(PropHandoffControl, { snapshot, shot, layer, suspended: false })));
+    };
+    const label = (name: string) => [...container.querySelectorAll('label')].find(row => row.textContent?.startsWith(name))!;
+    const select = async (name: string, value: string) => {
+      const field = label(name).querySelector('select')!;
+      await act(async () => {
+        field.value = value;
+        field.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+    };
+    const first = input.first.actorId + ':' + input.first.handId;
+    const second = input.second.actorId + ':' + input.second.handId;
+    const prepare = async () => {
+      const button = [...container.querySelectorAll('button')].find(row => row.textContent === '检查局部握持修复')!;
+      await act(async () => button.click());
+    };
+    await render();
+    await act(async () => label('仅修复指定握持区').querySelector('input')!.click());
+    await select('接住手骨', first);
+    await select('交接后主握持手', second);
+    // A now-identical primary is explicit too; it must not become "no switch".
+    await select('接住手骨', second);
+    await prepare();
+    expect(container.querySelector('[role=alert]')?.textContent).toContain('不能与原主握持手相同');
+    await select('接住手骨', first);
+    await act(async () => editor.updateProject(ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id !== shotId ? shot : {
+      ...shot, layers: shot.layers.filter(row => row.id !== input.second.actorId),
+    }) }), '移除接手角色'));
+    await render();
+    const snapshot = editor.getEditingSnapshot()!;
+    const incoming = label('交接后主握持手').querySelector('select')!;
+    expect(incoming.value).toBe(second);
+    expect(incoming.selectedOptions[0]?.textContent).toContain('已失效');
+    await prepare();
+    expect(container.querySelector('[role=alert]')?.textContent).toContain('重新选择接手');
+    expect(container.querySelector('output')).toBeNull();
+    expect(editor.getEditingSnapshot()).toBe(snapshot);
+    expect(label('接住手骨').querySelector('select')?.value).toBe(first);
+    // Explicitly choosing no switch is permitted; failure must not discard the draft.
+    await select('交接后主握持手', '');
+    expect(label('交接后主握持手').querySelector('select')?.value).toBe('');
+  } finally {
+    await act(async () => root.unmount());
+    editor.clear();
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});

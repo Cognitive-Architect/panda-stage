@@ -40,6 +40,17 @@ type ReferenceLane = { real: readonly (ReferenceFrame | null)[]; aligned: readon
 
 type ComparisonCandidates = readonly { label: string; follow?: boolean; frames: readonly Frame[]; audioPath?: string | null; audioError?: string; alignment?: Alignment; audit?: RehearsalAuditReport }[];
 
+/** Correlation only: these frozen Main observations have a different time
+ * origin from the local player's actual measurements. Never add the clocks. */
+export type PlaybackObservationDiagnostic = {
+  jobId: string;
+  targetFrame?: number;
+  main: { targetReadableMs?: number; openingPicturesReadableMs?: number; openingSoundReadyMs?: number;
+    firstPlayableMs?: number; fullReadyMs?: number };
+  fallback?: string;
+  lanes: readonly { candidateId: string; sound?: 'scheduled' | 'silent'; onsetOffsetMs?: number; tailEndOffsetMs?: number }[];
+};
+
 export async function writeContinuousComparison(directory: string, fps: number,
   candidates: ComparisonCandidates,
   register: (file: string, identity: BigIntStats) => void,
@@ -47,11 +58,12 @@ export async function writeContinuousComparison(directory: string, fps: number,
   reference?: ReferenceLane,
   prefix?: { endFrame: number; muted?: true; targetLocal?: true },
   initialFrame?: number,
+  diagnostic?: PlaybackObservationDiagnostic,
 ): Promise<string> {
   const file = path.join(directory, retryId ? 'continuous-comparison-' + retryId + '.html' : 'continuous-comparison.html');
   const handle = await open(file, 'wx');
   try {
-    await handle.writeFile(comparisonHtml(directory, fps, candidates, reference, prefix, initialFrame));
+    await handle.writeFile(comparisonHtml(directory, fps, candidates, reference, prefix, initialFrame, diagnostic));
   } finally {
     try { register(file, await handle.stat({ bigint: true })); }
     finally { await handle.close(); }
@@ -65,6 +77,7 @@ export function relativePlaybackSource(directory: string, file: string): string 
 
 export function comparisonHtml(directory: string, fps: number, candidates: ComparisonCandidates,
   reference?: ReferenceLane, prefix?: { endFrame: number; muted?: true; targetLocal?: true }, initialFrame?: number,
+  diagnostic?: PlaybackObservationDiagnostic,
 ): string {
   const relative = (file: string | null | undefined) =>
     file ? relativePlaybackSource(directory, file) : null;
@@ -110,6 +123,7 @@ ${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音�
 <main id="lanes"></main>
 <script>
 const candidates=${data}, fps=${fps}, reference=${referenceData}, authoredLabels=${JSON.stringify(AuthoredReviewIssueLabels)};
+const observationDiagnostic=${JSON.stringify(diagnostic ?? null).replaceAll('<', '\\u003c')};
 const targetLocal=${Boolean(prefix?.targetLocal)};
 let targetInvalid=targetLocal&&typeof globalThis.rehearsalPlayback?.onTail!=='function';
 const byId=id=>document.getElementById(id);
@@ -347,7 +361,7 @@ function retainRepeatingSrcs(colPositions,backwards){
 function predecodeOpeningPromise(epoch){
   const targets=[], seen=new Set();
   const upper=targetLocal?length-1:loop.checked?Math.min(length-1,loopEnd):length-1;
-  for(let off=0;off<OPENING_PREDECODE;off++){
+  for(let off=0;off<(targetLocal?length:OPENING_PREDECODE);off++){
     const pos=(targetLocal?0:index)+off;
     if(pos>upper)break;
     for(const col of columns){
@@ -448,24 +462,69 @@ function cancelQueuedPlay(){
   updatePlayControls();
 }
 let heldAtFrontier=false, tailAudio, audioBase=candidates, audioFrontier=length, audioReadyLength=length, playedOnce=false, pendingReplay=false;
-function createLaneRun(){return {displayed:new Set(),undecoded:new Set(),skipped:new Set()};}
-function createRun(number){return {number,lanes:columns.map(createLaneRun),allDisplayed:new Set(),failed:false};}
+function createLaneRun(){return {displayed:new Set(),undecoded:new Set(),skipped:new Set(),audioAdvancedMs:null,beatCrossed:null,tailCrossed:null,jointReady:null,playAcknowledgedMs:null};}
+function createRun(number){return {number,started:false,selection:listen.value,direction:direction.value,rate:playRate(),aligned:alignedView(),lanes:columns.map(createLaneRun),allDisplayed:new Set(),failed:false};}
 let run=createRun(0), lastRun=null;
+let firstJointReadyOrigin=null,firstMediaPlayOrigin=null;
 let stallCount=0, stallTotalMs=0, stallStartedAt=null;
 const metrics={firstFrameDisplayedMs:null,firstAudibleStartMs:null,firstJointReadyMs:null,firstJointReadyFrame:null,canvasDrawSubmissions:0,decodeStarts:0,decodeCompletions:0,fullReadyAtMs:(awaitingTail||opening)?null:0,replayStartedMs:null,maxAudioDriftMs:0};
 const metricsEl=byId('playback-metrics'), metricsBody=byId('playback-metrics-body');
-function beginRun(){
-  if(run.number>0&&!run.failed){
+const targetDrawMs=columns.map(()=>null);
+let targetPairDrawMs=null, audioTraversal;
+if(observationDiagnostic)metricsBody.dataset.observationJob=observationDiagnostic.jobId;
+// Native media currentTime brackets a scheduled anchor; neither a timestamp
+// nor a resolved play promise proves the decoded source reached the listener.
+function sampleAudioClock(now,epoch,naturalEnd=false){
+  const laneIndex=Number(listen.value), lane=observationDiagnostic?.lanes[laneIndex], laneRun=run.lanes[laneIndex];
+  const valid=observationDiagnostic&&lane?.sound==='scheduled'&&laneRun&&playing&&epoch===audioEpoch&&
+    direction.value==='forward'&&!alignedView()&&playRate()===1&&(!audio.paused&&!audio.ended||
+      naturalEnd&&audio.ended&&Number.isFinite(audio.duration)&&audio.currentTime>=audio.duration-0.001)&&!audio.seeking&&!audio.error&&
+    audio.hasAttribute('src')&&audio.getAttribute('src')===selectedSound(index)?.audioSrc;
+  if(!valid){audioTraversal=undefined;return;}
+  const ms=audio.currentTime*1000, previous=audioTraversal;
+  audioTraversal={epoch,laneIndex,ms};
+  if(!Number.isFinite(ms)||!previous||previous.epoch!==epoch||previous.laneIndex!==laneIndex||ms<=previous.ms)return;
+  laneRun.audioAdvancedMs??=now;
+  const crossed=point=>Number.isFinite(point)&&previous.ms<=point&&ms>=point?{atMs:now,fromMs:previous.ms,toMs:ms}:null;
+  laneRun.beatCrossed??=crossed(lane.onsetOffsetMs);
+  laneRun.tailCrossed??=crossed(lane.tailEndOffsetMs);
+}
+audio.addEventListener('seeking',()=>{audioTraversal=undefined;});
+function candidateOrigin(){
+  const laneIndex=Number(listen.value);
+  return {runNumber:run.number,candidateId:observationDiagnostic?.lanes[laneIndex]?.candidateId??null,
+    laneIndex:Number.isInteger(laneIndex)?laneIndex:null,phase:run.started&&playing?'playback':'preparation'};
+}
+function laneDiagnostic(lane,i){
+  return {candidateId:observationDiagnostic?.lanes[i]?.candidateId,
+    displayedCount:lane.displayed.size,undecodedCount:lane.undecoded.size,skippedCount:lane.skipped.size,
+    audioAdvancedMs:lane.audioAdvancedMs,beatCrossed:lane.beatCrossed,tailCrossed:lane.tailCrossed,
+    jointReady:lane.jointReady,playAcknowledgedMs:lane.playAcknowledgedMs};
+}
+function beginRun(reason='replay'){
+  if(run.number>0&&(observationDiagnostic?run.started:!run.failed)){
     const primary=run.lanes[0];
     lastRun={
+      number:run.number,selection:run.selection,direction:run.direction,rate:run.rate,aligned:run.aligned,endReason:reason,failed:run.failed,
       displayed:primary?.displayed.size??0,
       undecoded:primary?.undecoded.size??0,
       skipped:primary?.skipped.size??0,
       allDisplayed:run.allDisplayed.size,
-      lanes:run.lanes.map(lane=>({displayed:lane.displayed.size,undecoded:lane.undecoded.size,skipped:lane.skipped.size})),
+      lanes:run.lanes.map(laneDiagnostic),
     };
   }
   run=createRun(run.number+1);
+  run.started=playing;
+  audioTraversal=undefined;
+}
+function interruptRun(reason){
+  if(observationDiagnostic){
+    beginRun(reason);
+    run.started=false;
+  }
+}
+function changeRun(reason){
+  if(observationDiagnostic||playing)beginRun(reason);
 }
 function markSkippedPosition(position){
   for(const [i,column] of columns.entries()){
@@ -501,7 +560,7 @@ function clientReadiness(){
   const visibility=document.visibilityState==='visible'?'visible-document':'background-or-hidden';
   if(pendingSeek!==null)return {visibility,state:'seek-pending',frame:null,decoded:0,expected:0,drawSubmitted:0};
   const frame=columns[0]?.frames[index]?.frameIndex;
-  const upper=Math.min(length-1,loop.checked?loopEnd:length-1,index+OPENING_PREDECODE-1);
+  const upper=targetLocal?length-1:Math.min(length-1,loop.checked?loopEnd:length-1,index+OPENING_PREDECODE-1);
   const expected=columns.length*Math.max(0,upper-index+1);
   let decoded=0,drawSubmitted=0;
   const decodedSources=new Set();
@@ -538,8 +597,13 @@ function clientReadiness(){
 }
 function recordClientReadiness(){
   const evidence=clientReadiness();
-  if(evidence.state==='joint-ready'&&metrics.firstJointReadyMs===null){
-    metrics.firstJointReadyMs=performance.now();metrics.firstJointReadyFrame=evidence.frame;
+  if(evidence.state==='joint-ready'){
+    const now=performance.now(), lane=run.lanes[Number(listen.value)];
+    if(lane)lane.jointReady??={atMs:now,frame:evidence.frame};
+    if(metrics.firstJointReadyMs===null){
+      metrics.firstJointReadyMs=now;metrics.firstJointReadyFrame=evidence.frame;
+      firstJointReadyOrigin=candidateOrigin();
+    }
   }
   return evidence;
 }
@@ -579,6 +643,36 @@ function renderMetrics(){
       'picture-only':'仅画面就绪','audio-unavailable':'同期声不可用','seek-pending':'等待最终拖动'})[client.state]+
     ' · 首次共同可播 '+(metrics.firstJointReadyMs===null?'—':'F'+metrics.firstJointReadyFrame+' '+fmt(metrics.firstJointReadyMs))+
     ' · '+(client.visibility==='visible-document'?'文档可见':'后台或隐藏')+'；非物理显示或听感证明。';
+  if(observationDiagnostic){
+    // Expose the same evidence as the localized diagnostic, for a reader of
+    // this actual page. A Main job.status never fabricates a client receipt.
+    metricsBody.dataset.observationClientTiming=JSON.stringify({jobId:observationDiagnostic.jobId,
+      basis:'player-page-performance-now',physicalDisplay:'unknown',physicalHearing:'unknown',
+      targetFrame:observationDiagnostic.targetFrame,targetPairDrawMs,firstJointReadyMs:metrics.firstJointReadyMs,
+      firstJointReadyFrame:metrics.firstJointReadyFrame,firstJointReadyOrigin,
+      firstMediaPlayAcknowledgedMs:m.firstAudibleStartMs,firstMediaPlayOrigin,
+      currentRun:{number:run.number,started:run.started,selection:run.selection,direction:run.direction,rate:run.rate,aligned:run.aligned},
+      previousRun:lastRun,
+      fullReadyAtMs:m.fullReadyAtMs,stallCount:m.stallCount,stallMs:m.stallMs,visibility:client.visibility,
+      invalidated:targetInvalid,lanes:run.lanes.map((lane,i)=>({...laneDiagnostic(lane,i),targetDrawMs:targetDrawMs[i]}))});
+    const main=observationDiagnostic.main, sampled=point=>point?fmt(point.atMs)+'（媒体 '+Math.round(point.fromMs)+'–'+Math.round(point.toMs)+' ms）':'—';
+    const rows=run.lanes.map((lane,i)=>{
+      const anchor=observationDiagnostic.lanes[i];
+      return columns[i].label+' '+(anchor?.sound==='silent'?'明确静音':anchor?.sound==='scheduled'?'计划响点 '+anchor.onsetOffsetMs+' ms · 媒体前进 '+fmt(lane.audioAdvancedMs)+' · 响点穿越 '+sampled(lane.beatCrossed)+' · 尾音边界穿越 '+sampled(lane.tailCrossed):'响点未知')+
+        ' · 目标画布提交 '+fmt(targetDrawMs[i]);
+    });
+    const originLabel=origin=>origin?(columns[origin.laneIndex]?.label??'未知')+' / 第 '+origin.runNumber+' 段'+(origin.phase==='preparation'?'准备':'播放'):'—';
+    const laneTimings=lane=>'准备 '+(lane.jointReady?'F'+lane.jointReady.frame+' '+fmt(lane.jointReady.atMs):'—')+' · 起播确认 '+fmt(lane.playAcknowledgedMs);
+    const previous=lastRun?' | 上一测量段 '+lastRun.number+'（'+({'replay':'重播','pause':'暂停中断','seek':'拖动中断','step':'单步中断','loop-range':'循环范围变更','loop':'循环模式变更','candidate':'换版中断','clock':'时钟变更','direction':'方向变更','rate':'倍率变更','audio-failed':'同期声失败','target-invalid':'目标失效'})[lastRun.endReason]+'，'+lastRun.rate+'×） '+lastRun.lanes.map((lane,i)=>columns[i].label+' 画布 '+lane.displayedCount+'/未解 '+lane.undecodedCount+'/跳 '+lane.skippedCount+' · '+laneTimings(lane)+' · 响点穿越 '+sampled(lane.beatCrossed)+' · 尾音边界穿越 '+sampled(lane.tailCrossed)).join(' / '):'';
+    metricsBody.textContent+=' | 同一观察（Main 受理至生成本页时）：目标 PNG 齐 '+fmt(main.targetReadableMs??null)+
+      ' · 节拍画格齐 '+fmt(main.openingPicturesReadableMs??null)+' · 节拍同期声准备 '+fmt(main.openingSoundReadyMs??null)+
+      ' · 已发布可播 '+fmt(main.firstPlayableMs??null)+' · 完整就绪 '+fmt(main.fullReadyMs??null)+
+      ' · 终态见原观察任务；与本页计时不相加。'+(observationDiagnostic.fallback?' 回退：'+({'anchor-unverified':'接点未核实','outside-context':'超出选段','short-window-budget':'短窗不足','frames-missing':'画格不齐','sound-unavailable':'同期声不可用','publication-failed':'局部播放未生成'})[observationDiagnostic.fallback]+'。':'')+(targetInvalid?' 当前目标短片已失效。':'')+
+      ' | 本页目标共同画布 F'+(observationDiagnostic.targetFrame??'—')+' '+fmt(targetPairDrawMs)+' · '+rows.join(' / ')+
+      '；本页首次共同可播归属 '+originLabel(firstJointReadyOrigin)+'；本页首次起播归属 '+originLabel(firstMediaPlayOrigin)+
+      ' | 当前测量段 '+run.number+'（'+run.rate+'×） '+run.lanes.map((lane,i)=>columns[i].label+' '+laneTimings(lane)).join(' / ')+previous+
+      '；起播为 play() 确认，穿越为媒体时钟采样区间，未核验具体波形、物理呈现或听感。';
+  }
 }
 if(metricsEl)metricsEl.ontoggle=renderMetrics;
 seek.max=String(Math.max(0,length-1));
@@ -754,6 +848,7 @@ function render(){
   byId('frame').textContent=frameIndex===undefined?'—':'F'+frameIndex;
   updateWindow();
   let drawnAll=columns.length>0, sharedFrameId;
+  let targetDrawnAll=!!observationDiagnostic&&frameIndex===observationDiagnostic.targetFrame&&!alignedView()&&pendingSeek===null&&columns.length>0;
   for(const [columnIndex,column] of columns.entries()){
     const {overall,foot,ctx,footCtx,status,alignment,follow}=column;
     const mapped=alignedView()?alignment?.alignedFrames[index]:null;
@@ -774,6 +869,9 @@ function render(){
         if(!foot.hidden)draw(foot,img,region,footCtx);
       }
       if(overall===columns[0]?.overall&&metrics.firstFrameDisplayedMs===null)metrics.firstFrameDisplayedMs=performance.now();
+      if(observationDiagnostic&&row.frameIndex===observationDiagnostic.targetFrame&&!alignedView()&&pendingSeek===null&&column.drawnKey===drawKey){
+        targetDrawMs[columnIndex]??=performance.now();
+      }else targetDrawnAll=false;
       if(playing&&row&&laneRun){
         laneRun.displayed.add(row.frameIndex);
         laneRun.undecoded.delete(row.frameIndex);
@@ -783,13 +881,14 @@ function render(){
       }
     }else{
       column.drawnKey=null;
-      drawnAll=false;
+      drawnAll=false;targetDrawnAll=false;
       if(playing&&row&&laneRun&&!laneRun.displayed.has(row.frameIndex)){
         laneRun.undecoded.add(row.frameIndex);
         laneRun.skipped.delete(row.frameIndex);
       }
     }
   }
+  if(targetDrawnAll)targetPairDrawMs??=performance.now();
   if(playing&&drawnAll&&sharedFrameId!==undefined)run.allDisplayed.add(sharedFrameId);
   renderOverlay();renderMetrics();
 }
@@ -797,15 +896,16 @@ function failTargetPlayback(){
   if(!targetLocal||targetInvalid)return;
   targetInvalid=true;
   run.failed=true;
-  stop();
+  stop();interruptRun('target-invalid');
   audio.removeAttribute('src');audio.load();
-  audioStatus.textContent='目标附近共同画声已失效，请重新观察';
+  audioStatus.textContent='目标附近共同画声已失效，请重新观察';renderMetrics();
 }
 function invalidateClock(){
   if(!heldAtFrontier)finishStall();
   if(scheduled!==null)cancelAnimationFrame(scheduled);
   scheduled=null;
   const epoch=++audioEpoch;
+  audioTraversal=undefined;
   notifyOpeningWaiter();
   audio.onwaiting=audio.onplaying=audio.onerror=audio.onended=audio.onloadedmetadata=null;
   audio.pause();
@@ -841,7 +941,7 @@ function audioFailed(epoch){
   if(epoch!==audioEpoch||!playing)return;
   run.failed=true;
   pendingReplay=false;
-  stop();audioStatus.textContent='同期声无法播放；请重试或选择静音';
+  stop();interruptRun('audio-failed');audioStatus.textContent='同期声无法播放；请重试或选择静音';renderMetrics();
 }
 function applyAudioPosition(targetTime,rate){
   audio.playbackRate=rate;
@@ -854,19 +954,24 @@ function beginAudioPlayback(epoch,openingReady){
   const start=ready=>{
     if(epoch!==audioEpoch||!playing||targetInvalid)return;
     if(targetLocal&&ready===false){failTargetPlayback();return;}
-    if(opening&&(awaitingTail||tailAudio)&&index<audioFrontier)audio.onended=()=>{
-      if(epoch!==audioEpoch||!playing||scheduled!==null)return;
-      startClock(epoch,audio.currentTime*fps);
+    const prefixEnd=opening&&(awaitingTail||tailAudio)&&index<audioFrontier;
+    if(prefixEnd||observationDiagnostic)audio.onended=()=>{
+      if(epoch!==audioEpoch||!playing)return;
+      sampleAudioClock(performance.now(),epoch,true);renderMetrics();
+      if(prefixEnd&&scheduled===null)startClock(epoch,audio.currentTime*fps);
     };
     audio.play().then(()=>{
       if(targetInvalid){audio.pause();return;}
       if(epoch!==audioEpoch||!playing)return;
       const now=performance.now();
-      if(metrics.firstAudibleStartMs===null)metrics.firstAudibleStartMs=now;
+      const lane=run.lanes[Number(listen.value)];
+      if(lane)lane.playAcknowledgedMs??=now;
+      if(metrics.firstAudibleStartMs===null){metrics.firstAudibleStartMs=now;firstMediaPlayOrigin=candidateOrigin();}
+      sampleAudioClock(now,epoch);
       let buffering=false;
       audio.onwaiting=()=>{
         if(epoch!==audioEpoch||!playing||buffering)return;
-        buffering=true;
+        buffering=true;audioTraversal=undefined;
         beginStall();
         if(scheduled!==null)cancelAnimationFrame(scheduled);
         scheduled=null;
@@ -874,7 +979,7 @@ function beginAudioPlayback(epoch,openingReady){
       };
       audio.onplaying=()=>{
         if(epoch!==audioEpoch||!playing||!buffering)return;
-        buffering=false;
+        buffering=false;sampleAudioClock(performance.now(),epoch);
         audioStatus.textContent='';
         startClock(epoch,audio.currentTime*fps);
         renderMetrics();
@@ -960,7 +1065,7 @@ function move(value,preserveWarm=false){
   render();
 }
 function queueSeek(){
-  pendingSeek=Number(seek.value);stop();renderMetrics();
+  pendingSeek=Number(seek.value);stop();interruptRun('seek');renderMetrics();
   if(seekRedraw===null)seekRedraw=requestAnimationFrame(()=>{
     seekRedraw=null;
     if(pendingSeek!==null)move(pendingSeek);
@@ -1019,6 +1124,7 @@ function scan(epoch,steps){
 function tick(now,epoch){
   if(!playing||epoch!==audioEpoch)return;
   scheduled=null;
+  sampleAudioClock(now,epoch);
   const delta=Math.max(0,now-clock)*fps/1000*playRate();
   if(direction.value!=='forward'){scan(epoch,Math.floor(delta));return;}
   const audible=!alignedView()&&audio.hasAttribute('src');
@@ -1093,7 +1199,7 @@ function tick(now,epoch){
   scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
 }
 function startPlayback(previewOnly){
-  if(playing){stop();return;}
+  if(playing){stop();interruptRun('pause');renderMetrics();return;}
   if(!length||targetInvalid)return;
   if(pendingSeek!==null)move(pendingSeek);
   // Start a continuous pass on one soundtrack. The separate opening preview
@@ -1115,11 +1221,12 @@ function startPlayback(previewOnly){
   activateFullAudio();
   const replayEntry=direction.value==='reverse'?upper:lower;
   if(playedOnce&&index===replayEntry){
-    beginRun();
+    if(!observationDiagnostic||run.started||run.number===0)beginRun();
     pendingReplay=true;
-  }else if(!playedOnce){
+  }else if(!playedOnce&&(!observationDiagnostic||run.number===0)){
     beginRun();
   }
+  run.started=true;
   idlePaused=false;
   pauseIdlePrewarm();
   playing=true;updatePlayControls();render();syncAudio(true);
@@ -1136,10 +1243,11 @@ function setLoopBoundary(edge){
     loopEnd=position;explicitLoopEnd=true;
     if(loopEnd<loopStart)loopStart=0;
   }else{loopStart=0;loopEnd=length-1;explicitLoopEnd=false;}
-  move(position);renderLoop();syncAudio();
+  interruptRun('loop-range');move(position);renderLoop();syncAudio();
 }
 loop.onchange=()=>{
   cancelQueuedPlay();
+  if(observationDiagnostic)changeRun('loop');
   updatePlayControls();
   renderLoop();
   if(playing&&loop.checked&&(heldAtFrontier||index<loopStart||index>loopEnd)){
@@ -1152,28 +1260,28 @@ loop.onchange=()=>{
 byId('mark-loop-start').onclick=()=>setLoopBoundary('start');
 byId('mark-loop-end').onclick=()=>setLoopBoundary('end');
 byId('clear-loop-range').onclick=()=>setLoopBoundary('all');
-byId('prev').onclick=()=>move((pendingSeek??index)-1);byId('next').onclick=()=>move((pendingSeek??index)+1);
+byId('prev').onclick=()=>{interruptRun('step');move((pendingSeek??index)-1);};byId('next').onclick=()=>{interruptRun('step');move((pendingSeek??index)+1);};
 seek.oninput=queueSeek;
-seek.onchange=()=>{activateFullAudio();move(Number(seek.value));syncAudio();};
-viewClock.onchange=()=>{stop();render();syncAudio();};
+seek.onchange=()=>{activateFullAudio();interruptRun('seek');move(Number(seek.value));syncAudio();};
+viewClock.onchange=()=>{stop();interruptRun('clock');render();syncAudio();};
 full.onchange=render;overlay.onchange=renderOverlay;comparisonMode.onchange=renderOverlay;
-listen.onchange=()=>{activateFullAudio();if(playing)beginRun();syncAudio();};
+listen.onchange=()=>{activateFullAudio();changeRun('candidate');syncAudio();renderMetrics();};
 direction.onchange=()=>{
   updatePlayControls();
   activateFullAudio();
   finishStall();
   heldAtFrontier=false;
   travel=index===lastFrame()?-1:1;
-  if(playing)beginRun();
-  syncAudio();
+  changeRun('direction');
+  syncAudio();renderMetrics();
 };
-speed.onchange=()=>{byId('custom-speed-control').hidden=speed.value!=='custom';if(playing)beginRun();syncAudio();};
+speed.onchange=()=>{byId('custom-speed-control').hidden=speed.value!=='custom';changeRun('rate');syncAudio();renderMetrics();};
 customSpeed.onchange=()=>{
   const value=Number(customSpeed.value);
   if(!Number.isFinite(value)||value<.25||value>2){customSpeed.value=String(customRate);return;}
   customRate=value;
-  if(playing)beginRun();
-  syncAudio();
+  changeRun('rate');
+  syncAudio();renderMetrics();
 };
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
 for(const event of ['progress','canplay','loadeddata','waiting','playing','seeking','seeked','emptied','error','durationchange'])

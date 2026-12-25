@@ -11,6 +11,7 @@ import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Check, ChevronLeft, ChevronRight, ClipboardCheck, FolderOpen, Pause, Play, RotateCcw, Trash2, X } from 'lucide-react';
 import type { ReviewInterval, ReviewResult, ReviewTarget } from '../../shared/export-review';
+import type { ExportProcessStage } from '../../shared/export-production-check';
 import type { QueueAction, QueuePage, QueueReceipt } from '../../shared/export-queue';
 import { Button, IconButton } from '../ui/Button';
 import './export-queue-dialog.css';
@@ -70,6 +71,33 @@ function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> 
       {stats.checkpointFrames !== undefined && ` · 续接中间帧 ${stats.checkpointFrames} 帧`}
     </div>}
     {stats.rasterDecisions && <RasterDecisionList decisions={stats.rasterDecisions} />}
+    {stats.executionWork && <div>
+      <div>本次编码：{{ software: '软件编码', hardware: '设备编码', reused: '复用已编码画面', 'software-and-reuse': '软件编码及复用' }[stats.executionWork.encoder]}
+        {stats.executionWork.deviceEncoder && ' · ' + stats.executionWork.deviceEncoder}</div>
+      {stats.executionWork.outputAverageVideoBitrateKbps !== undefined && <div>成片视频平均码率：{Math.round(stats.executionWork.outputAverageVideoBitrateKbps)} kbps（探测）</div>}
+      <div>硬件验证：{{ 'platform-unavailable': '当前平台未提供设备对照入口', 'not-requested': '未启用设备试编码',
+        'not-applicable': '本次路径不适用', 'probe-rejected': '设备试编码未通过，采用软件路径',
+        'attempt-failed': '设备输出失败，已回退软件路径', 'decoded-device-output': '设备输出通过解码核对' }[stats.executionWork.hardwareEvaluation]}
+        {' · 未证明整集净加速'}</div>
+      {stats.executionWork.renderPressure && <div>本次接受的绘制路径：待写入队列最高 {stats.executionWork.renderPressure.peakPendingWrites}
+        {' · 主进程 RSS 采样最高 '}{Math.round(stats.executionWork.renderPressure.mainMemory.rssPeak / 1048576)} MiB
+        {' · 堆采样最高 '}{Math.round(stats.executionWork.renderPressure.mainMemory.heapUsedPeak / 1048576)} MiB（含进程其他工作）</div>}
+      {stats.executionWork.ffmpegProcessSamples ? <div>
+        <div>媒体工具进程采样 {stats.executionWork.ffmpegProcessSamples.count} 次
+          {' · 采样最高同时进程数 '}{stats.executionWork.ffmpegProcessSamples.sampledPeak}（非全程峰值或独占资源）</div>
+        {stats.executionWork.ffmpegProcessSamples.stages && <ul>{(Object.entries({
+          preparation: '准备', 'drawing-encoding': '绘制/送编', 'audio-mix': '独立混音',
+          composition: '独立声轨封装', 'audio-composition': '混音和封装合计', verification: '核验', publication: '发布',
+        }) as [ExportProcessStage, string][]).map(([stage, label]) => {
+          const sample = stats.executionWork?.ffmpegProcessSamples?.stages?.[stage];
+          return <li key={stage}>{label}：{sample ? sample.sampledPeak + '（' + sample.count + ' 次采样）' : '未单独测得'}</li>;
+        })}</ul>}
+      </div> : <div>媒体工具进程数未测得</div>}
+      <div>绘制中前台借用并恢复：{stats.executionWork.foregroundYield.resumedTurns} 次
+        {' · 等待 '}{Math.round(stats.executionWork.foregroundYield.requestWaitMs)} ms
+        {' · 占用 '}{Math.round(stats.executionWork.foregroundYield.foregroundHoldMs)} ms
+        {' · 恢复准备 '}{Math.round(stats.executionWork.foregroundYield.resumePreparationMs)} ms</div>
+    </div>}
     <ExportTimingDetails captureWork={stats.captureWork} deliveryTiming={stats.deliveryTiming} frameWork={stats.frameWork} intervals={stats.intervals} />
     {stats.soundtrack && <div>声音：{stats.soundtrack === 'mixed' ? '重新混音' : '复用已验证的声轨'}</div>}
     {stats.avMux && <div>音画封装：{stats.avMux === 'performed' ? '已重新封装' :
@@ -81,9 +109,25 @@ function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> 
 }
 
 export type DeliveryDraftLocator = { projectId: string; shotId: string; draftId: string };
-type DraftNavigation = { currentProjectId?: string; openDraft?: (locator: DeliveryDraftLocator) => void; openImpact?: (entry: ImpactReworkEntry) => void };
+type DraftNavigation = { currentProjectId?: string; openDraft?: (locator: DeliveryDraftLocator) => void; openImpact?: (entry: ImpactReworkEntry) => boolean };
+
+/** The selected frozen occurrence, not the first picture in a transition,
+ * owns the locator and its archived sound choices. */
+function deliveryImpact(trace: Extract<DeliveryProvenanceResult, { status: 'frozen' }>, occurrenceId: string): ImpactReworkEntry | undefined {
+  const shot = trace.picture.find(row => row.occurrenceId === occurrenceId);
+  if (!shot?.contentSha256) return;
+  return { locator: { projectId: trace.projectId, sequenceId: trace.sequenceId, occurrenceId: shot.occurrenceId, shotId: shot.shotId, takeId: shot.takeId, contentSha256: shot.contentSha256,
+    sequenceTimeMs: trace.sequenceTimeMs, sourceTimeMs: shot.sourceTimeMs, startMs: shot.startMs, endMs: shot.endMs,
+    sourceInMs: shot.sourceInMs, sourceOutMs: shot.sourceOutMs, rate: shot.rate, reverse: shot.reverse },
+    jobId: trace.jobId, outputTimeMs: trace.outputTimeMs,
+    sounds: trace.sound.flatMap(sound => sound.role === 'sfx' && sound.origin.kind === 'occurrence' &&
+      sound.origin.occurrenceId === shot.occurrenceId && !sound.origin.instancePath?.length
+      ? [{ clipId: sound.origin.clipId, assetId: sound.assetId, assetSha256: sound.assetSha256, name: sound.name }] : []),
+  };
+}
 
 function FrozenSourceDetails({ trace, currentProjectId, openDraft, openImpact }: { trace: DeliveryProvenanceResult } & DraftNavigation) {
+  const [reworkError, setReworkError] = useState('');
   if (trace.status === 'unknown') {
     return <p role="status">{trace.reason === 'OUTPUT_CHANGED' ? '成片已移动或替换，无法确认旧来源。'
       : trace.reason === 'TIME_OUTSIDE' ? '此时刻不在交付区间内。' : '这条交付没有可核实的留档来源。'}</p>;
@@ -99,15 +143,11 @@ function FrozenSourceDetails({ trace, currentProjectId, openDraft, openImpact }:
         {shot.rehearsalDraftId && <Button variant="secondary" disabled={!openDraft || currentProjectId !== trace.projectId}
           title={currentProjectId === trace.projectId ? undefined : '先打开本交付的原工程'}
           onClick={() => openDraft?.({ projectId: trace.projectId, shotId: shot.shotId, draftId: shot.rehearsalDraftId! })}>打开关联排练</Button>}
-        {shot.contentSha256 && openImpact && currentProjectId === trace.projectId && <Button variant="secondary" onClick={() => openImpact({
-          locator: { projectId: trace.projectId, sequenceId: trace.sequenceId, occurrenceId: shot.occurrenceId, shotId: shot.shotId, takeId: shot.takeId, contentSha256: shot.contentSha256,
-            sequenceTimeMs: trace.sequenceTimeMs, sourceTimeMs: shot.sourceTimeMs, startMs: shot.startMs, endMs: shot.endMs,
-            sourceInMs: shot.sourceInMs, sourceOutMs: shot.sourceOutMs, rate: shot.rate, reverse: shot.reverse },
-          jobId: trace.jobId, outputTimeMs: trace.outputTimeMs,
-          sounds: trace.sound.flatMap(sound => sound.role === 'sfx' && sound.origin.kind === 'occurrence' &&
-            sound.origin.occurrenceId === shot.occurrenceId && !sound.origin.instancePath?.length
-            ? [{ clipId: sound.origin.clipId, assetId: sound.assetId, assetSha256: sound.assetSha256, name: sound.name }] : []),
-        })}>返工这次出镜</Button>}</span>
+        {shot.contentSha256 && openImpact && currentProjectId === trace.projectId && <Button variant="secondary" onClick={() => {
+          const entry = deliveryImpact(trace, shot.occurrenceId);
+          if (!entry || !openImpact(entry)) setReworkError('该出镜的返工定位已变化，请核对本版成片。');
+          else setReworkError('');
+        }}>返工这次出镜</Button>}</span>
     </div>)}
     {trace.sound.length > 0 && <span>{trace.audioEvidence === 'unverified' ? '混音安排（未验证输出音轨）' : '输出音轨存在；下列为此刻的混音安排，不代表已回听。'}</span>}
     {trace.sound.map(sound => <div key={sound.id}>
@@ -125,6 +165,7 @@ function FrozenSourceDetails({ trace, currentProjectId, openDraft, openImpact }:
     {!trace.sound.length && <span>{trace.audioEvidence === 'stream-absent' ? '交付成片没有音轨。' : '此时刻没有安排混音片段。'}</span>}
     {trace.omittedSounds > 0 && <span>另有 {trace.omittedSounds} 段同期声音未显示。</span>}
     {!trace.picture.some(shot => shot.rehearsalDraftId) && <span>此时刻没有可核实的排练留档。</span>}
+    {reworkError && <p role="status">{reworkError}</p>}
   </section>;
 }
 
@@ -172,7 +213,11 @@ function ReviewTools({ item, previous, choose, run, pending, currentProjectId, o
     <ShowFrozenSource key={String(timeMs)} jobId={item.jobId} timeMs={timeMs} currentProjectId={currentProjectId} openDraft={openDraft} openImpact={openImpact}
       disabled={pending || !position || !Number.isSafeInteger(timeMs) || timeMs < 0 || timeMs >= item.media.durationMs} />
     <DeliveryRangeReview key={[item.jobId, item.capturedAt, item.revision].join(':')} item={item} previous={previous} disabled={pending}
-      jump={ms => setPosition(String(ms / 1000))} />
+      jump={ms => setPosition(String(ms / 1000))}
+      rework={openImpact && currentProjectId === item.projectId ? (trace, occurrenceId) => {
+        const entry = deliveryImpact(trace, occurrenceId);
+        return !!entry && openImpact(entry);
+      } : undefined} />
     <Button variant="secondary" disabled={pending} onClick={() => choose(item.jobId === previous?.jobId ? undefined : item)}>
       {item.jobId === previous?.jobId ? '取消选定' : '设为旧版'}</Button>
     {previous && previous.jobId !== item.jobId && <Button disabled={pending}
@@ -295,6 +340,15 @@ export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoo
           <div className="export-queue-output">
             <strong title={outputPath}>{item.format === 'audit' ? '质检 · ' : item.format === 'compare' ? '对照 · ' : ''}{outputPath.split(/[\\/]/u).pop()}</strong>
             <span title={item.projectName}>{item.projectName}{item.dirty ? ' · 草稿' : ''}</span>
+            {item.purpose && <span>{item.purpose === 'review' ? '审片' : '正式交付'} · 修订 {item.revision}</span>}
+            {item.deliverySpec && <span title="冻结规格（不是实际输出检查）">
+              冻结 {item.deliverySpec.renderSettings.width}×{item.deliverySpec.renderSettings.height} · {item.deliverySpec.renderSettings.fps} fps
+              {'quality' in item.deliverySpec.renderSettings && ' · ' + ({ standard: '标准', high: '高质量', compact: '较小体积' }[item.deliverySpec.renderSettings.quality])}
+              {' · ' + ({ project: '整集', sequence: '剪辑', shot: '镜头', range: '时段' }[item.deliverySpec.scope.kind])}
+              {item.deliverySpec.scope.kind === 'range' && ` ${timing(item.deliverySpec.scope.startMs)}–${timing(item.deliverySpec.scope.endMs)}`}
+              {'audio' in item.deliverySpec.renderSettings && (item.deliverySpec.renderSettings.audio ? ' · 带声' : ' · 无声')}
+              {' · ' + item.deliverySpec.mediaFiles + ' 个冻结资源'}
+            </span>}
             {item.media && <span title={`${item.media.video} · ${item.media.audio ?? '无音轨'} · ${item.media.frames ?? '—'} 帧`}>
               {item.media.width}×{item.media.height} · {Number(item.media.fps.toFixed(2))} fps · {item.media.durationMs / 1000} 秒
             </span>}

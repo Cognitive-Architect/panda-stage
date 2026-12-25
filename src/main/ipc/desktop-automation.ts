@@ -1,3 +1,4 @@
+import { resolveEditorialStory } from '../../domain/selectors/editorialStoryLocator';
 import { OccurrenceKeyReworkInputSchema, type OccurrenceKeyReworkInput } from '../../domain/models/occurrenceKeyRework';
 import { resolveGripSlipVersions } from '../../domain/services/GripSlipCheckService';
 import { visibleHandRegistrationAssetIds } from '../../domain/services/ReviewMarkService';
@@ -303,7 +304,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (name === 'navigate' && context.navigationBlocked) return { status: 'blocked', reason: 'NAVIGATION_UNAVAILABLE' };
   if (name.startsWith('visual.') && !context.visualAvailable) return { status: 'blocked', reason: 'VISUAL_UNAVAILABLE' };
   if (name === 'production.feedback-draft') return { status: 'conditional', reason: 'PRODUCTION_RECEIPT_OR_PRIVATE_DRAFT_REQUIRED' };
-  if (name === 'recipe.preview' || name === 'recipe.ensemble.preview') return { status: 'conditional', reason: 'PREVIEW_TARGET_REQUIRED' };
+  if (name === 'recipe.preview' || name === 'recipe.ensemble.preview' || name === 'recipe.comic-instance.preview') return { status: 'conditional', reason: 'PREVIEW_TARGET_REQUIRED' };
   if (name === 'character.appearance.source') return { status: 'conditional', reason: 'SOURCE_SELECTION_REQUIRED' };
   return { status: 'available' };
 }
@@ -318,7 +319,7 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
     : projectLifecycleNames.has(name) ? 'lifecycle'
     : name === 'navigate' || name === 'production.feedback-draft' ? 'interactive'
     : name === 'batch' || name === 'sequence' || name === 'edit.submit' ? 'group'
-    : name === 'recipe.preview' || name === 'recipe.ensemble.preview' || name === 'character.appearance.source' ? 'interactive'
+    : name === 'recipe.preview' || name === 'recipe.ensemble.preview' || name === 'recipe.comic-instance.preview' || name === 'character.appearance.source' ? 'interactive'
     : (name.endsWith('.plan') || name.endsWith('.prepare')) ? 'plan' : 'edit';
   return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !sessionExport(name) && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !projectLifecycleNames.has(name)),
     requiresEditor: !discovery && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !sessionExport(name) && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
@@ -803,7 +804,7 @@ export async function startDesktopAutomation(options: {
       frame: z.number().int().nonnegative().optional(), fromTimeMs: z.number().nonnegative().optional(),
       timeDomain: z.literal('shot-local').optional().catch(undefined),
       action: z.enum(['upsert', 'delete', 'copy', 'move', 'hold', 'easing', 'place-points', 'retime-position-range', 'retime-position-group',
-        'compose-position', 'author-pop-shake', 'revise-second-shake', 'replace-authored', 'upsert-many']).optional().catch(undefined),
+        'compose-position', 'author-pop-shake', 'revise-second-shake', 'replace-authored', 'upsert-many', 'refine-amplitude', 'refine-character-amplitude']).optional().catch(undefined),
       kind: z.enum(['image', 'audio', 'animation']).optional().catch(undefined),
       usage: z.enum(['uncategorized', 'background', 'character', 'prop', 'effect', 'dialogue', 'bgm', 'sfx']).optional().catch(undefined),
       scope: z.enum(['definition', 'instance']).optional().catch(undefined),
@@ -2621,8 +2622,8 @@ export async function startDesktopAutomation(options: {
             if (command.name === 'export.deliver') {
               return { ok: true, data: await queue.worker.submitMany(root, snapshot, command.items) };
             }
-            const { jobId, target, outputPath, cameraMode, startPaused, edition } = command;
-            const data = await queue.worker.submit(root, snapshot, { jobId, target, outputPath, cameraMode, startPaused, edition });
+            const { jobId, target, outputPath, cameraMode, startPaused, edition, purpose } = command;
+            const data = await queue.worker.submit(root, snapshot, { jobId, target, outputPath, cameraMode, startPaused, edition, purpose });
             return { ok: true, data };
           } catch (error) { return queueFailure(error); }
         });
@@ -2650,7 +2651,7 @@ export async function startDesktopAutomation(options: {
             const read = options.frameObservation?.readOcclusionPicture;
             if (!read) { reply(failure('UNAVAILABLE', '真实遮挡留档不可用。')); return; }
             const result = await read(observation.jobId, scoped.root, note.session, note.expectedRevision,
-              observation.candidateId, observation.candidateVersion, observation.frameIndex);
+              observation.candidateId, observation.candidateVersion, observation.frameIndex, note.purpose === 'problem');
             if (!result.ok) { reply(result); return; }
             const retainedPicture = OcclusionPictureReferenceSchema.parse(result.data);
             readObservationScope(readyWindow, note.session, note.expectedRevision, current => {
@@ -3352,8 +3353,57 @@ export async function startDesktopAutomation(options: {
             );
             return;
           }
+          if (action.kind === 'story-context') {
+            const target = action.target;
+            const current = options.readLiveProjectSnapshot?.(scope.root);
+            if (!current || current.project.id !== command.session.projectId || current.openInstanceId !== command.session.instanceId ||
+                current.revision !== command.expectedRevision || !resolveEditorialStory(current.project, target)) {
+              reply(failure('REVISION_CONFLICT', 'The current formal story appearance could not be verified.'));
+              return;
+            }
+            const candidates = [...production.entries()].filter(([key, job]) =>
+              sameProductionSession(job.session, command.session) && (!action.productionOperationId || key === productionKey(action.productionOperationId, action.productionGeneration)))
+              .sort((a,b) => b[1].submittedAt - a[1].submittedAt);
+            const operations = candidates.slice(0, 10).map(([key, job]) => viewProductionStatus(key.slice(key.lastIndexOf(':') + 1), job, 'brief'));
+            const previousOperation = async () => {
+              if (!action.productionOperationId || candidates.length) return null;
+              if (action.productionGeneration) return { status: 'unknown-original-generation-unavailable' as const };
+              if (recoveryReservations.has(action.productionOperationId)) return { status: 'unknown-owner-busy' as const };
+              try {
+                const journal = await recoveryStore.read(action.productionOperationId);
+                const evidence = journal && await readRestartEvidence(journal, scope.root, command.session.projectId);
+                return evidence ? { status: 'recorded' as const, receipt: viewRestartStatus(evidence.data, command.session, 'brief') }
+                  : { status: 'unknown-not-found-in-scope' as const };
+              } catch { return { status: 'unknown-unavailable' as const }; }
+            };
+            const draftsPage = rehearsalDrafts.list(command.session.projectId, scope.root, action.draftOffset ?? 0, 20);
+            const reviewsPage = directorReviews.list(command.session.projectId, scope.root, action.afterReviewId, 20, undefined, undefined, target);
+            void Promise.allSettled([draftsPage, reviewsPage, previousOperation()]).then(([drafts, reviews, previous]) => {
+              const latest = options.readLiveProjectSnapshot?.(scope.root);
+              if (!latest || latest.project.id !== command.session.projectId || latest.openInstanceId !== command.session.instanceId ||
+                  latest.revision !== command.expectedRevision || !resolveEditorialStory(latest.project, target)) {
+                reply(failure('REVISION_CONFLICT', 'The story appearance changed while reading receipts.'));
+                return;
+              }
+              reply({ ok: true, data: {
+              target, expectedRevision: command.expectedRevision, projectSave: { revision: latest.revision, dirty: latest.dirty, status: latest.dirty ? 'unsaved' : 'saved' }, production: { scope: 'current-session-only',
+                operations, total: candidates.length,
+                historicalStatus: previous.status === 'fulfilled' && previous.value ? previous.value : 'unknown-use-original-production.status' },
+              drafts: drafts.status === 'fulfilled' ? { ...drafts.value,
+                summaries: drafts.value.summaries.filter(row => row.shotIds.includes(target.shotId)).map(row => {
+                  const archive = row.occurrenceKeyArchive;
+                  const same = !!archive && archive.input.sequenceId === target.sequenceId && archive.input.occurrenceId === target.occurrenceId;
+                  return { ...row, storyScope: archive ? same ? archive.takeId === target.takeId ? 'same-appearance-and-take' : 'same-appearance-other-or-unknown-take' : 'other-appearance' : 'source-only',
+                    ...(same && { recordedConflict: archive?.decision === 'conflict' }) };
+                }) } : { status: 'unavailable' },
+              reviews: reviews.status === 'fulfilled' ? reviews.value : { status: 'unavailable' },
+              manualConflicts: { status: 'not-evaluated', nextAction: 'Preview the exact recorded review before editing.' },
+              } });
+            });
+            return;
+          }
           if (action.kind === 'list') {
-            void directorReviews.list(command.session.projectId, scope.root, action.afterReviewId, action.limit, action.savedShotId).then(
+            void directorReviews.list(command.session.projectId, scope.root, action.afterReviewId, action.limit, action.savedShotId, action.content, action.storyTarget).then(
               data => reply({ ok: true, data }), () => reply(failure('COMMAND_FAILED', 'The Project review list is unavailable.')),
             );
             return;
@@ -5314,7 +5364,7 @@ export async function startDesktopAutomation(options: {
             : command.name === 'resource.apply' && command.historicalUse
               ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, recovery: { reason: 'unknown' },
                 message: 'Historical import or placement may have completed. Check the saved Project and editor before retrying.' }
-            : stream && command.name !== 'query' && command.name !== 'state' && !command.name.endsWith('.status')
+          : stream && command.name !== 'query' && command.name !== 'state' && !command.name.endsWith('.status')
               ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'No formal reply arrived. Verify the original operation or saved Project before retrying.' }
               : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
         activeRequestId = requestId;
@@ -5333,17 +5383,24 @@ export async function startDesktopAutomation(options: {
               soundAcceptance.resolved = true;
               result = { ok: true, data: { ...result.data, acceptanceReceipt: soundAcceptance.receipt } };
             }
+            if (command.name === 'rehearsal' && command.action.kind === 'occurrence-sound-find' && command.action.expectedSetId && result.ok &&
+                (result.data.status !== 'occurrence-sound-found' || result.data.setId !== command.action.expectedSetId)) {
+              const key = soundAcceptanceKey({ session: command.session, setId: command.action.expectedSetId });
+              if (unsettledSoundAcceptances.has(key) || result.data.status === 'occurrence-sound-found') {
+                result = { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true, message: '原响点采纳结果尚不可核对。' };
+              }
+            }
             if (soundLookupPending && command.name === 'rehearsal' && result.ok &&
                 result.data.status === 'occurrence-sound-found' && typeof result.data.setId === 'string') {
               const key = soundAcceptanceKey({ session: command.session, setId: result.data.setId });
               const unsettled = unsettledSoundAcceptances.get(key);
               if (soundLookupPending.has(result.data.setId) || soundLookupPendingSets()?.has(result.data.setId) ||
                   unsettled && soundLookupUnsettled?.get(key) !== unsettled) {
-                result = failure('UNAVAILABLE', '原响点采纳仍在结算；请先核对原试听结果。');
+                result = { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true, message: '原响点采纳仍在结算；请先核对原试听结果。' };
               } else if (unsettled) {
                 const accepted = result.data.accepted as { takeId?: unknown } | undefined;
                 if (!unsettled.rejected && accepted && accepted.takeId !== unsettled.candidateTakeId) {
-                  result = failure('UNAVAILABLE', '原响点采纳身份不匹配；请核对原试听结果。');
+                  result = { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true, message: '原响点采纳身份不匹配；请核对原试听结果。' };
                 } else {
                   unsettled.resolved = true;
                   result = { ok: true, data: { ...result.data, acceptanceReceipt: unsettled.receipt } };
@@ -5581,7 +5638,7 @@ export async function startDesktopAutomation(options: {
     }
     if (request.data.operation === 'read-occlusion-picture') {
       const result = await options.frameObservation?.readOcclusionPicture?.(jobId, scoped.root, requested, expectedRevision,
-        request.data.candidateId, request.data.candidateVersion, request.data.frameIndex);
+        request.data.candidateId, request.data.candidateVersion, request.data.frameIndex, request.data.problem);
       return trustedSender(event) && result ? result : failure('UNAVAILABLE', '实际遮挡留档不可用。');
     }
     if (request.data.operation === 'read-priority') {

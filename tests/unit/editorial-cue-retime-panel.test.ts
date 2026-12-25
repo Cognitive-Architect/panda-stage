@@ -158,9 +158,9 @@ it('pins a second occurrence sound while preserving source and follows exact off
     expect(dispatch(accept,soundId).ok).toBe(false);
     const find=()=>dispatch({kind:'occurrence-sound-find',sequenceId,occurrenceId:input.occurrenceId,expectedRevision:editorProjectStore.getSnapshot()!.revision});
     const receipt=find();
-    expect(receipt).toMatchObject({ok:true,data:{status:'occurrence-sound-found',accepted:{takeId:candidateTakeId},currentPinMatches:true}});
+    expect(receipt).toMatchObject({ok:true,data:{status:'occurrence-sound-found',accepted:{takeId:candidateTakeId},currentPinMatches:true,recoveryState:'accepted'}});
     expect(editorProjectStore.undo()).toBe(true);
-    expect(find()).toMatchObject({ok:true,data:{currentPinMatches:false}});
+    expect(find()).toMatchObject({ok:true,data:{currentPinMatches:false,recoveryState:'conflict'}});
     expect(dispatch({kind:'release',setId}).ok).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(snapshot.project.shots);
     expect(editorialClock(editorProjectStore.getSnapshot()!.project).spans[1]!.shot.audioClips[0]!.startMs).toBe(450);
@@ -169,6 +169,9 @@ it('pins a second occurrence sound while preserving source and follows exact off
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
     let unknown: 'not-sent' | 'accepted' | undefined = 'not-sent';
     let acceptanceToken: string | undefined, acknowledgments = 0, settlementSetId: unknown;
+    let waitForClose = false, acceptRequests = 0;
+    let finishPendingLookup: (() => void) | undefined;
+    let delayCloseLookup = false, finishCloseLookup: (() => void) | undefined, previewRequests = 0;
     vi.stubGlobal('pandaStage',{desktopAutomation:{rehearsal: async (request: {name:string;action?:Record<string,unknown>}) => {
       if (request.name==='query') return {ok:true,data:{session}};
       if (request.action?.kind==='occurrence-sound-ack') {
@@ -176,10 +179,16 @@ it('pins a second occurrence sound while preserving source and follows exact off
         acceptanceToken=undefined; acknowledgments++; return {ok:true,data:{status:'occurrence-sound-acknowledged'}};
       }
       if (request.action?.kind==='occurrence-sound-accept' && unknown) {
+        acceptRequests++;
         acceptanceToken=crypto.randomUUID(); settlementSetId=request.action.setId;
         if (unknown==='accepted') expect(dispatch(request.action,soundId).ok).toBe(true);
         throw Error('transport disconnected');
       }
+      if (request.action?.kind==='occurrence-sound-preview') previewRequests++;
+      if (request.action?.kind==='occurrence-sound-find' && delayCloseLookup)
+        return new Promise(resolve => { finishCloseLookup = () => resolve(dispatch(request.action!,soundId)); });
+      if (request.action?.kind==='occurrence-sound-find' && acceptanceToken && waitForClose)
+        return new Promise(resolve => { finishPendingLookup = () => resolve({ok:false,code:'UNAVAILABLE',outcomeUnknown:true,message:'原响点采纳仍在结算'}); });
       const result=dispatch(request.action!,soundId);
       if (request.action?.kind==='occurrence-sound-find' && acceptanceToken && result.ok && result.data.setId===settlementSetId)
         return {ok:true,data:{...result.data,acceptanceReceipt:acceptanceToken}};
@@ -198,29 +207,57 @@ it('pins a second occurrence sound while preserving source and follows exact off
       await act(async()=>root.render(null));
       await act(async()=>root.render(createElement(EditorialOccurrenceSound,{snapshot:guiSnapshot,
         span:editorialClock(guiSnapshot.project).spans[1]!,sequenceId,disabled:false})));
-      await click('找回本次试听／采纳结果');
+      // The selected occurrence recovers its original proposal without a manual lookup.
       expect(host.textContent).toContain('提前三帧');
+      const opener = [...host.querySelectorAll('button')].find(button=>button.textContent==='试听此出场')!;
       await click('试听此出场');
-      generation=undefined;
+      await act(async()=>root.render(createElement(EditorialOccurrenceSound,{snapshot:guiSnapshot,
+        span:editorialClock(guiSnapshot.project).spans[1]!,sequenceId,disabled:false,previewOpen:true})));
+      generation=undefined; delayCloseLookup=true;
+      await act(async()=>root.render(createElement(EditorialOccurrenceSound,{snapshot:guiSnapshot,
+        span:editorialClock(guiSnapshot.project).spans[1]!,sequenceId,disabled:false,previewOpen:false})));
+      // EditorShell restores the same opener on its next animation frame. A
+      // slow read must not disable that element, or allow a new preview/write.
+      expect(finishCloseLookup).toBeDefined();
+      expect(opener.matches(':disabled')).toBe(false);
+      expect(opener.getAttribute('aria-disabled')).toBe('true');
+      opener.focus(); expect(document.activeElement).toBe(opener);
+      await act(async()=>opener.click());
+      expect(previewRequests).toBe(1);
+      delayCloseLookup=false;
+      await act(async()=>finishCloseLookup!());
+      expect(document.activeElement).toBe(opener);
+      expect(opener.getAttribute('aria-disabled')).toBeNull();
+      // Exercise a second close racing an unsettled accept.
+      await click('试听此出场');
+      await act(async()=>root.render(createElement(EditorialOccurrenceSound,{snapshot:guiSnapshot,
+        span:editorialClock(guiSnapshot.project).spans[1]!,sequenceId,disabled:false,previewOpen:true})));
+      generation=undefined; waitForClose=true;
       await click('仅采纳此响点');
-      expect(editorProjectStore.getSnapshot()).toBe(guiSnapshot);
       expect([...host.querySelectorAll('button')].find(button=>button.textContent==='保留原版／释放试听')!.disabled).toBe(true);
-      expect([...host.querySelectorAll('button')].filter(button=>button.textContent==='试听此出场').every(button=>button.disabled)).toBe(true);
-      await click('找回本次试听／采纳结果');
+      expect([...host.querySelectorAll('button')].filter(button=>button.textContent==='仅采纳此响点').every(button=>button.disabled)).toBe(true);
+      expect(editorProjectStore.getSnapshot()).toBe(guiSnapshot);
+      waitForClose=false;
+      await act(async()=>root.render(createElement(EditorialOccurrenceSound,{snapshot:guiSnapshot,
+        span:editorialClock(guiSnapshot.project).spans[1]!,sequenceId,disabled:false,previewOpen:false})));
+      // The close can precede the in-flight lookup reply. Retry only the read.
+      expect(finishPendingLookup).toBeDefined();
+      await act(async()=>finishPendingLookup!());
+      // Unknown transport result is reconciled automatically; this first operation did not execute.
       expect([...host.querySelectorAll('button')].find(button=>button.textContent==='保留原版／释放试听')!.disabled).toBe(false);
       expect([...host.querySelectorAll('button')].filter(button=>button.textContent==='仅采纳此响点').every(button=>button.disabled)).toBe(true);
       await click('试听此出场');
       generation=undefined; unknown='accepted';
       await click('仅采纳此响点');
-      expect([...host.querySelectorAll('button')].find(button=>button.textContent==='保留原版／释放试听')!.disabled).toBe(true);
       await act(async()=>{const snapshot=editorProjectStore.getSnapshot()!;root.render(createElement(EditorialOccurrenceSound,{snapshot,
         span:editorialClock(snapshot.project).spans[1]!,sequenceId,disabled:false}));});
-      await click('找回本次试听／采纳结果');
+      // The committed operation also recovers automatically, at its new live revision.
       expect([...host.querySelectorAll('button')].find(button=>button.textContent==='释放已结算试听记录')!.disabled).toBe(false);
       expect(editorialClock(editorProjectStore.getSnapshot()!.project).spans[1]!.shot.audioClips[0]!.startMs).toBe(325);
       expect(host.textContent).toContain('当前出场仍引用该演法');
       expect(host.textContent).toContain('已采纳响点');
       expect(acknowledgments).toBe(2);
+      expect(acceptRequests).toBe(2); // No write replay by automatic recovery.
       expect(host.textContent).not.toContain(editorProjectStore.getSnapshot()!.project.editorialSequences![0]!.occurrences[1]!.takeId!);
     } finally { await act(async()=>root.unmount()); host.remove(); vi.unstubAllGlobals(); }
   } finally { editorProjectStore.clear(); }

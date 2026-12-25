@@ -514,8 +514,9 @@ describe('crash recovery lifecycle', () => {
     await expect(access(candidate!.recoveryFilePath)).resolves.toBeUndefined();
 
     const saveService = new ProjectService({
-      onProjectSaved: (root, project) =>
-        restartedRecoveryService.cleanupAfterFormalSave(root, project.id),
+      onProjectSaved: async (root, project) => {
+        await restartedRecoveryService.cleanupAfterFormalSave(root, project.id);
+      },
     });
     await saveService.save(projectRoot, store.getSnapshot()!.project);
 

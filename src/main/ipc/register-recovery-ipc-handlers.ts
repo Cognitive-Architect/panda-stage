@@ -104,7 +104,7 @@ export function registerRecoveryIpcHandlers(
 
   ipc.handle(
     recoveryInvoke.autosaveUpdate,
-    (event, rawRequest: unknown) => {
+    async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
@@ -112,7 +112,9 @@ export function registerRecoveryIpcHandlers(
       );
       const request = recoveryInvoke.autosaveUpdate.request.parse(rawRequest);
       try {
-        const updateToken = dependencies.autosaveService.update(request);
+        const updateToken = dependencies.autosaveService.updateAndCheckpoint
+          ? await dependencies.autosaveService.updateAndCheckpoint(request)
+          : dependencies.autosaveService.update(request);
         return recoveryInvoke.autosaveUpdate.response.parse({ ok: true, updateToken });
       } catch (error) {
         return recoveryInvoke.autosaveUpdate.response.parse({
@@ -330,8 +332,11 @@ export function registerRecoveryIpcHandlers(
           ? trackedSnapshot.project.id
           : (await dependencies.projectService.open(parsed.projectRoot))
               .project.id;
-        await runExclusive(parsed.projectRoot, async () => {
-          await dependencies.recoveryService.discardCandidate(
+        const removedArtifactBytes = await runExclusive(parsed.projectRoot, async () => {
+          if (dependencies.autosaveService.getSessionWrittenRecoveryFileNames?.(parsed.projectRoot)?.has(path.basename(parsed.recoveryFilePath))) {
+            throw new Error('The current session recovery is not an expired historical snapshot.');
+          }
+          const removed = await dependencies.recoveryService.discardCandidate(
             parsed.projectRoot,
             parsed.recoveryFilePath,
             expectedProjectId,
@@ -340,10 +345,12 @@ export function registerRecoveryIpcHandlers(
             parsed.projectRoot,
             new Set([path.basename(parsed.recoveryFilePath)]),
           );
+          return removed;
         });
         return recoveryInvoke.discard.response.parse({
           ok: true,
           discarded: true,
+          ...(removedArtifactBytes === undefined ? {} : { removedArtifactBytes }),
         });
       } catch (error) {
         return recoveryInvoke.discard.response.parse({

@@ -196,7 +196,8 @@ function prepareManualBlendRotation(keys: readonly ShotCameraKey[]) {
 
 export function prepareShotCamera(project: Project, shot: Shot, legacyMode: 'static' | 'speaker-focus') {
   const mode = shot.camera?.mode ?? legacyMode;
-  const speakerFocus = mode === 'speaker-focus' || mode === 'hybrid'
+  const inheritsStatic = mode === 'hybrid' && !!shot.camera?.inheritLegacyMode && legacyMode === 'static';
+  const speakerFocus = mode === 'speaker-focus' || (mode === 'hybrid' && !inheritsStatic)
     ? prepareSpeakerFocusCamera(project, shot)
     : null;
   const overrides = mode === 'hybrid' ? (shot.camera?.overrides ?? []) : [];
@@ -209,7 +210,7 @@ export function prepareShotCamera(project: Project, shot: Shot, legacyMode: 'sta
     if (mode === 'hybrid') {
       const autoView = evaluateAutoView(timeMs);
       const blend = evaluateOverrideBlend(overrides, timeMs);
-      if (!blend || blend.weight <= 0) return autoView;
+      if (!blend || blend.weight <= 0) return inheritsStatic ? undefined : autoView;
       const manualPose = evaluateManualCamera(shot, timeMs);
       if (blend.weight >= 1) return manualPose;
       const anchorPose = evaluateManualCamera(shot, blend.anchorTimeMs);
@@ -258,6 +259,10 @@ function preserveOverrides(camera: Shot['camera']): { overrides?: ShotCameraOver
 
 function preserveAutoFraming(camera: Shot['camera']): { autoFraming?: ShotCameraAutoFraming } {
   return camera?.autoFraming ? { autoFraming: { ...camera.autoFraming } } : {};
+}
+
+function preserveInheritedAutoBase(camera: Shot['camera']): { inheritLegacyMode?: true } {
+  return camera?.inheritLegacyMode ? { inheritLegacyMode: true } : {};
 }
 
 function normalizeAutoFraming(
@@ -329,6 +334,7 @@ function toManualPose(view: CameraView | undefined, width: number, height: numbe
 }
 
 export function setShotCameraMode(project: Project, shotId: string, mode: ShotCameraMode): Project {
+  // Explicitly choosing a mode supersedes a previously inherited automatic base.
   return editCamera(project, shotId, (shot) => ({
     mode,
     keys: shot.camera?.keys ?? [],
@@ -350,6 +356,7 @@ export function setShotCameraAutoFraming(
       keys: shot.camera?.keys ?? [],
       ...preserveOverrides(shot.camera),
       ...(normalized ? { autoFraming: normalized } : {}),
+      ...preserveInheritedAutoBase(shot.camera),
     };
   });
 }
@@ -384,6 +391,7 @@ export function setShotCameraKey(
       keys,
       ...preserveOverrides(shot.camera),
       ...preserveAutoFraming(shot.camera),
+      ...preserveInheritedAutoBase(shot.camera),
     };
   });
 }
@@ -461,6 +469,7 @@ export function addShotCameraOverride(
       keys,
       overrides,
       ...preserveAutoFraming(shot.camera),
+      ...preserveInheritedAutoBase(shot.camera),
     };
   });
 }
@@ -513,6 +522,7 @@ export function updateShotCameraOverride(
       keys: shot.camera?.keys ?? [],
       overrides,
       ...preserveAutoFraming(shot.camera),
+      ...preserveInheritedAutoBase(shot.camera),
     };
   });
 }
@@ -552,6 +562,7 @@ export function removeShotCameraOverride(
       keys: shot.camera.keys,
       ...(overrides.length ? { overrides } : {}),
       ...preserveAutoFraming(shot.camera),
+      ...preserveInheritedAutoBase(shot.camera),
     };
   });
 }

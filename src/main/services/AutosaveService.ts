@@ -11,11 +11,13 @@ import {
   type AutosaveTrackRequest,
   type AutosaveShotUpdateRequest,
   type RecoveryCandidate,
+  type RecoveryEditingContext,
   type RecoveryError,
 } from '../../shared/recovery-api';
 import {
   RecoveryService,
   RecoveryServiceError,
+  hasUnsettledImportantVersion,
 } from './RecoveryService';
 import { RECOVERY_DIRECTORY_NAME } from './RecoveryFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
@@ -60,6 +62,8 @@ interface AutosaveSession {
   discarding: boolean;
   sessionWrittenFileNames: Set<string>;
   recoveryCheckpoint?: RecoveryCheckpoint;
+  editingContext?: RecoveryEditingContext;
+  importantCheckpoints: Map<number, { project: Project; editingContext?: RecoveryEditingContext }>;
   adoptedRecoveryFileNames: Set<string>;
   knownPendingHistoricalFileNames: Set<string>;
   issuedRestoreReceipts: Map<string, IssuedRestoreReceipt>;
@@ -113,6 +117,8 @@ export class AutosaveService {
       savedRevision: request.revision,
       updateToken: randomUUID(),
       dirty: request.dirty,
+      editingContext: request.editingContext,
+      importantCheckpoints: new Map(),
       revision: request.revision,
       lastSavedRevision: request.dirty
         ? request.revision - 1
@@ -228,6 +234,18 @@ export class AutosaveService {
     }
   }
 
+  /** Ownership ends, not the retained artifact. Make it visible to normal historical detection. */
+  retainHistoricalRecoveryFiles(rawProjectRoot: string, fileNames: ReadonlySet<string>): void {
+    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    if (!session) return;
+    for (const fileName of fileNames) {
+      session.sessionWrittenFileNames.delete(fileName);
+      if (session.recoveryCheckpoint?.candidateName === fileName) session.recoveryCheckpoint = undefined;
+      session.adoptedRecoveryFileNames.delete(fileName);
+      session.knownPendingHistoricalFileNames.add(fileName);
+    }
+  }
+
   update(rawRequest: AutosaveTrackRequest): string {
     const request = this.parseRequest(rawRequest);
     const projectRoot = path.resolve(request.projectRoot);
@@ -235,8 +253,49 @@ export class AutosaveService {
     if (!session) {
       throw new Error(`Autosave session is not tracked: ${projectRoot}`);
     }
+    // A named Take/approval changes a formal version identity, not just an
+    // ordinary timeline edit. Queue its existing recovery checkpoint now.
+    const versionIdentity = (project: Project) => JSON.stringify([
+      project.shotTakes?.map(set => [set.shotId, set.activeId, set.takes.map(take => [take.id, take.name])]),
+      project.shotFinals,
+    ]);
+    const versionChanged = versionIdentity(session.project) !== versionIdentity(request.project);
+    const adoptedName = request.adoptedRecoveryFilePath ? path.basename(request.adoptedRecoveryFilePath) : undefined;
+    const previouslyAdopted = adoptedName ? session.adoptedRecoveryFileNames.has(adoptedName) : false;
+    const existingImportant = session.importantCheckpoints.get(request.revision);
+    if (existingImportant && !projectsEqual(existingImportant.project, request.project)) {
+      throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', projectRoot, 'An important checkpoint already owns a different snapshot at this revision.');
+    }
     this.applyUpdate(session, request);
+    const important = request.dirty && (versionChanged || (adoptedName && !previouslyAdopted && session.adoptedRecoveryFileNames.has(adoptedName)));
+    if (important) {
+      // Retain the exact immutable accepted snapshot, not whichever revision
+      // happens to be current when the existing writer acquires its lock.
+      session.importantCheckpoints.set(session.revision, { project: session.project, editingContext: session.editingContext });
+    }
+    if (session.importantCheckpoints.size) {
+      void this.flushImportantCheckpoints(projectRoot, session).catch(error => this.onError(this.toRecoveryError(projectRoot, error)));
+    }
     return session.updateToken;
+  }
+
+  /** IPC acknowledgement of a staging update also settles its queued important
+   * checkpoint. The synchronous internal update token is only a staging token. */
+  async updateAndCheckpoint(request: AutosaveTrackRequest): Promise<string> {
+    const token = this.update(request);
+    const root = path.resolve(request.projectRoot);
+    const session = this.sessions.get(root);
+    if (session) await this.flushImportantCheckpoints(root, session, request.revision);
+    return token;
+  }
+
+  private async flushImportantCheckpoints(root: string, session: AutosaveSession, throughRevision = Infinity): Promise<void> {
+    while ([...session.importantCheckpoints.keys()].some(revision => revision <= throughRevision)) {
+      if (this.sessions.get(root) !== session || session.discarding) {
+        throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', root, 'Important checkpoint still pending; the Project session changed.');
+      }
+      await this.tick(root);
+    }
   }
 
   updateShots(request: AutosaveShotUpdateRequest): string {
@@ -271,32 +330,36 @@ export class AutosaveService {
   async tick(rawProjectRoot: string): Promise<void> {
     const projectRoot = path.resolve(rawProjectRoot);
     const session = this.sessions.get(projectRoot);
-    if (!session || !session.dirty || session.discarding) return;
-    if (session.revision <= session.lastSavedRevision) return;
+    if (!session || session.discarding) return;
+    if (!session.importantCheckpoints.size && (!session.dirty || session.revision <= session.lastSavedRevision)) return;
     if (session.inFlight) return session.inFlight;
 
     const write = this.coordinator
       .runExclusive(projectRoot, async () => {
         const current = this.sessions.get(projectRoot);
-        if (!current || !current.dirty || current.discarding) return;
-        if (current.revision <= current.lastSavedRevision) return;
-        const revision = current.revision;
+        if (!current || current.discarding) return;
+        const pending = current.importantCheckpoints.entries().next().value;
+        if (!pending && (!current.dirty || current.revision <= current.lastSavedRevision)) return;
+        const revision = pending ? pending[0] : current.revision;
         // Main validates each update before replacing its immutable Project.
         // A write retains this exact snapshot even while a newer edit arrives.
-        const project = current.project;
+        const project = pending ? pending[1].project : current.project;
+        const editingContext = pending ? pending[1].editingContext : current.editingContext;
         const previousSessionFiles = new Set(current.sessionWrittenFileNames);
         if (typeof this.recoveryService.writeSessionRecovery === 'function') {
           const result = await this.recoveryService.writeSessionRecovery(
             projectRoot,
             project,
             previousSessionFiles,
-            ...(current.recoveryCheckpoint ? [current.recoveryCheckpoint] as const : []),
+            current.recoveryCheckpoint,
+            editingContext,
           );
           const latest = this.sessions.get(projectRoot);
           if (!latest) return;
           const writtenFileName = result.candidate?.recoveryFilePath
             ? path.basename(result.candidate.recoveryFilePath)
             : null;
+          this.retainHistoricalRecoveryFiles(projectRoot, new Set(result.protectedFileNames ?? []));
           for (const removedName of result.removedFileNames) {
             if (removedName !== writtenFileName) {
               latest.sessionWrittenFileNames.delete(removedName);
@@ -306,6 +369,12 @@ export class AutosaveService {
             latest.sessionWrittenFileNames.add(writtenFileName);
           }
           latest.recoveryCheckpoint = result.checkpoint;
+          if (pending && writtenFileName && latest.revision > revision && hasUnsettledImportantVersion(project, latest.project)) {
+            // A rapid Undo/delete can overtake the disk write; this committed
+            // version is now historical, not a current-session draft to hide.
+            this.retainHistoricalRecoveryFiles(projectRoot, new Set([writtenFileName]));
+          }
+          if (pending) latest.importantCheckpoints.delete(revision);
           latest.lastSavedRevision = Math.max(
             latest.lastSavedRevision,
             revision,
@@ -342,6 +411,10 @@ export class AutosaveService {
           if (writtenFileName) {
             latest.sessionWrittenFileNames.add(writtenFileName);
           }
+          if (pending && writtenFileName && latest.revision > revision && hasUnsettledImportantVersion(project, latest.project)) {
+            this.retainHistoricalRecoveryFiles(projectRoot, new Set([writtenFileName]));
+          }
+          if (pending) latest.importantCheckpoints.delete(revision);
           latest.lastSavedRevision = Math.max(
             latest.lastSavedRevision,
             revision,
@@ -361,6 +434,12 @@ export class AutosaveService {
     const session = this.sessions.get(projectRoot);
     if (!session) return;
     this.clock.clearInterval(session.timer);
+    try {
+      await this.flushImportantCheckpoints(projectRoot, session);
+    } catch (error) {
+      session.timer = this.createTimer(projectRoot);
+      throw error;
+    }
     await session.inFlight?.catch(() => undefined);
     const recoveryCleanup = session.recoveryCleanup;
     if (recoveryCleanup) {
@@ -393,6 +472,8 @@ export class AutosaveService {
 
     const approvedRevision = session.revision;
     const approvedInstance = session.openInstanceId;
+    await this.flushImportantCheckpoints(projectRoot, session);
+    if (session.revision !== approvedRevision || session.openInstanceId !== approvedInstance) throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', projectRoot, 'Project changed while awaiting important checkpoint.');
     session.discarding = true;
     this.clock.clearInterval(session.timer);
     try {
@@ -400,15 +481,17 @@ export class AutosaveService {
       await this.coordinator.runExclusive(projectRoot, async () => {
         const sessionOwned = new Set(session.sessionWrittenFileNames);
         if (sessionOwned.size > 0) {
-          await this.recoveryService.cleanupAfterFormalSave(
+          const protectedNames = await this.recoveryService.cleanupAfterFormalSave(
             projectRoot,
             expectedProjectId,
             { onlyFileNames: sessionOwned },
           );
+          this.retainHistoricalRecoveryFiles(projectRoot, protectedNames ?? new Set());
+          const discarded = new Set([...sessionOwned].filter(name => !protectedNames?.has(name)));
           await this.recoveryService.assertDiscarded(
             projectRoot,
             session.project,
-            { onlyFileNames: sessionOwned },
+            { onlyFileNames: discarded },
           );
           for (const fileName of sessionOwned) {
             session.sessionWrittenFileNames.delete(fileName);
@@ -590,6 +673,7 @@ export class AutosaveService {
     session.project = request.project;
     session.revision = request.revision;
     session.dirty = request.dirty;
+    session.editingContext = request.editingContext;
     session.lastSavedRevision = Math.min(
       session.lastSavedRevision, request.dirty ? request.revision - 1 : request.revision,
     );
@@ -653,6 +737,7 @@ export class AutosaveService {
     if (!sameContent || session.openInstanceId !== previousInstanceId) session.updateToken = randomUUID();
     if (!sameContent) session.project = request.project;
     session.dirty = request.dirty;
+    session.editingContext = request.editingContext;
     session.revision = request.revision;
     if (!sameContent || session.openInstanceId !== previousInstanceId) {
       this.onSnapshotChange?.(session.projectRoot, session.project.id, session.openInstanceId, session.revision);
@@ -725,11 +810,12 @@ export class AutosaveService {
       this.coordinator.runExclusive(session.projectRoot, async () => {
         const sessionOwned = new Set(session.sessionWrittenFileNames);
         if (sessionOwned.size === 0) return;
-        await this.recoveryService.cleanupAfterFormalSave?.(
+        const protectedNames = await this.recoveryService.cleanupAfterFormalSave?.(
           session.projectRoot,
           session.savedProject.id,
           { onlyFileNames: sessionOwned },
         );
+        this.retainHistoricalRecoveryFiles(session.projectRoot, protectedNames ?? new Set());
         for (const fileName of sessionOwned) {
           session.sessionWrittenFileNames.delete(fileName);
           if (session.recoveryCheckpoint?.candidateName === fileName) session.recoveryCheckpoint = undefined;

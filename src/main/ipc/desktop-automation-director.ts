@@ -1,3 +1,5 @@
+import type { StoryLocation } from '../../domain/models/editorialStoryLocation';
+import { directorReceiptMatchesContent, directorReceiptStoryScope } from '../../shared/director-receipt-content';
 import { createHash, randomUUID } from 'node:crypto';
 import { parseRehearsalRecord, serializeRehearsalRecord } from '../../shared/rehearsal-record';
 import { link, lstat, mkdir, open, readdir, realpath, stat, unlink } from 'node:fs/promises';
@@ -302,7 +304,7 @@ export function createDirectorReviewStore(userData: string) {
         return issueRows(projectId, root, remaining.key, remaining.scope);
       } finally { retries.delete(key); }
     },
-    async list(projectId: string, root: string, afterReviewId?: string, limit = 10, savedShotId?: string) {
+    async list(projectId: string, root: string, afterReviewId?: string, limit = 10, savedShotId?: string, content?: string, storyTarget?: StoryLocation) {
       const retained = savedShotId ? await lookup(projectId, root) : undefined;
       if (retained && !retained.scope) return { reviews: [], nextReviewId: null,
         historyIssues: issueRows(projectId, root, retained.key).filter(row => row.shotId === savedShotId), historyReadUnavailable: true };
@@ -329,7 +331,10 @@ export function createDirectorReviewStore(userData: string) {
         try {
           const receipt = await readReceipt(path.join(base, file), reviewId);
           if (savedShotId && !receipt.shotIds.includes(savedShotId)) throw new Error('Wrong shot.');
-          return { status: 'recorded' as const, reviewId, title: receipt.title, shotIds: receipt.shotIds,
+          if (storyTarget && !receipt.shotIds.includes(storyTarget.shotId)) return null;
+          const storyScope = storyTarget && directorReceiptStoryScope(receipt, storyTarget);
+          if (content && !directorReceiptMatchesContent(receipt, content) && storyScope !== 'exact-event' && storyScope !== 'same-appearance') return null;
+          return { status: 'recorded' as const, reviewId, title: receipt.title, shotIds: receipt.shotIds, ...(storyScope && { storyScope }),
             ...(receipt.savedPerformance && { savedPerformance: receipt.savedPerformance }),
             changedProperties: receipt.changes.length, capture: receipt.capture, ...(receipt.revisionOf && { revisionOf: receipt.revisionOf }),
             ...(receipt.confirmedRehearsal && { confirmedRehearsal: receipt.confirmedRehearsal }),
@@ -337,7 +342,7 @@ export function createDirectorReviewStore(userData: string) {
             ...(receipt.deferredRehearsalBeats && { deferredShotIds: [...new Set(receipt.deferredRehearsalBeats.map(row => row.shotId))] }) };
         } catch { return { status: 'unavailable' as const, reviewId }; }
       }));
-      return { reviews, nextReviewId: records.length > cursor + selected.length ? selected.at(-1)?.id ?? null : null,
+      return { reviews: reviews.filter(row => row !== null), nextReviewId: records.length > cursor + selected.length ? selected.at(-1)?.id ?? null : null,
         ...(savedShotId && { historyIssues: retained ? issueRows(projectId, root, retained.key, retained.scope).filter(row => row.shotId === savedShotId) : [],
           ...(historyReadUnavailable ? { historyReadUnavailable: true } : {}) }) };
     },

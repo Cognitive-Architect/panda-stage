@@ -129,7 +129,7 @@ export function RecoveryCandidateBanner({
         >
           忽略
         </Button>
-        {(stale || error) && onRequestDiscard && !confirmingDiscard ? (
+        {(stale || error) && !candidate.protectedVersion && onRequestDiscard && !confirmingDiscard ? (
           <Button
             data-testid="recovery-discard-request"
             disabled={secondaryDisabled}
@@ -152,6 +152,18 @@ export function RecoveryCandidateBanner({
             <code className="recovery-path">
               {candidate.recoveryFilePath}
             </code>
+            {candidate.protectedVersions?.length ? (
+              <div data-testid="recovery-protected-versions">
+                <strong>已保留的重要恢复快照（{candidate.protectedVersions.length}）</strong>
+                {candidate.protectedVersions.map(version => (
+                  <div key={version.recoveryFilePath}>
+                    <span>{formatRecoveryTime(version.savedAtMs)}{version.staleAgainstFormal ? ' · 历史，禁止覆盖当前正式工程' : ''}</span>
+                    <code className="recovery-path">{version.recoveryFilePath}</code>
+                  </div>
+                ))}
+                <span>这里只列出留存证据；历史重要版暂不支持独立打开。</span>
+              </div>
+            ) : null}
             {error?.details ? (
               <code
                 className="recovery-error-details"
@@ -182,6 +194,9 @@ export function RecoveryCandidateBanner({
         >
           该历史恢复快照早于当前已保存的正式工程，直接恢复会覆盖较新更改，已阻止自动覆盖。你可忽略、关闭提示保留原件，或确认放弃此历史快照。
         </p>
+      ) : null}
+      {candidate.protectedVersion ? (
+        <p className="recovery-prompt-stale-message">此快照含尚不能证明已保留在正式工程的命名版本或定稿；请保留原件，暂不可清理。</p>
       ) : null}
       {dirtyConflict ? (
         <div
@@ -217,12 +232,14 @@ export function RecoveryCandidateBanner({
           </div>
         </div>
       ) : null}
-      {confirmingDiscard && onDiscard ? (
+      {confirmingDiscard && !candidate.protectedVersion && onDiscard ? (
         <div
           className="recovery-prompt-confirm"
           data-testid="recovery-discard-confirm-row"
         >
-          <span>确认删除此历史快照文件？仅清理当前选中快照，不影响正式工程。</span>
+          <span>确认删除此历史快照文件？仅清理当前选中快照，不影响正式工程。
+            {candidate.artifactBytes === undefined ? '文件大小未知。' : `快照文件共 ${candidate.artifactBytes} 字节（非预计磁盘释放量）。`}
+          </span>
           <div className="recovery-prompt-confirm-actions">
             <Button
               data-testid="recovery-discard-confirm"

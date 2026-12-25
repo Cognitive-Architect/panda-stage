@@ -4,7 +4,7 @@ import { withPresentationViewport } from '../../shared/export-output-profile';
 import { projectEditorialPresentation } from '../../domain/services/EditorialPresentationService';
 import { editorialView } from '../../domain/selectors/editorialClock';
 import { projectCompositionExport, type CompositionExportSelection } from '../../shared/composition-export';
-import { CopyNames, deliveryProject, type DeliveryCopy, type DeliveryFormat, type EditorDelivery } from '../../shared/export-delivery';
+import { CopyNames, deliveryProject, proofDeliveryOutput, type DeliveryCopy, type DeliveryFormat, type EditorDelivery, type DeliveryPurpose } from '../../shared/export-delivery';
 import type { ExportResourceContext } from '../../shared/export-resources';
 import { ExportResourceControls } from './ExportResourceControls';
 import { exportOutputPreference } from './exportWorkbenchPreferences';
@@ -84,6 +84,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
     catch { return undefined; }
   }, [project, chosen]);
   const [preferences, setPreferences] = useState<ExportPreferences>(initial);
+  const [purpose, setPurpose] = useState<DeliveryPurpose | 'unlabelled'>('unlabelled');
   const [copies, setCopies] = useState<DeliveryCopy[]>([]);
   const [formats, setFormats] = useState<DeliveryFormat[]>([]);
   const [subtitleAnchorY, setSubtitleAnchorY] = useState<number>();
@@ -269,13 +270,14 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
         !row.introShotId && !row.outroShotId && !row.watermark && !row.grade && row.centerX === undefined && row.centerY === undefined) : [];
   const portrait = portraitProfiles.find(row => row.id === portraitProfileId);
   const extraFormats = !chosen && preferences.format === 'mp4' && !profileId ? formats : [];
-  const batch = !chosen && (requested.length > 0 || Boolean(edition) || Boolean(portrait) || extraFormats.length > 0);
+  const batch = !chosen && (purpose !== 'unlabelled' || requested.length > 0 || Boolean(edition) || Boolean(portrait) || extraFormats.length > 0);
+  const proofOutput = proofDeliveryOutput(output);
   function begin(enqueue = false, checkProduction = false): void {
     if (!validation.values || codecProblem || codecPending) return;
     const { config, sequence } = validation.values;
     exportOutputPreference.write({ ...freeOutput, transparent: webmAlpha });
     if (chosen) onExport(preferences, sequence, scope, config, enqueue ? {} : undefined, checkProduction, chosen);
-    else if (enqueue || batch) onExport(preferences, sequence, scope, config, { edition, copies: requested, ...(extraFormats.length ? { formats: extraFormats } : {}), ...(portrait ? { portraitProfileId: portrait.id } : {}) });
+    else if (enqueue || batch) onExport(preferences, sequence, scope, config, { purpose: purpose === 'unlabelled' ? undefined : purpose, edition, copies: requested, ...(extraFormats.length ? { formats: extraFormats } : {}), ...(portrait ? { portraitProfileId: portrait.id } : {}) });
     else if (checkProduction) onExport(preferences, sequence, scope, config, undefined, true);
     else onExport(preferences, sequence, scope, config);
   }
@@ -502,17 +504,24 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
         {preferences.format === 'webm' && <label className="export-options-alpha"><input type="checkbox" checked={webmAlpha}
           onChange={event => setWebmAlpha(event.target.checked)} />透明底（由媒体工具实测；不支持时请用 PNG 序列）</label>}
       </>}
-      {portraitProfiles.length > 0 && <label>同批另存竖版<select value={portrait?.id ?? ''} onChange={event => setPortraitProfileId(event.target.value)}>
+      {purpose !== 'unlabelled' && portraitProfiles.length > 0 && <label>同批另存竖版<select value={portrait?.id ?? ''} onChange={event => setPortraitProfileId(event.target.value)}>
         <option value="">仅当前横版</option>{portraitProfiles.map(row => <option key={row.id} value={row.id}>{row.name} · {row.width}×{row.height}</option>)}
       </select></label>}
       {portrait && <p role="status">同一冻结剪辑另存「-竖版.mp4」，已有文件不会自动覆盖。</p>}
-      {!chosen && preferences.format === 'mp4' && <details className="export-cuts">
+      {!chosen && <label>输出用途<select value={purpose} onChange={event => {
+        const next = event.target.value as DeliveryPurpose | 'unlabelled';
+        setPurpose(next);
+        if (next === 'unlabelled') { setCopies([]); setFormats([]); setSubtitleAnchorY(undefined); setPortraitProfileId(''); }
+      }}>
+        <option value="delivery">正式交付</option><option value="review">审片（按当前规格）</option><option value="unlabelled">普通导出（不记录用途）</option>
+      </select></label>}
+      {!chosen && purpose !== 'unlabelled' && preferences.format === 'mp4' && <details className="export-cuts">
         <summary>交付版本{requested.length > 0 ? ` · ${requested.length + 1} 份` : ''}</summary>
         <div>
           {availableCuts.map(cut => <label key={cut}>
             <input type="checkbox" checked={copies.includes(cut)} onChange={event => {
               setCopies(event.target.checked ? [...copies, cut] : copies.filter(item => item !== cut));
-            }} />另存{CopyNames[cut]}版
+            }} />另存{CopyNames[cut]}版{cut === 'proof' ? `（${proofOutput.width}×${proofOutput.height} · ${proofOutput.fps} fps · 较小体积）` : ''}
           </label>)}
         </div>
         {!profileId && <div>

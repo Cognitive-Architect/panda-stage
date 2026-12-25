@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AudioAsset, Project } from '../../../domain';
-import { describeScriptLineVoiceTarget, planScriptLineVoiceRevision, scriptLineSoundCueOptions, type SoundCuePolicy, type BorrowTailManualPolicy, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
+import { describeScriptLineVoiceTarget, planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative, scriptLineSoundCueOptions, type SoundCuePolicy, type BorrowTailManualPolicy, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
 import { prepareScriptLineVoiceCandidate, type ScriptLineSubtitleOpening } from '../../shell/desktopAutomationScriptLineVoiceRevision';
 import { editShotTake, preserveShotTakes } from '../../../domain/services/ShotTakeService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -20,6 +20,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   const oldAssetId = shot?.audioClips.find(row => row.id === line?.audioClipId)?.assetId;
   const assets = snapshot.project.assets.filter((row): row is AudioAsset => row.kind === 'audio' && row.id !== oldAssetId && Boolean(row.sha256) && Boolean(row.durationMs) && row.metadata?.status !== 'error');
   const [assetId, chooseAsset] = useState('');
+  const [shortAssetId, chooseShortAsset] = useState('');
   const [cropStart, setCropStart] = useState('0');
   const [cropEnd, setCropEnd] = useState('');
   const [subtitleOpening, setSubtitleOpening] = useState<ScriptLineSubtitleOpening>('keep');
@@ -31,18 +32,20 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   const [followPerformanceEventIds, setFollowPerformanceEventIds] = useState<string[]>([]);
   const [authorRanges, setAuthorRanges] = useState<{ kind: 'protect' | 'borrow'; startMs: number; endMs: number }[]>([]);
   const [onlyAuthorized, setOnlyAuthorized] = useState(false);
+  const [allowExtendShot, setAllowExtendShot] = useState(false);
   const [rangeStart, setRangeStart] = useState('');
   const [rangeEnd, setRangeEnd] = useState('');
   const [rangeKind, setRangeKind] = useState<'protect' | 'borrow'>('protect');
-  const [plan, setPlan] = useState<{ snapshot: EditorProjectSnapshot; result: ScriptLineVoiceRevisionPlan }>();
+  const [plan, setPlan] = useState<{ snapshot: EditorProjectSnapshot; result: ScriptLineVoiceRevisionPlan; short?: ReturnType<typeof planShortScriptLineVoiceAlternative> }>();
   const [error, setError] = useState('');
   const [pending, setPending] = useState<string>();
   const request = useRef<string | undefined>(undefined);
   const busy = pending !== undefined && request.current === pending;
   const instance = editorProjectStore.getProjectInstanceId();
   const ready = plan?.snapshot === snapshot ? plan.result : undefined;
+  const short = ready ? plan?.short : undefined;
   useEffect(() => {
-    setAuthorRanges([]); setOnlyAuthorized(false); setRangeStart(''); setRangeEnd(''); setPlan(undefined);
+    chooseShortAsset(''); setAllowExtendShot(false); setAuthorRanges([]); setOnlyAuthorized(false); setRangeStart(''); setRangeEnd(''); setPlan(undefined);
   }, [instance, shotId, dialogueId, sourceId]);
   useEffect(() => { setSoundCuePolicies([]); setFollowGeneratedDialogueIds([]); setFollowPerformanceEventIds([]); }, [snapshot, shotId, dialogueId]);
   const target = describeScriptLineVoiceTarget(snapshot.project, shotId);
@@ -58,7 +61,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     sourceEndMs: cropEnd.trim() ? Math.round(Number(cropEnd) * 1000) : undefined,
     reservedTailSilenceMs: reservedTailSilence.trim() ? Math.max(0, Math.round(Number(reservedTailSilence) * 1000)) : undefined,
     lockedDialogueIds: lockedDialogueIds.length ? lockedDialogueIds : undefined,
-    manualPerformancePolicy, soundCuePolicies, followGeneratedDialogueIds, followPerformanceEventIds,
+    allowExtendShot, manualPerformancePolicy, soundCuePolicies, followGeneratedDialogueIds, followPerformanceEventIds,
     protectedRanges: authorRanges.filter(row => row.kind === 'protect').map(({ startMs, endMs }) => ({ startMs, endMs })),
     borrowableRanges: onlyAuthorized ? authorRanges.filter(row => row.kind === 'borrow').map(({ startMs, endMs }) => ({ startMs, endMs })) : undefined };
   function addAuthorRange() {
@@ -72,17 +75,26 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   }
   function compare() {
     if (disabled || busy || editorProjectStore.getSnapshot() !== snapshot) return;
-    try { setPlan({ snapshot, result: planScriptLineVoiceRevision(snapshot.project, input) }); setError(''); }
+    try {
+      const result = planScriptLineVoiceRevision(snapshot.project, input);
+      let alternate: ReturnType<typeof planShortScriptLineVoiceAlternative> | undefined;
+      let message = '';
+      if (shortAssetId) {
+        try { alternate = planShortScriptLineVoiceAlternative(snapshot.project, input, result, shortAssetId); }
+        catch (failure) { message = failure instanceof Error ? failure.message : '短录不可用。'; }
+      }
+      setPlan({ snapshot, result, short: alternate }); setError(message);
+    }
     catch (failure) { setPlan(undefined); setError(failure instanceof Error ? failure.message : '无法比较录音。'); }
   }
-  async function act(mode: ScriptLineVoiceMode, adopt: boolean) {
-    if (disabled || busy || !ready || request.current || instance === null || editorProjectStore.getSnapshot() !== snapshot) return;
+  async function act(mode: ScriptLineVoiceMode, adopt: boolean, useShort = false) {
+    if (disabled || busy || !ready || (useShort && !short) || request.current || instance === null || editorProjectStore.getSnapshot() !== snapshot) return;
     const id = crypto.randomUUID();
     request.current = id;
     const live = () => request.current === id && editorProjectStore.getSnapshot() === snapshot && editorProjectStore.getProjectInstanceId() === instance;
     setPending(id); setError('');
     try {
-      const prepared = await prepareScriptLineVoiceCandidate(snapshot, input, mode, subtitleOpening, window.pandaStage.assets, live, id);
+      const prepared = await prepareScriptLineVoiceCandidate(snapshot, useShort ? short!.input : input, mode, subtitleOpening, window.pandaStage.assets, live, id);
       if (!live()) return;
       if (adopt) {
         editorProjectStore.updateProject(prepared.project, '采纳单句改稿及录音');
@@ -94,6 +106,48 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     } finally {
       if (request.current === id) { request.current = undefined; setPending(undefined); }
     }
+  }
+  function renderChoice(choice: ScriptLineVoiceRevisionPlan['choices'][number], useShort: boolean) {
+    const labels = {
+      keep: { mode: '保留时段', action: '保留版' },
+      adjust: { mode: '调整时段', action: '调整版' },
+      'borrow-tail': { mode: '借镜尾时段', action: '借尾版' },
+      'borrow-pause': { mode: '借获准内部停顿', action: '借停顿版' },
+      extend: { mode: '按差额延长镜头', action: '延镜版' },
+      tighten: { mode: '单独收紧后续节奏', action: '收紧版' },
+    }[choice.mode];
+    return <li key={(useShort ? 'short:' : '') + choice.mode}>
+      <strong>{useShort ? '短录 · ' : ''}{labels.mode}</strong> · 对白 {span(choice.dialogueTiming)}；录音 {span(choice.recordingTiming)}；尾部留白 {seconds(choice.remainingSilenceMs)}
+      {choice.extension && <div>
+        镜头 {seconds(choice.extension.shotBeforeMs)} → {seconds(choice.extension.shotAfterMs)}；
+        {choice.extension.sequenceName ?? '作品'} {seconds(choice.extension.episodeBeforeMs)} → {seconds(choice.extension.episodeAfterMs)}
+        {choice.extension.affectedSpans.map((row, index) => <div key={row.occurrenceId ?? row.shotId + ':' + index}>
+          {row.shotName}：{span(row.before)} → {span(row.after)}{row.transitionMs > 0 && ` · 转场 ${seconds(row.transitionMs)}（时长不变）`}{row.finalized && ' · 已定稿'}
+        </div>)}
+        {choice.extension.affectedAudio.map((row, index) => <div key={row.name + ':' + index}>整集音轨：{row.name} · {span(row.timing)}（需单独核对）</div>)}
+        {choice.extension.affectedGainBuses.length > 0 && <div>整集音量包络：{choice.extension.affectedGainBuses.map(name =>
+          ({ dialogue: '对白', music: '音乐', effects: '拟音', ambience: '环境声', master: '总混音' } as Record<string, string>)[name] ?? name).join('、')}（需单独核对）</div>}
+      </div>}
+      {choice.borrowTail && <div>
+        {choice.mode === 'tighten' ? `后续对白提前 ${seconds(choice.borrowTail.tightenMs ?? 0)}`
+          : choice.mode === 'borrow-pause' ? choice.borrowTail.borrowedPause
+          ? `借用停顿 ${span(choice.borrowTail.borrowedPause)}`
+          : `内部停顿可借 ${seconds(choice.borrowTail.availablePauseMs ?? 0)}`
+          : `借用镜尾 ${seconds(choice.borrowTail.borrowMs)} · 镜尾可用 ${seconds(choice.borrowTail.availableTailMs)}`}
+        {choice.borrowTail.shortfallMs > 0
+          ? ` · 差额 ${seconds(choice.borrowTail.shortfallMs)}`
+          : ` · ${choice.mode === 'tighten' ? '提前' : '顺延'} ${choice.borrowTail.movedDialogueIds.length} 句 · 镜尾余 ${seconds(choice.borrowTail.remainingTailMs)}`}
+        {choice.borrowTail.conflicts.map(item => <div key={`${item.kind}:${item.dialogueId ?? ''}:${item.eventId ?? ''}:${item.startMs}`}>
+          {item.label}（{span(item)}）
+        </div>)}
+      </div>}
+      {choice.soundChanges.map(row => <div key={row.clipId}>{shot?.audioClips.find(clip => clip.id === row.clipId)?.name} · {row.mode === 'follow' ? '授权跟随' : '固定原位'} {span(row.before)} → {span(row.after)}</div>)}
+      {choice.blockers.map(message => <div key={message}>{message}</div>)}
+      {choice.conflicts.map(row => <div key={row.dialogueId}>相邻对白：{row.text} · {span(row)}</div>)}
+      {choice.conflictingAudio.map(row => <div key={row.clipId}>相邻配音：{row.name} · {span(row)}</div>)}
+      {onPreview && <button type="button" disabled={disabled || busy || !choice.project} onClick={() => void act(choice.mode, false, useShort)}>试听{useShort ? '短录' : ''}{labels.action}</button>}
+      <button type="button" className="auto-scene-primary-btn" disabled={disabled || busy || !choice.project} onClick={() => void act(choice.mode, true, useShort)}>采纳{useShort ? '短录' : ''}{labels.action}</button>
+    </li>;
   }
   return <details>
     <summary>本句换录</summary>
@@ -111,10 +165,16 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
         onAdopt(); // Old impact no longer describes the newly selected take.
       } catch (failure) { setError(failure instanceof Error ? failure.message : '无法切换演法。'); }
     }}>切换至作品演法“{target.switchTo.name}”并重新核对</button>}
-    <label>新录音<select aria-label="选择本句新录音" value={assetId} disabled={disabled || busy} onChange={event => { chooseAsset(event.target.value); setCropStart('0'); setCropEnd(''); setPlan(undefined); setError(''); }}>
+    <label>新录音<select aria-label="选择本句新录音" value={assetId} disabled={disabled || busy} onChange={event => { chooseAsset(event.target.value); chooseShortAsset(''); setAllowExtendShot(false); setCropStart('0'); setCropEnd(''); setPlan(undefined); setError(''); }}>
       <option value="">从已导入录音选择</option>
       {assets.map(row => <option key={row.id} value={row.id}>{row.name} · {seconds(row.durationMs!)}</option>)}
     </select></label>
+    {selectedAsset && <label>本句另有短录<select aria-label="选择已确认的短录" value={shortAssetId} disabled={disabled || busy}
+      onChange={event => { chooseShortAsset(event.target.value); setPlan(undefined); setError(''); }}>
+      <option value="">无其他获准短录</option>
+      {assets.filter(row => row.id !== selectedAsset.id && row.durationMs! < selectedAsset.durationMs!)
+        .map(row => <option key={row.id} value={row.id}>{row.name} · {seconds(row.durationMs!)}</option>)}
+    </select></label>}
     {selectedAsset && <details><summary>只用这份录音的一段</summary>
       <label>源起点（秒）<input type="number" min={0} max={selectedAsset.durationMs! / 1000} step="0.001" value={cropStart} disabled={disabled || busy}
         onChange={event => { setCropStart(event.target.value); setPlan(undefined); }} /></label>
@@ -125,6 +185,9 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
       <option value="keep">保留原时点</option><option value="onset">新录音开口时</option>
     </select></label>
     {selectedAsset && <details><summary>借镜尾保护与手调策略</summary>
+      <label><input type="checkbox" checked={allowExtendShot} disabled={disabled || busy} onChange={event => {
+        setAllowExtendShot(event.target.checked); setPlan(undefined);
+      }} />允许仅按差额延长此镜头，后续切点影响先比较</label>
       <label>镜尾保护留白（秒）<input type="number" min={0} step="0.001" value={reservedTailSilence} disabled={disabled || busy}
         onChange={event => { setReservedTailSilence(event.target.value); setPlan(undefined); }} /></label>
       <label>后句手调口型与表情<select value={manualPerformancePolicy} disabled={disabled || busy}
@@ -190,31 +253,13 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
           if (!onPreview(snapshot.project, shotId, 'shot', { width: snapshot.project.width, height: snapshot.project.height,
             fit: 'contain', startTimeMs: Math.max(0, ready.oldTiming.startMs - 250) })) setError('请先关闭当前预览。');
         }}>听原版</button>}</li>
-      {ready.choices.map(choice => {
-        const labels = {
-          keep: { mode: '保留时段', action: '保留版' },
-          adjust: { mode: '调整时段', action: '调整版' },
-          'borrow-tail': { mode: '借镜尾时段', action: '借尾版' },
-        }[choice.mode];
-        return <li key={choice.mode}>
-          <strong>{labels.mode}</strong> · 对白 {span(choice.dialogueTiming)}；录音 {span(choice.recordingTiming)}；尾部留白 {seconds(choice.remainingSilenceMs)}
-          {choice.borrowTail && <div>
-            借用镜尾 {seconds(choice.borrowTail.borrowMs)} · 镜尾可用 {seconds(choice.borrowTail.availableTailMs)}
-            {choice.borrowTail.shortfallMs > 0
-              ? ` · 差额 ${seconds(choice.borrowTail.shortfallMs)}`
-              : ` · 顺延 ${choice.borrowTail.movedDialogueIds.length} 句 · 镜尾余 ${seconds(choice.borrowTail.remainingTailMs)}`}
-            {choice.borrowTail.conflicts.map(item => <div key={`${item.kind}:${item.dialogueId ?? ''}:${item.eventId ?? ''}:${item.startMs}`}>
-              {item.label}（{span(item)}）
-            </div>)}
-          </div>}
-          {choice.soundChanges.map(row => <div key={row.clipId}>{shot?.audioClips.find(clip => clip.id === row.clipId)?.name} · {row.mode === 'follow' ? '授权跟随' : '固定原位'} {span(row.before)} → {span(row.after)}</div>)}
-          {choice.blockers.map(message => <div key={message}>{message}</div>)}
-          {choice.conflicts.map(row => <div key={row.dialogueId}>相邻对白：{row.text} · {span(row)}</div>)}
-          {choice.conflictingAudio.map(row => <div key={row.clipId}>相邻配音：{row.name} · {span(row)}</div>)}
-          {onPreview && <button type="button" disabled={disabled || busy || !choice.project} onClick={() => void act(choice.mode, false)}>试听{labels.action}</button>}
-          <button type="button" className="auto-scene-primary-btn" disabled={disabled || busy || !choice.project} onClick={() => void act(choice.mode, true)}>采纳{labels.action}</button>
-        </li>;
-      })}
+      {ready.choices.map(choice => renderChoice(choice, false))}
+      {short && <>
+        <li><strong>短录：{assets.find(row => row.id === short.plan.assetId)?.name} · {seconds(short.plan.sourceEndMs)}</strong>
+          {!short.plan.choices.some(choice => choice.project) && <div>这份短录也无合法方案：{short.plan.choices[0]?.blockers.join('；')}</div>}
+        </li>
+        {short.plan.choices.filter(choice => choice.project).map(choice => renderChoice(choice, true))}
+      </>}
       {ready.unassociatedSounds.length > 0 && <li>未确认归属的独立音效保留原位：{ready.unassociatedSounds.map(row => row.name + ' ' + span(row.timing)).join('、')}</li>}
       <li>{ready.mouth === 'analyze' ? '新录音将重新分析自动口型，保留手调' : ready.mouth === 'none' ? '心声或旁白不新增张嘴' : ready.mouth === 'native' ? '沿用本角色的正式自动说话表现' : '需要确认说话实例'}</li>
     </ul>}

@@ -127,14 +127,43 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
       expect.objectContaining({ shotId: first.id, partId: expect.any(String) }),
       expect.objectContaining({ shotId: ids[1], blocked: '已定稿' }),
     ]));
+    const grouped = await wire({ kind: 'artwork-return-impact', input, scopeShotIds: [first.id, ids[1]!] });
+    expect(grouped).toMatchObject({ ok: true, data: { matchPlan: { status: 'ready', shotIds: [first.id],
+      operations: [{ name: 'shot.artwork-return', shotId: first.id, input: {
+        ...input, targets: expect.arrayContaining([expect.objectContaining({ layerId: lead.id, partId: rig.parts[0]!.partId })]),
+      } }], blockedCount: expect.any(Number) } } });
+    expect(grouped.data.rows.every((row: { shotId: string }) => [first.id, ids[1]].includes(row.shotId))).toBe(true);
+    expect(grouped.data.matchPlan.operations[0].input.targets.every((target: { layerId: string; partId?: string }) =>
+      grouped.data.rows.some((row: { shotId: string; layerId: string; partId?: string; blocked?: string }) => row.shotId === first.id &&
+        row.layerId === target.layerId && row.partId === target.partId && !row.blocked))).toBe(true);
+    expect(grouped.data.matchPlan.operations[0].input.targets.length).toBeGreaterThan(1);
+    const nominated = { layerId: lead.id, partId: rig.parts[0]!.partId };
+    const narrowed = await wire({ kind: 'artwork-return-impact', input: { ...input, targets: [nominated] }, scopeShotIds: [first.id] });
+    expect(narrowed.data.matchPlan).toMatchObject({ status: 'ready', shotIds: [first.id], matchCount: 1, operations: [
+      { name: 'shot.artwork-return', shotId: first.id, input: { ...input, targets: [nominated] } },
+    ] });
+    await expect(wire({ kind: 'artwork-return-impact', input: { ...input, targets: [{ layerId: randomUUID() }] }, scopeShotIds: [first.id] }))
+      .rejects.toThrow('指定位置已不存在');
+    const finalized = grouped.data.rows.find((row: { shotId: string; blocked?: string }) => row.shotId === ids[1] && row.blocked);
+    const rejected = await wire({ kind: 'artwork-return-impact', input: { ...input, targets: [{ layerId: finalized.layerId,
+      ...(finalized.partId && { partId: finalized.partId }) }] }, scopeShotIds: [ids[1]!] });
+    expect(rejected.data.matchPlan).toMatchObject({ status: 'no-match', matchCount: 0, blockedCount: 1, operations: [] });
+    expect(editor.getSnapshot()!.project).toBe(before);
     const unmatched = await wire({ kind: 'artwork-return-impact', input: { ...input, replacementAssetId: bad } });
     expect(unmatched.data.rows.every((row: { blocked?: string }) => row.blocked)).toBe(true);
     const shotIds = [first.id, ids[0]!];
     const chosenPart = rig.parts[0]!.partId;
-    const from = await wire({ kind: 'start', shotIds, goal: '旧镜采用独立画稿', variants: [{ label: '新版画稿',
-      operations: shotIds.map(shotId => ({ name: 'shot.artwork-return', shotId, input: { ...input,
-        ...(shotId === first.id && { targets: [{ layerId: lead.id, partId: chosenPart }] }),
-      } })) }] }, true);
+    // The Agent's bounded computed match plan is directly executable by the
+    // same workbench transaction; a director may narrow any match group.
+    const group = (await wire({ kind: 'artwork-return-impact', input, scopeShotIds: [...shotIds, ids[1]!] })).data.matchPlan as {
+      shotIds: string[]; operations: { name: string; shotId: string; input: typeof input & { targets: { layerId: string; partId?: string }[] } }[];
+    };
+    expect(group.shotIds).toEqual(shotIds);
+    const from = await wire({ kind: 'start', shotIds: group.shotIds, goal: '旧镜采用独立画稿', variants: [{ label: '新版画稿',
+      operations: group.operations.map(operation => operation.shotId === first.id ? {
+        ...operation, input: { ...operation.input, targets: operation.input.targets.filter(target =>
+          target.layerId === lead.id && target.partId === chosenPart) },
+      } : operation) }] }, true);
     expect(from).toMatchObject({ ok: true, data: { candidates: [{ changed: 0 }, { changed: expect.any(Number) }] } });
     const { setId, candidates } = from.data;
     expect(await wire({ kind: 'preview', setId, candidateId: candidates[1].id, shotId: first.id })).toMatchObject({ ok: true, data: { status: 'previewed' } });

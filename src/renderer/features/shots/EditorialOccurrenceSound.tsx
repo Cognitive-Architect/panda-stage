@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import type { DesktopAutomationRendererRequest } from '../../../shared/desktop-automation-api';
 import type { EditorialSpan } from '../../../domain/selectors/editorialClock';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -9,11 +9,27 @@ type Choice = { takeId: string; mode: 'early-three' | 'on-beat' | 'mute' | 'deta
 type Unavailable = { mode: Choice['mode']; reason: string };
 const labels = { 'early-three': '提前三帧', 'on-beat': '正拍', mute: '指定音效静音', detach: '解除跟随，保持位置' };
 
-export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled }: {
-  snapshot: EditorProjectSnapshot; span: EditorialSpan; sequenceId: string; disabled: boolean;
-}) {
+type Props = { snapshot: EditorProjectSnapshot; span: EditorialSpan; sequenceId: string; disabled: boolean; previewOpen?: boolean };
+
+export function EditorialOccurrenceSound(props: Props) {
+  return <ScopedOccurrenceSound key={JSON.stringify([editorProjectStore.getProjectInstanceId(),
+    props.snapshot.project.id, props.sequenceId, props.span.occurrence?.id])} {...props} />;
+}
+
+function ScopedOccurrenceSound({ snapshot, span, sequenceId, disabled, previewOpen = false }: Props) {
+  const instanceId = editorProjectStore.getProjectInstanceId();
+  const occurrenceId = span.occurrence?.id;
+  const alive = useRef(true);
+  const inFlight = useRef(false);
+  const recoverAfterFlight = useRef(false);
+  const attemptedTake = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
   const [selected, select] = useState('');
-  const [pending, setPending] = useState(false);
+  const [activity, setActivity] = useState<'operation' | 'lookup'>();
+  const pending = activity !== undefined;
   const [unsettled, setUnsettled] = useState(false);
   const [notice, setNotice] = useState('');
   const [group, setGroup] = useState<{ session: Command['session']; setId: string; revision: number; assetId: string; choices: Choice[]; unavailable: Unavailable[]; accepted?: { takeId: string; revision: number } }>();
@@ -24,12 +40,21 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
     return clip && asset?.sha256 && clip.syncPointSourceMs !== undefined ? [{ id: cue.id + ':' + clip.id, cue, clip, asset }] : [];
   }));
   const option = options.find(row => row.id === selected);
-  const run = async (work: () => Promise<void>) => {
-    if (pending) return;
-    setPending(true); setNotice('');
-    try { await work(); } catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
-    finally { setPending(false); }
+  const run = async (work: () => Promise<void>, passiveLookup = false) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setActivity(passiveLookup ? 'lookup' : 'operation'); setNotice('');
+    try { await work(); } catch (error) { if (alive.current) setNotice(error instanceof Error ? error.message : String(error)); }
+    finally { inFlight.current = false; if (alive.current) setActivity(undefined); }
   };
+  function liveSnapshot() {
+    const current = editorProjectStore.getSnapshot();
+    if (!alive.current || !current || current.project.id !== snapshot.project.id ||
+        editorProjectStore.getProjectInstanceId() !== instanceId || !occurrenceId ||
+        !current.project.editorialSequences?.some(sequence => sequence.id === sequenceId && sequence.occurrences.some(row => row.id === occurrenceId)))
+      throw Error('原出场已变化，请重新核对。');
+    return current;
+  }
   async function command(session: Command['session'], action: Command['action']) {
     const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action });
     if (!reply.ok) throw Error(reply.message + (reply.outcomeUnknown ? ' 请找回本次核对结果，不要重复提交。' : ''));
@@ -44,28 +69,54 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
     const query = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
     if (!query.ok) throw Error(query.message);
     const session = query.data.session as Command['session'] | undefined;
-    if (!session || session.projectId !== snapshot.project.id || session.instanceId !== editorProjectStore.getProjectInstanceId() ||
-        editorProjectStore.getSnapshot() !== snapshot) throw Error('当前工程已改变。');
+    liveSnapshot();
+    if (!session || session.projectId !== snapshot.project.id || session.instanceId !== instanceId) throw Error('当前工程已改变。');
     return session;
   }
-  async function findExisting(session: Command['session']) {
-    if (!span.occurrence) throw Error('先选定出场。');
-    const reply = await command(session, { kind: 'occurrence-sound-find', sequenceId, occurrenceId: span.occurrence.id,
-      expectedRevision: snapshot.revision });
-    if (unsettled && (reply.status !== 'occurrence-sound-found' || reply.setId !== group?.setId))
+  async function findExisting(session: Command['session'], expectedSetId?: string, recovering = false) {
+    const current = liveSnapshot();
+    if (!occurrenceId || session.projectId !== current.project.id || session.instanceId !== instanceId) throw Error('原出场已变化。');
+    const reply = await command(session, { kind: 'occurrence-sound-find', sequenceId, occurrenceId,
+      expectedRevision: current.revision, ...(expectedSetId && { expectedSetId }) });
+    if (liveSnapshot() !== current) throw Error('核对期间工程已变化，请核对原结果。');
+    if (recovering && (reply.status !== 'occurrence-sound-found' || reply.setId !== expectedSetId))
       throw Error('原试听结果尚不可核对；不要释放或重新采纳。');
     if (reply.status === 'occurrence-sound-not-found') {
       setGroup(undefined); setViewed([]); return false;
     }
-    if (reply.status !== 'occurrence-sound-found') throw Error('无法核对已有试听。');
-    await acknowledge(session, String(reply.setId), reply);
-    setGroup({ session, setId: String(reply.setId), revision: Number(reply.revision), assetId: String(reply.assetId),
-      choices: reply.choices as Choice[], unavailable: (reply.unavailable as Unavailable[] | undefined) ?? [], accepted: reply.accepted as { takeId: string; revision: number } | undefined });
-    setViewed(unsettled ? [] : reply.viewed as string[]);
-    setUnsettled(false);
+    if (reply.status !== 'occurrence-sound-found' || typeof reply.setId !== 'string' ||
+        expectedSetId && reply.setId !== expectedSetId) throw Error('无法核对原试听。');
+    // The live lookup is authoritative even if the accept changed the revision
+    // before the panel rendered again. Receipt acknowledgement never replays it.
+    const accepted = reply.accepted as { takeId: string; revision: number } | undefined;
+    const differentAcceptance = Boolean(recovering && accepted && attemptedTake.current && accepted.takeId !== attemptedTake.current);
+    const conflict = differentAcceptance || reply.recoveryState === 'conflict' || (accepted ? reply.currentPinMatches === false : reply.revision !== current.revision);
+    await acknowledge(session, reply.setId, reply);
+    if (liveSnapshot() !== current) throw Error('核对期间工程已变化，请核对原结果。');
+    setGroup({ session, setId: reply.setId, revision: Number(reply.revision), assetId: String(reply.assetId),
+      choices: reply.choices as Choice[], unavailable: (reply.unavailable as Unavailable[] | undefined) ?? [], accepted });
+    setViewed(recovering || conflict ? [] : reply.viewed as string[]);
+    setUnsettled(false); attemptedTake.current = undefined;
     select(String(reply.cueId) + ':' + String(reply.clipId));
+    if (differentAcceptance) setNotice('已采纳其他方案，未确认本次申请；保留实际记录，可释放后重新核对。');
+    else if (conflict) setNotice('原演法或目标已变化；保留原记录，可释放后重新核对。');
+    else if (recovering && !accepted) setNotice('原采纳未执行，已找回原方案；重新试听后可继续。');
     return true;
   }
+  const recover = useEffectEvent(() => {
+    if (!occurrenceId || !window.pandaStage?.desktopAutomation?.rehearsal) return;
+    if (inFlight.current) { recoverAfterFlight.current = true; return; }
+    void run(async () => { await findExisting(group?.session ?? await currentSession(), group?.setId, unsettled); }, true);
+  });
+  // Initial selection/remount and closing the existing preview use the same
+  // read-only native lookup. No new proposal or write is dispatched here.
+  useEffect(() => { if (!previewOpen) recover(); }, [previewOpen]);
+  useEffect(() => {
+    if (!pending && !previewOpen && recoverAfterFlight.current) {
+      recoverAfterFlight.current = false;
+      recover();
+    }
+  }, [pending, previewOpen]);
   const start = (detach: boolean) => run(async () => {
     if (!option || !span.occurrence || editorProjectStore.getSnapshot() !== snapshot) throw Error('请重新选定出场和音效。');
     const session = await currentSession();
@@ -81,7 +132,7 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
   return <details>
     <summary>仅此出场 · 指定音效响点</summary>
     <Button disabled={disabled || pending} onClick={() => void run(async () => {
-      if (!await findExisting(await currentSession())) setNotice('未找到本次出场的未释放试听；若上次结果未知，请先核对当前演法，不要盲目重做。');
+      if (!await findExisting(group?.session ?? await currentSession(), unsettled ? group?.setId : undefined, unsettled)) setNotice('未找到本次出场的未释放试听；若上次结果未知，请先核对当前演法，不要盲目重做。');
     })}>找回本次试听／采纳结果</Button>
     {!group ? <>
       <label>已有音效<select value={selected} disabled={disabled || pending} onChange={e => select(e.target.value)}>
@@ -98,21 +149,33 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
       {!group.accepted && group.unavailable.map(row => <p key={row.mode}>{labels[row.mode]}暂不可用：{row.reason}</p>)}
       {group.choices.map(choice => <div key={choice.takeId}>
         <span>{labels[choice.mode]} · {choice.startMs}–{choice.endMs} ms</span>
-        <Button disabled={disabled || pending || unsettled || group.revision !== snapshot.revision}
+        {/* The automatic read must not disable the valid preview opener before
+            the shell restores its focus. run() still blocks all concurrent commands. */}
+        <Button disabled={disabled || activity === 'operation' || unsettled || group.revision !== snapshot.revision}
+          aria-disabled={activity === 'lookup' || undefined}
           onClick={() => void run(async () => {
             await command(group.session, { kind: 'occurrence-sound-preview', setId: group.setId, candidateTakeId: choice.takeId,
               expectedRevision: group.revision, sourceAssetId: group.assetId }); setViewed(old => [...old, choice.takeId]);
           })}>试听此出场</Button>
         <Button disabled={disabled || pending || unsettled || group.revision !== snapshot.revision || !viewed.includes(choice.takeId)}
           onClick={() => void run(async () => {
+            attemptedTake.current = choice.takeId;
             setUnsettled(true);
             setViewed([]);
-            const reply = await command(group.session, { kind: 'occurrence-sound-accept', setId: group.setId, candidateTakeId: choice.takeId,
-              expectedRevision: group.revision, sourceAssetId: group.assetId, confirm: true });
-            if (reply.status !== 'occurrence-sound-accepted') throw Error('未确认采纳。');
-            await acknowledge(group.session, group.setId, reply);
-            setGroup({ ...group, choices: [], accepted: { takeId: String(reply.takeId), revision: Number(reply.revision) } });
-            setUnsettled(false); setViewed([]); setNotice('已仅采纳本次出场，可一次撤销。');
+            try {
+              const reply = await command(group.session, { kind: 'occurrence-sound-accept', setId: group.setId, candidateTakeId: choice.takeId,
+                expectedRevision: group.revision, sourceAssetId: group.assetId, confirm: true });
+              if (reply.status !== 'occurrence-sound-accepted' || reply.takeId !== choice.takeId) throw Error('未确认采纳。');
+              liveSnapshot();
+              await acknowledge(group.session, group.setId, reply);
+              liveSnapshot();
+              setGroup({ ...group, choices: [], accepted: { takeId: String(reply.takeId), revision: Number(reply.revision) } });
+              attemptedTake.current = undefined; setUnsettled(false); setViewed([]); setNotice('已仅采纳本次出场，可一次撤销。');
+            } catch {
+              // A rejected, lost, or late response is not permission to write again.
+              // Ask for the exact original set at the actual current revision.
+              await findExisting(group.session, group.setId, true);
+            }
           })}>仅采纳此响点</Button>
       </div>)}
       <Button disabled={disabled || pending || unsettled} onClick={() => void run(async () => {

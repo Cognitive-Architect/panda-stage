@@ -1,5 +1,7 @@
 import { z } from 'zod';
-import { AnimationKeySchema } from './animationKeys';
+import { AnimationKeySchema, TransformAnimationPropertySchema } from './animationKeys';
+import { AudioClipSchema } from './audio';
+import { TimelineMarkerSchema } from './effectCue';
 
 export const OrdinaryLayerPopShakeSchema = z.strictObject({
   startFrame: z.int().min(0),
@@ -55,6 +57,15 @@ export const OrdinaryPositionRangeRetimeSchema = z.strictObject({
 }).refine(row => row.mode === 'reverse' ? row.frames === undefined : row.frames !== undefined);
 export type OrdinaryPositionRangeRetime = z.infer<typeof OrdinaryPositionRangeRetimeSchema>;
 
+export const OrdinaryTransformAmplitudeSchema = z.strictObject({
+  property: TransformAnimationPropertySchema,
+  expectedKeys: z.array(AnimationKeySchema).min(3).max(100).refine(keys =>
+    keys.every((key, i) => i === 0 || key.timeMs > keys[i - 1]!.timeMs)),
+  factor: z.number().finite().nonnegative(),
+  sequenceId: z.uuid().optional(), occurrenceId: z.uuid().optional(),
+}).refine(input => !!input.sequenceId === !!input.occurrenceId);
+export type OrdinaryTransformAmplitude = z.infer<typeof OrdinaryTransformAmplitudeSchema>;
+
 /** One bounded set of explicit native root-position ranges in the same source
  * clock. Different offsets stagger the group; a single entry can be nudged. */
 export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
@@ -62,6 +73,14 @@ export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
   startMs: z.int().nonnegative(), endMs: z.int().positive(),
   protectedRanges: z.array(z.strictObject({ startMs: z.int().nonnegative(), endMs: z.int().positive() })
     .refine(range => range.endMs > range.startMs)).max(100).optional(),
+  soundGroup: z.strictObject({
+    eventMapping: z.literal('selected-key').optional(),
+    anchor: z.strictObject({ layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']), timeMs: z.int().nonnegative() }),
+    clips: z.array(z.strictObject({ expected: AudioClipSchema, mode: z.enum(['follow', 'fixed']) })).max(16)
+      .refine(rows => rows.every(row => row.expected.role === 'sfx') && new Set(rows.map(row => row.expected.id)).size === rows.length),
+    markers: z.array(TimelineMarkerSchema).max(16)
+      .refine(rows => rows.every(row => !row.footContact) && new Set(rows.map(row => row.id)).size === rows.length),
+  }).refine(group => group.clips.length + group.markers.length > 0).optional(),
   entries: z.array(z.strictObject({
     layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']),
     expectedKeys: z.array(AnimationKeySchema).min(2).max(100).refine(keys =>

@@ -584,3 +584,287 @@ it('extracts only the selected actor categories and independently selected sound
   expect(() => planEnsembleExtraction(project, { ...input, kinds: ['sound'], audioClipIds: [], layerIds: [] }))
     .toThrow('没有可提取');
 });
+
+it('extracts only an explicitly selected comedic beat, rebinds the visual cue and sound independently, and leaves the ninth-shot performance intact', async () => {
+  const { rehearseComicPerfCue } = await import('../../src/domain/services/ComicPerfCueService');
+  const { AudioClipService } = await import('../../src/domain/services/AudioClipService');
+  const { registered, actors, prop, seen } = setup();
+  const original = new DialogueService().createManyTimed(registered, { shotId: IDS.shot, lines: [{
+    speakerLayerId: IDS.layerChar, characterId: registered.characters[0]!.id, text: '线索', startMs: 0, endMs: 1000,
+    durationMode: 'manual', presentation: { autoSpeechDisabled: true },
+  }] }).project;
+  const line = original.shots[0]!.dialogues[0]!;
+  const vis = rehearseComicPerfCue(original, IDS.shot, { cue: { dialogueId: line.id, token: '线索', offsetFrames: 2, durationFrames: 4 },
+    target: { kind: 'visibility', layerId: prop, visible: false, scope: 'style' } });
+  const sfx = new AudioClipService().create(vis, { shotId: IDS.shot, assetId: id(9), role: 'sfx', startMs: 500, endMs: 750 });
+  const withController = new LayerService().setProceduralMotion(sfx, IDS.shot, actors[0]!.layerId, [{
+    id: id(99), kind: 'spring', startMs: 500, endMs: 750, enabled: true, strength: 1,
+    displacement: { x: 5, y: 0 }, cycles: 1, decay: 2,
+  }]);
+  const source = withController.shots[0]!;
+  const begin = source.timelineEvents.find(row => row.type === 'visibility' && row.comicCue)!;
+  const sourceClip = source.audioClips[0]!;
+  const input = { shotId: source.id, name: '明确包袱', layerIds: [IDS.layerChar, actors[0]!.layerId, prop], startMs: 0, endMs: 1000,
+    kinds: ['dialogue', 'effect', 'sound', 'preset', 'pause'] as const, audioClipIds: [sourceClip.id],
+    comic: { occurrence: { kind: 'dialogue' as const, id: line.id, edge: 'start' as const }, trigger: '发现假线索', purpose: '保持心声而切换画风', proceduralIds: [id(99)], roles: [
+      { layerId: IDS.layerChar, label: '知情者', knowledge: 'saw' as const },
+      { layerId: actors[0]!.layerId, label: '不知情者', knowledge: 'unaware' as const },
+      { layerId: prop, label: '简笔替图' }], eventIds: [begin.id], dialogueIds: [line.id], cueIds: [] },
+  };
+  const before = JSON.stringify(withController);
+  const planned = planEnsembleExtraction(withController, input);
+  expect(JSON.stringify(withController)).toEqual(before);
+  const stored = extractEnsembleRecipe(withController, { ...input, expectedSourceHash: planned.receipt.sourceHash });
+  expect(stored.ensemble.steps.map(row => row.kind)).toEqual(['dialogue', 'comic-visual', 'comic-controller', 'sound']);
+  expect(stored.ensemble.roles.map(role => role.knowledge)).toEqual(['saw', 'unaware', undefined]);
+  const duplicated = new ShotService().duplicate(stored.project, IDS.shot);
+  const copied = duplicated.shots.at(-1)!;
+  const target = { ...copied, layers: copied.layers.map(layer => ({ ...layer, proceduralMotion: undefined })), timelineEvents: copied.timelineEvents.filter(row => row.id === seen), dialogues: copied.dialogues, audioClips: [] };
+  const destination = ProjectSchema.parse({ ...duplicated, shots: [duplicated.shots[0]!, target] });
+  const roles = stored.ensemble.roles;
+  const bindings = Object.fromEntries(roles.map(role => [role.id, target.layers.find(layer => layer.name === (
+    role.label === '知情者' ? source.layers.find(layer => layer.id === IDS.layerChar)?.name :
+    role.label === '不知情者' ? 'Alternate' : 'Parcel'))!.id]));
+  const run = { shotId: target.id, recipeId: stored.recipeId, startMs: 0, slotBindings: bindings, comicTrigger: { kind: 'dialogue' as const, id: target.dialogues[0]!.id, edge: 'start' as const }, comicKnowledge: { 'actor-1': 'saw' as const, 'actor-2': 'unaware' as const } };
+  const missing = applyEnsembleRecipe(destination, run);
+  expect(missing.steps.find(row => row.kind === 'sound')?.status).toEqual('skipped');
+  const soundStep = stored.ensemble.steps.find(row => row.kind === 'sound')!;
+  const visualStep = stored.ensemble.steps.find(row => row.kind === 'comic-visual')!;
+  const result = applyEnsembleRecipe(destination, { ...run, stepBindings: { [soundStep.id]: id(9), [visualStep.id]: IDS.assetChar2 } });
+  expect(result.applied, JSON.stringify(result.steps)).toBe(4);
+  expect(result.project.shots[0]).toEqual(source);
+  expect(result.project.shots[1]!.dialogues[0]!.autoSpeechDisabled).toBe(true);
+  expect(result.project.shots[1]!.timelineEvents.filter(row => row.type === 'visibility')).toHaveLength(2);
+  expect(result.project.shots[1]!.audioClips).toHaveLength(1);
+  const reboundController = result.project.shots[1]!.layers.find(row => row.name === 'Alternate')!.proceduralMotion![0]!;
+  expect(reboundController).toMatchObject({ kind: 'spring', startMs: 500, endMs: 750, displacement: { x: 5, y: 0 } });
+  expect(reboundController.id).not.toBe(id(99));
+  const { planComicInstanceEdit } = await import('../../src/domain/actions/comic-instance');
+  const controllerStep = stored.ensemble.steps.find(row => row.kind === 'comic-controller')!;
+  const strengthEdit = planComicInstanceEdit(result.project, { shotId: target.id, instanceId: result.comicInstanceId!, stepId: controllerStep.id,
+    operation: { kind: 'strength', value: 0.5 } });
+  expect(strengthEdit.project.shots[1]!.layers.find(row => row.name === 'Alternate')!.proceduralMotion![0]).toEqual({ ...reboundController, strength: 0.5 });
+  expect(strengthEdit.project.shots[1]!.timelineEvents).toEqual(result.project.shots[1]!.timelineEvents);
+  expect(strengthEdit.project.actionRecipes).toEqual(result.project.actionRecipes);
+  expect(() => applyEnsembleRecipe(destination, { ...run, shotId: source.id })).toThrow(/源镜/);
+  const editor = new EditorProjectStore();
+  editor.open('/tmp/comic-ensemble.pandastage', destination);
+  editor.editProject(() => result.project, '采用包袱');
+  expect(editor.history.getSnapshot().undoCount).toBe(1);
+  editor.undo();
+  expect(editor.getSnapshot()!.project.shots).toEqual(destination.shots);
+});
+
+it('moves only an explicitly proven listener gaze to the selected native target dialogue occurrence and compatible calibrated parts', async () => {
+  const { currentComicGazeOwnership, rehearseComicPerfCue } = await import('../../src/domain/services/ComicPerfCueService');
+  const fixture = buildBoneFixture(), [eye, head] = fixture.partIds;
+  const dialogueId = randomUUID(), assetId = randomUUID(), clipId = randomUUID();
+  const project = ProjectSchema.parse({ ...fixture.project,
+    characters: fixture.project.characters.map(row => row.id === fixture.characterId ? { ...row, headMotionBinding: { partIds: [head] } } : row),
+    assets: [...fixture.project.assets, { id: assetId, kind: 'audio', name: '原声', relativePath: 'assets/voice.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+    shots: fixture.project.shots.map(shot => ({ ...shot, camera: { mode: 'static', keys: [] },
+      layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: 1300, y: 450, source: { kind: 'asset', assetId: IDS.assetChar } } : layer),
+      dialogues: [{ id: dialogueId, text: '先看这边', startMs: 500, endMs: 1000, speakerLayerId: IDS.layerChar, characterId: IDS.character,
+        voiceProfileId: IDS.voiceProfile, subtitleStyleId: IDS.subtitle, audioClipId: clipId }],
+      audioClips: [{ id: clipId, role: 'dialogue', assetId, startMs: 500, endMs: 1000, name: '原声', offsetMs: 0, volume: 1 }],
+    })),
+  });
+  const source = rehearseComicPerfCue(project, IDS.shot, { listenerGaze: { dialogueId,
+    listenerLayerId: fixture.layerId, targetLayerId: IDS.layerAsset, originPartId: head!, eyePartId: eye!,
+    knowledge: 'heard', holdFrames: 4, travel: 6, mode: 'pause-two',
+  } });
+  const shot = source.shots[0]!;
+  const provenance = currentComicGazeOwnership(source, shot, fixture.layerId)!;
+  expect(provenance.input.mode).toBe('pause-two');
+  const input = { shotId: IDS.shot, name: '听懂笑点', layerIds: [IDS.layerChar, fixture.layerId, IDS.layerAsset], startMs: 0, endMs: 1000,
+    kinds: ['dialogue'] as const,
+    comic: { occurrence: { kind: 'dialogue' as const, id: dialogueId, edge: 'start' as const }, trigger: '听到提示', purpose: '停顿后看道具',
+      roles: [{ layerId: IDS.layerChar, label: '说话人' }, { layerId: fixture.layerId, label: '听者', knowledge: 'heard' as const },
+        { layerId: IDS.layerAsset, label: '道具' }], gazeIds: [provenance.id], eventIds: [], dialogueIds: [dialogueId], cueIds: [] } };
+  const saved = extractEnsembleRecipe(source, input);
+  const gaze = saved.ensemble.steps.find(step => step.kind === 'comic-gaze')!;
+  expect(gaze).toBeDefined();
+  const outdated = ProjectSchema.parse({ ...source, shots: source.shots.map(row => ({ ...row, layers: row.layers.map(layer =>
+    layer.id === fixture.layerId ? { ...layer, x: layer.x + 1 } : layer) })) });
+  expect(planEnsembleExtraction(outdated, input).ensemble.steps.some(step => step.kind === 'comic-gaze')).toBe(false);
+  const replacedBytes = ProjectSchema.parse({ ...source, assets: source.assets.map(asset => asset.id === IDS.assetChar ? { ...asset, sha256: 'b'.repeat(64) } : asset) });
+  expect(currentComicGazeOwnership(replacedBytes, replacedBytes.shots[0]!, fixture.layerId)).toBeUndefined();
+  expect(planEnsembleExtraction(replacedBytes, input).ensemble.steps.some(step => step.kind === 'comic-gaze')).toBe(false);
+  const duplicate = new ShotService().duplicate(saved.project, IDS.shot);
+  const copy = duplicate.shots.at(-1)!;
+  const listener = copy.layers.find(layer => layer.source.kind === 'character' && layer.source.characterId === fixture.characterId)!;
+  const speaker = copy.layers.find(layer => layer.id === copy.dialogues[0]!.speakerLayerId)!;
+  const prop = copy.layers.find(layer => layer.name === shot.layers.find(old => old.id === IDS.layerAsset)?.name)!;
+  const secondId = randomUUID(), secondClip = randomUUID();
+  const target = { ...copy, layers: copy.layers.map(layer => layer.id === listener.id ? { ...layer, shotMotion: undefined, comicGazeOwnership: undefined } : layer),
+    dialogues: [...copy.dialogues, { ...copy.dialogues[0]!, id: secondId, startMs: 1000, endMs: 1500, audioClipId: secondClip }],
+    audioClips: [...copy.audioClips, { ...copy.audioClips[0]!, id: secondClip, startMs: 1000, endMs: 1500 }] };
+  const destination = ProjectSchema.parse({ ...duplicate, shots: [shot, target] });
+  const roles = Object.fromEntries(saved.ensemble.roles.map(role => [role.id, role.label === '说话人' ? speaker.id : role.label === '听者' ? listener.id : prop.id]));
+  const gazeSlot = gaze.slot;
+  const run = { shotId: target.id, recipeId: saved.recipeId, startMs: 0, slotBindings: roles,
+    comicTrigger: { kind: 'dialogue' as const, id: secondId, edge: 'start' as const }, comicKnowledge: { [gazeSlot]: 'heard' as const },
+    comicGazeParts: { [gaze.id]: { originPartId: head!, eyePartId: eye! } } };
+  const result = applyEnsembleRecipe(destination, run);
+  expect(result.applied, JSON.stringify(result.steps)).toBe(2);
+  expect(result.project.shots[0]).toEqual(shot);
+  expect(result.project.shots[1]!.dialogues).toEqual(target.dialogues);
+  expect(result.project.shots[1]!.audioClips).toEqual(target.audioClips);
+  const rebound = result.project.shots[1]!.layers.find(layer => layer.id === listener.id)!;
+  expect(rebound.comicGazeOwnership?.input.dialogueId).toBe(secondId);
+  expect(rebound.shotMotion?.tracks.some(track => track.keys.some(key => key.timeMs === 1083))).toBe(true);
+  expect(applyEnsembleRecipe(destination, { ...run, comicGazeParts: {} }).steps.find(step => step.kind === 'comic-gaze')?.status).toBe('skipped');
+});
+
+it('uses the explicitly substituted independent sound and resets its source offset in a single-actor comic template', async () => {
+  const { AudioClipService } = await import('../../src/domain/services/AudioClipService');
+  const { registered, actors, seen } = setup();
+  const source = new AudioClipService().create(registered, { shotId: IDS.shot, assetId: id(9), role: 'sfx', startMs: 1500, endMs: 1700, offsetMs: 300 });
+  const sourceShot = source.shots[0]!;
+  const clip = sourceShot.audioClips.at(-1)!;
+  const withReplacement = ProjectSchema.parse({ ...source, assets: [...source.assets, { id: id(98), name: '另一个拟音',
+    kind: 'audio', relativePath: 'other.wav', durationMs: 800, mimeType: 'audio/wav', sha256: 'a'.repeat(64) }] });
+  const extracted = extractEnsembleRecipe(withReplacement, { shotId: IDS.shot, name: '单人响点', layerIds: [actors[1]!.layerId], startMs: 1400, endMs: 1800,
+    audioClipIds: [clip.id], kinds: ['sound'], comic: { occurrence: { kind: 'event', id: seen, edge: 'start' }, trigger: '移动', purpose: '响点',
+      roles: [{ layerId: actors[1]!.layerId, label: '移动者' }], eventIds: [], dialogueIds: [], cueIds: [] } });
+  const copy = new ShotService().duplicate(extracted.project, IDS.shot);
+  const scene = copy.shots.at(-1)!;
+  const target = { ...scene, audioClips: [] };
+  const destination = ProjectSchema.parse({ ...copy, shots: [sourceShot, target] });
+  const actor = target.layers.find(layer => layer.name === 'Alternate')!;
+  const event = target.timelineEvents.find(row => row.layerId === actor.id)!;
+  const step = extracted.ensemble.steps.find(row => row.kind === 'sound')!;
+  expect(step.slot).toBe('sound');
+  const run = { shotId: target.id, recipeId: extracted.recipeId, startMs: 0, slotBindings: { 'actor-1': actor.id },
+    comicTrigger: { kind: 'event' as const, id: event.id, edge: 'start' as const } };
+  expect(applyEnsembleRecipe(destination, run).applied).toBe(0);
+  const applied = applyEnsembleRecipe(destination, { ...run, stepBindings: { [step.id]: id(98) } });
+  expect(applied.applied, JSON.stringify(applied.steps)).toBe(1);
+  expect(applied.project.shots[1]!.audioClips[0]).toMatchObject({ assetId: id(98), offsetMs: 0 });
+  expect(applied.project.shots[0]).toEqual(sourceShot);
+});
+
+it('preserves two independent same-clock cue drivers and binds only the explicitly selected trigger cue to the target occurrence', async () => {
+  const { AudioClipService } = await import('../../src/domain/services/AudioClipService');
+  const { bindEffectCue } = await import('../../src/domain/services/EffectCueService');
+  const { registered, actors, seen } = setup();
+  const service = new AudioClipService();
+  let project = service.create(registered, { shotId: IDS.shot, assetId: id(9), role: 'sfx', startMs: 1450, endMs: 1650 });
+  project = service.create(project, { shotId: IDS.shot, assetId: id(9), role: 'sfx', startMs: 1500, endMs: 1650 });
+  const [first, second] = project.shots[0]!.audioClips;
+  const marker = setEffectMarker(project, IDS.shot, { name: '另一个断点', timeMs: 1400 });
+  const cueA = bindEffectCue(marker.project, IDS.shot, { name: '实际触发', driver: { kind: 'event', id: seen, edge: 'start' },
+    layerIds: [], eventIds: [], audioClipIds: [first!.id] });
+  const cueB = bindEffectCue(cueA.project, IDS.shot, { name: '同钟独立触发', driver: { kind: 'marker', id: marker.marker.id },
+    layerIds: [], eventIds: [], audioClipIds: [second!.id] });
+  const source = cueB.project.shots[0]!;
+  const [a, b] = source.effectCues!;
+  const extracted = extractEnsembleRecipe(cueB.project, { shotId: IDS.shot, name: '同钟不同驱动', layerIds: [actors[1]!.layerId],
+    startMs: 1400, endMs: 1800, kinds: ['sound'], audioClipIds: [first!.id, second!.id], comic: {
+      occurrence: { kind: 'cue', id: a!.id }, trigger: '移动时的响点', purpose: '两处独立声音',
+      roles: [{ layerId: actors[1]!.layerId, label: '移动者' }], eventIds: [], dialogueIds: [], cueIds: [a!.id, b!.id],
+    } });
+  expect(extracted.ensemble.markers.map(item => item.comicSourceCue?.id)).toEqual([a!.id, b!.id]);
+  const copied = new ShotService().duplicate(extracted.project, IDS.shot);
+  const target = copied.shots.at(-1)!;
+  const targetA = target.effectCues!.find(row => row.name === '实际触发')!;
+  const actor = target.layers.find(layer => layer.name === 'Alternate')!;
+  const bindings = Object.fromEntries(extracted.ensemble.steps.map(row => [row.id, id(9)]));
+  const result = applyEnsembleRecipe(copied, { shotId: target.id, recipeId: extracted.recipeId, startMs: 0,
+    slotBindings: { 'actor-1': actor.id }, comicTrigger: { kind: 'cue', id: targetA.id }, stepBindings: bindings });
+  expect(result.applied, JSON.stringify(result.steps)).toBe(2);
+  const additional = result.project.shots.at(-1)!.effectCues!.filter(row => !target.effectCues!.some(old => old.id === row.id));
+  expect(additional.find(row => row.name === '实际触发')?.driver).toEqual(targetA.driver);
+  expect(additional.find(row => row.name === '同钟独立触发')?.driver.kind).toBe('marker');
+  expect(additional.find(row => row.name === '同钟独立触发')?.driver).not.toEqual(targetA.driver);
+  expect(result.project.shots[0]).toEqual(source);
+});
+
+it('edits only the third applied gag beat and its exact linked sound, preserving earlier beats, target face and template with one undo', async () => {
+  const { AudioClipService } = await import('../../src/domain/services/AudioClipService');
+  const { bindEffectCue } = await import('../../src/domain/services/EffectCueService');
+  const { upsertCharacterActionEvent } = await import('../../src/domain/services/CharacterActionEventService');
+  const { planComicInstanceEdit } = await import('../../src/domain/actions/comic-instance');
+  const { registered, actors, seen } = setup();
+  const eventIds = [id(70), id(71), id(72)];
+  let project = registered;
+  for (const [index, eventId] of eventIds.entries()) project = upsertCharacterActionEvent(project, IDS.shot, IDS.layerChar, {
+    actionId: id(12), startMs: 500 * index, endMs: 500 * index + 250,
+  }, () => eventId);
+  project = new AudioClipService().create(project, { shotId: IDS.shot, assetId: id(9), role: 'sfx', startMs: 1083, endMs: 1167 });
+  const clip = project.shots[0]!.audioClips[0]!;
+  const marked = setEffectMarker(project, IDS.shot, { name: '第三拍', timeMs: 1000 });
+  const linked = bindEffectCue(marked.project, IDS.shot, { name: '第三拍拟音', driver: { kind: 'marker', id: marked.marker.id },
+    layerIds: [], eventIds: [eventIds[2]!], audioClipIds: [clip.id] });
+  const source = linked.project.shots[0]!;
+  const extraction = extractEnsembleRecipe(linked.project, { shotId: IDS.shot, name: '三拍包袱', layerIds: [IDS.layerChar, actors[1]!.layerId],
+    startMs: 0, endMs: 1800, kinds: ['action', 'sound'], audioClipIds: [clip.id], comic: {
+      occurrence: { kind: 'event', id: seen, edge: 'start' }, trigger: '围观移动', purpose: '第三拍打破节奏',
+      roles: [{ layerId: IDS.layerChar, label: '执行者' }, { layerId: actors[1]!.layerId, label: '围观者' }],
+      eventIds, dialogueIds: [], cueIds: [linked.cue.id],
+    } });
+  const duplicate = new ShotService().duplicate(extraction.project, IDS.shot);
+  const copied = duplicate.shots.at(-1)!;
+  const leader = copied.layers.find(layer => layer.name === source.layers.find(row => row.id === IDS.layerChar)?.name)!;
+  const witness = copied.layers.find(layer => layer.name === 'Alternate')!;
+  const driver = copied.timelineEvents.find(row => row.layerId === witness.id && row.type === 'move')!;
+  const face = { id: id(73), type: 'expression' as const, layerId: leader.id, expressionId: IDS.expressionAngry,
+    startMs: 1300, endMs: 1300 };
+  const target = { ...copied, timelineEvents: [driver, face], audioClips: [], effectCues: [], timelineMarkers: [] };
+  const destination = ProjectSchema.parse({ ...duplicate, shots: [source, target] });
+  const bindings = Object.fromEntries(extraction.ensemble.steps.map(step => [step.id, step.kind === 'sound' ? id(9) : id(12)]));
+  const run = applyEnsembleRecipe(destination, { recipeId: extraction.recipeId, shotId: target.id, startMs: 0,
+    slotBindings: { 'actor-1': leader.id, 'actor-2': witness.id },
+    comicTrigger: { kind: 'event', id: driver.id, edge: 'start' }, stepBindings: bindings });
+  expect(run.applied, JSON.stringify(run.steps)).toBe(4);
+  const applied = run.project;
+  const instance = applied.shots[1]!.timelineMarkers!.find(row => row.id === run.comicInstanceId)!.comicInstance!;
+  const third = instance.members.find(row => row.kind === 'action' && row.timeMs === 1000)!;
+  const selectedSound = instance.members.find(row => row.kind === 'sound')!;
+  expect(third.cueId).toBe(selectedSound.cueId);
+  const request = { shotId: target.id, instanceId: run.comicInstanceId!, stepId: third.stepId,
+    operation: { kind: 'pause' as const, deltaFrames: 6 } };
+  const firstStep = extraction.ensemble.steps.find(row => row.kind === 'action' && row.offsetMs === 0 && !row.syncId)!;
+  const thirdStep = extraction.ensemble.steps.find(row => row.id === third.stepId)!;
+  const soundStep = extraction.ensemble.steps.find(row => row.kind === 'sound')!;
+  const anotherSoundId = id(74);
+  const ambiguousTemplate = saveActionRecipe(destination, { name: '一组两拍与两个独立拟音', steps: [], ensemble: {
+    ...extraction.ensemble, steps: [...extraction.ensemble.steps.map(row => row.id === firstStep.id
+      ? { ...row, syncId: thirdStep.syncId, offsetMs: -1000 } : row), { ...soundStep, id: anotherSoundId, offsetMs: -917 }],
+  } });
+  const ambiguousRun = applyEnsembleRecipe(ambiguousTemplate, { recipeId: ambiguousTemplate.actionRecipes!.at(-1)!.id,
+    shotId: target.id, startMs: 0, slotBindings: { 'actor-1': leader.id, 'actor-2': witness.id },
+    comicTrigger: { kind: 'event', id: driver.id, edge: 'start' }, stepBindings: { ...bindings, [anotherSoundId]: id(9) } });
+  expect(ambiguousRun.applied, JSON.stringify(ambiguousRun.steps)).toBe(5);
+  const mixed = ambiguousRun.project.shots[1]!.timelineMarkers!.find(row => row.id === ambiguousRun.comicInstanceId)!.comicInstance!;
+  const mixedThird = mixed.members.find(row => row.stepId === third.stepId)!;
+  expect(mixed.members.filter(row => row.cueId === mixedThird.cueId && row.kind === 'sound')).toHaveLength(2);
+  expect(mixed.members.filter(row => row.cueId === mixedThird.cueId && row.kind === 'action')).toHaveLength(2);
+  const mixedBefore = JSON.stringify(ambiguousRun.project);
+  expect(() => planComicInstanceEdit(ambiguousRun.project, { ...request, instanceId: ambiguousRun.comicInstanceId! })).toThrow(/多个表演拍/);
+  expect(JSON.stringify(ambiguousRun.project)).toBe(mixedBefore);
+  const before = JSON.stringify(applied);
+  const preview = planComicInstanceEdit(applied, request);
+  expect(JSON.stringify(applied)).toBe(before);
+  expect(preview.memberIds.sort()).toEqual([third.stepId, selectedSound.stepId].sort());
+  const changed = preview.project.shots[1]!;
+  expect(changed.timelineEvents.filter(row => row.type === 'character-action').map(row => row.startMs)).toEqual([0, 500, 1250]);
+  expect(changed.audioClips[0]!.startMs - 1250).toBe(applied.shots[1]!.audioClips[0]!.startMs - 1000);
+  expect(changed.timelineEvents.find(row => row.id === face.id)).toEqual(applied.shots[1]!.timelineEvents.find(row => row.id === face.id));
+  expect(preview.project.shots[0]).toEqual(source);
+  expect(preview.project.actionRecipes).toEqual(applied.actionRecipes);
+  const repeated = planComicInstanceEdit(preview.project, { ...request, operation: { kind: 'duration', frames: 5 } });
+  expect(repeated.project.shots[1]!.timelineEvents.find(row => row.id === third.eventIds[0])?.endMs).toBe(1458);
+  const stale = ProjectSchema.parse({ ...applied, shots: applied.shots.map(row => row.id !== target.id ? row : {
+    ...row, audioClips: row.audioClips.map(sound => ({ ...sound, volume: 0.4 })),
+  }) });
+  expect(() => planComicInstanceEdit(stale, request)).toThrow(/手修/);
+  const approved = ProjectSchema.parse({ ...applied, shotFinals: [{ shotId: target.id, shot: 'a'.repeat(64), assets: 'a'.repeat(64),
+    cast: 'a'.repeat(64), dialogue: 'a'.repeat(64), scene: 'a'.repeat(64) }] });
+  expect(() => planComicInstanceEdit(approved, request)).toThrow(/定稿/);
+  const editor = new EditorProjectStore(); editor.open('/tmp/comic-instance.pandastage', applied);
+  editor.editProject(() => preview.project, '只改第三拍');
+  expect(editor.history.getSnapshot().undoCount).toBe(1);
+  expect(editor.undo()).toBe(true);
+  expect(editor.getSnapshot()!.project.shots).toEqual(applied.shots);
+});

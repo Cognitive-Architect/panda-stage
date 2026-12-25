@@ -664,6 +664,21 @@ export class TimelineUiStore {
 
 export const timelineUiStore = new TimelineUiStore();
 
+/** Selection owner stores the return address; Timeline owns its display. */
+export function rememberTimelineLayerGroup() {
+  return selectionStore.rememberLayerGroup(timelineUiStore.getSnapshot().currentTimeMs);
+}
+
+export function recallTimelineLayerGroup(durationMs: number) {
+  const group = selectionStore.recallLayerGroup();
+  if (!group) return null;
+  timelineUiStore.seek(group.timeMs, durationMs);
+  timelineUiStore.setTrackFilter('selected');
+  timelineUiStore.setTrackSearchQuery('');
+  timelineUiStore.setFocusedTrackLayerId(group.primaryLayerId);
+  return group;
+}
+
 /** React hook that subscribes to the Timeline UI store. */
 export function useTimelineUi(): TimelineUiState {
   return useSyncExternalStore(timelineUiStore.subscribe, timelineUiStore.getSnapshot, timelineUiStore.getSnapshot);

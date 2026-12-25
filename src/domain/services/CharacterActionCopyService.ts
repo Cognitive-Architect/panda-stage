@@ -1,3 +1,6 @@
+import { refineLinearInteriorAmplitude } from './AnimationPropertyCurveService';
+import { PrivateCharacterSourceAmplitudeSchema, type PrivateCharacterSourceAmplitude } from '../models/characterAmplitude';
+import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { readShotTake } from './RehearsalChanges';
 import { assertShotEditable } from '../models/shotFinal';
 import { resolveCharacterEndEffectorBoneCoverage } from '../character-end-effector-lock';
@@ -14,7 +17,7 @@ import {
   type TargetRetimePolicy,
   type AnimationMotionValues,
 } from '../animation-track-ops';
-import { characterBoneProtectedPartIds, characterBoneTargetRef } from '../character-bone-pose';
+import { characterBoneProtectedPartIds, characterBoneTargetRef, clampCharacterBonePoseRotation } from '../character-bone-pose';
 import { characterActionMaskPartIds, resolveActionEventEffectiveWeight } from '../character-action-mix';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { TransformAnimationPropertySchema } from '../models/animationKeys';
@@ -1317,12 +1320,7 @@ export function retimeCharacterActionInstanceSourceKeys(
   return storeActionPartTracks(project, edit, partId, applyTargetKeyMoves(tracks, target, plan.moves));
 }
 
-/** Move selected source keys on several explicitly chosen Part/Bone rows
- * as one immutable action write; audio/event clocks remain untouched. */
-export function retimeCharacterActionInstanceSourceGroup(
-  project: Project, edit: ResolvedCharacterActionInstanceEdit,
-  groups: readonly { target: CharacterActionSourceTarget; sourceTimesMs: readonly number[] }[], deltaFrames: number,
-): Project {
+function currentUnsharedSourceGroup(project: Project, edit: ResolvedCharacterActionInstanceEdit): CurrentInstanceEditContext {
   const context = currentInstanceEditContext(project, edit);
   assertShotEditable(project, context.shot.id);
   if (isCharacterActionCopySharedByOtherEvents(project, { shotId: context.shot.id, layerId: context.layer.id, eventId: context.event.id }))
@@ -1341,6 +1339,66 @@ export function retimeCharacterActionInstanceSourceGroup(
     });
   })) throw new Error('此动作副本仍被另一个保存的演法引用；为保持该演法，请先建立不共享的动作。');
   if (context.shot.sharedSceneLink || context.shot.projectedCompositionId) throw new Error('共享场景或合成投影须从原编辑入口成组修改。');
+  if (JSON.stringify(context.event) !== JSON.stringify(edit.event)) throw new Error('动作段时钟已变化，请重新选择。');
+  return context;
+}
+
+/** Source-clock amplitude edit on one actual, exclusive instance action copy.
+ * The source clip is not baked, retimed, duplicated or shared by a late write. */
+export function refineCharacterActionInstanceSourceAmplitude(project: Project, edit: ResolvedCharacterActionInstanceEdit,
+  raw: PrivateCharacterSourceAmplitude): Project {
+  const entries = PrivateCharacterSourceAmplitudeSchema.parse(raw);
+  const context = currentUnsharedSourceGroup(project, edit);
+  if (context.layer.locked || context.mapping.loop || context.mapping.reverse ||
+      context.mapping.playbackRate !== 1 || context.event.mask ||
+      context.layer.endEffectorLocks?.some(lock => (lock.activeRange?.startMs ?? 0) < context.event.endMs &&
+        (lock.activeRange?.endMs ?? context.shot.durationMs) > context.event.startMs) ||
+      (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === context.shot.id)).length > 1 ||
+      context.shot.timelineEvents.some(row => row.type === 'character-action' && row.layerId === context.layer.id &&
+        row.id !== context.event.id && row.startMs < context.event.endMs && row.endMs > context.event.startMs))
+    throw Error('动作源范围含循环、重叠、遮罩、锁定或共享出场，请先明确独立演法。');
+  const rig = resolveEffectiveRig(context.character, context.layer);
+  const protectedParts = characterBoneProtectedPartIds(rig);
+  let action = context.action;
+  for (const entry of entries) {
+    const { target, property, expectedKeys, factor } = entry;
+    if (target.layerId !== context.layer.id || (target.kind !== 'character-part' && target.kind !== 'character-bone'))
+      throw Error('请选择实际动作分件或骨骼。');
+    const part = target.kind === 'character-part' ? rig.parts.find(row => row.partId === target.partId) : undefined;
+    const bone = target.kind === 'character-bone' ? rig.bones?.find(row => row.id === target.boneId) : undefined;
+    if ((!part && !bone) || (part && protectedParts.has(part.partId)) ||
+        (bone?.partId && protectedParts.has(bone.partId))) throw Error('所选分件或骨骼不存在或受脸部控制保护。');
+    const owner = target.kind === 'character-part' ? target.partId : { boneId: target.boneId };
+    const tracks = actionPartTracksAsAnimationTracks(action, context.layer.id, owner);
+    const track = tracks.find(row => row.property === property);
+    const start = expectedKeys[0]!.timeMs, end = expectedKeys.at(-1)!.timeMs;
+    if (!track || stableReceiptJson(track.keys.filter(key => key.timeMs >= start && key.timeMs <= end)) !== stableReceiptJson(expectedKeys) ||
+        expectedKeys.some((key, index) => !isValidFrameTime(key.timeMs) || !isCharacterActionSourceFrameEditable(context.mapping, actionSourceFrameIndex(key.timeMs)) ||
+          (characterActionSourceFrameShotTime(context.event, context.mapping, actionSourceFrameIndex(key.timeMs)) === null &&
+            !(index === expectedKeys.length - 1 && key.timeMs === context.mapping.sourceStartMs + context.event.endMs - context.event.startMs))))
+      throw Error('实际动作源关键帧已变化或不在可见源范围。');
+    const keys = refineLinearInteriorAmplitude(track.keys, start, end, factor);
+    // Additive blend subtracts its reference pose globally. An edited interior
+    // reference would change every evaluated sample, including unchanged endpoints.
+    if (context.event.blendMode === 'additive' && context.event.referenceTimeMs !== undefined &&
+        context.event.referenceTimeMs > start && context.event.referenceTimeMs < end &&
+        keys.some((key, i) => key !== track.keys[i])) throw Error('加法混合参考姿势在修改区段内；请先保留参考姿势。');
+    if (bone && property === 'transform.rotationDeg' && keys.some(key => key.timeMs > start && key.timeMs < end &&
+        clampCharacterBonePoseRotation(bone, key.value) !== key.value)) throw Error('幅度超出骨骼旋转约束。');
+    if (keys.every((key, i) => key === track.keys[i])) continue;
+    action = replaceActionSourceTargetTracks(action, owner, tracks.map(row => row === track ? { ...row, keys } : row));
+  }
+  if (action === context.action) return project;
+  return replaceCharacterActions(project, context.character, (context.character.actions ?? []).map(row => row.id === action.id ? action : row));
+}
+
+/** Move selected source keys on several explicitly chosen Part/Bone rows
+ * as one immutable action write; audio/event clocks remain untouched. */
+export function retimeCharacterActionInstanceSourceGroup(
+  project: Project, edit: ResolvedCharacterActionInstanceEdit,
+  groups: readonly { target: CharacterActionSourceTarget; sourceTimesMs: readonly number[] }[], deltaFrames: number,
+): Project {
+  const context = currentUnsharedSourceGroup(project, edit);
   if (groups.length < 2 || groups.length > 64 || !Number.isSafeInteger(deltaFrames))
     throw new Error('请选择至少两条明确的分件或骨骼轨道及整数帧偏移。');
   if (JSON.stringify(context.event) !== JSON.stringify(edit.event)) throw new Error('动作段时钟已变化，请重新选择。');

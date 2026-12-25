@@ -146,3 +146,20 @@ export async function readEditorialEyeReview(root: string, media: ExportPreparat
   result.status = result.suspiciousRanges.length ? 'occluded' : result.unverifiedRanges.length ? 'unverified' : 'clear';
   return { eye: result };
 }
+
+/** Only output-clock inspections produce individual suspicious ranges. A
+ * confirmed native mark suppresses that one alert, not other geometry,
+ * picture measurements or missing-frame evidence. Keep raw ranges until the
+ * retained frame is still available at receipt time. */
+export function applyConfirmedEyeIntent(eye: NonNullable<RehearsalPerformanceReview['eye']>, available: ReadonlySet<number>, fps: number) {
+  const intentionalOcclusionFrames = (eye.intentionalOcclusionFrames ?? []).filter(frame => available.has(frame));
+  if (!eye.outputScope || !intentionalOcclusionFrames.length) return { ...eye, intentionalOcclusionFrames: undefined };
+  const suspiciousRanges = eye.suspiciousRanges.filter(row => !(row.firstFrame === row.lastFrame && intentionalOcclusionFrames.includes(row.firstFrame)));
+  const remaining = suspiciousRanges.reduce<typeof suspiciousRanges[number] | undefined>((best, row) =>
+    !best || row.peakOverlapRatio > best.peakOverlapRatio ? row : best, undefined);
+  const peak = remaining ? { frame: remaining.peakFrame, timeMs: remaining.peakTimeMs, overlapRatio: remaining.peakOverlapRatio,
+    adjacentFrames: [Math.max(eye.firstFrame, remaining.peakFrame - 1), Math.min(eye.lastFrame, remaining.peakFrame + 1)] as [number, number] } : undefined;
+  return { ...eye, intentionalOcclusionFrames, suspiciousRanges, peak,
+    ...(peak && { peakPictureFrames: [...new Set([peak.frame, ...peak.adjacentFrames])].map(frame => ({ frame, timeMs: exportFrameTimeMs(frame, fps) })) }),
+    status: remaining ? 'occluded' as const : eye.unverifiedRanges.length ? 'unverified' as const : 'clear' as const };
+}

@@ -195,7 +195,7 @@ jobs:
           if (
             set -o pipefail
             for ((attempt=1; attempt<=GITHUB_RUN_ATTEMPT; attempt++)); do
-              gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$attempt/jobs?per_page=100" --jq '.jobs[] | {id, name, status, conclusion}' | jq -c --argjson attempt "$attempt" '. + {attempt: $attempt}' || exit 1
+              gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$attempt/jobs?per_page=100" --jq '.jobs[] | {id, name, status, conclusion, run_id, head_sha, started_at, completed_at, steps: [.steps[]? | {name, number, status, conclusion, started_at, completed_at}]}' | jq -c --argjson attempt "$attempt" '. + {attempt: $attempt}' || exit 1
             done
           ) > "$STATUS_FILE.pending"; then
             mv "$STATUS_FILE.pending" "$STATUS_FILE"

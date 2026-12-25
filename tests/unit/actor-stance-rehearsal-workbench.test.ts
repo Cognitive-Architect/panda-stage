@@ -12,6 +12,8 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { buildBoneFixture } from '../helpers/boneTreeFixtures';
 import { IDS } from './domain/testProject';
 
+// The real workbench opens, observes, cancels, and reopens two-actor previews.
+// Windows parallel-runner overhead is not a product latency acceptance gate.
 it.each([false, true])('stages a separate real two-actor candidate in the workbench, with explicit controlled reuse (%s)', async reuse => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const fixture = buildBoneFixture();
@@ -262,4 +264,4 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
     node.remove();
     vi.unstubAllGlobals();
   }
-});
+}, 10_000);
