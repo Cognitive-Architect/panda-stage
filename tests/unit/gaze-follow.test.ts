@@ -3,6 +3,8 @@ import { CharacterService, DialogueService, evaluateShotAtTime, ProjectSchema, p
 import { createCharacterPartAnimationClip } from '../../src/domain/character-part-animation';
 import { upsertTargetKeyValues } from '../../src/domain/animation-track-ops';
 import { replaceLayerAnimation } from '../../src/domain/services/replaceLayerAnimation';
+import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
+import { setParticleEmitter } from '../../src/domain/services/ParticleEmitterService';
 import { planGazeFollow } from '../../src/domain/services/GazeFollowService';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { buildBoneFixture } from '../helpers/boneTreeFixtures';
@@ -107,6 +109,23 @@ describe('moving-prop gaze through native Part motion', () => {
     expect(f.x(early.project, 2, f.eye)).toBeGreaterThan(9);
     expect(f.x(early.project, 4, f.head)).toBe(0);
     expect(f.x(early.project, 6, f.head)).toBeGreaterThan(4);
+  });
+
+  it('protects an unselected particle emitter attached to a moving eye but allows unrelated Part anchors', () => {
+    const f = setup();
+    const withEmitter = (partId: string) => setParticleEmitter(f.project, f.shotId, { emitter: {
+      ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ff0000' }, space: 'world',
+      startMs: frameTimeMs(8), lifetimeMs: 1200, anchor: { layerId: f.layerId, target: { kind: 'part', partId } },
+    } }).project;
+    const linked = withEmitter(f.eye);
+    const original = structuredClone(linked);
+    expect(() => planGazeFollow(linked, f.shotId, f.input)).toThrow(/粒子.*部件/);
+    expect(linked).toEqual(original);
+    const unrelated = withEmitter(f.other);
+    const result = planGazeFollow(unrelated, f.shotId, f.input).project;
+    expect(result.shots[0]!.layers.filter(layer => layer.id !== f.layerId))
+      .toEqual(unrelated.shots[0]!.layers.filter(layer => layer.id !== f.layerId));
+    expect(f.x(result, 6, f.eye)).toBeGreaterThan(14);
   });
 
   it('retains a target whose image remains visible with its anchor outside the camera, but treats an empty structured FLA cell as unavailable', () => {

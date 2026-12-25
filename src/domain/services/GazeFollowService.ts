@@ -10,6 +10,7 @@ import { transformRectToWorldBounds } from '../layout/excalidrawBoundsMath';
 import { resolveVisualWorldMatrix } from '../layout/layerAlignDistribute';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import type { Project } from '../models/project';
+import { findParticleAnchoredToParts } from '../models/particleEmitter';
 import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
@@ -120,6 +121,8 @@ export function planGazeFollow(project: Project, shotId: string, input: GazeFoll
   const eyeIds = new Set(input.eyePartIds), headIds = new Set(input.headPartIds);
   const ids = new Set([...eyeIds, ...headIds]);
   const movingIds = input.headTravel === 0 ? eyeIds : ids;
+  const anchored = findParticleAnchoredToParts(shot, actor.id, movingIds);
+  if (anchored) throw new Error(`粒子「${anchored.name}」绑定到将移动的部件，不能单独改变其出生姿态或尾部；请保留原演法。`);
   if (!headIds.has(input.originPartId) || !headIds.size || [...eyeIds].some(id => headIds.has(id))) {
     throw new Error('请明确选择头部参考、随头部件和不重叠的独立眼睛。');
   }
