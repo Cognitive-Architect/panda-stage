@@ -2185,7 +2185,7 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
     const targetAsset = ctx.project.assets.find(asset => asset.id === shot1.audioClips.find(clip => clip.id === sfxClipId)!.assetId)!;
     const targetSourcePath = path.join(ctx.root, targetAsset.relativePath), originalSource = await readFile(targetSourcePath);
     const sameLengthReplacement = Buffer.from(originalSource);
-    sameLengthReplacement[sameLengthReplacement.length - 1] ^= 0xff;
+    sameLengthReplacement.writeUInt8(sameLengthReplacement.readUInt8(sameLengthReplacement.length - 1) ^ 0xff, sameLengthReplacement.length - 1);
     await writeFile(targetSourcePath, sameLengthReplacement);
     expect(await targetViewer.verifyAudioSources?.()).toBe(false);
     await writeFile(targetSourcePath, originalSource);
@@ -2225,7 +2225,7 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
     // Mutate the original without changing revision, retained WAV, or even the
     // source length. A new open/replay of this existing observation fails.
     const sourcePath = path.join(ctx.root, asset.relativePath), changedSource = await readFile(sourcePath);
-    changedSource[changedSource.length - 1] ^= 0xff;
+    changedSource.writeUInt8(changedSource.readUInt8(changedSource.length - 1) ^ 0xff, changedSource.length - 1);
     await writeFile(sourcePath, changedSource);
     expect(viewer.isCurrent?.()).toBe(true); // retained artifact identity alone was insufficient
     expect(await viewer.verifyAudioSources?.()).toBe(false);
