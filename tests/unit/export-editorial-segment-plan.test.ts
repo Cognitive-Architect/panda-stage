@@ -271,6 +271,27 @@ it('retains qualified picture dependencies across an audio-only take but not cha
   expect(pinnedParticleRows.every(row => row.editorial?.identityBasis === 'conservative-document' &&
     row.editorial.conservativeReasons.includes('audio-driven-particle'))).toBe(true);
 
+  // An omitted-scope freeze can contain only the raw source bitmap, while
+  // a pinned private Take has an additional actual character resource.
+  // The legacy route must not qualify independent encoded segments.
+  const privateCharacter = ProjectSchema.parse({ ...source,
+    shotTakes: [{ shotId: shot.id, activeId, takes: [
+      { id: activeId, name: 'Base', overrides: [] },
+      { id: alternateId, name: 'Private character', overrides: shotTakeOverrides(source.shots[0]!,
+        { ...source.shots[0]!, layers: base.shots[0]!.layers }) },
+    ] }],
+    editorialSequences: source.editorialSequences!.map(seq => ({ ...seq,
+      occurrences: seq.occurrences.map((row, i) => i === 1 ? { ...row, takeId: alternateId } : row) })),
+  });
+  const sourceOnly = frozen(privateCharacter);
+  delete sourceOnly.candidate.scope;
+  sourceOnly.media = sourceOnly.media.filter(row => row.assetId === IDS.assetBg);
+  sourceOnly.candidate.mediaManifest = sourceOnly.candidate.mediaManifest.filter(row => row.assetId === IDS.assetBg);
+  expect(await planEditorialMp4Segments(sourceOnly, 120, 'renderer', 'encoder', undefined, 'fonts')).toBeUndefined();
+  const omittedComplete = frozen(privateCharacter);
+  delete omittedComplete.candidate.scope;
+  expect(await planEditorialMp4Segments(omittedComplete, 120, 'renderer', 'encoder', undefined, 'fonts')).toHaveLength(3);
+
   const changedImage = frozenComplex(settled);
   const changedImageAsset = changedImage.media[0]!;
   if (changedImageAsset.kind !== 'image') throw Error('expected image fixture');

@@ -1750,10 +1750,13 @@ export class ExportService {
         'videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined && adapter.probeRawH264Encoder);
       const wantsEdition = !idle && !('audio' in settings && !settings.audio);
       const segmentPreference = process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4;
+      const editorialScope = exportScope?.kind === 'sequence' ||
+        (Boolean(project.activeEditorialSequenceId) && (!exportScope || exportScope.kind === 'project' ||
+          exportScope.kind === 'range' && exportScope.sampleDurationMs === undefined));
       // Session evidence is only a scheduling hint. Each staged segment must
       // still pass the usual byte, timing and renderer checks before reuse.
       const mayReuseSegments = !idle && !!this.lastDecodedSegments && segmentPreference !== '0' &&
-        (this.supportsRawFrames(settings) || segmentPreference === '1');
+        (this.supportsRawFrames(settings) || segmentPreference === '1' || editorialScope);
       const canDefer = this.visualIntermediate?.active && !this.renderer.directTargetOutput && !input.candidate.stageSize &&
           !hasVideoMedia && !mayProbeHardware && process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
           (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'format' in settings && settings.format === 'mp4';
@@ -2194,13 +2197,13 @@ export class ExportService {
       const foregroundPredictionReads: IdlePredictionEvent[] = [];
       const mixedSegments = Boolean(videoSupply && !idle && !project.activeEditorialSequenceId &&
         'format' in settings && settings.format === 'mp4' && segmentPreference !== '0');
-      const editorialSegments = !idle && segmentPreference === '1' && exportScope?.kind === 'sequence' &&
+      const editorialSegments = !idle && segmentPreference !== '0' && editorialScope &&
         !videoSupply && 'format' in settings && settings.format === 'mp4';
       const shotPayload = editorialSegments ? undefined : webmSegments ? 'png' : checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
       if (!idleFrameResume && !input.candidate.stageSize && !restoredVideo && (!videoSupply || mixedSegments) && !h264Encoder && !this.renderer.directTargetOutput &&
-          this.visualIntermediate?.active && (shotPayload || mixedSegments || segmentPreference === '1') &&
+          this.visualIntermediate?.active && (shotPayload || mixedSegments || editorialSegments || segmentPreference === '1') &&
           process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
           adapter.getResumeEncoderIdentity && (webmSegments || (adapter.encodeIndependentMp4Segment &&
           adapter.inspectIndependentMp4 && adapter.joinIndependentMp4Segments))) {

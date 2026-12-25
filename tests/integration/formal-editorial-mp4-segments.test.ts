@@ -25,6 +25,8 @@ import { ExportPreparationService, type TrackedProjectSnapshot } from '../../src
 import { NodeExportPreparationFileStore } from '../../src/main/services/ExportPreparationFileStore';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { ExportSegmentEvidenceSchema } from '../../src/shared/export-production-check';
+import { iterateFormalProjectFrameSchedule, iterateScopedExportFrames } from '../../src/shared/export-types';
+import type { ExportScope } from '../../src/shared/export-preparation-types';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
@@ -160,7 +162,9 @@ it('seals saved editorial still groups, reuses only verified cut slots and remix
     const edited = await deliver('edited', partial, changed);
     const cold = await deliver('cold', path.join(root, 'cold'), changed);
     expect(edited.result.deliveryWarnings ?? []).toEqual([]);
-    expect(edited.result.render.encodedSegmentsReused).toBe(1);
+    // Both unchanged straight occurrences remain independently qualified,
+    // including the retimed reverse source; the transition stays private.
+    expect(edited.result.render.encodedSegmentsReused).toBe(2);
     expect(edited.captures.length).toBeLessThan(cold.captures.length);
     expect(await decoded(edited.outputPath)).toBe(await decoded(cold.outputPath));
     expect(await decoded(edited.outputPath)).not.toBe(expected);
@@ -202,7 +206,7 @@ it('seals saved editorial still groups, reuses only verified cut slots and remix
 
 it('reuses qualified encoded pictures after a formal second-appearance SFX adoption without reusing stale sound', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-editorial-cue-proof-'));
-  vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '1');
+  vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', undefined);
   const editor = new EditorProjectStore();
   try {
     const windows = process.platform === 'win32';
@@ -234,7 +238,7 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
     const rows = [source, other, source].map((shot, index) => ({ id: randomUUID(), shotId: shot.id,
       sourceInMs: 0, sourceOutMs: 2000, rate: index === 1 ? 2 : 1 }));
     const plain = ProjectSchema.parse({ ...base, shots: [source, other], activeEditorialSequenceId: sequenceId,
-      editorialSequences: [{ id: sequenceId, name: '5s cut', occurrences: rows }],
+      editorialSequences: [{ id: sequenceId, name: '5s cut', occurrences: rows, range: { startMs: 0, endMs: 5000 } }],
       assets: [...base.assets.map(asset => asset.id === IDS.assetBg
         ? { ...asset, relativePath: 'assets/scene.png', sha256: sha(image), width: 16, height: 16 } : asset),
       { id: soundId, name: 'synthetic impact', kind: 'audio', relativePath: 'assets/impact.wav',
@@ -273,7 +277,7 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
           return layer.particleEmitter && pose ? sampleAttachedParticles(renderingProject, pos.shot!, layer, pose, evaluated.timeMs) : [];
         });
         const offset = Math.round(evaluated.layers[1]!.x) + particles.reduce((n, sprite) => n + 17 + Math.round(sprite.x + sprite.y), 0);
-        const data = Uint8Array.from({ length: 1024 }, (_, i) => i % 4 === 3 ? 255 : (i + request.frameIndex * 7 + offset) % 255);
+        const data = Uint8Array.from({ length: 1024 }, (_, i) => i % 4 === 3 ? 255 : (i + request.timeMs * 7 + offset) % 255);
         return { ...request, width: 16, height: 16, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 16, height: 16, data })) };
       },
       cancelJob: () => true,
@@ -281,7 +285,7 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
     const serviceFor = (name: string) => new ExportService(renderer, fs, adapter,
       new ExportVisualIntermediate(path.join(root, name), 'editorial-cue-test'));
     const warm = serviceFor('warm');
-    const deliver = async (name: string, frozenProject: typeof project, service = warm) => {
+    const deliver = async (name: string, frozenProject: typeof project, service = warm, scope: ExportScope | null = { kind: 'sequence', sequenceId }, expectedFrames = 120, expectedRoute = 'segments') => {
       captures.length = 0;
       const outputPath = path.join(root, name + '.mp4');
       await disk.writeProjectFileAtomically(projectRoot, JSON.stringify(frozenProject));
@@ -291,7 +295,7 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
       if (chosen.status !== 'selected') throw Error(JSON.stringify(chosen));
       const prepared = await preparation.prepare({ selectionId: chosen.selectionId, attemptId: randomUUID(),
         projectRoot, projectId: frozenProject.id, project: frozenProject, revision, dirty: false, openInstanceId: 1,
-        cameraMode: 'static', scope: { kind: 'sequence', sequenceId },
+        cameraMode: 'static', scope: scope ?? undefined,
         output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 16, height: 16, fps: 24 } });
       if (prepared.status !== 'PREPARATION_READY') throw Error(JSON.stringify(prepared));
       const snapshotId = prepared.candidate.snapshotId;
@@ -299,8 +303,8 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
         const frozen = await preparation.acquireCandidateForExport(snapshotId);
         const result = await service.startFormalExport(frozen, () => preparation.assertOutputTargetUnchanged(snapshotId)).completion;
         expect(result.deliveryWarnings ?? [], result.diagnostics?.join('；')).toEqual([]);
-        expect(result.totalFrames).toBe(120);
-        expect(result.exportStats?.route).toBe('segments');
+        expect(result.totalFrames).toBe(expectedFrames);
+        expect(result.exportStats?.route).toBe(expectedRoute);
         return { result, outputPath, captures: [...captures] };
       } finally { await preparation.finalizeCandidateExport(snapshotId); }
     };
@@ -352,6 +356,41 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
       expect(delivery.result.exportStats).toMatchObject({ renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 120, encodedSegmentsReused: 3 });
     };
     expectEncodedPictureReuse(early);
+    const defaultProject = await deliver('default-project', earlier, warm, { kind: 'project' });
+    expectEncodedPictureReuse(defaultProject);
+    // The legacy omitted-scope iterator and explicit project iterator use
+    // the same formal floor sampling (not the authoring grid's rounding).
+    // Time-sensitive actual PNGs and FFmpeg establish that equivalence.
+    expect([...iterateFormalProjectFrameSchedule(earlier, 24)].map(row => [row.timeMs, row.shotLocalTimeMs]))
+      .toEqual([...iterateScopedExportFrames(earlier, { kind: 'project' }, 24)].map(row => [row.sourceTimeMs, row.shotLocalTimeMs]));
+    const omitted = await deliver('omitted-scope', earlier, warm, null);
+    const omittedCold = await deliver('omitted-scope-cold', earlier, serviceFor('omitted-cold'), null);
+    expectEncodedPictureReuse(omitted);
+    expect(await decoded(omitted.outputPath, 'v')).toBe(await decoded(defaultProject.outputPath, 'v'));
+    expect(await decoded(omitted.outputPath, 'a')).toBe(await decoded(defaultProject.outputPath, 'a'));
+    expect(await decoded(omitted.outputPath, 'v')).toBe(await decoded(omittedCold.outputPath, 'v'));
+    expect(await decoded(omitted.outputPath, 'a')).toBe(await decoded(omittedCold.outputPath, 'a'));
+    const selected = await deliver('selected-5s', earlier, warm, { kind: 'range', startMs: 0, endMs: 5000 });
+    expectEncodedPictureReuse(selected);
+    expect(await decoded(selected.outputPath, 'v')).toBe(video);
+    expect(await decoded(selected.outputPath, 'a')).toBe(await decoded(early.outputPath, 'a'));
+    const savedRange = await deliver('saved-5s', earlier, warm, { kind: 'sequence', sequenceId, selectedRange: true });
+    expectEncodedPictureReuse(savedRange);
+    const suffixScope = { kind: 'range', startMs: 2000, endMs: 5000 } as const;
+    const suffix = await deliver('selected-suffix', earlier, warm, suffixScope, 72);
+    const suffixCold = await deliver('selected-suffix-cold', earlier, serviceFor('suffix-cold'), suffixScope, 72);
+    expect(suffix.captures).toHaveLength(0);
+    expect(suffix.result.exportStats).toMatchObject({ renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 72, encodedSegmentsReused: 2 });
+    expect(await decoded(suffix.outputPath, 'v')).toBe(await decoded(suffixCold.outputPath, 'v'));
+    expect(await decoded(suffix.outputPath, 'a')).toBe(await decoded(suffixCold.outputPath, 'a'));
+    expect(Math.abs(await pulse(suffix.outputPath, 1833) - 1833 * 48)).toBeLessThan(96);
+    const offGridScope = { kind: 'range', startMs: 2001, endMs: 5000 } as const;
+    const offGrid = await deliver('off-grid', earlier, warm, offGridScope, 72);
+    const offGridCold = await deliver('off-grid-cold', earlier, serviceFor('off-grid-cold'), offGridScope, 72);
+    expect(offGrid.captures.length).toBeGreaterThan(0);
+    expect(offGrid.result.exportStats?.encodedReuseFrames).toBe(0);
+    expect(await decoded(offGrid.outputPath, 'v')).toBe(await decoded(offGridCold.outputPath, 'v'));
+    expect(await decoded(offGrid.outputPath, 'a')).toBe(await decoded(offGridCold.outputPath, 'a'));
     const evidence = ExportSegmentEvidenceSchema.parse(early.result.exportStats?.segmentEvidence);
     const priorProof = ExportSegmentEvidenceSchema.parse(baseline.result.exportStats?.segmentEvidence).editorialDependencies!;
     const currentProof = evidence.editorialDependencies!;
@@ -365,7 +404,7 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
     expect(evidence.segments.map(row => row.editorial)).toEqual(rows.map((row, i) => expect.objectContaining({
       occurrenceId: row.id, takeId: i === 2 ? earlyId : i === 0 ? earlier.shotTakes![0]!.activeId : null,
       sourceInMs: 0, sourceOutMs: 2000, rate: row.rate,
-      identityBasis: 'resolved-sequence-picture', conservativeReasons: [],
+      identityBasis: 'resolved-occurrence-picture', conservativeReasons: [],
     })));
     expect(evidence.segments.map(row => row.outcome)).toEqual(['retained', 'retained', 'retained']);
     expect(evidence.segments.map(row => row.redrawReason)).toEqual([undefined, undefined, undefined]);
@@ -385,7 +424,7 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
       editorialSequences: project.editorialSequences!.map(seq => ({ ...seq,
         occurrences: seq.occurrences.map(row => row.id === input.occurrenceId ? { ...row, takeId: directId } : row) })) });
     const edited = await deliver('direct', direct);
-    expect(edited.result.exportStats?.segmentEvidence?.segments.every(row => row.editorial?.identityBasis === 'resolved-sequence-picture')).toBe(true);
+    expect(edited.result.exportStats?.segmentEvidence?.segments.every(row => row.editorial?.identityBasis === 'resolved-occurrence-picture')).toBe(true);
     expectEncodedPictureReuse(edited);
     expect(edited.result.exportStats?.segmentEvidence?.editorialDependencies).toEqual(currentProof);
     expect(await decoded(edited.outputPath, 'v')).toBe(video);
@@ -410,7 +449,11 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
     expect(editorialClock(moved.project).spans[2]!.shot.timelineEvents[0]!.startMs).not.toBe(958);
     expect(editorialClock(moved.project).spans[0]!.shot.timelineEvents[0]!.startMs).toBe(958);
     const visualEdit = await deliver('visual-edit', moved.project);
-    expect(visualEdit.captures.length).toBeGreaterThan(0);
+    expect(visualEdit.captures).toHaveLength(48);
+    expect(visualEdit.result.exportStats).toMatchObject({ renderedFrames: 48, encoderInputFrames: 48, encodedReuseFrames: 72, encodedSegmentsReused: 2 });
+    const visualCold = await deliver('visual-edit-cold', moved.project, serviceFor('visual-cold'));
+    expect(await decoded(visualEdit.outputPath, 'v')).toBe(await decoded(visualCold.outputPath, 'v'));
+    expect(await decoded(visualEdit.outputPath, 'a')).toBe(await decoded(visualCold.outputPath, 'a'));
     expect(await decoded(visualEdit.outputPath, 'v')).not.toBe(video);
     // A native bitmap particle can follow a recording directly, without the
     // EffectCue relationship used above. Changing only its driver timing must
@@ -431,10 +474,22 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
     expect(newParticles.result.exportStats?.segmentEvidence?.segments.every(row =>
       row.editorial?.identityBasis === 'conservative-document' && row.editorial.conservativeReasons.includes('audio-driven-particle'))).toBe(true);
     expect(await decoded(newParticles.outputPath, 'v')).not.toBe(await decoded(oldParticles.outputPath, 'v'));
+    // Forced compatible fallback must not restore a stale whole-track
+    // checkpoint when an actual picture consumes the sound clock.
+    vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '0');
+    const fallback = serviceFor('particle-fallback');
+    const defaultScope = { kind: 'sequence', sequenceId } as const;
+    const fallbackOld = await deliver('particle-fallback-base', particleProject, fallback, defaultScope, 120, 'pipe');
+    const fallbackNew = await deliver('particle-fallback-edit', particleRetimed, fallback, defaultScope, 120, 'pipe');
+    const fallbackCold = await deliver('particle-fallback-cold', particleRetimed, serviceFor('particle-fallback-cold'), defaultScope, 120, 'pipe');
+    expect(fallbackNew.captures.length).toBeGreaterThan(0);
+    expect(await decoded(fallbackNew.outputPath, 'v')).not.toBe(await decoded(fallbackOld.outputPath, 'v'));
+    expect(await decoded(fallbackNew.outputPath, 'v')).toBe(await decoded(fallbackCold.outputPath, 'v'));
+    expect(await decoded(fallbackNew.outputPath, 'a')).toBe(await decoded(fallbackCold.outputPath, 'a'));
     expect(await readFile(baseline.outputPath)).toEqual(originalBytes);
   } finally {
     editor.clear();
     vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
   }
-}, 60_000);
+}, 90_000);

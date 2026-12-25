@@ -23,15 +23,15 @@ export async function planEditorialSegmentQualification(candidate: FrozenExportI
   // Preparation already materializes presentation profiles into the candidate.
   if (scope.kind === 'sequence' && scope.profileId) return { status: 'unavailable', reason: 'unfrozen-presentation' };
   const { spans } = editorialClock(project);
-  const { durationMs, sampleDurationMs } = resolveExportScope(project, scope);
+  const { durationMs, sampleDurationMs, startMs, shots } = resolveExportScope(project, scope);
   const settings = pictureSettings(candidate.renderSettings);
   const totalFrames = formalFrameCount(durationMs, settings.fps, sampleDurationMs);
-  const visual = visualManifest({ ...candidate, project }, spans.map(span => span.shot), fontEnvironment);
+  const visual = visualManifest({ ...candidate, project }, shots, fontEnvironment);
   const reason = visual.reason ?? (!renderer || !encoder ? 'missing-route-identity' :
     !('format' in settings) || settings.format !== 'mp4' || settings.width % 2 || settings.height % 2 ||
     candidate.actorDelivery || candidate.composition || candidate.stageSize || candidate.cameraMode !== 'static'
       ? 'unsupported-profile' : undefined);
-  const common = reason ? undefined : digest(['editorial-segment-metadata-v2', visual.common, visual.visualShots,
+  const common = reason ? undefined : digest(['editorial-segment-metadata-v3', visual.common, visual.visualShots,
     stableFrozenMediaManifest(candidate), candidate.dialogueSilence, candidate.presentationId, candidate.cameraMode, settings,
     renderer, encoder]);
   const take = (index: number) => spans[index]?.occurrence?.takeId ??
@@ -40,6 +40,9 @@ export async function planEditorialSegmentQualification(candidate: FrozenExportI
   const rows: Row[] = [];
   let current: Row | undefined;
   let samples: unknown[] = [];
+  let bucket: number | undefined;
+  const aligned = (startMs * settings.fps) % 1000 === 0;
+  const origin = startMs * settings.fps / 1000;
   const flush = () => {
     if (!current) return;
     if (current.endFrameExclusive - current.fromFrame < 3 && current.eligibility === 'metadata-candidate') {
@@ -60,10 +63,15 @@ export async function planEditorialSegmentQualification(candidate: FrozenExportI
     if (!span?.occurrence || pos.shot?.id !== frame.shotId || pos.shotLocalTimeMs !== frame.shotLocalTimeMs)
       return { status: 'unavailable', reason: 'clock-unverified' };
     const transition = pos.transition;
+    // Only share canonical two-second boundaries on exactly aligned clocks.
+    // Non-aligned selections still sample their own real output clock.
+    const groupOrigin = Math.ceil((transition ? span.startMs : span.startMs + (span.transitionMs ?? 0)) * settings.fps / 1000);
+    const frameBucket = aligned ? Math.floor((origin + frame.frameIndex - groupOrigin) / (settings.fps * 2)) : undefined;
     if (!current || current.occurrenceId !== span.occurrence.id ||
       current.outgoingOccurrenceId !== transition?.outgoingOccurrenceId ||
-      frame.frameIndex - current.fromFrame >= settings.fps * 2) {
+      bucket !== frameBucket || frame.frameIndex - current.fromFrame >= settings.fps * 2) {
       flush();
+      bucket = frameBucket;
       if (rows.length >= MAX_EXPORT_SEGMENT_COUNT) return { status: 'unavailable', reason: 'segment-plan-budget' };
       const localReason = reason ?? (span.occurrence.exchange?.gap || (transition && spans[span.index - 1]?.occurrence?.exchange?.gap)
         ? 'exchange-gap' : undefined);
@@ -84,7 +92,7 @@ export async function planEditorialSegmentQualification(candidate: FrozenExportI
       current.outgoingLastSourceMs = transition.outgoingTimeMs;
       current.transitionLastProgress = transition.progress;
     }
-    samples.push([frame.frameIndex, frame.sourceTimeMs, frame.shotLocalTimeMs, span.sourceInMs, span.sourceOutMs,
+    samples.push([frame.sourceTimeMs, frame.shotLocalTimeMs, span.sourceInMs, span.sourceOutMs,
       span.rate, span.reverse, transition && [transition.kind, transition.direction, transition.progress, editorialTransitionWeights(transition.kind, transition.progress),
         transition.outgoingTimeMs, spans[span.index - 1]?.sourceInMs, spans[span.index - 1]?.sourceOutMs,
         spans[span.index - 1]?.rate, spans[span.index - 1]?.reverse]]);

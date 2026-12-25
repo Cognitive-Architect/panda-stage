@@ -3,10 +3,12 @@ import { lstat, mkdir, open, opendir, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { deflateRaw, inflateRaw } from 'node:zlib';
+import { editorialClock, editorialView } from '../../domain/selectors/editorialClock';
+import { hasAudioDrivenParticleClock } from '../../domain/models/particleEmitter';
 import type { Project } from '../../domain/models';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import type { FrozenExportInput } from './ExportPreparationService';
-import { frozenVisualInputs, pictureSettings, type visualManifest } from './export-visual-inputs';
+import { frozenVisualInputs, pictureSettings, stableFrozenMediaManifest, type visualManifest } from './export-visual-inputs';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
 
 const digest = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest();
@@ -26,9 +28,17 @@ interface CheckpointFile { size: number; device: number; inode: number }
 export function frameCheckpointIdentity(candidate: FrozenExportInput['candidate'],
   visual: Extract<ReturnType<typeof visualManifest>, { common: string }>, rendererIdentity: string,
   type: FrameType, solidClear: boolean) {
+  const project = candidate.scope?.kind === 'sequence' ? editorialView(candidate.project, candidate.scope.sequenceId) : candidate.project;
+  const sourceAndResolved = [...project.shots, ...editorialClock(project).spans.map(row => row.shot)];
+  // Ordinary fallback must also preserve the timing of native audio-driven
+  // particles/effect cues. The picture projection drops independent SFX,
+  // which cannot authorize restoring their dependent visual samples.
+  const audioDriven = sourceAndResolved.some(shot => hasAudioDrivenParticleClock(shot) ||
+    shot.effectCues?.some(cue => cue.driver.kind === 'audio'));
   return digest(JSON.stringify([
     'export-frame-checkpoint-2', rendererIdentity, visual.common, visual.visualShots,
     candidate.scope, pictureSettings(candidate.renderSettings), type, solidClear,
+    ...(audioDriven ? ['audio-driven-picture-v1', project, stableFrozenMediaManifest(candidate)] : []),
   ])).toString('hex');
 }
 
