@@ -1,3 +1,4 @@
+import type { StoryLocation } from '../../domain/models/editorialStoryLocation';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { SavedPerformanceIssueSchema, type SavedPerformanceIssue } from '../../shared/project-api';
 import type { RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
@@ -19,7 +20,7 @@ const rootValueComparison = z.object({ location: rootKeyLocation, path: z.array(
   current: z.number().nullable(), previouslyAdopted: z.number(), proposed: z.number() });
 type RootKeyLocation = z.infer<typeof rootKeyLocation>;
 type Selection = DirectorSelection & { label?: string; rootKeys?: RootKeyLocation[]; motionKeys?: RootKeyLocation[]; reviewLocations?: DirectorReviewLocation[] };
-type Review = { reviewId: string; status: string; title?: string; shotIds?: string[]; deferredShotIds?: string[];
+type Review = { storyScope?: 'exact-event' | 'same-appearance' | 'source-only' | 'other-appearance'; reviewId: string; status: string; title?: string; shotIds?: string[]; deferredShotIds?: string[];
   styleChoice?: DirectorReceipt['styleChoice']; savedPerformance?: DirectorReceipt['savedPerformance']; revisionOf?: { kind: 'reverse' | 'restore' } };
 type Preview = { savedTake?: DirectorReceipt; groups?: (DirectorReverseGroup & { status: string })[]; selections: Selection[]; wouldChange: boolean; conflicts: unknown[]; keptConflicts?: unknown[]; keyConflicts?: unknown[] };
 type Edit = DirectorReviewEdit;
@@ -27,16 +28,17 @@ type Edit = DirectorReviewEdit;
 type RootNavigation = { options: (key: RootKeyLocation, recorded?: DirectorReviewLocation) => LiveDirectorKeyOccurrence[];
   jump: (key: RootKeyLocation, appearance: LiveDirectorKeyOccurrence, revision: number, recorded?: DirectorReviewLocation) => void };
 type Props = { session: Command['session']; revision: number; shotId: string; blocked: boolean;
+  storyTarget?: StoryLocation; onClearStoryTarget?: () => void; onResumeStoryDraft?: (draftId: string) => void;
   receiptChecks: DirectorReceiptChecks; rootNavigation?: RootNavigation;
   locateDeferredBeat?: (beat: RehearsalDeferredBeat, revision: number) => void };
 type ReviewedPreview = { review: Review; scope: string; result: Preview; action: Edit };
 
 export function DirectorSelectionHistory(props: Props) {
-  return <ShotSelectionHistory key={directorReceiptScope(props.session, props.shotId)} {...props} />;
+  return <ShotSelectionHistory key={JSON.stringify([directorReceiptScope(props.session, props.shotId), props.storyTarget])} {...props} />;
 }
 
-function ShotSelectionHistory({ session, revision, shotId, blocked, receiptChecks, locateDeferredBeat, rootNavigation }: Props) {
-  const [tab, setTab] = useState<'adopted' | 'saved'>();
+function ShotSelectionHistory({ session, revision, shotId, blocked, receiptChecks, locateDeferredBeat, rootNavigation, storyTarget, onClearStoryTarget, onResumeStoryDraft }: Props) {
+  const [tab, setTab] = useState<'adopted' | 'saved'>(storyTarget ? 'adopted' : undefined);
   const open = Boolean(tab);
   const [pending, setPending] = useState(false);
   const running = useRef(false);
@@ -44,6 +46,16 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
   const [page, setPage] = useState<{ scope: string; reviews: Review[]; nextReviewId?: string; unreadable: number; historyReadUnavailable?: boolean; issues: SavedPerformanceIssue[] }>();
   const [reload, setReload] = useState(0);
   const [cursor, setCursor] = useState<string>();
+  const [content, setContent] = useState('');
+  const [draftOffset, setDraftOffset] = useState(0);
+  const [productionOwner, setProductionOwner] = useState<{ operationId: string; generation?: string }>();
+  const [storyContext, setStoryContext] = useState<{ scope: string; data: Record<string, unknown> }>();
+  const contextData = z.object({
+    projectSave: z.object({ revision: z.int().nonnegative(), dirty: z.boolean(), status: z.enum(['saved', 'unsaved']) }).optional(),
+    production: z.object({ total: z.number(), operations: z.array(z.unknown()), historicalStatus: z.unknown().optional() }),
+    drafts: z.object({ summaries: z.array(z.object({ id: z.uuid(), label: z.string(), storyScope: z.string().optional(), recordedConflict: z.boolean().optional() })),
+      offset: z.number(), total: z.number(), unreadableCount: z.number() }).optional().catch(undefined),
+  }).safeParse(storyContext?.data).data;
   const [savedPreview, setPreview] = useState<ReviewedPreview>();
   const receiptScope = directorReceiptScope(session, shotId);
   const unsettled = useSyncExternalStore(receiptChecks.subscribe, () => receiptChecks.get(receiptScope));
@@ -55,7 +67,7 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
   const [notice, setNotice] = useState('');
   const refresh = useSyncExternalStore(receiptChecks.subscribe, () => receiptChecks.recordedVersion(receiptScope));
   const projectDirty = useSyncExternalStore(editorProjectStore.subscribe, () => editorProjectStore.getSnapshot()?.dirty);
-  const scope = JSON.stringify([shotId, revision, cursor, refresh, tab, reload, tab === 'saved' && projectDirty]);
+  const scope = JSON.stringify([shotId, revision, cursor, refresh, tab, reload, content, draftOffset, storyTarget, productionOwner, (tab === 'saved' || !!storyTarget) && projectDirty]);
   const reviews = page?.scope === scope ? page.reviews : [];
   const unreadable = page?.scope === scope ? page.unreadable : 0;
   const historyReadUnavailable = page?.scope === scope && page.historyReadUnavailable;
@@ -92,7 +104,7 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
 
   const currentShotGroups = preview?.action.kind === 'reverse' && !preview.action.selection && !preview.action.groups &&
     (preview.result.groups?.length ?? 0) > 1 ? preview.result.groups?.filter(group =>
-      group.shotId === shotId && group.kind !== 'shared') ?? [] : [];
+      group.shotId === shotId && group.kind !== 'shared' && group.kind !== 'sound') ?? [] : [];
 
   useLayoutEffect(() => {
     previewEpoch.current += 1;
@@ -103,17 +115,23 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
     if (!open) return;
     let live = true;
     void window.pandaStage.desktopAutomation.rehearsal({ name: 'director.review', session, expectedRevision: revision,
-      action: { kind: 'list', limit: 20, afterReviewId: cursor, ...(tab === 'saved' && { savedShotId: shotId }) } }).then(result => {
+      action: storyTarget && tab === 'adopted' && !content.trim() ? { kind: 'story-context', target: storyTarget, draftOffset, afterReviewId: cursor,
+          ...(productionOwner && { productionOperationId: productionOwner.operationId, productionGeneration: productionOwner.generation }) }
+        : { kind: 'list', limit: 20, afterReviewId: cursor, ...(storyTarget && { storyTarget }),
+          ...(content.trim() && { content: content.trim() }), ...(tab === 'saved' && { savedShotId: shotId }) } }).then(result => {
       if (!live) return;
       if (!result.ok) { setPage(undefined); setNotice(result.message); return; }
-      const listed = result.data.reviews as Review[];
+      if (storyTarget && tab === 'adopted' && !content.trim()) setStoryContext({ scope, data: result.data });
+      const data = storyTarget && tab === 'adopted' && !content.trim() ? result.data.reviews as Record<string, unknown> : result.data;
+      if (!data || !Array.isArray(data.reviews)) { setPage(undefined); setNotice('暂时读不到采纳记录。'); return; }
+      const listed = data.reviews as Review[];
       const rows = listed.filter(row => row.status === 'recorded' && row.shotIds?.includes(shotId));
-      const issues = z.array(SavedPerformanceIssueSchema).safeParse(result.data.historyIssues).data ?? [];
-      setPage({ scope, reviews: rows, historyReadUnavailable: result.data.historyReadUnavailable === true, unreadable: listed.filter(row => row.status === 'unavailable').length,
-        issues, nextReviewId: typeof result.data.nextReviewId === 'string' ? result.data.nextReviewId : undefined });
+      const issues = z.array(SavedPerformanceIssueSchema).safeParse(data.historyIssues).data ?? [];
+      setPage({ scope, reviews: rows, historyReadUnavailable: data.historyReadUnavailable === true, unreadable: listed.filter(row => row.status === 'unavailable').length,
+        issues, nextReviewId: typeof data.nextReviewId === 'string' ? data.nextReviewId : undefined });
     }, () => { if (live) { setPage(undefined); setNotice('暂时读不到采纳记录。'); } });
     return () => { live = false; };
-  }, [open, session, revision, shotId, cursor, scope, tab]);
+  }, [open, session, revision, shotId, cursor, scope, tab, storyTarget, draftOffset, content, productionOwner]);
 
   function invalidatePreview() {
     previewEpoch.current += 1;
@@ -222,9 +240,58 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
     <Button variant="secondary" aria-expanded={tab === 'saved'} onClick={() => {
       navigate(); setTab(tab === 'saved' ? undefined : 'saved');
     }}>已存动作</Button>
+    {storyTarget && <div>
+      <p>{storyTarget.content} · {storyTarget.shotName} · {storyTarget.takeName ?? '正式镜头'} · 出镜 {storyTarget.outputTimeMs} ms</p>
+      <Button variant="secondary" onClick={onClearStoryTarget}>返回镜头历史</Button>
+      <p>未绑定同次出镜的旧回执只显示源镜头证据；要处理源镜头请先退出出镜范围。</p>
+      {storyContext?.scope === scope && contextData && <>
+        <p>当前工程：{contextData.projectSave?.revision === revision
+          ? (contextData.projectSave.dirty ? '有未保存修改' : '已保存') : '保存状态未核实'}。</p>
+        <p>本会话生产记录 {contextData.production.total} 项（非全部历史）；旧操作需按原操作回执查询，不重复执行。</p>
+        {contextData.production.operations.map((operation, index) => {
+          const row = z.object({ ok: z.literal(true), data: z.object({
+            status: z.string(), operationId: z.uuid(), generation: z.uuid().optional(),
+            steps: z.array(z.object({ id: z.string(), status: z.string(), dependency: z.string().optional() })).optional(),
+            nextAction: z.object({ name: z.literal('production.status'), operationId: z.uuid(), generation: z.uuid().optional() }).optional(),
+            recoveryTarget: z.object({ nextStep: z.string().optional() }).optional(),
+          }) }).safeParse(operation).data;
+          if (!row) return <p key={index}>生产记录无法核实。</p>;
+          const { data } = row;
+          const statuses: Record<string, string> = { completed: '已完成', succeeded: '成功', running: '进行中', unknown: '未知，勿重放',
+            partial: '部分完成', failed: '失败', blocked: '阻塞', cancelling: '取消中', cancelled: '已取消' };
+          const next = data.nextAction;
+          return <div key={data.operationId + ':' + (data.generation ?? '')}>
+            <p>生产记录 {index + 1} · {statuses[data.status] ?? data.status}
+              {data.steps?.length ? ' · ' + data.steps.slice(0, 8).map(step => step.id + '：' + (statuses[step.status] ?? step.status) +
+                (step.dependency ? '（前置 ' + step.dependency + '）' : '')).join('；') + (data.steps.length > 8 ? '；其余见原回执' : '') : ''}</p>
+            {data.status === 'unknown' && <p>{data.recoveryTarget?.nextStep ? '原操作要求核对回执，确认未知结果；不要重新派发。' : '结果未知，请核对原操作，不要重新派发。'}</p>}
+            {next && next.operationId === data.operationId && next.generation === data.generation &&
+              <Button variant="secondary" disabled={blocked || pending} onClick={() => {
+                setProductionOwner({ operationId: next.operationId, generation: next.generation }); setReload(value => value+1);
+              }}>读取原操作状态</Button>}
+          </div>;
+        })}
+        {productionOwner && !contextData.production.operations.length && <p>原操作暂不在本会话；{z.object({ status: z.literal('recorded') }).safeParse(contextData.production.historicalStatus).success
+          ? '已读到持久回执，需核对原操作证据。' : '结果未核实，不要重新派发。'}</p>}
+        {productionOwner && <Button variant="secondary" onClick={() => setProductionOwner(undefined)}>查看本会话其他生产记录</Button>}
+        {contextData.drafts ? <>
+          <p>此页本镜留档 {contextData.drafts.summaries.length} 项 · 全工程 {contextData.drafts.total} 项；未读 {contextData.drafts.unreadableCount} 项。</p>
+          {contextData.drafts.summaries.map(draft => <div key={draft.id}>
+            <span>{draft.label} · {draft.storyScope === 'same-appearance-and-take' ? '同次出镜同版本' : draft.storyScope === 'same-appearance-other-or-unknown-take' ? '同次出镜，旧版或版本未核实' : draft.storyScope === 'other-appearance' ? '其他出镜' : '仅源镜头留档（出镜未核实）'}{draft.recordedConflict && ' · 曾记录手改冲突'}</span>
+            {onResumeStoryDraft && <Button variant="secondary" disabled={blocked || pending || draft.storyScope === 'other-appearance'} onClick={() => onResumeStoryDraft(draft.id)}>打开原留档</Button>}
+          </div>)}
+          {draftOffset > 0 && <Button variant="secondary" onClick={() => setDraftOffset(value => Math.max(0,value-20))}>留档上一页</Button>}
+          {draftOffset+20 < contextData.drafts.total && <Button variant="secondary" onClick={() => setDraftOffset(value => value+20)}>留档下一页</Button>}
+        </> : <p>留档暂不可读。</p>}
+        <p>手改冲突：{preview ? (preview.result.conflicts.length ? '存在冲突' : '本次预演未发现冲突') : '未核对，请预演记录。'}</p>
+      </>}
+    </div>}
     {open && <>
+      <label>按采纳内容查找<input value={content} maxLength={200} onChange={event => {
+        navigate(); setContent(event.target.value);
+      }} /></label>
       {reviews.map(review => <div className="rehearsal-workbench-row" key={review.reviewId}>
-        <span>{review.title}{review.styleChoice && <> · {review.styleChoice.label} · {review.styleChoice.startMs}–{review.styleChoice.endMs} ms
+        <span>{review.title}{storyTarget && (' · ' + ({ 'exact-event': '同一事件', 'same-appearance': '同次出镜（事件未核实）', 'source-only': '仅源镜头记录（出镜未核实）', 'other-appearance': '其他出镜记录' }[review.storyScope ?? 'source-only']))}{review.styleChoice && <> · {review.styleChoice.label} · {review.styleChoice.startMs}–{review.styleChoice.endMs} ms
           {review.styleChoice.soundLocation && <> · 已采纳声音位置 {review.styleChoice.soundLocation.startMs}–{review.styleChoice.soundLocation.endMs} ms
             {!!review.styleChoice.soundLocation.anchorVoiceParts?.length && <> · 对白原声 {review.styleChoice.soundLocation.anchorVoiceParts.map(part => part.name + ' ' + part.startMs + '–' + part.endMs + ' ms').join('、')}</>}</>}</>}{review.savedPerformance && <>
           {review.savedPerformance.timeMs !== undefined && ' · 第 ' + frameIndexForTimeMs(review.savedPerformance.timeMs) + ' 帧'}
@@ -234,7 +301,7 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
         {!review.revisionOf && review.deferredShotIds?.includes(shotId) && <DirectorDeferredBeats
           key={scope} session={session} shotId={shotId} reviewId={review.reviewId} revision={revision}
           blocked={blocked || pending || !!unsettled} locate={locateDeferredBeat} />}
-        {review.revisionOf?.kind !== 'restore' && <Button variant="secondary" disabled={blocked || pending || !!unsettled}
+        {review.revisionOf?.kind !== 'restore' && <Button variant="secondary" disabled={blocked || pending || !!unsettled || !!storyTarget && review.storyScope !== 'exact-event' && review.storyScope !== 'same-appearance'}
           onClick={() => run(review, { kind: review.revisionOf?.kind === 'reverse' ? 'restore' : 'reverse',
             reviewId: review.reviewId, preview: true })}>{review.savedPerformance ? '查看改前'
               : review.revisionOf?.kind === 'reverse' ? '预览恢复' : '预览撤回'}</Button>}
@@ -258,10 +325,15 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
         {preview.review.savedPerformance && !blocked && preview.result.wouldChange && !preview.result.conflicts.length &&
           <SavedPerformanceComparison key={preview.review.reviewId} receipt={preview.result.savedTake}
             instanceId={session.instanceId} shotId={shotId} revision={revision} reviewId={preview.review.reviewId}
-            pending={pending} onConfirm={() =>
+            pending={pending} action={preview.action} onConfirm={() =>
               run(preview.review, { ...preview.action, preview: false, operationId: crypto.randomUUID() })} />}
         {preview.review.savedPerformance && !preview.result.wouldChange && !preview.result.conflicts.length &&
           <p>已经是改前的动作。</p>}
+        {preview.action.kind === 'reverse' && !preview.action.groups && preview.result.groups?.some(group =>
+          group.shotId === shotId && group.kind === 'sound' && group.status === 'available') &&
+          <Button variant="secondary" disabled={blocked || pending} onClick={() => run(preview.review, {
+            kind: 'reverse', reviewId: preview.review.reviewId, preview: true, groups: [{ shotId, kind: 'sound' }],
+          })}>只预览恢复声音（保留独立动作）</Button>}
         {currentShotGroups.some(group => group.status === 'available') &&
           <Button variant="secondary" disabled={blocked || pending} onClick={() => run(preview.review, {
             kind: 'reverse', reviewId: preview.review.reviewId, preview: true,

@@ -1,3 +1,4 @@
+import { resolveEditorialStory, type StoryLocation } from '../../domain/selectors/editorialStoryLocator';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import { projectActorDelivery } from '../../shared/actor-delivery';
 import { resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
@@ -1162,6 +1163,7 @@ export function EditorShell(): React.JSX.Element {
   const [newProjectStatus, setNewProjectStatus] = useState('');
   const [productPreviewOpen, setProductPreviewOpen] = useState(false);
   const [rehearsalOpen, setRehearsalOpen] = useState(false);
+  const [storyHistory, setStoryHistory] = useState<{ target: StoryLocation; revision: number; instanceId: number }>();
   const [stanceDrafts, setStanceDrafts] = useState<ActorStanceDraft[]>([]);
   const [sequenceRun, setSequenceRun] = useState<SequenceRun>();
   useEffect(() => {
@@ -4525,11 +4527,21 @@ export function EditorShell(): React.JSX.Element {
               impactEntry={impactEntry?.instanceId === openInstanceId && impactEntry?.locator.shotId === currentShotId ? impactEntry : undefined}
               onImpactPreview={(draft, shotId) => openGenesisPreview.current(draft, shotId, 'project')}
               onEditorialPreview={openVerifiedLiveEditorialPreview}
+              storyHistory={storyHistory?.instanceId === openInstanceId && storyHistory.revision === projectSnapshot.revision &&
+                storyHistory.target.shotId === currentShotId && resolveEditorialStory(projectSnapshot.project, storyHistory.target) ? storyHistory.target : undefined}
+              onStoryHistory={(target, observedRevision) => {
+                const current = editorProjectStore.getSnapshot(), instanceId = editorProjectStore.getProjectInstanceId();
+                if (!current || instanceId === null || current.revision !== observedRevision || !resolveEditorialStory(current.project, target)) return false;
+                setStoryHistory({ target, revision: observedRevision, instanceId });
+                shotStore.select(target.shotId);
+                return true;
+              }}
+              onClearStoryHistory={() => setStoryHistory(undefined)}
               onOccurrenceReview={(picture, instanceId, revision) => {
                 workbench.current?.show('assets');
                 return resourceCommands.current?.openOccurrenceReview?.({ picture, instanceId, revision }) ?? false;
               }}
-              onClose={() => { setRehearsalOpen(false); setDeliveryDraft(undefined); setImpactEntry(undefined); }} />
+              onClose={() => { setRehearsalOpen(false); setStoryHistory(undefined); setDeliveryDraft(undefined); setImpactEntry(undefined); }} />
           )}
           {productPreviewOpen && !staleEditorialPreview ? (
             <ProductPreviewOverlay

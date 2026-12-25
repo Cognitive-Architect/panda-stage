@@ -1,3 +1,4 @@
+import { resolveEditorialStory } from '../../domain/selectors/editorialStoryLocator';
 import { OccurrenceKeyReworkInputSchema, type OccurrenceKeyReworkInput } from '../../domain/models/occurrenceKeyRework';
 import { resolveGripSlipVersions } from '../../domain/services/GripSlipCheckService';
 import { visibleHandRegistrationAssetIds } from '../../domain/services/ReviewMarkService';
@@ -3352,8 +3353,57 @@ export async function startDesktopAutomation(options: {
             );
             return;
           }
+          if (action.kind === 'story-context') {
+            const target = action.target;
+            const current = options.readLiveProjectSnapshot?.(scope.root);
+            if (!current || current.project.id !== command.session.projectId || current.openInstanceId !== command.session.instanceId ||
+                current.revision !== command.expectedRevision || !resolveEditorialStory(current.project, target)) {
+              reply(failure('REVISION_CONFLICT', 'The current formal story appearance could not be verified.'));
+              return;
+            }
+            const candidates = [...production.entries()].filter(([key, job]) =>
+              sameProductionSession(job.session, command.session) && (!action.productionOperationId || key === productionKey(action.productionOperationId, action.productionGeneration)))
+              .sort((a,b) => b[1].submittedAt - a[1].submittedAt);
+            const operations = candidates.slice(0, 10).map(([key, job]) => viewProductionStatus(key.slice(key.lastIndexOf(':') + 1), job, 'brief'));
+            const previousOperation = async () => {
+              if (!action.productionOperationId || candidates.length) return null;
+              if (action.productionGeneration) return { status: 'unknown-original-generation-unavailable' as const };
+              if (recoveryReservations.has(action.productionOperationId)) return { status: 'unknown-owner-busy' as const };
+              try {
+                const journal = await recoveryStore.read(action.productionOperationId);
+                const evidence = journal && await readRestartEvidence(journal, scope.root, command.session.projectId);
+                return evidence ? { status: 'recorded' as const, receipt: viewRestartStatus(evidence.data, command.session, 'brief') }
+                  : { status: 'unknown-not-found-in-scope' as const };
+              } catch { return { status: 'unknown-unavailable' as const }; }
+            };
+            const draftsPage = rehearsalDrafts.list(command.session.projectId, scope.root, action.draftOffset ?? 0, 20);
+            const reviewsPage = directorReviews.list(command.session.projectId, scope.root, action.afterReviewId, 20, undefined, undefined, target);
+            void Promise.allSettled([draftsPage, reviewsPage, previousOperation()]).then(([drafts, reviews, previous]) => {
+              const latest = options.readLiveProjectSnapshot?.(scope.root);
+              if (!latest || latest.project.id !== command.session.projectId || latest.openInstanceId !== command.session.instanceId ||
+                  latest.revision !== command.expectedRevision || !resolveEditorialStory(latest.project, target)) {
+                reply(failure('REVISION_CONFLICT', 'The story appearance changed while reading receipts.'));
+                return;
+              }
+              reply({ ok: true, data: {
+              target, expectedRevision: command.expectedRevision, projectSave: { revision: latest.revision, dirty: latest.dirty, status: latest.dirty ? 'unsaved' : 'saved' }, production: { scope: 'current-session-only',
+                operations, total: candidates.length,
+                historicalStatus: previous.status === 'fulfilled' && previous.value ? previous.value : 'unknown-use-original-production.status' },
+              drafts: drafts.status === 'fulfilled' ? { ...drafts.value,
+                summaries: drafts.value.summaries.filter(row => row.shotIds.includes(target.shotId)).map(row => {
+                  const archive = row.occurrenceKeyArchive;
+                  const same = !!archive && archive.input.sequenceId === target.sequenceId && archive.input.occurrenceId === target.occurrenceId;
+                  return { ...row, storyScope: archive ? same ? archive.takeId === target.takeId ? 'same-appearance-and-take' : 'same-appearance-other-or-unknown-take' : 'other-appearance' : 'source-only',
+                    ...(same && { recordedConflict: archive?.decision === 'conflict' }) };
+                }) } : { status: 'unavailable' },
+              reviews: reviews.status === 'fulfilled' ? reviews.value : { status: 'unavailable' },
+              manualConflicts: { status: 'not-evaluated', nextAction: 'Preview the exact recorded review before editing.' },
+              } });
+            });
+            return;
+          }
           if (action.kind === 'list') {
-            void directorReviews.list(command.session.projectId, scope.root, action.afterReviewId, action.limit, action.savedShotId).then(
+            void directorReviews.list(command.session.projectId, scope.root, action.afterReviewId, action.limit, action.savedShotId, action.content, action.storyTarget).then(
               data => reply({ ok: true, data }), () => reply(failure('COMMAND_FAILED', 'The Project review list is unavailable.')),
             );
             return;

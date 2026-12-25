@@ -48,7 +48,9 @@ it('executes three selected native director units, with scoped formal evidence a
     ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
   } };
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
-    userData: dir, appVersion: 'test', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+    userData: dir, appVersion: 'test', readLiveProjectSnapshot: root => root === projectRoot
+      ? { ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()! } : null,
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
   try {
     const descriptor = (await readdir(dir)).find(file => file.startsWith('desktop-automation-'))!;
     const run = await desktopAutomationSocket(path.join(dir, descriptor));
@@ -93,6 +95,19 @@ it('executes three selected native director units, with scoped formal evidence a
       .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
     expect(await run('production.status', { operationId, session })).toEqual(status);
     expect(editorProjectStore.getSnapshot()).toBe(final);
+    const story = await run('editorial.sequence', { session, action: { kind: 'story.search', expectedRevision: final.revision, text: '什么声音' } });
+    const storyTarget = story.data.hits[0];
+    const context = await run('director.review', { session, expectedRevision: final.revision,
+      action: { kind: 'story-context', target: storyTarget, productionOperationId: operationId } });
+    expect(context).toMatchObject({ ok: true, data: {
+      target: { shotId: IDS.shot, eventId: dialogueId },
+      projectSave: { revision: final.revision, dirty: true, status: 'unsaved' },
+      production: { scope: 'current-session-only', total: 1, operations: [{ ok: true, data: { operationId, status: 'completed' } }] },
+      drafts: { summaries: [], total: 0 },
+      reviews: { reviews: expect.arrayContaining([expect.objectContaining({ reviewId: status.data.steps[1].directorReviewId, storyScope: 'source-only' })]) },
+      manualConflicts: { status: 'not-evaluated' },
+    } });
+    expect(editorProjectStore.getSnapshot()).toBe(final);
     const reviewId = status.data.steps[1].directorReviewId;
     expect(await run('director.review', { session, expectedRevision: final.revision, action: { kind: 'detail', reviewId } }))
       .toMatchObject({ ok: true });
@@ -118,6 +133,20 @@ it('executes three selected native director units, with scoped formal evidence a
       { id: 'skipped', status: 'blocked' },
       { id: 'independent', status: 'succeeded', revision: final.revision, directorRevision: { changed: false, reviewStatus: 'not-needed' } }]);
     expect(editorProjectStore.getSnapshot()).toBe(final);
+    // The save owner changes only the acknowledged on-disk baseline here.
+    editorProjectStore.markSaved(final.project, final.revision);
+    const savedSnapshot = editorProjectStore.getSnapshot()!;
+    expect(savedSnapshot.dirty).toBe(false);
+    const undoCount = editorProjectStore.history.getSnapshot().undoCount;
+    const savedContext = await run('director.review', { session, expectedRevision: final.revision,
+      action: { kind: 'story-context', target: storyTarget, productionOperationId: operationId } });
+    expect(savedContext).toMatchObject({ ok: true, data: { projectSave: { revision: final.revision, dirty: false, status: 'saved' },
+      production: { operations: [{ ok: true, data: { operationId, status: 'completed', nextAction: { name: 'production.status', operationId },
+        steps: [{ id: 'title', status: 'succeeded' }, { id: 'line', status: 'succeeded' }, { id: 'motion', status: 'succeeded' }] } }] },
+    } });
+    expect(editorProjectStore.getSnapshot()).toBe(savedSnapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount);
+
     expect(requests.filter(name => name === 'director.unit.apply')).toHaveLength(5);
 
     const delayedOperation = randomUUID();

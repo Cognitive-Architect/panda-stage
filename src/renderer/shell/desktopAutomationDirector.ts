@@ -314,11 +314,30 @@ export function directorKeyConflictValues(project: Project, receipt: DirectorRec
   });
 }
 
+// Keep legacy content scopes intact. Only expose a narrow sound scope when
+// every recorded audio change is independently reversible (style sound bundle,
+// or volume-only edits). Never split a shared or composite retime transaction.
+function independentSoundChanges(receipt: DirectorReceipt, shotId: string): Change[] {
+  if (receipt.sharedScope || receipt.artworkVersions?.length || receipt.coupledSceneShotIds?.includes(shotId)) return [];
+  const sound = receipt.changes.filter(change => idOf(change.path[1]) === shotId && fieldOf(change.path[2]) === 'audioClips');
+  if (!sound.length || sound.some(change => change.retimeBundle)) return [];
+  if (!receipt.styleChoice || !['style-scene', 'style-sound'].includes(receipt.styleChoice.mode)) {
+    if (sound.some(change => fieldOf(change.path.at(-1)) !== 'volume')) return [];
+  }
+  const selectionIds = new Set(sound.map(change => receipt.sourceSelectionIds?.[receipt.changes.indexOf(change)]).filter(Boolean));
+  if (receipt.changes.some((change, index) => !sound.includes(change) &&
+      (selectionIds.has(receipt.sourceSelectionIds?.[index]) || sound.some(row => row.sources?.some(source =>
+        change.sources?.some(other => directorSelectionKey(source) === directorSelectionKey(other))))))) return [];
+  return sound;
+}
+
 export function directorReverseGroups(receipt: DirectorReceipt): DirectorReverseGroup[] {
-  return [...new Map(receipt.changes.map(change => {
+  const base = [...new Map(receipt.changes.map(change => {
     const group = groupFor(change, receipt);
     return [groupKey(group), group] as const;
   })).values()];
+  return [...base, ...receipt.shotIds.filter(shotId => independentSoundChanges(receipt, shotId).length > 0)
+    .map(shotId => ({ shotId, kind: 'sound' as const }))];
 }
 
 export function reverseDirectorReview(current: Project, receipt: DirectorReceipt,
@@ -333,7 +352,18 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
   // Callers choose a recorded scope, never arbitrary inverse paths. The
   // legacy Shot-level content group stays whole; newer source selections use
   // the stored dependency groups (including linked clips and retimed keys).
+  // The native Shot/Take is a shared source. A generic receipt does not
+  // authorize duplicating or rewriting other appearances of that source.
+  for (const group of groups ?? receipt.revisionOf?.groups ?? []) {
+    if (group.kind !== 'sound') continue;
+    const activeTake = current.shotTakes?.find(set => set.shotId === group.shotId)?.activeId;
+    const appearances = (current.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(occurrence =>
+      occurrence.shotId === group.shotId && !occurrence.exchange?.gap &&
+      (occurrence.takeId === undefined || occurrence.takeId === activeTake)));
+    if (appearances.length > 1) return { project: current, conflicts: independentSoundChanges(receipt, group.shotId).map(change => change.path), keptConflicts: [] };
+  }
   const selected = groups && new Set(groups.map(groupKey));
+  const sound = groups?.filter(group => group.kind === 'sound').flatMap(group => independentSoundChanges(receipt, group.shotId)) ?? [];
   const target = selection && directorSelectionKey(selection);
   const scopedIds = new Map(receipt.changes.map((change, index) => [change, receipt.sourceSelectionIds?.[index] ?? undefined]));
   const keyFor = (source: DirectorSelection, change: Change) =>
@@ -374,7 +404,7 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
     receipt.changes.some(other => linked(change, other) && (!changeFrom(other) || !isExclusive(other))));
   if (blocked.length && !preserveConflicts) return { project: current, conflicts: blocked.map(change => change.path), keptConflicts: [] };
   let changes = selection ? requested.filter(change => !blocked.includes(change)) : selected
-    ? receipt.changes.filter(change => selected.has(groupKey(groupFor(change, receipt)))) : receipt.changes;
+    ? receipt.changes.filter(change => selected.has(groupKey(groupFor(change, receipt))) || sound.includes(change)) : receipt.changes;
   const apply = (items: readonly Change[]) => {
     const protectedPaths = receipt.artworkVersions?.length ? items.flatMap(change => {
       const owner = current.shots.find(shot => shot.id === idOf(change.path[1]));

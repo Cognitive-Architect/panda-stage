@@ -718,3 +718,28 @@ it('corrects a saved foot contact from the desktop contract without claiming ano
   expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toEqual(before.project.shots[0]!.timelineEvents);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
 });
+
+it('story search previews the explicit second editorial occurrence and refuses stale identity without editing', () => {
+  const project = new DialogueService({ createId: () => dialogueId }).create(buildProject(), {
+    shotId: IDS.shot, text: '第二次台词', pointTimeMs: 250, speakerType: 'narrator',
+  });
+  const sequenceId = crypto.randomUUID();
+  const occurrences = [crypto.randomUUID(), crypto.randomUUID()].map(id => ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 }));
+  const edited = ProjectSchema.parse({ ...project, activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '重复', occurrences }] });
+  editorProjectStore.open('C:/tmp/story.pandastage', edited);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const session = state.data.session;
+  const expectedRevision = editorProjectStore.getSnapshot()!.revision;
+  const perform = (action: unknown) => command({ name: 'editorial.sequence', session, action });
+  const found = perform({ kind: 'story.search', text: '第二次台词', expectedRevision });
+  expect(found.ok).toBe(true);
+  if (!found.ok) throw new Error(found.message);
+  const hits = found.data.hits as { occurrenceId: string; outputTimeMs: number }[];
+  expect(hits.map(hit => hit.occurrenceId)).toEqual(occurrences.map(row => row.id));
+  expect(perform({ kind: 'story.preview', target: hits[1], expectedRevision })).toMatchObject({ ok: true, data: { previewed: true } });
+  expect(preview.mock.calls.at(-1)).toMatchObject([edited, IDS.shot, 'project', { startTimeMs: hits[1]!.outputTimeMs }]);
+  expect(perform({ kind: 'story.preview', target: { ...hits[1], occurrenceId: occurrences[0]!.id }, expectedRevision }))
+    .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+  expect(editorProjectStore.getSnapshot()!.revision).toBe(expectedRevision);
+});

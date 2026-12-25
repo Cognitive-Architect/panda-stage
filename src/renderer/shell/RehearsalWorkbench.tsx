@@ -1,3 +1,5 @@
+import type { StoryLocation } from '../../domain/models/editorialStoryLocation';
+import { EditorialStorySearch } from './EditorialStorySearch';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { isReviewMarkOnlyChange, locateRetainedReviewPicture } from '../../domain/services/ReviewMarkService';
 import type { OcclusionPictureReference } from '../../domain/models/reviewMark';
@@ -106,9 +108,10 @@ export type SequenceRun = { planId: string; revision: number; session: Command['
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
-export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview, onEditorialPreview, onOccurrenceReview, stanceDrafts = [], setStanceDrafts, sequenceRun, setSequenceRun }: {
+export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview, onEditorialPreview, onOccurrenceReview, storyHistory, onStoryHistory, onClearStoryHistory, stanceDrafts = [], setStanceDrafts, sequenceRun, setSequenceRun }: {
   projectId: string; shot: Shot; characters: Project["characters"]; assets: Project["assets"]; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks; deliveryDraftId?: string;
   impactEntry?: ImpactReworkEntry; onImpactPreview?: (project: Project, shotId: string) => boolean;
+  storyHistory?: StoryLocation; onStoryHistory?: (target: StoryLocation, revision: number) => boolean; onClearStoryHistory?: () => void;
   onEditorialPreview?: (project: Project, shotId: string, timeMs: number) => boolean;
   onOccurrenceReview?: (picture: OcclusionPictureReference, instanceId: number, currentRevision: number) => boolean;
   stanceDrafts?: ActorStanceDraft[]; setStanceDrafts?: Dispatch<SetStateAction<ActorStanceDraft[]>>;
@@ -1168,7 +1171,15 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       }} />}
     {session && <ShotArtworkReturnControls key={session.projectId + ':' + session.instanceId}
       assets={editorProjectStore.getSnapshot()?.project.assets ?? []} revision={revision} pending={pending || !visible} handle={handle} />}
-    {session && <DirectorSelectionHistory session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} receiptChecks={receiptChecks} locateDeferredBeat={jumpToDeferredBeat}
+    {session && currentProject?.id === projectId && onEditorialPreview && <EditorialStorySearch
+      project={currentProject} revision={revision} blocked={pending || !visible} openHistory={onStoryHistory}
+      preview={(target, observedRevision) => {
+        const now = editorProjectStore.getSnapshot();
+        return !!now && now.project === currentProject && now.revision === observedRevision &&
+          editorProjectStore.getProjectInstanceId() === session.instanceId &&
+          onEditorialPreview(now.project, target.shotId, target.outputTimeMs);
+      }} />}
+    {session && <DirectorSelectionHistory storyTarget={storyHistory} onClearStoryTarget={onClearStoryHistory} onResumeStoryDraft={resumeDraft} session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} receiptChecks={receiptChecks} locateDeferredBeat={jumpToDeferredBeat}
       rootNavigation={onEditorialPreview && currentProject?.id === projectId ? { options: (key, recorded) => directorReviewOccurrences(currentProject, key, recorded), jump: jumpToDirectorKey } : undefined} />}
     {error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null}
   </dialog>{confirmDialog}</>;

@@ -1,3 +1,4 @@
+import { searchEditorialStory, resolveEditorialStory } from '../../domain/selectors/editorialStoryLocator';
 import { planMuseCausalBinding, confirmMuseCausalBinding, withdrawMuseCausalBinding } from '../../domain/scene/museCausalBinding';
 import { planMusePropRevision, applyMusePropRevision, withdrawMusePropRevision } from '../../domain/scene/musePropRevision';
 import { directorStyleOccurrenceScope } from '../../shared/desktop-automation-director-api';
@@ -1246,6 +1247,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { action } = command, project = current.project;
       if ('expectedRevision' in action && action.expectedRevision !== current.revision)
         return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'story.search') {
+        const hits = searchEditorialStory(project, action.text), offset = action.offset ?? 0;
+        return outcome(current.revision, { hits: hits.slice(offset, offset + 50), total: hits.length,
+          nextOffset: offset + 50 < hits.length ? offset + 50 : null });
+      }
+      if (action.kind === 'story.preview') {
+        const target = resolveEditorialStory(project, action.target);
+        if (!target) return fail('NOT_FOUND', '当前正式版本已不包含该次出镜或事件，请重新查找。');
+        return outcome(current.revision, { target, previewed: previewDraft(project, target.shotId, 'project',
+          { width: project.width, height: project.height, fit: 'contain', startTimeMs: target.outputTimeMs }) });
+      }
       if (action.kind === 'miss.declare') {
         const next = saveIntentionalMiss(project,action.sequenceId,action.shotId,action.clue,action.expectedTakeId);
         editorProjectStore.editProject(() => next, '保存有意漏接声明');

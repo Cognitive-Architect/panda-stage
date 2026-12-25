@@ -1,3 +1,4 @@
+import { StoryLocationSchema } from '../domain/models/editorialStoryLocation';
 import { OcclusionPictureReferenceSchema } from '../domain/models/reviewMark';
 import { ReceiptModeSchema } from './receipt-mode';
 import { EditorialReviewClueSchema } from './rehearsal-observation-audit';
@@ -1627,6 +1628,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       allowCrosscutVoiceTrim: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('separate-artwork-occurrence'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(),
       allowCrosscutVoiceTrim: z.literal(true).optional() }),
+    z.strictObject({ kind: z.literal('story.search'), expectedRevision: TimeMsSchema, text: z.string().trim().min(1).max(200), offset: z.int().nonnegative().optional() }),
+    z.strictObject({ kind: z.literal('story.preview'), expectedRevision: TimeMsSchema, target: StoryLocationSchema }),
     z.strictObject({ kind: z.literal('locate'), sequenceId: z.uuid(), timeMs: TimeMsSchema, jump: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('play'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema }),
   ]) }),
@@ -2228,7 +2231,7 @@ export const DesktopRehearsalWorkbenchCommandSchema = z.union([
   DesktopProductionFeedbackDraftSchema, DesktopMuseReadingArchiveSchema,
   DesktopMusePropRevisionCommandSchema, DesktopMuseCausalBindingCommandSchema, DesktopMuseCausalCutCommandSchema, DesktopMuseCausalWorkbenchQuerySchema,
   DesktopDirectorCommandSchema.refine(({ action }) =>
-    action.kind === 'list' || action.kind === 'reverse' || action.kind === 'restore' ||
+    action.kind === 'list' || action.kind === 'story-context' || action.kind === 'reverse' || action.kind === 'restore' ||
       (action.kind === 'detail' && action.receiptMode === 'brief')),
   z.strictObject({ name: z.literal('query'), target: z.strictObject({ kind: z.literal('project') }) }),
 ]);
