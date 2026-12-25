@@ -87,8 +87,10 @@ runner occupancy and end-to-end timings. The single-job compatibility layout exe
   watch in the current development session, stopped when no longer needed.
   Do not start both automatically when resources are limited.
 - `pnpm ci:verify verify:workbench verify:docked-shots`: one clean build
-  for supported existing Electron verifiers in the same command, then each
-  original verifier actually runs. Source edits, ignored public inputs,
+  for supported existing Electron verifiers in the same command, then the
+  original verifiers run in order. On the current implementation, a failing
+  verifier stops the remaining consumers in that invocation; independent
+  consumer failure isolation is tracked in #2212 and #2316. Source edits, ignored public inputs,
   unrecognized script arguments or artifact changes fall back to rebuild or
   standalone verification. Existing `pnpm verify:*` entries are unchanged. The shared-output slot is exclusive among `ci:verify` invocations; a busy or abandoned lock reports its exact location. Confirm all using verifier/build processes including children are stopped before manually removing an abandoned lock; otherwise use an isolated checkout. Standalone builds must not race the same output directory. Set `CI_LOCAL_SESSION` to a session identifier only to compare possible cross-command build reuse; shadow comparisons independently compare the parsed script and ordered arguments as well as candidate, environment and artifacts; absent command evidence cannot match. They always rebuild and do not grant reuse. Input/output drift reports an unverified observation.
 - `pnpm ci:full`: explicit uncached complete checks, independent of Draft or
