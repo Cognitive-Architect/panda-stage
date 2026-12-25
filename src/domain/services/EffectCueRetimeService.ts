@@ -15,7 +15,7 @@ const findEvent = (shot: Shot, id: string) => shot.timelineEvents.find(row => ro
 const findClip = (shot: Shot, id: string) => shot.audioClips.find(row => row.id === id);
 
 /** Reposition one already-bound event or ordinary cue marker and its formal followers. No new assets/events are created. */
-function planNativeCueRetime(project: Project, shotId: string, cueId: string, targetTimeMs: number) {
+function planNativeCueRetime(project: Project, shotId: string, cueId: string, targetTimeMs: number, fixedCamera = false) {
   const before = project.shots.find(row => row.id === shotId);
   const cue = before?.effectCues?.find(row => row.id === cueId);
   const fromMs = before && cue && effectDriverTime(before, cue.driver);
@@ -90,7 +90,7 @@ function planNativeCueRetime(project: Project, shotId: string, cueId: string, ta
     const movedShot = moved.shots.find(row => row.id === shotId)!;
     const settled = followEffectCues(project, { ...project, updatedAt: moved.updatedAt,
       shots: project.shots.map(row => row.id === shotId ? movedShot : row) },
-      catchOwner && { shotId, cueId, propId: catchOwner.id });
+      catchOwner && { shotId, cueId, propId: catchOwner.id }, fixedCamera ? { shotId, cueId } : undefined);
     const contact = catchOwner ? retimeGeneratedPropCatch(settled, shotId, catchOwner.id, fromMs, targetTimeMs) : undefined;
     const candidate = ProjectSchema.parse(contact?.project ?? settled);
     const after = candidate.shots.find(row => row.id === shotId)!;
@@ -150,7 +150,7 @@ function planNativeCueRetime(project: Project, shotId: string, cueId: string, ta
     }
     for (const [index, timeMs] of cue.cameraKeyTimes?.entries() ?? []) {
       const updated = next.cameraKeyTimes?.[index];
-      if (updated === undefined || !after.camera?.keys.some(row => row.timeMs === updated))
+      if (updated === undefined || (fixedCamera && updated !== timeMs) || !after.camera?.keys.some(row => row.timeMs === updated))
         throw new Error('关联的运镜键无法在目标位置保留。');
       rows.push({ kind: 'camera-key', label: '运镜关键帧', beforeMs: timeMs, afterMs: updated });
     }
@@ -179,8 +179,8 @@ type Plan = { project: Project; nativeCatchEvidence?: { contactGapPx: number; ma
  * A detached final follower stays temporarily locked until the selected cue
  * actually moves, then only that relationship is removed, never its audio. */
 export function planEffectCueRetime(project: Project, shotId: string, cueId: string, targetTimeMs: number,
-  audioPolicy?: EffectRetimeAudioPolicy): Plan {
-  if (!audioPolicy?.length) return planNativeCueRetime(project, shotId, cueId, targetTimeMs);
+  audioPolicy?: EffectRetimeAudioPolicy, fixedCamera = false): Plan {
+  if (!audioPolicy?.length) return planNativeCueRetime(project, shotId, cueId, targetTimeMs, fixedCamera);
   const before = project.shots.find(row => row.id === shotId);
   const cue = before?.effectCues?.find(row => row.id === cueId);
   const fromMs = before && cue && effectDriverTime(before, cue.driver);
@@ -202,7 +202,7 @@ export function planEffectCueRetime(project: Project, shotId: string, cueId: str
     for (const { clipId, mode } of choices) {
       staged = setEffectCueAudioTiming(staged, shotId, cueId, clipId, mode === 'detach' ? 'lock' : mode);
     }
-    const settled = planNativeCueRetime(staged, shotId, cueId, targetTimeMs);
+    const settled = planNativeCueRetime(staged, shotId, cueId, targetTimeMs, fixedCamera);
     if (settled.receipt.conflicts.length) return { project, receipt: { ...settled.receipt, fixed: [], following: [] } };
     let patched = settled.project;
     for (const { clipId, mode } of choices) {

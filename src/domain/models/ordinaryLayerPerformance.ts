@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { AnimationKeySchema, TransformAnimationPropertySchema } from './animationKeys';
 import { AudioClipSchema } from './audio';
+import { ShotCameraKeySchema } from './shotCamera';
 import { TimelineMarkerSchema } from './effectCue';
 
 export const OrdinaryLayerPopShakeSchema = z.strictObject({
@@ -90,6 +91,12 @@ export const NativeGroupMemberSchema = z.discriminatedUnion('kind', [
   // This is a new explicit native gaze plan, not inference/retiming of older unowned keys.
   z.strictObject({ kind: z.literal('new-gaze'), gaze: GazeGroupInput, ...NativeGroupShift }),
 ]).refine(row => row.mode === 'independent' ? row.offsetFrames !== undefined : row.offsetFrames === undefined);
+export const NativeCameraGroupSchema = z.strictObject({
+  expectedReceipt: z.hash('sha256'), expectedKeys: z.array(ShotCameraKeySchema).min(1).max(128)
+    .refine(keys => keys.every((key, index) => key.timeMs > 0 && (!index || key.timeMs > keys[index - 1]!.timeMs))),
+  ...NativeGroupShift,
+}).refine(row => row.mode === 'independent' ? row.offsetFrames !== undefined : row.offsetFrames === undefined);
+export type NativeCameraGroup = z.infer<typeof NativeCameraGroupSchema>;
 export type NativeGroupMember = z.infer<typeof NativeGroupMemberSchema>;
 
 /** One bounded set of explicit native root-position ranges in the same source
@@ -117,9 +124,10 @@ export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
   nativeGroup: z.strictObject({
     anchor: z.strictObject({ layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']),
       timeMs: z.int().nonnegative(), eventMapping: z.literal('selected-key').optional() }).optional(),
-    members: z.array(NativeGroupMemberSchema).min(1).max(8).refine(rows =>
+    members: z.array(NativeGroupMemberSchema).max(8).refine(rows =>
       new Set(rows.map(row => row.kind === 'new-gaze' ? row.gaze.layerId : row.layerId)).size === rows.length),
-  }).optional(),
+    camera: NativeCameraGroupSchema.optional(),
+  }).refine(group => group.members.length + Number(!!group.camera) > 0 && group.members.length + Number(!!group.camera) <= 8).optional(),
   entries: z.array(z.strictObject({
     layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']),
     expectedKeys: z.array(AnimationKeySchema).min(2).max(100).refine(keys =>

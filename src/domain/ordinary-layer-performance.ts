@@ -5,7 +5,7 @@ import { assertShotEditable } from './models/shotFinal';
 import { assertUnchangedParticleDriverClocks } from './models/particleEmitter';
 import { OrdinaryPopShakeRecordSchema, SecondShakeReceiptSchema, type OrdinaryLayerPopShake,
   type OrdinaryPopShakeRecord, type SecondShakeReceipt, type OrdinaryPositionComposition, type OrdinaryPositionRangeRetime,
-  OrdinaryPositionGroupRetimeSchema, type OrdinaryPositionGroupRetime, type NativeGroupMember, OrdinaryTransformAmplitudeSchema, type OrdinaryTransformAmplitude } from './models/ordinaryLayerPerformance';
+  OrdinaryPositionGroupRetimeSchema, type OrdinaryPositionGroupRetime, type NativeGroupMember, type NativeCameraGroup, OrdinaryTransformAmplitudeSchema, type OrdinaryTransformAmplitude } from './models/ordinaryLayerPerformance';
 import { stableReceiptJson } from './scene/stable-receipt-json';
 import { canInsertLayerRootMotion } from './layer-animation';
 import { evaluateAnimationTrackAtExactTime, evaluateAnimationTrackAtTime } from './evaluate-animation-core';
@@ -586,6 +586,7 @@ function analyzeOrdinarySoundGroup(
   authorizedLayerIds: readonly string[] = [],
   entryLayerIds: readonly string[] = [],
   nativeMembers: readonly NativeGroupMember[] = [],
+  camera?: NativeCameraGroup,
 ) {
   const clipById = new Map(shot.audioClips.map(clip => [clip.id, clip]));
   const layerById = new Map(shot.layers.map(layer => [layer.id, layer]));
@@ -628,7 +629,7 @@ function analyzeOrdinarySoundGroup(
     const unsupported: string[] = [];
     if (cue.eventIds.length) unsupported.push('动作事件');
     if (cue.parentKeys?.length) unsupported.push('交接键');
-    if (cue.cameraKeyTimes?.length) unsupported.push('运镜');
+    if (cue.cameraKeyTimes?.length && !cue.cameraKeyTimes.every(time => camera?.expectedKeys.some(key => key.timeMs === time))) unsupported.push('运镜');
     if (cue.dialogueIds?.length) unsupported.push('对白');
     if (unsupported.length) {
       pushConflict({
@@ -739,8 +740,9 @@ export function inspectOrdinarySoundGroup(
   authorizedLayerIds: readonly string[] = [],
   entryLayerIds: readonly string[] = [],
   nativeMembers: readonly NativeGroupMember[] = [],
+  camera?: NativeCameraGroup,
 ): OrdinarySoundGroupInspection {
-  const { layers, conflicts } = analyzeOrdinarySoundGroup(shot, markers, clips, authorizedLayerIds, entryLayerIds, nativeMembers);
+  const { layers, conflicts } = analyzeOrdinarySoundGroup(shot, markers, clips, authorizedLayerIds, entryLayerIds, nativeMembers, camera);
   return { layers, conflicts };
 }
 
@@ -813,6 +815,7 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
     group.authorizedLayerIds ?? [],
     input.entries.map(entry => entry.layerId),
     input.nativeGroup?.members,
+    input.nativeGroup?.camera,
   );
   if (analysis.conflicts.length) throw new OrdinarySoundGroupConflictError(analysis.conflicts[0]!);
   if (analysis.unauthorizedByMarker.size) {
@@ -949,7 +952,7 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
       }) };
     }
     const settle = () => {
-      const result = planEffectCueRetime(candidate, shotId, cue.id, marker.timeMs + deltaMs, policy);
+      const result = planEffectCueRetime(candidate, shotId, cue.id, marker.timeMs + deltaMs, policy, !!cue.cameraKeyTimes?.length && !!input.nativeGroup?.camera);
       if (result.receipt.conflicts.length || !result.receipt.changed)
         throw Error(result.receipt.conflicts[0] ?? '指定响点无法平移。');
       return result;
@@ -1097,7 +1100,7 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
   let edited = base;
   const schedules = new Map<string, { start: number; end: number; offset: number; frames: number }>();
   const results = [];
-  const members: { kind: 'position' | 'audio' | 'marker' | 'layer' | 'generated-catch' | 'new-gaze' | 'listener-expression'; evidence?: Record<string, unknown>; id: string;
+  const members: { kind: 'position' | 'audio' | 'marker' | 'layer' | 'generated-catch' | 'new-gaze' | 'listener-expression' | 'manual-camera'; evidence?: Record<string, unknown>; id: string;
     property?: string; mode: 'follow' | 'fixed' | 'independent'; timeDomain: 'shot-source-ms';
     beforeMs: number; afterMs: number; beforeEndMs?: number; afterEndMs?: number }[] = [];
   const member = (row: Omit<typeof members[number], 'timeDomain'>) => members.push({ ...row, timeDomain: 'shot-source-ms' });
@@ -1197,13 +1200,13 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
   const soundGroup = sounds.soundGroup;
   for (const row of sounds.nativeMembers) member(row);
   const remainingNative = input.nativeGroup?.members.filter(row => !sounds.nativeMembers.some(done => row.kind === 'generated-catch' && row.layerId === done.id));
-  if (input.nativeGroup && remainingNative?.length) {
+  if (input.nativeGroup && (remainingNative?.length || input.nativeGroup.camera)) {
     const chosen = input.nativeGroup.anchor;
     const mapping = chosen ? ordinarySoundAnchorMapping(input.entries, {
       anchor: { layerId: chosen.layerId, property: chosen.property, timeMs: chosen.timeMs },
       eventMapping: chosen.eventMapping, clips: [], markers: [],
     }) : input.soundGroup ? ordinarySoundAnchorMapping(input.entries, input.soundGroup) : undefined;
-    const result = planNativeGroupRetime(base, edited, shotId, { ...input, nativeGroup: { ...input.nativeGroup, members: remainingNative } }, mapping &&
+    const result = planNativeGroupRetime(base, edited, shotId, { ...input, nativeGroup: { ...input.nativeGroup, members: remainingNative ?? [] } }, mapping &&
       frameIndexForTimeMs(mapping.afterMs) - frameIndexForTimeMs(mapping.beforeMs), undefined, project);
     edited = result.project;
     for (const row of result.members) member(row);

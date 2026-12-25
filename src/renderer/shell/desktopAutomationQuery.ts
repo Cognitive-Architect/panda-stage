@@ -1,4 +1,4 @@
-import { readGeneratedCatchMember, readGeneratedListenerExpressionMembers } from '../../domain/services/NativeGroupRetimeService';
+import { readGeneratedCatchMember, readGeneratedListenerExpressionMembers, readManualCameraGroup } from '../../domain/services/NativeGroupRetimeService';
 import { selectMuseSourceForNewScript } from '../../domain/scene/museAdaptation';
 import { previewMuseRuleUpgrade, readMuseAdaptation } from '../../domain/scene/museAdaptation';
 import { gaitRhythmOptions } from '../../domain/services/CharacterGaitRhythm';
@@ -630,6 +630,10 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     if (target.timeMs >= shot.durationMs) return { ok: false, code: 'INVALID_REQUEST', message: 'Choose a playable Shot time.' };
     const capability = inspectInstanceCapabilities(project, shot, target.timeMs, target.subject);
     return capability ? ok(capability) : { ok: false, code: 'NOT_FOUND', message: 'Exact instance not found in the specified Shot.' };
+  }
+  if (target.kind === 'manual-camera-group') {
+    const group = readManualCameraGroup(project, shot.id, target.keyTimes, target);
+    return group ? ok(group) : { ok: false, code: 'INVALID_REQUEST', message: 'Choose exact contiguous authored manual camera keys in the selected occurrence.' };
   }
   if (target.kind === 'shot') {
     return ok({ shot: { id: shot.id, name: shot.name, durationMs: shot.durationMs,

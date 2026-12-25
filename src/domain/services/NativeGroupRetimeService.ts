@@ -1,7 +1,9 @@
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
-import type { OrdinaryPositionGroupRetime, NativeGroupMember } from '../models/ordinaryLayerPerformance';
+import type { OrdinaryPositionGroupRetime, NativeGroupMember, NativeCameraGroup } from '../models/ordinaryLayerPerformance';
 import type { Project } from '../models/project';
+import { shotWithRetainedInterpolation } from '../retained-shot-interpolation';
+import { effectDriverTime } from '../models/effectCue';
 import type { Shot } from '../models/shot';
 import { findParticleAnchoredToParts } from '../models/particleEmitter';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
@@ -19,7 +21,7 @@ import { assertPropFlightVisible, propCopies, retimeGeneratedPropCatch } from '.
 
 const digest = (value: unknown) => bytesToHex(sha256(stableReceiptJson(value)));
 export type NativeReceipt = {
-  kind: NativeGroupMember['kind']; id: string; mode: NativeGroupMember['mode'];
+  kind: NativeGroupMember['kind'] | 'manual-camera'; id: string; mode: NativeGroupMember['mode'];
   beforeMs: number; afterMs: number; beforeEndMs: number; afterEndMs: number;
   evidence: Record<string, unknown>;
 };
@@ -179,6 +181,49 @@ export function readGeneratedListenerExpressionMembers(project: Project, shotId:
   } catch { return []; }
 }
 
+/** Explicit contiguous authored manual keys, bound to the exact Take and
+ * interpolation neighbours. Never infer a key from an auto/hybrid view. */
+export function readManualCameraGroup(project: Project, shotId: string, times: readonly number[], scope: ExpressionScope = {}) {
+  try {
+    const selected = expressionScope(project, shotId, scope);
+    const shot = selected?.shot;
+    const camera = shot?.camera;
+    if (!selected || !shot || camera?.mode !== 'manual' || camera.inheritLegacyMode ||
+        camera.overrides?.length || !times.length || times.length > 128 || new Set(times).size !== times.length) return;
+    const keys = camera.keys.filter(key => times.includes(key.timeMs));
+    const start = camera.keys.indexOf(keys[0]!);
+    const cues = (shot.effectCues ?? []).filter(cue => cue.cameraKeyTimes?.some(time => times.includes(time)));
+    if (keys.length !== times.length || keys.some((key, i) => key !== camera.keys[start + i] ||
+        !key.timeMs || key.dialogueAnchorId || !isValidFrameTime(key.timeMs) ||
+        key.timeMs < selected.sourceMin || key.timeMs >= selected.sourceMax) ||
+        cues.some(cue => effectDriverTime(shot, cue.driver) !== cue.lastDriverMs || cue.cameraKeyTimes!.some(time => !times.includes(time))) ||
+        new Set(cues.flatMap(cue => cue.cameraKeyTimes ?? [])).size !== cues.flatMap(cue => cue.cameraKeyTimes ?? []).length) return;
+    return { expectedKeys: keys, expectedReceipt: digest([project.id, selected.identity, shot.id, camera,
+      shotWithRetainedInterpolation(shot).camera?.keys, cues]), cueIds: cues.map(cue => cue.id) };
+  } catch { return; }
+}
+
+export function manualCameraRetimeRange(shot: Shot, keys: NativeCameraGroup['expectedKeys'], shift: number) {
+  const all = shotWithRetainedInterpolation(shot).camera?.keys ?? [];
+  const first = keys[0]!, last = keys.at(-1)!;
+  const before = all[all.findIndex(key => key.timeMs === first.timeMs) - 1];
+  const after = all[all.findIndex(key => key.timeMs === last.timeMs) + 1];
+  const from = frameIndexForTimeMs(first.timeMs) + shift, to = frameIndexForTimeMs(last.timeMs) + shift;
+  if (from <= 0 || to < from) throw Error('手动机位不能移动初始键或超出源镜。');
+  const start = frameTimeMs(from), end = frameTimeMs(to);
+  if (start <= (before?.timeMs ?? 0) || end >= Math.min(shot.durationMs, after?.timeMs ?? shot.durationMs))
+    throw Error('手动机位不能跨越未选关键帧或镜头边界。');
+  // The native curve is affected over adjacent non-constant continuous
+  // segments, including an immediate retained successor. A constant hold
+  // or step does not affect the entire adjacent interval.
+  const samePose = (a: typeof first, b: typeof first) => a.centerX === b.centerX && a.centerY === b.centerY &&
+    a.zoom === b.zoom && a.rotationDeg === b.rotationDeg;
+  const blends = (a: typeof first, b: typeof first) => !samePose(a, b) &&
+    (a.interpolationToNext !== 'step' || !!a.curveToNext?.bezier);
+  return { startMs: before && blends(before, first) ? before.timeMs : Math.min(first.timeMs, start),
+    endMs: Math.min(shot.durationMs, (after && blends(last, after) ? after.timeMs : Math.max(last.timeMs, end)) + 1) };
+}
+
 export function planNativeGroupRetime(base: Project, edited: Project, shotId: string,
   input: OrdinaryPositionGroupRetime, followFrames: number | undefined, boundCatch?: BoundCatchSettlement, scopeProject = base) {
   const group = input.nativeGroup;
@@ -196,12 +241,45 @@ export function planNativeGroupRetime(base: Project, edited: Project, shotId: st
     if (input.protectedRanges?.some(range => range.endMs > startMs && range.startMs <= endMsInclusive))
       throw Error(label + '：原生影响范围与保护区间重叠；请排除此成员或重新预演。');
   };
-  const shiftFor = (row: NativeGroupMember) => {
+  const shiftFor = (row: Pick<NativeGroupMember, 'mode' | 'offsetFrames'>) => {
     if (row.mode === 'fixed') return 0;
     if (row.mode === 'independent') return row.offsetFrames!;
     if (followFrames === undefined) throw Error('原生跟随成员须明确选择普通动作节拍键。');
     return followFrames;
   };
+  if (group.camera) {
+    const row = group.camera;
+    const proof = readManualCameraGroup(scopeProject, shotId, row.expectedKeys.map(key => key.timeMs),
+      { sequenceId: input.sequenceId, occurrenceId: input.occurrenceId });
+    if (!proof || proof.expectedReceipt !== row.expectedReceipt ||
+        stableReceiptJson(proof.expectedKeys) !== stableReceiptJson(row.expectedKeys))
+      throw Error('手动机位选择或响点绑定已变化，自动、混合及不明确运镜不会共同改时。');
+    const current = project.shots.find(shot => shot.id === shotId)!;
+    if (stableReceiptJson(current.camera) !== stableReceiptJson(original.camera))
+      throw Error('手动机位已被其他成员改动。');
+    const shift = shiftFor(row);
+    const first = row.expectedKeys[0]!, last = row.expectedKeys.at(-1)!;
+    const move = (time: number) => frameTimeMs(frameIndexForTimeMs(time) + shift);
+    if (shift) {
+      const range = manualCameraRetimeRange(current, row.expectedKeys, shift);
+      check('手动机位', range.startMs, range.endMs - 1);
+      // Existing generated contact or new gaze must retain their native
+      // visibility proof. Do not guess a different camera-dependent solution.
+      if (group.members.some(member => member.kind === 'generated-catch' || member.kind === 'new-gaze') ||
+          current.layers.some(layer => layer.contactPasses?.length))
+        throw Error('手动机位与已有接触或新视线的安全依赖无法共同证明；请保留原机位。');
+      const times = new Set(row.expectedKeys.map(key => key.timeMs));
+      const camera = { ...current.camera!, keys: current.camera!.keys.map(key => times.has(key.timeMs) ?
+        { ...key, timeMs: move(key.timeMs) } : key) };
+      const alternate = { ...current, camera, effectCues: current.effectCues?.map(cue => proof.cueIds.includes(cue.id) ?
+        { ...cue, cameraKeyTimes: cue.cameraKeyTimes!.map(move) } : cue) };
+      project = { ...project, shots: project.shots.map(shot => shot.id === shotId ? alternate : shot) };
+    }
+    members.push({ kind: 'manual-camera', id: shotId, mode: row.mode, beforeMs: first.timeMs, afterMs: move(first.timeMs),
+      beforeEndMs: last.timeMs, afterEndMs: move(last.timeMs), evidence: { basis: 'authored-manual-camera-keys',
+        keyTimes: row.expectedKeys.map(key => [key.timeMs, move(key.timeMs)]), cueIds: proof.cueIds,
+        ...(shift ? { requiresVisualReview: true } : { status: 'unchanged' }) } });
+  }
   // Contacts first; new look evaluates the actual candidate object positions.
   for (const row of [...group.members].sort((a, b) => Number(a.kind === 'new-gaze') - Number(b.kind === 'new-gaze'))) {
     const layerId = row.kind === 'new-gaze' ? row.gaze.layerId : row.layerId;
