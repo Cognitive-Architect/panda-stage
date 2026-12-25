@@ -53,7 +53,7 @@ import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
   DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, SequenceMediaIdentitySchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
-  DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
+  DesktopProjectHandoffWorkbenchSchema, type PortableProjectHandoffAction, DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
@@ -380,8 +380,8 @@ export async function startDesktopAutomation(options: {
   cliFile: string;
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>>;
-  exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'> &
-    Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'>>;
+  exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob'> &
+    Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob'>>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
@@ -689,6 +689,15 @@ export async function startDesktopAutomation(options: {
     if (request.onComplete) request.onComplete(result, fromRenderer);
   }
 
+  const canSealPackage = () => ![...production.values()].some(job => !job.result || (!job.result.ok && job.result.outcomeUnknown) ||
+    job.steps?.some(step => step.status === 'unknown'));
+  function runPortableHandoff(service: NonNullable<typeof options.seriesTemplates>['projects'],
+    action: Exclude<PortableProjectHandoffAction, { kind: 'claim-unit' }>) {
+    return action.kind === 'inspect' ? service.inspectPortableCopy(action.packagePath, action.sha256, action.assetOffset)
+      : action.kind === 'read' ? service.readPortableCopyChunk(action) : action.kind === 'inspect-received'
+        ? service.inspectReceivedPortableCopy(action) : action.kind === 'read-asset' ? service.readPortableAssetChunk(action)
+          : action.kind === 'restore-dependency' ? service.restorePortableDependency(action) : service.receivePortableCopy(action);
+  }
   function trustedSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
     const window = options.getWindow();
     return Boolean(window && !window.isDestroyed() && window.webContents.id === event.sender.id &&
@@ -2730,10 +2739,7 @@ export async function startDesktopAutomation(options: {
           }).finally(() => recoveryReservations.delete(operationId));
           return;
         }
-        const work = action.kind === 'inspect' ? service.inspectPortableCopy(action.packagePath, action.sha256, action.assetOffset)
-          : action.kind === 'read' ? service.readPortableCopyChunk(action) : action.kind === 'inspect-received'
-            ? service.inspectReceivedPortableCopy(action) : action.kind === 'read-asset' ? service.readPortableAssetChunk(action)
-              : action.kind === 'restore-dependency' ? service.restorePortableDependency(action) : service.receivePortableCopy(action);
+        const work = runPortableHandoff(service, action);
         void work.then(data => { if (!socket.destroyed) reply({ ok: true, data }); },
           () => { if (!socket.destroyed) reply(failure('COMMAND_FAILED', 'Package bytes, manifest, or destination could not be verified. No existing project was replaced.')); });
         return;
@@ -3071,8 +3077,6 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'export.prepare' || command.name === 'export.start' || command.name === 'export.mode' ||
         command.name === 'observe.clip' || command.name === 'project.save-as') {
         const jobs = options.exportJobs;
-        const canSealPackage = () => ![...production.values()].some(job => !job.result || (!job.result.ok && job.result.outcomeUnknown) ||
-          job.steps?.some(step => step.status === 'unknown'));
         if (command.name === 'project.save-as' && command.sealPackage && !canSealPackage()) {
           reply(failure('UNAVAILABLE', 'Settle active production before sealing a saved copy.')); return;
         }
@@ -5617,6 +5621,37 @@ export async function startDesktopAutomation(options: {
       });
     });
   });
+  options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF, async (event, value: unknown) => {
+    const request = DesktopProjectHandoffWorkbenchSchema.safeParse(value);
+    if (!trustedSender(event) || !request.success) return failure('INVALID_REQUEST', '本机工程交接请求无效。');
+    const data = request.data;
+    if (data.kind === 'handoff') {
+      const service = options.seriesTemplates?.projects;
+      // The GUI does not acquire source execution authority. Claim/late comparison stay on their formal entry.
+      if (!service || data.action.kind === 'claim-unit') return failure('UNAVAILABLE', '本机工程交接不可用。');
+      try { return { ok: true, data: await runPortableHandoff(service, data.action) }; }
+      catch { return failure('COMMAND_FAILED', '封存字节、工程身份或接收位置无法核实。未覆盖现有工程或素材。'); }
+    }
+    const jobs = options.exportJobs;
+    if (!jobs) return failure('UNAVAILABLE', '正式工程封存不可用。');
+    const command = data.command;
+    if (command.session.sessionId !== sessionId) return failure('STALE_SESSION', '原封存会话已变更。');
+    // Query only the original exact job; a lookup never re-admits an expired job.
+    if (data.kind === 'seal-status') return jobs.inspectPortableCopyJob?.(command) ?? failure('UNAVAILABLE', '原封存回执不可用。');
+    if (!canSealPackage()) return failure('UNAVAILABLE', '请先结算活跃生产，再封存已保存工程。');
+    const window = options.getWindow();
+    if (!window) return failure('UNAVAILABLE', '无法核实当前工程。');
+    const scope = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+      readObservationScope(window, command.session, command.expectedRevision, resolve));
+    if (!scope.ok) return scope;
+    if (!trustedSender(event)) return failure('UNAVAILABLE', '编辑器已关闭。');
+    if (scope.dirty) return failure('UNSAVED_CHANGES', '请先保存源工程，再封存独立副本。');
+    if (options.frameObservation?.has(command.jobId)) return failure('INVALID_REQUEST', '本作业号属于画格观察。');
+    return jobs.request(command, scope.root, false, canSealPackage, command.sourceOperationId
+      ? async () => capturePortableProductionProgress(recoveryStore, command.sourceOperationId!, scope.root,
+        await savedProductionProject(scope.root, command.session.projectId), command.expectedRevision,
+        reviewId => directorReviews.get(command.session.projectId, scope.root, reviewId)) : undefined);
+  });
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, (event, value: unknown) =>
     value === undefined && trustedSender(event) ? status : null);
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT, async (event, value: unknown) => {
@@ -5686,6 +5721,7 @@ export async function startDesktopAutomation(options: {
   options.ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
   return () => {
     status = null;
+    options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_IMAGE);

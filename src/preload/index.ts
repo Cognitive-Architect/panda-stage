@@ -28,6 +28,7 @@ import {
 import {
   DesktopAutomationImportGrantSchema,
   DesktopAutomationResultSchema,
+  DesktopProjectHandoffWorkbenchSchema,
   DesktopRehearsalWorkbenchCommandSchema,
   DesktopAutomationRendererRequestSchema,
   DesktopAutomationRendererResponseSchema,
@@ -94,6 +95,8 @@ const pandaStageApi = {
       DesktopAutomationResultSchema.parse(await ipcRenderer.invoke(
         IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, RehearsalObservationControlSchema.parse(request),
       )),
+    projectHandoff: async (request: unknown) => DesktopAutomationResultSchema.parse(await ipcRenderer.invoke(
+      IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF, DesktopProjectHandoffWorkbenchSchema.parse(request))),
     status: async () =>
       DesktopAutomationStatusSchema.parse(
         await ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS),

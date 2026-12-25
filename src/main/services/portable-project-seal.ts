@@ -433,9 +433,9 @@ export async function verifyPortableClaimTarget(root: string, project: Project, 
 /** The caller's selected page refers to catalog IDs, never arbitrary paths. */
 export function portableManagedManifestPage(seal: PortableContent, offset = 0) {
   if (!Number.isSafeInteger(offset) || offset < 0) throw denied();
-  const assets = seal.project.assets.slice(offset, offset + 64).map(({ id: assetId }) => {
+  const assets = seal.project.assets.slice(offset, offset + 64).map(({ id: assetId, name }) => {
     const { item } = selectedManagedAsset(seal, assetId);
-    return { assetId, byteCount: item.byteCount, sha256: item.sha256 };
+    return { assetId, name, byteCount: item.byteCount, sha256: item.sha256 };
   });
   return { assets, assetTotal: seal.project.assets.length, nextAssetOffset: offset + assets.length < seal.project.assets.length ? offset + assets.length : null };
 }

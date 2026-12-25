@@ -166,6 +166,7 @@ import { GenesisScriptContext, type EditorialPreviewGeometry, type GenesisScript
 import { ProductPreviewOverlay, type ProductPreviewMediaSource } from './ProductPreviewOverlay';
 import { createRetainedProductPreviewAudioSource } from './productPreviewAudio';
 import { ProjectCenterScreen } from './ProjectCenterScreen';
+import { ProjectHandoffDialog, type ProjectHandoffRecovery } from './ProjectHandoffDialog';
 import { RecoveryCandidateBanner } from './RecoveryCandidateBanner';
 import { bindBrowserWorkbenchReturnAddresses, captureRecoveryEditingContext, latestBrowserRecoveryReturnAddress, restoreRecoveryEditingContext } from './workbenchTaskContext';
 import { RightInspector, focusLayerParentBinding } from './RightInspector';
@@ -1130,11 +1131,13 @@ export function EditorShell(): React.JSX.Element {
   const [busy, setBusy] = useState(false);
   const [recentRefreshToken, setRecentRefreshToken] = useState(0);
   const [newProjectDialogOpen, setNewProjectDialogOpen] = useState(false);
+  const handoffRecovery = useRef<ProjectHandoffRecovery>({});
   const newProjectOpener = useRef<HTMLButtonElement | null>(null);
   const [projectTemplateMode, setProjectTemplateMode] = useState<
     | { kind: 'save-template' }
     | { kind: 'from-template'; templateRoot: string; summary: ProjectTemplateSummary }
     | { kind: 'save-copy' }
+    | { kind: 'handoff' }
     | null
   >(null);
   const [seriesTemplateInput, setSeriesTemplateInput] = useState<SeriesTemplateOptions>();
@@ -2498,6 +2501,13 @@ export function EditorShell(): React.JSX.Element {
     setProjectTemplateMode({ kind: 'save-copy' });
     setNewProjectName('');
     setNewProjectStatus('');
+  };
+
+  const requestProjectHandoff = (): void => {
+    if (blockSessionChangeDuringExport()) return;
+    requestNewProject(page === 'editor' ? fileMenuTrigger.current
+      : document.activeElement instanceof HTMLButtonElement ? document.activeElement : null);
+    setProjectTemplateMode({ kind: 'handoff' });
   };
 
   const requestCreateFromTemplate = async (): Promise<void> => {
@@ -4219,6 +4229,7 @@ export function EditorShell(): React.JSX.Element {
           onRequestNewProject={() => requestNewProject()}
           onCreateFromTemplate={requestCreateFromTemplate}
           onRequestSaveTemplate={requestSaveTemplate}
+          onProjectHandoff={requestProjectHandoff}
           onReturnToEditor={returnToEditor}
           recentRefreshToken={recentRefreshToken}
           recoveryBanner={
@@ -4342,6 +4353,7 @@ export function EditorShell(): React.JSX.Element {
                     onNew={() => { if (!blockSessionChangeDuringExport()) requestNewProject(fileMenuTrigger.current); }}
                     onOpen={() => void openProjectFromChooser()} onSave={() => void saveProject()}
                     onSaveCopy={requestSaveCopy}
+                    onProjectHandoff={requestProjectHandoff}
                     onClose={requestCloseProject} onFolder={() => void openProjectFolder()}
                     onProjectCenter={openProjectCenter}
                     onImport={(kind) => {
@@ -4604,7 +4616,12 @@ export function EditorShell(): React.JSX.Element {
           ) : null}
         </div>
       ) : null}
-      {newProjectDialogOpen ? (
+      {newProjectDialogOpen ? (projectTemplateMode?.kind === 'handoff' ? (
+        <ProjectHandoffDialog recovery={handoffRecovery.current} source={projectSnapshot && openInstanceId !== null ? {
+          name: projectSnapshot.project.name, projectId: projectSnapshot.project.id, instanceId: openInstanceId,
+          revision: projectSnapshot.revision, dirty: projectSnapshot.dirty,
+        } : null} opener={newProjectOpener.current} onClose={cancelNewProject} />
+      ) : (
         <NewProjectDialog
           busy={busy}
           mode={projectTemplateMode?.kind}
@@ -4693,7 +4710,7 @@ export function EditorShell(): React.JSX.Element {
               }).catch(error => setStatus(projectOpenErrorMessage(error)));
             }} /></> : undefined}
         />
-      ) : null}
+      )) : null}
       {performanceNotesOpen && projectSnapshot && page === 'editor' && <PerformanceNotesDialog
         key={projectSnapshot.projectRoot} snapshot={projectSnapshot} shotId={currentShotId}
         openInstanceId={editorProjectStore.getProjectInstanceId() ?? 0}

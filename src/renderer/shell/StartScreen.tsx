@@ -27,6 +27,7 @@ export interface StartScreenProps {
   onRequestNewProject(): void;
   onCreateFromTemplate?(): Promise<void>;
   onRequestSaveTemplate?(): void;
+  onProjectHandoff?(): void;
   currentProject?: ProjectCenterCurrentProject | null;
   onReturnToEditor?(): void;
   recoveryBanner?: ReactNode;
@@ -44,6 +45,7 @@ export function StartScreen({
   onRequestNewProject,
   onCreateFromTemplate,
   onRequestSaveTemplate,
+  onProjectHandoff,
   currentProject = null,
   onReturnToEditor,
   recoveryBanner,
@@ -146,8 +148,9 @@ export function StartScreen({
           onOpenProjectFromChooser={onOpenProjectFromChooser}
           onRequestNewProject={onRequestNewProject}
         />
-        {onExportQueue || onCreateFromTemplate || (currentProject && onRequestSaveTemplate) ? (
+        {onExportQueue || onProjectHandoff || onCreateFromTemplate || (currentProject && onRequestSaveTemplate) ? (
           <div className="project-launcher-template-actions">
+            {onProjectHandoff && <Button variant="secondary" disabled={busy || newProjectDialogOpen} onClick={onProjectHandoff}>工程封存与接收</Button>}
             {onExportQueue && <Button variant="secondary" disabled={newProjectDialogOpen} onClick={onExportQueue}>导出队列</Button>}
             {onCreateFromTemplate ? <Button variant="secondary" disabled={busy || newProjectDialogOpen}
               onClick={() => void onCreateFromTemplate()}>从模板创建工程</Button> : null}

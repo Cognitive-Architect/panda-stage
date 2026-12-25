@@ -1991,13 +1991,14 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
 ]);
 const ExportRequestShape = { ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(), outputPath: ProjectPathSchema,
   cameraMode: ExportPreparationCameraModeSchema.optional() };
+const DesktopSaveAsCommandSchema = z.strictObject({ name: z.literal('project.save-as'), ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(),
+  parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, sealPackage: z.literal(true).optional(), splitManifest: z.literal(true).optional(), sourceOperationId: z.uuid().optional() });
 export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('export.prepare'), ...ExportRequestShape, target: ExportTargetSchema,
     estimateReuse: z.boolean().optional(), checkProduction: z.boolean().optional() }),
   z.strictObject({ name: z.literal('observe.clip'), ...ExportRequestShape,
     range: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }), output: ExportOutputConfigurationSchema.optional() }),
-  z.strictObject({ name: z.literal('project.save-as'), ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(),
-    parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, sealPackage: z.literal(true).optional(), splitManifest: z.literal(true).optional(), sourceOperationId: z.uuid().optional() }),
+  DesktopSaveAsCommandSchema,
   z.strictObject({ name: z.literal('export.start'), ...Scene, jobId: z.uuid(), retry: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('export.mode'), ...Scene, jobId: z.uuid(), mode: IdleModeSchema }),
   z.strictObject({ name: z.literal('job.status'), jobId: z.uuid(), receiptMode: ReceiptModeSchema.optional() }),
@@ -2045,9 +2046,8 @@ export const DesktopProductionFeedbackDraftSchema = z.strictObject({
   action: FeedbackDraftActionSchema,
 });
 
-export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
-  DesktopProductionFeedbackDraftSchema, DesktopMuseReadingArchiveSchema,
-  z.strictObject({ name: z.literal('project.handoff'), sessionId: z.uuid(), action: z.discriminatedUnion('kind', [
+// Shared local portable-copy actions; the GUI below narrows the same native contract.
+export const PortableProjectHandoffActionSchema = z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('inspect'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'), assetOffset: TimeMsSchema.optional() }),
     z.strictObject({ kind: z.literal('read'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'),
       byteOffset: TimeMsSchema.optional(), byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() }),
@@ -2063,7 +2063,22 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
       operationIds: z.array(z.uuid()).max(64).optional(), assetOffset: TimeMsSchema.optional(),
       latePackage: z.strictObject({ packagePath: ProjectPathSchema, sha256: z.hash('sha256'),
         shotOffset: z.number().int().nonnegative().safe().optional(), assetOffset: z.number().int().nonnegative().safe().optional() }).optional() }),
-  ]) }),
+  ]);
+export type PortableProjectHandoffAction = z.infer<typeof PortableProjectHandoffActionSchema>;
+const DesktopSealCommandSchema = DesktopSaveAsCommandSchema.extend({ sealPackage: z.literal(true) });
+export const DesktopProjectHandoffWorkbenchSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('seal'), command: DesktopSealCommandSchema, authorize: z.literal('local-copy') }),
+  z.strictObject({ kind: z.literal('seal-status'), command: DesktopSealCommandSchema }),
+  z.strictObject({ kind: z.literal('handoff'), action: PortableProjectHandoffActionSchema,
+    authorize: z.literal('local-copy').optional() }).refine(({ action, authorize }) =>
+    action.kind !== 'claim-unit' && !(action.kind === 'inspect-received' && (action.latePackage || action.operationIds)) &&
+    ((action.kind !== 'receive' && action.kind !== 'restore-dependency') || authorize === 'local-copy')),
+]);
+export type DesktopProjectHandoffWorkbenchRequest = z.infer<typeof DesktopProjectHandoffWorkbenchSchema>;
+
+export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
+  DesktopProductionFeedbackDraftSchema, DesktopMuseReadingArchiveSchema,
+  z.strictObject({ name: z.literal('project.handoff'), sessionId: z.uuid(), action: PortableProjectHandoffActionSchema }),
   z.strictObject({ name: z.literal('series.delivery'), sessionId: z.uuid(), action: SeriesDeliveryActionSchema }),
   z.strictObject({ name: z.literal('series.production'), sessionId: z.uuid(), action: SeriesBatchActionSchema }),
   z.strictObject({ name: z.literal('series.template'), sessionId: z.uuid(), action: z.discriminatedUnion('kind', [

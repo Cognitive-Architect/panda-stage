@@ -168,6 +168,7 @@ describe('IPC channel registry', () => {
       'desktop-automation:rehearsal-audio',
       'desktop-automation:rehearsal-image',
       'desktop-automation:rehearsal',
+      'desktop-automation:project-handoff',
       'desktop-automation:status',
       'desktop-automation:request',
       'desktop-automation:rehearsal-observation-control',

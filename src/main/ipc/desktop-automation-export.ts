@@ -374,6 +374,12 @@ export function createDesktopExportJobs(
       await job.launchSettlement;
       if (job.nativeJobId) await exporter.waitForJob?.(job.nativeJobId);
     },
+    /** Retrieve the exact sealed-copy job without replay or arbitrary job reads. */
+    inspectPortableCopyJob(command: Extract<DesktopExportCommand, { name: 'project.save-as' }>): DesktopAutomationResult {
+      const job = jobs.get(command.jobId);
+      if (!command.sealPackage || !job || job.signature !== JSON.stringify(command)) return missing();
+      return ok(describe(job));
+    },
     inspect(command: Extract<DesktopExportCommand, { name: 'job.status' | 'job.cancel' }>): DesktopAutomationResult {
       const job = jobs.get(command.jobId);
       if (!job) return missing();

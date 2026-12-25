@@ -132,6 +132,7 @@ export const IPC_CHANNELS = Object.freeze({
   DESKTOP_AUTOMATION_REHEARSAL_AUDIO: 'desktop-automation:rehearsal-audio',
   DESKTOP_AUTOMATION_REHEARSAL_IMAGE: 'desktop-automation:rehearsal-image',
   DESKTOP_AUTOMATION_REHEARSAL: 'desktop-automation:rehearsal',
+  DESKTOP_AUTOMATION_PROJECT_HANDOFF: 'desktop-automation:project-handoff',
   DESKTOP_AUTOMATION_STATUS: 'desktop-automation:status',
   DESKTOP_AUTOMATION_REQUEST: 'desktop-automation:request',
   DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL: 'desktop-automation:rehearsal-observation-control',
