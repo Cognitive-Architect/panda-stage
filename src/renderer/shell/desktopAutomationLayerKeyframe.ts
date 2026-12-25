@@ -3,7 +3,7 @@ import {
   LayerMotionService, readTargetAuthoredKeyValues, resolveStagePickOccurrence, stagePickTakeId, targetTracks, verifyStagePickTarget,
   type LayerMotionValues, type Project,
 } from '../../domain';
-import { recordOrdinaryPopShake, planOrdinaryLayerPopShake, applySecondShakeRevision, planOrdinaryPositionComposition, applyOrdinaryPositionRangeRetime, planOrdinaryPositionGroupRetime } from '../../domain/ordinary-layer-performance';
+import { recordOrdinaryPopShake, planOrdinaryLayerPopShake, applySecondShakeRevision, planOrdinaryPositionComposition, applyOrdinaryPositionRangeRetime, planOrdinaryPositionGroupRetime, planOrdinaryTransformAmplitude } from '../../domain/ordinary-layer-performance';
 import { saveEditorialSequence } from '../../domain/services/EditorialSequenceService';
 import { insertIsolatedPlacementGuards, planLayerPointKeys } from '../../domain/services/LayerPointPlacement';
 import { shotTakeOverrides } from '../../domain/services/RehearsalChanges';
@@ -133,6 +133,13 @@ export function applyDesktopLayerKeyframe(
     return { project: preview ? project : candidate.project, label: input.soundGroup ? '动作与指定拟音共同平移' : '错帧与组选段变速',
       value: { shotId, layerId, action, preview: !!preview, occurrenceId: input.occurrenceId,
         takeId: preview ? undefined : candidate.takeId, entries: candidate.entries, ...(candidate.soundGroup && { soundGroup: candidate.soundGroup }) } };
+  }
+  if (edit.kind === 'refine-amplitude') {
+    const { kind: action, preview, ...input } = edit;
+    const plan = planOrdinaryTransformAmplitude(project, shotId, layerId, input);
+    return { project: preview ? project : plan.project, label: '精修普通属性幅度',
+      value: { shotId, layerId, action, preview: !!preview, occurrenceId: input.occurrenceId,
+        keys: plan.keys, takeId: preview ? undefined : plan.takeId } };
   }
   if (edit.kind === 'retime-position-range') {
     const candidate = applyOrdinaryPositionRangeRetime(project, shotId, layerId, edit);

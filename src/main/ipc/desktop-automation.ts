@@ -803,7 +803,7 @@ export async function startDesktopAutomation(options: {
       frame: z.number().int().nonnegative().optional(), fromTimeMs: z.number().nonnegative().optional(),
       timeDomain: z.literal('shot-local').optional().catch(undefined),
       action: z.enum(['upsert', 'delete', 'copy', 'move', 'hold', 'easing', 'place-points', 'retime-position-range', 'retime-position-group',
-        'compose-position', 'author-pop-shake', 'revise-second-shake', 'replace-authored', 'upsert-many']).optional().catch(undefined),
+        'compose-position', 'author-pop-shake', 'revise-second-shake', 'replace-authored', 'upsert-many', 'refine-amplitude']).optional().catch(undefined),
       kind: z.enum(['image', 'audio', 'animation']).optional().catch(undefined),
       usage: z.enum(['uncategorized', 'background', 'character', 'prop', 'effect', 'dialogue', 'bgm', 'sfx']).optional().catch(undefined),
       scope: z.enum(['definition', 'instance']).optional().catch(undefined),

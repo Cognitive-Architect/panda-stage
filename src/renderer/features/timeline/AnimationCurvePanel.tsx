@@ -17,6 +17,7 @@ import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
 import { OrdinaryGroupRetimeControls } from './OrdinaryGroupRetimeControls';
+import { OrdinaryAmplitudeControls } from './OrdinaryAmplitudeControls';
 import { AnimationKeyRangeControls } from './AnimationKeyRangeControls';
 import type { AnimationCurveDraft } from './AnimationCurveDraft';
 import { commitDiscreteKeyEasing } from './dopeSheetEditing';
@@ -129,8 +130,8 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
       ],
     });
   }
-  const draftOwnerRef = useRef<'group' | 'curve' | null>(null);
-  const [draftOwner, setDraftOwner] = useState<'group' | 'curve' | null>(null);
+  const draftOwnerRef = useRef<'group' | 'curve' | 'amplitude' | null>(null);
+  const [draftOwner, setDraftOwner] = useState<'group' | 'curve' | 'amplitude' | null>(null);
   const publishCurveDraft = useCallback((value: AnimationCurveDraft | null) => {
     draftOwnerRef.current = value ? 'curve' : null;
     setDraftOwner(draftOwnerRef.current);
@@ -146,6 +147,19 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
       setRichDraft(null);
     }
     draftOwnerRef.current = value ? 'group' : null;
+    setDraftOwner(draftOwnerRef.current);
+    onDraft?.(value);
+  }, [onDraft]);
+  const publishAmplitudeDraft = useCallback((value: AnimationCurveDraft | null) => {
+    if (!value && draftOwnerRef.current !== 'amplitude') return;
+    if (value) {
+      const active = drag.current;
+      drag.current = null;
+      if (active && svg.current?.hasPointerCapture(active.pointer)) svg.current.releasePointerCapture(active.pointer);
+      setHandles(undefined);
+      setRichDraft(null);
+    }
+    draftOwnerRef.current = value ? 'amplitude' : null;
     setDraftOwner(draftOwnerRef.current);
     onDraft?.(value);
   }, [onDraft]);
@@ -552,7 +566,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
   return <section className="animation-curve-panel" aria-label="属性曲线" onKeyDown={(event) => {
     if (event.key !== 'Escape') return;
     event.stopPropagation();
-    if (draftOwner === 'group' || drag.current || richDraft !== null || hasStaleRichSelection || trackMissing) {
+    if (draftOwner === 'group' || draftOwner === 'amplitude' || drag.current || richDraft !== null || hasStaleRichSelection || trackMissing) {
       cancelPropertyDraft();
     } else onClose?.();
   }}>
@@ -848,6 +862,10 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
         (rangeMode !== 'reverse' && (!Number.isSafeInteger(rangeFrames) ||
           (rangeMode === 'move' ? rangeFrames === 0 : rangeFrames < 1)))} onClick={retime}>应用到当前属性</Button>
       <OrdinaryGroupRetimeControls snapshot={snapshot} shot={shot} layerId={layer.id} selected={selectedTimeItems} ownsDraft={draftOwner === 'group'} onDraft={publishGroupDraft} />
+      {track.target.kind === 'layer' && track.property.startsWith('transform.') && layer.source.kind === 'asset' &&
+        <OrdinaryAmplitudeControls snapshot={snapshot} shot={shot} layerId={layer.id} track={track}
+          startMs={startMs} endMs={endMs} currentTimeMs={currentTimeMs} disabled={trackReadOnly}
+          ownsDraft={draftOwner === 'amplitude'} onDraft={publishAmplitudeDraft} />}
       <AnimationKeyRangeControls
         key={String(instance) + shot.id + layer.id}
         track={track} snapshot={snapshot} shotId={shot.id} durationMs={shot.durationMs}

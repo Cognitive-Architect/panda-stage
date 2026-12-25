@@ -265,6 +265,38 @@ export function editAnimationPropertyRange(
     candidate === track ? { ...track, keys } : candidate), checkTimes);
 }
 
+/** Adjust deviations of a native linear interior from the fixed end-pose line.
+ * Keep every timestamp and endpoint segment outside the range exactly intact. */
+export function refineAnimationPropertyAmplitude(
+  project: Project, address: Omit<AnimationPropertyKeyAddress, 'keyTimeMs'>,
+  startMs: number, endMs: number, factor: number,
+): Project {
+  const shot = project.shots.find(row => row.id === address.shotId);
+  const layer = shot?.layers.find(row => row.id === address.target.layerId);
+  const clip = layer?.shotMotion;
+  const track = clip?.tracks.find(row => row.property === address.property && sameAnimationTarget(row.target, address.target));
+  if (!shot || !layer || !clip || !track || layer.locked || !address.property.startsWith('transform.') ||
+      !Number.isFinite(factor) || factor < 0) throw Error('所选属性幅度不可编辑。');
+  const start = track.keys.findIndex(key => key.timeMs === startMs);
+  const end = track.keys.findIndex(key => key.timeMs === endMs);
+  if (start < 0 || end - start < 2 || endMs > shot.durationMs) throw Error('请选择含中间键的完整起止区段。');
+  const selected = track.keys.slice(start, end + 1);
+  if (selected.slice(0, -1).some(key => key.interpolationToNext !== 'linear' || key.curveToNext) ||
+      selected.slice(1, -1).some(key => key.dialogueAnchorId)) throw Error('非线性或锁定对白锚点不能进行此幅度精修。');
+  const left = selected[0]!, right = selected.at(-1)!;
+  const first = animationFrameIndex(startMs), last = animationFrameIndex(endMs);
+  const keys = track.keys.map((key, index) => {
+    if (index <= start || index >= end) return key;
+    const baseline = left.value + (right.value - left.value) * (animationFrameIndex(key.timeMs) - first) / (last - first);
+    const value = factor === 1 ? key.value : baseline + (key.value - baseline) * factor;
+    if (!Number.isFinite(value)) throw Error('幅度超出有效数值范围。');
+    return value === key.value ? key : { ...key, value };
+  });
+  if (keys.every((key, i) => key === track.keys[i])) return project;
+  return commitTrackChanges(project, shot, layer, clip.tracks.map(row => row === track ? { ...track, keys } : row),
+    selected.map(key => key.timeMs));
+}
+
 /** Move uses a signed frame delta. Scale and hold use positive frame lengths. */
 export function retimeAnimationPropertyRange(
   project: Project, address: Omit<AnimationPropertyKeyAddress, 'keyTimeMs'>,

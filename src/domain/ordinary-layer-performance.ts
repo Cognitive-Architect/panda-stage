@@ -4,7 +4,7 @@ import { ProjectSchema, type Project } from './models/project';
 import { assertShotEditable } from './models/shotFinal';
 import { OrdinaryPopShakeRecordSchema, SecondShakeReceiptSchema, type OrdinaryLayerPopShake,
   type OrdinaryPopShakeRecord, type SecondShakeReceipt, type OrdinaryPositionComposition, type OrdinaryPositionRangeRetime,
-  OrdinaryPositionGroupRetimeSchema, type OrdinaryPositionGroupRetime } from './models/ordinaryLayerPerformance';
+  OrdinaryPositionGroupRetimeSchema, type OrdinaryPositionGroupRetime, OrdinaryTransformAmplitudeSchema, type OrdinaryTransformAmplitude } from './models/ordinaryLayerPerformance';
 import { stableReceiptJson } from './scene/stable-receipt-json';
 import { canInsertLayerRootMotion } from './layer-animation';
 import { evaluateAnimationTrackAtTime } from './evaluate-animation-core';
@@ -16,7 +16,7 @@ import { planEffectCueRetime } from './services/EffectCueRetimeService';
 import { planClipGroupMove, applyClipGroupMove } from './services/TimelineClipGroupService';
 import { resolveClipSyncPoint } from './services/EffectCueService';
 import type { Shot } from './models/shot';
-import { editAnimationPropertyKey, retimeAnimationPropertyRange } from './services/AnimationPropertyCurveService';
+import { editAnimationPropertyKey, retimeAnimationPropertyRange, refineAnimationPropertyAmplitude } from './services/AnimationPropertyCurveService';
 
 export { SecondShakeReceiptSchema } from './models/ordinaryLayerPerformance';
 const property = 'transform.offsetX' as const;
@@ -481,6 +481,48 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
     clips: [...new Set([...following, ...fixed])].map(id => ({ id, name: clips.get(id)!.name,
       explicit: explicit.has(id), markerFollow: consumed.has(id), mode: following.has(id) ? 'follow' : 'fixed',
       beforeMs: clips.get(id)!.startMs, afterMs: after.audioClips.find(row => row.id === id)!.startMs })) } };
+}
+
+/** A bounded ordinary transform range, including an explicitly chosen private occurrence. */
+export function planOrdinaryTransformAmplitude(project: Project, shotId: string, layerId: string, raw: OrdinaryTransformAmplitude,
+  createId = () => crypto.randomUUID()) {
+  const input = OrdinaryTransformAmplitudeSchema.parse(raw);
+  assertShotEditable(project, shotId);
+  const source = project.shots.find(row => row.id === shotId);
+  if (!source) throw Error('镜头已不存在。');
+  const bounds = input.sequenceId && input.occurrenceId
+    ? resolveOccurrenceExclusiveBounds(project, input.sequenceId, input.occurrenceId) : undefined;
+  const sequence = bounds?.sequence, span = bounds?.span, occurrence = bounds?.picked;
+  const set = project.shotTakes?.find(row => row.shotId === shotId);
+  const startMs = input.expectedKeys[0]!.timeMs, endMs = input.expectedKeys.at(-1)!.timeMs;
+  if (bounds && (bounds.span.shot.id !== shotId || bounds.span.rate !== 1 ||
+      bounds.picked.cueRetimeSelection || bounds.picked.intentionalAirborne?.length || bounds.picked.intentionalMisses?.length ||
+      startMs < bounds.sourceMin || endMs >= bounds.sourceMax)) throw Error('所选出场或保护范围不适用。');
+  if (!span && (set || project.editorialSequences?.some(row => row.occurrences.some(item => item.shotId === shotId))))
+    throw Error('共享镜头必须明确指定独立出场。');
+  const shot = span?.shot ?? source;
+  const base: Project = span ? { ...project, shots: project.shots.map(row => row.id === shotId ? shot : row) } : project;
+  const image = ordinaryImage(base, shotId, layerId);
+  if (!plainOrdinaryImage(base, image, !!span)) throw Error('选择的图片具有接触、效果或共享依赖，请保留原演法。');
+  const track = targetTracks(image.layer.shotMotion?.tracks ?? [], { kind: 'layer', layerId }).find(row => row.property === input.property);
+  if (!track || stableReceiptJson(track.keys.filter(key => key.timeMs >= startMs && key.timeMs <= endMs)) !== stableReceiptJson(input.expectedKeys))
+    throw Error('选段已变化，请重新选择。');
+  const edited = refineAnimationPropertyAmplitude(base, { shotId, target: { kind: 'layer', layerId }, property: input.property }, startMs, endMs, input.factor);
+  const keys = edited.shots.find(row => row.id === shotId)!.layers.find(row => row.id === layerId)!
+    .shotMotion!.tracks.find(row => row.target.kind === 'layer' && row.property === input.property)!.keys;
+  if (edited === base) return { project, previewProject: base, keys };
+  if (!span || !occurrence || !sequence) return { project: edited, previewProject: edited, keys };
+  const alternate = edited.shots.find(row => row.id === shotId)!;
+  const existing = set ?? { shotId, activeId: createId(), takes: [] };
+  const prior = existing.takes.length ? existing.takes : [{ id: existing.activeId, name: '原版', overrides: [] }];
+  const takeId = createId();
+  return { project: ProjectSchema.parse({ ...project,
+    shotTakes: [...(project.shotTakes ?? []).filter(row => row.shotId !== shotId),
+      { ...existing, takes: [...prior, { id: takeId, name: '幅度精修 ' + takeId, overrides: shotTakeOverrides(source, alternate) }] }],
+    editorialSequences: project.editorialSequences!.map(row => row.id !== sequence.id ? row : {
+      ...row, occurrences: row.occurrences.map(item => item.id !== occurrence.id ? item : { ...item, takeId }),
+    }),
+  }), previewProject: edited, keys, takeId };
 }
 
 /** Both boundaries must hold independently. An open flight holds its last value after the final key. */
