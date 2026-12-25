@@ -92,7 +92,7 @@ const MarkedGripPoint = z.strictObject({ layerId: z.uuid(), partId: z.string().m
 export const RehearsalOcclusionRuleSchema = z.strictObject({
   occluderLayerId: z.uuid(), subjectLayerId: z.uuid(), eyeRegion: EyeRegion,
   eyeRegionSpace: z.enum(['display', 'subject-head']).optional(),
-  regionKind: z.enum(['eye', 'hand']).optional(),
+  regionKind: z.enum(['eye', 'hand', 'mouth']).optional(),
   ignoredFrames: z.array(Frame).max(24).optional(),
 }).refine(row => row.occluderLayerId !== row.subjectLayerId);
 export const RehearsalGripRuleSchema = z.strictObject({
@@ -122,6 +122,8 @@ export const RehearsalPerformanceReviewSchema = z.strictObject({
       pngSha256: ReviewDigest, coveredPixels: Frame, exposedPixels: Frame, unknownPixels: Frame,
       // Clock eligibility only, not a guarantee that an authored box matches this picture.
       nativeMarkClock: z.enum(['exact', 'off-grid']).optional() })).max(3).optional(),
+    // Fresh, identical retained pixel proof matched an author registration.
+    intentionalOcclusionFrames: z.array(Frame).max(3).optional(),
     checkDigest: ReviewDigest.optional(),
     peak: NativePeak.extend({ overlapRatio: z.number().min(0).max(1), adjacentFrames: z.tuple([Frame, Frame]) }).optional(),
     /** Exact source-clock locators for retained picture inspection, not pixel conclusions. */

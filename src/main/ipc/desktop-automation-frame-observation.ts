@@ -1,7 +1,8 @@
 import { planRehearsalBeatWindow, rehearsalBeatLane, type BeatLane, type BeatWindowPlan } from '../../domain/services/RehearsalBeatObservation';
 import { verifyEditorialMissMedia } from './desktop-automation-miss-media';
 import { readRigidOcclusionContour } from './desktop-automation-occlusion-contour';
-import { readEditorialEyeReview, readRehearsalPerformanceReview } from './desktop-automation-performance-review';
+import { matchingIntentionalOcclusion } from '../../domain/services/ReviewMarkService';
+import { applyConfirmedEyeIntent, readEditorialEyeReview, readRehearsalPerformanceReview } from './desktop-automation-performance-review';
 import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
 import { batchObservationStatusView } from './desktop-automation-observation-receipts';
@@ -480,6 +481,7 @@ type Batch = {
   beatUsesFullContext?: true;
   picturePairs?: Awaited<ReturnType<typeof captureRehearsalPixelPairs>>;
   audit?: { rules: RehearsalObservationAudit; shotId: string };
+  occlusionFullOutput?: true;
   alignment?: { referenceId: string; layerId: string };
   prefixPlayback?: { owner: Job; path: string; frames: number[]; soundtracks: Soundtrack[]; silentPath?: string;
     candidates: Parameters<typeof comparisonHtml>[2]; variants: Map<string, string>; targetLocal?: true };
@@ -1032,8 +1034,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const reference = comparison?.candidateId === id && batch.assessment.find(row => row.id === comparison.referenceId);
     const performance = continuous.performanceReview;
     const eye = performance?.eye;
-    const performanceReview = eye?.contourSamples ? { ...performance, eye: { ...eye,
-      contourSamples: eye.contourSamples.filter(sample => available.has(sample.frame)) } } : performance;
+    const performanceReview = eye?.contourSamples ? { ...performance, eye: applyConfirmedEyeIntent({ ...eye,
+      contourSamples: eye.contourSamples.filter(sample => available.has(sample.frame)) }, new Set(available.keys()), batch.fps!) } : performance;
     return { ...report, ...(performanceReview && { performanceReview }), authoredNotes: report.authoredNotes.map(note => ({
       ...note, evidence: {
         candidateVersion: lane.version,
@@ -1912,6 +1914,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         widthRatio: portableFollow.width / renderSettings.width, heightRatio: portableFollow.height / renderSettings.height };
     }
     if (action.continuous?.audit) batch.audit = { rules: action.continuous.audit, shotId: shot.id };
+    if (batch.audit?.rules.eyeOcclusion && !action.region && !action.layerIds && !action.continuous?.follow &&
+      renderSettings.width === baseline.project.width && renderSettings.height === baseline.project.height) batch.occlusionFullOutput = true;
     if (frameIndexes) {
       batch.fps = baseline.project.fps;
       batch.continuousFrames = frameIndexes;
@@ -2906,6 +2910,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 if (renderSettings.width !== preview.width || renderSettings.height !== preview.height) continue;
                 const selected = eye.peakPictureFrames?.map(item => item.frame) ?? batch.priorityFrames ?? frameIndexes.slice(0, 1);
                 const samples: NonNullable<NonNullable<RehearsalPerformanceReview['eye']>['contourSamples']> = [];
+                const confirmedFrames: number[] = [];
                 const retained = retainedContinuousFrames(batch, variant.id);
                 for (const frame of selected.slice(0, 3)) {
                   const capture = retained.get(frame);
@@ -2919,11 +2924,25 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   if (!bytes || retainedContinuousFrames(batch, variant.id, frame).get(frame)?.frame !== capture.frame) continue;
                   const result = await readRigidOcclusionContour(projectRoot, batch.frozenMedia, preview,
                     mapped?.shot ?? target, mapped?.shotLocalTimeMs ?? timeMs, frame, contourRule, bytes, action.cameraMode ?? 'static');
-                  if (result) samples.push({ ...result, timeMs, ...(mapped && {
-                    nativeMarkClock: isValidFrameTime(mapped.shotLocalTimeMs, preview.fps) ? 'exact' : 'off-grid',
-                  }) });
+                  if (result) {
+                    samples.push({ ...result, timeMs, ...(mapped && {
+                      nativeMarkClock: isValidFrameTime(mapped.shotLocalTimeMs, preview.fps) ? 'exact' : 'off-grid',
+                    }) });
+                    // Only the original lane is an editable current Take. A
+                    // candidate's projection cannot inherit its acceptance.
+                    const scope = eye.outputScope;
+                    if (scope && mapped && variant.id === batch.scope.setId &&
+                      matchingIntentionalOcclusion(frozenBaseline.project, { ...result, timeMs, sourceTimeMs: mapped.shotLocalTimeMs,
+                        jobId: batch.id, projectId: frozenBaseline.project.id, shotId: batch.scope.shotId, revision: batch.revision,
+                        sequenceId: scope.sequenceId, occurrenceId: scope.occurrenceId, takeId: scope.takeId,
+                        candidateId: variant.id, candidateVersion: scope.candidateVersion, subjectLayerId: contourRule.subjectLayerId,
+                        occluderLayerId: contourRule.occluderLayerId, regionKind: contourRule.regionKind })) confirmedFrames.push(frame);
+                  }
                 }
-                if (samples.length && !batch.cancelling && !invalidateStaleContinuous(batch)) eye.contourSamples = samples;
+                if (samples.length && !batch.cancelling && !invalidateStaleContinuous(batch)) {
+                  eye.contourSamples = samples;
+                  if (confirmedFrames.length) eye.intentionalOcclusionFrames = confirmedFrames;
+                }
               } catch { /* Actual retained images remain available even if contour cannot be verified. */ }
             }
           }
@@ -3516,7 +3535,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }));
     },
     async readOcclusionPicture(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number,
-      candidateId: string, candidateVersion: number, frameIndex: number): Promise<DesktopAutomationResult> {
+      candidateId: string, candidateVersion: number, frameIndex: number, problem = false): Promise<DesktopAutomationResult> {
       const batch = accessibleBatch(jobId);
       if (!batch || batch.status === 'running' || !matchesObservationScope(batch, root, session, expectedRevision) ||
           candidateId !== batch.scope.setId || batch.assessment.find(row => row.id === candidateId)?.version !== candidateVersion) {
@@ -3528,19 +3547,32 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const eye = batch.continuousRows?.get(candidateId)?.performanceReview?.eye;
       const scope = eye?.outputScope, sample = eye?.contourSamples?.find(item => item.frame === frameIndex);
       const captured = retainedContinuousFrames(batch, candidateId, frameIndex).get(frameIndex);
-      if (!scope || !sample || !captured || !eye || scope.candidateId !== candidateId || scope.candidateVersion !== candidateVersion ||
-          captured.frame.editorial?.occurrenceId !== scope.occurrenceId || captured.frame.editorial.timeMs !== sample.timeMs) {
-        return fail('NOT_FOUND', '该出镜的真实轮廓或画格不可核对。');
+      if (!scope || !captured || !eye || scope.candidateId !== candidateId || scope.candidateVersion !== candidateVersion ||
+          !scope.exclusiveFrames.includes(frameIndex) || captured.frame.editorial?.occurrenceId !== scope.occurrenceId ||
+          captured.frame.editorial.timeMs !== exportFrameTimeMs(frameIndex, snapshot.project.fps)) {
+        return fail('NOT_FOUND', '该出镜的真实画格不可核对。');
       }
-      const { nativeMarkClock, ...picture } = sample;
-      if (nativeMarkClock === 'off-grid' || !isValidFrameTime(captured.frame.shotTimeMs, snapshot.project.fps))
+      if (sample?.nativeMarkClock === 'off-grid' || !isValidFrameTime(captured.frame.shotTimeMs, snapshot.project.fps))
         return fail('UNAVAILABLE', '此画格未与原生批注帧对齐，仍可查看留档，但不能关联批注。');
+      const region = eye.input.eyeRegion;
+      if (!sample && (!problem || eye.input.eyeRegionSpace === 'subject-head' || captured.frame.width !== snapshot.project.width ||
+        captured.frame.height !== snapshot.project.height || !batch.occlusionFullOutput || ![region.x, region.y, region.width, region.height].every(Number.isSafeInteger) ||
+        region.x < 0 || region.y < 0 || region.x + region.width > snapshot.project.width || region.y + region.height > snapshot.project.height)) {
+        return fail('NOT_FOUND', '没有可关联的完整原生画格或像素区域。');
+      }
       const bytes = await readCapturedFrame(captured.job, captured.frame.path, batch);
-      if (!bytes || createHash('sha256').update(bytes).digest('hex') !== sample.pngSha256 ||
+      const sha = bytes && createHash('sha256').update(bytes).digest('hex');
+      if (!sha || sample && (sha !== sample.pngSha256 || sample.timeMs !== captured.frame.editorial.timeMs) ||
           !sameSnapshot(getSnapshot(root), snapshot) || accessibleBatch(jobId) !== batch ||
           retainedContinuousFrames(batch, candidateId, frameIndex).get(frameIndex)?.frame !== captured.frame) {
         return fail('NOT_FOUND', '原始留档或工程版本已变化。');
       }
+      // A genuine retained picture may still have no supported contour. It
+      // can be marked as a problem, never accepted as a measured occlusion.
+      const picture = sample ? { frame: sample.frame, timeMs: sample.timeMs, region: sample.region, pngSha256: sample.pngSha256,
+        coveredPixels: sample.coveredPixels, exposedPixels: sample.exposedPixels, unknownPixels: sample.unknownPixels }
+        : { frame: frameIndex, timeMs: captured.frame.editorial.timeMs, region, pngSha256: sha,
+          coveredPixels: 0, exposedPixels: 0, unknownPixels: region.width * region.height };
       return ok({ jobId, projectId: session.projectId, shotId: batch.scope.shotId, sequenceId: scope.sequenceId, occurrenceId: scope.occurrenceId,
         ...(scope.takeId && { takeId: scope.takeId }), candidateId, candidateVersion, revision: expectedRevision,
         sourceTimeMs: captured.frame.shotTimeMs, subjectLayerId: eye.input.subjectLayerId, occluderLayerId: eye.input.occluderLayerId,

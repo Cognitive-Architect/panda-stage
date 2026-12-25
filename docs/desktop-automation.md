@@ -243,6 +243,8 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 
 同一镜头连续观察的 `continuous.audit.eyeOcclusion {occluderLayerId,subjectLayerId,eyeRegion,eyeRegionSpace?,ignoredFrames?}` 与 `continuous.audit.gripSlip {referenceId,handPoint,propPoint,gripStartFrame,releaseFrame,slipThresholdPx?,occludedFrames?,intentionalOffsetFrames?}` 直接复用上述正式检查。眼框为舞台显示坐标（或指定角色的头部局部坐标），不是缩放后的观察图坐标；握点为明确部件的归一化坐标，握持窗口必须落在本次连续观察区间内，且不含松手帧。参考 ID 必须是本批冻结候选之一且至少有另一版本；相同内容的不同版本可比较。返回每版 `audit.performanceReview`，在同一 `rehearsal.frame.summary` 摘要中保留真实版本、源检查 digest、范围、峰值、未核区间及声明事实。已知遮挡帧不核握点；故意偏移声明不清除实测数据。眼部几何边界使用本批已验证源的普通显式 alpha PNG；不支持的格式、替换源及复杂变形仍是未核证据，不把完整矩形猜作不透明区域。留档 PNG 缺失或取消和几何检查是不同的覆盖维度；原版/候选回跳仅针对对应留档帧及当前有效候选版本。工作台“审片疑点”使用同一请求及回执，不修改工程或 History。
 
+在原生尺寸、明确出镜的 `continuous.audit.eyeOcclusion` 观察，`regionKind` 可为 `eye`、`mouth`、`hand`。从实际原版留档画格的眼、嘴或手框进入本次出镜的局部返工，按原 Take、作品帧及源帧核对明确的两层对象；共享源镜不直接改写。`review.mark.occlusion-note` 传当前 `session / expectedRevision / shotId / confirm:true`、`purpose:"problem"` 和原观察 `observation:{jobId,candidateId,candidateVersion,frameIndex}`，可省略 `markId` 以从原框建立返修批注，也可附匹配的既有批注。回执的 `pictureLocation`（`query / review-marks` 同样可查）在正式依赖仍匹配时给出原出镜的精确对象与可用编辑，原版共享/备用演法按出镜局部返工；未知像素仍为未知。此操作写一笔批注历史，不认定遮挡有意。GUI「记下返修框并定位」仅在当前工程完成此笔批注（无其他正式内容变化）时，将原始留档定位衔接到该出镜的当前修订；证据仍保留原修订，迟到或另有编辑的画格不跳转。只有明确认可以既有 `markId` 及实际留档（省略 `purpose`）记录，随后再次取得相同画格或明确登记区间内的新原生轮廓证据、对象与区域和当前依赖仍匹配、像素可核，才在原版的 `intentionalOcclusionFrames` 略过相应帧的该条几何提示；保留原测量、其他异常及未核范围，不让候选继承认可。不以仅几何、复杂未知或缺失画格作为通过证明；批注不进入正式成片。旧观察修订或非原生源帧不能写关联批注。
+
 `notes[]` 可附人工 `possibleCause` 和已绑定 `source:{kind:"dialogue"|"timeline-event"|"audio-clip"|"marker",id}`。仅在候选中核到确切帧时钟与对象才可跳转；否则保留人工记录但不猜近邻。原版回跳只在同工程、同修订选中已核对象，候选差异在原速对照播放器跳至留档帧。
 
 

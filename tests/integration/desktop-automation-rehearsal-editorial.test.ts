@@ -1946,6 +1946,49 @@ it('retains a verified native contour through the original occurrence ReviewMark
     expect(handSaved.data.mark.visibleHand.retainedPicture).toMatchObject({ regionKind: 'hand', exposedPixels: 1, pngSha256: hash(png) });
     expect(handSaved.data.mark.intentionalOcclusion).toBeUndefined();
 
+    // A direct problem annotation uses the actual original frame without a
+    // caller-provided mark or a false acceptance. Reopening the observation
+    // after intentional acknowledgement suppresses only the matching frame.
+    async function observeMouth() {
+      const state = (await run('query', { target: { kind: 'project' } })).data;
+      const rehearsal = (await run('rehearsal', { session: state.session, action: { kind: 'start', goal: '原框返修',
+        expectedRevision: state.revision, shotIds: [IDS.shot], variants: [{ label: '另一版', operations: [{ name: 'layer.keyframe',
+          shotId: IDS.shot, layerId: IDS.layerAsset, edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': 4 } } }] }] } })).data;
+      const job = randomUUID();
+      await run('rehearsal', { session: state.session, action: { kind: 'observe', setId: rehearsal.setId, shotId: IDS.shot, jobId: job,
+        expectedRevision: state.revision, candidateIds: [rehearsal.setId], output: { width: project.width, height: project.height },
+        continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: second, startFrame: 27, endFrame: 30, priorityFrames: [27],
+          audit: { eyeOcclusion: { occluderLayerId: IDS.layerAsset, subjectLayerId: IDS.layerBg, regionKind: 'mouth',
+            eyeRegion: { x: 100, y: 100, width: 4, height: 4 } } } } } });
+      await observation.whenSettled(job);
+      const receipt = (await run('job.status', { jobId: job })).data.candidates[0];
+      return { eye: receipt.audit.performanceReview.eye, request: { session: state.session, expectedRevision: state.revision,
+        shotId: IDS.shot, confirm: true, observation: { jobId: job, candidateId: rehearsal.setId, candidateVersion: receipt.version, frameIndex: 27 } } };
+    }
+    const problemReview = await observeMouth();
+    const problem = await run('review.mark.occlusion-note', { ...problemReview.request, purpose: 'problem' });
+    expect(problem.data.mark.retainedProblem.retainedPicture).toMatchObject({ regionKind: 'mouth', occurrenceId: second, frame: 27 });
+    expect(problem.data.mark.intentionalOcclusion).toBeUndefined();
+    expect(problem.data.pictureLocation).toMatchObject({ occurrenceId: second, frame: 27, sourceTimeMs: 125, sourceEditable: false });
+    await expect(run('review.mark.occlusion-note', { ...problemReview.request, purpose: 'problem' })).rejects.toThrow();
+    const intentionReview = await observeMouth();
+    await run('review.mark.occlusion-note', { ...intentionReview.request, markId: problem.data.markId });
+    const confirmed = await observeMouth();
+    expect(confirmed.eye.intentionalOcclusionFrames).toEqual([27]);
+    expect(confirmed.eye.contourSamples).toEqual(expect.arrayContaining([expect.objectContaining({ frame: 27, coveredPixels: 15 })]));
+    expect(confirmed.eye.suspiciousRanges).toMatchObject([{ peakFrame: 29 }, { peakFrame: 30 }]);
+    expect(confirmed.eye.peak?.frame).toBe(29);
+    expect(confirmed.eye.peakPictureFrames.map((row: { frame: number }) => row.frame)).toEqual([29, 28, 30]);
+    // F30 was retained but is outside the measured three contour samples.
+    // It remains a valid problem reference, with unknown pixels and no proof
+    // of intentional occlusion or independent source editing.
+    const unknownRequest = { ...confirmed.request, observation: { ...confirmed.request.observation, frameIndex: 30 } };
+    await expect(run('review.mark.occlusion-note', { ...unknownRequest, markId })).rejects.toThrow();
+    const unknown = await run('review.mark.occlusion-note', { ...unknownRequest, purpose: 'problem' });
+    expect(unknown.data.mark.retainedProblem.retainedPicture).toMatchObject({ frame: 30, unknownPixels: 16, coveredPixels: 0 });
+    expect(unknown.data.mark.intentionalOcclusion).toBeUndefined();
+
+
   } finally { observation.cancelActiveCapture(); close(); editorProjectStore.clear(); await rm(directory, { recursive: true, force: true }); }
 }, 20_000);
 

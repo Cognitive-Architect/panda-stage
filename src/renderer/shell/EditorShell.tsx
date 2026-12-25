@@ -4489,6 +4489,10 @@ export function EditorShell(): React.JSX.Element {
               impactEntry={impactEntry?.instanceId === openInstanceId && impactEntry?.locator.shotId === currentShotId ? impactEntry : undefined}
               onImpactPreview={(draft, shotId) => openGenesisPreview.current(draft, shotId, 'project')}
               onEditorialPreview={openVerifiedLiveEditorialPreview}
+              onOccurrenceReview={(picture, instanceId, revision) => {
+                workbench.current?.show('assets');
+                return resourceCommands.current?.openOccurrenceReview?.({ picture, instanceId, revision }) ?? false;
+              }}
               onClose={() => { setRehearsalOpen(false); setDeliveryDraft(undefined); setImpactEntry(undefined); }} />
           )}
           {productPreviewOpen && !staleEditorialPreview ? (

@@ -1,8 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import type { OcclusionPictureReference } from '../../../domain/models/reviewMark';
+import { selectionStore } from '../../stores/selectionStore';
+import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
+import { audioClipSelectionStore } from '../../stores/audioClipSelectionStore';
+import { shotStore } from '../../stores/shotStore';
+import { timelineUiStore } from '../timeline/timelineUiStore';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import type { RehearsalDraftSchema } from '../../../shared/desktop-automation-rehearsal-api';
 import type { DesktopAutomationRendererRequest } from '../../../shared/desktop-automation-api';
-import { verifyVisibleHandMark } from '../../../domain/services/ReviewMarkService';
+import { locateRetainedReviewPicture, verifyVisibleHandMark } from '../../../domain/services/ReviewMarkService';
 import { inspectGripSlip } from '../../../domain/services/GripSlipCheckService';
 import { frameTimeMs } from '../../../domain/timeline/frame-grid';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
@@ -11,14 +17,14 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
 type Scope = { session: Command['session']; setId: string };
 type Input = Extract<Command['action'], { kind: 'occurrence-key-start' }>['input'];
-type Props = { snapshot: EditorProjectSnapshot; sequenceId: string; occurrenceId: string };
+type Props = { snapshot: EditorProjectSnapshot; sequenceId: string; occurrenceId: string; reviewPicture?: OcclusionPictureReference; reviewRevision?: number };
 
 export function EditorialOccurrenceKeyRework(props: Props) {
   return <ScopedOccurrenceKeyRework key={JSON.stringify([editorProjectStore.getProjectInstanceId(),
     props.snapshot.project.id, props.sequenceId, props.occurrenceId])} {...props} />;
 }
 
-function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props) {
+function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId, reviewPicture, reviewRevision }: Props) {
   const span = editorialClock(editorialView(snapshot.project, sequenceId)).spans.find(row => row.occurrence?.id === occurrenceId);
   const options = span ? span.shot.layers.flatMap(layer => {
     if (layer.locked || layer.source.kind !== 'asset') return [];
@@ -71,6 +77,15 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
     };
   }, []);
   const chosen = chosenRevision === snapshot.revision ? options.find(option => option.id === selected) : undefined;
+  const photoLocation = reviewPicture && (reviewRevision ?? reviewPicture.revision) === snapshot.revision && reviewPicture.sequenceId === sequenceId &&
+    reviewPicture.occurrenceId === occurrenceId ? locateRetainedReviewPicture(snapshot.project, reviewPicture) : undefined;
+  const reviewDetails = useRef<HTMLDetailsElement>(null);
+  useLayoutEffect(() => { if (reviewPicture && reviewDetails.current) reviewDetails.current.open = true; }, [reviewPicture]);
+  const choose = (option: typeof options[number] | undefined) => {
+    setGripProof(undefined); setVisibleHandMarkId(''); setSelected(option?.id ?? ''); setValue(option ? String(option.key.value) : '');
+    setChosenRevision(snapshot.revision); setProtectionChoice('');
+  };
+
   const validProtection = protectionChoice === 'none' || protectionChoice === 'range' && protectStart.trim() && protectEnd.trim() &&
     Number.isSafeInteger(Number(protectStart)) && Number.isSafeInteger(Number(protectEnd)) &&
     Number(protectStart) >= 0 && Number(protectEnd) > Number(protectStart);
@@ -143,13 +158,31 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
     }
   };
   if (!span) return null;
-  return <details>
+  return <details ref={reviewDetails}>
     <summary>本次出场局部返工</summary>
+    {photoLocation && reviewPicture && <div>
+      <p>作品 F{photoLocation.frame} · 源镜 F{Math.round(photoLocation.sourceTimeMs * snapshot.project.fps / 1000)} · {reviewPicture.unknownPixels ? '部分或全部像素未知；下列对象是明确选择，非自动识别。' : '已核对原框实际像素。'}</p>
+      {photoLocation.targets.map(target => {
+        const option = options.find(row => row.layer.id === target.layerId && row.key.timeMs === photoLocation.sourceTimeMs);
+        return <p key={target.layerId}>{target.name}
+          {option && !scope && <button type="button" disabled={pending} onClick={() => {
+            if (editorProjectStore.getSnapshot() !== snapshot) return;
+            choose(option);
+          }}>选中此出场横移键</button>}
+          {photoLocation.sourceEditable && target.editable && <button type="button" disabled={pending || Boolean(scope)} onClick={() => {
+            if (editorProjectStore.getSnapshot() !== snapshot) return;
+            shotStore.select(photoLocation.shotId);
+            dialogueSelectionStore.clear(); audioClipSelectionStore.clear(); selectionStore.clear(); selectionStore.select(target.layerId);
+            timelineUiStore.seek(photoLocation.sourceTimeMs, span.shot.durationMs);
+          }}>定位源镜对象及时间</button>}
+          {!option && !photoLocation.sourceEditable && ' · 此位置没有可直接选择的独立横移键；不会跳到共享源镜。'}</p>;
+      })}
+    </div>}
+
     {!scope ? <>
       <label>横移关键帧<select value={chosen ? selected : ''} disabled={pending} onChange={event => {
         const option = options.find(row => row.id === event.target.value);
-        setGripProof(undefined); setVisibleHandMarkId(''); setSelected(event.target.value); setValue(option ? String(option.key.value) : '');
-        setChosenRevision(snapshot.revision); setProtectionChoice('');
+        choose(option);
       }}><option value="">选择对象和关键帧</option>
         {options.map(option => <option key={option.id} value={option.id}>{option.layer.name} · {option.key.timeMs}ms</option>)}
       </select></label>

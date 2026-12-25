@@ -73,7 +73,7 @@ import { setParticleEmitter } from '../../domain/services/ParticleEmitterService
 import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeService';
 import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact';
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
-import { createPickedReviewMark, editReviewMarks, intentionalOcclusionStatus } from '../../domain/services/ReviewMarkService';
+import { createPickedReviewMark, editReviewMarks, intentionalOcclusionStatus, locateReviewMarkPicture, recordRetainedOcclusionPicture } from '../../domain/services/ReviewMarkService';
 import { readShotTake } from '../../domain/services/RehearsalChanges';
 import { inspectRegionOcclusion } from '../../domain/services/RegionOcclusionCheckService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, planAlignAudioClipSyncPointToCue, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
@@ -2090,15 +2090,22 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'review.mark.occlusion-note' || command.name === 'review.mark.occlusion-note.verified') {
       if (command.name === 'review.mark.occlusion-note' && (command.observation || command.purpose)) return fail('INVALID_REQUEST', '真实留档须经 Main 核验。');
       const { shotId, markId } = command;
-      const next = editorProjectStore.editProject(project => editReviewMarks(project, shotId, command.name === 'review.mark.occlusion-note.verified' && command.purpose === 'visible-hand'
-          ? { action: 'record-visible-hand', id: markId, retainedPicture: command.retainedPicture }
-          : { action: 'recognize-occlusion', id: markId,
-            ...(command.name === 'review.mark.occlusion-note.verified' && { retainedPicture: command.retainedPicture }) }),
-        command.purpose === 'visible-hand' ? '记录可见手框与真实留档' : '记录有意遮挡');
+      const verified = command.name === 'review.mark.occlusion-note.verified' ? command.retainedPicture : undefined;
+      if (verified && verified.shotId !== shotId) return fail('NOT_FOUND', '留档不是该镜头。');
+      if (!markId && (!verified || command.purpose !== 'problem')) return fail('INVALID_REQUEST', '需要原批注。');
+      const next = editorProjectStore.editProject(project => !markId && verified ? recordRetainedOcclusionPicture(project, verified, 'problem') :
+        editReviewMarks(project, shotId, verified && command.purpose === 'problem'
+          ? { action: 'record-problem', id: markId!, retainedPicture: verified }
+          : verified && command.purpose === 'visible-hand' ? { action: 'record-visible-hand', id: markId!, retainedPicture: verified }
+          : { action: 'recognize-occlusion', id: markId!, ...(verified && { retainedPicture: verified }) }),
+        command.purpose === 'problem' ? '记录真实画格返修批注' : command.purpose === 'visible-hand' ? '记录可见手框与真实留档' : '记录有意遮挡');
       const shot = next.shots.find(row => row.id === shotId);
-      const mark = shot?.reviewMarks?.find(row => row.id === markId);
-      if (!shot || !mark || (command.purpose === 'visible-hand' ? !mark.visibleHand : !mark.intentionalOcclusion?.length)) return fail('NOT_FOUND', '找不到批注。');
-      return outcome(current.revision, { command: command.name, shotId, markId, mark, occlusionIntentStatus: intentionalOcclusionStatus(next, shot, mark) });
+      const mark = shot?.reviewMarks?.find(row => markId ? row.id === markId : row.retainedProblem?.retainedPicture.jobId === verified?.jobId &&
+        row.retainedProblem?.retainedPicture.frame === verified?.frame);
+      if (!shot || !mark || (command.purpose === 'problem' ? !mark.retainedProblem : command.purpose === 'visible-hand' ? !mark.visibleHand : !mark.intentionalOcclusion?.length))
+        return fail('NOT_FOUND', '找不到批注。');
+      return outcome(current.revision, { command: command.name, shotId, markId: mark.id, mark, occlusionIntentStatus: intentionalOcclusionStatus(next, shot, mark),
+        pictureLocation: locateReviewMarkPicture(next, shot, mark) });
     }
     if (command.name === 'review.rework.plan' || command.name === 'review.rework.apply') {
       const plan = planReviewDelayRework(current.project, {

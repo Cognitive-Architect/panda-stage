@@ -1,4 +1,4 @@
-import { EditorialSequencePanel } from './EditorialSequencePanel';
+import { EditorialSequencePanel, type OccurrenceReviewRequest } from './EditorialSequencePanel';
 import { StoryboardPanel } from './StoryboardPanel';
 import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import {
@@ -59,6 +59,7 @@ export type ShotWorkspaceView = 'list' | 'auto-scene';
 
 export interface ShotManagerProps {
   snapshot: EditorProjectSnapshot | null;
+  occurrenceReview?: OccurrenceReviewRequest;
   view?: ShotWorkspaceView;
   onViewChange?: (view: ShotWorkspaceView) => void;
   /** The host owns the visible heading when the list is docked. */
@@ -102,6 +103,7 @@ interface ShotTemplateRequest {
 
 export function ShotManager({
   snapshot,
+  occurrenceReview,
   view = 'list',
   onViewChange = () => undefined,
   hideHeading = false,
@@ -944,7 +946,7 @@ export function ShotManager({
       </div>
       {view === 'auto-scene' ? null : (
         <div className="shot-workspace">
-          {snapshot && <EditorialSequencePanel snapshot={snapshot} disabled={playbackActive} />}
+          {snapshot && <EditorialSequencePanel snapshot={snapshot} disabled={playbackActive} reviewRequest={active ? occurrenceReview : undefined} />}
           {snapshot && effectiveSelectedId && <StoryboardPanel key={`${projectInstanceId}:${effectiveSelectedId}`}
             snapshot={snapshot} shot={snapshot.project.shots.find(row => row.id === effectiveSelectedId)!} disabled={playbackActive} />}
           <ShotList

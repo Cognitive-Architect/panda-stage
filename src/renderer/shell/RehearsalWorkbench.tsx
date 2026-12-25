@@ -1,3 +1,6 @@
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
+import { isReviewMarkOnlyChange, locateRetainedReviewPicture } from '../../domain/services/ReviewMarkService';
+import type { OcclusionPictureReference } from '../../domain/models/reviewMark';
 import { locateComicChoiceHistory } from '../../shared/rehearsal-comic-history';
 import { EnsembleRhythmRehearsalControls } from './EnsembleRhythmRehearsalControls';
 import { ComicArtworkChoiceControls } from './ComicArtworkChoiceControls';
@@ -103,10 +106,11 @@ export type SequenceRun = { planId: string; revision: number; session: Command['
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
-export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview, onEditorialPreview, stanceDrafts = [], setStanceDrafts, sequenceRun, setSequenceRun }: {
+export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview, onEditorialPreview, onOccurrenceReview, stanceDrafts = [], setStanceDrafts, sequenceRun, setSequenceRun }: {
   projectId: string; shot: Shot; characters: Project["characters"]; assets: Project["assets"]; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks; deliveryDraftId?: string;
   impactEntry?: ImpactReworkEntry; onImpactPreview?: (project: Project, shotId: string) => boolean;
   onEditorialPreview?: (project: Project, shotId: string, timeMs: number) => boolean;
+  onOccurrenceReview?: (picture: OcclusionPictureReference, instanceId: number, currentRevision: number) => boolean;
   stanceDrafts?: ActorStanceDraft[]; setStanceDrafts?: Dispatch<SetStateAction<ActorStanceDraft[]>>;
   sequenceRun?: SequenceRun; setSequenceRun?: Dispatch<SetStateAction<SequenceRun | undefined>>;
 }) {
@@ -355,6 +359,25 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       setError('当前出镜已改动或不再包含该关键帧，未跳到其他出镜。'); return;
     }
     jumpToEditorialClue(exact.sequenceId, { ...exact.clue, ...(appearance.clue.source && { source: appearance.clue.source }) }, observedRevision, exact.takeId);
+  }
+
+  function jumpToEyeLocation(picture: OcclusionPictureReference, saved?: { before: EditorProjectSnapshot; after: EditorProjectSnapshot; markId: string }) {
+    const current = editorProjectStore.getEditingSnapshot();
+    const retained = current?.project.shots.find(row => row.id === picture.shotId)?.reviewMarks?.find(mark => mark.id === saved?.markId)?.retainedProblem?.retainedPicture;
+    const liveBasis = saved ? saved.before.revision === revision && saved.after === current &&
+      saved.after.revision === saved.before.revision + (saved.after.project === saved.before.project ? 0 : 1) &&
+      stableReceiptJson(retained) === stableReceiptJson(picture) && isReviewMarkOnlyChange(saved.before.project, saved.after.project, picture.shotId)
+      : current?.revision === revision;
+    if (!session || !visible || !current || !liveBasis || picture.revision !== revision ||
+        current.project.id !== session.projectId || picture.projectId !== session.projectId || picture.shotId !== shot.id ||
+        editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shot.id ||
+        picture.candidateId !== observationSetId || !locateRetainedReviewPicture(current.project, picture)) {
+      setError('画格或原出场已变化，请重新观察。'); return;
+    }
+    if (!onOccurrenceReview?.(picture, session.instanceId, current.revision)) {
+      setError('暂不能打开该次出场的局部返工；未跳到共享源镜。'); return;
+    }
+    onClose();
   }
 
   function jumpToAudit(shotId: string, finding: RehearsalAuditLocator, observedRevision: number, candidateId: string, observedCandidateVersion?: number) {
@@ -1063,6 +1086,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           ...(shot.timelineMarkers ?? []).slice(0, 50).map(row => ({ kind: 'marker' as const, id: row.id, label: '标记 · ' + row.name })),
         ]}
         jumpToAudit={jumpToAudit}
+        jumpToEyeLocation={onOccurrenceReview ? jumpToEyeLocation : undefined}
         jumpToEditorialClue={onEditorialPreview ? jumpToEditorialClue : undefined}
         declareAirborne={declareAirborne}
         jumpToContact={jumpToContact}

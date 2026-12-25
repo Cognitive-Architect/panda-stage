@@ -1,5 +1,8 @@
+import { EditorialSequencePanel, type OccurrenceReviewRequest } from '../../src/renderer/features/shots/EditorialSequencePanel';
+import { ProjectSchema } from '../../src/domain/models/project';
+import type { ObserveRehearsalAction } from '../../src/shared/desktop-automation-rehearsal-api';
 // @vitest-environment happy-dom
-import { act, createElement, useState } from 'react';
+import { act, createElement, useState, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { z } from 'zod';
@@ -486,5 +489,125 @@ it('continues an exact retained sequence with a new plan ID, queries uncertain a
     expect(button('继续原生排练').disabled).toBe(false);
     expect(button('核对续排进度')).toBeUndefined();
     expect(editorProjectStore.getSnapshot()).toBe(current);
+  } finally { editorProjectStore.clear(); }
+});
+
+
+it('marks the actual problem and immediately opens the exact repeated occurrence in the new mark-only revision', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const base = buildProject(), sequenceId = crypto.randomUUID(), first = crypto.randomUUID(), second = crypto.randomUUID();
+  const project = ProjectSchema.parse({ ...base, assets: base.assets.map(asset => asset.kind === 'image'
+    ? { ...asset, sha256: 'b'.repeat(64), width: 4, height: 4 } : asset),
+    shots: [{ ...base.shots[0]!, backgroundLayerId: null, timelineEvents: [], dialogues: [], layers: base.shots[0]!.layers.slice(0, 2)
+      .map(layer => ({ ...layer, x: 102, y: 102, ...(layer.id === IDS.layerAsset && { shotMotion: { tracks: [{
+        target: { kind: 'layer' as const, layerId: layer.id }, property: 'transform.offsetX' as const,
+        keys: [0, 83, 125, 167].map(timeMs => ({ timeMs, value: 0, interpolationToNext: 'linear' as const })),
+      }] } }) })) }], activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '两次出场', occurrences: [first, second].map(id =>
+      ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 })) }],
+  });
+  editorProjectStore.open('review-mark-jump.pandastage', project);
+  shotStore.select(IDS.shot);
+  const before = editorProjectStore.getSnapshot()!;
+  const session = { projectId: project.id, sessionId: crypto.randomUUID(), instanceId: editorProjectStore.getProjectInstanceId()! };
+  const setId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const draft = { id: crypto.randomUUID(), label: '另一版', shotIds: [IDS.shot], source: { candidateId, candidateVersion: 1 },
+    retainedForConfirmation: false, pinnedImageCount: 2, pinnedAudioCount: 0 };
+  let observed: ObserveRehearsalAction | undefined;
+  const jump = vi.fn();
+  let holdRead = false, finishRead: (() => void) | undefined;
+  const rehearsal = vi.fn(async (command: { name: string; action?: Record<string, unknown> }) => {
+    if (command.name === 'query') return { ok: true, data: { session } };
+    if (command.action?.kind === 'list-drafts') return { ok: true, data: { summaries: [draft], total: 1 } };
+    if (command.action?.kind === 'resume') return { ok: true, data: { status: 'resumed', setId, candidate: { id: candidateId, version: 1, label: '另一版', changed: 1 } } };
+    if (command.action?.kind === 'observe') { observed = command.action as unknown as ObserveRehearsalAction; return { ok: true, data: {} }; }
+    throw Error('Unexpected command');
+  });
+  const control = vi.fn(async (request: { operation: string; jobId: string; frameIndex?: number; expectedRevision: number; problem?: true }) => {
+    const eyeRule = observed!.continuous!.audit!.eyeOcclusion!;
+    if (request.operation === 'read-occlusion-picture') {
+      if (holdRead) await new Promise<void>(resolve => { finishRead = resolve; });
+      return { ok: true, data: { jobId: request.jobId, projectId: project.id,
+      shotId: IDS.shot, sequenceId, occurrenceId: second, candidateId: setId, candidateVersion: 1, revision: request.expectedRevision,
+      frame: 27, timeMs: 1125, sourceTimeMs: 125, subjectLayerId: IDS.layerBg, occluderLayerId: IDS.layerAsset,
+      region: eyeRule.eyeRegion, pngSha256: 'a'.repeat(64), coveredPixels: 16, exposedPixels: 0, unknownPixels: 0 } };
+    }
+    if (request.operation !== 'status') throw Error('Unexpected control');
+    const audit = { shotId: IDS.shot, requested: { startFrame: 26, endFrame: 28 }, retainedFrames: [{ startFrame: 26, endFrame: 28 }],
+      outsideSelection: [], missingFrames: [], geometryLayerIds: [IDS.layerBg, IDS.layerAsset], geometryIncomplete: false,
+      supportUnchecked: [], pictureReview: 'not-inspected', soundReview: 'not-captured', soundClock: 'not-requested', findings: [], omittedFindings: 0, authoredNotes: [],
+      performanceReview: { eye: { input: eyeRule, firstFrame: 26, lastFrame: 28, status: 'occluded', evidence: 'geometric-suspicion',
+        outputScope: { sequenceId, occurrenceId: second, candidateId: setId, candidateVersion: 1, exclusiveFrames: [27] },
+        suspiciousRanges: [{ firstFrame: 27, lastFrame: 27, peakFrame: 27, peakTimeMs: 1125, peakOverlapRatio: 1 }],
+        peak: { frame: 27, timeMs: 1125, overlapRatio: 1, adjacentFrames: [26, 28] }, peakPictureFrames: [{ frame: 27, timeMs: 1125 }],
+        checkedRanges: [{ firstFrame: 27, lastFrame: 27 }], ignoredFrames: [], unverifiedRanges: [],
+        contourSamples: [{ frame: 27, timeMs: 1125, region: eyeRule.eyeRegion, pngSha256: 'a'.repeat(64), coveredPixels: 16,
+          exposedPixels: 0, unknownPixels: 0, nativeMarkClock: 'exact' }] } } };
+    return { ok: true, data: { jobId: request.jobId, revision: request.expectedRevision, status: 'completed', playbackAvailable: false,
+      priorityFrames: [27], priorityFramesReady: true, candidates: [{ id: setId, version: 1, label: '原版', completedFrames: 3, totalFrames: 3, missing: [], audit },
+        { id: candidateId, version: 1, label: '另一版', completedFrames: 3, totalFrames: 3, missing: [] }] } };
+  });
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal, rehearsalObservationControl: control } });
+  container = document.createElement('div'); document.body.append(container); root = createRoot(container);
+  const receiptChecks = createDirectorReceiptChecks(session.instanceId);
+  function Harness() {
+    const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot)!;
+    const [request, setRequest] = useState<OccurrenceReviewRequest>();
+    const [closed, close] = useState(false);
+    return closed ? createElement(EditorialSequencePanel, { snapshot, disabled: false, reviewRequest: request }) :
+      createElement(RehearsalWorkbench, { projectId: project.id, shot: snapshot.project.shots[0]!, characters: snapshot.project.characters,
+        assets: snapshot.project.assets, shots: snapshot.project.shots, revision: snapshot.revision, visible: true, receiptChecks,
+        onClose: () => close(true), onOccurrenceReview: (picture, instanceId, revision) => {
+          jump(picture, revision); setRequest({ picture, instanceId, revision }); return true;
+        } });
+  }
+  const button = (label: string) => [...container!.querySelectorAll('button')].find(row => row.textContent === label)!;
+  const click = (label: string) => act(async () => button(label).click());
+  const labeled = (label: string, selector: string) => [...container!.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!.querySelector(selector)!;
+  const select = async (node: HTMLSelectElement, value: string) => act(async () => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); });
+  const fill = async (node: HTMLInputElement, value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value); node.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const observe = async () => {
+    await click('找回');
+    await select(container.querySelector('select[aria-label="序列出镜"]')!, second);
+    await fill(labeled('目标序列帧', 'input') as HTMLInputElement, '27');
+    await select(labeled('遮挡物', 'select') as HTMLSelectElement, IDS.layerAsset);
+    await select(labeled('眼部角色', 'select') as HTMLSelectElement, IDS.layerBg);
+    await fill(labeled('眼框舞台', 'input') as HTMLInputElement, '100,100,4,4');
+    await click('查所选出镜眼框与真实画格');
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 380)); });
+    expect(observed?.continuous?.editorialOccurrenceId).toBe(second);
+  };
+  try {
+    await act(async () => root!.render(createElement(Harness)));
+    await observe();
+    await click('记下返修框并定位');
+    const after = editorProjectStore.getSnapshot()!;
+    expect(after.revision).toBe(before.revision + 1);
+    expect(jump).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ revision: before.revision, occurrenceId: second, frame: 27 }), after.revision);
+    expect(after.project.shots[0]!.reviewMarks?.[0]?.retainedProblem?.retainedPicture.revision).toBe(before.revision);
+    expect(after.project.shots[0]!.layers).toEqual(before.project.shots[0]!.layers);
+    expect(after.project.editorialSequences).toEqual(before.project.editorialSequences);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const key = button('选中此出场横移键');
+    expect(key.closest('li')?.querySelector('label')?.textContent).toContain('第 2 次引用');
+    await click('选中此出场横移键');
+    expect(key.closest('details')?.textContent).toContain('仅授权此出场 · 83–167ms');
+    expect(editorProjectStore.getSnapshot()).toBe(after);
+    await act(async () => { editorProjectStore.editProject(p => ({ ...p, name: '其他改动' }), '改名'); });
+    expect(button('选中此出场横移键')).toBeUndefined();
+    // A delayed original-picture read must neither write another mark nor
+    // navigate after an unrelated project edit during the request.
+    await act(async () => root!.render(createElement(Harness, { key: 'retry' })));
+    await observe();
+    holdRead = true;
+    await click('记下返修框并定位');
+    expect(finishRead).toBeDefined();
+    await act(async () => { editorProjectStore.editProject(p => ({ ...p, name: '读取中编辑' }), '改名'); });
+    const changed = editorProjectStore.getSnapshot();
+    await act(async () => finishRead!());
+    expect(editorProjectStore.getSnapshot()).toBe(changed);
+    expect(jump).toHaveBeenCalledTimes(1);
   } finally { editorProjectStore.clear(); }
 });

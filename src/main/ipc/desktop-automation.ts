@@ -2650,7 +2650,7 @@ export async function startDesktopAutomation(options: {
             const read = options.frameObservation?.readOcclusionPicture;
             if (!read) { reply(failure('UNAVAILABLE', '真实遮挡留档不可用。')); return; }
             const result = await read(observation.jobId, scoped.root, note.session, note.expectedRevision,
-              observation.candidateId, observation.candidateVersion, observation.frameIndex);
+              observation.candidateId, observation.candidateVersion, observation.frameIndex, note.purpose === 'problem');
             if (!result.ok) { reply(result); return; }
             const retainedPicture = OcclusionPictureReferenceSchema.parse(result.data);
             readObservationScope(readyWindow, note.session, note.expectedRevision, current => {
@@ -5588,7 +5588,7 @@ export async function startDesktopAutomation(options: {
     }
     if (request.data.operation === 'read-occlusion-picture') {
       const result = await options.frameObservation?.readOcclusionPicture?.(jobId, scoped.root, requested, expectedRevision,
-        request.data.candidateId, request.data.candidateVersion, request.data.frameIndex);
+        request.data.candidateId, request.data.candidateVersion, request.data.frameIndex, request.data.problem);
       return trustedSender(event) && result ? result : failure('UNAVAILABLE', '实际遮挡留档不可用。');
     }
     if (request.data.operation === 'read-priority') {

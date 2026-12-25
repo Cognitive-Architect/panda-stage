@@ -1,3 +1,5 @@
+import type { OcclusionPictureReference } from '../../../domain/models/reviewMark';
+import { locateRetainedReviewPicture } from '../../../domain/services/ReviewMarkService';
 import { EditorialOccurrenceKeyRework } from './EditorialOccurrenceKeyRework';
 import { EditorialTakeAuditionPanel } from './EditorialTakeAuditionPanel';
 import { EditorialTransitionChoicePanel } from './EditorialTransitionChoicePanel';
@@ -15,7 +17,7 @@ import { crosscutVoiceTrimImpact } from '../../../domain/services/EditorialVoice
 import { useConfirmDialog } from '../../ui';
 import { saveSequencePresentation, saveSequenceSubtitles } from '../../../domain/services/EditorialPresentationService';
 import { EditorialMixerPanel } from './EditorialMixerPanel';
-import { useContext, useState } from 'react';
+import { useContext, useLayoutEffect, useRef, useState } from 'react';
 import { mapProjectTime } from '../../../domain/selectors/projectTime';
 import { editorialClock, editorialSequence, editorialView } from '../../../domain/selectors/editorialClock';
 import { replaceEditorialOccurrences, rebindEditorialOccurrence, saveEditorialSequence, switchEditorialSequence, sequencesReferencingShot } from '../../../domain/services/EditorialSequenceService';
@@ -24,10 +26,22 @@ import { shotStore } from '../../stores/shotStore';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { GenesisScriptContext } from './GenesisScriptContext';
 
-export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: EditorProjectSnapshot; disabled: boolean }) {
+export type OccurrenceReviewRequest = { picture: OcclusionPictureReference; instanceId: number; revision?: number };
+
+export function EditorialSequencePanel({ snapshot, disabled, reviewRequest }: { snapshot: EditorProjectSnapshot; disabled: boolean; reviewRequest?: OccurrenceReviewRequest }) {
   const project = snapshot.project;
   const active = editorialSequence(project);
   const clock = editorialClock(project);
+  const focusedReview = reviewRequest && (reviewRequest.revision ?? reviewRequest.picture.revision) === snapshot.revision &&
+    editorProjectStore.getProjectInstanceId() === reviewRequest.instanceId && reviewRequest.picture.sequenceId === active?.id &&
+    locateRetainedReviewPicture(project, reviewRequest.picture) ? reviewRequest.picture : undefined;
+  const detailsRef = useRef<HTMLDetailsElement>(null);
+  const reviewRow = useRef<HTMLLIElement>(null);
+  useLayoutEffect(() => {
+    if (!focusedReview || !detailsRef.current || !reviewRow.current) return;
+    detailsRef.current.open = true;
+    reviewRow.current.scrollIntoView?.({ block: 'nearest' });
+  }, [focusedReview]);
   const [title, setTitle] = useState('');
   const [shotId, setShotId] = useState('');
   const [markerLabel, setMarkerLabel] = useState('');
@@ -55,7 +69,7 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
       catchEdit(() => proposed, label);
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
   };
-  return <details className="editorial-sequence-controls">
+  return <details ref={detailsRef} className="editorial-sequence-controls">
     <summary>作品序列{active ? ` · ${active.name}` : ''}</summary>
     <fieldset disabled={disabled}>
       <label>当前序列<select value={active?.id ?? ''} onChange={event =>
@@ -90,7 +104,7 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
             return replaceEditorialOccurrences(model, active.id, ordered);
           }, '移动引用');
           const shot = project.shots.find(item => item.id === row.shotId);
-          return <li key={row.id}>
+          return <li key={row.id} ref={focusedReview?.occurrenceId === row.id ? reviewRow : undefined}>
             <label>第 {index + 1} 次引用<select value={row.shotId} onChange={event => {
               const shotId = event.currentTarget.value;
               void recut(model => rebindEditorialOccurrence(model, active.id, row.id, shotId), '改绑引用');
@@ -158,7 +172,9 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
               {project.shotTakes?.find(set => set.shotId === row.shotId)?.takes.map(take => <option value={take.id} key={take.id}>{take.name}</option>)}
             </select></label>
             <EditorialTakeAuditionPanel snapshot={snapshot} sequenceId={active.id} occurrenceId={row.id} />
-            <EditorialOccurrenceKeyRework snapshot={snapshot} sequenceId={active.id} occurrenceId={row.id} />
+            <EditorialOccurrenceKeyRework snapshot={snapshot} sequenceId={active.id} occurrenceId={row.id}
+              reviewPicture={focusedReview?.occurrenceId === row.id ? focusedReview : undefined}
+              reviewRevision={focusedReview?.occurrenceId === row.id ? reviewRequest?.revision : undefined} />
             <details><summary>选版留档</summary>
             <label>{row.takeId ? '选版理由' : '出镜说明（不绑定当前演法）'}<input maxLength={240} key={row.selectionReason ?? ''} defaultValue={row.selectionReason ?? ''}
               onBlur={event => { const note = event.currentTarget.value.trim() || undefined; if (note !== row.selectionReason) change({ selectionReason: note, selectionReasonTakeId: note ? row.takeId : undefined }); }} /></label>

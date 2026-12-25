@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from 'vitest';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { ProjectSchema } from '../../src/domain';
-import { editReviewMarks, reviewPosition, intentionalOcclusionStatus, recordRetainedOcclusionPicture } from '../../src/domain/services/ReviewMarkService';
+import { editReviewMarks, reviewPosition, intentionalOcclusionStatus, recordRetainedOcclusionPicture, locateRetainedReviewPicture, matchingIntentionalOcclusion } from '../../src/domain/services/ReviewMarkService';
 import { queryDesktopProject } from '../../src/renderer/shell/desktopAutomationQuery';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -187,4 +187,51 @@ it('associates retained output ROI with exact current source appearance; keeps u
   const alternate = recordRetainedOcclusionPicture(pinned, { ...picture, takeId: inactive.id });
   expect(alternate.shots[0]!.reviewMarks?.[0]?.intentionalOcclusion?.[0]?.retainedPicture?.takeId).toBe(inactive.id);
   expect(() => recordRetainedOcclusionPicture(pinned, { ...picture, takeId: takeSet.activeId })).toThrow();
+});
+
+it('links the real problem frame without accepting it and recognizes only the identical later occlusion evidence', () => {
+  const base = buildProject();
+  const sequenceId = crypto.randomUUID(), first = crypto.randomUUID(), second = crypto.randomUUID();
+  const project = ProjectSchema.parse({ ...base, assets: base.assets.map(asset => asset.kind === 'image'
+    ? { ...asset, sha256: 'b'.repeat(64), width: 4, height: 4 } : asset),
+    shots: [{ ...base.shots[0]!, backgroundLayerId: null, timelineEvents: [], dialogues: [], layers: base.shots[0]!.layers.slice(0, 2)
+      .map(layer => ({ ...layer, x: 102, y: 102 })) }],
+    editorialSequences: [{ id: sequenceId, name: '重复出场', occurrences: [first, second].map(id =>
+      ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 })) }], activeEditorialSequenceId: sequenceId,
+  });
+  const picture = { jobId: crypto.randomUUID(), projectId: project.id, shotId: IDS.shot, sequenceId, occurrenceId: second,
+    candidateId: crypto.randomUUID(), candidateVersion: 1, revision: 3, frame: 27, timeMs: 1125, sourceTimeMs: 125,
+    subjectLayerId: IDS.layerBg, occluderLayerId: IDS.layerAsset, regionKind: 'eye' as const,
+    region: { x: 100, y: 100, width: 4, height: 4 }, pngSha256: 'a'.repeat(64), coveredPixels: 16, exposedPixels: 0, unknownPixels: 0 };
+  const problem = recordRetainedOcclusionPicture(project, picture, 'problem');
+  const mark = problem.shots[0]!.reviewMarks![0]!;
+  expect(mark.retainedProblem?.retainedPicture).toEqual(picture);
+  expect(mark.intentionalOcclusion).toBeUndefined();
+  expect(locateRetainedReviewPicture(problem, picture)).toMatchObject({ sourceTimeMs: 125, occurrenceId: second,
+    frame: 27, sourceEditable: false, targets: [{ layerId: IDS.layerBg }, { layerId: IDS.layerAsset }] });
+  expect(matchingIntentionalOcclusion(problem, picture)).toBeUndefined();
+  const accepted = recordRetainedOcclusionPicture(problem, picture);
+  expect(accepted.shots[0]!.reviewMarks).toHaveLength(1);
+  const again = { ...picture, candidateId: crypto.randomUUID(), candidateVersion: 2, revision: 8, jobId: crypto.randomUUID() };
+  expect(matchingIntentionalOcclusion(accepted, again)).toBe(mark.id);
+  for (const mismatch of [{ occurrenceId: first }, { frame: 28, timeMs: 1167, sourceTimeMs: 167 },
+    { region: { ...picture.region, x: 101 } }, { occluderLayerId: IDS.layerBg, subjectLayerId: IDS.layerAsset },
+    { pngSha256: 'c'.repeat(64) }, { unknownPixels: 1, coveredPixels: 15 }]) {
+    expect(matchingIntentionalOcclusion(accepted, { ...again, ...mismatch })).toBeUndefined();
+  }
+  const changed = ProjectSchema.parse({ ...accepted, shots: accepted.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: 104 } : layer) })) });
+  expect(matchingIntentionalOcclusion(changed, again)).toBeUndefined();
+  // Explicit interval is half-open. A fresh, fully measured frame in it
+  // need not have identical PNG bytes to the anchor; outside the range and
+  // changed native inputs can never inherit the author's intention.
+  const ranged = editReviewMarks(project, IDS.shot, { action: 'add', timeMs: 125, range: { startMs: 125, endMs: 251 },
+    tool: 'box', points: [{ x: 100, y: 100 }, { x: 104, y: 104 }], layerId: IDS.layerBg, camera: true,
+    occurrence: { sequenceId, occurrenceId: second } });
+  const rangedNote = recordRetainedOcclusionPicture(ranged, picture);
+  const otherFrame = { ...again, frame: 30, timeMs: 1250, sourceTimeMs: 250, pngSha256: 'e'.repeat(64), coveredPixels: 15, exposedPixels: 1 };
+  expect(matchingIntentionalOcclusion(rangedNote, otherFrame)).toBe(rangedNote.shots[0]!.reviewMarks![0]!.id);
+  expect(matchingIntentionalOcclusion(rangedNote, { ...otherFrame, frame: 33, timeMs: 1375, sourceTimeMs: 375 })).toBeUndefined();
+  expect(accepted.shots[0]!.layers).toEqual(project.shots[0]!.layers);
+  expect(project.shots[0]!.reviewMarks).toBeUndefined();
 });
