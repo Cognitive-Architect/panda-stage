@@ -1,3 +1,4 @@
+import { readGeneratedCatchMember } from '../../domain/services/NativeGroupRetimeService';
 import { selectMuseSourceForNewScript } from '../../domain/scene/museAdaptation';
 import { previewMuseRuleUpgrade, readMuseAdaptation } from '../../domain/scene/museAdaptation';
 import { gaitRhythmOptions } from '../../domain/services/CharacterGaitRhythm';
@@ -773,12 +774,17 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     return ok({ shotId: shot.id, layerId: layer.id, timeDomain: 'shot-local', trackTarget: track.target, property,
       ...projectPage(keys, target, key => String(key.timeMs), key => key) });
   }
+  const catchFields = (id: string) => {
+    const generatedCatch = readGeneratedCatchMember(project, shot.id, id);
+    return generatedCatch ? { generatedCatch } : {};
+  };
   const staticObjectFields = (entry: typeof layer) => {
     const { id: entryId, name, source, parentLayerId, visualPlaceholder, x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, locked } = entry;
     return {
       id: entryId, name, source, parentLayerId: parentLayerId ?? null, placeholder: visualPlaceholder === true, locked,
       authored: { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible },
       motionTrackCount: entry.shotMotion?.tracks.length ?? 0,
+      ...catchFields(entryId),
       ...(entry === layer && entry.ordinaryPopShakes && { ordinaryPopShakes: entry.ordinaryPopShakes.filter(row =>
         row.receipt.projectId === project.id && row.receipt.shotId === shot.id && row.receipt.layerId === entry.id) }),
       ...(source.kind === 'animation' ? {
@@ -845,6 +851,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       placeholder: resolvedLayer.visualPlaceholder === true,
       locked: resolvedLayer.locked,
       motionTrackCount: resolvedLayer.shotMotion?.tracks.length ?? 0,
+      ...catchFields(resolvedLayer.id),
       ...(resolvedSource.kind === 'animation' ? {
         animationPlayback: resolvedLayer.animationPlayback,
         startTimeMs: resolvedLayer.startTimeMs,

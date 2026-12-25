@@ -119,6 +119,9 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 成员改时策略仍走同一 `retime-position-group`：`entries[].mode` 可明确为 `follow`（同组偏移及长度）、`fixed`（`offsetFrames:0`，不指定新时长，仅验证原键）、`independent`（选段首键及自身 `offsetFrames/frames`）。不传策略保持旧接口。独立普通 SFX 可用 `soundGroup.clips[].mode:"independent"` 与 `deltaMs`（以完整 expected.clip 的源起点为锚）；若仍有正式接点绑定，拒绝静默解绑，应先通过原接点入口整理。标记通过 `soundGroup.markerPolicies:[{id,mode,deltaMs?}]` 指定跟随、固定或独立位移，独立时必须提供源毫秒差；实际绑定声音以及明确授权的普通图层由正式接点一次结算，不改变前奏及素材时长。固定标记保留绑定内容；锁定、复杂接触或未知依赖仍拒绝。预览及采纳回执新增 `members`，列出每个参与对象的真实 ID、策略、源时间域及起止前后时位。遇冲突不得采用失败候选；明确排除或修改受阻成员后从同一当前原版重新预览，再按现行 revision 采用。GUI 的成员改时策略与原正式选择共用此合同；未选中、未授权和复杂依赖未接入对象保持原状。
 
+独立完整源镜可在同一次 `retime-position-group` 中明确选择 `nativeGroup:{anchor?,members}`，与原 X/Y、声音、标记共用预演与一次采用。原生跟随成员选择普通动作的精确节拍键（`anchor:{layerId,property,timeMs,eventMapping?}`，或沿用 `soundGroup.anchor`），独立成员给出自身 `offsetFrames`。生成接住成员 `{kind:"generated-catch",layerId,expectedReceipt,mode,offsetFrames?}` 使用现有原生接住可逆回执（由 `query target:{kind:"object",shotId,layerId}` 返回的 `object.generatedCatch.expectedReceipt`（同时返回原脱手、握住、释放帧及手/握点真实 ID）或工作台选中的实际生成接住取证；无适用当前回执不返回此字段），精确重新求解接住与释放，原脱手保持；当释放后尾部画面等价性未获证明时，影响范围保守至本镜尾。可额外指定真实手掌和道具的 `gripPoints:{handPoint,propPoint}` 归一标点（各含 `layerId,partId,x,y`），按旧、新握持阶段对齐作既有 GripSlipCheck；没有标点就只回执原生接触几何、真实画面待验，不伪造像素结论。新视线成员 `{kind:"new-gaze",gaze:<现有 GazeFollow 输入>,mode:"follow"|"independent",offsetFrames?}` 仅生成明确的新视线：原时位和新时位分别从真实原版用原生 solver 求解，保持眼头参数、目标、休止恢复及消失策略，已有手修冲突、受影响部件的粒子出生/附着或遮罩反向依赖拒绝，不把旧无可逆回执的烘焙视线当可改时来源。GUI 复用原视线表单和组选段授权/排除控件；复杂接触、绑定接点、跨镜、旧多演法、共享、裁切及不完整源镜保持原编辑入口。本次组预演零写，回执 members 列明原生时位和几何证据；采纳仍是一笔原有工程事务。
+
+
 
 
 让一个图层停一拍，用 `layer.keyframe` 的 `edit:{kind:"hold",fromTimeMs:833,toTimeMs:1000}`。第 20 至 23 帧保持第 20 帧的姿势，第 24 帧接回原位置与原曲线。只改本层的整体运动，表情、口型、其他图层及声轨照常播放。区间内的普通整体动作键会被替换，可一次撤销。遇到跟随台词的键会指出冲突。时间轴的图层菜单可从当前帧停四帧，也可启用循环区间指定起止。

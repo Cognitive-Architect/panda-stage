@@ -11,12 +11,14 @@ import {
   type OrdinarySoundGroupConflict,
 } from '../../../domain/ordinary-layer-performance';
 import { frameIndexForTimeMs, frameTimeMs } from '../../../domain/timeline/frame-grid';
-import type { OrdinaryPositionGroupRetime } from '../../../domain/models/ordinaryLayerPerformance';
+import type { NativeGroupMember, OrdinaryPositionGroupRetime } from '../../../domain/models/ordinaryLayerPerformance';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore, timelineTimeSelectionKey, type TimelineTimeSelectionRef } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
 import { timelineUiStore } from './timelineUiStore';
+import { readGeneratedCatchMember } from '../../../domain/services/NativeGroupRetimeService';
+import { GazeFollowControl } from '../properties/GazeFollowControl';
 import type { AnimationCurveDraft } from './AnimationCurveDraft';
 
 type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layerId: string;
@@ -45,6 +47,8 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
   const [markerChoices, setMarkerChoices] = useState<Record<string, MemberChoice>>({});
   const [authorizedLayerIds, setAuthorizedLayerIds] = useState<string[]>([]);
   const [soundAnchor, setSoundAnchor] = useState('');
+  const [nativeChoices, setNativeChoices] = useState<Record<string, { member: NativeGroupMember; enabled: boolean }>>({});
+  const [gazeActorId, setGazeActorId] = useState('');
   const [preview, setPreview] = useState<{ input: OrdinaryPositionGroupRetime; revision: number; owner: number | null;
     result: ReturnType<typeof planOrdinaryPositionGroupRetime> }>();
   const groups = new Map<string, { layerId: string; property: 'transform.offsetX' | 'transform.offsetY'; expectedKeys: AnimationKey[] }>();
@@ -102,6 +106,16 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
   const objects = [...new Set(rows.map(row => row.layerId))];
   const activeRows = rows.filter(row => motionChoices[row.layerId]?.mode !== 'excluded');
   const soundShot = span?.shot ?? shot;
+  const nativeScope = !soundShot.sharedSceneLink && !snapshot.project.shotTakes?.some(set => set.shotId === shot.id) &&
+    locations.length <= 1 && (!span?.occurrence || span.occurrence.sourceInMs === 0 && span.occurrence.sourceOutMs === shot.durationMs &&
+      !span.occurrence.reverse && (span.occurrence.rate ?? 1) === 1 && !span.occurrence.takeId);
+  const catches = nativeScope ? soundShot.layers.flatMap(layer => {
+    const info = readGeneratedCatchMember(snapshot.project, shot.id, layer.id);
+    return info ? [{ layer, receipt: info.expectedReceipt }] : [];
+  }) : [];
+  const nativeMembers = Object.values(nativeChoices).filter(row => row.enabled).map(row => row.member);
+  const gazeActor = nativeScope && soundShot.camera && !soundShot.camera.inheritLegacyMode
+    ? soundShot.layers.find(row => row.id === gazeActorId && row.source.kind === 'character') : undefined;
   const selectedSounds = selected.flatMap(ref => ref.kind === 'clip' && ref.clipKind === 'sfx'
     ? soundShot.audioClips.filter(clip => clip.id === ref.clipId && clip.role === 'sfx') : []);
   const cueMarkers = (soundShot.timelineMarkers ?? []).filter(marker => !marker.footContact &&
@@ -123,8 +137,9 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
   const movingMarkers = groupMarkers.filter(marker => markerChoices[marker.id]?.mode !== 'fixed');
   // Excluding a sound from this candidate does not redefine the pre-existing
   // group movement as a different stagger. Only a new selection does that.
-  const hasSoundSelection = selectedSounds.length > 0 || groupMarkers.length > 0;
+  const hasSoundSelection = selectedSounds.length > 0 || groupMarkers.length > 0 || Object.keys(nativeChoices).length > 0;
   const withSound = includedSounds.length > 0 || groupMarkers.length > 0;
+  const needsAnchor = withSound || nativeMembers.some(row => row.mode === 'follow');
   const soundInspection = withSound ? inspectOrdinarySoundGroup(
     soundShot,
     movingMarkers,
@@ -144,7 +159,7 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       activeRows.reduce((n, row) => n + row.expectedKeys.length, 0) === selected.filter(ref => ref.kind === 'property-key' && motionChoices[ref.layerId]?.mode !== 'excluded').length);
   const selectionKey = JSON.stringify(selected);
   const localKey = JSON.stringify(localRows);
-  const soundKey = JSON.stringify([markerIds, motionChoices, soundChoices, markerChoices, authorizedLayerIds, soundAnchor]);
+  const soundKey = JSON.stringify([markerIds, motionChoices, soundChoices, markerChoices, authorizedLayerIds, soundAnchor, nativeChoices]);
   const formKey = JSON.stringify([snapshot.revision, renderOwner, layerId, shot.id, location, selectionKey, localKey, frames, offset, protection, protectStart, protectEnd, soundKey]);
   const visibleError = error && error.formKey === formKey && (!error.conflict || !liveConflicts.some(item =>
     item.code === error.conflict!.code && item.subjectId === error.conflict!.subjectId))
@@ -158,7 +173,7 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
   }, [ownsDraft, preview]);
   function selectOccurrence(id: string) {
     setLocation(id);
-    setMarkerIds([]); setSoundChoices({}); setMarkerChoices({}); setMotionChoices({}); setAuthorizedLayerIds([]); setSoundAnchor('');
+    setMarkerIds([]); setSoundChoices({}); setMarkerChoices({}); setMotionChoices({}); setAuthorizedLayerIds([]); setSoundAnchor(''); setNativeChoices({}); setGazeActorId('');
     const chosen = locations.find(row => row.id === id);
     const materialized = chosen && editorialClock(editorialView(snapshot.project, chosen.sequenceId)).spans
       .find(row => row.occurrence?.id === chosen.occurrenceId)?.shot;
@@ -209,7 +224,7 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       return [start, end, start + entry.offsetFrames, start + entry.offsetFrames + (entry.frames ?? end - start)];
     });
     const anchor = anchorOptions.find(row => row.id === soundAnchor);
-    if (withSound && (!anchor || groupMarkers.length !== markerIds.length))
+    if (needsAnchor && (!anchor || groupMarkers.length !== markerIds.length))
       throw Error('带声组须明确指定节拍键和有效标记。');
     const soundGroup: OrdinaryPositionGroupRetime['soundGroup'] = withSound && anchor ? {
       ...(entries.some(entry => entry.frames !== undefined) && { eventMapping: 'selected-key' as const }),
@@ -230,7 +245,23 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       }),
       ...(activeAuthorizedLayerIds.length && { authorizedLayerIds: activeAuthorizedLayerIds }),
     } : undefined;
-    const delta = soundGroup ? ordinarySoundAnchorMapping(entries, soundGroup).deltaMs : 0;
+    const nativeAnchor = needsAnchor && anchor ? { layerId: anchor.layerId, property: anchor.property, timeMs: anchor.timeMs,
+      ...(entries.some(entry => entry.frames !== undefined) && { eventMapping: 'selected-key' as const }) } : undefined;
+    const mapping = soundGroup ? ordinarySoundAnchorMapping(entries, soundGroup) : nativeAnchor ?
+      ordinarySoundAnchorMapping(entries, { anchor: nativeAnchor, eventMapping: nativeAnchor.eventMapping, clips: [], markers: [] }) : undefined;
+    const delta = mapping?.deltaMs ?? 0;
+    const nativeFollowFrames = mapping ? frameIndexForTimeMs(mapping.afterMs) - frameIndexForTimeMs(mapping.beforeMs) : 0;
+    const nativeRanges = nativeMembers.flatMap(member => {
+      if (member.mode === 'fixed') return [];
+      if (member.kind === 'generated-catch') {
+        const pass = soundShot.layers.find(row => row.id === member.layerId)?.contactPasses?.[0];
+        return pass ? [{ startMs: pass.startMs, endMs: soundShot.durationMs }] : [];
+      }
+      const shift = member.mode === 'independent' ? member.offsetFrames! : nativeFollowFrames;
+      const start = member.gaze.headStartFrame - (member.gaze.eyePartIds.length ? member.gaze.leadFrames : 0) - 1;
+      return [{ startMs: frameTimeMs(Math.min(start, start + shift)), endMs: frameTimeMs(Math.max(member.gaze.endFrame,
+        member.gaze.endFrame + shift)) + 1 }];
+    });
     if (soundMembers.some(clip => soundMode(clip.id) === 'excluded' &&
       markerClips.some(row => row.id === clip.id && movingMarkers.some(marker => marker.id === row.markerId))))
       throw Error('排除已绑定声音时须同时排除对应标记或明确选择固定。');
@@ -263,9 +294,10 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     const minBound = span?.occurrence?.sourceInMs ?? 0;
     const maxBound = span?.occurrence?.sourceOutMs ?? shot.durationMs;
     return { ...(target && { sequenceId: target.sequenceId, occurrenceId: target.occurrenceId }),
-      startMs: Math.max(minBound, Math.min(...(bounds.length ? [frameTimeMs(Math.min(...bounds))] : []), ...affectedStarts, maxBound)),
-      endMs: Math.min(maxBound, Math.max(...(bounds.length ? [frameTimeMs(Math.max(...bounds) + 1)] : []), ...affectedEnds, minBound)), entries,
+      startMs: Math.max(minBound, Math.min(...(bounds.length ? [frameTimeMs(Math.min(...bounds))] : []), ...affectedStarts, ...nativeRanges.map(row => row.startMs), maxBound)),
+      endMs: Math.min(maxBound, Math.max(...(bounds.length ? [frameTimeMs(Math.max(...bounds) + 1)] : []), ...affectedEnds, ...nativeRanges.map(row => row.endMs), minBound)), entries,
       ...(soundGroup && { soundGroup }),
+      ...(nativeMembers.length && { nativeGroup: { anchor: nativeAnchor, members: nativeMembers } }),
       protectedRanges: protection === 'range' ? [{ startMs: start, endMs: end }] : [] };
   }
   function plan() {
@@ -396,7 +428,7 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
         }} />
         {marker.name} · {marker.timeMs}ms · 标记{(soundShot.timelineMarkers ?? []).findIndex(item => item.id === marker.id) + 1}</label>)}
     </details>}
-    {(soundMembers.length > 0 || groupMarkers.length > 0) && <><label>{Number(frames) > 0 ? '变速后随节拍键' : '节拍键'}<select data-testid="group-retime-sound-anchor" value={soundAnchor}
+    {(needsAnchor || soundMembers.length > 0 || groupMarkers.length > 0) && <><label>{Number(frames) > 0 ? '变速后随节拍键' : '节拍键'}<select data-testid="group-retime-sound-anchor" value={soundAnchor}
       onChange={event => setSoundAnchor(event.target.value)}><option value="">选择节拍键</option>
       {anchorOptions.map(row => <option key={row.id} value={row.id}>{soundShot.layers.find(layer => layer.id === row.layerId)?.name} · {row.property.endsWith('X') ? 'X' : 'Y'} · F{frameIndexForTimeMs(row.timeMs)}</option>)}
     </select></label>
@@ -451,7 +483,40 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
           ...choices, [marker.id]: { mode: 'independent', delta: event.target.value },
         }))} />}</label>)}
     </details>
-    <Button data-testid="group-retime-preview" disabled={!eligible || !protection} onClick={plan}>预览 {new Set(activeRows.map(row => row.layerId)).size} 个对象</Button>
+    {(Object.keys(nativeChoices).length > 0 || catches.length > 0 || nativeScope && soundShot.camera && !soundShot.camera.inheritLegacyMode) && <details>
+      <summary>原生接住与新视线</summary>
+      {catches.map(({ layer, receipt }) => <label key={layer.id}><input type="checkbox" aria-label={layer.name + ' 生成接住'}
+        checked={nativeChoices[layer.id]?.enabled ?? false} onChange={event => setNativeChoices(choices => ({
+          ...choices, [layer.id]: { enabled: event.target.checked, member: { kind: 'generated-catch', layerId: layer.id,
+            expectedReceipt: receipt, mode: 'follow' } },
+        }))} />{layer.name} · 生成接住</label>)}
+      {nativeScope && soundShot.camera && !soundShot.camera.inheritLegacyMode && <>
+        <label>明确新视线角色<select aria-label="新视线角色" value={gazeActorId} onChange={event => setGazeActorId(event.target.value)}>
+          <option value="">不新增</option>{soundShot.layers.filter(row => row.source.kind === 'character' && !row.locked)
+            .map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+        </select></label>
+        {gazeActor && <GazeFollowControl key={gazeActor.id} snapshot={snapshot} shot={soundShot} layer={gazeActor}
+          autoCameraEnabled={false} suspended={false} onGroupPrepare={gaze => setNativeChoices(choices => ({
+            ...choices, [gaze.layerId]: { enabled: true, member: { kind: 'new-gaze', gaze: {
+              ...gaze, eyePartIds: [...gaze.eyePartIds], headPartIds: [...gaze.headPartIds], covered: gaze.covered && [...gaze.covered],
+            }, mode: 'follow' } },
+          }))} />}
+      </>}
+      {Object.entries(nativeChoices).filter(([, row]) => row.enabled).map(([id, row]) => <div key={id}>
+        <label>{soundShot.layers.find(layer => layer.id === id)?.name} · 原生策略<select aria-label={(soundShot.layers.find(layer => layer.id === id)?.name ?? '对象') + ' 原生改时策略'}
+          value={row.member.mode} onChange={event => setNativeChoices(choices => ({
+            ...choices, [id]: { enabled: true, member: { ...row.member, mode: event.target.value as NativeGroupMember['mode'],
+              offsetFrames: event.target.value === 'independent' ? Number(offset) : undefined } },
+          }))}><option value="follow">跟随</option>{row.member.kind === 'generated-catch' && <option value="fixed">固定</option>}
+          <option value="independent">独立调整</option></select></label>
+        {row.member.mode === 'independent' && <label>独立偏移（帧）<input type="number"
+          value={row.member.offsetFrames ?? ''} onChange={event => setNativeChoices(choices => ({
+            ...choices, [id]: { enabled: true, member: { ...row.member, offsetFrames: Number.parseFloat(event.target.value) } },
+          }))} /></label>}
+        <Button variant="secondary" onClick={() => setNativeChoices(choices => ({ ...choices, [id]: { ...row, enabled: false } }))}>排除原生成员</Button>
+      </div>)}
+    </details>}
+    <Button data-testid="group-retime-preview" disabled={!eligible || !protection} onClick={plan}>预览 {new Set([...activeRows.map(row => row.layerId), ...nativeMembers.map(row => row.kind === 'generated-catch' ? row.layerId : row.gaze.layerId)]).size} 个对象</Button>
     <Button data-testid="group-retime-adopt" onClick={adopt} disabled={!preview || !ownsDraft}>采用</Button>
     {preview && ownsDraft && <span>授权 {preview.input.startMs}–{preview.input.endMs}ms（不含终点）；{preview.input.protectedRanges?.length ?
       preview.input.protectedRanges.map(range => '保护 ' + range.startMs + '–' + range.endMs).join('、') : '无额外保护区间'}</span>}
@@ -459,6 +524,10 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       <div key={row.kind + ':' + row.id + ':' + row.property}>{soundShot.layers.find(layer => layer.id === row.id)?.name ?? soundShot.timelineMarkers?.find(marker => marker.id === row.id)?.name}
         {row.property && (row.property.endsWith('X') ? ' · X' : ' · Y')}：{row.beforeMs}→{row.afterMs}ms{row.beforeEndMs !== undefined && `，尾键 ${row.beforeEndMs}→${row.afterEndMs}ms`}
         {' · '}{row.mode === 'fixed' ? '固定' : row.mode === 'independent' ? '独立调整' : '跟随'}</div>)}</div>}
+    {preview && ownsDraft && preview.result.members.filter(row => row.kind === 'generated-catch' || row.kind === 'new-gaze').map(row =>
+      <div key={row.kind + row.id}>{soundShot.layers.find(layer => layer.id === row.id)?.name} · {row.kind === 'generated-catch' ? '接住' : '新视线'}：
+        {row.beforeMs}→{row.afterMs}ms，{row.beforeEndMs}→{row.afterEndMs}ms；原生几何，真实画面待验{row.kind === 'new-gaze' && Array.isArray(row.evidence?.candidateUnavailableFrames) &&
+          row.evidence.candidateUnavailableFrames.length > 0 && `；目标不可定位 ${row.evidence.candidateUnavailableFrames.length} 帧，按所选消失策略处理`}</div>)}
     {preview?.result.soundGroup && ownsDraft && <div>{preview.result.soundGroup.eventMapping && <div>节拍键 {preview.result.soundGroup.eventMapping.beforeMs}→{preview.result.soundGroup.eventMapping.afterMs}ms，拟音保持原速</div>}{preview.result.soundGroup.clips.map(clip =>
       <div key={clip.id}>{clip.name}：{clip.beforeMs}→{clip.afterMs}ms · {clip.mode === 'fixed' ? '固定' : clip.mode === 'independent' ? '独立调整' : clip.markerFollow ? '标记随动' : '选中随动'}</div>)}{preview.result.soundGroup.layers?.map(layer =>
       <div key={layer.id}>{layer.name}：{layer.beforeMs}→{layer.afterMs}ms · 已授权跟随</div>)}</div>}

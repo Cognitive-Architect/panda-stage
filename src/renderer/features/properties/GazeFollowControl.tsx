@@ -10,10 +10,11 @@ import { NumericField } from '../../ui/NumericField';
 import { useTimelineUi } from '../timeline/timelineUiStore';
 
 type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean; autoCameraEnabled: boolean;
-  onPreview?: (project: Project, startMs: number) => void };
+  onPreview?: (project: Project, startMs: number) => void;
+  onGroupPrepare?: (input: GazeFollowInput) => void };
 
 /** A bounded draft, then ordinary Project history; no special runtime playback state. */
-export function GazeFollowControl({ snapshot, shot, layer, suspended, autoCameraEnabled, onPreview }: Props) {
+export function GazeFollowControl({ snapshot, shot, layer, suspended, autoCameraEnabled, onPreview, onGroupPrepare }: Props) {
   const { currentTimeMs } = useTimelineUi();
   const [values, setValues] = useState({ target: '', head: '', eyes: [] as string[], headParts: [] as string[], duration: 24,
     lead: 2, eyeTravel: 4, headTravel: 8, unavailable: 'hold' as GazeFollowInput['unavailable'], coveredFrom: 0, coveredLength: 0 });
@@ -41,12 +42,16 @@ export function GazeFollowControl({ snapshot, shot, layer, suspended, autoCamera
       const headStartFrame = frameIndexForTimeMs(currentTimeMs), start = headStartFrame - (values.eyes.length ? values.lead : 0);
       const endFrame = Math.min(frameIndexForTimeMs(lastValidFrameTime(shot.durationMs)), headStartFrame + values.duration);
       const configuredHead = [values.head, ...values.headParts.filter(id => id !== values.head && !values.eyes.includes(id))];
-      setPrepared({ snapshot, autoCameraEnabled, plan: planGazeFollow(snapshot.project, shot.id, {
+      const input: GazeFollowInput = {
         layerId: layer.id, targetLayerId: values.target, originPartId: values.head, headPartIds: configuredHead,
         eyePartIds: values.eyes, headStartFrame, endFrame, leadFrames: values.lead, eyeTravel: values.eyeTravel,
         headTravel: values.headTravel, unavailable: values.unavailable, cameraMode: autoCameraEnabled ? 'speaker-focus' : 'static',
         ...(values.coveredLength > 0 ? { covered: [{ fromFrame: start + values.coveredFrom, toFrame: start + values.coveredFrom + values.coveredLength }] } : {}),
-      }) });
+      };
+      const result = planGazeFollow(snapshot.project, shot.id, input);
+      if (onGroupPrepare) {
+        onGroupPrepare(input);
+      } else setPrepared({ snapshot, autoCameraEnabled, plan: result });
     } catch (cause) { setError(cause instanceof Error ? cause.message : '未生成视线试演。'); }
   };
   return <details className="animation-curve-fields">
@@ -76,7 +81,7 @@ export function GazeFollowControl({ snapshot, shot, layer, suspended, autoCamera
           {number('coveredFrom', '从试演开始后第几帧', 0, 119)}{number('coveredLength', '遮挡帧数（0 为无）', 0, 120)}
         </details>
       </details>}
-      <Button variant="secondary" disabled={!values.target || !values.head} onClick={prepare}>从播放头试演</Button>
+      <Button variant="secondary" disabled={!values.target || !values.head} onClick={prepare}>{onGroupPrepare ? '加入共同改时' : '从播放头试演'}</Button>
       {plan && <><output>{plan.wholeFace ? '整脸' : '眼睛先动'} · {plan.startFrame}–{plan.endFrame} · 目标不可定位 {plan.unavailableFrames.length} 帧</output>
         {onPreview && <><Button variant="secondary" onClick={() => { if (live()) onPreview(snapshot.project, frameTimeMs(plan.startFrame - 1)); }}>原版</Button>
           <Button variant="secondary" onClick={() => { if (live()) onPreview(plan.project, frameTimeMs(plan.startFrame - 1)); }}>试演版</Button></>}

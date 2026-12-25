@@ -66,6 +66,28 @@ export const OrdinaryTransformAmplitudeSchema = z.strictObject({
 }).refine(input => !!input.sequenceId === !!input.occurrenceId);
 export type OrdinaryTransformAmplitude = z.infer<typeof OrdinaryTransformAmplitudeSchema>;
 
+
+const NativeGroupShift = {
+  mode: z.enum(['follow', 'fixed', 'independent']),
+  offsetFrames: z.int().min(-1000).max(1000).optional(),
+};
+const GazeGroupInput = z.strictObject({
+  layerId: z.uuid(), targetLayerId: z.uuid(), originPartId: z.uuid(),
+  eyePartIds: z.array(z.uuid()).max(24), headPartIds: z.array(z.uuid()).min(1).max(24),
+  headStartFrame: z.int().nonnegative(), endFrame: z.int().positive(), leadFrames: z.int().min(0).max(24),
+  eyeTravel: z.number().min(0).max(200), headTravel: z.number().min(0).max(200),
+  unavailable: z.enum(['hold', 'release']), cameraMode: z.enum(['static', 'speaker-focus']).optional(),
+  covered: z.array(z.strictObject({ fromFrame: z.int().nonnegative(), toFrame: z.int().positive() })).max(24).optional(),
+}).refine(row => new Set([...row.eyePartIds, ...row.headPartIds]).size === row.eyePartIds.length + row.headPartIds.length);
+const GripPoint = z.strictObject({ layerId: z.uuid(), partId: z.string().min(1), x: z.number().min(0).max(1), y: z.number().min(0).max(1) });
+export const NativeGroupMemberSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('generated-catch'), layerId: z.uuid(), expectedReceipt: z.hash('sha256'),
+    ...NativeGroupShift, gripPoints: z.strictObject({ handPoint: GripPoint, propPoint: GripPoint }).optional() }),
+  // This is a new explicit native gaze plan, not inference/retiming of older unowned keys.
+  z.strictObject({ kind: z.literal('new-gaze'), gaze: GazeGroupInput, ...NativeGroupShift }),
+]).refine(row => row.mode === 'independent' ? row.offsetFrames !== undefined : row.offsetFrames === undefined);
+export type NativeGroupMember = z.infer<typeof NativeGroupMemberSchema>;
+
 /** One bounded set of explicit native root-position ranges in the same source
  * clock. Different offsets stagger the group; a single entry can be nudged. */
 export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
@@ -88,6 +110,12 @@ export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
       .refine(ids => new Set(ids).size === ids.length).optional(),
   }).refine(group => group.clips.length + group.markers.length > 0 &&
     (group.markerPolicies ?? []).every(policy => group.markers.some(marker => marker.id === policy.id))).optional(),
+  nativeGroup: z.strictObject({
+    anchor: z.strictObject({ layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']),
+      timeMs: z.int().nonnegative(), eventMapping: z.literal('selected-key').optional() }).optional(),
+    members: z.array(NativeGroupMemberSchema).min(1).max(8).refine(rows =>
+      new Set(rows.map(row => row.kind === 'generated-catch' ? row.layerId : row.gaze.layerId)).size === rows.length),
+  }).optional(),
   entries: z.array(z.strictObject({
     layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']),
     expectedKeys: z.array(AnimationKeySchema).min(2).max(100).refine(keys =>

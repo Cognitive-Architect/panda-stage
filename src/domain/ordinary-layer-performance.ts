@@ -12,6 +12,8 @@ import { evaluateTargetMotionValues, targetTracks, type TransformAnimationMotion
 import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from './timeline/frame-grid';
 import { resolveOccurrenceExclusiveBounds } from './services/EditorialCueRetimeService';
 import { shotTakeOverrides } from './services/RehearsalChanges';
+import { planNativeGroupRetime } from './services/NativeGroupRetimeService';
+export { generatedCatchMemberReceipt } from './services/NativeGroupRetimeService';
 import { planEffectCueRetime } from './services/EffectCueRetimeService';
 import { planClipGroupMove, applyClipGroupMove } from './services/TimelineClipGroupService';
 import { resolveClipSyncPoint } from './services/EffectCueService';
@@ -978,7 +980,7 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
   let edited = base;
   const schedules = new Map<string, { start: number; end: number; offset: number; frames: number }>();
   const results = [];
-  const members: { kind: 'position' | 'audio' | 'marker' | 'layer'; id: string;
+  const members: { kind: 'position' | 'audio' | 'marker' | 'layer' | 'generated-catch' | 'new-gaze'; evidence?: Record<string, unknown>; id: string;
     property?: string; mode: 'follow' | 'fixed' | 'independent'; timeDomain: 'shot-source-ms';
     beforeMs: number; afterMs: number; beforeEndMs?: number; afterEndMs?: number }[] = [];
   const member = (row: Omit<typeof members[number], 'timeDomain'>) => members.push({ ...row, timeDomain: 'shot-source-ms' });
@@ -1076,6 +1078,17 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
   const sounds = retimeOrdinaryGroupSound(base, edited, shotId, input, source, !!occurrence?.takeId);
   edited = sounds.project;
   const soundGroup = sounds.soundGroup;
+  if (input.nativeGroup) {
+    const chosen = input.nativeGroup.anchor;
+    const mapping = chosen ? ordinarySoundAnchorMapping(input.entries, {
+      anchor: { layerId: chosen.layerId, property: chosen.property, timeMs: chosen.timeMs },
+      eventMapping: chosen.eventMapping, clips: [], markers: [],
+    }) : input.soundGroup ? ordinarySoundAnchorMapping(input.entries, input.soundGroup) : undefined;
+    const result = planNativeGroupRetime(base, edited, shotId, input, mapping &&
+      frameIndexForTimeMs(mapping.afterMs) - frameIndexForTimeMs(mapping.beforeMs));
+    edited = result.project;
+    for (const row of result.members) member(row);
+  }
   for (const row of soundGroup?.markers ?? []) member({ kind: 'marker', ...row,
     mode: input.soundGroup?.markerPolicies?.find(policy => policy.id === row.id)?.mode ?? 'follow' });
   for (const row of soundGroup?.clips ?? []) {
