@@ -1,9 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { ProjectSchema } from '../../src/domain';
 import { planEditorialSegmentQualification } from '../../src/main/services/export-editorial-segment-plan';
+import { planEditorialMp4Segments } from '../../src/main/services/export-independent-mp4';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION, ExportRenderSettingsSchema } from '../../src/shared/export-output-profile';
 import { ExportReuseEstimateSchema } from '../../src/shared/export-production-check';
@@ -65,4 +68,51 @@ it('qualifies exact global output samples across repeated source, reverse trim a
       eligibility: 'not-eligible', reason: 'missing-route-identity' })) } });
   const unverified = await plan({ ...candidate, dirtyAtCapture: true });
   expect(unverified.rows.every(row => row.eligibility === 'not-eligible' && !row.dependencyKey)).toBe(true);
+});
+
+
+it('retains qualified picture dependencies across an audio-only take but not changed pictures or frozen bytes', async () => {
+  const base = buildProject(), sequenceId = randomUUID(), clipId = randomUUID(), soundId = randomUUID();
+  const activeId = randomUUID(), alternateId = randomUUID();
+  const shot = { ...base.shots[0]!, durationMs: 4000, dialogues: [], timelineEvents: [],
+    layers: base.shots[0]!.layers.filter(layer => layer.source.kind === 'asset'),
+    audioClips: [{ id: clipId, name: 'Sound', role: 'sfx' as const, assetId: soundId, startMs: 200, endMs: 500, offsetMs: 0, volume: 1 }] };
+  const sound = { ...shot, audioClips: [{ ...shot.audioClips[0]!, startMs: 325, endMs: 625 }] };
+  const source = ProjectSchema.parse({ ...base, shots: [shot], assets: [...base.assets, {
+    id: soundId, name: 'Sound', kind: 'audio', mimeType: 'audio/wav', relativePath: 'assets/sound.wav',
+    durationMs: 300, metadata: { status: 'ready', warnings: [] },
+  }], activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: 'Cut', occurrences: [
+    { id: randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: 1500 },
+    { id: randomUUID(), shotId: shot.id, sourceInMs: 100, sourceOutMs: 3600 },
+  ] }] });
+  const picture = { ...sound, layers: sound.layers.map((layer, i) => i === 1 ? { ...layer, x: layer.x + 12 } : layer) };
+  const selected = (alternate: typeof sound) => ProjectSchema.parse({ ...source,
+    shotTakes: [{ shotId: shot.id, activeId, takes: [{ id: activeId, name: 'Base', overrides: [] },
+      { id: alternateId, name: 'Alternate', overrides: shotTakeOverrides(shot, alternate) }] }],
+    editorialSequences: source.editorialSequences!.map(sequence => ({ ...sequence, occurrences: sequence.occurrences.map((occurrence, i) =>
+      i === 1 ? { ...occurrence, takeId: alternateId } : occurrence) })) });
+  const png = Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16) }));
+  const images = source.assets.filter(asset => asset.kind === 'image').map(asset => ({ assetId: asset.id,
+    kind: 'image' as const, mimeType: 'image/png', bytes: png }));
+  const mediaManifest = images.map(image => ({ assetId: image.assetId, kind: image.kind, mimeType: image.mimeType,
+    sha256: createHash('sha256').update(image.bytes).digest('hex') }));
+  const scope = { kind: 'sequence', sequenceId } as const;
+  const frozen = (project: typeof source) => ({ media: images, candidate: { project, projectId: project.id,
+    projectRoot: '/test', dirtyAtCapture: false, cameraMode: 'static', scope, mediaManifest,
+    renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fps: 24 }, 'mp4'),
+  } } as unknown as FrozenExportInput);
+  const layout = async (project = source) => {
+    const plan = await planEditorialMp4Segments(frozen(project), 120, 'renderer', 'encoder', undefined, 'fonts');
+    expect(plan).toHaveLength(3);
+    return plan!.map(row => row.cacheKey);
+  };
+  const original = await layout();
+  expect(await layout(selected(sound))).toEqual(original);
+  const revised = await layout(selected(picture));
+  expect(revised[0]).toBe(original[0]);
+  expect(revised.slice(1).every((key, i) => key !== original[i + 1])).toBe(true);
+  const changedBytes = frozen(selected(sound));
+  const replaced = { ...changedBytes, media: changedBytes.media.map((image, i) => i === 0 ? { ...image,
+    bytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(1) })) } : image) };
+  expect(await planEditorialMp4Segments(replaced, 120, 'renderer', 'encoder', undefined, 'fonts')).toBeUndefined();
 });

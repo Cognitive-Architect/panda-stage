@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
+import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
@@ -150,6 +151,35 @@ it('seals saved editorial still groups, reuses only verified cut slots and remix
     expect(edited.captures.length).toBeLessThan(cold.captures.length);
     expect(await decoded(edited.outputPath)).toBe(await decoded(cold.outputPath));
     expect(await decoded(edited.outputPath)).not.toBe(expected);
+    // Change only the explicit SFX in one repeated occurrence's private take.
+    // The actual preparation, encode/concat and mux still run on the global
+    // sequence clock; no old mix may be attached just because pictures match.
+    const source = project.shots[0]!;
+    const activeTakeId = randomUUID(), soundTakeId = randomUUID();
+    const soundTake = { ...source, audioClips: source.audioClips.map(clip => ({ ...clip,
+      startMs: clip.startMs + 125, endMs: clip.endMs + 125 })) };
+    const audioRevision = ProjectSchema.parse({ ...project,
+      updatedAt: new Date(Date.parse(project.updatedAt) + 1000).toISOString(),
+      shotTakes: [{ shotId: source.id, activeId: activeTakeId, takes: [
+        { id: activeTakeId, name: 'Original', overrides: [] },
+        { id: soundTakeId, name: 'Shifted sound', overrides: shotTakeOverrides(source, soundTake) },
+      ] }], editorialSequences: project.editorialSequences!.map(sequence => ({ ...sequence,
+        occurrences: sequence.occurrences.map((occurrence, index) => index === 1 ? { ...occurrence, takeId: soundTakeId } : occurrence),
+      })) });
+    const audioCache = path.join(root, 'audio-change');
+    await cp(path.join(cached, 'segments'), path.join(audioCache, 'segments'), { recursive: true });
+    const editedAudio = await deliver('edited-audio', audioCache, audioRevision);
+    const coldAudio = await deliver('cold-audio', path.join(root, 'cold-audio'), audioRevision);
+    const decodedStream = async (file: string, stream: 'v' | 'a') => (await run(ffmpegPath,
+      ['-v', 'error', '-i', file, '-map', `0:${stream}:0`, '-f', 'framemd5', '-'])).stdout;
+    expect(editedAudio.result.deliveryWarnings ?? []).toEqual([]);
+    expect(editedAudio.result.render.encodedSegmentsReused).toBe(3);
+    expect(editedAudio.result.render.segmentRedrawReasons).toMatchObject({ 'unverified-editorial-transition': 7 });
+    expect(editedAudio.captures).toHaveLength(7);
+    expect(editedAudio.captures.length).toBeLessThan(coldAudio.captures.length);
+    expect(await decodedStream(editedAudio.outputPath, 'v')).toBe(await decodedStream(first.outputPath, 'v'));
+    expect(await decoded(editedAudio.outputPath)).toBe(await decoded(coldAudio.outputPath));
+    expect(await decodedStream(editedAudio.outputPath, 'a')).not.toBe(await decodedStream(first.outputPath, 'a'));
     expect(await readFile(first.outputPath)).toEqual(initialBytes);
   } finally {
     vi.unstubAllEnvs();

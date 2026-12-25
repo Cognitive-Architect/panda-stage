@@ -247,15 +247,18 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
   const identity = hash(['editorial-still-segments-v2', route, encoder, candidate.project, scope,
     candidate.cameraMode, candidate.presentationId, candidate.dialogueSilence, candidate.audioBus, candidate.mutedRoles,
     stableMedia, images.sort(([a], [b]) => a.localeCompare(b)), settings, fontEnvironment]);
-  // Only remove unrelated Shot bodies when *every* resolved occurrence is a
-  // local plain bitmap scene. No crosscut subtitle/voice, shared bindings,
-  // takes, or other scene dependencies may change a retained cut's pixels.
+  // Only separate sound from pictures when *every* resolved occurrence is a
+  // local plain bitmap scene. Use the actual selected Take, not the enclosing
+  // Shot or the take ID alone. Crosscut captions, cue-driven visuals and other
+  // complex dependencies retain their conservative whole-document identity.
   const view = editorialView(candidate.project, scope.sequenceId);
   const sequence = editorialSequence(view)!;
   const spans = editorialClock(view).spans;
   const bitmapIds = new Set(images.map(([id]) => id));
   const local = !sequence.subtitleCues?.length && !sequence.subtitleViewport &&
-    !candidate.presentationId && !candidate.project.shotTakes?.length &&
+    !candidate.presentationId && spans.length === sequence.occurrences.length &&
+    sequence.occurrences.every(row => !row.takeId || candidate.project.shotTakes?.some(set =>
+      set.shotId === row.shotId && set.takes.some(take => take.id === row.takeId))) &&
     spans.every(({ shot }) => !shot.dialogues.length && !shot.sharedSceneLink && !shot.effectCues?.length &&
       !shot.recurringRules?.length && !shot.retainedBeyondDuration && !shot.camera &&
       shot.timelineEvents.every(event => ['visibility', 'flip', 'move'].includes(event.type)) &&
@@ -265,13 +268,16 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
         !layer.visualEffects && !layer.effectStack?.length && !layer.adjustment && !layer.pinWarp &&
         !layer.particleEmitter && !layer.proceduralMotion && !layer.contactMarks &&
         !layer.contactPasses?.length && !layer.endEffectorLocks && !layer.controllerTracks?.length));
-  const catalog = { ...candidate.project };
-  Reflect.deleteProperty(catalog, 'shots');
-  Reflect.deleteProperty(catalog, 'updatedAt');
-  const occurrenceShots = new Map(spans.map(span => [span.occurrence?.id, span.shot]));
-  const localIdentity = local ? hash(['editorial-still-local-v1', route, encoder, catalog, scope,
-    candidate.cameraMode, candidate.presentationId, candidate.dialogueSilence, candidate.audioBus, candidate.mutedRoles,
-    stableMedia, images, settings, fontEnvironment]) : undefined;
+  const pictures = local ? visualManifest({ ...candidate, project: view }, spans.map(span => span.shot), fontEnvironment) : undefined;
+  const occurrencePictures = new Map(spans.map((span, index) => [span.occurrence?.id,
+    pictures && !pictures.reason ? pictures.visualShots[index] : undefined]));
+  const localIdentity = pictures && !pictures.reason ? hash(['editorial-still-local-v2', route, encoder,
+    pictures.common, scope, images, settings, fontEnvironment]) : undefined;
+  // Retimed or reversed groups keep the entire resolved visual document, not
+  // per-Shot independence. A pure soundtrack edit still cannot change this
+  // key. Exact frame sampling is bound below; blend spans stay private.
+  const pictureIdentity = localIdentity && pictures && !pictures.reason
+    ? hash(['editorial-still-complete-picture-v1', localIdentity, pictures.visualShots]) : undefined;
   let next = 0;
   const layout: Layout[] = [];
   for (const row of plan.rows) {
@@ -279,9 +285,12 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
     if (row.fromFrame !== next || count < 3 || count > settings.fps * 2) return;
     next += count;
     const clock = clocks.get(row.fromFrame);
-    const shot = occurrenceShots.get(row.occurrenceId);
-    const scoped = localIdentity && clock && shot && !row.outgoingOccurrenceId && row.rate === 1 && !row.reverse
-      ? hash([localIdentity, row.occurrenceId, row.fromFrame, count, clock, shot]) : undefined;
+    const shot = occurrencePictures.get(row.occurrenceId);
+    const scoped = localIdentity && clock && shot && !row.outgoingOccurrenceId
+      ? row.rate === 1 && !row.reverse
+        ? hash([localIdentity, row.occurrenceId, row.fromFrame, count, clock, shot])
+        : hash([pictureIdentity, row.occurrenceId, row.fromFrame, count, clock])
+      : undefined;
     layout.push({ from: row.fromFrame, count, cacheKey: scoped ?? hash([identity, row]),
       ...(row.outgoingOccurrenceId && { cacheable: false as const, ineligibleReason: 'unverified-editorial-transition' as const }),
       name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
