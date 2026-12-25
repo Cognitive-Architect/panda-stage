@@ -72,13 +72,20 @@ describe('ExportTaskSurface', () => {
         { fromFrame: 0, endFrameExclusive: 12, outcome: 'encoded', reason: 'no-indexed-match' },
       ], segmentEvidence: { targetVideoBitrateKbps: 6500, segmentByteLimit: 2097152,
         segments: [{ fromFrame: 0, endFrameExclusive: 12, estimated: 'no-indexed-match', outcome: 'encoded',
-          redrawReason: 'no-indexed-match', cacheIdentity: 'key', bytes: 123, retention: 'write-budget' }] } },
+          redrawReason: 'no-indexed-match', cacheIdentity: 'key', bytes: 123, retention: 'write-budget',
+          editorial: { sequenceId: 'sequence-private-id', occurrenceId: 'occurrence-private-id', shotId: 'shot-private-id',
+            takeId: null, sourceInMs: 0, sourceOutMs: 500, firstSourceMs: 0, lastSourceMs: 458, rate: 1, reverse: false,
+            identityBasis: 'conservative-document', conservativeReasons: ['effect-cue'], frozenImageSources: 1, frozenAudioSources: 1 } }] } },
     }));
     expect(markup).toContain('6500 kbps');
     expect(markup).toContain('123 字节');
     expect(markup).toContain('写入预算不足');
     expect(markup).toContain('未知');
     expect(markup).not.toContain('cacheIdentity');
+    expect(markup).toContain('整份作品核对');
+    expect(markup).toContain('接点绑定');
+    expect(markup).toContain('不代表画面实际变化');
+    expect(markup).not.toContain('occurrence-private-id');
   });
 
   it('displays the full selectable recovery path and directory action on failure', () => {

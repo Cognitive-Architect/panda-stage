@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, unlink } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import path from 'node:path';
@@ -11,13 +11,15 @@ import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { approvedShotIds } from '../../domain/services/ShotFinalService';
 import type { Shot } from '../../domain/models';
 import type { IdleShotHints } from '../../shared/export-idle';
-import { MAX_VERIFIED_WEBM_SEGMENT_FRAMES, type ExportSegmentEvidence, type SegmentEvidenceRow, type SegmentRecoveryRange, type SegmentRedrawReasons } from '../../shared/export-production-check';
+import { MAX_VERIFIED_WEBM_SEGMENT_FRAMES, type EditorialSegmentConservativeReason, type ExportSegmentEvidence, type SegmentEvidenceRow, type SegmentRecoveryRange, type SegmentRedrawReasons } from '../../shared/export-production-check';
 import type { ProjectFrameScheduleEntry } from '../../shared/export-types';
+import type { ExportAudioMixPlan } from '../../shared/audio-mix-types';
 import type { ExportOutputFps } from '../../shared/export-output-profile';
 import type { FrameFileSystem } from './FileSystemService';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import type { FrozenExportInput } from './ExportPreparationService';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
+import { soundtrackKey } from './export-edition-checkpoint';
 import {
   existingCacheFolder, MAX_EXPORT_SEGMENTS as maximumSegments, readSegmentSlots, SEGMENT_CACHE_BYTES as segmentCacheBytes,
 } from './export-cache-budget';
@@ -30,7 +32,7 @@ import { editorialClock, editorialSequence, editorialView } from '../../domain/s
 
 export type SegmentDecoderProof = { decoder: string; averageVideoBitrateKbps?: number };
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
-type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean; cacheable?: false; ineligibleReason?: 'unverified-editorial-transition'; comparisonBasis?: SegmentEvidenceRow['comparisonBasis']; outputSpecKey?: string };
+type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean; cacheable?: false; ineligibleReason?: 'unverified-editorial-transition'; comparisonBasis?: SegmentEvidenceRow['comparisonBasis']; editorial?: SegmentEvidenceRow['editorial']; editorialDependencies?: ExportSegmentEvidence['editorialDependencies']; outputSpecKey?: string };
 type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; raw?: boolean; rgb24?: boolean };
 type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
 export class IndependentMp4Error extends Error {
@@ -40,6 +42,15 @@ export class IndependentMp4Error extends Error {
 }
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+// Keep these small receipt-only comparisons local to one Main process and
+// Project. Do not expose source paths, raw content digests or reusable keys.
+const editorialDiagnosticSession = randomUUID();
+const editorialDiagnosticSecret = randomBytes(32);
+function editorialDiagnosticToken(projectId: string, role: string, value: unknown) {
+  return createHmac('sha256', editorialDiagnosticSecret)
+    .update(JSON.stringify([projectId, role, value])).digest('hex').slice(0, 24);
+}
 
 /** A root key can affect both adjacent intervals. Compare the actual values
  * on the formal shot clock. Keep all authored keys for cameras and bindings
@@ -216,7 +227,7 @@ export async function planMixedMp4Segments(input: FrozenExportInput, frames: Ite
  * keep their conservative full-document identity; transitions remain private. */
 export async function planEditorialMp4Segments(input: FrozenExportInput,
   frameCount: number, route: string, encoder: string, signal?: AbortSignal,
-  fontEnvironment?: string): Promise<Layout[] | undefined> {
+  fontEnvironment?: string, audioMixPlan?: ExportAudioMixPlan | null): Promise<Layout[] | undefined> {
   const { candidate } = input;
   const scope = candidate.scope;
   if (scope?.kind !== 'sequence' || scope.profileId || candidate.dirtyAtCapture !== false ||
@@ -255,20 +266,32 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
   const sequence = editorialSequence(view)!;
   const spans = editorialClock(view).spans;
   const bitmapIds = new Set(images.map(([id]) => id));
-  const local = !sequence.subtitleCues?.length && !sequence.subtitleViewport &&
-    !candidate.presentationId && spans.length === sequence.occurrences.length &&
-    sequence.occurrences.every(row => !row.takeId || candidate.project.shotTakes?.some(set =>
-      set.shotId === row.shotId && set.takes.some(take => take.id === row.takeId))) &&
-    spans.every(({ shot }) => !shot.dialogues.length && !shot.sharedSceneLink && !shot.effectCues?.length &&
-      !shot.recurringRules?.length && !shot.retainedBeyondDuration && !shot.camera &&
-      shot.timelineEvents.every(event => ['visibility', 'flip', 'move'].includes(event.type)) &&
-      shot.layers.every(layer => layer.source.kind === 'asset' && bitmapIds.has(layer.source.assetId) &&
+  const conservativeReasons = new Set<EditorialSegmentConservativeReason>();
+  if (sequence.subtitleCues?.length || sequence.subtitleViewport) conservativeReasons.add('sequence-captions');
+  if (candidate.presentationId) conservativeReasons.add('presentation');
+  if (spans.length !== sequence.occurrences.length) conservativeReasons.add('unresolved-occurrence');
+  if (!sequence.occurrences.every(row => !row.takeId || candidate.project.shotTakes?.some(set =>
+    set.shotId === row.shotId && set.takes.some(take => take.id === row.takeId)))) conservativeReasons.add('unresolved-take');
+  for (const { shot } of spans) {
+    if (shot.dialogues.length) conservativeReasons.add('dialogue');
+    if (shot.sharedSceneLink) conservativeReasons.add('shared-scene');
+    if (shot.effectCues?.length) conservativeReasons.add('effect-cue');
+    if (shot.recurringRules?.length) conservativeReasons.add('recurring-rule');
+    if (shot.retainedBeyondDuration) conservativeReasons.add('retained-duration');
+    if (shot.camera) conservativeReasons.add('camera');
+    if (!shot.timelineEvents.every(event => ['visibility', 'flip', 'move'].includes(event.type)))
+      conservativeReasons.add('complex-timeline-event');
+    if (!shot.layers.every(layer => layer.source.kind === 'asset' && bitmapIds.has(layer.source.assetId) &&
         !layer.visualPlaceholder && !layer.shotMotion && !layer.parentLayerId && !layer.parentKeys?.length &&
         !layer.parentAttachment && !layer.animationTimeLink && !layer.maskTargets?.length &&
         !layer.visualEffects && !layer.effectStack?.length && !layer.adjustment && !layer.pinWarp &&
         !layer.particleEmitter && !layer.proceduralMotion && !layer.contactMarks &&
-        !layer.contactPasses?.length && !layer.endEffectorLocks && !layer.controllerTracks?.length));
-  const pictures = local ? visualManifest({ ...candidate, project: view }, spans.map(span => span.shot), fontEnvironment) : undefined;
+        !layer.contactPasses?.length && !layer.endEffectorLocks && !layer.controllerTracks?.length))
+      conservativeReasons.add('complex-layer');
+  }
+  const pictures = !conservativeReasons.size
+    ? visualManifest({ ...candidate, project: view }, spans.map(span => span.shot), fontEnvironment) : undefined;
+  if (pictures?.reason) conservativeReasons.add('visual-manifest-unavailable');
   const occurrencePictures = new Map(spans.map((span, index) => [span.occurrence?.id,
     pictures && !pictures.reason ? pictures.visualShots[index] : undefined]));
   const localIdentity = pictures && !pictures.reason ? hash(['editorial-still-local-v2', route, encoder,
@@ -278,6 +301,22 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
   // key. Exact frame sampling is bound below; blend spans stay private.
   const pictureIdentity = localIdentity && pictures && !pictures.reason
     ? hash(['editorial-still-complete-picture-v1', localIdentity, pictures.visualShots]) : undefined;
+  const audioSources = stableMedia.filter(row => row.kind === 'audio')
+    .map(row => [row.assetId, row.mimeType, row.sha256] as const).sort(([a], [b]) => a.localeCompare(b));
+  const frozenAudioSources = audioSources.length;
+  const token = (role: string, value: unknown) => editorialDiagnosticToken(candidate.projectId, role, value);
+  // Same actual frozen mixer identity as the edition checkpoint, excluding
+  // per-Job staging paths. When no mixer plan was supplied, leave it unknown.
+  const mixKey = audioMixPlan ? soundtrackKey(audioMixPlan, stableMedia, encoder) : undefined;
+  const editorialDependencies: NonNullable<ExportSegmentEvidence['editorialDependencies']> = {
+    sessionId: editorialDiagnosticSession,
+    scope: token('scope', [scope, scope.selectedRange ? sequence.range : undefined]),
+    visualSources: token('image-source', images),
+    soundSources: token('audio-source', audioSources),
+    renderer: token('renderer', [route, fontEnvironment]),
+    encoder: token('encoder', encoder),
+    ...(audioMixPlan === null ? { soundMix: 'none' as const } : mixKey ? { soundMix: token('mix', mixKey) } : {}),
+  };
   let next = 0;
   const layout: Layout[] = [];
   for (const row of plan.rows) {
@@ -291,7 +330,14 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
         ? hash([localIdentity, row.occurrenceId, row.fromFrame, count, clock, shot])
         : hash([pictureIdentity, row.occurrenceId, row.fromFrame, count, clock])
       : undefined;
-    layout.push({ from: row.fromFrame, count, cacheKey: scoped ?? hash([identity, row]),
+    layout.push({ from: row.fromFrame, count, cacheKey: scoped ?? hash([identity, row]), editorialDependencies,
+      editorial: { sequenceId: plan.sequenceId, occurrenceId: row.occurrenceId, shotId: row.shotId, takeId: row.takeId,
+        sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs, firstSourceMs: row.firstSourceMs,
+        lastSourceMs: row.lastSourceMs, rate: row.rate, reverse: row.reverse,
+        identityBasis: row.outgoingOccurrenceId ? 'private-transition' : scoped
+          ? row.rate === 1 && !row.reverse ? 'resolved-occurrence-picture' : 'resolved-sequence-picture'
+          : 'conservative-document',
+        conservativeReasons: [...conservativeReasons], frozenImageSources: images.length, frozenAudioSources },
       ...(row.outgoingOccurrenceId && { cacheable: false as const, ineligibleReason: 'unverified-editorial-transition' as const }),
       name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
   }
@@ -690,6 +736,7 @@ export async function runIndependentMp4<T>(options: {
             ...range, estimated: repeatOf !== undefined ? 'same-job' : hit ? 'retained' : miss ?? 'no-indexed-match',
             outcome: restored ? repeatOf === undefined ? 'retained' : 'same-job' : 'encoded',
             cacheIdentity: key, ...(chunk.comparisonBasis && { comparisonBasis: chunk.comparisonBasis }),
+            ...(chunk.editorial && { editorial: chunk.editorial }),
             retention: chunk.cacheable === false ? 'not-eligible' :
               slotIndex < 0 ? 'slot-budget' : 'cache-unavailable',
           };
@@ -828,6 +875,7 @@ export async function runIndependentMp4<T>(options: {
     const segmentEvidence: ExportSegmentEvidence = {
       ...(profile.videoBitrateKbps !== undefined && { targetVideoBitrateKbps: profile.videoBitrateKbps }),
       segmentByteLimit: segmentCacheBytes, profileKey: hash([profile, reordered, layout[0]?.outputSpecKey]),
+      ...(layout[0]?.editorialDependencies && { editorialDependencies: layout[0].editorialDependencies }),
       segments: [...evidenceRows.values()].sort((a, b) => a.fromFrame - b.fromFrame),
     };
     if (options.previousEvidence) compareSegmentHistory(segmentEvidence, options.previousEvidence);

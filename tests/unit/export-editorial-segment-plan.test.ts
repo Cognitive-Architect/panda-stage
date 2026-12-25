@@ -111,9 +111,50 @@ it('retains qualified picture dependencies across an audio-only take but not cha
   const revised = await layout(selected(picture));
   expect(revised[0]).toBe(original[0]);
   expect(revised.slice(1).every((key, i) => key !== original[i + 1])).toBe(true);
+  const proof = async (input = frozen(source), renderer = 'renderer', encoder = 'encoder') => {
+    const plan = await planEditorialMp4Segments(input, 120, renderer, encoder, undefined, 'fonts');
+    expect(plan).toHaveLength(3);
+    return plan![0]!.editorialDependencies!;
+  };
+  const initialProof = await proof();
+  expect(initialProof.visualSources).toMatch(/^[a-f0-9]{24}$/u);
+  const same = await proof(frozen(selected(sound)));
+  expect(same.visualSources).toBe(initialProof.visualSources);
+  expect((await proof(frozen(source), 'renderer-changed')).renderer).not.toBe(initialProof.renderer);
+  expect((await proof(frozen(source), 'renderer', 'encoder-changed')).encoder).not.toBe(initialProof.encoder);
   const changedBytes = frozen(selected(sound));
   expect(changedBytes.media[0]?.kind).toBe('image');
   const replaced = { ...changedBytes, media: changedBytes.media.map((image, i) => i === 0 && image.kind === 'image' ? { ...image,
     bytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(1) })) } : image) };
   expect(await planEditorialMp4Segments(replaced, 120, 'renderer', 'encoder', undefined, 'fonts')).toBeUndefined();
+  // Same media count but a verified replacement image must have a different
+  // source proof. A stale manifest was rejected above, not cosmetically relabelled.
+  const image = replaced.media[0]!;
+  if (image.kind !== 'image') throw Error('expected image fixture');
+  const verified = { ...replaced, candidate: { ...replaced.candidate,
+    mediaManifest: replaced.candidate.mediaManifest.map(row => row.assetId === image.assetId
+      ? { ...row, sha256: createHash('sha256').update(image.bytes).digest('hex') } : row) } };
+  const replacedProof = await proof(verified);
+  expect(replacedProof.visualSources).not.toBe(initialProof.visualSources);
+  expect(replacedProof.renderer).toBe(initialProof.renderer);
+  expect(replacedProof.encoder).toBe(initialProof.encoder);
+  // The planner receives an already frozen input. Identical audio counts
+  // with different frozen source digests distinguish real source changes.
+  const frozenSound = (sample: number) => {
+    const input = frozen(source);
+    const wave = Buffer.alloc(44 + 14400 * 2);
+    wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
+    wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
+    wave.writeUInt32LE(48000, 24); wave.writeUInt32LE(96000, 28); wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34);
+    wave.write('data', 36); wave.writeUInt32LE(wave.length - 44, 40); wave.writeInt16LE(sample, 44);
+    input.media.push({ assetId: soundId, kind: 'audio', mimeType: 'audio/wav', bytes: Uint8Array.from(wave) });
+    input.candidate.mediaManifest.push({ assetId: soundId, kind: 'audio', mimeType: 'audio/wav',
+      sha256: createHash('sha256').update(wave).digest('hex') } as FrozenExportInput['candidate']['mediaManifest'][number]);
+    return input;
+  };
+  const audioA = await proof(frozenSound(1000)), audioB = await proof(frozenSound(2000));
+  expect(audioA.soundSources).not.toBe(audioB.soundSources);
+  expect(audioA.visualSources).toBe(audioB.visualSources);
+  // Planner-only calls don't have the actual prepared mixer plan.
+  expect(audioA.soundMix).toBeUndefined();
 });

@@ -2211,7 +2211,7 @@ export class ExportService {
         const route = JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]);
         const plan = encoder ? editorialSegments
           ? await planEditorialMp4Segments(input, record.totalFrames, route, encoder, signal,
-            this.visualIntermediate.subtitleEnvironment)
+            this.visualIntermediate.subtitleEnvironment, audioMixPlan)
           : webmSegments
           ? await planIndependentWebmSegments(input, frameSchedule(), record.totalFrames, route, encoder, shots, signal,
             this.visualIntermediate.subtitleEnvironment) : mixedSegments
