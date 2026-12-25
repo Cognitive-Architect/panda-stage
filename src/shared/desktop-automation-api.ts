@@ -261,6 +261,13 @@ const ProductionContextSections = z.strictObject({
   layers: ContextPage.extend({ shotId: z.uuid() }).optional(),
   dialogues: ContextPage.extend({ shotId: z.uuid(), ...QueryWindow }).optional(),
   events: ContextPage.extend({ shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryWindow }).optional(),
+  shotPages: z.array(z.discriminatedUnion('kind', [
+    ContextPage.extend({ kind: z.literal('layers'), shotId: z.uuid() }),
+    ContextPage.extend({ kind: z.literal('dialogues'), shotId: z.uuid(), ...QueryWindow }),
+    ContextPage.extend({ kind: z.literal('audio-clips'), shotId: z.uuid(), ...QueryWindow }),
+    ContextPage.extend({ kind: z.literal('timeline-events'), shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryWindow }),
+  ])).min(1).max(12).refine(pages => new Set(pages.map(page => page.kind + ':' + page.shotId)).size === pages.length,
+    'Use one exact page per Shot and section.').optional(),
 });
 const ArrayPoint = z.strictObject({ x: z.number(), y: z.number() });
 const QueryTargetSchema = z.discriminatedUnion('kind', [

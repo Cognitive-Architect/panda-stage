@@ -12,7 +12,8 @@ it('opens both art versions of each selected shot without remounting or losing t
   type Action = Parameters<Parameters<Task>[0]>[0];
   const responses = vi.fn(async (action: Action): Promise<Record<string, unknown>> => {
     if (action.kind === 'artwork-return-impact') return { revision: 3, referenceOnly: [], dimensions: { old: [8, 8], new: [8, 8] },
-      rows: ['A', 'B'].map(shotId => ({ shotId, layerId: 'layer-' + shotId, shotName: '镜' + shotId, label: '部件' })) };
+      rows: [...['A', 'B'].map(shotId => ({ shotId, layerId: 'layer-' + shotId, shotName: '镜' + shotId, label: '部件' })),
+        { shotId: 'B', layerId: 'protected', shotName: '镜B', label: '手调部件', blocked: '已锁定' }] };
     if (action.kind === 'start') return { setId: 'set', candidates: [{ id: 'old' }, { id: 'new' }] };
     if (action.kind === 'preview') return { status: 'previewed', shotId: action.shotId };
     if (action.kind === 'confirm') return { directorReviewStatus: 'recorded' };
@@ -39,10 +40,14 @@ it('opens both art versions of each selected shot without remounting or losing t
       });
     });
     await click('查找同源镜头');
-    const checkboxes = [...host.querySelectorAll<HTMLInputElement>('input[type=checkbox]')];
-    await act(async () => checkboxes[0]!.click());
-    await act(async () => checkboxes[2]!.click());
+    await click('选择所有可返工匹配项');
     await click('建立试演');
+    expect(responses).toHaveBeenCalledWith(expect.objectContaining({ kind: 'start', shotIds: ['A', 'B'], variants: [
+      { label: '新画稿', operations: [
+        expect.objectContaining({ shotId: 'A', input: expect.objectContaining({ targets: [{ layerId: 'layer-A' }] }) }),
+        expect.objectContaining({ shotId: 'B', input: expect.objectContaining({ targets: [{ layerId: 'layer-B' }] }) }),
+      ] },
+    ] }));
     const rows = [...host.querySelectorAll('.rehearsal-workbench-row')].slice(1);
     expect(rows).toHaveLength(2);
     await click('原画', rows[0]); await click('新画稿', rows[0]);

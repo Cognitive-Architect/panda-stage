@@ -191,6 +191,38 @@ it('returns task-scoped context from one snapshot, independently paging and repo
 });
 
 
+it('projects exact independent Shot pages in a single revision and sends only changed Shot pages on refill', () => {
+  const id = fixtureId(904), missing = fixtureId(905);
+  const project = new ShotService({ createId: () => id }).create(buildProject(), { name: '第16镜', durationMs: 2000 });
+  editorProjectStore.open('C:/example/sequence-context.pandastage', project);
+  const before = editorProjectStore.getSnapshot();
+  const shotPages = [
+    { kind: 'layers', shotId: IDS.shot, limit: 1 },
+    { kind: 'layers', shotId: id, limit: 1 },
+    { kind: 'dialogues', shotId: missing, limit: 1 },
+  ];
+  const read = (since?: string) => query({ kind: 'production-context', sections: { shotPages }, incremental: since ? { since } : {} });
+  const first = read();
+  expect(first).toMatchObject({ ok: true, data: { revision: before!.revision, sections: {
+    ['shot-page:layers:' + IDS.shot]: { ok: true, shotId: IDS.shot, items: [{ id: IDS.layerBg }] },
+    ['shot-page:layers:' + id]: { ok: true, shotId: id, items: [] },
+    ['shot-page:dialogues:' + missing]: { ok: false, code: 'NOT_FOUND' },
+  } } });
+  if (!first.ok) throw new Error(first.message);
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  const token = first.data.contextToken as string;
+  expect(read(token)).toMatchObject({ ok: true, data: { contextMode: 'delta', sections: {} } });
+  editorProjectStore.editProject(current => ({ ...current, shots: current.shots.map(shot => shot.id === IDS.shot ?
+    { ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerBg ? { ...layer, name: '新背景' } : layer) } : shot) }));
+  const refill = read(token);
+  expect(refill).toMatchObject({ ok: true, data: { contextMode: 'delta', sections: {
+    ['shot-page:layers:' + IDS.shot]: { items: [{ name: '新背景' }] },
+  } } });
+  if (!refill.ok) throw new Error(refill.message);
+  expect(Object.keys(refill.data.sections as object)).toEqual(['shot-page:layers:' + IDS.shot]);
+  expect(() => parseQuery({ kind: 'production-context', sections: { shotPages: [shotPages[0], shotPages[0]] } })).toThrow();
+});
+
 it('groups exact asset dependency pages in one revision and returns only changed sections', () => {
   editorProjectStore.open('C:/private/dependency-context.pandastage', buildProject());
   const missing = fixtureId(932);

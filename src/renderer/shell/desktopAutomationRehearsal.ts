@@ -38,7 +38,7 @@ import { planDirectorIntentTrials, silentIntentPreview } from '../../domain/serv
 import type { DirectorStyleGazeReceipt, DirectorStyleReactionReceipt, IntentNote } from '../../shared/director-intent-rehearsal-api';
 import { assertShotEditable } from '../../domain/models/shotFinal';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
-import { artworkReturnShotBlock, planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
+import { artworkReturnShotBlock, groupArtworkReturnMatches, planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { repairNativeDelta, repairPermits, repairSource } from '../../domain/services/RehearsalRepairPolicy';
 import { planRehearsalFaceRepair } from '../../domain/services/RehearsalFaceRepairPolicy';
 import type { MainRepairBudget, RehearsalRepairScope } from '../../shared/rehearsal-repair-api';
@@ -716,6 +716,19 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       throw new Error('候选改动了导演锁定的内容。');
     }
     const changes = withSources(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), origin);
+    // rehearsalChanges has already checked locked catalog equality and
+    // emitted every changed shared-definition path. Reuse those proven
+    // immutable catalogs so candidate evaluation shares prepared lookup
+    // indexes without another scan/hash; changed Character definitions
+    // remain private to the candidate.
+    if (project !== set.base) {
+      const charactersChanged = changes.some(change => {
+        const root = change.path[0];
+        return root && 'field' in root && root.field === 'characters';
+      });
+      project = { ...project, assets: set.base.assets, animations: set.base.animations,
+        characters: charactersChanged ? project.characters : set.base.characters };
+    }
     const followingPaths = changes.flatMap(change => inherited.has(pathKey(change.path)) ? [change.path] : []);
     const cost = JSON.stringify(changes).length * 2 + JSON.stringify(followingPaths).length * 2 + 256;
     const used = totalUse() + (sets.get(set.id) === set ? 0 : use(set));
@@ -1181,8 +1194,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     }
     if (action.kind === 'artwork-return-impact') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请重新检查画稿。' };
-      const { rows, referenceOnly, dimensions, referenceCount } = planShotArtworkReturn(editor.current.project, action.input);
-      return result({ rows, referenceOnly, dimensions, referenceCount, revision: editor.current.revision });
+      const { rows, referenceOnly, dimensions, referenceCount } = planShotArtworkReturn(editor.current.project, action.input, undefined, action.scopeShotIds);
+      const { comicChoice, ...input } = action.input;
+      return result({ rows, referenceOnly, dimensions, referenceCount, revision: editor.current.revision,
+        ...(!comicChoice && { matchPlan: groupArtworkReturnMatches(rows, input) }) });
     }
     if (action.kind === 'repair-start') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请重新确认对象范围。' };

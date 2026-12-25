@@ -358,7 +358,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
           ? { ...need, casting: casting(need) } : need) });
     }
     case 'production-context': {
-      const { shots, characters, assets, assetReferences, layers, dialogues, events } = target.sections ?? { shots: {} };
+      const { shots, characters, assets, assetReferences, layers, dialogues, events, shotPages } = target.sections ?? { shots: {} };
       const reads = [
         ...(shots ? [{ key: 'shots', target: { limit: 10, ...shots, kind: 'shots' as const } }] : []),
         ...(characters ? [{ key: 'characters', target: { limit: 10, ...characters, kind: 'characters' as const } }] : []),
@@ -366,6 +366,9 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         ...(layers ? [{ key: 'layers', target: { limit: 10, ...layers, kind: 'layers' as const } }] : []),
         ...(dialogues ? [{ key: 'dialogues', target: { limit: 10, ...dialogues, kind: 'dialogues' as const } }] : []),
         ...(events ? [{ key: 'events', target: { limit: 10, ...events, kind: 'timeline-events' as const } }] : []),
+        ...(shotPages ?? []).map(page => ({
+          key: 'shot-page:' + page.kind + ':' + page.shotId, target: { limit: 10, ...page },
+        })),
       ];
       const sections: Record<string, unknown> = Object.fromEntries(reads.map(({ key, target: part }) => {
         const result = readSnapshot(sessionId, snapshot, instanceId, part);

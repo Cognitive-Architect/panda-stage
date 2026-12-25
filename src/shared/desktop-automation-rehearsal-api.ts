@@ -703,7 +703,11 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
   const variant = z.strictObject({ label: z.string().trim().min(1).max(120), operations: z.array(operation).min(1).max(48) });
   const direction = z.string().trim().min(1).max(60);
   return z.strictObject({ name: z.literal('rehearsal'), ...scope, action: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('artwork-return-impact'), expectedRevision: TimeMsSchema, input: ShotArtworkReturnInputSchema }),
+    z.strictObject({ kind: z.literal('artwork-return-impact'), expectedRevision: TimeMsSchema,
+      input: ShotArtworkReturnInputSchema.extend({
+        targets: z.array(z.strictObject({ layerId: z.uuid(), partId: z.uuid().optional() })).min(1).max(128).optional(),
+      }), scopeShotIds: z.array(z.uuid()).min(1).max(32).refine(ids => new Set(ids).size === ids.length).optional(),
+    }).refine(action => !action.input.targets || !!action.scopeShotIds, 'Explicit artwork targets require exact Shot scope.'),
     z.strictObject({ kind: z.literal('occurrence-sound-ack'), setId: z.uuid(), acceptanceReceipt: z.uuid() }),
     z.strictObject({ kind: z.literal('occurrence-sound-find'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), expectedSetId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('occurrence-sound-start'), expectedRevision: TimeMsSchema,

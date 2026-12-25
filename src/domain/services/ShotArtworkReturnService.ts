@@ -79,7 +79,12 @@ export function inspectShotCharacterArtworkSlot(project: Project, shot: Project[
 
 /** Only ordinary image instances and exactly matched bitmap parts are editable here.
  * Scope remains native Shot data; definitions, alternate Takes, and protected Shots never change. */
-export function planShotArtworkReturn(project: Project, input: ShotArtworkReturnInput, shotId?: string) {
+export function planShotArtworkReturn(project: Project, input: ShotArtworkReturnInput, shotId?: string, reportShotIds?: readonly string[]) {
+  const requested = reportShotIds && new Set(reportShotIds);
+  if (requested && (shotId || requested.size !== reportShotIds!.length || !requested.size ||
+      [...requested].some(id => !project.shots.some(shot => shot.id === id)))) {
+    throw new Error('请选择存在且不重复的影响检查镜头。');
+  }
   const original = artwork(project, input.originalAssetId);
   const replacement = artwork(project, input.replacementAssetId);
   if (original.id === replacement.id || original.sha256 === replacement.sha256) {
@@ -113,7 +118,7 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
   const rows: { shotId: string; shotName: string; layerId: string; label: string; partId?: string; blocked?: string; reviewFrames?: { label: string; timeMs: number }[] }[] = [];
   let candidate = project;
   for (const shot of project.shots) {
-    if (shotId && shot.id !== shotId) continue;
+    if (shotId && shot.id !== shotId || requested && !requested.has(shot.id)) continue;
     const shotBlock = artworkReturnShotBlock(project, shot) ?? (input.calibration &&
       ((project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shot.id)).length > 1 ||
         project.shotTakes?.some(set => set.shotId === shot.id)) ? '此源镜头有多次出场或独立演法；请先在作品序列为此出场独立复制，再校准新画稿' : undefined);
@@ -174,10 +179,49 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
     if ([...selected].some(id => !eligible.has(id))) throw new Error('部分指定位置已变化或不兼容；请重新检查影响。');
   }
   const covered = new Set(rows.map(row => row.shotId));
-  const referenceOnly = shotId ? [] : project.shots.flatMap(shot => !covered.has(shot.id) &&
+  const referenceOnly = shotId ? [] : project.shots.flatMap(shot => (!requested || requested.has(shot.id)) && !covered.has(shot.id) &&
     projectShotAssetClosure(project, shot.id)?.assetIds.has(original.id) ? [{ shotId: shot.id, shotName: shot.name }] : []);
   return { project: candidate, rows, referenceOnly, dimensions: { old: [original.width, original.height], new: [replacement.width, replacement.height] },
     referenceCount: references?.length };
+}
+
+/** One exact, bounded native rehearsal variant. No writes or best-version
+ * inference here; protected/conflicted rows stay in the surrounding impact
+ * report and the existing start/confirm transaction rechecks every target. */
+export function groupArtworkReturnMatches(
+  rows: ReturnType<typeof planShotArtworkReturn>['rows'],
+  input: Omit<ShotArtworkReturnInput, 'comicChoice'>,
+) {
+  const { targets: requested, ...artwork } = input;
+  // Explicit layer/part identities are a selection, never a hint to expand
+  // to every matching occurrence. Reused identities across Shots require
+  // the caller to narrow the scope; unknown selections cannot become writes.
+  const selectedRows = requested ? requested.map(target => {
+    const matches = rows.filter(row => row.layerId === target.layerId && row.partId === target.partId);
+    if (!matches.length) throw new Error('指定位置已不存在或不再使用本次原画，请重新检查影响。');
+    if (matches.length > 1) throw new Error('指定位置对应多个镜头，请缩小镜头范围。');
+    return matches[0]!;
+  }) : rows;
+  const targets = new Map<string, { layerId: string; partId?: string }[]>();
+  let blockedCount = 0;
+  for (const row of selectedRows) {
+    if (row.blocked) { blockedCount++; continue; }
+    const matches = targets.get(row.shotId) ?? [];
+    if (!matches.some(target => target.layerId === row.layerId && target.partId === row.partId)) {
+      matches.push({ layerId: row.layerId, ...(row.partId && { partId: row.partId }) });
+    }
+    targets.set(row.shotId, matches);
+  }
+  const shotIds = [...targets.keys()];
+  const matchCount = [...targets.values()].reduce((count, matches) => count + matches.length, 0);
+  // Existing native rehearsal schema caps each variant at 32 Shot IDs and
+  // 128 explicit targets per operation. Never truncate the selected set.
+  const status = !matchCount ? 'no-match' : targets.size > 32 || [...targets.values()].some(matches => matches.length > 128)
+    ? 'split-required' : 'ready';
+  const operations = status === 'ready' ? [...targets].map(([id, matches]) => ({
+    name: 'shot.artwork-return' as const, shotId: id, input: { ...artwork, targets: matches },
+  })) : [];
+  return { status, shotIds, matchCount, blockedCount, operations, budget: { maxShots: 32, maxTargetsPerShot: 128 } };
 }
 
 /** The impact list and the actual comparison must prove the same single-Part delta. */
