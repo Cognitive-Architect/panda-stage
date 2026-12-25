@@ -259,6 +259,8 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 
 **出场选段三方返工（#2270）**：既有 `rehearsal.action.kind=occurrence-key-start` 仍支持原单键授权；`input.property:"selection"` 使用同一工程、镜头、序列、出场、`startMs/endMs`（源毫秒半开授权）、`layerId/keyTimeMs`（选中对象和授权内预览位置），`items` 为明确选择的独立项：`{kind:"motion",layerId,keys:[{timeMs,value}]}` 仅支持普通图片原生 X 轨连续中间键（1–24），前后插值整体核对；`{kind:"expression",layerId,eventId,expressionId}` 仅支持独立单图角色的既有毫秒点表情替换（明确逐帧切换暂留原路径），延续至既有下一表情或镜尾，不移动事件或替换素材。可同时选择，不能越过授权、额外 `protectedRanges` 或改动真实依赖。每项返回原版、候选、当前值、真实影响区间、登记声音绑定和 `ready/conflict/unchanged`；某一连续项冲突则整项保持当前，独立安全项仍可显示、试看和一次采纳。复杂角色、口型/对白、绑定动作或缺少明确插值边界按原路径处理，不做自动推断。复用 `occurrence-key-review` 的原版、当前版（`preview:"current"`）和候选，确认同一修订的确切候选后才调用 `occurrence-key-accept`；取消、试看零写，采纳一次 Undo，原源镜、其他出场、未选择对象、录音不变。历史留档保存实际已采纳差异和逐项结果，始终只读不重放。
 
+**出场横移源键与邻帧查看（#2323）**：单键返工 `occurrence-key-review` 回执的 `neighborhood` 列出已核对的原版／候选 Take、实际前后源键、授权源区间 `window`（半开）以及相同作品取样的 `outputWindow`（帧号半开）与前／所选／后邻帧 `frames`。键的 `output.sourceTimeMs` 是实际取样源毫秒，可能不同于作者源键时间；没有独立有效输出画格时不伪造位置。用同一 `setId`、`expectedRevision`、`comparison:{candidateTakeId,frame}` 及 `preview:"original"` 或 `"candidate"` 在现角色演法的正式暂停预览间切换；只允许本次实际邻帧并拒绝过期候选、其他出场及混合转场。外侧邻帧不单独满足采纳前的候选查看；高速出场无独立输出样本落进实际影响窗口，或原／候选在最接近源键两侧合法样本上的正式横移轨及对象横坐标求值没有可核对的实际差异时，返回 `comparisonUnavailable:true`；允许只读定位源时间但不算已看作品候选。`resume` 的 `occurrencePreview.frame` 也支持核验后的历史比较邻帧，仍走原素材留档与失效检查。回执的 `comparisonSample` 为预览请求的真实输出时间定位，不是已捕获 PNG 或导演观感通过；缺图由正式预览反馈，不以几何或旧图补证。
+
 `notes[]` 可附人工 `possibleCause` 和已绑定 `source:{kind:"dialogue"|"timeline-event"|"audio-clip"|"marker",id}`。仅在候选中核到确切帧时钟与对象才可跳转；否则保留人工记录但不猜近邻。原版回跳只在同工程、同修订选中已核对象，候选差异在原速对照播放器跳至留档帧。
 
 

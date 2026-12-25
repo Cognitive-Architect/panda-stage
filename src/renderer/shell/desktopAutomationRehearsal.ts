@@ -1,5 +1,5 @@
 import { planOccurrenceSound, planOccurrenceSoundAudition, type OccurrenceSoundAuditionPlan, type OccurrenceSoundInput } from '../../domain/services/EditorialCueRetimeService';
-import { planOccurrenceKeyRework, type OccurrenceKeyReworkInput } from '../../domain/services/ShotTakeComposeService';
+import { compareOccurrenceKeyNeighborhood, planOccurrenceKeyRework, type OccurrenceKeyReworkInput } from '../../domain/services/ShotTakeComposeService';
 import { selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { editorialClock, editorialView } from '../../domain/selectors/editorialClock';
 import { editorialTimeForSource } from '../../domain/selectors/editorialTiming';
@@ -1191,6 +1191,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'REVISION_CONFLICT', message: '可见手框关联实际素材尚未重新核验。' };
       }
       if (action.kind === 'occurrence-key-review') {
+        if (action.comparison && (!action.preview || action.preview === 'current' || proposal.review?.plan.takeId !== action.comparison.candidateTakeId ||
+          proposal.review.source !== editor.current.project || proposal.review.revision !== editor.current.revision))
+          return { ok: false, code: 'REVISION_CONFLICT', message: '邻帧比较必须来自本次已核对的同一修订与演法。' };
         if (!proposal.review || proposal.review.source !== editor.current.project || proposal.review.revision !== editor.current.revision) {
           const plan = planOccurrenceKeyRework(set.base, editor.current.project, proposal.input);
           proposal.review = undefined;
@@ -1202,6 +1205,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           proposal.review = { revision: editor.current.revision, source: editor.current.project, plan, viewed: false };
         }
         const review = proposal.review;
+        const neighborhood = compareOccurrenceKeyNeighborhood(review.source, review.plan.candidateProject, proposal.input);
+        const sample = action.comparison && neighborhood?.frames.find(row => row.sample?.frame === action.comparison!.frame)?.sample;
+        if (action.comparison && !sample) return { ok: false, code: 'INVALID_REQUEST', message: '该邻帧缺失或跨越其它出场，不能预览。' };
+        const targetSample = sample || neighborhood?.frames[1]?.sample;
+        const comparisonUnavailable = proposal.input.property === 'transform.offsetX' && !neighborhood?.frames[1]?.sample;
         let previewed: boolean | undefined;
         if (action.preview) {
           const view = editorialView(action.preview === 'candidate' ? review.plan.candidateProject :
@@ -1209,11 +1217,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const span = editorialClock(view).spans.find(row => row.occurrence?.id === proposal.input.occurrenceId);
           if (!span) throw Error('当前出场已失效。');
           previewed = editor.preview(view, proposal.input.shotId, undefined, 'project',
-            editorialTimeForSource(span, proposal.input.keyTimeMs), true);
-          if (action.preview === 'candidate' && previewed) review.viewed = true;
+            targetSample?.timeMs ?? editorialTimeForSource(span, proposal.input.keyTimeMs), true);
+          if (action.preview === 'candidate' && previewed && !comparisonUnavailable && (!sample || sample.frame === neighborhood?.frames[1]?.sample?.frame)) review.viewed = true;
         }
         return result({ status: 'occurrence-key-reviewed', revision: review.revision, setId: set.id,
           candidateTakeId: review.plan.takeId, scope: proposal.input, candidatePreviewRequested: review.viewed,
+          ...(neighborhood && { neighborhood }), ...(comparisonUnavailable && { comparisonUnavailable: true }),
+          ...(action.preview && targetSample && { comparisonSample: targetSample }),
           changes: review.plan.changes, preserved: review.plan.preserved, ...(review.plan.items && { items: review.plan.items }), ...(previewed !== undefined && { previewed }) });
       }
       const review = proposal.review;
@@ -2479,16 +2489,23 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           message: '原返工事实仅供查看；须从当前出场重新授权，不重播旧指令。' };
         try {
           const comparison = restoreOccurrenceComparison(draft);
-          if (!action.occurrencePreview) return result({ ...facts, previewAvailable: true });
           const { input } = draft.occurrenceKeyArchive;
+          const neighborhood = compareOccurrenceKeyNeighborhood(comparison.original, comparison.candidate, input);
+          const comparisonFacts = { ...facts, ...(neighborhood && { neighborhood }),
+            ...(input.property === 'transform.offsetX' && !neighborhood?.frames[1]?.sample && { comparisonUnavailable: true }) };
+          if (!action.occurrencePreview) return result({ ...comparisonFacts, previewAvailable: true });
           if (action.occurrencePreview.sequenceId !== input.sequenceId || action.occurrencePreview.occurrenceId !== input.occurrenceId)
             throw Error('留档出场不一致。');
           const view = comparison[action.occurrencePreview.variant];
           const span = editorialClock(view).spans.find(row => row.occurrence?.id === input.occurrenceId);
           if (!span) throw Error('原出场不可核对。');
+          const frame = action.occurrencePreview.frame;
+          const sample = frame === undefined ? undefined : neighborhood?.frames.find(row => row.sample?.frame === frame)?.sample;
+          if (frame !== undefined && !sample) throw Error('留档邻帧缺失或跨越其它出场。');
+          const targetSample = sample ?? neighborhood?.frames[1]?.sample;
           const previewed = editor.preview(view, input.shotId, comparison.retained, 'project',
-            editorialTimeForSource(span, input.keyTimeMs), true);
-          return result({ ...facts, previewAvailable: true, previewed });
+            targetSample?.timeMs ?? editorialTimeForSource(span, input.keyTimeMs), true);
+          return result({ ...comparisonFacts, previewAvailable: true, previewed, ...(targetSample && { comparisonSample: targetSample }) });
         } catch (error) {
           return result({ ...facts, previewAvailable: false, reason: error instanceof Error ? error.message : '原比较不可用。' });
         }

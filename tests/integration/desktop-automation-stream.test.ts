@@ -4239,9 +4239,9 @@ it.each([false, true])('archives an occurrence-key acceptance that settles after
   let finishAccept: (() => void) | undefined;
   let dispatches = 0;
   const playback: { project: Parameters<Parameters<typeof executeDesktopAutomation>[1]>[0];
-    retained: Parameters<Parameters<typeof executeDesktopAutomation>[1]>[4] }[] = [];
-  const preview: Parameters<typeof executeDesktopAutomation>[1] = (view, _shot, _range, _geometry, retained) => {
-    playback.push({ project: view, retained }); return true;
+    retained: Parameters<Parameters<typeof executeDesktopAutomation>[1]>[4]; timeMs?: number }[] = [];
+  const preview: Parameters<typeof executeDesktopAutomation>[1] = (view, _shot, _range, geometry, retained) => {
+    playback.push({ project: view, retained, timeMs: geometry?.startTimeMs }); return true;
   };
   const wire = await openWire(dir, request => {
     if (request.command.name === 'rehearsal' && request.command.action.kind === 'occurrence-key-accept') {
@@ -4355,12 +4355,17 @@ it.each([false, true])('archives an occurrence-key acceptance that settles after
     const scope = { sequenceId, occurrenceId };
     const resume = { kind: 'resume', draftId: setId };
     const availability = await send(resume);
-    expect(availability, String(availability.data?.reason)).toMatchObject({ ok: true, data: { status: 'occurrence-key-archive', previewAvailable: true } });
+    expect(availability, String(availability.data?.reason)).toMatchObject({ ok: true, data: { status: 'occurrence-key-archive', previewAvailable: true,
+      neighborhood: { frames: [{ offset: -1, sample: { frame: 71, timeMs: 2958 } }, { offset: 0, sample: { frame: 72, timeMs: 3000 } },
+        { offset: 1, sample: { frame: 73, timeMs: 3041 } }] } } });
     expect(await send({ ...resume, occurrencePreview: { ...scope, occurrenceId: randomUUID(), variant: 'original' } }))
       .toMatchObject({ ok: true, data: { previewAvailable: false } });
     playback.length = 0;
-    for (const variant of ['original', 'candidate']) expect(await send({ ...resume, occurrencePreview: { ...scope, variant } }))
-      .toMatchObject({ ok: true, data: { previewAvailable: true, previewed: true } });
+    for (const variant of ['original', 'candidate']) expect(await send({ ...resume, occurrencePreview: { ...scope, variant, frame: 73 } }))
+      .toMatchObject({ ok: true, data: { previewAvailable: true, previewed: true, comparisonSample: { frame: 73, timeMs: 3041 } } });
+    expect(await send({ ...resume, occurrencePreview: { ...scope, variant: 'candidate', frame: 20 } }))
+      .toMatchObject({ ok: true, data: { previewAvailable: false } });
+    expect(playback.map(row => row.timeMs)).toEqual([3041, 3041]);
     expect(playback).toHaveLength(2);
     expect(playback.map(row => row.project.editorialSequences![0]!.occurrences[1]!.takeId)).toEqual([undefined, candidateTakeId]);
     expect(playback.map(row => row.project.editorialSequences![0]!.occurrences[0]!.takeId)).toEqual([undefined, undefined]);
