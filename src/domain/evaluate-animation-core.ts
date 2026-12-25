@@ -241,11 +241,11 @@ export function insertAnimationTrackSample(keys: AnimationKey[], timeMs: number)
   return next;
 }
 
-/** Evaluate a validated track at absolute Shot time, without playback state. */
-export function evaluateAnimationTrackAtTime(track: Pick<AnimationTrack, 'keys'>, requestedTimeMs: number): number {
-  const timeMs = Number.isFinite(requestedTimeMs)
-    ? Math.max(0, Math.round(requestedTimeMs)) : 0;
-  const first = track.keys[0]!;
+/** Evaluate a validated track at exact (possibly fractional) Shot time without rounding. */
+export function evaluateAnimationTrackAtExactTime(track: Pick<AnimationTrack, 'keys'>, requestedTimeMs: number): number {
+  const timeMs = Number.isFinite(requestedTimeMs) ? Math.max(0, requestedTimeMs) : 0;
+  const first = track.keys[0];
+  if (!first) return 0;
   if (timeMs <= first.timeMs) return first.value;
   // Validated tracks are ordered. Find the first key at or after this
   // absolute time, independently of playback direction or previous seeks.
@@ -262,10 +262,17 @@ export function evaluateAnimationTrackAtTime(track: Pick<AnimationTrack, 'keys'>
   // Exact keys retain their authored value even across a step boundary.
   if (timeMs === to.timeMs) return to.value;
   const progress = evaluateAnimationEase(Math.min(1, Math.max(0,
-    (timeMs - from.timeMs) / Math.max(1, to.timeMs - from.timeMs),
+    (timeMs - from.timeMs) / Math.max(1e-9, to.timeMs - from.timeMs),
   )), from.interpolationToNext, from.curveToNext);
   // Continuous authored rotation; never normalize to the shortest arc.
   return from.value + (to.value - from.value) * progress;
+}
+
+/** Evaluate a validated track at absolute Shot time, without playback state. */
+export function evaluateAnimationTrackAtTime(track: Pick<AnimationTrack, 'keys'>, requestedTimeMs: number): number {
+  const timeMs = Number.isFinite(requestedTimeMs)
+    ? Math.max(0, Math.round(requestedTimeMs)) : 0;
+  return evaluateAnimationTrackAtExactTime(track, timeMs);
 }
 
 export function evaluateAnimationClipAtTime(

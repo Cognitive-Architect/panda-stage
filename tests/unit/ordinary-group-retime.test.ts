@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema, frameTimeMs, evaluateShotAtTime, type Project } from '../../src/domain';
-import { planOrdinaryPositionGroupRetime } from '../../src/domain/ordinary-layer-performance';
+import { inspectOrdinarySoundGroup, planOrdinaryPositionGroupRetime } from '../../src/domain/ordinary-layer-performance';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { AnimationCurvePanel } from '../../src/renderer/features/timeline/AnimationCurvePanel';
 import { OrdinaryGroupRetimeControls } from '../../src/renderer/features/timeline/OrdinaryGroupRetimeControls';
@@ -750,7 +750,13 @@ it('authorizes marker-driven layer with two open-flight spores and bound sound w
   } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
 });
 
-it('rejects cue-driven layer interpolation changing protected or unauthorized ranges while allowing static holds', () => {
+function makeSackShotFixture(options: {
+  sackX?: number[];
+  sackY?: number[];
+  firstInterpolation?: 'linear' | 'step';
+  sackStartTimeMs?: number;
+  sackAsAnimation?: boolean;
+} = {}) {
   const source = fixture();
   const shot = source.shots[0]!;
   const image = shot.layers.find(row => row.id === layers[0])!;
@@ -774,28 +780,47 @@ it('rejects cue-driven layer interpolation changing protected or unauthorized ra
       timeMs, value: values[i]!, interpolationToNext: i === 0 ? firstInterpolation : ('linear' as const),
     })),
   });
-  const makeProject = (sackX: number[], sackY: number[], firstInterpolation: 'linear' | 'step' = 'linear') => {
-    const sackTimes = [0, 375, 583, 833, 1167];
-    const sackLayer = { ...image, id: sackId, name: '麻袋', zIndex: 9, shotMotion: { tracks: [
-      openTrack(sackId, 'transform.offsetX', sackTimes, sackX, firstInterpolation),
-      openTrack(sackId, 'transform.offsetY', sackTimes, sackY, firstInterpolation),
-    ] } };
-    const sporeTimes = [
-      [0, 375, 708, 1042, 1208, 1542],
-      [0, 458, 792, 1125, 1292, 1667],
-      [0, 542, 875, 1208, 1375, 1792],
-    ];
-    const layerSet = new Set<string>(layers);
-    return ProjectSchema.parse({ ...source, shots: [{ ...shot, durationMs: 3208,
-      audioClips: [boundClip], timelineMarkers: [mark], effectCues: [cue],
-      layers: [...shot.layers.filter(row => !layerSet.has(row.id)), sackLayer, ...layers.map((id, index) => ({
-        ...image, id, name: '孢子' + (index + 1), zIndex: 10 + index, shotMotion: { tracks: [
-          openTrack(id, 'transform.offsetX', sporeTimes[index]!, [0, 0, 186, 312, 377, 452 + index * 87]),
-          openTrack(id, 'transform.offsetY', sporeTimes[index]!, [0, 0, -118, 44, -29, 70 + index * 18]),
-        ] },
-      }))] }] });
+  const sackTimes = [0, 375, 583, 833, 1167];
+  const sackX = options.sackX ?? [0, 21, 341, 372, 378];
+  const sackY = options.sackY ?? [0, -147, -53, 76, 84];
+  const videoAssetId = options.sackAsAnimation ? randomUUID() : undefined;
+  const sackLayer = {
+    ...image,
+    id: sackId,
+    name: '麻袋',
+    zIndex: 9,
+    ...(options.sackStartTimeMs !== undefined ? { startTimeMs: options.sackStartTimeMs } : {}),
+    ...(videoAssetId ? { source: { kind: 'video' as const, assetId: videoAssetId, playbackMode: 'loop' as const } } : {}),
+    ...(options.sackAsAnimation ? { shotMotion: undefined } : {
+      shotMotion: { tracks: [
+        openTrack(sackId, 'transform.offsetX', sackTimes, sackX, options.firstInterpolation ?? 'linear'),
+        openTrack(sackId, 'transform.offsetY', sackTimes, sackY, options.firstInterpolation ?? 'linear'),
+      ] },
+    }),
   };
-  const makeEntries = (project: ReturnType<typeof makeProject>, offsetFrames: number, frames?: number) => layers.slice(0, 2).flatMap(layerId =>
+  const sporeTimes = [
+    [0, 375, 708, 1042, 1208, 1542],
+    [0, 458, 792, 1125, 1292, 1667],
+    [0, 542, 875, 1208, 1375, 1792],
+  ];
+  const layerSet = new Set<string>(layers);
+  const assets = videoAssetId
+    ? [...source.assets, {
+      id: videoAssetId, kind: 'video' as const, name: '麻袋视频',
+      relativePath: 'assets/sack.mp4', mimeType: 'video/mp4', sha256: 'b'.repeat(64),
+      width: 120, height: 120, durationMs: 1000,
+      videoTiming: { codec: 'h264' as const, timeBase: { numerator: 1, denominator: 24 }, startTick: 0, endTick: 24, presentationTicks: [0, 1], hasAudio: false },
+    }]
+    : source.assets;
+  const project = ProjectSchema.parse({ ...source, assets, shots: [{ ...shot, durationMs: 3208,
+    audioClips: [boundClip], timelineMarkers: [mark], effectCues: [cue],
+    layers: [...shot.layers.filter(row => !layerSet.has(row.id)), sackLayer, ...layers.map((id, index) => ({
+      ...image, id, name: '孢子' + (index + 1), zIndex: 10 + index, shotMotion: { tracks: [
+        openTrack(id, 'transform.offsetX', sporeTimes[index]!, [0, 0, 186, 312, 377, 452 + index * 87]),
+        openTrack(id, 'transform.offsetY', sporeTimes[index]!, [0, 0, -118, 44, -29, 70 + index * 18]),
+      ] },
+    }))] }] });
+  const makeEntries = (offsetFrames: number, frames?: number) => layers.slice(0, 2).flatMap(layerId =>
     (['transform.offsetX', 'transform.offsetY'] as const).map(prop => ({
       layerId, property: prop,
       expectedKeys: project.shots[0]!.layers.find(row => row.id === layerId)!.shotMotion!.tracks
@@ -803,13 +828,10 @@ it('rejects cue-driven layer interpolation changing protected or unauthorized ra
       offsetFrames,
       ...(frames !== undefined ? { frames } : {}),
     })));
-  const makeInput = (
-    project: ReturnType<typeof makeProject>,
-    opts: { startMs: number; endMs: number; offsetFrames: number; frames?: number; protectedRanges?: { startMs: number; endMs: number }[] },
-  ) => ({
+  const makeInput = (opts: { startMs: number; endMs: number; offsetFrames: number; frames?: number; protectedRanges?: { startMs: number; endMs: number }[] }) => ({
     sequenceId, occurrenceId: secondOccurrence,
     startMs: opts.startMs, endMs: opts.endMs,
-    entries: makeEntries(project, opts.offsetFrames, opts.frames),
+    entries: makeEntries(opts.offsetFrames, opts.frames),
     soundGroup: {
       ...(opts.frames !== undefined && { eventMapping: 'selected-key' as const }),
       anchor: { layerId: layers[0]!, property, timeMs: 708 },
@@ -819,26 +841,38 @@ it('rejects cue-driven layer interpolation changing protected or unauthorized ra
     },
     ...(opts.protectedRanges && { protectedRanges: opts.protectedRanges }),
   });
+  return { project, sackId, boundClip, mark, cue, makeInput };
+}
 
+it('rejects cue-driven layer interpolation and playback timing changing protected or unauthorized ranges while allowing static holds', () => {
   // Moving segment 0:0 -> 375:21 changes interpolated values inside [125, 200) and [0, 292).
-  const movingSack = makeProject([0, 21, 341, 372, 378], [0, -147, -53, 76, 84]);
-  const protectedInput = makeInput(movingSack, { startMs: 0, endMs: 2000, offsetFrames: -2, protectedRanges: [{ startMs: 125, endMs: 200 }] });
-  const narrowedInput = makeInput(movingSack, { startMs: 292, endMs: 1800, offsetFrames: -2 });
-  const delayProtectedInput = makeInput(movingSack, { startMs: 0, endMs: 2000, offsetFrames: 2, protectedRanges: [{ startMs: 125, endMs: 200 }] });
-  const delayNarrowedInput = makeInput(movingSack, { startMs: 375, endMs: 2000, offsetFrames: 2 });
-  const scaleProtectedInput = makeInput(movingSack, { startMs: 0, endMs: 2000, offsetFrames: 0, frames: 24, protectedRanges: [{ startMs: 125, endMs: 200 }] });
-  const scaleNarrowedInput = makeInput(movingSack, { startMs: 333, endMs: 2000, offsetFrames: 0, frames: 24 });
+  const moving = makeSackShotFixture();
+  const protectedInput = moving.makeInput({ startMs: 0, endMs: 2000, offsetFrames: -2, protectedRanges: [{ startMs: 125, endMs: 200 }] });
+  const narrowedInput = moving.makeInput({ startMs: 292, endMs: 1800, offsetFrames: -2 });
+  const delayProtectedInput = moving.makeInput({ startMs: 0, endMs: 2000, offsetFrames: 2, protectedRanges: [{ startMs: 125, endMs: 200 }] });
+  const delayNarrowedInput = moving.makeInput({ startMs: 375, endMs: 2000, offsetFrames: 2 });
+  const scaleProtectedInput = moving.makeInput({ startMs: 0, endMs: 2000, offsetFrames: 0, frames: 24, protectedRanges: [{ startMs: 125, endMs: 200 }] });
+  const scaleNarrowedInput = moving.makeInput({ startMs: 333, endMs: 2000, offsetFrames: 0, frames: 24 });
 
   // Advance, delay, and scale must all reject protected-range & out-of-authorization interpolation changes.
-  expect(() => planOrdinaryPositionGroupRetime(movingSack, IDS.shot, protectedInput)).toThrow(/麻袋.*0–1167ms.*125–200ms/);
-  expect(() => planOrdinaryPositionGroupRetime(movingSack, IDS.shot, narrowedInput)).toThrow(/麻袋.*0–1167ms.*292–1800ms/);
-  expect(() => planOrdinaryPositionGroupRetime(movingSack, IDS.shot, delayProtectedInput)).toThrow(/麻袋.*0–1250ms.*125–200ms/);
-  expect(() => planOrdinaryPositionGroupRetime(movingSack, IDS.shot, delayNarrowedInput)).toThrow(/麻袋.*0–1250ms.*375–2000ms/);
-  expect(() => planOrdinaryPositionGroupRetime(movingSack, IDS.shot, scaleProtectedInput)).toThrow(/麻袋.*0–1167ms.*125–200ms/);
-  expect(() => planOrdinaryPositionGroupRetime(movingSack, IDS.shot, scaleNarrowedInput)).toThrow(/麻袋.*0–1167ms.*333–2000ms/);
+  expect(() => planOrdinaryPositionGroupRetime(moving.project, IDS.shot, protectedInput)).toThrow(/麻袋.*0–1167ms.*125–200ms/);
+  expect(() => planOrdinaryPositionGroupRetime(moving.project, IDS.shot, narrowedInput)).toThrow(/麻袋.*0–1167ms.*292–1800ms/);
+  expect(() => planOrdinaryPositionGroupRetime(moving.project, IDS.shot, delayProtectedInput)).toThrow(/麻袋.*0–1250ms.*125–200ms/);
+  expect(() => planOrdinaryPositionGroupRetime(moving.project, IDS.shot, delayNarrowedInput)).toThrow(/麻袋.*0–1250ms.*375–2000ms/);
+  expect(() => planOrdinaryPositionGroupRetime(moving.project, IDS.shot, scaleProtectedInput)).toThrow(/麻袋.*0–1167ms.*125–200ms/);
+  expect(() => planOrdinaryPositionGroupRetime(moving.project, IDS.shot, scaleNarrowedInput)).toThrow(/麻袋.*0–1167ms.*333–2000ms/);
+
+  // Time-varying video layer whose startTimeMs shifts affects playback frames after max(beforeStart, afterStart).
+  const animTiming = makeSackShotFixture({ sackStartTimeMs: 417, sackAsAnimation: true });
+  expect(() => planOrdinaryPositionGroupRetime(animTiming.project, IDS.shot,
+    animTiming.makeInput({ startMs: 0, endMs: 2000, offsetFrames: -2, protectedRanges: [{ startMs: 1750, endMs: 1850 }] })))
+    .toThrow(/麻袋.*333–3208ms.*1750–1850ms/);
+  expect(() => planOrdinaryPositionGroupRetime(animTiming.project, IDS.shot,
+    animTiming.makeInput({ startMs: 0, endMs: 2000, offsetFrames: -2 })))
+    .toThrow(/麻袋.*333–3208ms.*0–2000ms/);
 
   // Desktop automation preview and direct adopt must both reject and leave project + history untouched.
-  editor.open('/tmp/sack-protect.pandastage', movingSack);
+  editor.open('/tmp/sack-protect.pandastage', moving.project);
   const sessionId = randomUUID();
   const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
     requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
@@ -853,66 +887,56 @@ it('rejects cue-driven layer interpolation changing protected or unauthorized ra
           edit: { kind: 'retime-position-group', preview, ...input } });
         expect(res.ok).toBe(false);
         if (!res.ok) expect(res.message).toMatch(/麻袋.*0–1167ms/);
-        expect(editor.getSnapshot()!.project).toEqual(movingSack);
+        expect(editor.getSnapshot()!.project).toEqual(moving.project);
         expect(editor.history.getSnapshot().undoCount).toBe(0);
       }
     }
   } finally { editor.clear(); }
 
+  // Conflict-free -2 frames persists cleanly across serialized save/reopen round-trip.
+  const okPlan = planOrdinaryPositionGroupRetime(moving.project, IDS.shot,
+    moving.makeInput({ startMs: 0, endMs: 2000, offsetFrames: -2 }));
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(okPlan.project)));
+  const [occ1, occ2] = editorialClock(reopened).spans;
+  expect(occ1!.shot).toEqual(moving.project.shots[0]);
+  expect(occ2!.shot.timelineMarkers).toEqual([{ ...moving.mark, timeMs: 875 }]);
+  expect(occ2!.shot.audioClips[0]).toEqual({ ...moving.boundClip, startMs: 755, endMs: 1175 });
+  expect(occ2!.shot.layers.find(row => row.id === layers[2])).toEqual(moving.project.shots[0]!.layers.find(row => row.id === layers[2]));
+
   // Static constant-hold prefix (0:0 -> 375:0) does not change [0, 292) and must remain allowed.
-  const staticHoldSack = makeProject([0, 0, 341, 372, 378], [0, 0, -53, 76, 84]);
-  const staticProtected = planOrdinaryPositionGroupRetime(staticHoldSack, IDS.shot,
-    makeInput(staticHoldSack, { startMs: 0, endMs: 2000, offsetFrames: -2, protectedRanges: [{ startMs: 125, endMs: 200 }] }));
-  expect(editorialClock(staticProtected.project).spans[1]!.shot.timelineMarkers).toEqual([{ ...mark, timeMs: 875 }]);
-  const staticNarrowed = planOrdinaryPositionGroupRetime(staticHoldSack, IDS.shot,
-    makeInput(staticHoldSack, { startMs: 292, endMs: 1800, offsetFrames: -2 }));
-  expect(editorialClock(staticNarrowed.project).spans[1]!.shot.audioClips[0]).toEqual({ ...boundClip, startMs: 755, endMs: 1175 });
+  const staticHold = makeSackShotFixture({ sackX: [0, 0, 341, 372, 378], sackY: [0, 0, -53, 76, 84] });
+  const staticProtected = planOrdinaryPositionGroupRetime(staticHold.project, IDS.shot,
+    staticHold.makeInput({ startMs: 0, endMs: 2000, offsetFrames: -2, protectedRanges: [{ startMs: 125, endMs: 200 }] }));
+  expect(editorialClock(staticProtected.project).spans[1]!.shot.timelineMarkers).toEqual([{ ...staticHold.mark, timeMs: 875 }]);
+  const staticNarrowed = planOrdinaryPositionGroupRetime(staticHold.project, IDS.shot,
+    staticHold.makeInput({ startMs: 292, endMs: 1800, offsetFrames: -2 }));
+  expect(editorialClock(staticNarrowed.project).spans[1]!.shot.audioClips[0]).toEqual({ ...staticHold.boundClip, startMs: 755, endMs: 1175 });
   // Delaying static hold also keeps [0, 375) unchanged, so [125, 200) and [375, 2000) remain valid.
-  expect(planOrdinaryPositionGroupRetime(staticHoldSack, IDS.shot,
-    makeInput(staticHoldSack, { startMs: 375, endMs: 2000, offsetFrames: 2, protectedRanges: [{ startMs: 125, endMs: 200 }] }))
-    .soundGroup?.markers).toEqual([{ id: mark.id, beforeMs: 958, afterMs: 1042 }]);
+  expect(planOrdinaryPositionGroupRetime(staticHold.project, IDS.shot,
+    staticHold.makeInput({ startMs: 375, endMs: 2000, offsetFrames: 2, protectedRanges: [{ startMs: 125, endMs: 200 }] }))
+    .soundGroup?.markers).toEqual([{ id: staticHold.mark.id, beforeMs: 958, afterMs: 1042 }]);
 
   // Step-hold prefix (0:0 step -> 375:21) holds 0 on [0, 292) and must also remain allowed.
-  const stepHoldSack = makeProject([0, 21, 341, 372, 378], [0, -147, -53, 76, 84], 'step');
-  expect(planOrdinaryPositionGroupRetime(stepHoldSack, IDS.shot,
-    makeInput(stepHoldSack, { startMs: 292, endMs: 1800, offsetFrames: -2, protectedRanges: [{ startMs: 125, endMs: 200 }] }))
-    .soundGroup?.markers).toEqual([{ id: mark.id, beforeMs: 958, afterMs: 875 }]);
+  const stepHold = makeSackShotFixture({ firstInterpolation: 'step' });
+  expect(planOrdinaryPositionGroupRetime(stepHold.project, IDS.shot,
+    stepHold.makeInput({ startMs: 292, endMs: 1800, offsetFrames: -2, protectedRanges: [{ startMs: 125, endMs: 200 }] }))
+    .soundGroup?.markers).toEqual([{ id: stepHold.mark.id, beforeMs: 958, afterMs: 875 }]);
 });
 
 it('deduplicates repeated sound conflicts and clears stale preview errors on selection edits', async () => {
-  const source = fixture();
-  const shot = source.shots[0]!;
-  const image = shot.layers.find(row => row.id === layers[0])!;
-  const sackId = randomUUID();
-  const audioAssetId = shot.audioClips[0]!.assetId;
-  const boundClip = { id: randomUUID(), assetId: audioAssetId, name: '麻袋落门板', role: 'sfx' as const,
-    startMs: 838, endMs: 1258, offsetMs: 0, volume: 1, syncPointSourceMs: 120 };
-  const mark = { id: randomUUID(), name: '麻袋落地', timeMs: 958 };
-  const cue = { id: randomUUID(), name: '麻袋落地关联', driver: { kind: 'marker' as const, id: mark.id },
-    lastDriverMs: mark.timeMs, layerIds: [sackId], eventIds: [], audioClipIds: [boundClip.id],
-    audioSyncOffsets: [{ clipId: boundClip.id, offsetMs: 0 }] };
-  const openTrack = (layerId: string, prop: 'transform.offsetX' | 'transform.offsetY', times: number[], values: number[]) => ({
-    target: { kind: 'layer' as const, layerId }, property: prop,
-    keys: times.map((timeMs, i) => ({ timeMs, value: values[i]!, interpolationToNext: 'linear' as const })),
-  });
-  const sackLayer = { ...image, id: sackId, name: '麻袋', zIndex: 9, shotMotion: { tracks: [
-    openTrack(sackId, 'transform.offsetX', [0, 375, 583, 833, 1167], [0, 21, 341, 372, 378]),
-    openTrack(sackId, 'transform.offsetY', [0, 375, 583, 833, 1167], [0, -147, -53, 76, 84]),
-  ] } };
-  const sporeTimes = [
-    [0, 375, 708, 1042, 1208, 1542],
-    [0, 458, 792, 1125, 1292, 1667],
-    [0, 542, 875, 1208, 1375, 1792],
-  ];
-  const layerSet = new Set<string>(layers);
-  const p = ProjectSchema.parse({ ...source, shots: [{ ...shot, durationMs: 3208,
-    audioClips: [boundClip], timelineMarkers: [mark], effectCues: [cue],
-    layers: [...shot.layers.filter(row => !layerSet.has(row.id)), sackLayer, ...layers.map((id, index) => ({
-      ...image, id, name: '孢子' + (index + 1), zIndex: 10 + index, shotMotion: { tracks: [
-        openTrack(id, 'transform.offsetX', sporeTimes[index]!, [0, 0, 186, 312, 377, 452 + index * 87]),
-        openTrack(id, 'transform.offsetY', sporeTimes[index]!, [0, 0, -118, 44, -29, 70 + index * 18]),
-      ] },
-    }))] }] });
+  const { project: p, sackId, boundClip, mark, cue } = makeSackShotFixture();
+
+  // Multi-marker inspection sharing one locked layer deduplicates identical (code, subjectId) conflicts.
+  const secondMark = { id: randomUUID(), name: '第二标记', timeMs: 1100 };
+  const duplicateLockedShot = {
+    ...p.shots[0]!,
+    layers: p.shots[0]!.layers.map(row => row.id === sackId ? { ...row, locked: true } : row),
+    timelineMarkers: [mark, secondMark],
+    effectCues: [cue, { ...cue, id: randomUUID(), name: '第二关联', driver: { kind: 'marker' as const, id: secondMark.id }, audioClipIds: [] }],
+  };
+  const inspectedDup = inspectOrdinarySoundGroup(duplicateLockedShot, [mark, secondMark], []);
+  expect(inspectedDup.conflicts.filter(c => c.code === 'layer-locked' && c.subjectId === sackId)).toHaveLength(1);
+
   const selected: TimelineTimeSelectionRef[] = [
     ...layers.slice(0, 2).flatMap(layerId => (['transform.offsetX', 'transform.offsetY'] as const).flatMap(prop =>
       p.shots[0]!.layers.find(row => row.id === layerId)!.shotMotion!.tracks

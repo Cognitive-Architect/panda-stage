@@ -7,7 +7,7 @@ import { OrdinaryPopShakeRecordSchema, SecondShakeReceiptSchema, type OrdinaryLa
   OrdinaryPositionGroupRetimeSchema, type OrdinaryPositionGroupRetime, OrdinaryTransformAmplitudeSchema, type OrdinaryTransformAmplitude } from './models/ordinaryLayerPerformance';
 import { stableReceiptJson } from './scene/stable-receipt-json';
 import { canInsertLayerRootMotion } from './layer-animation';
-import { evaluateAnimationEase, evaluateAnimationTrackAtTime } from './evaluate-animation-core';
+import { evaluateAnimationTrackAtExactTime, evaluateAnimationTrackAtTime } from './evaluate-animation-core';
 import { evaluateTargetMotionValues, targetTracks, type TransformAnimationMotionValues } from './animation-track-ops';
 import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from './timeline/frame-grid';
 import { resolveOccurrenceExclusiveBounds } from './services/EditorialCueRetimeService';
@@ -408,60 +408,43 @@ function cueLayerMovedTimes(layer: Shot['layers'][number]): number[] {
   return times;
 }
 
-type MotionTrackKeys = NonNullable<Shot['layers'][number]['shotMotion']>['tracks'][number]['keys'];
-type TimeSpan = { startMs: number; endMs: number };
+type CueAffectedSpan = { startMs: number; endMs: number; reason: 'interpolation' | 'timing' };
 
 const INTERPOLATION_PROBES = [0, 0.1, 0.25, 0.5, 0.75, 0.9] as const;
 
-function evaluateTrackContinuous(keys: MotionTrackKeys, timeMs: number): number {
-  if (!keys.length) return 0;
-  const first = keys[0]!;
-  if (timeMs <= first.timeMs) return first.value;
-  let low = 1;
-  let high = keys.length;
-  while (low < high) {
-    const mid = low + Math.floor((high - low) / 2);
-    if (keys[mid]!.timeMs < timeMs) low = mid + 1;
-    else high = mid;
-  }
-  const to = keys[low];
-  const from = keys[low - 1]!;
-  if (!to) return from.value;
-  if (timeMs === to.timeMs) return to.value;
-  const progress = evaluateAnimationEase(
-    Math.min(1, Math.max(0, (timeMs - from.timeMs) / Math.max(1e-9, to.timeMs - from.timeMs))),
-    from.interpolationToNext,
-    from.curveToNext,
-  );
-  return from.value + (to.value - from.value) * progress;
-}
-
-function mergeTimeSpans(spans: readonly TimeSpan[]): TimeSpan[] {
+function mergeCueAffectedSpans(spans: readonly CueAffectedSpan[]): CueAffectedSpan[] {
   const sorted = spans
     .filter(span => span.endMs > span.startMs)
     .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
-  const merged: TimeSpan[] = [];
+  const merged: CueAffectedSpan[] = [];
   for (const span of sorted) {
     const prev = merged.at(-1);
-    if (prev && span.startMs <= prev.endMs) prev.endMs = Math.max(prev.endMs, span.endMs);
-    else merged.push({ startMs: span.startMs, endMs: span.endMs });
+    if (prev && span.startMs <= prev.endMs) {
+      prev.endMs = Math.max(prev.endMs, span.endMs);
+      if (span.reason === 'interpolation') prev.reason = 'interpolation';
+    } else {
+      merged.push({ startMs: span.startMs, endMs: span.endMs, reason: span.reason });
+    }
   }
   return merged;
 }
 
 /** Half-open spans [startMs, endMs) where a cue-driven layer's evaluated pose
- * or visibility changes between beforeLayer and afterLayer. */
+ * or playback/visibility timing changes between beforeLayer and afterLayer. */
 function cueLayerAffectedSpans(
   beforeLayer: Shot['layers'][number],
   afterLayer: Shot['layers'][number],
   durationMs: number,
-): TimeSpan[] {
-  const spans: TimeSpan[] = [];
+): CueAffectedSpan[] {
+  const spans: CueAffectedSpan[] = [];
   if (beforeLayer.startTimeMs !== undefined && afterLayer.startTimeMs !== undefined &&
       beforeLayer.startTimeMs !== afterLayer.startTimeMs) {
     const startMs = Math.max(0, Math.min(beforeLayer.startTimeMs, afterLayer.startTimeMs));
-    const endMs = Math.min(durationMs, Math.max(beforeLayer.startTimeMs, afterLayer.startTimeMs));
-    if (endMs > startMs) spans.push({ startMs, endMs });
+    const kind = beforeLayer.source?.kind;
+    const endMs = kind === 'animation' || kind === 'video' || kind === 'composition' || kind === 'particle'
+      ? durationMs
+      : Math.min(durationMs, Math.max(beforeLayer.startTimeMs, afterLayer.startTimeMs));
+    if (endMs > startMs) spans.push({ startMs, endMs, reason: 'timing' });
   }
   const beforeTracks = beforeLayer.shotMotion?.tracks ?? [];
   const afterTracks = afterLayer.shotMotion?.tracks ?? [];
@@ -469,6 +452,7 @@ function cueLayerAffectedSpans(
     const beforeTrack = beforeTracks[index]!;
     const afterTrack = afterTracks[index];
     if (!afterTrack || !beforeTrack.keys.length || !afterTrack.keys.length) continue;
+    if (afterTrack.keys.some((key, i) => i > 0 && key.timeMs < afterTrack.keys[i - 1]!.timeMs)) continue;
     const points = [...new Set([
       0,
       ...beforeTrack.keys.map(key => key.timeMs),
@@ -485,35 +469,49 @@ function cueLayerAffectedSpans(
       const changed = INTERPOLATION_PROBES.some(fraction => {
         const sampleTime = startMs + width * fraction;
         return Math.abs(
-          evaluateTrackContinuous(beforeTrack.keys, sampleTime) -
-          evaluateTrackContinuous(afterTrack.keys, sampleTime),
+          evaluateAnimationTrackAtExactTime(beforeTrack, sampleTime) -
+          evaluateAnimationTrackAtExactTime(afterTrack, sampleTime),
         ) > 1e-6;
       });
-      if (changed) spans.push({ startMs, endMs });
+      if (changed) spans.push({ startMs, endMs, reason: 'interpolation' });
     }
   }
-  return mergeTimeSpans(spans);
+  return mergeCueAffectedSpans(spans);
 }
 
-/** Compute before/after times and value-changing span bounds for an authorized
- * cue-driven layer using the same frame-grid shift semantics as followEffectCues. */
-export function cueLayerShiftedTimes(
+/** Half-open [startMs, endMs) envelope covering an authorized cue-driven layer's
+ * moved keys and value-changing spans using followEffectCues frame-grid semantics. */
+export function cueLayerAffectedTimeRange(
   shot: Shot,
   markers: readonly { id: string; timeMs: number }[],
   layerId: string,
   deltaMs: number,
-): number[] {
+): { startMs: number; endMs: number } | null {
   const layer = shot.layers.find(row => row.id === layerId);
-  if (!layer) return [];
+  if (!layer) return null;
   const marker = markers.find(row => shot.effectCues?.some(cue =>
     cue.driver.kind === 'marker' && cue.driver.id === row.id && cue.layerIds.includes(layerId)));
   const deltaFrames = marker && deltaMs ? frameIndexForTimeMs(marker.timeMs + deltaMs) - frameIndexForTimeMs(marker.timeMs) : 0;
-  const times = cueLayerMovedTimes(layer).flatMap(time => [time, deltaMs ? shiftCueTimestamp(time, deltaMs, deltaFrames) : time]);
-  if (!deltaMs) return times;
-  const shifted = shiftCueLayerExpected(layer, deltaMs, deltaFrames);
-  const spanBounds = cueLayerAffectedSpans(layer, shifted, shot.durationMs)
-    .flatMap(span => [span.startMs, Math.max(span.startMs, span.endMs - 1)]);
-  return [...times, ...spanBounds];
+  const movedPairs = cueLayerMovedTimes(layer).map(time => ({
+    time,
+    nextTime: deltaMs ? shiftCueTimestamp(time, deltaMs, deltaFrames) : time,
+  }));
+  const starts: number[] = [];
+  const ends: number[] = [];
+  for (const { time, nextTime } of movedPairs) {
+    starts.push(Math.min(time, nextTime));
+    ends.push(Math.max(time, nextTime) + 1);
+  }
+  const allWithinShot = movedPairs.every(({ nextTime }) => nextTime >= 0 && nextTime < shot.durationMs);
+  if (deltaMs && allWithinShot) {
+    const shifted = shiftCueLayerExpected(layer, deltaMs, deltaFrames);
+    for (const span of cueLayerAffectedSpans(layer, shifted, shot.durationMs)) {
+      starts.push(span.startMs);
+      ends.push(span.endMs);
+    }
+  }
+  if (!starts.length) return null;
+  return { startMs: Math.min(...starts), endMs: Math.max(...ends) };
 }
 
 function analyzeOrdinarySoundGroup(
@@ -532,6 +530,13 @@ function analyzeOrdinarySoundGroup(
   const fixed = new Set<string>();
   const layers: OrdinarySoundGroupLayerOption[] = [];
   const conflicts: OrdinarySoundGroupConflict[] = [];
+  const seenConflicts = new Set<string>();
+  const pushConflict = (conflict: OrdinarySoundGroupConflict) => {
+    const key = `${conflict.code}:${conflict.subjectId}`;
+    if (seenConflicts.has(key)) return;
+    seenConflicts.add(key);
+    conflicts.push(conflict);
+  };
   const markerCues: { marker: NonNullable<Shot['timelineMarkers']>[number]; cue: NonNullable<Shot['effectCues']>[number] }[] = [];
   const drivenLayers = new Map<string, { marker: NonNullable<Shot['timelineMarkers']>[number]; cue: NonNullable<Shot['effectCues']>[number]; layer: Shot['layers'][number] }>();
   const unauthorizedByMarker = new Map<string, { markerName: string; names: string[] }>();
@@ -545,7 +550,7 @@ function analyzeOrdinarySoundGroup(
     const marker = shot.timelineMarkers?.find(row => row.id === inputMarker.id) ?? inputMarker;
     const cues = shot.effectCues?.filter(row => row.driver.kind === 'marker' && row.driver.id === marker.id) ?? [];
     if (cues.length !== 1) {
-      conflicts.push({
+      pushConflict({
         code: 'marker-cue-not-unique',
         subjectId: marker.id,
         message: `标记“${marker.name}”关联了 ${cues.length} 条响点关联（不唯一）；请先在原接点整理为唯一关联后再共同改时。`,
@@ -560,7 +565,7 @@ function analyzeOrdinarySoundGroup(
     if (cue.cameraKeyTimes?.length) unsupported.push('运镜');
     if (cue.dialogueIds?.length) unsupported.push('对白');
     if (unsupported.length) {
-      conflicts.push({
+      pushConflict({
         code: 'marker-unsupported-target',
         subjectId: marker.id,
         message: `标记“${marker.name}”还驱动${unsupported.join('、')}；请用原接点编辑入口。`,
@@ -569,7 +574,7 @@ function analyzeOrdinarySoundGroup(
     for (const id of cue.layerIds) {
       const layer = layerById.get(id);
       if (!layer) {
-        conflicts.push({
+        pushConflict({
           code: 'layer-missing',
           subjectId: id,
           message: `标记“${marker.name}”关联的图层已不存在；请先在原接点核对关联。`,
@@ -577,7 +582,7 @@ function analyzeOrdinarySoundGroup(
         continue;
       }
       if (layer.locked) {
-        conflicts.push({
+        pushConflict({
           code: 'layer-locked',
           subjectId: layer.id,
           message: `标记“${marker.name}”驱动的图层“${layer.name}”已锁定；请先解锁或改用原接点编辑入口。`,
@@ -585,7 +590,7 @@ function analyzeOrdinarySoundGroup(
         continue;
       }
       if (entries.has(id)) {
-        conflicts.push({
+        pushConflict({
           code: 'layer-in-entries',
           subjectId: layer.id,
           message: `图层“${layer.name}”同时在选段和标记“${marker.name}”关联中，为避免重复移动请勿重复选中。`,
@@ -593,7 +598,7 @@ function analyzeOrdinarySoundGroup(
         continue;
       }
       if (seenLayerIds.has(id) || shot.effectCues?.some(other => other.id !== cue.id && other.layerIds.includes(id))) {
-        conflicts.push({
+        pushConflict({
           code: 'layer-multi-cue',
           subjectId: layer.id,
           message: `图层“${layer.name}”存在多条响点关联（不唯一）；请先在原接点整理后再共同改时。`,
@@ -601,7 +606,7 @@ function analyzeOrdinarySoundGroup(
         continue;
       }
       if (layer.contactPasses?.length || shot.dialogueAnchors?.some(anchor => anchor.target.kind === 'motion' && anchor.target.layerId === id)) {
-        conflicts.push({
+        pushConflict({
           code: 'layer-constrained',
           subjectId: layer.id,
           message: `图层“${layer.name}”含接触过程或对白锚点；请使用原接点编辑入口。`,
@@ -623,7 +628,7 @@ function analyzeOrdinarySoundGroup(
       const locked = !!cue.lockedAudioClipIds?.includes(id);
       const mode = explicit.get(id);
       if (locked && mode === 'follow') {
-        conflicts.push({
+        pushConflict({
           code: 'audio-locked',
           subjectId: id,
           message: `声音“${clipById.get(id)?.name ?? id}”关联已锁定；请改为固定或先通过原关联编辑授权解锁。`,
@@ -646,7 +651,7 @@ function analyzeOrdinarySoundGroup(
       const reason = markerName
         ? `已绑定到标记“${markerName}”${drivenNames.length ? `（同时驱动图层“${drivenNames.join('、')}”）` : ''}`
         : '含锁定、其他接点或共享关联';
-      conflicts.push({
+      pushConflict({
         code: 'audio-unbound-cue',
         subjectId: clip.id,
         message: `指定拟音“${clip.name}”${reason}，不能推断归属；请同时选入对应标记并明确授权关联对象，或先在原接点解除关联。`,
@@ -742,24 +747,30 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
   for (const [id, entry] of analysis.drivenLayers) {
     const deltaFrames = deltaMs ? frameIndexForTimeMs(entry.marker.timeMs + deltaMs) - frameIndexForTimeMs(entry.marker.timeMs) : 0;
     if (deltaMs) {
-      for (const time of cueLayerMovedTimes(entry.layer)) {
-        const nextTime = shiftCueTimestamp(time, deltaMs, deltaFrames);
+      const movedPairs = cueLayerMovedTimes(entry.layer).map(time => ({
+        time,
+        nextTime: shiftCueTimestamp(time, deltaMs, deltaFrames),
+      }));
+      for (const { nextTime } of movedPairs) {
         if (nextTime < 0 || nextTime >= shot.durationMs) {
           throw Error(`已授权图层“${entry.layer.name}”移出镜头范围（0–${shot.durationMs}ms）；请减小改时幅度或取消授权该图层后改用原接点编辑。`);
         }
       }
       const shifted = shiftCueLayerExpected(entry.layer, deltaMs, deltaFrames);
       for (const affectedSpan of cueLayerAffectedSpans(entry.layer, shifted, shot.durationMs)) {
-        if (affectedSpan.startMs < input.startMs || affectedSpan.endMs > input.endMs) {
-          throw Error(`已授权图层“${entry.layer.name}”在 ${affectedSpan.startMs}–${affectedSpan.endMs}ms 的相邻插值会改变画面，超出授权区间 ${input.startMs}–${input.endMs}ms；请扩大授权区间、先在该图层前段补静态保持键，或取消授权该图层后改用原接点编辑。`);
-        }
+        const changeDesc = affectedSpan.reason === 'interpolation' ? '相邻插值会改变画面' : '出场或播放时段会改变画面';
+        const guidance = affectedSpan.reason === 'interpolation'
+          ? '先在该图层前段补静态保持键，或取消授权该图层后改用原接点编辑'
+          : '或取消授权该图层后改用原接点编辑';
         const conflict = protectedRanges.find(range => range.endMs > affectedSpan.startMs && range.startMs < affectedSpan.endMs);
         if (conflict) {
-          throw Error(`已授权图层“${entry.layer.name}”在 ${affectedSpan.startMs}–${affectedSpan.endMs}ms 的相邻插值会改变画面，与保护区间 ${conflict.startMs}–${conflict.endMs}ms 重叠；请调整保护区间、先在该图层前段补静态保持键，或取消授权该图层后改用原接点编辑。`);
+          throw Error(`已授权图层“${entry.layer.name}”在 ${affectedSpan.startMs}–${affectedSpan.endMs}ms 的${changeDesc}，与保护区间 ${conflict.startMs}–${conflict.endMs}ms 重叠；请调整保护区间、${guidance}。`);
+        }
+        if (affectedSpan.startMs < input.startMs || affectedSpan.endMs > input.endMs) {
+          throw Error(`已授权图层“${entry.layer.name}”在 ${affectedSpan.startMs}–${affectedSpan.endMs}ms 的${changeDesc}，超出授权区间 ${input.startMs}–${input.endMs}ms；请扩大授权区间、${guidance}。`);
         }
       }
-      for (const time of cueLayerMovedTimes(entry.layer)) {
-        const nextTime = shiftCueTimestamp(time, deltaMs, deltaFrames);
+      for (const { time, nextTime } of movedPairs) {
         checkBounds(Math.min(time, nextTime), Math.max(time, nextTime), true, `已授权图层“${entry.layer.name}”`);
       }
     }

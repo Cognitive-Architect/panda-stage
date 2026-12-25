@@ -3,7 +3,7 @@ import type { AnimationKey, Project, Shot } from '../../../domain';
 import { stagePickEditingScope } from '../../../domain';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
 import {
-  cueLayerShiftedTimes,
+  cueLayerAffectedTimeRange,
   inspectOrdinarySoundGroup,
   OrdinarySoundGroupConflictError,
   ordinarySoundAnchorMapping,
@@ -36,7 +36,7 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
   const [protection, setProtection] = useState('');
   const [protectStart, setProtectStart] = useState('');
   const [protectEnd, setProtectEnd] = useState('');
-  const [error, setError] = useState<{ message: string; conflict?: OrdinarySoundGroupConflict } | null>(null);
+  const [error, setError] = useState<{ formKey: string; message: string; conflict?: OrdinarySoundGroupConflict } | null>(null);
   const [markerIds, setMarkerIds] = useState<string[]>([]);
   const [fixedIds, setFixedIds] = useState<string[]>([]);
   const [authorizedLayerIds, setAuthorizedLayerIds] = useState<string[]>([]);
@@ -123,9 +123,6 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
   const cueLayerOptions = soundInspection?.layers ?? [];
   const liveConflicts = soundInspection?.conflicts ?? [];
   const activeAuthorizedLayerIds = cueLayerOptions.filter(row => row.authorized).map(row => row.id);
-  const visibleError = error && (!error.conflict || !liveConflicts.some(item =>
-    item.code === error.conflict!.code && item.subjectId === error.conflict!.subjectId))
-    ? error.message : '';
 
   const eligible = (!target || validBinding) && rows.length > 0 && rows.every(row => row.expectedKeys.length >= 2) &&
     selected.every(ref => ref.kind === 'property-key' || ref.kind === 'clip' && ref.clipKind === 'sfx' &&
@@ -136,10 +133,14 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
   const selectionKey = JSON.stringify(selected);
   const localKey = JSON.stringify(localRows);
   const soundKey = JSON.stringify([markerIds, fixedIds, authorizedLayerIds, soundAnchor]);
+  const formKey = JSON.stringify([snapshot.revision, renderOwner, layerId, shot.id, location, selectionKey, localKey, frames, offset, protection, protectStart, protectEnd, soundKey]);
+  const visibleError = error && error.formKey === formKey && (!error.conflict || !liveConflicts.some(item =>
+    item.code === error.conflict!.code && item.subjectId === error.conflict!.subjectId))
+    ? error.message : '';
   useEffect(() => {
     if (preview) { setPreview(undefined); onDraft?.(null); }
     setError(null);
-  }, [snapshot.revision, renderOwner, layerId, shot.id, location, selectionKey, localKey, frames, offset, protection, protectStart, protectEnd, soundKey]);
+  }, [formKey]);
   useEffect(() => {
     if (!ownsDraft && preview) setPreview(undefined);
   }, [ownsDraft, preview]);
@@ -195,16 +196,25 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       ...(activeAuthorizedLayerIds.length && { authorizedLayerIds: activeAuthorizedLayerIds }),
     } : undefined;
     const delta = soundGroup ? ordinarySoundAnchorMapping(entries, soundGroup).deltaMs : 0;
-    const authorizedLayerTimes = withSound ? activeAuthorizedLayerIds.flatMap(id =>
-      cueLayerShiftedTimes(soundShot, groupMarkers, id, delta)) : [];
-    const affected = withSound ? [
-      ...soundMembers.filter(clip => !fixed(clip.id)).flatMap(clip => [clip.startMs, clip.endMs, clip.startMs + delta, clip.endMs + delta]),
+    const authorizedLayerRanges = withSound ? activeAuthorizedLayerIds.flatMap(id => {
+      const range = cueLayerAffectedTimeRange(soundShot, groupMarkers, id, delta);
+      return range ? [range] : [];
+    }) : [];
+    const affectedStarts = withSound ? [
+      ...soundMembers.filter(clip => !fixed(clip.id)).flatMap(clip => [clip.startMs, clip.startMs + delta]),
       ...groupMarkers.flatMap(marker => [marker.timeMs, marker.timeMs + delta]),
-      ...authorizedLayerTimes,
+      ...authorizedLayerRanges.map(range => range.startMs),
     ] : [];
+    const affectedEnds = withSound ? [
+      ...soundMembers.filter(clip => !fixed(clip.id)).flatMap(clip => [clip.endMs, clip.endMs + delta]),
+      ...groupMarkers.flatMap(marker => [marker.timeMs + 1, marker.timeMs + delta + 1]),
+      ...authorizedLayerRanges.map(range => range.endMs),
+    ] : [];
+    const minBound = span?.occurrence?.sourceInMs ?? 0;
+    const maxBound = span?.occurrence?.sourceOutMs ?? shot.durationMs;
     return { ...(target && { sequenceId: target.sequenceId, occurrenceId: target.occurrenceId }),
-      startMs: Math.max(0, Math.min(frameTimeMs(Math.min(...bounds)), ...affected)),
-      endMs: Math.min(shot.durationMs, Math.max(frameTimeMs(Math.max(...bounds) + 1), ...affected.map(time => time + 1))), entries,
+      startMs: Math.max(minBound, Math.min(frameTimeMs(Math.min(...bounds)), ...affectedStarts)),
+      endMs: Math.min(maxBound, Math.max(frameTimeMs(Math.max(...bounds) + 1), ...affectedEnds)), entries,
       ...(soundGroup && { soundGroup }),
       protectedRanges: protection === 'range' ? [{ startMs: start, endMs: end }] : [] };
   }
@@ -225,9 +235,11 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       setPreview(undefined);
       onDraft?.(null);
       if (cause instanceof OrdinarySoundGroupConflictError) {
-        setError({ message: cause.message, conflict: cause.conflict });
+        const alreadyLive = liveConflicts.some(item =>
+          item.code === cause.conflict.code && item.subjectId === cause.conflict.subjectId);
+        if (!alreadyLive) setError({ formKey, message: cause.message, conflict: cause.conflict });
       } else {
-        setError({ message: cause instanceof Error ? cause.message : '无法预览。' });
+        setError({ formKey, message: cause instanceof Error ? cause.message : '无法预览。' });
       }
     }
   }
@@ -295,7 +307,7 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       }
       setPreview(undefined); onDraft?.(null); setError(null);
       setProtection('');
-    } catch (cause) { setError({ message: cause instanceof Error ? cause.message : '无法采用。' }); }
+    } catch (cause) { setError({ formKey, message: cause instanceof Error ? cause.message : '无法采用。' }); }
   }
   if (!eligible && !location && !sourceRows.some(row => row.expectedKeys.length >= 2)) return null;
   return <div className="animation-curve-fields">
