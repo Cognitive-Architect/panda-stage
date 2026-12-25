@@ -313,6 +313,9 @@ export const RehearsalDraftSchema = z.strictObject({
   occurrenceKeyArchive: z.strictObject({ input: OccurrenceKeyReworkInputSchema,
     baselineRevision: TimeMsSchema, decision: z.enum(['proposed', 'conflict', 'accepted']),
     conflict: z.string().max(500).optional(), takeId: z.uuid().optional(), acceptedRevision: TimeMsSchema.optional(),
+    selectionItems: z.array(z.strictObject({ kind: z.enum(['motion','expression']), layerId: z.uuid(), eventId: z.uuid().optional(),
+      startMs: TimeMsSchema, endMs: TimeMsSchema, status: z.enum(['ready','conflict','unchanged']), reason: z.string().max(500).optional(),
+    })).max(8).optional(),
   }).optional(),
   occurrenceKeyComparison: z.strictObject({
     baselineDigest: z.string().regex(/^[a-f0-9]{64}$/u), candidateDigest: z.string().regex(/^[a-f0-9]{64}$/u),
@@ -713,7 +716,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('occurrence-key-find'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid() }),
     z.strictObject({ kind: z.literal('occurrence-key-start'), expectedRevision: TimeMsSchema, input: OccurrenceKeyReworkInputSchema }),
     z.strictObject({ kind: z.literal('occurrence-key-review'), expectedRevision: TimeMsSchema, setId: z.uuid(),
-      preview: z.enum(['original', 'candidate']).optional() }),
+      preview: z.enum(['original', 'current', 'candidate']).optional() }),
     z.strictObject({ kind: z.literal('occurrence-key-accept'), expectedRevision: TimeMsSchema, setId: z.uuid(),
       candidateTakeId: z.uuid(), confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('ensemble-rhythm-start'), expectedRevision: TimeMsSchema, shotId: z.uuid(),

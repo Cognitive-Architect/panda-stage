@@ -249,6 +249,8 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 
 在原生尺寸、明确出镜的 `continuous.audit.eyeOcclusion` 观察，`regionKind` 可为 `eye`、`mouth`、`hand`。从实际原版留档画格的眼、嘴或手框进入本次出镜的局部返工，按原 Take、作品帧及源帧核对明确的两层对象；共享源镜不直接改写。`review.mark.occlusion-note` 传当前 `session / expectedRevision / shotId / confirm:true`、`purpose:"problem"` 和原观察 `observation:{jobId,candidateId,candidateVersion,frameIndex}`，可省略 `markId` 以从原框建立返修批注，也可附匹配的既有批注。回执的 `pictureLocation`（`query / review-marks` 同样可查）在正式依赖仍匹配时给出原出镜的精确对象与可用编辑，原版共享/备用演法按出镜局部返工；未知像素仍为未知。此操作写一笔批注历史，不认定遮挡有意。GUI「记下返修框并定位」仅在当前工程完成此笔批注（无其他正式内容变化）时，将原始留档定位衔接到该出镜的当前修订；证据仍保留原修订，迟到或另有编辑的画格不跳转。只有明确认可以既有 `markId` 及实际留档（省略 `purpose`）记录，随后再次取得相同画格或明确登记区间内的新原生轮廓证据、对象与区域和当前依赖仍匹配、像素可核，才在原版的 `intentionalOcclusionFrames` 略过相应帧的该条几何提示；保留原测量、其他异常及未核范围，不让候选继承认可。不以仅几何、复杂未知或缺失画格作为通过证明；批注不进入正式成片。旧观察修订或非原生源帧不能写关联批注。
 
+**出场选段三方返工（#2270）**：既有 `rehearsal.action.kind=occurrence-key-start` 仍支持原单键授权；`input.property:"selection"` 使用同一工程、镜头、序列、出场、`startMs/endMs`（源毫秒半开授权）、`layerId/keyTimeMs`（选中对象和授权内预览位置），`items` 为明确选择的独立项：`{kind:"motion",layerId,keys:[{timeMs,value}]}` 仅支持普通图片原生 X 轨连续中间键（1–24），前后插值整体核对；`{kind:"expression",layerId,eventId,expressionId}` 仅支持独立单图角色的既有毫秒点表情替换（明确逐帧切换暂留原路径），延续至既有下一表情或镜尾，不移动事件或替换素材。可同时选择，不能越过授权、额外 `protectedRanges` 或改动真实依赖。每项返回原版、候选、当前值、真实影响区间、登记声音绑定和 `ready/conflict/unchanged`；某一连续项冲突则整项保持当前，独立安全项仍可显示、试看和一次采纳。复杂角色、口型/对白、绑定动作或缺少明确插值边界按原路径处理，不做自动推断。复用 `occurrence-key-review` 的原版、当前版（`preview:"current"`）和候选，确认同一修订的确切候选后才调用 `occurrence-key-accept`；取消、试看零写，采纳一次 Undo，原源镜、其他出场、未选择对象、录音不变。历史留档保存实际已采纳差异和逐项结果，始终只读不重放。
+
 `notes[]` 可附人工 `possibleCause` 和已绑定 `source:{kind:"dialogue"|"timeline-event"|"audio-clip"|"marker",id}`。仅在候选中核到确切帧时钟与对象才可跳转；否则保留人工记录但不猜近邻。原版回跳只在同工程、同修订选中已核对象，候选差异在原速对照播放器跳至留档帧。
 
 

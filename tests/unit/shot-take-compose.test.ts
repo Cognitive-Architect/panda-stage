@@ -18,6 +18,7 @@ import {
   planOccurrenceKeyRework,
   planShotTakeComposition,
 } from '../../src/domain/services/ShotTakeComposeService';
+import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { resolveEditorialAudioMix } from '../../src/domain/selectors/editorialMix';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -594,4 +595,119 @@ it('rebuilds an old permitted second appearance key on the latest take, preservi
   for (const complex of [onTarget({ maskTargets: [] }), onTarget({ particleEmitter: emitter }), anchoredParticles, masked]) {
     expect(planOccurrenceKeyRework(complex, complex, request)).toMatchObject({ status: 'conflict' });
   }
+});
+
+it('E2 keeps conflicting short-span keys together and adopts independently approved expression in repeated occurrence', async () => {
+  const f = buildShot9ThreeTakesFixture();
+  const sequenceId = crypto.randomUUID(), first = crypto.randomUUID(), last = crypto.randomUUID(), restore = crypto.randomUUID(), listener = crypto.randomUUID();
+  const track = { target: { kind: 'layer' as const, layerId: IDS.layerAsset }, property: 'transform.offsetX' as const,
+    keys: [0, 500, 708, 833, 1000, 2000].map(timeMs => ({ timeMs, value: 440, interpolationToNext: 'linear' as const })) };
+  const source = f.project.shots[0]!;
+  const actor = source.layers.find(layer => layer.id === IDS.layerChar)!;
+  const [neutral, reaction] = f.project.characters[0]!.expressions!;
+  const event = { id: crypto.randomUUID(), type: 'expression' as const, layerId: listener, startMs: 500, endMs: 500, expressionId: neutral!.id };
+  const shot = { ...source, layers: [...source.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, shotMotion: { tracks: [track] } } : layer),
+    { ...actor, id: listener, name: '听者', zIndex: actor.zIndex + 10 }], timelineEvents: [...source.timelineEvents, event,
+    { ...event, id: restore, startMs: 1000, endMs: 1000 }] };
+  const frozen = ProjectSchema.parse({ ...f.project, shotTakes: [], shots: [shot], activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '两次', occurrences: [first, last].map(id => ({ id, shotId: shot.id, sourceInMs: 0, sourceOutMs: 2000 })) }] });
+  const current = structuredClone(frozen);
+  current.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!.shotMotion!.tracks[0]!.keys[2]!.value = 470;
+  const request = { projectId: frozen.id, sequenceId, occurrenceId: last, shotId: shot.id,
+    property: 'selection' as const, layerId: IDS.layerAsset, keyTimeMs: 708, startMs: 500, endMs: 1001,
+    items: [{ kind: 'motion' as const, layerId: IDS.layerAsset, keys: [{ timeMs: 708, value: 460 }, { timeMs: 833, value: 450 }] },
+      { kind: 'expression' as const, eventId: event.id, layerId: listener, expressionId: reaction!.id }], protectedRanges: [] };
+  const plan = planOccurrenceKeyRework(frozen, current, request);
+  expect(plan.status).toBe('ready');
+  if (plan.status !== 'ready') throw Error(plan.reason);
+  expect(plan.items?.map(row => row.status)).toEqual(['conflict', 'ready']);
+  expect(editorialClock(plan.candidateProject).spans[0]!.shot).toEqual(current.shots[0]);
+  const repaired = editorialClock(plan.candidateProject).spans[1]!.shot;
+  expect(repaired.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks[0]!.keys.map(key => key.value)).toEqual([440,440,470,440,440,440]);
+  expect(repaired.timelineEvents.find(row => row.id === event.id)).toMatchObject({ expressionId: reaction!.id });
+  expect(repaired.audioClips).toEqual(current.shots[0]!.audioClips);
+  const clean = planOccurrenceKeyRework(frozen, frozen, request);
+  if (clean.status !== 'ready') throw Error(clean.reason);
+  expect(clean.items?.map(row => row.status)).toEqual(['ready','ready']);
+  expect(editorialClock(clean.candidateProject).spans[1]!.shot.layers.find(layer => layer.id === IDS.layerAsset)!.shotMotion!.tracks[0]!.keys.map(key => key.value)).toEqual([440,440,460,450,440,440]);
+  // The next authored switch is not necessarily an effective restore. In particular,
+  // a controller-local bake without a matching unbound interval never restores
+  // the neutral expression; edited reaction must not leak into the protected pose.
+  const protectedAfter = { ...request, protectedRanges: [{ startMs: 1001, endMs: 1500 }] };
+  const ordinaryRestore = planOccurrenceKeyRework(frozen, frozen, protectedAfter);
+  if (ordinaryRestore.status !== 'ready') throw Error(ordinaryRestore.reason);
+  expect(ordinaryRestore.items?.map(row => row.status)).toEqual(['ready', 'ready']);
+  expect(evaluateShotAtTime(editorialClock(ordinaryRestore.candidateProject).spans[1]!.shot, 1200, ordinaryRestore.candidateProject)
+    .layers.find(row => row.id === listener)?.currentExpressionId).toBe(neutral!.id);
+  for (const specialRestore of [
+    { localControllerBakeId: crypto.randomUUID() },
+    { switchClock: 'frame' as const },
+  ]) {
+    const altered = ProjectSchema.parse({ ...frozen, shots: [{ ...shot, timelineEvents: shot.timelineEvents.map(row =>
+      row.id === restore ? { ...row, ...specialRestore } : row) }] });
+    const partial = planOccurrenceKeyRework(altered, altered, protectedAfter);
+    if (partial.status !== 'ready') throw Error(partial.reason);
+    const alteredShot = editorialClock(partial.candidateProject).spans[1]!.shot;
+    expect(evaluateShotAtTime(alteredShot, 1200, partial.candidateProject).layers.find(row => row.id === listener)?.currentExpressionId)
+      .toBe(evaluateShotAtTime(altered.shots[0]!, 1200, altered).layers.find(row => row.id === listener)?.currentExpressionId);
+    expect(partial.items?.map(row => row.status)).toEqual(['ready', 'conflict']);
+  }
+  const ambiguous = ProjectSchema.parse({ ...frozen, shots: [{ ...shot, timelineEvents: [...shot.timelineEvents,
+    { ...event, id: crypto.randomUUID(), startMs: 1000, endMs: 1000, expressionId: reaction!.id }] }] });
+  const unbound = ProjectSchema.parse({ ...frozen, shots: [{ ...shot, layers: shot.layers.map(row => row.id === listener ?
+    { ...row, controllerUnboundRanges: [{ controllerId: crypto.randomUUID(), startMs: 1000, endMs: 1200 }] } : row) }] });
+  for (const altered of [ambiguous, unbound]) {
+    expect(planOccurrenceKeyRework(altered, altered, protectedAfter)).toMatchObject({ status: 'ready',
+      items: [{ status: 'ready' }, { status: 'conflict' }] });
+  }
+  // A protected expression can be returned while a distinct, valid range survives.
+  const protectedPlan = planOccurrenceKeyRework(frozen, frozen, { ...request,
+    startMs: 0, endMs: 2000, protectedRanges: [{ startMs: 500, endMs: 501 }] });
+  expect(protectedPlan.status).toBe('conflict'); // both true affected ranges touch the protection
+  const conflictExpression = structuredClone(frozen);
+  // A manual expression change is not overwritten even if it happens to
+  // equal the proposed value; motion is still eligible.
+  const changedEvent = conflictExpression.shots[0]!.timelineEvents.find(row => row.id === event.id)!;
+  if (changedEvent.type !== 'expression') throw Error('fixture');
+  changedEvent.expressionId = reaction!.id;
+  const motionOnly = planOccurrenceKeyRework(frozen, conflictExpression, request);
+  if (motionOnly.status !== 'ready') throw Error(motionOnly.reason);
+  expect(motionOnly.items?.map(row => row.status)).toEqual(['ready', 'conflict']);
+  // Agent uses the actual existing session and frozen candidate lifecycle.
+  const folder = await mkdtemp(join(tmpdir(), 'panda-e2-rework-'));
+  editorProjectStore.open(folder, frozen);
+  try {
+    const session = { sessionId: crypto.randomUUID(), projectId: frozen.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const previews: Project[] = [];
+    const run = (action: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId: session.sessionId, requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'rehearsal', session, action },
+    }), project => { previews.push(project); return true; });
+    const revision = () => editorProjectStore.getSnapshot()!.revision;
+    const start = run({ kind: 'occurrence-key-start', input: request, expectedRevision: revision() });
+    if (!start.ok) throw Error(start.message);
+    expect(start.data.status).toBe('occurrence-key-proposed');
+    const setId = start.data.setId;
+    editorProjectStore.editProject(() => current, '导演精修');
+    const liveBefore = editorProjectStore.getSnapshot()!.project;
+    for (const preview of ['original', 'current', 'candidate']) {
+      expect(run({ kind: 'occurrence-key-review', setId, expectedRevision: revision(), preview }))
+        .toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed', previewed: true,
+          items: [{ status: 'conflict' }, { status: 'ready' }] } });
+      expect(editorProjectStore.getSnapshot()!.project).toBe(liveBefore);
+    }
+    expect(editorialClock(previews[0]!).spans[1]!.shot.layers.find(layer => layer.id === IDS.layerAsset)!.shotMotion!.tracks[0]!.keys[2]!.value).toBe(440);
+    expect(editorialClock(previews[1]!).spans[1]!.shot.layers.find(layer => layer.id === IDS.layerAsset)!.shotMotion!.tracks[0]!.keys[2]!.value).toBe(470);
+    expect(editorialClock(previews[2]!).spans[1]!.shot.timelineEvents.find(row => row.id === event.id)).toMatchObject({ expressionId: reaction!.id });
+    const reviewed = run({ kind: 'occurrence-key-review', setId, expectedRevision: revision() });
+    if (!reviewed.ok) throw Error(reviewed.message);
+    const confirmed = run({ kind: 'occurrence-key-accept', setId, candidateTakeId: reviewed.data.candidateTakeId, expectedRevision: revision(), confirm: true });
+    expect(confirmed).toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: reviewed.data.candidateTakeId,
+      retainedDraft: { occurrenceKeyArchive: { selectionItems: [{ status: 'conflict' }, { status: 'ready' }] } } } });
+    const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+    expect(editorialClock(saved).spans[0]!.shot).toEqual(liveBefore.shots[0]);
+    expect(editorialClock(saved).spans[1]!.shot.timelineEvents.find(row => row.id === event.id)).toMatchObject({ expressionId: reaction!.id });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(liveBefore);
+  } finally { editorProjectStore.clear(); await rm(folder, { recursive: true, force: true }); }
 });

@@ -927,12 +927,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const baseline = reviewed?.viewed && !proposal.conflict ? reviewed.source : set.base;
     const span = editorialClock(editorialView(baseline, proposal.input.sequenceId)).spans.find(row => row.occurrence?.id === proposal.input.occurrenceId);
     if (original.status !== 'ready' || !span) throw Error('原授权资料不可留存。');
+    const selected = proposal.conflict ? undefined : reviewed?.viewed ? reviewed.plan.items : original.items;
     const facts = RehearsalDraftSchema.parse({ version: 1, id: draftId,
       projectId: session.projectId, projectSchemaVersion: editor.current.project.schemaVersion, source: { candidateId: set.id, candidateVersion: 1 },
       goal: set.goal, label: '限定出场 · 返工事实', shotIds: set.shotIds,
       changes: nativeReceiptChanges(reviewed?.viewed && !proposal.conflict ? reviewed.plan.changes : original.changes), baselineShots: [span.shot], historicalConflict: true,
       occurrenceKeyArchive: { input: proposal.input, baselineRevision: reviewed?.viewed && !proposal.conflict ? reviewed.revision : set.revision,
         decision: proposal.accepted ? 'accepted' : proposal.conflict ? 'conflict' : 'proposed',
+        ...(selected && { selectionItems: selected.map(({ kind, layerId, eventId, startMs, endMs, status, reason }) =>
+          ({ kind, layerId, eventId, startMs, endMs, status, ...(reason && { reason: reason.slice(0,500) }) })) }),
         ...(proposal.conflict && { conflict: proposal.conflict.slice(0, 500) }),
         ...(proposal.accepted && { takeId: proposal.accepted.takeId, acceptedRevision: proposal.accepted.revision }) },
     });
@@ -1097,7 +1100,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不用的候选。' };
       sets.set(set.id, set);
       return result({ status: 'occurrence-key-proposed', setId: set.id, revision: set.revision, scope: set.occurrenceKey!.input,
-        changes: plan.changes, preserved: plan.preserved });
+        changes: plan.changes, preserved: plan.preserved, ...(plan.items && { items: plan.items }) });
     }
     if (action.kind === 'occurrence-key-review' || action.kind === 'occurrence-key-accept') {
       const set = sets.get(action.setId), proposal = set?.occurrenceKey;
@@ -1140,7 +1143,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const review = proposal.review;
         let previewed: boolean | undefined;
         if (action.preview) {
-          const view = editorialView(action.preview === 'candidate' ? review.plan.candidateProject : review.source, proposal.input.sequenceId);
+          const view = editorialView(action.preview === 'candidate' ? review.plan.candidateProject :
+            action.preview === 'original' && proposal.input.property === 'selection' ? set.base : review.source, proposal.input.sequenceId);
           const span = editorialClock(view).spans.find(row => row.occurrence?.id === proposal.input.occurrenceId);
           if (!span) throw Error('当前出场已失效。');
           previewed = editor.preview(view, proposal.input.shotId, undefined, 'project',
@@ -1149,7 +1153,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }
         return result({ status: 'occurrence-key-reviewed', revision: review.revision, setId: set.id,
           candidateTakeId: review.plan.takeId, scope: proposal.input, candidatePreviewRequested: review.viewed,
-          changes: review.plan.changes, preserved: review.plan.preserved, ...(previewed !== undefined && { previewed }) });
+          changes: review.plan.changes, preserved: review.plan.preserved, ...(review.plan.items && { items: review.plan.items }), ...(previewed !== undefined && { previewed }) });
       }
       const review = proposal.review;
       if (!review || review.source !== editor.current.project || review.revision !== editor.current.revision ||
