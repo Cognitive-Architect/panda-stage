@@ -38,6 +38,8 @@ export interface RecoveryCheckpoint {
   readonly nonce?: string;
   readonly byteLength: number;
   readonly project: Project;
+  /** Exact latest candidate, distinct from a linked delta foundation. */
+  readonly candidateProject?: Project;
 }
 
 /** A complete cumulative delta against one checkpoint, never a chain of edit commands. */

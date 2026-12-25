@@ -67,6 +67,16 @@ export class RecoveryFileSystemService {
     }
   }
 
+  async recoveryFileExists(projectRoot: string, fileName: string): Promise<boolean> {
+    try {
+      await lstat(path.join(this.recoveryDirectory(projectRoot), fileName));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+  }
+
   async readText(filePath: string): Promise<string> {
     return readFile(filePath, 'utf8');
   }
@@ -99,6 +109,20 @@ export class RecoveryFileSystemService {
     await this.removeFile(companion);
     this.pendingCheckpointRemovals.delete(filePath);
     return path.basename(companion);
+  }
+
+  /** Logical bytes of this candidate and its exactly owned companion, not
+   * physical free-space estimates (the checkpoint can be hard-linked). */
+  async recoveryArtifactBytes(projectRoot: string, filePath: string): Promise<number | undefined> {
+    try {
+      await this.assertUnredirectedRecoveryDirectory(projectRoot);
+      const entry = await lstat(filePath);
+      if (!entry.isFile()) return undefined;
+      const companion = await this.ownedCheckpointForRemoval(filePath);
+      if (!companion) return entry.size;
+      const checkpoint = await lstat(companion);
+      return checkpoint.isFile() ? entry.size + checkpoint.size : undefined;
+    } catch { return undefined; }
   }
 
   private async ownedCheckpointForRemoval(filePath: string): Promise<string | undefined> {

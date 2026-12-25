@@ -2,6 +2,8 @@ import { appendFile, cp, mkdtemp, readFile, readdir, rm, stat, writeFile } from 
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { stagePickEditingScope } from '../../src/domain';
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
@@ -54,12 +56,15 @@ describe('incremental session recovery', () => {
         projectRoot: root, projectId: formal.id, openInstanceId: 1, baseToken: token,
         baseRevision, revision: baseRevision + 1, dirty: true, updatedAt: formal.updatedAt,
         replacements: [{ index, shot: { ...shot, name } }],
+        editingContext: { shotId: shot.id, scopeKey: stagePickEditingScope(formal, shot.id).key,
+          timeMs: index, selectedLayerIds: [], primaryLayerId: null },
       });
     };
 
     edit(0, 0, 'First unsaved change');
     await main.tick(root);
     const baseline = (await recovery.detectLatest(root, formal))!;
+    expect(baseline.editingContext).toMatchObject({ shotId: formal.shots[0]!.id, timeMs: 0 });
     const baselinePath = baseline.recoveryFilePath;
     const baseStat = await stat(baselinePath);
     expect(JSON.parse(await readFile(baselinePath, 'utf8')).schemaVersion).toBe(1);
@@ -77,6 +82,7 @@ describe('incremental session recovery', () => {
     const fresh = new RecoveryService();
     const latest = (await fresh.detectLatest(root, formal))!;
     expect(latest.project).toEqual(main.getProjectSnapshot(root)!.project);
+    expect(latest.editingContext).toMatchObject({ shotId: formal.shots[17]!.id, timeMs: 17 });
     const delta = JSON.parse(await readFile(latest.recoveryFilePath, 'utf8'));
     expect(delta).toMatchObject({ schemaVersion: 2, replacements: [{ index: 17, shot: { name: 'Recovered delta only' } }] });
     expect(delta).not.toHaveProperty('project');
@@ -85,6 +91,7 @@ describe('incremental session recovery', () => {
     const companionStat = await stat(companionPath);
     expect(receiptStat.size).toBeLessThan(baseStat.size / 4);
     expect(companionStat.ino).toBe(baseStat.ino);
+    expect(latest.artifactBytes).toBe(receiptStat.size + companionStat.size);
     await expect(stat(baselinePath)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await readFile(path.join(root, 'project.json'), 'utf8')).toBe(originalFormal);
 
@@ -94,7 +101,9 @@ describe('incremental session recovery', () => {
     await cp(root, copy, { recursive: true });
     await projects.save(copy, { ...formal, name: 'Later independent formal edit' }, 0);
     const copiedPath = path.join(copy, 'recovery', path.basename(latest.recoveryFilePath));
-    expect((await new RecoveryService().restore(copy, copiedPath, formal.id)).project).toEqual(latest.project);
+    const copied = await new RecoveryService().restore(copy, copiedPath, formal.id);
+    expect(copied.project).toEqual(latest.project);
+    expect(copied.editingContext).toEqual(latest.editingContext);
 
     // A different process' unpublished companion is not owned by a cleanup
     // for this receipt, and a partial cleanup retries only this exact nonce.
@@ -140,8 +149,203 @@ describe('incremental session recovery', () => {
     expect(repaired.project).toEqual(main.getProjectSnapshot(root)!.project);
     expect(JSON.parse(await readFile(repaired.recoveryFilePath, 'utf8')).schemaVersion).toBe(1);
     expect(await readdir(path.join(root, 'recovery'))).toEqual([path.basename(repaired.recoveryFilePath)]);
+    expect(await fresh.discardCandidate(root, repaired.recoveryFilePath, formal.id)).toBe(repaired.artifactBytes);
     await main.discard(root, formal.id);
     expect(await readdir(path.join(root, 'recovery'))).toEqual([]);
     expect(await readFile(path.join(root, 'project.json'), 'utf8')).toBe(originalFormal);
   });
+});
+
+it('checkpoints a newly named Take without waiting for the periodic timer, and keeps formal bytes', async () => {
+  const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-important-recovery-'));
+  roots.push(parent);
+  const root = path.join(parent, 'scope.pandastage');
+  const projects = new ProjectService();
+  const { project: created } = await projects.create(root, { name: 'Formal' });
+  const { project: formal } = await projects.save(root, { ...buildProject(), id: created.id }, 0);
+  const original = await readFile(path.join(root, 'project.json'), 'utf8');
+  let published!: () => void;
+  const checkpoint = new Promise<void>(resolve => { published = resolve; });
+  const recovery = new RecoveryService({
+    nowMs: () => 4_102_444_800_025,
+    fileSystem: new RecoveryFileSystemService({ beforeAtomicReplace: () => published() }),
+  });
+  const autosave = new AutosaveService({ recoveryService: recovery, clock });
+  autosave.track({ projectRoot: root, project: formal, revision: 0, dirty: false });
+  const named = editShotTake(formal, formal.shots[0]!.id, { kind: 'fork', name: '导演保留版' });
+  autosave.update({ projectRoot: root, project: named, revision: 1, dirty: true });
+  // No timer or manual tick initiated the first write.
+  await checkpoint;
+  await autosave.stop(root);
+  const latest = await recovery.detectLatest(root, formal);
+  expect(latest?.project.shotTakes).toEqual(named.shotTakes);
+  expect(latest?.protectedVersion).toBe(true);
+  expect(await readFile(path.join(root, 'project.json'), 'utf8')).toBe(original);
+  await expect(recovery.discardCandidate(root, latest!.recoveryFilePath, formal.id)).rejects.toThrow('named or finalized version');
+  expect(await stat(latest!.recoveryFilePath)).toBeTruthy();
+  // Preserve the named versions via the normal formal save; only then can the
+  // now redundant historical artifact be removed. The approved/important shot
+  // material and original/unrelated files are not touched by this cleanup.
+  const originalSource = path.join(root, 'original.keep');
+  await writeFile(originalSource, 'authorized synthetic source');
+  await projects.save(root, named, 0);
+  const formalNamed = (await projects.open(root)).project;
+  const namedBytes = await readFile(path.join(root, 'project.json'), 'utf8');
+  expect(await recovery.discardCandidate(root, latest!.recoveryFilePath, formal.id)).toBe(latest?.artifactBytes);
+  expect((await projects.open(root)).project.shotTakes).toEqual(formalNamed.shotTakes);
+  expect(await readFile(path.join(root, 'project.json'), 'utf8')).toBe(namedBytes);
+  expect(await readFile(originalSource, 'utf8')).toBe('authorized synthetic source');
+});
+
+it('acknowledges only a durable exact named checkpoint and retains it across rapid undo, rotation and formal cleanup', async () => {
+  const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-important-race-'));
+  roots.push(parent);
+  const root = path.join(parent, 'scope.pandastage');
+  const projects = new ProjectService();
+  const { project: created } = await projects.create(root, { name: 'Formal' });
+  const { project: formal } = await projects.save(root, { ...buildProject(), id: created.id }, 0);
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const released = new Promise<void>(resolve => { release = resolve; });
+  let first = true;
+  const recovery = new RecoveryService({
+    nowMs: () => 4_102_444_800_025,
+    fileSystem: new RecoveryFileSystemService({ async beforeAtomicReplace() {
+      if (!first) return;
+      first = false;
+      enter();
+      await released;
+    } }),
+  });
+  const autosave = new AutosaveService({ recoveryService: recovery, clock });
+  autosave.track({ projectRoot: root, project: formal, revision: 0, dirty: false });
+  const named = editShotTake(formal, formal.shots[0]!.id, { kind: 'fork', name: '不可丢失的安排' });
+  let acknowledged = false;
+  const ack = autosave.updateAndCheckpoint({ projectRoot: root, project: named, revision: 1, dirty: true }).then(() => { acknowledged = true; });
+  await entered;
+  expect(acknowledged).toBe(false);
+  // Change the live snapshot while the important revision is in-flight.
+  autosave.update({ projectRoot: root, project: formal, revision: 2, dirty: false });
+  release();
+  await ack;
+  const retained = await recovery.detectLatest(root, formal, { excludeFileNames: autosave.getSessionWrittenRecoveryFileNames(root) });
+  expect(retained?.project.shotTakes).toEqual(named.shotTakes);
+  expect(retained?.protectedVersion).toBe(true);
+
+  const later = { ...formal, name: 'Later ordinary edit' };
+  autosave.update({ projectRoot: root, project: later, revision: 3, dirty: true });
+  await autosave.tick(root);
+  await projects.save(root, later, 0);
+  const retainedNames = await recovery.cleanupAfterFormalSave(root, formal.id);
+  expect(retainedNames.has(path.basename(retained!.recoveryFilePath))).toBe(true);
+  expect(await stat(retained!.recoveryFilePath)).toBeTruthy();
+  expect((await readdir(path.join(root, 'recovery'))).filter(name => name.endsWith('.json'))).toEqual([path.basename(retained!.recoveryFilePath)]);
+  await autosave.stop(root);
+
+  // Both legacy writer rotation and scoped formal cleanup must protect the
+  // same named version, including a new manifest timestamp collision.
+  const legacy = await recovery.writeRecovery(root, later);
+  expect(legacy.recoveryFilePath).not.toBe(retained!.recoveryFilePath);
+  expect(await stat(retained!.recoveryFilePath)).toBeTruthy();
+  const scoped = await recovery.cleanupAfterFormalSave(root, formal.id, { onlyFileNames: new Set([
+    path.basename(retained!.recoveryFilePath), path.basename(legacy.recoveryFilePath),
+  ]) });
+  expect(scoped.has(path.basename(retained!.recoveryFilePath))).toBe(true);
+  await expect(stat(legacy.recoveryFilePath)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('rotates only replaceable session snapshots after a named Take is deleted from the live draft', async () => {
+  const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-important-rotation-'));
+  roots.push(parent);
+  const root = path.join(parent, 'scope.pandastage');
+  const projects = new ProjectService();
+  const { project: created } = await projects.create(root, { name: 'Formal' });
+  const { project: formal } = await projects.save(root, { ...buildProject(), id: created.id }, 0);
+  const recovery = new RecoveryService({ nowMs: () => 4_102_444_800_025 });
+  const autosave = new AutosaveService({ recoveryService: recovery, clock });
+  autosave.track({ projectRoot: root, project: formal, revision: 0, dirty: false });
+  const named = editShotTake(formal, formal.shots[0]!.id, { kind: 'fork', name: '保留的版本' });
+  await autosave.updateAndCheckpoint({ projectRoot: root, project: named, revision: 1, dirty: true });
+  const namedFile = [...autosave.getSessionWrittenRecoveryFileNames(root)][0]!;
+  expect(namedFile).toBeTruthy();
+  const originalName = named.shotTakes![0]!.takes.find(row => row.name !== '保留的版本')!;
+  const selected = editShotTake(named, formal.shots[0]!.id, { kind: 'switch', takeId: originalName.id });
+  const deleted = editShotTake(selected, formal.shots[0]!.id, {
+    kind: 'delete', takeId: named.shotTakes![0]!.activeId, confirm: true,
+  });
+  await autosave.updateAndCheckpoint({ projectRoot: root, project: deleted, revision: 2, dirty: true });
+  expect(autosave.getSessionWrittenRecoveryFileNames(root).has(namedFile)).toBe(false);
+  const historical = await recovery.detectLatest(root, formal, { excludeFileNames: autosave.getSessionWrittenRecoveryFileNames(root) });
+  expect(historical?.project.shotTakes).toEqual(named.shotTakes);
+  const current = [...autosave.getSessionWrittenRecoveryFileNames(root)][0]!;
+  // Replace the ordinary recent snapshot by a substantive edit of the same
+  // remaining version and preserve the named archive (not a second active Take).
+  await autosave.updateAndCheckpoint({ projectRoot: root, project: { ...deleted, name: 'Current' }, revision: 3, dirty: true });
+  await autosave.tick(root);
+  expect(await stat(path.join(root, 'recovery', namedFile))).toBeTruthy();
+  await expect(stat(path.join(root, 'recovery', current))).rejects.toMatchObject({ code: 'ENOENT' });
+  await autosave.stop(root);
+});
+
+it('does not acknowledge a failed important checkpoint, and retries the same accepted immutable revision', async () => {
+  const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-important-failure-'));
+  roots.push(parent);
+  const root = path.join(parent, 'scope.pandastage');
+  const projects = new ProjectService();
+  const { project: created } = await projects.create(root, { name: 'Formal' });
+  const { project: formal } = await projects.save(root, { ...buildProject(), id: created.id }, 0);
+  let fail = true;
+  const recovery = new RecoveryService({
+    nowMs: () => 4_102_444_800_025,
+    fileSystem: new RecoveryFileSystemService({ beforeAtomicReplace() {
+      if (fail) throw new Error('important checkpoint interrupted before publish');
+    } }),
+  });
+  const autosave = new AutosaveService({ recoveryService: recovery, clock });
+  autosave.track({ projectRoot: root, project: formal, revision: 0, dirty: false });
+  const named = editShotTake(formal, formal.shots[0]!.id, { kind: 'fork', name: '重试必须一致' });
+  const request = { projectRoot: root, project: named, revision: 1, dirty: true };
+  await expect(autosave.updateAndCheckpoint(request)).rejects.toThrow('important checkpoint interrupted');
+  expect(await recovery.detectLatest(root, formal)).toBeNull();
+  fail = false;
+  await expect(autosave.updateAndCheckpoint(request)).resolves.toEqual(expect.any(String));
+  expect((await recovery.detectLatest(root, formal))?.project.shotTakes).toEqual(named.shotTakes);
+  await autosave.stop(root);
+});
+
+it('rediscovers unique important versions after restart at the formal timestamp and after clock rollback, without permitting stale overwrite', async () => {
+  const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-important-clock-'));
+  roots.push(parent);
+  const root = path.join(parent, 'scope.pandastage');
+  const projects = new ProjectService();
+  const { project: created } = await projects.create(root, { name: 'Formal' });
+  const { project: formal } = await projects.save(root, { ...buildProject(), id: created.id }, 0);
+  const filesystem = new RecoveryFileSystemService();
+  const mtime = await filesystem.projectModifiedAtMs(root);
+  const a = editShotTake(formal, formal.shots[0]!.id, { kind: 'fork', name: '与正式同毫秒' });
+  const b = editShotTake(formal, formal.shots[0]!.id, { kind: 'fork', name: '系统时钟回拨' });
+  const sameMillisecond = await new RecoveryService({ nowMs: () => mtime }).writeRecovery(root, a);
+  const clockRollback = await new RecoveryService({ nowMs: () => mtime - 10_000 }).writeRecovery(root, b);
+  // No live AutosaveService or knownPending list after restart.
+  const reopened = new RecoveryService();
+  const result = await reopened.detectLatest(root, (await projects.open(root)).project);
+  expect(result?.recoveryFilePath).toBe(sameMillisecond.recoveryFilePath);
+  expect(result?.staleAgainstFormal).toBe(true);
+  expect(result?.protectedVersion).toBe(true);
+  expect(result?.protectedVersions).toEqual([
+    { recoveryFilePath: sameMillisecond.recoveryFilePath, savedAtMs: mtime, staleAgainstFormal: true },
+    { recoveryFilePath: clockRollback.recoveryFilePath, savedAtMs: mtime - 10_000, staleAgainstFormal: true },
+  ]);
+  for (const snapshot of [sameMillisecond, clockRollback]) {
+    await expect(reopened.restore(root, snapshot.recoveryFilePath, formal.id)).rejects.toMatchObject({ code: 'RECOVERY_STALE' });
+    await expect(reopened.discardCandidate(root, snapshot.recoveryFilePath, formal.id)).rejects.toThrow('named or finalized version');
+  }
+  // Neither a same-ms ordinary snapshot nor a rollback ordinary snapshot
+  // receives this exception to the existing freshness rule.
+  await new RecoveryService({ nowMs: () => mtime - 20_000 }).writeRecovery(root, { ...formal, name: 'Ordinary stale' });
+  const ordinaryOnly = await reopened.detectLatest(root, formal, {
+    excludeFileNames: new Set([path.basename(sameMillisecond.recoveryFilePath), path.basename(clockRollback.recoveryFilePath)]),
+  });
+  expect(ordinaryOnly).toBeNull();
+  expect((await projects.open(root)).project).toEqual(formal);
 });

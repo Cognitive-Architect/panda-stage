@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { ProjectSchema } from '../domain/models/project';
 import { ShotSchema } from '../domain/models/shot';
 import { IsoDateTimeSchema } from '../domain/models/common';
+import { AnimationPropertySchema, AnimationTargetRefSchema } from '../domain/models/animationCore';
 
 const FileSystemPathSchema = z.string().trim().min(1).max(32_767);
 const RevisionSchema = z.number().int().nonnegative();
@@ -23,12 +24,37 @@ export const RecoveryErrorCodeSchema = z.enum([
   'RECOVERY_CLEANUP_FAILED',
 ]);
 
+const ContextTimeMs = z.number().finite().nonnegative();
+const ContextLayerTime = { layerId: z.uuid(), timeMs: ContextTimeMs };
+const RecoveryTimeSelectionSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('property-key'), ...ContextLayerTime, target: AnimationTargetRefSchema, property: AnimationPropertySchema }),
+  z.strictObject({ kind: z.literal('opacity-endpoint'), ...ContextLayerTime, eventId: z.uuid(), endpoint: z.enum(['start', 'end']) }),
+  z.strictObject({ kind: z.literal('parent-key'), ...ContextLayerTime }),
+  z.strictObject({ kind: z.literal('depth-key'), ...ContextLayerTime }),
+  z.strictObject({ kind: z.literal('camera-key'), timeMs: ContextTimeMs }),
+  z.strictObject({ kind: z.literal('part-attachment'), layerId: z.uuid(), partId: z.uuid(), eventId: z.uuid() }),
+  z.strictObject({ kind: z.literal('clip'), clipKind: z.enum(['character-action', 'dialogue', 'dialogue-audio', 'bgm', 'sfx']), clipId: z.uuid(), layerId: z.uuid().optional() }),
+]);
+// Optional editor return address: not a second Project or an executable task.
+export const RecoveryEditingContextSchema = z.strictObject({
+  shotId: z.uuid(),
+  scopeKey: z.string().max(65536),
+  timeMs: z.number().finite().nonnegative(),
+  selectedLayerIds: z.array(z.uuid()).max(1000),
+  primaryLayerId: z.uuid().nullable(),
+  anchorLayerId: z.uuid().nullable().optional(),
+  selectedTimeItems: z.array(RecoveryTimeSelectionSchema).max(1000).optional(),
+  timeAnchorId: z.string().max(1000).nullable().optional(),
+});
+export type RecoveryEditingContext = z.infer<typeof RecoveryEditingContextSchema>;
+
 export const RecoveryEnvelopeHeaderSchema = z
   .object({
     schemaVersion: z.literal(RECOVERY_SCHEMA_VERSION),
     projectId: z.uuid(),
     savedAtMs: z.number().int().nonnegative(),
     baseFormalModifiedAtMs: z.number().int().nonnegative().optional(),
+    editingContext: RecoveryEditingContextSchema.optional(),
   })
   .strict();
 
@@ -51,6 +77,15 @@ export const RecoveryCandidateHeaderSchema = z
     projectId: z.uuid(),
     savedAtMs: z.number().int().nonnegative(),
     staleAgainstFormal: z.boolean().optional(),
+    artifactBytes: z.number().int().nonnegative().optional(),
+    protectedVersion: z.boolean().optional(),
+    // Retained candidates are evidence, not permission to overwrite formal work.
+    protectedVersions: z.array(z.strictObject({
+      recoveryFilePath: FileSystemPathSchema,
+      savedAtMs: z.number().int().nonnegative(),
+      staleAgainstFormal: z.boolean(),
+    })).optional(),
+    editingContext: RecoveryEditingContextSchema.optional(),
   })
   .strict();
 
@@ -65,6 +100,7 @@ export const AutosaveTrackRequestSchema = z
     openInstanceId: z.number().int().positive().optional(),
     adoptedRecoveryFilePath: FileSystemPathSchema.optional(),
     adoptedRecoveryToken: z.uuid().optional(),
+    editingContext: RecoveryEditingContextSchema.optional(),
   })
   .strict();
 
@@ -81,6 +117,7 @@ export const AutosaveShotUpdateRequestSchema = z.strictObject({
   revision: RevisionSchema,
   dirty: z.boolean(),
   updatedAt: IsoDateTimeSchema,
+  editingContext: RecoveryEditingContextSchema.optional(),
   replacements: z.array(z.strictObject({
     index: z.number().int().nonnegative(),
     shot: ShotSchema,
@@ -157,6 +194,7 @@ export const RecoveryDiscardResponseSchema = z.discriminatedUnion('ok', [
     .object({
       ok: z.literal(true),
       discarded: z.literal(true),
+      removedArtifactBytes: z.number().int().nonnegative().optional(),
     })
     .strict(),
   z.object({ ok: z.literal(false), error: RecoveryErrorSchema }).strict(),

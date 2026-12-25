@@ -6,8 +6,10 @@ import {
   ProjectSchema,
   UnsupportedSchemaVersionError,
   detectSchemaVersion,
+  migrateProject,
   type Project,
 } from '../../domain';
+import { readShotTake } from '../../domain/services/RehearsalChanges';
 import { upgradeV48ShotMotion } from '../../domain/migrations/shot-motion-v48';
 import {
   RECOVERY_SCHEMA_VERSION,
@@ -15,6 +17,7 @@ import {
   RecoveryEnvelopeHeaderSchema,
   RecoveryEnvelopeSchema,
   type RecoveryCandidate,
+  type RecoveryEditingContext,
   type RecoveryErrorCode,
 } from '../../shared/recovery-api';
 import {
@@ -29,6 +32,32 @@ import { RecoverySnapshotEncoder } from './recovery-snapshot-encoder';
 
 const RECOVERY_FILE_PATTERN =
   /^(?<projectId>[0-9a-f-]{36})\.(?<savedAtMs>\d+)\.recovery\.json$/iu;
+
+/** A historical draft is not disposable if it is the only retained version
+ * of a named Take or finalized approval. Conservative when shared dependencies differ. */
+export function hasUnsettledImportantVersion(candidate: Project, formal: Project): boolean {
+  const takes = candidate.shotTakes ?? [];
+  const finals = candidate.shotFinals ?? [];
+  if (!takes.length && !finals.length) return false;
+  if (candidate.id !== formal.id) return true;
+  const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+  // A version may depend on these shared definitions. Do not claim the formal
+  // file protects it if those definitions differ, even if the Take ID matches.
+  for (const key of ['assets', 'characters', 'animations', 'compositions', 'sharedScenes', 'voiceProfiles', 'subtitleStyles'] as const) {
+    if (!same(candidate[key], formal[key])) return true;
+  }
+  for (const set of takes) {
+    const oldShot = candidate.shots.find(shot => shot.id === set.shotId);
+    const savedShot = formal.shots.find(shot => shot.id === set.shotId);
+    const savedSet = formal.shotTakes?.find(row => row.shotId === set.shotId);
+    if (!oldShot || !savedShot || !savedSet) return true;
+    for (const take of set.takes) {
+      const saved = savedSet.takes.find(row => row.id === take.id && row.name === take.name);
+      if (!saved || !same(readShotTake(oldShot, take.overrides), readShotTake(savedShot, saved.overrides))) return true;
+    }
+  }
+  return finals.some(final => !formal.shotFinals?.some(saved => same(final, saved)));
+}
 
 export interface RecoveryServiceOptions {
   fileSystem?: RecoveryFileSystemService;
@@ -60,6 +89,7 @@ export interface SessionRecoveryWriteResult {
   candidate: RecoveryCandidate;
   checkpoint?: RecoveryCheckpoint;
   removedFileNames: string[];
+  protectedFileNames?: string[];
   cleanupFailures: SessionRecoveryCleanupFailure[];
 }
 
@@ -100,7 +130,7 @@ export class RecoveryService {
   ): Promise<RecoveryCandidate> {
     const projectRoot = path.resolve(rawProjectRoot);
     const project = ProjectSchema.parse(rawProject);
-    const savedAtMs = Math.trunc(this.nowMs());
+    const savedAtMs = await this.nextRecoveryTime(projectRoot, project.id, Math.trunc(this.nowMs()));
     const fileName = this.fileName(project.id, savedAtMs);
 
     try {
@@ -123,11 +153,13 @@ export class RecoveryService {
         );
       await this.removeOlderRecoveries(
         projectRoot,
-        project.id,
+        project,
         fileName,
         options,
       );
+      const artifactBytes = await this.fileSystem.recoveryArtifactBytes(projectRoot, recoveryFilePath);
       return { ...RecoveryCandidateHeaderSchema.parse({
+        ...(artifactBytes === undefined ? {} : { artifactBytes }),
         projectRoot,
         recoveryFilePath,
         projectId: project.id,
@@ -150,11 +182,12 @@ export class RecoveryService {
     project: Project,
     ownedFileNames: ReadonlySet<string>,
     previousCheckpoint?: RecoveryCheckpoint,
+    editingContext?: RecoveryEditingContext,
   ): Promise<SessionRecoveryWriteResult> {
     const projectRoot = path.resolve(rawProjectRoot);
     const checkpointTime = previousCheckpoint
       ? Number(RECOVERY_FILE_PATTERN.exec(previousCheckpoint.candidateName)?.groups?.savedAtMs) : NaN;
-    const savedAtMs = Math.max(Math.trunc(this.nowMs()), Number.isFinite(checkpointTime) ? checkpointTime + 1 : 0);
+    const savedAtMs = await this.nextRecoveryTime(projectRoot, project.id, Math.max(Math.trunc(this.nowMs()), Number.isFinite(checkpointTime) ? checkpointTime + 1 : 0));
     const fileName = this.fileName(project.id, savedAtMs);
 
     let candidate: RecoveryCandidate;
@@ -169,6 +202,7 @@ export class RecoveryService {
         projectId: project.id,
         savedAtMs,
         baseFormalModifiedAtMs,
+        editingContext,
       });
       const written = await this.publishSessionRecovery(
         projectRoot, fileName, header, project,
@@ -176,11 +210,14 @@ export class RecoveryService {
       );
       checkpoint = written.checkpoint;
       const recoveryFilePath = written.recoveryFilePath;
+      const artifactBytes = await this.fileSystem.recoveryArtifactBytes(projectRoot, recoveryFilePath);
       candidate = { ...RecoveryCandidateHeaderSchema.parse({
+        ...(artifactBytes === undefined ? {} : { artifactBytes }),
         projectRoot,
         recoveryFilePath,
         projectId: project.id,
         savedAtMs,
+        ...(editingContext === undefined ? {} : { editingContext }),
       }), project };
     } catch (error) {
       throw this.mapError(
@@ -197,11 +234,19 @@ export class RecoveryService {
         RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === project.id,
     );
     const removedFileNames: string[] = [];
+    const protectedFileNames: string[] = [];
     const cleanupFailures: SessionRecoveryCleanupFailure[] = [];
     const recoveryDir = this.fileSystem.recoveryDirectory(projectRoot);
     for (const targetName of targets) {
       try {
-        await this.fileSystem.removeRecoveryCandidate(path.join(recoveryDir, targetName));
+        const target = path.join(recoveryDir, targetName);
+        const prior = previousCheckpoint?.candidateName === targetName
+          ? previousCheckpoint.candidateProject ?? previousCheckpoint.project : undefined;
+        if (prior ? hasUnsettledImportantVersion(prior, project) : await this.protectFromAutomaticCleanup(projectRoot, target, project)) {
+          protectedFileNames.push(targetName);
+          continue;
+        }
+        await this.fileSystem.removeRecoveryCandidate(target);
         removedFileNames.push(targetName);
       } catch (error) {
         cleanupFailures.push({
@@ -216,6 +261,7 @@ export class RecoveryService {
       candidate,
       checkpoint,
       removedFileNames,
+      protectedFileNames,
       cleanupFailures,
     };
   }
@@ -237,7 +283,7 @@ export class RecoveryService {
         if (await this.fileSystem.linkRecoveryCheckpoint(projectRoot, source, target, nonce, previous.sha256)) {
           try {
             const recoveryFilePath = await this.fileSystem.writeRecoveryAtomically(projectRoot, fileName, delta, true);
-            return { recoveryFilePath, checkpoint: { ...previous, candidateName: fileName, kind: 'linked', nonce } };
+            return { recoveryFilePath, checkpoint: { ...previous, candidateName: fileName, kind: 'linked', nonce, candidateProject: project } };
           } catch (error) {
             // This transaction owns only the companion until the atomic
             // manifest is committed. The prior candidate must stay usable.
@@ -277,6 +323,7 @@ export class RecoveryService {
       const names = await this.fileSystem.listRecoveryFiles(projectRoot);
       let latestFresh: RecoveryCandidate | null = null;
       let latestStale: RecoveryCandidate | null = null;
+      const protectedVersions: NonNullable<RecoveryCandidate['protectedVersions']> = [];
 
       for (const name of names) {
         if (excludeFileNames?.has(name)) continue;
@@ -293,6 +340,13 @@ export class RecoveryService {
         );
         if (!parsed) continue;
         const { candidate, baseFormalModifiedAtMs } = parsed;
+        // Content identity, not a process-local pending set or a wall clock,
+        // determines whether this version is the only retained important work.
+        const protectedVersion = hasUnsettledImportantVersion(candidate.project, formalProject);
+        if (protectedVersion) protectedVersions.push({
+          recoveryFilePath: candidate.recoveryFilePath, savedAtMs: candidate.savedAtMs,
+          staleAgainstFormal: candidate.savedAtMs <= formalModifiedAtMs,
+        });
         if (candidate.savedAtMs > formalModifiedAtMs) {
           if (!latestFresh || candidate.savedAtMs > latestFresh.savedAtMs) {
             latestFresh = candidate;
@@ -309,7 +363,7 @@ export class RecoveryService {
           if (
             isUnsettledNewEnvelope ||
             isUnsettledLegacyEnvelope ||
-            knownPendingFileNames?.has(name)
+            knownPendingFileNames?.has(name) || protectedVersion
           ) {
             if (!latestStale || candidate.savedAtMs > latestStale.savedAtMs) {
               latestStale = { ...candidate, staleAgainstFormal: true };
@@ -317,7 +371,12 @@ export class RecoveryService {
           }
         }
       }
-      return latestFresh ?? latestStale;
+      const latest = latestFresh ?? latestStale;
+      if (!latest) return null;
+      const artifactBytes = await this.fileSystem.recoveryArtifactBytes(projectRoot, latest.recoveryFilePath);
+      return { ...latest, ...(artifactBytes === undefined ? {} : { artifactBytes }),
+        ...(protectedVersions.some(row => row.recoveryFilePath === latest.recoveryFilePath) ? { protectedVersion: true } : {}),
+        ...(protectedVersions.length ? { protectedVersions: protectedVersions.sort((a, b) => b.savedAtMs - a.savedAtMs || a.recoveryFilePath.localeCompare(b.recoveryFilePath)) } : {}) };
     } catch (error) {
       throw this.mapError(
         'RECOVERY_READ_FAILED',
@@ -366,7 +425,8 @@ export class RecoveryService {
           },
         );
       }
-      return candidate;
+      const artifactBytes = await this.fileSystem.recoveryArtifactBytes(projectRoot, recoveryFilePath);
+      return { ...candidate, ...(artifactBytes === undefined ? {} : { artifactBytes }) };
     } catch (error) {
       if (error instanceof RecoveryServiceError) throw error;
       throw this.mapError(
@@ -406,7 +466,7 @@ export class RecoveryService {
     rawProjectRoot: string,
     rawRecoveryFilePath: string,
     expectedProjectId: string,
-  ): Promise<void> {
+  ): Promise<number | undefined> {
     const projectRoot = path.resolve(rawProjectRoot);
     const recoveryFilePath = this.assertRecoveryPath(
       projectRoot,
@@ -426,11 +486,20 @@ export class RecoveryService {
       );
     }
     try {
+      const existing = await this.tryReadCandidate(projectRoot, recoveryFilePath, expectedProjectId);
+      if (existing && (existing.candidate.project.shotTakes?.length || existing.candidate.project.shotFinals?.length)) {
+        const formal = migrateProject(JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot))));
+        if (hasUnsettledImportantVersion(existing.candidate.project, formal)) {
+          throw new Error('This snapshot contains a named or finalized version not proved retained in the formal project. Keep the recovery or save the important version before cleanup.');
+        }
+      }
+      const artifactBytes = await this.fileSystem.recoveryArtifactBytes(projectRoot, recoveryFilePath);
       const companionName = await this.fileSystem.removeRecoveryCandidate(recoveryFilePath);
       const remaining = await this.fileSystem.listRecoveryFiles(projectRoot);
       if (remaining.includes(fileName) || (companionName && remaining.includes(companionName))) {
         throw new Error(`Recovery artifact remains: ${fileName}`);
       }
+      return artifactBytes;
     } catch (error) {
       throw this.mapError(
         'RECOVERY_CLEANUP_FAILED',
@@ -445,38 +514,38 @@ export class RecoveryService {
     rawProjectRoot: string,
     projectId: string,
     options?: RecoveryRetentionOptions,
-  ): Promise<void> {
+  ): Promise<ReadonlySet<string>> {
     const projectRoot = path.resolve(rawProjectRoot);
-    const preserveFileNames = options?.preserveFileNames;
-    if (options?.onlyFileNames) {
-      const targets = [...options.onlyFileNames].filter(
-        (name) =>
-          !preserveFileNames?.has(name) &&
-          RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId,
-      );
-      await Promise.all(
-        targets.map((name) =>
-          this.fileSystem.removeRecoveryCandidate(
-            path.join(this.fileSystem.recoveryDirectory(projectRoot), name),
-          ),
-        ),
-      );
-      return;
+    const names = options?.onlyFileNames ?? await this.fileSystem.listRecoveryFiles(projectRoot);
+    const targets = [...names].filter(name => !options?.preserveFileNames?.has(name) &&
+      RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId);
+    if (!targets.length) return new Set();
+    const formal = migrateProject(JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot))));
+    if (formal.id !== projectId) throw new Error('Formal project identity changed before recovery cleanup.');
+    return this.cleanupRecoveriesAgainst(projectRoot, targets, formal);
+  }
+
+  private async protectFromAutomaticCleanup(projectRoot: string, target: string, replacement: Project): Promise<boolean> {
+    // A missing manifest can be the retry of interrupted companion cleanup.
+    // Let the existing filesystem owner finish only that exact removal.
+    try {
+      const { candidate } = await this.readCandidate(projectRoot, target, replacement.id);
+      return hasUnsettledImportantVersion(candidate.project, replacement);
+    } catch (error) {
+      if (error instanceof RecoveryServiceError && error.code === 'RECOVERY_NOT_FOUND') return false;
+      // Unreadable historical material cannot prove it is safe to discard.
+      return true;
     }
-    const names = await this.fileSystem.listRecoveryFiles(projectRoot);
-    await Promise.all(
-      names
-        .filter(
-          (name) =>
-            !preserveFileNames?.has(name) &&
-            RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId,
-        )
-        .map((name) =>
-          this.fileSystem.removeRecoveryCandidate(
-            path.join(this.fileSystem.recoveryDirectory(projectRoot), name),
-          ),
-        ),
-    );
+  }
+
+  private async cleanupRecoveriesAgainst(projectRoot: string, names: readonly string[], replacement: Project): Promise<ReadonlySet<string>> {
+    const retained = new Set<string>();
+    for (const name of names) {
+      const target = path.join(this.fileSystem.recoveryDirectory(projectRoot), name);
+      if (await this.protectFromAutomaticCleanup(projectRoot, target, replacement)) retained.add(name);
+      else await this.fileSystem.removeRecoveryCandidate(target);
+    }
+    return retained;
   }
 
   async assertDiscarded(
@@ -520,48 +589,29 @@ export class RecoveryService {
     }
   }
 
+  private async nextRecoveryTime(projectRoot: string, projectId: string, proposed: number): Promise<number> {
+    let next = proposed;
+    // Never overwrite an unrelated manifest after a clock collision. A direct
+    // pathname probe keeps ordinary autosave independent of a failed directory scan.
+    while (await this.fileSystem.recoveryFileExists(projectRoot, this.fileName(projectId, next))) next++;
+    return next;
+  }
+
   private fileName(projectId: string, savedAtMs: number): string {
     return `${projectId}.${savedAtMs}.recovery.json`;
   }
 
   private async removeOlderRecoveries(
     projectRoot: string,
-    projectId: string,
+    project: Project,
     currentFileName: string,
     options?: RecoveryRetentionOptions,
   ): Promise<void> {
-    const preserveFileNames = options?.preserveFileNames;
-    if (options?.onlyFileNames) {
-      const targets = [...options.onlyFileNames].filter(
-        (name) =>
-          name !== currentFileName &&
-          !preserveFileNames?.has(name) &&
-          RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId,
-      );
-      await Promise.all(
-        targets.map((name) =>
-          this.fileSystem.removeRecoveryCandidate(
-            path.join(this.fileSystem.recoveryDirectory(projectRoot), name),
-          ),
-        ),
-      );
-      return;
-    }
-    const names = await this.fileSystem.listRecoveryFiles(projectRoot);
-    await Promise.all(
-      names
-        .filter(
-          (name) =>
-            name !== currentFileName &&
-            !preserveFileNames?.has(name) &&
-            RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId,
-        )
-        .map((name) =>
-          this.fileSystem.removeRecoveryCandidate(
-            path.join(this.fileSystem.recoveryDirectory(projectRoot), name),
-          ),
-        ),
-    );
+    const names = options?.onlyFileNames ?? await this.fileSystem.listRecoveryFiles(projectRoot);
+    const targets = [...names].filter(name => name !== currentFileName &&
+      !options?.preserveFileNames?.has(name) &&
+      RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === project.id);
+    await this.cleanupRecoveriesAgainst(projectRoot, targets, project);
   }
 
   private assertRecoveryPath(
@@ -775,6 +825,7 @@ export class RecoveryService {
             recoveryFilePath,
             projectId: envelope.projectId,
             savedAtMs: envelope.savedAtMs,
+            ...(envelope.editingContext === undefined ? {} : { editingContext: envelope.editingContext }),
           }),
           project: envelope.project,
         },
@@ -820,6 +871,7 @@ export class RecoveryService {
         candidate: {
           ...RecoveryCandidateHeaderSchema.parse({
             projectRoot, recoveryFilePath, projectId: delta.projectId, savedAtMs: delta.savedAtMs,
+            ...(delta.editingContext === undefined ? {} : { editingContext: delta.editingContext }),
           }),
           project,
         },

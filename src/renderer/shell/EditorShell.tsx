@@ -45,6 +45,7 @@ import type {
   AutosaveUpdateResponse,
   RecoveryAcknowledgeResponse,
   RecoveryCandidate,
+  RecoveryEditingContext,
   RecoveryDetectResponse,
   RecoveryDiscardResponse,
   RecoveryError,
@@ -165,6 +166,7 @@ import { ProductPreviewOverlay, type ProductPreviewMediaSource } from './Product
 import { createRetainedProductPreviewAudioSource } from './productPreviewAudio';
 import { ProjectCenterScreen } from './ProjectCenterScreen';
 import { RecoveryCandidateBanner } from './RecoveryCandidateBanner';
+import { bindWorkbenchReturnAddresses, captureRecoveryEditingContext, latestRecoveryReturnAddress, restoreRecoveryEditingContext } from './workbenchTaskContext';
 import { RightInspector, focusLayerParentBinding } from './RightInspector';
 import { RightWorkspace, type RightWorkspaceHandle } from './RightWorkspace';
 import type { WorkbenchPanel } from './editorWorkbenchLayout';
@@ -352,6 +354,9 @@ export interface EditorShellSessionDependencies {
   autosaveApi: AutosaveShellApi;
   recoveryApi: RecoveryShellApi;
   projectSaveApi: ProjectSaveApi;
+  captureEditingContext?: typeof captureRecoveryEditingContext;
+  restoreEditingContext?: typeof restoreRecoveryEditingContext;
+  resolveRecoveryContext?: (candidate: RecoveryCandidate) => RecoveryEditingContext | undefined;
   createController?: (
     api: ProjectSessionApi,
     store: EditorProjectStore,
@@ -364,6 +369,9 @@ export class EditorShellSession {
   private readonly autosaveApi: AutosaveShellApi;
   private readonly recoveryApi: RecoveryShellApi;
   private readonly projectSaveApi: ProjectSaveApi;
+  private readonly captureEditingContext?: EditorShellSessionDependencies['captureEditingContext'];
+  private readonly restoreEditingContext?: EditorShellSessionDependencies['restoreEditingContext'];
+  private readonly resolveRecoveryContext?: EditorShellSessionDependencies['resolveRecoveryContext'];
   private autosaveErrorUnsubscribe: (() => void) | null = null;
   private lastAutosaveSnapshot: EditorProjectSnapshot | null = null;
   private lastAutosaveBaseline: AutosaveAcknowledgedBaseline | null = null;
@@ -385,6 +393,7 @@ export class EditorShellSession {
     autosaveApi,
     recoveryApi,
     projectSaveApi,
+    captureEditingContext, restoreEditingContext, resolveRecoveryContext,
     createController = (api, projectStore) =>
       new ProjectSessionController(api, projectStore),
   }: EditorShellSessionDependencies) {
@@ -392,6 +401,9 @@ export class EditorShellSession {
     this.autosaveApi = autosaveApi;
     this.recoveryApi = recoveryApi;
     this.projectSaveApi = projectSaveApi;
+    this.captureEditingContext = captureEditingContext;
+    this.restoreEditingContext = restoreEditingContext;
+    this.resolveRecoveryContext = resolveRecoveryContext;
     this.controller = createController(sessionApi, store);
   }
 
@@ -452,8 +464,10 @@ export class EditorShellSession {
     if (snapshot === this.lastAutosaveSnapshot && adoptedRecovery === null) return null;
     this.lastQueuedAutosaveSnapshot = snapshot;
     const openInstanceId = this.store.getProjectInstanceId();
+    const editingContext: RecoveryEditingContext | undefined = this.captureEditingContext?.(snapshot.project);
     const request = {
       ...snapshot,
+      ...(editingContext ? { editingContext } : {}),
       ...(openInstanceId === null ? {} : { openInstanceId }),
       ...(adoptedRecovery
         ? {
@@ -472,7 +486,7 @@ export class EditorShellSession {
         const patch = buildAutosaveShotUpdate(this.lastAutosaveBaseline, snapshot, openInstanceId);
         if (patch) {
           try {
-            const response = await this.autosaveApi.updateShots(patch);
+            const response = await this.autosaveApi.updateShots({ ...patch, ...(editingContext ? { editingContext } : {}) });
             if (response.ok) return response;
           } catch {
             // An absent method or a lost acknowledgement is safe to
@@ -697,7 +711,9 @@ export class EditorShellSession {
       };
     }
 
+    const editingContext = this.resolveRecoveryContext?.(response.candidate) ?? response.candidate.editingContext;
     this.store.restore(response.candidate.project);
+    if (editingContext) this.restoreEditingContext?.(response.candidate.project, editingContext);
     const restoredSnapshot = this.store.getSnapshot();
     if (restoredSnapshot) {
       this.pendingAdoptedRecovery = {
@@ -892,6 +908,13 @@ function createBrowserSession(): EditorShellSession {
     autosaveApi: window.pandaStage.autosave,
     recoveryApi: window.pandaStage.recovery,
     projectSaveApi: window.pandaStage.project,
+    captureEditingContext: captureRecoveryEditingContext,
+    restoreEditingContext: restoreRecoveryEditingContext,
+    resolveRecoveryContext: candidate => {
+      try {
+        return latestRecoveryReturnAddress(candidate.projectRoot, candidate.project, candidate.savedAtMs, window.localStorage);
+      } catch { return undefined; }
+    },
   });
 }
 
@@ -991,6 +1014,18 @@ export function EditorShell(): React.JSX.Element {
     return () => { off(); window.clearTimeout(timer); };
   }, [currentShotId, openInstanceId]);
   const [session] = useState(createBrowserSession);
+  useEffect(() => {
+    try {
+      const addresses = bindWorkbenchReturnAddresses(window.localStorage);
+      // The last navigation before a clean window close should not wait for
+      // the debounce. Abrupt process loss retains the last bounded checkpoint.
+      window.addEventListener('pagehide', addresses.flush);
+      return () => {
+        window.removeEventListener('pagehide', addresses.flush);
+        addresses.dispose();
+      };
+    } catch { return undefined; }
+  }, []);
   const [genesisCreate] = useState(() => new GenesisActorCreationController());
   const createGenesisActor = useCallback<CreateGenesisActor>(async (input, present) => {
     session.assertNoControllerTransition();
@@ -4036,7 +4071,7 @@ export function EditorShell(): React.JSX.Element {
         setRecoveryNotice(null);
         setPendingRestoreConflict(null);
         setConfirmingDiscardRecovery(null);
-        setStatus('已放弃该历史恢复快照，当前正式工程未受影响。');
+        setStatus('已放弃该历史恢复快照，当前正式工程未受影响。' + (response.removedArtifactBytes === undefined ? '' : `已清理快照文件共 ${response.removedArtifactBytes} 字节（非磁盘释放量）。`));
       } else {
         setConfirmingDiscardRecovery(null);
         const formatted = formatRecoveryError(

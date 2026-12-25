@@ -1,11 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AudioClipService, ShotService } from '../../src/domain';
 import { TimelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { CanvasViewportStore } from '../../src/renderer/stores/canvasViewportStore';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { LayerSelectionStore } from '../../src/renderer/stores/selectionStore';
 import { ShotStore } from '../../src/renderer/stores/shotStore';
-import { captureWorkbenchStagingContext } from '../../src/renderer/shell/workbenchTaskContext';
+import { captureWorkbenchStagingContext, captureRecoveryEditingContext, restoreRecoveryEditingContext, bindWorkbenchReturnAddresses, latestRecoveryReturnAddress } from '../../src/renderer/shell/workbenchTaskContext';
 import { buildProject, IDS } from './domain/testProject';
 
 function fixture() {
@@ -229,4 +229,54 @@ it('remembers exact group IDs and native key range, excludes the previous primar
   expect(stores.selection.recallLayerGroup()).toBeNull();
   stores.editor.open('project', project);
   expect(stores.selection.recallLayerGroup()).toBeNull();
+});
+
+it('recovers saved editing address and clears a stale scope without editing the recovered Project', () => {
+  const source = fixture();
+  const project = source.editor.getSnapshot()!.project;
+  const context = captureRecoveryEditingContext(project, source)!;
+  const reopened = fixture();
+  reopened.selection.select(IDS.layerChar);
+  reopened.timeline.seek(750, 3000);
+  const before = reopened.editor.getSnapshot();
+  restoreRecoveryEditingContext(project, context, reopened);
+  expect(reopened.selection.getSelectedLayerId()).toBe(IDS.layerAsset);
+  expect(reopened.timeline.getSnapshot().currentTimeMs).toBe(250);
+  restoreRecoveryEditingContext(project, { ...context, scopeKey: 'different-take' }, reopened);
+  expect(reopened.selection.getSelectedLayerId()).toBeNull();
+  expect(reopened.timeline.getSnapshot().currentTimeMs).toBe(250);
+  expect(reopened.editor.getSnapshot()).toBe(before);
+});
+
+it('persists clean navigation through the same UI preference owner without a Project write, then restores on reopen', () => {
+  vi.useFakeTimers();
+  try {
+    const stores = fixture();
+    const data = new Map<string, string>();
+    const storage = { getItem: (key: string) => data.get(key) ?? null,
+      setItem: vi.fn((key: string, value: string) => { data.set(key, value); }) };
+    const owner = bindWorkbenchReturnAddresses(storage, stores);
+    const project = stores.editor.getSnapshot()!.project;
+    const original = stores.editor.getSnapshot();
+    stores.selection.select(IDS.layerChar);
+    stores.timeline.seek(500, 3000);
+    stores.timeline.seek(750, 3000);
+    expect(storage.setItem).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(750);
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+    expect(stores.editor.getSnapshot()).toBe(original);
+    // Simulated process disappears after bounded checkpoint. Reopen same root.
+    owner.dispose();
+    const reopened = fixture();
+    const second = bindWorkbenchReturnAddresses(storage, reopened);
+    expect(reopened.selection.getSelectedLayerId()).toBe(IDS.layerChar);
+    expect(reopened.timeline.getSnapshot().currentTimeMs).toBe(750);
+    expect(reopened.editor.getSnapshot()?.dirty).toBe(false);
+    expect(latestRecoveryReturnAddress('project', project, 0, storage)?.timeMs).toBe(750);
+    expect(latestRecoveryReturnAddress('copy', project, 0, storage)).toBeUndefined();
+    reopened.editor.open('copy', project);
+    second.flush();
+    expect(latestRecoveryReturnAddress('project', project, 0, storage)?.timeMs).toBe(750);
+    second.dispose();
+  } finally { vi.useRealTimers(); }
 });
