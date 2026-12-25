@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import type { Project } from '../../domain/models/project';
 import type { Shot } from '../../domain/models/shot';
-import { ComicListenerTrialAuthorizationSchema, type ComicListenerTrialAuthorization, type ComicPerfCue } from '../../domain/models/comicPerfCue';
+import { ComicListenerTrialAuthorizationSchema, type ComicListenerTrialAuthorization, type ComicListenerEventTrigger, type ComicPerfCue } from '../../domain/models/comicPerfCue';
 import { canMuteComicEffect, comicInnerVoiceClip } from '../../domain/services/ComicPerfCueService';
 import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
 import { stagePickEditingScope } from '../../domain/services/StagePickService';
@@ -25,6 +25,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
   const [knowledge, setKnowledge] = useState<NonNullable<ComicPerfCue['listenerGaze']>['knowledge'] | ''>('');
   const [gaze, setGaze] = useState({ listener: '', target: '', head: '', eye: '', hold: 4, travel: 4 });
   const [listenReactionId, setListenReaction] = useState('');
+  const [expression, setExpression] = useState({ listener: '', face: '', hold: 4 });
   const [effects, setEffects] = useState<string[]>([]);
   const [dialogueId, setDialogue] = useState('');
   const [visualDialogueId, setVisualDialogue] = useState('');
@@ -70,20 +71,45 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
   const canMuteVoice = !!voiceClip && !voiceClip.muted && voiceClip.volume > 0;
   const availableEffects = shot.audioClips.filter(clip => !clip.muted && clip.volume > 0 && canMuteComicEffect(shot, clip.id));
   const listenLine = shot.dialogues.find(row => row.id === listenLineId);
-  const listenerChoices = shot.timelineEvents.filter(row => (row.type === 'character-action' || row.type === 'expression' && row.comicCue?.cue.dialogueId === listenLineId) && listenLine?.speakerLayerId &&
-    listenLine.speakerLayerId !== row.layerId && shot.layers.some(layer => layer.id === row.layerId && !layer.locked && layer.source.kind === 'character'));
+  const eventOptions: Array<{ key: string; label: string; trigger: ComicListenerEventTrigger; layerId?: string }> = [
+    ...shot.timelineEvents.flatMap(event => event.type === 'character-action' || event.type === 'move' ? [{
+      key: 'action:' + event.id, label: '动作 · ' + (shot.layers.find(layer => layer.id === event.layerId)?.name ?? '') + ' · ' + event.startMs + ' ms',
+      trigger: { kind: 'action' as const, eventId: event.id }, layerId: event.layerId,
+    }] : []),
+    ...shot.audioClips.flatMap(clip => clip.role === 'sfx' && !clip.muted && clip.volume > 0 ? [
+      { key: 'sfx-start:' + clip.id, label: '拟音起点 · ' + clip.name + ' · ' + clip.startMs + ' ms',
+        trigger: { kind: 'sfx' as const, clipId: clip.id, anchor: 'clip-start' as const } },
+      ...(clip.syncPointSourceMs !== undefined && clip.syncPointSourceMs >= clip.offsetMs && clip.syncPointSourceMs < clip.offsetMs + clip.endMs - clip.startMs ? [{
+        key: 'sfx-sync:' + clip.id, label: '拟音指定响点 · ' + clip.name + ' · ' + (clip.startMs + clip.syncPointSourceMs - clip.offsetMs) + ' ms',
+        trigger: { kind: 'sfx' as const, clipId: clip.id, anchor: 'sync-point' as const },
+      }] : []),
+    ] : []),
+  ];
+  const selectedTrigger = eventOptions.find(row => row.key === listenLineId);
+  const triggerInput = listenLine?.speakerLayerId ? { dialogueId: listenLine.id } : selectedTrigger ? { eventTrigger: selectedTrigger.trigger } : undefined;
+  const triggerLayer = listenLine?.speakerLayerId ?? selectedTrigger?.layerId;
+  const listenerChoices = shot.timelineEvents.filter(row => (row.type === 'character-action' ||
+    row.type === 'expression' && !!listenLine && row.comicCue?.cue.dialogueId === listenLine.id) && !!triggerInput &&
+    triggerLayer !== row.layerId && shot.layers.some(layer => layer.id === row.layerId && !layer.locked && layer.source.kind === 'character'));
   const listenerReaction = listenerChoices.find(row => row.id === listenReactionId);
   const gazeActors = project ? shot.layers.flatMap(layer => {
     const actor = resolveLayerCharacter(project, layer);
-    if (layer.locked || layer.id === listenLine?.speakerLayerId || actor?.mode !== 'adaptive-parts') return [];
+    if (layer.locked || layer.id === triggerLayer || actor?.mode !== 'adaptive-parts') return [];
     const heads = characterTemplateHeadParts(actor, layer);
     return heads.length ? [{ layer, actor, heads }] : [];
   }) : [];
   const gazeActor = gazeActors.find(row => row.layer.id === gaze.listener);
+  const expressionActors = project ? shot.layers.flatMap(layer => {
+    const actor = resolveLayerCharacter(project, layer);
+    return !layer.locked && layer.id !== triggerLayer && actor && (actor.mode === 'composite' || actor.mode === 'adaptive-parts' && actor.faceBinding) && actor.expressions?.length
+      ? [{ layer, actor }] : [];
+  }) : [];
+  const expressionActor = expressionActors.find(row => row.layer.id === expression.listener);
+  const expressionReady = !!expressionActor?.actor.expressions?.some(row => row.id === expression.face) && Number.isInteger(expression.hold) && expression.hold > 0 && expression.hold <= 120;
   const gazeTargets = shot.layers.filter(layer => layer.id !== shot.backgroundLayerId &&
     (layer.source.kind === 'asset' || layer.source.kind === 'animation'));
   const knowledgeLabels = { saw: '已看见', heard: '已听见', misread: '误解', pretends: '假装知道', unaware: '尚不知情' } as const;
-  const trialModeReady = !!listenLine && !!knowledge && (!!listenerReaction || !!gazeActor && !!gaze.target && !!gaze.head && !!gaze.eye);
+  const trialModeReady = !!triggerInput && !!knowledge && (!!listenerReaction || expressionReady || !!gazeActor && !!gaze.target && !!gaze.head && !!gaze.eye);
   const pickedReaction = shot.timelineEvents.find(row => row.type === 'character-action' && row.id === reactionId);
   const soundIds = effects.filter(id => availableEffects.some(clip => clip.id === id));
   const visualReady = !visual || !!visualLine && !!token.trim() && Number.isInteger(offsetFrames) && offsetFrames >= 0 &&
@@ -218,20 +244,21 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
           })}>试听三个响点方案</Button>
       </details>}
       <details><summary>听者反应三版</summary>
-        <label>触发对白原声<select value={listenLineId} onChange={event => { setListenLine(event.target.value); setListenReaction(''); setKnowledge(''); setGaze(previous => ({ ...previous, listener: '', target: '', head: '', eye: '' })); }}>
-          <option value="">选择对白</option>{shot.dialogues.filter(row => row.speakerLayerId && row.audioClipId && !row.voiceSplice).map(row =>
-            <option key={row.id} value={row.id}>{row.text.slice(0, 60)}</option>)}</select></label>
+        <label>触发对白原声／动作／拟音<select value={listenLineId} onChange={event => { setListenLine(event.target.value); setListenReaction(''); setKnowledge(''); setExpression(previous => ({ ...previous, listener: '', face: '' })); setGaze(previous => ({ ...previous, listener: '', target: '', head: '', eye: '' })); }}>
+          <option value="">选择明确触发</option>{shot.dialogues.filter(row => row.speakerLayerId && row.audioClipId && !row.voiceSplice).map(row =>
+            <option key={row.id} value={row.id}>{row.text.slice(0, 60)}</option>)}
+          {eventOptions.map(row => <option key={row.key} value={row.key}>{row.label}</option>)}</select></label>
         <label>作者知情标记<select value={knowledge} onChange={event => setKnowledge(event.target.value as typeof knowledge)}>
           <option value="">明确听者知情状态</option>{Object.entries(knowledgeLabels).map(([value, label]) =>
             <option key={value} value={value}>{label}</option>)}</select></label>
         <label>独立听者动作<select value={listenReactionId} onChange={event => {
-          setListenReaction(event.target.value); setGaze(previous => ({ ...previous, listener: '', target: '', head: '', eye: '' }));
+          setListenReaction(event.target.value); setExpression(previous => ({ ...previous, listener: '', face: '' })); setGaze(previous => ({ ...previous, listener: '', target: '', head: '', eye: '' }));
         }}>
-          <option value="">选择对白首帧已编排的独立反应</option>{listenerChoices.map(row => <option key={row.id} value={row.id}>
+          <option value="">选择触发首帧已编排的独立反应</option>{listenerChoices.map(row => <option key={row.id} value={row.id}>
             {shot.layers.find(layer => layer.id === row.layerId)?.name} · {row.type === 'character-action' ? row.name || '动作' : '表情'} · {row.startMs}–{row.endMs} ms</option>)}</select></label>
         {project && gazeActors.length > 0 && <details><summary>独立眼神 / 停顿</summary>
           <label>听者<select value={gaze.listener} onChange={event => {
-            setListenReaction(''); setGaze(previous => ({ ...previous, listener: event.target.value, target: '', head: '', eye: '' }));
+            setListenReaction(''); setExpression(previous => ({ ...previous, listener: '', face: '' })); setGaze(previous => ({ ...previous, listener: event.target.value, target: '', head: '', eye: '' }));
           }}><option value="">选择分件角色</option>{gazeActors.map(row => <option key={row.layer.id} value={row.layer.id}>{row.layer.name}</option>)}</select></label>
           {gazeActor && <>
             <label>目光目标<select value={gaze.target} onChange={event => setGaze(previous => ({ ...previous, target: event.target.value }))}>
@@ -247,13 +274,24 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
             <label>移动幅度（像素）<input type="number" min={1} max={200} value={gaze.travel} onChange={event => setGaze(previous => ({ ...previous, travel: Number(event.target.value) }))} /></label>
           </>}
         </details>}
-        <p>{listenerReaction ? '原编排、晚两帧、略去所选反应。' : '保留原版、立即看向目标、停顿两帧再看。'} 只调整指定通道；不猜剧情。</p>
+        {expressionActors.length > 0 && <details><summary>独立听者表情</summary>
+          <label>表情听者<select value={expression.listener} onChange={event => {
+            setListenReaction(''); setGaze(previous => ({ ...previous, listener: '', target: '', head: '', eye: '' }));
+            setExpression(previous => ({ ...previous, listener: event.target.value, face: '' }));
+          }}><option value="">选择可独立换脸角色</option>{expressionActors.map(row => <option key={row.layer.id} value={row.layer.id}>{row.layer.name}</option>)}</select></label>
+          {expressionActor && <><label>听者表情<select value={expression.face} onChange={event => setExpression(previous => ({ ...previous, face: event.target.value }))}>
+            <option value="">选择实际表情</option>{expressionActor.actor.expressions?.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+            <label>表情持续帧数<input type="number" min={1} max={120} value={expression.hold} onChange={event => setExpression(previous => ({ ...previous, hold: Number(event.target.value) }))} /></label></>}
+        </details>}
+        <p>{listenerReaction ? '原编排、晚两帧、略去所选反应。' : expressionReady ? '原版、立即换脸、停顿两帧再换脸，随后恢复。' : '保留原版、立即看向目标、停顿两帧再看。'} 只调整指定通道；不猜剧情。</p>
         <Button disabled={blocked || !trialModeReady} onClick={() => dispatch(async run => {
-          if (!listenLine || !knowledge) return;
+          if (!triggerInput || !knowledge) return;
           const inputs: ComicPerfCue[] = listenerReaction ? (['delay-two', 'omit'] as const).map(mode => ({
-            listenerReaction: { dialogueId: listenLine.id, listenerLayerId: listenerReaction.layerId, eventId: listenerReaction.id, knowledge, mode },
-          })) : (['immediate', 'pause-two'] as const).map(mode => ({ listenerGaze: {
-            dialogueId: listenLine.id, listenerLayerId: gaze.listener, targetLayerId: gaze.target, originPartId: gaze.head,
+            listenerReaction: { ...triggerInput, listenerLayerId: listenerReaction.layerId, eventId: listenerReaction.id, knowledge, mode },
+          })) : expressionReady ? (['immediate', 'pause-two'] as const).map(mode => ({ listenerExpression: {
+            ...triggerInput, listenerLayerId: expression.listener, expressionId: expression.face, holdFrames: expression.hold, knowledge, mode,
+          } })) : (['immediate', 'pause-two'] as const).map(mode => ({ listenerGaze: {
+            ...triggerInput, listenerLayerId: gaze.listener, targetLayerId: gaze.target, originPartId: gaze.head,
             ...(gaze.eye !== 'head-only' && { eyePartId: gaze.eye }), knowledge, holdFrames: gaze.hold, travel: gaze.travel, mode,
           } }));
           const data = await run({ kind: 'start', goal: '比较明确听者反应节奏 · 作者标记：' + knowledgeLabels[knowledge], shotIds: [shot.id], expectedRevision: revision,

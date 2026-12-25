@@ -1800,9 +1800,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       const listenerOps = action.variants.flatMap(variant => variant.operations.flatMap(op => {
         if (op.name !== 'shot.comic-cue') return [];
-        const gaze = op.input.listenerGaze, reaction = op.input.listenerReaction;
+        const gaze = op.input.listenerGaze, reaction = op.input.listenerReaction, expression = op.input.listenerExpression;
         if (gaze) { const { mode, ...selection } = gaze; return [{ mode, authorization: {
           channel: 'gaze' as const, shotId: op.shotId, selection,
+        } } as ComicListenerTrialReceipt]; }
+        if (expression) { const { mode, ...selection } = expression; return [{ mode, authorization: {
+          channel: 'expression' as const, shotId: op.shotId, selection,
         } } as ComicListenerTrialReceipt]; }
         if (reaction) { const { mode, ...selection } = reaction; return [{ mode, authorization: {
           channel: 'reaction' as const, shotId: op.shotId, selection,
@@ -1818,7 +1821,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           action.variants.length !== 2 || listenerOps.length !== 2 ||
           listenerOps[0]!.mode === listenerOps[1]!.mode ||
           stableReceiptJson(listenerAuthorization) !== stableReceiptJson(listenerOps[1]!.authorization)))
-        return { ok: false, code: 'INVALID_REQUEST', message: '同组听者试演须对应同一知情标记、对白、对象及独立通道的两个不同选择。' };
+        return { ok: false, code: 'INVALID_REQUEST', message: '同组听者试演须对应同一知情标记、明确触发、对象及独立通道的两个不同选择。' };
       const scopeOptions: RehearsalScopeOptions = {
         allowSharedDefinitions: action.allowSharedDefinitions === true,
         allowSharedScenes: action.allowSharedScenes === true,
