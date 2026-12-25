@@ -76,20 +76,26 @@ export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
   soundGroup: z.strictObject({
     eventMapping: z.literal('selected-key').optional(),
     anchor: z.strictObject({ layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']), timeMs: z.int().nonnegative() }),
-    clips: z.array(z.strictObject({ expected: AudioClipSchema, mode: z.enum(['follow', 'fixed']) })).max(16)
+    clips: z.array(z.strictObject({ expected: AudioClipSchema, mode: z.enum(['follow', 'fixed', 'independent']),
+      deltaMs: z.int().optional() }).refine(row => row.mode === 'independent' ? row.deltaMs !== undefined : row.deltaMs === undefined)).max(16)
       .refine(rows => rows.every(row => row.expected.role === 'sfx') && new Set(rows.map(row => row.expected.id)).size === rows.length),
     markers: z.array(TimelineMarkerSchema).max(16)
       .refine(rows => rows.every(row => !row.footContact) && new Set(rows.map(row => row.id)).size === rows.length),
+    markerPolicies: z.array(z.strictObject({ id: z.uuid(), mode: z.enum(['follow', 'fixed', 'independent']),
+      deltaMs: z.int().optional() }).refine(row => row.mode === 'independent' ? row.deltaMs !== undefined : row.deltaMs === undefined))
+      .max(16).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
     authorizedLayerIds: z.array(z.uuid()).max(16)
       .refine(ids => new Set(ids).size === ids.length).optional(),
-  }).refine(group => group.clips.length + group.markers.length > 0).optional(),
+  }).refine(group => group.clips.length + group.markers.length > 0 &&
+    (group.markerPolicies ?? []).every(policy => group.markers.some(marker => marker.id === policy.id))).optional(),
   entries: z.array(z.strictObject({
     layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']),
     expectedKeys: z.array(AnimationKeySchema).min(2).max(100).refine(keys =>
       keys.every((key, i) => i === 0 || key.timeMs > keys[i - 1]!.timeMs)),
+    mode: z.enum(['follow', 'fixed', 'independent']).optional(),
     offsetFrames: z.int().min(-1000).max(1000),
     frames: z.int().positive().max(1000).optional(),
-  })).min(1).max(24),
+  }).refine(row => row.mode !== 'fixed' || (row.offsetFrames === 0 && row.frames === undefined))).min(1).max(24),
 }).refine(input => input.startMs < input.endMs && !!input.sequenceId === !!input.occurrenceId &&
   new Set(input.entries.map(entry => entry.layerId + ':' + entry.property)).size === input.entries.length);
 export type OrdinaryPositionGroupRetime = z.infer<typeof OrdinaryPositionGroupRetimeSchema>;

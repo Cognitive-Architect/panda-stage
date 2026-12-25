@@ -117,6 +117,9 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 普通 X/Y 组选段与拟音共同平移使用现有 `layer.keyframe` / `edit.kind:"retime-position-group"`，在精确 `entries`、授权半开范围 `startMs/endMs` 和可选 `protectedRanges` 外加 `soundGroup:{anchor:{layerId,property,timeMs},clips:[{expected:<实际音频片段完整对象>,mode:"follow"|"fixed"}],markers:[<实际选中普通时间标记>]}`。共享源镜明确传 `sequenceId/occurrenceId`，仅该出场的独立 Take 变化。节拍键必须属于所选 X/Y 键，带声平移的各项 `offsetFrames` 一致。明确设置 `soundGroup.eventMapping:"selected-key"` 后也可使用原生 `entries[].frames` 变速：同对象双轴的选段、起点偏移和时长须一致，按所选节拍键实际映射到的帧位差移动标记及指定拟音，保持既有声画偏差；未明确映射不猜测其他事件。声音仍不改变原速、裁切或时长；同一拟音既显式选择又由标记驱动只移动一次。固定音不移动；标记已绑定的固定音沿用正式关联锁定。未授权的其他关联、对白、接触、共享范围和不可保持的时差拒绝整组，预览 `preview:true` 返回实际键、节拍键映射前后时间与指定声音起点变更/随动关系，零写；去除预览参数并核对当前 revision 后一次事务及 Undo。GUI 从原曲线组选段面板、精确 SFX 多选及明确标记/节拍键进入相同规划。此候选显示实际画面草稿和声位变化，不代表已完成原速听感验收。
 
+成员改时策略仍走同一 `retime-position-group`：`entries[].mode` 可明确为 `follow`（同组偏移及长度）、`fixed`（`offsetFrames:0`，不指定新时长，仅验证原键）、`independent`（选段首键及自身 `offsetFrames/frames`）。不传策略保持旧接口。独立普通 SFX 可用 `soundGroup.clips[].mode:"independent"` 与 `deltaMs`（以完整 expected.clip 的源起点为锚）；若仍有正式接点绑定，拒绝静默解绑，应先通过原接点入口整理。标记通过 `soundGroup.markerPolicies:[{id,mode,deltaMs?}]` 指定跟随、固定或独立位移，独立时必须提供源毫秒差；实际绑定声音以及明确授权的普通图层由正式接点一次结算，不改变前奏及素材时长。固定标记保留绑定内容；锁定、复杂接触或未知依赖仍拒绝。预览及采纳回执新增 `members`，列出每个参与对象的真实 ID、策略、源时间域及起止前后时位。遇冲突不得采用失败候选；明确排除或修改受阻成员后从同一当前原版重新预览，再按现行 revision 采用。GUI 的成员改时策略与原正式选择共用此合同；未选中、未授权和复杂依赖未接入对象保持原状。
+
+
 
 让一个图层停一拍，用 `layer.keyframe` 的 `edit:{kind:"hold",fromTimeMs:833,toTimeMs:1000}`。第 20 至 23 帧保持第 20 帧的姿势，第 24 帧接回原位置与原曲线。只改本层的整体运动，表情、口型、其他图层及声轨照常播放。区间内的普通整体动作键会被替换，可一次撤销。遇到跟随台词的键会指出冲突。时间轴的图层菜单可从当前帧停四帧，也可启用循环区间指定起止。
 
