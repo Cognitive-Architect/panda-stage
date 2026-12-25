@@ -17,6 +17,7 @@ import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { AnimatedContactComparisonControls } from './AnimatedContactComparisonControls';
 import { ComicBeatControls, type ComicListenerObservationGroup } from './ComicBeatControls';
+import { comicListenerOccurrenceObservation } from '../../domain/services/ComicListenerOccurrenceService';
 import { comicListenerEnsembleObservation } from '../../domain/services/ComicPerfCueService';
 import { editorialTimeForSource } from '../../domain/selectors/editorialTiming';
 import { MAX_OBSERVATION_SAMPLES, MAX_PROJECT_REHEARSAL_FRAMES } from '../../shared/desktop-frame-observation';
@@ -272,7 +273,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     if (declarations.length !== liveComicObservation.candidates.length) return;
     const scope = declarations[0]?.scope;
     let context: ReturnType<typeof comicListenerEnsembleObservation>;
-    try { context = comicListenerEnsembleObservation(currentProject, shot, declarations); }
+    try { context = scope?.privateOccurrence ? comicListenerOccurrenceObservation(currentProject, shot.id, declarations) : comicListenerEnsembleObservation(currentProject, shot, declarations); }
     catch { return; }
     if (!context || !scope) return;
     const span = scope.occurrenceId ? workingClock?.spans.find(row => row.occurrence?.id === scope.occurrenceId && row.shot.id === shot.id) :

@@ -40,6 +40,7 @@ import {
   ProjectSchema, evaluatedLayerWorldMatrix, frameIndexForTimeMs, frameTimeMs, isValidFrameTime, layerAttachmentWorldMatrix, prepareShotCamera,
   resolveExportFrameAuthoringTime, resolveLayerCameraTransform, type Asset, type AudioAsset, type Project, type Shot,
 } from '../../domain';
+import { projectComicListenerOccurrence } from '../../domain/services/ComicListenerOccurrenceService';
 import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/RehearsalChanges';
 import { screeningObservationScope } from '../../shared/screening-observation-coverage';
 import type { ScreeningObservationEvidence, ScreeningObservationTerminalProof, ObserveRehearsalAction, RehearsalFollowMethod, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
@@ -2106,7 +2107,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       // Labels and candidate IDs are not image inputs. Only plain native
       // projections can borrow a renamed/equivalent lane; audits bind IDs.
       if (!batch.audit && !batch.alignment) {
-        batch.reusableNativeChanges = new Map(variants.map(variant => [variant.id, hash(variant.changes)]));
+        batch.reusableNativeChanges = new Map(variants.map(variant => [variant.id, hash([variant.changes, variant.comicListenerOccurrence ?? null])]));
       }
       batch.frozenRequest = hash([{ ...action, jobId: undefined,
         continuous: { ...action.continuous, retryOf: undefined, reuseOf: undefined, replaceQueuedJobId: undefined } }, session, projectRoot, variants]);
@@ -2187,6 +2188,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const lane = silhouette.plan.lanes[action.candidateIds.indexOf(variant.id)];
         if (!lane) throw new Error('The planned silhouette lane is unavailable.');
         preview = flatSilhouetteProjection(frozenBaseline.project, action.shotId, lane.layers, lane.parts);
+      } else if (variant.comicListenerOccurrence) {
+        const occurrence = variant.comicListenerOccurrence;
+        if (editorialSequenceId !== occurrence.scope.sequenceId || editorialOccurrenceId !== occurrence.scope.occurrenceId)
+          throw Error('出场观察与原候选授权不一致。');
+        preview = projectComicListenerOccurrence(frozenBaseline.project, action.shotId, occurrence, changes);
       } else {
         const candidate = applyRehearsalChanges(frozenBaseline.project, changes, projection);
         if (candidate.conflicts.length) throw new Error('The rehearsal changes no longer apply to the baseline.');

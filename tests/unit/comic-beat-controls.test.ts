@@ -1389,6 +1389,84 @@ it('independently compares two old whole-face listeners and adopts exactly the s
       candidateId: blockedParent.id, candidateVersion: blockedParent.version, listenerLayerId: IDS.layerChar, channel: 'expression' })).toThrow(/保留原版/u);
     expect(editorProjectStore.getSnapshot()).toBe(blockedBefore);
 
+    // Native private occurrence planning must use the pinned materialized source,
+    // not the active Shot. Keep the first pin and a manual event in the second.
+    const { editorialClock, editorialView } = await import('../../src/domain/selectors/editorialClock');
+    const { shotTakeOverrides } = await import('../../src/domain/services/RehearsalChanges');
+    const { projectComicListenerOccurrence, planComicListenerOccurrence } = await import('../../src/domain/services/ComicListenerOccurrenceService');
+    const sequenceId = randomUUID(), firstAppearance = randomUUID(), secondAppearance = randomUUID();
+    const activeTake = randomUUID(), priorTake = randomUUID();
+    const manualId = randomUUID();
+    const privateSource = { ...shot, timelineEvents: [...shot.timelineEvents,
+      { id: manualId, type: 'expression' as const, layerId: IDS.layerChar,
+        startMs: 125, endMs: 125, expressionId: IDS.expressionNormal }] };
+    const repeated = ProjectSchema.parse({ ...project, activeEditorialSequenceId: sequenceId,
+      shotTakes: [{ shotId: shot.id, activeId: activeTake, takes: [{ id: activeTake, name: '原版', overrides: [] },
+        { id: priorTake, name: '私有前版', overrides: shotTakeOverrides(shot, privateSource) }] }],
+      editorialSequences: [{ id: sequenceId, name: '第16镜重复出场', occurrences: [
+        { id: firstAppearance, shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs, takeId: activeTake },
+        { id: secondAppearance, shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs, takeId: priorTake },
+      ] }] });
+    const scope2 = { sequenceId, occurrenceId: secondAppearance, takeId: priorTake, sourceFps: 24, privateOccurrence: true as const };
+    const privateAlternatives = alternatives.map(row => ({ ...row, scope: scope2 }));
+    expect(() => trial(repeated)).toThrow(/独立|共用/u);
+    const spans = (model: Project) => editorialClock(editorialView(model, sequenceId)).spans;
+    const beforeSpans = spans(repeated);
+    const privatePlan = planComicListenerOccurrence(repeated, shot.id, privateAlternatives[0]!);
+    expect(privatePlan.changes).toHaveLength(4);
+    expect(privatePlan.project.shots).toEqual(repeated.shots);
+    expect(spans(privatePlan.project)[0]!.shot).toEqual(beforeSpans[0]!.shot);
+    expect(spans(privatePlan.project)[1]!.shot.timelineEvents.some(row => row.id === manualId)).toBe(true);
+    expect(projectComicListenerOccurrence(repeated, shot.id, privatePlan.projection!, privatePlan.changes)).toEqual(privatePlan.project);
+    expect(() => projectComicListenerOccurrence(repeated, shot.id, privatePlan.projection!, privatePlan.changes.slice(1))).toThrow();
+    expect(() => planComicListenerOccurrence(repeated, shot.id, { ...privateAlternatives[0]!, scope: { ...scope2, takeId: activeTake } })).toThrow(/演法/u);
+    const trimmed = ProjectSchema.parse({ ...repeated, editorialSequences: [{ ...repeated.editorialSequences![0]!, occurrences:
+      repeated.editorialSequences![0]!.occurrences.map(row => row.id === secondAppearance ? { ...row, sourceInMs: 42 } : row) }] });
+    expect(() => planComicListenerOccurrence(trimmed, shot.id, privateAlternatives[0]!)).toThrow(/裁切/u);
+
+    editorProjectStore.clear(); editorProjectStore.open('repeated-whole-face.pandastage', repeated);
+    session.instanceId = editorProjectStore.getProjectInstanceId()!;
+    const repeatedBefore = editorProjectStore.getSnapshot()!;
+    const privateData = run({ kind: 'start', goal: '第二出场反应', expectedRevision: repeatedBefore.revision, shotIds: [shot.id],
+      variants: privateAlternatives.map((listenerEnsemble, index) => ({ label: String(index), operations: [{ name: 'shot.comic-cue', shotId: shot.id,
+        input: { listenerEnsemble } }] })) });
+    const privateSet = String(privateData.setId);
+    const privateParent = (privateData.candidates as Array<typeof parent>).find(row => row.changed)!;
+    const privateLocal = run({ kind: 'comic-listener-local', setId: privateSet, expectedRevision: repeatedBefore.revision,
+      candidateId: privateParent.id, candidateVersion: privateParent.version, listenerLayerId: late, channel: 'expression' }).candidate as typeof parent;
+    const privateConfirm = { kind: 'confirm', setId: privateSet, candidateId: privateLocal.id, expectedRevision: repeatedBefore.revision };
+    expect(() => run(privateConfirm)).toThrow(/局部/u);
+    const observed = run({ kind: 'observe', setId: privateSet, candidateIds: [privateParent.id, privateLocal.id],
+      shotId: shot.id, expectedRevision: repeatedBefore.revision, jobId: randomUUID(), continuous: {
+        editorialSequenceId: sequenceId, editorialOccurrenceId: secondAppearance,
+        startFrame: 80, endFrame: 90,
+      } });
+    expect(observed.status).toBe('observation-ready');
+    const variants = (observed.variants as { comicListenerOccurrence: NonNullable<typeof privatePlan.projection>; changes: typeof privatePlan.changes }[]);
+    const projected = variants.map(row => projectComicListenerOccurrence(repeated, shot.id, row.comicListenerOccurrence, row.changes));
+    const localPair = spans(projected[1]!)[1]!.shot.timelineEvents.filter(row => row.layerId === late);
+    expect(localPair).toEqual(spans(projected[0]!)[1]!.shot.timelineEvents.filter(row => row.layerId === late));
+    run({ kind: 'preview', setId: privateSet, candidateId: privateLocal.id, shotId: shot.id,
+      currentCandidate: { revision: repeatedBefore.revision, version: privateLocal.version } });
+    expect(spans(previews.at(-1)!)[1]!.shot.timelineEvents.filter(row => row.layerId === late)).toEqual(localPair);
+    expect(editorProjectStore.getSnapshot()).toBe(repeatedBefore);
+    expect(run(privateConfirm).status).toBe('confirmed');
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+    expect(reopened.shots).toEqual(repeated.shots);
+    expect(reopened.editorialSequences![0]!.occurrences[0]).toEqual(repeated.editorialSequences![0]!.occurrences[0]);
+    expect(reopened.shotTakes![0]!.takes.slice(0, 2)).toEqual(repeated.shotTakes![0]!.takes);
+    expect(spans(reopened)[1]!.shot.timelineEvents.filter(row => row.layerId === IDS.layerChar)).toEqual([privateSource.timelineEvents.at(-1)]);
+    expect(spans(reopened)[1]!.shot.timelineEvents.filter(row => row.layerId === late)).toEqual(localPair);
+    expect(spans(reopened)[1]!.shot.audioClips).toEqual(privateSource.audioClips);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(() => run(privateConfirm)).toThrow();
+    expect(run({ kind: 'compare', setId: privateSet, candidateIds: [privateLocal.id] })).toMatchObject({
+      status: 'occurrence-listener-accepted', candidateId: privateLocal.id, currentPinMatches: true,
+    });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(repeated.editorialSequences);
+    expect(editorProjectStore.getSnapshot()!.project.shotTakes).toEqual(repeated.shotTakes);
+
     // The same GUI controls expose old single-image actors without a head or bone binding.
     editorProjectStore.clear();
     editorProjectStore.open('whole-face-gui.pandastage', project);
@@ -1433,6 +1511,34 @@ it('independently compares two old whole-face listeners and adopts exactly the s
       await click(button('采纳此版', localRow));
       expect(events(editorProjectStore.getSnapshot()!.project, late)).toEqual(guiPair);
       expect(events(editorProjectStore.getSnapshot()!.project, IDS.layerChar)).toEqual([]);
+      // The GUI explicitly selects the second appearance rather than silently
+      // inferring the first repeat from the source canvas.
+      await act(() => root.render(null));
+      editorProjectStore.clear(); editorProjectStore.open('whole-face-repeat-gui.pandastage', repeated);
+      session.instanceId = editorProjectStore.getProjectInstanceId()!;
+      const repeatGuiBefore = editorProjectStore.getSnapshot()!;
+      await act(() => root.render(createElement(ComicBeatControls, { shot, project: repeated, revision: repeatGuiBefore.revision,
+        blocked: false, dispatch, release: async id => { run({ kind: 'release', setId: id }); } })));
+      select('反应出场', secondAppearance);
+      select('触发对白原声', 'sfx-sync:' + sfxId);
+      select('作者知情标记', 'heard');
+      select('表情听者', IDS.layerChar); select('听者表情', IDS.expressionAngry);
+      await click(button('加入所选整脸换表情'));
+      select('表情听者', late); select('听者表情', IDS.expressionAngry);
+      const repeatOffset = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith('反应偏移'))!.querySelector('input')!;
+      act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(repeatOffset, '3');
+        repeatOffset.dispatchEvent(new Event('input', { bubbles: true })); });
+      await click(button('加入所选整脸换表情'));
+      await click(button('试演多人反应'));
+      const repeatRow = [...host.querySelectorAll('span')].find(node => node.textContent === '反向反应候选')!.parentElement!;
+      await click(button('仅试演 狗蛋 · 整脸换表情 · 晚 0 帧', repeatRow));
+      const repeatLocal = [...host.querySelectorAll('span')].find(node => node.textContent === '狗蛋 · 局部整脸换表情')!.parentElement!;
+      await click(button('原速带声回看', repeatLocal));
+      await click(button('采纳此版', repeatLocal));
+      const guiAccepted = editorProjectStore.getSnapshot()!.project;
+      expect(guiAccepted.shots).toEqual(repeated.shots);
+      expect(spans(guiAccepted)[0]!.shot).toEqual(beforeSpans[0]!.shot);
+      expect(spans(guiAccepted)[1]!.shot.timelineEvents.filter(row => row.layerId === late).map(row => row.startMs)).toEqual([500, 667]);
     } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
   } finally { editorProjectStore.clear(); }
 });

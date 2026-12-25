@@ -67,7 +67,7 @@ const ensembleLook = { ...ensembleIdentity, targetLayerId: IdSchema, originPartI
 export const ComicListenerEnsembleSchema = z.strictObject({
   ...listenerTriggerShape,
   scope: z.strictObject({ sequenceId: IdSchema.nullable(), occurrenceId: IdSchema.nullable(), takeId: IdSchema.nullable(),
-    sourceFps: z.number().positive() }).refine(row => !row.occurrenceId || !!row.sequenceId),
+    sourceFps: z.number().positive(), privateOccurrence: z.literal(true).optional() }).refine(row => (!row.occurrenceId || !!row.sequenceId) && (!row.privateOccurrence || !!row.occurrenceId)),
   members: z.array(z.discriminatedUnion('channel', [
     z.strictObject({ ...ensembleLook, channel: z.literal('gaze'), eyePartId: IdSchema }),
     z.strictObject({ ...ensembleLook, channel: z.literal('head') }),
@@ -82,6 +82,10 @@ export const ComicListenerEnsembleSchema = z.strictObject({
       active.length > 0 && active.every((member, i) => i === 0 || member.offsetFrames >= active[i - 1]!.offsetFrames);
   }, '每名听者只声明一次，按反应先后排列。');
 export type ComicListenerEnsemble = z.infer<typeof ComicListenerEnsembleSchema>;
+export const ComicListenerOccurrenceProjectionSchema = z.strictObject({
+  scope: ComicListenerEnsembleSchema.shape.scope, takeId: IdSchema, activeTakeId: IdSchema,
+}).refine(row => row.scope.privateOccurrence === true && row.takeId !== row.activeTakeId);
+export type ComicListenerOccurrenceProjection = z.infer<typeof ComicListenerOccurrenceProjectionSchema>;
 /** The parent ensemble candidate is not permission to adopt its subset. */
 export const ComicListenerLocalReceiptSchema = z.strictObject({
   candidateId: IdSchema, candidateVersion: z.int().positive(), listenerLayerId: IdSchema,

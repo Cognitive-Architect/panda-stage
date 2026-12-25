@@ -345,7 +345,7 @@ export function planOccurrenceSound(project: Project, input: OccurrenceSoundInpu
 }
 
 export type OccurrenceSoundAuditionPlan = {
-  kind?: 'voice-revision';
+  kind?: 'voice-revision' | 'listener-expression';
   initialTakeId: string;
   window: { startMs: number; endMs: number };
   reason: string;

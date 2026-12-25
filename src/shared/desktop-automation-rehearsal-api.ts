@@ -1,7 +1,7 @@
 import { OccurrenceKeyReworkInputSchema } from '../domain/models/occurrenceKeyRework';
 import { ReceiptModeSchema } from './receipt-mode';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
-import { ComicListenerEnsembleSchema, ComicListenerLocalReceiptSchema, ComicListenerTrialReceiptSchema } from '../domain/models/comicPerfCue';
+import { ComicListenerEnsembleSchema, ComicListenerOccurrenceProjectionSchema, ComicListenerLocalReceiptSchema, ComicListenerTrialReceiptSchema } from '../domain/models/comicPerfCue';
 import { ComicArtworkChoiceSchema } from '../domain/models/comicArtworkChoice';
 import { RehearsalFollowMethodSchema } from '../domain/models/rehearsalFollowMethod';
 import { AssemblyHandRepairOperationGuardSchema } from './series-assembly-api';
@@ -326,6 +326,7 @@ export const RehearsalDraftSchema = z.strictObject({
   liveComicCue: z.literal(true).optional(),
   comicListenerTrial: ComicListenerTrialReceiptSchema.optional(),
   comicListenerEnsemble: ComicListenerEnsembleSchema.optional(),
+  comicListenerOccurrence: ComicListenerOccurrenceProjectionSchema.optional(),
   comicListenerLocal: ComicListenerLocalReceiptSchema.optional(),
   comicChoiceHistory: ComicChoiceHistorySchema.optional(),
   comicLiveArtwork: z.array(ArtworkVersionSchema).min(1).max(32).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
@@ -362,6 +363,12 @@ export const RehearsalDraftSchema = z.strictObject({
 .refine(draft => !draft.comicListenerEnsemble || (draft.liveComicCue && draft.retainedForConfirmation &&
   draft.shotIds.length === 1 && !draft.comicListenerTrial),
 'A listener ensemble receipt belongs to the exact native confirmation candidate.')
+.refine(draft => !draft.comicListenerOccurrence || (draft.liveComicCue && draft.retainedForConfirmation &&
+  draft.comicListenerEnsemble?.scope.privateOccurrence && draft.comicListenerOccurrence.scope.sequenceId === draft.comicListenerEnsemble.scope.sequenceId &&
+  draft.comicListenerOccurrence.scope.occurrenceId === draft.comicListenerEnsemble.scope.occurrenceId &&
+  draft.comicListenerOccurrence.scope.takeId === draft.comicListenerEnsemble.scope.takeId &&
+  draft.comicListenerOccurrence.scope.sourceFps === draft.comicListenerEnsemble.scope.sourceFps),
+'An occurrence receipt must match the exact reviewed private ensemble.')
 .refine(draft => !draft.comicListenerLocal || (draft.comicListenerEnsemble?.members.filter(member => member.channel !== 'none').length === 1 &&
   draft.comicListenerEnsemble.members.some(member => member.channel === draft.comicListenerLocal!.channel &&
     member.listenerLayerId === draft.comicListenerLocal!.listenerLayerId)),
@@ -680,6 +687,7 @@ export const RehearsalObservationSourceSchema = z.strictObject({
   status: z.literal('observation-ready'), setId: z.uuid(), shotId: z.uuid(), revision: z.int().nonnegative(),
   variants: z.array(z.strictObject({
     id: z.uuid(), version: z.int().positive(), label: z.string().min(1).max(120), changes: z.array(RehearsalChangeSchema),
+    comicListenerOccurrence: ComicListenerOccurrenceProjectionSchema.optional(),
   })).min(1).max(5),
 });
 export type RehearsalObservationVariant = z.infer<typeof RehearsalObservationSourceSchema>['variants'][number];

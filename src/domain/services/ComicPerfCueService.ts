@@ -470,6 +470,7 @@ export function comicListenerEnsembleObservation(project: Project, shot: Shot, g
 
 function auditionListenerEnsemble(project: Project, shot: Shot, declaration: ComicListenerEnsemble, createId: () => string): Project {
   const input = ComicListenerEnsembleSchema.parse(declaration);
+  if (input.scope.privateOccurrence) throw Error('独立出场须通过原生出场候选采纳，不能写源镜。');
   // Existing native gaze plans address source-shot channels; never let this
   // declaration edit another Take, trimmed appearance or repeated source.
   assertIndependentListenerShot(project, shot);

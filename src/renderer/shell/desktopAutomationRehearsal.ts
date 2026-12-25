@@ -57,6 +57,8 @@ import { measureRehearsalBatchCandidate, rehearsalBatchMeasurementBasis, scoreRe
 import type { Project } from '../../domain/models/project';
 import type { ComicListenerTrialAuthorization, ComicListenerTrialReceipt, ComicListenerEnsemble, ComicListenerLocalReceipt } from '../../domain/models/comicPerfCue';
 import { insertedListenerExpressionPair } from '../../domain/services/ComicPerfCueService';
+import { comicListenerOccurrenceSource, planComicListenerOccurrence, projectComicListenerOccurrence, comicListenerOccurrenceObservation } from '../../domain/services/ComicListenerOccurrenceService';
+import type { ComicListenerOccurrenceProjection } from '../../domain/models/comicPerfCue';
 import { followEffectCues } from '../../domain/services/EffectCueService';
 import {
   analyzeRehearsalSharedImpact,
@@ -90,7 +92,7 @@ type BatchArtworkBinding = { layerId: string; version: ShotArtworkVersions };
 type AdoptionGate = NonNullable<RehearsalDraft['adoptionGate']>;
 type RetimeBaseline = NonNullable<RehearsalDraft['retimeBaseline']>;
 type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[];
-  comicListenerTrial?: ComicListenerTrialReceipt; comicListenerEnsemble?: ComicListenerEnsemble; comicListenerLocal?: ComicListenerLocalReceipt; localListenerPreviewed?: true; adoptionGate?: AdoptionGate; followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; retimeBaseline?: RetimeBaseline; combined?: true };
+  comicListenerOccurrence?: ComicListenerOccurrenceProjection; comicListenerTrial?: ComicListenerTrialReceipt; comicListenerEnsemble?: ComicListenerEnsemble; comicListenerLocal?: ComicListenerLocalReceipt; localListenerPreviewed?: true; adoptionGate?: AdoptionGate; followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; retimeBaseline?: RetimeBaseline; combined?: true };
 
 type BatchRow = { id: string; label: string; direction?: string; gridRow?: GridRow; operations?: Variant['operations']; cost: number; attempts: number;
   status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
@@ -131,6 +133,8 @@ type Set = {
   liveComicCue?: true;
   comicListenerTrial?: ComicListenerTrialAuthorization;
   listenerEnsembleTrial?: true;
+  comicOccurrenceScope?: ComicListenerEnsemble['scope'];
+  comicOccurrenceAccepted?: { candidateId: string; projection: ComicListenerOccurrenceProjection; revision: number };
   soundTrial?: true;
   soundTrialPreview?: number;
   occurrenceSound?: { sourceAssetId: string; sequenceId: string; occurrenceId: string; cueId: string; clipId: string; unavailable: { mode: OccurrenceSoundInput['mode']; reason: string }[]; accepted?: { takeId: string; revision: number }; choices: Map<string, { mode: OccurrenceSoundInput['mode']; plan: ReturnType<typeof planOccurrenceSound> }>; viewed: globalThis.Set<string> };
@@ -465,7 +469,15 @@ function reportsCueImpact(candidate: Candidate) {
 function summary(candidate: Candidate, projectForImpact: Project) {
   const blockedExpressions = candidate.comicListenerEnsemble?.members.flatMap(member => {
     if (member.channel !== 'expression') return [];
-    const inserted = candidate.project.shots.some(shot => {
+    const occurrence = candidate.comicListenerOccurrence;
+    const inserted = occurrence ? projectForImpact.shots.some(shot => {
+      if (!candidate.project.editorialSequences?.some(sequence => sequence.id === occurrence.scope.sequenceId &&
+          sequence.occurrences.some(row => row.id === occurrence.scope.occurrenceId && row.shotId === shot.id))) return false;
+      const original = comicListenerOccurrenceSource(projectForImpact, shot.id, occurrence.scope).span.shot;
+      const projected = editorialClock(editorialView(candidate.project, occurrence.scope.sequenceId!)).spans
+        .find(row => row.occurrence?.id === occurrence.scope.occurrenceId)?.shot;
+      return projected && insertedListenerExpressionPair(original, projected, member.listenerLayerId);
+    }) : candidate.project.shots.some(shot => {
       const baseShot = projectForImpact.shots.find(row => row.id === shot.id);
       return baseShot && insertedListenerExpressionPair(baseShot, shot, member.listenerLayerId);
     });
@@ -477,6 +489,7 @@ function summary(candidate: Candidate, projectForImpact: Project) {
     ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
     ...(candidate.comicListenerEnsemble && { comicListenerEnsemble: candidate.comicListenerEnsemble }),
     ...(candidate.comicListenerLocal && { comicListenerLocal: candidate.comicListenerLocal }),
+    ...(candidate.comicListenerOccurrence && { comicListenerOccurrence: candidate.comicListenerOccurrence }),
     ...(blockedExpressions?.length && { blockedExpressions }),
     changed: candidate.changes.length, paths: candidate.changes.map(change => change.path),
     ...(reportsCueImpact(candidate) ? candidateImpact(projectForImpact, candidate.project, candidate.changes, candidate.followingPaths) : {}),
@@ -849,7 +862,27 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
   const batchRow = ({ id, label, direction, gridRow, status, attempts, error }: BatchRow) =>
     ({ id, label, ...(direction && { direction }), ...(gridRow && { gridRow }), status, attempts, ...(error && { error }) });
+  function makeOccurrenceListenerCandidate(set: Set, label: string, plan: ReturnType<typeof planComicListenerOccurrence>,
+    parent?: Candidate): Candidate {
+    const cost = JSON.stringify(plan.changes).length * 2 + 256;
+    if (totalUse() + (sets.get(set.id) === set ? 0 : use(set)) + cost > CHANGE_BUDGET)
+      throw Error('排练容量不足。');
+    const candidate: Candidate = { id: crypto.randomUUID(), version: (parent?.version ?? 0) + 1,
+      label, parentIds: parent ? [parent.id] : [], project: plan.project, changes: plan.changes,
+      comicListenerOccurrence: plan.projection, cost, followingPaths: [], artworkVersions: [] };
+    set.candidates.set(candidate.id, candidate);
+    return candidate;
+  }
+
   function build(set: Set, variant: Variant, parent?: Candidate, compactId?: string) {
+    if (set.comicOccurrenceScope) {
+      const op = variant.operations[0];
+      if (parent || compactId || variant.operations.length !== 1 || op?.name !== 'shot.comic-cue' ||
+          !op.input.listenerEnsemble || stableReceiptJson(op.input.listenerEnsemble.scope) !== stableReceiptJson(set.comicOccurrenceScope))
+        throw Error('只允许确切出场的原生反应候选。');
+      return makeOccurrenceListenerCandidate(set, variant.label,
+        planComicListenerOccurrence(set.base, op.shotId, op.input.listenerEnsemble));
+    }
     const handRepair = variant.operations.find(op => op.name === 'character.part.instance.edit' && op.edit.kind === 'attachment-key' &&
       op.edit.mode === 'source' && op.edit.assemblyRepair);
     if (handRepair && !set.assemblyHandRepair) throw Error('场记回填只能使用独立候选，不能混入其他排练操作。');
@@ -1881,7 +1914,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         allowSharedScenes: action.allowSharedScenes === true,
       };
       const set: Set = { id: crypto.randomUUID(), goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
-        revision: editor.current.revision, scopeOptions, candidates: new Map(), ...(comicCue && { liveComicCue: true as const }), ...(listenerAuthorization && { comicListenerTrial: listenerAuthorization }), ...(ensembleOps.length && { listenerEnsembleTrial: true as const }), ...(trialOps.length && { soundTrial: true as const }) };
+        revision: editor.current.revision, scopeOptions, candidates: new Map(), ...(comicCue && { liveComicCue: true as const }), ...(listenerAuthorization && { comicListenerTrial: listenerAuthorization }), ...(ensembleOps.length && { listenerEnsembleTrial: true as const }), ...(ensembleOps[0]?.scope.privateOccurrence && { comicOccurrenceScope: ensembleOps[0].scope }), ...(trialOps.length && { soundTrial: true as const }) };
       const limitations: string[] = [];
       const hasLocalSteps = comicCue || action.variants.some(variant => variant.operations.some(op => op.name === 'foot-contact.rehearse' || op.name === 'shot.artwork-return'));
       const handOperation = action.variants.flatMap(row => row.operations).find(op => op.name === 'character.part.instance.edit' &&
@@ -3346,7 +3379,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       historicalConflict = set.retainedOrigin?.historicalConflict === true) => {
       // Scope the capture to assets actually used in the candidate's Shots,
       // not every library item in the Project.
-      const view = projectWithRetainedImages(candidate);
+      const formalView = projectWithRetainedImages(candidate);
+      const privateScope = candidate.comicListenerOccurrence?.scope;
+      const materialized = privateScope && editorialClock(editorialView(formalView, privateScope.sequenceId!)).spans
+        .find(row => row.occurrence?.id === privateScope.occurrenceId)?.shot;
+      const view = materialized ? { ...formalView, shots: formalView.shots.map(shot => shot.id === materialized.id ? materialized : shot) } : formalView;
       const shots = view.shots.filter(shot => set.shotIds.includes(shot.id));
       const media = collectExportPreparationMedia({ ...view, shots });
       const comic = beforeConfirmation && set.comicChoiceHistory;
@@ -3410,6 +3447,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(set.liveComicCue ? { liveComicCue: true } : {}),
         ...(beforeConfirmation && candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
         ...(beforeConfirmation && candidate.comicListenerEnsemble && { comicListenerEnsemble: candidate.comicListenerEnsemble }),
+        ...(beforeConfirmation && candidate.comicListenerOccurrence && { comicListenerOccurrence: candidate.comicListenerOccurrence }),
         ...(beforeConfirmation && candidate.comicListenerLocal && { comicListenerLocal: candidate.comicListenerLocal }),
         ...(comic && { comicChoiceHistory: comic }),
         ...(beforeConfirmation && set.comicLiveArtwork?.has(candidate.id) && { comicLiveArtwork: set.comicLiveArtwork.get(candidate.id) }),
@@ -3434,6 +3472,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       return { ok: false, code: 'INVALID_REQUEST', message: '喜剧节拍须整段在当前工程采纳；不拆开切入／恢复，也不生成跨版本草稿或分项导演回执。' };
     if (set.listenerEnsembleTrial && !['comic-listener-local', 'compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind))
       return { ok: false, code: 'INVALID_REQUEST', message: '多人节拍仅允许实际观察、明确局部重排练与正式采纳。' };
+    if (set.comicOccurrenceAccepted && action.kind === 'compare' &&
+        action.candidateIds.length === 1 && action.candidateIds[0] === set.comicOccurrenceAccepted.candidateId) {
+      const accepted = set.comicOccurrenceAccepted;
+      const pin = editor.current.project.editorialSequences?.find(row => row.id === accepted.projection.scope.sequenceId)
+        ?.occurrences.find(row => row.id === accepted.projection.scope.occurrenceId)?.takeId;
+      return result({ status: 'occurrence-listener-accepted', setId: set.id, ...accepted,
+        currentRevision: editor.current.revision, currentPinMatches: pin === accepted.projection.takeId });
+    }
     if (set.liveComicCue && set.revision !== editor.current.revision && action.kind !== 'release')
       return { ok: false, code: 'REVISION_CONFLICT', message: '原现场已改动，请重新核对对白和音效后再试演。' };
     switch (action.kind) {
@@ -3545,6 +3591,24 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           candidate.comicListenerLocal && stableReceiptJson(candidate.comicListenerLocal) === stableReceiptJson(receipt));
         if (existing) return result({ setId: set.id, candidate: summary(existing, set.base) });
         const shotId = set.shotIds[0]!;
+        if (set.comicOccurrenceScope) {
+          const projection = source.comicListenerOccurrence;
+          if (!projection || selected.channel !== 'expression') throw Error('此出场表情未通过检查，保留原版。');
+          const original = comicListenerOccurrenceSource(set.base, shotId, projection.scope).span.shot;
+          const represented = editorialClock(editorialView(source.project, projection.scope.sequenceId!)).spans
+            .find(row => row.occurrence?.id === projection.scope.occurrenceId)?.shot;
+          const pair = represented && insertedListenerExpressionPair(original, represented, selected.listenerLayerId);
+          if (!pair) throw Error('此人表情未通过检查，保留原版。');
+          const changes = source.changes.filter(({ path }) => path[3] && 'id' in path[3] && pair.some(event => event.id === (path[3] as { id: string }).id));
+          const localProjection = { ...projection, takeId: crypto.randomUUID() };
+          const project = projectComicListenerOccurrence(set.base, shotId, localProjection, changes);
+          const label = original.layers.find(row => row.id === selected.listenerLayerId)!.name + ' · 局部整脸换表情';
+          const candidate = makeOccurrenceListenerCandidate(set, label, { project, changes, projection: localProjection }, source);
+          candidate.comicListenerEnsemble = { ...declaration, members: declaration.members.map(member =>
+            member.listenerLayerId === selected.listenerLayerId ? member : { channel: 'none', listenerLayerId: member.listenerLayerId, knowledge: member.knowledge }) };
+          candidate.comicListenerLocal = receipt;
+          return result({ setId: set.id, candidate: summary(candidate, set.base) });
+        }
         const original = set.base.shots.find(row => row.id === shotId)!;
         const actor = original.layers.find(row => row.id === selected.listenerLayerId)!;
         const local: ComicListenerEnsemble = { ...declaration, members: declaration.members.map(member =>
@@ -3617,6 +3681,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           }) });
       }
       case 'observe': {
+        if (set.comicOccurrenceScope && (action.continuous?.editorialSequenceId !== set.comicOccurrenceScope.sequenceId ||
+            action.continuous?.editorialOccurrenceId !== set.comicOccurrenceScope.occurrenceId))
+          return { ok: false, code: 'INVALID_REQUEST', message: '请观察此次明确选择的出场。' };
         if (action.expectedRevision !== editor.current.revision || set.revision !== editor.current.revision) {
           return { ok: false, code: 'REVISION_CONFLICT', message: 'Rebase the rehearsal on the current revision before rendering candidates.' };
         }
@@ -3657,8 +3724,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             if (action.continuous && id === set.id) {
               return { id, label: '原版', version: 1, changes: [] };
             }
-            const { label, version, changes } = find(id);
-            return { id, label, version, changes };
+            const { label, version, changes, comicListenerOccurrence } = find(id);
+            return { id, label, version, changes, ...(comicListenerOccurrence && { comicListenerOccurrence }) };
           }) });
       }
       case 'combine': {
@@ -4003,6 +4070,28 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (liveCandidate && (liveCandidate.revision !== editor.current.revision || liveCandidate.revision !== set.revision ||
             liveCandidate.version !== candidate.version))
           return { ok: false, code: 'REVISION_CONFLICT', message: '候选或工程版本已变化，请重新试排。' };
+        if (set.comicOccurrenceScope) {
+          const scope = set.comicOccurrenceScope;
+          if (!liveCandidate || action.auditLocation || action.shotId !== set.shotIds[0] ||
+              editor.readPreviewGeneration?.() !== undefined) throw Error('须在当前候选关闭其他窗口后回看指定出场。');
+          const declarations = [...set.candidates.values()].filter(row => row.comicListenerEnsemble && !row.comicListenerLocal)
+            .map(row => row.comicListenerEnsemble!);
+          const context = comicListenerOccurrenceObservation(set.base, action.shotId, declarations);
+          if (!context) throw Error('原速试听范围不可核对。');
+          const view = editorialView(candidate.project, scope.sequenceId!);
+          const span = editorialClock(view).spans.find(row => row.occurrence?.id === scope.occurrenceId);
+          if (!span) throw Error('无法打开确切出场试听。');
+          const window = { startMs: editorialTimeForSource(span, context.fromMs), endMs: editorialTimeForSource(span, context.toMs) };
+          const alternatives = [...set.candidates.values()].filter(row => row === candidate ||
+            !row.comicListenerEnsemble || (!candidate.comicListenerLocal && !row.comicListenerLocal));
+          const audition: OccurrenceSoundAuditionPlan = { kind: 'listener-expression', initialTakeId: candidate.id, window,
+            reason: '本次出场反应', variants: alternatives.map(row => ({ id: row.id, label: row.label,
+              project: editorialView(row.project, scope.sequenceId!) })) };
+          if (!editor.preview(view, action.shotId, undefined, 'project', window.startMs, true, audition))
+            throw Error('无法打开确切出场试听。');
+          candidate.localListenerPreviewed = true;
+          return result({ status: 'previewed', candidateId: candidate.id, version: candidate.version, shotId: action.shotId, revision: set.revision });
+        }
         const retained = candidate.retained;
         const imageIds = new Set(retained?.images?.map(image => image.id));
         const rebased = candidate.combined && !retained
@@ -4109,6 +4198,27 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             set.candidates.get(candidate.comicListenerLocal.candidateId)?.version !== candidate.comicListenerLocal.candidateVersion))
           return { ok: false, code: 'INVALID_REQUEST', message: '局部候选须先实际原速试听，原候选与来源版本仍须有效。' };
         const current = editor.current.project;
+        if (set.comicOccurrenceScope) {
+          const projection = candidate.comicListenerOccurrence;
+          if (!projection || !candidate.localListenerPreviewed || action.acceptPartialMedia || action.reviewOccurrence || action.adoption ||
+              set.base !== current || set.revision !== editor.current.revision || editor.readPreviewGeneration?.() !== undefined)
+            throw Error('先回看确切候选并关闭窗口，当前出场与原版本须一致；不采纳旧候选。');
+          const shotId = set.shotIds[0]!;
+          const verified = projectComicListenerOccurrence(current, shotId, projection, candidate.changes);
+          if (stableReceiptJson(verified) !== stableReceiptJson(candidate.project)) throw Error('候选演法已变化。');
+          if (editor.prepareConfirmation) {
+            const confirmationId = preparedConfirmations.get(candidate) ?? crypto.randomUUID();
+            preparedConfirmations.set(candidate, confirmationId);
+            return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: set.revision, confirmationId,
+              retainedDraft: retainedDraft(candidate, candidate.changes, candidate.id, true,
+                comicListenerOccurrenceSource(current, shotId, projection.scope).source) });
+          }
+          const revision = editor.commit(candidate.project, '仅采纳本次出场反应');
+          set.comicOccurrenceAccepted = { candidateId: candidate.id, projection, revision };
+          return result({ status: 'confirmed', candidateId: candidate.id, changed: true, revision,
+            comicListenerEnsemble: candidate.comicListenerEnsemble, comicListenerLocal: candidate.comicListenerLocal,
+            comicListenerOccurrence: projection });
+        }
         if (set.sequence?.mixed && (set.revision !== editor.current.revision || !set.sequence.media))
           return result({ status: 'conflict', revision: editor.current.revision, message: '混合续排基准已变，请重新续排。' });
         // A policy that matches the old state may not produce a native diff;
