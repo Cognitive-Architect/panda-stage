@@ -22,6 +22,7 @@ function invalidateViewer(viewer: WarmViewer) {
 
 export async function openRehearsalPlayer(file: string, tail?: RehearsalPlaybackSource, editor?: BrowserWindow): Promise<string> {
   if (!tail) return shell.openPath(file);
+  if (editor?.isDestroyed()) return 'unavailable';
   const key = tail.viewerKey;
   const warm = editor && key && tail.isCurrent ? warmViewers.get(editor) ?? new Map<string, WarmViewer>() : undefined;
   if (warm && editor) warmViewers.set(editor, warm);
@@ -34,7 +35,11 @@ export async function openRehearsalPlayer(file: string, tail?: RehearsalPlayback
   // loading windows may still become warm, but cannot present themselves.
   const intent = editor ? (latestOpenIntent.get(editor) ?? 0) + 1 : 0;
   if (editor) latestOpenIntent.set(editor, intent);
-  const latest = () => !editor || latestOpenIntent.get(editor) === intent;
+  const latest = () => !editor || !editor.isDestroyed() && latestOpenIntent.get(editor) === intent;
+  const verifyAudio = async (source: RehearsalPlaybackSource) => {
+    try { return !source.verifyAudioSources || await source.verifyAudioSources(); }
+    catch { return false; }
+  };
   function pauseOthers(selected?: WarmViewer) {
     for (const other of warm?.values() ?? []) if (other !== selected && !other.invalid && !other.window.isDestroyed()) {
       try { other.window.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_PLAYBACK_CONTROL, 'pause'); }
@@ -48,13 +53,20 @@ export async function openRehearsalPlayer(file: string, tail?: RehearsalPlayback
       invalidateViewer(prior);
       return 'unavailable';
     }
-    if (prior.window.isDestroyed()) return 'unavailable';
+    const audioValid = await verifyAudio(prior.source);
+    if (!latest()) return 'unavailable';
+    if (!audioValid) { invalidateViewer(prior); return 'unavailable'; }
+    if (prior.invalid || prior.window.isDestroyed() || !prior.source.isCurrent?.() || !tail.isCurrent?.()) return 'unavailable';
     pauseOthers(prior);
     warm!.delete(key!); warm!.set(key!, prior); // touch LRU
     prior.window.show(); prior.window.focus();
     prior.window.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_PLAYBACK_CONTROL, 'replay');
     return '';
   }
+  const audioValid = !tail.verifyAudioSources || await verifyAudio(tail);
+  if (!latest()) return 'unavailable';
+  if (!audioValid) { if (prior) invalidateViewer(prior); return 'unavailable'; }
+  if (tail.isCurrent && !tail.isCurrent()) return 'unavailable';
   if (warm && key) {
     if (prior && !prior.window.isDestroyed()) prior.window.destroy();
     while (warm.size >= MAX_WARM_VIEWERS) {
@@ -121,6 +133,14 @@ export async function openRehearsalPlayer(file: string, tail?: RehearsalPlayback
   // opening: a later explicit request can use its already-loaded warm page.
   void tail(deliver, lifetime.signal).catch(() => null).then(deliver).catch(() => { /* Closed while delivering. */ });
   if (!latest() || viewer?.invalid || (tail.isCurrent && !tail.isCurrent())) return 'unavailable';
+  // The hidden page may take time to load; recheck at its first presentation.
+  const presentAudioValid = !tail.verifyAudioSources || await verifyAudio(tail);
+  if (!latest() || window.isDestroyed() || viewer?.invalid) return 'unavailable';
+  if (!presentAudioValid || (tail.isCurrent && !tail.isCurrent())) {
+    if (viewer) invalidateViewer(viewer);
+    else window.destroy();
+    return 'unavailable';
+  }
   pauseOthers(viewer);
   window.show();
   return '';

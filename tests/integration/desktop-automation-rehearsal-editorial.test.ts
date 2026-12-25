@@ -1362,7 +1362,7 @@ async function setupComplexEditorialFixture(options?: {
   return {
     root, project, shot1, secondId, sequenceId, occ1, occ2, occ3, propLayerId, controlId, sfxClipId,
     run, session, start, cand440: start.candidates[0]!.id, renderedTimes, observe,
-    whenSettled: (jobId: string) => observation.whenSettled(jobId), renderStandalone, readPixel, cleanup, mix,
+    whenSettled: (jobId: string) => observation.whenSettled(jobId), observation, renderStandalone, readPixel, cleanup, mix,
     changeVisualEpoch: () => { visualEpoch = randomUUID(); },
   };
 }
@@ -2178,6 +2178,18 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
     ]) } });
     expect(ctx.mix.mock.calls.length).toBe(priorMixCount + 3);
     expect(await readFile(repaired.candidates[1].audioPath)).toEqual(beforeRepair);
+    const targetViewer = ctx.observation.playbackTail(repairedJob, ctx.root,
+      session as Parameters<typeof ctx.observation.playbackTail>[2], revision, repaired.prefixPlaybackPath)!;
+    expect(targetViewer.isCurrent?.()).toBe(true);
+    expect(await targetViewer.verifyAudioSources?.()).toBe(true);
+    const targetAsset = ctx.project.assets.find(asset => asset.id === shot1.audioClips.find(clip => clip.id === sfxClipId)!.assetId)!;
+    const targetSourcePath = path.join(ctx.root, targetAsset.relativePath), originalSource = await readFile(targetSourcePath);
+    const sameLengthReplacement = Buffer.from(originalSource);
+    sameLengthReplacement[sameLengthReplacement.length - 1] ^= 0xff;
+    await writeFile(targetSourcePath, sameLengthReplacement);
+    expect(await targetViewer.verifyAudioSources?.()).toBe(false);
+    await writeFile(targetSourcePath, originalSource);
+    expect(await targetViewer.verifyAudioSources?.()).toBe(true);
 
     // If the declared context itself is the common beat window, the full
     // publication still measures the exact same artifact stages without a fake prefix.
@@ -2206,7 +2218,19 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
     // Source bytes must still verify even when a retained WAV exists. The
     // fixture's declared identity remains unchanged while its file changes.
     const asset = ctx.project.assets.find(asset => asset.id === shot1.audioClips.find(clip => clip.id === sfxClipId)!.assetId)!;
-    await writeFile(path.join(ctx.root, asset.relativePath), Buffer.from('source replaced'));
+    const viewer = ctx.observation.playbackTail(fullJob, ctx.root,
+      session as Parameters<typeof ctx.observation.playbackTail>[2], revision, full.playbackPath)!;
+    expect(viewer.isCurrent?.()).toBe(true);
+    expect(await viewer.verifyAudioSources?.()).toBe(true);
+    // Mutate the original without changing revision, retained WAV, or even the
+    // source length. A new open/replay of this existing observation fails.
+    const sourcePath = path.join(ctx.root, asset.relativePath), changedSource = await readFile(sourcePath);
+    changedSource[changedSource.length - 1] ^= 0xff;
+    await writeFile(sourcePath, changedSource);
+    expect(viewer.isCurrent?.()).toBe(true); // retained artifact identity alone was insufficient
+    expect(await viewer.verifyAudioSources?.()).toBe(false);
+    expect(editorProjectStore.getSnapshot()?.revision).toBe(revision);
+    await writeFile(sourcePath, Buffer.from('source replaced'));
     const missingSourceJob = randomUUID();
     expect((await run('rehearsal', { session, action: { ...action, jobId: missingSourceJob,
       candidateIds: [start.setId, changedGain] } })).ok).toBe(true);

@@ -49,9 +49,10 @@ import { DEFAULT_OBSERVATION_OUTPUT_SIZE, ExportObservationRegionSchema, MAX_OBS
 import { distanceOutsideAuthoredBox, summarizeAuthoredReach } from '../../domain/services/authoredReach';
 import { resolveLayerBoneAttachmentLocalMatrix } from '../../domain/layer-attachment';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle, type ExportOutputConfiguration } from '../../shared/export-output-profile';
-import type { ExportPreparationIssue } from '../../shared/export-preparation-types';
+import type { ExportPreparationIssue, ExportPreparationMediaManifestEntry } from '../../shared/export-preparation-types';
 import { formatFrameFileName, resolveExportScope } from '../../shared/export-types';
 import { ExportPreparationService, MainProjectAssetReader, type ExportPreparationMediaReader } from '../services/ExportPreparationService';
+import { resolveProjectAssetPath } from '../services/project-asset-path';
 import { NodeExportPreparationFileStore } from '../services/ExportPreparationFileStore';
 import type { ExportService, ForegroundRenderPriority } from '../services/ExportService';
 
@@ -416,7 +417,11 @@ type Difference = {
   pairs: { firstTimeMs: number; candidateTimeMs: number; beatLabel?: string }[];
   changedLayerIds: string[]; cameraChanged: boolean; comparedFiles?: number; differingFiles?: number;
 };
-type Soundtrack = { owner: Job; path: string; identity?: string };
+type AudioSourceFile = { path: string; stat: BigIntStats };
+type SoundtrackSourcePin = Pick<ExportPreparationMediaManifestEntry, 'assetId' | 'sourceRelativePath' | 'mimeType' | 'sha256' | 'byteLength'> & {
+  verifiedFile?: AudioSourceFile;
+};
+type Soundtrack = { owner: Job; path: string; identity?: string; sources: SoundtrackSourcePin[] };
 type PublishedPicture = { owner: Job; path: string; reference?: true };
 type SoundtrackStage = {
   candidateId: string; stage: 'opening' | 'full'; outcome: 'mixed' | 'reused' | 'unavailable';
@@ -548,6 +553,7 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
   private bytes = 0;
   hits = 0;
   private fingerprints?: Map<string, string>;
+  private readonly audioFiles = new Map<string, { digest: string; file: AudioSourceFile }>();
   private retry = false;
 
   constructor(private readonly source: ExportPreparationMediaReader, private readonly budgetBytes: number, continuous = false) {
@@ -605,6 +611,9 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
       this.hits++;
       return { ...cached, bytes: Uint8Array.from(cached.bytes) };
     }
+    // Bind the cheap source identity to a real verified read. A changed
+    // or unresolvable path is not evidence even if the frozen bytes are valid.
+    const before = asset.kind === 'audio' && this.fingerprints ? await audioSourceFile(root, asset.relativePath) : undefined;
     const loaded = await this.source.read(root, project, asset);
     if (this.fingerprints) {
       const prior = this.fingerprints.get(key);
@@ -613,6 +622,12 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
         throw new Error('The observation media cannot be verified against the original capture.');
       }
       this.fingerprints.set(key, digest);
+      if (asset.kind === 'audio') {
+        const after = before && await audioSourceFile(root, asset.relativePath);
+        if (before && after && before.path === after.path && sameFileIdentity(after.stat, before.stat) &&
+            after.stat.size === BigInt(loaded.bytes.byteLength)) this.audioFiles.set(key, { digest, file: after });
+        else this.audioFiles.delete(key);
+      }
     }
     if (asset.kind === 'image' && this.bytes + loaded.bytes.byteLength <= this.budgetBytes) {
       this.cache.set(key, { ...loaded, bytes: Uint8Array.from(loaded.bytes) });
@@ -621,8 +636,18 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
     return loaded;
   }
 
+  soundtrackSources(root: string, project: Project, manifest: readonly ExportPreparationMediaManifestEntry[]): SoundtrackSourcePin[] {
+    return manifest.filter(row => row.kind === 'audio').map(({ assetId, sourceRelativePath, mimeType, sha256, byteLength }) => {
+      const asset = project.assets.find(row => row.id === assetId && row.kind === 'audio');
+      const proof = asset && this.audioFiles.get(this.key(root, asset));
+      return { assetId, sourceRelativePath, mimeType, sha256, byteLength,
+        ...(proof?.digest === sha256 && { verifiedFile: proof.file }) };
+    });
+  }
+
   clear() {
     this.cache.clear();
+    this.audioFiles.clear();
     this.bytes = 0;
   }
 }
@@ -670,6 +695,15 @@ function sameSnapshot(current: Snapshot | null, original: Snapshot): current is 
 function sameFileIdentity(current: BigIntStats | null, original: BigIntStats): boolean {
   return Boolean(current?.isFile() && current.dev === original.dev && current.ino === original.ino &&
     current.ctimeNs === original.ctimeNs && current.mtimeNs === original.mtimeNs && current.size === original.size);
+}
+
+/** The source path comes only from the trusted frozen asset manifest. */
+async function audioSourceFile(root: string, relativePath: string): Promise<AudioSourceFile | undefined> {
+  try {
+    const source = await resolveProjectAssetPath(root, relativePath);
+    const stat = source && localStat(source);
+    if (source && stat?.isFile()) return { path: source, stat };
+  } catch { /* unverified source */ }
 }
 
 function sameDirectoryIdentity(current: BigIntStats | null, original: BigIntStats): boolean {
@@ -3300,7 +3334,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         owner.owned!.files.set(file, await output.stat({ bigint: true }));
       } finally { await output.close(); }
       if (!verifiedFrameReader(owner)(file)) throw new Error('Observation prefix changed.');
-      return { owner, path: file };
+      return { owner, path: file, sources: sound.sources };
     }
 
     function continuousSoundtrack(project: Project, target: Shot, startTimeMs: number, endFrame: number) {
@@ -3444,7 +3478,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           } finally { evidence.pcmVerifyMs = Math.round(performance.now() - pcmStarted); }
         }
         evidence.outcome = 'mixed';
-        return { owner, path: file, identity: verifiedIdentity };
+        return { owner, path: file, identity: verifiedIdentity, sources: currentBatch.frozenMedia.soundtrackSources(projectRoot, input.candidate.project, input.candidate.mediaManifest) };
       } finally {
         delete currentBatch.soundtrackCancellation;
         if (snapshotId) await store.finalizeCandidateExport(snapshotId);
@@ -4038,6 +4072,36 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           current?.project.id === session.projectId && current.openInstanceId === session.instanceId &&
           current.revision === expectedRevision && current.dirty === batch.snapshotDirty;
       };
+      // Explicit opens/replays validate the originals powering the delivered
+      // WAVs, not merely the retained WAV's inode. The unchanged fast path
+      // uses the stat from its real frozen read, so it does not re-read audio.
+      const verifySoundSources = async (sounds: readonly Soundtrack[]) => {
+        const current = getSnapshot(root);
+        if (!current || !currentScope()) return false;
+        const verified = new Map<string, AudioSourceFile>();
+        try {
+          for (const sound of new Set(sounds)) for (const pin of sound.sources) {
+            const asset = current.project.assets.find(row => row.id === pin.assetId && row.kind === 'audio');
+            if (!asset || asset.relativePath !== pin.sourceRelativePath || asset.mimeType !== pin.mimeType ||
+                (asset.sha256 && asset.sha256 !== pin.sha256)) return false;
+            const key = JSON.stringify([pin.assetId, pin.sourceRelativePath, pin.mimeType, pin.sha256, pin.byteLength]);
+            const prior = verified.get(key);
+            const actual = await audioSourceFile(root, pin.sourceRelativePath);
+            if (!actual || actual.stat.size !== BigInt(pin.byteLength) || !currentScope()) return false;
+            const proof = prior ?? pin.verifiedFile;
+            if (!proof || proof.path !== actual.path || !sameFileIdentity(actual.stat, proof.stat)) {
+              const loaded = await mediaReader.read(root, current.project, asset);
+              const after = await audioSourceFile(root, pin.sourceRelativePath);
+              if (!after || after.path !== actual.path || !sameFileIdentity(after.stat, actual.stat) ||
+                  loaded.mimeType !== pin.mimeType || loaded.bytes.byteLength !== pin.byteLength ||
+                  createHash('sha256').update(loaded.bytes).digest('hex') !== pin.sha256) return false;
+            }
+            pin.verifiedFile = actual;
+            verified.set(key, actual);
+          }
+          return currentScope();
+        } catch { return false; }
+      };
       const viewerKey = JSON.stringify([batch.id, jobId, session.sessionId, session.projectId, session.instanceId, expectedRevision, file]);
       const full = batch.playback;
       if (full && full.path === file) {
@@ -4052,6 +4116,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const source: RehearsalPlaybackSource = async () => null;
         source.viewerKey = viewerKey;
         source.isCurrent = valid;
+        source.verifyAudioSources = async () => valid() && await verifySoundSources([...full.audible.values()]);
         source.isLive = () => Boolean(live());
         return source;
       }
@@ -4092,6 +4157,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         };
         watch.viewerKey = viewerKey;
         watch.isCurrent = valid;
+        watch.verifyAudioSources = async () => valid() && await verifySoundSources(prefix.soundtracks);
         return watch;
       }
 
@@ -4111,6 +4177,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       const pictures = publishedPictureProof(initialPictures);
       let appendedThrough = prefix.frames.length;
+      const publishedSounds = new Set(batch.assessment.flatMap((lane, index) => {
+        const sound = batch.continuousRows?.get(lane.id)?.prefixSoundtrack;
+        return !silent && lostMask?.[index] !== '1' && sound ? [sound] : [];
+      }));
       const valid = () => currentScope() && verifiedPrefix(batch, new Map(batch.assessment.map(row =>
         [row.id, retainedContinuousFrames(batch, row.id, prefixRange)] as const)), false)?.file === file &&
         pictures.all() && liveAudio();
@@ -4123,7 +4193,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         });
       const live = () => liveAudio() && pictures.live();
       const needed = batch.continuousFrames!;
-      const buildTail = (from: number, to: number, more?: true): RehearsalPlaybackTail | null => {
+      const buildTail = (from: number, to: number, more?: true): { tail: RehearsalPlaybackTail; pictures: PublishedPicture[]; sounds: Soundtrack[] } | null => {
         const current = getSnapshot(root);
         if (accessibleBatch(jobId) !== batch || batch.cancelling || batch.invalidated ||
             current?.project.id !== session.projectId || current.openInstanceId !== session.instanceId ||
@@ -4134,6 +4204,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const directory = path.dirname(file);
         const lanes: RehearsalPlaybackTail['lanes'] = [];
         const added: PublishedPicture[] = [];
+        const sounds: Soundtrack[] = [];
         for (const item of batch.assessment) {
           const retained = retainedContinuousFrames(batch, item.id);
           // No holes or unowned files, including the already published range.
@@ -4142,6 +4213,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           const muted = silent || lostMask?.[lanes.length] === '1';
           const sound = !muted && (more ? lane.intermediateSoundtrack : lane.soundtrack);
           const audio = sound && verifiedFrameReader(sound.owner)(sound.path);
+          if (sound && audio) sounds.push(sound);
           if (more && sound && !audio) return null;
           if (more && batch.progressiveAudio && lane.soundtrack && !verifiedFrameReader(lane.soundtrack.owner)(lane.soundtrack.path)) return null;
           lanes.push({
@@ -4154,8 +4226,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             audioError: lane.audioError ?? (sound && !audio ? '补齐画格的同期声已失效；只能静音查看这版。' : undefined),
           });
         }
-        pictures.add(added);
-        return { afterFrame: needed[from - 1]!, lanes, ...(more && { more }), ...(batch.progressiveAudio && { progressiveAudio: true }) };
+        return { tail: { afterFrame: needed[from - 1]!, lanes, ...(more && { more }),
+          ...(batch.progressiveAudio && { progressiveAudio: true }) }, pictures: added, sounds };
+      };
+      const acceptTail = async (staged: NonNullable<ReturnType<typeof buildTail>>) => {
+        if (!await verifySoundSources([...publishedSounds, ...staged.sounds]) || !valid() ||
+            !staged.pictures.every(picture => verifiedFrameReader(picture.owner)(picture.path)) ||
+            !staged.sounds.every(sound => verifiedFrameReader(sound.owner)(sound.path))) return false;
+        pictures.add(staged.pictures);
+        staged.sounds.forEach(sound => publishedSounds.add(sound));
+        return true;
       };
       const source: RehearsalPlaybackSource = async publishIntermediate => {
         let from = prefix.frames.length;
@@ -4164,16 +4244,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           const to = await pending;
           if (publishIntermediate && to > from && batch.status === 'running') {
             const tail = buildTail(from, to, true);
-            if (tail) { appendedThrough = to; publishIntermediate(tail); from = to; }
+            if (tail && await acceptTail(tail)) { appendedThrough = to; publishIntermediate(tail.tail); from = to; }
           }
         }
         await batch.completion;
         const tail = batch.status === 'completed' ? buildTail(from, needed.length) : null;
-        if (tail) appendedThrough = needed.length;
-        return tail;
+        if (tail && await acceptTail(tail)) { appendedThrough = needed.length; return tail.tail; }
+        return null;
       };
       source.viewerKey = viewerKey;
       source.isCurrent = valid;
+      source.verifyAudioSources = async () => valid() && await verifySoundSources([...publishedSounds]);
       source.isLive = live;
       return source;
     },
