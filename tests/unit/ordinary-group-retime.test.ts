@@ -878,3 +878,114 @@ it('rejects cue-driven layer interpolation changing protected or unauthorized ra
     makeInput(stepHoldSack, { startMs: 292, endMs: 1800, offsetFrames: -2, protectedRanges: [{ startMs: 125, endMs: 200 }] }))
     .soundGroup?.markers).toEqual([{ id: mark.id, beforeMs: 958, afterMs: 875 }]);
 });
+
+it('deduplicates repeated sound conflicts and clears stale preview errors on selection edits', async () => {
+  const source = fixture();
+  const shot = source.shots[0]!;
+  const image = shot.layers.find(row => row.id === layers[0])!;
+  const sackId = randomUUID();
+  const audioAssetId = shot.audioClips[0]!.assetId;
+  const boundClip = { id: randomUUID(), assetId: audioAssetId, name: '麻袋落门板', role: 'sfx' as const,
+    startMs: 838, endMs: 1258, offsetMs: 0, volume: 1, syncPointSourceMs: 120 };
+  const mark = { id: randomUUID(), name: '麻袋落地', timeMs: 958 };
+  const cue = { id: randomUUID(), name: '麻袋落地关联', driver: { kind: 'marker' as const, id: mark.id },
+    lastDriverMs: mark.timeMs, layerIds: [sackId], eventIds: [], audioClipIds: [boundClip.id],
+    audioSyncOffsets: [{ clipId: boundClip.id, offsetMs: 0 }] };
+  const openTrack = (layerId: string, prop: 'transform.offsetX' | 'transform.offsetY', times: number[], values: number[]) => ({
+    target: { kind: 'layer' as const, layerId }, property: prop,
+    keys: times.map((timeMs, i) => ({ timeMs, value: values[i]!, interpolationToNext: 'linear' as const })),
+  });
+  const sackLayer = { ...image, id: sackId, name: '麻袋', zIndex: 9, shotMotion: { tracks: [
+    openTrack(sackId, 'transform.offsetX', [0, 375, 583, 833, 1167], [0, 21, 341, 372, 378]),
+    openTrack(sackId, 'transform.offsetY', [0, 375, 583, 833, 1167], [0, -147, -53, 76, 84]),
+  ] } };
+  const sporeTimes = [
+    [0, 375, 708, 1042, 1208, 1542],
+    [0, 458, 792, 1125, 1292, 1667],
+    [0, 542, 875, 1208, 1375, 1792],
+  ];
+  const layerSet = new Set<string>(layers);
+  const p = ProjectSchema.parse({ ...source, shots: [{ ...shot, durationMs: 3208,
+    audioClips: [boundClip], timelineMarkers: [mark], effectCues: [cue],
+    layers: [...shot.layers.filter(row => !layerSet.has(row.id)), sackLayer, ...layers.map((id, index) => ({
+      ...image, id, name: '孢子' + (index + 1), zIndex: 10 + index, shotMotion: { tracks: [
+        openTrack(id, 'transform.offsetX', sporeTimes[index]!, [0, 0, 186, 312, 377, 452 + index * 87]),
+        openTrack(id, 'transform.offsetY', sporeTimes[index]!, [0, 0, -118, 44, -29, 70 + index * 18]),
+      ] },
+    }))] }] });
+  const selected: TimelineTimeSelectionRef[] = [
+    ...layers.slice(0, 2).flatMap(layerId => (['transform.offsetX', 'transform.offsetY'] as const).flatMap(prop =>
+      p.shots[0]!.layers.find(row => row.id === layerId)!.shotMotion!.tracks
+        .find(row => row.property === prop)!.keys.slice(1).map(key => ({
+          kind: 'property-key' as const, target: { kind: 'layer' as const, layerId },
+          layerId, property: prop, timeMs: key.timeMs,
+        })))),
+    { kind: 'clip' as const, clipKind: 'sfx' as const, clipId: boundClip.id },
+  ];
+
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  editor.open('/tmp/sack-ui-conflict.pandastage', p);
+  shotStore.select(IDS.shot);
+  selectionStore.setSelectedLayerIds([layers[0]!, layers[1]!], layers[0]!);
+  selectionStore.selectTimeItems(selected);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const onDraft = vi.fn();
+  const change = async (el: HTMLInputElement | HTMLSelectElement, value: string) => act(async () => {
+    if (el instanceof HTMLInputElement) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    } else el.value = value;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const alerts = () => [...host.querySelectorAll('[role=alert]')];
+  try {
+    await act(async () => root.render(createElement(OrdinaryGroupRetimeControls, {
+      snapshot: editor.getSnapshot()!, shot: p.shots[0]!, layerId: layers[0]!, selected, onDraft,
+    })));
+    await change(host.querySelector<HTMLSelectElement>('select')!, sequenceId + ':' + secondOccurrence);
+    await change(host.querySelector<HTMLSelectElement>('[data-testid=group-retime-protection]')!, 'none');
+    const offset = [...host.querySelectorAll('label')].find(row => row.textContent === '移动（帧）')!;
+    await change(offset.querySelector<HTMLInputElement>('input')!, '-2');
+
+    // Bound SFX selected without its marker: live conflict shown once with structured code.
+    expect(alerts()).toHaveLength(1);
+    expect(host.querySelector('[data-conflict-code="audio-unbound-cue"]')?.textContent).toContain('麻袋落门板');
+    expect(host.querySelector('[data-conflict-code="audio-unbound-cue"]')?.textContent).toContain('麻袋落地');
+
+    // Distinct preview error (missing anchor) displays alongside live conflict, then clears when anchor is selected.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(alerts()).toHaveLength(2);
+    await change(host.querySelector<HTMLSelectElement>('[data-testid=group-retime-sound-anchor]')!, layers[0] + ':' + property + ':708');
+    expect(alerts()).toHaveLength(1);
+    expect(host.querySelector('[data-conflict-code="audio-unbound-cue"]')).not.toBeNull();
+
+    // Previewing while still missing marker fails without duplicating the same conflict message.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(alerts()).toHaveLength(1);
+    expect(host.querySelectorAll('[data-conflict-code="audio-unbound-cue"]')).toHaveLength(1);
+    expect(editor.getSnapshot()!.project).toEqual(p);
+
+    // Selecting the marker immediately clears the unbound-cue conflict and exposes sack authorization.
+    const markerLabel = [...host.querySelectorAll('label')].find(row => row.textContent?.includes(mark.name))!;
+    await act(async () => markerLabel.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    expect(alerts()).toHaveLength(0);
+    expect(host.querySelector('[data-conflict-code="audio-unbound-cue"]')).toBeNull();
+
+    // Previewing before authorizing sack shows one error; checking authorization immediately clears it.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()[0]?.textContent).toContain('麻袋');
+    const authLabel = [...host.querySelectorAll('label')].find(row => row.textContent?.includes('需额外授权') && row.textContent?.includes('麻袋'))!;
+    await act(async () => authLabel.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    expect(alerts()).toHaveLength(0);
+
+    // Valid selection previews and adopts cleanly, then restores in one Undo.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(alerts()).toHaveLength(0);
+    expect(host.querySelector<HTMLButtonElement>('[data-testid=group-retime-adopt]')!.disabled).toBe(false);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-adopt]')!.click());
+    expect(editorialClock(editor.getSnapshot()!.project).spans[1]!.shot.timelineMarkers).toEqual([{ ...mark, timeMs: 875 }]);
+    await act(async () => { expect(editor.undo()).toBe(true); });
+    expect(editor.getSnapshot()!.project).toEqual(p);
+  } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
+});

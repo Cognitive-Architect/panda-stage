@@ -359,9 +359,35 @@ export interface OrdinarySoundGroupLayerOption {
   authorized: boolean;
 }
 
+export type OrdinarySoundGroupConflictCode =
+  | 'marker-cue-not-unique'
+  | 'marker-unsupported-target'
+  | 'layer-missing'
+  | 'layer-locked'
+  | 'layer-in-entries'
+  | 'layer-multi-cue'
+  | 'layer-constrained'
+  | 'audio-locked'
+  | 'audio-unbound-cue';
+
+export interface OrdinarySoundGroupConflict {
+  code: OrdinarySoundGroupConflictCode;
+  subjectId: string;
+  message: string;
+}
+
+export class OrdinarySoundGroupConflictError extends Error {
+  readonly conflict: OrdinarySoundGroupConflict;
+  constructor(conflict: OrdinarySoundGroupConflict) {
+    super(conflict.message);
+    this.name = 'OrdinarySoundGroupConflictError';
+    this.conflict = conflict;
+  }
+}
+
 export interface OrdinarySoundGroupInspection {
   layers: OrdinarySoundGroupLayerOption[];
-  conflicts: string[];
+  conflicts: OrdinarySoundGroupConflict[];
 }
 
 function shiftCueTimestamp(value: number, deltaMs: number, deltaFrames: number): number {
@@ -505,7 +531,7 @@ function analyzeOrdinarySoundGroup(
   const following = new Set<string>();
   const fixed = new Set<string>();
   const layers: OrdinarySoundGroupLayerOption[] = [];
-  const conflicts: string[] = [];
+  const conflicts: OrdinarySoundGroupConflict[] = [];
   const markerCues: { marker: NonNullable<Shot['timelineMarkers']>[number]; cue: NonNullable<Shot['effectCues']>[number] }[] = [];
   const drivenLayers = new Map<string, { marker: NonNullable<Shot['timelineMarkers']>[number]; cue: NonNullable<Shot['effectCues']>[number]; layer: Shot['layers'][number] }>();
   const unauthorizedByMarker = new Map<string, { markerName: string; names: string[] }>();
@@ -519,7 +545,11 @@ function analyzeOrdinarySoundGroup(
     const marker = shot.timelineMarkers?.find(row => row.id === inputMarker.id) ?? inputMarker;
     const cues = shot.effectCues?.filter(row => row.driver.kind === 'marker' && row.driver.id === marker.id) ?? [];
     if (cues.length !== 1) {
-      conflicts.push(`标记“${marker.name}”关联了 ${cues.length} 条响点关联（不唯一）；请先在原接点整理为唯一关联后再共同改时。`);
+      conflicts.push({
+        code: 'marker-cue-not-unique',
+        subjectId: marker.id,
+        message: `标记“${marker.name}”关联了 ${cues.length} 条响点关联（不唯一）；请先在原接点整理为唯一关联后再共同改时。`,
+      });
       continue;
     }
     const cue = cues[0]!;
@@ -530,28 +560,52 @@ function analyzeOrdinarySoundGroup(
     if (cue.cameraKeyTimes?.length) unsupported.push('运镜');
     if (cue.dialogueIds?.length) unsupported.push('对白');
     if (unsupported.length) {
-      conflicts.push(`标记“${marker.name}”还驱动${unsupported.join('、')}；请用原接点编辑入口。`);
+      conflicts.push({
+        code: 'marker-unsupported-target',
+        subjectId: marker.id,
+        message: `标记“${marker.name}”还驱动${unsupported.join('、')}；请用原接点编辑入口。`,
+      });
     }
     for (const id of cue.layerIds) {
       const layer = layerById.get(id);
       if (!layer) {
-        conflicts.push(`标记“${marker.name}”关联的图层已不存在；请先在原接点核对关联。`);
+        conflicts.push({
+          code: 'layer-missing',
+          subjectId: id,
+          message: `标记“${marker.name}”关联的图层已不存在；请先在原接点核对关联。`,
+        });
         continue;
       }
       if (layer.locked) {
-        conflicts.push(`标记“${marker.name}”驱动的图层“${layer.name}”已锁定；请先解锁或改用原接点编辑入口。`);
+        conflicts.push({
+          code: 'layer-locked',
+          subjectId: layer.id,
+          message: `标记“${marker.name}”驱动的图层“${layer.name}”已锁定；请先解锁或改用原接点编辑入口。`,
+        });
         continue;
       }
       if (entries.has(id)) {
-        conflicts.push(`图层“${layer.name}”同时在选段和标记“${marker.name}”关联中，为避免重复移动请勿重复选中。`);
+        conflicts.push({
+          code: 'layer-in-entries',
+          subjectId: layer.id,
+          message: `图层“${layer.name}”同时在选段和标记“${marker.name}”关联中，为避免重复移动请勿重复选中。`,
+        });
         continue;
       }
       if (seenLayerIds.has(id) || shot.effectCues?.some(other => other.id !== cue.id && other.layerIds.includes(id))) {
-        conflicts.push(`图层“${layer.name}”存在多条响点关联（不唯一）；请先在原接点整理后再共同改时。`);
+        conflicts.push({
+          code: 'layer-multi-cue',
+          subjectId: layer.id,
+          message: `图层“${layer.name}”存在多条响点关联（不唯一）；请先在原接点整理后再共同改时。`,
+        });
         continue;
       }
       if (layer.contactPasses?.length || shot.dialogueAnchors?.some(anchor => anchor.target.kind === 'motion' && anchor.target.layerId === id)) {
-        conflicts.push(`图层“${layer.name}”含接触过程或对白锚点；请使用原接点编辑入口。`);
+        conflicts.push({
+          code: 'layer-constrained',
+          subjectId: layer.id,
+          message: `图层“${layer.name}”含接触过程或对白锚点；请使用原接点编辑入口。`,
+        });
         continue;
       }
       seenLayerIds.add(id);
@@ -569,7 +623,11 @@ function analyzeOrdinarySoundGroup(
       const locked = !!cue.lockedAudioClipIds?.includes(id);
       const mode = explicit.get(id);
       if (locked && mode === 'follow') {
-        conflicts.push(`声音“${clipById.get(id)?.name ?? id}”关联已锁定；请改为固定或先通过原关联编辑授权解锁。`);
+        conflicts.push({
+          code: 'audio-locked',
+          subjectId: id,
+          message: `声音“${clipById.get(id)?.name ?? id}”关联已锁定；请改为固定或先通过原关联编辑授权解锁。`,
+        });
       }
       if (locked || mode === 'fixed') { fixed.add(id); following.delete(id); }
       else following.add(id);
@@ -588,7 +646,11 @@ function analyzeOrdinarySoundGroup(
       const reason = markerName
         ? `已绑定到标记“${markerName}”${drivenNames.length ? `（同时驱动图层“${drivenNames.join('、')}”）` : ''}`
         : '含锁定、其他接点或共享关联';
-      conflicts.push(`指定拟音“${clip.name}”${reason}，不能推断归属；请同时选入对应标记并明确授权关联对象，或先在原接点解除关联。`);
+      conflicts.push({
+        code: 'audio-unbound-cue',
+        subjectId: clip.id,
+        message: `指定拟音“${clip.name}”${reason}，不能推断归属；请同时选入对应标记并明确授权关联对象，或先在原接点解除关联。`,
+      });
     }
   }
   return { layers, conflicts, markerCues, drivenLayers, unauthorizedByMarker, following, fixed };
@@ -670,7 +732,7 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
     group.authorizedLayerIds ?? [],
     input.entries.map(entry => entry.layerId),
   );
-  if (analysis.conflicts.length) throw Error(analysis.conflicts[0]!);
+  if (analysis.conflicts.length) throw new OrdinarySoundGroupConflictError(analysis.conflicts[0]!);
   if (analysis.unauthorizedByMarker.size) {
     const first = [...analysis.unauthorizedByMarker.values()][0]!;
     throw Error(`标记“${first.markerName}”还驱动图层“${first.names.join('、')}”（需额外授权，未选中不得静默跟移）；请明确将其纳入本次授权同移，或改用原接点编辑入口。`);

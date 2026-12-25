@@ -2,7 +2,14 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { AnimationKey, Project, Shot } from '../../../domain';
 import { stagePickEditingScope } from '../../../domain';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
-import { cueLayerShiftedTimes, inspectOrdinarySoundGroup, ordinarySoundAnchorMapping, planOrdinaryPositionGroupRetime } from '../../../domain/ordinary-layer-performance';
+import {
+  cueLayerShiftedTimes,
+  inspectOrdinarySoundGroup,
+  OrdinarySoundGroupConflictError,
+  ordinarySoundAnchorMapping,
+  planOrdinaryPositionGroupRetime,
+  type OrdinarySoundGroupConflict,
+} from '../../../domain/ordinary-layer-performance';
 import { frameIndexForTimeMs, frameTimeMs } from '../../../domain/timeline/frame-grid';
 import type { OrdinaryPositionGroupRetime } from '../../../domain/models/ordinaryLayerPerformance';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -29,7 +36,7 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
   const [protection, setProtection] = useState('');
   const [protectStart, setProtectStart] = useState('');
   const [protectEnd, setProtectEnd] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<{ message: string; conflict?: OrdinarySoundGroupConflict } | null>(null);
   const [markerIds, setMarkerIds] = useState<string[]>([]);
   const [fixedIds, setFixedIds] = useState<string[]>([]);
   const [authorizedLayerIds, setAuthorizedLayerIds] = useState<string[]>([]);
@@ -114,7 +121,11 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     objects,
   ) : undefined;
   const cueLayerOptions = soundInspection?.layers ?? [];
+  const liveConflicts = soundInspection?.conflicts ?? [];
   const activeAuthorizedLayerIds = cueLayerOptions.filter(row => row.authorized).map(row => row.id);
+  const visibleError = error && (!error.conflict || !liveConflicts.some(item =>
+    item.code === error.conflict!.code && item.subjectId === error.conflict!.subjectId))
+    ? error.message : '';
 
   const eligible = (!target || validBinding) && rows.length > 0 && rows.every(row => row.expectedKeys.length >= 2) &&
     selected.every(ref => ref.kind === 'property-key' || ref.kind === 'clip' && ref.clipKind === 'sfx' &&
@@ -127,6 +138,7 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
   const soundKey = JSON.stringify([markerIds, fixedIds, authorizedLayerIds, soundAnchor]);
   useEffect(() => {
     if (preview) { setPreview(undefined); onDraft?.(null); }
+    setError(null);
   }, [snapshot.revision, renderOwner, layerId, shot.id, location, selectionKey, localKey, frames, offset, protection, protectStart, protectEnd, soundKey]);
   useEffect(() => {
     if (!ownsDraft && preview) setPreview(undefined);
@@ -208,8 +220,16 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       setPreview({ input, owner, revision: state.revision, result });
       onDraft?.({ project: result.previewProject, projectInstanceId: owner, revision: state.revision,
         shotId: shot.id, layerId, timeMs: result.entries[0]!.keys[1]!.timeMs });
-      setError('');
-    } catch (cause) { setPreview(undefined); onDraft?.(null); setError(cause instanceof Error ? cause.message : '无法预览。'); }
+      setError(null);
+    } catch (cause) {
+      setPreview(undefined);
+      onDraft?.(null);
+      if (cause instanceof OrdinarySoundGroupConflictError) {
+        setError({ message: cause.message, conflict: cause.conflict });
+      } else {
+        setError({ message: cause instanceof Error ? cause.message : '无法预览。' });
+      }
+    }
   }
   function adopt() {
     try {
@@ -273,9 +293,9 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
         restore(nextSelection, nextTimeAnchor);
         if (target) { liveBinding.current = nextBinding; setBinding(nextBinding); setLocalRows(nextLocal); }
       }
-      setPreview(undefined); onDraft?.(null); setError('');
+      setPreview(undefined); onDraft?.(null); setError(null);
       setProtection('');
-    } catch (cause) { setError(cause instanceof Error ? cause.message : '无法采用。'); }
+    } catch (cause) { setError({ message: cause instanceof Error ? cause.message : '无法采用。' }); }
   }
   if (!eligible && !location && !sourceRows.some(row => row.expectedKeys.length >= 2)) return null;
   return <div className="animation-curve-fields">
@@ -327,7 +347,7 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
         ? [...ids.filter(id => id !== layer.id), layer.id] : ids.filter(id => id !== layer.id))} />
       {layer.authorized ? `已授权跟随 · 随标记“${layer.markerName}”同移：${layer.name}`
         : `需额外授权 · 随标记“${layer.markerName}”同移：${layer.name}`}</label>)}
-    {soundInspection?.conflicts.map(message => <div key={message}>{message}</div>)}</>}
+    {liveConflicts.map(conflict => <div key={`${conflict.code}:${conflict.subjectId}`} role="alert" data-conflict-code={conflict.code}>{conflict.message}</div>)}</>}
     <label>{objects.length > 1 && !withSound ? '对象错开（帧）' : '移动（帧）'}<input type="number" min={-1000} max={1000} step={1}
       value={offset} onChange={event => setOffset(event.target.value)} /></label>
     <Button data-testid="group-retime-preview" disabled={!eligible || !protection} onClick={plan}>预览 {objects.length} 个对象</Button>
@@ -338,6 +358,6 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       <div key={clip.id}>{clip.name}：{clip.beforeMs}→{clip.afterMs}ms · {clip.mode === 'fixed' ? '固定' : clip.markerFollow ? '标记随动' : '选中随动'}</div>)}{preview.result.soundGroup.layers?.map(layer =>
       <div key={layer.id}>{layer.name}：{layer.beforeMs}→{layer.afterMs}ms · 已授权跟随</div>)}</div>}
     {preview && ownsDraft && <Button onClick={() => { setPreview(undefined); onDraft?.(null); }}>取消</Button>}
-    {error && <span role="alert">{error}</span>}
+    {visibleError && <span role="alert">{visibleError}</span>}
   </div>;
 }
