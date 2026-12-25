@@ -163,8 +163,10 @@ export function batchObservationStatusView(data: Row, mode?: ReceiptMode) {
       'screeningSettlement']),
     ...nested(data, 'beatPreview', value => ({ ...pick(value, ['status', 'reason', 'startFrame', 'endFrame']),
       ...each(value, 'lanes', lane => pick(lane, ['candidateId', 'driverMs', 'onsetMs', 'tailEndMs', 'sound'])) })),
-    ...nested(data, 'progress', value => pick(value, ['basis', 'clientPresentation', 'projectionBuilds', 'projectionReuses',
-      'firstReadableFrameMs', 'targetReadableMs', 'prioritiesReadableMs', 'firstPlayableMs', 'firstAudiblePlayableMs', 'fullReadyMs', 'reopenedAtMs', 'settledMs'])),
+    ...nested(data, 'progress', value => ({ ...pick(value, ['basis', 'observationId', 'clientPresentation', 'projectionBuilds', 'projectionReuses',
+      'firstReadableFrameMs', 'targetReadableMs', 'prioritiesReadableMs', 'openingPicturesReadableMs', 'openingSoundReadyMs',
+      'firstPlayableMs', 'firstAudiblePlayableMs', 'fullReadyMs', 'reopenedAtMs', 'settledMs']),
+      ...each(value, 'lanes', lane => pick(lane, ['candidateId', 'targetPngReadableMs', 'openingSoundReadyMs', 'openingSound'])) })),
     ...nested(data, 'unchangedShotReuse', value => pick(value, ['status', 'reason'])),
     ...nested(data, 'flatMotionReuse', value => pick(value, ['status', 'reason'])),
     ...nested(data, 'editorialSupport', value => ({

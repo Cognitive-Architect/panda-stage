@@ -447,6 +447,10 @@ type Batch = {
     projectionReuses: number;
     firstReadableFrameMs?: number;
     targetReadableMs?: number;
+    openingPicturesReadableMs?: number;
+    openingSoundReadyMs?: number;
+    lanes?: { candidateId: string; targetPngReadableMs?: number;
+      openingSoundReadyMs?: number; openingSound?: 'verified-waveform' | 'explicit-silent' | 'unavailable' }[];
     prioritiesReadableMs?: number;
     firstPlayableMs?: number;
     firstAudiblePlayableMs?: number;
@@ -1097,12 +1101,35 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const playback = verifiedPlayback(batch, retained);
     const progress = batch.progress && (({ admittedAt: _, ...evidence }) => {
       void _;
-      return { basis: 'main-admission-to-verified-artifacts' as const, ...evidence,
+      return { basis: 'main-admission-to-verified-artifacts' as const, ...evidence, observationId: batch.id,
         clientPresentation: 'not-observed-by-main' as const };
     })(batch.progress);
     const motionEpoch = batch.motionCandidateId && batch.status === 'completed' ? readVisualEpoch?.() : undefined;
     const priorityFramesReady = !batch.priorityFrames || (batch.assessment.length > 0 &&
       batch.assessment.every(row => batch.priorityFrames!.every(frame => retained.get(row.id)?.has(frame))));
+    const beatPreview = batch.progress?.lanes && (() => {
+      const plan = batch.beatWindow;
+      if (batch.invalidated || batch.cancelling || batch.status === 'cancelled')
+        return { status: 'unavailable', reason: batch.invalidated ? 'stale-observation' : 'cancelled' };
+      if (!plan) return batch.status === 'running' ? { status: 'pending' } : { status: 'unavailable', reason: 'not-planned' };
+      if (plan.status === 'unavailable') return plan;
+      const lost = (!prefix?.file && batch.prefixPlayback) || (batch.beatUsesFullContext && batch.playback && !playback);
+      const terminal = batch.status !== 'running';
+      const allPictures = batch.assessment.every(row => {
+        const frames = retained.get(row.id);
+        return frames && (batch.beatUsesFullContext ? frames.size === batch.continuousFrames!.length
+          : Array.from({ length: plan.endFrame - plan.startFrame + 1 }, (_, i) => i + plan.startFrame).every(frame => frames.has(frame)));
+      });
+      const fullSoundMissing = batch.beatUsesFullContext && terminal && batch.progress!.lanes!.some(row => row.openingSoundReadyMs === undefined);
+      const reason = lost ? 'retained-evidence-lost' : batch.beatPrefixFailure ??
+        (terminal && !allPictures ? 'frames-missing' : fullSoundMissing ? 'sound-unavailable' :
+          terminal && !(batch.beatUsesFullContext ? playback : prefix?.file) ? 'publication-failed' : undefined);
+      return { startFrame: plan.startFrame, endFrame: plan.endFrame,
+        status: reason ? 'unavailable' : batch.beatUsesFullContext ? 'full-context' : prefix?.file ? 'available' : 'pending',
+        ...(reason && { reason }),
+        lanes: [...batch.beatLanes ?? []].map(([candidateId, evidence]) => ({ candidateId, ...evidence })),
+      };
+    })();
     const description = {
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
     setId: batch.scope.setId, shotId: batch.scope.shotId,
@@ -1127,14 +1154,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ...(!gui && playback && { playbackPath: playback }),
       ...(prefix?.file && { prefixPlaybackFrames: prefix.frames, ...(!gui && { prefixPlaybackPath: prefix.file }) }),
       ...(prefix?.audioUnavailable && { prefixAudioUnavailable: true }) }),
-    ...(batch.beatWindow && { beatPreview: batch.beatWindow.status === 'unavailable' ? batch.beatWindow : {
-      startFrame: batch.beatWindow.startFrame, endFrame: batch.beatWindow.endFrame,
-      status: batch.beatUsesFullContext ? 'full-context' : prefix?.file ? 'available'
-        : batch.beatPrefixFailure || batch.prefixPlayback || batch.status !== 'running' ? 'unavailable' : 'pending',
-      ...(batch.beatPrefixFailure && { reason: batch.beatPrefixFailure }),
-      ...(!prefix?.file && batch.prefixPlayback && { reason: 'retained-evidence-lost' }),
-      lanes: [...batch.beatLanes ?? []].map(([candidateId, evidence]) => ({ candidateId, ...evidence })),
-    } }),
+    ...(beatPreview && { beatPreview }),
     ...(batch.sheet && !invalidateFlatReuse(batch) && { contactSheetPath: verifiedFrameReader(batch.sheet.owner)(batch.sheet.contactSheetPath),
       manifestPath: verifiedFrameReader(batch.sheet.owner)(batch.sheet.manifestPath) }),
     ...(batch.sheetError && { sheetError: gui && batch.invalidated ? '工程或打开实例已变化，请重新观察。' : gui ? '暂时无法生成同步播放，可以重新生成。' : batch.sheetError }),
@@ -2125,7 +2145,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       replaced.replacedByJobId = batch.id;
       batch.replacesJobId = replaceQueuedId;
     }
-    if (frameIndexes || action.screening) batch.progress = { admittedAt: performance.now(), projectionBuilds: 0, projectionReuses: 0 };
+    if (frameIndexes || action.screening) batch.progress = { admittedAt: performance.now(), projectionBuilds: 0, projectionReuses: 0,
+      ...(action.continuous?.beatAnchor && { lanes: variants.map(variant => ({ candidateId: variant.id })) }) };
     batches.set(batch.id, batch);
     if (sharedKey) {
       batch.consumers = new Set([batch.id]);
@@ -2237,6 +2258,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (!progress || !batch.priorityFrames?.length || batch.cancelling || invalidateStaleContinuous(batch)) return;
         const target = batch.priorityFrames[0]!;
         const retained = batch.assessment.map(row => retainedContinuousFrames(batch, row.id));
+        for (const lane of progress.lanes ?? []) {
+          const index = batch.assessment.findIndex(row => row.id === lane.candidateId);
+          if (retained[index]?.has(target)) lane.targetPngReadableMs ??= elapsed();
+        }
         // First requested priority is the director's target, not the entire
         // target-plus-neighbor group. Record the first verified observation
         // at a stage boundary, never a guessed per-frame completion time.
@@ -2245,6 +2270,24 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           progress.prioritiesReadableMs ??= elapsed();
       }
 
+      // These are stage-boundary observations of actual verified artifacts,
+      // not an estimate of the cost of an individual render or a display claim.
+      function markBeatPicturesReadable() {
+        if (!progress?.lanes || batch.beatWindow?.status !== 'planned' || batch.cancelling || invalidateStaleContinuous(batch)) return;
+        if (batch.assessment.every(row => {
+          const retained = retainedContinuousFrames(batch, row.id);
+          return openingFrames!.every(frame => retained.has(frame));
+        })) progress.openingPicturesReadableMs ??= elapsed();
+      }
+      function markBeatAudio(candidateId: string, state: NonNullable<NonNullable<NonNullable<Batch['progress']>['lanes']>[number]['openingSound']>) {
+        if (!progress?.lanes || batch.beatWindow?.status !== 'planned' || batch.cancelling || invalidateStaleContinuous(batch)) return;
+        const lane = progress.lanes.find(row => row.candidateId === candidateId);
+        if (!lane || lane.openingSound !== undefined) return;
+        lane.openingSound = state;
+        if (state !== 'unavailable') lane.openingSoundReadyMs = elapsed();
+        if (progress.openingPicturesReadableMs !== undefined && progress.lanes.every(row => row.openingSoundReadyMs !== undefined))
+          progress.openingSoundReadyMs ??= elapsed();
+      }
       async function borrowVerifiedFlatFrames(source: Batch) {
         if (!admittedFlatEpoch || readVisualEpoch?.() !== admittedFlatEpoch) {
           const result = { status: 'fresh', reason: 'renderer-epoch-not-verified' } as const;
@@ -2739,6 +2782,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 if (job.error) row.error = job.error;
               }
               if (priorityOnly) continue;
+              const beatStage = stage === 'prefix' || (batch.beatUsesFullContext && stage === 'remainder');
+              if (beatStage) markBeatPicturesReadable();
               if (stage === 'intermediate') {
                 if (batch.progressiveAudio && progressiveLanes.has(variant.id)) {
                   try {
@@ -2761,6 +2806,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 continuous.peerFrames?.values().next().value?.job;
               const initial = stage === 'prefix';
               const audibleFrames = initial ? openingFrames! : frameIndexes!;
+              if (beatStage && !initial && continuous.soundtrack &&
+                  verifiedFrameReader(continuous.soundtrack.owner)(continuous.soundtrack.path) &&
+                  retainedContinuousFrames(batch, variant.id).size === audibleFrames.length)
+                markBeatAudio(variant.id, 'verified-waveform');
               if (owner && (initial || !continuous.soundtrack) && !batch.cancelling) {
                 try {
                   // Bound audio on disk, not just with the player's RAF. A
@@ -2775,6 +2824,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                       if (batch.beatLanes?.get(variant.id)?.sound === 'scheduled') throw new Error('Selected beat soundtrack missing.');
                       continuous.targetSoundReady = true;
                     }
+                    if (beatStage && batch.beatLanes?.get(variant.id)) markBeatAudio(variant.id,
+                      batch.beatLanes.get(variant.id)!.sound === 'silent' ? 'explicit-silent' : 'unavailable');
                     continue;
                   }
                   const retained = retainedContinuousFrames(batch, variant.id);
@@ -2782,6 +2833,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                     const message = '本版画格不齐，完整同期声不可试听。';
                     if (initial) continuous.prefixAudioError = message;
                     else continuous.audioError = message;
+                    if (beatStage) markBeatAudio(variant.id, 'unavailable');
                     continue;
                   }
                   if (initial && progressiveEligible && frameTimeMs(frameIndexes!.at(-1)! + 1, fps) <= target.durationMs && !silentLanes.has(variant.id)) {
@@ -2809,7 +2861,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                     // Verify exactly the playable range on the same PCM clock.
                     clipObservationPcmPrefix(bytes, audibleFrames.length, fps, audibleFrames.length);
                     continuous.targetSoundReady = true;
-                  }
+                    if (beatStage) markBeatAudio(variant.id, 'verified-waveform');
+                  } else if (beatStage) markBeatAudio(variant.id,
+                    soundtrack && verifiedFrameReader(owner)(soundtrack) ? 'verified-waveform' : 'unavailable');
                   if (soundtrack) {
                     if (initial) continuous.prefixSoundtrack = { owner, path: soundtrack };
                     else continuous.soundtrack = { owner, path: soundtrack };
@@ -2820,6 +2874,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                       ? error.message : '这个候选的同期声暂不可用。画格仍可对照。';
                     if (initial) continuous.prefixAudioError = message;
                     else continuous.audioError = message;
+                    if (beatStage) markBeatAudio(variant.id, 'unavailable');
                   }
                 }
               }
@@ -2854,7 +2909,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           } catch (error) {
             row.error = error instanceof Error ? error.message : 'The rehearsal candidate could not be rendered.';
           } finally {
-            if (priorityOnly && index === variants.length - 1) markPrioritiesReadable();
+            if (priorityOnly && (progress?.lanes || index === variants.length - 1)) markPrioritiesReadable();
           }
         }
         if (silhouette && !batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
@@ -2998,7 +3053,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 frameIndex: batch.continuousFrames![i]!, path: frame.path, region: 'region' in frame ? frame.region : null,
               })) : [],
             })), (file, identity) => { owned.files.set(file, identity); },
-              batch.borrowedJobs?.has(owner) ? batch.id : undefined, referenceLane, undefined, batch.editorialReview?.frame ?? (targetLocalPlayback ? batch.priorityFrames?.[0] : undefined));
+              batch.borrowedJobs?.has(owner) ? batch.id : undefined, referenceLane, undefined, batch.editorialReview?.frame ?? (targetLocalPlayback ? batch.priorityFrames?.[0] : undefined),
+              playbackDiagnostic(batch.continuousFrames![0]!));
             if (!batch.cancelling && !invalidateFlatReuse(batch)) {
               const audible = new Map(rows.flatMap(row => {
                 const soundtrack = batch.continuousRows!.get(row.id)?.soundtrack;
@@ -3058,6 +3114,21 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
     }
 
+    function playbackDiagnostic(firstFrame: number) {
+      if (!beatAnchor || !batch.progress) return undefined;
+      const { admittedAt, ...evidence } = batch.progress;
+      void admittedAt;
+      return { jobId: batch.id, targetFrame: batch.priorityFrames?.[0],
+        main: evidence, fallback: batch.beatWindow?.status === 'unavailable' ? batch.beatWindow.reason : batch.beatPrefixFailure ??
+          (batch.beatUsesFullContext && batch.progress.lanes?.some(row => row.openingSoundReadyMs === undefined) ? 'sound-unavailable' : undefined),
+        lanes: batch.assessment.map(row => {
+          const lane = batch.beatLanes?.get(row.id);
+          const startMs = sampleTime(firstFrame, batch.fps!);
+          return { candidateId: row.id, ...(lane && { sound: lane.sound,
+            onsetOffsetMs: lane.onsetMs - startMs, tailEndOffsetMs: lane.tailEndMs - startMs }) };
+        }) };
+    }
+
     async function writePlayablePrefix(currentBatch: Batch) {
       const requested = currentBatch.continuousFrames!;
       const lanes = currentBatch.assessment.map(row => ({
@@ -3085,7 +3156,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const register = (file: string, identity: BigIntStats) => { owned.files.set(file, identity); };
       const prefix = { endFrame: requested.at(-1)!, ...(targetLocalPlayback && { targetLocal: true as const }) };
       const playbackPath = await writeContinuousComparison(owned.directory, currentBatch.fps!, candidates,
-        register, currentBatch.id + '-start', undefined, prefix);
+        register, currentBatch.id + '-start', undefined, prefix, undefined, playbackDiagnostic(frames[0]!));
       const record: NonNullable<Batch['prefixPlayback']> = { owner, path: playbackPath, frames, soundtracks, candidates, variants: new Map(), ...(targetLocalPlayback && { targetLocal: true }) };
       currentBatch.prefixPlayback = record;
       if (soundtracks.length && !targetLocalPlayback) {

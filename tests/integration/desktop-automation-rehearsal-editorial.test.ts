@@ -2018,8 +2018,20 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
       prefixPlaybackFrames: Array.from({ length: 12 }, (_, index) => 86 + index),
       beatPreview: { status: 'available', startFrame: 86, endFrame: 97, lanes: [
         { onsetMs: 3958, tailEndMs: 4078, sound: 'scheduled' }, { onsetMs: 3833, tailEndMs: 3953, sound: 'scheduled' },
-      ] }, candidates: [{ completedFrames: 120 }, { completedFrames: 120 }] });
+      ] }, progress: { targetReadableMs: expect.any(Number), openingPicturesReadableMs: expect.any(Number),
+        openingSoundReadyMs: expect.any(Number), firstPlayableMs: expect.any(Number), fullReadyMs: expect.any(Number),
+        lanes: [
+          { candidateId: start.setId, targetPngReadableMs: expect.any(Number), openingSoundReadyMs: expect.any(Number), openingSound: 'verified-waveform' },
+          { candidateId: early, targetPngReadableMs: expect.any(Number), openingSoundReadyMs: expect.any(Number), openingSound: 'verified-waveform' },
+        ], clientPresentation: 'not-observed-by-main' }, candidates: [{ completedFrames: 120 }, { completedFrames: 120 }] });
+    expect(status.progress.openingPicturesReadableMs).toBeGreaterThanOrEqual(status.progress.targetReadableMs);
+    expect(status.progress.openingSoundReadyMs).toBeGreaterThanOrEqual(status.progress.openingPicturesReadableMs);
+    expect(status.progress.firstPlayableMs).toBeGreaterThanOrEqual(status.progress.openingSoundReadyMs);
+    expect(status.progress.fullReadyMs).toBeGreaterThanOrEqual(status.progress.firstPlayableMs);
     const page = await readFile(status.prefixPlaybackPath, 'utf8');
+    expect(page).toContain('"jobId":"'+jobId+'"');
+    expect(page).toContain('"onsetOffsetMs":375');
+    expect(page).toContain('"onsetOffsetMs":250');
     const tracks = [...page.matchAll(/"audioSrc":"([^"]+\.wav)"/gu)].map(match =>
       path.resolve(path.dirname(status.prefixPlaybackPath), decodeURIComponent(match[1]!)));
     expect(tracks).toHaveLength(2);
@@ -2027,6 +2039,20 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
       const wave = readWaveMetadata(await readFile(track))!;
       expect(wave.dataBytes / wave.blockAlign).toBe(24000);
     }
+    // If the declared context itself is the common beat window, the full
+    // publication still measures the exact same artifact stages without a fake prefix.
+    const fullJob = randomUUID();
+    expect((await run('rehearsal', { session, action: { ...action, jobId: fullJob, continuous: {
+      ...continuous, startFrame: 86, endFrame: 97,
+    } } })).ok).toBe(true);
+    await whenSettled(fullJob);
+    const full = (await run('job.status', { jobId: fullJob })).data;
+    expect(full).toMatchObject({ status: 'completed', playbackAvailable: true,
+      beatPreview: { status: 'full-context', startFrame: 86, endFrame: 97 }, progress: {
+        observationId: fullJob, openingPicturesReadableMs: expect.any(Number), openingSoundReadyMs: expect.any(Number),
+        fullReadyMs: expect.any(Number), lanes: [{ openingSound: 'verified-waveform' }, { openingSound: 'verified-waveform' }],
+      } });
+    expect(full).not.toHaveProperty('prefixPlaybackFrames');
     const invalidJob = randomUUID();
     expect((await run('rehearsal', { session, action: { ...action, jobId: invalidJob, continuous: {
       ...continuous, startFrame: 83, endFrame: 94,
@@ -2036,6 +2062,7 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
     expect(invalid).toMatchObject({ status: 'completed', priorityFramesReady: true, playbackAvailable: true,
       beatPreview: { status: 'unavailable', reason: 'outside-context' } });
     expect(invalid).not.toHaveProperty('prefixPlaybackFrames');
+    expect(invalid.progress).not.toHaveProperty('openingSoundReadyMs');
     expect(editorProjectStore.getSnapshot()?.revision).toBe(revision);
   } finally { await ctx.cleanup(); }
 }, 30_000);

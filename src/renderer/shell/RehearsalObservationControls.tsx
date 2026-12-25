@@ -44,8 +44,18 @@ const ObservationReceipt = z.object({
   playbackAvailable: z.boolean(),
   prefixPlaybackFrames: z.array(z.int().nonnegative()).optional(),
   prefixAudioUnavailable: z.literal(true).optional(),
+  progress: z.object({ basis: z.literal('main-admission-to-verified-artifacts'), observationId: z.uuid().optional(),
+    clientPresentation: z.literal('not-observed-by-main'),
+    firstReadableFrameMs: z.number().nonnegative().optional(), targetReadableMs: z.number().nonnegative().optional(),
+    prioritiesReadableMs: z.number().nonnegative().optional(), openingPicturesReadableMs: z.number().nonnegative().optional(),
+    openingSoundReadyMs: z.number().nonnegative().optional(), firstPlayableMs: z.number().nonnegative().optional(),
+    firstAudiblePlayableMs: z.number().nonnegative().optional(), fullReadyMs: z.number().nonnegative().optional(),
+    settledMs: z.number().nonnegative().optional(),
+    lanes: z.array(z.object({ candidateId: z.uuid(), targetPngReadableMs: z.number().nonnegative().optional(),
+      openingSoundReadyMs: z.number().nonnegative().optional(), openingSound: z.enum(['verified-waveform', 'explicit-silent', 'unavailable']).optional() })).optional(),
+  }).optional(),
   beatPreview: z.object({ status: z.enum(['pending', 'available', 'unavailable', 'full-context']),
-    reason: z.enum(['anchor-unverified', 'outside-context', 'short-window-budget', 'frames-missing', 'sound-unavailable', 'publication-failed', 'retained-evidence-lost']).optional(),
+    reason: z.enum(['anchor-unverified', 'outside-context', 'short-window-budget', 'frames-missing', 'sound-unavailable', 'publication-failed', 'retained-evidence-lost', 'stale-observation', 'cancelled', 'not-planned']).optional(),
     startFrame: z.int().nonnegative().optional(), endFrame: z.int().nonnegative().optional(),
     lanes: z.array(z.object({ candidateId: z.uuid(), driverMs: z.number(), onsetMs: z.number(), tailEndMs: z.number(), sound: z.enum(['scheduled', 'silent']) })).optional(),
   }).optional(),
@@ -73,12 +83,25 @@ const ObservationReceipt = z.object({
 type Receipt = z.infer<typeof ObservationReceipt>;
 const verifiedMotionCandidate = (receipt: Receipt, candidateId: string) =>
   receipt.status === 'completed' && receipt.candidates.some(row => row.id === candidateId && row.verifiedMotionFrames && !row.missing.length);
-type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; receiptOrder?: number; statusError?: string; controlError?: string; expired?: true; originSupport?: Receipt['editorialSupport'] };
+type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; submittedAt?: number; receiptOrder?: number; statusError?: string; controlError?: string; expired?: true; originSupport?: Receipt['editorialSupport'] };
 // Order responses by when status was requested, not when a prior file read began.
 function applyReceipt(entry: ObservationEntry, next: Receipt, order: number): ObservationEntry {
   if (order <= (entry.receiptOrder ?? 0) || next.revision !== entry.receipt.revision ||
       (entry.receipt.status !== 'running' && next.status === 'running')) return entry;
   return { ...entry, receipt: next, receiptOrder: order, statusError: undefined };
+}
+
+/** Same Main observation timings are useful on demand; never infer actual
+ * presentation or hearing from an artifact's readiness. */
+function ObservationStageTimings({ receipt }: { receipt: Receipt }) {
+  const timings = receipt.progress!;
+  const ms = (value: number | undefined) => value === undefined ? '—' : Math.round(value) + ' ms';
+  return <details data-observation-job={timings.observationId ?? receipt.jobId}>
+    <summary>观察阶段统计</summary>
+    <p>自 Main 受理：目标 PNG 齐 {ms(timings.targetReadableMs)} · 节拍画格齐 {ms(timings.openingPicturesReadableMs)} · 各版节拍同期声准备 {ms(timings.openingSoundReadyMs)} · 可播文件 {ms(timings.firstPlayableMs)} · 完整就绪 {ms(timings.fullReadyMs)}</p>
+    {timings.lanes?.map(lane => <p key={lane.candidateId}>{receipt.candidates.find(row => row.id === lane.candidateId)?.label ?? '候选'} · 目标 PNG {ms(lane.targetPngReadableMs)} · {lane.openingSound === 'explicit-silent' ? '明确静音' : lane.openingSound === 'verified-waveform' ? '同期声文件已核验' : lane.openingSound === 'unavailable' ? '同期声不可用' : '同期声待核对'} {ms(lane.openingSoundReadyMs)}</p>)}
+    <p>客户端画布、媒体时钟与掉帧见同一观察的回放统计；不等于实际显示或导演听感。</p>
+  </details>;
 }
 
 const PriorityPreview = z.object({
@@ -91,9 +114,9 @@ const PriorityPreview = z.object({
 
 type PictureMarkerSource = { jobId: string; frameIndex: number; id: string; version: number; label: string };
 
-function PriorityPresentation({ value, laneOrder, eyeMarker }: {
-  value: z.infer<typeof PriorityPreview>; laneOrder: readonly string[];
-  eyeMarker?: { width: number; height: number; mark: (region: string, kind: 'eye' | 'hand' | 'mouth', source: PictureMarkerSource) => void };
+function PriorityPresentation({ value, laneOrder, eyeMarker, submittedAt }: {
+  value: z.infer<typeof PriorityPreview>; laneOrder: readonly string[]; submittedAt?: number;
+  eyeMarker?: { width: number; height: number; mark: (region: string, kind: 'eye' | 'hand', source: PictureMarkerSource) => void };
 }) {
   const [marker, setMarker] = useState<{ id: string; kind: 'eye' | 'hand' | 'mouth'; first?: { x: number; y: number } }>();
 
@@ -105,6 +128,7 @@ function PriorityPresentation({ value, laneOrder, eyeMarker }: {
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; decodeEpochs.current.clear(); }; }, []);
   const mountedAt = useRef(performance.now());
+  const submissionToMountMs = submittedAt === undefined ? undefined : Math.max(0, mountedAt.current - submittedAt);
   const [decodedAtMs, setDecodedAtMs] = useState<number>();
   const [viewportAtMs, setViewportAtMs] = useState<number>();
   const [presented, setPresented] = useState(false);
@@ -154,9 +178,14 @@ function PriorityPresentation({ value, laneOrder, eyeMarker }: {
     data-observation-viewport-opportunity={presented ? "observed" : "unknown"}
     data-observation-timing-basis="priority-component-mount"
     data-observation-decode-ms={!value.missingRows?.length && decoded.size === value.rows.length ? decodedAtMs : undefined}
-    data-observation-viewport-opportunity-ms={presented ? viewportAtMs : undefined}>
+    data-observation-viewport-opportunity-ms={presented ? viewportAtMs : undefined}
+    data-observation-submit-to-decode-ms={submissionToMountMs !== undefined && decodedAtMs !== undefined &&
+      !value.missingRows?.length && decoded.size === value.rows.length ? Math.round(submissionToMountMs + decodedAtMs) : undefined}
+    data-observation-submit-to-viewport-opportunity-ms={submissionToMountMs !== undefined && presented && viewportAtMs !== undefined
+      ? Math.round(submissionToMountMs + viewportAtMs) : undefined}>
     <span role="status">{presented ? '全部优先画格已加载，视口相交并经过绘制机会（裁剪、遮挡和实际显示未核验）'
       : 'Main 画格已可读；客户端呈现未证实'} · 客户端明确解码 {decoded.size}/{value.rows.length} 张；不等于实际显示。</span>
+    {submissionToMountMs !== undefined && <details><summary>客户端画格耗时</summary><p>自提交（含等待和打开优先画格）：明确解码齐 {decodedAtMs !== undefined && !value.missingRows?.length && decoded.size === value.rows.length ? Math.round(submissionToMountMs + decodedAtMs) + ' ms' : '—'} · 视口绘制机会 {presented && viewportAtMs !== undefined ? Math.round(submissionToMountMs + viewportAtMs) + ' ms' : '—'}；物理显示未知。</p></details>}
     <div ref={surface} className="rehearsal-priority-previews" aria-label={'F' + value.frameIndex + ' 版本对照'}>
       {laneOrder.map(id => {
         const row = value.rows.find(item => item.id === id);
@@ -695,6 +724,7 @@ export function RehearsalObservationControls({
         action = { ...action, candidateVersions: versions as { id: string; version: number }[] };
       }
       if (verifySource && !await verifySource()) return;
+      const submittedAt = performance.now();
       const response = await submit(action);
       if (!response.ok) {
         setSubmissionError({ scope, message: response.message });
@@ -704,7 +734,7 @@ export function RehearsalObservationControls({
       }
       const receipt = ObservationReceipt.parse(response.data);
       setHistory(previous => ({ scope, entries: [
-        ...(previous?.scope === scope ? previous.entries.slice(-11) : []), { action, receipt, ...(originSupport ? { originSupport } : {}) },
+        ...(previous?.scope === scope ? previous.entries.slice(-11) : []), { action, receipt, submittedAt, ...(originSupport ? { originSupport } : {}) },
       ] }));
       setJobId(action.jobId);
     } catch { setSubmissionError({ scope, message: '无法开始观察，请重新选择画格。' }); }
@@ -1225,8 +1255,10 @@ export function RehearsalObservationControls({
         'anchor-unverified': '所选拟音和动作接点尚不能核实。', 'outside-context': '所选响点或尾音超出完整选段。',
         'short-window-budget': '必要尾音需要更长选段。', 'frames-missing': '共同节拍画格不全。',
         'sound-unavailable': '同期声未能核实，并非静音。', 'publication-failed': '局部播放未能生成。',
-        'retained-evidence-lost': '局部声画已失效。',
+        'retained-evidence-lost': '局部声画已失效。', 'stale-observation': '工程或观察范围已失效。',
+        'cancelled': '观察已停止。', 'not-planned': '节拍计划未能完成。',
       })[receipt.beatPreview.reason ?? 'publication-failed']} 可查看目标静帧或完整选段。</span>}
+      {receipt?.progress && acceptedAction?.continuous?.beatAnchor && <ObservationStageTimings receipt={receipt} />}
       {receipt?.prefixAudioUnavailable && !receipt.playbackAvailable &&
         <span role="status">开头同期声已失效。</span>}
       {receipt && !running && !priorRange?.editorialSequenceId &&
@@ -1416,6 +1448,7 @@ export function RehearsalObservationControls({
     </details>
     {!expired && priorityError?.binding === priorityContextBinding && <span role="alert">{priorityError.message}</span>}
     {shownPreview && acceptedAction && <PriorityPresentation key={priorityBinding} value={shownPreview} laneOrder={acceptedAction.candidateIds}
+      submittedAt={selected?.submittedAt}
       eyeMarker={stageSize && acceptedAction.shotId === shotId && scopeApplicable && !!auditLayers?.length && !busy && !acceptedAction.region &&
         !acceptedAction.continuous?.follow && !acceptedAction.continuous?.projectTimeline &&
         (!acceptedAction.continuous?.editorialSequenceId || acceptedAction.continuous.editorialOccurrenceId === manualOccurrence?.id && priorityFrame === targetFrame) &&
