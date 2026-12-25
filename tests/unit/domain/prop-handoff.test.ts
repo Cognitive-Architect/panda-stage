@@ -404,3 +404,77 @@ it('catches an already authored flight without snapping and holds the real hand 
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(flow.shots);
   } finally { editorProjectStore.clear(); }
 });
+
+it('repairs only an explicitly authorised one-hand hold, preserving release and the free trajectory', () => {
+  const { project, shotId, input } = handoffFixture();
+  const shot = project.shots.find(row => row.id === shotId)!;
+  const object = shot.layers.find(row => row.id === input.propId)!;
+  const mark = object.contactMarks!.find(row => row.id === input.second.markId)!;
+  const frame = 12, releaseFrame = 16;
+  const center = createCharacterPartAnimationClip(project, shotId, input.second.actorId).adaptiveBasis.fixedCharacterCenter;
+  const at = (source: typeof project, timeMs: number, id: string) => evaluateShotAtTime(source.shots.find(row => row.id === shotId)!, timeMs, source).layers.find(row => row.id === id)!;
+  const align = (f: number) => {
+    const t = frameTimeMs(f), actor = at(project, t, input.second.actorId), leaf = actor.characterBonePose!.find(row => row.boneId === input.second.handId)!.world;
+    const hand = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(actor, center), { x: leaf.tx, y: leaf.ty });
+    const world = evaluatedLayerWorldMatrix(at(project, t, object.id)), grip = pointThroughContactMatrix(world, mark.start);
+    return { x: world.tx + hand.x - grip.x, y: world.ty + hand.y - grip.y };
+  };
+  const launch = evaluatedLayerWorldMatrix(at(project, frameTimeMs(8), object.id));
+  const contact = align(frame), tail = align(releaseFrame);
+  const authored = new LayerMotionService().applyStagedPositionSamples(project, { shotId, layerId: object.id }, [
+    { timeMs: frameTimeMs(8), point: { x: launch.tx, y: launch.ty } },
+    { timeMs: frameTimeMs(frame), point: contact },
+    { timeMs: frameTimeMs(frame + 2), point: { x: contact.x + 22, y: contact.y + 11 } },
+    { timeMs: frameTimeMs(releaseFrame), point: tail },
+    { timeMs: frameTimeMs(releaseFrame + 3), point: { x: tail.x + 31, y: tail.y + 22 } },
+  ], false);
+  const command = { propId: object.id, receiverId: input.second.actorId, handId: input.second.handId,
+    markId: mark.id, frame, releaseFrame, holdRepair: { intent: 'continuous-grip' as const } };
+  // A formal receipt lives on the door, not on the actor or candidate prop.
+  // Use an independent asset so no same-asset visibility guard can mask this regression.
+  const doorAsset = { ...authored.assets.find(row => object.source.kind === 'asset' && row.id === object.source.assetId)!, id: randomUUID(), name: '门' };
+  const doorId = randomUUID();
+  const doorGrip = { actorLayerId: command.receiverId, sourceEventId: randomUUID(), hingeMarkId: randomUUID(), gripMarkId: randomUUID(),
+    handBoneId: command.handId, gripFrame: 13, handoffFrame: 14, releaseFrame: 15, recoveryFrame: 17,
+    actionId: randomUUID(), eventId: randomUUID(), releaseMarkerId: randomUUID(), restoreKeyAdded: false, generatedDigest: '0'.repeat(64) };
+  const withDoor = (receipt: typeof doorGrip) => ProjectSchema.parse({ ...authored, assets: [...authored.assets, doorAsset],
+    shots: authored.shots.map(row => row.id !== shotId ? row : { ...row, layers: [...row.layers,
+      { ...object, id: doorId, name: '门', source: { kind: 'asset', assetId: doorAsset.id }, contactMarks: undefined, doorGrip: receipt }] }) });
+  expect(() => planAuthoredPropCatch(withDoor(doorGrip), shotId, command)).toThrow(/所选手.*门/u);
+  expect(planAuthoredPropCatch(withDoor({ ...doorGrip, gripFrame: 9, handoffFrame: 10, releaseFrame: frame }), shotId, command).holdRepair).toBeDefined();
+  expect(planAuthoredPropCatch(withDoor({ ...doorGrip, gripFrame: releaseFrame, handoffFrame: 17, releaseFrame: 18, recoveryFrame: 19 }), shotId, command).holdRepair).toBeDefined();
+  expect(planAuthoredPropCatch(withDoor({ ...doorGrip, actorLayerId: input.first.actorId }), shotId, command).holdRepair).toBeDefined();
+  expect(planAuthoredPropCatch(withDoor({ ...doorGrip, handBoneId: randomUUID() }), shotId, command).holdRepair).toBeDefined();
+  const plan = planAuthoredPropCatch(authored, shotId, command);
+  expect(plan.holdRepair).toMatchObject({ basis: 'native-geometry', requiresVisualReview: true, preservedFreeTrajectory: true });
+  expect(plan.maxHoldGapPx).toBeLessThanOrEqual(2);
+  expect(plan.project.shots.find(row => row.id === shotId)!.layers.filter(row => row.id !== object.id))
+    .toEqual(authored.shots.find(row => row.id === shotId)!.layers.filter(row => row.id !== object.id));
+  const matrix = (source: typeof authored, ms: number) => evaluatedLayerWorldMatrix(at(source, ms, object.id));
+  for (const ms of [frameTimeMs(10), frameTimeMs(frame) - 1, frameTimeMs(releaseFrame), frameTimeMs(releaseFrame) + 1,
+    frameTimeMs(releaseFrame + 1), frameTimeMs(releaseFrame + 3)]) expect(matrix(plan.project, ms)).toEqual(matrix(authored, ms));
+  expect(matrix(plan.project, frameTimeMs(frame + 2)).tx).not.toBeCloseTo(matrix(authored, frameTimeMs(frame + 2)).tx);
+  expect(() => planAuthoredPropCatch(authored, shotId, { ...command, holdRepair: { ...command.holdRepair, occludedFrames: [14] } })).toThrow(/遮挡/u);
+  expect(() => planAuthoredPropCatch(authored, shotId, { ...command, holdRepair: { ...command.holdRepair, intentionalSlipFrames: [14] } })).toThrow(/有意/u);
+  editorProjectStore.open('hold-repair.pandastage', authored);
+  try {
+    const before = editorProjectStore.getSnapshot()!;
+    const session = { sessionId: randomUUID(), projectId: authored.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    let preview: typeof authored | undefined;
+    const invoke = (name: 'prop.handoff.catch.plan' | 'prop.handoff.catch.apply', reviewedVisible?: true) =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId,
+        requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+        command: { name, session, shotId, expectedRevision: before.revision,
+          input: { ...command, holdRepair: { ...command.holdRepair, reviewedVisible } },
+          ...(name.endsWith('.plan') && { previewInEditor: true }) },
+      }), candidate => { preview = candidate; return true; });
+    expect(invoke('prop.handoff.catch.plan')).toMatchObject({ ok: true, data: { previewed: true } });
+    expect(invoke('prop.handoff.catch.apply')).toMatchObject({ ok: false });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(invoke('prop.handoff.catch.apply', true)).toMatchObject({ ok: true, data: { status: 'applied' } });
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(preview!.shots);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(authored.shots);
+  } finally { editorProjectStore.clear(); }
+});

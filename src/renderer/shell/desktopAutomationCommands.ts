@@ -879,7 +879,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           });
         return { ok: true, data: { ...receipt, previewed, revision: current.revision } };
       }
-      editorProjectStore.updateProject(project, receipt.generatedFlight ? '采纳飞行接住' : '采纳已对齐的道具接住');
+      if (command.input.holdRepair && !command.input.holdRepair.reviewedVisible)
+        throw Error('握持修复仅为原生几何候选；实际画面确认无未知遮挡或有意滑动后才能采纳。');
+      editorProjectStore.updateProject(project, receipt.holdRepair ? '采纳局部握持修复' : receipt.generatedFlight ? '采纳飞行接住' : '采纳已对齐的道具接住');
       return outcome(current.revision, { ...receipt, status: 'applied' });
     }
     if (command.name === 'prop.handoff.plan' || command.name === 'prop.handoff.apply') {

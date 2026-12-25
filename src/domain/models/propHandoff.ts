@@ -25,6 +25,13 @@ export const PropHandoffTimingSchema = PropHandoffSchema.omit({ propId: true, ou
 export const AuthoredPropCatchSchema = z.strictObject({
   propId: IdSchema, receiverId: IdSchema, handId: IdSchema, markId: IdSchema,
   frame: Frame.min(1), releaseFrame: Frame,
+  /** Explicit authorisation for local X/Y repair, not a new physical solver. */
+  holdRepair: z.strictObject({
+    intent: z.literal('continuous-grip'),
+    occludedFrames: z.array(Frame).max(24).optional(),
+    intentionalSlipFrames: z.array(Frame).max(24).optional(),
+    reviewedVisible: z.literal(true).optional(),
+  }).optional(),
   flight: z.strictObject({
     startFrame: Frame, liftPx: z.number().min(0).max(8192),
     speedMode: z.enum(['constant', 'ease-in-out']).optional(),
@@ -36,7 +43,7 @@ export const AuthoredPropCatchSchema = z.strictObject({
 export type AuthoredPropCatch = z.infer<typeof AuthoredPropCatchSchema>;
 
 /** Reversible evidence for a locally generated, not cross-cut catch. */
-export const GeneratedPropCatchTimingSchema = AuthoredPropCatchSchema.omit({ propId: true }).extend({
+export const GeneratedPropCatchTimingSchema = AuthoredPropCatchSchema.omit({ propId: true, holdRepair: true }).extend({
   flight: AuthoredPropCatchSchema.shape.flight.unwrap().omit({ editorialCut: true }),
   launch: z.strictObject({ x: z.number().finite(), y: z.number().finite() }),
   propAssetId: IdSchema, gripPoint: z.strictObject({ x: z.number().finite(), y: z.number().finite() }),

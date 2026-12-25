@@ -478,6 +478,7 @@ export class LayerMotionService {
     project: Project, input: LayerMotionTargetInput,
     samples: readonly { timeMs: number; point: Point }[],
     replaceInside: boolean,
+    preserveBothBoundaries = false,
   ): Project {
     const { shot, layer } = reusableActionLayerContext(project, input);
     const start = samples[0]?.timeMs, end = samples.at(-1)?.timeMs;
@@ -498,7 +499,7 @@ export class LayerMotionService {
     if (conflict) throw new Error(conflict);
     const evaluate = (timeMs: number) => projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, timeMs, project))
       .layers.find(layer => layer.id === input.layerId);
-    return this.writeStagePositionSamples(project, shot, layer, samples, 'keep-start', evaluate);
+    return this.writeStagePositionSamples(project, shot, layer, samples, preserveBothBoundaries ? 'keep-boundaries' : 'keep-start', evaluate);
   }
 
   private writeStagePositionSamples(

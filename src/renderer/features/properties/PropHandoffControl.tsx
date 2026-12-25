@@ -67,6 +67,9 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   }));
   const [plan, setPlan] = useState<{ snapshot: EditorProjectSnapshot; shotId: string; layerId: string; instance: ReturnType<typeof editorProjectStore.getProjectInstanceId>; start: number; target: string; result: ReturnType<typeof planPropHandoff> }>();
   const [catchHold, setCatchHold] = useState(4);
+  const [catchRepair, setCatchRepair] = useState(false);
+  const [catchPreviewRequested, setCatchPreviewRequested] = useState(false);
+  const [catchReviewed, setCatchReviewed] = useState(false);
   const [catchHand, setCatchHand] = useState('');
   const [catchMark, setCatchMark] = useState('');
   const [flight, setFlight] = useState({ enabled: false, frames: 6, liftPx: 60, ease: false, giver: '', cut: false });
@@ -173,6 +176,7 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
     if (!live() || old || !canPrepare || !receiver) return;
     const frame = frameIndexForTimeMs(currentTimeMs);
     setPlan(undefined); setCatchPlan(undefined); setError('');
+    setCatchPreviewRequested(false); setCatchReviewed(false);
     const startFrame = frame - flight.frames;
     const sequence = snapshot.project.editorialSequences?.find(row => row.id === snapshot.project.activeEditorialSequenceId);
     const occurrences = sequence?.occurrences.filter(row => row.shotId === shot.id);
@@ -183,6 +187,7 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
       setCatchPlan({ snapshot, timeMs: atFrame(currentTimeMs), value: planAuthoredPropCatch(snapshot.project, shot.id, {
         propId: layer.id, receiverId: receiver.actorId, handId: receiver.handId,
         markId: catchMark || marks[0]!.id, frame, releaseFrame: frame + catchHold,
+        ...(!flight.enabled && catchRepair && { holdRepair: { intent: 'continuous-grip' as const } }),
         ...(flight.enabled && { flight: { startFrame, liftPx: flight.liftPx,
           speedMode: flight.ease ? 'ease-in-out' as const : 'constant' as const, releaseFromActorId: flight.giver || undefined,
           ...(flight.cut && sequence && occurrences?.[0] && { editorialCut: { sequenceId: sequence.id, occurrenceId: occurrences[0].id,
@@ -291,6 +296,9 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
           <label><input type="checkbox" checked={flight.ease} onChange={event => changeFlight({ ease: event.target.checked })} />飞行缓入缓出</label>
           <label><input type="checkbox" checked={flight.cut} onChange={event => changeFlight({ cut: event.target.checked })} />在飞行中点建独立切镜</label>
         </>}
+        {!flight.enabled && <label><input type="checkbox" checked={catchRepair} onChange={event => {
+          setCatchRepair(event.target.checked); setCatchPlan(undefined); setCatchReviewed(false); setCatchPreviewRequested(false);
+        }} />仅修复指定握持区的位移，保留放手后自由轨迹</label>}
         <label>接住手骨<select value={catchHand} onChange={event => { setCatchHand(event.target.value); setCatchPlan(undefined); }}>
           <option value="">选择手</option>{choices.map(row => <option key={row.key} value={row.key}>{row.name}</option>)}
         </select></label>
@@ -301,17 +309,23 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
           value={String(catchHold)} min={1} max={24} step={1} onCommit={value => {
             setCatchHold(Math.round(value)); setCatchPlan(undefined);
           }} />
-        <Button variant="secondary" disabled={!catchHand} onClick={prepareCatch}>{flight.enabled ? '生成并检查接住弧线' : '检查播放头的接住点'}</Button>
+        <Button variant="secondary" disabled={!catchHand} onClick={prepareCatch}>{flight.enabled ? '生成并检查接住弧线' : catchRepair ? '检查局部握持修复' : '检查播放头的接住点'}</Button>
         {caught && <>
           <output>F{caught.frame} 接住 · F{caught.releaseFrame} 放手 · 握持最大偏差 {caught.maxHoldGapPx.toFixed(2)} px</output>
+          {caught.holdRepair && <p>仅原生几何候选，需看实际素材，无自动遮挡或有意滑落判定。</p>}
           {onPreview && <Button variant="secondary" onClick={() => {
-            if (live()) onPreview(caught.split ? editorialView(caught.project, caught.split.sequenceId) : caught.project,
-              caught.split?.startSequenceTime ?? (caught.generatedFlight ? frameTimeMs(caught.generatedFlight.startFrame) : Math.max(0, atFrame(currentTimeMs) - 400)),
-              !!caught.split);
+            if (live()) {
+              onPreview(caught.split ? editorialView(caught.project, caught.split.sequenceId) : caught.project,
+                caught.split?.startSequenceTime ?? (caught.generatedFlight ? frameTimeMs(caught.generatedFlight.startFrame) : Math.max(0, atFrame(currentTimeMs) - 400)),
+                !!caught.split);
+              if (caught.holdRepair) { setCatchPreviewRequested(true); setCatchReviewed(false); }
+            }
           }}>预览接住</Button>}
-          <Button onClick={() => {
-            if (!live()) return;
-            try { editorProjectStore.updateProject(caught.project, caught.generatedFlight ? '采纳飞行接住' : '采纳已对齐的道具接住'); setCatchPlan(undefined); }
+          {caught.holdRepair && <label><input type="checkbox" disabled={!catchPreviewRequested} checked={catchReviewed}
+            onChange={event => setCatchReviewed(event.target.checked)} />已看片确认无未知遮挡／有意滑落</label>}
+          <Button disabled={!!caught.holdRepair && !catchReviewed} onClick={() => {
+            if (!live() || caught.holdRepair && !catchReviewed) return;
+            try { editorProjectStore.updateProject(caught.project, caught.holdRepair ? '采纳局部握持修复' : caught.generatedFlight ? '采纳飞行接住' : '采纳已对齐的道具接住'); setCatchPlan(undefined); }
             catch (cause) { setError(cause instanceof Error ? cause.message : '未采纳。'); }
           }}>采纳接住</Button>
         </>}

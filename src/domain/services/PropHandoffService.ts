@@ -617,6 +617,7 @@ export function planAuthoredPropCatch(project: Project, shotId: string, raw: Aut
   split?: ReturnType<typeof splitPropFlightAtCut>['split'];
 } {
   const input = AuthoredPropCatchSchema.parse(raw);
+  if (input.holdRepair && input.flight) throw new Error('已编好握持的局部修复不能同时生成飞行。');
   if (!input.flight) return planNativeAlignedGrip(project, shotId, input);
   assertShotEditable(project, shotId);
   const flight = input.flight;
@@ -789,9 +790,9 @@ function planNativeAlignedGrip(project: Project, shotId: string, raw: AuthoredPr
     throw new Error('接住前须无人持有，且握持窗口不能覆盖已有归属键。');
   }
   const center = createCharacterPartAnimationClip(project, shotId, actor.id).adaptiveBasis.fixedCharacterCenter;
-  const position = (source: Project, timeMs: number, checkPalm = false) => {
+  const position = (source: Project, timeMs: number, checkPalm = false, outputFrame = false) => {
     const solvedShot = source.shots.find(row => row.id === shotId)!;
-    const frame = pose(source, solvedShot, timeMs);
+    const frame = pose(source, solvedShot, timeMs, outputFrame);
     const receiver = visible(frame, actor), object = visible(frame, prop);
     if (checkPalm) assertVisibleMappedPalm(source, solvedShot, actor, receiver, partId, timeMs);
     const bone = receiver.characterBonePose?.find(row => row.boneId === input.handId)?.world;
@@ -800,14 +801,58 @@ function planNativeAlignedGrip(project: Project, shotId: string, raw: AuthoredPr
     }
     const hand = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(receiver, center), { x: bone.tx, y: bone.ty });
     const grip = pointThroughContactMatrix(evaluatedLayerWorldMatrix(object), mark.start);
-    return { grip, gap: Math.hypot(hand.x - grip.x, hand.y - grip.y) };
+    return { grip, hand, world: evaluatedLayerWorldMatrix(object), gap: Math.hypot(hand.x - grip.x, hand.y - grip.y) };
   };
   const previous = position(project, previousMs), crossing = position(project, startMs, true);
   const tolerance = CHARACTER_END_EFFECTOR_LOCK_TOLERANCE;
   if (previous.gap <= tolerance || crossing.gap > tolerance) {
     throw new Error('原轨迹没有在指定帧首次对上手骨；请先手修飞行或手势，不会吸附修正。');
   }
-  const holding = layers.setParentKey(project, shotId, prop.id, startMs, actor.id,
+  // The already-aligned case still uses the persistent native attachment.
+  // An explicitly authorised slipping authored path instead repairs only the
+  // independent X/Y tracks. The free trajectory already belongs to the
+  // director; do not replace it with a new detached offset.
+  let holding: Project;
+  if (input.holdRepair) {
+    if (holdThroughTail) throw Error('局部握持修复须有明确放手帧。');
+    const exclusion = (frames: readonly number[] | undefined) => frames?.some(frame => frame >= input.frame && frame < input.releaseFrame);
+    if (exclusion(input.holdRepair.occludedFrames)) throw Error('授权握持区含实际遮挡，保留原演法。');
+    if (exclusion(input.holdRepair.intentionalSlipFrames)) throw Error('授权握持区含有意滑动，保留原演法。');
+    const propAssetId = prop.source.assetId;
+    if (!project.assets.some(asset => asset.id === propAssetId && asset.kind === 'image')) throw Error('握持修复需要确切图片道具。');
+    if (prop.parentLayerId || prop.parentAttachment || prop.parentSpaceOffset || prop.animationTimeLink ||
+        prop.proceduralMotion?.length || prop.controllerTracks?.length || prop.pinWarp || prop.visualEffects || prop.effectStack?.length ||
+        prop.adjustment || prop.creativeActionBindings?.length || prop.ordinaryPopShakes?.length ||
+        shot.sharedSceneLink || shot.recurringRules?.length || shot.projectedCompositionId ||
+        shot.effectCues?.some(cue => cue.layerIds.includes(prop.id) || cue.sourceLayerId === prop.id || cue.anchorLayerId === prop.id) ||
+        shot.layers.some(row => row.id !== prop.id && (row.parentLayerId === prop.id || row.parentKeys?.some(key => key.parentLayerId === prop.id) ||
+          row.maskTargets?.includes(prop.id) || row.particleEmitter?.anchor?.layerId === prop.id || row.animationTimeLink?.sourceLayerId === prop.id ||
+          row.contactPasses?.some(pass => pass.handoffLink?.rightPropId === prop.id || pass.handoffSource?.propId === prop.id))))
+      throw Error('当前道具存在共享、控制、效果或其它接触依赖；请保留原演法。');
+    if (prop.parentKeys?.some(key => key.timeMs <= releaseMs) || prop.doorGrip || prop.endEffectorLocks?.length)
+      throw Error('已有归属或其他约束不能由此局部修复覆盖。');
+    if ((project.editorialSequences ?? []).flatMap(row => row.occurrences).filter(row => row.shotId === shotId).length > 1 ||
+        project.shotTakes?.some(row => row.shotId === shotId)) throw Error('共享源镜或多演法须先独立当前镜头。');
+    if (shot.layers.some(row => row.id !== prop.id && row.contactPasses?.some(pass => pass.startMs < releaseMs && pass.endMs > startMs &&
+      pass.locks.some(lock => lock.layerId === actor.id && lock.value.boneId === input.handId))))
+      throw Error('所选手已参与其它接触，保留原演法。');
+    if (shot.layers.some(row => row.id !== prop.id && row.doorGrip?.actorLayerId === actor.id &&
+      row.doorGrip.handBoneId === input.handId && row.doorGrip.gripFrame < input.releaseFrame && row.doorGrip.releaseFrame > input.frame))
+      throw Error('所选手已在握持区间参与门把手接触，保留原演法。');
+    const release = position(project, releaseMs);
+    if (release.gap > tolerance) throw Error('放手原姿态与握点不连续；保留原自由轨迹，先确认接续。');
+    const samples = Array.from({ length: input.releaseFrame - input.frame + 1 }, (_, index) => {
+      const timeMs = frameTimeMs(input.frame + index);
+      const sample = position(project, timeMs, timeMs < releaseMs);
+      assertSingleVisibleProp(pose(project, shot, timeMs), propCopies(shot, prop), prop.id,
+        '握持第 ' + (input.frame + index) + ' 帧', { project, shot, timeMs });
+      return { timeMs, point: { x: sample.world.tx + sample.hand.x - sample.grip.x,
+        y: sample.world.ty + sample.hand.y - sample.grip.y } };
+    });
+    // Existing motion seam preserves both endpoint values and their original
+    // outside easing pieces. All authored hand/foot/mouth data stays intact.
+    holding = motion.applyStagedPositionSamples(project, { shotId, layerId: prop.id }, samples, true, true);
+  } else holding = layers.setParentKey(project, shotId, prop.id, startMs, actor.id,
     { target: { kind: 'character-part', partId }, depthMode: 'preserve' });
   const attached = holding.shots.find(row => row.id === shotId)!.layers.find(row => row.id === prop.id)!;
   const heldShot = holding.shots.find(row => row.id === shotId)!;
@@ -846,12 +891,34 @@ function planNativeAlignedGrip(project: Project, shotId: string, raw: AuthoredPr
   let maxGap = 0;
   for (const timeMs of [...times].sort((a, b) => a - b)) {
     const gap = position(holding, timeMs, true).gap;
-    if (resolveLayerParentBindingAtTime(attached, timeMs).parentLayerId !== actor.id || gap > tolerance)
+    if (input.holdRepair) {
+      assertSingleVisibleProp(pose(holding, heldShot, timeMs), propCopies(heldShot, prop), prop.id,
+        '修复握持帧', { project: holding, shot: heldShot, timeMs });
+      if (heldShot.layers.some(row => row.id !== prop.id && (() => {
+        const parent = resolveLayerParentBindingAtTime(row, timeMs);
+        return parent.parentLayerId === actor.id && parent.parentAttachment?.target.kind === 'character-part' &&
+          parent.parentAttachment.target.partId === partId;
+      })())) throw Error('所选手已挂接其它对象；保留原演法。');
+    }
+    if ((!input.holdRepair && resolveLayerParentBindingAtTime(attached, timeMs).parentLayerId !== actor.id) || gap > tolerance)
       throw new Error('握持期间原有轨迹与手势发生分离；请调整原生关键帧。');
     maxGap = Math.max(maxGap, gap);
   }
   const receipt = { status: 'planned' as const, propId: prop.id, receiverId: actor.id, handId: input.handId,
     frame: input.frame, releaseFrame: input.releaseFrame, beforeGapPx: previous.gap, contactGapPx: crossing.gap, maxHoldGapPx: maxGap };
+  if (input.holdRepair) {
+    const before = position(project, releaseMs).world, after = position(holding, releaseMs).world;
+    if (Object.keys(before).some(key => Math.abs(before[key as keyof typeof before] - after[key as keyof typeof after]) > 1e-5))
+      throw Error('放手世界姿态不能保持，未修复。');
+    for (const sample of shotOutputSamples(holding, shotId, { startMs, endMs: releaseMs }, [startMs, releaseMs])) {
+      if (sample.timeMs < startMs || sample.timeMs >= releaseMs) continue;
+      assertSingleVisibleProp(pose(holding, sample.shot, sample.timeMs, true), propCopies(sample.shot, prop), prop.id,
+        '成片握持帧', { project: holding, shot: sample.shot, timeMs: sample.timeMs, outputFrame: true });
+      if (position(holding, sample.timeMs, true, true).gap > tolerance) throw Error('成片采样仍可能滑动；保留原演法。');
+    }
+    return { ...receipt, project: holding, holdRepair: { basis: 'native-geometry' as const,
+      requiresVisualReview: true as const, preservedFreeTrajectory: true as const } };
+  }
   if (holdThroughTail) return { ...receipt, project: holding };
   const moved = layers.setParentKey(holding, shotId, prop.id, releaseMs, null);
   const releaseBefore = position(holding, releaseMs).grip, releaseAfter = position(moved, releaseMs).grip;
