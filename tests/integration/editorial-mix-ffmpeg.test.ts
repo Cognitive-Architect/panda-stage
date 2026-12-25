@@ -137,3 +137,38 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('cuts one actual mixed wavef
     expect(() => clipObservationPcmPrefix(frozen, 12, 29, 24)).toThrow();
   } finally { await rm(directory, { recursive: true, force: true }); }
 }, 30_000);
+
+it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('preserves a short effect source while the local gain recovers inside a single low-rate decoder packet', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-local-effects-'));
+  try {
+    const source = path.resolve('tests/fixtures/assets/熊猫 声音.wav');
+    const originalBytes = await readFile(source);
+    const adapter = new FFmpegAdapter({ ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg',
+      ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe' });
+    const clip = { clipId: randomUUID(), assetId: randomUUID(), role: 'sfx' as const,
+      sourcePath: source, startMs: 0, endMs: 250, offsetMs: 0, volume: 1 };
+    const neighbor = { ...clip, clipId: randomUUID(), startMs: 250, endMs: 500 };
+    const baseline = buildFormalExportAudioMixPlan(500, [clip, neighbor]);
+    const changed = buildFormalExportAudioMixPlan(500, [{ ...clip, gainEnvelope: [
+      { timeMs: 0, gain: 1 }, { timeMs: 50, gain: 1 }, { timeMs: 75, gain: .25 },
+      { timeMs: 125, gain: .25 }, { timeMs: 150, gain: 1 }, { timeMs: 250, gain: 1 },
+    ] }, neighbor]);
+    async function render(plan: typeof baseline, label: string) {
+      const file = path.join(directory, label + '.wav');
+      await adapter.renderObservationSoundtrack(plan, file, new AbortController().signal);
+      return (await run(process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg',
+        ['-v', 'error', '-i', file, '-f', 's16le', '-'], { encoding: 'buffer' })).stdout;
+    }
+    const before = await render(baseline, 'before'), after = await render(changed, 'after');
+    const rms = (bytes: Buffer, ms: number) => {
+      let sum = 0;
+      for (let n = 0; n < 480; n++) { const v = bytes.readInt16LE((ms * 48 + n) * 2); sum += v * v; }
+      return Math.sqrt(sum / 480);
+    };
+    for (const ms of [10, 170, 280, 430]) expect(rms(after, ms)).toBeCloseTo(rms(before, ms), 0);
+    expect(rms(after, 100) / rms(before, 100)).toBeCloseTo(.25, 2);
+    expect(rms(after, 60) / rms(before, 60)).toBeGreaterThan(.3);
+    expect(rms(after, 60) / rms(before, 60)).toBeLessThan(.8);
+    expect(await readFile(source)).toEqual(originalBytes);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}, 30_000);

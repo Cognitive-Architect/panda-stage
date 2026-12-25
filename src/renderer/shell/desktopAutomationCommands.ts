@@ -1,4 +1,5 @@
 import { searchEditorialStory, resolveEditorialStory } from '../../domain/selectors/editorialStoryLocator';
+import { inspectLocalSfxGains, isolateLocalSfxGain, localSfxGainClips, saveLocalSfxGain } from '../../domain/services/LocalSfxGainService';
 import { planMuseCausalBinding, confirmMuseCausalBinding, withdrawMuseCausalBinding } from '../../domain/scene/museCausalBinding';
 import { planMusePropRevision, applyMusePropRevision, withdrawMusePropRevision } from '../../domain/scene/musePropRevision';
 import { directorStyleOccurrenceScope } from '../../shared/desktop-automation-director-api';
@@ -1234,12 +1235,26 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (!sequence) return fail('INVALID_REQUEST', '找不到要混音的作品序列。');
       if (action.kind === 'inspect') {
         const view = editorialView(project, sequence.id), at = action.atMs;
-        return outcome(current.revision, { mix: sequence.audioMix, clips: editorialMixClips(view)?.slice(0, 128).map(clip => ({
+        return outcome(current.revision, { mix: sequence.audioMix, localSfxClips: localSfxGainClips(project, sequence.id), localSfxGains: inspectLocalSfxGains(project, sequence.id), clips: editorialMixClips(view)?.slice(0, 128).map(clip => ({
           id: clip.id, assetId: clip.assetId, role: clip.role, startMs: clip.startMs, endMs: clip.endMs,
           ...(at === undefined ? {} : { playing: clip.startMs <= at && at < clip.endMs, gain: clip.volume * gainEnvelopeAt(clip.gainEnvelope, at) }),
         })) });
       }
       if (action.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'local-gain.save' || action.kind === 'local-gain.preview') {
+        const proposed = saveLocalSfxGain(project, sequence.id, action.input);
+        if (action.kind === 'local-gain.save') {
+          editorProjectStore.editProject(() => proposed, '局部压低音效');
+          return outcome(current.revision, { sequenceId: sequence.id, clipId: action.input.clipId });
+        }
+        const clip = localSfxGainClips(project, sequence.id).find(row => row.id === action.input.clipId)!;
+        const source = action.candidate ? proposed : project;
+        const view = action.isolated ? isolateLocalSfxGain(source, sequence.id, clip.id) : editorialView(source, sequence.id);
+        const first = editorialClock(view).spans[0];
+        return outcome(current.revision, { previewed: !!first && previewDraft(view, first.shot.id, 'project',
+          { width: project.width, height: project.height, fit: 'contain', startTimeMs: clip.startMs + action.input.startMs - Math.min(300, clip.startMs + action.input.startMs),
+            readOnlySource: project }), clipId: clip.id });
+      }
       editorProjectStore.editProject(() => saveEditorialSequence(project, { ...sequence, audioMix: action.mix }), '编辑作品混音');
       return outcome(current.revision, { sequenceId: sequence.id });
     }

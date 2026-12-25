@@ -13,7 +13,7 @@ function arrange() {
   const base = svc.duplicate(svc.setDuration(buildProject(), IDS.shot, 4000), IDS.shot);
   let project = ProjectSchema.parse({ ...base, assets: [...base.assets, ...[music, tone].map((assetId, index) => ({
     kind: 'audio', id: assetId, name: index ? '对白声' : '跨镜配乐', relativePath: `assets/${index}.wav`,
-    mimeType: 'audio/wav', durationMs: index ? 600 : 7000,
+    mimeType: 'audio/wav', sha256: (index ? 'b' : 'a').repeat(64), durationMs: index ? 600 : 7000,
   }))] });
   const [a, b] = project.shots;
   const addVoice = (shotId: string, startMs: number) => new DialogueService().createManyTimed(project, { shotId, lines: [{
@@ -111,4 +111,94 @@ describe('editorial sound buses', () => {
     expect(make(musicOnly)).toEqual(make(hardCuts));
     expect(make(mutedVoice)).not.toEqual(make(hardCuts));
   });
+});
+
+describe('local effects gain', () => {
+  it('reduces only one selected appearance, restores its gain, and keeps other audio plus source data unchanged after reopen', async () => {
+    const { saveLocalSfxGain, localSfxGainClips, isolateLocalSfxGain, inspectLocalSfxGains } = await import('../../src/domain/services/LocalSfxGainService');
+    const base = editorialView(arrange(), sequenceId);
+    const shot = base.shots[0]!;
+    const effect = { id: id('40'), name: '拳声', role: 'sfx', assetId: tone, startMs: 3100, endMs: 3600, offsetMs: 0, volume: .8 };
+    const original = ProjectSchema.parse({ ...base, shots: base.shots.map(row => row.id !== shot.id ? row : {
+      ...row, audioClips: [...row.audioClips, effect, { ...effect, id: id('41'), startMs: 3600, endMs: 3950 }],
+    }) });
+    const selected = localSfxGainClips(original, sequenceId).find(row => row.startMs === 3100)!;
+    const before = editorialMixClips(original)!;
+    const request = { clipId: selected.id, startMs: 50, endMs: 350, rampMs: 50, gain: .25 };
+    const proposal = saveLocalSfxGain(original, sequenceId, request);
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(proposal)));
+    expect(reopened.shots).toEqual(original.shots);
+    expect(reopened.assets).toEqual(original.assets);
+    const after = editorialMixClips(reopened)!;
+    expect(after.filter(row => row.id !== selected.id)).toEqual(before.filter(row => row.id !== selected.id));
+    const changed = after.find(row => row.id === selected.id)!;
+    expect(changed).toMatchObject({ startMs: 3100, endMs: 3600, offsetMs: 0, assetId: selected.assetId });
+    for (const [ms, expected] of [[3110, .8], [3150, .8], [3175, .5], [3200, .2], [3400, .2], [3425, .5], [3450, .8], [3550, .8]]) {
+      expect(changed.volume * gainEnvelopeAt(changed.gainEnvelope, ms!)).toBeCloseTo(expected!);
+    }
+    expect(selectExportAudioGroups(reopened).flatMap(group => group.clips).find(row => row.id === selected.id)).toEqual(changed);
+    expect(editorialMixClips(isolateLocalSfxGain(reopened, sequenceId, selected.id))).toEqual([changed]);
+    expect(() => saveLocalSfxGain(original, sequenceId, { ...request, clipId: before.find(row => row.role === 'dialogue')!.id })).toThrow();
+    expect(() => saveLocalSfxGain(original, sequenceId, { ...request, endMs: 501 })).toThrow();
+    const trimmed = ProjectSchema.parse({ ...reopened, shots: reopened.shots.map(row => row.id !== shot.id ? row : {
+      ...row, audioClips: row.audioClips.map(clip => clip.id !== effect.id ? clip : { ...clip, startMs: 3150, offsetMs: 50 }),
+    }) });
+    const trimmedTarget = editorialMixClips(trimmed)!.find(row => row.id === selected.id)!;
+    expect(trimmedTarget.volume).toBe(.8);
+    expect(trimmedTarget.gainEnvelope).toBeUndefined();
+    expect(inspectLocalSfxGains(trimmed, sequenceId)[0]).toMatchObject({ clipId: selected.id, status: 'stale' });
+    expect(inspectLocalSfxGains(reopened, sequenceId)[0]).toMatchObject({ status: 'bound' });
+    // Same path and asset ID but refreshed source bytes must never inherit the former local gain.
+    const replaced = ProjectSchema.parse({ ...reopened, assets: reopened.assets.map(asset => asset.id !== tone ? asset : { ...asset, sha256: 'd'.repeat(64) }) });
+    expect(inspectLocalSfxGains(replaced, sequenceId)[0]).toMatchObject({ clipId: selected.id, status: 'stale' });
+    expect(editorialMixClips(replaced)!.find(row => row.id === selected.id)).toMatchObject({ volume: .8 });
+    const rebound = ProjectSchema.parse({ ...reopened, shots: reopened.shots.map(row => row.id !== shot.id ? row : {
+      ...row, audioClips: row.audioClips.map(clip => clip.id !== effect.id ? clip : { ...clip, assetId: music }),
+    }) });
+    expect(inspectLocalSfxGains(rebound, sequenceId)[0]).toMatchObject({ clipId: selected.id, status: 'stale' });
+    expect(editorialMixClips(rebound)!.find(row => row.id === selected.id)).toMatchObject({ volume: .8 });
+    const unverified = ProjectSchema.parse({ ...reopened, assets: reopened.assets.map(asset => asset.id !== tone ? asset : { ...asset, sha256: undefined }) });
+    expect(inspectLocalSfxGains(unverified, sequenceId)[0]).toMatchObject({ status: 'stale' });
+    expect(() => saveLocalSfxGain(unverified, sequenceId, request)).toThrow('缺少可核对的文件标识');
+    const sequence = reopened.editorialSequences![0]!;
+    for (const [patch, reason] of [
+      [{ mutedNativeClipIds: [selected.id] }, '此音效已经静音'],
+      [{ buses: { effects: { gain: 1, mute: true } } }, '音效总线已静音'],
+      [{ buses: { master: { gain: 1, mute: true } } }, '主输出已静音'],
+      [{ buses: { dialogue: { gain: 1, solo: true } } }, '其他总线正在独听'],
+      [{ buses: { effects: { gain: 0 } } }, '音量为零'],
+    ] satisfies Array<[Partial<NonNullable<typeof sequence.audioMix>>, string]>) {
+      const excluded = saveEditorialSequence(reopened, { ...sequence, audioMix: { ...sequence.audioMix, ...patch } });
+      expect(() => isolateLocalSfxGain(excluded, sequenceId, selected.id)).toThrow(reason);
+    }
+    const nativeMute = ProjectSchema.parse({ ...reopened, shots: reopened.shots.map(row => row.id !== shot.id ? row : {
+      ...row, audioClips: row.audioClips.map(clip => clip.id !== effect.id ? clip : { ...clip, muted: true }),
+    }) });
+    expect(() => isolateLocalSfxGain(nativeMute, sequenceId, selected.id)).toThrow('此音效已经静音');
+  });
+});
+
+it('preserves the exact pre-existing dynamic bus/master interpolation outside a local effect dip', async () => {
+  const { saveLocalSfxGain } = await import('../../src/domain/services/LocalSfxGainService');
+  const base = editorialView(arrange(), sequenceId);
+  const sequence = base.editorialSequences![0]!;
+  const effectId = id('52');
+  const original = saveEditorialSequence(base, { ...sequence, audioMix: { ...sequence.audioMix,
+    clips: [...(sequence.audioMix?.clips ?? []), { id: effectId, bus: 'effects', name: '拳声', assetId: tone,
+      startMs: 2000, endMs: 2500, offsetMs: 0, gain: 1 }],
+    buses: {
+      effects: { gain: 1, keys: [{ timeMs: 2000, gain: .25 }, { timeMs: 2500, gain: 1 }] },
+      master: { gain: 1, keys: [{ timeMs: 2000, gain: .5 }, { timeMs: 2500, gain: 1 }] },
+    },
+  } });
+  const edited = saveLocalSfxGain(original, sequenceId, { clipId: effectId, startMs: 80, endMs: 320, rampMs: 40, gain: .2 });
+  const baseline = editorialMixClips(original)!.find(clip => clip.id === effectId)!;
+  const candidate = editorialMixClips(edited)!.find(clip => clip.id === effectId)!;
+  const level = (clip: typeof candidate, ms: number) => clip.volume * gainEnvelopeAt(clip.gainEnvelope, ms);
+  for (let ms = 2000; ms <= 2500; ms++) {
+    if (ms <= 2080 || ms >= 2320) expect(level(candidate, ms)).toBeCloseTo(level(baseline, ms), 12);
+  }
+  expect(level(candidate, 2100)).toBeCloseTo(level(baseline, 2100) * .6, 12);
+  expect(level(candidate, 2190)).toBeCloseTo(level(baseline, 2190) * .2, 12);
+  expect(level(candidate, 2300)).toBeCloseTo(level(baseline, 2300) * .6, 12);
 });

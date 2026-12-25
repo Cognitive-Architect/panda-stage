@@ -194,6 +194,21 @@ interface Voice extends PlannedVoice {
   capacityFailed?: boolean;
   startedAt?: number;
   masterAtStart?: number;
+  envelopeScale?: number;
+}
+
+/** Native AudioParam automation runs on the audio clock, even between
+ * the 100 ms visual/mixer sync ticks. The same linear points feed export. */
+function schedulePreviewEnvelope(voice: Voice, startAt: number, fromMs: number, rate: number, scale: number) {
+  const param = voice.gain?.gain, clip = voice.selection.clip, points = clip.gainEnvelope;
+  if (!param || !points?.length || !param.setValueAtTime || !param.linearRampToValueAtTime || !param.cancelScheduledValues) return false;
+  const level = audioClipGain(clip.volume) * scale;
+  param.cancelScheduledValues(startAt);
+  param.setValueAtTime(level * gainEnvelopeAt(points, fromMs), startAt);
+  for (const point of points) if (point.timeMs > fromMs)
+    param.linearRampToValueAtTime(level * point.gain, startAt + (point.timeMs - fromMs) / (1000 * rate));
+  voice.envelopeScale = scale;
+  return true;
 }
 
 interface ProductPreviewAudioClockSample {
@@ -677,7 +692,16 @@ export class ProductPreviewAudioTransport {
           voice = undefined;
         }
       }
-      if (voice?.gain) voice.gain.gain.value = audioClipGain(item.selection.clip.volume) * gainEnvelopeAt(item.selection.clip.gainEnvelope, position) * (snapshot.volume ?? 1);
+      if (voice?.gain) {
+        const scale = snapshot.volume ?? 1, rate = snapshot.playbackRate ?? 1;
+        if (voice.envelopeScale !== undefined && scale !== voice.envelopeScale &&
+          voice.startedAt !== undefined && voice.masterAtStart !== undefined && clockSample.audioContextTime !== null) {
+          const startAt = Math.max(clockSample.audioContextTime, voice.startedAt);
+          schedulePreviewEnvelope(voice, startAt, voice.masterAtStart + (startAt - voice.startedAt) * 1000 * rate, rate, scale);
+        }
+        if (voice.envelopeScale === undefined)
+          voice.gain.gain.value = audioClipGain(item.selection.clip.volume) * gainEnvelopeAt(item.selection.clip.gainEnvelope, position) * scale;
+      }
       if (!voice) {
         voice = {
           ...item,
@@ -919,6 +943,7 @@ export class ProductPreviewAudioTransport {
       gain.connect(context.destination);
       voice.startedAt = scheduledAt;
       voice.masterAtStart = deltaMs > 0 ? voice.clipStartMasterMs : position;
+      schedulePreviewEnvelope(voice, scheduledAt, voice.masterAtStart, playbackRate, snapshot.volume ?? 1);
       source.onended = () => {
         if (this.voices.get(key) !== voice) return;
         this.releaseVoice(voice);

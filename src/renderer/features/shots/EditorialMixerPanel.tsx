@@ -1,7 +1,73 @@
-import { useState } from 'react';
+import { useContext, useState } from 'react';
+import { GenesisScriptContext } from './GenesisScriptContext';
+import { inspectLocalSfxGains, isolateLocalSfxGain, localSfxGainClips, saveLocalSfxGain } from '../../../domain/services/LocalSfxGainService';
+import { localSfxGainTarget } from '../../../domain/selectors/editorialMix';
+import { editorialClock, editorialSequence, editorialView } from '../../../domain/selectors/editorialClock';
+
 import type { EditorialSequence } from '../../../domain/models/editorialSequence';
 import { EditorialAudioMixSchema, type EditorialAudioMix, type EditorialAudioBus } from '../../../domain/models/editorialAudioMix';
 import type { Project } from '../../../domain/models/project';
+
+function LocalSfxGainControl({ project, sequence, save }: {
+  project: Project; sequence: EditorialSequence; save: (mix: EditorialAudioMix) => void;
+}) {
+  const preview = useContext(GenesisScriptContext);
+  const clips = localSfxGainClips(project, sequence.id);
+  const statuses = inspectLocalSfxGains(project, sequence.id);
+  const stale = statuses.filter(row => row.status === 'stale');
+  const [selection, setSelection] = useState<{ id: string; identity: string }>();
+  const clipId = selection?.id ?? '';
+  const [start, setStart] = useState(0);
+  const [end, setEnd] = useState(0);
+  const [ramp, setRamp] = useState(50);
+  const [gain, setGain] = useState(0.4);
+  const [error, setError] = useState('');
+  const clip = clips.find(row => row.id === clipId && JSON.stringify([row, localSfxGainTarget(project, row)]) === selection?.identity);
+  const duration = clip ? clip.endMs - clip.startMs : 0;
+  const request = { clipId, startMs: start, endMs: end, rampMs: ramp, gain };
+  function act(kind: 'save' | 'before' | 'after', isolated = false) {
+    try {
+      if (!clip) throw new Error('先选择具体音效。');
+      const proposed = saveLocalSfxGain(project, sequence.id, request);
+      if (kind === 'save') {
+        if (proposed !== project) save(editorialSequence(proposed, sequence.id)!.audioMix!);
+      } else {
+        const source = kind === 'before' ? project : proposed;
+        const view = isolated ? isolateLocalSfxGain(source, sequence.id, clipId) : editorialView(source, sequence.id);
+        const first = editorialClock(view).spans[0];
+        if (!first || !preview?.preview(view, first.shot.id, 'project', { width: project.width, height: project.height,
+          fit: 'contain', startTimeMs: Math.max(0, clip.startMs + start - 300), readOnlySource: project }))
+          throw new Error('请先关闭其他预览。');
+      }
+      setError('');
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+  }
+  return <fieldset><legend>单个音效局部压低</legend>
+    <label>音效<select value={clip?.id ?? ''} onChange={event => {
+      const selected = clips.find(row => row.id === event.target.value);
+      setSelection(selected && { id: selected.id, identity: JSON.stringify([selected, localSfxGainTarget(project, selected)]) });
+      setStart(0); setEnd(selected ? selected.endMs - selected.startMs : 0); setError('');
+      setRamp(selected ? Math.max(1, Math.min(50, Math.floor((selected.endMs - selected.startMs) / 2))) : 50);
+    }}><option value="">选择具体声音</option>{clips.map((row, i) => <option key={row.id} value={row.id}>
+      {row.name} · 作品 {row.startMs}–{row.endMs}ms · 第{i + 1}条</option>)}</select></label>
+    {stale.length > 0 && <p role="status">{stale.length} 处旧压低设置已失效，未生效。重新选定音效后可重新设置。</p>}
+    {selection && !clip && <p role="status">所选音效已变化，请重新选择。</p>}
+    {clip && <>
+      {stale.find(row => row.clipId === clipId)?.reason && <p role="status">{stale.find(row => row.clipId === clipId)?.reason}</p>}
+      <label>音效内起点（ms）<input type="number" min={0} max={duration} value={start} onChange={event => setStart(event.currentTarget.valueAsNumber)} /></label>
+      <label>音效内终点（ms）<input type="number" min={1} max={duration} value={end} onChange={event => setEnd(event.currentTarget.valueAsNumber)} /></label>
+      <label>压低与恢复各（ms）<input type="number" min={1} max={Math.floor((end - start) / 2)} value={ramp} onChange={event => setRamp(event.currentTarget.valueAsNumber)} /></label>
+      <label>重叠区音量 {Math.round(gain * 100)}%<input type="range" min={0} max={0.95} step={0.05} value={gain}
+        onChange={event => setGain(event.currentTarget.valueAsNumber)} /></label>
+      <button type="button" disabled={!preview || preview.previewOpen} onClick={() => act('before', true)}>独听原版</button>
+      <button type="button" disabled={!preview || preview.previewOpen} onClick={() => act('after', true)}>独听压低版</button>
+      <button type="button" disabled={!preview || preview.previewOpen} onClick={() => act('before')}>总混音原版</button>
+      <button type="button" disabled={!preview || preview.previewOpen} onClick={() => act('after')}>总混音压低版</button>
+      <button type="button" disabled={preview?.previewOpen} onClick={() => act('save')}>保留局部压低</button>
+    </>}
+    {error && <p role="alert">{error}</p>}
+  </fieldset>;
+}
 
 const busNames: Record<EditorialAudioBus, string> = { dialogue: '配音', music: '配乐', effects: '音效', ambience: '环境音', master: '主输出' };
 export function EditorialMixerPanel({ project, sequence, durationMs, save }: {
@@ -22,6 +88,7 @@ export function EditorialMixerPanel({ project, sequence, durationMs, save }: {
   const duck = mix.duck ?? { enabled: false, gain: 0.35, attackMs: 120, releaseMs: 320 };
   return <details>
     <summary>作品混音</summary>
+    <LocalSfxGainControl project={project} sequence={sequence} save={save} />
     {Object.entries(busNames).map(([key, label]) => {
       const id = key as EditorialAudioBus, value = mix.buses?.[id] ?? { gain: 1 };
       const update = (patch: Partial<typeof value>) => apply({ ...mix, buses: { ...mix.buses, [id]: { ...value, ...patch } } });

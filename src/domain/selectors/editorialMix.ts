@@ -1,6 +1,6 @@
 import type { SeriesAudioBus } from '../../shared/series-audio-delivery';
 import { occurrenceId, trimCompositionAudioOccurrence, type CompositionAudioOccurrence } from '../composition-audio-occurrences';
-import { MAX_AUDIO_GAIN_POINTS, type AudioGainPoint, type EditorialAudioBus, type EditorialAudioMix } from '../models/editorialAudioMix';
+import { MAX_AUDIO_GAIN_POINTS, type AudioGainPoint, type EditorialAudioBus, type EditorialAudioMix, type LocalSfxGain } from '../models/editorialAudioMix';
 import type { Project } from '../models/project';
 import { editorialAudioForSpan } from './editorialAudio';
 import { editorialClock, editorialSequence, type EditorialSpan } from './editorialClock';
@@ -54,7 +54,27 @@ function compactLinearPoints(points: readonly AudioGainPoint[] = []): AudioGainP
   return output;
 }
 
-function modelGains(mix: EditorialAudioMix, voice: Voice, speech: ReturnType<typeof mergeSpeech>) {
+export function localSfxGainTarget(project: Project, clip: CompositionAudioOccurrence): Omit<LocalSfxGain, 'keys'> | undefined {
+  const asset = project.assets.find(row => row.id === clip.assetId && row.kind === 'audio');
+  if (asset?.kind !== 'audio' || !asset.sha256 || asset.durationMs === undefined ||
+      (asset.mimeType !== 'audio/wav' && asset.mimeType !== 'audio/mpeg')) return undefined;
+  return { clipId: clip.id, assetId: clip.assetId, assetPath: asset.relativePath, assetSha256: asset.sha256,
+    durationMs: clip.endMs - clip.startMs, offsetMs: clip.offsetMs,
+    playbackRate: clip.playbackRate ?? 1, reverse: !!clip.reverse, sourceEndMs: clip.sourceEndMs };
+}
+export function localSfxGainMatches(project: Project, clip: CompositionAudioOccurrence, row: LocalSfxGain) {
+  if (row.clipId !== clip.id) return false;
+  const target = localSfxGainTarget(project, clip);
+  return !!target && row.clipId === target.clipId && row.assetId === target.assetId &&
+    row.assetPath === target.assetPath && row.assetSha256 === target.assetSha256 &&
+    row.durationMs === target.durationMs && row.offsetMs === target.offsetMs && row.playbackRate === target.playbackRate &&
+    row.reverse === target.reverse && row.sourceEndMs === target.sourceEndMs;
+}
+function matchingLocalSfxGain(project: Project, mix: EditorialAudioMix, voice: Voice) {
+  if (voice.bus !== 'effects') return undefined;
+  return mix.localSfxGains?.find(row => localSfxGainMatches(project, voice.clip, row));
+}
+function modelGains(project: Project, mix: EditorialAudioMix, voice: Voice, speech: ReturnType<typeof mergeSpeech>) {
   const channel = mix.buses?.[voice.bus], master = mix.buses?.master, duck = mix.duck;
   const { startMs, endMs } = voice.clip, fade = voice.fade;
   const relevant = voice.bus === 'music' && duck?.enabled
@@ -66,7 +86,7 @@ function modelGains(mix: EditorialAudioMix, voice: Voice, speech: ReturnType<typ
   const points = [...boundaries].filter(time => time >= startMs && time <= endMs).sort((a, b) => a - b);
   const fine = [...new Set([...points, ...points.slice(1).flatMap((time, i) => time - points[i]! > 2 ? [Math.round((time + points[i]!) / 2)] : [])])]
     .sort((a, b) => a - b);
-  return compactLinearPoints(fine.map(time => {
+  const baseline = compactLinearPoints(fine.map(time => {
     const dip = duck?.enabled && relevant.length ? Math.min(1, ...relevant.map(span => {
       if (time >= span.startMs && time < span.endMs || time === span.endMs && duck.releaseMs > 0) return duck.gain;
       if (time >= span.startMs - duck.attackMs && time < span.startMs && duck.attackMs)
@@ -79,8 +99,45 @@ function modelGains(mix: EditorialAudioMix, voice: Voice, speech: ReturnType<typ
     return { timeMs: time, gain: Math.max(0, Math.min(2, voice.clip.volume * (channel?.gain ?? 1) *
       (master?.gain ?? 1) * gainEnvelopeAt(channelKeys, time) * gainEnvelopeAt(masterKeys, time) * faded * dip)) };
   }));
+  const local = matchingLocalSfxGain(project, mix, voice);
+  if (!local) return baseline;
+  const keys = local.keys.map(key => ({ ...key, timeMs: key.timeMs + startMs }));
+  // Retain the existing formal mix interpolation outside the selected range.
+  // Inserting boundaries into the original bus/master multiplication would
+  // change its midpoint approximation even before/after the local dip.
+  const knots = [...new Set([...baseline.map(point => point.timeMs), ...keys.map(point => point.timeMs)])].sort((a, b) => a - b);
+  const combined: AudioGainPoint[] = [];
+  for (const [index, time] of knots.entries()) {
+    const previous = knots[index - 1];
+    if (previous !== undefined && time - previous > 2 &&
+        gainEnvelopeAt(baseline, previous) !== gainEnvelopeAt(baseline, time) &&
+        gainEnvelopeAt(keys, previous) !== gainEnvelopeAt(keys, time)) {
+      const middle = Math.round((previous + time) / 2);
+      combined.push({ timeMs: middle, gain: gainEnvelopeAt(baseline, middle) * gainEnvelopeAt(keys, middle) });
+    }
+    combined.push({ timeMs: time, gain: gainEnvelopeAt(baseline, time) * gainEnvelopeAt(keys, time) });
+  }
+  return compactLinearPoints(combined);
 }
 
+/** Pre-mute exact occurrence identities; selecting these never substitutes a bus or asset name. */
+export function editorialMixVoices(project: Project): Voice[] {
+  const clock = editorialClock(project), mix = editorialSequence(project)?.audioMix;
+  const voices: Voice[] = clock.spans.flatMap(span => editorialAudioForSpan(project, span).flatMap(clip => {
+    const shift = span.startMs + (clip.role === 'dialogue' ? span.occurrence?.dialogueOffsetMs ?? 0 : 0);
+    const absolute = { ...clip, startMs: clip.startMs + shift, endMs: clip.endMs + shift };
+    const start = Math.max(0, absolute.startMs), end = Math.min(clock.durationMs, absolute.endMs);
+    if (end <= start) return [];
+    return [{ native: true as const, clip: trimCompositionAudioOccurrence(absolute, start, end),
+      bus: clip.role === 'dialogue' ? 'dialogue' as const : clip.role === 'bgm' ? 'music' as const : 'effects' as const }];
+  }));
+  for (const row of mix?.clips ?? []) {
+    const clip = { id: row.id, assetId: row.assetId, name: row.name, role: row.bus === 'music' ? 'bgm' as const : 'sfx' as const,
+      startMs: row.startMs, endMs: row.endMs, offsetMs: row.offsetMs, volume: row.gain };
+    voices.push({ clip, bus: row.bus, fade: { inMs: row.fadeInMs ?? 0, outMs: row.fadeOutMs ?? 0 } });
+  }
+  return voices;
+}
 /** All mix clips use absolute sequence time. Shared by preview and frozen out-of-process export. */
 export function resolveEditorialAudioMix(project: Project) {
   const sequence = editorialSequence(project);
@@ -100,19 +157,7 @@ export function resolveEditorialAudioMix(project: Project) {
       for (const clip of voiceSplice.clips) requestedMute.add(occurrenceId(occurrence.id, [], clip.id));
     }
   }
-  const voices: Voice[] = clock.spans.flatMap(span => editorialAudioForSpan(project, span).flatMap(clip => {
-    const shift = span.startMs + (clip.role === 'dialogue' ? span.occurrence?.dialogueOffsetMs ?? 0 : 0);
-    const absolute = { ...clip, startMs: clip.startMs + shift, endMs: clip.endMs + shift };
-    const start = Math.max(0, absolute.startMs), end = Math.min(clock.durationMs, absolute.endMs);
-    if (end <= start) return [];
-    return [{ native: true as const, clip: trimCompositionAudioOccurrence(absolute, start, end),
-      bus: clip.role === 'dialogue' ? 'dialogue' as const : clip.role === 'bgm' ? 'music' as const : 'effects' as const }];
-  }));
-  for (const row of mix?.clips ?? []) {
-    const clip = { id: row.id, assetId: row.assetId, name: row.name, role: row.bus === 'music' ? 'bgm' as const : 'sfx' as const,
-      startMs: row.startMs, endMs: row.endMs, offsetMs: row.offsetMs, volume: row.gain };
-    voices.push({ clip, bus: row.bus, fade: { inMs: row.fadeInMs ?? 0, outMs: row.fadeOutMs ?? 0 } });
-  }
+  const voices = editorialMixVoices(project);
   const solo = buses.some(bus => mix?.buses?.[bus]?.solo);
   const mutedNativeClipIds = new Set<string>();
   const filtered = voices.filter(row => {
@@ -124,7 +169,7 @@ export function resolveEditorialAudioMix(project: Project) {
   const speech = mergeSpeech(filtered);
   const result = filtered.flatMap(row => {
     if (!mix) return [{ ...row.clip, bus: row.bus }];
-    const gains = modelGains(mix, row, speech);
+    const gains = modelGains(project, mix, row, speech);
     if (gains.every(key => key.gain === 0)) {
       if (row.native) mutedNativeClipIds.add(row.clip.id);
       return [];

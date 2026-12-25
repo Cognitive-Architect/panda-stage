@@ -42,7 +42,7 @@ import { SeriesDeliveryActionSchema } from './series-delivery-api';
 import { SeriesBatchActionSchema } from './series-production-api';
 import { SeriesSingleEpisodeOptionsSchema, SeriesTemplateOptionsSchema } from '../domain/models/seriesTemplate';
 import { EditorialPresentationSchema, EditorialSubtitleSchema } from '../domain/models/editorialPresentation';
-import { EditorialAudioMixSchema } from '../domain/models/editorialAudioMix';
+import { EditorialAudioMixSchema, LocalSfxGainRequestSchema } from '../domain/models/editorialAudioMix';
 import { EditorialOccurrenceSchema, EditorialSequenceSchema, EditorialVoiceGuardSchema } from '../domain/models/editorialSequence';
 import { ShotStoryboardSchema } from '../domain/models/shotStoryboard';
 import { DirectorPreferencePatchSchema, DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
@@ -1594,6 +1594,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('editorial.mix'), ...Scene, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid(), atMs: TimeMsSchema.optional() }),
     z.strictObject({ kind: z.literal('save'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema, mix: EditorialAudioMixSchema }),
+    z.strictObject({ kind: z.literal('local-gain.save'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema, input: LocalSfxGainRequestSchema }),
+    z.strictObject({ kind: z.literal('local-gain.preview'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema,
+      input: LocalSfxGainRequestSchema, candidate: z.boolean(), isolated: z.boolean() }),
   ]) }),
   z.strictObject({ name: z.literal('editorial.sequence'), ...Scene, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('miss.declare'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), shotId: z.uuid(),

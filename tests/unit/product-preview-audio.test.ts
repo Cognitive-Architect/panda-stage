@@ -112,7 +112,7 @@ class FakeContext {
       connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() };
   }
   private gain() {
-    return { gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() };
+    return { gain: { value: 1, setValueAtTime: vi.fn(), linearRampToValueAtTime: vi.fn(), cancelScheduledValues: vi.fn() }, connect: vi.fn(), disconnect: vi.fn() };
   }
   createBufferSource = () => {
     const source = this.source(); this.sources.push(source);
@@ -1586,5 +1586,30 @@ it('loops only the local impact window at native rate and stops without edits (#
   expect(context.sources[0]!.stop).toHaveBeenCalledOnce();
   expect(clip).toEqual(before);
   abort.abort();
+  transport.dispose();
+});
+
+it('schedules sub-tick local effect gain recovery on the native audio clock without waiting for a visual sync', async () => {
+  const { localSfxGainClips, saveLocalSfxGain } = await import('../../src/domain/services/LocalSfxGainService');
+  const base = buildAudioProject();
+  const sequenceId = '90000000-0000-4000-8000-000000000401';
+  const project = ProjectSchema.parse({ ...base, shots: base.shots.map(row => ({ ...row, dialogues: [],
+    audioClips: [{ ...row.audioClips[0]!, id: SFX_A_ID, role: 'sfx', startMs: 600, endMs: 850, volume: 1 }] })),
+  editorialSequences: [{ id: sequenceId, name: '拳声', occurrences: [{ id: '90000000-0000-4000-8000-000000000402',
+    shotId: base.shots[0]!.id, sourceInMs: 0, sourceOutMs: base.shots[0]!.durationMs }] }],
+  activeEditorialSequenceId: sequenceId });
+  const clip = localSfxGainClips(project, sequenceId)[0]!;
+  const edited = saveLocalSfxGain(project, sequenceId, { clipId: clip.id, startMs: 40, endMs: 100, rampMs: 10, gain: .3 });
+  const context = new FakeContext();
+  const transport = new ProductPreviewAudioTransport({ createContext: () => context.api(), readAudio: async request => readyResponse(request) });
+  transport.sync(syncInput(edited, { timeMs: 600 }));
+  await flush();
+  expect(context.sources).toHaveLength(1);
+  const param = context.gains[0]!.gain;
+  expect(param.setValueAtTime).toHaveBeenCalledWith(1, 10);
+  expect(param.linearRampToValueAtTime).toHaveBeenCalledWith(.3, 10.05);
+  expect(param.linearRampToValueAtTime).toHaveBeenCalledWith(1, 10.1);
+  transport.sync(syncInput(edited, { timeMs: 600 }));
+  expect(param.setValueAtTime).toHaveBeenCalledOnce();
   transport.dispose();
 });

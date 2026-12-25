@@ -2389,7 +2389,10 @@ export class FFmpegAdapter {
           const split = (from + to) >>> 1;
           return `if(lt(t,${decimal(points[split]!.timeMs / 1000)}),${build(from, split)},${build(split, to)})`;
         };
-        return `volume='${clip.volume}*(${build(0, points.length - 1)})':eval=frame`;
+        // Source packet sizes vary (an 8 kHz clip can arrive as one entire
+        // short sound). Resolve the same millisecond-clock envelope as preview,
+        // not just one gain at the beginning of the decoder packet.
+        return `aresample=48000,asetnsamples=n=48:p=0,volume='${clip.volume}*(${build(0, points.length - 1)})':eval=frame`;
       })() : `volume=${clip.volume * (points?.[0]?.gain ?? 1)}`;
       if (clip.sourceEndMs !== undefined || clip.reverse || clip.playbackRate) {
         const rate = clip.playbackRate ?? 1;
