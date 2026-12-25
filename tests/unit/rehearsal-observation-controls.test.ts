@@ -386,10 +386,13 @@ it('revokes a target-local opening when the selected beat changes without cancel
   const root = createRoot(host);
   const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
   const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
-  const submit = vi.fn(async () => ({ ok: true as const, data: { revision: 4, status: 'running', playbackAvailable: false, priorityFrames: [89],
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockImplementationOnce(async () => ({ ok: true as const, data: { revision: 4, status: 'running', playbackAvailable: false, priorityFrames: [89],
     priorityFramesReady: true, prefixPlaybackFrames: [83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94],
     candidates: [{ id: setId, version: 1, label: '原版', completedFrames: 12, totalFrames: 120, missing: [] },
       { id: candidateId, version: 1, label: '候选 A', completedFrames: 12, totalFrames: 120, missing: [] }] } }));
+  // No new target is ready yet, including the return to F89. Its old
+  // revoked viewer must not resurrect from the late open response.
+  submit.mockImplementation(() => new Promise(() => {}));
   const render = async (currentFrame: number) => act(async () => root.render(createElement(RehearsalObservationControls, {
     setId, shotId, revision: 4, session, candidates: [{ id: candidateId, version: 1, label: '候选 A' }],
     currentFrame, frameCount: 120, projectWindow: { first: 0, after: 120, total: 120, fps: 24 },
@@ -415,6 +418,106 @@ it('revokes a target-local opening when the selected beat changes without cancel
     expect(button('播放目标附近')).toBeUndefined();
   } finally {
     await act(async () => root.unmount());host.remove();vi.unstubAllGlobals();
+  }
+});
+
+it('coalesces F89→90→92→95 target admission and replaces only the pending old context', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>();
+  let release!: (value: Awaited<ReturnType<typeof submit>>) => void;
+  submit.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  const receipt = (frame: number) => ({ ok: true as const, data: { revision: 4, status: 'running', queued: true,
+    playbackAvailable: false, priorityFrames: [frame], priorityFramesReady: false, candidates: [] } });
+  submit.mockResolvedValueOnce({ ok: false, code: 'INVALID_REQUEST', message: 'old queue started' });
+  submit.mockResolvedValue(receipt(95));
+  const frames = new Map<number, FrameRequestCallback>();
+  let serial = 0;
+  const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(cb => { frames.set(++serial, cb); return serial; });
+  const cancel = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => { frames.delete(id); });
+  const flush = () => act(async () => { const latest = [...frames.values()]; frames.clear(); latest.forEach(cb => cb(performance.now())); });
+  const render = (currentFrame: number, targetFollowingDisabled = false) => act(async () => root.render(createElement(RehearsalObservationControls, {
+    setId, shotId, revision: 4, session, candidates: [{ id: candidateId, version: 1, label: '候选 A' }],
+    currentFrame, targetFollowingDisabled, frameCount: 120, projectWindow: { first: 0, after: 120, total: 120, fps: 24 },
+    output: { width: 640, height: 360 }, submit,
+  })));
+  try {
+    await render(89);
+    await act(async () => [...host.querySelectorAll('button')].find(row => row.textContent === '先看当前拍附近')!.click());
+    await flush();
+    expect(submit).toHaveBeenCalledTimes(1);
+    const first = submit.mock.calls[0]![0];
+    expect(first.continuous?.priorityFrames).toEqual([89]);
+    await render(90); await render(92); await render(95); await flush();
+    expect(submit).toHaveBeenCalledTimes(1);
+    // A delayed queued receipt must not become the current F95 result.
+    await act(async () => release(receipt(89))); await flush();
+    expect(submit).toHaveBeenCalledTimes(3);
+    expect(submit.mock.calls[1]![0].continuous).toMatchObject({ priorityFrames: [95], replaceQueuedJobId: first.jobId });
+    expect(submit.mock.calls[2]![0].continuous).toMatchObject({ priorityFrames: [95] });
+    expect(submit.mock.calls[2]![0].continuous?.replaceQueuedJobId).toBeUndefined();
+    expect(host.textContent).not.toContain('查看 F89 对照');
+    const selected = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith('观察任务'))?.querySelector('select');
+    expect(selected?.value).toBe(submit.mock.calls[2]![0].jobId);
+    // Ordinary timeline playback is not a user scrub; it disarms this mode.
+    await render(96, true); await render(97, true); await flush();
+    await render(98); await flush();
+    expect(submit).toHaveBeenCalledTimes(3);
+  } finally {
+    await act(async () => root.unmount()); raf.mockRestore(); cancel.mockRestore();
+    host.remove(); vi.unstubAllGlobals();
+  }
+});
+
+it('keeps the existing editorial target input editable during delayed target-only admission and pins F95 in the selected occurrence', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const sequenceId = crypto.randomUUID(), repeated = crypto.randomUUID(), original = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>();
+  let release!: (value: Awaited<ReturnType<typeof submit>>) => void;
+  submit.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  submit.mockResolvedValue({ ok: true, data: { revision: 4, status: 'running', queued: true, playbackAvailable: false,
+    priorityFrames: [95, 94, 96], candidates: [] } });
+  const frames = new Map<number, FrameRequestCallback>(); let serial = 0;
+  const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(cb => { frames.set(++serial, cb); return serial; });
+  const cancel = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => { frames.delete(id); });
+  const flush = () => act(async () => { const latest = [...frames.values()]; frames.clear(); latest.forEach(cb => cb(performance.now())); });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, { setId, shotId, revision: 4, session,
+      candidates: [{ id: candidateId, version: 1, label: '二出场' }], currentFrame: 0, frameCount: 24,
+      output: { width: 640, height: 360 }, submit, editorialObservation: { id: sequenceId, label: '作品序列', frameCount: 120, fps: 24,
+        reviewOccurrences: [{ id: original, first: 0, last: 23, label: '首次' }, { id: repeated, first: 80, last: 103, label: '第二次' }] },
+    })));
+    const occurrence = host.querySelector<HTMLSelectElement>('select[aria-label="序列出镜"]')!;
+    await act(async () => { occurrence.value = repeated; occurrence.dispatchEvent(new Event('change', { bubbles: true })); });
+    const input = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith('目标序列帧'))!.querySelector('input')!;
+    const setInput = (frame: number) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, String(frame));
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await setInput(89);
+    await act(async () => [...host.querySelectorAll('button')].find(item => item.textContent === '先看目标附近')!.click());
+    const first = submit.mock.calls[0]![0];
+    expect(first.continuous).toMatchObject({ editorialSequenceId: sequenceId, editorialOccurrenceId: repeated, priorityFrames: [89, 88, 90] });
+    expect(input.disabled).toBe(false);
+    expect(occurrence.disabled).toBe(true);
+    await setInput(90); await setInput(92); await setInput(95); await flush();
+    expect(submit).toHaveBeenCalledTimes(1);
+    await act(async () => release({ ok: true, data: { revision: 4, status: 'running', queued: true, playbackAvailable: false,
+      priorityFrames: [89, 88, 90], candidates: [] } })); await flush();
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(submit.mock.calls[1]![0].continuous).toMatchObject({ editorialSequenceId: sequenceId,
+      editorialOccurrenceId: repeated, priorityFrames: [95, 94, 96], replaceQueuedJobId: first.jobId });
+  } finally {
+    await act(async () => root.unmount()); raf.mockRestore(); cancel.mockRestore();host.remove();vi.unstubAllGlobals();
   }
 });
 

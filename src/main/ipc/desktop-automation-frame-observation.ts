@@ -489,6 +489,7 @@ type Batch = {
   snapshotDirty: boolean;
   continuousFrames?: number[];
   priorityFrames?: number[];
+  foregroundTarget?: true;
   beatWindow?: BeatWindowPlan;
   beatLanes?: Map<string, BeatLane>;
   beatPrefixFailure?: 'frames-missing' | 'sound-unavailable' | 'publication-failed';
@@ -795,6 +796,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   let rendering = false;
   let disposed = false;
   let priorityOvertakes = 0;
+  let lendingForeground = false;
 
   // Only classify actual hidden-renderer consumers here. Stage interactions
   // and geometry already use the visible editor/CPU, not this capture queue.
@@ -806,20 +808,24 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return request.count === 1 ? 1 : 3; // synchronous-looking Agent still vs analysis
   }
 
-  // A candidate batch retains its own frozen work and receipts while lending
-  // one sealed native capture boundary to a short standalone request. Keep
-  // rendering=true for the enclosing batch; do not acquire a second lease.
-  async function serveWaitingStill(batch: Batch) {
-    if (disposed || batch.cancelling || activeBatch !== batch || active) return;
-    const selected = [...waiting.entries()].find(([owner]) => !('assessment' in owner) && owner.count === 1);
+  // Existing render queue loans one finished native turn to the oldest
+  // foreground request: an Agent still or a validated target-local comparison
+  // (bounded by the normal observation budgets). It must return to the
+  // preceding context at the next stage, never recursively lend a turn.
+  async function serveWaitingForeground(batch: Batch) {
+    if (disposed || batch.cancelling || activeBatch !== batch || active || lendingForeground) return;
+    const selected = [...waiting.entries()].find(([owner]) => 'assessment' in owner
+      ? owner.foregroundTarget : owner.count === 1);
     if (!selected) return;
     const [owner, entry] = selected;
     waiting.delete(owner);
+    lendingForeground = true;
     activeBatch = undefined;
     try { await entry.start(); }
     catch (error) { console.error('Unexpected observation queue failure:', error); }
     finally {
       entry.resolve();
+      lendingForeground = false;
       activeBatch = batch;
       if (disposed) batch.cancelling = true;
     }
@@ -2163,9 +2169,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (!times || (plan?.beatLabels && plan.beatLabels.length !== times.length)) throw new Error('Select one label per sample.');
       return { preview, target, plan, times, editorial };
     }
+    batch.foregroundTarget = action.continuous?.previewInitialPlayback === 'target' ? true : undefined;
     const replaceQueuedId = action.continuous?.replaceQueuedJobId;
     const replaced = replaceQueuedId ? accessibleBatch(replaceQueuedId) : undefined;
-    if (replaceQueuedId && (!replaced || liveConsumers(replaced) > 1 || !waiting.has(replaced) ||
+    if (replaceQueuedId && (!replaced ||
+        (liveConsumers(replaced) > 1 && !(batch.foregroundTarget && replaced.foregroundTarget)) || !waiting.has(replaced) ||
         !matchesObservationScope(replaced, projectRoot, session, action.expectedRevision) ||
         replaced.scope.setId !== action.setId || replaced.scope.shotId !== action.shotId ||
         replaced.audit || replaced.alignment || batch.audit || batch.alignment || previousBatch)) {
@@ -2207,8 +2215,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
     }
     if (previousBatch && !verifiedFlatReuse && !verifyCutReuse) attachBorrowed(previousBatch, true);
-    const replacementPosition = replaced ? [...waiting.keys()].indexOf(replaced) : -1;
-    if (replaced && cancelWaiting(replaced)) {
+    const sharedReplacement = replaced && liveConsumers(replaced) > 1;
+    const replacementPosition = replaced && !sharedReplacement ? [...waiting.keys()].indexOf(replaced) : -1;
+    // An obsolete exclusive queued context never starts. An obsolete shared
+    // handle releases only itself; its other subscriber retains the old turn.
+    if (replaced && sharedReplacement) cancelConsumer(replaced, replaceQueuedId!);
+    else if (replaced && cancelWaiting(replaced)) {
       replaced.replacedByJobId = batch.id;
       batch.replacesJobId = replaceQueuedId;
     }
@@ -2667,7 +2679,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           // one still before returning to another batch stage, so a stream of
           // short requests cannot indefinitely prevent the long batch's work.
           if (ranStage && entry.stage !== 'priority' && !geometryOnly) {
-            await serveWaitingStill(batch);
+            await serveWaitingForeground(batch);
             if (batch.cancelling || invalidateStaleContinuous(batch)) break;
           }
           ranStage = true;
@@ -2822,6 +2834,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               let knownTimes = retainedFrameTimes();
               const missing = desired.filter(time => !knownTimes.has(time));
               for (let index = 0; index < missing.length && !batch.cancelling; index += MAX_OBSERVATION_SAMPLES) {
+                if (index > 0 && !priorityOnly) {
+                  await serveWaitingForeground(batch);
+                  if (batch.cancelling || invalidateStaleContinuous(batch)) break;
+                }
                 if (!sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
                   row.error = 'The Project revision changed before all frames could freeze.';
                   break;

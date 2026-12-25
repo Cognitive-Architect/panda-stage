@@ -139,6 +139,7 @@ it('coalesces a fast scrub and pins the exact released frame on the shared clock
     set('4');
     set('6');
     expect(frame()).toBe('F20');
+    expect(view.document.body.textContent).toContain('旧画格 · 等待定位 F26');
     // An intervening render (e.g. image ready or crop visibility toggle) must
     // not write an earlier frame index back into the native slider.
     toggleFull();
@@ -146,6 +147,7 @@ it('coalesces a fast scrub and pins the exact released frame on the shared clock
     expect(queuedCount()).toBe(1);
     advance(16);
     expect(frame()).toBe('F26');
+    expect(view.document.body.textContent).not.toContain('旧画格 · 等待定位');
     set('5');
     set('3', 'change');
     expect(frame()).toBe('F23');

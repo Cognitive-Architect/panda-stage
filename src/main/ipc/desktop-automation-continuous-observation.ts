@@ -849,7 +849,15 @@ function updateWindow(){
   decodeQueue=warmList;
   pumpDecodeQueue();
 }
+function markPendingSeek(){
+  const frame=columns[0]?.frames[pendingSeek]?.frameIndex;
+  for(const column of columns)column.status.textContent='旧画格 · 等待定位 '+(frame===undefined?'—':'F'+frame);
+}
 function render(){
+  // A late image decode/tail notification must not resubmit the old frame
+  // during the pending native drag. Keep the last picture explicitly old
+  // until the single coalesced animation frame commits the requested index.
+  if(pendingSeek!==null){markPendingSeek();renderMetrics();return;}
   const frameIndex=columns[0]?.frames[index]?.frameIndex;
   renderReference();
   if(pendingSeek===null)seek.value=String(index);
@@ -1089,7 +1097,7 @@ function move(value,preserveWarm=false){
   render();
 }
 function queueSeek(){
-  pendingSeek=Number(seek.value);stop();interruptRun('seek');renderMetrics();
+  pendingSeek=Number(seek.value);stop();interruptRun('seek');markPendingSeek();renderMetrics();
   if(seekRedraw===null)seekRedraw=requestAnimationFrame(()=>{
     seekRedraw=null;
     if(pendingSeek!==null)move(pendingSeek);

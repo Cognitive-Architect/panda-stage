@@ -9,7 +9,7 @@ import type { z } from 'zod';
 import type { DesktopDirectorCommandSchema } from '../../src/shared/desktop-automation-director-api';
 import type { DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { createDirectorReceiptChecks } from '../../src/renderer/shell/directorReceiptChecks';
-import { RehearsalWorkbench, type SequenceRun } from '../../src/renderer/shell/RehearsalWorkbench';
+import { RehearsalWorkbench, type ActorStanceDraft, type SequenceRun } from '../../src/renderer/shell/RehearsalWorkbench';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -27,6 +27,66 @@ afterEach(async () => {
   root = undefined;
   container?.remove();
   vi.unstubAllGlobals();
+});
+
+it('only the visible retained rehearsal group follows the latest timeline drag and revokes the old group player', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = buildProject(), shot = project.shots[0]!;
+  editorProjectStore.open('workbench-target-groups.pandastage', project);
+  shotStore.select(shot.id);
+  const basis = editorProjectStore.getSnapshot()!;
+  const session = { projectId: project.id, sessionId: crypto.randomUUID(), instanceId: editorProjectStore.getProjectInstanceId()! };
+  const drafts: ActorStanceDraft[] = ['A', 'B'].map(label => ({ shotId: shot.id, basis, instanceId: session.instanceId,
+    setId: crypto.randomUUID(), candidate: { id: crypto.randomUUID(), version: 1, label, changed: 1 }, previewed: false }));
+  const submissions: ObserveRehearsalAction[] = [];
+  const controls = vi.fn(async (control: { operation: string; jobId: string }) => {
+    const action = submissions.find(row => row.jobId === control.jobId)!;
+    if (control.operation !== 'status') return { ok: true, data: {} };
+    return { ok: true, data: { jobId: action.jobId, revision: basis.revision, status: 'running', playbackAvailable: false,
+      priorityFrames: action.continuous?.priorityFrames, priorityFramesReady: true, prefixPlaybackFrames: [0, 1, 2],
+      candidates: action.candidateIds.map(id => ({ id, label: id, version: 1, totalFrames: 3, completedFrames: 3, missing: [] })) } };
+  });
+  const rehearsal = vi.fn(async (command: { name: string; action?: ObserveRehearsalAction }) => {
+    if (command.name === 'query') return { ok: true, data: { session } };
+    if (command.action?.kind === 'observe') {
+      submissions.push(command.action);
+      return { ok: true, data: { admitted: true, queued: false } };
+    }
+    return { ok: true, data: { summaries: [], total: 0 } };
+  });
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal, rehearsalObservationControl: controls } });
+  container = document.createElement('div'); document.body.append(container); root = createRoot(container);
+  const visibleButton = (label: string) => [...container!.querySelectorAll('button')]
+    .find(row => !row.closest('[hidden]') && row.textContent === label)!;
+  const click = (label: string) => act(async () => visibleButton(label).click());
+  try {
+    await act(async () => {
+      timelineUiStore.seek(0, shot.durationMs);
+      root!.render(createElement(RehearsalWorkbench, { projectId: project.id, shot, characters: project.characters, assets: project.assets,
+        shots: project.shots, revision: basis.revision, visible: true, onClose: vi.fn(), receiptChecks: createDirectorReceiptChecks(session.instanceId), stanceDrafts: drafts }));
+    });
+    await click('先看当前拍附近');
+    expect(submissions.map(row => row.setId)).toEqual([drafts[0]!.setId]);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });
+    await click('播放目标附近');
+    const oldJobId = submissions[0]!.jobId;
+    expect(controls).toHaveBeenCalledWith(expect.objectContaining({ operation: 'open-target-preview', jobId: oldJobId }));
+    const tab = [...container.querySelectorAll('button')].filter(row => row.textContent === '观察双人候选')[1]!;
+    await act(async () => tab.click());
+    expect(controls).toHaveBeenCalledWith(expect.objectContaining({ operation: 'invalidate-target-preview', jobId: oldJobId }));
+    await click('先看当前拍附近');
+    await act(async () => { timelineUiStore.seek(125, shot.durationMs); await new Promise(resolve => setTimeout(resolve, 50)); });
+    // Flush one actual native RAF after the timeline change and its React commit.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+    expect(submissions.map(row => row.setId)).toEqual([drafts[0]!.setId, drafts[1]!.setId, drafts[1]!.setId]);
+    expect(submissions.at(-1)?.continuous?.priorityFrames).toEqual([3]);
+    expect(controls.mock.calls.some(([control]) => control.operation === 'cancel' && control.jobId === oldJobId)).toBe(false);
+    expect(editorProjectStore.getSnapshot()).toBe(basis);
+  } finally {
+    await act(async () => root!.unmount()); root = undefined;
+    editorProjectStore.clear();
+    timelineUiStore.seek(0, shot.durationMs);
+  }
 });
 
 it('uses shared confirmation and removes only the originally reviewed retention and revision', async () => {

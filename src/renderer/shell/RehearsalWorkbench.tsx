@@ -122,8 +122,8 @@ export type SequenceRun = { planId: string; revision: number; session: Command['
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
-export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview, onEditorialPreview, onOccurrenceReview, storyHistory, onStoryHistory, onClearStoryHistory, stanceDrafts = [], setStanceDrafts, sequenceRun, setSequenceRun }: {
-  projectId: string; shot: Shot; characters: Project["characters"]; assets: Project["assets"]; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks; deliveryDraftId?: string;
+export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, targetFollowingDisabled, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview, onEditorialPreview, onOccurrenceReview, storyHistory, onStoryHistory, onClearStoryHistory, stanceDrafts = [], setStanceDrafts, sequenceRun, setSequenceRun }: {
+  projectId: string; shot: Shot; characters: Project["characters"]; assets: Project["assets"]; shots: Project['shots']; revision: number; visible: boolean; targetFollowingDisabled?: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks; deliveryDraftId?: string;
   impactEntry?: ImpactReworkEntry; onImpactPreview?: (project: Project, shotId: string) => boolean;
   storyHistory?: StoryLocation; onStoryHistory?: (target: StoryLocation, revision: number) => boolean; onClearStoryHistory?: () => void;
   onEditorialPreview?: (project: Project, shotId: string, timeMs: number) => boolean;
@@ -1166,7 +1166,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     {session && observationSetId && observationGroups.length > 0 && frameCount > 0 && <>
       {observationGroups.map(group => <div key={group.setId} hidden={group.setId !== observationSetId}>
       <GroupObservation boneGroups={followBoneGroups} setId={group.setId} shotId={shot.id} revision={revision}
-        session={session} candidates={group.candidates} currentFrame={currentFrame} frameCount={frameCount}
+        session={session} candidates={group.candidates} currentFrame={currentFrame} frameCount={frameCount} targetFollowingDisabled={!visible || targetFollowingDisabled || group.setId !== observationSetId}
         output={{ width: 960, height: 540 }} stageSize={currentProject?.id === projectId ? { width: currentProject.width, height: currentProject.height } : undefined} editorialObservation={editorialObservation} projectWindow={projectWindow}
         contactLayers={shot.layers.filter(layer => layer.source.kind === 'character' &&
           shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layer.id)).map(layer => ({ id: layer.id, label: layer.name }))}
@@ -1194,6 +1194,9 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           // Status uses its own scoped channel; socket results can contain local file paths.
           return admitted.ok ? { ok: true, data: {
             revision: action.expectedRevision, status: 'running', playbackAvailable: false, candidates: [],
+            ...(action.continuous?.previewInitialPlayback === 'target' && {
+              jobId: action.jobId, queued: admitted.data.queued === true, priorityFrames: action.continuous.priorityFrames,
+            }),
           } } : admitted;
         }} />
       </div>)}

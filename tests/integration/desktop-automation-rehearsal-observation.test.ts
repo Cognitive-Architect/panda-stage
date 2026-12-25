@@ -1390,6 +1390,52 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
     unblock();
     await done;
     expect(captures.slice(4)).toEqual([1, 5, 6, 7, 4, 8, 3].map(frame => frameTimeMs(frame, project.fps)));
+    // A background context already owns its first native turn. Admit target
+    // intents via the GUI and Agent while it is blocked; only the newest
+    // exclusive queued target should capture, before the old full tail.
+    held = true;
+    waiting = new Promise(resolve => { onWait = resolve; });
+    const context = { ...action, jobId: randomUUID(), candidateIds: [started.setId],
+      continuous: { startFrame: 20, endFrame: 24, priorityFrames: [20] } };
+    const target = (frame: number) => ({ ...action, jobId: randomUUID(), candidateIds: [started.setId],
+      continuous: { startFrame: 21, endFrame: 24, priorityFrames: [frame], previewInitialPlayback: 'target' as const } });
+    await run('rehearsal', { session, action: context });
+    const backgroundLease = await waiting;
+    const oldTarget = target(21), latestTarget = target(23);
+    expect(await submit(event, { name: 'rehearsal', session, action: oldTarget }))
+      .toEqual({ ok: true, data: { admitted: true, queued: true } });
+    expect(await submit(event, { name: 'rehearsal', session, action: { ...latestTarget,
+      continuous: { ...latestTarget.continuous, replaceQueuedJobId: oldTarget.jobId } } }))
+      .toEqual({ ok: true, data: { admitted: true, queued: true } });
+    expect(backgroundLease.aborted).toBe(false);
+    const beforeLatest = captures.length;
+    unblock();
+    await Promise.all([observation.whenSettled(context.jobId), observation.whenSettled(latestTarget.jobId)]);
+    expect(captures.slice(beforeLatest, beforeLatest + 2)).toEqual([20, 23].map(frame => frameTimeMs(frame, project.fps)));
+    expect((await run('job.status', { jobId: oldTarget.jobId })).data.status).toBe('cancelled');
+    expect((await run('job.status', { jobId: context.jobId })).data.status).toBe('completed');
+    expect((await run('job.status', { jobId: latestTarget.jobId })).data.status).toBe('completed');
+
+    // A second consumer retains the original queued target while this
+    // editor replaces only its handle. Agent and GUI use the same ownership.
+    held = true;
+    waiting = new Promise(resolve => { onWait = resolve; });
+    const sharedBlock = at(25), sharedOld = target(21), sharedOther = randomUUID(), sharedNew = target(24);
+    await run('rehearsal', { session, action: sharedBlock });
+    const sharedLease = await waiting;
+    await run('rehearsal', { session, action: sharedOld });
+    await run('rehearsal', { session, action: { ...sharedOld, jobId: sharedOther } });
+    expect(await submit(event, { name: 'rehearsal', session, action: { ...sharedNew,
+      continuous: { ...sharedNew.continuous, replaceQueuedJobId: sharedOld.jobId } } }))
+      .toEqual({ ok: true, data: { admitted: true, queued: true } });
+    expect((await run('job.status', { jobId: sharedOld.jobId })).data.status).toBe('cancelled');
+    expect((await run('job.status', { jobId: sharedOther })).data).toMatchObject({ status: 'running', queued: true });
+    expect(sharedLease.aborted).toBe(false);
+    unblock();
+    await Promise.all([observation.whenSettled(sharedBlock.jobId), observation.whenSettled(sharedOther), observation.whenSettled(sharedNew.jobId)]);
+    expect((await run('job.status', { jobId: sharedOther })).data.status).toBe('completed');
+    expect((await run('job.status', { jobId: sharedNew.jobId })).data.status).toBe('completed');
+
     // Both existing review services are returned through the same native
     // observation receipt and bounded Agent summary, with no new command.
     const review = { ...action, jobId: randomUUID(), continuous: { startFrame: 10, endFrame: 11, audit: {
