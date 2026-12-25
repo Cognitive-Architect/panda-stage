@@ -238,3 +238,45 @@ describe('useTimelineAudio capacity degradation (P3-01)', () => {
     expect(readEditorClip).toHaveBeenCalledTimes(3);
   });
 });
+
+it('scrubs only ready leases on one short clock and revokes the previous intent without re-decoding', async () => {
+  const read = vi.spyOn(ProductPreviewAudioTransport.prototype, 'readEditorClip');
+  read.mockResolvedValue({ ...readySamples(), scheduleCandidate: () => true });
+  const play = vi.spyOn(ProductPreviewAudioTransport.prototype, 'auditionEditorWindow').mockResolvedValue(true);
+  await renderTimeline({ shotId: IDS.shot, clip: clips[0], visible: [clips[1]!, clips[2]!] });
+  const reads = read.mock.calls.length;
+  audio().auditionScrub(1000, 10000);
+  expect(play).toHaveBeenCalledTimes(1);
+  const first = play.mock.calls[0]!;
+  expect(first[0].map(row => row.clip.id)).toEqual(clips.map(clip => clip.id));
+  expect(first[1]).toEqual({ startMs: 1000, endMs: 1120 });
+  expect(first[2].aborted).toBe(false);
+  audio().auditionScrub(9990, 10000);
+  expect(first[2].aborted).toBe(true);
+  const current = play.mock.calls[1]!;
+  expect(current[1]).toEqual({ startMs: 9990, endMs: 10000 });
+  audio().stopScrubAudition();
+  expect(current[2].aborted).toBe(true);
+  expect(read).toHaveBeenCalledTimes(reads);
+});
+
+it('revokes awaiting scrub audio for nonselected position, gain and mute changes without touching its decoder lease', async () => {
+  const read = vi.spyOn(ProductPreviewAudioTransport.prototype, 'readEditorClip');
+  read.mockResolvedValue({ ...readySamples(), scheduleCandidate: () => true });
+  const play = vi.spyOn(ProductPreviewAudioTransport.prototype, 'auditionEditorWindow').mockResolvedValue(true);
+  let visible = { ...clips[1]!, endMs: 9000 };
+  await renderTimeline({ shotId: IDS.shot, clip: clips[0], visible: [visible] });
+  const reads = read.mock.calls.length;
+  for (const update of [{ startMs: 25, endMs: 9025 }, { volume: 0.2 }, { muted: true as const }]) {
+    audio().auditionScrub(1000, 10000);
+    const previous = play.mock.calls.at(-1)!;
+    expect(previous[2].aborted).toBe(false);
+    expect(previous[0].some(row => row.clip.id === visible.id)).toBe(true);
+    visible = { ...visible, ...update };
+    await renderTimeline({ shotId: IDS.shot, clip: clips[0], visible: [visible] });
+    expect(previous[2].aborted).toBe(true);
+    expect(read).toHaveBeenCalledTimes(reads);
+  }
+  audio().auditionScrub(1000, 10000);
+  expect(play.mock.calls.at(-1)![0].some(row => row.clip.id === visible.id)).toBe(false);
+});

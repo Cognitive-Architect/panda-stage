@@ -212,6 +212,15 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     ? { id: workingSequence.id, label: workingSequence.name, frameCount: exportFrameIndexAtOrAfter(workingClock.durationMs, currentProject.fps),
       fps: currentProject.fps,
       reviewOccurrences: editorialReviewOccurrences(currentProject, shot.id),
+      beatAnchors: (occurrenceId: string) => {
+        const span = workingClock.spans.find(row => row.occurrence?.id === occurrenceId && row.shot.id === shot.id);
+        if (!span || span.occurrence?.takeId && !currentProject.shotTakes?.some(set => set.shotId === shot.id &&
+            set.takes.some(take => take.id === span.occurrence!.takeId))) return [];
+        return (span.shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(clipId => {
+          const clip = span.shot.audioClips.find(row => row.id === clipId && row.role === 'sfx');
+          return clip ? [{ cueId: cue.id, clipId, label: cue.name + ' · ' + clip.name }] : [];
+        })).slice(0, 128);
+      },
       reviewTargets: (occurrenceId: string, frame: number, takeId: string | null, layerId?: string) =>
         editorialReviewTargets(currentProject, shot.id, occurrenceId, frame, takeId, layerId) }
     : undefined;

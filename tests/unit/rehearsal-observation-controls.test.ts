@@ -1067,6 +1067,7 @@ it('lets the creator rehearse 3s and 5s around a chosen repeated occurrence, cla
   const root = createRoot(host);
   const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
   const sequenceId = crypto.randomUUID(), firstOcc = crypto.randomUUID(), secondOcc = crypto.randomUUID();
+  const cueId = crypto.randomUUID(), clipId = crypto.randomUUID();
   const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
   const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>()
     .mockResolvedValueOnce({
@@ -1089,6 +1090,7 @@ it('lets the creator rehearse 3s and 5s around a chosen repeated occurrence, cla
     const render = (frameCount: number) => act(async () => root.render(createElement(RehearsalObservationControls, {
       setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '二出场微调' }],
       currentFrame: 2, frameCount, output: { width: 320, height: 240 }, submit,
+      soundChecks: [{ cueId, clipId, label: '接点拟音' }],
       editorialObservation: {
         id: sequenceId, label: '双次出镜', frameCount, fps: 24,
         reviewOccurrences: [
@@ -1124,6 +1126,12 @@ it('lets the creator rehearse 3s and 5s around a chosen repeated occurrence, cla
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
       continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 48, endFrame: 167, priorityFrames: [96, 95, 97], previewInitialPlayback: 'target' },
     }));
+    const beat = host.querySelector<HTMLSelectElement>('select[aria-label="关联拟音"]')!;
+    await act(async () => { beat.value = cueId + ':' + clipId; beat.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => local.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ continuous: expect.objectContaining({
+      editorialOccurrenceId: secondOcc, beatAnchor: { cueId, clipId }, previewInitialPlayback: 'target',
+    }) }));
     const btn5 = [...details.querySelectorAll('button')].find(b => b.textContent === '连看 5 秒')!;
     await act(async () => btn5.click());
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -1701,4 +1709,41 @@ it('pins a direct editorial hand or eye marker to its clicked lane, frame and cu
   } finally {
     await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
   }
+});
+
+it('retains independent short and full replay after completion and revokes an opened short viewer when the sound choice changes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const cueId = crypto.randomUUID(), clipId = crypto.randomUUID(), otherClipId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn(async () => ({ ok: true as const, data: { revision: 4, status: 'completed', playbackAvailable: true, priorityFrames: [89],
+    priorityFramesReady: true, prefixPlaybackFrames: Array.from({ length: 12 }, (_, i) => i + 86),
+    beatPreview: { status: 'available', startFrame: 86, endFrame: 97 },
+    candidates: [{ id: setId, version: 1, label: '原版', completedFrames: 120, totalFrames: 120, missing: [] },
+      { id: candidateId, version: 1, label: '候选 A', completedFrames: 120, totalFrames: 120, missing: [] }] } }));
+  const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label);
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, version: 1, label: '候选 A' }],
+      soundChecks: [{ cueId, clipId, label: '甲' }, { cueId, clipId: otherClipId, label: '乙' }],
+      currentFrame: 89, frameCount: 120, projectWindow: { first: 0, after: 120, total: 120, fps: 24 },
+      output: { width: 640, height: 360 }, submit,
+    })));
+    const choice = host.querySelector<HTMLSelectElement>('select[aria-label="关联拟音"]')!;
+    await act(async () => { choice.value = cueId + ':' + clipId; choice.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => button('先看当前拍附近')!.click());
+    expect(button('播放对照')).toBeDefined();
+    preload.invoke.mockResolvedValue({ ok: true, data: {} });
+    await act(async () => button('重看节拍短片')!.click());
+    const opened = vi.mocked(preload.invoke).mock.calls.at(-1)![1];
+    expect(opened).toMatchObject({ operation: 'open-target-preview' });
+    await act(async () => { choice.value = cueId + ':' + otherClipId; choice.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(button('重看节拍短片')).toBeUndefined();
+    expect(button('播放对照')).toBeDefined();
+    expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL,
+      { operation: 'invalidate-target-preview', jobId: opened.jobId, session, expectedRevision: 4 });
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });

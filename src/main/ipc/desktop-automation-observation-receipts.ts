@@ -161,6 +161,8 @@ export function batchObservationStatusView(data: Row, mode?: ReceiptMode) {
       'methodTrial', 'benefit', 'fps', 'frameIndexes', 'editorialSequenceId', 'projectTimeline',
       'playbackAvailable', 'prefixPlaybackFrames', 'prefixAudioUnavailable', 'priorityFrames', 'priorityFramesReady',
       'screeningSettlement']),
+    ...nested(data, 'beatPreview', value => ({ ...pick(value, ['status', 'reason', 'startFrame', 'endFrame']),
+      ...each(value, 'lanes', lane => pick(lane, ['candidateId', 'driverMs', 'onsetMs', 'tailEndMs', 'sound'])) })),
     ...nested(data, 'progress', value => pick(value, ['basis', 'clientPresentation', 'projectionBuilds', 'projectionReuses',
       'firstReadableFrameMs', 'targetReadableMs', 'prioritiesReadableMs', 'firstPlayableMs', 'firstAudiblePlayableMs', 'fullReadyMs', 'reopenedAtMs', 'settledMs'])),
     ...nested(data, 'unchangedShotReuse', value => pick(value, ['status', 'reason'])),

@@ -1948,3 +1948,51 @@ it('retains a verified native contour through the original occurrence ReviewMark
 
   } finally { observation.cancelActiveCapture(); close(); editorProjectStore.clear(); await rm(directory, { recursive: true, force: true }); }
 }, 20_000);
+
+it('publishes one explicit F86–97 beat window for both mapped occurrence sounds and retains the full context', async () => {
+  const cueId = randomUUID(), markerId = randomUUID();
+  const ctx = await setupComplexEditorialFixture({ customizeShot1: (ids, shot) => ({ ...shot,
+    audioClips: shot.audioClips.map(clip => clip.id === ids.sfxClipId ? { ...clip, startMs: 838, endMs: 1078, syncPointSourceMs: 120 } : clip),
+    timelineMarkers: [{ id: markerId, name: '接点', timeMs: 958 }],
+    effectCues: [{ id: cueId, name: '接点', driver: { kind: 'marker', id: markerId }, lastDriverMs: 958,
+      layerIds: [], eventIds: [], audioClipIds: [ids.sfxClipId] }],
+  }) });
+  try {
+    const { run, session, start, shot1, sfxClipId, sequenceId, occ3, whenSettled } = ctx;
+    const { revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const early = (await run('rehearsal', { session, action: { kind: 'derive', setId: start.setId,
+      variant: { label: '提前3帧', operations: [{ name: 'audio.edit', shotId: shot1.id, clipId: sfxClipId,
+        edit: { kind: 'move', startMs: 713 } }] } } })).data.candidate.id;
+    const jobId = randomUUID();
+    const continuous = { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119,
+      priorityFrames: [89, 88, 90], previewInitialPlayback: 'target', beatAnchor: { cueId, clipId: sfxClipId } };
+    const action = { kind: 'observe', setId: start.setId, shotId: shot1.id, jobId, expectedRevision: revision,
+      candidateIds: [start.setId, early], output: { width: 2, height: 2 }, continuous };
+    expect((await run('rehearsal', { session, action })).ok).toBe(true);
+    await whenSettled(jobId);
+    const status = (await run('job.status', { jobId })).data;
+    expect(status).toMatchObject({ status: 'completed', priorityFramesReady: true, playbackAvailable: true,
+      prefixPlaybackFrames: Array.from({ length: 12 }, (_, index) => 86 + index),
+      beatPreview: { status: 'available', startFrame: 86, endFrame: 97, lanes: [
+        { onsetMs: 3958, tailEndMs: 4078, sound: 'scheduled' }, { onsetMs: 3833, tailEndMs: 3953, sound: 'scheduled' },
+      ] }, candidates: [{ completedFrames: 120 }, { completedFrames: 120 }] });
+    const page = await readFile(status.prefixPlaybackPath, 'utf8');
+    const tracks = [...page.matchAll(/"audioSrc":"([^"]+\.wav)"/gu)].map(match =>
+      path.resolve(path.dirname(status.prefixPlaybackPath), decodeURIComponent(match[1]!)));
+    expect(tracks).toHaveLength(2);
+    for (const track of tracks) {
+      const wave = readWaveMetadata(await readFile(track))!;
+      expect(wave.dataBytes / wave.blockAlign).toBe(24000);
+    }
+    const invalidJob = randomUUID();
+    expect((await run('rehearsal', { session, action: { ...action, jobId: invalidJob, continuous: {
+      ...continuous, startFrame: 83, endFrame: 94,
+    } } })).ok).toBe(true);
+    await whenSettled(invalidJob);
+    const invalid = (await run('job.status', { jobId: invalidJob })).data;
+    expect(invalid).toMatchObject({ status: 'completed', priorityFramesReady: true, playbackAvailable: true,
+      beatPreview: { status: 'unavailable', reason: 'outside-context' } });
+    expect(invalid).not.toHaveProperty('prefixPlaybackFrames');
+    expect(editorProjectStore.getSnapshot()?.revision).toBe(revision);
+  } finally { await ctx.cleanup(); }
+}, 30_000);

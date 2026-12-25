@@ -1211,3 +1211,25 @@ it.each(['already-ready', 'buffered-before-drag', 'buffered-before-step'] as con
     if (scenario === 'buffered-before-drag') expect(player.readMetricsText()).not.toContain('首次共同可播 F114');
   } finally { player.cleanup(); }
 });
+
+it('requires the expanded target-local tail beyond 12 frames before starting synchronized sound', async () => {
+  const lanes = ['a', 'b'].map(label => ({ label, audioPath: '/tmp/out/' + label + '.wav',
+    frames: Array.from({ length: 15 }, (_, i) => ({ frameIndex: 86 + i,
+      path: '/tmp/out/' + (label === 'b' && i === 14 ? 'required-tail.png' : label + '-same.png'), region: null })) }));
+  const player = mountPlayer(comparisonHtml('/tmp/out', 24, lanes, undefined, { endFrame: 119, targetLocal: true }));
+  try {
+    let releaseTail: (() => void) | undefined;
+    const proto = Object.getPrototypeOf(player.images[0]!);
+    proto.decode = function(this: { _src: string }) {
+      return this._src === 'required-tail.png' ? new Promise<void>(resolve => { releaseTail = resolve; }) : Promise.resolve();
+    };
+    player.loadAllAssignedImages();
+    document.getElementById('play')!.click();
+    for (let turn = 0; turn < 20 && !releaseTail; turn++) { player.loadAllAssignedImages(); await flushMicrotasks(); }
+    expect(releaseTail).toBeDefined();
+    expect(player.audio.play).not.toHaveBeenCalled();
+    releaseTail!();
+    await waitMicrotasks(() => vi.mocked(player.audio.play).mock.calls.length > 0);
+    expect(player.audio.play).toHaveBeenCalledTimes(1);
+  } finally { player.deliverTail(null); player.cleanup(); }
+});

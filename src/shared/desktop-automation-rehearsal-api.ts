@@ -563,6 +563,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
     flatMotionReuse: z.strictObject({ candidateId: z.uuid(), sourceCandidateId: z.uuid().optional() }).optional(),
     priorityFrames: z.array(z.int().nonnegative()).min(1).max(4).optional(),
     previewInitialPlayback: z.union([z.boolean(), z.literal('target')]).optional(),
+    beatAnchor: z.strictObject({ cueId: z.uuid(), clipId: z.uuid(), tailMs: z.int().positive().max(30_000).optional() }).optional(),
     replaceQueuedJobId: z.uuid().optional(),
     alignFootContactLayerId: z.uuid().optional(),
     audit: RehearsalObservationAuditSchema.optional(),
@@ -579,9 +580,10 @@ const ObserveRehearsalActionSchema = z.strictObject({
       occludedFrames: z.array(z.int().nonnegative()).max(24).optional(),
       tracks: FollowTracksSchema.optional(),
     }).optional(),
-  }).refine(({ projectTimeline, editorialSequenceId, startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, previewInitialPlayback, retryOf, reuseOf, replaceQueuedJobId, follow, reuseUnchangedShot, flatMotionReuse }) =>
+  }).refine(({ projectTimeline, editorialSequenceId, startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, previewInitialPlayback, beatAnchor, editorialOccurrenceId, retryOf, reuseOf, replaceQueuedJobId, follow, reuseUnchangedShot, flatMotionReuse, methodTrial }) =>
     !(projectTimeline && editorialSequenceId) &&
     (previewInitialPlayback !== 'target' || (!!priorityFrames?.length && !audit && !alignFootContactLayerId && !follow)) &&
+    (!beatAnchor || (previewInitialPlayback === 'target' && !methodTrial && (!editorialSequenceId || !!editorialOccurrenceId))) &&
     !(retryOf && reuseOf) && (!replaceQueuedJobId || !(retryOf || reuseOf || audit || alignFootContactLayerId)) &&
     (!reuseUnchangedShot || (!!reuseOf && !(follow || audit || alignFootContactLayerId))) &&
     (!flatMotionReuse || !(follow || audit || alignFootContactLayerId || reuseUnchangedShot || replaceQueuedJobId) &&
@@ -631,11 +633,11 @@ const ObserveRehearsalActionSchema = z.strictObject({
   'Continuous observation needs full composed frames and unique calibrated tracks within its frame range.')
   .refine(a => !a.continuous?.projectTimeline || (!a.layerIds && !a.includeTrajectory && !a.reachProbe &&
     Object.keys(a.continuous).every(key => ['projectTimeline', 'startFrame', 'endFrame', 'priorityFrames',
-      'previewInitialPlayback', 'reuseOf', 'retryOf'].includes(key))),
+      'previewInitialPlayback', 'beatAnchor', 'reuseOf', 'retryOf'].includes(key))),
   'Project playback uses the native cut and full composed frames.')
   .refine(a => !a.continuous?.editorialSequenceId || (!a.layerIds && !a.includeTrajectory && !a.reachProbe &&
     Object.keys(a.continuous).every(key => ['editorialSequenceId', 'editorialOccurrenceId', 'editorialReview', 'startFrame', 'endFrame',
-      ...(a.continuous?.editorialReview ? [] : ['priorityFrames', 'previewInitialPlayback', 'reuseOf', 'audit'])].includes(key)) &&
+      ...(a.continuous?.editorialReview ? [] : ['priorityFrames', 'previewInitialPlayback', 'beatAnchor', 'reuseOf', 'audit'])].includes(key)) &&
     (!a.continuous.audit || Boolean(a.continuous.editorialOccurrenceId && a.continuous.audit.eyeOcclusion &&
       Object.keys(a.continuous.audit).every(key => ['eyeOcclusion', 'pictureComparison'].includes(key))))),
   'Editorial comparison uses a bounded sequence range, not individual Shot probes or partial retries.')

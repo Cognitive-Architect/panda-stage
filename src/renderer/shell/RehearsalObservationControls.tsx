@@ -43,6 +43,11 @@ const ObservationReceipt = z.object({
   playbackAvailable: z.boolean(),
   prefixPlaybackFrames: z.array(z.int().nonnegative()).optional(),
   prefixAudioUnavailable: z.literal(true).optional(),
+  beatPreview: z.object({ status: z.enum(['pending', 'available', 'unavailable', 'full-context']),
+    reason: z.enum(['anchor-unverified', 'outside-context', 'short-window-budget', 'frames-missing', 'sound-unavailable', 'publication-failed', 'retained-evidence-lost']).optional(),
+    startFrame: z.int().nonnegative().optional(), endFrame: z.int().nonnegative().optional(),
+    lanes: z.array(z.object({ candidateId: z.uuid(), driverMs: z.number(), onsetMs: z.number(), tailEndMs: z.number(), sound: z.enum(['scheduled', 'silent']) })).optional(),
+  }).optional(),
   queued: z.boolean().optional(),
   reusableFollowMethod: RehearsalFollowMethodSchema.optional(),
   methodTrial: z.literal('preview-only').optional(),
@@ -374,7 +379,8 @@ export interface RehearsalObservationControlsProps {
   projectWindow?: { first: number; after: number; total: number; fps: number };
   editorialObservation?: { id: string; label: string; frameCount: number; fps?: number;
     reviewOccurrences?: readonly { id: string; label: string; first: number; last: number; takeId?: string }[];
-    reviewTargets?: (occurrenceId: string, frame: number, takeId: string | null, layerId?: string) => ReturnType<typeof editorialReviewTargets> };
+    reviewTargets?: (occurrenceId: string, frame: number, takeId: string | null, layerId?: string) => ReturnType<typeof editorialReviewTargets>;
+    beatAnchors?: (occurrenceId: string) => readonly { cueId: string; clipId: string; label: string }[] };
   contactLayers?: readonly { id: string; label: string }[];
   auditSources?: readonly (AuthoredReviewSource & { label: string })[];
   auditLayers?: readonly { id: string; label: string }[];
@@ -521,6 +527,7 @@ export function RehearsalObservationControls({
   const [loopSeam, setLoopSeam] = useState(false);
   const [intentionalSlide, setIntentionalSlide] = useState(false);
   const [soundKey, setSoundKey] = useState('');
+  const [beatTail, setBeatTail] = useState('');
   const [overlapDraft, setOverlapDraft] = useState({ scope: '', first: '', second: '', reason: '' });
   const [expectedOffset, setExpectedOffset] = useState(0);
   const [noteCategory, setNoteCategory] = useState<keyof typeof AuthoredReviewIssueLabels>('seam');
@@ -545,6 +552,17 @@ export function RehearsalObservationControls({
     (!!noteCandidate && !chosen.some(candidate => candidate.id === noteCandidate)));
   const support = followTargets?.find(target => target.boneId && target.layerId + ':' + target.boneId === supportKey);
   const sound = soundChecks?.find(item => item.cueId + ':' + item.clipId === soundKey);
+  const occurrenceBeats = manualOccurrence && editorial?.beatAnchors ? editorial.beatAnchors(manualOccurrence.id) : undefined;
+  // Preserve the lawful source-Shot contact audit choices. A source-only
+  // cue remains explicitly labelled; the occurrence planner will not infer
+  // a match on a different Take.
+  const beatOptions = occurrenceBeats ? [...occurrenceBeats, ...(soundChecks ?? []).filter(row =>
+    !occurrenceBeats.some(beat => beat.cueId === row.cueId && beat.clipId === row.clipId))
+    .map(row => ({ ...row, label: '源镜 · ' + row.label }))] : soundChecks;
+  const beatSound = beatOptions?.find(item => item.cueId + ':' + item.clipId === soundKey);
+  const beatTailMs = beatTail.trim() ? Number(beatTail) : undefined;
+  const beatTailInvalid = !!beatSound && beatTailMs !== undefined && (!Number.isInteger(beatTailMs) || beatTailMs <= 0 || beatTailMs > 30_000);
+  const beatAnchor = beatSound && !beatTailInvalid ? { cueId: beatSound.cueId, clipId: beatSound.clipId, ...(beatTailMs !== undefined && { tailMs: beatTailMs }) } : undefined;
   const overlapScope = JSON.stringify([scope, shotId, first, last, output.width, output.height, chosen.map(row => [row.id, row.version]), targetScope, targetFrame]);
   const perf = performanceDraft.scope === overlapScope ? performanceDraft : { scope: overlapScope, eyeLayer: '', subject: '', region: '', ignored: '',
     handLayer: '', handPart: '', handPoint: '', propLayer: '', propPart: '', propPoint: '', gripStart: '', release: '', occluded: '', intentional: '' };
@@ -846,17 +864,18 @@ export function RehearsalObservationControls({
   }
 
   function watchCut(targetLocal = false) {
-    if (!projectWindow) return;
+    if (!projectWindow || targetLocal && beatTailInvalid) return;
     const { first, after, total, fps } = projectWindow;
     const { startFrame, endFrame, pose } = computeCutWindow(total, fps, first, after, first + currentFrame, 5);
     return perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
       candidateIds: selectedCandidates, output, continuous: {
         projectTimeline: true, startFrame, endFrame, priorityFrames: [pose], previewInitialPlayback: targetLocal ? 'target' : true,
+        ...(targetLocal && beatAnchor && { beatAnchor }),
       } });
   }
 
   function watchEditorialCut(targetSeconds: 3 | 5, targetLocal = false) {
-    if (!editorial?.fps || !selectedSeqOccurrence || editorial.frameCount <= 0 || !targetValid) return;
+    if (!editorial?.fps || !selectedSeqOccurrence || editorial.frameCount <= 0 || !targetValid || targetLocal && beatTailInvalid) return;
     const { first, last } = selectedSeqOccurrence;
     const { startFrame, endFrame, pose } = computeCutWindow(
       editorial.frameCount, editorial.fps, first, last + 1, targetFrame, targetSeconds,
@@ -865,6 +884,7 @@ export function RehearsalObservationControls({
       candidateIds: selectedCandidates, output, continuous: {
         editorialSequenceId: editorial.id, editorialOccurrenceId: selectedSeqOccurrence.id,
         startFrame, endFrame, priorityFrames: [pose, pose - 1, pose + 1].filter(frame => frame >= startFrame && frame <= endFrame), previewInitialPlayback: targetLocal ? 'target' : true,
+        ...(targetLocal && beatAnchor && { beatAnchor }),
       } });
   }
 
@@ -918,7 +938,9 @@ export function RehearsalObservationControls({
   // loses authority. Full saved context and the running capture are retained.
   const revokedTargetViewers = useRef(new Set<string>());
   const targetViewer = useRef<{ binding: string; jobId: string; session: typeof session; revision: number } | undefined>(undefined);
-  const targetViewerBinding = priorityApplicable ? JSON.stringify([scope, jobId, actionPriority, targetFrame, expectedPose,
+  const targetPreviewApplicable = priorityApplicable && !beatTailInvalid &&
+    JSON.stringify(acceptedAction?.continuous?.beatAnchor) === JSON.stringify(beatAnchor);
+  const targetViewerBinding = targetPreviewApplicable ? JSON.stringify([scope, jobId, actionPriority, targetFrame, expectedPose, beatAnchor,
     editorialPriority, acceptedAction?.continuous?.editorialOccurrenceId, output, expectedLanes, candidates.map(row => [row.id, row.version])]) : undefined;
   const revokeTargetViewer = useCallback(() => {
     const viewer = targetViewer.current;
@@ -1029,11 +1051,11 @@ export function RehearsalObservationControls({
     }
   }
 
-  async function control(operation: 'open' | 'cancel') {
-    if (!jobId || expired || (operation === 'open' && !receipt?.playbackAvailable &&
-        acceptedAction?.continuous?.previewInitialPlayback === 'target' && (!priorityApplicable || revokedTargetViewers.current.has(jobId)))) return;
-    const targetOpen = operation === 'open' && !receipt?.playbackAvailable &&
+  async function control(operation: 'open' | 'open-target-preview' | 'cancel') {
+    if (!jobId || expired) return;
+    const targetOpen = operation === 'open-target-preview' || operation === 'open' && !receipt?.playbackAvailable &&
       acceptedAction?.continuous?.previewInitialPlayback === 'target';
+    if (targetOpen && (!targetPreviewApplicable || revokedTargetViewers.current.has(jobId))) return;
     if (targetOpen && targetViewerBinding) {
       targetViewer.current = { binding: targetViewerBinding, jobId, session, revision };
     }
@@ -1118,8 +1140,15 @@ export function RehearsalObservationControls({
         {contactLayers.map(layer => <option key={layer.id} value={layer.id}>{layer.label}</option>)}
       </select></label>}
       <Button onClick={() => void start()} disabled={busy || !chosen.length || invalid || followInvalid}>连续对照</Button>
+      {!!beatOptions?.length && <label>关联拟音 <select aria-label="关联拟音" value={beatSound ? soundKey : ''} disabled={busy}
+        onChange={event => { setSoundKey(event.target.value); setBeatTail(''); }}><option value="">不指定响点</option>
+        {beatOptions.map(({ cueId, clipId, label }) =>
+          <option key={cueId + ':' + clipId} value={cueId + ':' + clipId}>{label}</option>)}
+      </select></label>}
+      {beatSound && <label>必要尾音（毫秒） <input type="number" min={1} max={30000} placeholder="全部尾音" value={beatTail} disabled={busy}
+        onChange={event => setBeatTail(event.target.value)} /></label>}
       {projectWindow && projectWindow.after > projectWindow.first && <>
-        <Button variant="secondary" onClick={() => void watchCut(true)} disabled={busy || !chosen.length}>先看当前拍附近</Button>
+        <Button variant="secondary" onClick={() => void watchCut(true)} disabled={busy || !chosen.length || beatTailInvalid}>先看当前拍附近</Button>
         <Button variant="secondary" onClick={() => void watchCut()} disabled={busy || !chosen.length}>
           {projectWindow.total >= 5 * projectWindow.fps && 5 * projectWindow.fps <= MAX_PROJECT_REHEARSAL_FRAMES ? '连看 5 秒' : '连看前后'}
         </Button></>}
@@ -1149,9 +1178,23 @@ export function RehearsalObservationControls({
         {shownPreview ? '收起优先画格' : '查看 F' + priorityFrame + ' 对照'}
       </Button>}
       {(receipt?.playbackAvailable || (receipt?.prefixPlaybackFrames?.length &&
-        (acceptedAction?.continuous?.previewInitialPlayback !== 'target' || priorityApplicable && !revokedTargetViewers.current.has(jobId!)))) ?
+        (acceptedAction?.continuous?.previewInitialPlayback !== 'target' || targetPreviewApplicable && !revokedTargetViewers.current.has(jobId!)))) ?
         <Button onClick={() => void control('open')}>{receipt.playbackAvailable ? '播放对照'
           : acceptedAction?.continuous?.previewInitialPlayback === 'target' ? '播放目标附近' : receipt.prefixAudioUnavailable ? '静音看开头' : '先看开头'}</Button> : null}
+      {receipt?.playbackAvailable && receipt.prefixPlaybackFrames?.length && acceptedAction?.continuous?.beatAnchor &&
+        targetPreviewApplicable && !revokedTargetViewers.current.has(jobId!) &&
+        <Button variant="secondary" onClick={() => void control('open-target-preview')}>重看节拍短片</Button>}
+      {receipt?.beatPreview?.status === 'available' && targetPreviewApplicable && !revokedTargetViewers.current.has(jobId!) && <span role="status">节拍范围 F{receipt.beatPreview.startFrame}–F{receipt.beatPreview.endFrame}；
+        {receipt.beatPreview.lanes?.some(lane => lane.sound === 'silent')
+          ? '明确静音的拟音：' + receipt.beatPreview.lanes.filter(lane => lane.sound === 'silent').map(lane => receipt.candidates.find(row => row.id === lane.candidateId)?.label ?? '候选').join('、') + '。'
+          : '同期声已备妥。'}需原速试听。</span>}
+      {receipt?.beatPreview?.status === 'full-context' && <span role="status">节拍需要完整选段，保留完整播放。</span>}
+      {receipt?.beatPreview?.status === 'unavailable' && <span role="status">{({
+        'anchor-unverified': '所选拟音和动作接点尚不能核实。', 'outside-context': '所选响点或尾音超出完整选段。',
+        'short-window-budget': '必要尾音需要更长选段。', 'frames-missing': '共同节拍画格不全。',
+        'sound-unavailable': '同期声未能核实，并非静音。', 'publication-failed': '局部播放未能生成。',
+        'retained-evidence-lost': '局部声画已失效。',
+      })[receipt.beatPreview.reason ?? 'publication-failed']} 可查看目标静帧或完整选段。</span>}
       {receipt?.prefixAudioUnavailable && !receipt.playbackAvailable &&
         <span role="status">开头同期声已失效。</span>}
       {receipt && !running && !priorRange?.editorialSequenceId &&
@@ -1171,7 +1214,7 @@ export function RehearsalObservationControls({
           </select></label>}
           {editorial.frameCount >= 3 * editorial.fps && <Button variant="secondary" disabled={busy || !chosen.length || !targetValid}
             onClick={() => void watchEditorialCut(3)}>连看 3 秒</Button>}
-          <Button variant="secondary" disabled={busy || !chosen.length || !targetValid}
+          <Button variant="secondary" disabled={busy || !chosen.length || !targetValid || beatTailInvalid}
             onClick={() => void watchEditorialCut(5, true)}>先看目标附近</Button>
           <Button variant="secondary" disabled={busy || !chosen.length || !targetValid}
             onClick={() => void watchEditorialCut(5)}>
@@ -1410,11 +1453,6 @@ export function RehearsalObservationControls({
           }}>查所选出镜眼框与真实画格</Button>}
         {performanceInvalid && <p role="alert">请选择有效的图层、框或握点及窗口；握持比较至少需一个候选。</p>}
       </details>}
-      {!!soundChecks?.length && <label>接触声 <select value={sound ? soundKey : ''} disabled={busy}
-        onChange={event => setSoundKey(event.target.value)}><option value="">不核排程</option>
-        {soundChecks.map(({ cueId, clipId, label }) =>
-          <option key={cueId + ':' + clipId} value={cueId + ':' + clipId}>{label}</option>)}
-      </select></label>}
       {sound && <label>预期声画偏移（毫秒） <input type="number" min={-20000} max={20000} disabled={busy}
         value={Number.isNaN(expectedOffset) ? '' : expectedOffset} onChange={event => setExpectedOffset(event.target.valueAsNumber)} /></label>}
       <label>与原版逐帧比像素<select value={pictureCandidate} onChange={event => setPictureCandidate(event.target.value)} disabled={busy}>

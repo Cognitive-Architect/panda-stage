@@ -347,7 +347,7 @@ function retainRepeatingSrcs(colPositions,backwards){
 function predecodeOpeningPromise(epoch){
   const targets=[], seen=new Set();
   const upper=targetLocal?length-1:loop.checked?Math.min(length-1,loopEnd):length-1;
-  for(let off=0;off<OPENING_PREDECODE;off++){
+  for(let off=0;off<(targetLocal?length:OPENING_PREDECODE);off++){
     const pos=(targetLocal?0:index)+off;
     if(pos>upper)break;
     for(const col of columns){
@@ -501,7 +501,7 @@ function clientReadiness(){
   const visibility=document.visibilityState==='visible'?'visible-document':'background-or-hidden';
   if(pendingSeek!==null)return {visibility,state:'seek-pending',frame:null,decoded:0,expected:0,drawSubmitted:0};
   const frame=columns[0]?.frames[index]?.frameIndex;
-  const upper=Math.min(length-1,loop.checked?loopEnd:length-1,index+OPENING_PREDECODE-1);
+  const upper=targetLocal?length-1:Math.min(length-1,loop.checked?loopEnd:length-1,index+OPENING_PREDECODE-1);
   const expected=columns.length*Math.max(0,upper-index+1);
   let decoded=0,drawSubmitted=0;
   const decodedSources=new Set();

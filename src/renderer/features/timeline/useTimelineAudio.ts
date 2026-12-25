@@ -48,6 +48,12 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
   };
   const keys = JSON.stringify(candidates.map(candidate => readKey(candidate.entry)));
   const candidateIds = new Set(candidates.map(candidate => candidate.entry.id));
+  // Decoder lease identity intentionally omits nonselected position/gain/mute.
+  // Playback intent is stricter: an already captured schedule (including one
+  // waiting for AudioContext.resume) must never outlive those edited fields.
+  const scheduleKey = JSON.stringify(candidates.map(({ entry }) => [readKey(entry), entry.startMs,
+    entry.endMs, entry.offsetMs, entry.volume, entry.muted === true]));
+  useLayoutEffect(() => { stopCandidateAudition(); }, [scheduleKey, stopCandidateAudition]);
 
   useLayoutEffect(() => {
     if (!enabled || instance === null || !shotId) return;
@@ -146,8 +152,30 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
     return true;
   };
   const selected = clip ? waveform(clip) : undefined;
+  // Scrub read-ahead reuses the already bounded waveform leases. No mouse
+  // move starts a decoder; all available nearby clips share one short clock.
+  const stopScrubAudition = () => {
+    if (selected?.status === 'ready') selected.samples.stop();
+    stopCandidateAudition();
+  };
+  const auditionScrub = (position: number, durationMs: number) => {
+    stopScrubAudition();
+    const window = { startMs: position, endMs: Math.min(durationMs, position + 120) };
+    if (window.endMs <= window.startMs) return;
+    const rows = candidates.flatMap(({ entry }) => {
+      const ready = waveform(entry);
+      return !entry.muted && entry.volume > 0 && entry.startMs < window.endMs && window.startMs < entry.endMs &&
+        ready?.status === 'ready' && ready.samples.scheduleCandidate ? [{ source: entry, candidate: entry }] : [];
+    });
+    if (rows.length) auditionCandidate(window, rows);
+    // Preserve the original selected-clip path if its existing provider
+    // does not implement the optional same-clock scheduling operation.
+    else if (selected?.status === 'ready') void selected.samples.audition(position).catch(() => undefined);
+  };
   return {
     waveform,
+    auditionScrub,
+    stopScrubAudition,
     auditionCandidate,
     stopCandidateAudition,
     samples: selected?.status === 'ready' ? selected.samples : null,
