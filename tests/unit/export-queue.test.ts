@@ -30,7 +30,7 @@ function queueHarness() {
     freeze: vi.fn(async (_root: string, _snapshot: TrackedProjectSnapshot, request: QueueSubmission) => {
       await preparation.get(request.jobId);
       const stub = { attemptId: request.jobId, snapshotId: randomUUID(), outputIntent: { targetPath: request.outputPath },
-        capturedAt: new Date().toISOString() } as FrozenExportInput['candidate'];
+        capturedAt: new Date().toISOString(), scope: request.target.scope, renderSettings: request.target.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION, cameraMode: request.cameraMode ?? 'static' } as FrozenExportInput['candidate'];
       const candidate = { ...stub, mediaManifest: [] };
       inputs.set(request.jobId, { candidate, media: [] });
       return candidate;
@@ -81,6 +81,7 @@ function queueHarness() {
       return () => { preparation.delete(id); finish(); };
     },
     accept: (input: FrozenExportInput, profile: string) => queue.accept(input, undefined, undefined, profile),
+    acceptProof: (input: FrozenExportInput) => queue.accept(input, undefined, ['proof']),
     submitMany: (r: QueueSubmission[]) => queue.submitMany('D:/episodes', snapshot, r),
     submit: (r: QueueSubmission) => queue.submit('D:/episodes', snapshot, r),
     action: (a: Parameters<ExportQueue['command']>[0]) => queue.command(a),
@@ -398,7 +399,7 @@ it('queues original horizontal and a separate portrait from the same frozen revi
     editorialSequences: [{ id: sequenceId, name: '原剪辑', presentations: [portrait] }] };
   const input = { candidate: { ...q.snapshot, project, snapshotId: randomUUID(), attemptId: jobId, dirtyAtCapture: true,
     projectRoot: 'D:/episodes', scope, capturedAt: new Date().toISOString(),
-    outputIntent: { targetPath: 'D:/episodes/new-horizontal.mp4' }, cameraMode: 'static', renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, format: 'mp4' } },
+    outputIntent: { targetPath: 'D:/episodes/new-horizontal.mp4' }, cameraMode: 'static', mediaManifest: [], renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, format: 'mp4', videoCodec: 'h264', audioCodec: 'aac' } },
     media: [] } as unknown as FrozenExportInput;
   await q.action({ kind: 'pause' });
   await expect(q.accept({ ...input, candidate: { ...input.candidate, presentationId: profileId } }, profileId)).rejects.toThrow('INVALID_FORMAT');
@@ -414,4 +415,58 @@ it('queues original horizontal and a separate portrait from the same frozen revi
     target: { scope: { ...scope, profileId }, output: { width: 1080, height: 1920, fit: 'crop', cropPosition: .2, audio: true } } });
   expect(request.target).not.toHaveProperty('overwrite');
   expect((await q.page()).items).toHaveLength(2);
+});
+
+it('retains independent frozen review and delivery specifications across reopen, never reuses the other output path', async () => {
+  const q = queueHarness();
+  const review = { ...order(), purpose: 'review' as const,
+    target: { format: 'mp4' as const, scope: { kind: 'project' as const }, output: {
+      ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 960, height: 540, quality: 'compact' as const } } };
+  const delivery = { ...order(), purpose: 'delivery' as const, target: {
+    format: 'mp4' as const, scope: { kind: 'project' as const }, output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION } };
+  await q.action({ kind: 'pause' });
+  const { deliveries } = await q.submitMany([review, delivery, { ...delivery, jobId: randomUUID(), outputPath: review.outputPath }]);
+  expect(deliveries.map(row => row.ok)).toEqual([true, true, false]);
+  await tick();
+  const page = await q.page();
+  expect(page.items).toHaveLength(2);
+  expect(page.items.find(row => row.jobId === review.jobId)).toMatchObject({
+    purpose: 'review', revision: 3, deliverySpec: { scope: { kind: 'project' }, renderSettings: { width: 960, height: 540, quality: 'compact' } } });
+  expect(page.items.find(row => row.jobId === delivery.jobId)).toMatchObject({
+    purpose: 'delivery', revision: 3, deliverySpec: { renderSettings: { width: 1920, height: 1080, quality: 'standard' } } });
+  expect(page.items[0]!.snapshotId).not.toBe(page.items[1]!.snapshotId);
+  await q.reopen();
+  expect((await q.page()).items.map(({ purpose, deliverySpec, snapshotId }) => ({ purpose, deliverySpec, snapshotId }))).toEqual(
+    page.items.map(({ purpose, deliverySpec, snapshotId }) => ({ purpose, deliverySpec, snapshotId })));
+});
+
+it('uses the existing proof copy preset as a separate review-only frozen edition', async () => {
+  const q = queueHarness(), jobId = randomUUID(), snapshotId = randomUUID();
+  const output = { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, quality: 'high' as const, videoBitrateKbps: 12000 };
+  const input = { candidate: { ...q.snapshot, snapshotId, attemptId: jobId, dirtyAtCapture: true,
+    projectRoot: 'D:/episodes', scope: { kind: 'project' }, capturedAt: new Date().toISOString(),
+    outputIntent: { targetPath: 'D:/episodes/episode.mp4' }, cameraMode: 'static', mediaManifest: [],
+    renderSettings: { ...output, format: 'mp4', videoCodec: 'h264', audioCodec: 'aac' } }, media: [] } as unknown as FrozenExportInput;
+  await q.action({ kind: 'pause' }); await q.acceptProof(input); await tick();
+  const page = await q.page();
+  expect(page.items.find(row => row.jobId === jobId)).toMatchObject({
+    purpose: 'delivery', deliverySpec: { renderSettings: { ...output } }, snapshotId });
+  const proof = page.items.find(row => row.jobId !== jobId)!;
+  expect(proof).toMatchObject({ purpose: 'review', outputPath: 'D:/episodes/episode-审片.mp4',
+    deliverySpec: { renderSettings: { width: 960, height: 540, quality: 'compact', fps: 24, audio: true } } });
+  expect(proof.snapshotId).not.toBe(snapshotId);
+  expect(proof.deliverySpec?.renderSettings).not.toHaveProperty('videoBitrateKbps', 12000);
+});
+
+it('protects a labelled delivery against a distinct unlabelled job and vice versa, retaining legacy-only paths', async () => {
+  const q = queueHarness();
+  await q.action({ kind: 'pause' });
+  const formal = { ...order(), purpose: 'delivery' as const }, legacy = order();
+  const { deliveries } = await q.submitMany([formal, legacy,
+    { ...order(), outputPath: formal.outputPath },
+    { ...order(), purpose: 'review', outputPath: legacy.outputPath },
+    { ...order(), outputPath: legacy.outputPath }]);
+  expect(deliveries.map(row => row.ok)).toEqual([true, true, false, false, true]);
+  await tick();
+  expect((await q.page()).items).toHaveLength(3);
 });

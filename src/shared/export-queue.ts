@@ -1,21 +1,23 @@
-import { SeriesAudioFileSchema } from './series-audio-delivery';
+import { SeriesAudioFileSchema, SeriesAudioBusSchema } from './series-audio-delivery';
 import { SeriesDeliveryTagSchema } from './series-delivery-api';
 import { DeliveryProvenanceActionSchema, DeliveryProvenanceResultSchema, DeliveryReviewRangeSchema, DELIVERY_REVIEW_RANGE_CAPACITY } from './delivery-provenance';
 import { z } from 'zod';
 import { ActorDeliveryBatchSchema, ActorDeliverySegmentSchema } from './actor-delivery';
-import { ExportOutputConfigurationSchema } from './export-output-profile';
+import { ExportOutputConfigurationSchema, ExportRenderSettingsSchema } from './export-output-profile';
 import { DialogueSilenceSchema } from './dialogue-silence';
-import { DeliveryCopySchema, DeliveryFormatSchema, DeliveryOptionsSchema } from './export-delivery';
+import { DeliveryCopySchema, DeliveryFormatSchema, DeliveryOptionsSchema, DeliveryPurposeSchema, DeliveryMutedRolesSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
 import { ExportSegmentEvidenceSchema, ExportCaptureWorkSchema, ExportDeliveryTimingSchema, ExportFrameWorkSchema, RasterDecisionsSchema, SegmentRecoveryRangesSchema, SegmentRedrawReasonsSchema } from './export-production-check';
 import { DeliveryMediaSchema, ReviewResultSchema, ReviewTargetSchema, ReviewWorkSchema } from './export-review';
-import { ExportPreparationCameraModeSchema, ExportOutputTargetIdentitySchema, ExportPreparationIssueSchema } from './export-preparation-types';
+import { ExportPreparationCameraModeSchema, ExportScopeSchema, PngSequenceOptionsSchema, ExportOutputTargetIdentitySchema, ExportPreparationIssueSchema } from './export-preparation-types';
+import { CompositionExportSelectionSchema } from './composition-export';
 import { DesktopLocalProjectPathSchema } from './structured-script-input';
 
 export const QueueSubmissionSchema = z.strictObject({
   jobId: z.uuid(), outputPath: DesktopLocalProjectPathSchema, target: ExportTargetSchema,
   cameraMode: ExportPreparationCameraModeSchema.optional(), startPaused: z.boolean().optional(),
   edition: DeliveryOptionsSchema.optional(),
+  purpose: DeliveryPurposeSchema.optional(),
   actorDelivery: ActorDeliverySegmentSchema.optional(),
   series: SeriesDeliveryTagSchema.optional(),
 });
@@ -41,6 +43,19 @@ export const QueueItemSchema = z.strictObject({
   projectId: z.uuid(), projectName: z.string(), revision: z.number().int().nonnegative(),
   capturedAt: z.string().datetime(), submittedAt: z.string().datetime().optional(), dirty: z.boolean(), outputPath: z.string(), format: z.string(),
   state: z.enum(['preparing', 'queued', 'paused', 'running', 'failed', 'completed', 'cancelled', 'attention']),
+  purpose: DeliveryPurposeSchema.optional(),
+  // A preparing receipt has no frozen specification yet. Old receipts remain readable.
+  deliverySpec: z.strictObject({
+    scope: ExportScopeSchema,
+    renderSettings: ExportRenderSettingsSchema,
+    cameraMode: ExportPreparationCameraModeSchema,
+    presentationId: z.uuid().optional(),
+    pngSequence: PngSequenceOptionsSchema.optional(),
+    composition: CompositionExportSelectionSchema.optional(),
+    audioBus: SeriesAudioBusSchema.optional(),
+    mutedRoles: DeliveryMutedRolesSchema.optional(),
+    mediaFiles: z.number().int().nonnegative(),
+  }).optional(),
   series: SeriesDeliveryTagSchema.optional(),
   actorDelivery: ActorDeliverySegmentSchema.optional(),
   actorProjectRoot: DesktopLocalProjectPathSchema.optional(),
@@ -87,7 +102,7 @@ export const QueuePageSchema = z.strictObject({
 export type QueuePage = z.infer<typeof QueuePageSchema>;
 export const QueueControlSchema = z.union([QueueActionSchema, DeliveryProvenanceActionSchema,
   z.strictObject({ kind: z.literal('derive'), sourceJobId: z.uuid(), target: ReviewTargetSchema }),
-  z.strictObject({ kind: z.literal('accept'), snapshotId: z.uuid(), edition: DeliveryOptionsSchema.optional(),
+  z.strictObject({ kind: z.literal('accept'), snapshotId: z.uuid(), purpose: DeliveryPurposeSchema.optional(), edition: DeliveryOptionsSchema.optional(),
     copies: z.array(DeliveryCopySchema).optional(), portraitProfileId: z.uuid().optional(), formats: z.array(DeliveryFormatSchema).max(2).optional() }),
   z.strictObject({ kind: z.literal('reveal'), jobId: z.uuid() }),
   z.strictObject({ kind: z.literal('actor-retry'), jobId: z.uuid(), projectRoot: DesktopLocalProjectPathSchema,

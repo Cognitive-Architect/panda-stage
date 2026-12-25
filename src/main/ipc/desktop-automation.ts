@@ -2621,8 +2621,8 @@ export async function startDesktopAutomation(options: {
             if (command.name === 'export.deliver') {
               return { ok: true, data: await queue.worker.submitMany(root, snapshot, command.items) };
             }
-            const { jobId, target, outputPath, cameraMode, startPaused, edition } = command;
-            const data = await queue.worker.submit(root, snapshot, { jobId, target, outputPath, cameraMode, startPaused, edition });
+            const { jobId, target, outputPath, cameraMode, startPaused, edition, purpose } = command;
+            const data = await queue.worker.submit(root, snapshot, { jobId, target, outputPath, cameraMode, startPaused, edition, purpose });
             return { ok: true, data };
           } catch (error) { return queueFailure(error); }
         });

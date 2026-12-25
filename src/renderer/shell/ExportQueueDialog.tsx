@@ -312,6 +312,15 @@ export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoo
           <div className="export-queue-output">
             <strong title={outputPath}>{item.format === 'audit' ? '质检 · ' : item.format === 'compare' ? '对照 · ' : ''}{outputPath.split(/[\\/]/u).pop()}</strong>
             <span title={item.projectName}>{item.projectName}{item.dirty ? ' · 草稿' : ''}</span>
+            {item.purpose && <span>{item.purpose === 'review' ? '审片' : '正式交付'} · 修订 {item.revision}</span>}
+            {item.deliverySpec && <span title="冻结规格（不是实际输出检查）">
+              冻结 {item.deliverySpec.renderSettings.width}×{item.deliverySpec.renderSettings.height} · {item.deliverySpec.renderSettings.fps} fps
+              {'quality' in item.deliverySpec.renderSettings && ' · ' + ({ standard: '标准', high: '高质量', compact: '较小体积' }[item.deliverySpec.renderSettings.quality])}
+              {' · ' + ({ project: '整集', sequence: '剪辑', shot: '镜头', range: '时段' }[item.deliverySpec.scope.kind])}
+              {item.deliverySpec.scope.kind === 'range' && ` ${timing(item.deliverySpec.scope.startMs)}–${timing(item.deliverySpec.scope.endMs)}`}
+              {'audio' in item.deliverySpec.renderSettings && (item.deliverySpec.renderSettings.audio ? ' · 带声' : ' · 无声')}
+              {' · ' + item.deliverySpec.mediaFiles + ' 个冻结资源'}
+            </span>}
             {item.media && <span title={`${item.media.video} · ${item.media.audio ?? '无音轨'} · ${item.media.frames ?? '—'} 帧`}>
               {item.media.width}×{item.media.height} · {Number(item.media.fps.toFixed(2))} fps · {item.media.durationMs / 1000} 秒
             </span>}

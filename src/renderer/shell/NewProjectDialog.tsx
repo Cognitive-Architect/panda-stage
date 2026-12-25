@@ -111,6 +111,7 @@ export function NewProjectDialog({
     >
       <div className="new-project-dialog-body">
         <h3 id="new-project-heading">{heading}</h3>
+        {savingCopy && <p>可编辑工程副本：复制当前修订和必要素材，不是审片视频，不改变源工程或授予额外素材许可。</p>}
         {mode === 'from-template' && templateSummary ? (
           <p
             className="new-project-template-summary"
