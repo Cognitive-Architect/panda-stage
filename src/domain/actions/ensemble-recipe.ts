@@ -1,3 +1,4 @@
+import { attachComicInstance } from './comic-instance';
 import { planEnsembleExchangeRun } from './ensemble-exchange';
 import { applyEnsemblePartnerTargets } from './ensemble-reference';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE, LAYER_ANCHOR } from '../constants';
@@ -29,7 +30,7 @@ import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../t
 import { validatePresetApplication } from '../validators';
 
 type Receipt = { stepId: string; slot: string; kind: EnsembleRecipeStep['kind']; timeMs: number; status: 'applied' | 'skipped';
-  eventIds?: string[]; audioClipIds?: string[]; layerIds?: string[]; dialogueIds?: string[]; boundDialogueId?: string; reason?: string };
+  eventIds?: string[]; audioClipIds?: string[]; layerIds?: string[]; dialogueIds?: string[]; boundDialogueId?: string; controllerRefs?: { layerId: string; id: string }[]; gazeRefs?: { layerId: string; id: string }[]; reason?: string };
 const shots = (p: Project, id: string) => p.shots.find(row => row.id === id)!;
 
 function orderSteps(steps: readonly EnsembleRecipeStep[], timeFor: (step: EnsembleRecipeStep) => number) {
@@ -93,7 +94,7 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRunInpu
     return { project: { ...result.project, actionRecipes: project.actionRecipes }, applied: 1,
       slots: ensemble.roles.map(role => ({ ...role, layerId: run.slotBindings[role.id] ?? undefined,
         layerName: project.shots.find(row => row.id === run.shotId)?.layers.find(layer => layer.id === run.slotBindings[role.id])?.name })),
-      steps: [], warnings: [], referenceTargets: undefined, exchangeReceipt: result.receipt };
+      steps: [], warnings: [], referenceTargets: undefined, comicInstanceId: undefined, exchangeReceipt: result.receipt };
   }
   if (run.exchange) throw new Error('此配方没有争抢节拍，不能把一般素材当成接触演法。');
   return { ...applyNativeEnsembleRecipe(project, run), exchangeReceipt: undefined };
@@ -145,6 +146,7 @@ function applyNativeEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
   const receipts = new Map<string, Receipt>();
   const retargetWarnings: string[] = [];
   const cameraKeysByStep = new Map<string, number[]>();
+  const cueByStep = new Map<string, string>();
   const parentKeysByStep = new Map<string, Array<{ layerId: string; timeMs: number }>>();
   const originSlot = slots.find(row => row.kind === 'actor' && row.layerId);
   const originLayerId = originSlot?.layerId;
@@ -462,14 +464,24 @@ function applyNativeEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
         eventIds: alreadyLinked ? [] : created(after.timelineEvents, before.timelineEvents),
         audioClipIds: step.kind === 'dialogue' ? [] : created(after.audioClips, before.audioClips),
         dialogueIds: created(after.dialogues, before.dialogues), layerIds: created(after.layers, before.layers),
+        ...(ensemble.comic && step.kind === 'comic-controller' && { controllerRefs: after.layers.flatMap(layer =>
+          (layer.proceduralMotion ?? []).filter(controller => !before.layers.find(row => row.id === layer.id)?.proceduralMotion?.some(old => old.id === controller.id))
+            .map(controller => ({ layerId: layer.id, id: controller.id }))) }),
+        ...(ensemble.comic && step.kind === 'comic-gaze' && { gazeRefs: after.layers.flatMap(layer =>
+          layer.comicGazeOwnership && before.layers.find(row => row.id === layer.id)?.comicGazeOwnership?.id !== layer.comicGazeOwnership.id
+            ? [{ layerId: layer.id, id: layer.comicGazeOwnership.id }] : []) }),
       });
     } catch (cause) { skip(cause instanceof Error ? cause.message : '无法生成本步。'); }
   }
   for (const step of cyclic) receipts.set(step.id, { stepId: step.id, slot: step.slot, kind: step.kind, timeMs: timeFor(step),
     status: 'skipped', reason: '依赖关系成环。' });
   const applied = [...receipts.values()].filter(row => row.status === 'applied');
-  if (ensemble.comic && applied.length)
-    draft = setEffectMarker(draft, shotId, { name: `${recipe.name} · ${ensemble.comic.trigger}`.slice(0, 120), timeMs: clock(0) }).project;
+  let comicInstanceId: string | undefined;
+  if (ensemble.comic && applied.length) {
+    const added = setEffectMarker(draft, shotId, { name: `${recipe.name} · ${ensemble.comic.trigger}`.slice(0, 120), timeMs: clock(0) });
+    comicInstanceId = added.marker.id;
+    draft = added.project;
+  }
   const warnings: string[] = [...retargetWarnings];
   for (const [markerId, marker] of markers) {
     const group = ensemble.steps.filter(step => step.syncId === markerId && receipts.get(step.id)?.status === 'applied');
@@ -488,9 +500,21 @@ function applyNativeEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
         'edge' in sourceCue.driver && sourceCue.driver.edge === sourceOccurrence.edge);
     const nativeTrigger = exactTrigger && targetTrigger
       ? targetTrigger.kind === 'cue' ? shot.effectCues?.find(row => row.id === targetTrigger.id)?.driver : targetTrigger : undefined;
-    try { draft = bindEffectCue(draft, shotId, { name: marker.label, driver: nativeTrigger ?? { kind: 'marker', id: marker.id }, layerIds: [],
-      eventIds, audioClipIds, dialogueIds, cameraKeyTimes, parentKeys }).project; }
+    try {
+      const linked = bindEffectCue(draft, shotId, { name: marker.label, driver: nativeTrigger ?? { kind: 'marker', id: marker.id }, layerIds: [],
+        eventIds, audioClipIds, dialogueIds, cameraKeyTimes, parentKeys });
+      draft = linked.project;
+      group.forEach(step => cueByStep.set(step.id, linked.cue.id));
+    }
     catch (error) { warnings.push(`${marker.label}：${error instanceof Error ? error.message : '未绑定联动。'}`); }
+  }
+  if (ensemble.comic && comicInstanceId) {
+    draft = attachComicInstance(draft, shotId, comicInstanceId, { shotId, sourceShotId: ensemble.comic.sourceShotId, recipeId: recipe.id },
+      applied.map(row => ({ stepId: row.stepId, label: `${assigned.get(row.slot)?.label ?? '独立声音'} · ${row.kind}`.slice(0, 200),
+        kind: row.kind, timeMs: row.timeMs, eventIds: row.eventIds ?? [], audioClipIds: row.audioClipIds ?? [],
+        dialogueIds: row.dialogueIds ?? [], layerIds: row.layerIds ?? [], boundDialogueId: row.boundDialogueId,
+        cueId: cueByStep.get(row.stepId), controllerRefs: row.controllerRefs ?? [], gazeRefs: row.gazeRefs ?? [],
+        parentKeys: parentKeysByStep.get(row.stepId) ?? [] })));
   }
   const reference = ensemble.reference;
   const partnerAllowed = ensemble.referenceTargets !== 'evidence-only' && (ensemble.referenceTargets !== 'motion-only' ||
@@ -499,5 +523,5 @@ function applyNativeEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
     tempo, spacing, assigned.get(reference.primarySlot)?.layerId, new Map(ensemble.roles.filter(role => role.kind === 'actor').map(role => [role.id, role.label])));
   return { project: applied.length ? (partner ? partner.project : draft) : project, slots,
     steps: ensemble.steps.flatMap(row => receipts.get(row.id) ?? []),
-    warnings: partner ? [...warnings, ...partner.warnings] : warnings, applied: applied.length, ...(partner ? { referenceTargets: partner.targets } : {}) };
+    warnings: partner ? [...warnings, ...partner.warnings] : warnings, applied: applied.length, comicInstanceId, ...(partner ? { referenceTargets: partner.targets } : {}) };
 }

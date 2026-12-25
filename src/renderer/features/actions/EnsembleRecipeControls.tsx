@@ -1,3 +1,4 @@
+import { ComicInstanceControls } from './ComicInstanceControls';
 import { CrowdReactionControls } from './CrowdReactionControls';
 import { EnsembleRhythmControl } from './EnsembleRhythmControl';
 import { EnsembleExchangeCaptureControl, EnsembleExchangeDestination } from './EnsembleExchangeControls';
@@ -246,6 +247,7 @@ export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipe
   };
   return <details className="animation-key-selection">
     <summary>多人配方与角色槽</summary>
+    <ComicInstanceControls key={shot.id} project={project} shot={shot} onPreview={onPreview} />
     <CrowdReactionControls project={project} shot={shot} onPreview={onPreview} />
     <EnsembleExtractPanel key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id])} project={project} shot={shot} onSaved={id => { setChoice(id); setSlots({}); setActions({}); setReport(undefined); }} />
     <EnsembleExchangeCaptureControl project={project} shot={shot}

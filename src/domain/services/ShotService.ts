@@ -411,9 +411,10 @@ function cloneShotContent(
           : audioClipIds.get(dialogue.audioClipId),
     })),
     ...(content.timelineMarkers?.length ? { timelineMarkers: content.timelineMarkers.map(marker => {
+      const { comicInstance: sourceReceipt, ...nativeMarker } = marker; void sourceReceipt;
       const footContact = marker.footContact;
       const layerId = footContact && layerIds.get(footContact.layerId);
-      return { ...marker, id: markerIds.get(marker.id)!,
+      return { ...nativeMarker, id: markerIds.get(marker.id)!,
         ...(footContact ? { footContact: layerId ? { ...footContact, layerId } : undefined } : {}) };
     }) } : {}),
     ...(content.effectCues?.length ? { effectCues: content.effectCues.flatMap(cue => {

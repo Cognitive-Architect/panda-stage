@@ -1,4 +1,5 @@
 import { StoryLocationSchema } from '../domain/models/editorialStoryLocation';
+import { ComicInstanceEditSchema } from '../domain/models/comicInstance';
 import { OcclusionPictureReferenceSchema } from '../domain/models/reviewMark';
 import { ReceiptModeSchema } from './receipt-mode';
 import { EditorialReviewClueSchema } from './rehearsal-observation-audit';
@@ -1853,6 +1854,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('recipe.ensemble.rhythm.apply'), ...GuardedScene, selection: EnsembleRhythmSelectionSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.save'), ...Scene, expectedRevision: TimeMsSchema,
     title: NameSchema, recipeId: z.uuid().optional(), ensemble: EnsembleRecipeSchema }),
+  z.strictObject({ name: z.literal('recipe.comic-instance.preview'), ...Scene, expectedRevision: TimeMsSchema, edit: ComicInstanceEditSchema }),
+  z.strictObject({ name: z.literal('recipe.comic-instance.apply'), ...Scene, expectedRevision: TimeMsSchema, edit: ComicInstanceEditSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.preview'), ...Scene, expectedRevision: TimeMsSchema, run: EnsembleRecipeRunSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.apply'), ...Scene, expectedRevision: TimeMsSchema, run: EnsembleRecipeRunSchema }),
   z.object({ name: z.literal('recipe.preview'), ...RecipeShape, ...Scene }).strict(),

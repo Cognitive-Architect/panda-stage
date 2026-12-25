@@ -1,5 +1,6 @@
 import { searchEditorialStory, resolveEditorialStory } from '../../domain/selectors/editorialStoryLocator';
 import { inspectLocalSfxGains, isolateLocalSfxGain, localSfxGainClips, saveLocalSfxGain } from '../../domain/services/LocalSfxGainService';
+import { planComicInstanceEdit } from '../../domain/actions/comic-instance';
 import { planMuseCausalBinding, confirmMuseCausalBinding, withdrawMuseCausalBinding } from '../../domain/scene/museCausalBinding';
 import { planMusePropRevision, applyMusePropRevision, withdrawMusePropRevision } from '../../domain/scene/musePropRevision';
 import { directorStyleOccurrenceScope } from '../../shared/desktop-automation-director-api';
@@ -2497,6 +2498,14 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: next, value: command.recipeId ?? next.actionRecipes?.at(-1)?.id };
       }, '保存多人表演配方');
       return outcome(current.revision, { command: command.name, recipeId: changed.value });
+    }
+    if (command.name === 'recipe.comic-instance.preview' || command.name === 'recipe.comic-instance.apply') {
+      const { project: next, ...report } = planComicInstanceEdit(current.project, command.edit);
+      if (command.name === 'recipe.comic-instance.preview')
+        return outcome(current.revision, { command: command.name, ...report,
+          previewed: report.changed && previewDraft(next, command.edit.shotId, 'shot') });
+      if (report.changed) editorProjectStore.editProject(() => next, '独立调整包袱拍');
+      return outcome(current.revision, { command: command.name, ...report });
     }
     if (command.name === 'recipe.ensemble.preview' || command.name === 'recipe.ensemble.apply') {
       const draft = applyEnsembleRecipe(current.project, command.run);

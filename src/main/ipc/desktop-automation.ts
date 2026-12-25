@@ -304,7 +304,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (name === 'navigate' && context.navigationBlocked) return { status: 'blocked', reason: 'NAVIGATION_UNAVAILABLE' };
   if (name.startsWith('visual.') && !context.visualAvailable) return { status: 'blocked', reason: 'VISUAL_UNAVAILABLE' };
   if (name === 'production.feedback-draft') return { status: 'conditional', reason: 'PRODUCTION_RECEIPT_OR_PRIVATE_DRAFT_REQUIRED' };
-  if (name === 'recipe.preview' || name === 'recipe.ensemble.preview') return { status: 'conditional', reason: 'PREVIEW_TARGET_REQUIRED' };
+  if (name === 'recipe.preview' || name === 'recipe.ensemble.preview' || name === 'recipe.comic-instance.preview') return { status: 'conditional', reason: 'PREVIEW_TARGET_REQUIRED' };
   if (name === 'character.appearance.source') return { status: 'conditional', reason: 'SOURCE_SELECTION_REQUIRED' };
   return { status: 'available' };
 }
@@ -319,7 +319,7 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
     : projectLifecycleNames.has(name) ? 'lifecycle'
     : name === 'navigate' || name === 'production.feedback-draft' ? 'interactive'
     : name === 'batch' || name === 'sequence' || name === 'edit.submit' ? 'group'
-    : name === 'recipe.preview' || name === 'recipe.ensemble.preview' || name === 'character.appearance.source' ? 'interactive'
+    : name === 'recipe.preview' || name === 'recipe.ensemble.preview' || name === 'recipe.comic-instance.preview' || name === 'character.appearance.source' ? 'interactive'
     : (name.endsWith('.plan') || name.endsWith('.prepare')) ? 'plan' : 'edit';
   return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !sessionExport(name) && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !projectLifecycleNames.has(name)),
     requiresEditor: !discovery && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !sessionExport(name) && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,

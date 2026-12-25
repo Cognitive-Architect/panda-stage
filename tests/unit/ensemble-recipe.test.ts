@@ -639,6 +639,13 @@ it('extracts only an explicitly selected comedic beat, rebinds the visual cue an
   const reboundController = result.project.shots[1]!.layers.find(row => row.name === 'Alternate')!.proceduralMotion![0]!;
   expect(reboundController).toMatchObject({ kind: 'spring', startMs: 500, endMs: 750, displacement: { x: 5, y: 0 } });
   expect(reboundController.id).not.toBe(id(99));
+  const { planComicInstanceEdit } = await import('../../src/domain/actions/comic-instance');
+  const controllerStep = stored.ensemble.steps.find(row => row.kind === 'comic-controller')!;
+  const strengthEdit = planComicInstanceEdit(result.project, { shotId: target.id, instanceId: result.comicInstanceId!, stepId: controllerStep.id,
+    operation: { kind: 'strength', value: 0.5 } });
+  expect(strengthEdit.project.shots[1]!.layers.find(row => row.name === 'Alternate')!.proceduralMotion![0]).toEqual({ ...reboundController, strength: 0.5 });
+  expect(strengthEdit.project.shots[1]!.timelineEvents).toEqual(result.project.shots[1]!.timelineEvents);
+  expect(strengthEdit.project.actionRecipes).toEqual(result.project.actionRecipes);
   expect(() => applyEnsembleRecipe(destination, { ...run, shotId: source.id })).toThrow(/源镜/);
   const editor = new EditorProjectStore();
   editor.open('/tmp/comic-ensemble.pandastage', destination);
@@ -771,4 +778,93 @@ it('preserves two independent same-clock cue drivers and binds only the explicit
   expect(additional.find(row => row.name === '同钟独立触发')?.driver.kind).toBe('marker');
   expect(additional.find(row => row.name === '同钟独立触发')?.driver).not.toEqual(targetA.driver);
   expect(result.project.shots[0]).toEqual(source);
+});
+
+it('edits only the third applied gag beat and its exact linked sound, preserving earlier beats, target face and template with one undo', async () => {
+  const { AudioClipService } = await import('../../src/domain/services/AudioClipService');
+  const { bindEffectCue } = await import('../../src/domain/services/EffectCueService');
+  const { upsertCharacterActionEvent } = await import('../../src/domain/services/CharacterActionEventService');
+  const { planComicInstanceEdit } = await import('../../src/domain/actions/comic-instance');
+  const { registered, actors, seen } = setup();
+  const eventIds = [id(70), id(71), id(72)];
+  let project = registered;
+  for (const [index, eventId] of eventIds.entries()) project = upsertCharacterActionEvent(project, IDS.shot, IDS.layerChar, {
+    actionId: id(12), startMs: 500 * index, endMs: 500 * index + 250,
+  }, () => eventId);
+  project = new AudioClipService().create(project, { shotId: IDS.shot, assetId: id(9), role: 'sfx', startMs: 1083, endMs: 1167 });
+  const clip = project.shots[0]!.audioClips[0]!;
+  const marked = setEffectMarker(project, IDS.shot, { name: '第三拍', timeMs: 1000 });
+  const linked = bindEffectCue(marked.project, IDS.shot, { name: '第三拍拟音', driver: { kind: 'marker', id: marked.marker.id },
+    layerIds: [], eventIds: [eventIds[2]!], audioClipIds: [clip.id] });
+  const source = linked.project.shots[0]!;
+  const extraction = extractEnsembleRecipe(linked.project, { shotId: IDS.shot, name: '三拍包袱', layerIds: [IDS.layerChar, actors[1]!.layerId],
+    startMs: 0, endMs: 1800, kinds: ['action', 'sound'], audioClipIds: [clip.id], comic: {
+      occurrence: { kind: 'event', id: seen, edge: 'start' }, trigger: '围观移动', purpose: '第三拍打破节奏',
+      roles: [{ layerId: IDS.layerChar, label: '执行者' }, { layerId: actors[1]!.layerId, label: '围观者' }],
+      eventIds, dialogueIds: [], cueIds: [linked.cue.id],
+    } });
+  const duplicate = new ShotService().duplicate(extraction.project, IDS.shot);
+  const copied = duplicate.shots.at(-1)!;
+  const leader = copied.layers.find(layer => layer.name === source.layers.find(row => row.id === IDS.layerChar)?.name)!;
+  const witness = copied.layers.find(layer => layer.name === 'Alternate')!;
+  const driver = copied.timelineEvents.find(row => row.layerId === witness.id && row.type === 'move')!;
+  const face = { id: id(73), type: 'expression' as const, layerId: leader.id, expressionId: IDS.expressionAngry,
+    startMs: 1300, endMs: 1300 };
+  const target = { ...copied, timelineEvents: [driver, face], audioClips: [], effectCues: [], timelineMarkers: [] };
+  const destination = ProjectSchema.parse({ ...duplicate, shots: [source, target] });
+  const bindings = Object.fromEntries(extraction.ensemble.steps.map(step => [step.id, step.kind === 'sound' ? id(9) : id(12)]));
+  const run = applyEnsembleRecipe(destination, { recipeId: extraction.recipeId, shotId: target.id, startMs: 0,
+    slotBindings: { 'actor-1': leader.id, 'actor-2': witness.id },
+    comicTrigger: { kind: 'event', id: driver.id, edge: 'start' }, stepBindings: bindings });
+  expect(run.applied, JSON.stringify(run.steps)).toBe(4);
+  const applied = run.project;
+  const instance = applied.shots[1]!.timelineMarkers!.find(row => row.id === run.comicInstanceId)!.comicInstance!;
+  const third = instance.members.find(row => row.kind === 'action' && row.timeMs === 1000)!;
+  const selectedSound = instance.members.find(row => row.kind === 'sound')!;
+  expect(third.cueId).toBe(selectedSound.cueId);
+  const request = { shotId: target.id, instanceId: run.comicInstanceId!, stepId: third.stepId,
+    operation: { kind: 'pause' as const, deltaFrames: 6 } };
+  const firstStep = extraction.ensemble.steps.find(row => row.kind === 'action' && row.offsetMs === 0 && !row.syncId)!;
+  const thirdStep = extraction.ensemble.steps.find(row => row.id === third.stepId)!;
+  const soundStep = extraction.ensemble.steps.find(row => row.kind === 'sound')!;
+  const anotherSoundId = id(74);
+  const ambiguousTemplate = saveActionRecipe(destination, { name: '一组两拍与两个独立拟音', steps: [], ensemble: {
+    ...extraction.ensemble, steps: [...extraction.ensemble.steps.map(row => row.id === firstStep.id
+      ? { ...row, syncId: thirdStep.syncId, offsetMs: -1000 } : row), { ...soundStep, id: anotherSoundId, offsetMs: -917 }],
+  } });
+  const ambiguousRun = applyEnsembleRecipe(ambiguousTemplate, { recipeId: ambiguousTemplate.actionRecipes!.at(-1)!.id,
+    shotId: target.id, startMs: 0, slotBindings: { 'actor-1': leader.id, 'actor-2': witness.id },
+    comicTrigger: { kind: 'event', id: driver.id, edge: 'start' }, stepBindings: { ...bindings, [anotherSoundId]: id(9) } });
+  expect(ambiguousRun.applied, JSON.stringify(ambiguousRun.steps)).toBe(5);
+  const mixed = ambiguousRun.project.shots[1]!.timelineMarkers!.find(row => row.id === ambiguousRun.comicInstanceId)!.comicInstance!;
+  const mixedThird = mixed.members.find(row => row.stepId === third.stepId)!;
+  expect(mixed.members.filter(row => row.cueId === mixedThird.cueId && row.kind === 'sound')).toHaveLength(2);
+  expect(mixed.members.filter(row => row.cueId === mixedThird.cueId && row.kind === 'action')).toHaveLength(2);
+  const mixedBefore = JSON.stringify(ambiguousRun.project);
+  expect(() => planComicInstanceEdit(ambiguousRun.project, { ...request, instanceId: ambiguousRun.comicInstanceId! })).toThrow(/多个表演拍/);
+  expect(JSON.stringify(ambiguousRun.project)).toBe(mixedBefore);
+  const before = JSON.stringify(applied);
+  const preview = planComicInstanceEdit(applied, request);
+  expect(JSON.stringify(applied)).toBe(before);
+  expect(preview.memberIds.sort()).toEqual([third.stepId, selectedSound.stepId].sort());
+  const changed = preview.project.shots[1]!;
+  expect(changed.timelineEvents.filter(row => row.type === 'character-action').map(row => row.startMs)).toEqual([0, 500, 1250]);
+  expect(changed.audioClips[0]!.startMs - 1250).toBe(applied.shots[1]!.audioClips[0]!.startMs - 1000);
+  expect(changed.timelineEvents.find(row => row.id === face.id)).toEqual(applied.shots[1]!.timelineEvents.find(row => row.id === face.id));
+  expect(preview.project.shots[0]).toEqual(source);
+  expect(preview.project.actionRecipes).toEqual(applied.actionRecipes);
+  const repeated = planComicInstanceEdit(preview.project, { ...request, operation: { kind: 'duration', frames: 5 } });
+  expect(repeated.project.shots[1]!.timelineEvents.find(row => row.id === third.eventIds[0])?.endMs).toBe(1458);
+  const stale = ProjectSchema.parse({ ...applied, shots: applied.shots.map(row => row.id !== target.id ? row : {
+    ...row, audioClips: row.audioClips.map(sound => ({ ...sound, volume: 0.4 })),
+  }) });
+  expect(() => planComicInstanceEdit(stale, request)).toThrow(/手修/);
+  const approved = ProjectSchema.parse({ ...applied, shotFinals: [{ shotId: target.id, shot: 'a'.repeat(64), assets: 'a'.repeat(64),
+    cast: 'a'.repeat(64), dialogue: 'a'.repeat(64), scene: 'a'.repeat(64) }] });
+  expect(() => planComicInstanceEdit(approved, request)).toThrow(/定稿/);
+  const editor = new EditorProjectStore(); editor.open('/tmp/comic-instance.pandastage', applied);
+  editor.editProject(() => preview.project, '只改第三拍');
+  expect(editor.history.getSnapshot().undoCount).toBe(1);
+  expect(editor.undo()).toBe(true);
+  expect(editor.getSnapshot()!.project.shots).toEqual(applied.shots);
 });
