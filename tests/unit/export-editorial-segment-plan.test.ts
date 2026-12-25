@@ -112,7 +112,8 @@ it('retains qualified picture dependencies across an audio-only take but not cha
   expect(revised[0]).toBe(original[0]);
   expect(revised.slice(1).every((key, i) => key !== original[i + 1])).toBe(true);
   const changedBytes = frozen(selected(sound));
-  const replaced = { ...changedBytes, media: changedBytes.media.map((image, i) => i === 0 ? { ...image,
+  expect(changedBytes.media[0]?.kind).toBe('image');
+  const replaced = { ...changedBytes, media: changedBytes.media.map((image, i) => i === 0 && image.kind === 'image' ? { ...image,
     bytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(1) })) } : image) };
   expect(await planEditorialMp4Segments(replaced, 120, 'renderer', 'encoder', undefined, 'fonts')).toBeUndefined();
 });

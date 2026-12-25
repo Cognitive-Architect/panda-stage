@@ -222,7 +222,7 @@ it('remembers exact group IDs and native key range, excludes the previous primar
   // when its authored visibility flag is false.
   stores.editor.updateProject({ ...project, shots: project.shots.map(shot => ({ ...shot, timelineEvents: [
     ...shot.timelineEvents, { id: '70000000-0000-4000-8000-000000000893', type: 'opacity' as const,
-      layerId: layer.id, startMs: 500, endMs: 600, from: 0, to: 0 },
+      layerId: layer.id, startMs: 500, endMs: 600, from: 0, to: 0, easing: 'linear' as const },
   ] })) });
   expect(stores.selection.recallLayerGroup()).toBeNull();
   stores.editor.updateProject(project);

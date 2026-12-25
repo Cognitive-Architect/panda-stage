@@ -570,7 +570,7 @@ it('marks the actual problem and immediately opens the exact repeated occurrence
   });
   const observe = async () => {
     await click('找回');
-    await select(container.querySelector('select[aria-label="序列出镜"]')!, second);
+    await select(container!.querySelector('select[aria-label="序列出镜"]')!, second);
     await fill(labeled('目标序列帧', 'input') as HTMLInputElement, '27');
     await select(labeled('遮挡物', 'select') as HTMLSelectElement, IDS.layerAsset);
     await select(labeled('眼部角色', 'select') as HTMLSelectElement, IDS.layerBg);
