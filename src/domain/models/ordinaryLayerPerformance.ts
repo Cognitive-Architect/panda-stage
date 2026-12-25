@@ -65,6 +65,7 @@ export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
   protectedRanges: z.array(z.strictObject({ startMs: z.int().nonnegative(), endMs: z.int().positive() })
     .refine(range => range.endMs > range.startMs)).max(100).optional(),
   soundGroup: z.strictObject({
+    eventMapping: z.literal('selected-key').optional(),
     anchor: z.strictObject({ layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']), timeMs: z.int().nonnegative() }),
     clips: z.array(z.strictObject({ expected: AudioClipSchema, mode: z.enum(['follow', 'fixed']) })).max(16)
       .refine(rows => rows.every(row => row.expected.role === 'sfx') && new Set(rows.map(row => row.expected.id)).size === rows.length),

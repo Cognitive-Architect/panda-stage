@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { AnimationKey, Project, Shot } from '../../../domain';
 import { stagePickEditingScope } from '../../../domain';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
-import { planOrdinaryPositionGroupRetime } from '../../../domain/ordinary-layer-performance';
+import { ordinarySoundAnchorMapping, planOrdinaryPositionGroupRetime } from '../../../domain/ordinary-layer-performance';
 import { frameIndexForTimeMs, frameTimeMs } from '../../../domain/timeline/frame-grid';
 import type { OrdinaryPositionGroupRetime } from '../../../domain/models/ordinaryLayerPerformance';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -95,7 +95,6 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     soundShot.effectCues?.some(cue => cue.driver.kind === 'marker' && cue.driver.id === marker.id && cue.audioClipIds.length));
   const groupMarkers = cueMarkers.filter(marker => markerIds.includes(marker.id));
   const withSound = selectedSounds.length > 0 || markerIds.length > 0;
-  useEffect(() => { if (withSound) setFrames('0'); }, [withSound]);
   const anchorOptions = rows.flatMap(row => row.expectedKeys.map(key => ({
     id: row.layerId + ':' + row.property + ':' + key.timeMs, layerId: row.layerId,
     property: row.property, timeMs: key.timeMs,
@@ -164,9 +163,15 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       return [start, end, start + entry.offsetFrames, start + entry.offsetFrames + (entry.frames ?? end - start)];
     });
     const anchor = anchorOptions.find(row => row.id === soundAnchor);
-    if (withSound && (!anchor || groupMarkers.length !== markerIds.length || duration !== 0))
-      throw Error('带声组须明确指定节拍键、有效标记，且保持原时长。');
-    const delta = anchor ? frameTimeMs(frameIndexForTimeMs(anchor.timeMs) + stagger) - anchor.timeMs : 0;
+    if (withSound && (!anchor || groupMarkers.length !== markerIds.length))
+      throw Error('带声组须明确指定节拍键和有效标记。');
+    const soundGroup: OrdinaryPositionGroupRetime['soundGroup'] = withSound && anchor ? {
+      ...(duration > 0 && { eventMapping: 'selected-key' as const }),
+      anchor: { layerId: anchor.layerId, property: anchor.property, timeMs: anchor.timeMs },
+      clips: soundMembers.map(expected => ({ expected, mode: fixed(expected.id) ? 'fixed' : 'follow' })),
+      markers: groupMarkers,
+    } : undefined;
+    const delta = soundGroup ? ordinarySoundAnchorMapping(entries, soundGroup).deltaMs : 0;
     const affected = withSound ? [
       ...soundMembers.filter(clip => !fixed(clip.id)).flatMap(clip => [clip.startMs, clip.endMs, clip.startMs + delta, clip.endMs + delta]),
       ...groupMarkers.flatMap(marker => [marker.timeMs, marker.timeMs + delta]),
@@ -174,9 +179,7 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     return { ...(target && { sequenceId: target.sequenceId, occurrenceId: target.occurrenceId }),
       startMs: Math.max(0, Math.min(frameTimeMs(Math.min(...bounds)), ...affected)),
       endMs: Math.min(shot.durationMs, Math.max(frameTimeMs(Math.max(...bounds) + 1), ...affected.map(time => time + 1))), entries,
-      ...(withSound && anchor && { soundGroup: { anchor: { layerId: anchor.layerId, property: anchor.property, timeMs: anchor.timeMs },
-        clips: soundMembers.map(expected => ({ expected, mode: fixed(expected.id) ? 'fixed' as const : 'follow' as const })),
-        markers: groupMarkers } }),
+      ...(soundGroup && { soundGroup }),
       protectedRanges: protection === 'range' ? [{ startMs: start, endMs: end }] : [] };
   }
   function plan() {
@@ -283,13 +286,13 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     </select></label>
     {protection === 'range' && <><label>保护起点（源毫秒）<input type="number" value={protectStart} onChange={event => setProtectStart(event.target.value)} /></label>
       <label>保护终点（源毫秒，不含）<input type="number" value={protectEnd} onChange={event => setProtectEnd(event.target.value)} /></label></>}
-    <label>新时长（0 保持）<input type="number" min={0} max={1000} step={1} value={frames} disabled={withSound} onChange={event => setFrames(event.target.value)} /></label>
+    <label>新时长（0 保持）<input type="number" min={0} max={1000} step={1} value={frames} onChange={event => setFrames(event.target.value)} /></label>
     {cueMarkers.length > 0 && <details open={withSound || undefined}><summary>响点关联</summary>
       {cueMarkers.map(marker => <label key={marker.id}><input type="checkbox" checked={markerIds.includes(marker.id)}
-        onChange={event => { setMarkerIds(ids => event.target.checked ? [...ids, marker.id] : ids.filter(id => id !== marker.id)); setFrames('0'); }} />
+        onChange={event => { setMarkerIds(ids => event.target.checked ? [...ids, marker.id] : ids.filter(id => id !== marker.id)); }} />
         {marker.name} · {marker.timeMs}ms · 标记{(soundShot.timelineMarkers ?? []).findIndex(item => item.id === marker.id) + 1}</label>)}
     </details>}
-    {withSound && <><label>节拍键<select data-testid="group-retime-sound-anchor" value={soundAnchor}
+    {withSound && <><label>{Number(frames) > 0 ? '变速后随节拍键' : '节拍键'}<select data-testid="group-retime-sound-anchor" value={soundAnchor}
       onChange={event => setSoundAnchor(event.target.value)}><option value="">选择节拍键</option>
       {anchorOptions.map(row => <option key={row.id} value={row.id}>{soundShot.layers.find(layer => layer.id === row.layerId)?.name} · {row.property.endsWith('X') ? 'X' : 'Y'} · F{frameIndexForTimeMs(row.timeMs)}</option>)}
     </select></label>
@@ -303,7 +306,7 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     <Button data-testid="group-retime-adopt" onClick={adopt} disabled={!preview || !ownsDraft}>采用</Button>
     {preview && ownsDraft && <span>授权 {preview.input.startMs}–{preview.input.endMs}ms（不含终点）；{preview.input.protectedRanges?.length ?
       preview.input.protectedRanges.map(range => '保护 ' + range.startMs + '–' + range.endMs).join('、') : '无额外保护区间'}</span>}
-    {preview?.result.soundGroup && ownsDraft && <div>{preview.result.soundGroup.clips.map(clip =>
+    {preview?.result.soundGroup && ownsDraft && <div>{preview.result.soundGroup.eventMapping && <div>节拍键 {preview.result.soundGroup.eventMapping.beforeMs}→{preview.result.soundGroup.eventMapping.afterMs}ms，拟音保持原速</div>}{preview.result.soundGroup.clips.map(clip =>
       <div key={clip.id}>{clip.name}：{clip.beforeMs}→{clip.afterMs}ms · {clip.mode === 'fixed' ? '固定' : clip.markerFollow ? '标记随动' : '选中随动'}</div>)}</div>}
     {preview && ownsDraft && <Button onClick={() => { setPreview(undefined); onDraft?.(null); }}>取消</Button>}
     {error && <span role="alert">{error}</span>}

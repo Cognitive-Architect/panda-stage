@@ -311,6 +311,45 @@ export function applyOrdinaryPositionRangeRetime(project: Project, shotId: strin
     { startMs: start, endMs: end, mode: input.mode, frames: input.frames ?? 0 });
 }
 
+/** Explicit event mapping, in the same persisted authoring frame clock as
+ * the native range scale/move. A selected key is a concrete event, not an
+ * inferred waveform peak or arbitrary interpolation position. */
+export function ordinarySoundAnchorMapping(entries: OrdinaryPositionGroupRetime['entries'],
+  group: NonNullable<OrdinaryPositionGroupRetime['soundGroup']>) {
+  const anchor = entries.find(entry => entry.layerId === group.anchor.layerId && entry.property === group.anchor.property);
+  const anchorKey = anchor?.expectedKeys.find(key => key.timeMs === group.anchor.timeMs);
+  if (!anchor || !anchorKey || !isValidFrameTime(anchorKey.timeMs)) throw Error('带声组须指定组选段中的节拍键。');
+  const frameRange = (entry: OrdinaryPositionGroupRetime['entries'][number]) => {
+    const start = frameIndexForTimeMs(entry.expectedKeys[0]!.timeMs), end = frameIndexForTimeMs(entry.expectedKeys.at(-1)!.timeMs);
+    return { start, end, frames: entry.frames ?? end - start, offset: entry.offsetFrames };
+  };
+  const range = frameRange(anchor);
+  if (range.end <= range.start || range.start + range.offset < 0)
+    throw Error('带声组节拍键必须在有效选段内映射。');
+  if (group.eventMapping) {
+    // Two axes of one authored gesture must share the same actual interval
+    // and mapping. No inferred correspondence between separately timed axes.
+    const perLayer = new Map<string, ReturnType<typeof frameRange>>();
+    for (const entry of entries) {
+      const next = frameRange(entry);
+      const prior = perLayer.get(entry.layerId);
+      if (prior && stableReceiptJson(prior) !== stableReceiptJson(next))
+        throw Error('同一对象 X/Y 变速时间映射不一致。');
+      perLayer.set(entry.layerId, next);
+    }
+  } else if (!anchor.offsetFrames || entries.some(entry => {
+    const span = frameRange(entry);
+    if (span.offset !== range.offset) return true;
+    return span.frames !== span.end - span.start;
+  })) throw Error('带声组统一平移；变速需明确节拍键时间映射。');
+  const beforeMs = group.anchor.timeMs;
+  const afterFrame = range.start + range.offset +
+    Math.round((frameIndexForTimeMs(beforeMs) - range.start) * range.frames / (range.end - range.start));
+  if (afterFrame < 0) throw Error('节拍起点超出授权范围。');
+  const afterMs = frameTimeMs(afterFrame);
+  return { beforeMs, afterMs, deltaMs: afterMs - beforeMs, anchorKey };
+}
+
 /** The native position group owns geometry; the existing cue and clip
  * planners own audio. Work in the materialized shot (one explicit occurrence
  * when shared), settle each marker first, then move only explicit sounds that
@@ -319,14 +358,12 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
   const group = input.soundGroup;
   if (!group) return { project: edited };
   const shot = base.shots.find(row => row.id === shotId)!;
-  const anchor = input.entries.find(entry => entry.layerId === group.anchor.layerId && entry.property === group.anchor.property);
-  if (!anchor?.expectedKeys.some(key => key.timeMs === group.anchor.timeMs) ||
-      !anchor.offsetFrames || input.entries.some(entry => entry.offsetFrames !== anchor.offsetFrames ||
-        entry.frames !== undefined && entry.frames !== frameIndexForTimeMs(entry.expectedKeys.at(-1)!.timeMs) -
-          frameIndexForTimeMs(entry.expectedKeys[0]!.timeMs)))
-    throw Error('带声组须指定组选段中的节拍键，并统一平移；变速或分别错开需独立时间映射。');
-  if (frameIndexForTimeMs(group.anchor.timeMs) + anchor.offsetFrames < 0) throw Error('节拍起点超出授权范围。');
-  const deltaMs = frameTimeMs(frameIndexForTimeMs(group.anchor.timeMs) + anchor.offsetFrames) - group.anchor.timeMs;
+  const { beforeMs, afterMs, deltaMs, anchorKey } = ordinarySoundAnchorMapping(input.entries, group);
+  const actualAnchor = edited.shots.find(row => row.id === shotId)?.layers.find(row => row.id === group.anchor.layerId)
+    ?.shotMotion?.tracks.find(row => row.target.kind === 'layer' && row.target.layerId === group.anchor.layerId &&
+      row.property === group.anchor.property)?.keys.find(key => key.timeMs === afterMs);
+  if (stableReceiptJson(actualAnchor) !== stableReceiptJson({ ...anchorKey, timeMs: afterMs }))
+    throw Error('原生选段没有准确产生节拍键映射；拟音不猜测时位。');
   const clips = new Map(shot.audioClips.map(clip => [clip.id, clip]));
   const explicit = new Map(group.clips.map(row => [row.expected.id, row]));
   const following = new Set<string>();
@@ -350,7 +387,7 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
     const marker = shot.timelineMarkers?.find(row => row.id === expected.id);
     if (!marker || stableReceiptJson(marker) !== stableReceiptJson(expected))
       throw Error('指定标记已变化，请重新核对。');
-    allowed(marker.timeMs, marker.timeMs, true);
+    if (deltaMs) allowed(marker.timeMs, marker.timeMs, true);
     const cues = shot.effectCues?.filter(row => row.driver.kind === 'marker' && row.driver.id === marker.id) ?? [];
     if (cues.length !== 1) throw Error('指定标记没有唯一的响点关联，请分别整理。');
     const cue = cues[0]!;
@@ -377,7 +414,7 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
       throw Error('指定拟音含锁定、其他接点或共享关联；不能推断归属。');
     if (following.has(id)) {
       if (resolveClipSyncPoint(clip)?.outOfTrimRange) throw Error('原响点已裁出声音素材范围。');
-      allowed(clip.startMs, clip.endMs);
+      if (deltaMs) allowed(clip.startMs, clip.endMs);
     }
   }
   // Reuse the clip group bounds for the entire requested translation;
@@ -388,6 +425,7 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
   const consumed = new Set<string>();
   let candidate = edited;
   for (const { marker, cue } of markerCues) {
+    if (!deltaMs) { cue.audioClipIds.forEach(id => consumed.add(id)); continue; }
     const policy = cue.audioClipIds.filter(id => explicit.get(id)?.mode === 'fixed' && !cue.lockedAudioClipIds?.includes(id))
       .map(clipId => ({ clipId, mode: 'lock' as const }));
     // Materialized occurrence playback may already pin an independently
@@ -412,7 +450,7 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
     cue.audioClipIds.forEach(id => consumed.add(id));
   }
   const remaining = refs.filter(row => !consumed.has(row.clipId));
-  if (remaining.length) {
+  if (remaining.length && deltaMs) {
     const plan = planClipGroupMove(candidate, { shotId, clips: remaining, requestedDeltaMs: deltaMs });
     if (plan.effectiveDeltaMs !== deltaMs) throw Error('指定拟音无法精确平移。');
     candidate = applyClipGroupMove(candidate, plan);
@@ -436,10 +474,10 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
         stableReceiptJson({ ...clip, startMs: clip.startMs + delta, endMs: clip.endMs + delta }))
       throw Error('拟音未保留准确相对时差或误动未选内容；整组不采纳。');
   }
-  if (expectedMarkers && markerCues.length) candidate = { ...candidate, shots: candidate.shots.map(row => row.id === shotId ?
+  if (expectedMarkers && markerCues.length && deltaMs) candidate = { ...candidate, shots: candidate.shots.map(row => row.id === shotId ?
     { ...row, timelineMarkers: expectedMarkers } : row) };
   return { project: candidate, soundGroup: { deltaMs,
-    anchor: group.anchor, markers: markerCues.map(({ marker }) => ({ id: marker.id, beforeMs: marker.timeMs, afterMs: marker.timeMs + deltaMs })),
+    anchor: group.anchor, ...(group.eventMapping && { eventMapping: { beforeMs, afterMs } }), markers: markerCues.map(({ marker }) => ({ id: marker.id, beforeMs: marker.timeMs, afterMs: marker.timeMs + deltaMs })),
     clips: [...new Set([...following, ...fixed])].map(id => ({ id, name: clips.get(id)!.name,
       explicit: explicit.has(id), markerFollow: consumed.has(id), mode: following.has(id) ? 'follow' : 'fixed',
       beforeMs: clips.get(id)!.startMs, afterMs: after.audioClips.find(row => row.id === id)!.startMs })) } };
