@@ -4,7 +4,7 @@ import { readShotTake } from '../services/RehearsalChanges';
 import { replaceEditorialOccurrences } from '../services/EditorialSequenceService';
 import { assertShotEditable } from '../models/shotFinal';
 import { effectDriverTime } from '../models/effectCue';
-import { assertUnchangedParticleDriverClocks } from '../models/particleEmitter';
+import { assertUnchangedParticleDriverClocks, findParticleAnchoredToParts } from '../models/particleEmitter';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { followEffectCues, setEffectCueAudioTiming } from '../services/EffectCueService';
 import { followDialogueAnchors } from '../services/DialogueAnchorService';
@@ -78,10 +78,33 @@ export function scriptLineSoundCueOptions(project: Project, shotId: string) {
       driver: cue.driver, fixed: Boolean(cue.lockedAudioClipIds?.includes(clip!.id)) }));
   });
 }
-/** Standalone emitters evaluate the native driver clock, even without an
- * EffectCue and when the layer itself remains byte-for-byte unchanged. */
-export function assertUnchangedVoiceParticleDrivers(before: Shot, after: Shot) {
+/** An emitter can depend on a moved native action's Part pose at birth
+ * (or throughout local-space playback), even with an unchanged driver clock.
+ * Keep the narrow independent layered action proof used by head reactions;
+ * unknown/bone-driven action ancestry is not an authorization to move a dependent emitter. */
+export function assertUnchangedVoiceParticleDependencies(project: Project, before: Shot, after: Shot) {
   assertUnchangedParticleDriverClocks(before, after, '换录');
+  for (const event of before.timelineEvents) {
+    if (event.type !== 'character-action') continue;
+    const next = after.timelineEvents.find(row => row.id === event.id);
+    if (next?.startMs === event.startMs && next.endMs === event.endMs) continue;
+    const actor = before.layers.find(layer => layer.id === event.layerId);
+    const characterId = actor?.source.kind === 'character' ? actor.source.characterId : undefined;
+    const actions = project.characters.find(row => row.id === characterId)?.actions ?? [];
+    const action = actions.find(row => row.id === event.actionId);
+    // Mixing can propagate a plain Part track through another action's
+    // head/bone/pivot basis. Do not assume the moved event alone owns pose.
+    const hasComplexContributor = [...before.timelineEvents, ...after.timelineEvents].some(row => {
+      if (row.type !== 'character-action' || row.layerId !== event.layerId) return false;
+      const contributor = actions.find(item => item.id === row.actionId);
+      return !contributor || !('kind' in contributor) || !!contributor.boneTracks?.length ||
+        !!contributor.headAnchorPartId || !!contributor.partPivotOffsets;
+    });
+    const dependent = action && 'kind' in action && !hasComplexContributor
+      ? findParticleAnchoredToParts(before, event.layerId, new Set(action.tracks.map(track => track.partId)))
+      : before.layers.find(layer => layer.particleEmitter?.anchor?.layerId === event.layerId);
+    if (dependent) throw Error('粒子“' + dependent.name + '”绑定到将改变的表演部件；其出生姿态或尾部无法可靠保持，请单独确认。');
+  }
 }
 function validateRanges(ranges: readonly Timing[] | undefined, shot: Shot): Timing[] {
   if (!ranges) return [];
@@ -684,7 +707,7 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
           (shot.effectCues ?? []).some(cue => !activeCueDeltas.has(cue.id) &&
             stableReceiptJson(cue) !== stableReceiptJson(settledShot.effectCues?.find(row => row.id === cue.id))))
           throw new Error('声音提示联动改变了未授权关联，保留原版。');
-        assertUnchangedVoiceParticleDrivers(shot, settledShot);
+        assertUnchangedVoiceParticleDependencies(project, shot, settledShot);
         soundChanges = changedSounds;
         next = settled;
         candidate = next;

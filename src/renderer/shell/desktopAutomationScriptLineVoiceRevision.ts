@@ -6,7 +6,7 @@ import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import { applyMouthPoseDraft, selectMouthPoseGeneration } from '../../domain/services/mouthPoses';
-import { assertUnchangedVoiceParticleDrivers, planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative, scriptLineVoiceTimingImpact, type ScriptLineVoiceRevisionInput, type ScriptLineVoiceMode } from '../../domain/scene/scriptLineVoiceRevision';
+import { assertUnchangedVoiceParticleDependencies, planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative, scriptLineVoiceTimingImpact, type ScriptLineVoiceRevisionInput, type ScriptLineVoiceMode } from '../../domain/scene/scriptLineVoiceRevision';
 import { readClipOnset } from '../features/dialogue/clipOnset';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -67,7 +67,7 @@ export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSna
     candidate = applyMouthPoseDraft(candidate, selection, segments, () => crypto.randomUUID());
     mouthPoseCount = candidate.shots.find(row => row.id === input.shotId)!.timelineEvents.filter(row => row.type === 'mouth-pose' && row.origin === 'generated' && row.dialogueId === input.dialogueId).length;
   }
-  assertUnchangedVoiceParticleDrivers(originalShot, candidate.shots.find(row => row.id === input.shotId)!);
+  assertUnchangedVoiceParticleDependencies(snapshot.project, originalShot, candidate.shots.find(row => row.id === input.shotId)!);
   // The Main analyzer works on a private verified copy. Its completion alone
   // cannot prove either original source path still has the accepted bytes.
   await verifyCurrentAudioPins(snapshot, pins, api, live);
