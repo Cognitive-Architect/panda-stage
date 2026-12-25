@@ -567,6 +567,7 @@ export function applyCameraMotionPreset(
             keys: nextKeys,
             ...(nextOverrides?.length ? { overrides: nextOverrides } : {}),
             ...(shot.camera?.autoFraming ? { autoFraming: shot.camera.autoFraming } : {}),
+            ...(shot.camera?.inheritLegacyMode && { inheritLegacyMode: true as const }),
           },
         }
       : entry),

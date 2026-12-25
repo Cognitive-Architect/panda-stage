@@ -7,7 +7,7 @@ import { DirectorCameraRequestSchema, type DirectorCameraRequest } from '../mode
 import { assertShotEditable } from '../models/shotFinal';
 import { ProjectSchema, type Project } from '../models/project';
 import type { Shot } from '../models/shot';
-import type { ShotCameraKey } from '../models/shotCamera';
+import type { ShotCameraKey, ShotCameraOverride } from '../models/shotCamera';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { editorialTimeForSource } from '../selectors/editorialTiming';
 import { compareCameraDrawingLayers, prepareShotCamera, resolveLayerCameraTransform } from '../shot-camera';
@@ -35,7 +35,9 @@ export function planDirectorCamera(project: Project, raw: DirectorCameraRequest)
       occurrence.rehearsalDraft || occurrence.selectionReasonTakeId || occurrence.selectionReason || source.sharedSceneLink)
     throw new Error('已有专用试剪、共享场景或已固定演法，请保留原方案并另选普通出镜。');
   const shot = span.shot, camera = shot.camera;
-  if (camera && (camera.mode !== 'static' && camera.mode !== 'manual' || camera.keys.length > 1 ||
+  const automatic = !camera || camera.mode === 'speaker-focus';
+  if (camera && (camera.mode !== 'static' && camera.mode !== 'manual' && camera.mode !== 'speaker-focus' ||
+      camera.keys.length > (automatic ? 0 : 1) ||
       camera.keys.some(row => row.dialogueAnchorId) || camera.overrides?.length || camera.keys.some(row => row.rotationDeg !== 0)) ||
       shot.effectCues?.some(row => row.cameraKeyTimes?.length))
     throw new Error('当前摄影含复杂运镜或关联键，保留手调原机位；请另选简单机位。');
@@ -49,7 +51,10 @@ export function planDirectorCamera(project: Project, raw: DirectorCameraRequest)
   const first = frameIndexForTimeMs(start, project.fps);
   const last = frameIndexForTimeMs(end, project.fps);
   if (last - first > 720) throw new Error('请将一次摄影候选限定在720帧以内。');
-  const pose = prepareShotCamera(project, shot, 'static')(start);
+  // A camera-less Shot inherits the caller's live camera choice; no fixed
+  // sample can represent that automatic base throughout the original clock.
+  // Only simple explicit static/manual originals need a held fallback pose.
+  const pose = automatic ? undefined : prepareShotCamera(project, shot, 'static')(start);
   const original = { centerX: pose?.centerX ?? project.width / 2, centerY: pose?.centerY ?? project.height / 2,
     zoom: pose?.zoom ?? 1, rotationDeg: 0 };
   const measure = (time: number) => {
@@ -78,7 +83,14 @@ export function planDirectorCamera(project: Project, raw: DirectorCameraRequest)
   const firstTarget = measure(start);
   const keys: ShotCameraKey[] = [];
   const fallbackFrames: number[] = [];
-  if (start > 0) keys.push({ ...original, timeMs: 0, interpolationToNext: 'step' });
+  const overrides: ShotCameraOverride[] = [];
+  let overrideStart: number | undefined;
+  const closeOverride = (endMs: number) => {
+    if (overrideStart === undefined) return;
+    overrides.push({ id: crypto.randomUUID(), startMs: overrideStart, endMs, blendInMs: 0, blendOutMs: 0 });
+    overrideStart = undefined;
+  };
+  if (!automatic && start > 0) keys.push({ ...original, timeMs: 0, interpolationToNext: 'step' });
   for (let frame = first; frame < last; frame++) {
     const timeMs = frameTimeMs(frame, project.fps);
     const target = measure(timeMs);
@@ -97,13 +109,22 @@ export function planDirectorCamera(project: Project, raw: DirectorCameraRequest)
       target.worldBounds.maxY * transform.scaleY + transform.y - transform.offsetY * transform.scaleY <= project.height + 1e-5;
     const accepted = !!(target && center && fits);
     if (!accepted) fallbackFrames.push(timeMs);
+    if (automatic) {
+      if (!accepted) { closeOverride(timeMs); continue; }
+      overrideStart ??= timeMs;
+    }
     const key: ShotCameraKey = { ...(accepted ? cameraPose : original), timeMs, interpolationToNext: 'step' };
     const prior = keys.at(-1);
     if (!prior || prior.centerX !== key.centerX || prior.centerY !== key.centerY || prior.zoom !== key.zoom) keys.push(key);
   }
   if (fallbackFrames.length === last - first) throw new Error('所选范围没有可核对的演员构图，请保留原机位。');
-  keys.push({ ...original, timeMs: end, interpolationToNext: 'step' });
-  let alternate: Shot = { ...shot, camera: { mode: 'manual' as const, keys } };
+  closeOverride(end);
+  if (!automatic) keys.push({ ...original, timeMs: end, interpolationToNext: 'step' });
+  let alternate: Shot = { ...shot, camera: automatic
+    ? { mode: 'hybrid', keys, overrides,
+      ...(camera?.autoFraming && { autoFraming: camera.autoFraming }),
+      ...(!camera && { inheritLegacyMode: true as const }) }
+    : { mode: 'manual', keys } };
   if (input.focus && fallbackFrames.length) throw new Error('局部焦点范围含未知遮挡；可关闭焦点保留合法摄影候选。');
   if (input.focus) {
     // Grade affects only the explicitly selected actor, from the same bounded time window.

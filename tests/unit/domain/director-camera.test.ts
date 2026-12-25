@@ -14,7 +14,9 @@ import { DesktopAutomationRendererRequestSchema } from '../../../src/shared/desk
 import { saveAndReopenProject } from '../../helpers/saveAndReopenProject';
 import { selectExportAudioGroups } from '../../../src/domain/selectors/editorialMix';
 import { resolveExportScope } from '../../../src/shared/export-types';
-import { prepareShotCamera } from '../../../src/domain/shot-camera';
+import { prepareShotCamera, setShotCameraKey, setShotCameraMode } from '../../../src/domain/shot-camera';
+import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
+import { exportFrameTimeMs } from '../../../src/domain/timeline/frame-grid';
 
 it('makes a true independently editable camera for only the selected second occurrence while retaining its original audio and first camera', () => {
   const { base, input, previousId, targetId } = sceneCameraCutFixture();
@@ -30,7 +32,7 @@ it('makes a true independently editable camera for only the selected second occu
   expect(target.shot.audioClips).toEqual(previous.shot.audioClips);
   expect(target.occurrence?.takeId).not.toBe(previous.occurrence?.takeId);
   expect(prepareShotCamera(plan.project, target.shot, 'static')(1500)?.zoom).toBeGreaterThan(1);
-  expect(prepareShotCamera(plan.project, target.shot, 'static')(2200)).toEqual({ centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0 });
+  expect(prepareShotCamera(plan.project, target.shot, 'static')(2200)).toBeUndefined();
 });
 
 it('native Agent plan is read-only, stale plan rejects, only one undo after explicit adoption, saved camera and audio render schedule persist', async () => {
@@ -110,3 +112,105 @@ it.each([{ cameraSpace: 'screen' as const }, { depth: -100 }])(
     expect(() => planDirectorCamera(changed, request)).toThrow('没有可核对');
   },
 );
+
+it('retains inherited speaker focus before, after and across an occluded frame run, while static caller stays static', async () => {
+  const { base, input, targetId, previousId } = sceneCameraCutFixture();
+  const voiceId = randomUUID(), dialogueId = randomUUID();
+  const original = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => shot.id !== IDS.shot ? shot : {
+    ...shot, dialogues: [{ id: dialogueId, characterId: IDS.character, voiceProfileId: IDS.voiceProfile, speakerLayerId: IDS.layerChar,
+      subtitleStyleId: IDS.subtitle, text: '原同期声音', startMs: 500, endMs: 2800, audioClipId: voiceId }],
+    audioClips: [...shot.audioClips, { ...shot.audioClips[0]!, id: voiceId, role: 'dialogue' }],
+    layers: shot.layers.map(layer => layer.id !== IDS.layerAsset ? layer : { ...layer, zIndex: 99, visible: false }),
+    timelineEvents: [
+      { id: randomUUID(), type: 'visibility', layerId: IDS.layerAsset, startMs: 1250, endMs: 1250, visible: true },
+      { id: randomUUID(), type: 'visibility', layerId: IDS.layerAsset, startMs: 1500, endMs: 1500, visible: false },
+    ],
+  }) });
+  const request = { sequenceId: input.sourceSequenceId, occurrenceId: targetId, actorLayerId: IDS.layerChar,
+    startMs: 1000, endMs: 2000, framing: 'wide' as const, horizontal: 'left' as const, followDelayFrames: 0, focus: false };
+  // Both Agent/GUI ultimately adopt the same domain result as one Store transaction.
+  editorProjectStore.open('director-camera-inherited.pandastage', original);
+  let adopted: typeof original;
+  try {
+    const before = editorProjectStore.getSnapshot()!, sessionId = randomUUID();
+    const session = { sessionId, projectId: original.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const run = (action: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId, requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: { name: 'editorial.camera-cut', session, expectedRevision: before.revision, action },
+    }), () => true);
+    const planned = run({ kind: 'director.plan', request, preview: true });
+    expect(planned).toMatchObject({ ok: true, data: { status: 'planned', previewed: true, fallbackFrames: expect.arrayContaining([1250]) } });
+    if (!planned.ok) throw new Error(planned.message);
+    expect(planned.data.fallbackFrames).not.toContain(1500);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(run({ kind: 'director.apply', request, expectedDigest: directorCameraDigest(before.revision, request, session) }))
+      .toMatchObject({ ok: true, data: { status: 'applied' } });
+    adopted = editorProjectStore.getSnapshot()!.project;
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+  } finally { editorProjectStore.clear(); }
+  const reopened = await saveAndReopenProject(adopted);
+  const oldView = editorialView(original, request.sequenceId), newView = editorialView(reopened, request.sequenceId);
+  const oldClock = editorialClock(oldView), newClock = editorialClock(newView);
+  expect(newClock.spans.find(row => row.occurrence?.id === previousId)).toEqual(oldClock.spans[0]);
+  const before = oldClock.spans[1]!.shot, after = newClock.spans[1]!.shot;
+  expect(after.layers).toEqual(before.layers);
+  expect(after.dialogues).toEqual(before.dialogues);
+  expect(after.audioClips).toEqual(before.audioClips);
+  for (const mode of ['speaker-focus', 'static'] as const) {
+    const oldAt = prepareShotCamera(oldView, before, mode), newAt = prepareShotCamera(newView, after, mode);
+    if (mode === 'speaker-focus') expect(oldAt(900)?.zoom).toBe(1.5);
+    for (const frame of [650, 900, 999, 1250, 1291, 1499, 2000, 2100, 2800]) expect(newAt(frame)).toEqual(oldAt(frame));
+    expect(newAt(1000)).not.toEqual(oldAt(1000));
+    expect(newAt(1500)).not.toEqual(oldAt(1500));
+    // Actual output-grid positions may be shifted by trim/transition timing.
+    // Audit the same original source time from each delivered editorial frame.
+    let checked = 0;
+    for (let frame = 0; exportFrameTimeMs(frame, original.fps) < newClock.durationMs; frame++) {
+      const outputMs = exportFrameTimeMs(frame, original.fps);
+      const oldPosition = mapProjectTime(oldView, outputMs), position = mapProjectTime(newView, outputMs);
+      if (position.occurrenceId !== targetId || position.transition) continue;
+      const at = position.shotLocalTimeMs;
+      if (at >= 1000 && at < 2000 && (at < 1250 || at >= 1500)) continue;
+      expect(at).toBe(oldPosition.shotLocalTimeMs);
+      expect(prepareShotCamera(newView, position.shot!, mode)(at)).toEqual(prepareShotCamera(oldView, oldPosition.shot!, mode)(at));
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(10);
+  }
+  // Native hand edits on the candidate must not silently change its inherited base.
+  const standalone = ProjectSchema.parse({ ...original, shots: original.shots.map(shot => shot.id === IDS.shot ? after : shot), shotTakes: undefined,
+    editorialSequences: undefined, activeEditorialSequenceId: undefined });
+  const edited = setShotCameraKey(standalone, IDS.shot, 1000, { centerX: 900 });
+  expect(prepareShotCamera(edited, edited.shots[0]!, 'speaker-focus')(900)).toEqual(prepareShotCamera(oldView, before, 'speaker-focus')(900));
+  expect(prepareShotCamera(edited, edited.shots[0]!, 'static')(900)).toBeUndefined();
+  // Choosing the native mode explicitly supersedes the inherited auto base.
+  const explicitAuto = setShotCameraMode(edited, IDS.shot, 'speaker-focus');
+  const explicitHybrid = setShotCameraMode(explicitAuto, IDS.shot, 'hybrid');
+  expect(explicitHybrid.shots[0]!.camera?.inheritLegacyMode).toBeUndefined();
+  expect(prepareShotCamera(explicitHybrid, explicitHybrid.shots[0]!, 'static')(900))
+    .toEqual(prepareShotCamera(oldView, before, 'speaker-focus')(900));
+});
+
+it.each([
+  { mode: 'static' as const, keys: [] },
+  { mode: 'manual' as const, keys: [{ timeMs: 0, centerX: 900, centerY: 450, zoom: 1.2, rotationDeg: 0, interpolationToNext: 'step' as const }] },
+  { mode: 'speaker-focus' as const, keys: [], autoFraming: { zoom: 1.8, targetU: .6 } },
+])('preserves an explicitly authored simple camera base (%j) for both caller modes', (camera) => {
+  const { base, input, targetId } = sceneCameraCutFixture();
+  const original = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => shot.id !== IDS.shot ? shot : { ...shot, camera }) });
+  const request = { sequenceId: input.sourceSequenceId, occurrenceId: targetId, actorLayerId: IDS.layerChar,
+    startMs: 1000, endMs: 2000, framing: 'medium' as const, horizontal: 'left' as const, followDelayFrames: 0, focus: false };
+  const result = planDirectorCamera(original, request);
+  const shot = editorialClock(editorialView(result.project, request.sequenceId)).spans[1]!.shot;
+  const oldShot = editorialClock(editorialView(original, request.sequenceId)).spans[1]!.shot;
+  expect(shot.camera?.mode).toBe(camera.mode === 'speaker-focus' ? 'hybrid' : 'manual');
+  expect(shot.camera?.inheritLegacyMode).toBeUndefined();
+  if ('autoFraming' in camera) expect(shot.camera?.autoFraming).toEqual(camera.autoFraming);
+  for (const mode of ['static', 'speaker-focus'] as const) {
+    const before = prepareShotCamera(original, oldShot, mode), after = prepareShotCamera(result.project, shot, mode);
+    // Explicit static is represented by an equivalent neutral manual pose.
+    for (const at of [900, 2200]) expect(after(at)).toEqual(before(at) ?? { centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0 });
+    expect(after(1500)).not.toEqual(before(1500));
+  }
+});

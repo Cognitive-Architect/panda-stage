@@ -48,6 +48,9 @@ export const ShotCameraSchema = z.object({
   keys: z.array(ShotCameraKeySchema),
   overrides: z.array(ShotCameraOverrideSchema).optional(),
   autoFraming: ShotCameraAutoFramingSchema.optional(),
+  // Native hybrid take derived from a legacy Shot with no explicit camera.
+  // Outside override windows, honour the caller's original auto-camera choice.
+  inheritLegacyMode: z.literal(true).optional(),
 }).strict();
 
 export type ManualCameraPose = z.infer<typeof ManualCameraPoseSchema>;

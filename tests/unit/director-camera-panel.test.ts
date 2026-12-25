@@ -40,7 +40,7 @@ it('creator can audition two independent framing choices, cancel, then commit th
     const after = editorProjectStore.getSnapshot()!.project;
     const span = editorialClock({ ...after, activeEditorialSequenceId: sequence.id }).spans[1]!;
     expect(span.occurrence?.id).toBe(targetId);
-    expect(span.shot.camera?.mode).toBe('manual');
+    expect(span.shot.camera?.mode).toBe('hybrid');
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project).toEqual(snapshot.project);
   } finally { await act(async () => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
