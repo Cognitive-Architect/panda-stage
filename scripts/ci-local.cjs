@@ -10,7 +10,14 @@ function pnpm(args) {
   const jsEntry = /\.(?:c|m)?js$/i.test(manager);
   const result = spawnSync(jsEntry ? process.execPath : manager, jsEntry ? [manager, ...args] : args, { cwd: root, stdio: 'inherit' });
   if (result.error) throw result.error;
-  if (result.status !== 0) throw Error(`pnpm ${args.join(' ')} failed (${result.status ?? 'signal'})`);
+  if (result.status !== 0) {
+    const error = Error(`pnpm ${args.join(' ')} failed (${result.status ?? result.signal ?? 'signal'})`);
+    // Only interrupt/terminate (or their conventional shell exit statuses)
+    // stop the batch. Other signals are child failures, not proof that the
+    // batch was cancelled: SIGKILL can also be an OOM kill, for example.
+    error.interrupted = ['SIGINT', 'SIGTERM'].includes(result.signal) || [130, 143].includes(result.status);
+    throw error;
+  }
 }
 
 function inputKey(task) {
@@ -73,10 +80,14 @@ function observedCheck(label, execute, loan = undefined) {
   const before = cleanCandidate();
   const start = performance.now();
   let passed = false;
+  let interrupted = false;
   try {
     const result = execute();
     passed = true;
     return result;
+  } catch (error) {
+    interrupted = error?.interrupted === true;
+    throw error;
   } finally {
     const after = cleanCandidate();
     // A standalone verifier builds and runs inside one command, so there
@@ -85,7 +96,7 @@ function observedCheck(label, execute, loan = undefined) {
       : loan.artifacts === buildFingerprint() ? 'matched' : 'changed-or-missing';
     const verified = before && before === after && (loan === undefined ||
       (loan && loan.candidate === before && artifactContinuity === 'matched'));
-    const status = !passed ? 'failed' : verified ? 'passed-local' : 'unverified-input';
+    const status = interrupted ? 'interrupted' : !passed ? 'failed' : verified ? 'passed-local' : 'unverified-input';
     console.log('Local observation ' + JSON.stringify({ check: label, status,
       beforeHead: before?.split(':')[0] ?? null, afterHead: after?.split(':')[0] ?? null,
       elapsedMs: Math.round(performance.now() - start), artifactContinuity,
@@ -223,35 +234,65 @@ function recordBuildShadow(shadow, artifacts, candidate) {
   finally { try { rmSync(temporary, { force: true }); } catch { /* optional */ } }
 }
 
+function reportVerifierFailure(name, error, pending = false) {
+  if (error?.interrupted) {
+    console.error(`${name}: verification interrupted; remaining checks pending`);
+    throw error;
+  }
+  // Real failure must remain nonzero even when later observations pass or
+  // an earlier observation was merely unverified (exit 2).
+  process.exitCode = 1;
+  console.error(`${name}: ${pending ? 'verification pending (preparation failed)' : 'verification failed'}`, error);
+}
+
 function verifyBatch(names) {
   if (!names.length) throw Error('Usage: pnpm ci:verify verify:workbench verify:docked-shots');
   const currentScripts = () => JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).scripts;
   for (const name of names) verifierArgs(name, currentScripts());
-  // Invalidate before running any producer, including standalone fallbacks.
   const previous = takePreviousBuild();
   let loan = null;
   let shadow = null;
   for (const name of names) {
-    const candidate = cleanCandidate();
-    // A prior verifier may have changed or switched commits; resolve the
-    // actual current command again instead of retaining stale arguments.
-    const args = verifierArgs(name, currentScripts());
-    if (process.env.CI_NO_CACHE === '1' || !candidate || !args) {
+    let command;
+    try {
+      const candidate = cleanCandidate();
+      // A prior verifier may have changed or switched commits; resolve the
+      // actual current command again instead of retaining stale arguments.
+      const args = verifierArgs(name, currentScripts());
+      if (process.env.CI_NO_CACHE === '1' || !candidate || !args) {
+        loan = null;
+        shadow = null;
+        command = ['run', name];
+      } else {
+        if (!loan || loan.candidate !== candidate || loan.artifacts !== buildFingerprint()) {
+          // Invalidate before running any producer. A failed or drifting
+          // build cannot authorize a consumer, even if old files remain.
+          loan = null;
+          shadow = observePreviousBuild(candidate, args, previous);
+          observedCheck('build', () => pnpm(['build']));
+          const artifacts = buildFingerprint();
+          if (cleanCandidate() !== candidate || !artifacts) {
+            throw Error('Candidate or build outputs changed during preparation; run the standalone verifier');
+          }
+          loan = { candidate, artifacts };
+        } else console.log(`Reusing exact in-session build for ${name}`);
+        command = ['exec', 'electron', ...args];
+      }
+    } catch (error) {
       loan = null;
       shadow = null;
-      observedCheck(name, () => pnpm(['run', name]), null);
+      reportVerifierFailure(name, error, true);
+      // This consumer never ran. Independently prepare the next one; do not
+      // replay the failed producer for this consumer or use a stale loan.
       continue;
     }
-    if (!loan || loan.candidate !== candidate || loan.artifacts !== buildFingerprint()) {
-      shadow = observePreviousBuild(candidate, args, previous);
-      observedCheck('build', () => pnpm(['build']));
-      const artifacts = buildFingerprint();
-      if (cleanCandidate() !== candidate || !artifacts) {
-        throw Error('Candidate or build outputs changed during preparation; run the standalone verifier');
-      }
-      loan = { candidate, artifacts };
-    } else console.log(`Reusing exact in-session build for ${name}`);
-    observedCheck(name, () => pnpm(['exec', 'electron', ...args]), loan);
+    try {
+      observedCheck(name, () => pnpm(command), loan);
+    } catch (error) {
+      reportVerifierFailure(name, error);
+      // Consumer failure alone does not invalidate a build. The next loop
+      // rechecks candidate, command and artifact fingerprint before reuse.
+    }
   }
   if (loan) recordBuildShadow(shadow, loan.artifacts, loan.candidate);
 }

@@ -88,9 +88,14 @@ runner occupancy and end-to-end timings. The single-job compatibility layout exe
   Do not start both automatically when resources are limited.
 - `pnpm ci:verify verify:workbench verify:docked-shots`: one clean build
   for supported existing Electron verifiers in the same command, then the
-  original verifiers run in order. On the current implementation, a failing
-  verifier stops the remaining consumers in that invocation; independent
-  consumer failure isolation is tracked in #2212 and #2316. Source edits, ignored public inputs,
+  original verifiers run in order. An ordinary verifier failure preserves its
+  diagnostic and makes the batch exit nonzero, but does not prevent later
+  independent consumers from running. A failed or drifting shared build leaves
+  its consumer pending; later consumers prepare independently and never borrow
+  its unverified outputs. SIGINT/SIGTERM (or conventional 130/143 exit statuses)
+  report an interrupted check and stop the batch with remaining checks pending;
+  another signal does not prove cancellation (for example, SIGKILL may be an
+  out-of-memory kill). Source edits, ignored public inputs,
   unrecognized script arguments or artifact changes fall back to rebuild or
   standalone verification. Existing `pnpm verify:*` entries are unchanged. The shared-output slot is exclusive among `ci:verify` invocations; a busy or abandoned lock reports its exact location. Confirm all using verifier/build processes including children are stopped before manually removing an abandoned lock; otherwise use an isolated checkout. Standalone builds must not race the same output directory. Set `CI_LOCAL_SESSION` to a session identifier only to compare possible cross-command build reuse; shadow comparisons independently compare the parsed script and ordered arguments as well as candidate, environment and artifacts; absent command evidence cannot match. They always rebuild and do not grant reuse. Input/output drift reports an unverified observation.
 - `pnpm ci:full`: explicit uncached complete checks, independent of Draft or
