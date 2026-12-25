@@ -493,17 +493,17 @@ export function RehearsalObservationControls({
   const seam=seamChoices.find(entry=>seamChoiceKey(entry)===continuityChoice);
   const details=seam&&editorial?.continuityDetails?.(seam.value,requestedClueFrame);
   const detailKey=(value:{left:unknown,right:unknown})=>JSON.stringify([continuityChoice,value.left,value.right]);
-  const prop=details?.props.find(row=>detailKey(row)===seamDetailsDraft.prop);
+  const seamProp=details?.props.find(row=>detailKey(row)===seamDetailsDraft.prop);
   const head=details?.heads.find(row=>detailKey(row)===seamDetailsDraft.head);
   const target=details?.targets.find(row=>detailKey(row)===seamDetailsDraft.target);
   const gazeRequested=!!(seamDetailsDraft.head||seamDetailsDraft.target||seamDetailsDraft.leftAxis||seamDetailsDraft.rightAxis);
   const leftAxis=seamDetailsDraft.leftAxis.trim()?Number(seamDetailsDraft.leftAxis):NaN;
   const rightAxis=seamDetailsDraft.rightAxis.trim()?Number(seamDetailsDraft.rightAxis):NaN;
-  const seamDetailValid=!seam||(!seamDetailsDraft.prop||prop)&&(!gazeRequested||head&&target&&Number.isFinite(leftAxis)&&Number.isFinite(rightAxis));
+  const seamDetailValid=!seam||(!seamDetailsDraft.prop||seamProp)&&(!gazeRequested||head&&target&&Number.isFinite(leftAxis)&&Number.isFinite(rightAxis));
   const seamValue=seam&&{
-    left:{...seam.value.left,...(prop&&{prop:{...prop.left,expectedOwner:seamDetailsDraft.leftOwner}}),
+    left:{...seam.value.left,...(seamProp&&{prop:{...seamProp.left,expectedOwner:seamDetailsDraft.leftOwner}}),
       ...(head&&target&&{gaze:{headBoneId:head.left,targetLayerId:target.left,axisDeg:leftAxis}})},
-    right:{...seam.value.right,...(prop&&{prop:{...prop.right,expectedOwner:seamDetailsDraft.rightOwner}}),
+    right:{...seam.value.right,...(seamProp&&{prop:{...seamProp.right,expectedOwner:seamDetailsDraft.rightOwner}}),
       ...(head&&target&&{gaze:{headBoneId:head.right,targetLayerId:target.right,axisDeg:rightAxis}})},
     ...(seamDetailsDraft.exemption&&{intentionalJump:{metric:seamDetailsDraft.exemption,reason:clueNote}}),
   };
@@ -1357,11 +1357,11 @@ export function RehearsalObservationControls({
             <option value="">不检查关节连续性</option>{seamChoices.map(entry=><option key={seamChoiceKey(entry)} value={seamChoiceKey(entry)}>{entry.label}</option>)}
           </select></label>}
           {seam && <details><summary>道具与校准头向（可选）</summary>
-            {!!details?.props.length && <label>切前后道具与握点 <select value={prop?seamDetailsDraft.prop:''} disabled={busy}
+            {!!details?.props.length && <label>切前后道具与握点 <select value={seamProp?seamDetailsDraft.prop:''} disabled={busy}
               onChange={event=>setSeamDetailsDraft(prev=>({...prev,prop:event.target.value,exemption:''}))}>
               <option value="">不检查道具</option>{details.props.map(row=><option key={detailKey(row)} value={detailKey(row)}>{row.label}</option>)}
             </select></label>}
-            {prop && (['leftOwner','rightOwner'] as const).map(side=><label key={side}>{side==='leftOwner'?'切前':'切后'}预期绑定
+            {seamProp && (['leftOwner','rightOwner'] as const).map(side=><label key={side}>{side==='leftOwner'?'切前':'切后'}预期绑定
               <select value={seamDetailsDraft[side]} disabled={busy}
                 onChange={event=>setSeamDetailsDraft(prev=>({...prev,[side]:event.target.value==='unowned'?'unowned':'selected-actor'}))}>
                 <option value="selected-actor">随指定角色</option><option value="unowned">已释放（无父级）</option>
@@ -1382,7 +1382,7 @@ export function RehearsalObservationControls({
             <label>故意跳切仅豁免 <select value={seamDetailsDraft.exemption} disabled={busy}
               onChange={event=>setSeamDetailsDraft(prev=>({...prev,exemption:event.target.value as typeof prev.exemption}))}>
               <option value="">不豁免</option><option value="joint-displacement">关节跳位</option>
-              {prop&&<><option value="prop-displacement">道具跳位</option><option value="grip-offset">握点偏移</option><option value="ownership">持有或释放状态</option></>}
+              {seamProp&&<><option value="prop-displacement">道具跳位</option><option value="grip-offset">握点偏移</option><option value="ownership">持有或释放状态</option></>}
               {head&&target&&<option value="gaze-heading">校准头向</option>}
             </select></label>
             {seamDetailsDraft.exemption&&<p>理由填写在疑点记录；其他差异仍保留。</p>}
