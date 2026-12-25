@@ -111,6 +111,7 @@ import { ExportTargetSchema } from './desktop-export-target';
 import { ExportPreparationCameraModeSchema } from './export-preparation-types';
 import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { AnimationTargetRefSchema, TargetLocalPivotSchema } from '../domain/models/animationCore';
+import { NativeCharacterAmplitudeSchema, PrivateCharacterSourceAmplitudeSchema } from '../domain/models/characterAmplitude';
 import { OrdinaryLayerPopShakeSchema, OrdinaryPositionCompositionSchema, OrdinaryPositionRangeRetimeSchema, OrdinaryPositionGroupRetimeSchema, OrdinaryTransformAmplitudeSchema, SecondShakeReceiptSchema } from '../domain/models/ordinaryLayerPerformance';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
 import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema, LayerParentKeyDepthModeSchema } from '../domain/models/layer';
@@ -648,6 +649,7 @@ const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), sh
     })).min(1).max(100).refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Choose unique contact frames.') }),
     OrdinaryLayerPopShakeSchema.extend({ kind: z.literal('author-pop-shake') }),
     OrdinaryPositionRangeRetimeSchema.safeExtend({ kind: z.literal('retime-position-range'), preview: z.boolean().optional() }),
+    NativeCharacterAmplitudeSchema.safeExtend({ kind: z.literal('refine-character-amplitude'), preview: z.boolean().optional() }),
     OrdinaryTransformAmplitudeSchema.safeExtend({ kind: z.literal('refine-amplitude'), preview: z.boolean().optional() }),
     OrdinaryPositionGroupRetimeSchema.safeExtend({ kind: z.literal('retime-position-group'), preview: z.boolean().optional() }),
     OrdinaryPositionCompositionSchema.safeExtend({ kind: z.literal('compose-position'), preview: z.boolean().optional() }),
@@ -1875,6 +1877,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('key.copy'), partId: z.uuid().optional(), boneId: z.uuid().optional(), loopIndex: z.int().nonnegative().optional(), fromSourceTimeMs: TimeMsSchema,
         sourceTimeMs: TimeMsSchema, conflictPolicy: z.enum(['preserve', 'replace']).optional() }),
       z.strictObject({ kind: z.literal('key.easing'), partId: z.uuid().optional(), boneId: z.uuid().optional(), loopIndex: z.int().nonnegative().optional(), sourceTimeMs: TimeMsSchema, easing: AnimationInterpolationSchema }),
+      z.strictObject({ kind: z.literal('keys.refine-amplitude'), entries: PrivateCharacterSourceAmplitudeSchema, preview: z.boolean().optional() }),
       z.strictObject({ kind: z.literal('keys.group-move-shot'), targets: z.array(z.strictObject({
         partId: z.uuid().optional(), boneId: z.uuid().optional(), sourceTimesMs: z.array(TimeMsSchema).min(1).max(100),
       }).refine(row => Boolean(row.partId) !== Boolean(row.boneId))).min(2).max(64),

@@ -96,7 +96,7 @@ import { selectionStore } from '../stores/selectionStore';
 import { characterAssemblySessionStore } from '../stores/characterAssemblySessionStore';
 import { characterStore } from '../stores/characterStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
-import { AnimationCurveDraftDispatch, type AnimationCurveDraft } from '../features/timeline/AnimationCurveDraft';
+import { AnimationCurveDraftDispatch, AnimationCurveDraftOwnership, useExclusiveAnimationCurveDrafts } from '../features/timeline/AnimationCurveDraft';
 import { CharacterArmToolProvider } from '../features/canvas/CharacterArmTool';
 import { CharacterAssemblyWorkbench } from '../features/characters/CharacterAssemblyWorkbench';
 import {
@@ -1179,8 +1179,8 @@ export function EditorShell(): React.JSX.Element {
   const [builtinActionDraft, setBuiltinActionDraft] = useState<BuiltinActionDraft | null>(null);
   const [curveMotionStageDraft, setCurveMotionStageDraft] = useState<CurveMotionStageDraft | null>(null);
   const [layerEffectPreview, setLayerEffectPreview] = useState<LayerEffectPreview | null>(null);
-  const [animationCurveDraft, setAnimationCurveDraft] = useState<AnimationCurveDraft | null>(null);
-  const [dockedCurveDraft, setDockedCurveDraft] = useState<AnimationCurveDraft | null>(null);
+  const { source: animationCurveDraft, docked: dockedCurveDraft, publishSource: setAnimationCurveDraft,
+    publishDocked: setDockedCurveDraft, clearIfCurrent: clearCurveDraftIfCurrent } = useExclusiveAnimationCurveDrafts();
   const productPreviewOpenRef = useRef(false);
   const productPreviewSessionRef = useRef(0);
   const productPreviewFocusRestoreFrameRef = useRef<number | null>(null);
@@ -2694,6 +2694,7 @@ export function EditorShell(): React.JSX.Element {
     projectSnapshot?.project.shots.find(shot => shot.id === currentShotId),
     openInstanceId, editorPlaybackAvailable, timelineAuditionStop);
   const editorPlaybackActive = editorPlayback.status !== 'idle';
+  const visibleAnimationCurveDraft = editorPlaybackActive ? null : animationCurveDraft ?? (panelVisibility.curve ? dockedCurveDraft : null);
   const openProductPreview = (): void => {
     if (productPreviewOpenRef.current) return;
     editorPlayback.stop();
@@ -4421,7 +4422,7 @@ export function EditorShell(): React.JSX.Element {
                           autoCameraEnabled={autoCameraEnabled}
                           rigToolsSuspended={panelVisibility.stage === false || panelVisibility.props === false || productPreviewOpen || assemblyActive || Boolean(characterFloatMode)}
                           onCharacterPartSelected={() => workbench.current?.show('props')}
-                          curveDraft={editorPlaybackActive ? null : animationCurveDraft ?? (panelVisibility.curve ? dockedCurveDraft : null)}
+                          curveDraft={visibleAnimationCurveDraft}
                           curveMotionDraft={!creativeToolSuspended ? curveMotionStageDraft : null}
                           staticArrayDraft={!creativeToolSuspended ? staticArrayDraft : null}
                           dynamicToolGuide={!creativeToolSuspended && !creativeStagePick ? dynamicToolGuide : undefined} />
@@ -4694,10 +4695,12 @@ export function EditorShell(): React.JSX.Element {
     <LayerEffectPreviewDispatch.Provider value={setLayerEffectPreview}>
       <LayerEffectPreviewContext.Provider value={layerEffectPreview}>
         <AnimationCurveDraftDispatch.Provider value={setAnimationCurveDraft}>
+          <AnimationCurveDraftOwnership.Provider value={{ current: visibleAnimationCurveDraft, clearIfCurrent: clearCurveDraftIfCurrent }}>
           <ExportForegroundPlaybackProvider projectRoot={projectSnapshot?.projectRoot} projectId={projectSnapshot?.project.id}
             openInstanceId={openInstanceId} editorPlaybackActive={editorPlaybackActive}>
             <CharacterArmToolProvider><GenesisScriptContext.Provider value={genesisScriptActions}>{surface}</GenesisScriptContext.Provider></CharacterArmToolProvider>
           </ExportForegroundPlaybackProvider>
+          </AnimationCurveDraftOwnership.Provider>
         </AnimationCurveDraftDispatch.Provider>
       </LayerEffectPreviewContext.Provider>
     </LayerEffectPreviewDispatch.Provider>

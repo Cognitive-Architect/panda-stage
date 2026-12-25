@@ -1,3 +1,4 @@
+import { CharacterActionSourceAmplitudeControls } from './CharacterActionSourceAmplitudeControls';
 import { CharacterActionSourceGroupControls } from './CharacterActionSourceGroupControls';
 import { canPasteMotionKeyAt, editMotionKeys, isCurrentMotionLane, toggleMotionKeyTime } from './editMotionKeys';
 import { ChevronDown, ChevronRight } from 'lucide-react';
@@ -1886,6 +1887,9 @@ export function CharacterMotionLane({
           }}>基础轨</Button>
         ) : null}
       {laneMode === 'v1' && snapshot && instanceEdit?.mapping && <CharacterActionSourceGroupControls
+        key={snapshot.revision + ':' + instanceEdit.event.id + ':' + instanceEdit.actionId} snapshot={snapshot} instanceId={instanceId}
+        shotId={shot.id} edit={instanceEdit} disabled={layer.locked || productPreviewOpen || playbackActive || authoringSuspended}/>}
+      {laneMode === 'v1' && snapshot && instanceEdit?.mapping && <CharacterActionSourceAmplitudeControls
         key={snapshot.revision + ':' + instanceEdit.event.id + ':' + instanceEdit.actionId} snapshot={snapshot} instanceId={instanceId}
         shotId={shot.id} edit={instanceEdit} disabled={layer.locked || productPreviewOpen || playbackActive || authoringSuspended}/>}
       <MotionKeyToolbar

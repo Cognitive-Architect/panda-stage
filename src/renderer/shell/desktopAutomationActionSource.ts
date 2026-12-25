@@ -8,7 +8,7 @@ import {
   resetCharacterActionEventSourceMapping, revertCharacterActionForInstance,
   characterActionInstanceTargetKeyValues, resolveCharacterActionInstanceEditForInput, writeCharacterActionInstanceValues,
   deleteCharacterActionInstanceKeyAtSourceFrame, setCharacterActionInstanceKeyEasingAtSourceFrame,
-  retimeCharacterActionInstanceSourceKeys, retimeCharacterActionInstanceSourceGroup, pasteCharacterActionInstancePose,
+  retimeCharacterActionInstanceSourceKeys, retimeCharacterActionInstanceSourceGroup, pasteCharacterActionInstancePose, refineCharacterActionInstanceSourceAmplitude,
 } from '../../domain/services/CharacterActionCopyService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
@@ -101,6 +101,17 @@ export function applyDesktopActionSource(project: Project, command: Write) {
     case 'instance.restore':
       updated = revertCharacterActionForInstance(project, address);
       break;
+    case 'keys.refine-amplitude': {
+      const { event } = sourceAt(project, address);
+      const sourceTimeMs = edit.entries[0]!.expectedKeys[0]!.timeMs;
+      const context = resolveCharacterActionInstanceEditForInput(project, {
+        shotId, layerId, timeMs: event.startMs,
+        actionEdit: { actionId: expectedActionId, eventId, sourceTimeMs, localTimeMs: sourceTimeMs },
+      });
+      if (!context) throw Error('请选择独立动作副本。');
+      updated = refineCharacterActionInstanceSourceAmplitude(project, context, edit.entries);
+      break;
+    }
     case 'keys.group-move-shot':
     case 'keys.group-move': {
       const { event, layer } = sourceAt(project, address);
@@ -164,6 +175,7 @@ export function applyDesktopActionSource(project: Project, command: Write) {
       break;
     }
   }
-  return { project: updated, value: { editKind: edit.kind, ...readDesktopActionSource(updated, address),
+  return { project: edit.kind === 'keys.refine-amplitude' && edit.preview ? project : updated, value: { editKind: edit.kind, ...readDesktopActionSource(updated, address),
+    ...(edit.kind === 'keys.refine-amplitude' && { preview: !!edit.preview }),
     ...(edit.kind === 'keys.group-move-shot' && { clock: 'shot-local', ...(edit.occurrence && { occurrence: edit.occurrence }) }) } };
 }
