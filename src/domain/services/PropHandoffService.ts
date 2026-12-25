@@ -614,6 +614,8 @@ function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable
  * builds ordinary staged position keys from its release pose to the real grip. */
 export function planAuthoredPropCatch(project: Project, shotId: string, raw: AuthoredPropCatch): ReturnType<typeof planNativeAlignedGrip> & {
   generatedFlight?: { startFrame: number; liftPx: number; launch: Point; destination: Point };
+  holdRepair?: { basis: 'native-geometry'; requiresVisualReview: true; preservedFreeTrajectory: true;
+    primarySwitch?: NonNullable<AuthoredPropCatch['holdRepair']>['primarySwitch']; outgoingReleasedAtFrame?: number };
   split?: ReturnType<typeof splitPropFlightAtCut>['split'];
 } {
   const input = AuthoredPropCatchSchema.parse(raw);

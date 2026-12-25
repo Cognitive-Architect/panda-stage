@@ -30,7 +30,7 @@ function queueHarness() {
     freeze: vi.fn(async (_root: string, _snapshot: TrackedProjectSnapshot, request: QueueSubmission) => {
       await preparation.get(request.jobId);
       const stub = { attemptId: request.jobId, snapshotId: randomUUID(), outputIntent: { targetPath: request.outputPath },
-        capturedAt: new Date().toISOString(), scope: request.target.scope, renderSettings: request.target.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION, cameraMode: request.cameraMode ?? 'static' } as FrozenExportInput['candidate'];
+        capturedAt: new Date().toISOString(), scope: 'scope' in request.target ? request.target.scope : { kind: 'shot', shotId: request.target.options.shotId }, renderSettings: request.target.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION, cameraMode: request.cameraMode ?? 'static' } as FrozenExportInput['candidate'];
       const candidate = { ...stub, mediaManifest: [] };
       inputs.set(request.jobId, { candidate, media: [] });
       return candidate;
@@ -452,7 +452,8 @@ it('uses the existing proof copy preset as a separate review-only frozen edition
   expect(page.items.find(row => row.jobId === jobId)).toMatchObject({
     purpose: 'delivery', deliverySpec: { renderSettings: { ...output } }, snapshotId });
   const proof = page.items.find(row => row.jobId !== jobId)!;
-  expect(proof).toMatchObject({ purpose: 'review', outputPath: 'D:/episodes/episode-审片.mp4',
+  expect(proof.outputPath?.replace(/\\/g, '/')).toBe('D:/episodes/episode-审片.mp4');
+  expect(proof).toMatchObject({ purpose: 'review',
     deliverySpec: { renderSettings: { width: 960, height: 540, quality: 'compact', fps: 24, audio: true } } });
   expect(proof.snapshotId).not.toBe(snapshotId);
   expect(proof.deliverySpec?.renderSettings).not.toHaveProperty('videoBitrateKbps', 12000);

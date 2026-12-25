@@ -27,7 +27,7 @@ export function OccurrenceSelectionReworkControls({ project, shot, sequenceId, o
     const track = layer.shotMotion?.tracks.find(row => row.target.kind === 'layer' && row.target.layerId === layer.id &&
       row.property === 'transform.offsetX');
     if (!track) return [];
-    const interior = track.keys.filter((key, index) => index > 0 && index < track.keys.length - 1 &&
+    const interior = track.keys.filter((_key, index) => index > 0 && index < track.keys.length - 1 &&
       track.keys[index - 1]!.timeMs >= sourceInMs && track.keys[index + 1]!.timeMs < sourceOutMs);
     return interior.length ? [{ layer, track, interior }] : [];
   });

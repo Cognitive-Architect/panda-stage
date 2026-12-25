@@ -84,7 +84,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
     catch { return undefined; }
   }, [project, chosen]);
   const [preferences, setPreferences] = useState<ExportPreferences>(initial);
-  const [purpose, setPurpose] = useState<DeliveryPurpose | 'unlabelled'>('delivery');
+  const [purpose, setPurpose] = useState<DeliveryPurpose | 'unlabelled'>('unlabelled');
   const [copies, setCopies] = useState<DeliveryCopy[]>([]);
   const [formats, setFormats] = useState<DeliveryFormat[]>([]);
   const [subtitleAnchorY, setSubtitleAnchorY] = useState<number>();

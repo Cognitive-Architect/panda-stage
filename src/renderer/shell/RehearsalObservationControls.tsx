@@ -116,7 +116,7 @@ type PictureMarkerSource = { jobId: string; frameIndex: number; id: string; vers
 
 function PriorityPresentation({ value, laneOrder, eyeMarker, submittedAt }: {
   value: z.infer<typeof PriorityPreview>; laneOrder: readonly string[]; submittedAt?: number;
-  eyeMarker?: { width: number; height: number; mark: (region: string, kind: 'eye' | 'hand', source: PictureMarkerSource) => void };
+  eyeMarker?: { width: number; height: number; mark: (region: string, kind: 'eye' | 'hand' | 'mouth', source: PictureMarkerSource) => void };
 }) {
   const [marker, setMarker] = useState<{ id: string; kind: 'eye' | 'hand' | 'mouth'; first?: { x: number; y: number } }>();
 

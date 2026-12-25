@@ -180,6 +180,8 @@ it('shows the exact proof preset before queueing separate editions, with no impl
     await act(() => root.render(createElement(ExportOptionsDialog, { project, shot, selectedLayerId: IDS.layerChar,
       initial: DEFAULT_EXPORT_PREFERENCES, playheadMs: 0, projectRoot: 'D:/scene', initialPreviewRange: 'shot', autoCameraEnabled: false,
       onCancel: () => undefined, onExport })));
+    const purpose = [...host.querySelectorAll<HTMLLabelElement>('label')].find(row => row.textContent?.startsWith('输出用途'))!.querySelector('select')!;
+    await act(() => { purpose.value = 'delivery'; purpose.dispatchEvent(new Event('change', { bubbles: true })); });
     const proof = [...host.querySelectorAll<HTMLLabelElement>('label')].find(row => row.textContent?.startsWith('另存审片版'))!;
     expect(proof.textContent).toContain('960×540 · 24 fps · 较小体积');
     await act(() => proof.querySelector('input')!.click());
@@ -190,7 +192,7 @@ it('shows the exact proof preset before queueing separate editions, with no impl
   } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
 
-it('queues the default formal delivery with its purpose even without extra copies', async () => {
+it('preserves ordinary direct export by default and queues explicitly chosen formal delivery with its purpose', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const project = buildProject(), shot = project.shots[0]!;
   const onExport = vi.fn(), host = document.createElement('div'); document.body.append(host);
@@ -200,8 +202,10 @@ it('queues the default formal delivery with its purpose even without extra copie
       initial: DEFAULT_EXPORT_PREFERENCES, playheadMs: 0, projectRoot: 'D:/scene', initialPreviewRange: 'shot', autoCameraEnabled: false,
       onCancel: () => undefined, onExport })));
     const purpose = [...host.querySelectorAll<HTMLLabelElement>('label')].find(row => row.textContent?.startsWith('输出用途'))!.querySelector('select')!;
-    expect(purpose.value).toBe('delivery');
+    expect(purpose.value).toBe('unlabelled');
     const submit = host.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    expect(submit.textContent).toBe('选择输出位置');
+    await act(() => { purpose.value = 'delivery'; purpose.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(submit.textContent).toContain('并排队');
     await act(() => submit.click());
     expect(onExport.mock.calls[0]).toMatchObject([{ format: 'mp4' }, undefined, { kind: 'shot', shotId: IDS.shot },
