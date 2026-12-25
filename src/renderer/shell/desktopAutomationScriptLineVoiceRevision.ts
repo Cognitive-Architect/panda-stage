@@ -6,7 +6,7 @@ import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import { applyMouthPoseDraft, selectMouthPoseGeneration } from '../../domain/services/mouthPoses';
-import { planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative, type ScriptLineVoiceRevisionInput, type ScriptLineVoiceMode } from '../../domain/scene/scriptLineVoiceRevision';
+import { assertUnchangedVoiceParticleDrivers, planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative, scriptLineVoiceTimingImpact, type ScriptLineVoiceRevisionInput, type ScriptLineVoiceMode } from '../../domain/scene/scriptLineVoiceRevision';
 import { readClipOnset } from '../features/dialogue/clipOnset';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -67,6 +67,7 @@ export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSna
     candidate = applyMouthPoseDraft(candidate, selection, segments, () => crypto.randomUUID());
     mouthPoseCount = candidate.shots.find(row => row.id === input.shotId)!.timelineEvents.filter(row => row.type === 'mouth-pose' && row.origin === 'generated' && row.dialogueId === input.dialogueId).length;
   }
+  assertUnchangedVoiceParticleDrivers(originalShot, candidate.shots.find(row => row.id === input.shotId)!);
   // The Main analyzer works on a private verified copy. Its completion alone
   // cannot prove either original source path still has the accepted bytes.
   await verifyCurrentAudioPins(snapshot, pins, api, live);
@@ -74,7 +75,7 @@ export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSna
   return { project: candidate, receipt: { shotId: plan.shotId, dialogueId: plan.dialogueId, target: plan.target, mode, assetId: plan.assetId,
     recordingTiming: choice.recordingTiming, dialogueTiming: choice.dialogueTiming,
     subtitleTiming: { startMs: subtitleStartMs, endMs: choice.subtitleTiming.endMs },
-    borrowTail: choice.borrowTail, extension: choice.extension, soundChanges: choice.soundChanges, unassociatedSounds: plan.unassociatedSounds, mouth: plan.mouth, mouthPoseCount } };
+    borrowTail: choice.borrowTail, extension: choice.extension, timingImpact: scriptLineVoiceTimingImpact(snapshot.project, candidate, input.shotId, input.dialogueId), soundChanges: choice.soundChanges, unassociatedSounds: plan.unassociatedSounds, mouth: plan.mouth, mouthPoseCount } };
 }
 
 const modeLabels: Record<ScriptLineVoiceMode, string> = {
@@ -92,7 +93,7 @@ function voiceComparisonWindows(snapshot: Project, shotId: string, dialogueId: s
   const dialogueIds = new Set([dialogueId]);
   const audioIds = new Set<string>();
   const eventIds = new Set<string>();
-  let extendsShot = false;
+  let extendsShot = false, coversShortfall = false;
   for (const { prepared } of variants) {
     if (!prepared) continue;
     const { borrowTail, soundChanges, extension } = prepared.receipt;
@@ -101,6 +102,7 @@ function voiceComparisonWindows(snapshot: Project, shotId: string, dialogueId: s
     borrowTail?.followedEventIds.forEach(id => eventIds.add(id));
     soundChanges.forEach(row => audioIds.add(row.clipId));
     extendsShot ||= !!extension;
+    coversShortfall ||= extension?.purpose === 'cover-shortfall';
   }
   const ordered = [...originalShot.dialogues].filter(row => row.endMs > row.startMs).sort((a, b) => a.startMs - b.startMs);
   const selectedPositions = ordered.flatMap((row, index) => dialogueIds.has(row.id) ? [index] : []);
@@ -123,7 +125,8 @@ function voiceComparisonWindows(snapshot: Project, shotId: string, dialogueId: s
     ];
     if (!ranges.length) throw new Error('没有可核对的对白时段。');
     const startMs = Math.max(0, Math.min(...ranges.map(row => row.startMs)));
-    const endMs = Math.min(shot.durationMs, extendsShot ? shot.durationMs : Math.max(...ranges.map(row => row.endMs)));
+    const compareShotEnd = coversShortfall || !!variant.prepared?.receipt.extension || (extendsShot && variant.id === 'original');
+    const endMs = Math.min(shot.durationMs, compareShotEnd ? shot.durationMs : Math.max(...ranges.map(row => row.endMs)));
     return { variant, shot, clips, startMs, endMs };
   });
   // Keep complete SFX tails that actually overlap the comparison's dialogue
@@ -232,7 +235,7 @@ export async function prepareScriptLineVoiceComparison(snapshot: EditorProjectSn
     audition: { initialId, variants: soundAudition.variants.map(({ id, label, window, project }) => {
       const prepared = variants.find(row => row.id === id)?.prepared?.receipt;
       return { id, label, window, shotDurationMs: project.shots.find(shot => shot.id === input.shotId)!.durationMs,
-        ...(prepared ? { mode: prepared.mode, assetId: prepared.assetId, dialogueTiming: prepared.dialogueTiming, recordingTiming: prepared.recordingTiming }
+        ...(prepared ? { mode: prepared.mode, assetId: prepared.assetId, dialogueTiming: prepared.dialogueTiming, recordingTiming: prepared.recordingTiming, timingImpact: prepared.timingImpact }
           : { assetId: plan.oldAssetId, dialogueTiming: plan.oldTiming, recordingTiming: plan.oldRecording }) };
     }),
       shortRecording, unavailable } };

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AudioAsset, Project } from '../../../domain';
-import { describeScriptLineVoiceTarget, planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative, scriptLineSoundCueOptions, type SoundCuePolicy, type BorrowTailManualPolicy, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
+import { describeScriptLineVoiceTarget, planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative, scriptLineSoundCueOptions, scriptLinePerformanceAnchorOptions, type SoundCuePolicy, type BorrowTailManualPolicy, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
 import { prepareScriptLineVoiceCandidate, prepareScriptLineVoiceComparison, type ScriptLineSubtitleOpening } from '../../shell/desktopAutomationScriptLineVoiceRevision';
 import { editShotTake } from '../../../domain/services/ShotTakeService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -16,6 +16,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
 }) {
   const shot = snapshot.project.shots.find(row => row.id === shotId);
   const line = shot?.dialogues.find(row => row.id === dialogueId);
+  const performanceAnchorOptions = scriptLinePerformanceAnchorOptions(snapshot.project, shotId);
   const subsequentDialogues = (shot?.dialogues ?? []).filter(row => row.id !== dialogueId && line && row.startMs >= line.endMs && row.endMs > row.startMs);
   const oldAssetId = shot?.audioClips.find(row => row.id === line?.audioClipId)?.assetId;
   const assets = snapshot.project.assets.filter((row): row is AudioAsset => row.kind === 'audio' && row.id !== oldAssetId && Boolean(row.sha256) && Boolean(row.durationMs) && row.metadata?.status !== 'error');
@@ -118,13 +119,13 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
       adjust: { mode: '调整时段', action: '调整版' },
       'borrow-tail': { mode: '借镜尾时段', action: '借尾版' },
       'borrow-pause': { mode: '借获准内部停顿', action: '借停顿版' },
-      extend: { mode: '按差额延长镜头', action: '延镜版' },
+      extend: { mode: choice.extension?.purpose === 'preserve-tail' ? '保留镜尾时段的延镜' : '按差额延长镜头', action: '延镜版' },
       tighten: { mode: '单独收紧后续节奏', action: '收紧版' },
     }[choice.mode];
     return <li key={(useShort ? 'short:' : '') + choice.mode}>
       <strong>{useShort ? '短录 · ' : ''}{labels.mode}</strong> · 对白 {span(choice.dialogueTiming)}；录音 {span(choice.recordingTiming)}；尾部留白 {seconds(choice.remainingSilenceMs)}
       {choice.extension && <div>
-        镜头 {seconds(choice.extension.shotBeforeMs)} → {seconds(choice.extension.shotAfterMs)}（理论增量 +{seconds(choice.extension.addedMs)} · 合法缺口 {seconds(choice.extension.legalShortfallMs)} · {choice.project ? '已授权，可执行' : choice.extension.executableWhenAuthorized ? '授权后可执行' : '存在冲突，不可执行'}）；
+        镜头 {seconds(choice.extension.shotBeforeMs)} → {seconds(choice.extension.shotAfterMs)}（{choice.extension.purpose === 'preserve-tail' ? '保留原镜尾时段' : '理论增量'} +{seconds(choice.extension.addedMs)} · 合法缺口 {seconds(choice.extension.legalShortfallMs)} · {choice.project ? '已授权，可执行' : choice.extension.executableWhenAuthorized ? '授权后可执行' : '存在冲突，不可执行'}）；
         {choice.extension.sequenceName ?? '作品'} {seconds(choice.extension.episodeBeforeMs)} → {seconds(choice.extension.episodeAfterMs)}
         {choice.extension.affectedSpans.map((row, index) => <div key={row.occurrenceId ?? row.shotId + ':' + index}>
           {row.shotName}：{span(row.before)} → {span(row.after)}{row.transitionMs > 0 && ` · 转场 ${seconds(row.transitionMs)}（时长不变）`}{row.finalized && ' · 已定稿'}
@@ -146,7 +147,13 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
           {item.label}（{span(item)}）
         </div>)}
       </div>}
-      {choice.soundChanges.map(row => <div key={row.clipId}>{shot?.audioClips.find(clip => clip.id === row.clipId)?.name} · {row.mode === 'follow' ? '授权跟随' : '固定原位'} {span(row.before)} → {span(row.after)}</div>)}
+      {choice.timingImpact && <details><summary>实际时段影响（{choice.timingImpact.filter(row => row.disposition !== 'fixed').length} 项改变）</summary>
+        {choice.timingImpact.map(row => <div key={row.kind + ':' + row.id}>
+          {({ dialogue: '对白', subtitle: '字幕', recording: '录音', mouth: '口型', performance: '表演', sound: '声音' } as const)[row.kind]} · {row.label} ·
+          {row.kind === 'sound' && choice.soundChanges.some(sound => sound.clipId === row.id && sound.mode === 'follow') ? '授权跟随' :
+            ({ fixed: '固定原位', follow: '跟随', changed: '改变', removed: '移除', added: '新增', detached: '原位解除关联' } as const)[row.disposition]} {row.before ? span(row.before) : '无'} → {row.after ? span(row.after) : '无'}
+        </div>)}
+      </details>}
       {choice.blockers.map(message => <div key={message}>{message}</div>)}
       {choice.conflicts.map(row => <div key={row.dialogueId}>相邻对白：{row.text} · {span(row)}</div>)}
       {choice.conflictingAudio.map(row => <div key={row.clipId}>相邻配音：{row.name} · {span(row)}</div>)}
@@ -220,11 +227,12 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
       </details>
       {manualPerformancePolicy === 'follow-dialogue' && shot?.timelineEvents.filter(event => subsequentDialogues.some(row =>
         event.type === 'mouth-pose' && event.origin === 'manual' && event.dialogueId === row.id ||
-        event.type === 'expression' && row.speakerLayerId === event.layerId && event.startMs >= row.startMs && event.startMs < row.endMs)).map(event =>
+        event.type === 'expression' && row.speakerLayerId === event.layerId && event.startMs >= row.startMs && event.startMs < row.endMs ||
+        performanceAnchorOptions.some(option => option.dialogueId === row.id && option.eventId === event.id))).map(event =>
         <label key={'performance:' + event.id}><input type="checkbox" checked={followPerformanceEventIds.includes(event.id)}
           disabled={disabled || busy} onChange={change => {
             setFollowPerformanceEventIds(ids => change.target.checked ? [...ids, event.id] : ids.filter(id => id !== event.id)); setPlan(undefined);
-          }} />授权{event.type === 'expression' ? '表情' : '手调口型'} {span(event)}</label>)}
+          }} />授权{performanceAnchorOptions.some(option => option.eventId === event.id) ? '关联表演' : event.type === 'expression' ? '表情' : '手调口型'} {span(event)}</label>)}
       {subsequentDialogues.filter(row => shot?.timelineEvents.some(event => event.type === 'mouth-pose' && event.origin === 'generated' && event.dialogueId === row.id)).map(row =>
         <label key={'generated:' + row.id}><input type="checkbox" checked={followGeneratedDialogueIds.includes(row.id)} disabled={disabled || busy}
           onChange={event => { setFollowGeneratedDialogueIds(ids => event.target.checked ? [...ids, row.id] : ids.filter(id => id !== row.id)); setPlan(undefined); }}>

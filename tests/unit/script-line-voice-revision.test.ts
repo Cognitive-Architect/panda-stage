@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { DialogueService, ProjectSchema, planScriptPerformance, applyMouthPoseDraft, setManualMouthPose } from '../../src/domain';
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
+import { editDialogueAnchor } from '../../src/domain/services/DialogueAnchorService';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative } from '../../src/domain/scene/scriptLineVoiceRevision';
 import { buildProject, IDS } from './domain/testProject';
@@ -472,6 +473,20 @@ it('reports locked dialogue, reserved tail silence, and manual mouth/expression 
   expect(followBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === exprId)).toMatchObject({ startMs: 2833, endMs: 2833 });
 
   // 4. Sequential replacement of two lines recalculates remaining tail (355ms left after step 1)
+  // A native authored dialogue-anchor is the proof of association, not
+  // proximity to a speaker. Explicitly authorize this one reaction, route
+  // through the actual anchor owner, and keep its exact authored offset.
+  const anchored = editDialogueAnchor(project, { shotId: shot.id, dialogueId: d2!.id, edge: 'start', eventId: exprId });
+  expect(planScriptLineVoiceRevision(anchored, baseFollowInput).choices.find(c => c.mode === 'borrow-tail')!.project).toBeNull();
+  const anchoredFollow = planScriptLineVoiceRevision(anchored, { ...baseFollowInput, followPerformanceEventIds: [exprId] })
+    .choices.find(c => c.mode === 'borrow-tail')!;
+  expect(anchoredFollow.blockers).toEqual([]);
+  expect(anchoredFollow.project!.shots[0]!.timelineEvents.find(e => e.id === exprId)).toMatchObject({ startMs: 2833, endMs: 2833 });
+  expect(anchoredFollow.project!.shots[0]!.dialogueAnchors).toEqual(anchored.shots[0]!.dialogueAnchors);
+  expect(anchoredFollow.timingImpact).toContainEqual(expect.objectContaining({ kind: 'performance', id: exprId, disposition: 'follow',
+    before: { startMs: 2708, endMs: 2708 }, after: { startMs: 2833, endMs: 2833 } }));
+  expect(planScriptLineVoiceRevision(anchored, { ...baseFollowInput, followPerformanceEventIds: [exprId],
+    protectedRanges: [{ startMs: 2820, endMs: 2840 }] }).choices.find(c => c.mode === 'borrow-tail')!.project).toBeNull();
   const afterStep1 = followBorrow.project!;
   const step2Ok = planScriptLineVoiceRevision(afterStep1, {
     sourceId, shotId: shot.id, dialogueId: d2!.id, text: d2!.text, assetId: aLong2,
@@ -662,4 +677,22 @@ it('reports protected-range conflict, legal shortfall, and alternatives before e
   expect(shot9After.dialogues[2]).toMatchObject({ startMs: 5575 });
   expect(shot9After.audioClips.find(row => row.name === '拳')?.startMs).toBe(1417);
   expect(shot9After.audioClips.find(row => row.name === '弹')?.startMs).toBe(1750);
+  // The existing 480ms of authored tail can be kept instead of consumed.
+  // This is a separate meaningful, explicitly approved extension, even
+  // though the ordinary borrowing candidate is already legal.
+  const shot9Extension = shot9Plan.choices.find(row => row.mode === 'extend')!;
+  expect(shot9Extension.project).toBeNull();
+  expect(shot9Extension.extension).toMatchObject({ purpose: 'preserve-tail', addedMs: 125, legalShortfallMs: 0,
+    executableWhenAuthorized: true, shotAfterMs: 7917 });
+  const both = planScriptLineVoiceRevision(project9, {
+    sourceId: source9Id, shotId: shot9Id, dialogueId: d9_1!.id, text: d9_1!.text, assetId: a9_plus125, allowExtendShot: true,
+  });
+  expect(both.choices.find(row => row.mode === 'borrow-tail')!.project!.shots[0]!.durationMs).toBe(7792);
+  expect(both.choices.find(row => row.mode === 'extend')!.project!.shots[0]!.durationMs).toBe(7917);
+  expect(shot9Borrow.timingImpact).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'dialogue', id: d9_2!.id, disposition: 'follow', before: { startMs: 2438, endMs: 5450 }, after: { startMs: 2563, endMs: 5575 } }),
+    expect.objectContaining({ kind: 'subtitle', id: d9_3!.id, disposition: 'follow', before: { startMs: 5450, endMs: 7312 }, after: { startMs: 5575, endMs: 7437 } }),
+    expect.objectContaining({ kind: 'sound', label: '拳', disposition: 'fixed', before: { startMs: 1417, endMs: 1967 }, after: { startMs: 1417, endMs: 1967 } }),
+    expect.objectContaining({ kind: 'sound', label: '弹', disposition: 'fixed', before: { startMs: 1750, endMs: 2340 }, after: { startMs: 1750, endMs: 2340 } }),
+  ]));
 });

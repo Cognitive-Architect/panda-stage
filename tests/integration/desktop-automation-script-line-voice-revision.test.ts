@@ -15,6 +15,9 @@ import { editorProjectStore as editor } from '../../src/renderer/stores/EditorPr
 import type { EditorialPreviewGeometry } from '../../src/renderer/features/shots/GenesisScriptContext';
 import { executeDesktopScriptLineVoiceRevision } from '../../src/renderer/shell/desktopAutomationScriptLineVoiceRevision';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
+import { setParticleEmitter } from '../../src/domain/services/ParticleEmitterService';
+import { editDialogueAnchor } from '../../src/domain/services/DialogueAnchorService';
 import { editShotTake, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
 import { readShotTake } from '../../src/domain/services/RehearsalChanges';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
@@ -178,7 +181,7 @@ it.skipIf(!hasFFmpeg).each([false,true])('verifies replacement audio and opening
   } finally { editor.clear(); await rm(dir, { recursive: true, force: true }); }
 }, 40_000);
 
-it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorized %s via desktop automation, previews read-only, saves/reopens, and restores in a single undo', async mode => {
+it.each([['borrow-tail', false], ['borrow-pause', false], ['extend', false], ['borrow-tail', true]] as const)('auditions authorized %s (particle dependency: %s) via desktop automation with exact read-only and undo boundaries', async (mode, withParticle) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'script-line-voice-borrow-'));
   const root = path.join(dir, 'borrow.pandastage');
   try {
@@ -210,7 +213,7 @@ it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorize
     project = service.bindAudio(project, { shotId: shot.id, dialogueId: line2!.id, assetId: nextAsset!.id, sourceStartMs: 0, sourceEndMs: 500 });
     if (line3) project = service.setTiming(project, { shotId: shot.id, dialogueId: line3.id, startMs: 1300, endMs: 3960 });
     project = service.update(project, { shotId: shot.id, dialogueId: line2!.id, subtitleWindow: { startMs: 620, endMs: 1080 } });
-    const sfxClipId = randomUUID(), independentClipId = randomUUID(), cueId = randomUUID();
+    const sfxClipId = randomUUID(), independentClipId = randomUUID(), cueId = randomUUID(), reactionId = randomUUID();
     project = ProjectSchema.parse({ ...project, shots: project.shots.map(s => s.id !== shot.id ? s : {
       ...s, durationMs: originalDurationMs, audioClips: [...s.audioClips,
         { id: sfxClipId, name: '绑定响点', assetId: oldAsset!.id, role: 'sfx', startMs: 300, endMs: 500, offsetMs: 0, volume: 0.7 },
@@ -220,6 +223,17 @@ it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorize
       effectCues: [{ id: cueId, name: '跟句声音', driver: { kind: 'dialogue', id: line2!.id, edge: 'start' },
         lastDriverMs: 600, layerIds: [], eventIds: [], audioClipIds: [sfxClipId] }],
     }) });
+    if (mode === 'borrow-tail') {
+      project = ProjectSchema.parse({ ...project, shots: project.shots.map(s => s.id !== shot.id ? s : {
+        ...s, timelineEvents: [...s.timelineEvents, { id: reactionId, type: 'expression', layerId: line2!.speakerLayerId!,
+          startMs: 750, endMs: 750, expressionId: base.characters[0]!.expressions![0]!.id }],
+      }) });
+      project = editDialogueAnchor(project, { shotId: shot.id, dialogueId: line2!.id, edge: 'start', eventId: reactionId });
+      if (withParticle) project = setParticleEmitter(project, shot.id, {
+        name: '独立粒子', emitter: { ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ffffff' },
+          driver: { kind: 'event', id: reactionId, edge: 'start' } },
+      }).project;
+    }
     await projects.save(root, project);
     editor.open(root, (await projects.openReadOnly(root)).project);
     const before = editor.getSnapshot()!;
@@ -229,17 +243,32 @@ it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorize
     const sessionId = randomUUID(), session = { sessionId, projectId: before.project.id, instanceId: editor.getProjectInstanceId()! };
     let seen: typeof project | undefined;
     let geometry: EditorialPreviewGeometry | undefined;
-    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply', protectedRanges: {startMs: number; endMs: number}[] = [], borrowableRanges = [{startMs: 1100, endMs: mode === 'extend' ? 1200 : 1300}], authorized = true, extensionAuthorized = true, initialRecording?: 'original' | 'short', selectedShortAssetId = shortAsset!.id) {
+    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply', protectedRanges: {startMs: number; endMs: number}[] = [], borrowableRanges = [{startMs: 1100, endMs: mode === 'extend' ? 1200 : 1300}], authorized = true, extensionAuthorized = true, initialRecording?: 'original' | 'short', selectedShortAssetId = shortAsset!.id, compareExtension = false, authorizeAnchor = true) {
       const request = DesktopAutomationRendererRequestSchema.parse({
         sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 30_000, appVersion: 'test',
         command: { session, sourceId: source.id, shotId: shot.id, dialogueId: line1!.id, text: '首句。', expectedCurrentText: '首句。',
-          assetId: longAsset!.id, mode, allowExtendShot: mode === 'extend' && extensionAuthorized, subtitleOpening: 'keep', expectedRevision: before.revision, name,
+          assetId: longAsset!.id, mode, allowExtendShot: compareExtension || mode === 'extend' && extensionAuthorized, subtitleOpening: 'keep', expectedRevision: before.revision, name,
           ...(name === 'dialogue.script-line.voice.preview' && { shortAssetId: selectedShortAssetId, initialRecording }),
-          protectedRanges, borrowableRanges, ...(authorized ? { soundCuePolicies: [{ cueId, clipId: sfxClipId, mode: 'follow' }] } : {}) },
+          protectedRanges, borrowableRanges,
+          ...(mode === 'borrow-tail' && authorizeAnchor && { manualPerformancePolicy: 'follow-dialogue', followPerformanceEventIds: [reactionId] }),
+          ...(authorized ? { soundCuePolicies: [{ cueId, clipId: sfxClipId, mode: 'follow' }] } : {}) },
       });
       const command = request.command;
       if (command.name !== 'dialogue.script-line.voice.preview' && command.name !== 'dialogue.script-line.voice.apply') throw Error('Invalid');
       return executeDesktopScriptLineVoiceRevision(request, command, api, () => true, (candidate, _shotId, _range, previewGeometry) => { seen = candidate; geometry = previewGeometry; return true; });
+    }
+    if (withParticle) {
+      expect(await call('dialogue.script-line.voice.apply')).toMatchObject({ ok: false, message: expect.stringContaining('独立粒子') });
+      expect(editor.getSnapshot()).toBe(before);
+      expect(editor.history.getSnapshot().undoCount).toBe(0);
+      expect(await call('dialogue.script-line.voice.preview')).toMatchObject({ ok: false, message: expect.stringContaining('独立粒子') });
+      expect(await call('dialogue.script-line.voice.preview', [], undefined, true, true, 'original', shortAsset!.id, true))
+        .toMatchObject({ ok: true, data: { audition: { initialId: 'original' } } });
+      expect(geometry?.soundAudition?.variants.some(row => row.id === 'short:keep')).toBe(true);
+      expect(geometry?.soundAudition?.variants.some(row => row.id.startsWith('primary:'))).toBe(false);
+      expect(editor.getSnapshot()).toBe(before);
+      expect(editor.history.getSnapshot().undoCount).toBe(0);
+      return;
     }
     if (mode === 'extend') {
       expect(await call('dialogue.script-line.voice.apply', [], [{startMs: 1100, endMs: 1200}], true, false))
@@ -253,6 +282,9 @@ it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorize
     expect(await call('dialogue.script-line.voice.apply', [], [{startMs: 1100, endMs: mode === 'extend' ? 1200 : 1300}], false)).toMatchObject({ ok: false });
     expect(editor.getSnapshot()).toBe(before);
     if (mode === 'borrow-tail') {
+      expect(await call('dialogue.script-line.voice.apply', [], undefined, true, true, undefined, shortAsset!.id, false, false))
+        .toMatchObject({ ok: false, message: expect.stringContaining('关联表演') });
+      expect(editor.getSnapshot()).toBe(before);
       // This selected optional alternate is not actually shorter than primary.
       const invalidShort = await call('dialogue.script-line.voice.preview', [], undefined, true, true, 'original', longAsset!.id);
       expect(invalidShort).toMatchObject({ ok: true, data: { audition: { initialId: 'original',
@@ -283,6 +315,16 @@ it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorize
         .toMatchObject({ ok: true, data: { audition: { initialId: 'original' } } });
       expect(seen).toBe(before.project);
       await writeFile(path.join(root, longAsset!.relativePath), longBytes);
+      const both = await call('dialogue.script-line.voice.preview', [], undefined, true, true, undefined, shortAsset!.id, true);
+      expect(both).toMatchObject({ ok: true, data: { audition: { variants: expect.arrayContaining([
+        expect.objectContaining({ id: 'primary:borrow-tail', shotDurationMs: 4000,
+          window: { startMs: 0, endMs: 1400 }, timingImpact: expect.arrayContaining([
+            expect.objectContaining({ kind: 'dialogue', id: line2!.id, before: { startMs: 600, endMs: 1100 }, after: { startMs: 725, endMs: 1225 }, disposition: 'follow' }),
+            expect.objectContaining({ kind: 'sound', id: independentClipId, before: { startMs: 100, endMs: 300 }, after: { startMs: 100, endMs: 300 }, disposition: 'fixed' }),
+          ]) }),
+        expect.objectContaining({ id: 'primary:extend', shotDurationMs: 4125, window: { startMs: 0, endMs: 4125 } }),
+      ]) } } });
+      expect(editor.getSnapshot()).toBe(before);
     }
     const previewRes = await call('dialogue.script-line.voice.preview');
     expect(previewRes).toMatchObject({ ok: true, data: { changed: false, mode, borrowTail: { borrowMs: 125, shortfallMs: 0 } } });
@@ -302,6 +344,13 @@ it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorize
     if (line3) expect(seen?.shots[0]!.dialogues[2]).toEqual(before.project.shots[0]!.dialogues[2]);
     expect(seen?.shots[0]!.audioClips.find(row => row.id === sfxClipId)).toMatchObject({ startMs: 425, endMs: 625, volume: 0.7, offsetMs: 0 });
     expect(seen?.shots[0]!.audioClips.find(row => row.id === independentClipId)).toMatchObject({ startMs: 100, endMs: 300, volume: 0.6 });
+    if (mode === 'borrow-tail') {
+      expect(seen?.shots[0]!.timelineEvents.find(event => event.id === reactionId)).toMatchObject({ startMs: 875, endMs: 875 });
+      expect(seen?.shots[0]!.dialogueAnchors).toEqual(before.project.shots[0]!.dialogueAnchors);
+      expect(previewRes).toMatchObject({ ok: true, data: { timingImpact: expect.arrayContaining([
+        expect.objectContaining({ kind: 'performance', id: reactionId, before: { startMs: 750, endMs: 750 }, after: { startMs: 875, endMs: 875 }, disposition: 'follow' }),
+      ]) } });
+    }
     expect(editor.getSnapshot()).toBe(before);
     expect(editor.history.getSnapshot().undoCount).toBe(0);
 
@@ -326,6 +375,10 @@ it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorize
     }
     expect(accepted.shots[0]!.audioClips.find(row => row.id === sfxClipId)).toEqual(seen?.shots[0]!.audioClips.find(row => row.id === sfxClipId));
     expect(accepted.shots[0]!.effectCues![0]!.lastDriverMs).toBe(725);
+    if (mode === 'borrow-tail') {
+      expect(accepted.shots[0]!.timelineEvents.find(event => event.id === reactionId)).toMatchObject({ startMs: 875, endMs: 875 });
+      expect(accepted.shots[0]!.dialogueAnchors).toEqual(before.project.shots[0]!.dialogueAnchors);
+    }
     expect(accepted.shots[0]!.dialogues[0]).toMatchObject({ startMs: 0, endMs: 725 });
     expect(accepted.shots[0]!.dialogues[1]).toMatchObject({ startMs: 725, endMs: 1225, subtitleWindow: { startMs: 745, endMs: 1205 } });
     await projects.save(root, accepted);
