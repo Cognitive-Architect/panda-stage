@@ -1,7 +1,7 @@
 import { OccurrenceKeyReworkInputSchema } from '../domain/models/occurrenceKeyRework';
 import { ReceiptModeSchema } from './receipt-mode';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
-import { ComicListenerEnsembleSchema, ComicListenerTrialReceiptSchema } from '../domain/models/comicPerfCue';
+import { ComicListenerEnsembleSchema, ComicListenerLocalReceiptSchema, ComicListenerTrialReceiptSchema } from '../domain/models/comicPerfCue';
 import { ComicArtworkChoiceSchema } from '../domain/models/comicArtworkChoice';
 import { RehearsalFollowMethodSchema } from '../domain/models/rehearsalFollowMethod';
 import { AssemblyHandRepairOperationGuardSchema } from './series-assembly-api';
@@ -326,6 +326,7 @@ export const RehearsalDraftSchema = z.strictObject({
   liveComicCue: z.literal(true).optional(),
   comicListenerTrial: ComicListenerTrialReceiptSchema.optional(),
   comicListenerEnsemble: ComicListenerEnsembleSchema.optional(),
+  comicListenerLocal: ComicListenerLocalReceiptSchema.optional(),
   comicChoiceHistory: ComicChoiceHistorySchema.optional(),
   comicLiveArtwork: z.array(ArtworkVersionSchema).min(1).max(32).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
   comicChoiceConfirmed: ComicChoiceConfirmedSchema.optional(),
@@ -361,6 +362,10 @@ export const RehearsalDraftSchema = z.strictObject({
 .refine(draft => !draft.comicListenerEnsemble || (draft.liveComicCue && draft.retainedForConfirmation &&
   draft.shotIds.length === 1 && !draft.comicListenerTrial),
 'A listener ensemble receipt belongs to the exact native confirmation candidate.')
+.refine(draft => !draft.comicListenerLocal || (draft.comicListenerEnsemble?.members.filter(member => member.channel !== 'none').length === 1 &&
+  draft.comicListenerEnsemble.members.some(member => member.channel === draft.comicListenerLocal!.channel &&
+    member.listenerLayerId === draft.comicListenerLocal!.listenerLayerId)),
+'A local listener receipt belongs only to the corresponding independently rehearsed member.')
 .refine(draft => !draft.comicLiveArtwork || (draft.liveComicCue && draft.retainedForConfirmation),
 'A live comic artwork guard belongs only to the native confirmation path.')
 .refine(draft => !draft.comicChoiceHistory || (draft.liveComicCue && draft.retainedForConfirmation &&
@@ -807,6 +812,8 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       items: z.array(z.strictObject({ setId: z.uuid(), attempt: RepairAttemptSchema })).min(1).max(8) }),
     z.strictObject({ kind: z.literal('repair-review'), setId: z.uuid(), candidateId: z.uuid(), expectedRevision: TimeMsSchema,
       verdict: RepairVerdictSchema }),
+    z.strictObject({ kind: z.literal('comic-listener-local'), setId: z.uuid(), expectedRevision: TimeMsSchema,
+      ...ComicListenerLocalReceiptSchema.shape }),
     z.strictObject({ kind: z.literal('derive'), setId: z.uuid(), candidateId: z.uuid().optional(), variant }),
     z.strictObject({ kind: z.literal('compare'), setId: z.uuid(), candidateIds: z.array(z.uuid()).min(1).max(32), includeValues: z.boolean().optional() }),
     ObserveRehearsalActionSchema,

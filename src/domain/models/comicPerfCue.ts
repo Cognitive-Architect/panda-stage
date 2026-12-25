@@ -72,6 +72,13 @@ export const ComicListenerEnsembleSchema = z.strictObject({
       active.length > 0 && active.every((member, i) => i === 0 || member.offsetFrames >= active[i - 1]!.offsetFrames);
   }, '每名听者只声明一次，按反应先后排列。');
 export type ComicListenerEnsemble = z.infer<typeof ComicListenerEnsembleSchema>;
+/** The parent ensemble candidate is not permission to adopt its subset. */
+export const ComicListenerLocalReceiptSchema = z.strictObject({
+  candidateId: IdSchema, candidateVersion: z.int().positive(), listenerLayerId: IdSchema,
+  channel: z.enum(['gaze', 'head', 'reaction']),
+});
+export type ComicListenerLocalReceipt = z.infer<typeof ComicListenerLocalReceiptSchema>;
+
 
 export const ComicPerfCueSchema = z.strictObject({
   cue: ComicCueTimingSchema.optional(), target: ComicCueTargetSchema.optional(),

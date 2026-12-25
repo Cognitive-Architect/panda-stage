@@ -453,6 +453,8 @@ export interface RehearsalObservationControlsProps {
   declareAirborne?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId: string | null) => void;
   jumpToContact?: (target: ObservedContactTarget, kind: ContactJump, receiptRevision: number) => void;
   shortlistActions?: readonly { label: string; action: ObserveRehearsalAction }[];
+  comicBeatGroup?: boolean;
+  comicBeatComparison?: NonNullable<ObserveRehearsalAction['continuous']>;
   screeningOnly?: boolean;
   submit: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
 }
@@ -470,7 +472,7 @@ function FollowAdviceConfirmation({ condition, advice, disabled }: { condition: 
 }
 
 export function RehearsalObservationControls({
-  setId, shotId, revision, session, candidates, currentFrame, targetFollowingDisabled, frameCount, output: defaultOutput, stageSize, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, jumpToEyeLocation, declareAirborne, jumpToContact, shortlistActions, screeningOnly, submit,
+  setId, shotId, revision, session, candidates, currentFrame, targetFollowingDisabled, frameCount, output: defaultOutput, stageSize, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, jumpToEyeLocation, declareAirborne, jumpToContact, shortlistActions, comicBeatGroup, comicBeatComparison, screeningOnly, submit,
 }: RehearsalObservationControlsProps) {
   const [first, setFirst] = useState(currentFrame);
   const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
@@ -539,11 +541,12 @@ export function RehearsalObservationControls({
   const [seqOccBinding, setSeqOccBinding] = useState<{ scope: string; occurrenceId: string }>();
   const seqOccurrences = editorial?.reviewOccurrences ?? [];
   const selectedSeqOccurrence = (seqOccBinding?.scope === clueScope
-    ? seqOccurrences.find(row => row.id === seqOccBinding.occurrenceId) : undefined) ?? seqOccurrences[0];
+    ? seqOccurrences.find(row => row.id === seqOccBinding.occurrenceId) : undefined) ?? seqOccurrences.find(row => row.id === comicBeatComparison?.editorialOccurrenceId) ?? seqOccurrences[0];
   const manualOccurrence = editorial?.fps ? selectedSeqOccurrence : undefined;
-  const targetScope = JSON.stringify([clueScope, manualOccurrence?.id, manualOccurrence?.takeId]);
+  const comicSelectionScope = comicBeatGroup ? JSON.stringify(candidates.map(candidate => [candidate.id, candidate.version])) : '';
+  const targetScope = JSON.stringify([clueScope, manualOccurrence?.id, manualOccurrence?.takeId, comicSelectionScope]);
   const [targetDraft, setTargetDraft] = useState<{ scope: string; frame: string }>();
-  const targetText = targetDraft?.scope === targetScope ? targetDraft.frame : String(manualOccurrence?.first ?? 0);
+  const targetText = targetDraft?.scope === targetScope ? targetDraft.frame : String(comicBeatComparison?.editorialSequenceId ? comicBeatComparison.priorityFrames?.[0] ?? manualOccurrence?.first ?? 0 : manualOccurrence?.first ?? 0);
   const targetFrame = targetText.trim() ? Number(targetText) : NaN;
   const targetValid = !!manualOccurrence && Number.isSafeInteger(targetFrame) &&
     targetFrame >= manualOccurrence.first && targetFrame <= manualOccurrence.last;
@@ -555,7 +558,9 @@ export function RehearsalObservationControls({
   const editorialInvalid = outsideOccurrence || !editorial || !sequenceRange.first.trim() || !sequenceRange.last.trim() ||
     !Number.isSafeInteger(firstInSequence) || !Number.isSafeInteger(lastInSequence) ||
     firstInSequence < 0 || lastInSequence < firstInSequence || lastInSequence >= editorial.frameCount || lastInSequence - firstInSequence >= MAX_PROJECT_REHEARSAL_FRAMES;
-  const [choice, setChoice] = useState<ReadonlySet<string> | null>(null);
+  const [choice, updateChoice] = useState<{ scope: string; ids: ReadonlySet<string> | null }>();
+  const currentChoice = choice?.scope === comicSelectionScope ? choice.ids : null;
+  const setChoice = (ids: ReadonlySet<string> | null) => updateChoice({ scope: comicSelectionScope, ids });
   const [format, setFormat] = useState<'default' | '720p' | 'native'>('default');
   const [cropWidth, setCropWidth] = useState<number>();
   const [cropHeight, setCropHeight] = useState<number>();
@@ -578,7 +583,14 @@ export function RehearsalObservationControls({
     torsoBox: torsoBone && { layerId: torsoBone.layerId, boneId: torsoBone.boneId, x: boxX, y: boxY, width: boxW, height: boxH } });
   const reachWindow = ObservationSamplesSchema.safeParse({ kind: 'reach-window', startFrame: first, endFrame: last,
     omitFrames: reachOmit.trim() ? numbers(reachOmit) : undefined });
-  const [jobId, setJobId] = useState<string>();
+  const [requestedJobId, setJobId] = useState<string>();
+  // A deliberate comic comparison can target its authored beat without moving
+  // the timeline. Its authority ends as soon as live position or lanes change.
+  const presetContext = JSON.stringify([scope, comicSelectionScope, currentFrame, targetFollowingDisabled]);
+  const [presetTarget, setPresetTarget] = useState<{ jobId: string; context: string }>();
+  useLayoutEffect(() => {
+    if (presetTarget && presetTarget.context !== presetContext) setPresetTarget(undefined);
+  }, [presetTarget, presetContext]);
   const [contactLayerId, setContactLayerId] = useState('');
   const [followMethodText, setFollowMethodText] = useState('');
   const [methodCondition, setMethodCondition] = useState('');
@@ -614,8 +626,17 @@ export function RehearsalObservationControls({
   const [supportKey, setSupportKey] = useState('');
   const [loopSeam, setLoopSeam] = useState(false);
   const [intentionalSlide, setIntentionalSlide] = useState(false);
-  const [soundKey, setSoundKey] = useState('');
-  const [beatTail, setBeatTail] = useState('');
+  const [soundKey, setSoundKey] = useState(comicBeatComparison?.beatAnchor ? comicBeatComparison.beatAnchor.cueId + ':' + comicBeatComparison.beatAnchor.clipId : '');
+  const [beatTail, setBeatTail] = useState(comicBeatComparison?.beatAnchor?.tailMs?.toString() ?? '');
+  const previousComicSelection = useRef(comicSelectionScope);
+  useLayoutEffect(() => {
+    if (previousComicSelection.current === comicSelectionScope) return;
+    previousComicSelection.current = comicSelectionScope;
+    if (!comicBeatGroup) return;
+    const beat = comicBeatComparison?.beatAnchor;
+    setSoundKey(beat ? beat.cueId + ':' + beat.clipId : '');
+    setBeatTail(beat?.tailMs?.toString() ?? '');
+  }, [comicBeatGroup, comicSelectionScope, comicBeatComparison]);
   const [overlapDraft, setOverlapDraft] = useState({ scope: '', first: '', second: '', reason: '' });
   const [expectedOffset, setExpectedOffset] = useState(0);
   const [noteCategory, setNoteCategory] = useState<keyof typeof AuthoredReviewIssueLabels>('seam');
@@ -629,7 +650,7 @@ export function RehearsalObservationControls({
     handLayer: '', handPart: '', handPoint: '', propLayer: '', propPart: '', propPoint: '', gripStart: '', release: '', occluded: '', intentional: '' });
   const [noteFrame, setNoteFrame] = useState(currentFrame);
   const [noteCandidate, setNoteCandidate] = useState('');
-  const chosen = candidates.filter((candidate, i) => choice ? choice.has(candidate.id) : i < 2);
+  const chosen = candidates.filter((candidate, i) => currentChoice ? currentChoice.has(candidate.id) : i < 2);
   const pickedSource = auditSources?.find(row => row.kind + ':' + row.id === noteSource);
   const regionValues = pictureRegion.trim().split(/[,，]/u).map(text => text.trim() === '' ? NaN : Number(text));
   const regionParsed = ReviewPixelRegionSchema.safeParse({ x: regionValues[0], y: regionValues[1], width: regionValues[2], height: regionValues[3] });
@@ -681,7 +702,15 @@ export function RehearsalObservationControls({
   const overlapRequested = Boolean(overlap.first || overlap.second || overlap.reason.trim());
   const overlapValid = overlap.first !== overlap.second && Boolean(overlap.reason.trim()) &&
     [overlap.first, overlap.second].every(id => auditLayers?.some(layer => layer.id === id));
-  const entries = history?.scope === scope ? history.entries : [];
+  const allEntries = history?.scope === scope ? history.entries : [];
+  // Same rehearsal owner, different exact visible subset. Keep every
+  // accepted job in the existing bounded history and expose only jobs for
+  // the current candidates; returning to full/local resumes its own status.
+  const entries = comicBeatGroup ? allEntries.filter(entry => entry.action.candidateIds.every(id =>
+    id === setId || candidates.some(candidate => candidate.id === id &&
+      (!entry.action.candidateVersions || entry.action.candidateVersions.some(row => row.id === id && row.version === candidate.version))))) : allEntries;
+  const jobId = comicBeatGroup && !entries.some(entry => entry.action.jobId === requestedJobId)
+    ? entries.at(-1)?.action.jobId : requestedJobId;
   const selected = entries.find(entry => entry.action.jobId === jobId);
   const expired = selected?.expired;
   const receipt = expired ? undefined : selected?.receipt;
@@ -1098,6 +1127,7 @@ export function RehearsalObservationControls({
   const actionPriority = acceptedAction?.continuous?.priorityFrames?.[0];
   const editorialPriority = acceptedAction?.continuous?.editorialSequenceId;
   const expectedPose = editorialPriority ? targetFrame
+    : presetTarget && presetTarget.jobId === jobId && presetTarget.context === presetContext ? actionPriority
     : acceptedAction?.continuous?.projectTimeline && projectWindow ? projectWindow.first + currentFrame : currentFrame;
   const expectedLanes = acceptedAction?.continuous?.flatMotionReuse
     ? [motionTarget?.id] : acceptedAction?.shotId !== shotId ? [setId] : selectedCandidates;
@@ -1334,6 +1364,25 @@ export function RehearsalObservationControls({
             candidateIds: selectedCandidates, samples: reachWindow.data, delivery: 'geometry', reachProbe: reachProbe.data }); }}>只测几何外伸</Button>
     </details>}
 
+    {comicBeatComparison && <Button disabled={busy || !candidates.length || candidates.some(row => row.version === undefined)}
+      onClick={() => {
+        setChoice(null);
+        if (comicBeatComparison.editorialOccurrenceId) {
+          setSeqOccBinding({ scope: clueScope, occurrenceId: comicBeatComparison.editorialOccurrenceId });
+          const appearance = seqOccurrences.find(row => row.id === comicBeatComparison.editorialOccurrenceId);
+          const boundScope = JSON.stringify([clueScope, appearance?.id, appearance?.takeId, comicSelectionScope]);
+          setTargetDraft({ scope: boundScope, frame: String(comicBeatComparison.priorityFrames?.[0] ?? appearance?.first ?? 0) });
+        }
+        const beat = comicBeatComparison.beatAnchor;
+        setSoundKey(beat ? beat.cueId + ':' + beat.clipId : '');
+        setBeatTail(beat?.tailMs?.toString() ?? '');
+        const comparisonJobId = crypto.randomUUID();
+        if (!comicBeatComparison.editorialSequenceId) setPresetTarget({ jobId: comparisonJobId, context: presetContext });
+        void perform({ kind: 'observe', setId, shotId, jobId: comparisonJobId, expectedRevision: revision,
+          candidateIds: [setId, ...candidates.map(row => row.id)],
+          candidateVersions: [{ id: setId, version: 1 }, ...candidates.map(row => ({ id: row.id, version: row.version! }))],
+          continuous: comicBeatComparison, output });
+      }}>原版与候选共同节拍对照</Button>}
     {shortlistActions?.length ? <section aria-label="初选后续正式观察">
       <p>按初选给出的精确候选版本与画格取证；不自动开始，不把声画采样当作审片结论。</p>
       {shortlistActions.map(({ label, action }) => <Button key={label} disabled={busy || action.setId !== setId ||

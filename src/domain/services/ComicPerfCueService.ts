@@ -22,6 +22,7 @@ import { isNarratorDialogue } from '../models/dialogue';
 import { characterTemplateHeadParts } from './CharacterMotionTemplateService';
 import { collectProjectResourceClosure } from './ProjectResourceImportPlanner';
 import { planGazeFollow } from './GazeFollowService';
+import { rehearsalBeatLane, type BeatAnchor } from './RehearsalBeatObservation';
 import { upsertExpressionEventAtTime } from './ExpressionEventService';
 import { evaluateTargetMotionValues } from '../animation-track-ops';
 import { resolveLayerVisualParts } from '../selectors/visualParts';
@@ -407,6 +408,50 @@ function auditionListenerReaction(project: Project, shot: Shot, listenerReaction
   if (explicitOffset === 0) return project;
   if (mode !== 'delay-two') throw Error('未知试演方式。');
   return upsertCharacterActionEvent(project, shotId, layer.id, { eventId, actionId: reaction.actionId, startMs: delayed, endMs: end });
+}
+
+/** Exact common source window for actual declared candidates. Review must
+ * include the triggering media and the last delayed response/restoration;
+ * a short sound-ready window is not the whole performance. */
+export function comicListenerEnsembleObservation(project: Project, shot: Shot, groups: readonly ComicListenerEnsemble[]) {
+  const firstGroup = groups[0];
+  if (!firstGroup || groups.some(group => stableReceiptJson([group.scope, group.dialogueId, group.eventTrigger]) !==
+      stableReceiptJson([firstGroup.scope, firstGroup.dialogueId, firstGroup.eventTrigger]))) return;
+  const firstMember = firstGroup.members.find(member => member.channel !== 'none');
+  if (!firstMember) return;
+  const scope = stagePickEditingScope(project, shot.id);
+  if (firstGroup.scope.sourceFps !== project.fps || firstGroup.scope.sequenceId !== scope.sequenceId ||
+      firstGroup.scope.occurrenceId !== (scope.occurrences[0]?.occurrenceId ?? null) || firstGroup.scope.takeId !== scope.takeId) return;
+  const trigger = firstGroup.dialogueId ? { dialogueId: firstGroup.dialogueId } : { eventTrigger: firstGroup.eventTrigger! };
+  const anchor = listenerAnchor(project, shot, { ...trigger, listenerLayerId: firstMember.listenerLayerId, knowledge: firstMember.knowledge });
+  const firstFrame = frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(anchor.startMs, project.fps), project.fps);
+  let targetFrame = firstFrame;
+  let fromMs = frameTimeMs(firstFrame - 1, project.fps), toMs = anchor.startMs;
+  const event = firstGroup.eventTrigger;
+  const clip = event?.kind === 'sfx' ? shot.audioClips.find(row => row.id === event.clipId) :
+    firstGroup.dialogueId ? shot.audioClips.find(row => row.id === shot.dialogues.find(line => line.id === firstGroup.dialogueId)?.audioClipId) : undefined;
+  if (clip) { fromMs = Math.min(fromMs, clip.startMs); toMs = Math.max(toMs, clip.endMs); }
+  if (firstGroup.dialogueId) toMs = Math.max(toMs, anchor.endMs);
+  if (event?.kind === 'action') toMs = Math.max(toMs, shot.timelineEvents.find(row => row.id === event.eventId)!.endMs);
+  for (const group of groups) for (const member of group.members) {
+    if (member.channel === 'none') continue;
+    const begin = firstFrame + member.offsetFrames;
+    const endMs = member.channel === 'reaction'
+      ? shot.timelineEvents.find(row => row.id === member.eventId)!.endMs + frameTimeMs(begin, project.fps) - frameTimeMs(firstFrame, project.fps)
+      : frameTimeMs(begin + member.holdFrames, project.fps);
+    const restoredFrame = frameIndexForTimeMs(endMs, project.fps);
+    targetFrame = Math.max(targetFrame, restoredFrame - 1);
+    toMs = Math.max(toMs, endMs, frameTimeMs(restoredFrame + 1, project.fps));
+  }
+  const cues = event?.kind === 'sfx' && event.anchor === 'sync-point' ? shot.effectCues?.filter(cue => cue.audioClipIds.includes(event.clipId)) ?? [] : [];
+  const beat: BeatAnchor | undefined = event?.kind === 'sfx' && cues.length === 1 ? { cueId: cues[0]!.id, clipId: event.clipId } : undefined;
+  const lane = beat && rehearsalBeatLane(project, shot, beat, false);
+  if (lane) {
+    fromMs = Math.min(fromMs, lane.driverMs, lane.onsetMs);
+    toMs = Math.max(toMs, lane.driverMs + 1, lane.tailEndMs);
+  }
+  return { fromMs: Math.max(0, fromMs), toMs: Math.min(shot.durationMs, toMs), targetMs: frameTimeMs(targetFrame, project.fps),
+    ...(lane && { beat }) };
 }
 
 function auditionListenerEnsemble(project: Project, shot: Shot, declaration: ComicListenerEnsemble): Project {

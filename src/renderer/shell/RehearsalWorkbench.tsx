@@ -16,7 +16,10 @@ import { editorialClock, editorialSequence } from '../../domain/selectors/editor
 import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { AnimatedContactComparisonControls } from './AnimatedContactComparisonControls';
-import { ComicBeatControls } from './ComicBeatControls';
+import { ComicBeatControls, type ComicListenerObservationGroup } from './ComicBeatControls';
+import { comicListenerEnsembleObservation } from '../../domain/services/ComicPerfCueService';
+import { editorialTimeForSource } from '../../domain/selectors/editorialTiming';
+import { MAX_OBSERVATION_SAMPLES, MAX_PROJECT_REHEARSAL_FRAMES } from '../../shared/desktop-frame-observation';
 import { DirectorIntentControls } from './DirectorIntentControls';
 import { ShotArtworkReturnControls } from './ShotArtworkReturnControls';
 import { auditBoneLocation, matchesAuditNoteSource } from '../../domain/services/rehearsalObservationAudit';
@@ -28,7 +31,7 @@ import { ImpactReworkControls, type ImpactReworkEntry } from './ImpactReworkCont
 import type { RepairAttempt, RepairScope } from '../../shared/rehearsal-repair-api';
 import { FootContactRehearsalControls } from './FootContactRehearsalControls';
 import { ActorStanceRehearsalControls } from './ActorStanceRehearsalControls';
-import { type ComponentProps, type Dispatch, type SetStateAction, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { type ComponentProps, type Dispatch, type SetStateAction, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import { SilhouetteObservationControls } from './SilhouetteObservationControls';
 import { RehearsalObservationControls, type ContactJump, type ObservedContactTarget } from './RehearsalObservationControls';
@@ -143,7 +146,14 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   const [unreadable, setUnreadable] = useState(0);
   const [setId, setSetId] = useState<string>();
   const [candidates, setCandidates] = useState<Candidate[]>([]);
-  const [observedStanceId, setObservedStanceId] = useState<string>();
+  const [observedSetId, setObservedSetId] = useState<string>();
+  const [comicObservation, setComicObservation] = useState<ComicListenerObservationGroup>();
+  const registerComicObservation = useCallback((group: ComicListenerObservationGroup | undefined) => {
+    setComicObservation(group);
+    // Opening a new comic group or choosing a local member is an explicit
+    // observation action, not a permanent override of the workbench owner.
+    if (group) setObservedSetId(group.setId);
+  }, []);
   const [repair, setRepair] = useState<{ scope: RepairScope; motion: Pick<RepairAttempt, 'heelLiftDeg' | 'delayFrames'>;
     attempts: number; attemptsUnconfirmed?: boolean; outcomes?: RepairOutcome[]; successfulAttempts?: RepairAttempt[]; stopped?: boolean; reviewed?: string; previewed?: ReadonlyMap<string, { version: number; revision: number }> }>();
   const [repairReadOnly, setRepairReadOnly] = useState(false);
@@ -207,13 +217,14 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   // Keep each valid set's observation alive while its controls are hidden.
   // The set owns its accepted job and cancellation, not the currently shown tab.
   const liveStances = openStances.filter(checkedStance);
-  const observedStance = liveStances.find(draft => draft.setId === observedStanceId) ??
-    (!setId ? liveStances[0] : undefined);
-  const observationSetId = observedStance?.setId ?? setId;
+  const liveComicObservation = comicObservation?.revision === revision ? comicObservation : undefined;
   const observationGroups = [
     ...(setId && candidates.length ? [{ setId, candidates }] : []),
     ...liveStances.map(draft => ({ setId: draft.setId, candidates: [draft.candidate] })),
+    ...(liveComicObservation ? [{ setId: liveComicObservation.setId, candidates: liveComicObservation.candidates }] : []),
   ];
+  const observationSetId = observationGroups.find(group => group.setId === observedSetId)?.setId ?? observationGroups[0]?.setId;
+  const observedStance = liveStances.find(draft => draft.setId === observationSetId);
   async function releaseStance(draft: ActorStanceDraft) {
     if (!session || session.instanceId !== draft.instanceId) throw Error('工程已切换，无法访问原双人候选。');
     const response = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session,
@@ -247,6 +258,33 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       reviewTargets: (occurrenceId: string, frame: number, takeId: string | null, layerId?: string) =>
         editorialReviewTargets(currentProject, shot.id, occurrenceId, frame, takeId, layerId) }
     : undefined;
+
+  // The existing group observation owner receives the exact, shared
+  // authored reaction window. Source-only or unusually long performances
+  // remain playable through native original-speed full-shot preview.
+  const comicPreset: NonNullable<Extract<Action, { kind: 'observe' }>['continuous']> | undefined = (() => {
+    if (!liveComicObservation || !currentProject) return;
+    const declarations = liveComicObservation.candidates.flatMap(candidate => candidate.comicListenerEnsemble ? [candidate.comicListenerEnsemble] : []);
+    if (declarations.length !== liveComicObservation.candidates.length) return;
+    const scope = declarations[0]?.scope;
+    let context: ReturnType<typeof comicListenerEnsembleObservation>;
+    try { context = comicListenerEnsembleObservation(currentProject, shot, declarations); }
+    catch { return; }
+    if (!context || !scope) return;
+    const span = scope.occurrenceId ? workingClock?.spans.find(row => row.occurrence?.id === scope.occurrenceId && row.shot.id === shot.id) :
+      !workingSequence ? nativeSpan : undefined;
+    if (scope.occurrenceId && (!span || scope.sequenceId !== workingSequence?.id)) return;
+    const timeAt = (sourceMs: number) => span ? editorialTimeForSource(span, sourceMs) : sourceMs;
+    const fps = currentProject.fps;
+    const from = Math.floor(timeAt(context.fromMs) * fps / 1000);
+    const to = exportFrameIndexAtOrAfter(timeAt(context.toMs), fps) - 1;
+    if (to < from || to - from >= (span ? MAX_PROJECT_REHEARSAL_FRAMES : 2 * MAX_OBSERVATION_SAMPLES)) return;
+    return { startFrame: from, endFrame: to, priorityFrames: [Math.max(from, Math.min(to, frameIndexForTimeMs(timeAt(context.targetMs), fps)))],
+      ...(scope.occurrenceId && scope.sequenceId ? { editorialSequenceId: scope.sequenceId, editorialOccurrenceId: scope.occurrenceId } :
+        span ? { projectTimeline: true as const } : {}),
+      previewInitialPlayback: context.beat ? 'target' as const : true,
+      ...(context.beat && { beatAnchor: context.beat }) };
+  })();
 
   function selectedReviewOccurrence(candidate: Candidate) {
     if (!reviewAppearance || reviewAppearance.candidateId !== candidate.id || reviewAppearance.version !== candidate.version ||
@@ -410,7 +448,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     }
     if (candidateId !== observationSetId) {
       const candidate = observationGroups.find(group => group.setId === observationSetId)?.candidates.find(row => row.id === candidateId);
-      if (!candidate || observedCandidateVersion !== undefined && candidate.version !== observedCandidateVersion || (observedStance && !checkedStance(observedStance))) {
+      if (!candidate || observedCandidateVersion !== undefined && candidate.version !== observedCandidateVersion || (observedStance && observationSetId === observedStance.setId && !checkedStance(observedStance))) {
         setError('已找不到该候选，请重新观察。'); return;
       }
       handle(async run => {
@@ -692,7 +730,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       setRepair(undefined);
       setRepairReadOnly(false);
     }
-    setObservedStanceId(undefined);
+    setObservedSetId(nextSetId);
     setSetId(nextSetId);
     setCandidates(nextCandidates);
   }
@@ -889,11 +927,13 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       comparisonScope={session && currentSnapshot?.project.id === projectId && currentSnapshot.revision === revision
         ? { projectRoot: currentSnapshot.projectRoot, projectId, revision, openInstanceId: session.instanceId } : undefined} revision={revision}
       blocked={!session || pending} dispatch={task => handle(task)} />
-    <ComicBeatControls key={shot.id} shot={shot} project={currentProject} characters={characters} revision={revision} blocked={!session || pending || !visible} dispatch={task => handle(task)} release={async setId => {
+    <ComicBeatControls key={[session?.sessionId, session?.instanceId, shot.id].join(':')} onObserveGroup={registerComicObservation} shot={shot} project={currentProject} characters={characters} revision={revision} blocked={!session || pending || !visible} dispatch={task => handle(task)} release={async setId => {
       if (!session) return;
       const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
       if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
     }} />
+    {liveComicObservation && <Button variant="secondary" aria-pressed={observationSetId === liveComicObservation.setId}
+      disabled={!session || pending} onClick={() => setObservedSetId(liveComicObservation.setId)}>观察多人候选</Button>}
     {currentProject?.id === projectId && <AnimatedContactComparisonControls key={shot.id} project={currentProject} shot={shot}
       currentTimeMs={currentTimeMs} disabled={!visible || pending} />}
     <div className="rehearsal-workbench-edit">
@@ -937,7 +977,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         const candidate = entries[0];
         setStanceDrafts(rows => [...rows, { shotId: shot.id, setId: nextSetId, basis: currentSnapshot, instanceId,
           candidate, previewed: false }]);
-        setObservedStanceId(nextSetId);
+        setObservedSetId(nextSetId);
       })} />}
     {openStances.length > 0 && <section aria-label="已保留的双人候选">
       <h3>已保留的双人候选</h3>
@@ -952,7 +992,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           {stale && <p role="status">工程或剪法已变化；请取消双人候选后重新试排。</p>}
           <Button variant="secondary" disabled={!session || pending} onClick={() => handle(() => releaseStance(draft))}>取消双人试排</Button>
           <Button variant="secondary" aria-pressed={observedStance?.setId === draft.setId}
-            disabled={!session || pending || !sameShot || stale} onClick={() => setObservedStanceId(draft.setId)}>观察双人候选</Button>
+            disabled={!session || pending || !sameShot || stale} onClick={() => setObservedSetId(draft.setId)}>观察双人候选</Button>
           <Button variant="secondary" disabled={!session || pending || !sameShot || stale} onClick={() => handle(async run => {
             if (!checkedStance(draft)) throw Error('工程已变化；请重新试排。');
             const preview = await run({ kind: 'preview', setId: draft.setId, candidateId: candidate.id, shotId: draft.shotId,
@@ -1072,8 +1112,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       })} />
     {candidates.length > 0 && <section aria-label={candidates[0]?.castingOnly ? '上次提交的试镜预览' : '当前候选'}>
       <h3>{candidates[0]?.castingOnly ? '上次提交的试镜预览' : '当前候选'}</h3>
-      {liveStances.length > 0 && <Button variant="secondary" aria-pressed={!observedStance}
-        disabled={!session || pending} onClick={() => setObservedStanceId(undefined)}>观察当前候选</Button>}
+      {(liveStances.length > 0 || liveComicObservation) && <Button variant="secondary" aria-pressed={observationSetId === setId}
+        disabled={!session || pending} onClick={() => setObservedSetId(setId)}>观察当前候选</Button>}
       {candidates.map(candidate => <div className="rehearsal-workbench-row" key={candidate.id}>
         <span>{candidate.label} · v{candidate.version}{candidate.historicalOnly ? ' · 仅历史预览' : candidate.alreadyPresent ? ' · 正式版已有' : ''}</span>
         {candidateImpactDetails(candidate)}
@@ -1165,8 +1205,13 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       revision={revision} session={session} currentTimeMs={currentTimeMs} blocked={pending || !visible} />}
     {session && observationSetId && observationGroups.length > 0 && frameCount > 0 && <>
       {observationGroups.map(group => <div key={group.setId} hidden={group.setId !== observationSetId}>
+      {group.setId === liveComicObservation?.setId && !comicPreset && <p>共同节拍超出当前连续观察范围或来源不适用，可原速带声完整回看。</p>}
       <GroupObservation boneGroups={followBoneGroups} setId={group.setId} shotId={shot.id} revision={revision}
-        session={session} candidates={group.candidates} currentFrame={currentFrame} frameCount={frameCount} targetFollowingDisabled={!visible || targetFollowingDisabled || group.setId !== observationSetId}
+        session={session} candidates={group.candidates}
+        comicBeatGroup={group.setId === liveComicObservation?.setId}
+        comicBeatComparison={group.setId === liveComicObservation?.setId ? comicPreset : undefined}
+        currentFrame={currentFrame}
+        frameCount={frameCount} targetFollowingDisabled={!visible || targetFollowingDisabled || group.setId !== observationSetId}
         output={{ width: 960, height: 540 }} stageSize={currentProject?.id === projectId ? { width: currentProject.width, height: currentProject.height } : undefined} editorialObservation={editorialObservation} projectWindow={projectWindow}
         contactLayers={shot.layers.filter(layer => layer.source.kind === 'character' &&
           shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layer.id)).map(layer => ({ id: layer.id, label: layer.name }))}
