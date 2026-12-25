@@ -325,6 +325,13 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('vector-skin-status'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema, ...QueryPage }),
   z.strictObject({ kind: z.literal('subtitle-styles'), ...QueryPage }),
   z.strictObject({ kind: z.literal('timeline-events'), shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryPage, ...QueryWindow }),
+  z.strictObject({ kind: z.literal('instance-capabilities'), shotId: z.uuid(), timeMs: TimeMsSchema,
+    subject: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('layer'), layerId: z.uuid() }),
+      z.strictObject({ kind: z.literal('camera') }),
+      z.strictObject({ kind: z.literal('audio'), clipId: z.uuid() }),
+      z.strictObject({ kind: z.literal('selection'), layerIds: z.array(z.uuid()).min(1).max(16) }),
+    ]) }),
   z.strictObject({ kind: z.literal('actor-performance'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema,
     localPoint: ArrayPoint.optional(),
     grip: z.strictObject({ propLayerId: z.uuid(), handBoneId: z.uuid(), markId: z.uuid().optional() }).optional() }),

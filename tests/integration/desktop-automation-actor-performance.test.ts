@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import { evaluateShotAtTime, LayerService, ProjectSchema, type Project } from '../../src/domain';
+import { inspectPreviewAudioAsset } from '../../src/domain/audio-contract';
 import { planCharacterAppearance } from '../../src/domain/services/CharacterAppearanceService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
@@ -37,12 +38,14 @@ it('keeps whole-image entry independent of an incomplete elbow and requires auth
       ...project, id: created.id, characters: [...project.characters, partial],
       voiceProfiles: [...project.voiceProfiles, { ...voice, id: partialVoiceId, characterId: partialId }],
     }), shotId, partial.id, { x: 1200, y: 620 });
-    editor.open(root, place.project);
+    editor.open(root, ProjectSchema.parse({ ...place.project, shots: place.project.shots.map(row => row.id === shotId ?
+      { ...row, layers: row.layers.map(layer => layer.id === place.layer.id ? { ...layer, name: rigLayer.name } : layer) } : row) }));
     const sessionId = randomUUID();
     const current = () => editor.getSnapshot()!.project;
+    let preview: Project | undefined;
     const execute = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
       appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId, command,
-    }), () => false);
+    }), candidate => { preview = candidate; return true; });
     const grip = { propLayerId: input.propId, handBoneId: hand.id, markId: input.first.markId };
     const query = (layerId: string, requestedGrip: object | undefined = grip) => execute({ name: 'query',
       target: { kind: 'actor-performance', shotId, layerId, timeMs: 0, grip: requestedGrip } });
@@ -61,26 +64,58 @@ it('keeps whole-image entry independent of an incomplete elbow and requires auth
       grip: { status: 'blocked', reasons: ['grip-mark-required'], contactVerified: false },
     } });
     expect(query(rigLayer.id)).toMatchObject({ ok: true, data: { grip: { status: 'preview-required', reasons: [], contactVerified: false } } });
+    expect(query(IDS.layerChar)).toMatchObject({ ok: true, data: {
+      rehearsalPlan: { status: 'preview-required', shotIds: [shotId], variants: [
+        { label: '左侧入场', operations: [{ name: 'preset.apply', layerId: IDS.layerChar, presetId: 'enter-left' }] },
+        { label: '右侧入场', operations: [{ name: 'preset.apply', layerId: IDS.layerChar, presetId: 'enter-right' }] },
+      ] },
+    } });
+    expect(query(place.layer.id)).toMatchObject({ ok: true, data: { materialFallback: { contact: 'blocked', reason: 'hand-chain-incomplete' } } });
+    const capabilities = (subject: object) => execute({ name: 'query',
+      target: { kind: 'instance-capabilities', shotId, timeMs: 0, subject } });
+    expect(capabilities({ kind: 'selection', layerIds: [place.layer.id, rigLayer.id, input.propId] })).toMatchObject({ ok: true, data: {
+      results: [
+        { layerId: place.layer.id, name: rigLayer.name, actor: { structure: { boneCount: 3 } } },
+        { layerId: rigLayer.id, name: rigLayer.name, actor: { structure: { boneCount: 4 } } },
+        { layerId: input.propId, gripMarks: expect.arrayContaining([expect.objectContaining({ id: input.first.markId })]), contactVerified: false },
+      ],
+    } });
+    expect(capabilities({ kind: 'camera' })).toMatchObject({ ok: true, data: { next: 'camera-preset-plan' } });
+    expect(capabilities({ kind: 'audio', clipId: randomUUID() })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
     expect(editor.getSnapshot()).toBe(before);
     expect(editor.history.getSnapshot().undoCount).toBe(0);
 
-    const entrance = (presetId: string) => execute({ name: 'batch', operations: [{
-      name: 'preset.apply', shotId, layerId: IDS.layerChar, presetId, parameters: { startMs: 0, durationMs: 500 },
-    }], session: { sessionId, projectId: created.id, instanceId: editor.getProjectInstanceId() },
-    expectedRevision: editor.getSnapshot()!.revision });
+    const projection = query(IDS.layerChar);
+    if (!projection.ok) throw new Error(projection.message);
+    const plan = projection.data.rehearsalPlan as { goal: string; shotIds: string[]; variants: { label: string; operations: object[] }[] };
+    const rehearsal = (action: object) => execute({ name: 'rehearsal', action,
+      session: { sessionId, projectId: created.id, instanceId: editor.getProjectInstanceId() } });
+    const started = rehearsal({ kind: 'start', expectedRevision: before!.revision, goal: plan.goal, shotIds: plan.shotIds,
+      variants: plan.variants.map(({ label, operations }) => ({ label, operations })) });
+    if (!started.ok) throw new Error(started.message);
+    const setId = started.data.setId as string;
+    const [left, right] = started.data.candidates as { id: string }[];
     const x = (p: Project, timeMs: number) => evaluateShotAtTime(shot(p), timeMs, p).layers.find(item => item.id === IDS.layerChar)!.x;
-    expect(entrance('enter-left')).toMatchObject({ ok: true });
-    expect(x(current(), 0)).toBeLessThan(x(current(), 500));
-    expect(editor.undo()).toBe(true);
-    expect(entrance('enter-right')).toMatchObject({ ok: true });
+    expect(rehearsal({ kind: 'preview', setId, candidateId: left!.id, shotId })).toMatchObject({ ok: true });
+    expect(x(preview!, 0)).toBeLessThan(x(preview!, 500));
+    expect(rehearsal({ kind: 'preview', setId, candidateId: right!.id, shotId })).toMatchObject({ ok: true });
+    expect(x(preview!, 0)).toBeGreaterThan(x(preview!, 500));
+    expect(editor.getSnapshot()).toBe(before);
+    expect(rehearsal({ kind: 'confirm', setId, candidateId: right!.id, expectedRevision: before!.revision })).toMatchObject({ ok: true, data: { changed: true } });
     expect(x(current(), 0)).toBeGreaterThan(x(current(), 500));
+    expect(query(IDS.layerChar)).toMatchObject({ ok: true, data: { rehearsalPlan: { status: 'blocked', reason: 'preserve-authored-motion-or-dependency' } } });
     expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(current()).toEqual(before!.project);
+    expect(editor.redo()).toBe(true);
+    rehearsal({ kind: 'release', setId });
     await service.save(root, current());
     editor.clear();
     const saved = (await service.openReadOnly(root)).project;
     expect(x(saved, 0)).toBeGreaterThan(x(saved, 500));
     expect(shot(saved).layers.find(item => item.id === rigLayer.id)).toEqual(rigLayer);
-    expect(shot(saved).layers.find(item => item.id === place.layer.id)).toEqual(place.layer);
+    expect(shot(saved).layers.find(item => item.id === place.layer.id)).toEqual({ ...place.layer, name: rigLayer.name });
     expect(saved.characters).toEqual(place.project.characters);
 
     // Explicit joint supplement, no borrowed art or shared definition mutation.
@@ -137,4 +172,35 @@ it('keeps whole-image entry independent of an incomplete elbow and requires auth
     editor.clear();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+
+it('projects native audio audition prerequisites without claiming bytes or audibility', () => {
+  const { project, shotId } = handoffFixture();
+  const id = randomUUID(), clipId = randomUUID(), sessionId = randomUUID();
+  const asset = { id, kind: 'audio' as const, name: '测试提示音', relativePath: 'assets/test.wav',
+    mimeType: 'audio/wav', sha256: 'c'.repeat(64), durationMs: 1000 };
+  const clip = { id: clipId, assetId: id, name: '测试提示音', role: 'sfx' as const, startMs: 0, endMs: 500, offsetMs: 0, volume: 1 };
+  const query = (changes: Partial<typeof asset>, clipChanges: Partial<typeof clip> & { muted?: true } = {}, timeMs = 0) => {
+    const fixture = ProjectSchema.parse({ ...project, assets: [...project.assets, { ...asset, ...changes }],
+      shots: project.shots.map(shot => shot.id === shotId ? { ...shot, audioClips: [{ ...clip, ...clipChanges }] } : shot) });
+    editor.open('/instance-audio', fixture);
+    return executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(),
+      appVersion: 'test', deadlineMs: Date.now() + 5000, command: { name: 'query',
+        target: { kind: 'instance-capabilities', shotId, timeMs, subject: { kind: 'audio', clipId } } } }), () => false);
+  };
+  try {
+    expect(query({})).toMatchObject({ ok: true, data: { status: 'preview-required', active: true,
+      reason: null, next: 'audition-native-clip', bytesVerified: false } });
+    for (const [change, reason] of [
+      [{ sha256: undefined }, 'audio-hash-required'],
+      [{ mimeType: 'audio/ogg' }, 'audio-format-not-supported'],
+    ] as const) expect(query(change)).toMatchObject({ ok: true, data: { status: 'blocked', active: true, reason, bytesVerified: false } });
+    // Current Project validation does not permit a placed clip without duration.
+    expect(() => query({ durationMs: undefined })).toThrow('until its duration metadata is available');
+    expect(inspectPreviewAudioAsset({ ...asset, durationMs: undefined })).toMatchObject({ ok: false, reason: 'audio-duration-required' });
+    expect(query({}, { muted: true })).toMatchObject({ ok: true, data: { status: 'blocked', active: true, reason: 'audio-muted', bytesVerified: false } });
+    expect(query({}, { volume: 0 })).toMatchObject({ ok: true, data: { status: 'blocked', active: true, reason: 'audio-zero-volume', bytesVerified: false } });
+    expect(query({}, {}, 500)).toMatchObject({ ok: true, data: { status: 'blocked', active: false, reason: 'audio-outside-range', bytesVerified: false } });
+  } finally { editor.clear(); }
 });

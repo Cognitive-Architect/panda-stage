@@ -19,6 +19,7 @@ import { readDesktopActionSource } from './desktopAutomationActionSource';
 import { readDesktopGraphicShape } from './desktopAutomationGraphicShape';
 import { readDesktopGraphicNodeState } from './desktopAutomationGraphicNodeAuthoring';
 import { summarizeDesktopLayerVisual } from './desktopAutomationLayerVisual';
+import { inspectInstanceCapabilities } from '../../domain/services/ActorPerformanceService';
 import { inspectDesktopActorPerformance } from './desktopAutomationActorPerformance';
 import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomationGraphic';
 import { CharacterEndEffectorLockService } from '../../domain/services/CharacterEndEffectorLockService';
@@ -621,6 +622,11 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   if (!('shotId' in target)) return { ok: false, code: 'NOT_FOUND', message: 'Query target not found.' };
   const shot = project.shots.find(({ id }) => id === target.shotId);
   if (!shot) return { ok: false, code: 'NOT_FOUND', message: 'Shot not found in this Project.' };
+  if (target.kind === 'instance-capabilities') {
+    if (target.timeMs >= shot.durationMs) return { ok: false, code: 'INVALID_REQUEST', message: 'Choose a playable Shot time.' };
+    const capability = inspectInstanceCapabilities(project, shot, target.timeMs, target.subject);
+    return capability ? ok(capability) : { ok: false, code: 'NOT_FOUND', message: 'Exact instance not found in the specified Shot.' };
+  }
   if (target.kind === 'shot') {
     return ok({ shot: { id: shot.id, name: shot.name, durationMs: shot.durationMs,
       ...(project.shotTakes && { takes: listShotTakes(project, shot.id) }),

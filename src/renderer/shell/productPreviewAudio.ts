@@ -7,6 +7,7 @@ import { editorialAudioForSpan } from '../../domain/selectors/editorialAudio';
 import type { CompositionAudioOccurrence } from '../../domain/composition-audio-occurrences';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { inspectPreviewAudioAsset } from '../../domain/audio-contract';
 import { audioClipGain, audioClipSourceTimeMs, isAudioClipActiveAtTime } from '../../domain';
 import type { AudioAsset, AudioClip, Dialogue, Project, Shot } from '../../domain';
 import {
@@ -35,10 +36,8 @@ export interface EditorAudioClipSamples {
 export interface EditorAuditionWindow { startMs: number; endMs: number; }
 
 function selectionFor(project: Project, clip: EditorialMixClip): ProductPreviewAudioSelection | null {
-  const asset = project.assets.find((candidate) => candidate.id === clip.assetId);
-  if (!asset || asset.kind !== 'audio' || asset.durationMs === undefined || !asset.sha256 ||
-      (asset.mimeType !== 'audio/mpeg' && asset.mimeType !== 'audio/wav')) return null;
-  return { clip, asset };
+  const result = inspectPreviewAudioAsset(project.assets.find(candidate => candidate.id === clip.assetId));
+  return result.ok ? { clip, asset: result.asset } : null;
 }
 
 /** Dialogue-only lookup for the Mouth/Dialogue contract, never the mixer gate. */
