@@ -7,12 +7,12 @@ import { resolveCharacterPartVisualSource, type MouthPoseSource } from '../model
 import { listTalkingAnimationImageIds, resolveCharacterFaceSourceOrNull } from '../selectors/characterFaceSource';
 import { projectShotMouth } from '../selectors/temporalRender';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
-import type { ComicListenerEventTrigger, ComicPerfCue, ComicGazeOwnership } from '../models/comicPerfCue';
+import { ComicListenerEnsembleSchema, type ComicListenerEnsemble, type ComicListenerEventTrigger, type ComicPerfCue, type ComicGazeOwnership } from '../models/comicPerfCue';
 import { ProjectSchema, type Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import type { TimelineEvent } from '../models/timeline-event';
-import { firstExportFrameTimeAtOrAfter, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { firstExportFrameTimeAtOrAfter, frameIndexForTimeMs, frameTimeMs, TIMELINE_FPS } from '../timeline/frame-grid';
 import { deleteCharacterActionEvent, upsertCharacterActionEvent } from './CharacterActionEventService';
 import { DialogueService } from './DialogueService';
 import { planAlignAudioClipSyncPointToCue } from './EffectCueService';
@@ -281,7 +281,7 @@ export function currentComicGazeOwnership(project: Project, shot: Shot, layerId:
   return owned && owned.shotId === shot.id && owned.fps === project.fps && gazeDigest(project, shot, owned.input) === owned.digest ? owned : undefined;
 }
 
-function auditionListenerGaze(project: Project, shot: Shot, input: NonNullable<ComicPerfCue['listenerGaze']>) {
+function auditionListenerGaze(project: Project, shot: Shot, input: NonNullable<ComicPerfCue['listenerGaze']>, explicitOffset?: number) {
   const anchor = listenerAnchor(project, shot, input);
   const layer = shot.layers.find(row => row.id === input.listenerLayerId);
   const actor = layer && resolveLayerCharacter(project, layer);
@@ -291,7 +291,7 @@ function auditionListenerGaze(project: Project, shot: Shot, input: NonNullable<C
   if (!heads.includes(input.originPartId) || input.eyePartId === input.originPartId)
     throw Error('请选择正式头部参考及独立眼睛；没有独立眼睛时使用头部降级。');
   const first = frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(anchor.startMs, project.fps), project.fps);
-  const endFrame = first + 2 + input.holdFrames;
+  const endFrame = first + (explicitOffset ?? 2) + input.holdFrames;
   const range = { startMs: frameTimeMs(first - 1, project.fps), endMs: frameTimeMs(endFrame, project.fps) };
   const overlaps = (startMs: number, endMs: number) => range.startMs <= endMs && startMs <= range.endMs;
   if (first < 2 || range.endMs > anchor.endMs || range.endMs >= shot.durationMs ||
@@ -316,6 +316,7 @@ function auditionListenerGaze(project: Project, shot: Shot, input: NonNullable<C
   }
   // Both alternatives must share a free original start; never move existing
   // authored keys to manufacture a pause.
+  if (explicitOffset !== undefined) return plan(first + explicitOffset);
   const immediate = plan(first);
   const next = input.mode === 'immediate' ? immediate : plan(first + 2);
   const changed = next.shots.find(row => row.id === shot.id)!;
@@ -328,6 +329,131 @@ function auditionListenerGaze(project: Project, shot: Shot, input: NonNullable<C
     ...row, layers: row.layers.map(item => item.id === layer.id ? { ...item, comicGazeOwnership: {
       id: crypto.randomUUID(), shotId: shot.id, input, fps: project.fps, digest: proof,
     } } : item),
+  }) });
+}
+
+function auditionListenerReaction(project: Project, shot: Shot, listenerReaction: NonNullable<ComicPerfCue['listenerReaction']>, explicitOffset?: number) {
+  const shotId = shot.id;
+  const { dialogueId, listenerLayerId, eventId, mode } = listenerReaction;
+  const anchor = listenerAnchor(project, shot, listenerReaction);
+  const layer = shot.layers.find(row => row.id === listenerLayerId);
+  const reaction = shot.timelineEvents.find(row => row.id === eventId);
+  if (!layer || layer.source.kind !== 'character' || layer.locked || (reaction?.type !== 'character-action' && reaction?.type !== 'expression') || reaction.layerId !== layer.id)
+    throw Error('请选择明确听者独立反应。');
+  const characterId = layer.source.characterId;
+  const definition = project.characters.find(row => row.id === characterId);
+  const actor = resolveLayerCharacter(project, layer, resolveActiveSkinIdAtTime(definition, layer, shot.timelineEvents, reaction.startMs));
+  const first = frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(anchor.startMs, project.fps), project.fps);
+  const delayed = frameTimeMs(first + (explicitOffset ?? 2), project.fps);
+  const delta = delayed - reaction.startMs;
+  let expressionPair: ReturnType<typeof ownedComicCuePair> | undefined;
+  let end: number;
+  if (reaction.type === 'expression') {
+    if (explicitOffset !== undefined) throw Error('整脸表情不属于本次独立头部动作通道。');
+    const owned = reaction.comicCue;
+    if (!owned || owned.target.kind !== 'expression' || owned.target.mouth === 'freeze-rest' ||
+        owned.cue.dialogueId !== dialogueId || owned.cue.offsetFrames !== 0 ||
+        (actor?.mode !== 'composite' && !(actor?.mode === 'adaptive-parts' && actor.faceBinding)))
+      throw Error('只接受已生成并独立绑定的听者表情；不猜测手修键或整图替换。');
+    expressionPair = ownedComicCuePair(project, shot, { reeditCueId: reaction.id, cue: owned.cue, target: owned.target });
+    end = resolveComicCueTimes(shot, project.fps, { ...owned.cue, offsetFrames: 2 }).endMs;
+    // The restored face is evidence, not an assumption: omission must
+    // restore the same pre-existing expression without the pair.
+    const cleanShot = expressionPair.clean.shots.find(row => row.id === shotId)!;
+    const restored = evaluateShotAtTime(cleanShot, expressionPair.restore.startMs, expressionPair.clean).layers.find(row => row.id === layer.id);
+    if (expressionPair.restore.type !== 'expression' || restored?.currentExpressionId !== expressionPair.restore.expressionId)
+      throw Error('移除已拥有的表情键不能保持恢复表情；保留原版。');
+  } else {
+    const action = definition?.actions?.find(row => row.id === reaction.actionId);
+    const headParts = new Set(actor ? characterTemplateHeadParts(actor, layer).map(row => row.id) : []);
+    // Only native, formally bound head parts qualify: an action name is not
+    // a channel identity. Whole-image/bone/other-body tracks remain unsupported.
+    if (!action || !('kind' in action) || !action.tracks.length || action.boneTracks?.length ||
+        !action.headAnchorPartId || !headParts.has(action.headAnchorPartId) ||
+        action.tracks.some(track => !headParts.has(track.partId) ||
+          !['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY'].includes(track.property)))
+      throw Error('只接受已绑定、独立可编辑的头部通道；整图或身体混合动作保留原版。');
+    end = reaction.endMs + delta;
+  }
+  // Existing authored knowledge/reaction evidence is occurrence-specific.
+  // Never silently move/delete an event that supplies such evidence.
+  const ownedEventIds = new Set([reaction.id, ...(expressionPair ? [expressionPair.restore.id] : [])]);
+  if (project.editorialSequences?.some(sequence => sequence.reveals?.some(reveal =>
+    [reveal.happens, ...reveal.knowledge.map(row => row.at), ...reveal.evidence.map(row => row.at), ...reveal.reactions.map(row => row.at)]
+      .some(at => at.kind === 'driver' && at.shotId === shot.id && at.driver.kind === 'event' && ownedEventIds.has(at.driver.id)))))
+    throw Error('所选反应同时作为正式知情、事实或反应证据；请先明确重编该证据。');
+  const overlaps = (startMs: number, endMs: number) => startMs < end && reaction.startMs <= endMs;
+  const protectedOverlap = (range: { startMs: number; endMs: number } | undefined) => !range || !Number.isFinite(range.startMs) || !Number.isFinite(range.endMs) || range.endMs <= range.startMs ||
+    range.startMs < end && reaction.startMs < range.endMs;
+  if (reaction.startMs !== frameTimeMs(first, project.fps) || (explicitOffset === 0 ? delta !== 0 : delta <= 0) || end > anchor.endMs || end > shot.durationMs ||
+      shot.timelineEvents.some(row => row.layerId === layer.id && row.id !== eventId && row.id !== expressionPair?.restore.id && overlaps(row.startMs, row.endMs)) ||
+      shot.dialogues.some(row => overlaps(row.startMs, row.endMs) &&
+        (row.speakerLayerId === layer.id || !row.speakerLayerId && row.characterId === (layer.source.kind === 'character' ? layer.source.characterId : null))) ||
+      layer.endEffectorLocks?.some(lock => protectedOverlap(lock.activeRange)) || layer.contactMarks?.length || layer.doorGrip ||
+      shot.layers.some(owner => owner.contactPasses?.some(pass => (owner.id === layer.id || pass.layerId === layer.id || pass.locks.some(lock => lock.layerId === layer.id)) && protectedOverlap(pass))) ||
+      layer.shotMotion?.tracks.length || layer.proceduralMotion || layer.maskTargets ||
+      shot.layers.some(row => row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id)))
+    throw Error('原版须已编排为所选触发首帧的独立反应，两帧延迟仍在有效区间且不跨保护或其它表演。');
+  if (expressionPair) {
+    if (mode === 'omit') return expressionPair.clean;
+    if (mode !== 'delay-two') throw Error('未知试演方式。');
+    return reeditComicCue(project, shot, { reeditCueId: reaction.id, cue: { ...expressionPair.cue, offsetFrames: 2 }, target: expressionPair.target });
+  }
+  if (reaction.type !== 'character-action') throw Error('反应通道不可用。');
+  // The existing comic omission verifies native source ownership, event
+  // anchors, related effects and dependent layers before either variant.
+  const omitted = rehearseComicPerfCue(project, shotId, { omitReactionEventId: eventId });
+  if (mode === 'omit') return omitted;
+  if (explicitOffset === 0) return project;
+  if (mode !== 'delay-two') throw Error('未知试演方式。');
+  return upsertCharacterActionEvent(project, shotId, layer.id, { eventId, actionId: reaction.actionId, startMs: delayed, endMs: end });
+}
+
+function auditionListenerEnsemble(project: Project, shot: Shot, declaration: ComicListenerEnsemble): Project {
+  const input = ComicListenerEnsembleSchema.parse(declaration);
+  // Existing native gaze plans address source-shot channels; never let this
+  // declaration edit another Take, trimmed appearance or repeated source.
+  assertIndependentListenerShot(project, shot);
+  const represented = stagePickEditingScope(project, shot.id);
+  const occurrenceId = represented.occurrences[0]?.occurrenceId ?? null;
+  const references = (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences
+    .filter(row => row.shotId === shot.id).map(row => ({ sequenceId: sequence.id, occurrenceId: row.id })));
+  if (references.some(row => row.sequenceId !== input.scope.sequenceId || row.occurrenceId !== input.scope.occurrenceId) ||
+      (input.scope.occurrenceId !== null && references.length !== 1))
+    throw Error('当前出场并非这次明确的独立源镜，保留原有演法。');
+  if (input.scope.sourceFps !== project.fps || project.fps !== TIMELINE_FPS ||
+      represented.sequenceId !== input.scope.sequenceId || occurrenceId !== input.scope.occurrenceId ||
+      represented.takeId !== input.scope.takeId || represented.occurrences.length > 1)
+    throw Error('当前作品时钟、出场或演法不一致，请重新选择独立完整出镜。');
+  const trigger = input.dialogueId ? { dialogueId: input.dialogueId } : { eventTrigger: input.eventTrigger! };
+  // Check against the same unmodified source before applying any member.
+  // The formal native planner refuses moving parts with dependent attachments.
+  const changes = new Map<string, Shot['layers'][number]>();
+  const events = new Map<string, TimelineEvent>();
+  for (const member of input.members) {
+    const layer = shot.layers.find(row => row.id === member.listenerLayerId && row.source.kind === 'character');
+    if (!layer) throw Error('指定听者已不存在。');
+    listenerAnchor(project, shot, { ...trigger, listenerLayerId: layer.id, knowledge: member.knowledge });
+    if (member.channel === 'none') continue;
+    const { offsetFrames } = member;
+    try {
+      if (member.channel === 'reaction') {
+        const candidate = auditionListenerReaction(project, shot, { ...trigger, listenerLayerId: member.listenerLayerId,
+          eventId: member.eventId, knowledge: member.knowledge, mode: 'delay-two' }, offsetFrames);
+        events.set(member.eventId, candidate.shots.find(row => row.id === shot.id)!.timelineEvents.find(row => row.id === member.eventId)!);
+      } else {
+        const { channel: ignored, offsetFrames: gazeOffset, ...look } = member; void ignored;
+        const candidate = auditionListenerGaze(project, shot, { ...trigger, ...look, mode: 'immediate' }, gazeOffset);
+        const edited = candidate.shots.find(row => row.id === shot.id)!.layers.find(row => row.id === layer.id)!;
+        changes.set(layer.id, edited);
+      }
+    } catch (error) {
+      throw Error(layer.name + '：' + (error instanceof Error ? error.message : String(error)), { cause: error });
+    }
+  }
+  return ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shot.id ? row : {
+    ...row, layers: row.layers.map(layer => changes.get(layer.id) ?? layer),
+    timelineEvents: row.timelineEvents.map(event => events.get(event.id) ?? event),
   }) });
 }
 
@@ -423,11 +549,16 @@ function auditionListenerExpression(project: Project, shot: Shot, input: NonNull
   return restored;
 }
 
-export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation, reeditCueId, listenerReaction, listenerGaze, listenerExpression, soundTrial }: ComicPerfCue,
+export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation, reeditCueId, listenerReaction, listenerGaze, listenerExpression, listenerEnsemble, soundTrial }: ComicPerfCue,
   createId: () => string = () => crypto.randomUUID()): Project {
   const shot = project.shots.find(row => row.id === shotId);
   if (!shot || shot.sharedSceneLink) throw new Error('请选择有独立内容的镜头。');
   assertShotEditable(project, shotId);
+  if (listenerEnsemble) {
+    if (cue || target || muteEffects || omitReactionEventId || linePresentation || reeditCueId || listenerReaction || listenerGaze || listenerExpression || soundTrial)
+      throw Error('多人节拍只试演明确声明的独立通道。');
+    return auditionListenerEnsemble(project, shot, listenerEnsemble);
+  }
   if (soundTrial) {
     if (cue || target || muteEffects || omitReactionEventId || linePresentation || reeditCueId || listenerReaction || listenerGaze || listenerExpression) throw Error('只选择一个响点试演。');
     return auditionComicSound(project, shot, soundTrial);
@@ -442,77 +573,7 @@ export function rehearseComicPerfCue(project: Project, shotId: string, { cue, ta
   }
   if (listenerReaction) {
     if (cue || target || muteEffects || omitReactionEventId || linePresentation || reeditCueId) throw Error('只选择一个听者反应。');
-    const { dialogueId, listenerLayerId, eventId, mode } = listenerReaction;
-    const anchor = listenerAnchor(project, shot, listenerReaction);
-    const layer = shot.layers.find(row => row.id === listenerLayerId);
-    const reaction = shot.timelineEvents.find(row => row.id === eventId);
-    if (!layer || layer.source.kind !== 'character' || layer.locked || (reaction?.type !== 'character-action' && reaction?.type !== 'expression') || reaction.layerId !== layer.id)
-      throw Error('请选择明确听者独立反应。');
-    const characterId = layer.source.characterId;
-    const definition = project.characters.find(row => row.id === characterId);
-    const actor = resolveLayerCharacter(project, layer, resolveActiveSkinIdAtTime(definition, layer, shot.timelineEvents, reaction.startMs));
-    const first = frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(anchor.startMs, project.fps), project.fps);
-    const delayed = frameTimeMs(first + 2, project.fps);
-    const delta = delayed - reaction.startMs;
-    let expressionPair: ReturnType<typeof ownedComicCuePair> | undefined;
-    let end: number;
-    if (reaction.type === 'expression') {
-      const owned = reaction.comicCue;
-      if (!owned || owned.target.kind !== 'expression' || owned.target.mouth === 'freeze-rest' ||
-          owned.cue.dialogueId !== dialogueId || owned.cue.offsetFrames !== 0 ||
-          (actor?.mode !== 'composite' && !(actor?.mode === 'adaptive-parts' && actor.faceBinding)))
-        throw Error('只接受已生成并独立绑定的听者表情；不猜测手修键或整图替换。');
-      expressionPair = ownedComicCuePair(project, shot, { reeditCueId: reaction.id, cue: owned.cue, target: owned.target });
-      end = resolveComicCueTimes(shot, project.fps, { ...owned.cue, offsetFrames: 2 }).endMs;
-      // The restored face is evidence, not an assumption: omission must
-      // restore the same pre-existing expression without the pair.
-      const cleanShot = expressionPair.clean.shots.find(row => row.id === shotId)!;
-      const restored = evaluateShotAtTime(cleanShot, expressionPair.restore.startMs, expressionPair.clean).layers.find(row => row.id === layer.id);
-      if (expressionPair.restore.type !== 'expression' || restored?.currentExpressionId !== expressionPair.restore.expressionId)
-        throw Error('移除已拥有的表情键不能保持恢复表情；保留原版。');
-    } else {
-      const action = definition?.actions?.find(row => row.id === reaction.actionId);
-      const headParts = new Set(actor ? characterTemplateHeadParts(actor, layer).map(row => row.id) : []);
-      // Only native, formally bound head parts qualify: an action name is not
-      // a channel identity. Whole-image/bone/other-body tracks remain unsupported.
-      if (!action || !('kind' in action) || !action.tracks.length || action.boneTracks?.length ||
-          !action.headAnchorPartId || !headParts.has(action.headAnchorPartId) ||
-          action.tracks.some(track => !headParts.has(track.partId) ||
-            !['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY'].includes(track.property)))
-        throw Error('只接受已绑定、独立可编辑的头部通道；整图或身体混合动作保留原版。');
-      end = reaction.endMs + delta;
-    }
-    // Existing authored knowledge/reaction evidence is occurrence-specific.
-    // Never silently move/delete an event that supplies such evidence.
-    const ownedEventIds = new Set([reaction.id, ...(expressionPair ? [expressionPair.restore.id] : [])]);
-    if (project.editorialSequences?.some(sequence => sequence.reveals?.some(reveal =>
-      [reveal.happens, ...reveal.knowledge.map(row => row.at), ...reveal.evidence.map(row => row.at), ...reveal.reactions.map(row => row.at)]
-        .some(at => at.kind === 'driver' && at.shotId === shot.id && at.driver.kind === 'event' && ownedEventIds.has(at.driver.id)))))
-      throw Error('所选反应同时作为正式知情、事实或反应证据；请先明确重编该证据。');
-    const overlaps = (startMs: number, endMs: number) => startMs < end && reaction.startMs <= endMs;
-    const protectedOverlap = (range: { startMs: number; endMs: number } | undefined) => !range || !Number.isFinite(range.startMs) || !Number.isFinite(range.endMs) || range.endMs <= range.startMs ||
-      range.startMs < end && reaction.startMs < range.endMs;
-    if (reaction.startMs !== frameTimeMs(first, project.fps) || delta <= 0 || end > anchor.endMs || end > shot.durationMs ||
-        shot.timelineEvents.some(row => row.layerId === layer.id && row.id !== eventId && row.id !== expressionPair?.restore.id && overlaps(row.startMs, row.endMs)) ||
-        shot.dialogues.some(row => overlaps(row.startMs, row.endMs) &&
-          (row.speakerLayerId === layer.id || !row.speakerLayerId && row.characterId === (layer.source.kind === 'character' ? layer.source.characterId : null))) ||
-        layer.endEffectorLocks?.some(lock => protectedOverlap(lock.activeRange)) || layer.contactMarks?.length || layer.doorGrip ||
-        shot.layers.some(owner => owner.contactPasses?.some(pass => (owner.id === layer.id || pass.layerId === layer.id || pass.locks.some(lock => lock.layerId === layer.id)) && protectedOverlap(pass))) ||
-        layer.shotMotion?.tracks.length || layer.proceduralMotion || layer.maskTargets ||
-        shot.layers.some(row => row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id)))
-      throw Error('原版须已编排为所选触发首帧的独立反应，两帧延迟仍在有效区间且不跨保护或其它表演。');
-    if (expressionPair) {
-      if (mode === 'omit') return expressionPair.clean;
-      if (mode !== 'delay-two') throw Error('未知试演方式。');
-      return reeditComicCue(project, shot, { reeditCueId: reaction.id, cue: { ...expressionPair.cue, offsetFrames: 2 }, target: expressionPair.target });
-    }
-    if (reaction.type !== 'character-action') throw Error('反应通道不可用。');
-    // The existing comic omission verifies native source ownership, event
-    // anchors, related effects and dependent layers before either variant.
-    const omitted = rehearseComicPerfCue(project, shotId, { omitReactionEventId: eventId });
-    if (mode === 'omit') return omitted;
-    if (mode !== 'delay-two') throw Error('未知试演方式。');
-    return upsertCharacterActionEvent(project, shotId, layer.id, { eventId, actionId: reaction.actionId, startMs: delayed, endMs: end });
+    return auditionListenerReaction(project, shot, listenerReaction);
   }
   if (reeditCueId) {
     if (!cue || !target || muteEffects || omitReactionEventId || linePresentation) throw Error('只重编选中的视觉触发。');

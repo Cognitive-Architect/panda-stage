@@ -1,7 +1,7 @@
 import { OccurrenceKeyReworkInputSchema } from '../domain/models/occurrenceKeyRework';
 import { ReceiptModeSchema } from './receipt-mode';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
-import { ComicListenerTrialReceiptSchema } from '../domain/models/comicPerfCue';
+import { ComicListenerEnsembleSchema, ComicListenerTrialReceiptSchema } from '../domain/models/comicPerfCue';
 import { ComicArtworkChoiceSchema } from '../domain/models/comicArtworkChoice';
 import { RehearsalFollowMethodSchema } from '../domain/models/rehearsalFollowMethod';
 import { AssemblyHandRepairOperationGuardSchema } from './series-assembly-api';
@@ -325,6 +325,7 @@ export const RehearsalDraftSchema = z.strictObject({
   adoptionGate: RehearsalAdoptionGateSchema.optional(),
   liveComicCue: z.literal(true).optional(),
   comicListenerTrial: ComicListenerTrialReceiptSchema.optional(),
+  comicListenerEnsemble: ComicListenerEnsembleSchema.optional(),
   comicChoiceHistory: ComicChoiceHistorySchema.optional(),
   comicLiveArtwork: z.array(ArtworkVersionSchema).min(1).max(32).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
   comicChoiceConfirmed: ComicChoiceConfirmedSchema.optional(),
@@ -357,6 +358,9 @@ export const RehearsalDraftSchema = z.strictObject({
 }).refine(draft => !draft.comicListenerTrial || (draft.liveComicCue && draft.retainedForConfirmation &&
   draft.shotIds.length === 1 && draft.shotIds[0] === draft.comicListenerTrial.authorization.shotId && draft.comicListenerTrial.mode !== 'original'),
 'A listener comparison receipt belongs to the exact native confirmation candidate.')
+.refine(draft => !draft.comicListenerEnsemble || (draft.liveComicCue && draft.retainedForConfirmation &&
+  draft.shotIds.length === 1 && !draft.comicListenerTrial),
+'A listener ensemble receipt belongs to the exact native confirmation candidate.')
 .refine(draft => !draft.comicLiveArtwork || (draft.liveComicCue && draft.retainedForConfirmation),
 'A live comic artwork guard belongs only to the native confirmation path.')
 .refine(draft => !draft.comicChoiceHistory || (draft.liveComicCue && draft.retainedForConfirmation &&
