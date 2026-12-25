@@ -172,6 +172,7 @@ describe('IPC channel registry', () => {
       'desktop-automation:request',
       'desktop-automation:rehearsal-observation-control',
       'desktop-automation:rehearsal-playback-tail',
+      'desktop-automation:rehearsal-playback-control',
       'desktop-automation:response',
       'desktop-automation:import',
       'autorig:runtime-status',
