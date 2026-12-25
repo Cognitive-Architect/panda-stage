@@ -46,7 +46,7 @@ import { EditorialAudioMixSchema, LocalSfxGainRequestSchema } from '../domain/mo
 import { EditorialOccurrenceSchema, EditorialSequenceSchema, EditorialVoiceGuardSchema } from '../domain/models/editorialSequence';
 import { ShotStoryboardSchema } from '../domain/models/shotStoryboard';
 import { DirectorPreferencePatchSchema, DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
-import { EnsembleRecipeRunSchema, EnsembleRecipeSchema } from '../domain/models/actionRecipe';
+import { ComicExtractionSchema, EnsembleRecipeRunSchema, EnsembleRecipeSchema } from '../domain/models/actionRecipe';
 import { LayerProceduralControllersSchema, ProceduralBakeKeySchema } from '../domain/models/layerProceduralMotion';
 import { VectorSkinAnchorEditSchema, VectorSkinBrushStrokeSchema } from '../domain/models/vectorSkinBrush';
 import { NativeBitmapTraceOptionsSchema } from '../domain/models/nativeBitmapTrace';
@@ -1080,6 +1080,7 @@ const EnsembleExtractSelection = { ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), title: NameSchema, layerIds: z.array(z.uuid()).max(16), audioClipIds: z.array(z.uuid()).max(32).optional(),
     startMs: TimeMsSchema, endMs: TimeMsSchema, reference: EnsembleReferenceInputSchema.optional(), kinds: z.array(z.enum(['action', 'expression', 'preset', 'mouth', 'dialogue', 'sound', 'effect', 'prop', 'pose', 'pause', 'camera'])).min(1).max(11)
       .refine(items => new Set(items).size === items.length, 'Use unique extraction kinds.').optional(),
+    comic: ComicExtractionSchema.optional(),
     continuation: EnsembleExtractPage.optional(),
     omissionContinuation: EnsembleExtractPage.optional(),
     expectedSourceHash: z.string().regex(/^[a-f0-9]{64}$/u).optional() };

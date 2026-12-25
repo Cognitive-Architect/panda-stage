@@ -29,6 +29,11 @@ export const ComicListenerGazeSchema = z.strictObject({
   holdFrames: z.int().min(1).max(120), travel: z.number().positive().max(200),
   mode: z.enum(['immediate', 'pause-two']),
 });
+export const ComicGazeOwnershipSchema = z.strictObject({
+  id: IdSchema, shotId: IdSchema, input: ComicListenerGazeSchema, fps: z.number().positive(),
+  digest: z.hash('sha256'),
+});
+export type ComicGazeOwnership = z.infer<typeof ComicGazeOwnershipSchema>;
 const ComicListenerReactionSchema = z.strictObject({ ...listenerTriggerShape, listenerLayerId: IdSchema, eventId: IdSchema,
   knowledge: EditorialCharacterKnowledgeStateSchema.optional(), mode: z.enum(['delay-two', 'omit']) });
 const ComicListenerExpressionSchema = z.strictObject({ ...listenerTriggerShape, listenerLayerId: IdSchema,

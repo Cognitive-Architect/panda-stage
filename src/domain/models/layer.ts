@@ -1,3 +1,4 @@
+import { ComicGazeOwnershipSchema } from './comicPerfCue';
 import { SeatSupportInputSchema } from './seatSupport';
 import { ArtworkRegistrationSchema } from './artworkRegistration';
 import { DoorGripReceiptSchema } from './doorGrip';
@@ -483,6 +484,7 @@ export const LayerSchema = z
     flaGraphicInstanceTextOverrides: FlaGraphicInstanceTextOverridesSchema.optional(),
     animationSourceRange: AnimationSourceRangeSchema.optional(),
     shotMotion: ShotMotionSchema.optional(),
+    comicGazeOwnership: ComicGazeOwnershipSchema.optional(),
     creativeActionBindings: z.array(CreativeActionBindingSchema).optional(),
     ordinaryPopShakes: z.array(OrdinaryPopShakeRecordSchema).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
     /** Sparse per-instance authoring data; stable Part ID keys, independent of frozen animation bases. */

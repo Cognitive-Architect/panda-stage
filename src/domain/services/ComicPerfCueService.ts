@@ -7,7 +7,7 @@ import { resolveCharacterPartVisualSource, type MouthPoseSource } from '../model
 import { listTalkingAnimationImageIds, resolveCharacterFaceSourceOrNull } from '../selectors/characterFaceSource';
 import { projectShotMouth } from '../selectors/temporalRender';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
-import type { ComicListenerEventTrigger, ComicPerfCue } from '../models/comicPerfCue';
+import type { ComicListenerEventTrigger, ComicPerfCue, ComicGazeOwnership } from '../models/comicPerfCue';
 import { ProjectSchema, type Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
@@ -20,6 +20,7 @@ import { effectDriverTime } from '../models/effectCue';
 import { stagePickEditingScope } from './StagePickService';
 import { isNarratorDialogue } from '../models/dialogue';
 import { characterTemplateHeadParts } from './CharacterMotionTemplateService';
+import { collectProjectResourceClosure } from './ProjectResourceImportPlanner';
 import { planGazeFollow } from './GazeFollowService';
 import { upsertExpressionEventAtTime } from './ExpressionEventService';
 import { evaluateTargetMotionValues } from '../animation-track-ops';
@@ -118,7 +119,7 @@ const targetIdentity = (project: Project, shot: Shot, layer: Shot['layers'][numb
   return digest([source, signatures]);
 };
 
-function ownedComicCuePair(project: Project, shot: Shot, input: ComicPerfCue) {
+export function ownedComicCuePair(project: Project, shot: Shot, input: ComicPerfCue) {
   const begin = shot.timelineEvents.find(event => event.id === input.reeditCueId);
   if (!begin || (begin.type !== 'visibility' && begin.type !== 'expression') || !begin.comicCue)
     throw Error('旧触发没有可核对的生成身份；请选择新的独立排演，不猜测历史。');
@@ -261,6 +262,25 @@ function listenerAnchor(project: Project, shot: Shot, input: { dialogueId?: stri
 /** Author-calibrated gaze on an explicitly addressed part, not inferred plot.
  * A delayed trial leaves the same pose unchanged for the two-frame pause.
  * The ordinary gaze planner owns all authored-key and geometry guards. */
+function gazeDigest(project: Project, shot: Shot, input: ComicGazeOwnership['input']) {
+  const actor = shot.layers.find(row => row.id === input.listenerLayerId);
+  const target = shot.layers.find(row => row.id === input.targetLayerId);
+  const line = shot.dialogues.find(row => row.id === input.dialogueId);
+  if (!actor || !target || !line) return;
+  const { comicGazeOwnership: ignored, ...nativeActor } = actor; void ignored;
+  // Formal shot dependency traversal includes instance Part overrides, frozen bases,
+  // native Graphic resources, active character definitions and exact asset hashes.
+  // Do not assume that unchanged layer IDs imply unchanged visual geometry.
+  const closure = collectProjectResourceClosure(project, [{ kind: 'whole-shot', id: shot.id }]);
+  return digest([project.fps, shot.camera, nativeActor, target, line,
+    shot.audioClips.find(row => row.id === line.audioClipId),
+    closure.characters, closure.animations, closure.assets, closure.issues]);
+}
+export function currentComicGazeOwnership(project: Project, shot: Shot, layerId: string) {
+  const owned = shot.layers.find(row => row.id === layerId)?.comicGazeOwnership;
+  return owned && owned.shotId === shot.id && owned.fps === project.fps && gazeDigest(project, shot, owned.input) === owned.digest ? owned : undefined;
+}
+
 function auditionListenerGaze(project: Project, shot: Shot, input: NonNullable<ComicPerfCue['listenerGaze']>) {
   const anchor = listenerAnchor(project, shot, input);
   const layer = shot.layers.find(row => row.id === input.listenerLayerId);
@@ -297,7 +317,18 @@ function auditionListenerGaze(project: Project, shot: Shot, input: NonNullable<C
   // Both alternatives must share a free original start; never move existing
   // authored keys to manufacture a pause.
   const immediate = plan(first);
-  return input.mode === 'immediate' ? immediate : plan(first + 2);
+  const next = input.mode === 'immediate' ? immediate : plan(first + 2);
+  const changed = next.shots.find(row => row.id === shot.id)!;
+  // Existing action/SFX listener triggers retain their native G1 path. K1
+  // extraction currently rebinds only an exact authored dialogue gaze.
+  if (!input.dialogueId) return next;
+  const proof = gazeDigest(next, changed, input);
+  if (!proof) throw Error('眼神生成结果身份不可验证。');
+  return ProjectSchema.parse({ ...next, shots: next.shots.map(row => row.id !== shot.id ? row : {
+    ...row, layers: row.layers.map(item => item.id === layer.id ? { ...item, comicGazeOwnership: {
+      id: crypto.randomUUID(), shotId: shot.id, input, fps: project.fps, digest: proof,
+    } } : item),
+  }) });
 }
 
 /** Temporary expression uses the native switch/restore service and an explicit
