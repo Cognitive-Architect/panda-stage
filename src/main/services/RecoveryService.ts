@@ -486,7 +486,14 @@ export class RecoveryService {
       );
     }
     try {
-      const existing = await this.tryReadCandidate(projectRoot, recoveryFilePath, expectedProjectId);
+      // A historically selected candidate may have become unreadable after
+      // confirmation. Do not treat corrupt, wrong-project or unsupported
+      // contents as disposable. Only the missing manifest case may finish the
+      // existing filesystem-owned companion-removal retry.
+      const existing = await this.readCandidate(projectRoot, recoveryFilePath, expectedProjectId).catch(error => {
+        if (error instanceof RecoveryServiceError && error.code === 'RECOVERY_NOT_FOUND') return null;
+        throw error;
+      });
       if (existing && (existing.candidate.project.shotTakes?.length || existing.candidate.project.shotFinals?.length)) {
         const formal = migrateProject(JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot))));
         if (hasUnsettledImportantVersion(existing.candidate.project, formal)) {
