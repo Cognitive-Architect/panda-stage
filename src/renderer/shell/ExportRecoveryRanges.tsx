@@ -33,7 +33,8 @@ const editorialConservativeLabels: Record<EditorialSegmentConservativeReason, st
   'sequence-captions': '作品字幕', presentation: '交付构图', 'unresolved-occurrence': '出场范围未核实',
   'unresolved-take': '演法未核实', dialogue: '对白', 'shared-scene': '共享场景', 'effect-cue': '接点绑定',
   'recurring-rule': '重复规则', 'retained-duration': '保留的镜头内容', camera: '运镜',
-  'complex-timeline-event': '复杂动作', 'complex-layer': '复杂图层', 'visual-manifest-unavailable': '画面依赖未核实',
+  'complex-timeline-event': '复杂动作', 'complex-layer': '复杂图层', 'audio-driven-particle': '音频驱动粒子',
+  'visual-manifest-unavailable': '画面依赖未核实',
 };
 export function SegmentEvidenceList({ evidence }: { evidence: ExportSegmentEvidence }) {
   const conservative = evidence.segments.filter(row => row.editorial?.identityBasis === 'conservative-document');

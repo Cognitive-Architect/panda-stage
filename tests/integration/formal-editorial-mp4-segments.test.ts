@@ -9,7 +9,9 @@ import { ProjectSchema } from '../../src/domain';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { bindEffectCue, setEffectMarker } from '../../src/domain/services/EffectCueService';
-import { planOccurrenceSound } from '../../src/domain/services/EditorialCueRetimeService';
+import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
+import { sampleAttachedParticles } from '../../src/domain/particle-attachment';
+import { planEditorialCueRetime, planOccurrenceSound } from '../../src/domain/services/EditorialCueRetimeService';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
@@ -198,7 +200,7 @@ it('seals saved editorial still groups, reuses only verified cut slots and remix
   }
 }, 30_000);
 
-it('diagnoses a formal second-appearance SFX adoption against directly edited and cold exports', async () => {
+it('reuses qualified encoded pictures after a formal second-appearance SFX adoption without reusing stale sound', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-editorial-cue-proof-'));
   vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '1');
   const editor = new EditorProjectStore();
@@ -211,7 +213,7 @@ it('diagnoses a formal second-appearance SFX adoption against directly edited an
     const fs = new FileSystemService(path.join(root, 'work'), {
       inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
     });
-    const base = buildProject(), sequenceId = randomUUID(), soundId = randomUUID(), clipId = randomUUID();
+    const base = buildProject(), sequenceId = randomUUID(), soundId = randomUUID(), clipId = randomUUID(), eventId = randomUUID();
     const wave = Buffer.alloc(44 + 24000 * 2);
     wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
     wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
@@ -220,12 +222,14 @@ it('diagnoses a formal second-appearance SFX adoption against directly edited an
     // Deterministic synthetic impact, centered exactly at 120ms. Not a recording.
     for (let i = 0; i < 480; i++) wave.writeInt16LE(Math.round(22000 * Math.sin(i * Math.PI / 4)), 44 + (5760 + i) * 2);
     const image = Uint8Array.from(encodeRgbaPng({ width: 16, height: 16, data: new Uint8Array(1024).fill(255) }));
-    const source = { ...base.shots[0]!, durationMs: 2000, dialogues: [], timelineEvents: [],
+    const source = { ...base.shots[0]!, durationMs: 2000, dialogues: [],
+      timelineEvents: [{ id: eventId, layerId: IDS.layerAsset, type: 'move' as const, startMs: 958, endMs: 1250,
+        from: { x: 500, y: 600 }, to: { x: 620, y: 600 }, easing: 'linear' as const }],
       layers: base.shots[0]!.layers.filter(layer => layer.source.kind === 'asset'),
       audioClips: [{ id: clipId, name: 'synthetic impact', role: 'sfx', assetId: soundId,
         startMs: 838, endMs: 1338, offsetMs: 0, volume: 1, syncPointSourceMs: 120 }] };
     const other = { ...source, id: randomUUID(), name: 'middle',
-      layers: source.layers.map(layer => ({ ...layer, id: randomUUID() })), audioClips: [] };
+      layers: source.layers.map(layer => ({ ...layer, id: randomUUID() })), timelineEvents: [], audioClips: [] };
     other.backgroundLayerId = other.layers[0]!.id;
     const rows = [source, other, source].map((shot, index) => ({ id: randomUUID(), shotId: shot.id,
       sourceInMs: 0, sourceOutMs: 2000, rate: index === 1 ? 2 : 1 }));
@@ -237,7 +241,7 @@ it('diagnoses a formal second-appearance SFX adoption against directly edited an
         mimeType: 'audio/wav', durationMs: 500, sha256: sha(wave), metadata: { status: 'ready', warnings: [] } }] });
     const marked = setEffectMarker(plain, source.id, { name: 'impact', timeMs: 958 });
     const bound = bindEffectCue(marked.project, source.id, { name: 'impact', driver: { kind: 'marker', id: marked.marker.id },
-      layerIds: [], eventIds: [], audioClipIds: [clipId] });
+      layerIds: [], eventIds: [eventId], audioClipIds: [clipId] });
     const project = bound.project;
     const projectRoot = path.join(root, 'episode.pandastage');
     const disk = new ProjectFileSystemService();
@@ -262,7 +266,13 @@ it('diagnoses a formal second-appearance SFX adoption against directly edited an
         // real FFmpeg encoding/concat/mix, not physical Windows pixel proof.
         const pos = mapProjectTime(renderingProject, request.timeMs);
         const evaluated = evaluateExportShotAtTime(renderingProject, pos.shot!, pos.shotLocalTimeMs, undefined, undefined, undefined, undefined, pos.occurrenceId);
-        const offset = Math.round(evaluated.layers[1]!.x);
+        // This fixture also exercises the native particle visual clock; the
+        // controlled PNG records actual particle samples from that evaluation.
+        const particles = pos.shot!.layers.flatMap(layer => {
+          const pose = evaluated.layers.find(row => row.id === layer.id);
+          return layer.particleEmitter && pose ? sampleAttachedParticles(renderingProject, pos.shot!, layer, pose, evaluated.timeMs) : [];
+        });
+        const offset = Math.round(evaluated.layers[1]!.x) + particles.reduce((n, sprite) => n + 17 + Math.round(sprite.x + sprite.y), 0);
         const data = Uint8Array.from({ length: 1024 }, (_, i) => i % 4 === 3 ? 255 : (i + request.frameIndex * 7 + offset) % 255);
         return { ...request, width: 16, height: 16, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 16, height: 16, data })) };
       },
@@ -311,6 +321,7 @@ it('diagnoses a formal second-appearance SFX adoption against directly edited an
     const earlier = editor.getSnapshot()!.project;
     expect(editorialClock(earlier).spans.map(span => span.shot.audioClips[0]?.startMs)).toEqual([838, undefined, 713]);
     expect(editorialClock(earlier).spans[2]!.shot.effectCues?.[0]?.audioSyncOffsets).toEqual([{ clipId, offsetMs: -125 }]);
+    expect(editorialClock(earlier).spans[2]!.shot.timelineEvents).toEqual(project.shots[0]!.timelineEvents);
     const early = await deliver('early', earlier);
     const cold = await deliver('early-cold', earlier, serviceFor('cold'));
     const decoded = async (file: string, stream: 'v' | 'a') => (await run(ffmpegPath,
@@ -336,6 +347,11 @@ it('diagnoses a formal second-appearance SFX adoption against directly edited an
     // The base source has never changed and a new private Take really was pinned.
     expect(earlier.editorialSequences![0]!.occurrences.map(row => row.takeId ?? null)).toEqual([null, null, earlyId]);
     expect(early.result.exportStats?.soundtrack).toBe('mixed');
+    const expectEncodedPictureReuse = (delivery: typeof baseline) => {
+      expect(delivery.captures).toHaveLength(0);
+      expect(delivery.result.exportStats).toMatchObject({ renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 120, encodedSegmentsReused: 3 });
+    };
+    expectEncodedPictureReuse(early);
     const evidence = ExportSegmentEvidenceSchema.parse(early.result.exportStats?.segmentEvidence);
     const priorProof = ExportSegmentEvidenceSchema.parse(baseline.result.exportStats?.segmentEvidence).editorialDependencies!;
     const currentProof = evidence.editorialDependencies!;
@@ -349,15 +365,18 @@ it('diagnoses a formal second-appearance SFX adoption against directly edited an
     expect(evidence.segments.map(row => row.editorial)).toEqual(rows.map((row, i) => expect.objectContaining({
       occurrenceId: row.id, takeId: i === 2 ? earlyId : i === 0 ? earlier.shotTakes![0]!.activeId : null,
       sourceInMs: 0, sourceOutMs: 2000, rate: row.rate,
-      identityBasis: 'conservative-document', conservativeReasons: ['effect-cue'],
+      identityBasis: 'resolved-sequence-picture', conservativeReasons: [],
     })));
-    expect(evidence.segments.map(row => row.redrawReason)).toEqual(['no-indexed-match', 'no-indexed-match', 'no-indexed-match']);
-    expect(evidence.segments.every((row, i) => row.cacheIdentity !== baseline.result.exportStats!.segmentEvidence!.segments[i]!.cacheIdentity)).toBe(true);
+    expect(evidence.segments.map(row => row.outcome)).toEqual(['retained', 'retained', 'retained']);
+    expect(evidence.segments.map(row => row.redrawReason)).toEqual([undefined, undefined, undefined]);
+    expect(evidence.segments.map(row => row.cacheIdentity)).toEqual(baseline.result.exportStats!.segmentEvidence!.segments.map(row => row.cacheIdentity));
     expect(evidence.segments.map(row => row.editorial?.frozenAudioSources)).toEqual([1, 1, 1]);
-    expect(early.captures).toHaveLength(120);
     expect(early.result.exportStats?.renderedFrames).toBe(early.captures.length);
+    const encodedPicture = async (file: string) => (await run(ffmpegPath,
+      ['-v', 'error', '-i', file, '-map', '0:v:0', '-c', 'copy', '-f', 'hash', '-hash', 'sha256', '-'])).stdout;
+    expect(await encodedPicture(early.outputPath)).toBe(await encodedPicture(baseline.outputPath));
     // Directly edited (no cue-driven planner) control retains the same cue;
-    // the conservative document identity is affected by both paths.
+    // it must have the same qualified picture and newly mixed soundtrack.
     const directId = randomUUID(), activeId = randomUUID();
     const direct = ProjectSchema.parse({ ...project,
       shotTakes: [{ shotId: source.id, activeId, takes: [{ id: activeId, name: 'Original', overrides: [] },
@@ -366,8 +385,8 @@ it('diagnoses a formal second-appearance SFX adoption against directly edited an
       editorialSequences: project.editorialSequences!.map(seq => ({ ...seq,
         occurrences: seq.occurrences.map(row => row.id === input.occurrenceId ? { ...row, takeId: directId } : row) })) });
     const edited = await deliver('direct', direct);
-    expect(edited.result.exportStats?.segmentEvidence?.segments.every(row => row.editorial?.identityBasis === 'conservative-document')).toBe(true);
-    expect(edited.captures).toHaveLength(120);
+    expect(edited.result.exportStats?.segmentEvidence?.segments.every(row => row.editorial?.identityBasis === 'resolved-sequence-picture')).toBe(true);
+    expectEncodedPictureReuse(edited);
     expect(edited.result.exportStats?.segmentEvidence?.editorialDependencies).toEqual(currentProof);
     expect(await decoded(edited.outputPath, 'v')).toBe(video);
     expect(await decoded(edited.outputPath, 'a')).toBe(await decoded(early.outputPath, 'a'));
@@ -377,11 +396,41 @@ it('diagnoses a formal second-appearance SFX adoption against directly edited an
     expect(await decoded(returned.outputPath, 'v')).toBe(video);
     expect(await decoded(returned.outputPath, 'a')).toBe(await decoded(baseline.outputPath, 'a'));
     expect(returned.result.exportStats?.segmentEvidence?.editorialDependencies).toEqual(priorProof);
+    expectEncodedPictureReuse(returned);
     expect(editor.undo()).toBe(true);
     expect(editor.getSnapshot()!.project.editorialSequences![0]!.occurrences[2]!.takeId).toBe(earlyId);
     const undo = await deliver('undo', editor.getSnapshot()!.project);
     expect(await decoded(undo.outputPath, 'a')).toBe(await decoded(early.outputPath, 'a'));
     expect(undo.result.exportStats?.segmentEvidence?.editorialDependencies).toEqual(currentProof);
+    expectEncodedPictureReuse(undo);
+    // Moving the actual same cue (rather than its independent recording)
+    // also moves its visual follower. It must not borrow the old encoded picture.
+    const moved = planEditorialCueRetime(earlier, { sequenceId, occurrenceId: input.occurrenceId,
+      cueId: input.cueId, deltaFrames: 2 });
+    expect(editorialClock(moved.project).spans[2]!.shot.timelineEvents[0]!.startMs).not.toBe(958);
+    expect(editorialClock(moved.project).spans[0]!.shot.timelineEvents[0]!.startMs).toBe(958);
+    const visualEdit = await deliver('visual-edit', moved.project);
+    expect(visualEdit.captures.length).toBeGreaterThan(0);
+    expect(await decoded(visualEdit.outputPath, 'v')).not.toBe(video);
+    // A native bitmap particle can follow a recording directly, without the
+    // EffectCue relationship used above. Changing only its driver timing must
+    // re-encode the corresponding image, not silently borrow the old particles.
+    const particleProject = ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id === source.id ? { ...row,
+      effectCues: undefined,
+      layers: row.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer,
+        particleEmitter: { ...DEFAULT_PARTICLE_EMITTER, count: 2, lifetimeMs: 240, lifetimeVariation: 0,
+          space: 'local', driver: { kind: 'audio', id: clipId, edge: 'start' } } } : layer),
+    } : row) });
+    const particleWarm = serviceFor('particle-warm');
+    const oldParticles = await deliver('particle-base', particleProject, particleWarm);
+    const particleRetimed = ProjectSchema.parse({ ...particleProject, shots: particleProject.shots.map(row => row.id === source.id
+      ? { ...row, audioClips: row.audioClips.map(clip => clip.id === clipId ? { ...clip, startMs: 713, endMs: 1213 } : clip) }
+      : row) });
+    const newParticles = await deliver('particle-edit', particleRetimed, particleWarm);
+    expect(newParticles.captures.length).toBeGreaterThan(0);
+    expect(newParticles.result.exportStats?.segmentEvidence?.segments.every(row =>
+      row.editorial?.identityBasis === 'conservative-document' && row.editorial.conservativeReasons.includes('audio-driven-particle'))).toBe(true);
+    expect(await decoded(newParticles.outputPath, 'v')).not.toBe(await decoded(oldParticles.outputPath, 'v'));
     expect(await readFile(baseline.outputPath)).toEqual(originalBytes);
   } finally {
     editor.clear();

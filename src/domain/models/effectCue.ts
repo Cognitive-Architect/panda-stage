@@ -102,3 +102,19 @@ export function normalizeEffectCues(shot: Shot): Shot {
   return cues.length === shot.effectCues.length && cues.every((cue, i) => cue === shot.effectCues?.[i])
     ? shot : { ...shot, effectCues: cues };
 }
+
+
+/** A render-time proof may use already-authored cue followers only when the
+ * live driver and every target reference still agree with the saved cue. */
+export function hasVerifiedEffectCues(shot: Shot): boolean {
+  const cues = shot.effectCues;
+  if (!cues?.length) return true;
+  const layerIds = new Set(shot.layers.map(layer => layer.id));
+  const normalized = normalizeEffectCues(shot).effectCues;
+  if (!normalized || normalized.length !== cues.length) return false;
+  return cues.every((cue, i) =>
+    normalized[i] === cue &&
+    effectDriverTime(shot, cue.driver) === cue.lastDriverMs &&
+    (!cue.sourceLayerId || layerIds.has(cue.sourceLayerId)) &&
+    (!cue.anchorLayerId || layerIds.has(cue.anchorLayerId)));
+}

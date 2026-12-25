@@ -10,6 +10,7 @@ import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { approvedShotIds } from '../../domain/services/ShotFinalService';
 import type { Shot } from '../../domain/models';
+import { hasAudioDrivenParticleClock } from '../../domain/models/particleEmitter';
 import type { IdleShotHints } from '../../shared/export-idle';
 import { MAX_VERIFIED_WEBM_SEGMENT_FRAMES, type EditorialSegmentConservativeReason, type ExportSegmentEvidence, type SegmentEvidenceRow, type SegmentRecoveryRange, type SegmentRedrawReasons } from '../../shared/export-production-check';
 import type { ProjectFrameScheduleEntry } from '../../shared/export-types';
@@ -25,7 +26,7 @@ import {
 } from './export-cache-budget';
 import { isFrozenStill } from './export-still-shot';
 import { frameIndexForTimeMs, resolveExportFrameAuthoringTime } from '../../domain/timeline/frame-grid';
-import { frozenVisualInputs, pictureSettings, shotVisualCommon, stableFrozenMediaManifest, visualManifest } from './export-visual-inputs';
+import { frozenVisualInputs, pictureSettings, resolvedEditorialPictureInputs, shotVisualCommon, stableFrozenMediaManifest, visualManifest } from './export-visual-inputs';
 import { prepareRepeatFrame } from './export-repeat-frame';
 import { planEditorialSegmentQualification } from './export-editorial-segment-plan';
 import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
@@ -224,7 +225,8 @@ export async function planMixedMp4Segments(input: FrozenExportInput, frames: Ite
 /** Opt-in saved editorial stills. R5 supplies the exact global frame clock.
  * For independent plain-image shots, bind the resolved shot and the remaining
  * frozen catalog instead of unrelated shot contents. Complex/retimed groups
- * keep their conservative full-document identity; transitions remain private. */
+ * use the verified resolved picture document when its sound-only dependencies
+ * are provable, otherwise keep the conservative document identity. Transitions remain private. */
 export async function planEditorialMp4Segments(input: FrozenExportInput,
   frameCount: number, route: string, encoder: string, signal?: AbortSignal,
   fontEnvironment?: string, audioMixPlan?: ExportAudioMixPlan | null): Promise<Layout[] | undefined> {
@@ -255,9 +257,13 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
   if (new Set(images.map(row => row[0])).size !== images.length ||
       candidate.mediaManifest.filter(row => row.kind === 'image').length !== images.length) return;
   const stableMedia = stableFrozenMediaManifest(candidate);
-  const identity = hash(['editorial-still-segments-v2', route, encoder, candidate.project, scope,
+  images.sort(([a], [b]) => a.localeCompare(b));
+  // Only serialize the old whole-document fallback if a row actually needs
+  // it. The verified resolved-picture route has its own explicit inputs.
+  let identity: string | undefined;
+  const conservativeIdentity = () => identity ??= hash(['editorial-still-segments-v2', route, encoder, candidate.project, scope,
     candidate.cameraMode, candidate.presentationId, candidate.dialogueSilence, candidate.audioBus, candidate.mutedRoles,
-    stableMedia, images.sort(([a], [b]) => a.localeCompare(b)), settings, fontEnvironment]);
+    stableMedia, images, settings, fontEnvironment]);
   // Only separate sound from pictures when *every* resolved occurrence is a
   // local plain bitmap scene. Use the actual selected Take, not the enclosing
   // Shot or the take ID alone. Crosscut captions, cue-driven visuals and other
@@ -272,6 +278,12 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
   if (spans.length !== sequence.occurrences.length) conservativeReasons.add('unresolved-occurrence');
   if (!sequence.occurrences.every(row => !row.takeId || candidate.project.shotTakes?.some(set =>
     set.shotId === row.shotId && set.takes.some(take => take.id === row.takeId)))) conservativeReasons.add('unresolved-take');
+  // The formal Stage also resolves the original source Shot by ID. A
+  // private Take can override/remove a particle declaration while the
+  // original bitmap still consumes the recording clock in visualParts.
+  const sourceIds = new Set(sequence.occurrences.map(row => row.shotId));
+  if (view.shots.some(shot => sourceIds.has(shot.id) && hasAudioDrivenParticleClock(shot)) ||
+      spans.some(({ shot }) => hasAudioDrivenParticleClock(shot))) conservativeReasons.add('audio-driven-particle');
   for (const { shot } of spans) {
     if (shot.dialogues.length) conservativeReasons.add('dialogue');
     if (shot.sharedSceneLink) conservativeReasons.add('shared-scene');
@@ -301,6 +313,18 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
   // key. Exact frame sampling is bound below; blend spans stay private.
   const pictureIdentity = localIdentity && pictures && !pictures.reason
     ? hash(['editorial-still-complete-picture-v1', localIdentity, pictures.visualShots]) : undefined;
+  // For scenes excluded from the old plain-bitmap proof, bind the complete
+  // resolved picture document and original source Shots, not a projected
+  // subset of per-frame draw instructions. Unknown drivers stay on the old
+  // full-document path; no new reuse can bypass the encoded-slot checks.
+  let resolvedIdentity: string | undefined;
+  if (!localIdentity) {
+    try {
+      const resolvedInputs = resolvedEditorialPictureInputs(candidate, view, spans.map(span => span.shot), fontEnvironment);
+      if (resolvedInputs) resolvedIdentity = hash(['editorial-still-resolved-picture-v1', route, encoder,
+        scope, settings, resolvedInputs]);
+    } catch { /* A missing visual dependency cannot authorize reuse. */ }
+  }
   const audioSources = stableMedia.filter(row => row.kind === 'audio')
     .map(row => [row.assetId, row.mimeType, row.sha256] as const).sort(([a], [b]) => a.localeCompare(b));
   const frozenAudioSources = audioSources.length;
@@ -329,15 +353,16 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
       ? row.rate === 1 && !row.reverse
         ? hash([localIdentity, row.occurrenceId, row.fromFrame, count, clock, shot])
         : hash([pictureIdentity, row.occurrenceId, row.fromFrame, count, clock])
-      : undefined;
-    layout.push({ from: row.fromFrame, count, cacheKey: scoped ?? hash([identity, row]), editorialDependencies,
+      : resolvedIdentity && clock && !row.outgoingOccurrenceId
+        ? hash([resolvedIdentity, row.occurrenceId, row.fromFrame, count, clock]) : undefined;
+    layout.push({ from: row.fromFrame, count, cacheKey: scoped ?? hash([conservativeIdentity(), row]), editorialDependencies,
       editorial: { sequenceId: plan.sequenceId, occurrenceId: row.occurrenceId, shotId: row.shotId, takeId: row.takeId,
         sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs, firstSourceMs: row.firstSourceMs,
         lastSourceMs: row.lastSourceMs, rate: row.rate, reverse: row.reverse,
         identityBasis: row.outgoingOccurrenceId ? 'private-transition' : scoped
-          ? row.rate === 1 && !row.reverse ? 'resolved-occurrence-picture' : 'resolved-sequence-picture'
+          ? localIdentity && row.rate === 1 && !row.reverse ? 'resolved-occurrence-picture' : 'resolved-sequence-picture'
           : 'conservative-document',
-        conservativeReasons: [...conservativeReasons], frozenImageSources: images.length, frozenAudioSources },
+        conservativeReasons: scoped ? [] : [...conservativeReasons], frozenImageSources: images.length, frozenAudioSources },
       ...(row.outgoingOccurrenceId && { cacheable: false as const, ineligibleReason: 'unverified-editorial-transition' as const }),
       name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
   }

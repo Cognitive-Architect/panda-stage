@@ -194,7 +194,7 @@ const SegmentComparisonBasisSchema = z.strictObject({
 const EditorialSegmentConservativeReasonSchema = z.enum([
   'sequence-captions', 'presentation', 'unresolved-occurrence', 'unresolved-take', 'dialogue',
   'shared-scene', 'effect-cue', 'recurring-rule', 'retained-duration', 'camera',
-  'complex-timeline-event', 'complex-layer', 'visual-manifest-unavailable',
+  'complex-timeline-event', 'complex-layer', 'audio-driven-particle', 'visual-manifest-unavailable',
 ]);
 export type EditorialSegmentConservativeReason = z.infer<typeof EditorialSegmentConservativeReasonSchema>;
 const EditorialSegmentEvidenceSchema = z.strictObject({

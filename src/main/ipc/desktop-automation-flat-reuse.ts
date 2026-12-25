@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { effectDriverTime, normalizeEffectCues } from '../../domain/models/effectCue';
+import { hasVerifiedEffectCues } from '../../domain/models/effectCue';
 import type { Asset, Project, Shot } from '../../domain';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 
@@ -50,25 +50,6 @@ export function flatMotionProof(project: Project, shot: Shot): FlatShotProof | u
     layer.visualPlaceholder || layer.startTimeMs || layer.animationPlayback || layer.animationTimeLink ||
     layer.depthKeys?.length || layer.endEffectorLocks?.length || layer.controllerTracks?.length)) return;
   return flatShotProof(project, { ...shot, layers: shot.layers.map(layer => ({ ...layer, shotMotion: undefined })) });
-}
-
-/**
- * Accept effect cues only when every cue is settled at its live driver clock
- * with intact target references. Formal pose evaluation then captures every
- * visual follower (layers, events, parent keys, camera keys, dialogues) while
- * leaving unsettled or dangling cues on the conservative full-capture path.
- */
-function hasVerifiedEffectCues(shot: Shot): boolean {
-  const cues = shot.effectCues;
-  if (!cues?.length) return true;
-  const layerIds = new Set(shot.layers.map(layer => layer.id));
-  const normalized = normalizeEffectCues(shot).effectCues;
-  if (!normalized || normalized.length !== cues.length) return false;
-  return cues.every((cue, i) =>
-    normalized[i] === cue &&
-    effectDriverTime(shot, cue.driver) === cue.lastDriverMs &&
-    (!cue.sourceLayerId || layerIds.has(cue.sourceLayerId)) &&
-    (!cue.anchorLayerId || layerIds.has(cue.anchorLayerId)));
 }
 
 /**

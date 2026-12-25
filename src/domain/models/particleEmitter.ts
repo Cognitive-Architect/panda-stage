@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { AnimationCurveSchema, AnimationInterpolationSchema } from './animationKeys';
 import { EffectDriverSchema } from './effectCue';
+import type { Shot } from './shot';
 
 export const MAX_LIVE_PARTICLES = 512;
 const ms = z.number().int().nonnegative().max(120_000);
@@ -105,3 +106,10 @@ export const DEFAULT_PARTICLE_EMITTER: Readonly<ParticleEmitter> = Object.freeze
   speedVariation: 0.35, startMs: 0, delayMs: 0, durationMs: 1800, lifetimeMs: 900, lifetimeVariation: 0.2,
   size: 0.25, sizeVariation: 0.3, seed: 42, end: 'drain',
 });
+
+
+/** The formal particle sampler reads these recording clocks even when an
+ * ordinary bitmap emitter has no EffectCue. */
+export function hasAudioDrivenParticleClock(shot: Pick<Shot, 'layers'>): boolean {
+  return shot.layers.some(layer => layer.particleEmitter?.driver?.kind === 'audio');
+}
