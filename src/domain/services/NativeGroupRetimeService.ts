@@ -11,10 +11,10 @@ import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { animatedContactPoints } from './AnimatedContactComparisonService';
 import { inspectGripSlipVersions } from './GripSlipCheckService';
 import { hasCurrentGeneratedContactPass } from './GeneratedContactPass';
-import { retimeGeneratedPropCatch } from './PropHandoffService';
+import { assertPropFlightVisible, propCopies, retimeGeneratedPropCatch } from './PropHandoffService';
 
 const digest = (value: unknown) => bytesToHex(sha256(stableReceiptJson(value)));
-type NativeReceipt = {
+export type NativeReceipt = {
   kind: NativeGroupMember['kind']; id: string; mode: NativeGroupMember['mode'];
   beforeMs: number; afterMs: number; beforeEndMs: number; afterEndMs: number;
   evidence: Record<string, unknown>;
@@ -57,10 +57,69 @@ export function readGeneratedCatchMember(project: Project, shotId: string, layer
     timeDomain: 'shot-source-frames' as const };
 }
 
+/** One explicitly selected cue may own a native catch; it is not a generic
+ * exception for contacts or arbitrary cue-driven layers. */
+export function isNativeBoundCatch(shot: Shot, marker: { id: string; timeMs: number },
+  cue: NonNullable<Shot['effectCues']>[number], row: NativeGroupMember | undefined) {
+  if (row?.kind !== 'generated-catch' || row.mode === 'fixed') return false;
+  const prop = shot.layers.find(layer => layer.id === row.layerId);
+  const timing = prop?.contactPasses?.[0]?.catchTiming;
+  return !!timing && !!prop && generatedCatchMemberReceipt(shot, prop.id) === row.expectedReceipt &&
+    frameTimeMs(timing.frame) === marker.timeMs && cue.driver.kind === 'marker' && cue.driver.id === marker.id &&
+    cue.lastDriverMs === marker.timeMs && cue.layerIds.length === 1 && cue.layerIds[0] === prop.id &&
+    !cue.eventIds.length && !cue.parentKeys?.length && !cue.cameraKeyTimes?.length && !cue.dialogueIds?.length;
+}
+
+/** Full authored ancestry, not just the current frame: the native catch
+ * validates launch, grip, release and output samples. A later layer edit
+ * may affect an actor even if the parent's current frame is different. */
+export function boundCatchDependencyIds(shot: Shot, propId: string) {
+  const prop = shot.layers.find(row => row.id === propId);
+  const pass = prop?.contactPasses?.[0], timing = pass?.catchTiming;
+  const dependencies = new Set<string>();
+  const visit = (id: string | undefined | null) => {
+    if (!id || dependencies.has(id)) return;
+    dependencies.add(id);
+    const layer = shot.layers.find(row => row.id === id);
+    if (!layer) return;
+    visit(layer.parentLayerId);
+    for (const key of layer.parentKeys ?? []) visit(key.parentLayerId);
+    visit(layer.animationTimeLink?.sourceLayerId);
+    for (const mask of shot.layers.filter(row => row.maskTargets?.includes(id))) visit(mask.id);
+  };
+  visit(propId);
+  // Use the native uniqueness validator's exact asset identity set. A
+  // currently offstage copy (or its parent) is still a visual dependency.
+  if (prop) for (const id of propCopies(shot, prop)) visit(id);
+  visit(timing?.receiverId);
+  visit(timing?.flight.releaseFromActorId);
+  for (const lock of pass?.locks ?? []) visit(lock.layerId);
+  return dependencies;
+}
+
+/** Later independent visual edits may affect camera/viewport evaluation.
+ * Recheck the final native visibility proof only when such edits coexist;
+ * never regenerate or mutate contact keys a second time. */
+export function verifyBoundCatchFinalVisibility(project: Project, shotId: string, members: readonly NativeReceipt[]) {
+  const shot = project.shots.find(row => row.id === shotId)!;
+  for (const member of members) {
+    const pass = shot.layers.find(row => row.id === member.id)?.contactPasses?.[0];
+    if (!pass?.catchTiming) throw Error('生成接住最终原生回执丢失。');
+    assertPropFlightVisible(project, shotId, member.id, pass.startMs, pass.endMs, pass.catchTiming.flight.outputFps);
+  }
+}
+
+type BoundCatchSettlement = {
+  cueId: string; fromMs: number; toMs: number;
+  settle: () => { project: Project; contactGapPx: number; maxHoldGapPx: number };
+};
+
 export function planNativeGroupRetime(base: Project, edited: Project, shotId: string,
-  input: OrdinaryPositionGroupRetime, followFrames: number | undefined) {
+  input: OrdinaryPositionGroupRetime, followFrames: number | undefined, boundCatch?: BoundCatchSettlement) {
   const group = input.nativeGroup;
   if (!group) return { project: edited, members: [] as NativeReceipt[] };
+  if (boundCatch && (group.members.length !== 1 || group.members[0]!.kind !== 'generated-catch'))
+    throw Error('绑定接住求解器只能消费一个准确生成成员。');
   const original = base.shots.find(shot => shot.id === shotId)!;
   if (!nativeGroupScopeAllowed(base, original))
     throw Error('生成接触或新视线仅可在独立完整源镜共同改时；共享、裁切或已有演法请从原接触入口另留独立镜头。');
@@ -97,6 +156,13 @@ export function planNativeGroupRetime(base: Project, edited: Project, shotId: st
         throw Error(label + '：生成接住回执或握点已变化，保留原演法。');
       const fromMs = frameTimeMs(timing.frame), releaseMs = frameTimeMs(timing.releaseFrame);
       const toMs = frameTimeMs(timing.frame + shift), toReleaseMs = frameTimeMs(timing.releaseFrame + shift);
+      if (boundCatch) {
+        const cue = original.effectCues?.find(row => row.id === boundCatch.cueId);
+        const marker = cue?.driver.kind === 'marker' && original.timelineMarkers?.find(row => row.id === cue.driver.id);
+        if (!cue || !marker || !isNativeBoundCatch(original, marker, cue, row) || !shift ||
+            fromMs !== boundCatch.fromMs || toMs !== boundCatch.toMs)
+          throw Error(label + '：标记与生成接住须明确选择同一准确帧；保留原接住及声音。');
+      }
       if (row.mode !== 'fixed' && shift) {
         if (timing.frame + shift <= timing.flight.startFrame)
           throw Error(label + '：接住点不能越过原脱手起点。');
@@ -107,7 +173,7 @@ export function planNativeGroupRetime(base: Project, edited: Project, shotId: st
         if (sourceLayer.maskTargets?.length || sourceLayer.doorGrip || sourceLayer.animationTimeLink || sourceLayer.pinWarp ||
             sourceLayer.effectStack?.length || sourceLayer.visualEffects || sourceLayer.proceduralMotion || sourceLayer.controllerTracks?.length ||
             sourceLayer.particleEmitter || sourceLayer.endEffectorLocks?.length ||
-            original.effectCues?.some(cue => cue.layerIds.includes(layerId) || cue.sourceLayerId === layerId || cue.anchorLayerId === layerId) ||
+            original.effectCues?.some(cue => (cue.id !== boundCatch?.cueId && cue.layerIds.includes(layerId)) || cue.sourceLayerId === layerId || cue.anchorLayerId === layerId) ||
             original.dialogueAnchors?.some(anchor => anchor.target.kind === 'motion' && anchor.target.layerId === layerId) ||
             original.timelineEvents.some(event => event.layerId === layerId) ||
             original.layers.some(layer => layer.id !== layerId && (layer.parentLayerId === layerId ||
@@ -118,14 +184,16 @@ export function planNativeGroupRetime(base: Project, edited: Project, shotId: st
               contact.handoffSource?.shotId === shotId && contact.handoffSource.propId === layerId))))
           throw Error(label + '：仍有正式接点、对白、跨镜或反向依赖；请在原接触/接点入口编辑，不静默联动。');
         const beforeProject = project;
-        const result = retimeGeneratedPropCatch(project, shotId, layerId, fromMs, toMs);
+        // For a bound marker the cue solver owns both native contact and audio settlement.
+        // The caller retains the strict full-shot sound/marker/cue postconditions.
+        const result = boundCatch ? boundCatch.settle() : retimeGeneratedPropCatch(project, shotId, layerId, fromMs, toMs);
         const after = result.project.shots.find(shot => shot.id === shotId)!;
         const prop = after.layers.find(layer => layer.id === layerId)!;
         const rebuilt = prop.contactPasses?.[0]?.catchTiming;
         if (!rebuilt || rebuilt.frame !== timing.frame + shift || rebuilt.releaseFrame !== timing.releaseFrame + shift ||
             stableReceiptJson(rebuilt.flight) !== stableReceiptJson(timing.flight) ||
             rebuilt.receiverId !== timing.receiverId || rebuilt.handId !== timing.handId || rebuilt.markId !== timing.markId ||
-            stableReceiptJson({ ...after, layers: [] }) !== stableReceiptJson({ ...current, layers: [] }) ||
+            (!boundCatch && stableReceiptJson({ ...after, layers: [] }) !== stableReceiptJson({ ...current, layers: [] })) ||
             current.layers.some(layer => layer.id !== layerId && stableReceiptJson(layer) !== stableReceiptJson(after.layers.find(now => now.id === layer.id))))
           throw Error(label + '：原生接住未保持准确握持、释放和未选对象；整组未采纳。');
         let gripCheck: Record<string, unknown> = { status: 'unverified', reason: '未指定实际手掌与道具的像素标点；原生几何接触，不代表画面已验。' };
@@ -151,7 +219,7 @@ export function planNativeGroupRetime(base: Project, edited: Project, shotId: st
         project = result.project;
         members.push({ kind: row.kind, id: prop.id, mode: row.mode, beforeMs: fromMs, afterMs: toMs,
           beforeEndMs: releaseMs, afterEndMs: toReleaseMs,
-          evidence: { basis: 'native-generated-contact', launchMs: pass.startMs, maxHoldGapPx: result.maxHoldGapPx,
+          evidence: { basis: 'native-generated-contact', ...(boundCatch && { cueId: boundCatch.cueId }), launchMs: pass.startMs, maxHoldGapPx: result.maxHoldGapPx,
             contactGapPx: result.contactGapPx, gripCheck, requiresVisualReview: true } });
       } else members.push({ kind: row.kind, id: layerId, mode: row.mode, beforeMs: fromMs, afterMs: fromMs,
         beforeEndMs: releaseMs, afterEndMs: releaseMs, evidence: { status: 'unchanged' } });

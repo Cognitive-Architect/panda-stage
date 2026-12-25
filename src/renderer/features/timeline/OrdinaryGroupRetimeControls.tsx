@@ -146,6 +146,7 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     includedSounds.map(clip => ({ id: clip.id, mode: soundMode(clip.id) as 'follow' | 'fixed' | 'independent' })),
     authorizedLayerIds.filter(id => motionChoices[id]?.mode !== 'excluded'),
     objects.filter(id => motionChoices[id]?.mode !== 'excluded'),
+    nativeMembers,
   ) : undefined;
   const cueLayerOptions = soundInspection?.layers ?? [];
   const liveConflicts = soundInspection?.conflicts ?? [];

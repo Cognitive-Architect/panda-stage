@@ -4,7 +4,7 @@ import { ProjectSchema, type Project } from './models/project';
 import { assertShotEditable } from './models/shotFinal';
 import { OrdinaryPopShakeRecordSchema, SecondShakeReceiptSchema, type OrdinaryLayerPopShake,
   type OrdinaryPopShakeRecord, type SecondShakeReceipt, type OrdinaryPositionComposition, type OrdinaryPositionRangeRetime,
-  OrdinaryPositionGroupRetimeSchema, type OrdinaryPositionGroupRetime, OrdinaryTransformAmplitudeSchema, type OrdinaryTransformAmplitude } from './models/ordinaryLayerPerformance';
+  OrdinaryPositionGroupRetimeSchema, type OrdinaryPositionGroupRetime, type NativeGroupMember, OrdinaryTransformAmplitudeSchema, type OrdinaryTransformAmplitude } from './models/ordinaryLayerPerformance';
 import { stableReceiptJson } from './scene/stable-receipt-json';
 import { canInsertLayerRootMotion } from './layer-animation';
 import { evaluateAnimationTrackAtExactTime, evaluateAnimationTrackAtTime } from './evaluate-animation-core';
@@ -12,7 +12,7 @@ import { evaluateTargetMotionValues, targetTracks, type TransformAnimationMotion
 import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from './timeline/frame-grid';
 import { resolveOccurrenceExclusiveBounds } from './services/EditorialCueRetimeService';
 import { shotTakeOverrides } from './services/RehearsalChanges';
-import { planNativeGroupRetime } from './services/NativeGroupRetimeService';
+import { boundCatchDependencyIds, isNativeBoundCatch, planNativeGroupRetime, type NativeReceipt, verifyBoundCatchFinalVisibility } from './services/NativeGroupRetimeService';
 export { generatedCatchMemberReceipt } from './services/NativeGroupRetimeService';
 import { planEffectCueRetime } from './services/EffectCueRetimeService';
 import { planClipGroupMove, applyClipGroupMove } from './services/TimelineClipGroupService';
@@ -523,6 +523,7 @@ function analyzeOrdinarySoundGroup(
   clips: readonly { id: string; mode: 'follow' | 'fixed' | 'independent' }[],
   authorizedLayerIds: readonly string[] = [],
   entryLayerIds: readonly string[] = [],
+  nativeMembers: readonly NativeGroupMember[] = [],
 ) {
   const clipById = new Map(shot.audioClips.map(clip => [clip.id, clip]));
   const layerById = new Map(shot.layers.map(layer => [layer.id, layer]));
@@ -608,7 +609,9 @@ function analyzeOrdinarySoundGroup(
         });
         continue;
       }
-      if (layer.contactPasses?.length || shot.dialogueAnchors?.some(anchor => anchor.target.kind === 'motion' && anchor.target.layerId === id)) {
+      const verifiedNativeCatch = layer.contactPasses?.length && isNativeBoundCatch(shot, marker, cue,
+        nativeMembers.find(row => row.kind === 'generated-catch' && row.layerId === id));
+      if ((layer.contactPasses?.length && !verifiedNativeCatch) || shot.dialogueAnchors?.some(anchor => anchor.target.kind === 'motion' && anchor.target.layerId === id)) {
         pushConflict({
           code: 'layer-constrained',
           subjectId: layer.id,
@@ -673,8 +676,9 @@ export function inspectOrdinarySoundGroup(
   clips: readonly { id: string; mode: 'follow' | 'fixed' | 'independent' }[],
   authorizedLayerIds: readonly string[] = [],
   entryLayerIds: readonly string[] = [],
+  nativeMembers: readonly NativeGroupMember[] = [],
 ): OrdinarySoundGroupInspection {
-  const { layers, conflicts } = analyzeOrdinarySoundGroup(shot, markers, clips, authorizedLayerIds, entryLayerIds);
+  const { layers, conflicts } = analyzeOrdinarySoundGroup(shot, markers, clips, authorizedLayerIds, entryLayerIds, nativeMembers);
   return { layers, conflicts };
 }
 
@@ -701,7 +705,7 @@ function shiftCueLayerExpected(layer: Shot['layers'][number], deltaMs: number, d
  * authorized and are settled once by the cue planner. */
 function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string, input: OrdinaryPositionGroupRetime, source: Shot, pinnedTake: boolean) {
   const group = input.soundGroup;
-  if (!group) return { project: edited };
+  if (!group) return { project: edited, nativeMembers: [] as NativeReceipt[], verifyBoundVisibility: false };
   const shot = base.shots.find(row => row.id === shotId)!;
   const { beforeMs, afterMs, deltaMs, anchorKey } = ordinarySoundAnchorMapping(input.entries, group);
   const actualAnchor = edited.shots.find(row => row.id === shotId)?.layers.find(row => row.id === group.anchor.layerId)
@@ -746,6 +750,7 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
     group.clips.map(row => ({ id: row.expected.id, mode: row.mode })),
     group.authorizedLayerIds ?? [],
     input.entries.map(entry => entry.layerId),
+    input.nativeGroup?.members,
   );
   if (analysis.conflicts.length) throw new OrdinarySoundGroupConflictError(analysis.conflicts[0]!);
   if (analysis.unauthorizedByMarker.size) {
@@ -766,11 +771,35 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
     const driver = markerCues.find(row => row.cue.audioClipIds.includes(id));
     clipDeltas.set(id, policy?.mode === 'independent' ? policy.deltaMs! : driver ? markerDelta(driver.marker.id) : deltaMs);
   }
+  const nativeBound = new Map([...analysis.drivenLayers].flatMap(([id, entry]) => {
+    const row = input.nativeGroup?.members.find(row => row.kind === 'generated-catch' && row.layerId === id);
+    return row && isNativeBoundCatch(shot, entry.marker, entry.cue, row) ? [[id, row] as const] : [];
+  }));
+  // Never let a later cue/native gaze change geometry used by a bound native
+  // contact. Validate the entire selected set before any cue settlement, so
+  // rearranging marker order cannot turn an invalid catch into a valid one.
+  for (const [id] of nativeBound) {
+    const dependencies = boundCatchDependencyIds(shot, id);
+    const conflicts = [...analysis.drivenLayers].some(([otherId, entry]) =>
+      otherId !== id && dependencies.has(otherId) && markerDelta(entry.marker.id) !== 0) ||
+      input.nativeGroup?.members.some(row => {
+        const otherId = row.kind === 'generated-catch' ? row.layerId : row.gaze.layerId;
+        return otherId !== id && row.mode !== 'fixed' && dependencies.has(otherId);
+      });
+    if (conflicts) throw Error('生成接住的接手者、脱手者、手骨所属图层、同素材副本或其父级依赖也将改变；请分开预演，不采纳整组。');
+  }
+  const nativeMembers: NativeReceipt[] = [];
+  const nativeExpectedLayers = new Map<string, Shot['layers'][number]>();
+  const chosenNativeAnchor = input.nativeGroup?.anchor;
+  const nativeMapping = chosenNativeAnchor ? ordinarySoundAnchorMapping(input.entries, {
+    anchor: chosenNativeAnchor, eventMapping: chosenNativeAnchor.eventMapping, clips: [], markers: [],
+  }) : { beforeMs, afterMs };
+  const nativeFollowFrames = frameIndexForTimeMs(nativeMapping.afterMs) - frameIndexForTimeMs(nativeMapping.beforeMs);
   const cueDrivenLayerIds = new Map<string, { marker: NonNullable<Shot['timelineMarkers']>[number]; cue: NonNullable<Shot['effectCues']>[number]; layer: Shot['layers'][number]; deltaFrames: number; deltaMs: number }>();
   for (const [id, entry] of analysis.drivenLayers) {
     const deltaMs = markerDelta(entry.marker.id);
     const deltaFrames = deltaMs ? frameIndexForTimeMs(entry.marker.timeMs + deltaMs) - frameIndexForTimeMs(entry.marker.timeMs) : 0;
-    if (deltaMs) {
+    if (deltaMs && !nativeBound.has(id)) {
       const movedPairs = cueLayerMovedTimes(entry.layer).map(time => ({
         time,
         nextTime: shiftCueTimestamp(time, deltaMs, deltaFrames),
@@ -836,7 +865,10 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
   let candidate = edited;
   for (const { marker, cue } of markerCues) {
     const deltaMs = markerDelta(marker.id);
-    if (!deltaMs) { cue.audioClipIds.forEach(id => consumed.add(id)); continue; }
+    if (!deltaMs) {
+      if (cue.layerIds.some(id => nativeBound.has(id))) throw Error('生成接住与其绑定标记须在同一准确帧移动。');
+      cue.audioClipIds.forEach(id => consumed.add(id)); continue;
+    }
     const policy = cue.audioClipIds.filter(id => explicit.get(id)?.mode === 'fixed' && !cue.lockedAudioClipIds?.includes(id))
       .map(clipId => ({ clipId, mode: 'lock' as const }));
     // Materialized occurrence playback may already pin an independently
@@ -854,10 +886,27 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
         ...row, effectCues: row.effectCues?.map(item => item.id === cue.id ? { ...item, audioSyncOffsets: syncOffsets } : item),
       }) };
     }
-    const result = planEffectCueRetime(candidate, shotId, cue.id, marker.timeMs + deltaMs, policy);
-    if (result.receipt.conflicts.length || !result.receipt.changed)
-      throw Error(result.receipt.conflicts[0] ?? '指定响点无法平移。');
-    candidate = result.project;
+    const settle = () => {
+      const result = planEffectCueRetime(candidate, shotId, cue.id, marker.timeMs + deltaMs, policy);
+      if (result.receipt.conflicts.length || !result.receipt.changed)
+        throw Error(result.receipt.conflicts[0] ?? '指定响点无法平移。');
+      return result;
+    };
+    const native = nativeBound.get(cue.layerIds[0]!);
+    if (native) {
+      const result = planNativeGroupRetime(base, candidate, shotId, {
+        ...input, nativeGroup: { members: [native] },
+      }, nativeFollowFrames, { cueId: cue.id, fromMs: marker.timeMs, toMs: marker.timeMs + deltaMs,
+        settle: () => {
+          const result = settle();
+          if (!result.nativeCatchEvidence) throw Error('原接点未产生原生生成接住证据。');
+          return { project: result.project, ...result.nativeCatchEvidence };
+        } });
+      candidate = result.project;
+      nativeMembers.push(...result.members);
+      nativeExpectedLayers.set(cue.layerIds[0]!, candidate.shots.find(row => row.id === shotId)!
+        .layers.find(row => row.id === cue.layerIds[0])!);
+    } else candidate = settle().project;
     cue.audioClipIds.forEach(id => consumed.add(id));
   }
   for (const [shift, refs] of movements) {
@@ -870,6 +919,8 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
   const after = candidate.shots.find(row => row.id === shotId)!;
   const editedShot = edited.shots.find(row => row.id === shotId)!;
   const expectedLayers = editedShot.layers.map(layer => {
+    const native = nativeExpectedLayers.get(layer.id);
+    if (native) return native;
     const driven = cueDrivenLayerIds.get(layer.id);
     return driven && driven.deltaMs ? shiftCueLayerExpected(layer, driven.deltaMs, driven.deltaFrames) : layer;
   });
@@ -894,7 +945,7 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
   }
   if (expectedMarkers && markerCues.some(({ marker }) => markerDelta(marker.id))) candidate = { ...candidate, shots: candidate.shots.map(row => row.id === shotId ?
     { ...row, timelineMarkers: expectedMarkers } : row) };
-  const authorizedLayerReceipts = [...cueDrivenLayerIds.values()].map(({ marker, cue, layer }) => {
+  const authorizedLayerReceipts = [...cueDrivenLayerIds.values()].filter(row => !nativeExpectedLayers.has(row.layer.id)).map(({ marker, cue, layer }) => {
     const updated = after.layers.find(row => row.id === layer.id)!;
     const beforeTimes = cueLayerMovedTimes(layer);
     const afterTimes = cueLayerMovedTimes(updated);
@@ -903,7 +954,11 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
     return { id: layer.id, name: layer.name, markerId: marker.id, cueId: cue.id,
       mode: 'follow' as const, authorized: true as const, beforeMs: layerBeforeMs, afterMs: layerAfterMs };
   });
-  return { project: candidate, soundGroup: { deltaMs,
+  const verifyBoundVisibility = nativeMembers.length > 0 && ([...analysis.drivenLayers].filter(([, entry]) =>
+    markerDelta(entry.marker.id) !== 0).length > 1 ||
+    input.nativeGroup?.members.some(row => row.mode !== 'fixed' && !nativeMembers.some(done =>
+      row.kind === 'generated-catch' && done.id === row.layerId)));
+  return { project: candidate, nativeMembers, verifyBoundVisibility, soundGroup: { deltaMs,
     anchor: group.anchor, ...(group.eventMapping && { eventMapping: { beforeMs, afterMs } }), markers: verifiedMarkers.map(marker => ({ id: marker.id, beforeMs: marker.timeMs, afterMs: marker.timeMs + markerDelta(marker.id) })),
     clips: [...new Set([...following, ...fixed])].map(id => ({ id, name: clips.get(id)!.name,
       explicit: explicit.has(id), markerFollow: consumed.has(id), mode: (following.has(id) ? explicit.get(id)?.mode ?? 'follow' : 'fixed') as 'follow' | 'fixed' | 'independent',
@@ -1078,17 +1133,20 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
   const sounds = retimeOrdinaryGroupSound(base, edited, shotId, input, source, !!occurrence?.takeId);
   edited = sounds.project;
   const soundGroup = sounds.soundGroup;
-  if (input.nativeGroup) {
+  for (const row of sounds.nativeMembers) member(row);
+  const remainingNative = input.nativeGroup?.members.filter(row => !sounds.nativeMembers.some(done => row.kind === 'generated-catch' && row.layerId === done.id));
+  if (input.nativeGroup && remainingNative?.length) {
     const chosen = input.nativeGroup.anchor;
     const mapping = chosen ? ordinarySoundAnchorMapping(input.entries, {
       anchor: { layerId: chosen.layerId, property: chosen.property, timeMs: chosen.timeMs },
       eventMapping: chosen.eventMapping, clips: [], markers: [],
     }) : input.soundGroup ? ordinarySoundAnchorMapping(input.entries, input.soundGroup) : undefined;
-    const result = planNativeGroupRetime(base, edited, shotId, input, mapping &&
+    const result = planNativeGroupRetime(base, edited, shotId, { ...input, nativeGroup: { ...input.nativeGroup, members: remainingNative } }, mapping &&
       frameIndexForTimeMs(mapping.afterMs) - frameIndexForTimeMs(mapping.beforeMs));
     edited = result.project;
     for (const row of result.members) member(row);
   }
+  if (sounds.verifyBoundVisibility) verifyBoundCatchFinalVisibility(edited, shotId, sounds.nativeMembers);
   for (const row of soundGroup?.markers ?? []) member({ kind: 'marker', ...row,
     mode: input.soundGroup?.markerPolicies?.find(policy => policy.id === row.id)?.mode ?? 'follow' });
   for (const row of soundGroup?.clips ?? []) {

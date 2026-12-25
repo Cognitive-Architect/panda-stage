@@ -14,6 +14,7 @@ import { ProjectSchema } from '../../src/domain/models/project';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { planOrdinaryPositionGroupRetime, generatedCatchMemberReceipt } from '../../src/domain/ordinary-layer-performance';
 import { planAuthoredPropCatch } from '../../src/domain/services/PropHandoffService';
+import { bindEffectCue, setEffectMarker } from '../../src/domain/services/EffectCueService';
 import { resolveLayerParentBindingAtTime } from '../../src/domain/layer-parent-space';
 import { handoffFixture } from '../helpers/propHandoffFixture';
 import { buildBoneFixture } from '../helpers/boneTreeFixtures';
@@ -239,4 +240,247 @@ it('refuses new gaze with an unselected world particle anchored on the moved rea
     }] },
   })).toThrow(/粒子.*部件/);
   expect(particles.project).toEqual(original);
+});
+
+it('settles a uniquely bound catch, its marker and pre-roll sound once with the native group through formal Agent, and reverses safely', async () => {
+  const { project, shotId, input } = handoffFixture();
+  const caught = planAuthoredPropCatch(project, shotId, { propId: input.propId, receiverId: input.second.actorId,
+    handId: input.second.handId, markId: input.second.markId, frame: 12, releaseFrame: 16,
+    flight: { startFrame: 6, liftPx: 60 } }).project;
+  const base = ordinaryMember(caught, shotId);
+  const audioId = crypto.randomUUID(), clipId = crypto.randomUUID();
+  const audio = ProjectSchema.parse({ ...base.project, assets: [...base.project.assets, {
+    id: audioId, kind: 'audio', name: '响点', relativePath: 'fx.wav', mimeType: 'audio/wav', durationMs: 1000,
+  }], shots: base.project.shots.map(shot => shot.id !== shotId ? shot : { ...shot, audioClips: [{
+    id: clipId, assetId: audioId, name: '响点', role: 'sfx', startMs: 380, endMs: 750, offsetMs: 0, volume: 1, syncPointSourceMs: 120,
+  }] }) });
+  const marked = setEffectMarker(audio, shotId, { name: '接住', timeMs: frameTimeMs(12) });
+  const bound = bindEffectCue(marked.project, shotId, { name: '接住', driver: { kind: 'marker', id: marked.marker.id },
+    layerIds: [input.propId], eventIds: [], audioClipIds: [clipId] }).project;
+  const original = bound.shots.find(row => row.id === shotId)!;
+  const clip = original.audioClips[0]!;
+  editor.open('/tmp/native-group-bound.pandastage', bound);
+  shotStore.select(shotId);
+  const sessionId = crypto.randomUUID();
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: crypto.randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  try {
+    const state = run({ name: 'state' });
+    if (!state.ok) throw Error(state.message);
+    const query = () => {
+      const response = run({ name: 'query', target: { kind: 'object', shotId, layerId: input.propId } });
+      if (!response.ok) throw Error(response.message);
+      return (response.data.object as { generatedCatch: { expectedReceipt: string; gripFrame: number; releaseFrame: number } }).generatedCatch;
+    };
+    const info = query();
+    const plan = { startMs: 0, endMs: original.durationMs, entries: [base.entry],
+      soundGroup: { anchor: { layerId: base.entry.layerId, property, timeMs: frameTimeMs(12) }, clips: [{ expected: clip, mode: 'follow' as const }],
+        markers: [marked.marker], authorizedLayerIds: [input.propId] },
+      nativeGroup: { members: [{ kind: 'generated-catch' as const, layerId: input.propId, expectedReceipt: info.expectedReceipt, mode: 'follow' as const }] } };
+    const revision = editor.getSnapshot()!.revision;
+    const call = (draft: object, preview: boolean) => run({ name: 'layer.keyframe', shotId, layerId: base.entry.layerId,
+      session: state.data.session, expectedRevision: editor.getSnapshot()!.revision, edit: { kind: 'retime-position-group', preview, ...draft } });
+    const preview = call(plan, true);
+    expect(preview.ok, preview.ok ? undefined : preview.message).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(bound);
+    const refused = [
+      { ...plan, soundGroup: { ...plan.soundGroup, authorizedLayerIds: [] } },
+      { ...plan, nativeGroup: undefined },
+      { ...plan, soundGroup: { ...plan.soundGroup, markerPolicies: [{ id: marked.marker.id, mode: 'independent', deltaMs: 84 }] } },
+      { ...plan, protectedRanges: [{ startMs: 500, endMs: 700 }] },
+    ];
+    for (const invalid of refused) expect(call(invalid, false).ok).toBe(false);
+    expect(editor.getSnapshot()!.revision).toBe(revision);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+    if (preview.ok) {
+      const rows = preview.data.members as Array<{ kind: string; id: string }>;
+      expect(rows.filter(row => row.id === input.propId)).toEqual([expect.objectContaining({ kind: 'generated-catch', beforeMs: 500, afterMs: 583,
+        evidence: expect.objectContaining({ cueId: original.effectCues![0]!.id }) })]);
+    }
+    // The existing controls expose the native and marker authorities
+    // separately and require both before showing a valid candidate.
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const selected: TimelineTimeSelectionRef[] = base.entry.expectedKeys.map(key => ({ kind: 'property-key',
+      layerId: base.entry.layerId, target: { kind: 'layer', layerId: base.entry.layerId }, property, timeMs: key.timeMs }));
+    selectionStore.setSelectedLayerIds([base.entry.layerId], base.entry.layerId);
+    selectionStore.selectTimeItems(selected);
+    const host = document.body.appendChild(document.createElement('div')), root = createRoot(host), onDraft = vi.fn();
+    const select = async (selector: string, value: string) => act(async () => {
+      const el = host.querySelector<HTMLSelectElement>(selector)!;
+      el.value = value; el.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    try {
+      await act(async () => root.render(createElement(OrdinaryGroupRetimeControls, {
+        snapshot: editor.getSnapshot()!, shot: original, layerId: base.entry.layerId, selected, onDraft,
+      })));
+      const findCheck = (label: string) => [...host.querySelectorAll('label')].find(row => row.textContent?.includes(label))!.querySelector<HTMLInputElement>('input[type=checkbox]')!;
+      await act(async () => findCheck('接住 · 500ms · 标记').click());
+      expect(host.querySelector('[data-conflict-code=layer-constrained]')).not.toBeNull();
+      await act(async () => host.querySelector<HTMLInputElement>('input[aria-label="道具 生成接住"]')!.click());
+      expect(host.querySelector('[data-conflict-code=layer-constrained]')).toBeNull();
+      await act(async () => findCheck('需额外授权 · 随标记“接住”同移：道具').click());
+      await select('[data-testid=group-retime-protection]', 'none');
+      await select('[data-testid=group-retime-sound-anchor]', base.entry.layerId + ':' + property + ':500');
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+      expect(host.querySelector('[role=alert]')).toBeNull();
+      expect(onDraft.mock.lastCall?.[0]?.project.shots[0].audioClips[0]).toEqual({ ...clip, startMs: 463, endMs: 833 });
+      expect(editor.getSnapshot()!.project).toEqual(bound);
+    } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+    const adopted = call(plan, false);
+    expect(adopted.ok, adopted.ok ? undefined : adopted.message).toBe(true);
+    if (adopted.ok && preview.ok) expect(adopted.data.members).toEqual(preview.data.members);
+    const updated = editor.getSnapshot()!.project.shots.find(row => row.id === shotId)!;
+    expect(query()).toMatchObject({ gripFrame: 14, releaseFrame: 18 });
+    expect(updated.audioClips[0]).toEqual({ ...clip, startMs: 463, endMs: 833 });
+    expect(updated.timelineMarkers?.[0]?.timeMs).toBe(frameTimeMs(14));
+    expect(updated.effectCues?.[0]?.lastDriverMs).toBe(frameTimeMs(14));
+    expect(call(plan, false).ok).toBe(false); // stale original group cannot settle twice
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(bound);
+    expect(query()).toEqual(info);
+    // The cue planner's explicit fixed-audio policy still retains the native evidence.
+    const locked = call({ ...plan, soundGroup: { ...plan.soundGroup, clips: [{ expected: clip, mode: 'fixed' }] } }, false);
+    expect(locked.ok, locked.ok ? undefined : locked.message).toBe(true);
+    const lockedShot = editor.getSnapshot()!.project.shots.find(row => row.id === shotId)!;
+    expect(lockedShot.audioClips[0]).toEqual(clip);
+    expect(lockedShot.effectCues?.[0]?.lockedAudioClipIds).toContain(clipId);
+    expect(query()).toMatchObject({ gripFrame: 14, releaseFrame: 18 });
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(bound);
+    // Reverse from the original in the same formal native direction.
+    const reversed = { ...plan, entries: [{ ...base.entry, offsetFrames: -2 }] };
+    const result = call(reversed, false);
+    expect(result.ok, result.ok ? undefined : result.message).toBe(true);
+    expect(query()).toMatchObject({ gripFrame: 10, releaseFrame: 14 });
+    expect(editor.getSnapshot()!.project.shots[0]!.audioClips[0]).toEqual({ ...clip, startMs: 297, endMs: 667 });
+  } finally { editor.clear(); }
+});
+
+it('rejects a mixed bound catch and receiver-moving cue in either marker order with zero writes', () => {
+  const { project, shotId, input, sleevePart } = handoffFixture();
+  const caught = planAuthoredPropCatch(project, shotId, { propId: input.propId, receiverId: input.second.actorId,
+    handId: input.second.handId, markId: input.second.markId, frame: 12, releaseFrame: 16,
+    flight: { startFrame: 6, liftPx: 60 } }).project;
+  const base = ordinaryMember(caught, shotId);
+  const marked = setEffectMarker(base.project, shotId, { name: '接住', timeMs: frameTimeMs(12) });
+  const catchBound = bindEffectCue(marked.project, shotId, { name: '接住', driver: { kind: 'marker', id: marked.marker.id },
+    layerIds: [input.propId], eventIds: [], audioClipIds: [] }).project;
+  const receiverMarker = setEffectMarker(catchBound, shotId, { name: '移动接手者', timeMs: frameTimeMs(12) });
+  const bound = bindEffectCue(receiverMarker.project, shotId, { name: '移动接手者', driver: { kind: 'marker', id: receiverMarker.marker.id },
+    layerIds: [input.second.actorId], eventIds: [], audioClipIds: [] }).project;
+  editor.open('/tmp/native-group-mixed.pandastage', bound);
+  shotStore.select(shotId);
+  const sessionId = crypto.randomUUID();
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: crypto.randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  try {
+    const state = run({ name: 'state' });
+    if (!state.ok) throw Error(state.message);
+    const query = run({ name: 'query', target: { kind: 'object', shotId, layerId: input.propId } });
+    if (!query.ok) throw Error(query.message);
+    const info = (query.data.object as { generatedCatch: { expectedReceipt: string } }).generatedCatch;
+    const revision = editor.getSnapshot()!.revision;
+    const shot = bound.shots.find(row => row.id === shotId)!;
+    for (const markers of [[marked.marker, receiverMarker.marker], [receiverMarker.marker, marked.marker]]) {
+      const result = run({ name: 'layer.keyframe', shotId, layerId: base.entry.layerId, session: state.data.session,
+        expectedRevision: revision, edit: { kind: 'retime-position-group', preview: false, startMs: 0, endMs: shot.durationMs,
+          entries: [base.entry], soundGroup: { anchor: { layerId: base.entry.layerId, property, timeMs: frameTimeMs(12) },
+            clips: [], markers, authorizedLayerIds: [input.propId, input.second.actorId] },
+          nativeGroup: { members: [{ kind: 'generated-catch', layerId: input.propId, expectedReceipt: info.expectedReceipt, mode: 'follow' }] },
+        } });
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.message).toMatch(/接手者.*依赖/);
+      expect(editor.getSnapshot()!.project).toEqual(bound);
+      expect(editor.getSnapshot()!.revision).toBe(revision);
+      expect(editor.history.getSnapshot().undoCount).toBe(0);
+    }
+    const gaze = run({ name: 'layer.keyframe', shotId, layerId: base.entry.layerId, session: state.data.session,
+      expectedRevision: revision, edit: { kind: 'retime-position-group', preview: false, startMs: 0, endMs: shot.durationMs,
+        entries: [base.entry], soundGroup: { anchor: { layerId: base.entry.layerId, property, timeMs: frameTimeMs(12) },
+          clips: [], markers: [marked.marker], authorizedLayerIds: [input.propId] },
+        nativeGroup: { members: [{ kind: 'generated-catch', layerId: input.propId, expectedReceipt: info.expectedReceipt, mode: 'follow' },
+          { kind: 'new-gaze', mode: 'independent', offsetFrames: 2, gaze: {
+            layerId: input.second.actorId, targetLayerId: base.entry.layerId, originPartId: sleevePart,
+            eyePartIds: [], headPartIds: [sleevePart], headStartFrame: 6, endFrame: 16, leadFrames: 0,
+            eyeTravel: 0, headTravel: 10, unavailable: 'hold',
+          } }] },
+      } });
+    expect(gaze.ok).toBe(false);
+    if (!gaze.ok) expect(gaze.message).toMatch(/接手者.*依赖/);
+    expect(editor.getSnapshot()!.project).toEqual(bound);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+  } finally { editor.clear(); }
+});
+
+it('refuses a cue moving a same-image copy onto stage during a bound grip in either marker order', () => {
+  const { project, shotId, input } = handoffFixture();
+  const caught = planAuthoredPropCatch(project, shotId, { propId: input.propId, receiverId: input.second.actorId,
+    handId: input.second.handId, markId: input.second.markId, frame: 12, releaseFrame: 16,
+    flight: { startFrame: 6, liftPx: 60 } }).project;
+  const base = ordinaryMember(caught, shotId);
+  const shot = base.project.shots.find(row => row.id === shotId)!;
+  const prop = shot.layers.find(row => row.id === input.propId)!;
+  const copyId = crypto.randomUUID();
+  // Still images have no startTimeMs; use the actual native stepped position
+  // to bring the same asset from fully outside the viewport onto stage.
+  const withCopy = ProjectSchema.parse({ ...base.project, shots: base.project.shots.map(row => row.id !== shotId ? row : {
+    ...row, layers: [...row.layers, { ...prop, id: copyId, name: '另一份道具', x: 10000, y: 400,
+      contactPasses: undefined, contactMarks: undefined, parentLayerId: undefined, parentAttachment: undefined, parentSpaceOffset: undefined,
+      parentKeys: undefined, shotMotion: { tracks: [{ target: { kind: 'layer', layerId: copyId }, property,
+        keys: [{ timeMs: 0, value: 0, interpolationToNext: 'step' }, { timeMs: frameTimeMs(20), value: -9300, interpolationToNext: 'step' }] }] },
+    }] }) });
+  const marked = setEffectMarker(withCopy, shotId, { name: '接住', timeMs: frameTimeMs(12) });
+  const catchBound = bindEffectCue(marked.project, shotId, { name: '接住', driver: { kind: 'marker', id: marked.marker.id },
+    layerIds: [input.propId], eventIds: [], audioClipIds: [] }).project;
+  const copyMarker = setEffectMarker(catchBound, shotId, { name: '副本道具进场', timeMs: frameTimeMs(20) });
+  const bound = bindEffectCue(copyMarker.project, shotId, { name: '副本道具进场', driver: { kind: 'marker', id: copyMarker.marker.id },
+    layerIds: [copyId], eventIds: [], audioClipIds: [] }).project;
+  editor.open('/tmp/native-group-copy.pandastage', bound);
+  shotStore.select(shotId);
+  const sessionId = crypto.randomUUID();
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: crypto.randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  try {
+    const state = run({ name: 'state' });
+    if (!state.ok) throw Error(state.message);
+    const query = run({ name: 'query', target: { kind: 'object', shotId, layerId: input.propId } });
+    if (!query.ok) throw Error(query.message);
+    const info = (query.data.object as { generatedCatch: { expectedReceipt: string } }).generatedCatch;
+    const revision = editor.getSnapshot()!.revision;
+    for (const markers of [[marked.marker, copyMarker.marker], [copyMarker.marker, marked.marker]]) {
+      const result = run({ name: 'layer.keyframe', shotId, layerId: base.entry.layerId, session: state.data.session,
+        expectedRevision: revision, edit: { kind: 'retime-position-group', preview: false, startMs: 0, endMs: shot.durationMs,
+          entries: [base.entry], soundGroup: { anchor: { layerId: base.entry.layerId, property, timeMs: frameTimeMs(12) },
+            clips: [], markers, authorizedLayerIds: [input.propId, copyId],
+            markerPolicies: [{ id: copyMarker.marker.id, mode: 'independent', deltaMs: frameTimeMs(16) - frameTimeMs(20) }] },
+          nativeGroup: { members: [{ kind: 'generated-catch', layerId: input.propId, expectedReceipt: info.expectedReceipt, mode: 'follow' }] },
+        } });
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.message).toMatch(/同素材.*依赖/);
+      expect(editor.getSnapshot()!.project).toEqual(bound);
+      expect(editor.getSnapshot()!.revision).toBe(revision);
+      expect(editor.history.getSnapshot().undoCount).toBe(0);
+    }
+    // An otherwise identical *different-image* visual cue is legal; the
+    // final visibility validator sees the actual settled multitrack shot.
+    const differentAsset = shot.layers.find(row => row.id === base.entry.layerId)!.source;
+    const unrelated = ProjectSchema.parse({ ...bound, shots: bound.shots.map(row => row.id !== shotId ? row : {
+      ...row, layers: row.layers.map(layer => layer.id !== copyId ? layer : { ...layer, source: differentAsset }),
+    }) });
+    const accepted = planOrdinaryPositionGroupRetime(unrelated, shotId, {
+      startMs: 0, endMs: shot.durationMs, entries: [base.entry],
+      soundGroup: { anchor: { layerId: base.entry.layerId, property, timeMs: frameTimeMs(12) },
+        clips: [], markers: [marked.marker, copyMarker.marker], authorizedLayerIds: [input.propId, copyId],
+        markerPolicies: [{ id: copyMarker.marker.id, mode: 'independent', deltaMs: frameTimeMs(16) - frameTimeMs(20) }] },
+      nativeGroup: { members: [{ kind: 'generated-catch', layerId: input.propId, expectedReceipt: info.expectedReceipt, mode: 'follow' }] },
+    });
+    const candidate = accepted.project.shots.find(row => row.id === shotId)!;
+    expect(candidate.layers.find(row => row.id === copyId)?.shotMotion?.tracks[0]?.keys.at(-1)?.timeMs).toBe(frameTimeMs(16));
+    expect(candidate.layers.find(row => row.id === input.propId)?.contactPasses?.[0]?.catchTiming).toMatchObject({ frame: 14, releaseFrame: 18 });
+    expect(editor.getSnapshot()!.project).toEqual(bound);
+  } finally { editor.clear(); }
 });

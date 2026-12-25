@@ -159,7 +159,8 @@ function planNativeCueRetime(project: Project, shotId: string, cueId: string, ta
       fixed.push({ kind: 'contact', id: catchOwner.id, label: catchOwner.name + '（脱手起点）', beforeMs: launchMs, afterMs: launchMs });
     }
     following.push(...rows);
-    return { project: candidate, receipt: { ...receipt, changed: true } };
+    return { project: candidate, receipt: { ...receipt, changed: true },
+      ...(contact && { nativeCatchEvidence: { contactGapPx: contact.contactGapPx, maxHoldGapPx: contact.maxHoldGapPx } }) };
   } catch (cause) {
     conflicts.push(cause instanceof Error ? cause.message : '无法移动接点与关联内容。');
     return { project, receipt: { ...receipt, changed: false } };
@@ -170,7 +171,7 @@ function planNativeCueRetime(project: Project, shotId: string, cueId: string, ta
 type AudioDecision = EffectRetimeAudioPolicy[number] & {
   label: string; beforeMs: number; afterMs: number; beforeOffsetMs: number; afterOffsetMs: number | null;
 };
-type Plan = { project: Project; receipt: ReturnType<typeof planNativeCueRetime>['receipt'] & {
+type Plan = { project: Project; nativeCatchEvidence?: { contactGapPx: number; maxHoldGapPx: number }; receipt: ReturnType<typeof planNativeCueRetime>['receipt'] & {
   audioDecisions?: AudioDecision[]; cueRetained?: boolean;
 } };
 
@@ -230,6 +231,7 @@ export function planEffectCueRetime(project: Project, shotId: string, cueId: str
     const changed = staged !== project || settled.receipt.changed || patched !== settled.project;
     return { project: changed ? { ...project, updatedAt: patched.updatedAt,
       shots: project.shots.map(row => row.id === shotId ? after : row) } : project,
+    ...(settled.nativeCatchEvidence && { nativeCatchEvidence: settled.nativeCatchEvidence }),
     receipt: { ...settled.receipt, changed, audioDecisions, cueRetained: !!afterCue,
       fixed: settled.receipt.fixed.filter(row => row.kind !== 'audio' || row.id === undefined || !detached.has(row.id)) } };
   } catch (cause) {
