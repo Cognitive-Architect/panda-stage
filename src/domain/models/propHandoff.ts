@@ -28,6 +28,7 @@ export const AuthoredPropCatchSchema = z.strictObject({
   /** Explicit authorisation for local X/Y repair, not a new physical solver. */
   holdRepair: z.strictObject({
     intent: z.literal('continuous-grip'),
+    primarySwitch: z.strictObject({ receiverId: IdSchema, handId: IdSchema, markId: IdSchema, frame: Frame }).optional(),
     occludedFrames: z.array(Frame).max(24).optional(),
     intentionalSlipFrames: z.array(Frame).max(24).optional(),
     reviewedVisible: z.literal(true).optional(),

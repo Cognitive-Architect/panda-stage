@@ -478,3 +478,92 @@ it('repairs only an explicitly authorised one-hand hold, preserving release and 
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(authored.shots);
   } finally { editorProjectStore.clear(); }
 });
+
+it('switches between two precisely aligned authored primary grips, without adding hand locks or changing free motion', () => {
+  const { project, shotId, input } = handoffFixture();
+  const shot = project.shots.find(row => row.id === shotId)!;
+  const object = shot.layers.find(row => row.id === input.propId)!;
+  const first = input.first, second = input.second;
+  const frame = 12, switchFrame = 14, releaseFrame = 16;
+  const at = (source: typeof project, f: number, layerId: string) =>
+    evaluateShotAtTime(source.shots.find(row => row.id === shotId)!, frameTimeMs(f), source).layers.find(row => row.id === layerId)!;
+  const align = (source: typeof project, f: number, grip: typeof first) => {
+    const center = createCharacterPartAnimationClip(source, shotId, grip.actorId).adaptiveBasis.fixedCharacterCenter;
+    const actor = at(source, f, grip.actorId), leaf = actor.characterBonePose!.find(row => row.boneId === grip.handId)!.world;
+    const hand = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(actor, center), { x: leaf.tx, y: leaf.ty });
+    const world = evaluatedLayerWorldMatrix(at(source, f, object.id));
+    const mark = object.contactMarks!.find(row => row.id === grip.markId)!;
+    const point = pointThroughContactMatrix(world, mark.start);
+    return { x: world.tx + hand.x - point.x, y: world.ty + hand.y - point.y };
+  };
+  const out = align(project, switchFrame, first), inc = align(project, switchFrame, second);
+  const stationary = ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shotId ? row : {
+    ...row, layers: row.layers.map(layer => layer.id !== second.actorId ? layer : {
+      ...layer, x: layer.x + out.x - inc.x, y: layer.y + out.y - inc.y,
+    }),
+  }) });
+  const receiverWorld = evaluatedLayerWorldMatrix(at(stationary, switchFrame, second.actorId));
+  const aligned = new LayerMotionService().applyStagedPositionSamples(stationary, { shotId, layerId: second.actorId }, [
+    { timeMs: frameTimeMs(switchFrame), point: { x: receiverWorld.tx, y: receiverWorld.ty } },
+    { timeMs: frameTimeMs(releaseFrame), point: { x: receiverWorld.tx + 12, y: receiverWorld.ty + 4 } },
+  ], false);
+  const start = align(aligned, frame, first), tail = align(aligned, releaseFrame, second);
+  const authored = new LayerMotionService().applyStagedPositionSamples(aligned, { shotId, layerId: object.id }, [
+    { timeMs: frameTimeMs(8), point: { x: start.x - 100, y: start.y - 50 } },
+    { timeMs: frameTimeMs(frame - 1), point: { x: start.x - 20, y: start.y - 10 } },
+    { timeMs: frameTimeMs(frame), point: start },
+    { timeMs: frameTimeMs(switchFrame), point: { x: out.x + 20, y: out.y + 10 } },
+    { timeMs: frameTimeMs(releaseFrame), point: tail },
+    { timeMs: frameTimeMs(19), point: { x: tail.x + 40, y: tail.y - 30 } },
+  ], false);
+  const primarySwitch = { receiverId: second.actorId, handId: second.handId, markId: second.markId, frame: switchFrame };
+  const command = { propId: object.id, receiverId: first.actorId, handId: first.handId, markId: first.markId, frame, releaseFrame,
+    holdRepair: { intent: 'continuous-grip' as const, primarySwitch } };
+  expect(() => planAuthoredPropCatch(authored, shotId, { ...command, holdRepair: { ...command.holdRepair,
+    primarySwitch: { ...primarySwitch, markId: first.markId } } })).toThrow(/交接.*不连续/u);
+  expect(() => planAuthoredPropCatch(authored, shotId, { ...command, holdRepair: { ...command.holdRepair,
+    primarySwitch: { ...primarySwitch, frame: releaseFrame } } })).toThrow(/中间帧/u);
+  const doorAsset = { ...authored.assets.find(row => object.source.kind === 'asset' && row.id === object.source.assetId)!, id: randomUUID(), name: '门' };
+  const receipt = { actorLayerId: second.actorId, sourceEventId: randomUUID(), hingeMarkId: randomUUID(), gripMarkId: randomUUID(),
+    handBoneId: second.handId, gripFrame: switchFrame, handoffFrame: switchFrame + 1, releaseFrame, recoveryFrame: releaseFrame + 1,
+    actionId: randomUUID(), eventId: randomUUID(), releaseMarkerId: randomUUID(), restoreKeyAdded: false, generatedDigest: '0'.repeat(64) };
+  const withDoor = ProjectSchema.parse({ ...authored, assets: [...authored.assets, doorAsset], shots: authored.shots.map(row =>
+    row.id !== shotId ? row : { ...row, layers: [...row.layers, { ...object, id: randomUUID(), name: '门',
+      source: { kind: 'asset', assetId: doorAsset.id }, contactMarks: undefined, doorGrip: receipt }] }) });
+  expect(() => planAuthoredPropCatch(withDoor, shotId, command)).toThrow(/所选手.*门/u);
+  const result = planAuthoredPropCatch(authored, shotId, command);
+  expect(result.holdRepair).toMatchObject({ primarySwitch, outgoingReleasedAtFrame: switchFrame, requiresVisualReview: true });
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(result.project)));
+  const matrix = (source: typeof project, f: number) => evaluatedLayerWorldMatrix(at(source, f, object.id));
+  for (const f of [10, 11, 12, 16, 17, 19]) expect(matrix(reopened, f)).toEqual(matrix(authored, f));
+  expect(reopened.shots.find(row => row.id === shotId)!.layers.filter(row => row.id !== object.id))
+    .toEqual(authored.shots.find(row => row.id === shotId)!.layers.filter(row => row.id !== object.id));
+  expect(align(aligned, 15, first).x).not.toBeCloseTo(align(aligned, 15, second).x);
+  for (const f of [13, 14, 15]) {
+    const expected = align(aligned, f, f < switchFrame ? first : second);
+    const actual = matrix(reopened, f);
+    expect(actual.tx).toBeCloseTo(expected.x);
+    expect(actual.ty).toBeCloseTo(expected.y);
+  }
+  editorProjectStore.open('primary-switch.pandastage', authored);
+  try {
+    const before = editorProjectStore.getSnapshot()!;
+    const session = { sessionId: randomUUID(), projectId: authored.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    let preview: typeof authored | undefined;
+    const invoke = (name: 'prop.handoff.catch.plan' | 'prop.handoff.catch.apply', reviewedVisible?: true) =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId,
+        requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+        command: { name, session, shotId, expectedRevision: before.revision,
+          input: { ...command, holdRepair: { ...command.holdRepair, reviewedVisible } },
+          ...(name.endsWith('.plan') && { previewInEditor: true }) },
+      }), candidate => { preview = candidate; return true; });
+    expect(invoke('prop.handoff.catch.plan')).toMatchObject({ ok: true, data: { previewed: true } });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(invoke('prop.handoff.catch.apply')).toMatchObject({ ok: false });
+    expect(invoke('prop.handoff.catch.apply', true)).toMatchObject({ ok: true });
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(preview!.shots);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(authored.shots);
+  } finally { editorProjectStore.clear(); }
+});
