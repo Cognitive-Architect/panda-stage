@@ -347,16 +347,27 @@ it('estimates reuse and exports silent MP4 without expanding nested audio occurr
     // sequence still has a nested shot outside that visual range.
     expect(await service.estimateReuse({ ...input.candidate, scope: { kind: 'range', startMs: 0, endMs: 125 } }))
       .toEqual({ status: 'unavailable', reason: 'no-segment-plan',
-        // #2183 exposes bounded advisory editorial metadata even when
-        // encoded reuse is unavailable. The out-of-scope nested composition
-        // still makes the route ineligible; no dependency key or cache hit.
+        // #2309 qualifies metadata only for the actual scoped visual
+        // samples. An out-of-scope composition cannot deny that metadata,
+        // but the single short group still has no encoded-segment plan.
         editorialPlan: { status: 'planned', sequenceId, totalFrames: 3, fps,
           rows: [{ fromFrame: 0, endFrameExclusive: 3, occurrenceId: project.editorialSequences![0]!.occurrences[0]!.id,
             shotId: plain.id, takeId: null, sourceInMs: 0, sourceOutMs: 125,
             rate: 1, reverse: false, firstSourceMs: 0, lastSourceMs: 83,
-            eligibility: 'not-eligible', reason: 'unsupported-layer' }],
+            eligibility: 'metadata-candidate', reason: 'editorial-route-unverified',
+            dependencyKey: expect.stringMatching(/^[a-f0-9]{64}$/u) }],
         },
       });
+    // The unscoped visual plan still includes the nested composition and
+    // remains explicitly unsupported. No advisory key licenses a cache hit.
+    const fullEstimate = await service.estimateReuse({ ...input.candidate, scope: { kind: 'sequence', sequenceId } });
+    expect(fullEstimate).toMatchObject({ status: 'unavailable', reason: 'unsupported-layer',
+      editorialPlan: { status: 'planned', totalFrames: 6,
+        rows: [expect.objectContaining({ eligibility: 'not-eligible', reason: 'unsupported-layer' }),
+          expect.objectContaining({ eligibility: 'not-eligible', reason: 'unsupported-layer' })] } });
+    if (fullEstimate.editorialPlan?.status === 'planned') {
+      expect(fullEstimate.editorialPlan.rows.every(row => row.dependencyKey === undefined)).toBe(true);
+    }
     const estimatedAudioCalls = occurrences.mock.calls.length;
     occurrences.mockClear();
     const result = await service.startFormalExport(input, async () => {}).completion;

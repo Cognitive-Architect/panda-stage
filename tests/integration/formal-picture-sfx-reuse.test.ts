@@ -25,6 +25,10 @@ const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('he
 
 it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded picture after a mix-only change in a formal %s', async kind => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-verified-foley-picture-'));
+  // This suite pins the legacy whole-track/pipe contract, including actual
+  // streaming and encoder-tail timing, transition and first/last sound.
+  // The default independent editorial route has its own formal segment suite.
+  vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '0');
   try {
     const executable = process.env.PANDA_STAGE_FFMPEG_PATH ?? (onWindows
       ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
@@ -137,6 +141,9 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       try { return await deliver('first', project, impact1); }
       finally { probe.mockRestore(); attach.mockRestore(); clock.mockRestore(); vi.unstubAllEnvs(); }
     })();
+    // The frame-timing probe above restores its env stubs after the first
+    // export. Keep this whole-track contract selected for subsequent exports.
+    vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '0');
     const coldStats = first.result.exportStats!;
     expect(mix.mock.invocationCallOrder[0]).toBeLessThan(capture.mock.invocationCallOrder[0]!);
     mix.mockClear();
@@ -276,5 +283,5 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       expect(stable).toMatchObject({ captures: 0, result: { exportStats: { route: 'track', encodedReuseFrames: 42, avMux: 'performed' } } });
       expect(await checkTrack(stable.outputPath, 'v:0')).toEqual(await checkTrack(changed.outputPath, 'v:0'));
     }
-  } finally { await rm(root, { recursive: true, force: true }); }
+  } finally { vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }); }
 }, 45000);
