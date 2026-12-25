@@ -332,6 +332,7 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
   // the source of an occurrence; its final alternate is saved as a Take.
   const base: Project = span ? { ...project, shots: project.shots.map(row => row.id === shotId ? shot : row) } : project;
   let edited = base;
+  const schedules = new Map<string, { start: number; end: number; offset: number; frames: number }>();
   const results = [];
   for (const entry of input.entries) {
     const layer = shot.layers.find(row => row.id === entry.layerId);
@@ -358,7 +359,7 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
       key.curveToNext || key.interpolationToNext !== 'linear');
     if (invalid) throw Error(label + '：' + invalid.timeMs + ' ms 有锁点或非线性插值。');
     if ((!before && first.value !== last.value) || (before && (before.value !== first.value ||
-        before.curveToNext || before.dialogueAnchorId || before.interpolationToNext !== 'linear' ||
+        before.curveToNext || before.dialogueAnchorId ||
         frameTimeMs(newStartFrame) <= before.timeMs)))
       throw Error(label + '：起点会影响前键或相邻插值。');
     if (after && (after.value !== last.value || after.dialogueAnchorId || frameTimeMs(newEndFrame) >= after.timeMs))
@@ -367,20 +368,32 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
       throw Error(label + (newStartFrame < 0 || startMs < input.startMs ? '：起点超出授权区间。' : '：终点超出授权区间。'));
     if (input.protectedRanges?.some(range => range.startMs <= endMs && range.endMs > startMs))
       throw Error(label + '：选段或目标范围与保护区间重叠。');
+    const other = schedules.get(entry.layerId);
+    if (other && other.start === startFrame && other.end === endFrame &&
+        (other.offset !== entry.offsetFrames || other.frames !== frames))
+      throw Error(label + '：同一选段的 X/Y 轴起点偏移和时长必须一致。');
+    schedules.set(entry.layerId, { start: startFrame, end: endFrame, offset: entry.offsetFrames, frames });
     const target = { shotId, target: { kind: 'layer' as const, layerId: entry.layerId }, property: entry.property };
+    const retime = (mode: 'move' | 'scale', amount: number) => {
+      try {
+        return retimeAnimationPropertyRange(edited, target, { startMs: movingStart, endMs: movingEnd, mode, frames: amount });
+      } catch (error) {
+        throw Error(label + '（' + movingStart + '–' + movingEnd + ' ms）：' + (error instanceof Error ? error.message : String(error)), { cause: error });
+      }
+    };
     // If shrinking, shrink before moving; if growing, move before growing
     // when moving left so an intermediate would not force a false collision.
     let movingStart = first.timeMs, movingEnd = last.timeMs;
     if (frames > endFrame - startFrame && entry.offsetFrames < 0) {
-      edited = retimeAnimationPropertyRange(edited, target, { startMs: movingStart, endMs: movingEnd, mode: 'move', frames: entry.offsetFrames });
+      edited = retime('move', entry.offsetFrames);
       movingStart = frameTimeMs(newStartFrame); movingEnd = frameTimeMs(endFrame + entry.offsetFrames);
     }
     if (frames !== endFrame - startFrame) {
-      edited = retimeAnimationPropertyRange(edited, target, { startMs: movingStart, endMs: movingEnd, mode: 'scale', frames });
+      edited = retime('scale', frames);
       movingEnd = frameTimeMs(frameIndexForTimeMs(movingStart) + frames);
     }
     if (entry.offsetFrames && movingStart !== frameTimeMs(newStartFrame))
-      edited = retimeAnimationPropertyRange(edited, target, { startMs: movingStart, endMs: movingEnd, mode: 'move', frames: entry.offsetFrames });
+      edited = retime('move', entry.offsetFrames);
     const keys = edited.shots.find(row => row.id === shotId)!.layers.find(row => row.id === entry.layerId)!
       .shotMotion!.tracks.find(row => row.target.kind === 'layer' && row.property === entry.property)!.keys;
     results.push({ layerId: entry.layerId, property: entry.property,

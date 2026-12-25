@@ -295,6 +295,13 @@ it('retimes both axes of open flights together and keeps the authored stagger', 
   const changeLast = (change: Partial<typeof secondY>) => [...entries.slice(0, 3), { ...secondY, ...change }];
   const rejects = (change: Partial<typeof secondY>, reason: RegExp) =>
     expect(() => planOrdinaryPositionGroupRetime(project, IDS.shot, { ...input, entries: changeLast(change) })).toThrow(reason);
+  rejects({ offsetFrames: 1 }, /孢子.*Y 轴.*起点偏移/);
+  rejects({ frames: 25 }, /Y 轴.*时长/);
+  expect(() => planOrdinaryPositionGroupRetime(project, IDS.shot, { ...input,
+    entries: entries.map(entry => ({ ...entry, frames: 2 })) })).toThrow(/孢子.*X 轴.*375–1542.*关键帧/);
+  const resting = structuredClone(project);
+  resting.shots[0]!.layers.find(l => l.id === secondY.layerId)!.shotMotion!.tracks[1]!.keys[0]!.interpolationToNext = 'step';
+  expect(planOrdinaryPositionGroupRetime(resting, IDS.shot, input).entries).toEqual(plan.entries);
   rejects({ offsetFrames: 12 }, /Y 轴.*终点/);
   rejects({ offsetFrames: -11 }, /Y 轴.*起点/);
   const invalid = structuredClone(entries);
@@ -323,6 +330,7 @@ it('retimes both axes of open flights together and keeps the authored stagger', 
       session: state.data.session, expectedRevision: editor.getSnapshot()!.revision, layerId: layers[0],
       edit: { kind: 'retime-position-group', preview, ...input, entries: rows } });
     expect(selectionStore.getSelectedLayerIds()).toEqual(layers.slice(0, 2));
+    expect(command(false, changeLast({ offsetFrames: 1 })).ok).toBe(false);
     expect(command(false, invalid).ok).toBe(false);
     expect(command(true).ok).toBe(true);
     expect(editor.getSnapshot()!.project).toEqual(project);

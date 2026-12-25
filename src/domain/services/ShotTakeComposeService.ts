@@ -553,11 +553,16 @@ export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: 
     const track = layer.shotMotion?.tracks.find(row => row.target.kind === 'layer' && row.target.layerId === layer.id && row.property === input.property);
     const index = track?.keys.findIndex(key => key.timeMs === input.keyTimeMs) ?? -1;
     const key = track?.keys[index], before = track?.keys[index - 1], after = track?.keys[index + 1];
+    const keyLabel = `「${layer.name}」横移 ${input.keyTimeMs} ms`;
     if (!key || !before || !after || key.dialogueAnchorId || before.timeMs < input.startMs || after.timeMs >= input.endMs)
-      return conflict('关键帧的相邻插值范围超出授权，或者缺少稳定原键。');
-    if (input.protectedRanges?.some(range => range.endMs > live.span.shot.durationMs ||
-      range.startMs <= after.timeMs && range.endMs > before.timeMs))
-      return conflict('关键帧的相邻插值与导演保护区间重叠。');
+      return conflict(keyLabel + ' 的相邻插值范围超出授权，或者缺少稳定原键。');
+    const protection = input.protectedRanges?.find(range => range.endMs > live.span.shot.durationMs ||
+      range.startMs <= after.timeMs && range.endMs > before.timeMs);
+    if (protection) {
+      const range = `导演保护区间 ${protection.startMs}–${protection.endMs} ms`;
+      return conflict(keyLabel + (protection.endMs > live.span.shot.durationMs
+        ? '：' + range + ' 超出镜头时长。' : ' 的相邻插值与' + range + ' 重叠。'));
+    }
     const grip = input.gripProof;
     if (grip) {
       if (grip.propPoint.layerId !== layer.id || grip.propPoint.partId !== layer.id + ':whole-image' ||

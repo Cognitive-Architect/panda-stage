@@ -490,7 +490,8 @@ it('rebuilds an old permitted second appearance key on the latest take, preservi
   }) });
   expect(planOccurrenceKeyRework(scoped, sameKey, request)).toMatchObject({ status: 'conflict' });
   expect(planOccurrenceKeyRework(scoped, edited, { ...request, startMs: 600 })).toMatchObject({ status: 'conflict' });
-  expect(planOccurrenceKeyRework(scoped, edited, { ...request, protectedRanges: [{ startMs: 750, endMs: 775 }] })).toMatchObject({ status: 'conflict' });
+  expect(planOccurrenceKeyRework(scoped, edited, { ...request, protectedRanges: [{ startMs: 750, endMs: 775 }] }))
+    .toMatchObject({ status: 'conflict', reason: expect.stringMatching(/「.+」横移 708 ms.*保护区间 750–775 ms.*重叠/) });
   expect(planOccurrenceKeyRework(scoped, edited, { ...request, protectedRanges: [{ startMs: 1100, endMs: 1200 }] })).toMatchObject({ status: 'ready' });
   const folder = await mkdtemp(join(tmpdir(), 'panda-occurrence-rework-'));
   editorProjectStore.open(folder, scoped);
