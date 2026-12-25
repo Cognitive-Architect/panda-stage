@@ -19,7 +19,7 @@ import { measureSilhouetteAlpha, summarizeSilhouetteCoverage } from './desktop-a
 import { clipObservationPcmPrefix, readWaveMetadata } from '../../shared/wave-audio-metadata';
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
-import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
+import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditJointPoints, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
 import type { EditorialReviewClue, RehearsalObservationAudit, RehearsalPerformanceReview } from '../../shared/rehearsal-observation-audit';
 import { referenceContactPlayback } from '../../domain/services/ReferenceContactPlayback';
 import type { AssetCanvasImageService } from '../services/AssetCanvasImageService';
@@ -221,7 +221,8 @@ type FollowTargets = NonNullable<NonNullable<NonNullable<ObserveRehearsalAction[
 function evaluateSample(project: Project, shot: Shot, timeMs: number,
   cameraAt: ReturnType<typeof prepareShotCamera>, layerIds: ReadonlySet<string> | undefined,
   follow?: { targets: FollowTargets; output: ExportOutputConfiguration }, fixedSupport?: RehearsalObservationAudit['fixedSupport'],
-  reachProbe?: ObservationReachProbe, loopSeam?: RehearsalObservationAudit['loopSeam']) {
+  reachProbe?: ObservationReachProbe, loopSeam?: RehearsalObservationAudit['loopSeam'],
+  jointContinuity?: RehearsalObservationAudit['jointContinuity']) {
   const evaluated = evaluateExportShotAtTime(project, shot, timeMs);
   const cameraTimeMs = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid'
     ? resolveExportFrameAuthoringTime(evaluated.timeMs, shot.durationMs) : evaluated.timeMs;
@@ -282,6 +283,7 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
   const auditSupportPoint = fixedSupport && readAuditSupportPoint(project, shot, evaluated.layers, fixedSupport);
   const auditLoopPoint = loopSeam && readAuditSupportPoint(project, shot, evaluated.layers, loopSeam);
   return {
+    ...(jointContinuity && { auditJointPoints: readAuditJointPoints(project, shot, evaluated.layers, jointContinuity) }),
     ...(auditLoopPoint && { auditLoopPoint }),
     ...(auditSupportPoint && { auditSupportPoint }),
     ...(footPoints && { footPoints }),
@@ -385,7 +387,7 @@ type Job = {
   timing?: { pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number; frozenInput?: 'built' | 'reused' };
   outputPath?: string; frames?: ObservedFrame[];
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean; silhouetteWindow?: true;
-  samples?: ReturnType<typeof evaluateSample>[]; fixedSupport?: RehearsalObservationAudit['fixedSupport']; loopSeam?: RehearsalObservationAudit['loopSeam'];
+  samples?: ReturnType<typeof evaluateSample>[]; fixedSupport?: RehearsalObservationAudit['fixedSupport']; loopSeam?: RehearsalObservationAudit['loopSeam']; jointContinuity?: RehearsalObservationAudit['jointContinuity'];
   geometry?: ReturnType<typeof readGeometry>;
   unavailableSilhouette?: { times: number[]; fps: number; includeProtrusion?: true; root: string; session: ObservationCommand['session'] };
   comparison?: { jobId: string; snapshotId: string; revision: number; frames: PairedFrame[] };
@@ -1147,6 +1149,21 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return { file: verify(prefix.silentPath ?? null), frames: prefix.frames, audioUnavailable: true, defaultLaneAudible: false };
   };
   type RetainedContinuousFrames = ReturnType<typeof retainedContinuousFrames>;
+  // One retention check for GUI status and the bounded Agent audit summary.
+  // Exact candidate capture identity already belongs to the frozen lane.
+  const retainedEditorialSeam = (batch: Batch, candidateId: string, available: RetainedContinuousFrames) => {
+    const seam = batch.continuousRows?.get(candidateId)?.editorialContinuity;
+    if (!seam || seam.status === 'unavailable') return seam;
+    const valid = [seam.left, seam.right].every(sample => {
+      if (!sample) return false;
+      const retained = available.get(sample.frame)?.frame;
+      return retained?.editorial && retained.editorial.shotId === sample.shotId &&
+        retained.editorial.occurrenceId === sample.occurrenceId && retained.editorial.timeMs === sample.timeMs &&
+        retained.shotTimeMs === sample.sourceTimeMs;
+    });
+    return valid ? seam : { status: 'unavailable' as const, evidence: seam.evidence, leftFrame: seam.leftFrame,
+      rightFrame: seam.rightFrame, tolerancePx: seam.tolerancePx, reason: '两侧原生画格尚未完整保留。' };
+  };
   const retainedAuditPicture = (batch: Batch, retained: ReadonlyMap<string, RetainedContinuousFrames>) => {
     const rule = batch.audit?.rules.pictureComparison;
     if (!rule || !batch.picturePairs || !batch.continuousFrames) return;
@@ -1161,7 +1178,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       frameIndex, shotTimeMs: frame.editorial?.timeMs ?? frame.shotTimeMs, anomalies: batch.editorialSequenceId ? [] : frame.anomalies,
       layerIds: batch.editorialSequenceId ? [] : frame.state.layers.map(layer => layer.layerId),
       truncated: !!batch.editorialSequenceId || frame.state.truncated || frame.anomalies.length >= 24,
-      support: frame.auditSupportPoint, loopPoint: frame.auditLoopPoint,
+      support: frame.auditSupportPoint, loopPoint: frame.auditLoopPoint, jointPoints: frame.auditJointPoints,
     }));
     const report = rehearsalAuditReport({
       shotId: batch.audit.shotId, requestedFrames: batch.continuousFrames, finalShotFrame: continuous.finalShotFrame,
@@ -1335,17 +1352,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           return { contacts: continuous.contacts, ...alignFootContacts(reference, continuous.contacts,
             batch.continuousFrames!.map(frame => frameTimeMs(frame, batch.fps!)), [...available.keys()].filter(frame => frame !== null), batch.fps!) };
         })();
-        const seam = continuous.editorialContinuity;
-        const continuity = seam && (() => {
-          if (seam.status === 'unavailable') return seam;
-          const valid = [seam.left,seam.right].every(sample => {
-            const retainedFrame = sample && available.get(sample.frame)?.frame.editorial;
-            return retainedFrame && retainedFrame.shotId===sample.shotId &&
-              retainedFrame.occurrenceId===sample.occurrenceId && retainedFrame.timeMs===sample.timeMs;
-          });
-          return valid ? seam : {status:'unavailable' as const,evidence:seam.evidence,leftFrame:seam.leftFrame,
-            rightFrame:seam.rightFrame,tolerancePx:seam.tolerancePx,reason:'两侧原生画格尚未完整保留。'};
-        })();
+        const continuity = retainedEditorialSeam(batch, id, available);
         const editorialEvidence = batch.editorialReview && {
           ...continuous.editorialPosition,
           ...(continuity && {continuity}),
@@ -1756,7 +1763,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           }
         }
         job.frames = captures.map(frame => ({ ...frame, ...evaluateSample(frozen.candidate.project, shot, frame.shotTimeMs, cameraAt, layerIds,
-          job.followTargets ? { targets: job.followTargets, output: job.renderSettings } : undefined, job.fixedSupport, undefined, job.loopSeam) }));
+          job.followTargets ? { targets: job.followTargets, output: job.renderSettings } : undefined, job.fixedSupport, undefined, job.loopSeam, job.jointContinuity) }));
       }
       if (job.trajectory) job.geometry = geometryFromSamples(frozen.candidate.project, job.frames);
       if (job.frames && prior?.frames && prior.snapshotId && cmd.compareToJobId) {
@@ -3108,7 +3115,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   revision: batch.revision, shotId: action.shotId, count: segment.length, status: 'running', cancelling: false,
                   timing: {}, renderSettings, allowPartialFrames: true,
                   ...(motion?.candidateId === variant.id && { recordMotionFrames: true }), followTargets: action.continuous?.follow?.targets,
-                  fixedSupport: batch.audit?.rules.fixedSupport, loopSeam: batch.audit?.rules.loopSeam, rehearsal: { baseline: frozenBaseline, project: preview } };
+                  fixedSupport: batch.audit?.rules.fixedSupport, loopSeam: batch.audit?.rules.loopSeam, jointContinuity: batch.audit?.rules.jointContinuity, rehearsal: { baseline: frozenBaseline, project: preview } };
                 continuous.jobs.push(job);
                 active = job;
                 const pictureStarted = performance.now();
@@ -3937,7 +3944,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const { jobId, session, expectedRevision, shotId, focusFrames = [] } = command;
       const budget = command.budget ?? { level: 'balanced' as const };
       const batch = accessibleBatch(jobId);
-      if (!batch?.continuousFrames?.length || (batch.editorialSequenceId && !batch.audit?.rules.eyeOcclusion) || batch.projectTimeline || !matchesObservationScope(batch, root, session, expectedRevision) ||
+      if (!batch?.continuousFrames?.length || (batch.editorialSequenceId && !batch.audit?.rules.eyeOcclusion && !batch.editorialReview?.continuity) || batch.projectTimeline || !matchesObservationScope(batch, root, session, expectedRevision) ||
           batch.scope.shotId !== shotId) {
         return fail('NOT_FOUND', '此排练观察已不属于当前镜头或工程版本。');
       }
@@ -3951,6 +3958,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const lanes = batch.assessment.map(row => ({ id: row.id, version: row.version, label: row.label, frames: retainedContinuousFrames(batch, row.id) }));
       const retained = new Map(lanes.map(lane => [lane.id, lane.frames]));
       const picture = retainedAuditPicture(batch, retained);
+      const editorialSeams = lanes.flatMap(lane => {
+        const continuity = retainedEditorialSeam(batch, lane.id, lane.frames);
+        if (!continuity) return [];
+        return [{ candidateId: lane.id, candidateVersion: lane.version, continuity,
+          endpoints: [continuity.leftFrame, continuity.rightFrame].map(frame => {
+            const captured = lane.frames.get(frame)?.frame;
+            return { frame, retained: !!captured, ...(captured?.editorial && {
+              editorial: captured.editorial, sourceTimeMs: captured.shotTimeMs,
+            }) };
+          }) }];
+      });
       const findingsPerLane = 6;
       const auditedLanes = batch.audit ? lanes.flatMap(lane => {
         const track = batch.continuousRows?.get(lane.id)?.soundtrack;
@@ -3961,7 +3979,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           ...finding, retainedFrame: lane.frames.has(finding.frame),
         }));
         return [{ candidateId: lane.id, candidateVersion: lane.version, geometryIncomplete: audit.geometryIncomplete,
-          geometryUnchecked: audit.geometryUnchecked, supportEvidence: audit.supportEvidence, loopSeamEvidence: audit.loopSeamEvidence, supportUnchecked: audit.supportUnchecked, soundReview: audit.soundReview, soundClock: audit.soundClock,
+          geometryUnchecked: audit.geometryUnchecked, supportEvidence: audit.supportEvidence, loopSeamEvidence: audit.loopSeamEvidence, jointContinuityEvidence: audit.jointContinuityEvidence, supportUnchecked: audit.supportUnchecked, soundReview: audit.soundReview, soundClock: audit.soundClock, contactClockEvidence: audit.contactClockEvidence,
           authoredNotes: audit.authoredNotes, performanceReview: audit.performanceReview, findings, omittedFindings: audit.omittedFindings + audit.findings.length - findings.length }];
       }) : [];
 
@@ -3979,6 +3997,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         auditOwners.set(frame, owners);
         nominate(frame, 'audit-evidence');
       };
+      for (const lane of editorialSeams) {
+        // Nominate the exact two requested output endpoints, even when the
+        // relation itself was not measurable. Missing images stay omitted.
+        for (const endpoint of lane.endpoints) nominateAudit(lane.candidateId, endpoint.frame, true);
+      }
       for (const lane of auditedLanes) {
         if (lane.performanceReview?.eye?.peak) {
           const eye = lane.performanceReview.eye;
@@ -3998,11 +4021,20 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           nominateAudit(lane.candidateId, lane.loopSeamEvidence.startFrame);
           nominateAudit(lane.candidateId, lane.loopSeamEvidence.endFrame);
         }
+        for (const row of lane.jointContinuityEvidence ?? []) {
+          if (row.peak) {
+            nominateAudit(lane.candidateId, row.peak.before.frame);
+            nominateAudit(lane.candidateId, row.peak.after.frame);
+          }
+        }
         for (const finding of lane.findings) {
           nominateAudit(lane.candidateId, finding.frame);
           for (const run of finding.observedRuns ?? []) {
             nominateAudit(lane.candidateId, run.startFrame);
-            if (run.peak) nominateAudit(lane.candidateId, run.peak.frame);
+            if (run.peak) {
+              if (finding.code === 'joint-step') nominateAudit(lane.candidateId, run.peak.frame - 1);
+              nominateAudit(lane.candidateId, run.peak.frame);
+            }
           }
         }
         for (const note of lane.authoredNotes) nominateAudit(lane.candidateId, note.frame);
@@ -4054,7 +4086,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const data = { jobId, shotId, revision: batch.revision, status: batch.status, level: budget.level,
         imageBudget: limit, imageReferences: limit - remaining, imageBytesReturned: 0, renderedFrames: 0,
         scope: 'representative-references-not-full-review', requestedFrameCount: frames.length, focusIncomplete, groups,
-        ...(batch.audit && { auditEvidence: { candidates: auditedLanes, picture, referencesOmitted: auditReferencesOmitted } }),
+        ...((batch.audit || editorialSeams.length) && { auditEvidence: { candidates: auditedLanes, picture,
+          ...(editorialSeams.length && { editorialSeams }), referencesOmitted: auditReferencesOmitted } }),
         candidates: lanes.map(lane => ({
           id: lane.id, label: lane.label,
           available: rehearsalAuditRanges(frames.filter(frame => lane.frames.has(frame))),
@@ -4068,7 +4101,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           nextAction: { ...command, receiptMode: 'standard' } }),
         evidenceSummary: () => ({ candidateCount: lanes.length, fullGroupCount: groups.filter(group => group.completeGroup).length,
           selectedReferenceCount: data.imageReferences, omittedAuditReferenceCount: auditReferencesOmitted.length }),
-        evidenceChecks: () => ({ audit: batch.audit ? 'recorded' : 'not-requested',
+        evidenceChecks: () => ({ audit: batch.audit || editorialSeams.length ? 'recorded' : 'not-requested',
           pictureComparison: picture ? 'recorded' : 'not-recorded', fullReview: 'not-claimed', renderedFrames: 0 }),
       }));
     },

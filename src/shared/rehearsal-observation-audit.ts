@@ -1,3 +1,4 @@
+import { EffectDriverSchema } from '../domain/models/effectCue';
 import { IntentionalMissScopeSchema, IntentionalMissWindowSchema } from '../domain/models/editorialSequence';
 import { z } from 'zod';
 import { ExportObservationRegionSchema } from './desktop-frame-observation';
@@ -161,6 +162,13 @@ export const RehearsalObservationAuditSchema = z.strictObject({
   // Explicit authored loop endpoints; no inference that arbitrary Shot playback loops.
   loopSeam: z.strictObject({ layerId: z.uuid(), boneId: z.uuid(), ...Range.shape,
     tolerance: z.number().finite().positive().max(100).optional() }).refine(row => row.startFrame < row.endFrame).optional(),
+  // Author declares the maximum permitted stage-world bone-origin movement
+  // between two consecutive output samples. It is a geometric suspicion,
+  // not automatic recognition of a torn joint or an intended motion style.
+  jointContinuity: z.array(z.strictObject({ layerId: z.uuid(), boneId: z.uuid(), ...Range.shape,
+    maxStepPx: z.number().finite().positive().max(1000) }).refine(row => row.startFrame < row.endFrame))
+    .min(1).max(4).refine(rows => new Set(rows.map(row =>
+      [row.layerId, row.boneId, row.startFrame, row.endFrame, row.maxStepPx].join(':'))).size === rows.length).optional(),
   // Historical layer-only declarations can still be read, but do not
   // authorize suppressing a different (or unidentified) support bone.
   intentionalSlide: z.strictObject({ layerId: z.uuid(), boneId: z.uuid().optional(), ...Range.shape }).optional(),
@@ -178,10 +186,10 @@ export type RehearsalObservationAudit = z.infer<typeof RehearsalObservationAudit
 const AuditRun = Range.extend({ timeMs: Frame, message: z.string().optional(), peak: z.strictObject({ frame: Frame, timeMs: Frame, message: z.string().optional(),
   distance: z.number().nonnegative() }).optional() });
 export const RehearsalAuditFindingSchema = z.strictObject({
-  code: z.enum(['off-canvas', 'invisible-layer', 'missing-asset', 'parent-fallback', 'layer-overlap', 'support-drift', 'loop-seam', 'contact-sound-clock']),
-  evidence: z.enum(['geometry', 'world-support', 'world-loop', 'authored-clock']),
+  code: z.enum(['off-canvas', 'invisible-layer', 'missing-asset', 'parent-fallback', 'layer-overlap', 'support-drift', 'loop-seam', 'contact-sound-clock', 'joint-step']),
+  evidence: z.enum(['geometry', 'world-support', 'world-loop', 'authored-clock', 'world-joint-step']),
   frame: Frame, timeMs: z.int().nonnegative(), layerIds: z.array(z.uuid()).max(2),
-  clipId: z.uuid().optional(), boneId: z.uuid().optional(), message: z.string(), firstCertainInRange: z.boolean(),
+  clipId: z.uuid().optional(), boneId: z.uuid().optional(), ruleId: z.string().min(1).optional(), message: z.string(), firstCertainInRange: z.boolean(),
   observedRuns: z.array(AuditRun).max(24).optional(),
   distance: z.number().nonnegative().optional(), actualOffsetMs: z.int().optional(), expectedOffsetMs: z.int().optional(),
 });
@@ -208,6 +216,17 @@ const RetainedNoteEvidence = z.strictObject({
     picture: z.enum(['retained-not-inspected', 'missing']), timeMs: Frame.optional() }).optional(),
 });
 const MeasuredSupportPoint = z.strictObject({ frame: Frame, timeMs: Frame, x: z.number().finite(), y: z.number().finite() });
+const MeasuredJointPair = z.strictObject({ before: MeasuredSupportPoint, after: MeasuredSupportPoint,
+  distance: z.number().nonnegative() });
+// Exact retained endpoints of each adjacent sampled pair. The unchecked
+// interval uses the incoming frame of a pair, never a bridged interval.
+export const RehearsalJointContinuityEvidenceSchema = z.strictObject({
+  ruleId: z.string().min(1), layerId: z.uuid(), boneId: z.uuid(), startFrame: Frame, endFrame: Frame,
+  maxStepPx: z.number().positive(), basis: z.literal('adjacent-stage-world-bone-origin'),
+  checked: z.array(MeasuredJointPair).max(24), unchecked: z.array(Range).max(24),
+  peak: MeasuredJointPair.optional(),
+});
+export type RehearsalJointContinuityEvidence = z.infer<typeof RehearsalJointContinuityEvidenceSchema>;
 export const RehearsalSupportEvidenceSchema = z.strictObject({
   layerId: z.uuid(), boneId: z.uuid(), basis: z.literal('stage-world-bone-origin'), tolerance: z.number().positive(),
   samples: z.array(z.discriminatedUnion('status', [
@@ -230,6 +249,7 @@ export const RehearsalAuditReportSchema = z.strictObject({
       z.strictObject({ status: z.literal('unavailable'), missingFrames: z.array(Frame).min(1).max(2) }),
     ]),
   }).optional(),
+  jointContinuityEvidence: z.array(RehearsalJointContinuityEvidenceSchema).max(4).optional(),
   supportUnchecked: z.array(Range).max(24), supportEvidence: RehearsalSupportEvidenceSchema.optional(), intentionalSlide: RehearsalObservationAuditSchema.shape.intentionalSlide,
   intentionalSlideStatus: z.enum(['applied', 'not-applied']).optional(),
   stagedOverlap: StagedOverlap.extend({ excluded: z.array(Range).max(24) }).optional(),
@@ -238,6 +258,11 @@ export const RehearsalAuditReportSchema = z.strictObject({
   pictureEvidence: RehearsalPictureEvidenceSchema.optional(),
   soundReview: z.enum(['available-not-listened', 'not-captured']),
   soundClock: z.enum(['not-requested', 'checked', 'unavailable', 'out-of-range']),
+  contactClockEvidence: z.strictObject({ cueId: z.uuid(), clipId: z.uuid(), driver: EffectDriverSchema,
+    driverTimeMs: Frame, clipStartMs: Frame, actualOffsetMs: z.int(), expectedOffsetMs: z.int(),
+    toleranceMs: Frame, evidence: z.literal('authored-clock-not-clip-audibility'),
+    lanePcm: z.enum(['retained-not-listened', 'unavailable']),
+  }).optional(),
   findings: z.array(RehearsalAuditFindingSchema).max(32), omittedFindings: z.int().nonnegative(),
   authoredNotes: z.array(Note.extend({ retainedFrame: z.boolean(), sourceStatus: z.enum(['not-specified', 'resolved', 'unavailable']).optional(),
     timeMs: z.int().nonnegative().optional(), evidence: RetainedNoteEvidence.optional() })).max(16),
@@ -246,11 +271,12 @@ export type RehearsalAuditReport = z.infer<typeof RehearsalAuditReportSchema>;
 
 export const RehearsalAuditGroupSchema = z.strictObject({
   id: z.string(), shotId: z.uuid(),
-  kind: z.enum(['support', 'sound', 'layer', 'note', 'loop']),
+  kind: z.enum(['support', 'sound', 'layer', 'note', 'loop', 'joint']),
+  ruleId: z.string().min(1).optional(),
   boneId: z.uuid().optional(), clipId: z.uuid().optional(),
   entries: z.array(z.strictObject({ candidateId: z.uuid(), label: z.string(), frame: Frame,
     timeMs: z.int().nonnegative().optional(), layerIds: z.array(z.uuid()), message: z.string(),
-    retained: z.boolean(), observedRun: AuditRun.optional(), geometryUnchecked: z.array(Range).optional(),
+    retained: z.boolean(), observedRun: AuditRun.optional(), geometryUnchecked: z.array(Range).optional(), jointUnchecked: z.array(Range).optional(),
     source: AuthoredReviewSourceSchema.optional(), outsideSelection: z.array(Range), missingFrames: z.array(Range), supportUnchecked: z.array(Range),
   })),
 });

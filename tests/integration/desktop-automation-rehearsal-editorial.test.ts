@@ -310,6 +310,24 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
       expect((await ff.probeAudioFile(lane.audioPath)).durationSeconds).toBeCloseTo(.125,2);
     }
 
+    const seamSummary = (await run('rehearsal.frame.summary', { session, expectedRevision: revision,
+      shotId: first.id, jobId: seam.jobId, budget: { level: 'custom', maxImages: 8 } })).data;
+    expect(seamSummary.auditEvidence.editorialSeams).toEqual(seamResult.candidates.map((lane: {
+      id: string; version: number; editorialEvidence: { continuity: unknown };
+    }) => expect.objectContaining({ candidateId: lane.id, candidateVersion: lane.version,
+      continuity: lane.editorialEvidence.continuity, endpoints: [
+        expect.objectContaining({ frame: 5, retained: true, editorial: expect.objectContaining({ occurrenceId: appearances[1], shotId: secondId }) }),
+        expect.objectContaining({ frame: 6, retained: true, editorial: expect.objectContaining({ occurrenceId: appearances[2], shotId: first.id }) }),
+      ] })));
+    expect(seamSummary.groups).toEqual(expect.arrayContaining([5, 6].map(frameIndex =>
+      expect.objectContaining({ frameIndex, reason: 'audit-evidence', completeGroup: true }))));
+    for (const { candidateId, endpoints } of seamSummary.auditEvidence.editorialSeams) {
+      for (const endpoint of endpoints) {
+        const read = (await run('rehearsal.frame.read', { session, expectedRevision: revision, shotId: first.id,
+          jobId: seam.jobId, candidateId, frameIndex: endpoint.frame })).data;
+        expect(read).toMatchObject({ editorial: endpoint.editorial, shotTimeMs: endpoint.sourceTimeMs, mimeType: 'image/png' });
+      }
+    }
     // A request-scoped technique for a non-actor/non-motion event cannot
     // qualify; another occurrence is explicitly not this intended target.
     const unknownIntent = { ...review, jobId: randomUUID(), continuous: {

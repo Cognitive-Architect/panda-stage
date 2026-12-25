@@ -1,4 +1,4 @@
-import type { AuthoredReviewSource, RehearsalAuditFinding, RehearsalAuditLocator, RehearsalAuditGroup, RehearsalAuditReport, RehearsalObservationAudit, RehearsalSupportEvidence } from '../../shared/rehearsal-observation-audit';
+import type { AuthoredReviewSource, RehearsalAuditFinding, RehearsalAuditLocator, RehearsalAuditGroup, RehearsalAuditReport, RehearsalObservationAudit, RehearsalSupportEvidence, RehearsalJointContinuityEvidence } from '../../shared/rehearsal-observation-audit';
 import { multiplyAffineMatrices, projectAffinePoint } from '../../shared/affine-matrix';
 import { characterEndEffectorLayerStageMatrix } from '../character-end-effector-lock';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
@@ -6,7 +6,7 @@ import { resolveCharacterBoneTree } from '../character-bone-pose';
 import { activeRiglessAppearance, effectiveRigGeometry, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import type { EvaluatedLayer } from '../evaluate-shot-at-time';
 import type { Project } from '../models/project';
-import { effectDriverTime } from '../models/effectCue';
+import { effectDriverTime, type EffectDriver } from '../models/effectCue';
 import type { Shot } from '../models/shot';
 import { frameIndexForTimeMs } from '../timeline/frame-grid';
 import type { ObservationAnomaly } from './observationAnomalies';
@@ -14,9 +14,10 @@ import type { ObservationAnomaly } from './observationAnomalies';
 type Points = { x: number; y: number };
 type Range = RehearsalAuditReport['requested'];
 export type AuditSample = { frameIndex: number; shotTimeMs: number; anomalies: readonly ObservationAnomaly[];
-  layerIds: readonly string[]; truncated: boolean; support?: Points; loopPoint?: Points };
+  layerIds: readonly string[]; truncated: boolean; support?: Points; loopPoint?: Points; jointPoints?: Readonly<Record<string, Points | undefined>> };
 export type AuditAudioClock = { kind: 'unavailable' } | { kind: 'checked'; frame: number; timeMs: number; clipId: string;
-  layerIds: string[]; actualOffsetMs: number; expectedOffsetMs: number; toleranceMs: number };
+  layerIds: string[]; actualOffsetMs: number; expectedOffsetMs: number; toleranceMs: number;
+  cueId?: string; driver?: EffectDriver; clipStartMs?: number };
 
 export function readAuditSupportPoint(project: Project, shot: Shot, layers: readonly EvaluatedLayer[],
   input: NonNullable<RehearsalObservationAudit['fixedSupport']>, local: Points = {x:0,y:0}): Points | undefined {
@@ -34,6 +35,20 @@ export function readAuditSupportPoint(project: Project, shot: Shot, layers: read
   } catch {
     // An unresolved source basis leaves this frame unchecked, not displaced.
   }
+}
+
+type JointRule = NonNullable<RehearsalObservationAudit['jointContinuity']>[number];
+const jointKey = (rule: JointRule) => rule.layerId + ':' + rule.boneId;
+const jointRuleId = (rule: JointRule) => [jointKey(rule), rule.startFrame, rule.endFrame, rule.maxStepPx].join(':');
+
+export function readAuditJointPoints(project: Project, shot: Shot, layers: readonly EvaluatedLayer[],
+  rules: readonly JointRule[]): Record<string, Points | undefined> {
+  const points: Record<string, Points | undefined> = {};
+  for (const rule of rules) {
+    const key = jointKey(rule);
+    if (!(key in points)) points[key] = readAuditSupportPoint(project, shot, layers, rule);
+  }
+  return points;
 }
 
 export function rehearsalAuditRanges(frames: readonly number[]): Range[] {
@@ -55,7 +70,8 @@ export function readAuditAudioClock(shot: Shot, fps: number, input: NonNullable<
   if (timeMs === undefined || timeMs >= shot.durationMs) return { kind: 'unavailable' };
   const markerId = cue.driver.kind === 'marker' ? cue.driver.id : undefined;
   const layerId = shot.timelineMarkers?.find(marker => marker.id === markerId)?.footContact?.layerId ?? cue.sourceLayerId;
-  return { kind: 'checked', frame: frameIndexForTimeMs(timeMs, fps), timeMs, clipId: clip.id, layerIds: layerId ? [layerId] : [],
+  return { kind: 'checked', frame: frameIndexForTimeMs(timeMs, fps), timeMs, cueId: cue.id, driver: cue.driver,
+    clipStartMs: clip.startMs, clipId: clip.id, layerIds: layerId ? [layerId] : [],
     actualOffsetMs: clip.startMs - timeMs, expectedOffsetMs: input.expectedOffsetMs,
     toleranceMs: input.toleranceMs ?? Math.floor(500 / fps) };
 }
@@ -137,6 +153,37 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
       firstCertainInRange: supportCertain && rule.startFrame >= startFrame, distance,
     });
   }
+  const jointContinuityEvidence = rules.jointContinuity?.map(rule => {
+    const ruleId = jointRuleId(rule);
+    const checked: RehearsalJointContinuityEvidence['checked'] = [];
+    const unchecked: number[] = [];
+    let peak: RehearsalJointContinuityEvidence['peak'];
+    // Select actual consecutive output frames only. Missing samples on either
+    // side of a proposed edge are unknown, not a displacement across a gap.
+    for (const frame of requestedFrames) {
+      if (frame <= rule.startFrame || frame > rule.endFrame) continue;
+      const before = received.get(frame - 1), after = received.get(frame);
+      const key = jointKey(rule);
+      const a = before?.jointPoints?.[key], b = after?.jointPoints?.[key];
+      if (!before || !after || !a || !b || !requestedFrames.includes(frame - 1)) {
+        unchecked.push(frame);
+        continue;
+      }
+      const distance = Math.hypot(b.x - a.x, b.y - a.y);
+      const pair = { before: { ...a, frame: frame - 1, timeMs: before.shotTimeMs },
+        after: { ...b, frame, timeMs: after.shotTimeMs }, distance };
+      checked.push(pair);
+      if (!peak || distance > peak.distance) peak = pair;
+      if (distance > rule.maxStepPx) note('joint:' + ruleId, {
+        code: 'joint-step', evidence: 'world-joint-step', frame, timeMs: after.shotTimeMs,
+        layerIds: [rule.layerId], boneId: rule.boneId, ruleId, distance,
+        message: 'Consecutive stage-world origins exceed the declared joint movement limit; not a pixel or intended-motion verdict.',
+        firstCertainInRange: rule.startFrame >= startFrame && unchecked.length === 0,
+      });
+    }
+    return { ...rule, ruleId, basis: 'adjacent-stage-world-bone-origin' as const, checked,
+      unchecked: rehearsalAuditRanges(unchecked), ...(peak && { peak }) };
+  });
   const loop = rules.loopSeam;
   let loopSeamEvidence: RehearsalAuditReport['loopSeamEvidence'];
   if (loop) {
@@ -178,12 +225,20 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
     geometryUnchecked: rehearsalAuditRanges(requestedFrames.filter(frame => !received.has(frame) || received.get(frame)!.truncated)),
     supportUnchecked: rehearsalAuditRanges(uncheckedSupport),
     ...(loopSeamEvidence && { loopSeamEvidence }),
+    ...(jointContinuityEvidence && { jointContinuityEvidence }),
     ...(rules.fixedSupport && { supportEvidence: { layerId: rules.fixedSupport.layerId, boneId: rules.fixedSupport.boneId,
       basis: 'stage-world-bone-origin' as const, tolerance: rules.fixedSupport.tolerance ?? 2, samples: supportSamples, peakChecked } }),
     intentionalSlide: rules.intentionalSlide, ...(rules.intentionalSlide && { intentionalSlideStatus: appliedSlide ? 'applied' as const : 'not-applied' as const }),
     pictureReview: 'not-inspected',
     ...(expectedOverlap && { stagedOverlap: { ...expectedOverlap, excluded: rehearsalAuditRanges([...excludedOverlapFrames]) } }),
     soundReview: soundtrack ? 'available-not-listened' : 'not-captured', soundClock,
+    ...(soundClock === 'checked' && clock?.driver && clock.cueId && clock.clipStartMs !== undefined && {
+      contactClockEvidence: { cueId: clock.cueId, clipId: clock.clipId, driver: clock.driver,
+        driverTimeMs: clock.timeMs, clipStartMs: clock.clipStartMs, actualOffsetMs: clock.actualOffsetMs,
+        expectedOffsetMs: clock.expectedOffsetMs, toleranceMs: clock.toleranceMs,
+        evidence: 'authored-clock-not-clip-audibility' as const,
+        lanePcm: soundtrack ? 'retained-not-listened' as const : 'unavailable' as const },
+    }),
     findings: all.slice(0, 32), omittedFindings: Math.max(0, all.length - 32),
     authoredNotes: (rules.notes ?? []).map(note => {
       const sample = received.get(note.frame);
@@ -204,7 +259,7 @@ export function groupRehearsalAuditSources(
   for (const { id: candidateId, label, audit } of rows) {
     if (!audit) continue;
     const coverage = { outsideSelection: audit.outsideSelection, missingFrames: audit.missingFrames, supportUnchecked: audit.supportUnchecked, geometryUnchecked: audit.geometryUnchecked };
-    const append = (key: string, metadata: Pick<RehearsalAuditGroup, 'kind' | 'boneId' | 'clipId'>,
+    const append = (key: string, metadata: Pick<RehearsalAuditGroup, 'kind' | 'boneId' | 'clipId' | 'ruleId'>,
       entry: RehearsalAuditGroup['entries'][number]) => {
       const id = audit.shotId + ':' + key;
       const group: RehearsalAuditGroup = groups.get(id) ?? { id, shotId: audit.shotId, ...metadata, entries: [] };
@@ -216,17 +271,19 @@ export function groupRehearsalAuditSources(
       const fixed = code === 'support-drift' && layerIds[0] === rules.fixedSupport?.layerId ? rules.fixedSupport : undefined;
       const sound = clipId && clipId === rules.contactSound?.clipId ? rules.contactSound : undefined;
       const loop = code === 'loop-seam' && layerIds[0] === rules.loopSeam?.layerId ? rules.loopSeam : undefined;
-      const key = loop ? 'loop:' + loop.layerId + ':' + loop.boneId : fixed ? 'support:' + fixed.layerId + ':' + fixed.boneId
+      const joint = code === 'joint-step' && finding.ruleId;
+      const key = joint ? 'joint:' + finding.ruleId : loop ? 'loop:' + loop.layerId + ':' + loop.boneId : fixed ? 'support:' + fixed.layerId + ':' + fixed.boneId
         : sound ? 'sound:' + sound.cueId + ':' + sound.clipId
         : layerIds.length ? 'layer:' + code + ':' + [...layerIds].sort().join(':')
         : 'unknown:' + candidateId + ':' + code + ':' + frame;
       const runs: NonNullable<RehearsalAuditFinding['observedRuns']> = finding.observedRuns ?? [{ startFrame: frame, endFrame: frame, timeMs }];
       for (const run of runs) {
         const locatorFrame = run.peak?.frame ?? run.startFrame;
-        append(key, { kind: loop ? 'loop' : fixed ? 'support' : sound ? 'sound' : 'layer', boneId: loop?.boneId ?? fixed?.boneId, clipId: sound?.clipId },
+        append(key, { kind: joint ? 'joint' : loop ? 'loop' : fixed ? 'support' : sound ? 'sound' : 'layer', boneId: joint ? finding.boneId : loop?.boneId ?? fixed?.boneId, ...(joint && { ruleId: finding.ruleId }), clipId: sound?.clipId },
           { candidateId, label, frame: locatorFrame, timeMs: run.peak?.timeMs ?? run.timeMs, layerIds,
             observedRun: run, retained: audit.retainedFrames.some(range =>
               locatorFrame >= range.startFrame && locatorFrame <= range.endFrame), ...coverage,
+            ...(joint && { jointUnchecked: audit.jointContinuityEvidence?.find(row => row.ruleId === finding.ruleId)?.unchecked }),
             message: run.peak
               ? run.peak.message ?? (locatorFrame === frame ? message : code)
               : run.message ?? (locatorFrame === frame ? message : code) });

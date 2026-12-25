@@ -612,8 +612,9 @@ const ObserveRehearsalActionSchema = z.strictObject({
     endFrame >= startFrame && endFrame - startFrame < (projectTimeline || editorialSequenceId ? MAX_PROJECT_REHEARSAL_FRAMES : 2 * MAX_OBSERVATION_SAMPLES) &&
     (!priorityFrames || (new Set(priorityFrames).size === priorityFrames.length &&
       priorityFrames.every(frame => frame >= startFrame && frame <= endFrame))) &&
-    [audit?.fixedSupport, audit?.loopSeam, audit?.intentionalSlide, audit?.stagedOverlap].every(rule => !rule || rule.endFrame >= rule.startFrame &&
+    [audit?.fixedSupport, audit?.loopSeam, audit?.intentionalSlide, audit?.stagedOverlap, ...(audit?.jointContinuity ?? [])].every(rule => !rule || rule.endFrame >= rule.startFrame &&
       rule.startFrame >= startFrame && rule.endFrame <= endFrame) &&
+    (!audit?.jointContinuity || !projectTimeline && !editorialSequenceId) &&
     (audit?.notes?.every(note => note.frame >= startFrame && note.frame <= endFrame) ?? true) &&
     (!audit?.eyeOcclusion || !projectTimeline && (!editorialSequenceId || endFrame - startFrame < 24) &&
       (audit.eyeOcclusion.ignoredFrames?.every(frame => frame >= startFrame && frame <= endFrame) ?? true)) &&

@@ -69,6 +69,10 @@ function editorialEvidence(row: Row) {
     })),
   };
 }
+function jointPair(row: Row) {
+  const sample = (value: Row) => pick(value, ['frame', 'timeMs', 'x', 'y']);
+  return { ...pick(row, ['distance']), ...nested(row, 'before', sample), ...nested(row, 'after', sample) };
+}
 function audit(row: Row) {
   return { ...pick(row, ['shotId', 'geometryLayerIds', 'geometryIncomplete', 'pictureReview', 'soundReview', 'soundClock',
     'intentionalSlideStatus', 'omittedFindings']),
@@ -77,7 +81,7 @@ function audit(row: Row) {
     ...each(row, 'geometryUnchecked', bounds), ...each(row, 'supportUnchecked', bounds),
     ...each(row, 'findings', finding => ({
       ...pick(finding, ['code', 'evidence', 'frame', 'timeMs', 'layerIds', 'clipId', 'boneId', 'firstCertainInRange',
-        'distance', 'actualOffsetMs', 'expectedOffsetMs']),
+        'distance', 'actualOffsetMs', 'expectedOffsetMs', 'ruleId']),
       ...each(finding, 'observedRuns', run => ({ ...bounds(run), ...pick(run, ['timeMs']),
         ...nested(run, 'peak', peak => pick(peak, ['frame', 'timeMs', 'distance'])) })),
     })),
@@ -101,6 +105,16 @@ function audit(row: Row) {
     })),
     ...nested(row, 'loopSeamEvidence', value => ({ ...pick(value, ['layerId', 'boneId', 'basis', 'startFrame', 'endFrame', 'tolerance']),
       ...nested(value, 'result', result => pick(result, ['status', 'distance', 'missingFrames'])) })),
+    ...nested(row, 'contactClockEvidence', value => ({
+      ...pick(value, ['cueId', 'clipId', 'driverTimeMs', 'clipStartMs', 'actualOffsetMs', 'expectedOffsetMs', 'toleranceMs', 'evidence', 'lanePcm']),
+      ...nested(value, 'driver', driver => pick(driver, ['kind', 'id', 'edge'])),
+    })),
+    ...each(row, 'jointContinuityEvidence', value => ({
+      ...pick(value, ['ruleId', 'layerId', 'boneId', 'basis', 'startFrame', 'endFrame', 'maxStepPx']),
+      ...each(value, 'unchecked', bounds),
+      ...each(value, 'checked', pair => jointPair(pair)),
+      ...nested(value, 'peak', jointPair),
+    })),
     ...nested(row, 'supportEvidence', value => ({ ...pick(value, ['layerId', 'boneId', 'basis', 'tolerance']),
       ...each(value, 'samples', sample => pick(sample, ['frame', 'timeMs', 'x', 'y', 'status', 'distance', 'intentional'])) })),
   };
