@@ -3,6 +3,7 @@ import { bytesToHex } from '@noble/hashes/utils';
 import type { OrdinaryPositionGroupRetime, NativeGroupMember } from '../models/ordinaryLayerPerformance';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
+import { findParticleAnchoredToParts } from '../models/particleEmitter';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { frameTimeMs, TIMELINE_FPS } from '../timeline/frame-grid';
 import { planGazeFollow } from './GazeFollowService';
@@ -226,10 +227,7 @@ export function planNativeGroupRetime(base: Project, edited: Project, shotId: st
     } else {
       const gaze = row.gaze;
       const movingParts = new Set(gaze.headTravel === 0 ? gaze.eyePartIds : [...gaze.eyePartIds, ...gaze.headPartIds]);
-      const anchored = current.layers.find(layer => {
-        const anchor = layer.particleEmitter?.anchor;
-        return anchor?.layerId === layerId && anchor.target.kind === 'part' && movingParts.has(anchor.target.partId);
-      });
+      const anchored = findParticleAnchoredToParts(current, layerId, movingParts);
       if (anchored) throw Error(label + '：粒子“' + anchored.name + '”绑定到将移动的部件；其出生姿态或尾部无法可靠保持，请排除新视线。');
       if (sourceLayer.maskTargets?.length || current.layers.some(layer => layer.maskTargets?.includes(layerId)))
         throw Error(label + '：存在其它图层遮罩依赖，保留原新视线之外的对象。');

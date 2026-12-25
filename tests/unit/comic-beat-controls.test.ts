@@ -14,11 +14,33 @@ import type { Shot } from '../../src/domain/models/shot';
 import { ComicPerfCueSchema, type ComicPerfCue } from '../../src/domain/models/comicPerfCue';
 import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProject';
 import { randomUUID } from 'node:crypto';
+import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
+import { setParticleEmitter } from '../../src/domain/services/ParticleEmitterService';
 import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../helpers/boneTreeFixtures';
 import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
 import { createCharacterPartAnimationClip } from '../../src/domain/character-part-animation';
 import { upsertTargetKeyValues } from '../../src/domain/animation-track-ops';
 import { comicListenerEnsembleObservation, rehearseComicPerfCue } from "../../src/domain/services/ComicPerfCueService";
+
+function expectRejectedEnsemble(project: Project, shotId: string, alternatives: unknown[], reason: RegExp) {
+  editorProjectStore.open('protected-ensemble.pandastage', project);
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const sessionId = randomUUID(), session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const preview = vi.fn(() => true);
+  try {
+    const response = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId, requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: { name: 'rehearsal', session, action: { kind: 'start', goal: '未选粒子留存', shotIds: [shotId],
+        expectedRevision: snapshot.revision, variants: alternatives.map((listenerEnsemble, index) => ({
+          label: String(index), operations: [{ name: 'shot.comic-cue', shotId, input: { listenerEnsemble } }],
+        })) } },
+    }), preview);
+    expect(response.ok).toBe(false);
+    if (!response.ok) expect(response.message).toMatch(reason);
+    expect(preview).not.toHaveBeenCalled();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  } finally { editorProjectStore.clear(); }
+}
 
 function fixture() {
   const base = buildProject().shots[0]!;
@@ -318,6 +340,32 @@ it('delays or omits an explicit independent listener reaction on the same record
   expect(ensembleReaction.shots[0]!.timelineEvents).toEqual(ensembleSource.shots[0]!.timelineEvents.map(row =>
     row.id === event.id ? { ...row, startMs: 542, endMs: 792 } : row.id === secondEvent.id ? { ...row, startMs: 667, endMs: 917 } : row));
   expect(ensembleReaction.shots[0]!.layers).toEqual(ensembleSource.shots[0]!.layers);
+  const ensemblePlan = (model: Project) => rehearseComicPerfCue(model, shot.id, ComicPerfCueSchema.parse({
+    listenerEnsemble: { dialogueId, scope: { sequenceId: null, occurrenceId: null, takeId: null, sourceFps: 24 }, members: [
+      { channel: 'reaction', listenerLayerId: listener, eventId: event.id, knowledge: 'heard', offsetFrames: 1 },
+      { channel: 'reaction', listenerLayerId: otherListener, eventId: secondEvent.id, knowledge: 'misread', offsetFrames: 4 },
+    ] },
+  }));
+  const particle = (partId: string, driver?: { kind: 'event'; id: string; edge: 'start' | 'end' }) =>
+    setParticleEmitter(ensembleSource, shot.id, { emitter: {
+      ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ff0000' }, space: 'world',
+      startMs: 625, lifetimeMs: 1000, anchor: { layerId: listener, target: { kind: 'part', partId } }, driver,
+    } }).project;
+  const anchoredHead = particle(head);
+  const anchoredBefore = structuredClone(anchoredHead);
+  expect(() => ensemblePlan(anchoredHead)).toThrow(/粒子.*部件/);
+  expect(anchoredHead).toEqual(anchoredBefore);
+  const unrelated = particle(body);
+  expect(ensemblePlan(unrelated).shots[0]!.layers).toEqual(unrelated.shots[0]!.layers);
+  const driven = particle(body, { kind: 'event', id: event.id, edge: 'start' });
+  expect(() => ensemblePlan(driven)).toThrow(/粒子.*时间驱动/);
+  expect(driven.shots[0]!.timelineEvents).toEqual(ensembleSource.shots[0]!.timelineEvents);
+  const reactionVariants = [1, 4].map(offset => ({ dialogueId, scope: { sequenceId: null, occurrenceId: null, takeId: null, sourceFps: 24 }, members: [
+    { channel: 'reaction', listenerLayerId: listener, eventId: event.id, knowledge: 'heard', offsetFrames: offset },
+    { channel: 'reaction', listenerLayerId: otherListener, eventId: secondEvent.id, knowledge: 'misread', offsetFrames: 5 - offset },
+  ].sort((a,b) => a.offsetFrames - b.offsetFrames) }));
+  expectRejectedEnsemble(anchoredHead, shot.id, reactionVariants, /粒子.*部件/);
+  expectRejectedEnsemble(driven, shot.id, reactionVariants, /粒子.*时间驱动/);
   const apply = (candidate: Project) => rehearseComicPerfCue(candidate, IDS.shot, ComicPerfCueSchema.parse({ listenerReaction: { ...reaction, mode: 'omit' } }));
   const fullBody = ProjectSchema.parse({ ...base, characters: base.characters.map(character => character.id !== fixture.characterId ? character : {
     ...character, actions: [{ id: actionId, name: '仍叫偏头', kind: 'layered', headAnchorPartId: head, tracks: [track, { ...track, partId: body }] }],
@@ -891,6 +939,19 @@ it('plans ordered independent listeners at one exact SFX anchor without touching
   const keys = (model: Project, layerId: string) => model.shots[0]!.layers.find(row => row.id === layerId)!.shotMotion?.tracks.find(row =>
     row.target.kind === 'character-part' && row.target.partId === eye && row.property === 'transform.offsetX')!.keys;
   const forward = plan([first, second, third]);
+  const withParticle = (partId: string) => setParticleEmitter(project, shot.id, { emitter: {
+    ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ff0000' }, space: 'world',
+    startMs: 625, lifetimeMs: 1000, anchor: { layerId: late, target: { kind: 'part', partId } },
+  } }).project;
+  const movingEye = withParticle(eye!);
+  const frozenEye = structuredClone(movingEye);
+  expect(() => plan([first, second, third], movingEye)).toThrow(/粒子.*部件/);
+  expect(movingEye).toEqual(frozenEye);
+  expectRejectedEnsemble(movingEye, shot.id, [[first, second, third], [{ ...second, offsetFrames: 0 }, { ...first, offsetFrames: 3 }, third]]
+    .map(members => ({ scope, eventTrigger: { kind: 'sfx', clipId: sfxId, anchor: 'sync-point' }, members })), /粒子.*部件/);
+  const unrelated = withParticle(other!);
+  const unrelatedCandidate = plan([first, second, third], unrelated);
+  expect(unrelatedCandidate.shots[0]!.layers.find(row => row.particleEmitter)).toEqual(unrelated.shots[0]!.layers.find(row => row.particleEmitter));
   const reverse = plan([{ ...second, offsetFrames: 0 }, { ...first, offsetFrames: 3 }, third]);
   const declarations = [[first, second, third], [{ ...second, offsetFrames: 0 }, { ...first, offsetFrames: 3 }, third]].map(members =>
     ComicPerfCueSchema.parse({ listenerEnsemble: { scope, eventTrigger: { kind: 'sfx', clipId: sfxId, anchor: 'sync-point' }, members } }).listenerEnsemble!);

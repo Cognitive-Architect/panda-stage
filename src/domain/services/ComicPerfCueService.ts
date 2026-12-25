@@ -17,6 +17,7 @@ import { deleteCharacterActionEvent, upsertCharacterActionEvent } from './Charac
 import { DialogueService } from './DialogueService';
 import { planAlignAudioClipSyncPointToCue } from './EffectCueService';
 import { effectDriverTime } from '../models/effectCue';
+import { assertUnchangedParticleDriverClocks, findParticleAnchoredToParts } from '../models/particleEmitter';
 import { stagePickEditingScope } from './StagePickService';
 import { isNarratorDialogue } from '../models/dialogue';
 import { characterTemplateHeadParts } from './CharacterMotionTemplateService';
@@ -307,6 +308,8 @@ function auditionListenerGaze(project: Project, shot: Shot, input: NonNullable<C
     throw Error('本次局部眼神或停顿跨越对白、其它表演或保护范围；原表演保留。');
   const eyePartIds = input.eyePartId ? [input.eyePartId] : [];
   const headPartIds = heads.filter(id => id !== input.eyePartId);
+  const anchored = findParticleAnchoredToParts(shot, layer.id, new Set(input.eyePartId ? eyePartIds : headPartIds));
+  if (anchored) throw Error('粒子“' + anchored.name + '”绑定到将移动的部件；其出生姿态或尾部无法可靠保持。');
   function plan(frame: number) {
     const result = planGazeFollow(project, shot.id, { layerId: layer!.id, targetLayerId: input.targetLayerId,
       originPartId: input.originPartId, headPartIds, eyePartIds, headStartFrame: frame, endFrame: frame + input.holdFrames,
@@ -374,6 +377,12 @@ function auditionListenerReaction(project: Project, shot: Shot, listenerReaction
         action.tracks.some(track => !headParts.has(track.partId) ||
           !['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY'].includes(track.property)))
       throw Error('只接受已绑定、独立可编辑的头部通道；整图或身体混合动作保留原版。');
+    if (explicitOffset !== 0 || mode === 'omit') {
+      // Native layered Part tracks transform the addressed Part independently
+      // of the bone hierarchy; whole-body and bone tracks were rejected above.
+      const anchored = findParticleAnchoredToParts(shot, layer.id, new Set(action.tracks.map(track => track.partId)));
+      if (anchored) throw Error('粒子“' + anchored.name + '”绑定到将移动的部件；其出生姿态或尾部无法可靠保持。');
+    }
     end = reaction.endMs + delta;
   }
   // Existing authored knowledge/reaction evidence is occurrence-specific.
@@ -404,10 +413,15 @@ function auditionListenerReaction(project: Project, shot: Shot, listenerReaction
   // The existing comic omission verifies native source ownership, event
   // anchors, related effects and dependent layers before either variant.
   const omitted = rehearseComicPerfCue(project, shotId, { omitReactionEventId: eventId });
-  if (mode === 'omit') return omitted;
+  if (mode === 'omit') {
+    assertUnchangedParticleDriverClocks(shot, omitted.shots.find(row => row.id === shotId)!, '略去反应');
+    return omitted;
+  }
   if (explicitOffset === 0) return project;
   if (mode !== 'delay-two') throw Error('未知试演方式。');
-  return upsertCharacterActionEvent(project, shotId, layer.id, { eventId, actionId: reaction.actionId, startMs: delayed, endMs: end });
+  const candidate = upsertCharacterActionEvent(project, shotId, layer.id, { eventId, actionId: reaction.actionId, startMs: delayed, endMs: end });
+  assertUnchangedParticleDriverClocks(shot, candidate.shots.find(row => row.id === shotId)!, '改时反应');
+  return candidate;
 }
 
 /** Exact common source window for actual declared candidates. Review must

@@ -4,6 +4,7 @@ import { readShotTake } from '../services/RehearsalChanges';
 import { replaceEditorialOccurrences } from '../services/EditorialSequenceService';
 import { assertShotEditable } from '../models/shotFinal';
 import { effectDriverTime } from '../models/effectCue';
+import { assertUnchangedParticleDriverClocks } from '../models/particleEmitter';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { followEffectCues, setEffectCueAudioTiming } from '../services/EffectCueService';
 import { followDialogueAnchors } from '../services/DialogueAnchorService';
@@ -80,11 +81,7 @@ export function scriptLineSoundCueOptions(project: Project, shotId: string) {
 /** Standalone emitters evaluate the native driver clock, even without an
  * EffectCue and when the layer itself remains byte-for-byte unchanged. */
 export function assertUnchangedVoiceParticleDrivers(before: Shot, after: Shot) {
-  for (const layer of before.layers) {
-    const driver = layer.particleEmitter?.driver;
-    if (driver && effectDriverTime(before, driver) !== effectDriverTime(after, driver))
-      throw new Error(`换录会改变未授权粒子发射器「${layer.name}」的时间驱动，需单独确认。`);
-  }
+  assertUnchangedParticleDriverClocks(before, after, '换录');
 }
 function validateRanges(ranges: readonly Timing[] | undefined, shot: Shot): Timing[] {
   if (!ranges) return [];
