@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { ProjectSchema, type Project } from '../../domain';
 import { MAX_OBSERVATION_FRAME_CHUNK_BYTES } from '../../shared/desktop-frame-observation';
 import { ProductionRecoveryBlockerSchema } from '../../shared/structured-script-input';
-import { PortableRootKeyContinuationSchema, portableRootKeyRevision, portableRootKeyScope, portableTargetOperationId, type PortableClaimOrigin } from './portable-production-continuation';
+import { PortableRootKeyContinuationSchema, portableRootKeyRevision, portableRootKeyScope, portableRootKeyProducerMatches, portableTargetOperationId, type PortableClaimOrigin } from './portable-production-continuation';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 
 // The original bounded self-contained envelope stays the default. The
@@ -194,7 +194,11 @@ const PortableProductionProgressSchema = z.strictObject({
   return progress.units.every(unit => {
     if (seen.has(unit.id) || unit.dependsOn.some(id => !seen.has(id)) || new Set(unit.assetIds).size !== unit.assetIds.length ||
         (unit.continuation && (progress.sourceStatus !== 'stopped' || unit.state !== 'unstarted' || unit.original ||
-          unit.dependsOn.length || unit.sourceBlocker || !unit.assetIds.includes(unit.continuation.assetId)))) return false;
+          (unit.continuation.kind === 'numeric-root-key' ? unit.dependsOn.length > 0 :
+            unit.dependsOn.length !== 1 || unit.dependsOn[0] !== unit.continuation.producer.unitId ||
+              (unit.continuation.producer.property === unit.continuation.property && unit.continuation.producer.timeMs === unit.continuation.timeMs) ||
+              !progress.units.some(row => row.id === unit.dependsOn[0] && row.state === 'verified' && row.dependsOn.length === 0)) ||
+          unit.sourceBlocker || !unit.assetIds.includes(unit.continuation.assetId)))) return false;
     seen.add(unit.id);
     return true;
   });
@@ -253,7 +257,8 @@ async function readVerifiedSeal(packagePath: string, expectedSha256: string) {
   for (const unit of envelope.progress?.units ?? []) {
     if (!unit.continuation) continue;
     const scope = portableRootKeyScope(project, portableRootKeyRevision(unit.continuation));
-    if (!scope || scope.assetId !== unit.continuation.assetId || scope.scopeDigest !== unit.continuation.scopeDigest) throw denied();
+    if (!scope || scope.assetId !== unit.continuation.assetId || scope.scopeDigest !== unit.continuation.scopeDigest ||
+        !portableRootKeyProducerMatches(project, unit.continuation)) throw denied();
   }
   entries.delete('project.json');
   const managed = new Map<string, ManagedAsset>();
@@ -410,10 +415,14 @@ export async function verifyPortableClaimTarget(root: string, project: Project, 
   const source = progress?.units.find(unit => unit.id === sourceUnitId);
   if (!progress || progress.operationId !== sourceOperationId || progress.sourceStatus !== 'stopped' ||
       !source || source.state !== 'unstarted' || !source.continuation || source.original || source.sourceBlocker ||
-      source.dependsOn.length) throw Error('The retained source receipt contains no independent, unstarted numeric root-key unit.');
+      (source.continuation.kind === 'numeric-root-key' ? source.dependsOn.length > 0 :
+        source.dependsOn.length !== 1 || source.dependsOn[0] !== source.continuation.producer.unitId ||
+          (source.continuation.producer.property === source.continuation.property && source.continuation.producer.timeMs === source.continuation.timeMs) ||
+          !progress.units.some(row => row.id === source.dependsOn[0] && row.state === 'verified' && row.dependsOn.length === 0)))
+    throw Error('The retained source receipt contains no proved unstarted native root-key unit.');
   const revision = portableRootKeyRevision(source.continuation);
   const scope = portableRootKeyScope(project, revision);
-  if (!scope || scope.assetId !== source.continuation.assetId || scope.scopeDigest !== source.continuation.scopeDigest)
+  if (!scope || scope.assetId !== source.continuation.assetId || scope.scopeDigest !== source.continuation.scopeDigest || !portableRootKeyProducerMatches(project, source.continuation))
     throw Error('The receiving Shot or its selected scope changed.');
   const cache = await createPortableManagedReadCache(root, base);
   for (const assetId of source.assetIds) {

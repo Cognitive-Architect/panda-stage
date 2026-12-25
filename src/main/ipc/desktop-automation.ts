@@ -691,12 +691,41 @@ export async function startDesktopAutomation(options: {
 
   const canSealPackage = () => ![...production.values()].some(job => !job.result || (!job.result.ok && job.result.outcomeUnknown) ||
     job.steps?.some(step => step.status === 'unknown'));
-  function runPortableHandoff(service: NonNullable<typeof options.seriesTemplates>['projects'],
+  async function runPortableClaim(service: NonNullable<typeof options.seriesTemplates>['projects'],
+    action: Extract<PortableProjectHandoffAction, { kind: 'claim-unit' }>): Promise<DesktopAutomationResult> {
+    const operationId = portableTargetOperationId(action.projectId, action.sourceOperationId, action.sourceUnitId);
+    if (recoveryReservations.has(operationId) || [...production.values()].some(job => !job.result) ||
+        production.get(productionKey(operationId)) && !production.get(productionKey(operationId))?.recovery?.portableClaim)
+      return failure('UNAVAILABLE', 'The target operation is reserved or a production operation is still active.');
+    recoveryReservations.add(operationId);
+    try { return { ok: true, data: await claimPortableProductionUnit(recoveryStore, service, action) }; }
+    catch (error) { return failure('COMMAND_FAILED', (error instanceof Error ? error.message : String(error)).slice(0, 1200)); }
+    finally { recoveryReservations.delete(operationId); }
+  }
+  async function runPortableHandoff(service: NonNullable<typeof options.seriesTemplates>['projects'],
     action: Exclude<PortableProjectHandoffAction, { kind: 'claim-unit' }>) {
+    if (action.kind === 'inspect-received') {
+      const result = await service.inspectReceivedPortableCopy(action);
+      const progress = result.sourceProgress;
+      if (!progress) return result;
+      const root = await productionRoot(action.projectRoot);
+      // Read only the exact target operation; source progress alone is not
+      // admission. Unknown or another package never clears a pending claim.
+      const units = await Promise.all(progress.units.map(async unit => {
+        const claim = unit.targetClaim;
+        if (!claim || recoveryReservations.has(claim.operationId)) return unit;
+        const journal = await recoveryStore.read(claim.operationId).catch(() => null);
+        if (!journal || journal.root !== root || journal.projectId !== action.projectId ||
+            journal.portableClaim?.packageSha256 !== action.sha256 ||
+            journal.portableClaim.sourceOperationId !== progress.operationId || journal.portableClaim.sourceUnitId !== unit.id)
+          return unit;
+        return { ...unit, targetClaim: { ...claim, status: 'target-claimed', next: 'query-target-operation-only' } };
+      }));
+      return { ...result, sourceProgress: { ...progress, units } };
+    }
     return action.kind === 'inspect' ? service.inspectPortableCopy(action.packagePath, action.sha256, action.assetOffset)
-      : action.kind === 'read' ? service.readPortableCopyChunk(action) : action.kind === 'inspect-received'
-        ? service.inspectReceivedPortableCopy(action) : action.kind === 'read-asset' ? service.readPortableAssetChunk(action)
-          : action.kind === 'restore-dependency' ? service.restorePortableDependency(action) : service.receivePortableCopy(action);
+      : action.kind === 'read' ? service.readPortableCopyChunk(action) : action.kind === 'read-asset' ? service.readPortableAssetChunk(action)
+        : action.kind === 'restore-dependency' ? service.restorePortableDependency(action) : service.receivePortableCopy(action);
   }
   function trustedSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
     const window = options.getWindow();
@@ -2726,17 +2755,7 @@ export async function startDesktopAutomation(options: {
         if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
         const { action } = command;
         if (action.kind === 'claim-unit') {
-          const operationId = portableTargetOperationId(action.projectId, action.sourceOperationId, action.sourceUnitId);
-          if (recoveryReservations.has(operationId) || [...production.values()].some(job => !job.result) ||
-              production.get(productionKey(operationId)) && !production.get(productionKey(operationId))?.recovery?.portableClaim) {
-            reply(failure('UNAVAILABLE', 'The target operation is reserved or a production operation is still active.')); return;
-          }
-          recoveryReservations.add(operationId);
-          void claimPortableProductionUnit(recoveryStore, service, action).then(data => {
-            if (!socket.destroyed) reply({ ok: true, data });
-          }, () => {
-            if (!socket.destroyed) reply(failure('COMMAND_FAILED', 'No unstarted target unit could be claimed from the exact retained receipt and current saved dependencies.'));
-          }).finally(() => recoveryReservations.delete(operationId));
+          void runPortableClaim(service, action).then(result => { if (!socket.destroyed) reply(result); });
           return;
         }
         const work = runPortableHandoff(service, action);
@@ -5637,8 +5656,9 @@ export async function startDesktopAutomation(options: {
     const data = request.data;
     if (data.kind === 'handoff') {
       const service = options.seriesTemplates?.projects;
-      // The GUI does not acquire source execution authority. Claim/late comparison stay on their formal entry.
-      if (!service || data.action.kind === 'claim-unit') return failure('UNAVAILABLE', '本机工程交接不可用。');
+      // Both authorized workbench and Agent claims share the native reservation.
+      if (!service) return failure('UNAVAILABLE', '本机工程交接不可用。');
+      if (data.action.kind === 'claim-unit') return runPortableClaim(service, data.action);
       try { return { ok: true, data: await runPortableHandoff(service, data.action) }; }
       catch { return failure('COMMAND_FAILED', '封存字节、工程身份或接收位置无法核实。未覆盖现有工程或素材。'); }
     }

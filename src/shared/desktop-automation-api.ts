@@ -2074,8 +2074,8 @@ export const DesktopProjectHandoffWorkbenchSchema = z.discriminatedUnion('kind',
   z.strictObject({ kind: z.literal('seal-status'), command: DesktopSealCommandSchema }),
   z.strictObject({ kind: z.literal('handoff'), action: PortableProjectHandoffActionSchema,
     authorize: z.literal('local-copy').optional() }).refine(({ action, authorize }) =>
-    action.kind !== 'claim-unit' && !(action.kind === 'inspect-received' && (action.latePackage || action.operationIds)) &&
-    ((action.kind !== 'receive' && action.kind !== 'restore-dependency') || authorize === 'local-copy')),
+    !(action.kind === 'inspect-received' && action.operationIds) &&
+    ((action.kind !== 'receive' && action.kind !== 'restore-dependency' && action.kind !== 'claim-unit') || authorize === 'local-copy')),
 ]);
 export type DesktopProjectHandoffWorkbenchRequest = z.infer<typeof DesktopProjectHandoffWorkbenchSchema>;
 

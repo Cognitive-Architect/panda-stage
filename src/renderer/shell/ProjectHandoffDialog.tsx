@@ -11,7 +11,8 @@ type ReceivePending = {
   source: z.infer<typeof identity> & { revision: number };
   target?: { projectRoot: string; projectId: string; sha256: string };
 };
-export type ProjectHandoffRecovery = { sealCommand?: SealCommand; sealReceipt?: z.infer<typeof sealReceiptSchema>; receivePending?: ReceivePending };
+type ClaimPending = { command: Extract<PortableProjectHandoffAction, { kind: 'claim-unit' }>; operationId: string };
+export type ProjectHandoffRecovery = { claimPending?: ClaimPending; sealCommand?: SealCommand; sealReceipt?: z.infer<typeof sealReceiptSchema>; receivePending?: ReceivePending };
 type CopySource = { name: string; projectId: string; instanceId: number; revision: number; dirty: boolean };
 const sha = z.hash('sha256');
 const identity = z.object({ originProjectId: z.uuid(), sealedProjectId: z.uuid(), sha256: sha });
@@ -24,6 +25,7 @@ const sourceProgressSchema = z.object({ operationId: z.uuid(), sourceRevision: z
   sourceStatus: z.enum(['stopped', 'cancelled']), units: z.array(z.object({
     id: z.string(), state: z.enum(['verified', 'partial', 'unknown', 'unstarted', 'failed', 'cancelled']),
     blockedByManagedAssets: z.array(z.uuid()).optional(),
+    targetClaim: z.object({ operationId: z.uuid(), status: z.enum(['target-claim-state-not-checked', 'target-claimed']) }).optional(),
   })) });
 const productionEvidence = {
   productionState: z.enum(['source-progress-only', 'not-transferred']),
@@ -35,7 +37,15 @@ const inspectedSchema = identity.extend({ revision: z.int().nonnegative(), autho
   format: z.literal('split-manifest').optional(), managedManifest: manifestPage.optional(), ...productionEvidence });
 const receiverSchema = identity.extend({ projectRoot: z.string().min(1), projectId: z.uuid(),
   sourceRevision: z.int().nonnegative(), authorization: z.literal('not-established') });
-const receivedSchema = z.object({ receipt: identity.extend({ recipientProjectId: z.uuid(), sourceRevision: z.int().nonnegative() }),
+const comparisonStatus = z.enum(['unknown', 'unchanged', 'same-change', 'source-only', 'local-only', 'conflict']);
+const comparisonSchema = z.object({
+  shots: z.array(z.object({ shotId: z.uuid(), status: comparisonStatus })),
+  assets: z.array(z.object({ assetId: z.uuid(), status: comparisonStatus })),
+  sourceRevision: z.int().nonnegative(), shotTotal: z.int(), assetTotal: z.int(), nextShotOffset: z.int().nullable(), nextAssetOffset: z.int().nullable(),
+  sourceProgressComparison: z.object({ operationId: z.uuid(), units: z.array(z.object({ id: z.string(), baseState: z.string(), lateState: z.string() })) }).optional(),
+  applied: z.literal(false), authorization: z.literal('not-established'),
+});
+const receivedSchema = z.object({ comparison: comparisonSchema.optional(), receipt: identity.extend({ recipientProjectId: z.uuid(), sourceRevision: z.int().nonnegative() }),
   managedDependencies: manifestPage.optional(), authorization: z.literal('not-established'), ...productionEvidence });
 const rangeSchema = identity.extend({ kind: z.enum(['project-package', 'project-managed-asset']),
   byteOffset: z.int().nonnegative(), byteCount: z.int().nonnegative(), totalBytes: z.int().nonnegative(),
@@ -64,7 +74,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [packagePath, setPackagePath] = useState(recovery.receivePending?.command.packagePath ?? recovery.sealReceipt?.packagePath ?? '');
-  const [digest, setDigest] = useState(recovery.receivePending?.command.sha256 ?? recovery.sealReceipt?.packageRef?.sha256 ?? '');
+  const [digest, setDigest] = useState(recovery.claimPending?.command.sha256 ?? recovery.receivePending?.command.sha256 ?? recovery.sealReceipt?.packageRef?.sha256 ?? '');
   const [directory, setDirectory] = useState('');
   const [name, setName] = useState('');
   const [split, setSplit] = useState(false);
@@ -88,14 +98,22 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
   const [receivePending, updateReceivePending] = useState(recovery.receivePending);
   function setReceivePending(pending?: ReceivePending) { recovery.receivePending = pending; updateReceivePending(pending); }
   const receiveUnknown = !!receivePending;
-  const [targetRoot, setTargetRoot] = useState(recovery.receivePending?.target?.projectRoot ?? '');
-  const [targetId, setTargetId] = useState(recovery.receivePending?.target?.projectId ?? '');
+  const [targetRoot, setTargetRoot] = useState(recovery.claimPending?.command.projectRoot ?? recovery.receivePending?.target?.projectRoot ?? '');
+  const [targetId, setTargetId] = useState(recovery.claimPending?.command.projectId ?? recovery.receivePending?.target?.projectId ?? '');
   const [received, setReceived] = useState<z.infer<typeof receivedSchema>>();
   const [targetOffset, setTargetOffset] = useState(0);
+  const [claimPending, updateClaimPending] = useState(recovery.claimPending);
+  function setClaimPending(pending?: ClaimPending) { recovery.claimPending = pending; updateClaimPending(pending); }
+  const [claimUnit, setClaimUnit] = useState('');
+  const [claimAuthorized, setClaimAuthorized] = useState(false);
+  const [latePath, setLatePath] = useState('');
+  const [lateDigest, setLateDigest] = useState('');
+  const [comparison, setComparison] = useState<z.infer<typeof comparisonSchema>>();
+
   const [restoreAsset, setRestoreAsset] = useState('');
   const [restoreFile, setRestoreFile] = useState('');
   const [restoreAuthorized, setRestoreAuthorized] = useState(false);
-  const [tab, setTab] = useState<'seal' | 'receive'>(recovery.sealCommand && !['completed', 'failed', 'cancelled'].includes(recovery.sealReceipt?.status ?? '') ? 'seal' : recovery.receivePending || !source ? 'receive' : 'seal');
+  const [tab, setTab] = useState<'seal' | 'receive'>(recovery.sealCommand && !['completed', 'failed', 'cancelled'].includes(recovery.sealReceipt?.status ?? '') ? 'seal' : recovery.receivePending || recovery.claimPending || !source ? 'receive' : 'seal');
 
   useEffect(() => {
     const previous = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
@@ -141,9 +159,9 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
 
   function clearPackageInspection() {
     setInspect(undefined); setRange(undefined); setReadAsset(''); setOffset(0); setReceiveAuthorized(false); setAllowMissing(false);
-    setReceived(undefined); setRestoreAsset(''); setRestoreAuthorized(false);
+    resetTargetInspection();
   }
-  function resetTargetInspection() { setReceived(undefined); setRestoreAsset(''); setRestoreFile(''); setRestoreAuthorized(false); }
+  function resetTargetInspection() { setReceived(undefined); setRestoreAsset(''); setRestoreFile(''); setRestoreAuthorized(false); setClaimUnit(''); setClaimAuthorized(false); setComparison(undefined); }
   function resetDestination() { setReceiveAuthorized(false); setSealAuthorized(false); }
 
   async function chooseDirectory() { await perform(async () => {
@@ -207,6 +225,14 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
     const proof = receivedSchema.parse(await handoff({ kind: 'inspect-received', ...exact, assetOffset: page }));
     if (proof.receipt.recipientProjectId !== exact.projectId || proof.receipt.sha256 !== exact.sha256) throw Error('接收回执身份不一致。');
     setReceived(proof); setTargetOffset(page);
+    const pendingClaim = recovery.claimPending;
+    if (pendingClaim && pendingClaim.command.projectRoot === exact.projectRoot && pendingClaim.command.projectId === exact.projectId &&
+        pendingClaim.command.sha256 === exact.sha256 && proof.sourceProgress?.operationId === pendingClaim.command.sourceOperationId &&
+        proof.sourceProgress.units.some(unit => unit.id === pendingClaim.command.sourceUnitId &&
+          unit.targetClaim?.operationId === pendingClaim.operationId && unit.targetClaim.status === 'target-claimed')) {
+      setClaimPending(undefined);
+      setNotice('目标续作回执已核验；未重新执行任务。');
+    }
     const pending = recovery.receivePending;
     if (pending?.target && pending.target.projectRoot === exact.projectRoot &&
         pending.target.projectId === exact.projectId && pending.target.sha256 === exact.sha256 &&
@@ -217,6 +243,33 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
       setNotice('已核验原接收回执，未重复接收；原工程不变。');
     }
   }
+  async function claim() { await perform(async () => {
+    const selected = received?.sourceProgress?.units.find(unit => unit.id === claimUnit && unit.targetClaim?.status === 'target-claim-state-not-checked');
+    if (!received?.sourceProgress || !selected?.targetClaim || selected.blockedByManagedAssets?.length || !claimAuthorized || claimPending) return;
+    const command = { kind: 'claim-unit' as const, ...targetIdentity, sourceOperationId: received.sourceProgress.operationId,
+      sourceUnitId: selected.id, authorize: 'claim-unstarted-unit' as const };
+    setClaimPending({ command, operationId: selected.targetClaim.operationId });
+    setClaimAuthorized(false);
+    const result = await window.pandaStage.desktopAutomation.projectHandoff({ kind: 'handoff', authorize: 'local-copy', action: command });
+    if (!result.ok) {
+      if (!result.outcomeUnknown) setClaimPending(undefined);
+      throw Error(result.message);
+    }
+    const proof = z.object({ operationId: z.uuid(), status: z.enum(['claimed-unstarted', 'already-claimed']), wroteProject: z.literal(false),
+      portableClaim: z.object({ sourceOperationId: z.uuid(), sourceUnitId: z.string(), packageSha256: sha }) }).parse(result.data);
+    if (proof.operationId !== selected.targetClaim.operationId || proof.portableClaim.sourceOperationId !== command.sourceOperationId ||
+        proof.portableClaim.sourceUnitId !== command.sourceUnitId || proof.portableClaim.packageSha256 !== command.sha256)
+      throw Error('续作回执身份不一致，请查询原目标回执。');
+    await inspectTarget(targetOffset);
+  }); }
+  async function compareLate(shotOffset = 0, assetOffset = 0) { await perform(async () => {
+    setComparison(undefined);
+    const proof = receivedSchema.parse(await handoff({ kind: 'inspect-received', ...targetIdentity,
+      latePackage: { packagePath: latePath.trim(), sha256: lateDigest.trim(), shotOffset, assetOffset } }));
+    if (proof.receipt.recipientProjectId !== targetIdentity.projectId || proof.receipt.sha256 !== targetIdentity.sha256 ||
+        !proof.comparison) throw Error('迟到封存回执身份未核实。');
+    setComparison(proof.comparison);
+  }); }
   async function receive() {
     await perform(async () => {
       if (!inspect || !receiveAuthorized || receiveUnknown || (inspect.format === 'split-manifest' && !allowMissing)) return;
@@ -306,6 +359,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
             onClick={() => void receive()}>接收独立工程</Button>
         </>}
         {receiveUnknown && <p role="alert">接收结果尚未核实。原目标：{receivePending.command.parentDirectory} / {receivePending.command.projectName} · 原摘要 {receivePending.command.sha256}。{receivePending.target ? "请核验原目标工程及 ID，不要重复接收。" : "没有可信目标 ID，结果仍未知；不要重复接收。"}</p>}
+        {claimPending && <p role="alert">原目标续作领取未核实：<code>{claimPending.operationId}</code>，请核验原接收回执，不要重复领取。</p>}
         <details open={!!targetRoot}><summary>已接收工程的回执与缺件</summary>
           <label className="new-project-field">接收工程目录<input value={targetRoot} onChange={e => { setTargetRoot(e.target.value); resetTargetInspection(); }} /></label>
           <label className="new-project-field">接收工程 ID<input value={targetId} onChange={e => { setTargetId(e.target.value); resetTargetInspection(); }} /></label>
@@ -313,10 +367,34 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
           {received && <>
             <p>接收 ID <code>{received.receipt.recipientProjectId}</code> · 原修订 {received.receipt.sourceRevision} · 权限未建立</p>
             <ProductionSourceEvidence progress={received.sourceProgress} />
+            {received.sourceProgress?.units.some(unit => unit.targetClaim) && <details><summary>明确授权目标工程单元续作</summary>
+              <p>仅领取已证明未开始的单元，不会执行或继承原账号、权限、费用。已完成、取消或未知结果只查原回执。</p>
+              <ul>{received.sourceProgress.units.filter(unit => unit.targetClaim).map(unit => <li key={unit.id}>
+                <code>{unit.id}</code> · 目标操作 <code>{unit.targetClaim!.operationId}</code> · {unit.targetClaim!.status === 'target-claimed' ? '已领取，仅查询目标操作' : '未核实目标领取'}
+                {unit.targetClaim!.status !== 'target-claimed' && !unit.blockedByManagedAssets?.length && <Button type="button" variant="secondary"
+                  disabled={!!claimPending} onClick={() => { setClaimUnit(unit.id); setClaimAuthorized(false); }}>选定续作</Button>}
+              </li>)}</ul>
+              {claimUnit && <><label><input type="checkbox" checked={claimAuthorized} onChange={e => setClaimAuthorized(e.target.checked)} />
+                明确授权仅为目标工程领取 {claimUnit}，不执行任务。</label>
+                <Button type="button" disabled={!claimAuthorized || !!claimPending} onClick={() => void claim()}>领取目标单元</Button></>}
+            </details>}
+            <details><summary>迟到来源候选与本地三方比较（只读）</summary>
+              <label className="new-project-field">迟到封存路径<input value={latePath} onChange={e => { setLatePath(e.target.value); setComparison(undefined); }} /></label>
+              <label className="new-project-field">迟到封存摘要<input value={lateDigest} onChange={e => { setLateDigest(e.target.value); setComparison(undefined); }} /></label>
+              <Button type="button" variant="secondary" disabled={!latePath.trim() || !sha.safeParse(lateDigest.trim()).success} onClick={() => void compareLate()}>比较保存基线、目标与迟到候选</Button>
+              {comparison && <><p>来源修订 {comparison.sourceRevision}；只比较保存镜头及素材字节，不覆盖任何工程。</p>
+                <ul>{[...comparison.shots.map(row => ({ id: row.shotId, status: row.status })), ...comparison.assets.map(row => ({ id: row.assetId, status: row.status }))].map((row, index) =>
+                  <li key={index}><code>{row.id}</code> · {{ unknown: '未知', unchanged: '无改动', 'same-change': '同样改动', 'source-only': '仅来源改动', 'local-only': '仅目标改动', conflict: '双方冲突' }[row.status]}</li>)}</ul>
+                {comparison.sourceProgressComparison && <ul>{comparison.sourceProgressComparison.units.map(unit =>
+                  <li key={unit.id}><code>{unit.id}</code>：{unit.baseState} → {unit.lateState}（原结果证据）</li>)}</ul>}
+                {comparison.nextShotOffset !== null && <Button type="button" variant="secondary" onClick={() => void compareLate(comparison.nextShotOffset!, 0)}>下一页镜头</Button>}
+                {comparison.nextAssetOffset !== null && <Button type="button" variant="secondary" onClick={() => void compareLate(0, comparison.nextAssetOffset!)}>下一页素材</Button>}
+              </>}
+            </details>
             {received.managedDependencies && <>
               <ul>{received.managedDependencies.assets.map(row => <li key={row.assetId}>{row.name && <strong>{row.name} · </strong>}<code>{row.assetId}</code> · {row.byteCount} 字节 ·
                 {row.state === 'verified' ? '已核验' : row.state === 'missing' ? '缺失（仅此依赖待补证）' : '缺失或有变化（不可覆盖）'}
-                {row.state === 'missing' && <Button type="button" variant="secondary" onClick={() => { setRestoreAsset(row.assetId); setRestoreFile(''); setRestoreAuthorized(false); }}>选定补件</Button>}</li>)}</ul>
+                {row.state === 'missing' && <Button type="button" variant="secondary" onClick={() => { setRestoreAsset(row.assetId); setRestoreFile(''); setRestoreAuthorized(false); setClaimUnit(''); setClaimAuthorized(false); setComparison(undefined); }}>选定补件</Button>}</li>)}</ul>
               {targetOffset > 0 && <Button type="button" variant="secondary" onClick={() => void perform(() => inspectTarget(Math.max(0, targetOffset - 64)))}>上一页</Button>}
               {received.managedDependencies.nextAssetOffset !== null && <Button type="button" variant="secondary" onClick={() => void perform(() => inspectTarget(received.managedDependencies!.nextAssetOffset!))}>下一页</Button>}
             </>}

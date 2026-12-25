@@ -463,17 +463,45 @@ export async function capturePortableProductionProgress(store: ReturnType<typeof
     let continuation: PortableRootKeyContinuation | undefined;
     const savedUnit = journal.units[index]!;
     if (!journal.portableClaim && state === 'unstarted' && !original && !savedUnit.directorDispatch &&
-        !savedUnit.exportDispatch && !savedUnit.step && !savedUnit.proof && !unit.dependsOn?.length &&
+        !savedUnit.exportDispatch && !savedUnit.step && !savedUnit.proof &&
         journal.status === 'stopped' && evidence.data.eligible.includes(unit.id) &&
-        'revise' in unit && unit.revise.target.kind === 'root-key' && savedUnit.takeOwner === null &&
-        savedUnit.baselineDigest && productionRevisionBaseline(project, unit.revise) === savedUnit.baselineDigest) {
+        'revise' in unit && unit.revise.target.kind === 'root-key' && savedUnit.takeOwner === null && savedUnit.baselineDigest) {
       const scope = portableRootKeyScope(project, unit.revise);
       const selected = unit.revise.candidates.find(candidate => candidate.id === unit.revise.select);
-      if (scope && typeof selected?.value === 'number') {
-        continuation = { kind: 'numeric-root-key', shotId: unit.revise.shotId,
-          layerId: unit.revise.target.layerId, timeMs: unit.revise.target.timeMs, property: unit.revise.target.property,
-          value: selected.value, baselineDigest: savedUnit.baselineDigest, ...scope };
-        assets.push(scope.assetId);
+      const baselineDigest = productionRevisionBaseline(project, unit.revise);
+      if (scope && baselineDigest && typeof selected?.value === 'number') {
+        const intent = { shotId: unit.revise.shotId, layerId: unit.revise.target.layerId,
+          timeMs: unit.revise.target.timeMs, property: unit.revise.target.property,
+          value: selected.value, baselineDigest, ...scope };
+        if (!unit.dependsOn?.length && baselineDigest === savedUnit.baselineDigest) {
+          continuation = { kind: 'numeric-root-key', ...intent };
+        } else if (unit.dependsOn?.length === 1) {
+          // Extend only the exact same native bitmap prop with one already
+          // settled authored producer. The existing restart owner verified
+          // its receipt (including the predecessor's write when computing
+          // the successor baseline). Export a narrow proof, never the plan,
+          // dispatch authority or an instruction to execute the producer.
+          const id = unit.dependsOn[0]!;
+          const priorUnit = plan.find(candidate => candidate.id === id);
+          const priorRow = journal.units.find(candidate => candidate.id === id);
+          const priorEvidence = evidence.data.units.find(candidate => candidate.id === id);
+          if (priorUnit && 'revise' in priorUnit && !priorUnit.dependsOn?.length &&
+              priorRow?.state === 'settled' && priorRow.takeOwner === null &&
+              (priorRow.proof?.kind === 'director' || priorRow.proof?.kind === 'director-root-no-change') &&
+              priorEvidence?.state === 'verified' && evidence.steps.get(id)?.status === 'succeeded' &&
+              priorUnit.revise.shotId === intent.shotId && priorUnit.revise.target.kind === 'root-key' &&
+              priorUnit.revise.target.layerId === intent.layerId &&
+              (priorUnit.revise.target.property !== intent.property || priorUnit.revise.target.timeMs !== intent.timeMs)) {
+            const priorSelected = priorUnit.revise.candidates.find(candidate => candidate.id === priorUnit.revise.select);
+            const trackDigest = observeDirectorRootTrackEvidence(project, priorUnit.revise);
+            if (trackDigest && typeof priorSelected?.value === 'number') {
+              continuation = { kind: 'dependent-root-key', ...intent, producer: {
+                unitId: id, timeMs: priorUnit.revise.target.timeMs, property: priorUnit.revise.target.property,
+                value: priorSelected.value, trackDigest } };
+            }
+          }
+        }
+        if (continuation) assets.push(scope.assetId);
       }
     }
     return { id: row.id, dependsOn: unit.dependsOn ?? [], state, ...(original && { original }), ...(continuation && { continuation }),

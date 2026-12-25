@@ -3,14 +3,21 @@ import { z } from 'zod';
 import type { Project } from '../../domain/models/project';
 import { TransformAnimationPropertySchema } from '../../domain/models/animationKeys';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
+import { observeDirectorRootTrackEvidence } from '../../domain/services/observeDirectorUnitTarget';
 import { DirectorUnitRevisionSchema, type DirectorUnitRevision } from '../../shared/desktop-automation-revision-api';
 
 const unitId = z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u);
-export const PortableRootKeyContinuationSchema = z.strictObject({
-  kind: z.literal('numeric-root-key'), shotId: z.uuid(), layerId: z.uuid(), assetId: z.uuid(),
+const rootKey = {
+  shotId: z.uuid(), layerId: z.uuid(), assetId: z.uuid(),
   timeMs: z.int().min(0).max(86_400_000), property: TransformAnimationPropertySchema,
   value: z.number().finite(), baselineDigest: z.hash('sha256'), scopeDigest: z.hash('sha256'),
-});
+};
+export const PortableRootKeyContinuationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('numeric-root-key'), ...rootKey }),
+  z.strictObject({ kind: z.literal('dependent-root-key'), ...rootKey,
+    producer: z.strictObject({ unitId, timeMs: rootKey.timeMs, property: rootKey.property,
+      value: rootKey.value, trackDigest: z.hash('sha256') }) }),
+]);
 export type PortableRootKeyContinuation = z.infer<typeof PortableRootKeyContinuationSchema>;
 export const PortableClaimOriginSchema = z.strictObject({
   sourceOperationId: z.uuid(), originProjectId: z.uuid(), sourceUnitId: unitId, packageSha256: z.hash('sha256'),
@@ -56,11 +63,23 @@ export function portableRootKeyScope(project: Project, revision: DirectorUnitRev
  * intent only; never copy the original free text, alternatives, or authority. */
 export function portableRootKeyRevision(continuation: PortableRootKeyContinuation) {
   return DirectorUnitRevisionSchema.parse({
-    goal: '交接未开始的数值关键帧修订', shotId: continuation.shotId,
+    goal: continuation.kind === 'dependent-root-key' ? '交接已核验依赖的关键帧修订' : '交接未开始的数值关键帧修订', shotId: continuation.shotId,
     target: { kind: 'root-key', layerId: continuation.layerId, timeMs: continuation.timeMs, property: continuation.property },
     select: 'selected', candidates: [{ id: 'selected', value: continuation.value }],
     budget: { maxCandidates: 1, maxPlanningMs: 5000 },
   });
+}
+
+/** The source producer must have a real authored key and its exact native
+ * track proof. This is only a read of that output, never a replayed producer. */
+export function portableRootKeyProducerMatches(project: Project, continuation: PortableRootKeyContinuation): boolean {
+  if (continuation.kind === 'numeric-root-key') return true;
+  const { producer } = continuation;
+  try {
+    const revision = portableRootKeyRevision({ ...continuation, timeMs: producer.timeMs,
+      property: producer.property, value: producer.value });
+    return observeDirectorRootTrackEvidence(project, revision) === producer.trackDigest;
+  } catch { return false; }
 }
 
 /** Deterministic, target-local new operation identity. A later package digest
