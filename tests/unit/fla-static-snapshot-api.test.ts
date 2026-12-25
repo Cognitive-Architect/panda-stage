@@ -454,7 +454,7 @@ describe('R1-B / R1-E limits sanity', () => {
     expect(FLA_STATIC_SNAPSHOT_LIMITS.maxOutputWidth).toBe(4_096);
     expect(FLA_STATIC_SNAPSHOT_LIMITS.maxOutputHeight).toBe(4_096);
     expect(FLA_STATIC_SNAPSHOT_LIMITS.maxOutputPixels).toBe(16_777_216);
-    expect(FLA_STATIC_SNAPSHOT_LIMITS.maxRenderableTargetsPerFile).toBe(64);
+    expect(FLA_STATIC_SNAPSHOT_LIMITS.maxRenderableTargetsPerFile).toBe(128);
   });
 
   it('commit result exposes the minimum required fields', () => {

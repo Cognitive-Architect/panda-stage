@@ -406,7 +406,7 @@ describe('R1-B SVG builder: catalog discovery', () => {
 
   it('keeps a visible Scene root selectable when the bounded catalog would omit it', async () => {
     const symbolNames = [
-      ...Array.from({ length: 70 }, (_, index) => `filler-${String(index).padStart(2, '0')}`),
+      ...Array.from({ length: 134 }, (_, index) => `filler-${String(index).padStart(2, '0')}`),
       'scene-root',
     ];
     const bytes = await buildSyntheticFla({
@@ -419,11 +419,11 @@ describe('R1-B SVG builder: catalog discovery', () => {
 
     expect(catalog.ok).toBe(true);
     if (!catalog.ok) return;
-    expect(catalog.entries).toHaveLength(64);
+    expect(catalog.entries).toHaveLength(128);
     expect(catalog.omittedCandidateCount).toBe(8);
     expect(catalog.entries.at(-1)?.target.sourceLibraryItemName).toBe('scene-root');
     expect(catalog.entries.at(-1)?.catalogRole).toBe('scene-referenced-graphic');
-    expect(catalog.entries.some((entry) => entry.target.sourceLibraryItemName === 'filler-62')).toBe(false);
+    expect(catalog.entries.some((entry) => entry.target.sourceLibraryItemName === 'filler-126')).toBe(false);
   });
 
   it('prioritizes the exact Scene-referenced authored frame before the Scene and generic states', async () => {
@@ -445,7 +445,7 @@ describe('R1-B SVG builder: catalog discovery', () => {
     expect(catalog.ok).toBe(true);
     if (!catalog.ok) return;
 
-    expect(catalog.entries).toHaveLength(64);
+    expect(catalog.entries).toHaveLength(128);
     expect(catalog.entries[0]).toMatchObject({
       catalogRole: 'scene-referenced-graphic',
       previewSupported: true,
@@ -457,8 +457,8 @@ describe('R1-B SVG builder: catalog discovery', () => {
       },
     });
     expect(catalog.entries[1]?.catalogRole).toBe('scene');
-    expect(catalog.omittedCandidateCount).toBe(79);
-    expect(new Set(catalog.entries.map((entry) => entry.target.renderTargetId)).size).toBe(64);
+    expect(catalog.omittedCandidateCount).toBe(15);
+    expect(new Set(catalog.entries.map((entry) => entry.target.renderTargetId)).size).toBe(128);
   });
 
   it('deduplicates repeated exact Scene references and keeps authored-frame target IDs distinct', async () => {
@@ -713,7 +713,7 @@ describe('R1-B SVG builder: catalog discovery', () => {
   });
 
   it('reports the exact number of authored states omitted by the bounded catalog', async () => {
-    const symbolNames = Array.from({ length: 70 }, (_, index) => `bounded-symbol-${index}`);
+    const symbolNames = Array.from({ length: 134 }, (_, index) => `bounded-symbol-${index}`);
     const bytes = await buildSyntheticFla({
       includeLibrary: true,
       symbolNames,
@@ -727,9 +727,63 @@ describe('R1-B SVG builder: catalog discovery', () => {
 
     expect(catalog.ok).toBe(true);
     if (!catalog.ok) return;
-    expect(catalog.entries).toHaveLength(64);
+    expect(catalog.entries).toHaveLength(128);
     expect(catalog.omittedCandidateCount).toBe(7);
-    expect(catalog.summary).toContain('7 个候选因数量上限未列出');
+    expect(catalog.summary).toContain('7 个候选尚未检查');
+    expect(catalog.omittedDirectory?.map(item => item.descriptor.target.sourceLibraryItemName)).toHaveLength(7);
+    expect(catalog.omittedDirectory?.every(item => item.descriptor.omissionReason === 'catalog-limit')).toBe(true);
+  });
+
+  it.each([78, 128])('checks the complete bounded directory of %i candidates', async (count) => {
+    const bytes = await buildSyntheticFla({
+      symbolNames: Array.from({ length: count - 1 }, (_, index) => `pose-${index}`),
+      sceneSymbolNames: ['pose-0'],
+    });
+    for (const includeAuthoredStates of [false, true]) {
+      const catalog = await buildRenderableTargetCatalog(bytes, undefined, { includeAuthoredStates });
+      expect(catalog.ok).toBe(true);
+      if (!catalog.ok) throw new Error(catalog.message);
+      expect(catalog.entries).toHaveLength(count);
+      expect(catalog.omittedCandidateCount).toBe(0);
+      expect(catalog.entries.every(row => row.previewSupported && !row.isBlank)).toBe(true);
+    }
+  });
+
+  it('lists the exact unchecked long Graphic difference even below the cap, without checking omitted frames', async () => {
+    const sessionId = '00000000-0000-4000-8000-000000000197';
+    const bytes = await buildSyntheticFla({ symbolName: 'long-pose',
+      sceneSymbolInstances: [{ libraryItemName: 'long-pose', firstFrame: '300' }],
+      graphicFrames: [
+        { index: 0, duration: 200, label: { text: 'Early pose', type: 'name' } },
+        { index: 200, duration: 100, blank: true, label: { text: 'Empty pose', type: 'name' } },
+        { index: 300, duration: 1, label: { text: 'Cover pose', type: 'name' } },
+      ],
+    });
+    const rasterize = vi.fn();
+    const loadMedia = vi.fn();
+    const source = { bytes, basename: 'long.fla', sha256: 'a'.repeat(64), loadMedia };
+    const session = new FlaStaticSnapshotRenderSession({ sourceLookup: { getSource: id => id === sessionId ? source : null },
+      rasterizer: { rasterize, cancel: vi.fn(), close: vi.fn() } });
+    try {
+      const catalog = await session.catalog(sessionId, { includeAuthoredStates: true });
+      if (!catalog.ok) throw new Error(catalog.message);
+      expect(catalog.entries.filter(row => row.target.kind === 'graphic-symbol').map(row => row.target.selectedFrameIndex)).toEqual([300]);
+      expect(catalog.omittedCandidateCount).toBe(2);
+      const omitted = await session.catalog(sessionId, { includeAuthoredStates: true, directoryFor: { onlyOmitted: true, search: '', offset: 0 } });
+      if (!omitted.ok || !omitted.directory) throw new Error('Missing remainder');
+      expect(omitted.directory.total).toBe(2);
+      expect(omitted.directory.items.map(row => ({ frame: row.target.selectedFrameIndex, reason: row.omissionReason, names: row.sourceFrameLabels }))).toEqual([
+        { frame: 0, reason: 'graphic-cover', names: ['Early pose'] },
+        { frame: 200, reason: 'graphic-cover', names: ['Empty pose'] },
+      ]);
+      expect(omitted.directory.items.every(row => !('previewSupported' in row) && !('isBlank' in row))).toBe(true);
+      const searched = await session.catalog(sessionId, { includeAuthoredStates: true, directoryFor: { onlyOmitted: true, search: 'empty pose', offset: 0 } });
+      expect(searched.ok && searched.directory?.items[0]?.target.selectedFrameIndex).toBe(200);
+      const full = await session.catalog(sessionId, { includeAuthoredStates: true, directoryFor: { search: 'cover pose', offset: 0 } });
+      expect(full.ok && full.directory?.items[0]?.target.selectedFrameIndex).toBe(300);
+      expect(rasterize).not.toHaveBeenCalled();
+      expect(loadMedia).not.toHaveBeenCalled();
+    } finally { session.close(); }
   });
 
   it('keeps visible unknown content in the catalog as unsupported instead of importing a partial render', async () => {

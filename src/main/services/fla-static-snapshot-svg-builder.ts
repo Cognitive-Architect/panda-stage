@@ -108,7 +108,7 @@ import {
 // ---- Limits (subset of FLA_IMPORT_LIMITS used by the R1 SVG builder) ----
 const MAX_SOURCE_BYTES = FLA_IMPORT_LIMITS.maxSourceBytes; // 256 MiB
 const MAX_XML_BYTES = FLA_IMPORT_LIMITS.maxXmlBytes; // 32 MiB
-const MAX_TARGETS = 64;
+const MAX_TARGETS = FLA_STATIC_SNAPSHOT_LIMITS.maxRenderableTargetsPerFile;
 const MAX_EDGE_CHARS = 64 * 1024 * 1024; // 64 MiB; matches maxSnapshotBytes cap
 const MAX_STYLE_ENTRIES_PER_SHAPE = 4_096;
 const MAX_STYLE_ENTRIES_PER_COMPOSITION = 32_768;
@@ -174,6 +174,8 @@ export interface BuildCatalogSuccess {
     unsupportedReason?: string;
   }>;
   omittedCandidateCount: number;
+  // Internal Main-owned metadata; only bounded pages cross IPC.
+  omittedDirectory?: FlaRenderableTargetDirectory;
   directory?: FlaRenderableTargetDirectoryPage;
   frameSuggestions?: { items: FlaSourceFrameSuggestion[]; hasMore: boolean };
   // Brief beginner-facing summary, e.g.
@@ -2742,13 +2744,16 @@ export async function buildRenderableTargetDirectory(
   source: FlaStaticSnapshotDisplaySource,
   includeAuthoredStates: boolean,
   execution: FlaStaticSnapshotDisplaySourceExecution,
+  listed?: readonly BuildCatalogSuccess['entries'][number][],
 ): Promise<FlaRenderableTargetDirectory | null> {
   const entries: DirectoryEntry[] = [];
+  const listedIds = listed && new Set(listed.map(entry => entry.target.renderTargetId));
+  const listedSymbols = listed && new Set(listed.map(entry => entry.target.sourceLibraryItemName));
   const sourceDigest = crypto.createHash('sha256').update(bytes).update('\u0000', 'utf8');
   const targetId = (logicalKey: string) =>
     'fla-render-target-' + sourceDigest.copy().update(logicalKey, 'utf8').digest('hex');
   const scene = source.sceneTimelines[0];
-  if (scene && scene.frameCount > 0) {
+  if (!listed && scene && scene.frameCount > 0) {
     const frameCount = Math.min(100_000, scene.playbackFrameCount ?? scene.frameCount);
     const frameIndex = Math.min(frameCount - 1, scene.frameContext.layers.some((layer) =>
       layer.visible && layer.elements.length > 0) ? 0 : scene.laterCoverFrameIndices?.[0] ?? 0);
@@ -2790,19 +2795,25 @@ export async function buildRenderableTargetDirectory(
     }
     const symbol = symbols[index]!;
     const namesByFrame = new Map<number, Set<string>>();
+    const visibleFrames = new Set<number>();
     const frameCount = Math.min(100_000, Math.max(1, symbol.frameCount));
     if (includeAuthoredStates) {
       for (const layer of symbol.frameSpanIndex.layers) {
         for (const span of layer.spans) {
           const label = readFlaSourceFrameLabel(span.sourceFrame.attributes);
           if ((!layer.visible && !label) || span.index >= frameCount) continue;
+          if (layer.visible) visibleFrames.add(span.index);
           const names = namesByFrame.get(span.index) ?? new Set<string>();
           if (label) names.add(label.text);
           namesByFrame.set(span.index, names);
         }
       }
     }
-    if (!namesByFrame.size) namesByFrame.set(0, new Set());
+    if (listed && includeAuthoredStates) {
+      // The legacy catalog checks visible authored spans only. Hidden label-only
+      // frames remain searchable in the full Unified directory, not in its remainder.
+      for (const index of namesByFrame.keys()) if (!visibleFrames.has(index)) namesByFrame.delete(index);
+    } else if (!namesByFrame.size) namesByFrame.set(0, new Set());
     // Never generate candidates for in-between frame numbers. Valid arbitrary
     // frames remain addressable via the existing source-frame control.
     for (const [frameIndex, names] of [...namesByFrame].sort(([a], [b]) => a - b)) {
@@ -2814,9 +2825,12 @@ export async function buildRenderableTargetDirectory(
         ...(names.size ? { suggestedFrameName: [...names][0] } : {}),
         frameCount, compatibility: ['unknown'],
       };
+      if (listedIds?.has(target.renderTargetId)) continue;
       const catalogRole = referencedFrames.get(symbol.sourceLibraryItemName)?.has(frameIndex)
         ? 'scene-referenced-graphic' : 'graphic-state';
-      entries.push({ descriptor: { target, catalogRole, ...(names.size ? { sourceFrameLabels: [...names] } : {}) }, searchText: [
+      entries.push({ descriptor: { target, catalogRole, ...(names.size ? { sourceFrameLabels: [...names] } : {}),
+        ...(listed && { omissionReason: includeAuthoredStates && symbol.frameCount > FLA_GRAPHIC_MAX_FRAMES &&
+          listedSymbols?.has(symbol.sourceLibraryItemName) ? 'graphic-cover' : 'catalog-limit' }) }, searchText: [
         symbol.userLabel, symbol.sourceLibraryItemName, ...names, `第 ${frameIndex + 1} 帧`,
       ].join(' ').toLocaleLowerCase('en-US') });
     }
@@ -3011,7 +3025,7 @@ export async function buildRenderableTargetCatalog(
     const selectedSymbols = candidateSymbols.slice(0, availableGraphicSlots);
     const selectedSymbolNames = new Set(selectedSymbols.map((symbol) => symbol.sourceLibraryItemName));
     // Preserve every already-listed candidate and its order. When a visible
-    // Scene root would otherwise fall beyond the 64-target cap, replace only
+    // Scene root would otherwise fall beyond the bounded target cap, replace only
     // the last selected non-root candidate and append that root at the end.
     for (const symbol of candidateSymbols) {
       if (!sceneRootFrameZeroSymbols.has(symbol.sourceLibraryItemName) || selectedSymbolNames.has(symbol.sourceLibraryItemName)) {
@@ -3053,7 +3067,8 @@ export async function buildRenderableTargetCatalog(
       const authoredFrameIndices = [...new Set(
           symbol.frameSpanIndex.layers
             .filter((layer) => layer.visible)
-            .flatMap((layer) => layer.spans.map((span) => span.index)),
+            .flatMap((layer) => layer.spans.map((span) => span.index))
+            .filter(index => index < Math.min(100_000, Math.max(1, symbol.frameCount))),
         )].sort((left, right) => left - right);
       authoredFramesBySymbol.set(symbol.sourceLibraryItemName, authoredFrameIndices);
       totalGraphicCandidateCount += authoredFrameIndices.length;
@@ -3065,6 +3080,9 @@ export async function buildRenderableTargetCatalog(
       symbol.frameCount > FLA_GRAPHIC_MAX_FRAMES;
     const appendRootReferences = async (): Promise<boolean> => {
       for (const reference of sceneRootReferences) {
+        // The Scene cover has already been checked; retain a slot so every
+        // omitted row truly names an unchecked state rather than a checked Scene.
+        if (entries.length >= MAX_TARGETS - Number(sceneEntry !== undefined)) break;
         const frameIndex = reference.selectedFrameIndex;
         if (frameIndex === null) continue;
         const symbol = candidateSymbolsBySourceName.get(reference.libraryItemName);
@@ -3120,6 +3138,13 @@ export async function buildRenderableTargetCatalog(
     omittedCandidateCount = Number(sceneEntry !== undefined) + totalGraphicCandidateCount - entries.length;
   }
 
+  const omittedDirectory = omittedCandidateCount > 0
+    ? await buildRenderableTargetDirectory(bytes, source, Boolean(options.includeAuthoredStates),
+      execution ?? { shouldContinue: () => true, yieldToEventLoop: async () => {} }, entries)
+    : [];
+  if (!omittedDirectory) return { ok: false, code: 'RENDER_FAILED', message: 'Catalog operation was cancelled' };
+  omittedCandidateCount = omittedDirectory.length;
+
   finishFlaProfile('fla.catalog.enumeration', enumerationStartedAt, {
     candidateCount: entries.length,
     omittedCandidateCount,
@@ -3129,7 +3154,7 @@ export async function buildRenderableTargetCatalog(
   const unsupportedCount = entries.filter((entry) => !entry.previewSupported).length;
   const blankCount = entries.filter((entry) => entry.isBlank).length;
   const omittedNote = omittedCandidateCount > 0
-    ? '；另有 ' + omittedCandidateCount + ' 个候选因数量上限未列出'
+    ? '；另有 ' + omittedCandidateCount + ' 个候选尚未检查（数量上限或长元件按封面列出）'
     : '';
   const summary = entries.length === 0
     ? '这个 FLA 没有发现可检查的图形状态。'
@@ -3143,7 +3168,7 @@ export async function buildRenderableTargetCatalog(
     blankCount,
     sourceByteLength: bytes.byteLength,
   });
-  return { ok: true, entries, omittedCandidateCount, summary };
+  return { ok: true, entries, omittedCandidateCount, omittedDirectory, summary };
 }
 
 // ---- Public SVG builder for a given render target ----
