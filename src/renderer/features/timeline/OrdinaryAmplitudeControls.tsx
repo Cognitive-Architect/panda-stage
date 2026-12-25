@@ -35,7 +35,8 @@ export function OrdinaryAmplitudeControls({ snapshot, shot, layerId, track, star
   const localTrack = localLayer?.shotMotion?.tracks.find(row => sameAnimationTarget(row.target, track.target) && row.property === track.property);
   const picked = (localLayer?.shotMotion?.tracks ?? []).flatMap(row => {
     if (!row.property.startsWith('transform.')) return [];
-    const times = selected.filter(ref => ref.kind === 'property-key' && sameAnimationTarget(ref.target, row.target) && ref.property === row.property)
+    const times = selected.filter((ref): ref is Extract<TimelineTimeSelectionRef, { kind: 'property-key' }> =>
+      ref.kind === 'property-key' && sameAnimationTarget(ref.target, row.target) && ref.property === row.property)
       .map(ref => ref.timeMs).sort((a,b) => a-b);
     const keys = row.keys.filter(key => key.timeMs >= times[0]! && key.timeMs <= times.at(-1)!);
     return times.length >= 3 && keys.length === times.length && keys.every((key, i) => key.timeMs === times[i])

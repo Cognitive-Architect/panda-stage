@@ -38,7 +38,7 @@ export function DirectorSelectionHistory(props: Props) {
 }
 
 function ShotSelectionHistory({ session, revision, shotId, blocked, receiptChecks, locateDeferredBeat, rootNavigation, storyTarget, onClearStoryTarget, onResumeStoryDraft }: Props) {
-  const [tab, setTab] = useState<'adopted' | 'saved'>(storyTarget ? 'adopted' : undefined);
+  const [tab, setTab] = useState<'adopted' | 'saved' | undefined>(storyTarget ? 'adopted' : undefined);
   const open = Boolean(tab);
   const [pending, setPending] = useState(false);
   const running = useRef(false);

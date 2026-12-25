@@ -361,7 +361,7 @@ it('private actual part and bone source amplitude Agent preview and adoption pre
   const f = fixture();
   const keys = [0,250,500,750,1000].map((timeMs,i) => ({timeMs,value:[0,10,30,20,40][i]!,interpolationToNext:'linear' as const}));
   const project = ProjectSchema.parse({...f.project,characters:f.project.characters.map(character => character.id !== f.characterId ? character : {
-    ...character,actions:character.actions?.map(action => action.id !== f.privateId || action.kind !== 'layered' ? action : {
+    ...character,actions:character.actions?.map(action => action.id !== f.privateId || !('kind' in action) || action.kind !== 'layered' ? action : {
       ...action,tracks:action.tracks.map(track=>track.partId === f.part ? {...track,keys}:track),boneTracks:action.boneTracks?.map(track=>({...track,keys})),
     }),
   })});
@@ -401,7 +401,7 @@ it('private source GUI previews actual selected part and bone ranges, then adopt
   const project=ProjectSchema.parse({...f.project,shots:f.project.shots.map(shot=>shot.id!==f.shotId?shot:{...shot,layers:shot.layers.map(layer=>layer.id!==f.layerId?layer:{
     ...layer,shotMotion:{tracks:[{target:{kind:'layer',layerId:f.layerId},property:'transform.offsetX',keys}]}
   })}),characters:f.project.characters.map(character=>character.id!==f.characterId?character:{
-    ...character,actions:character.actions?.map(action=>action.id!==f.privateId||action.kind!=='layered'?action:{
+    ...character,actions:character.actions?.map(action=>action.id!==f.privateId||!('kind' in action)||action.kind!=='layered'?action:{
       ...action,tracks:action.tracks.map(track=>track.partId===f.part?{...track,keys}:track),boneTracks:action.boneTracks?.map(track=>({...track,keys})),
     }),
   })});
@@ -493,7 +493,7 @@ it('additive source reference inside changed interval is rejected atomically, ou
   const keys=[0,250,500,750,1000].map((timeMs,i)=>({timeMs,value:[0,10,30,20,40][i]!,interpolationToNext:'linear' as const}));
   const make=(referenceTimeMs:number)=>ProjectSchema.parse({...f.project,
     characters:f.project.characters.map(character=>character.id!==f.characterId?character:{
-      ...character,actions:character.actions?.map(action=>action.id!==f.privateId||action.kind!=='layered'?action:{
+      ...character,actions:character.actions?.map(action=>action.id!==f.privateId||!('kind' in action)||action.kind!=='layered'?action:{
         ...action,tracks:action.tracks.map(track=>track.partId===f.part?{...track,keys}:track),
       }),
     }),
