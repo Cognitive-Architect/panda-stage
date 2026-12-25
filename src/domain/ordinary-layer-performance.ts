@@ -350,10 +350,148 @@ export function ordinarySoundAnchorMapping(entries: OrdinaryPositionGroupRetime[
   return { beforeMs, afterMs, deltaMs: afterMs - beforeMs, anchorKey };
 }
 
+export interface OrdinarySoundGroupInspection {
+  followingClips: { id: string; name: string; markerFollow: boolean }[];
+  fixedClips: { id: string; name: string; locked: boolean }[];
+  authorizedLayers: { id: string; name: string; markerId: string; markerName: string; cueId: string; cueName: string }[];
+  needsAuthorizationLayers: { id: string; name: string; markerId: string; markerName: string; cueId: string; cueName: string; locked: boolean }[];
+  conflicts: string[];
+}
+
+/** Shared read-only dependency classification for preview UI and domain validation.
+ * Distinguishes following, fixed, extra-authorization layers, and blocking conflicts. */
+export function inspectOrdinarySoundGroup(
+  shot: Shot,
+  markers: readonly { id: string; name: string; timeMs: number }[],
+  clips: readonly { id: string; mode: 'follow' | 'fixed' }[],
+  authorizedLayerIds: readonly string[] = [],
+): OrdinarySoundGroupInspection {
+  const clipById = new Map(shot.audioClips.map(clip => [clip.id, clip]));
+  const layerById = new Map(shot.layers.map(layer => [layer.id, layer]));
+  const explicit = new Map(clips.map(row => [row.id, row.mode]));
+  const authorized = new Set(authorizedLayerIds);
+  const followingIds = new Set<string>();
+  const fixedIds = new Set<string>();
+  const lockedIds = new Set<string>();
+  const markerClipIds = new Set<string>();
+  const authorizedLayers: OrdinarySoundGroupInspection['authorizedLayers'] = [];
+  const needsAuthorizationLayers: OrdinarySoundGroupInspection['needsAuthorizationLayers'] = [];
+  const conflicts: string[] = [];
+  const selectedCueIds = new Set<string>();
+
+  for (const row of clips) {
+    if (row.mode === 'fixed') fixedIds.add(row.id);
+    else followingIds.add(row.id);
+  }
+  for (const marker of markers) {
+    const cues = shot.effectCues?.filter(row => row.driver.kind === 'marker' && row.driver.id === marker.id) ?? [];
+    if (cues.length !== 1) {
+      conflicts.push(`标记“${marker.name}”关联了 ${cues.length} 条响点关联（不唯一）；请先在原接点整理为唯一关联后再共同改时。`);
+      continue;
+    }
+    const cue = cues[0]!;
+    selectedCueIds.add(cue.id);
+    const unsupported: string[] = [];
+    if (cue.eventIds.length) unsupported.push('动作事件');
+    if (cue.parentKeys?.length) unsupported.push('交接键');
+    if (cue.cameraKeyTimes?.length) unsupported.push('运镜');
+    if (cue.dialogueIds?.length) unsupported.push('对白');
+    if (unsupported.length) {
+      conflicts.push(`标记“${marker.name}”还驱动${unsupported.join('、')}；请用原接点编辑入口。`);
+    }
+    for (const id of cue.layerIds) {
+      const layer = layerById.get(id);
+      if (!layer) {
+        conflicts.push(`标记“${marker.name}”关联的图层已不存在；请先在原接点核对关联。`);
+        continue;
+      }
+      if (layer.locked) {
+        needsAuthorizationLayers.push({ id, name: layer.name, markerId: marker.id, markerName: marker.name, cueId: cue.id, cueName: cue.name, locked: true });
+        conflicts.push(`标记“${marker.name}”驱动的图层“${layer.name}”已锁定；请先解锁或改用原接点编辑入口。`);
+        continue;
+      }
+      if (authorized.has(id)) {
+        authorizedLayers.push({ id, name: layer.name, markerId: marker.id, markerName: marker.name, cueId: cue.id, cueName: cue.name });
+      } else {
+        needsAuthorizationLayers.push({ id, name: layer.name, markerId: marker.id, markerName: marker.name, cueId: cue.id, cueName: cue.name, locked: false });
+      }
+    }
+    for (const id of cue.audioClipIds) {
+      markerClipIds.add(id);
+      const locked = !!cue.lockedAudioClipIds?.includes(id);
+      if (locked) lockedIds.add(id);
+      const mode = explicit.get(id);
+      if (locked && mode === 'follow') {
+        conflicts.push(`声音“${clipById.get(id)?.name ?? id}”关联已锁定；请改为固定或在原关联编辑解锁。`);
+      }
+      if (locked || mode === 'fixed') { fixedIds.add(id); followingIds.delete(id); }
+      else followingIds.add(id);
+    }
+  }
+  for (const id of followingIds) {
+    const clip = clipById.get(id);
+    if (!clip) continue;
+    const bindings = shot.effectCues?.filter(row => row.audioClipIds.includes(id)) ?? [];
+    const unboundCue = bindings.find(row => !selectedCueIds.has(row.id));
+    if (bindings.length > 1 || unboundCue || shot.effectCues?.some(row => row.driver.kind === 'audio' && row.driver.id === id)) {
+      const markerName = unboundCue?.driver.kind === 'marker'
+        ? shot.timelineMarkers?.find(row => row.id === unboundCue.driver.id)?.name : undefined;
+      const drivenNames = unboundCue?.layerIds.map(layerId => layerById.get(layerId)?.name ?? layerId).filter(Boolean) ?? [];
+      const targetDesc = markerName
+        ? `标记“${markerName}”${drivenNames.length ? `（同时驱动图层“${drivenNames.join('、')}”）` : ''}`
+        : '其他接点或共享关联';
+      conflicts.push(`指定拟音“${clip.name}”已绑定到${targetDesc}，不能推断归属；请同时选入对应标记并明确授权关联对象，或先在原接点解除关联。`);
+    }
+  }
+  return {
+    followingClips: [...followingIds].flatMap(id => {
+      const clip = clipById.get(id);
+      return clip ? [{ id, name: clip.name, markerFollow: markerClipIds.has(id) }] : [];
+    }),
+    fixedClips: [...fixedIds].flatMap(id => {
+      const clip = clipById.get(id);
+      return clip ? [{ id, name: clip.name, locked: lockedIds.has(id) }] : [];
+    }),
+    authorizedLayers,
+    needsAuthorizationLayers,
+    conflicts,
+  };
+}
+
+function shiftCueLayerExpected(layer: Shot['layers'][number], deltaMs: number, deltaFrames: number): Shot['layers'][number] {
+  const keep = (value: number) => frameTimeMs(frameIndexForTimeMs(value)) === value
+    ? frameTimeMs(frameIndexForTimeMs(value) + deltaFrames) : value + deltaMs;
+  return {
+    ...layer,
+    ...(layer.startTimeMs === undefined ? {} : { startTimeMs: keep(layer.startTimeMs) }),
+    ...(layer.shotMotion ? {
+      shotMotion: {
+        ...layer.shotMotion,
+        tracks: layer.shotMotion.tracks.map(track => ({
+          ...track,
+          keys: track.keys.map(key => ({ ...key, timeMs: key.timeMs === 0 ? 0 : keep(key.timeMs) })),
+        })),
+      },
+    } : {}),
+  };
+}
+
+function cueLayerMovedTimes(layer: Shot['layers'][number]): number[] {
+  const times: number[] = [];
+  if (layer.startTimeMs !== undefined) times.push(layer.startTimeMs);
+  for (const track of layer.shotMotion?.tracks ?? []) {
+    for (const key of track.keys) {
+      if (key.timeMs !== 0) times.push(key.timeMs);
+    }
+  }
+  return times;
+}
+
 /** The native position group owns geometry; the existing cue and clip
  * planners own audio. Work in the materialized shot (one explicit occurrence
  * when shared), settle each marker first, then move only explicit sounds that
- * did not already follow. All edits remain one unpublished Project candidate. */
+ * did not already follow. Marker-driven layers move only when explicitly
+ * authorized and are settled once by the cue planner. */
 function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string, input: OrdinaryPositionGroupRetime, source: Shot, pinnedTake: boolean) {
   const group = input.soundGroup;
   if (!group) return { project: edited };
@@ -365,16 +503,21 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
   if (stableReceiptJson(actualAnchor) !== stableReceiptJson({ ...anchorKey, timeMs: afterMs }))
     throw Error('原生选段没有准确产生节拍键映射；拟音不猜测时位。');
   const clips = new Map(shot.audioClips.map(clip => [clip.id, clip]));
+  const layersById = new Map(shot.layers.map(layer => [layer.id, layer]));
+  const entryLayerIds = new Set(input.entries.map(entry => entry.layerId));
   const explicit = new Map(group.clips.map(row => [row.expected.id, row]));
+  const authorizedLayerIds = new Set(group.authorizedLayerIds ?? []);
   const following = new Set<string>();
   const fixed = new Set<string>();
   const protectedRanges = input.protectedRanges ?? [];
-  const allowed = (start: number, end: number, point = false) => {
-    const first = Math.min(start, start + deltaMs), last = Math.max(end, end + deltaMs);
+  const checkBounds = (first: number, last: number, point: boolean, subject: string) => {
     if (first < input.startMs || last > input.endMs || point && last === input.endMs ||
-        first < 0 || last > shot.durationMs) throw Error('声音或标记移出授权区间。');
+        first < 0 || last > shot.durationMs) throw Error(`${subject}移出授权区间。`);
     if (protectedRanges.some(range => range.endMs > first && (point ? range.startMs <= last : range.startMs < last)))
-      throw Error('声音或标记将侵犯保护区间。');
+      throw Error(`${subject}将侵犯保护区间。`);
+  };
+  const allowed = (start: number, end: number, point = false, subject = '声音或标记') => {
+    checkBounds(Math.min(start, start + deltaMs), Math.max(end, end + deltaMs), point, subject);
   };
   for (const row of group.clips) {
     const actual = clips.get(row.expected.id);
@@ -383,25 +526,66 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
     if (row.mode === 'fixed') fixed.add(row.expected.id);
     else following.add(row.expected.id);
   }
+  const cueDrivenLayerIds = new Map<string, { marker: NonNullable<Shot['timelineMarkers']>[number]; cue: NonNullable<Shot['effectCues']>[number]; layer: Shot['layers'][number]; deltaFrames: number }>();
   const markerCues = group.markers.map(expected => {
     const marker = shot.timelineMarkers?.find(row => row.id === expected.id);
     if (!marker || stableReceiptJson(marker) !== stableReceiptJson(expected))
       throw Error('指定标记已变化，请重新核对。');
-    if (deltaMs) allowed(marker.timeMs, marker.timeMs, true);
+    if (deltaMs) allowed(marker.timeMs, marker.timeMs, true, `标记“${marker.name}”`);
     const cues = shot.effectCues?.filter(row => row.driver.kind === 'marker' && row.driver.id === marker.id) ?? [];
-    if (cues.length !== 1) throw Error('指定标记没有唯一的响点关联，请分别整理。');
+    if (cues.length !== 1) throw Error(`标记“${marker.name}”关联了 ${cues.length} 条响点关联（不唯一）；请先在原接点整理为唯一关联后再共同改时。`);
     const cue = cues[0]!;
-    if (cue.layerIds.length || cue.eventIds.length || cue.parentKeys?.length || cue.cameraKeyTimes?.length || cue.dialogueIds?.length)
-      throw Error('标记还驱动其他表演、运镜或对白；请用原接点编辑入口。');
+    const unsupported: string[] = [];
+    if (cue.eventIds.length) unsupported.push('动作事件');
+    if (cue.parentKeys?.length) unsupported.push('交接键');
+    if (cue.cameraKeyTimes?.length) unsupported.push('运镜');
+    if (cue.dialogueIds?.length) unsupported.push('对白');
+    if (unsupported.length)
+      throw Error(`标记“${marker.name}”还驱动${unsupported.join('、')}；请用原接点编辑入口。`);
+    const unauthorized: string[] = [];
+    const deltaFrames = deltaMs ? frameIndexForTimeMs(marker.timeMs + deltaMs) - frameIndexForTimeMs(marker.timeMs) : 0;
+    for (const id of cue.layerIds) {
+      const layer = layersById.get(id);
+      if (!layer) throw Error(`标记“${marker.name}”关联的图层已不存在；请先在原接点核对关联。`);
+      if (layer.locked) throw Error(`标记“${marker.name}”驱动的图层“${layer.name}”已锁定；请先解锁或改用原接点编辑入口。`);
+      if (entryLayerIds.has(id))
+        throw Error(`图层“${layer.name}”同时在选段和标记“${marker.name}”关联中，为避免重复移动请勿重复选中。`);
+      if (cueDrivenLayerIds.has(id) || shot.effectCues?.some(other => other.id !== cue.id && other.layerIds.includes(id)))
+        throw Error(`图层“${layer.name}”存在多条响点关联（不唯一）；请先在原接点整理后再共同改时。`);
+      if (layer.contactPasses?.length || shot.dialogueAnchors?.some(anchor => anchor.target.kind === 'motion' && anchor.target.layerId === id))
+        throw Error(`图层“${layer.name}”含接触过程或对白锚点；请使用原接点编辑入口。`);
+      if (!authorizedLayerIds.has(id)) {
+        unauthorized.push(layer.name);
+        continue;
+      }
+      if (deltaMs) {
+        const keep = (value: number) => frameTimeMs(frameIndexForTimeMs(value)) === value
+          ? frameTimeMs(frameIndexForTimeMs(value) + deltaFrames) : value + deltaMs;
+        for (const time of cueLayerMovedTimes(layer)) {
+          const nextTime = keep(time);
+          checkBounds(Math.min(time, nextTime), Math.max(time, nextTime), true, `已授权图层“${layer.name}”`);
+        }
+      }
+      cueDrivenLayerIds.set(id, { marker, cue, layer, deltaFrames });
+    }
+    if (unauthorized.length) {
+      throw Error(`标记“${marker.name}”还驱动图层“${unauthorized.join('、')}”（需额外授权，未选中不得静默跟移）；请明确将其纳入本次授权同移，或改用原接点编辑入口。`);
+    }
     for (const id of cue.audioClipIds) {
       const selection = explicit.get(id);
       if (cue.lockedAudioClipIds?.includes(id) && selection?.mode === 'follow')
-        throw Error('声音关联已锁定；请先通过原关联编辑授权解锁。');
+        throw Error(`声音“${clips.get(id)?.name ?? id}”关联已锁定；请改为固定或先通过原关联编辑授权解锁。`);
       if (cue.lockedAudioClipIds?.includes(id) || selection?.mode === 'fixed') fixed.add(id);
       else following.add(id);
     }
     return { marker, cue };
   });
+  for (const id of authorizedLayerIds) {
+    if (!cueDrivenLayerIds.has(id)) {
+      const name = layersById.get(id)?.name ?? id;
+      throw Error(`授权跟随图层“${name}”不在所选标记的关联内；请重新核对标记与授权对象。`);
+    }
+  }
   for (const id of new Set([...following, ...fixed])) {
     const clip = clips.get(id);
     if (!clip || clip.role !== 'sfx' || clip.endMs <= clip.startMs ||
@@ -410,11 +594,19 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
     const bindings = shot.effectCues?.filter(row => row.audioClipIds.includes(id)) ?? [];
     if (following.has(id) && (fixed.has(id) || bindings.length > 1 ||
         bindings.some(row => !markerCues.some(target => target.cue.id === row.id)) ||
-        shot.effectCues?.some(row => row.driver.kind === 'audio' && row.driver.id === id)))
-      throw Error('指定拟音含锁定、其他接点或共享关联；不能推断归属。');
+        shot.effectCues?.some(row => row.driver.kind === 'audio' && row.driver.id === id))) {
+      const unbound = bindings.find(row => !markerCues.some(target => target.cue.id === row.id));
+      const markerName = unbound?.driver.kind === 'marker'
+        ? shot.timelineMarkers?.find(row => row.id === unbound.driver.id)?.name : undefined;
+      const drivenNames = unbound?.layerIds.map(layerId => layersById.get(layerId)?.name ?? layerId) ?? [];
+      const reason = markerName
+        ? `已绑定到标记“${markerName}”${drivenNames.length ? `（同时驱动图层“${drivenNames.join('、')}”）` : ''}`
+        : '含锁定、其他接点或共享关联';
+      throw Error(`指定拟音“${clip.name}”${reason}，不能推断归属；请同时选入对应标记并明确授权关联对象，或先在原接点解除关联。`);
+    }
     if (following.has(id)) {
       if (resolveClipSyncPoint(clip)?.outOfTrimRange) throw Error('原响点已裁出声音素材范围。');
-      if (deltaMs) allowed(clip.startMs, clip.endMs);
+      if (deltaMs) allowed(clip.startMs, clip.endMs, false, `拟音“${clip.name}”`);
     }
   }
   // Reuse the clip group bounds for the entire requested translation;
@@ -456,11 +648,17 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
     candidate = applyClipGroupMove(candidate, plan);
   }
   const after = candidate.shots.find(row => row.id === shotId)!;
-  const geometry = (row: Shot) => ({ ...row, audioClips: [], effectCues: undefined, timelineMarkers: undefined });
-  if (stableReceiptJson(geometry(after)) !== stableReceiptJson(geometry(edited.shots.find(row => row.id === shotId)!)) ||
+  const editedShot = edited.shots.find(row => row.id === shotId)!;
+  const expectedLayers = editedShot.layers.map(layer => {
+    const driven = cueDrivenLayerIds.get(layer.id);
+    return driven && deltaMs ? shiftCueLayerExpected(layer, deltaMs, driven.deltaFrames) : layer;
+  });
+  const geometry = (row: Shot) => ({ ...row, layers: [], audioClips: [], effectCues: undefined, timelineMarkers: undefined });
+  if (stableReceiptJson(geometry(after)) !== stableReceiptJson(geometry(editedShot)) ||
+      stableReceiptJson(after.layers) !== stableReceiptJson(expectedLayers) ||
       stableReceiptJson(after.effectCues?.filter(row => !markerCues.some(({ cue }) => cue.id === row.id))) !==
         stableReceiptJson(shot.effectCues?.filter(row => !markerCues.some(({ cue }) => cue.id === row.id))))
-    throw Error('指定声音的依赖会影响未选表演或其他关联。');
+    throw Error('指定声音或标记的依赖会影响未选表演或其他关联；整组不采纳。');
   const expectedMarkers = shot.timelineMarkers?.map(marker => markerCues.some(row => row.marker.id === marker.id)
     ? { ...marker, timeMs: marker.timeMs + deltaMs } : marker);
   if (stableReceiptJson(expectedMarkers?.slice().sort((a, b) => a.id.localeCompare(b.id))) !==
@@ -476,11 +674,21 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
   }
   if (expectedMarkers && markerCues.length && deltaMs) candidate = { ...candidate, shots: candidate.shots.map(row => row.id === shotId ?
     { ...row, timelineMarkers: expectedMarkers } : row) };
+  const authorizedLayerReceipts = [...cueDrivenLayerIds.values()].map(({ marker, cue, layer }) => {
+    const updated = after.layers.find(row => row.id === layer.id)!;
+    const beforeTimes = cueLayerMovedTimes(layer);
+    const afterTimes = cueLayerMovedTimes(updated);
+    const layerBeforeMs = layer.startTimeMs ?? (beforeTimes.length ? Math.min(...beforeTimes) : 0);
+    const layerAfterMs = updated.startTimeMs ?? (afterTimes.length ? Math.min(...afterTimes) : 0);
+    return { id: layer.id, name: layer.name, markerId: marker.id, cueId: cue.id,
+      mode: 'follow' as const, authorized: true as const, beforeMs: layerBeforeMs, afterMs: layerAfterMs };
+  });
   return { project: candidate, soundGroup: { deltaMs,
     anchor: group.anchor, ...(group.eventMapping && { eventMapping: { beforeMs, afterMs } }), markers: markerCues.map(({ marker }) => ({ id: marker.id, beforeMs: marker.timeMs, afterMs: marker.timeMs + deltaMs })),
     clips: [...new Set([...following, ...fixed])].map(id => ({ id, name: clips.get(id)!.name,
       explicit: explicit.has(id), markerFollow: consumed.has(id), mode: following.has(id) ? 'follow' : 'fixed',
-      beforeMs: clips.get(id)!.startMs, afterMs: after.audioClips.find(row => row.id === id)!.startMs })) } };
+      beforeMs: clips.get(id)!.startMs, afterMs: after.audioClips.find(row => row.id === id)!.startMs })),
+    ...(authorizedLayerReceipts.length && { layers: authorizedLayerReceipts }) } };
 }
 
 /** A bounded ordinary transform range, including an explicitly chosen private occurrence. */

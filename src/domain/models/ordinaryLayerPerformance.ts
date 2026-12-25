@@ -80,6 +80,8 @@ export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
       .refine(rows => rows.every(row => row.expected.role === 'sfx') && new Set(rows.map(row => row.expected.id)).size === rows.length),
     markers: z.array(TimelineMarkerSchema).max(16)
       .refine(rows => rows.every(row => !row.footContact) && new Set(rows.map(row => row.id)).size === rows.length),
+    authorizedLayerIds: z.array(z.uuid()).max(16)
+      .refine(ids => new Set(ids).size === ids.length).optional(),
   }).refine(group => group.clips.length + group.markers.length > 0).optional(),
   entries: z.array(z.strictObject({
     layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']),
