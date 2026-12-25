@@ -2,7 +2,14 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { AnimationKey, Project, Shot } from '../../../domain';
 import { stagePickEditingScope } from '../../../domain';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
-import { ordinarySoundAnchorMapping, planOrdinaryPositionGroupRetime } from '../../../domain/ordinary-layer-performance';
+import {
+  cueLayerAffectedTimeRange,
+  inspectOrdinarySoundGroup,
+  OrdinarySoundGroupConflictError,
+  ordinarySoundAnchorMapping,
+  planOrdinaryPositionGroupRetime,
+  type OrdinarySoundGroupConflict,
+} from '../../../domain/ordinary-layer-performance';
 import { frameIndexForTimeMs, frameTimeMs } from '../../../domain/timeline/frame-grid';
 import type { OrdinaryPositionGroupRetime } from '../../../domain/models/ordinaryLayerPerformance';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -29,9 +36,10 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
   const [protection, setProtection] = useState('');
   const [protectStart, setProtectStart] = useState('');
   const [protectEnd, setProtectEnd] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<{ formKey: string; message: string; conflict?: OrdinarySoundGroupConflict } | null>(null);
   const [markerIds, setMarkerIds] = useState<string[]>([]);
   const [fixedIds, setFixedIds] = useState<string[]>([]);
+  const [authorizedLayerIds, setAuthorizedLayerIds] = useState<string[]>([]);
   const [soundAnchor, setSoundAnchor] = useState('');
   const [preview, setPreview] = useState<{ input: OrdinaryPositionGroupRetime; revision: number; owner: number | null;
     result: ReturnType<typeof planOrdinaryPositionGroupRetime> }>();
@@ -105,6 +113,16 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
   const soundMembers = [...new Map([...selectedSounds, ...soundShot.audioClips.filter(clip =>
     clip.role === 'sfx' && markerClips.some(row => row.id === clip.id))].map(clip => [clip.id, clip])).values()];
   const fixed = (id: string) => fixedIds.includes(id) || markerClips.some(row => row.id === id && row.locked);
+  const soundInspection = withSound ? inspectOrdinarySoundGroup(
+    soundShot,
+    groupMarkers,
+    soundMembers.map(clip => ({ id: clip.id, mode: fixed(clip.id) ? 'fixed' : 'follow' })),
+    authorizedLayerIds,
+    objects,
+  ) : undefined;
+  const cueLayerOptions = soundInspection?.layers ?? [];
+  const liveConflicts = soundInspection?.conflicts ?? [];
+  const activeAuthorizedLayerIds = cueLayerOptions.filter(row => row.authorized).map(row => row.id);
 
   const eligible = (!target || validBinding) && rows.length > 0 && rows.every(row => row.expectedKeys.length >= 2) &&
     selected.every(ref => ref.kind === 'property-key' || ref.kind === 'clip' && ref.clipKind === 'sfx' &&
@@ -114,16 +132,21 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       rows.reduce((n, row) => n + row.expectedKeys.length, 0) === selected.filter(ref => ref.kind === 'property-key').length);
   const selectionKey = JSON.stringify(selected);
   const localKey = JSON.stringify(localRows);
-  const soundKey = JSON.stringify([markerIds, fixedIds, soundAnchor]);
+  const soundKey = JSON.stringify([markerIds, fixedIds, authorizedLayerIds, soundAnchor]);
+  const formKey = JSON.stringify([snapshot.revision, renderOwner, layerId, shot.id, location, selectionKey, localKey, frames, offset, protection, protectStart, protectEnd, soundKey]);
+  const visibleError = error && error.formKey === formKey && (!error.conflict || !liveConflicts.some(item =>
+    item.code === error.conflict!.code && item.subjectId === error.conflict!.subjectId))
+    ? error.message : '';
   useEffect(() => {
     if (preview) { setPreview(undefined); onDraft?.(null); }
-  }, [snapshot.revision, renderOwner, layerId, shot.id, location, selectionKey, localKey, frames, offset, protection, protectStart, protectEnd, soundKey]);
+    setError(null);
+  }, [formKey]);
   useEffect(() => {
     if (!ownsDraft && preview) setPreview(undefined);
   }, [ownsDraft, preview]);
   function selectOccurrence(id: string) {
     setLocation(id);
-    setMarkerIds([]); setFixedIds([]); setSoundAnchor('');
+    setMarkerIds([]); setFixedIds([]); setAuthorizedLayerIds([]); setSoundAnchor('');
     const chosen = locations.find(row => row.id === id);
     const materialized = chosen && editorialClock(editorialView(snapshot.project, chosen.sequenceId)).spans
       .find(row => row.occurrence?.id === chosen.occurrenceId)?.shot;
@@ -170,15 +193,28 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       anchor: { layerId: anchor.layerId, property: anchor.property, timeMs: anchor.timeMs },
       clips: soundMembers.map(expected => ({ expected, mode: fixed(expected.id) ? 'fixed' : 'follow' })),
       markers: groupMarkers,
+      ...(activeAuthorizedLayerIds.length && { authorizedLayerIds: activeAuthorizedLayerIds }),
     } : undefined;
     const delta = soundGroup ? ordinarySoundAnchorMapping(entries, soundGroup).deltaMs : 0;
-    const affected = withSound ? [
-      ...soundMembers.filter(clip => !fixed(clip.id)).flatMap(clip => [clip.startMs, clip.endMs, clip.startMs + delta, clip.endMs + delta]),
+    const authorizedLayerRanges = withSound ? activeAuthorizedLayerIds.flatMap(id => {
+      const range = cueLayerAffectedTimeRange(soundShot, groupMarkers, id, delta);
+      return range ? [range] : [];
+    }) : [];
+    const affectedStarts = withSound ? [
+      ...soundMembers.filter(clip => !fixed(clip.id)).flatMap(clip => [clip.startMs, clip.startMs + delta]),
       ...groupMarkers.flatMap(marker => [marker.timeMs, marker.timeMs + delta]),
+      ...authorizedLayerRanges.map(range => range.startMs),
     ] : [];
+    const affectedEnds = withSound ? [
+      ...soundMembers.filter(clip => !fixed(clip.id)).flatMap(clip => [clip.endMs, clip.endMs + delta]),
+      ...groupMarkers.flatMap(marker => [marker.timeMs + 1, marker.timeMs + delta + 1]),
+      ...authorizedLayerRanges.map(range => range.endMs),
+    ] : [];
+    const minBound = span?.occurrence?.sourceInMs ?? 0;
+    const maxBound = span?.occurrence?.sourceOutMs ?? shot.durationMs;
     return { ...(target && { sequenceId: target.sequenceId, occurrenceId: target.occurrenceId }),
-      startMs: Math.max(0, Math.min(frameTimeMs(Math.min(...bounds)), ...affected)),
-      endMs: Math.min(shot.durationMs, Math.max(frameTimeMs(Math.max(...bounds) + 1), ...affected.map(time => time + 1))), entries,
+      startMs: Math.max(minBound, Math.min(frameTimeMs(Math.min(...bounds)), ...affectedStarts)),
+      endMs: Math.min(maxBound, Math.max(frameTimeMs(Math.max(...bounds) + 1), ...affectedEnds)), entries,
       ...(soundGroup && { soundGroup }),
       protectedRanges: protection === 'range' ? [{ startMs: start, endMs: end }] : [] };
   }
@@ -194,8 +230,18 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       setPreview({ input, owner, revision: state.revision, result });
       onDraft?.({ project: result.previewProject, projectInstanceId: owner, revision: state.revision,
         shotId: shot.id, layerId, timeMs: result.entries[0]!.keys[1]!.timeMs });
-      setError('');
-    } catch (cause) { setPreview(undefined); onDraft?.(null); setError(cause instanceof Error ? cause.message : '无法预览。'); }
+      setError(null);
+    } catch (cause) {
+      setPreview(undefined);
+      onDraft?.(null);
+      if (cause instanceof OrdinarySoundGroupConflictError) {
+        const alreadyLive = liveConflicts.some(item =>
+          item.code === cause.conflict.code && item.subjectId === cause.conflict.subjectId);
+        if (!alreadyLive) setError({ formKey, message: cause.message, conflict: cause.conflict });
+      } else {
+        setError({ formKey, message: cause instanceof Error ? cause.message : '无法预览。' });
+      }
+    }
   }
   function adopt() {
     try {
@@ -259,9 +305,9 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
         restore(nextSelection, nextTimeAnchor);
         if (target) { liveBinding.current = nextBinding; setBinding(nextBinding); setLocalRows(nextLocal); }
       }
-      setPreview(undefined); onDraft?.(null); setError('');
+      setPreview(undefined); onDraft?.(null); setError(null);
       setProtection('');
-    } catch (cause) { setError(cause instanceof Error ? cause.message : '无法采用。'); }
+    } catch (cause) { setError({ formKey, message: cause instanceof Error ? cause.message : '无法采用。' }); }
   }
   if (!eligible && !location && !sourceRows.some(row => row.expectedKeys.length >= 2)) return null;
   return <div className="animation-curve-fields">
@@ -289,7 +335,15 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     <label>新时长（0 保持）<input type="number" min={0} max={1000} step={1} value={frames} onChange={event => setFrames(event.target.value)} /></label>
     {cueMarkers.length > 0 && <details open={withSound || undefined}><summary>响点关联</summary>
       {cueMarkers.map(marker => <label key={marker.id}><input type="checkbox" checked={markerIds.includes(marker.id)}
-        onChange={event => { setMarkerIds(ids => event.target.checked ? [...ids, marker.id] : ids.filter(id => id !== marker.id)); }} />
+        onChange={event => {
+          const nextIds = event.target.checked ? [...markerIds, marker.id] : markerIds.filter(id => id !== marker.id);
+          setMarkerIds(nextIds);
+          if (!event.target.checked) {
+            const retained = new Set(soundShot.effectCues?.filter(cue =>
+              cue.driver.kind === 'marker' && nextIds.includes(cue.driver.id)).flatMap(cue => cue.layerIds) ?? []);
+            setAuthorizedLayerIds(ids => ids.filter(id => retained.has(id)));
+          }
+        }} />
         {marker.name} · {marker.timeMs}ms · 标记{(soundShot.timelineMarkers ?? []).findIndex(item => item.id === marker.id) + 1}</label>)}
     </details>}
     {withSound && <><label>{Number(frames) > 0 ? '变速后随节拍键' : '节拍键'}<select data-testid="group-retime-sound-anchor" value={soundAnchor}
@@ -299,7 +353,13 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     {soundMembers.map(clip => <label key={clip.id}>{clip.name} · {clip.startMs}ms · 音频{soundShot.audioClips.findIndex(item => item.id === clip.id) + 1}<select aria-label={clip.name + ' ' + clip.startMs + 'ms 的声音随动'}
       value={fixed(clip.id) ? 'fixed' : 'follow'} disabled={markerClips.some(row => row.id === clip.id && row.locked)}
       onChange={event => setFixedIds(ids => event.target.value === 'fixed' ? [...ids, clip.id] : ids.filter(id => id !== clip.id))}>
-      <option value="follow">随动</option><option value="fixed">固定</option></select></label>)}</>}
+      <option value="follow">随动</option><option value="fixed">固定</option></select></label>)}
+    {cueLayerOptions.map(layer => <label key={layer.id}><input type="checkbox"
+      checked={layer.authorized} onChange={event => setAuthorizedLayerIds(ids => event.target.checked
+        ? [...ids.filter(id => id !== layer.id), layer.id] : ids.filter(id => id !== layer.id))} />
+      {layer.authorized ? `已授权跟随 · 随标记“${layer.markerName}”同移：${layer.name}`
+        : `需额外授权 · 随标记“${layer.markerName}”同移：${layer.name}`}</label>)}
+    {liveConflicts.map(conflict => <div key={`${conflict.code}:${conflict.subjectId}`} role="alert" data-conflict-code={conflict.code}>{conflict.message}</div>)}</>}
     <label>{objects.length > 1 && !withSound ? '对象错开（帧）' : '移动（帧）'}<input type="number" min={-1000} max={1000} step={1}
       value={offset} onChange={event => setOffset(event.target.value)} /></label>
     <Button data-testid="group-retime-preview" disabled={!eligible || !protection} onClick={plan}>预览 {objects.length} 个对象</Button>
@@ -307,8 +367,9 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     {preview && ownsDraft && <span>授权 {preview.input.startMs}–{preview.input.endMs}ms（不含终点）；{preview.input.protectedRanges?.length ?
       preview.input.protectedRanges.map(range => '保护 ' + range.startMs + '–' + range.endMs).join('、') : '无额外保护区间'}</span>}
     {preview?.result.soundGroup && ownsDraft && <div>{preview.result.soundGroup.eventMapping && <div>节拍键 {preview.result.soundGroup.eventMapping.beforeMs}→{preview.result.soundGroup.eventMapping.afterMs}ms，拟音保持原速</div>}{preview.result.soundGroup.clips.map(clip =>
-      <div key={clip.id}>{clip.name}：{clip.beforeMs}→{clip.afterMs}ms · {clip.mode === 'fixed' ? '固定' : clip.markerFollow ? '标记随动' : '选中随动'}</div>)}</div>}
+      <div key={clip.id}>{clip.name}：{clip.beforeMs}→{clip.afterMs}ms · {clip.mode === 'fixed' ? '固定' : clip.markerFollow ? '标记随动' : '选中随动'}</div>)}{preview.result.soundGroup.layers?.map(layer =>
+      <div key={layer.id}>{layer.name}：{layer.beforeMs}→{layer.afterMs}ms · 已授权跟随</div>)}</div>}
     {preview && ownsDraft && <Button onClick={() => { setPreview(undefined); onDraft?.(null); }}>取消</Button>}
-    {error && <span role="alert">{error}</span>}
+    {visibleError && <span role="alert">{visibleError}</span>}
   </div>;
 }

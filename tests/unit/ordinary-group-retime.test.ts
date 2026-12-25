@@ -4,7 +4,8 @@ import { createRoot } from 'react-dom/client';
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema, frameTimeMs, evaluateShotAtTime, type Project } from '../../src/domain';
-import { planOrdinaryPositionGroupRetime } from '../../src/domain/ordinary-layer-performance';
+import { inspectOrdinarySoundGroup, planOrdinaryPositionGroupRetime } from '../../src/domain/ordinary-layer-performance';
+import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { AnimationCurvePanel } from '../../src/renderer/features/timeline/AnimationCurvePanel';
 import { OrdinaryGroupRetimeControls } from '../../src/renderer/features/timeline/OrdinaryGroupRetimeControls';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
@@ -454,7 +455,7 @@ it('moves selected occurrence X/Y and exact sound once when explicitly selected 
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-adopt]')!.click());
     expect(editorialClock(editor.getSnapshot()!.project).spans[1]!.shot.audioClips).toEqual(b!.shot.audioClips);
     expect(editor.history.getSnapshot().undoCount).toBe(1);
-    expect(editor.undo()).toBe(true);
+    await act(async () => { expect(editor.undo()).toBe(true); });
     expect(editor.getSnapshot()!.project).toEqual(p);
   } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
 });
@@ -551,7 +552,487 @@ it('maps a selected native event through a mixed retime while preserving the sou
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-adopt]')!.click());
     expect(editorialClock(editor.getSnapshot()!.project).spans[1]!.shot.audioClips).toEqual(b!.shot.audioClips);
     expect(editor.history.getSnapshot().undoCount).toBe(1);
+    await act(async () => { expect(editor.undo()).toBe(true); });
+    expect(editor.getSnapshot()!.project).toEqual(p);
+  } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
+});
+
+it('authorizes marker-driven layer with two open-flight spores and bound sound without double-moving or silent drift', async () => {
+  const source = fixture();
+  const shot = source.shots[0]!;
+  const image = shot.layers.find(row => row.id === layers[0])!;
+  const sackId = randomUUID();
+  const audioAssetId = shot.audioClips[0]!.assetId;
+  const boundClip = { id: randomUUID(), assetId: audioAssetId, name: '麻袋落门板', role: 'sfx' as const,
+    startMs: 838, endMs: 1258, offsetMs: 0, volume: 1, syncPointSourceMs: 120 };
+  const mutedBoundClip = { ...boundClip, id: randomUUID(), name: '静音补声', startMs: 860, endMs: 1200, muted: true, syncPointSourceMs: 98 };
+  const independentClip = { id: randomUUID(), assetId: audioAssetId, name: '摔', role: 'sfx' as const,
+    startMs: 708, endMs: 1357, offsetMs: 0, volume: 1 };
+  const mark = { id: randomUUID(), name: '麻袋落地', timeMs: 958 };
+  const cue = { id: randomUUID(), name: '麻袋落地关联', driver: { kind: 'marker' as const, id: mark.id },
+    lastDriverMs: mark.timeMs, layerIds: [sackId], eventIds: [], audioClipIds: [boundClip.id, mutedBoundClip.id],
+    audioSyncOffsets: [{ clipId: boundClip.id, offsetMs: 0 }, { clipId: mutedBoundClip.id, offsetMs: 0 }] };
+  const openTrack = (layerId: string, prop: 'transform.offsetX' | 'transform.offsetY', times: number[], values: number[]) => ({
+    target: { kind: 'layer' as const, layerId }, property: prop,
+    keys: times.map((timeMs, i) => ({ timeMs, value: values[i]!, interpolationToNext: 'linear' as const })),
+  });
+  const sackLayer = { ...image, id: sackId, name: '麻袋', zIndex: 9, shotMotion: { tracks: [
+    openTrack(sackId, 'transform.offsetX', [0, 250, 583, 833, 1167], [0, 21, 341, 372, 378]),
+    openTrack(sackId, 'transform.offsetY', [0, 250, 583, 833, 1167], [0, -147, -53, 76, 84]),
+  ] } };
+  const sporeTimes = [
+    [0, 375, 708, 1042, 1208, 1542],
+    [0, 458, 792, 1125, 1292, 1667],
+    [0, 542, 875, 1208, 1375, 1792],
+  ];
+  const layerSet = new Set<string>(layers);
+  const p = ProjectSchema.parse({ ...source, shots: [{ ...shot, durationMs: 3208,
+    audioClips: [boundClip, mutedBoundClip, independentClip], timelineMarkers: [mark], effectCues: [cue],
+    layers: [...shot.layers.filter(row => !layerSet.has(row.id)), sackLayer, ...layers.map((id, index) => ({
+      ...image, id, name: '孢子' + (index + 1), zIndex: 10 + index, shotMotion: { tracks: [
+        openTrack(id, 'transform.offsetX', sporeTimes[index]!, [0, 0, 186, 312, 377, 452 + index * 87]),
+        openTrack(id, 'transform.offsetY', sporeTimes[index]!, [0, 0, -118, 44, -29, 70 + index * 18]),
+      ] },
+    }))] }] });
+  const sporeEntries = (offsetFrames: number, frames?: number) => layers.slice(0, 2).flatMap(layerId =>
+    (['transform.offsetX', 'transform.offsetY'] as const).map(prop => {
+      const keys = p.shots[0]!.layers.find(row => row.id === layerId)!.shotMotion!.tracks
+        .find(row => row.property === prop)!.keys.slice(1);
+      return { layerId, property: prop, expectedKeys: keys, offsetFrames, ...(frames !== undefined ? { frames } : {}) };
+    }));
+  const baseInput = { sequenceId, occurrenceId: secondOccurrence, startMs: 0, endMs: 2000, entries: sporeEntries(-2),
+    soundGroup: { anchor: { layerId: layers[0]!, property, timeMs: 708 },
+      clips: [{ expected: boundClip, mode: 'follow' as const }, { expected: mutedBoundClip, mode: 'follow' as const }],
+      markers: [mark] } };
+
+  // Unauthorized marker-driven layer must never move silently and must name the conflict & next step.
+  expect(() => planOrdinaryPositionGroupRetime(p, IDS.shot, baseInput)).toThrow(/麻袋.*授权|授权.*麻袋/);
+  // Selecting only the bound sound without its marker explains the bound marker/layer conflict.
+  expect(() => planOrdinaryPositionGroupRetime(p, IDS.shot, { ...baseInput,
+    soundGroup: { ...baseInput.soundGroup, markers: [], clips: [{ expected: boundClip, mode: 'follow' }] } })).toThrow(/麻袋落地|关联/);
+
+  // Explicit authorization moves marker, sounds, authorized sack, and both spores X/Y ONCE in 2nd occurrence only.
+  const authorizedInput = { ...baseInput, soundGroup: { ...baseInput.soundGroup, authorizedLayerIds: [sackId] } };
+  const planned = planOrdinaryPositionGroupRetime(p, IDS.shot, authorizedInput);
+  const [occ1, occ2] = editorialClock(planned.project).spans;
+  expect(planned.project.shots).toEqual(p.shots);
+  expect(occ1!.shot).toEqual(p.shots[0]);
+  expect(occ2!.shot.timelineMarkers).toEqual([{ ...mark, timeMs: 875 }]);
+  expect(occ2!.shot.audioClips.find(row => row.id === boundClip.id)).toEqual({ ...boundClip, startMs: 755, endMs: 1175 });
+  expect(occ2!.shot.audioClips.find(row => row.id === mutedBoundClip.id)).toEqual({ ...mutedBoundClip, startMs: 777, endMs: 1117, muted: true });
+  expect(occ2!.shot.audioClips.find(row => row.id === independentClip.id)).toEqual(independentClip);
+  expect(occ2!.startMs + occ2!.shot.audioClips.find(row => row.id === boundClip.id)!.startMs + 120).toBe(3875);
+  expect(occ2!.shot.layers.find(row => row.id === sackId)!.shotMotion!.tracks.map(t => t.keys.map(k => k.timeMs)))
+    .toEqual([[0, 167, 500, 750, 1083], [0, 167, 500, 750, 1083]]);
+  expect(occ2!.shot.layers.find(row => row.id === layers[0])!.shotMotion!.tracks.map(t => t.keys.map(k => k.timeMs)))
+    .toEqual([[0, 292, 625, 958, 1125, 1458], [0, 292, 625, 958, 1125, 1458]]);
+  expect(occ2!.shot.layers.find(row => row.id === layers[1])!.shotMotion!.tracks.map(t => t.keys.map(k => k.timeMs)))
+    .toEqual([[0, 375, 708, 1042, 1208, 1583], [0, 375, 708, 1042, 1208, 1583]]);
+  expect(occ2!.shot.layers.find(row => row.id === layers[2])).toEqual(p.shots[0]!.layers.find(row => row.id === layers[2]));
+  expect(planned.soundGroup?.layers).toEqual([expect.objectContaining({ id: sackId, name: '麻袋', authorized: true, mode: 'follow', beforeMs: 250, afterMs: 167 })]);
+
+  // Early-3f take (impact 3833 ms) moves -83 ms to 3750 ms while preserving 120 ms pre-roll.
+  const origTakeId = randomUUID(), earlyTakeId = randomUUID();
+  const earlyClip = { ...boundClip, startMs: 713, endMs: 1133 };
+  const earlyShot = { ...p.shots[0]!, audioClips: p.shots[0]!.audioClips.map(row => row.id === boundClip.id ? earlyClip : row) };
+  const earlyProject = ProjectSchema.parse({ ...p,
+    shotTakes: [{ shotId: IDS.shot, activeId: origTakeId, takes: [
+      { id: origTakeId, name: '原版', overrides: [] },
+      { id: earlyTakeId, name: '提前3帧', overrides: shotTakeOverrides(p.shots[0]!, earlyShot) },
+    ] }],
+    editorialSequences: [{ ...p.editorialSequences![0]!, occurrences: p.editorialSequences![0]!.occurrences.map(occ =>
+      occ.id === secondOccurrence ? { ...occ, takeId: earlyTakeId } : occ) }],
+  });
+  const earlyPlanned = planOrdinaryPositionGroupRetime(earlyProject, IDS.shot, { ...authorizedInput,
+    soundGroup: { ...authorizedInput.soundGroup, clips: [{ expected: earlyClip, mode: 'follow' }, { expected: mutedBoundClip, mode: 'follow' }] } });
+  const earlyOcc2 = editorialClock(earlyPlanned.project).spans[1]!;
+  expect(earlyOcc2.shot.audioClips.find(row => row.id === boundClip.id)).toEqual({ ...earlyClip, startMs: 630, endMs: 1050 });
+  expect(earlyOcc2.startMs + earlyOcc2.shot.audioClips.find(row => row.id === boundClip.id)!.startMs + 120).toBe(3750);
+
+  // Scaling maps once via selected key (708 -> 667 ms, -41 ms) and keeps muted clip muted.
+  const scaled = planOrdinaryPositionGroupRetime(p, IDS.shot, { ...authorizedInput,
+    entries: sporeEntries(0, 24),
+    soundGroup: { ...authorizedInput.soundGroup, eventMapping: 'selected-key' } });
+  const scaledOcc2 = editorialClock(scaled.project).spans[1]!;
+  expect(scaled.soundGroup?.eventMapping).toEqual({ beforeMs: 708, afterMs: 667 });
+  expect(scaledOcc2.shot.timelineMarkers).toEqual([{ ...mark, timeMs: 917 }]);
+  expect(scaledOcc2.shot.audioClips.find(row => row.id === boundClip.id)).toEqual({ ...boundClip, startMs: 797, endMs: 1217 });
+  expect(scaledOcc2.shot.audioClips.find(row => row.id === mutedBoundClip.id)).toEqual({ ...mutedBoundClip, startMs: 819, endMs: 1159, muted: true });
+  expect(scaledOcc2.shot.layers.find(row => row.id === sackId)!.shotMotion!.tracks[0]!.keys.map(k => k.timeMs))
+    .toEqual([0, 208, 542, 792, 1125]);
+
+  // Independent SFX path remains intact.
+  const indep = planOrdinaryPositionGroupRetime(p, IDS.shot, { sequenceId, occurrenceId: secondOccurrence, startMs: 0, endMs: 2000,
+    entries: sporeEntries(-2), soundGroup: { anchor: { layerId: layers[0]!, property, timeMs: 708 },
+      clips: [{ expected: independentClip, mode: 'follow' }], markers: [] } });
+  expect(editorialClock(indep.project).spans[1]!.shot.audioClips.find(row => row.id === independentClip.id)?.startMs).toBe(625);
+
+  // Conflict cases: locked layer, non-unique cues, protected range hitting sack.
+  const lockedSack = ProjectSchema.parse({ ...p, shots: [{ ...p.shots[0]!,
+    layers: p.shots[0]!.layers.map(row => row.id === sackId ? { ...row, locked: true } : row) }] });
+  expect(() => planOrdinaryPositionGroupRetime(lockedSack, IDS.shot, authorizedInput)).toThrow(/麻袋.*锁定/);
+  const duplicateCue = ProjectSchema.parse({ ...p, shots: [{ ...p.shots[0]!,
+    effectCues: [cue, { ...cue, id: randomUUID(), name: '第二条关联', layerIds: [], audioClipIds: [independentClip.id], audioSyncOffsets: undefined }] }] });
+  expect(() => planOrdinaryPositionGroupRetime(duplicateCue, IDS.shot, authorizedInput)).toThrow(/麻袋落地.*唯一|不唯一/);
+  expect(() => planOrdinaryPositionGroupRetime(p, IDS.shot, { ...authorizedInput,
+    protectedRanges: [{ startMs: 150, endMs: 200 }] })).toThrow(/麻袋.*保护|保护/);
+
+  // Desktop automation & UI preview -> adopt -> undo in one transaction.
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  editor.open('/tmp/sack-group.pandastage', p);
+  shotStore.select(IDS.shot);
+  selectionStore.setSelectedLayerIds([layers[0]!, layers[1]!], layers[0]!);
+  const selected = [...sporeEntries(-2).flatMap(row => row.expectedKeys.map(key => ({
+    kind: 'property-key' as const, target: { kind: 'layer' as const, layerId: row.layerId },
+    layerId: row.layerId, property: row.property, timeMs: key.timeMs,
+  }))), { kind: 'clip' as const, clipKind: 'sfx' as const, clipId: boundClip.id }];
+  selectionStore.selectTimeItems(selected);
+  const sessionId = randomUUID();
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const onDraft = vi.fn();
+  const change = async (el: HTMLInputElement | HTMLSelectElement, value: string) => act(async () => {
+    if (el instanceof HTMLInputElement) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    } else el.value = value;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  try {
+    const state = run({ name: 'state' });
+    if (!state.ok) throw Error(state.message);
+    const call = (preview: boolean, extra: object = authorizedInput) => run({ name: 'layer.keyframe', shotId: IDS.shot, layerId: layers[0],
+      session: state.data.session, expectedRevision: editor.getSnapshot()!.revision,
+      edit: { kind: 'retime-position-group', preview, ...extra } });
+    expect(call(true, baseInput).ok).toBe(false);
+    expect(editor.getSnapshot()!.project).toEqual(p);
+    const probe = call(true);
+    expect(probe.ok).toBe(true);
+    if (probe.ok) expect(probe.data.soundGroup).toMatchObject({ layers: [{ id: sackId, authorized: true }] });
+    expect(editor.getSnapshot()!.project).toEqual(p);
+    expect(call(false).ok).toBe(true);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
     expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(p);
+
+    selectionStore.selectTimeItems(selected);
+    await act(async () => root.render(createElement(OrdinaryGroupRetimeControls, {
+      snapshot: editor.getSnapshot()!, shot: p.shots[0]!, layerId: layers[0]!, selected, onDraft,
+    })));
+    await change(host.querySelector<HTMLSelectElement>('select')!, sequenceId + ':' + secondOccurrence);
+    const markerLabel = [...host.querySelectorAll('label')].find(row => row.textContent?.includes(mark.name))!;
+    await act(async () => markerLabel.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    expect(host.textContent).toContain('需额外授权');
+    expect(host.textContent).toContain('麻袋');
+    await change(host.querySelector<HTMLSelectElement>('[data-testid=group-retime-protection]')!, 'none');
+    await change(host.querySelector<HTMLSelectElement>('[data-testid=group-retime-sound-anchor]')!, layers[0] + ':' + property + ':708');
+    const offset = [...host.querySelectorAll('label')].find(row => row.textContent === '移动（帧）')!;
+    await change(offset.querySelector<HTMLInputElement>('input')!, '-2');
+    // Preview before authorizing sack fails cleanly without writing.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(host.querySelector('[role=alert]')?.textContent).toContain('麻袋');
+    expect(editor.getSnapshot()!.project).toEqual(p);
+    // Explicitly authorize sack, then preview -> adopt -> undo.
+    const authLabel = [...host.querySelectorAll('label')].find(row => row.textContent?.includes('需额外授权') && row.textContent?.includes('麻袋'))!;
+    await act(async () => authLabel.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(host.querySelector('[role=alert]')).toBeNull();
+    expect(host.textContent).toContain('已授权跟随');
+    expect(editor.getSnapshot()!.project).toEqual(p);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-adopt]')!.click());
+    expect(editorialClock(editor.getSnapshot()!.project).spans[1]!.shot.layers.find(row => row.id === sackId)!
+      .shotMotion!.tracks[0]!.keys.map(k => k.timeMs)).toEqual([0, 167, 500, 750, 1083]);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    await act(async () => { expect(editor.undo()).toBe(true); });
+    expect(editor.getSnapshot()!.project).toEqual(p);
+  } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
+});
+
+function makeSackShotFixture(options: {
+  sackX?: number[];
+  sackY?: number[];
+  firstInterpolation?: 'linear' | 'step';
+  sackStartTimeMs?: number;
+  sackAsAnimation?: boolean;
+} = {}) {
+  const source = fixture();
+  const shot = source.shots[0]!;
+  const image = shot.layers.find(row => row.id === layers[0])!;
+  const sackId = randomUUID();
+  const audioAssetId = shot.audioClips[0]!.assetId;
+  const boundClip = { id: randomUUID(), assetId: audioAssetId, name: '麻袋落门板', role: 'sfx' as const,
+    startMs: 838, endMs: 1258, offsetMs: 0, volume: 1, syncPointSourceMs: 120 };
+  const mark = { id: randomUUID(), name: '麻袋落地', timeMs: 958 };
+  const cue = { id: randomUUID(), name: '麻袋落地关联', driver: { kind: 'marker' as const, id: mark.id },
+    lastDriverMs: mark.timeMs, layerIds: [sackId], eventIds: [], audioClipIds: [boundClip.id],
+    audioSyncOffsets: [{ clipId: boundClip.id, offsetMs: 0 }] };
+  const openTrack = (
+    layerId: string,
+    prop: 'transform.offsetX' | 'transform.offsetY',
+    times: number[],
+    values: number[],
+    firstInterpolation: 'linear' | 'step' = 'linear',
+  ) => ({
+    target: { kind: 'layer' as const, layerId }, property: prop,
+    keys: times.map((timeMs, i) => ({
+      timeMs, value: values[i]!, interpolationToNext: i === 0 ? firstInterpolation : ('linear' as const),
+    })),
+  });
+  const sackTimes = [0, 375, 583, 833, 1167];
+  const sackX = options.sackX ?? [0, 21, 341, 372, 378];
+  const sackY = options.sackY ?? [0, -147, -53, 76, 84];
+  const videoAssetId = options.sackAsAnimation ? randomUUID() : undefined;
+  const sackLayer = {
+    ...image,
+    id: sackId,
+    name: '麻袋',
+    zIndex: 9,
+    ...(options.sackStartTimeMs !== undefined ? { startTimeMs: options.sackStartTimeMs } : {}),
+    ...(videoAssetId ? { source: { kind: 'video' as const, assetId: videoAssetId, playbackMode: 'loop' as const } } : {}),
+    ...(options.sackAsAnimation ? { shotMotion: undefined } : {
+      shotMotion: { tracks: [
+        openTrack(sackId, 'transform.offsetX', sackTimes, sackX, options.firstInterpolation ?? 'linear'),
+        openTrack(sackId, 'transform.offsetY', sackTimes, sackY, options.firstInterpolation ?? 'linear'),
+      ] },
+    }),
+  };
+  const sporeTimes = [
+    [0, 375, 708, 1042, 1208, 1542],
+    [0, 458, 792, 1125, 1292, 1667],
+    [0, 542, 875, 1208, 1375, 1792],
+  ];
+  const layerSet = new Set<string>(layers);
+  const assets = videoAssetId
+    ? [...source.assets, {
+      id: videoAssetId, kind: 'video' as const, name: '麻袋视频',
+      relativePath: 'assets/sack.mp4', mimeType: 'video/mp4', sha256: 'b'.repeat(64),
+      width: 120, height: 120, durationMs: 1000,
+      videoTiming: { codec: 'h264' as const, timeBase: { numerator: 1, denominator: 24 }, startTick: 0, endTick: 24, presentationTicks: [0, 1], hasAudio: false },
+    }]
+    : source.assets;
+  const project = ProjectSchema.parse({ ...source, assets, shots: [{ ...shot, durationMs: 3208,
+    audioClips: [boundClip], timelineMarkers: [mark], effectCues: [cue],
+    layers: [...shot.layers.filter(row => !layerSet.has(row.id)), sackLayer, ...layers.map((id, index) => ({
+      ...image, id, name: '孢子' + (index + 1), zIndex: 10 + index, shotMotion: { tracks: [
+        openTrack(id, 'transform.offsetX', sporeTimes[index]!, [0, 0, 186, 312, 377, 452 + index * 87]),
+        openTrack(id, 'transform.offsetY', sporeTimes[index]!, [0, 0, -118, 44, -29, 70 + index * 18]),
+      ] },
+    }))] }] });
+  const makeEntries = (offsetFrames: number, frames?: number) => layers.slice(0, 2).flatMap(layerId =>
+    (['transform.offsetX', 'transform.offsetY'] as const).map(prop => ({
+      layerId, property: prop,
+      expectedKeys: project.shots[0]!.layers.find(row => row.id === layerId)!.shotMotion!.tracks
+        .find(row => row.property === prop)!.keys.slice(1),
+      offsetFrames,
+      ...(frames !== undefined ? { frames } : {}),
+    })));
+  const makeInput = (opts: { startMs: number; endMs: number; offsetFrames: number; frames?: number; protectedRanges?: { startMs: number; endMs: number }[] }) => ({
+    sequenceId, occurrenceId: secondOccurrence,
+    startMs: opts.startMs, endMs: opts.endMs,
+    entries: makeEntries(opts.offsetFrames, opts.frames),
+    soundGroup: {
+      ...(opts.frames !== undefined && { eventMapping: 'selected-key' as const }),
+      anchor: { layerId: layers[0]!, property, timeMs: 708 },
+      clips: [{ expected: boundClip, mode: 'follow' as const }],
+      markers: [mark],
+      authorizedLayerIds: [sackId],
+    },
+    ...(opts.protectedRanges && { protectedRanges: opts.protectedRanges }),
+  });
+  return { project, sackId, boundClip, mark, cue, makeInput };
+}
+
+it('rejects cue-driven layer interpolation and playback timing changing protected or unauthorized ranges while allowing static holds', () => {
+  // Moving segment 0:0 -> 375:21 changes interpolated values inside [125, 200) and [0, 292).
+  const moving = makeSackShotFixture();
+  const protectedInput = moving.makeInput({ startMs: 0, endMs: 2000, offsetFrames: -2, protectedRanges: [{ startMs: 125, endMs: 200 }] });
+  const narrowedInput = moving.makeInput({ startMs: 292, endMs: 1800, offsetFrames: -2 });
+  const delayProtectedInput = moving.makeInput({ startMs: 0, endMs: 2000, offsetFrames: 2, protectedRanges: [{ startMs: 125, endMs: 200 }] });
+  const delayNarrowedInput = moving.makeInput({ startMs: 375, endMs: 2000, offsetFrames: 2 });
+  const scaleProtectedInput = moving.makeInput({ startMs: 0, endMs: 2000, offsetFrames: 0, frames: 24, protectedRanges: [{ startMs: 125, endMs: 200 }] });
+  const scaleNarrowedInput = moving.makeInput({ startMs: 333, endMs: 2000, offsetFrames: 0, frames: 24 });
+
+  // Advance, delay, and scale must all reject protected-range & out-of-authorization interpolation changes.
+  expect(() => planOrdinaryPositionGroupRetime(moving.project, IDS.shot, protectedInput)).toThrow(/麻袋.*0–1167ms.*125–200ms/);
+  expect(() => planOrdinaryPositionGroupRetime(moving.project, IDS.shot, narrowedInput)).toThrow(/麻袋.*0–1167ms.*292–1800ms/);
+  expect(() => planOrdinaryPositionGroupRetime(moving.project, IDS.shot, delayProtectedInput)).toThrow(/麻袋.*0–1250ms.*125–200ms/);
+  expect(() => planOrdinaryPositionGroupRetime(moving.project, IDS.shot, delayNarrowedInput)).toThrow(/麻袋.*0–1250ms.*375–2000ms/);
+  expect(() => planOrdinaryPositionGroupRetime(moving.project, IDS.shot, scaleProtectedInput)).toThrow(/麻袋.*0–1167ms.*125–200ms/);
+  expect(() => planOrdinaryPositionGroupRetime(moving.project, IDS.shot, scaleNarrowedInput)).toThrow(/麻袋.*0–1167ms.*333–2000ms/);
+
+  // Time-varying video layer whose startTimeMs shifts affects playback frames after max(beforeStart, afterStart).
+  const animTiming = makeSackShotFixture({ sackStartTimeMs: 417, sackAsAnimation: true });
+  expect(() => planOrdinaryPositionGroupRetime(animTiming.project, IDS.shot,
+    animTiming.makeInput({ startMs: 0, endMs: 2000, offsetFrames: -2, protectedRanges: [{ startMs: 1750, endMs: 1850 }] })))
+    .toThrow(/麻袋.*333–3208ms.*1750–1850ms/);
+  expect(() => planOrdinaryPositionGroupRetime(animTiming.project, IDS.shot,
+    animTiming.makeInput({ startMs: 0, endMs: 2000, offsetFrames: -2 })))
+    .toThrow(/麻袋.*333–3208ms.*0–2000ms/);
+
+  // Desktop automation preview and direct adopt must both reject and leave project + history untouched.
+  editor.open('/tmp/sack-protect.pandastage', moving.project);
+  const sessionId = randomUUID();
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  try {
+    const state = run({ name: 'state' });
+    if (!state.ok) throw Error(state.message);
+    for (const input of [protectedInput, narrowedInput]) {
+      for (const preview of [true, false]) {
+        const res = run({ name: 'layer.keyframe', shotId: IDS.shot, layerId: layers[0],
+          session: state.data.session, expectedRevision: editor.getSnapshot()!.revision,
+          edit: { kind: 'retime-position-group', preview, ...input } });
+        expect(res.ok).toBe(false);
+        if (!res.ok) expect(res.message).toMatch(/麻袋.*0–1167ms/);
+        expect(editor.getSnapshot()!.project).toEqual(moving.project);
+        expect(editor.history.getSnapshot().undoCount).toBe(0);
+      }
+    }
+  } finally { editor.clear(); }
+
+  // Conflict-free -2 frames persists cleanly across serialized save/reopen round-trip.
+  const okPlan = planOrdinaryPositionGroupRetime(moving.project, IDS.shot,
+    moving.makeInput({ startMs: 0, endMs: 2000, offsetFrames: -2 }));
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(okPlan.project)));
+  const [occ1, occ2] = editorialClock(reopened).spans;
+  expect(occ1!.shot).toEqual(moving.project.shots[0]);
+  expect(occ2!.shot.timelineMarkers).toEqual([{ ...moving.mark, timeMs: 875 }]);
+  expect(occ2!.shot.audioClips[0]).toEqual({ ...moving.boundClip, startMs: 755, endMs: 1175 });
+  expect(occ2!.shot.layers.find(row => row.id === layers[2])).toEqual(moving.project.shots[0]!.layers.find(row => row.id === layers[2]));
+
+  // Static constant-hold prefix (0:0 -> 375:0) does not change [0, 292) and must remain allowed.
+  const staticHold = makeSackShotFixture({ sackX: [0, 0, 341, 372, 378], sackY: [0, 0, -53, 76, 84] });
+  const staticProtected = planOrdinaryPositionGroupRetime(staticHold.project, IDS.shot,
+    staticHold.makeInput({ startMs: 0, endMs: 2000, offsetFrames: -2, protectedRanges: [{ startMs: 125, endMs: 200 }] }));
+  expect(editorialClock(staticProtected.project).spans[1]!.shot.timelineMarkers).toEqual([{ ...staticHold.mark, timeMs: 875 }]);
+  const staticNarrowed = planOrdinaryPositionGroupRetime(staticHold.project, IDS.shot,
+    staticHold.makeInput({ startMs: 292, endMs: 1800, offsetFrames: -2 }));
+  expect(editorialClock(staticNarrowed.project).spans[1]!.shot.audioClips[0]).toEqual({ ...staticHold.boundClip, startMs: 755, endMs: 1175 });
+  // Delaying static hold also keeps [0, 375) unchanged, so [125, 200) and [375, 2000) remain valid.
+  expect(planOrdinaryPositionGroupRetime(staticHold.project, IDS.shot,
+    staticHold.makeInput({ startMs: 375, endMs: 2000, offsetFrames: 2, protectedRanges: [{ startMs: 125, endMs: 200 }] }))
+    .soundGroup?.markers).toEqual([{ id: staticHold.mark.id, beforeMs: 958, afterMs: 1042 }]);
+
+  // Step-hold prefix (0:0 step -> 375:21) holds 0 on [0, 292) and must also remain allowed.
+  const stepHold = makeSackShotFixture({ firstInterpolation: 'step' });
+  expect(planOrdinaryPositionGroupRetime(stepHold.project, IDS.shot,
+    stepHold.makeInput({ startMs: 292, endMs: 1800, offsetFrames: -2, protectedRanges: [{ startMs: 125, endMs: 200 }] }))
+    .soundGroup?.markers).toEqual([{ id: stepHold.mark.id, beforeMs: 958, afterMs: 875 }]);
+});
+
+it('allows a resting cue key to cross protected frames without editing a protected key or pose', () => {
+  const { project, sackId, makeInput } = makeSackShotFixture({
+    sackX: [0, 0, 341, 372, 378], sackY: [0, 0, -53, 76, 84],
+  });
+  const tracks = project.shots[0]!.layers.find(layer => layer.id === sackId)!.shotMotion!.tracks;
+  for (const track of tracks) track.keys.splice(1, 0, { ...track.keys[0]!, timeMs: 250 });
+  const move = (offsetFrames: number, startMs: number, endMs: number) =>
+    planOrdinaryPositionGroupRetime(project, IDS.shot, makeInput({
+      startMs: 0, endMs: 2000, offsetFrames, protectedRanges: [{ startMs, endMs }],
+    }));
+
+  // The stationary key crosses F5 (208 ms) moving left, or F7 (292 ms) moving right.
+  for (const [offset, start, end, destination] of [[-2, 200, 220, 167], [2, 280, 300, 333]] as const) {
+    const shot = editorialClock(move(offset, start, end).project).spans[1]!.shot;
+    const moved = shot.layers.find(layer => layer.id === sackId)!.shotMotion!.tracks;
+    expect(moved.map(track => track.keys[1]!.timeMs)).toEqual([destination, destination]);
+    expect(() => move(offset, 250, 251)).toThrow(/麻袋.*保护/);
+    expect(() => move(offset, destination, destination + 1)).toThrow(/麻袋.*保护/);
+  }
+  tracks[0]!.keys[1]!.value = 10;
+  expect(() => move(-2, 200, 220)).toThrow(/麻袋.*相邻插值/);
+});
+
+it('deduplicates repeated sound conflicts and clears stale preview errors on selection edits', async () => {
+  const { project: p, sackId, boundClip, mark, cue } = makeSackShotFixture();
+
+  // Multi-marker inspection sharing one locked layer deduplicates identical (code, subjectId) conflicts.
+  const secondMark = { id: randomUUID(), name: '第二标记', timeMs: 1100 };
+  const duplicateLockedShot = {
+    ...p.shots[0]!,
+    layers: p.shots[0]!.layers.map(row => row.id === sackId ? { ...row, locked: true } : row),
+    timelineMarkers: [mark, secondMark],
+    effectCues: [cue, { ...cue, id: randomUUID(), name: '第二关联', driver: { kind: 'marker' as const, id: secondMark.id }, audioClipIds: [] }],
+  };
+  const inspectedDup = inspectOrdinarySoundGroup(duplicateLockedShot, [mark, secondMark], []);
+  expect(inspectedDup.conflicts.filter(c => c.code === 'layer-locked' && c.subjectId === sackId)).toHaveLength(1);
+
+  const selected: TimelineTimeSelectionRef[] = [
+    ...layers.slice(0, 2).flatMap(layerId => (['transform.offsetX', 'transform.offsetY'] as const).flatMap(prop =>
+      p.shots[0]!.layers.find(row => row.id === layerId)!.shotMotion!.tracks
+        .find(row => row.property === prop)!.keys.slice(1).map(key => ({
+          kind: 'property-key' as const, target: { kind: 'layer' as const, layerId },
+          layerId, property: prop, timeMs: key.timeMs,
+        })))),
+    { kind: 'clip' as const, clipKind: 'sfx' as const, clipId: boundClip.id },
+  ];
+
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  editor.open('/tmp/sack-ui-conflict.pandastage', p);
+  shotStore.select(IDS.shot);
+  selectionStore.setSelectedLayerIds([layers[0]!, layers[1]!], layers[0]!);
+  selectionStore.selectTimeItems(selected);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const onDraft = vi.fn();
+  const change = async (el: HTMLInputElement | HTMLSelectElement, value: string) => act(async () => {
+    if (el instanceof HTMLInputElement) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    } else el.value = value;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const alerts = () => [...host.querySelectorAll('[role=alert]')];
+  try {
+    await act(async () => root.render(createElement(OrdinaryGroupRetimeControls, {
+      snapshot: editor.getSnapshot()!, shot: p.shots[0]!, layerId: layers[0]!, selected, onDraft,
+    })));
+    await change(host.querySelector<HTMLSelectElement>('select')!, sequenceId + ':' + secondOccurrence);
+    await change(host.querySelector<HTMLSelectElement>('[data-testid=group-retime-protection]')!, 'none');
+    const offset = [...host.querySelectorAll('label')].find(row => row.textContent === '移动（帧）')!;
+    await change(offset.querySelector<HTMLInputElement>('input')!, '-2');
+
+    // Bound SFX selected without its marker: live conflict shown once with structured code.
+    expect(alerts()).toHaveLength(1);
+    expect(host.querySelector('[data-conflict-code="audio-unbound-cue"]')?.textContent).toContain('麻袋落门板');
+    expect(host.querySelector('[data-conflict-code="audio-unbound-cue"]')?.textContent).toContain('麻袋落地');
+
+    // Distinct preview error (missing anchor) displays alongside live conflict, then clears when anchor is selected.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(alerts()).toHaveLength(2);
+    await change(host.querySelector<HTMLSelectElement>('[data-testid=group-retime-sound-anchor]')!, layers[0] + ':' + property + ':708');
+    expect(alerts()).toHaveLength(1);
+    expect(host.querySelector('[data-conflict-code="audio-unbound-cue"]')).not.toBeNull();
+
+    // Previewing while still missing marker fails without duplicating the same conflict message.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(alerts()).toHaveLength(1);
+    expect(host.querySelectorAll('[data-conflict-code="audio-unbound-cue"]')).toHaveLength(1);
+    expect(editor.getSnapshot()!.project).toEqual(p);
+
+    // Selecting the marker immediately clears the unbound-cue conflict and exposes sack authorization.
+    const markerLabel = [...host.querySelectorAll('label')].find(row => row.textContent?.includes(mark.name))!;
+    await act(async () => markerLabel.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    expect(alerts()).toHaveLength(0);
+    expect(host.querySelector('[data-conflict-code="audio-unbound-cue"]')).toBeNull();
+
+    // Previewing before authorizing sack shows one error; checking authorization immediately clears it.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()[0]?.textContent).toContain('麻袋');
+    const authLabel = [...host.querySelectorAll('label')].find(row => row.textContent?.includes('需额外授权') && row.textContent?.includes('麻袋'))!;
+    await act(async () => authLabel.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    expect(alerts()).toHaveLength(0);
+
+    // Valid selection previews and adopts cleanly, then restores in one Undo.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(alerts()).toHaveLength(0);
+    expect(host.querySelector<HTMLButtonElement>('[data-testid=group-retime-adopt]')!.disabled).toBe(false);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-adopt]')!.click());
+    expect(editorialClock(editor.getSnapshot()!.project).spans[1]!.shot.timelineMarkers).toEqual([{ ...mark, timeMs: 875 }]);
+    await act(async () => { expect(editor.undo()).toBe(true); });
     expect(editor.getSnapshot()!.project).toEqual(p);
   } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
 });

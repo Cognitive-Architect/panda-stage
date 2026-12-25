@@ -2420,8 +2420,12 @@ export class FFmpegAdapter {
     // packet can leave amix timestamps invalid for AAC/MP4 despite correct
     // PCM. Rebase timed outputs on the contiguous mixed sample clock.
     const sampleClock = request.videoPath || aacOnly ? ',asetpts=N/SR/TB' : '';
+    // Non-48 kHz inputs resampled after millisecond atrim can overshoot by 1-2
+    // trailing samples; apad only pads short streams, so bound WAV mixes on
+    // the exact 48 kHz sample clock shared with frame observation verification.
+    const exactWavSamples = !request.videoPath && !aacOnly;
     filters.push(
-      `${mixedInputs.join('')}amix=inputs=${mixedInputs.length}:duration=longest:dropout_transition=0,volume=${mixedInputs.length}${request.exactStereo ? `,atrim=end_sample=${durationSamples}` : ''}${sampleClock}[mixed]`,
+      `${mixedInputs.join('')}amix=inputs=${mixedInputs.length}:duration=longest:dropout_transition=0,volume=${mixedInputs.length}${exactWavSamples ? `,atrim=end_sample=${durationSamples}` : ''}${sampleClock}[mixed]`,
     );
     args.push(
       '-filter_complex',

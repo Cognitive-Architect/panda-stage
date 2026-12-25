@@ -172,3 +172,66 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('preserves a short effect so
     expect(await readFile(source)).toEqual(originalBytes);
   } finally { await rm(directory, { recursive: true, force: true }); }
 }, 30_000);
+
+it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps exact 48 kHz sample counts and 125 ms onset spacing for non-48 kHz short beat soundtracks', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-beat-exact-samples-'));
+  try {
+    const executable = process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg';
+    const adapter = new FFmpegAdapter({
+      ffmpegPath: executable,
+      ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe',
+    });
+    const bed44 = path.join(directory, 'bed44.wav');
+    const bed22 = path.join(directory, 'bed22.wav');
+    const impactRaw = path.join(directory, 'impact44.raw');
+    const impact44 = path.join(directory, 'impact44.wav');
+    await run(executable, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3:sample_rate=44100', bed44]);
+    await run(executable, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=220:duration=3:sample_rate=22050', bed22]);
+    // 44.1 kHz impact clip: 420 ms total, sharp pulse at 120 ms (sample 5292)
+    const pulsePcm = Buffer.alloc(Math.round(0.42 * 44100) * 2);
+    for (let i = 0; i < 44; i++) pulsePcm.writeInt16LE(20000, (5292 + i) * 2);
+    await writeFile(impactRaw, pulsePcm);
+    await run(executable, ['-v', 'error', '-y', '-f', 's16le', '-ar', '44100', '-ac', '1', '-i', impactRaw, impact44]);
+
+    const renderWindow = async (label: string, durationMs: number, frameCount: number, offsetMs: number, impactDelayMs: number) => {
+      const output = path.join(directory, `${label}.wav`);
+      await adapter.renderObservationSoundtrack(buildFormalExportAudioMixPlan(durationMs, [
+        { clipId: randomUUID(), assetId: randomUUID(), role: 'bgm', sourcePath: bed44, startMs: 0, endMs: durationMs, offsetMs, volume: 0.01 },
+        { clipId: randomUUID(), assetId: randomUUID(), role: 'dialogue', sourcePath: bed22, startMs: 0, endMs: durationMs, offsetMs, volume: 0.01 },
+        { clipId: randomUUID(), assetId: randomUUID(), role: 'sfx', sourcePath: impact44, startMs: impactDelayMs, endMs: Math.min(durationMs, impactDelayMs + 420), offsetMs: 0, volume: 1 },
+      ]), output, new AbortController().signal);
+      const bytes = await readFile(output);
+      const checked = clipObservationPcmPrefix(bytes, frameCount, 24, frameCount);
+      const decoded = (await run(executable, ['-v', 'error', '-i', output, '-map', '0:a:0', '-f', 's16le', '-'],
+        { encoding: 'buffer', maxBuffer: 1_000_000 })).stdout as Buffer;
+      let peakSample = -1, peakValue = 0;
+      for (let i = 0; i < decoded.length / 2; i++) {
+        const sample = Math.abs(decoded.readInt16LE(i * 2));
+        if (sample > peakValue) { peakValue = sample; peakSample = i; }
+      }
+      return { bytes, checked, sampleCount: decoded.length / 2, peakSample };
+    };
+
+    // F88–102 (15 frames = 625 ms = 30000 samples): on-beat 3958 ms vs early-3f 3833 ms
+    const f88OnBeat = await renderWindow('f88-onbeat', 625, 15, 667, 171);
+    const f88Early = await renderWindow('f88-early', 625, 15, 667, 46);
+    expect(f88OnBeat.sampleCount).toBe(30000);
+    expect(f88Early.sampleCount).toBe(30000);
+    expect(f88OnBeat.peakSample - f88Early.peakSample).toBe(6000); // exact 125 ms
+
+    // F91–102 (12 frames = 500 ms = 24000 samples) and F89 with 120 ms tail (12 frames = 500 ms = 24000 samples)
+    const f91OnBeat = await renderWindow('f91-onbeat', 500, 12, 792, 46);
+    const f89ShortTail = await renderWindow('f89-short-tail', 500, 12, 667, 171);
+    expect(f91OnBeat.sampleCount).toBe(24000);
+    expect(f89ShortTail.sampleCount).toBe(24000);
+
+    // Strict validation still rejects truncated or +1 extra sample corrupt WAVs.
+    expect(() => clipObservationPcmPrefix(f88OnBeat.bytes.subarray(0, -2), 15, 24, 15)).toThrow('Incomplete observation PCM.');
+    const withExtraSample = Buffer.alloc(f88OnBeat.bytes.length + 2);
+    f88OnBeat.bytes.copy(withExtraSample);
+    withExtraSample.writeUInt32LE(withExtraSample.length - 8, 4);
+    const dataIdx = withExtraSample.indexOf('data');
+    withExtraSample.writeUInt32LE(withExtraSample.readUInt32LE(dataIdx + 4) + 2, dataIdx + 4);
+    expect(() => clipObservationPcmPrefix(withExtraSample, 15, 24, 15)).toThrow('Incomplete observation PCM.');
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}, 30_000);

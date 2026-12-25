@@ -924,4 +924,30 @@ describe('FFmpegAdapter single-audio mux', () => {
     });
     await expect(stat(outputPath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
+
+  it('bounds observation WAV mixes to exact 48 kHz frame-aligned sample counts', async () => {
+    const outputPath = path.join(temporaryRoot, 'beat-opening.wav');
+    const runner = new FakeRunner([audioProbeResult(1), async (_executable, args) => {
+      await writeFile(args.at(-1)!, 'beat-opening');
+      return { code: 0, signal: null, stdout: '', stderr: '' };
+    }]);
+    const adapter = new FFmpegAdapter({ runner });
+    await adapter.renderObservationSoundtrack({
+      durationMs: 625,
+      preserveSilentTail: true,
+      clips: [{
+        clipId: '70000000-0000-4000-8000-000000000701',
+        assetId: '10000000-0000-4000-8000-000000000701',
+        role: 'sfx',
+        sourcePath: audioPath,
+        startMs: 0,
+        endMs: 625,
+        sourceOffsetMs: 667,
+        volume: 1,
+      }],
+    }, outputPath, new AbortController().signal);
+    const args = runner.calls.at(-1)!.args;
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    expect(graph).toContain('amix=inputs=1:duration=longest:dropout_transition=0,volume=1,atrim=end_sample=30000[mixed]');
+  });
 });

@@ -152,3 +152,67 @@ it.each([false,true])('from the selected line compares timing, previews without 
     expect(editor.getSnapshot()!.project.shots[0]!.dialogues).toEqual(before.project.shots[0]!.dialogues);
   } finally { await act(() => root.unmount()); rootNode.remove(); editor.clear(); vi.unstubAllGlobals(); }
 });
+
+it('shows protected-range extension conflict, legal shortfall, and alternatives before approval in the UI', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const a1 = crypto.randomUUID(), a2 = crypto.randomUUID(), aPlus250 = crypto.randomUUID();
+  const base = buildProject();
+  base.assets.push(...[
+    { id: a1, durationMs: 3105, name: '48狗蛋' },
+    { id: a2, durationMs: 2659, name: '49狗蛋' },
+    { id: aPlus250, durationMs: 3355, name: '48长250' },
+  ].map(row => ({ ...row, kind: 'audio' as const, relativePath: `assets/${row.id}.wav`, mimeType: 'audio/wav' as const, sha256: 'e'.repeat(64) })));
+  let model = ProjectSchema.parse(captureGenesisScriptSource(planScriptPerformance({ ...base, shots: [] },
+    '镜头：20 好牙口\n背景：背景\n出场：熊猫\n时长：6s\n对白：\n熊猫：修仙界的牙口都这么顶的吗？\n熊猫：刚才砸地上，连层皮都没擦破！', { bindSpeakerInstances: true })));
+  const shot = model.shots[0]!, [line, next] = shot.dialogues, source = model.genesisScriptSources![0]!;
+  const service = new DialogueService();
+  model = service.setTiming(model, { shotId: shot.id, dialogueId: line!.id, startMs: 0, endMs: 3105 });
+  model = service.setTiming(model, { shotId: shot.id, dialogueId: next!.id, startMs: 3105, endMs: 5764 });
+  model = service.bindAudio(model, { shotId: shot.id, dialogueId: line!.id, assetId: a1, sourceStartMs: 0, sourceEndMs: 3105 });
+  model = service.bindAudio(model, { shotId: shot.id, dialogueId: next!.id, assetId: a2, sourceStartMs: 0, sourceEndMs: 2659 });
+  editor.open('C:/synthetic-voice-protected-extend.pandastage', model);
+  const rootNode = document.createElement('div'); document.body.append(rootNode);
+  const root = createRoot(rootNode);
+  function Surface() {
+    const snapshot = useSyncExternalStore(editor.subscribe, editor.getSnapshot, editor.getSnapshot)!;
+    return createElement(ScriptLineVoiceRevisionControl, { snapshot, sourceId: source.id, shotId: shot.id,
+      dialogueId: line!.id, text: line!.text, disabled: false, onPreview: () => true, onAdopt: () => undefined });
+  }
+  const setInput = async (label: string, value: string) => act(() => {
+    const input = rootNode.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const button = (name: string) => [...rootNode.querySelectorAll('button')].find(row => row.textContent === name)! as HTMLButtonElement;
+  try {
+    await act(() => root.render(createElement(Surface)));
+    await act(() => {
+      const select = rootNode.querySelector<HTMLSelectElement>('select[aria-label="选择本句新录音"]')!;
+      select.value = aPlus250; select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    // Mark borrowable 5.764–6s and protected 5.92–6s without enabling allowExtendShot.
+    await act(() => {
+      const kind = rootNode.querySelector<HTMLSelectElement>('select[aria-label="时段用途"]')!;
+      kind.value = 'borrow'; kind.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await setInput('作者时段起点', '5.764');
+    await setInput('作者时段终点', '6');
+    await act(async () => { button('标记时段').click(); });
+    await act(() => {
+      const kind = rootNode.querySelector<HTMLSelectElement>('select[aria-label="时段用途"]')!;
+      kind.value = 'protect'; kind.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await setInput('作者时段起点', '5.92');
+    await setInput('作者时段终点', '6');
+    await act(async () => { button('标记时段').click(); });
+    await act(async () => { button('比较时段方案').click(); });
+    const extendItem = [...rootNode.querySelectorAll('li')].find(row => row.textContent?.includes('按差额延长镜头'))!;
+    expect(extendItem.textContent).toContain('理论增量 +0.014s');
+    expect(extendItem.textContent).toContain('合法缺口 0.094s');
+    expect(extendItem.textContent).toContain('存在冲突，不可执行');
+    expect(extendItem.textContent).toContain('5920–6000ms');
+    expect(extendItem.textContent).not.toContain('延长镜头需明确授权');
+    expect(button('采纳延镜版').disabled).toBe(true);
+  } finally { await act(() => root.unmount()); rootNode.remove(); editor.clear(); vi.unstubAllGlobals(); }
+});
