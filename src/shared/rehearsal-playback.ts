@@ -25,4 +25,12 @@ export function parseRehearsalPlaybackTail(input: unknown): RehearsalPlaybackTai
 }
 
 export type RehearsalPlaybackSource = ((publishIntermediate?: (tail: RehearsalPlaybackTail) => void, signal?: AbortSignal) =>
-  Promise<RehearsalPlaybackTail | null>) & { isCurrent?: () => boolean };
+  Promise<RehearsalPlaybackTail | null>) & {
+  /** Main-owned exact frozen observation identity, never a caller-provided URL. */
+  viewerKey?: string;
+  /** Revalidate the full applicable artifact set before reusing a warm viewer. */
+  isCurrent?: () => boolean;
+  /** Bounded lifetime check while the native window remains open. */
+  isLive?: () => boolean;
+};
+export type RehearsalPlaybackControl = 'replay' | 'pause' | 'invalidate';

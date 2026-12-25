@@ -5651,6 +5651,7 @@ export async function startDesktopAutomation(options: {
     const file = outcome.data.playbackPath;
     if (typeof file !== 'string' || !options.openRehearsalObservation) return failure('UNAVAILABLE', '无法打开对照播放。');
     const tail = options.frameObservation?.playbackTail?.(jobId, scoped.root, requested, expectedRevision, file);
+    if (options.frameObservation?.playbackTail && !tail) return failure('NOT_FOUND', '观察播放来源已失效，请重新观察。');
     const error = await options.openRehearsalObservation(file, tail, window).catch(() => 'unavailable');
     if (error) return failure('UNAVAILABLE', '无法打开对照播放。');
     options.frameObservation?.recordPlaybackOpened?.(jobId, scoped.root, requested, expectedRevision, file);

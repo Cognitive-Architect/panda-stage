@@ -617,9 +617,15 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
       // A local range is not the first 12 frames of the five-second output.
       const watch = observation.playbackTail(fiveSec.jobId, root, session, revision, nearby.prefixPlaybackPath)!;
       expect(watch.isCurrent?.()).toBe(true);
+      expect(watch.viewerKey).toBeTruthy();
+      const repeat = observation.playbackTail(fiveSec.jobId, root, session, revision, nearby.prefixPlaybackPath)!;
+      expect(repeat.viewerKey).toBe(watch.viewerKey);
+      expect(repeat.isCurrent?.()).toBe(true);
+      expect(observation.playbackTail(threeSec.jobId, root, session, revision, nearby.prefixPlaybackPath)).toBeUndefined();
       const publish = vi.fn(), terminal = watch(publish);
       await unlink(tracks[1]!);
       expect(watch.isCurrent?.()).toBe(false);
+      expect(repeat.isCurrent?.()).toBe(false);
       expect(await terminal).toBeNull();
       expect(publish).not.toHaveBeenCalled();
       expect((await run('job.status', { jobId: fiveSec.jobId })).data).not.toHaveProperty('prefixPlaybackPath');
@@ -634,6 +640,10 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
       priorityFramesReady: true, candidates: [{ completedFrames: 120 }, { completedFrames: 120 }] });
     expect(observation.controls(fiveSec.jobId, root, session, revision, 'invalidate-target-preview').ok).toBe(true);
     expect(observation.controls(fiveSec.jobId, root, session, revision, 'open').ok).toBe(true);
+    const fullViewer = observation.playbackTail(fiveSec.jobId, root, session, revision, fiveResult.playbackPath)!;
+    expect(fullViewer.viewerKey).toBeTruthy();
+    expect(fullViewer.isCurrent?.()).toBe(true);
+    expect(fullViewer.isLive?.()).toBe(true);
     const [original, edited] = fiveResult.candidates;
     // First appearance (frames 0..47) pinned to altTakeId stays x=15; middle (48..71) stays x=20; 2nd appearance (72..119) changes to x=50.
     expect(await xAt(original.frames[0])).toBe(15);
@@ -678,6 +688,10 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
     // Simulate one retained lane being lost after capture. Keep the other
     // correctly identified frame, never use a prior frame as the missing lane.
     await unlink(edited.frames[89].path);
+    // Main's bounded lifetime scan must find a lost published frame even
+    // before requesting the stronger full warm-reopen proof.
+    expect(Array.from({ length: 12 }, () => fullViewer.isLive?.()).some(valid => valid === false)).toBe(true);
+    expect(fullViewer.isCurrent?.()).toBe(false);
     const partial = await observation.readPriorityFrame(fiveSec.jobId, root, session, revision, 89);
     expect(partial).toMatchObject({ ok: true, data: { frameIndex: 89,
       rows: [{ id: original.id, version: original.version }],

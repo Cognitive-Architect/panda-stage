@@ -417,6 +417,7 @@ type Difference = {
   changedLayerIds: string[]; cameraChanged: boolean; comparedFiles?: number; differingFiles?: number;
 };
 type Soundtrack = { owner: Job; path: string; identity?: string };
+type PublishedPicture = { owner: Job; path: string; reference?: true };
 type SoundtrackStage = {
   candidateId: string; stage: 'opening' | 'full'; outcome: 'mixed' | 'reused' | 'unavailable';
   sourceVerifyMs?: number; preparationMs?: number; audioWorkMs?: number; sourcePreparationMs?: number; mixMs?: number;
@@ -443,7 +444,7 @@ type Batch = {
   projectTimeline?: true;
   editorialReview?: EditorialReviewClue;
   editorialSupport?: EditorialRangeSupport;
-  playback?: { owner: Job; path: string; audible: ReadonlyMap<string, Soundtrack> };
+  playback?: { owner: Job; path: string; audible: ReadonlyMap<string, Soundtrack>; pictures: readonly PublishedPicture[] };
   frozenRequest?: string;
   sharedKey?: string;
   consumers?: Set<string>;
@@ -499,6 +500,7 @@ type Batch = {
   prefixPlayback?: { owner: Job; path: string; frames: number[]; soundtracks: Soundtrack[]; silentPath?: string;
     candidates: Parameters<typeof comparisonHtml>[2]; variants: Map<string, string>; targetLocal?: true };
   revokedTargetPreviews?: Set<string>;
+  targetPreviewWakeups?: Map<string, Set<() => void>>;
   intermediatePlayback?: Promise<number>;
   progressiveAudio?: true;
   referenceFiles?: { owner: Job; files: Set<string> };
@@ -701,6 +703,47 @@ function retainedComparison(job: Job, prior: Job | undefined, currentPaths: Read
   return { ...summary, priorRetained, frames: frames.map(frame => ({
     ...frame, beforePath: readBefore(frame.beforePath), afterPath: currentPaths.get(frame.afterPath) ?? null,
   })) };
+}
+
+/** Scan exact published source paths using their existing file owners. A
+ * warm viewer checks the whole proof on replay, then at most 64 unique paths
+ * per lifetime poll. Short ranges are checked in one poll. */
+function publishedPictureProof(initial: readonly PublishedPicture[]) {
+  const pictures: PublishedPicture[] = [];
+  const paths = new Set<string>();
+  const add = (next: readonly PublishedPicture[]) => {
+    for (const picture of next) if (!paths.has(picture.path)) {
+      pictures.push(picture);
+      paths.add(picture.path);
+    }
+  };
+  add(initial);
+  let cursor = 0, lost = false;
+  const check = (start: number, count: number) => {
+    if (lost) return false;
+    const readers = new Map<Job, ReturnType<typeof verifiedFrameReader>>();
+    for (let i = 0; i < count; i++) {
+      const picture = pictures[(start + i) % pictures.length]!;
+      let reader = readers.get(picture.owner);
+      if (!reader) {
+        reader = verifiedFrameReader(picture.owner);
+        readers.set(picture.owner, reader);
+      }
+      if (!reader(picture.path)) { lost = true; return false; }
+    }
+    return true;
+  };
+  return {
+    add,
+    all: () => check(0, pictures.length),
+    live: () => {
+      if (!pictures.length) return true;
+      const count = Math.min(64, pictures.length);
+      const valid = check(cursor, count);
+      cursor = (cursor + count) % pictures.length;
+      return valid;
+    },
+  };
 }
 
 function checkedFramePaths(job: Job) {
@@ -972,6 +1015,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   const verifiedPlayback = (batch: Batch, retained: ReadonlyMap<string, ReturnType<typeof retainedContinuousFrames>>) => {
     const playback = batch.playback;
     if (!playback || invalidateStaleContinuous(batch) || invalidateFlatReuse(batch)) return;
+    // A partial silent lane may have intentionally published null frames.
+    // Validate only real published non-null sources, not nonexistent ones.
+    const available = new Set([...retained.values()].flatMap(frames =>
+      [...frames.values()].map(({ frame }) => frame.path)));
+    if (playback.pictures.some(picture => picture.reference
+      ? !verifiedFrameReader(picture.owner)(picture.path) : !available.has(picture.path))) return;
     // The immutable HTML already points at these WAVs. Never hand it out
     // again if the corresponding captured picture or sound lost its proof.
     for (const [laneId, sound] of playback.audible) {
@@ -3039,6 +3088,19 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           const owned = owner?.owned;
           if (owner && owned && !invalidateStaleContinuous(batch)) {
             const rows = describeBatch(batch).candidates;
+            // Preserve the actual non-null page inputs before any async
+            // reference image work. A deleted previously-published frame
+            // cannot become an implicitly absent lane on warm replay.
+            const published = new Map<string, PublishedPicture>();
+            for (const row of rows) {
+              const retained = retainedContinuousFrames(batch, row.id);
+              if ('frames' in row && row.frames) for (const [index, frame] of row.frames.entries()) {
+                if (!frame.path) continue;
+                const capture = retained.get(batch.continuousFrames![index]!);
+                if (!capture || capture.frame.path !== frame.path) throw new Error('Published observation picture changed.');
+                published.set(frame.path, { owner: capture.job, path: frame.path });
+              }
+            }
             const reference = batch.alignment && common && referenceContactPlayback(frozenBaseline.project, shot!,
               batch.alignment.layerId, batch.continuousRows.get(batch.alignment.referenceId)?.contacts ?? [], common);
             const framePaths = new Map<string, string>();
@@ -3066,6 +3128,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   batch.referenceFiles.files.add(file);
                 }
                 framePaths.set(frameKey(frame), file);
+                published.set(file, { owner, path: file, reference: true });
               }
               const delivery = (frame: NonNullable<typeof reference.real[number]> | null) => {
                 const file = frame && framePaths.get(frameKey(frame));
@@ -3096,7 +3159,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 const soundtrack = batch.continuousRows!.get(row.id)?.soundtrack;
                 return 'audioPath' in row && row.audioPath && soundtrack ? [[row.id, soundtrack] as const] : [];
               }));
-              batch.playback = { owner, path: playbackPath, audible };
+              batch.playback = { owner, path: playbackPath, audible, pictures: [...published.values()] };
             }
           }
         }
@@ -3952,7 +4015,31 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       file: string): RehearsalPlaybackSource | undefined {
       const batch = accessibleBatch(jobId);
       const prefix = batch?.prefixPlayback;
-      if (!batch || !prefix || !matchesObservationScope(batch, root, session, expectedRevision)) return;
+      if (!batch || !matchesObservationScope(batch, root, session, expectedRevision)) return;
+      const currentScope = () => {
+        const current = getSnapshot(root);
+        return accessibleBatch(jobId) === batch && !batch.cancelling && !batch.invalidated &&
+          current?.project.id === session.projectId && current.openInstanceId === session.instanceId &&
+          current.revision === expectedRevision && current.dirty === batch.snapshotDirty;
+      };
+      const viewerKey = JSON.stringify([batch.id, jobId, session.sessionId, session.projectId, session.instanceId, expectedRevision, file]);
+      const full = batch.playback;
+      if (full && full.path === file) {
+        // Full pages already include their complete verified audio/picture
+        // range, so no tail is appended. Open/replay still use this same
+        // native window transport, rather than a fresh external document.
+        const pictures = publishedPictureProof(full.pictures);
+        const liveAudio = () => currentScope() && !invalidateFlatReuse(batch) && verifiedFrameReader(full.owner)(file) &&
+          [...full.audible.values()].every(track => verifiedFrameReader(track.owner)(track.path));
+        const valid = () => Boolean(liveAudio() && pictures.all());
+        const live = () => liveAudio() && pictures.live();
+        const source: RehearsalPlaybackSource = async () => null;
+        source.viewerKey = viewerKey;
+        source.isCurrent = valid;
+        source.isLive = () => Boolean(live());
+        return source;
+      }
+      if (!prefix) return;
       if (prefix.targetLocal) {
         if (file !== prefix.path) return;
         // Target ranges never append a tail, but the existing narrow Electron
@@ -3971,22 +4058,54 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const watch: RehearsalPlaybackSource = async (_publish, signal) => {
           while (!signal?.aborted && valid()) {
             await new Promise<void>(resolve => {
-              const complete = () => { clearTimeout(timer); signal?.removeEventListener('abort', complete); resolve(); };
+              const wakeups = batch.targetPreviewWakeups ??= new Map();
+              const listeners = wakeups.get(jobId) ?? new Set<() => void>();
+              wakeups.set(jobId, listeners);
+              const complete = () => {
+                clearTimeout(timer); signal?.removeEventListener('abort', complete);
+                listeners.delete(complete); if (!listeners.size) wakeups.delete(jobId);
+                resolve();
+              };
               const timer = setTimeout(complete, 250);
               timer.unref();
+              listeners.add(complete);
               signal?.addEventListener('abort', complete, { once: true });
             });
           }
           return null;
         };
+        watch.viewerKey = viewerKey;
         watch.isCurrent = valid;
         return watch;
       }
-      if (batch.status !== 'running') return;
 
       const lostMask = [...prefix.variants].find(([, page]) => page === file)?.[0];
       const silent = file === prefix.silentPath;
       if (file !== prefix.path && !silent && !lostMask) return;
+      const initialPictures: PublishedPicture[] = [];
+      const prefixRange = new Set(prefix.frames);
+      for (const [index, row] of batch.assessment.entries()) {
+        const retained = retainedContinuousFrames(batch, row.id, prefixRange);
+        for (const frame of prefix.candidates[index]!.frames) {
+          if (!frame.path) continue;
+          const capture = retained.get(frame.frameIndex);
+          if (!capture || capture.frame.path !== frame.path) return;
+          initialPictures.push({ owner: capture.job, path: frame.path });
+        }
+      }
+      const pictures = publishedPictureProof(initialPictures);
+      let appendedThrough = prefix.frames.length;
+      const valid = () => currentScope() && verifiedPrefix(batch, new Map(batch.assessment.map(row =>
+        [row.id, retainedContinuousFrames(batch, row.id, prefixRange)] as const)), false)?.file === file &&
+        pictures.all() && liveAudio();
+      const liveAudio = () => currentScope() && !invalidateFlatReuse(batch) && Boolean(verifiedFrameReader(prefix.owner)(file)) &&
+        batch.assessment.every((lane, index) => {
+          const row = batch.continuousRows?.get(lane.id);
+          if (silent || lostMask?.[index] === '1') return true;
+          const sounds = appendedThrough > prefix.frames.length ? [row?.prefixSoundtrack, row?.intermediateSoundtrack, row?.soundtrack] : [row?.prefixSoundtrack];
+          return sounds.every(sound => !sound || Boolean(verifiedFrameReader(sound.owner)(sound.path)));
+        });
+      const live = () => liveAudio() && pictures.live();
       const needed = batch.continuousFrames!;
       const buildTail = (from: number, to: number, more?: true): RehearsalPlaybackTail | null => {
         const current = getSnapshot(root);
@@ -3998,6 +4117,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (!frameNumbers.length) return null;
         const directory = path.dirname(file);
         const lanes: RehearsalPlaybackTail['lanes'] = [];
+        const added: PublishedPicture[] = [];
         for (const item of batch.assessment) {
           const retained = retainedContinuousFrames(batch, item.id);
           // No holes or unowned files, including the already published range.
@@ -4009,29 +4129,37 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           if (more && sound && !audio) return null;
           if (more && batch.progressiveAudio && lane.soundtrack && !verifiedFrameReader(lane.soundtrack.owner)(lane.soundtrack.path)) return null;
           lanes.push({
-            frames: frameNumbers.map((frameIndex, index) => ({
-              frameIndex, src: relativePlaybackSource(directory, retained.get(frameIndex)!.frame.path),
-              region: lane.regions[from + index] ?? null,
-            })),
+            frames: frameNumbers.map((frameIndex, index) => {
+              const capture = retained.get(frameIndex)!;
+              added.push({ owner: capture.job, path: capture.frame.path });
+              return { frameIndex, src: relativePlaybackSource(directory, capture.frame.path), region: lane.regions[from + index] ?? null };
+            }),
             audioSrc: audio ? relativePlaybackSource(directory, audio) : null,
             audioError: lane.audioError ?? (sound && !audio ? '补齐画格的同期声已失效；只能静音查看这版。' : undefined),
           });
         }
+        pictures.add(added);
         return { afterFrame: needed[from - 1]!, lanes, ...(more && { more }), ...(batch.progressiveAudio && { progressiveAudio: true }) };
       };
-      return async publishIntermediate => {
+      const source: RehearsalPlaybackSource = async publishIntermediate => {
         let from = prefix.frames.length;
         const pending = publishIntermediate && batch.intermediatePlayback;
         if (pending) {
           const to = await pending;
           if (publishIntermediate && to > from && batch.status === 'running') {
             const tail = buildTail(from, to, true);
-            if (tail) { publishIntermediate(tail); from = to; }
+            if (tail) { appendedThrough = to; publishIntermediate(tail); from = to; }
           }
         }
         await batch.completion;
-        return batch.status === 'completed' ? buildTail(from, needed.length) : null;
+        const tail = batch.status === 'completed' ? buildTail(from, needed.length) : null;
+        if (tail) appendedThrough = needed.length;
+        return tail;
       };
+      source.viewerKey = viewerKey;
+      source.isCurrent = valid;
+      source.isLive = live;
+      return source;
     },
     recordPlaybackOpened(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number, openedPath?: string): void {
       const consumer = consumers.get(jobId);
@@ -4074,6 +4202,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       if (action === 'invalidate-target-preview') {
         (batch.revokedTargetPreviews ??= new Set()).add(jobId);
+        for (const wake of batch.targetPreviewWakeups?.get(jobId) ?? []) wake();
         return ok(describeConsumer(batch, jobId, true));
       }
       if (action === 'open' || action === 'open-target-preview') {

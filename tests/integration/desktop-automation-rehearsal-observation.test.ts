@@ -17,7 +17,7 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { readWaveMetadata } from '../../src/shared/wave-audio-metadata';
-import type { RehearsalPlaybackTail } from '../../src/shared/rehearsal-playback';
+import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../src/shared/rehearsal-playback';
 import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
@@ -182,9 +182,11 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       byteLength: png.length, bytes: Uint8Array.from(png) };
   });
   let openedTail: Promise<RehearsalPlaybackTail | null> | undefined;
+  let openedSource: RehearsalPlaybackSource | undefined;
   const intermediateTails: RehearsalPlaybackTail[] = [];
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir, appVersion: 'test',
     openRehearsalObservation: async (_file, tail) => {
+      openedSource = tail;
       openedTail = tail?.(update => intermediateTails.push(update));
       return '';
     },
@@ -512,6 +514,10 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       expect(scoped).toMatchObject({ ok: true, data: { playbackAvailable: true } });
       expect(scoped).not.toHaveProperty('data.playbackPath');
       expect(scoped).not.toHaveProperty('data.candidates.0.frames');
+      expect(observation.controls(partialId, root, session, revision, 'open')).toMatchObject({ ok: true, data: { playbackPath: partial.playbackPath } });
+      const partialViewer = observation.playbackTail(partialId, root, session, revision, partial.playbackPath)!;
+      expect(partialViewer.isCurrent?.()).toBe(true);
+      expect(partialViewer.isLive?.()).toBe(true);
       const retry = { ...continuousAction, jobId: randomUUID(), continuous: { ...continuousAction.continuous, retryOf: partialId } };
       const different = { ...retry, jobId: randomUUID(), continuous: { ...retry.continuous, startFrame: 21, follow: undefined } };
       await expect(run('rehearsal', { session, action: different })).rejects.toThrow('原观察已不可重取');
@@ -920,6 +926,16 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
         expect(next.audioPath).toEqual(expect.any(String));
         expect((await sound.probeAudioFile(next.audioPath)).durationSeconds).toBeCloseTo(8 / project.fps, 2);
       }
+    }
+
+    if (!testAudio) {
+      // The original streaming page really received its final tail. Damage
+      // one of those appended frames, not merely its initial prefix.
+      expect(openedSource?.isCurrent?.()).toBe(true);
+      expect(openedSource?.isLive?.()).toBe(true);
+      await unlink(fromOpening(tail!.lanes[0]!.frames.at(-1)!.src));
+      expect(Array.from({ length: 3 }, () => openedSource?.isLive?.()).some(valid => valid === false)).toBe(true);
+      expect(openedSource?.isCurrent?.()).toBe(false);
     }
 
     const trackedId = randomUUID();

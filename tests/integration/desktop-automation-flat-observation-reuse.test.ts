@@ -36,6 +36,7 @@ it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %
   let stop: (() => void) | undefined;
   let loaded: ExportLoadFormalRequest;
   let visualEpoch = 'fixture-packaged-route-a';
+  let holdNextFrame: (() => Promise<void>) | undefined;
   let renders = 0;
   let activeLayerId: string = IDS.layerAsset;
   const wrist = randomUUID();
@@ -46,6 +47,8 @@ it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %
     loadProbe: async () => { throw new Error('Only formal frames satisfy this fixture.'); },
     loadFormal: async request => { loaded = request; return { jobId: request.jobId, acknowledged: true }; },
     renderFrame: async request => {
+      const hold = holdNextFrame;
+      if (hold) { holdNextFrame = undefined; await hold(); }
       renders++;
       const draft = ProjectSchema.parse(loaded.project);
       const evaluated = evaluateExportShotAtTime(draft, draft.shots[0]!, request.shotLocalTimeMs!);
@@ -323,6 +326,46 @@ it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %
     const retry = await observeOne(animated, original.jobId);
     expect(retry).toMatchObject({ status: 'completed', unchangedShotReuse: { status: 'fresh', reason: 'original-media-not-verified' } });
     expect(retry.candidates[0]).not.toHaveProperty('reusedFrames');
+
+    if (mode === 'flat') {
+      // A short already-published prefix may be borrowed while the remaining
+      // frames are still drawing. A renderer epoch change must invalidate
+      // that open viewer immediately from its lifetime check alone.
+      await writeFile(assetFile, sourcePng);
+      editorProjectStore.editProject(model => ({ ...model, assets: model.assets.map(asset => asset.id !== IDS.assetBg ? asset : {
+        ...asset, sha256: createHash('sha256').update(sourcePng).digest('hex'),
+      }) }), '恢复静态核验素材');
+      const group = await plan();
+      const donorId = randomUUID(), growthId = randomUUID();
+      pendingJobs.add(donorId); pendingJobs.add(growthId);
+      const selected = group.action.candidateIds[1]!;
+      const single = { ...group.action, candidateIds: [selected] };
+      await run('rehearsal', { session: group.session, action: { ...single, jobId: donorId,
+        continuous: { startFrame: 0, endFrame: 23, flatMotionReuse: { candidateId: selected } } } });
+      expect((await completed(donorId)).status).toBe('completed');
+      const changed = (await run('rehearsal', { session: group.session, action: {
+        kind: 'derive', setId: single.setId, candidateId: selected,
+        variant: { label: '仅编辑后部运动', operations: [motionAt(750, 81)] },
+      } })).data.candidate.id;
+      let reached!: () => void, release!: () => void;
+      const entered = new Promise<void>(resolve => { reached = resolve; });
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      holdNextFrame = () => { reached(); return gate; };
+      try {
+        expect((await run('rehearsal', { session: group.session, action: { ...single, jobId: growthId, candidateIds: [changed],
+          continuous: { startFrame: 0, endFrame: 23, reuseOf: donorId,
+            flatMotionReuse: { candidateId: changed, sourceCandidateId: selected }, previewInitialPlayback: true } } })).ok).toBe(true);
+        await Promise.race([entered, observation.whenSettled(growthId)]);
+        const prefix = (await run('job.status', { jobId: growthId })).data;
+        expect(prefix).toMatchObject({ status: 'running', flatMotionReuse: { status: 'verified' },
+          prefixPlaybackFrames: Array.from({ length: 12 }, (_, i) => i) });
+        const viewer = observation.playbackTail(growthId, root, group.session, single.expectedRevision, prefix.prefixPlaybackPath)!;
+        expect(viewer.isLive?.()).toBe(true);
+        visualEpoch = 'fixture-new-route-while-viewer-open';
+        expect(viewer.isLive?.()).toBe(false);
+      } finally { release(); }
+      await observation.whenSettled(growthId);
+    }
   } finally {
     stop?.();
     observation.cancelActiveCapture();
