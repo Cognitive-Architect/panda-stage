@@ -119,7 +119,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     return <li key={(useShort ? 'short:' : '') + choice.mode}>
       <strong>{useShort ? '短录 · ' : ''}{labels.mode}</strong> · 对白 {span(choice.dialogueTiming)}；录音 {span(choice.recordingTiming)}；尾部留白 {seconds(choice.remainingSilenceMs)}
       {choice.extension && <div>
-        镜头 {seconds(choice.extension.shotBeforeMs)} → {seconds(choice.extension.shotAfterMs)}；
+        镜头 {seconds(choice.extension.shotBeforeMs)} → {seconds(choice.extension.shotAfterMs)}（理论增量 +{seconds(choice.extension.addedMs)} · 合法缺口 {seconds(choice.extension.legalShortfallMs)} · {choice.extension.executableWhenAuthorized ? '授权后可执行' : '存在冲突，不可执行'}）；
         {choice.extension.sequenceName ?? '作品'} {seconds(choice.extension.episodeBeforeMs)} → {seconds(choice.extension.episodeAfterMs)}
         {choice.extension.affectedSpans.map((row, index) => <div key={row.occurrenceId ?? row.shotId + ':' + index}>
           {row.shotName}：{span(row.before)} → {span(row.after)}{row.transitionMs > 0 && ` · 转场 ${seconds(row.transitionMs)}（时长不变）`}{row.finalized && ' · 已定稿'}

@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { DialogueService, ProjectSchema, planScriptPerformance, applyMouthPoseDraft, setManualMouthPose } from '../../src/domain';
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
-import { planScriptLineVoiceRevision } from '../../src/domain/scene/scriptLineVoiceRevision';
+import { planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative } from '../../src/domain/scene/scriptLineVoiceRevision';
 import { buildProject, IDS } from './domain/testProject';
 
 const oldId = '10000000-0000-4000-8000-000000001001', shortId = '10000000-0000-4000-8000-000000001002', longId = '10000000-0000-4000-8000-000000001003';
@@ -546,4 +546,103 @@ it('keeps later performance after choosing a shorter recording unless the direct
   const protectedPlan = planScriptLineVoiceRevision(f.project, { ...f.input, assetId:shortId, protectedRanges:[{startMs:1200,endMs:1250}] });
   expect(protectedPlan.choices.find(row=>row.mode==='keep')!.project).not.toBeNull();
   expect(protectedPlan.choices.find(row=>row.mode==='tighten')!.project).toBeNull();
+});
+
+it('reports protected-range conflict, legal shortfall, and alternatives before extension authorization while keeping Shot 20 and Shot 9 success paths intact', () => {
+  const base = buildProject();
+  const a1 = crypto.randomUUID(), a2 = crypto.randomUUID(), aPlus250 = crypto.randomUUID(), aShort = crypto.randomUUID();
+  const a9_1 = crypto.randomUUID(), a9_2 = crypto.randomUUID(), a9_3 = crypto.randomUUID(), a9_plus125 = crypto.randomUUID();
+  const aPunch = crypto.randomUUID(), aBounce = crypto.randomUUID();
+  base.assets.push(...[
+    { id: a1, name: '48狗蛋', durationMs: 3105 },
+    { id: a2, name: '49狗蛋', durationMs: 2659 },
+    { id: aPlus250, name: '48狗蛋加长', durationMs: 3355 },
+    { id: aShort, name: '48狗蛋短录', durationMs: 3200 },
+    { id: a9_1, name: '21精灵', durationMs: 2438 },
+    { id: a9_2, name: '22狗蛋', durationMs: 3012 },
+    { id: a9_3, name: '23狗蛋', durationMs: 1862 },
+    { id: a9_plus125, name: '21精灵加长', durationMs: 2563 },
+    { id: aPunch, name: '拳', durationMs: 550 },
+    { id: aBounce, name: '弹', durationMs: 590 },
+  ].map(row => ({ ...row, kind: 'audio' as const, relativePath: `assets/${row.id}.wav`, mimeType: 'audio/wav' as const, sha256: 'd'.repeat(64) })));
+  const mkShotProject = (script: string) =>
+    ProjectSchema.parse(captureGenesisScriptSource(planScriptPerformance({ ...base, shots: [] }, script, { bindSpeakerInstances: true })));
+  let project20 = mkShotProject('镜头：20 好牙口\n背景：背景\n出场：熊猫\n时长：6s\n对白：\n熊猫：修仙界的牙口都这么顶的吗？\n熊猫：刚才砸地上，连层皮都没擦破！');
+  const shot20 = project20.shots[0]!, shot20Id = shot20.id;
+  const [d20_1, d20_2] = shot20.dialogues;
+  const source20Id = project20.genesisScriptSources![0]!.id;
+  const service = new DialogueService();
+  project20 = service.setTiming(project20, { shotId: shot20Id, dialogueId: d20_1!.id, startMs: 0, endMs: 3105 });
+  project20 = service.setTiming(project20, { shotId: shot20Id, dialogueId: d20_2!.id, startMs: 3105, endMs: 5764 });
+  project20 = service.bindAudio(project20, { shotId: shot20Id, dialogueId: d20_1!.id, assetId: a1, sourceStartMs: 0, sourceEndMs: 3105 });
+  project20 = service.bindAudio(project20, { shotId: shot20Id, dialogueId: d20_2!.id, assetId: a2, sourceStartMs: 0, sourceEndMs: 2659 });
+
+  let project9 = mkShotProject('镜头：09 职业病\n背景：背景\n出场：熊猫\n时长：8s\n对白：\n熊猫：Ex……cel 修真辅助系统！\n熊猫：到异世界了，还逃不过打工的命吗？\n熊猫：连金手指都要欺负我……');
+  const shot9 = project9.shots[0]!, shot9Id = shot9.id;
+  const [d9_1, d9_2, d9_3] = shot9.dialogues;
+  const source9Id = project9.genesisScriptSources![0]!.id;
+  project9 = service.setTiming(project9, { shotId: shot9Id, dialogueId: d9_1!.id, startMs: 0, endMs: 2438 });
+  project9 = service.setTiming(project9, { shotId: shot9Id, dialogueId: d9_2!.id, startMs: 2438, endMs: 5450 });
+  project9 = service.setTiming(project9, { shotId: shot9Id, dialogueId: d9_3!.id, startMs: 5450, endMs: 7312 });
+  project9 = service.bindAudio(project9, { shotId: shot9Id, dialogueId: d9_1!.id, assetId: a9_1, sourceStartMs: 0, sourceEndMs: 2438 });
+  project9 = service.bindAudio(project9, { shotId: shot9Id, dialogueId: d9_2!.id, assetId: a9_2, sourceStartMs: 0, sourceEndMs: 3012 });
+  project9 = service.bindAudio(project9, { shotId: shot9Id, dialogueId: d9_3!.id, assetId: a9_3, sourceStartMs: 0, sourceEndMs: 1862 });
+  project9 = ProjectSchema.parse({ ...project9, shots: project9.shots.map(row => row.id !== shot9Id ? row : {
+    ...row, durationMs: 7792, audioClips: [
+      ...row.audioClips,
+      { id: crypto.randomUUID(), name: '拳', assetId: aPunch, role: 'sfx', startMs: 1417, endMs: 1967, offsetMs: 0, volume: 1 },
+      { id: crypto.randomUUID(), name: '弹', assetId: aBounce, role: 'sfx', startMs: 1750, endMs: 2340, offsetMs: 0, volume: 1 },
+    ],
+  }) });
+
+  // Shot 20 without protection: theoretical +14 ms is executable once authorized (6014 ms, line 2 -> 3355..6014 ms).
+  const baseInput20 = {
+    sourceId: source20Id, shotId: shot20Id, dialogueId: d20_1!.id, text: d20_1!.text, assetId: aPlus250,
+    borrowableRanges: [{ startMs: 5764, endMs: 6000 }],
+  };
+  const unprotectedBefore = planScriptLineVoiceRevision(project20, baseInput20).choices.find(row => row.mode === 'extend')!;
+  expect(unprotectedBefore.project).toBeNull();
+  expect(unprotectedBefore.extension).toMatchObject({ addedMs: 14, legalShortfallMs: 14, executableWhenAuthorized: true, shotAfterMs: 6014 });
+  expect(unprotectedBefore.blockers.join('；')).toContain('需明确授权');
+
+  const unprotectedAfter = planScriptLineVoiceRevision(project20, { ...baseInput20, allowExtendShot: true }).choices.find(row => row.mode === 'extend')!;
+  expect(unprotectedAfter.blockers).toEqual([]);
+  expect(unprotectedAfter.project!.shots[0]!.durationMs).toBe(6014);
+  expect(unprotectedAfter.project!.shots[0]!.dialogues[1]).toMatchObject({ startMs: 3355, endMs: 6014 });
+
+  // Shot 20 with protected 5920–6000 ms: BEFORE authorization, extend must NOT claim +14 ms is executable upon approval,
+  // and must NOT fake addedMs=94 across the fixed protected range. It distinguishes theoretical 14 ms vs legal shortfall 94 ms.
+  const protectedInput20 = { ...baseInput20, protectedRanges: [{ startMs: 5920, endMs: 6000 }] };
+  const protectedPlan = planScriptLineVoiceRevision(project20, protectedInput20);
+  const protectedBorrow = protectedPlan.choices.find(row => row.mode === 'borrow-tail')!;
+  expect(protectedBorrow.borrowTail).toMatchObject({ availableTailMs: 156, shortfallMs: 94 });
+  const protectedExtendBefore = protectedPlan.choices.find(row => row.mode === 'extend')!;
+  expect(protectedExtendBefore.project).toBeNull();
+  expect(protectedExtendBefore.extension).toMatchObject({
+    addedMs: 14, legalShortfallMs: 94, executableWhenAuthorized: false, shotBeforeMs: 6000, shotAfterMs: 6014,
+  });
+  expect(protectedExtendBefore.borrowTail?.conflicts).toContainEqual(expect.objectContaining({ kind: 'protected-range', startMs: 5920, endMs: 6000 }));
+  expect(protectedExtendBefore.blockers.join('；')).toContain('5920–6000ms');
+  expect(protectedExtendBefore.blockers.join('；')).toMatch(/短录|停顿/);
+  expect(protectedExtendBefore.blockers.join('；')).not.toContain('延长镜头需明确授权');
+  expect(planScriptLineVoiceRevision(project20, { ...protectedInput20, allowExtendShot: true }).choices.find(row => row.mode === 'extend')!.project).toBeNull();
+  // Real shorter recording (3200 ms, +95 ms <= 156 ms available) succeeds cleanly while preserving 5920–6000 ms protection.
+  const shortAlt = planShortScriptLineVoiceAlternative(project20, protectedInput20, protectedPlan, aShort);
+  const shortBorrow = shortAlt.plan.choices.find(row => row.mode === 'borrow-tail')!;
+  expect(shortBorrow.blockers).toEqual([]);
+  expect(shortBorrow.project!.shots[0]!.durationMs).toBe(6000);
+  expect(shortBorrow.project!.shots[0]!.dialogues[1]).toMatchObject({ startMs: 3200, endMs: 5859 });
+
+  // Shot 9 (+125 ms on line 1): line 2 starts 2563 ms, line 3 starts 5575 ms, punch/bounce stay 1417/1750 ms, duration stays 7792 ms.
+  const shot9Plan = planScriptLineVoiceRevision(project9, {
+    sourceId: source9Id, shotId: shot9Id, dialogueId: d9_1!.id, text: d9_1!.text, assetId: a9_plus125,
+  });
+  const shot9Borrow = shot9Plan.choices.find(row => row.mode === 'borrow-tail')!;
+  expect(shot9Borrow.blockers).toEqual([]);
+  const shot9After = shot9Borrow.project!.shots.find(row => row.id === shot9Id)!;
+  expect(shot9After.durationMs).toBe(7792);
+  expect(shot9After.dialogues[1]).toMatchObject({ startMs: 2563 });
+  expect(shot9After.dialogues[2]).toMatchObject({ startMs: 5575 });
+  expect(shot9After.audioClips.find(row => row.name === '拳')?.startMs).toBe(1417);
+  expect(shot9After.audioClips.find(row => row.name === '弹')?.startMs).toBe(1750);
 });
