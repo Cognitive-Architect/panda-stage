@@ -227,8 +227,8 @@ function assertIndependentListenerShot(project: Project, shot: Shot) {
  * dialogue timing retains its original window; other events authorize a reaction
  * relative to their explicit anchor, not a retime of the triggering content. */
 function listenerAnchor(project: Project, shot: Shot, input: { dialogueId?: string; eventTrigger?: ComicListenerEventTrigger;
-  listenerLayerId: string; knowledge?: unknown }) {
-  if (Boolean(input.dialogueId) === Boolean(input.eventTrigger) || input.eventTrigger && !input.knowledge)
+  listenerLayerId: string; knowledge?: unknown }, verifiedOwnedPair = false) {
+  if (Boolean(input.dialogueId) === Boolean(input.eventTrigger) || input.eventTrigger && !input.knowledge && !verifiedOwnedPair)
     throw Error('请选择一个明确触发源和作者知情状态。');
   const trigger = input.eventTrigger;
   if (!trigger) {
@@ -547,8 +547,8 @@ export function insertedListenerExpressionPair(original: Shot, candidate: Shot, 
 /** Temporary expression uses the native switch/restore service and an explicit
  * silent listener. Both candidates are bounded, with no generated mouth keys. */
 class ListenerExpressionConflict extends Error {}
-function auditionListenerExpression(project: Project, shot: Shot, input: NonNullable<ComicPerfCue['listenerExpression']>, createId: () => string, explicitOffset?: number) {
-  const anchor = listenerAnchor(project, shot, input);
+function auditionListenerExpression(project: Project, shot: Shot, input: Omit<NonNullable<ComicPerfCue['listenerExpression']>, 'knowledge'> & { knowledge?: unknown }, createId: () => string, explicitOffset?: number, verifiedOwnedPair = false) {
+  const anchor = listenerAnchor(project, shot, input, verifiedOwnedPair);
   const layer = shot.layers.find(row => row.id === input.listenerLayerId);
   if (!layer || layer.locked || layer.source.kind !== 'character') throw new ListenerExpressionConflict('请选择独立可编辑听者。');
   assertIndependentListenerShot(project, shot);
@@ -650,6 +650,63 @@ function auditionListenerExpression(project: Project, shot: Shot, input: NonNull
         restoreEventId: restoreEvent.id, expressionId: input.expressionId, restoreExpressionId: prior,
         startMs: beginMs, restoreMs, sourceFps: project.fps },
     }),
+  }) });
+}
+
+/** The native listener switch owns only these two discrete events. An
+ * altered value, time, clock, controller or additional owner loses proof. */
+export function readOwnedListenerExpressionPair(shot: Shot, beginEventId: string, fps: number) {
+  const begin = shot.timelineEvents.find(event => event.id === beginEventId);
+  if (begin?.type !== 'expression' || !begin.comicListenerExpressionPair) return;
+  const proof = begin.comicListenerExpressionPair;
+  const restore = shot.timelineEvents.find(event => event.id === proof.restoreEventId);
+  if (restore?.type !== 'expression' || begin.layerId !== restore.layerId || proof.shotId !== shot.id || proof.sourceFps !== fps ||
+      begin.switchClock !== 'frame' || restore.switchClock !== 'frame' || begin.startMs !== begin.endMs || restore.startMs !== restore.endMs ||
+      begin.expressionId !== proof.expressionId || restore.expressionId !== proof.restoreExpressionId ||
+      begin.startMs !== proof.startMs || restore.startMs !== proof.restoreMs || begin.startMs >= restore.startMs ||
+      begin.comicCue || restore.comicCue || restore.comicListenerExpressionPair || begin.localControllerBakeId || restore.localControllerBakeId ||
+      shot.timelineEvents.some(event => event.id !== begin.id && event.type === 'expression' &&
+        (event.comicListenerExpressionPair?.restoreEventId === restore.id || event.comicListenerExpressionPair?.restoreEventId === begin.id))) return;
+  return { begin, restore, proof };
+}
+
+/** Reuse the native whole-face authoring/visual verification with the exact
+ * already-authorized pair removed, checking both original and new schedules.
+ * Preserve event IDs/order, all other authored content and the restore value. */
+export function retimeOwnedListenerExpressionPair(project: Project, shotId: string, beginEventId: string, offsetFrames: number) {
+  const shot = project.shots.find(row => row.id === shotId)!;
+  const owned = readOwnedListenerExpressionPair(shot, beginEventId, project.fps);
+  if (!owned) throw Error('原生表情事件对已改变；保留原演法。');
+  if (!offsetFrames) return project;
+  const { begin, restore, proof } = owned;
+  const ids = new Set([begin.id, restore.id]);
+  const cleanShot = { ...shot, timelineEvents: shot.timelineEvents.filter(event => !ids.has(event.id)) };
+  const clean = { ...project, shots: project.shots.map(row => row.id === shotId ? cleanShot : row) };
+  const declaration = { dialogueId: proof.dialogueId, eventTrigger: proof.eventTrigger, listenerLayerId: begin.layerId,
+    expressionId: begin.expressionId, holdFrames: frameIndexForTimeMs(restore.startMs, project.fps) - frameIndexForTimeMs(begin.startMs, project.fps),
+    mode: 'immediate' as const };
+  const anchor = listenerAnchor(clean, cleanShot, declaration, true);
+  const origin = frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(anchor.startMs, project.fps), project.fps);
+  const before = frameIndexForTimeMs(begin.startMs, project.fps) - origin;
+  const after = before + offsetFrames;
+  if (before < 0 || after < 0 || Math.max(before, after) > 1000 || declaration.holdFrames < 1 || declaration.holdFrames > 120)
+    throw Error('指定表情错帧超出明确触发或原生保持范围。');
+  const build = (position: number) => {
+    let index = 0;
+    const candidate = auditionListenerExpression(clean, cleanShot, declaration, () => [begin.id, restore.id][index++]!, position, true);
+    const candidateShot = candidate.shots.find(row => row.id === shotId)!;
+    const rebuilt = readOwnedListenerExpressionPair(candidateShot, begin.id, project.fps);
+    if (!rebuilt || index !== 2 || rebuilt.restore.id !== restore.id || rebuilt.restore.expressionId !== restore.expressionId ||
+        candidateShot.timelineEvents.length !== shot.timelineEvents.length)
+      throw Error('不能保持确切表情恢复边界；保留原演法。');
+    return rebuilt;
+  };
+  const original = build(before);
+  if (stableReceiptJson([original.begin, original.restore]) !== stableReceiptJson([begin, restore]))
+    throw Error('原表情已手修或原生归属无法证明，请保留原演法。');
+  const shifted = build(after);
+  return ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shotId ? row : {
+    ...row, timelineEvents: row.timelineEvents.map(event => event.id === begin.id ? shifted.begin : event.id === restore.id ? shifted.restore : event),
   }) });
 }
 

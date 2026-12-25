@@ -1,4 +1,4 @@
-import { readGeneratedCatchMember } from '../../domain/services/NativeGroupRetimeService';
+import { readGeneratedCatchMember, readGeneratedListenerExpressionMembers } from '../../domain/services/NativeGroupRetimeService';
 import { selectMuseSourceForNewScript } from '../../domain/scene/museAdaptation';
 import { previewMuseRuleUpgrade, readMuseAdaptation } from '../../domain/scene/museAdaptation';
 import { gaitRhythmOptions } from '../../domain/services/CharacterGaitRhythm';
@@ -776,7 +776,9 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   }
   const catchFields = (id: string) => {
     const generatedCatch = readGeneratedCatchMember(project, shot.id, id);
-    return generatedCatch ? { generatedCatch } : {};
+    const generatedListenerExpressions = readGeneratedListenerExpressionMembers(project, shot.id, id,
+      { sequenceId: target.sequenceId, occurrenceId: target.occurrenceId });
+    return { ...(generatedCatch && { generatedCatch }), ...(generatedListenerExpressions.length && { generatedListenerExpressions }) };
   };
   const staticObjectFields = (entry: typeof layer) => {
     const { id: entryId, name, source, parentLayerId, visualPlaceholder, x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, locked } = entry;

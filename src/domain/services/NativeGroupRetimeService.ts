@@ -5,10 +5,13 @@ import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { findParticleAnchoredToParts } from '../models/particleEmitter';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
-import { frameTimeMs, TIMELINE_FPS } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, isValidFrameTime, frameTimeMs, TIMELINE_FPS } from '../timeline/frame-grid';
+import { readOwnedListenerExpressionPair, retimeOwnedListenerExpressionPair } from './ComicPerfCueService';
+import { hasTimingContactDependency, resolveOccurrenceExclusiveBounds } from './EditorialCueRetimeService';
 import { planGazeFollow } from './GazeFollowService';
 import { contactHandBones } from '../character-semantic-slots';
-import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
+import { resolveCharacterFaceSourceOrNull } from '../selectors/characterFaceSource';
+import { resolveEffectiveRig, resolveActiveSkinIdAtTime, resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { animatedContactPoints } from './AnimatedContactComparisonService';
 import { inspectGripSlipVersions } from './GripSlipCheckService';
 import { hasCurrentGeneratedContactPass } from './GeneratedContactPass';
@@ -115,14 +118,75 @@ type BoundCatchSettlement = {
   settle: () => { project: Project; contactGapPx: number; maxHoldGapPx: number };
 };
 
+type ExpressionScope = { sequenceId?: string; occurrenceId?: string };
+function expressionScope(project: Project, shotId: string, scope: ExpressionScope) {
+  const shot = project.shots.find(row => row.id === shotId);
+  if (!shot || project.fps !== TIMELINE_FPS || shot.sharedSceneLink || shot.recurringRules?.length || shot.projectedCompositionId) return;
+  if (scope.sequenceId && scope.occurrenceId) {
+    const bounds = resolveOccurrenceExclusiveBounds(project, scope.sequenceId, scope.occurrenceId);
+    const { span, picked, existing } = bounds;
+    if (bounds.original.id !== shotId || span.rate !== 1 || span.sourceInMs !== 0 || span.sourceOutMs !== span.shot.durationMs || span.shot.recurringRules?.length || span.shot.projectedCompositionId ||
+        picked.dialogueOffsetMs || picked.cueRetimeSelection || picked.intentionalAirborne?.length || picked.intentionalMisses?.length) return;
+    return { shot: span.shot, identity: [scope.sequenceId, scope.occurrenceId, picked.takeId ?? existing?.activeId ?? null,
+      bounds.sourceMin, bounds.sourceMax], sourceMin: bounds.sourceMin, sourceMax: bounds.sourceMax };
+  }
+  if (scope.sequenceId || scope.occurrenceId || !nativeGroupScopeAllowed(project, shot)) return;
+  return { shot, identity: [null, null, null, 0, shot.durationMs], sourceMin: 0, sourceMax: shot.durationMs };
+}
+
+function expressionTrigger(project: Project, shot: Shot, proof: NonNullable<ReturnType<typeof readOwnedListenerExpressionPair>>['proof']) {
+  if (proof.dialogueId) {
+    const line = shot.dialogues.find(row => row.id === proof.dialogueId);
+    const clip = line && shot.audioClips.find(row => row.id === line.audioClipId);
+    return line && clip && [line, clip, project.assets.find(row => row.id === clip.assetId)];
+  }
+  const trigger = proof.eventTrigger;
+  if (trigger?.kind === 'action') return shot.timelineEvents.find(row => row.id === trigger.eventId);
+  const clip = trigger?.kind === 'sfx' ? shot.audioClips.find(row => row.id === trigger.clipId) : undefined;
+  return clip && [clip, project.assets.find(row => row.id === clip.assetId)];
+}
+
+/** Query actual owned expression pairs for a source or exact private appearance.
+ * A receipt is tied to the selected Take and source window, not actor names. */
+export function readGeneratedListenerExpressionMembers(project: Project, shotId: string, layerId: string, scope: ExpressionScope = {}) {
+  try {
+    const selected = expressionScope(project, shotId, scope);
+    const shot = selected?.shot;
+    const actor = shot?.layers.find(layer => layer.id === layerId);
+    if (!selected || !shot || !actor || actor.locked || actor.source.kind !== 'character') return [];
+    return shot.timelineEvents.flatMap(event => {
+      if (event.layerId !== layerId) return [];
+      const pair = readOwnedListenerExpressionPair(shot, event.id, project.fps);
+      if (!pair || !expressionTrigger(project, shot, pair.proof) || !isValidFrameTime(pair.begin.startMs) || !isValidFrameTime(pair.restore.startMs) ||
+          pair.begin.startMs < selected.sourceMin || pair.restore.startMs >= selected.sourceMax) return [];
+      const characterId = actor.source.kind === 'character' ? actor.source.characterId : undefined;
+      const definition = project.characters.find(row => row.id === characterId);
+      const faces = [pair.begin, pair.restore].map(event => {
+        const effective = resolveLayerCharacter(project, actor, resolveActiveSkinIdAtTime(definition, actor, shot.timelineEvents, event.startMs));
+        const face = effective?.expressions?.find(row => row.id === event.expressionId);
+        const source = face?.visualSource ?? (face?.assetId ? { kind: 'image' as const, assetId: face.assetId } : undefined);
+        const actual = source && resolveCharacterFaceSourceOrNull(project, source);
+        if (!actual) return;
+        const assetIds = new Set([actual.assetId, ...(actual.flaGraphic?.resourceAssetIds ?? [])]);
+        return [source, actual, project.assets.filter(asset => assetIds.has(asset.id))];
+      });
+      if (faces.some(face => !face)) return [];
+      return [{ beginEventId: pair.begin.id, restoreEventId: pair.restore.id, expressionId: pair.begin.expressionId,
+        expectedReceipt: digest([project.id, shot.id, selected.identity, actor.source, pair, faces, expressionTrigger(project, shot, pair.proof)]),
+        startFrame: frameIndexForTimeMs(pair.begin.startMs), restoreFrame: frameIndexForTimeMs(pair.restore.startMs),
+        timeDomain: 'shot-source-frames' as const }];
+    });
+  } catch { return []; }
+}
+
 export function planNativeGroupRetime(base: Project, edited: Project, shotId: string,
-  input: OrdinaryPositionGroupRetime, followFrames: number | undefined, boundCatch?: BoundCatchSettlement) {
+  input: OrdinaryPositionGroupRetime, followFrames: number | undefined, boundCatch?: BoundCatchSettlement, scopeProject = base) {
   const group = input.nativeGroup;
   if (!group) return { project: edited, members: [] as NativeReceipt[] };
   if (boundCatch && (group.members.length !== 1 || group.members[0]!.kind !== 'generated-catch'))
     throw Error('绑定接住求解器只能消费一个准确生成成员。');
   const original = base.shots.find(shot => shot.id === shotId)!;
-  if (!nativeGroupScopeAllowed(base, original))
+  if (group.members.some(row => row.kind !== 'listener-expression') && !nativeGroupScopeAllowed(base, original))
     throw Error('生成接触或新视线仅可在独立完整源镜共同改时；共享、裁切或已有演法请从原接触入口另留独立镜头。');
   let project = edited;
   const members: NativeReceipt[] = [];
@@ -140,7 +204,7 @@ export function planNativeGroupRetime(base: Project, edited: Project, shotId: st
   };
   // Contacts first; new look evaluates the actual candidate object positions.
   for (const row of [...group.members].sort((a, b) => Number(a.kind === 'new-gaze') - Number(b.kind === 'new-gaze'))) {
-    const layerId = row.kind === 'generated-catch' ? row.layerId : row.gaze.layerId;
+    const layerId = row.kind === 'new-gaze' ? row.gaze.layerId : row.layerId;
     const current = project.shots.find(shot => shot.id === shotId)!;
     const sourceLayer = original.layers.find(layer => layer.id === layerId);
     const currentLayer = current.layers.find(layer => layer.id === layerId);
@@ -224,6 +288,56 @@ export function planNativeGroupRetime(base: Project, edited: Project, shotId: st
             contactGapPx: result.contactGapPx, gripCheck, requiresVisualReview: true } });
       } else members.push({ kind: row.kind, id: layerId, mode: row.mode, beforeMs: fromMs, afterMs: fromMs,
         beforeEndMs: releaseMs, afterEndMs: releaseMs, evidence: { status: 'unchanged' } });
+    } else if (row.kind === 'listener-expression') {
+      const scope = { sequenceId: input.sequenceId, occurrenceId: input.occurrenceId };
+      const receipt = readGeneratedListenerExpressionMembers(scopeProject, shotId, layerId, scope).find(info => info.beginEventId === row.beginEventId);
+      const pair = readOwnedListenerExpressionPair(original, row.beginEventId, base.fps);
+      const currentPair = readOwnedListenerExpressionPair(current, row.beginEventId, base.fps);
+      if (!receipt || receipt.expectedReceipt !== row.expectedReceipt || !pair || !currentPair ||
+          stableReceiptJson(pair) !== stableReceiptJson(currentPair) || pair.begin.layerId !== layerId)
+        throw Error(label + '：指定表情事件对、出场或收据已改变；请重新预演。');
+      const { begin, restore } = pair;
+      const from = receipt.startFrame, end = receipt.restoreFrame, to = from + shift, toEnd = end + shift;
+      const fromMs = begin.startMs, endMs = restore.startMs, toMs = frameTimeMs(to), toEndMs = frameTimeMs(toEnd);
+      if (shift) {
+        const ids = [begin.id, restore.id];
+        const eventRef = (id: string) => ids.includes(id);
+        check(label, Math.min(fromMs, toMs), Math.max(endMs, toEndMs));
+        const selected = expressionScope(scopeProject, shotId, scope)!;
+        if (toMs < selected.sourceMin || toEndMs >= selected.sourceMax ||
+            stableReceiptJson(expressionTrigger(base, original, pair.proof)) !== stableReceiptJson(expressionTrigger(project, current, pair.proof)) ||
+            sourceLayer.contactPasses?.length || sourceLayer.contactMarks?.length || sourceLayer.endEffectorLocks?.length || sourceLayer.doorGrip ||
+            sourceLayer.animationTimeLink || sourceLayer.parentAttachment || sourceLayer.parentLayerId || sourceLayer.parentKeys?.length ||
+            sourceLayer.maskTargets?.length || sourceLayer.pinWarp || sourceLayer.proceduralMotion || sourceLayer.controllerTracks?.length ||
+            sourceLayer.effectStack?.length || sourceLayer.visualEffects || sourceLayer.particleEmitter ||
+            hasTimingContactDependency(scopeProject, current, layerId, ids,
+              scope.sequenceId ? { sequenceId: scope.sequenceId, occurrenceId: scope.occurrenceId } : undefined) ||
+            current.layers.some(layer => layer.maskTargets?.includes(layerId) || layer.particleEmitter?.anchor?.layerId === layerId) ||
+            current.effectCues?.some(cue => cue.eventIds.some(eventRef) || cue.driver.kind === 'event' && eventRef(cue.driver.id) ||
+              cue.layerIds.includes(layerId) || cue.sourceLayerId === layerId || cue.anchorLayerId === layerId) ||
+            current.dialogueAnchors?.some(anchor => anchor.target.kind === 'event' && eventRef(anchor.target.eventId) ||
+              anchor.target.kind === 'motion' && anchor.target.layerId === layerId) ||
+            current.timelineMarkers?.some(marker => marker.footContact?.layerId === layerId) ||
+            scopeProject.editorialSequences?.some(sequence => sequence.reveals?.some(reveal =>
+              [reveal.happens, ...reveal.knowledge.map(row => row.at), ...reveal.evidence.map(row => row.at), ...reveal.reactions.map(row => row.at)].some(at =>
+                at.kind === 'driver' && at.shotId === shotId && at.driver.kind === 'event' && eventRef(at.driver.id)))))
+          throw Error(label + '：指定表情存在其他接点、口型或反向依赖；保留原演法，请排除冲突成员。');
+        // This view is only the already-proved materialized source. Reuse
+        // the native independent expression planner, never write the source
+        // or its editorial metadata from this temporary view.
+        const isolated = { ...project, editorialSequences: undefined, activeEditorialSequenceId: undefined, shotTakes: undefined };
+        const result = retimeOwnedListenerExpressionPair(isolated, shotId, row.beginEventId, shift);
+        const alternate = result.shots.find(shot => shot.id === shotId)!;
+        const updated = readOwnedListenerExpressionPair(alternate, row.beginEventId, base.fps);
+        if (!updated || updated.begin.startMs !== toMs || updated.restore.startMs !== toEndMs ||
+            updated.restore.id !== restore.id || stableReceiptJson({ ...alternate, timelineEvents: [] }) !== stableReceiptJson({ ...current, timelineEvents: [] }) ||
+            stableReceiptJson(alternate.timelineEvents.filter(event => !eventRef(event.id))) !== stableReceiptJson(current.timelineEvents.filter(event => !eventRef(event.id))))
+          throw Error(label + '：不能保持明确原生表情及未选内容。');
+        project = { ...project, shots: project.shots.map(shot => shot.id === shotId ? alternate : shot) };
+      }
+      members.push({ kind: row.kind, id: layerId, mode: row.mode, beforeMs: fromMs, afterMs: toMs, beforeEndMs: endMs, afterEndMs: toEndMs,
+        evidence: { basis: 'native-expression-pair', beginEventId: begin.id, restoreEventId: restore.id,
+          ...(shift ? { requiresVisualReview: true } : { status: 'unchanged' }) } });
     } else {
       const gaze = row.gaze;
       const movingParts = new Set(gaze.headTravel === 0 ? gaze.eyePartIds : [...gaze.eyePartIds, ...gaze.headPartIds]);

@@ -6,6 +6,7 @@ import { resolveCharacterPartInstanceVisualSelection } from '../character-part-i
 import { evaluateLayerPreTrackState, evaluatePreparedShotAtTime } from '../evaluate-shot-at-time';
 import { effectDriverTime, type EffectCue, type EffectRetimeAudioPolicy } from '../models/effectCue';
 import type { Layer } from '../models/layer';
+import type { Shot } from '../models/shot';
 import type { TimelineEvent } from '../models/timeline-event';
 import { ProjectSchema, type Project } from '../models/project';
 import { EditorialCueRetimeBatchSchema, type EditorialCueRetimeBatch, type EditorialSecondaryCompression } from '../models/editorialCueRetimeBatch';
@@ -74,8 +75,8 @@ class SecondaryTimingConflict extends Error {
 /** Contact/attachment evidence belongs to the dependent object, not
  * necessarily to the moving actor. A timing-only concession cannot re-solve
  * that world-space relationship, even when its forward keys are unchanged. */
-function hasSecondaryContactDependency(project: Project, sequenceId: string, span: EditorialSpan, layerId: string, eventIds: readonly string[]) {
-  const shot = span.shot;
+export function hasTimingContactDependency(project: Project, shot: Shot, layerId: string, eventIds: readonly string[],
+  scope?: { sequenceId: string; occurrenceId?: string }) {
   const referencesLayer = (id: string | null | undefined) => id === layerId;
   const referencesEvent = (id: string | undefined) => id !== undefined && eventIds.includes(id);
   const attachmentReferences = (attachment: Layer['parentAttachment']) =>
@@ -98,12 +99,12 @@ function hasSecondaryContactDependency(project: Project, sequenceId: string, spa
   if (localDependency) return true;
   // The incoming side of a cut handoff can be named only on the outgoing
   // prop's receipt, including a specifically retained occurrence Take.
-  const peers = [...project.shots, ...editorialClock(editorialView(project, sequenceId)).spans.map(row => row.shot)];
+  const peers = [...project.shots, ...(scope ? editorialClock(editorialView(project, scope.sequenceId)).spans.map(row => row.shot) : [])];
   return peers.some(peer => peer.layers.some(owner => owner.contactPasses?.some(pass => {
     const link = pass.handoffLink;
     return pass.handoffSource?.shotId === shot.id && referencesLayer(pass.handoffSource.propId) ||
       link?.rightShotId === shot.id && (referencesLayer(link.rightPropId) ||
-        link.kind === 'editorial' && link.rightOccurrenceId === span.occurrence?.id && link.actorPairs.some(pair => referencesLayer(pair.right)));
+        link.kind === 'editorial' && link.rightOccurrenceId === scope?.occurrenceId && link.actorPairs.some(pair => referencesLayer(pair.right)));
   })));
 }
 
@@ -124,7 +125,7 @@ function secondaryOption(project: Project, sequenceId: string, span: EditorialSp
       next[1]?.startMs === secondary.startMs || secondary.startMs < sourceMin || secondary.endMs > sourceMax) return;
   const layer = shot.layers.find(row => row.id === secondary.layerId);
   if (!layer || layer.locked || layer.contactPasses?.length || layer.parentLayerId || layer.parentAttachment || layer.parentKeys?.length ||
-      layer.doorGrip || layer.endEffectorLocks?.length || hasSecondaryContactDependency(project, sequenceId, span, layer.id, [driver.id, secondary.id]) ||
+      layer.doorGrip || layer.endEffectorLocks?.length || hasTimingContactDependency(project, shot, layer.id, [driver.id, secondary.id], { sequenceId, occurrenceId: span.occurrence?.id }) ||
       layer.shotMotion?.tracks.some(track => track.keys.length > 0) ||
       shot.dialogueAnchors?.some(anchor => anchor.target.kind === 'event' && anchor.target.eventId === secondary.id ||
         anchor.target.kind === 'motion' && anchor.target.layerId === layer.id) ||

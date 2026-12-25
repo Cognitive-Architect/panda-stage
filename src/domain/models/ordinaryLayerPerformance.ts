@@ -83,6 +83,8 @@ const GripPoint = z.strictObject({ layerId: z.uuid(), partId: z.string().min(1),
 export const NativeGroupMemberSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('generated-catch'), layerId: z.uuid(), expectedReceipt: z.hash('sha256'),
     ...NativeGroupShift, gripPoints: z.strictObject({ handPoint: GripPoint, propPoint: GripPoint }).optional() }),
+  z.strictObject({ kind: z.literal('listener-expression'), layerId: z.uuid(), beginEventId: z.uuid(),
+    expectedReceipt: z.hash('sha256'), ...NativeGroupShift }),
   // This is a new explicit native gaze plan, not inference/retiming of older unowned keys.
   z.strictObject({ kind: z.literal('new-gaze'), gaze: GazeGroupInput, ...NativeGroupShift }),
 ]).refine(row => row.mode === 'independent' ? row.offsetFrames !== undefined : row.offsetFrames === undefined);
@@ -114,7 +116,7 @@ export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
     anchor: z.strictObject({ layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']),
       timeMs: z.int().nonnegative(), eventMapping: z.literal('selected-key').optional() }).optional(),
     members: z.array(NativeGroupMemberSchema).min(1).max(8).refine(rows =>
-      new Set(rows.map(row => row.kind === 'generated-catch' ? row.layerId : row.gaze.layerId)).size === rows.length),
+      new Set(rows.map(row => row.kind === 'new-gaze' ? row.gaze.layerId : row.layerId)).size === rows.length),
   }).optional(),
   entries: z.array(z.strictObject({
     layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']),

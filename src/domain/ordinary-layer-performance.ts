@@ -784,7 +784,7 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
     const conflicts = [...analysis.drivenLayers].some(([otherId, entry]) =>
       otherId !== id && dependencies.has(otherId) && markerDelta(entry.marker.id) !== 0) ||
       input.nativeGroup?.members.some(row => {
-        const otherId = row.kind === 'generated-catch' ? row.layerId : row.gaze.layerId;
+        const otherId = row.kind === 'new-gaze' ? row.gaze.layerId : row.layerId;
         return otherId !== id && row.mode !== 'fixed' && dependencies.has(otherId);
       });
     if (conflicts) throw Error('生成接住的接手者、脱手者、手骨所属图层、同素材副本或其父级依赖也将改变；请分开预演，不采纳整组。');
@@ -1036,7 +1036,7 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
   let edited = base;
   const schedules = new Map<string, { start: number; end: number; offset: number; frames: number }>();
   const results = [];
-  const members: { kind: 'position' | 'audio' | 'marker' | 'layer' | 'generated-catch' | 'new-gaze'; evidence?: Record<string, unknown>; id: string;
+  const members: { kind: 'position' | 'audio' | 'marker' | 'layer' | 'generated-catch' | 'new-gaze' | 'listener-expression'; evidence?: Record<string, unknown>; id: string;
     property?: string; mode: 'follow' | 'fixed' | 'independent'; timeDomain: 'shot-source-ms';
     beforeMs: number; afterMs: number; beforeEndMs?: number; afterEndMs?: number }[] = [];
   const member = (row: Omit<typeof members[number], 'timeDomain'>) => members.push({ ...row, timeDomain: 'shot-source-ms' });
@@ -1143,7 +1143,7 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
       eventMapping: chosen.eventMapping, clips: [], markers: [],
     }) : input.soundGroup ? ordinarySoundAnchorMapping(input.entries, input.soundGroup) : undefined;
     const result = planNativeGroupRetime(base, edited, shotId, { ...input, nativeGroup: { ...input.nativeGroup, members: remainingNative } }, mapping &&
-      frameIndexForTimeMs(mapping.afterMs) - frameIndexForTimeMs(mapping.beforeMs));
+      frameIndexForTimeMs(mapping.afterMs) - frameIndexForTimeMs(mapping.beforeMs), undefined, project);
     edited = result.project;
     for (const row of result.members) member(row);
   }
