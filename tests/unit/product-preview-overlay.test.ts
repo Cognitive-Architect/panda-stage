@@ -607,13 +607,16 @@ describe('product preview overlay contract', () => {
     const action = overlay.slice(actionStart, actionEnd);
     const replayGuard = action.indexOf("if (action.type === 'replay')");
     const replayStop = action.indexOf('playing: false, repositionAudio: false', replayGuard);
-    const preparation = action.indexOf('audioController.prepareForPlayback(next.timeMs).then');
+    const verification = action.indexOf('await validateSoundAudition(auditionVersion)');
+    const preparation = action.indexOf('await audioController.prepareForPlayback(next.timeMs)');
     const closeStart = overlay.indexOf('const closePreview = useCallback(');
     const closeEnd = overlay.indexOf('const applyTransportAction', closeStart);
     const close = overlay.slice(closeStart, closeEnd);
 
     expect(replayGuard).toBeGreaterThanOrEqual(0);
     expect(replayStop).toBeGreaterThan(replayGuard);
+    expect(verification).toBeGreaterThan(replayStop);
+    expect(preparation).toBeGreaterThan(verification);
     expect(replayStop).toBeLessThan(preparation);
     expect(close.indexOf('audioController.cancelPlaybackImmediately()'))
       .toBeLessThan(close.indexOf('onClose()'));
