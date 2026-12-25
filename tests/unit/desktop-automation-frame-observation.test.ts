@@ -10,7 +10,7 @@ import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-au
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
-import { readWaveMetadata } from '../../src/shared/wave-audio-metadata';
+import { clipObservationPcmPrefix, readWaveMetadata } from '../../src/shared/wave-audio-metadata';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import {
   DesktopAutomationCommandSchema, DesktopAutomationSocketCommandSchema,
@@ -42,6 +42,7 @@ async function fixture(run: (setup: {
   observation: ReturnType<typeof createDesktopFrameObservationJobs>;
   renders: ExportRenderFrameRequest[];
   nativeStarts: MockInstance<ExportService['startPngSequenceExport']>;
+  soundtrackMixes: MockInstance<ExportService['renderObservationSoundtrack']>;
   renderer: FrameRenderer;
   loads: ExportLoadFormalRequest[];
   releaseJob: ReturnType<typeof vi.fn<(id: string) => void>>;
@@ -50,7 +51,7 @@ async function fixture(run: (setup: {
   reopenProject(): void;
   readProject(): Project;
 }) => Promise<void>, authored = false, animated = false, canLeaseRenderer = () => true,
-  waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>, projectOverride?: Project, actualSound = false, readVisualEpoch?: () => string | undefined) {
+  waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>, projectOverride?: Project, actualSound: boolean | number = false, readVisualEpoch?: () => string | undefined) {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-test-'));
   const base = buildProject();
   const original = { ...base.shots[0]!, backgroundLayerId: null, layers: [] };
@@ -74,9 +75,11 @@ async function fixture(run: (setup: {
     project = ProjectSchema.parse({ ...project,
       assets: [{ id, name: 'Existing audio fixture', kind: 'audio', mimeType: 'audio/wav', relativePath: 'assets/voice.wav',
         durationMs: 250, sha256: createHash('sha256').update(bytes).digest('hex') }],
-      shots: project.shots.map(shot => shot.id !== secondShotId ? shot : { ...shot, audioClips: [
-        { id: randomUUID(), name: 'Existing audio fixture', assetId: id, role: 'sfx', startMs: 0, endMs: 250, offsetMs: 0, volume: 1 },
-      ] }) });
+      shots: project.shots.map(shot => shot.id !== secondShotId ? shot : { ...shot, audioClips:
+        Array.from({ length: typeof actualSound === 'number' ? actualSound : 1 }, (_, index) =>
+          ({ id: randomUUID(), name: 'Existing audio fixture', assetId: id, role: 'sfx',
+            startMs: index * 250, endMs: (index + 1) * 250, offsetMs: 0, volume: 1 })),
+      }) });
   }
   if (authored) project = new DialogueService().createManyTimed(project, { shotId: secondShotId, lines: [{
     text: '开始。', speakerType: 'narrator', startMs: 500, endMs: 1000, durationMode: 'manual',
@@ -108,7 +111,10 @@ async function fixture(run: (setup: {
       Buffer.from('89504e470d0a1a0a', 'hex').copy(pngBytes);
       pngBytes.writeUInt32BE(width, 16);
       pngBytes.writeUInt32BE(height, 20);
-      return { ...request, width, height, pngBytes };
+      // The native soundtrack fixture also carries actual complete PNG bytes
+      // (still an adapter capture, not an original installed-product frame).
+      return { ...request, width, height, pngBytes: actualSound
+        ? encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4).fill(255) }) : pngBytes };
     },
     releaseJob,
     cancelJob: () => true,
@@ -117,6 +123,7 @@ async function fixture(run: (setup: {
     ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg', ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe',
   }) : undefined);
   const nativeStarts = vi.spyOn(exporter, 'startPngSequenceExport');
+  const soundtrackMixes = vi.spyOn(exporter, 'renderObservationSoundtrack');
   const observation = createDesktopFrameObservationJobs(exporter, candidateRoot => candidateRoot !== root ? null
     : { project, revision, dirty: true, openInstanceId: instanceId }, root, canLeaseRenderer, waitForRenderer, undefined, undefined, readVisualEpoch);
   const request: FixtureRequest = {
@@ -134,7 +141,7 @@ async function fixture(run: (setup: {
     return current;
   };
   try {
-    await run({ request, root, observation, renders, nativeStarts, renderer, loads, releaseJob, result, moveControl, reopenProject: () => { instanceId++; }, readProject: () => project });
+    await run({ request, root, observation, renders, nativeStarts, soundtrackMixes, renderer, loads, releaseJob, result, moveControl, reopenProject: () => { instanceId++; }, readProject: () => project });
   } finally {
     // Never compete with a renderer that still owns the fixture directory,
     // including when an assertion fails before polling the terminal receipt.
@@ -465,10 +472,53 @@ describe('formal desktop frame observation', () => {
       expect(data(await observation.inspectAuthorized({ name: 'job.status', jobId }))).not.toHaveProperty('soundtrack');
       expect(data(observation.requestSaved({ ...input, jobId: secondJobId, approvedEndMs: 100 }))).toMatchObject({ status: 'running' });
       await observation.whenSettled(secondJobId);
-      expect(await observation.readSavedSoundtrack(secondJobId)).toBeUndefined();
+      const tail = await observation.readSavedSoundtrack(secondJobId);
+      expect(tail).toMatchObject({ status: 'retained-not-listened', startMs: 42, endMs: 100 });
+      expect(readWaveMetadata(Buffer.from(tail!.wav.split(',')[1]!, 'base64'))?.durationSeconds).toBeCloseTo(0.058, 3);
       allowed = false;
       expect(await observation.readSavedSoundtrack(jobId)).toBeUndefined();
     }, false, false, undefined, undefined, undefined, true);
+  });
+
+  it.runIf(process.env.PANDA_STAGE_REAL_MIX === '1')('retains one real WAV across consecutive approved PNG windows with a clipped last interval', async () => {
+    await fixture(async ({ root, observation, readProject, soundtrackMixes }) => {
+      const project = readProject();
+      let allowed = true;
+      const authorization = { key: 'approved-contiguous-history', isCurrent: async () => allowed };
+      const approvedEndMs = 560;
+      const actual: number[] = [];
+      let soundtrackJob: string | undefined;
+      let finalJob: string | undefined;
+      for (const [first, count] of [[1,6],[7,6],[13,1]] as const) {
+        const id = randomUUID();
+        finalJob = id;
+        expect(data(observation.requestSaved({ jobId:id, root, sourceVersion:'same-saved-version', project, shotId:secondShotId,
+          timeMs:frameTimeMs(first,project.fps), frameIndexes:Array.from({length:count},(_,i)=>i+first), approvedEndMs, authorization,
+          soundScope:first===1?'approved-range':'none' }))).toMatchObject({jobId:id});
+        const frames = await observation.readSavedFrameWindow(id);
+        expect(frames).toHaveLength(count);
+        for (const frame of frames!) {
+          expect(Buffer.from(frame.png.split(',')[1]!, 'base64').length).toBeGreaterThan(26);
+          actual.push(frame.shotTimeMs);
+        }
+        const sound = await observation.readSavedSoundtrack(id);
+        if (first === 1) {
+          soundtrackJob = id;
+          expect(sound).toMatchObject({status:'retained-not-listened',startMs:42,endMs:560});
+          const bytes = Buffer.from(sound!.wav.split(',')[1]!, 'base64');
+          const pcm = clipObservationPcmPrefix(bytes, 518, 1000, 518);
+          const wave = readWaveMetadata(pcm)!;
+          expect(wave.dataBytes / wave.blockAlign).toBe(24864);
+          for (const [start,end] of [[0,12000],[12000,24000],[24000,24864]])
+            expect(pcm.subarray(44+start*wave.blockAlign,44+end*wave.blockAlign).some(byte=>byte!==0)).toBe(true);
+        } else expect(sound).toBeUndefined();
+      }
+      expect(actual).toEqual([42,83,125,167,208,250,292,333,375,417,458,500,542]);
+      expect(soundtrackMixes).toHaveBeenCalledTimes(1);
+      allowed = false;
+      expect(await observation.readSavedFrameWindow(finalJob!)).toBeUndefined();
+      expect(await observation.readSavedSoundtrack(soundtrackJob!)).toBeUndefined();
+    }, false, false, undefined, undefined, undefined, 3);
   });
 
   it('captures twelve requested frames with a pixel crop after the whole formal scene is composed', async () => {

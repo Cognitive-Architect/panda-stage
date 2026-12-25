@@ -60,12 +60,13 @@ import type { ExportService, ForegroundRenderPriority } from '../services/Export
 type GetSnapshot = (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null;
 type Snapshot = NonNullable<ReturnType<GetSnapshot>>;
 type ObservationAuthorization = { key: string; isCurrent: () => Promise<boolean> };
-type SavedObservation = { root: string; snapshot: Snapshot; sourceVersion: string; authorization?: ObservationAuthorization; protectedWindow?: boolean; approvedEndMs?: number };
+type SavedObservation = { root: string; snapshot: Snapshot; sourceVersion: string; authorization?: ObservationAuthorization; protectedWindow?: boolean; approvedEndMs?: number; soundScope?: 'approved-range' | 'none' };
 type JobCommand = { name: 'job.status'; jobId: string; receiptMode?: ReceiptMode } | { name: 'job.cancel'; jobId: string };
 type RendererOwner = Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'startPngSequenceExport'> &
   Partial<Pick<ExportService, 'renderObservationSoundtrack'>>;
 const retentionMs = 15 * 60_000;
 const maxReceipts = 12;
+const SAVED_OBSERVATION_READ_BYTES = 1024 * 1024;
 const maxPriorityOvertakes = 3;
 const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
 const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult => ({ ok: false, code, message });
@@ -1777,15 +1778,25 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         job.comparison = { jobId: prior.id, snapshotId: prior.snapshotId, revision: prior.revision, frames: pairs };
       }
       if (job.timing) job.timing.pictureVerifyMs = Math.round(performance.now() - verifyStarted);
-      // A saved window may audition only its completely approved frame intervals.
+      // A saved window may audition only inside its approved interval, including a clipped final frame.
       // Freeze the formal audio mix independently of the PNG-only snapshot; its
       // manifest must still match the saved project's declared bytes.
-      if (job.protectedWindow && job.saved?.approvedEndMs !== undefined && exporter.renderObservationSoundtrack) {
+      if (job.protectedWindow && job.saved?.approvedEndMs !== undefined && job.saved.soundScope !== 'none' && exporter.renderObservationSoundtrack) {
         const project = editorialView(snapshot.project);
         const shot = project.shots.find(row => row.id === job.shotId)!;
         const startMs = times[0]!;
-        const endMs = frameTimeMs(frameIndexForTimeMs(times.at(-1)!, project.fps) + 1, project.fps);
-        if (endMs <= job.saved.approvedEndMs && endMs <= shot.durationMs && await canDeliver(job)) {
+        const lastMs = times.at(-1)!;
+        // Continuous playback uses one formal mix for the approved sample,
+        // not independently trimmed/resampled audio at every picture seam.
+        const whole = job.saved.soundScope === 'approved-range';
+        const endMs = Math.min(whole ? job.saved.approvedEndMs
+          : frameTimeMs(frameIndexForTimeMs(lastMs, project.fps) + 1, project.fps),
+          job.saved.approvedEndMs, shot.durationMs);
+        // If even PCM16 mono cannot fit the existing read ceiling, avoid
+        // starting the full mix. Actual channels and header still obey the
+        // same byte limit when delivered; bounded manual windows remain.
+        const fits = !whole || (endMs - startMs) * 48 * 2 + 44 <= SAVED_OBSERVATION_READ_BYTES;
+        if (lastMs < endMs && fits && await canDeliver(job)) {
           const shotScope = resolveExportScope(project, { kind: 'shot', shotId: shot.id });
           const scope = { kind: 'range' as const, startMs: shotScope.startMs + startMs, endMs: shotScope.startMs + endMs };
           if (selectExportAudioGroups(project, resolveExportScope(project, scope)).some(group => group.clips.length)) {
@@ -1878,7 +1889,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     jobs.get(job.id) === job;
 
   function request(cmd: ObservationCommand, projectRoot: string, saved?: SavedObservation): DesktopAutomationResult {
-    const signature = JSON.stringify([cmd, saved?.root, saved?.sourceVersion, saved?.authorization?.key, saved?.approvedEndMs]);
+    const signature = JSON.stringify([cmd, saved?.root, saved?.sourceVersion, saved?.authorization?.key, saved?.approvedEndMs, saved?.soundScope]);
     const existing = jobs.get(cmd.jobId);
     if (consumers.has(cmd.jobId)) return fail('INVALID_REQUEST', 'This jobId belongs to another observation.');
     const batch = batches.get(cmd.jobId);
@@ -3825,7 +3836,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
 
   async function readCapturedFrame(job: Job, file: string | null, batch?: Batch,
     range?: { offset: number; length: number }) {
-    const limit = (batch ? 8 : 1) * 1024 * 1024;
+    const limit = (batch ? 8 : 1) * SAVED_OBSERVATION_READ_BYTES;
     const expected = file && job.owned?.files.get(file);
     if (!file || !expected || (!range && expected.size > BigInt(limit)) ||
         (range && (expected.size > BigInt(Number.MAX_SAFE_INTEGER) || range.offset >= Number(expected.size))) ||
@@ -4232,21 +4243,22 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     requestRehearsal,
     /** Main only: caller has revalidated a specific saved source and frame. */
     requestSaved(input: { jobId: string; root: string; sourceVersion: string; project: Project;
-      shotId: string; timeMs: number; frameIndexes?: number[]; approvedEndMs?: number; authorization?: ObservationAuthorization }): DesktopAutomationResult {
-      const { jobId, root, sourceVersion, project, shotId, timeMs, frameIndexes, authorization, approvedEndMs } = input;
+      shotId: string; timeMs: number; frameIndexes?: number[]; approvedEndMs?: number; soundScope?: 'approved-range' | 'none'; authorization?: ObservationAuthorization }): DesktopAutomationResult {
+      const { jobId, root, sourceVersion, project, shotId, timeMs, frameIndexes, authorization, approvedEndMs, soundScope } = input;
+      if (soundScope && (!frameIndexes || approvedEndMs === undefined)) return fail('INVALID_REQUEST', 'Historical soundtrack scope requires an approved frame window.');
       if (frameIndexes && (!authorization || !frameIndexes.length || frameIndexes.length > 6 || frameIndexes.some((frame, i) => frame !== frameIndexes[0]! + i)))
         return fail('INVALID_REQUEST', 'Protected frame windows must be contiguous and authorized.');
       const snapshot: Snapshot = { project, dirty: false, revision: 0, openInstanceId: 1 };
       return request({ name: 'observe.frames', jobId, shotId, expectedRevision: 0,
         session: { sessionId: project.id, projectId: project.id, instanceId: 1 },
-        samples: frameIndexes ? { kind: 'frames', frameIndexes } : { kind: 'times', timesMs: [timeMs] } }, root, { root, snapshot, sourceVersion, authorization, protectedWindow: Boolean(frameIndexes), approvedEndMs });
+        samples: frameIndexes ? { kind: 'frames', frameIndexes } : { kind: 'times', timesMs: [timeMs] } }, root, { root, snapshot, sourceVersion, authorization, protectedWindow: Boolean(frameIndexes), approvedEndMs, soundScope });
     },
     async readSavedFrameWindow(jobId: string) {
       const job = jobs.get(jobId);
       if (!job?.savedVersion || !job.authorization || !job.protectedWindow) return;
       await job.completion;
       if (job.status !== 'completed' || job.frames?.length !== job.count || !await canDeliver(job)) return;
-      let remaining = 1024 * 1024;
+      let remaining = SAVED_OBSERVATION_READ_BYTES;
       const frames = [];
       for (const frame of job.frames) {
         const bytes = await readCapturedFrame(job, frame.path);
@@ -4266,6 +4278,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const wave = bytes && readWaveMetadata(bytes);
       if (!bytes || !wave || Math.abs(wave.durationSeconds * 1000 - (sound.endMs - sound.startMs)) > 1 ||
           !await canDeliver(job)) return;
+      if (job.saved?.soundScope === 'approved-range') {
+        // Neither a rounded duration nor a truncated WAV proves one
+        // contiguous 48kHz soundtrack across every picture window.
+        const durationMs = sound.endMs - sound.startMs;
+        try { clipObservationPcmPrefix(bytes, durationMs, 1000, durationMs); }
+        catch { return; }
+      }
       return { status: 'retained-not-listened' as const, startMs: sound.startMs, endMs: sound.endMs,
         wav: 'data:audio/wav;base64,' + bytes.toString('base64') };
     },

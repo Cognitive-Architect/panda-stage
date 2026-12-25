@@ -261,7 +261,7 @@ const prepareFlashback = z.strictObject({ ...performanceLookup, action: z.litera
     'Explicitly name the new intended use and receiving character for a counterexample.');
 const observePerformance = z.strictObject({ ...performanceLookup, action: z.literal('observe-performance'),
   occurrence: performanceLocator, timeMs: clock, jobId: z.uuid(),
-  frameWindow: z.strictObject({ startFrame: clock, count: z.int().min(1).max(6) }).optional() });
+  frameWindow: z.strictObject({ startFrame: clock, count: z.int().min(1).max(6), sound: z.enum(['approved-range', 'none']).optional() }).optional() });
 export type SeriesPerformanceSearchRow = {
   sourceEpisodeId: string; projectId: string; episodeLabel: string; resourceRecordId: string;
   purpose: string; reason: string; conditions: string; sourceRecordedAt: string;

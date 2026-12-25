@@ -250,3 +250,107 @@ it('discards a prepared action when its receiver changes and submits only the ne
     vi.unstubAllGlobals();
   }
 });
+
+
+it('prepares one authorized original-speed clip across bounded native windows, refusing incomplete or revoked evidence', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const invoke = vi.fn();
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: invoke } });
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const props = {
+    editor: { projectRoot: '/example.pandastage', projectId: 'project', revision: 0, openInstanceId: 7, episodeId: 'target' },
+    seriesId: 'series', episodeId: 'target', onSourceInvalidated: vi.fn(),
+  };
+  const mount = (permissionEpoch: number) => act(async () => root.render(createElement(SeriesPerformanceSearchPanel, { ...props, permissionEpoch })));
+  const range = { startFrame: 3, endFrame: 15, fps: 24 };
+  const occurrence = { startMs: 100, endMs: 650, token: 'approved-counterexample', performanceUsage: 'counterexample' };
+  const found = { ok: true, data: { rows: [{
+    sourceEpisodeId: 'source', episodeLabel: '原剧', projectId: 'source-project', resourceRecordId: 'action',
+    purpose: '练习片段', reason: '旧否决', conditions: '室内', scope: 'series', status: 'verified', performanceUsage: 'counterexample',
+    source: { actorName: '演员', layerName: '角色图层', shotName: '旧镜', actionName: '走路',
+      startMs: 100, endMs: 650, identities: [], expressionEventCount: 0,
+      context: { frameWindow: range, manualCameraAtStart: { zoom: 1 }, authoredAudio: [{ name: '脚步' }], occurrence } },
+  }], nextOffset: null, sourceOffset: 0, nextSourceOffset: null } };
+  function wav(durationMs: number, value: number | ((sample: number) => number)) {
+    const length = durationMs * 48 * 2, bytes = new Uint8Array(44 + length), view = new DataView(bytes.buffer);
+    for (const [offset, label] of [[0, 'RIFF'], [8, 'WAVEfmt '], [36, 'data']] as const) {
+      for (let i=0; i<label.length; i++) bytes[offset+i] = label.charCodeAt(i);
+    }
+    view.setUint32(4, 36+length, true); view.setUint32(16,16,true); view.setUint16(20,1,true); view.setUint16(22,1,true);
+    view.setUint32(24,48000,true); view.setUint32(28,96000,true); view.setUint16(32,2,true); view.setUint16(34,16,true);
+    view.setUint32(40,length,true);
+    for (let i=44; i<bytes.length; i+=2) view.setInt16(i,typeof value === 'number' ? value : value((i-44)/2),true);
+    return 'data:audio/wav;base64,' + Buffer.from(bytes).toString('base64');
+  }
+  const receipt = (start: number, count: number) => {
+    const startMs=frameTimeMs(start,24), endMs=occurrence.endMs;
+    return { ok:true, data:{ sourceToken: occurrence.token, fps:24, frames:Array.from({length:count},(_,i)=>({shotTimeMs:frameTimeMs(start+i,24),png:'data:image/png;base64,'+start+'-'+i})),
+      audio:start===3 ? {status:'retained-not-listened',wav:wav(endMs-startMs,index=>index<12000?100:index<24000?200:300),startMs,endMs}
+        : {status:'not-rendered'}} };
+  };
+  const button = (label: string) => [...container.querySelectorAll('button')].find(row => row.textContent === label);
+  const click = (label: string) => act(async () => button(label)!.click());
+  let joined: Blob | undefined;
+  const blob = vi.spyOn(URL,'createObjectURL').mockImplementation(value => { joined = value as Blob; return 'blob:approved-clip'; });
+  const revoke = vi.spyOn(URL,'revokeObjectURL').mockImplementation(() => undefined);
+  const search = async () => { invoke.mockResolvedValueOnce(found); await act(async () => container.querySelector('form')!.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}))); };
+  try {
+    await mount(0);
+    const input=container.querySelector('input')!;
+    await act(async () => {Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(input,'旧否决'); input.dispatchEvent(new Event('input',{bubbles:true}));});
+    await search();
+    invoke.mockResolvedValueOnce(receipt(3,6)).mockResolvedValueOnce(receipt(9,6)).mockResolvedValueOnce(receipt(15,1));
+    await click('准备获准范围连续原速回看');
+    expect(invoke.mock.calls.slice(-3).map(([arg])=>arg.command.frameWindow)).toEqual([{startFrame:3,count:6,sound:'approved-range'},{startFrame:9,count:6,sound:'none'},{startFrame:15,count:1,sound:'none'}]);
+    expect(container.querySelector('audio')?.getAttribute('src')).toBe('blob:approved-clip');
+    const pcm = Buffer.from(await joined!.arrayBuffer());
+    expect(pcm.length).toBe(44+525*48*2);
+    expect([pcm.readInt16LE(44), pcm.readInt16LE(44+250*48*2-2),pcm.readInt16LE(44+250*48*2),pcm.readInt16LE(44+500*48*2),pcm.readInt16LE(pcm.length-2)]).toEqual([100,100,200,300,300]);
+    const last = invoke.mock.calls.at(-1)![0].command;
+    const play = vi.spyOn(HTMLMediaElement.prototype,'play').mockResolvedValue(undefined);
+    try {
+      const pending = deferred<ReturnType<typeof receipt>>();
+      invoke.mockReturnValueOnce(pending.promise);
+      await click('原速播放');
+      expect(play).not.toHaveBeenCalled();
+      expect(invoke).toHaveBeenLastCalledWith(expect.objectContaining({command:last}));
+      await act(async()=>pending.resolve(receipt(15,1)));
+      expect(play).toHaveBeenCalledTimes(1);
+      // Cross the first window seam on the SAME audio element and clock.
+      const audio=container.querySelector('audio')!;
+      await act(async()=>{ audio.currentTime=.25; await new Promise(resolve=>setTimeout(resolve,30)); });
+      expect(container.querySelector('section[aria-label="连续获准画格"] img')?.getAttribute('alt')).toBe('375ms');
+      expect(container.querySelectorAll('audio')).toHaveLength(1);
+    } finally { play.mockRestore(); }
+    const failed = deferred<unknown>();
+    invoke.mockResolvedValueOnce(receipt(3,6)).mockReturnValueOnce(failed.promise);
+    await click('准备获准范围连续原速回看');
+    expect(container.querySelector('audio')).toBeNull();
+    await click('取消准备回看');
+    await mount(1);
+    await act(async()=>failed.resolve(receipt(9,6)));
+    expect(container.querySelector('audio')).toBeNull();
+    expect(revoke).toHaveBeenCalledWith('blob:approved-clip');
+    await search();
+    invoke.mockResolvedValueOnce(receipt(3,6)).mockResolvedValueOnce({ok:false,code:'REVISION_CONFLICT',message:'认可已失效'});
+    await click('准备获准范围连续原速回看');
+    expect(container.querySelector('audio')).toBeNull();
+    expect(container.textContent).toContain('认可已失效');
+    expect(props.onSourceInvalidated).toHaveBeenCalledTimes(1);
+    // Withdrawal after all windows were prepared still refuses new playback.
+    await search();
+    invoke.mockResolvedValueOnce(receipt(3,6)).mockResolvedValueOnce(receipt(9,6)).mockResolvedValueOnce(receipt(15,1));
+    await click('准备获准范围连续原速回看');
+    const deniedPlay = vi.spyOn(HTMLMediaElement.prototype,'play').mockResolvedValue(undefined);
+    try {
+      invoke.mockResolvedValueOnce({ok:false,code:'REVISION_CONFLICT',message:'来源许可已变化'});
+      await click('原速播放');
+      expect(deniedPlay).not.toHaveBeenCalled();
+      expect(container.querySelector('audio')).toBeNull();
+      expect(container.textContent).toContain('来源许可已变化');
+    } finally { deniedPlay.mockRestore(); }
+  } finally {
+    await act(async()=>root.unmount()); container.remove(); blob.mockRestore(); revoke.mockRestore(); vi.unstubAllGlobals();
+  }
+});
