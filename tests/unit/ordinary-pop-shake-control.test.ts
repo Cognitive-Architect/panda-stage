@@ -162,6 +162,33 @@ it('compares and adopts ordinary position combination through the actual inspect
     expect(editor.getSnapshot()!.project).toEqual(candidate);
     await act(async () => { expect(editor.undo()).toBe(true); });
     expect(editor.getSnapshot()!.project).toEqual(before.project);
+    // A newly authored pair of opposite frame switches requires a discrete
+    // choice in the same inspector. Its reviewed private candidate is adopted
+    // unchanged in one transaction, including the restoration switch.
+    await act(async () => {
+      for (const [layerId, frame, visible] of [[a, 3, false], [a, 6, true], [b, 5, false]] as const) {
+        const result = run({ name: 'layer.temporal.edit', session, expectedRevision: editor.getSnapshot()!.revision,
+          shotId: IDS.shot, layerId, edit: { kind: 'visibility.set', timeMs: frameTimeMs(frame), visible } });
+        if (!result.ok) throw Error(result.message);
+      }
+    });
+    const authored = editor.getSnapshot()!;
+    await click('核对组合');
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('显隐');
+    expect(editor.getSnapshot()).toBe(authored);
+    await select(3, 'second');
+    await click('核对组合'); await click('试看候选');
+    const visibilityCandidate = preview.mock.calls.at(-1)![0];
+    const visibilityShot = visibilityCandidate.shots.find(row => row.id === IDS.shot)!;
+    expect(evaluateShotAtTime(visibilityShot, frameTimeMs(5), visibilityCandidate).layers.find(row => row.id === target)?.visible).toBe(false);
+    expect(evaluateShotAtTime(visibilityShot, frameTimeMs(11), visibilityCandidate).layers.find(row => row.id === target)?.visible).toBe(true);
+    expect(editor.getSnapshot()).toBe(authored);
+    const historyBefore = editor.history.getSnapshot().undoCount;
+    await click('采用此候选');
+    expect(editor.getSnapshot()!.project).toEqual(visibilityCandidate);
+    expect(editor.history.getSnapshot().undoCount).toBe(historyBefore + 1);
+    await act(async () => { expect(editor.undo()).toBe(true); });
+    expect(editor.getSnapshot()!.project).toEqual(authored.project);
   } finally {
     await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals();
   }

@@ -464,3 +464,92 @@ it('requires explicit reverse endpoints after deletion and ignores the old decim
   await act(async () => buttonByTestId('retime-range-apply').click());
   expect(editorProjectStore.getSnapshot()!.revision).toBe(afterDeletion.revision + 1);
 });
+
+it('uses the same exact ordinary range owner for non-position GUI reverse and preserves the next repetition', async () => {
+  const motion = new LayerMotionService();
+  const placed = new LayerService().createFromAsset(buildProject(), IDS.shot, {
+    version: 2, type: 'asset-image', assetId: IDS.assetBg, position: { x: 400, y: 300 },
+  });
+  const id = placed.layer.id;
+  const project = [[0, 0], [250, 0], [500, 25], [750, -10], [1000, 0], [1250, 0]]
+    .reduce((draft, [timeMs, value]) => motion.pastePoseSnapshot(draft, { shotId: IDS.shot, layerId: id, timeMs: timeMs! },
+      { 'transform.rotationDeg': value! }), placed.project);
+  await act(async () => {
+    editorProjectStore.open(PROJECT_ROOT, project);
+    shotStore.select(IDS.shot);
+    selectionStore.select(id);
+  });
+  const propertySelect = [...container.querySelectorAll<HTMLSelectElement>('select')].find(select =>
+    [...select.options].some(option => option.textContent?.includes('旋转')))!;
+  const rotation = [...propertySelect.options].find(option => option.textContent?.includes('旋转'))!;
+  await setSelectValue(propertySelect, rotation.value);
+  await setSelectValue(selectByTestId('retime-range-mode'), 'reverse');
+  await setSelectValue(selectByTestId('retime-range-start'), '250');
+  await setSelectValue(selectByTestId('retime-range-end'), '1000');
+  const before = editorProjectStore.getSnapshot()!;
+  expect(buttonByTestId('retime-range-apply').disabled).toBe(false);
+  const count = editorProjectStore.history.getSnapshot().undoCount;
+  await act(async () => buttonByTestId('retime-range-apply').click());
+  const after = editorProjectStore.getSnapshot()!;
+  const keys = after.project.shots[0]!.layers.find(row => row.id === id)!.shotMotion!.tracks.find(row => row.property === 'transform.rotationDeg')!.keys;
+  expect(keys.find(key => key.timeMs === 500)?.value).toBe(-10);
+  expect(keys.find(key => key.timeMs === 750)?.value).toBe(25);
+  expect(keys.find(key => key.timeMs === 1250)?.value).toBe(0);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(count + 1);
+  await act(async () => { expect(editorProjectStore.undo()).toBe(true); });
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+});
+
+it.each([
+  { parented: true, nextValue: 20, mode: 'scale', protectedMode: 'protected-scale', frames: 8, resultTime: 333 },
+  { parented: false, nextValue: -25, mode: 'hold', protectedMode: 'protected-hold', frames: 2, resultTime: 583 },
+] as const)('preserves explicit generic $mode for parented=$parented and next=$nextValue while protected mode refuses', async ({
+  parented, nextValue, mode, protectedMode, frames, resultTime,
+}) => {
+  const motion = new LayerMotionService();
+  const placed = new LayerService().createFromAsset(buildProject(), IDS.shot, {
+    version: 2, type: 'asset-image', assetId: IDS.assetBg, position: { x: 400, y: 300 },
+  });
+  const id = placed.layer.id;
+  let project = [[0, 0], [250, 10], [500, 20], [1000, nextValue]]
+    .reduce((draft, [timeMs, value]) => motion.pastePoseSnapshot(draft, { shotId: IDS.shot, layerId: id, timeMs: timeMs! },
+      { 'transform.offsetX': value! }), placed.project);
+  if (parented) project = ProjectSchema.parse({
+    ...project,
+    shots: project.shots.map(shot => shot.id !== IDS.shot ? shot : {
+      ...shot, layers: shot.layers.map(layer => layer.id !== id ? layer : { ...layer, parentLayerId: IDS.layerAsset }),
+    }),
+  });
+  await act(async () => {
+    editorProjectStore.open(PROJECT_ROOT, project);
+    shotStore.select(IDS.shot);
+    selectionStore.select(id);
+  });
+  await setSelectValue(selectByTestId('retime-range-start'), '0');
+  await setSelectValue(selectByTestId('retime-range-end'), '500');
+  await setSelectValue(selectByTestId('retime-range-mode'), protectedMode);
+  const input = container.querySelector<HTMLInputElement>('[data-testid="retime-range-frames"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, String(frames));
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const before = editorProjectStore.getSnapshot()!;
+  const undoCount = editorProjectStore.history.getSnapshot().undoCount;
+  await act(async () => buttonByTestId('retime-range-apply').click());
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount);
+  expect(container.textContent).toContain(parented ? 'depends on other scene execution' : 'adjacent segment');
+
+  await setSelectValue(selectByTestId('retime-range-mode'), mode);
+  await act(async () => buttonByTestId('retime-range-apply').click());
+  const after = editorProjectStore.getSnapshot()!;
+  const keys = after.project.shots[0]!.layers.find(row => row.id === id)!.shotMotion!.tracks
+    .find(row => row.property === 'transform.offsetX')!.keys;
+  expect(keys.find(key => key.timeMs === resultTime)?.value).toBe(20);
+  expect(keys.find(key => key.timeMs === 1000)?.value).toBe(nextValue);
+  expect(after.project.shots[0]!.layers.find(row => row.id === id)!.parentLayerId)
+    .toBe(before.project.shots[0]!.layers.find(row => row.id === id)!.parentLayerId);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount + 1);
+  await act(async () => { expect(editorProjectStore.undo()).toBe(true); });
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+});

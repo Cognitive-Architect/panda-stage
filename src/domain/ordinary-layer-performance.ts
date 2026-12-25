@@ -9,6 +9,8 @@ import { OrdinaryPopShakeRecordSchema, SecondShakeReceiptSchema, type OrdinaryLa
 import { stableReceiptJson } from './scene/stable-receipt-json';
 import { canInsertLayerRootMotion } from './layer-animation';
 import { evaluateAnimationTrackAtExactTime, evaluateAnimationTrackAtTime } from './evaluate-animation-core';
+import { evaluateLayerPreTrackState } from './evaluate-shot-at-time';
+import { shotWithRetainedInterpolation } from './retained-shot-interpolation';
 import { evaluateTargetMotionValues, targetTracks, type TransformAnimationMotionValues } from './animation-track-ops';
 import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from './timeline/frame-grid';
 import { resolveOccurrenceExclusiveBounds } from './services/EditorialCueRetimeService';
@@ -174,15 +176,16 @@ export function planOrdinaryPositionComposition(project: Project, shotId: string
   const target = ordinaryImage(project, shotId, layerId);
   const first = ordinaryImage(project, shotId, input.firstLayerId);
   const second = ordinaryImage(project, shotId, input.secondLayerId);
-  if (!plainOrdinaryImage(project, target) || !plainOrdinaryImage(project, first) || !plainOrdinaryImage(project, second)) throw Error('Ordinary composition does not admit constrained or dependent layers.');
+  if (!plainOrdinaryImage(project, target, false, true) || !plainOrdinaryImage(project, first, false, true) ||
+      !plainOrdinaryImage(project, second, false, true)) throw Error('Ordinary composition does not admit constrained or dependent layers.');
   const properties = ['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY'] as const;
   type Property = typeof properties[number];
   const sourceTracks = (row: typeof first) => {
-    const tracks = row.layer.shotMotion?.tracks ?? [];
-    if (!tracks.length || tracks.some(track => track.target.kind !== 'layer' ||
-        track.target.layerId !== row.layer.id || !properties.some(property => property === track.property) ||
+    const tracks = shotWithRetainedInterpolation(row.shot).layers.find(layer => layer.id === row.layer.id)?.shotMotion?.tracks ?? [];
+    if (tracks.some(track => track.target.kind !== 'layer' ||
+        track.target.layerId !== row.layer.id || track.localControllerBakeId || !properties.some(property => property === track.property) ||
         track.keys.some(key => key.dialogueAnchorId)))
-      throw Error('Both sources need ordinary native transform tracks without dialogue anchors or appearance channels.');
+      throw Error('Both sources need ordinary native transform tracks without dialogue anchors or unsupported appearance channels.');
     return tracks;
   };
   const a = sourceTracks(first), b = sourceTracks(second);
@@ -226,13 +229,24 @@ export function planOrdinaryPositionComposition(project: Project, shotId: string
   const explicitRanges = input.secondStartFrame !== undefined;
   const aa = explicitRanges ? rangeTracks(a, input.startFrame, input.endFrame) : a;
   const bb = explicitRanges ? rangeTracks(b, secondStart, secondEnd) : b;
-  if (!aa.length || !bb.length) throw Error('Each selected range needs at least two native keys on an action property.');
+  const visibilityEvents = (row: typeof first) => row.shot.timelineEvents.filter(event =>
+    event.layerId === row.layer.id && event.type === 'visibility');
+  const authoredVisibility = (row: typeof first, start: number, finish: number) => visibilityEvents(row).some(event =>
+    event.startMs >= frameTimeMs(start) && event.startMs <= frameTimeMs(finish));
+  const hasVisibilityA = authoredVisibility(first, input.startFrame, input.endFrame);
+  const hasVisibilityB = authoredVisibility(second, secondStart, secondEnd);
+  if ((!aa.length && !hasVisibilityA) || (!bb.length && !hasVisibilityB))
+    throw Error('Each selected range needs at least two native transform keys or an authored frame-visibility switch.');
   const targetTracks = target.layer.shotMotion?.tracks ?? [];
   const sourceIsTarget = target.layer.id === first.layer.id || target.layer.id === second.layer.id;
+  // A shortened Shot can still evaluate against a retained future motion key.
+  // It is not an empty destination tail merely because that key is not editable.
+  if (target.shot.retainedBeyondDuration?.motionKeys.some(row => row.layerId === target.layer.id))
+    throw Error('The destination has retained future motion. Choose a separate empty target.');
+  if ((target.layer.id === first.layer.id && input.endFrame >= input.targetStartFrame - 1) ||
+      (target.layer.id === second.layer.id && secondEnd >= input.targetStartFrame - 1))
+    throw Error('The destination guard and baked tail must not intersect either selected source range.');
   if (targetTracks.length) {
-    if ((target.layer.id === first.layer.id && input.endFrame >= input.targetStartFrame - 1) ||
-        (target.layer.id === second.layer.id && secondEnd >= input.targetStartFrame - 1))
-      throw Error('The destination guard and baked tail must not intersect either selected source range.');
     if (!explicitRanges || !sourceIsTarget || input.targetStartFrame === 0 ||
         targetTracks.some(track => {
           const last = track.keys.at(-1);
@@ -246,7 +260,7 @@ export function planOrdinaryPositionComposition(project: Project, shotId: string
   const baseline = sample(target, targetTracks, Math.max(0, input.targetStartFrame - 1));
   const present = (property: Property) => aa.some(track => track.property === property) || bb.some(track => track.property === property);
   const active = properties.filter(property => present(property) ||
-    ((property === 'transform.offsetX' || property === 'transform.offsetY') && !explicitRanges));
+    ((property === 'transform.offsetX' || property === 'transform.offsetY') && !explicitRanges && !!(aa.length || bb.length)));
   const keys = Array.from({ length: span + 1 }, (_, offset) => {
     const av = sample(first, aa, input.startFrame + offset), bv = sample(second, bb, secondStart + offset);
     const values: Partial<TransformAnimationMotionValues> = {};
@@ -264,15 +278,60 @@ export function planOrdinaryPositionComposition(project: Project, shotId: string
   });
   const neutral = (frame: number) => ({ timeMs: frameTimeMs(frame),
     values: Object.fromEntries(active.map(property => [property, baseline[property]])) as Partial<TransformAnimationMotionValues> });
-  return { mode: input.mode, conflictProperties: active.filter(property =>
-    aa.some(track => track.property === property) && bb.some(track => track.property === property)),
-    keys: input.mode === 'off' ? [] : [...(input.targetStartFrame ? [neutral(input.targetStartFrame - 1)] : []),
-      ...keys, neutral(end + 1)], sampling: active.some(property => property !== 'transform.offsetX' && property !== 'transform.offsetY')
+  // Visibility is a native point-event channel, not a numeric transform.
+  // The exact authored frame clock (including floored export samples) is
+  // shared with the regular LayerService path. Sample only selected actions
+  // that actually author a visibility switch, and emit sparse state changes.
+  const visibleAt = (row: typeof first, frame: number) =>
+    evaluateLayerPreTrackState(row.shot, row.layer, frameTimeMs(frame), project).visible;
+  const visibilityA = hasVisibilityA ? Array.from({ length: span + 1 }, (_, i) => visibleAt(first, input.startFrame + i)) : undefined;
+  const visibilityB = hasVisibilityB ? Array.from({ length: span + 1 }, (_, i) => visibleAt(second, secondStart + i)) : undefined;
+  const visibilityDisagrees = visibilityA && visibilityB && visibilityA.some((value, i) => value !== visibilityB[i]);
+  const visibilityKeys: { timeMs: number; visible: boolean }[] = [];
+  let visibilitySide: 'first' | 'second' | undefined;
+  if (input.mode !== 'off' && (visibilityA || visibilityB)) {
+    if (input.mode === 'override') visibilitySide = visibilityB ? 'second' : undefined;
+    else {
+      if (visibilityDisagrees && !input.visibilityConflict)
+        throw Error('两个动作的显隐不一致；请选择动作一或动作二的显隐，不进行数值混合。');
+      visibilitySide = visibilityA && visibilityB ? input.visibilityConflict ?? 'first' : visibilityA ? 'first' : 'second';
+    }
+    const selected = visibilitySide === 'first' ? visibilityA : visibilitySide === 'second' ? visibilityB : undefined;
+    if (selected) {
+      if (visibilityEvents(target).some(event => event.startMs >= frameTimeMs(input.targetStartFrame)))
+        throw Error('目标已有显隐关键帧；请选择空白目标或独立尾段，不覆盖原显隐。');
+      const baseline = visibleAt(target, Math.max(0, input.targetStartFrame - 1));
+      let previous = baseline;
+      for (const [i, visible] of selected.entries()) {
+        if (visible !== previous) visibilityKeys.push({ timeMs: frameTimeMs(input.targetStartFrame + i), visible });
+        previous = visible;
+      }
+      if (previous !== baseline) visibilityKeys.push({ timeMs: frameTimeMs(end + 1), visible: baseline });
+    }
+  }
+  const conflictProperties: string[] = active.filter(property =>
+    aa.some(track => track.property === property) && bb.some(track => track.property === property));
+  if (visibilityA && visibilityB) conflictProperties.push('appearance.visible');
+  return { mode: input.mode, conflictProperties,
+    keys: input.mode === 'off' || !active.length ? [] : [...(input.targetStartFrame ? [neutral(input.targetStartFrame - 1)] : []),
+      ...keys, neutral(end + 1)], ...(visibilityA || visibilityB ? { visibilityKeys, visibilitySide } : {}),
+    sampling: !active.length ? 'native-frame-switch-visibility' as const :
+      active.some(property => property !== 'transform.offsetX' && property !== 'transform.offsetY')
         ? 'native-frame-baked-transform' as const : 'native-frame-baked-position-only' as const };
 
 }
 
-function plainOrdinaryImage(project: Project, { shot, layer }: ReturnType<typeof ordinaryImage>, scopedTake = false) {
+function plainOrdinaryImage(project: Project, { shot, layer }: ReturnType<typeof ordinaryImage>, scopedTake = false, allowVisibility = false) {
+  const ownEvents = shot.timelineEvents.filter(event => event.layerId === layer.id);
+  // Only standalone, exact authored frame switches qualify. Legacy timed
+  // or generated/owned visibility has another owner and remains protected.
+  const eventTimes = new Set<number>();
+  const independentVisibility = allowVisibility && ownEvents.every(event => {
+    if (event.type !== 'visibility' || event.switchClock !== 'frame' || event.comicCue ||
+        event.startMs !== event.endMs || !isValidFrameTime(event.startMs) || eventTimes.has(event.startMs)) return false;
+    eventTimes.add(event.startMs);
+    return true;
+  });
   return !layer.parentLayerId && !layer.parentSpaceOffset && !layer.parentAttachment && !layer.parentKeys?.length &&
     !layer.maskTargets && !shot.layers.some(row => row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id) ||
       row.maskTargets?.includes(layer.id) || row.particleEmitter?.anchor?.layerId === layer.id || row.animationTimeLink?.sourceLayerId === layer.id ||
@@ -284,11 +343,11 @@ function plainOrdinaryImage(project: Project, { shot, layer }: ReturnType<typeof
     !project.shots.some(other => other.id !== shot.id && other.layers.some(row => row.contactPasses?.some(pass =>
       (pass.handoffLink?.rightShotId === shot.id && pass.handoffLink.rightPropId === layer.id) ||
       (pass.handoffSource?.shotId === shot.id && pass.handoffSource.propId === layer.id)))) &&
-    !shot.timelineEvents.some(event => event.layerId === layer.id);
+    (!ownEvents.length || independentVisibility);
 }
 
 
-/** Exact selected native position keys are a precondition, not an inferred
+/** Exact selected native transform keys are a precondition, not an inferred
  * performance. Closed pulses with a neutral following hold can change length
  * without changing the next repetition or authored curve. */
 export function applyOrdinaryPositionRangeRetime(project: Project, shotId: string, layerId: string, input: OrdinaryPositionRangeRetime) {
@@ -297,16 +356,18 @@ export function applyOrdinaryPositionRangeRetime(project: Project, shotId: strin
       input.expectedKeys.some(key => !isValidFrameTime(key.timeMs)))
     throw Error('Choose a bounded sequence of native frame keys.');
   const image = ordinaryImage(project, shotId, layerId);
-  if (!plainOrdinaryImage(project, image)) throw Error('Selected image depends on other scene execution.');
+  if (!plainOrdinaryImage(project, image, false, true)) throw Error('Selected image depends on other scene execution.');
   const track = targetTracks(image.layer.shotMotion?.tracks ?? [], { kind: 'layer', layerId })
     .find(row => row.property === input.property);
   const start = input.expectedKeys[0]!.timeMs, end = input.expectedKeys.at(-1)!.timeMs;
   const actual = track?.keys.filter(key => key.timeMs >= start && key.timeMs <= end);
-  if (!track || stableReceiptJson(actual) !== stableReceiptJson(input.expectedKeys) ||
+  if (!track || track.localControllerBakeId || stableReceiptJson(actual) !== stableReceiptJson(input.expectedKeys) ||
     input.expectedKeys.some(key => key.dialogueAnchorId)) throw Error('Selected native keys have changed.');
   if (input.mode !== 'reverse') {
     const last = input.expectedKeys.at(-1)!;
-    const next = track.keys.find(key => key.timeMs > end);
+    const effective = shotWithRetainedInterpolation(image.shot).layers.find(layer => layer.id === layerId)
+      ?.shotMotion?.tracks.find(row => row.property === input.property && row.target.kind === 'layer' && row.target.layerId === layerId);
+    const next = effective?.keys.find(key => key.timeMs > end);
     if (next && (next.value !== last.value || last.curveToNext || last.interpolationToNext !== 'linear'))
       throw Error('The adjacent segment does not provide an independent hold.');
   }

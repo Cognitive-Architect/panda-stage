@@ -36,20 +36,22 @@ export const OrdinaryPopShakeRecordSchema = z.strictObject({
 'Performance record must match the original native second-shake parameters.');
 export type OrdinaryPopShakeRecord = z.infer<typeof OrdinaryPopShakeRecordSchema>;
 
-/** Bounded native relative-position composition. No inferred contact/visibility blending. */
+/** Bounded native relative transform composition. Discrete visibility needs an explicit conflict side. */
 export const OrdinaryPositionCompositionSchema = z.strictObject({
   firstLayerId: z.uuid(), secondLayerId: z.uuid(),
   startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), secondStartFrame: z.int().nonnegative().optional(), targetStartFrame: z.int().nonnegative(),
   mode: z.enum(['override', 'add', 'blend', 'off']), weight: z.number().min(0).max(1).optional(),
+  visibilityConflict: z.enum(['first', 'second']).optional(),
 }).refine(row => (row.firstLayerId !== row.secondLayerId ||
     (row.secondStartFrame !== undefined && (row.secondStartFrame > row.endFrame ||
       row.secondStartFrame + (row.endFrame - row.startFrame) < row.startFrame))) && row.endFrame > row.startFrame &&
-  row.endFrame - row.startFrame <= 96 && (row.mode === 'blend' ? row.weight !== undefined : row.weight === undefined),
+  row.endFrame - row.startFrame <= 96 && (row.mode === 'blend' ? row.weight !== undefined : row.weight === undefined) &&
+  (row.visibilityConflict === undefined || row.mode === 'add' || row.mode === 'blend'),
 'Select bounded 2–97 frame source ranges (disjoint on the same layer) and a weight only for blend.');
 export type OrdinaryPositionComposition = z.infer<typeof OrdinaryPositionCompositionSchema>;
 
 export const OrdinaryPositionRangeRetimeSchema = z.strictObject({
-  property: z.enum(['transform.offsetX', 'transform.offsetY']),
+  property: TransformAnimationPropertySchema,
   mode: z.enum(['scale', 'hold', 'reverse']),
   frames: z.int().positive().max(1000).optional(),
   expectedKeys: z.array(AnimationKeySchema).min(2).max(100).refine(keys =>

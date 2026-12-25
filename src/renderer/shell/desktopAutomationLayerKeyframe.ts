@@ -1,6 +1,6 @@
 import {
   canInsertLayerRootMotion, editAnimationPropertyKey, findLayerMotionGraphic, frameIndexForTimeMs, isValidFrameTime,
-  LayerMotionService, readTargetAuthoredKeyValues, resolveStagePickOccurrence, stagePickTakeId, targetTracks, verifyStagePickTarget,
+  LayerMotionService, LayerService, readTargetAuthoredKeyValues, resolveStagePickOccurrence, stagePickTakeId, targetTracks, verifyStagePickTarget,
   type LayerMotionValues, type Project,
 } from '../../domain';
 import { planCharacterTransformAmplitude } from '../../domain/services/CharacterAmplitudeService';
@@ -151,16 +151,19 @@ export function applyDesktopLayerKeyframe(
   }
   if (edit.kind === 'retime-position-range') {
     const candidate = applyOrdinaryPositionRangeRetime(project, shotId, layerId, edit);
-    return { project: edit.preview ? project : candidate, label: '调整普通图片位移选段',
+    return { project: edit.preview ? project : candidate, label: '调整普通图片属性选段',
       value: { shotId, layerId, action: edit.kind, preview: !!edit.preview, mode: edit.mode,
         keys: candidate.shots.find(row => row.id === shotId)!.layers.find(row => row.id === layerId)!
           .shotMotion!.tracks.find(row => row.property === edit.property && row.target.kind === 'layer')!.keys } };
   }
   if (edit.kind === 'compose-position') {
     const plan = planOrdinaryPositionComposition(project, shotId, layerId, edit);
-    const candidate = plan.keys.length ? applyDesktopLayerKeyframe(project, { ...command,
+    const transform = plan.keys.length ? applyDesktopLayerKeyframe(project, { ...command,
       edit: { kind: 'upsert-many', keys: plan.keys } }).project : project;
-    return { project: edit.preview ? project : candidate, label: '组合普通图片位移动作',
+    const layers = new LayerService();
+    const candidate = (plan.visibilityKeys ?? []).reduce((draft, key) =>
+      layers.setVisibilityAtTime(draft, shotId, layerId, key.timeMs, key.visible), transform);
+    return { project: edit.preview ? project : candidate, label: '组合普通图片动作',
       value: { shotId, layerId, action: edit.kind, ...plan, preview: !!edit.preview } };
   }
   if (edit.kind === 'author-pop-shake') {

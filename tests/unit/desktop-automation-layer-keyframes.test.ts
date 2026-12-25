@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
-import { DialogueService, evaluateShotAtTime, frameTimeMs, LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
+import { DialogueService, evaluateShotAtTime, frameTimeMs, LayerService, ProjectSchema, ShotService, resizeShotDurationNonDestructive, type Project } from '../../src/domain';
+import { applyOrdinaryPositionRangeRetime, planOrdinaryPositionComposition } from '../../src/domain/ordinary-layer-performance';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -801,4 +802,155 @@ it('retimes a closed ordinary pulse only from exact native keys and leaves the n
     expect(evaluateShotAtTime(shot, frameTimeMs(frame), saved).layers.find(row => row.id === id)!.x).toBeCloseTo(old.x, 5);
     expect(evaluateExportShotAtTime(saved, shot, frameTimeMs(frame)).layers.find(row => row.id === id)!.x).toBeCloseTo(old.x, 5);
   }
+});
+
+it('composes ordinary frame-visibility switches separately from continuous motion, requiring an explicit conflict side', () => {
+  const view = workspace(buildProject(), { shotId: IDS.shot, layerId: IDS.layerAsset });
+  const place = (x: number) => {
+    const r = execute({ name: 'layer.place', session: view.session, expectedRevision: view.snapshot().revision,
+      shotId: view.shotId, source: { kind: 'image', assetId: IDS.assetBg }, position: { x, y: 200 } });
+    if (!r.ok) throw Error(r.message);
+    return r.data.layerId as string;
+  };
+  const a = place(100), b = place(200), destination = place(500);
+  for (const [id, value] of [[a, 20], [b, 40]] as const)
+    expect(view.keyframe({ kind: 'upsert', timeMs: frameTimeMs(10), values: { 'transform.offsetX': value } }, view.snapshot().revision, id).ok).toBe(true);
+  for (const [id, frame, visible] of [[a, 3, false], [a, 6, true], [b, 5, false], [b, 11, true]] as const)
+    expect(execute({ name: 'layer.temporal.edit', session: view.session, expectedRevision: view.snapshot().revision,
+      shotId: view.shotId, layerId: id, edit: { kind: 'visibility.set', timeMs: frameTimeMs(frame), visible } }).ok).toBe(true);
+  const before = view.snapshot();
+  const input = { kind: 'compose-position', firstLayerId: a, secondLayerId: b, startFrame: 0, endFrame: 10, targetStartFrame: 14 };
+  expect(view.keyframe({ ...input, mode: 'blend', weight: .3, preview: true }, before.revision, destination))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: expect.stringContaining('显隐') });
+  expect(view.snapshot()).toBe(before);
+  for (const [mode, policy, weight, x, hidden] of [
+    ['override', undefined, undefined, 540, [19, 20, 21, 22, 23, 24]],
+    ['add', 'first', undefined, 560, [17, 18, 19]],
+    ['blend', 'second', .25, 525, [19, 20, 21, 22, 23, 24]],
+    ['off', undefined, undefined, 500, []],
+  ] as const) {
+    const edit = { ...input, mode, ...(policy ? { visibilityConflict: policy } : {}), ...(weight !== undefined ? { weight } : {}) };
+    const preview = view.keyframe({ ...edit, preview: true }, view.snapshot().revision, destination);
+    if (!preview.ok) throw Error(preview.message);
+    expect(preview.data.conflictProperties).toContain('appearance.visible');
+    expect(view.snapshot().project).toEqual(before.project);
+    const undoBefore = editorProjectStore.history.getSnapshot().undoCount;
+    const applied = view.keyframe(edit, view.snapshot().revision, destination);
+    if (!applied.ok) throw Error(applied.message);
+    const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(view.snapshot().project)));
+    const shot = saved.shots.find(row => row.id === view.shotId)!;
+    const events = shot.timelineEvents.filter(event => event.layerId === destination);
+    expect(events).toHaveLength(mode === 'off' ? 0 : 2);
+    expect(events.every(event => event.type === 'visibility' && event.switchClock === 'frame' && event.startMs === event.endMs)).toBe(true);
+    for (const frame of [13, 14, 17, 18, 19, 20, 21, 22, 23, 24, 25].reverse()) {
+      for (const sample of [evaluateShotAtTime(shot, frameTimeMs(frame), saved), evaluateExportShotAtTime(saved, shot, Math.floor(frame * 1000 / 24))]) {
+        const row = sample.layers.find(layer => layer.id === destination)!;
+        expect(row.visible).toBe(!hidden.some(value => value === frame));
+      }
+    }
+    expect(evaluateShotAtTime(shot, frameTimeMs(24), saved).layers.find(row => row.id === destination)?.x).toBeCloseTo(x);
+    expect(shot.timelineEvents.filter(event => event.layerId !== destination)).toEqual(before.project.shots[0]!.timelineEvents);
+    if (mode !== 'off') {
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore + 1);
+      expect(editorProjectStore.undo()).toBe(true);
+    } else expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore);
+    expect(view.snapshot().project).toEqual(before.project);
+  }
+  const destinationEdit = execute({ name: 'layer.temporal.edit', session: view.session, expectedRevision: view.snapshot().revision,
+    shotId: view.shotId, layerId: destination, edit: { kind: 'visibility.set', timeMs: frameTimeMs(18), visible: false } });
+  expect(destinationEdit.ok).toBe(true);
+  const hand = view.snapshot();
+  expect(view.keyframe({ ...input, mode: 'override' }, hand.revision, destination)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(view.snapshot()).toBe(hand);
+});
+
+it('retimes exact closed rotation and scale ranges while preserving independent keys and the next cycle', () => {
+  const view = workspace(buildProject(), { shotId: IDS.shot, layerId: IDS.layerAsset });
+  const placed = execute({ name: 'layer.place', session: view.session, expectedRevision: view.snapshot().revision,
+    shotId: view.shotId, source: { kind: 'image', assetId: IDS.assetBg }, position: { x: 500, y: 200 } });
+  if (!placed.ok) throw Error(placed.message);
+  const id = placed.data.layerId as string;
+  for (const [frame, value] of [[2, 0], [4, 30], [8, -20], [12, 0], [16, 0], [18, 30], [22, -20], [26, 0]] as const)
+    expect(view.keyframe({ kind: 'upsert', timeMs: frameTimeMs(frame), values: {
+      'transform.rotationDeg': value, 'transform.scaleY': 1 + value / 100, 'transform.offsetX': frame,
+    } }, view.snapshot().revision, id).ok).toBe(true);
+  const before = view.snapshot();
+  const tracks = (project: Project) => project.shots[0]!.layers.find(row => row.id === id)!.shotMotion!.tracks;
+  for (const property of ['transform.rotationDeg', 'transform.scaleY'] as const) {
+    const keys = tracks(before.project).find(row => row.property === property)!.keys;
+    const expectedKeys = keys.filter(key => key.timeMs >= frameTimeMs(2) && key.timeMs <= frameTimeMs(12));
+    for (const [mode, frames, at, expected] of [['scale', 8, 10, 0], ['hold', 2, 14, 0], ['reverse', undefined, 6, -20]] as const) {
+      const edit = { kind: 'retime-position-range', property, expectedKeys, mode, ...(frames ? { frames } : {}) };
+      const snapshot = view.snapshot();
+      expect(view.keyframe({ ...edit, preview: true }, snapshot.revision, id)).toMatchObject({ ok: true, data: { changed: false } });
+      expect(view.snapshot()).toBe(snapshot);
+      expect(view.keyframe(edit, snapshot.revision, id)).toMatchObject({ ok: true, data: { changed: true } });
+      const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(view.snapshot().project)));
+      const actual = tracks(saved).find(row => row.property === property)!.keys;
+      expect(actual.find(key => key.timeMs === frameTimeMs(at))?.value).toBeCloseTo(property === 'transform.scaleY' ? 1 + expected / 100 : expected);
+      expect(actual.filter(key => key.timeMs >= frameTimeMs(16))).toEqual(keys.filter(key => key.timeMs >= frameTimeMs(16)));
+      expect(tracks(saved).filter(row => row.property !== property)).toEqual(tracks(before.project).filter(row => row.property !== property));
+      for (const frame of [26, 22, 18, 16, 1, 0]) {
+        const sample = evaluateShotAtTime(saved.shots[0]!, frameTimeMs(frame), saved).layers.find(row => row.id === id)!;
+        const old = evaluateShotAtTime(before.project.shots[0]!, frameTimeMs(frame), before.project).layers.find(row => row.id === id)!;
+        expect(sample.rotationDeg).toBeCloseTo(old.rotationDeg);
+        expect(sample.scaleY).toBeCloseTo(old.scaleY);
+      }
+      expect(editorProjectStore.undo()).toBe(true);
+      expect(view.snapshot().project).toEqual(before.project);
+    }
+    expect(view.keyframe({ kind: 'upsert', timeMs: frameTimeMs(5), values: { [property]: property === 'transform.scaleY' ? 1.11 : 11 } },
+      view.snapshot().revision, id).ok).toBe(true);
+    const hand = view.snapshot();
+    expect(view.keyframe({ kind: 'retime-position-range', property, expectedKeys, mode: 'reverse' }, hand.revision, id)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(view.snapshot()).toBe(hand);
+    expect(editorProjectStore.undo()).toBe(true);
+  }
+  const ordinary = (project: Project) => project.shots[0]!.layers.find(row => row.id === id)!;
+  const property = 'transform.rotationDeg' as const;
+  for (const extra of [{ locked: true }, { contactMarks: [{ id: 'a2000000-0000-4000-8000-000000000031', name: 'Grip', kind: 'grip', start: { x: 0, y: 0 } }] }]) {
+    const unsafe = ProjectSchema.parse({ ...before.project, shots: before.project.shots.map(shot => ({ ...shot,
+      layers: shot.layers.map(layer => layer.id === id ? { ...ordinary(before.project), ...extra } : layer),
+    })) });
+    const expected = tracks(unsafe).find(row => row.property === property)!.keys.filter(key => key.timeMs <= frameTimeMs(12));
+    expect(() => applyOrdinaryPositionRangeRetime(unsafe, view.shotId, id, { property, mode: 'hold', frames: 1, expectedKeys: expected })).toThrow();
+  }
+  // A hidden retained successor after shortening is still a real interpolation
+  // endpoint. The visible tail is not a proven hold merely because it has no next editable key.
+  const shortened = resizeShotDurationNonDestructive(before.project, view.shotId, 700).project;
+  const expected = tracks(shortened).find(row => row.property === property)!.keys.filter(key => key.timeMs <= frameTimeMs(16));
+  expect(shortened.shots[0]!.retainedBeyondDuration?.motionKeys.some(row => row.property === property && row.key.value === 30)).toBe(true);
+  expect(() => applyOrdinaryPositionRangeRetime(shortened, view.shotId, id, { property, mode: 'scale', frames: 12, expectedKeys: expected }))
+    .toThrow(/independent hold/);
+});
+
+it('admits native visibility-only source actions without creating transform tracks and protects legacy timed switches', () => {
+  const view = workspace(buildProject(), { shotId: IDS.shot, layerId: IDS.layerAsset });
+  const place = (x: number) => {
+    const r = execute({ name: 'layer.place', session: view.session, expectedRevision: view.snapshot().revision,
+      shotId: view.shotId, source: { kind: 'image', assetId: IDS.assetBg }, position: { x, y: 200 } });
+    if (!r.ok) throw Error(r.message);
+    return r.data.layerId as string;
+  };
+  const a = place(100), b = place(200), destination = place(500);
+  for (const [id, frame] of [[a, 3], [b, 5]] as const)
+    expect(execute({ name: 'layer.temporal.edit', session: view.session, expectedRevision: view.snapshot().revision,
+      shotId: view.shotId, layerId: id, edit: { kind: 'visibility.set', timeMs: frameTimeMs(frame), visible: false } }).ok).toBe(true);
+  const before = view.snapshot();
+  const input = { firstLayerId: a, secondLayerId: b, startFrame: 0, endFrame: 10, targetStartFrame: 14,
+    mode: 'add' as const, visibilityConflict: 'first' as const };
+  const legacy = ProjectSchema.parse({ ...before.project, shots: before.project.shots.map(shot => ({ ...shot,
+    timelineEvents: shot.timelineEvents.map(event => event.type === 'visibility' && event.layerId === a ? { ...event, switchClock: undefined } : event),
+  })) });
+  expect(() => planOrdinaryPositionComposition(legacy, view.shotId, destination, input)).toThrow(/dependent layers/);
+  expect(() => planOrdinaryPositionComposition(before.project, view.shotId, a, { ...input, targetStartFrame: 8 }))
+    .toThrow(/must not intersect/);
+  expect(view.keyframe({ ...input, kind: 'compose-position' }, before.revision, destination)).toMatchObject({ ok: true, data: { changed: true, keys: [], sampling: 'native-frame-switch-visibility' } });
+  const saved = view.snapshot().project;
+  const layer = saved.shots[0]!.layers.find(row => row.id === destination)!;
+  expect(layer.shotMotion).toBeUndefined();
+  for (const [frame, visible] of [[16, true], [17, false], [24, false], [25, true]] as const)
+    expect(evaluateExportShotAtTime(saved, saved.shots[0]!, Math.floor(frame * 1000 / 24)).layers.find(row => row.id === destination)?.visible).toBe(visible);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.snapshot().project).toEqual(before.project);
 });
