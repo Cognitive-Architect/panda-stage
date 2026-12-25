@@ -13,7 +13,7 @@ import { Button } from '../ui';
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 type Candidate = { id: string; version: number; label: string; changed: number; comicListenerEnsemble?: ComicListenerEnsemble;
-  comicListenerLocal?: ComicListenerLocalReceipt };
+  comicListenerLocal?: ComicListenerLocalReceipt; blockedExpressions?: string[] };
 export type ComicListenerObservationGroup = { setId: string; revision: number; candidates: Candidate[] };
 
 
@@ -119,7 +119,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
   const gazeActor = gazeActors.find(row => row.layer.id === gaze.listener);
   const expressionActors = project ? shot.layers.flatMap(layer => {
     const actor = resolveLayerCharacter(project, layer);
-    return !layer.locked && layer.id !== triggerLayer && actor && (actor.mode === 'composite' || actor.mode === 'adaptive-parts' && actor.faceBinding) && actor.expressions?.length
+    return !layer.locked && layer.id !== triggerLayer && actor && (actor.mode === 'single-image' || actor.mode === 'composite' || actor.mode === 'adaptive-parts' && actor.faceBinding) && actor.expressions?.length
       ? [{ layer, actor }] : [];
   }) : [];
   const expressionActor = expressionActors.find(row => row.layer.id === expression.listener);
@@ -143,6 +143,9 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
     !!gaze.head && !!gaze.eye && !members.some(row => row.listenerLayerId === gaze.listener) &&
     Number.isInteger(ensembleOffset) && ensembleOffset >= 0 && ensembleOffset <= 120 &&
     Number.isInteger(gaze.hold) && gaze.hold > 0 && gaze.hold <= 120 && gaze.travel > 0 && gaze.travel <= 200;
+  const canAddExpression = ensembleEditable && members.length < 8 && !!knowledge && expressionReady &&
+    !members.some(row => row.listenerLayerId === expression.listener) && Number.isInteger(ensembleOffset) &&
+    ensembleOffset >= 0 && ensembleOffset <= 120;
   const canAddSilent = ensembleEditable && members.length < 8 && !!knowledge && !!silentListener &&
     shot.layers.some(layer => layer.id === silentListener && layer.source.kind === 'character' && layer.id !== triggerLayer) &&
     !members.some(row => row.listenerLayerId === silentListener);
@@ -320,7 +323,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
             <label>表情持续帧数<input type="number" min={1} max={120} value={expression.hold} onChange={event => setExpression(previous => ({ ...previous, hold: Number(event.target.value) }))} /></label></>}
         </details>}
         {project && triggerInput && <details><summary>多人共同节拍</summary>
-          <p>用上方明确知情及眼神／偏头设置加入听者；不参与者保留原编排。不同帧数决定先后。</p>
+          <p>用上方明确知情及表情、眼神／偏头设置加入听者；不参与者保留原编排。不同帧数决定先后。</p>
           <label>反应偏移（帧）<input type="number" min={0} max={120} value={ensembleOffset}
             onChange={event => setEnsembleOffset(Number(event.target.value))} /></label>
           <Button variant="secondary" disabled={blocked || !canAddLook} onClick={() => {
@@ -329,6 +332,10 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
               knowledge, holdFrames: gaze.hold, travel: gaze.travel, offsetFrames: ensembleOffset };
             addMember(gaze.eye === 'head-only' ? { ...selection, channel: 'head' } : { ...selection, channel: 'gaze', eyePartId: gaze.eye });
           }}>加入所选眼神／偏头</Button>
+          <Button variant="secondary" disabled={blocked || !canAddExpression} onClick={() => {
+            if (canAddExpression && knowledge) addMember({ channel: 'expression', listenerLayerId: expression.listener,
+              expressionId: expression.face, holdFrames: expression.hold, offsetFrames: ensembleOffset, knowledge });
+          }}>加入所选整脸换表情</Button>
           <Button variant="secondary" disabled={blocked || !ensembleEditable || members.length >= 8 || !knowledge ||
             listenerReaction?.type !== 'character-action' || members.some(row => row.listenerLayerId === listenerReaction.layerId) ||
             !Number.isInteger(ensembleOffset) || ensembleOffset < 0 || ensembleOffset > 120} onClick={() => {
@@ -343,7 +350,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
           }}>加入不参与者</Button>
           {members.map(member => <div key={member.listenerLayerId}>
             <span>{shot.layers.find(layer => layer.id === member.listenerLayerId)?.name ?? '已失效听者'} · {knowledgeLabels[member.knowledge]} · {
-              member.channel === 'none' ? '保留原版' : (member.channel === 'gaze' ? '眼神' : member.channel === 'reaction' ? '头部动作' : '偏头') + ' · 晚 ' + member.offsetFrames + ' 帧'}</span>
+              member.channel === 'none' ? '保留原版' : (member.channel === 'expression' ? '整脸换表情' : member.channel === 'gaze' ? '眼神' : member.channel === 'reaction' ? '头部动作' : '偏头') + ' · 晚 ' + member.offsetFrames + ' 帧'}</span>
             <Button variant="secondary" disabled={blocked} onClick={() => setEnsemble(previous => {
               const next = previous?.members.filter(row => row.listenerLayerId !== member.listenerLayerId) ?? [];
               return next.length ? { revision: previous!.revision, members: next } : undefined;
@@ -416,6 +423,8 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
         {!!candidate.comicListenerEnsemble && !candidate.comicListenerLocal && <div>
           {candidate.comicListenerEnsemble.members.map(member => member.channel === 'none'
             ? <span key={member.listenerLayerId}>{shot.layers.find(layer => layer.id === member.listenerLayerId)?.name} · 保留原版</span>
+            : candidate.blockedExpressions?.includes(member.listenerLayerId)
+            ? <span key={member.listenerLayerId}>{shot.layers.find(layer => layer.id === member.listenerLayerId)?.name} · 表情、口型或手修检查未通过，保留原版</span>
             : <Button key={member.listenerLayerId} variant="secondary" disabled={blocked || revision !== group.revision}
             onClick={() => dispatch(async run => {
               const data = await run({ kind: 'comic-listener-local', setId: group.id, candidateId: candidate.id,
@@ -426,7 +435,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
                 ? previous.candidates : [...previous.candidates, local] } : previous);
               setLocalObservationId(local.id);
             })}>仅试演 {shot.layers.find(layer => layer.id === member.listenerLayerId)?.name} · {
-              member.channel === 'gaze' ? '眼神' : member.channel === 'head' ? '偏头' : '头部动作'} · 晚 {member.offsetFrames} 帧</Button>)}
+              member.channel === 'expression' ? '整脸换表情' : member.channel === 'gaze' ? '眼神' : member.channel === 'head' ? '偏头' : '头部动作'} · 晚 {member.offsetFrames} 帧</Button>)}
         </div>}
         <Button variant="secondary" disabled={blocked || revision !== group.revision} onClick={() => dispatch(async run => {
           const result = await run({ kind: 'preview', setId: group.id, candidateId: candidate.id, shotId: shot.id,

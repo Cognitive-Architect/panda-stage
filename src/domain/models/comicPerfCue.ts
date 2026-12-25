@@ -53,6 +53,15 @@ export type ComicListenerTrialReceipt = z.infer<typeof ComicListenerTrialReceipt
 /** A single author-declared beat with independent member channels on the
  * editable source clock. Non-participation is not omission of authored keys. */
 const ensembleIdentity = { listenerLayerId: IdSchema, knowledge: EditorialCharacterKnowledgeStateSchema };
+const ensembleExpression = z.strictObject({ ...ensembleIdentity, channel: z.literal('expression'), expressionId: IdSchema,
+  holdFrames: z.int().min(1).max(120), offsetFrames: z.int().min(0).max(120) });
+/** A native generated switch owns exactly its restoration event, not an entire
+ * expression track. Values and trigger remain available for exact re-edit checks. */
+export const ComicListenerExpressionPairSchema = z.strictObject({
+  ...listenerTriggerShape, shotId: IdSchema, restoreEventId: IdSchema,
+  expressionId: IdSchema, restoreExpressionId: IdSchema, startMs: z.int().nonnegative(),
+  restoreMs: z.int().positive(), sourceFps: z.number().positive(),
+}).refine(row => Boolean(row.dialogueId) !== Boolean(row.eventTrigger) && row.restoreMs > row.startMs);
 const ensembleLook = { ...ensembleIdentity, targetLayerId: IdSchema, originPartId: IdSchema,
   holdFrames: z.int().min(1).max(120), travel: z.number().positive().max(200), offsetFrames: z.int().min(0).max(120) };
 export const ComicListenerEnsembleSchema = z.strictObject({
@@ -62,6 +71,7 @@ export const ComicListenerEnsembleSchema = z.strictObject({
   members: z.array(z.discriminatedUnion('channel', [
     z.strictObject({ ...ensembleLook, channel: z.literal('gaze'), eyePartId: IdSchema }),
     z.strictObject({ ...ensembleLook, channel: z.literal('head') }),
+    ensembleExpression,
     z.strictObject({ ...ensembleIdentity, channel: z.literal('reaction'), eventId: IdSchema, offsetFrames: z.int().min(0).max(120) }),
     z.strictObject({ ...ensembleIdentity, channel: z.literal('none') }),
   ])).min(2).max(8),
@@ -75,7 +85,7 @@ export type ComicListenerEnsemble = z.infer<typeof ComicListenerEnsembleSchema>;
 /** The parent ensemble candidate is not permission to adopt its subset. */
 export const ComicListenerLocalReceiptSchema = z.strictObject({
   candidateId: IdSchema, candidateVersion: z.int().positive(), listenerLayerId: IdSchema,
-  channel: z.enum(['gaze', 'head', 'reaction']),
+  channel: z.enum(['gaze', 'head', 'reaction', 'expression']),
 });
 export type ComicListenerLocalReceipt = z.infer<typeof ComicListenerLocalReceiptSchema>;
 

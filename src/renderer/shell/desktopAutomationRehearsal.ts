@@ -56,6 +56,7 @@ import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveTimelineFr
 import { measureRehearsalBatchCandidate, rehearsalBatchMeasurementBasis, scoreRehearsalBatchCandidate, weightRehearsalBatchMeasurement, type RehearsalBatchMeasurement } from './rehearsalBatchRanking';
 import type { Project } from '../../domain/models/project';
 import type { ComicListenerTrialAuthorization, ComicListenerTrialReceipt, ComicListenerEnsemble, ComicListenerLocalReceipt } from '../../domain/models/comicPerfCue';
+import { insertedListenerExpressionPair } from '../../domain/services/ComicPerfCueService';
 import { followEffectCues } from '../../domain/services/EffectCueService';
 import {
   analyzeRehearsalSharedImpact,
@@ -462,12 +463,21 @@ function reportsCueImpact(candidate: Candidate) {
 }
 
 function summary(candidate: Candidate, projectForImpact: Project) {
+  const blockedExpressions = candidate.comicListenerEnsemble?.members.flatMap(member => {
+    if (member.channel !== 'expression') return [];
+    const inserted = candidate.project.shots.some(shot => {
+      const baseShot = projectForImpact.shots.find(row => row.id === shot.id);
+      return baseShot && insertedListenerExpressionPair(baseShot, shot, member.listenerLayerId);
+    });
+    return inserted ? [] : [member.listenerLayerId];
+  });
   const impact = analyzeRehearsalSharedImpact(projectForImpact, candidate.project);
   return {
     id: candidate.id, version: candidate.version, label: candidate.label, parentIds: candidate.parentIds,
     ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
     ...(candidate.comicListenerEnsemble && { comicListenerEnsemble: candidate.comicListenerEnsemble }),
     ...(candidate.comicListenerLocal && { comicListenerLocal: candidate.comicListenerLocal }),
+    ...(blockedExpressions?.length && { blockedExpressions }),
     changed: candidate.changes.length, paths: candidate.changes.map(change => change.path),
     ...(reportsCueImpact(candidate) ? candidateImpact(projectForImpact, candidate.project, candidate.changes, candidate.followingPaths) : {}),
     ...(impact.hasSharedChanges ? { sharedImpact: impact } : {}),
@@ -3520,7 +3530,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           setId: set.id, candidateId: candidate.id, reason: repair.stopped, role: 'director-judgment', ...repairReceipt() });
       }
       case 'comic-listener-local': {
-        if (!set.listenerEnsembleTrial || action.expectedRevision !== set.revision)
+        if (!set.listenerEnsembleTrial || action.expectedRevision !== set.revision || editor.current.revision !== set.revision)
           return { ok: false, code: 'REVISION_CONFLICT', message: '原多人节拍版本已变化，请重新试演。' };
         const source = set.candidates.get(action.candidateId);
         if (!source?.comicListenerEnsemble || source.comicListenerLocal || source.version !== action.candidateVersion)
@@ -3540,22 +3550,39 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const local: ComicListenerEnsemble = { ...declaration, members: declaration.members.map(member =>
           member.listenerLayerId === selected.listenerLayerId ? member :
             { channel: 'none', listenerLayerId: member.listenerLayerId, knowledge: member.knowledge }) };
-        // Generate on the original frozen project, not the full candidate.
-        // Do not split an already generated motion or accept generic path picks.
-        const candidate = build(set, { label: actor.name + ' · 局部' + (selected.channel === 'gaze' ? '眼神' :
-          selected.channel === 'head' ? '偏头' : '头部动作'), operations: [
-          { name: 'shot.comic-cue', shotId, input: { listenerEnsemble: local } },
-        ] });
+        const expressionPair = selected.channel === 'expression'
+          ? insertedListenerExpressionPair(original, source.project.shots.find(row => row.id === shotId)!, selected.listenerLayerId) : undefined;
+        if (selected.channel === 'expression' && !expressionPair)
+          return { ok: false, code: 'INVALID_REQUEST', message: '此人表情未通过实际口型、素材或手修检查，保留原版。' };
         const belongs = ({ path }: RehearsalChange) => {
           const [root, owner, collection, item, property] = path;
           return root && 'field' in root && root.field === 'shots' && owner && 'id' in owner && owner.id === shotId &&
             collection && 'field' in collection && item && 'id' in item &&
-            (selected.channel === 'reaction'
+            (selected.channel === 'expression'
+              ? collection.field === 'timelineEvents' && expressionPair!.some(event => event.id === item.id)
+              : selected.channel === 'reaction'
               ? collection.field === 'timelineEvents' && item.id === selected.eventId
               : collection.field === 'layers' && item.id === selected.listenerLayerId &&
                 property && 'field' in property && property.field === 'shotMotion');
         };
         const expected = source.changes.filter(belongs);
+        const label = actor.name + ' · 局部' + (selected.channel === 'expression' ? '整脸换表情' : selected.channel === 'gaze' ? '眼神' :
+          selected.channel === 'head' ? '偏头' : '头部动作');
+        let candidate: Candidate;
+        if (expressionPair) {
+          // Apply only the exact parent-owned two native event changes, reusing
+          // the ordinary rehearsal patch guards and stable UUIDs.
+          if (expected.length !== 2) return { ok: false, code: 'INVALID_REQUEST', message: '原候选没有独立成对表情事件。' };
+          const applied = applyRehearsalChanges(set.base, expected, set.scopeOptions);
+          if (applied.conflicts.length) return { ok: false, code: 'INVALID_REQUEST', message: '成对表情与原版冲突，请重新试演。' };
+          candidate = makeCandidate(set, label, applied.project, [source]);
+        } else {
+          // The existing native channel solver must re-establish exactly the
+          // same layer or authored event change from the original frozen base.
+          candidate = build(set, { label, operations: [
+            { name: 'shot.comic-cue', shotId, input: { listenerEnsemble: local } },
+          ] });
+        }
         if (!candidate.changes.length || candidate.changes.some(change => !belongs(change)) ||
             stableReceiptJson(candidate.changes) !== stableReceiptJson(expected)) {
           set.candidates.delete(candidate.id);

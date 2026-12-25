@@ -264,7 +264,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   // remain playable through native original-speed full-shot preview.
   const comicPreset: NonNullable<Extract<Action, { kind: 'observe' }>['continuous']> | undefined = (() => {
     if (!liveComicObservation || !currentProject) return;
-    const declarations = liveComicObservation.candidates.flatMap(candidate => candidate.comicListenerEnsemble ? [candidate.comicListenerEnsemble] : []);
+    const declarations = liveComicObservation.candidates.flatMap(candidate => candidate.comicListenerEnsemble ? [{
+      ...candidate.comicListenerEnsemble, members: candidate.comicListenerEnsemble.members.map(member =>
+        candidate.blockedExpressions?.includes(member.listenerLayerId)
+          ? { channel: 'none' as const, listenerLayerId: member.listenerLayerId, knowledge: member.knowledge } : member),
+    }] : []);
     if (declarations.length !== liveComicObservation.candidates.length) return;
     const scope = declarations[0]?.scope;
     let context: ReturnType<typeof comicListenerEnsembleObservation>;

@@ -1287,3 +1287,152 @@ it('keeps the native comic, ordinary and actor stance observation owners indepen
     expect(editorProjectStore.getSnapshot()).toBe(before);
   } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });
+
+it('independently compares two old whole-face listeners and adopts exactly the selected parent event pair', async () => {
+  const { evaluateShotAtTime } = await import('../../src/domain/evaluate-shot-at-time');
+  const { projectShotMouth } = await import('../../src/domain/selectors/temporalRender');
+  const { resolveLayerVisualParts } = await import('../../src/domain/selectors/visualParts');
+  const base = buildProject();
+  const late = randomUUID(), sfxId = randomUUID(), assetId = randomUUID(), triggerId = randomUUID();
+  const initialShot = base.shots[0]!;
+  const project = ProjectSchema.parse({ ...base,
+    assets: [...base.assets, { id: assetId, kind: 'audio', name: '撞门', relativePath: 'assets/door.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+    shots: [{ ...initialShot, layers: [...initialShot.layers, { ...initialShot.layers.find(row => row.id === IDS.layerChar)!, id: late, name: '狗蛋' }],
+      timelineEvents: [{ id: triggerId, layerId: IDS.layerAsset, type: 'move', startMs: 500, endMs: 750, from: { x: 500, y: 600 }, to: { x: 520, y: 600 } }],
+      audioClips: [{ id: sfxId, role: 'sfx', assetId, startMs: 400, endMs: 800, name: '撞门', syncPointSourceMs: 100, offsetMs: 0, volume: 1 }],
+      dialogues: [],
+    }] });
+  const shot = project.shots[0]!, scope = { sequenceId: null, occurrenceId: null, takeId: null, sourceFps: 24 };
+  const trigger = { scope, eventTrigger: { kind: 'sfx' as const, clipId: sfxId, anchor: 'sync-point' as const } };
+  const actor = { channel: 'expression' as const, expressionId: IDS.expressionAngry, knowledge: 'heard' as const, holdFrames: 4 };
+  const first = { ...actor, listenerLayerId: IDS.layerChar, offsetFrames: 0 };
+  const second = { ...actor, listenerLayerId: late, offsetFrames: 3 };
+  const alternatives = [{ ...trigger, members: [first, second] }, { ...trigger, members: [{ ...second, offsetFrames: 0 }, { ...first, offsetFrames: 3 }] }];
+  const trial = (model: Project, index = 0) => rehearseComicPerfCue(model, shot.id, { listenerEnsemble: alternatives[index]! });
+  const events = (model: Project, layerId: string) => model.shots[0]!.timelineEvents.filter(event => event.layerId === layerId);
+  const assetAt = (model: Project, layerId: string, time: number) => {
+    const current = model.shots[0]!;
+    const layer = projectShotMouth(model, current, evaluateShotAtTime(current, time, model)).layers.find(row => row.id === layerId)!;
+    return resolveLayerVisualParts(model, current, layer, time).parts.find(part => part.slot === 'single')?.assetId;
+  };
+  const forward = trial(project), reversed = trial(project, 1);
+  expect(events(forward, IDS.layerChar).map(row => row.startMs)).toEqual([500, 667]);
+  expect(events(forward, late).map(row => row.startMs)).toEqual([625, 792]);
+  expect(events(reversed, late).map(row => row.startMs)).toEqual([500, 667]);
+  expect(assetAt(forward, IDS.layerChar, 500)).toBe(IDS.assetChar2);
+  expect(assetAt(forward, late, 500)).toBe(IDS.assetChar);
+  expect(assetAt(forward, late, 625)).toBe(IDS.assetChar2);
+  expect(assetAt(forward, late, 792)).toBe(IDS.assetChar);
+  expect(assetAt(reversed, late, 500)).toBe(IDS.assetChar2);
+  expect(comicListenerEnsembleObservation(project, shot, alternatives)).toEqual({ fromMs: 400, toMs: 833, targetMs: 750 });
+  expect(forward.shots[0]!.audioClips).toEqual(shot.audioClips);
+  const handEdit = ProjectSchema.parse({ ...project, shots: [{ ...shot, timelineEvents: [...shot.timelineEvents, {
+    id: randomUUID(), type: 'expression', layerId: IDS.layerChar, startMs: 542, endMs: 542, expressionId: IDS.expressionNormal,
+  }] }] });
+  const partial = trial(handEdit);
+  expect(events(partial, IDS.layerChar)).toEqual(events(handEdit, IDS.layerChar));
+  expect(events(partial, late)).toHaveLength(2);
+
+  editorProjectStore.open('whole-face-ensemble.pandastage', project);
+  const before = editorProjectStore.getSnapshot()!, sessionId = randomUUID();
+  const session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const previews: Project[] = [];
+  const run = (action: unknown) => {
+    const response = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(),
+      appVersion: 'test', deadlineMs: Date.now() + 5000, command: { name: 'rehearsal', session, action } }),
+      model => { previews.push(model); return true; });
+    if (!response.ok) throw Error(response.message);
+    return response.data;
+  };
+  try {
+    const data = run({ kind: 'start', goal: '双人撞门反应', expectedRevision: before.revision, shotIds: [shot.id],
+      variants: alternatives.map((listenerEnsemble, index) => ({ label: String(index), operations: [{ name: 'shot.comic-cue', shotId: shot.id,
+        input: { listenerEnsemble } }] })) });
+    const parent = (data.candidates as Array<{ id: string; version: number; changed: number }>).filter(row => row.changed)[0]!;
+    const setId = String(data.setId);
+    const preview = (candidate: typeof parent) => run({ kind: 'preview', setId, candidateId: candidate.id, shotId: shot.id,
+      currentCandidate: { revision: before.revision, version: candidate.version } });
+    preview(parent);
+    const parentPair = events(previews.at(-1)!, late);
+    expect(parentPair).toHaveLength(2);
+    expect(parentPair[0]).toMatchObject({ comicListenerExpressionPair: { restoreEventId: parentPair[1]!.id } });
+    const request = { kind: 'comic-listener-local', setId, expectedRevision: before.revision, candidateId: parent.id,
+      candidateVersion: parent.version, listenerLayerId: late, channel: 'expression' };
+    const local = run(request).candidate as typeof parent;
+    expect(run(request).candidate).toMatchObject({ id: local.id });
+    expect(() => run({ ...request, candidateVersion: parent.version + 1 })).toThrow(/版本/u);
+    const adopt = () => run({ kind: 'confirm', setId, candidateId: local.id, expectedRevision: before.revision });
+    expect(() => adopt()).toThrow(/局部/u);
+    preview(local);
+    expect(events(previews.at(-1)!, late)).toEqual(parentPair);
+    expect(events(previews.at(-1)!, IDS.layerChar)).toEqual([]);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(adopt().status).toBe('confirmed');
+    const accepted = editorProjectStore.getSnapshot()!.project;
+    expect(events(ProjectSchema.parse(JSON.parse(JSON.stringify(accepted))), late)).toEqual(parentPair);
+    expect(events(accepted, IDS.layerChar)).toEqual([]);
+    expect(accepted.shots[0]!.audioClips).toEqual(shot.audioClips);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(() => adopt()).toThrow();
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);
+    editorProjectStore.clear();
+    editorProjectStore.open('whole-face-conflict.pandastage', handEdit);
+    session.instanceId = editorProjectStore.getProjectInstanceId()!;
+    const blockedBefore = editorProjectStore.getSnapshot()!;
+    const blockedData = run({ kind: 'start', goal: '局部表情保护', expectedRevision: blockedBefore.revision, shotIds: [shot.id],
+      variants: [{ label: '原顺序', operations: [{ name: 'shot.comic-cue', shotId: shot.id,
+        input: { listenerEnsemble: alternatives[0] } }] }] });
+    const blockedParent = (blockedData.candidates as Array<{ id: string; version: number; changed: number; blockedExpressions?: string[] }>).find(row => row.changed)!;
+    expect(blockedParent.blockedExpressions).toEqual([IDS.layerChar]);
+    expect(() => run({ kind: 'comic-listener-local', setId: blockedData.setId, expectedRevision: blockedBefore.revision,
+      candidateId: blockedParent.id, candidateVersion: blockedParent.version, listenerLayerId: IDS.layerChar, channel: 'expression' })).toThrow(/保留原版/u);
+    expect(editorProjectStore.getSnapshot()).toBe(blockedBefore);
+
+    // The same GUI controls expose old single-image actors without a head or bone binding.
+    editorProjectStore.clear();
+    editorProjectStore.open('whole-face-gui.pandastage', project);
+    session.instanceId = editorProjectStore.getProjectInstanceId()!;
+    const guiBefore = editorProjectStore.getSnapshot()!;
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    let task: Promise<void> | undefined;
+    const dispatch: Parameters<typeof ComicBeatControls>[0]['dispatch'] = work => { task = work(async action => run(action)); };
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    try {
+      await act(() => root.render(createElement(ComicBeatControls, { shot, project, revision: guiBefore.revision,
+        blocked: false, dispatch, release: async id => { run({ kind: 'release', setId: id }); } })));
+      const select = (label: string, value: string) => {
+        const node = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!.querySelector('select')!;
+        act(() => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); });
+      };
+      const click = async (button: HTMLButtonElement) => {
+        expect(button.disabled).toBe(false);
+        await act(async () => { button.click(); await task; });
+      };
+      const button = (label: string, context: ParentNode = host) => [...context.querySelectorAll('button')].find(row => row.textContent === label)!;
+      select('触发对白原声', 'sfx-sync:' + sfxId);
+      select('作者知情标记', 'heard');
+      select('表情听者', IDS.layerChar); select('听者表情', IDS.expressionAngry);
+      await click(button('加入所选整脸换表情'));
+      select('表情听者', late); select('听者表情', IDS.expressionAngry);
+      const offsetField = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith('反应偏移'))!.querySelector('input')!;
+      act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(offsetField, '3');
+        offsetField.dispatchEvent(new Event('input', { bubbles: true })); });
+      await click(button('加入所选整脸换表情'));
+      await click(button('试演多人反应'));
+      const row = [...host.querySelectorAll('span')].find(node => node.textContent === '反向反应候选')!.parentElement!;
+      await click(button('原速带声回看', row));
+      const guiPair = events(previews.at(-1)!, late);
+      await click(button('仅试演 狗蛋 · 整脸换表情 · 晚 0 帧', row));
+      const localRow = [...host.querySelectorAll('span')].find(node => node.textContent === '狗蛋 · 局部整脸换表情')!.parentElement!;
+      expect(button('采纳此版', localRow).disabled).toBe(true);
+      await click(button('原速带声回看', localRow));
+      expect(events(previews.at(-1)!, late)).toEqual(guiPair);
+      expect(events(previews.at(-1)!, IDS.layerChar)).toEqual([]);
+      await click(button('采纳此版', localRow));
+      expect(events(editorProjectStore.getSnapshot()!.project, late)).toEqual(guiPair);
+      expect(events(editorProjectStore.getSnapshot()!.project, IDS.layerChar)).toEqual([]);
+    } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+  } finally { editorProjectStore.clear(); }
+});
