@@ -928,7 +928,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
         if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
       }} />}
-    <DirectorIntentControls key={revision} project={currentProject?.id === projectId ? currentProject : undefined} shot={shot} characters={characters} assets={assets}
+    <DirectorIntentControls key={revision} session={session ?? undefined} project={currentProject?.id === projectId ? currentProject : undefined} shot={shot} characters={characters} assets={assets}
       directorStyles={currentProject?.id === projectId ? currentProject.directorStyles : undefined}
       comparisonScope={session && currentSnapshot?.project.id === projectId && currentSnapshot.revision === revision
         ? { projectRoot: currentSnapshot.projectRoot, projectId, revision, openInstanceId: session.instanceId } : undefined} revision={revision}

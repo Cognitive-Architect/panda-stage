@@ -3871,6 +3871,16 @@ export async function startDesktopAutomation(options: {
             (action.kind === 'start-batch' && gridBusy.has(action.planId))) {
           reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return;
         }
+        if (action.kind === 'style-camera-start' && action.replaceReviewId) {
+          readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+            if (!scope.ok) { reply(scope); return; }
+            void directorReviews.get(command.session.projectId, scope.root, action.replaceReviewId!).then(receipt => {
+              if (!receipt || socket.destroyed) { if (!socket.destroyed) reply(failure('NOT_FOUND', '旧风格的正式回执不可用。')); return; }
+              dispatch(readyWindow, command, undefined, undefined, undefined, undefined, receipt);
+            }, error => reply(failure((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'NOT_FOUND' : 'COMMAND_FAILED', '无法核对旧风格的正式回执。')));
+          });
+          return;
+        }
         if (action.kind === 'style-gaze-start' || action.kind === 'style-sound-start' || action.kind === 'style-scene-start') {
           const expectedRevision = action.expectedRevision;
           const gaze = action.kind === 'style-scene-start' ? action.gaze : action.kind === 'style-gaze-start' ? (() => {

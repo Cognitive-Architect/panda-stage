@@ -44,6 +44,43 @@ it('uses the selected saved rule value rather than hand-entered inheritance, wit
   } finally { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
 
+it('selects only a matching durable camera style receipt and sends its id, not a forged receipt body', async () => {
+  const base = buildProject(), shot = base.shots[0]!;
+  const project = ProjectSchema.parse({ ...base, shots: [{ ...shot, camera: { mode: 'manual',
+    keys: [0, 500, 1000].map(timeMs => ({ timeMs, centerX: 960, centerY: 540, zoom: timeMs === 500 ? 1.2 : 1,
+      rotationDeg: 0, interpolationToNext: 'linear' })) } }, ...base.shots.slice(1)] });
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: 7 };
+  const previousReviewId = randomUUID(), unrelated = randomUUID();
+  const list = vi.fn(async () => ({ ok: true, data: { reviews: [
+    { reviewId: previousReviewId, title: '第一段', styleChoice: { mode: 'style-camera', shotId: shot.id, startMs: 500, endMs: 500, label: '继承' } },
+    { reviewId: unrelated, title: '另一段', styleChoice: { mode: 'style-camera', shotId: shot.id, startMs: 0, endMs: 0, label: '继承' } },
+  ], nextReviewId: null } }));
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: list } });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  type Run = Parameters<Parameters<Parameters<typeof DirectorIntentControls>[0]['dispatch']>[0]>[0];
+  const run: Run = vi.fn(async () => ({ setId: 'group', candidates: [{ id: 'first', label: '盲看 1', changed: 0 }] }));
+  let pending: Promise<void> | undefined;
+  try {
+    await act(() => root.render(createElement(DirectorIntentControls, { project, shot: project.shots[0]!, characters: project.characters,
+      assets: project.assets, session, revision: 8, blocked: false, dispatch: task => { pending = task(run); } })));
+    const label = (text: string) => [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(text))!;
+    const select = (name: string, value: string) => { const node = label(name).querySelector('select')!;
+      act(() => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); }); };
+    const fill = (name: string, value: string) => { const node = label(name).querySelector('input')!;
+      act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value); node.dispatchEvent(new Event('input', { bubbles: true })); }); };
+    select('排练', 'style-camera'); select('手动机位关键帧', '500');
+    await act(async () => { [...host.querySelectorAll('button')].find(row => row.textContent === '读取已采纳风格')!.click(); });
+    expect(list).toHaveBeenCalledWith({ name: 'director.review', session, expectedRevision: 8, action: { kind: 'list', limit: 20 } });
+    const selector = label('旧风格').querySelector('select')!;
+    expect([...selector.options].map(row => row.value)).toEqual(['', previousReviewId]);
+    select('旧风格', previousReviewId); fill('继承倍率', '1.3'); fill('破例倍率', '1.5');
+    await act(async () => { [...host.querySelectorAll('button')].find(row => row.textContent === '生成机位盲比')!.click(); await pending; });
+    expect(run).toHaveBeenCalledWith({ kind: 'style-camera-start', expectedRevision: 8, shotId: shot.id, timeMs: 500,
+      inheritedZoom: 1.3, exceptionZoom: 1.5, replaceReviewId: previousReviewId });
+  } finally { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
 it('chooses a read-only approved scene reference and submits exact segment and authored reaction rule to the sound blind trial', async () => {
   const base = buildProject(), shot = base.shots[0]!, lineId = randomUUID(), voiceId = randomUUID(), sfxId = randomUUID(), audioId = randomUUID();
   const sequenceId = randomUUID(), first = randomUUID(), second = randomUUID();

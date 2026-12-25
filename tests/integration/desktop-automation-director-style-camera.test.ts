@@ -1,12 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
+import type { BrowserWindow, IpcMain } from 'electron';
+import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { createDirectorReviewStore } from '../../src/main/ipc/desktop-automation-director';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { ProjectSchema, type Project } from '../../src/domain';
 import { DirectorReceiptSchema, locateStyleOccurrence } from '../../src/shared/desktop-automation-director-api';
-import { reverseDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
+import { prepareDirectorReview, reverseDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema, DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
@@ -137,6 +142,141 @@ it.each([false, true])('blind compares a single native camera setting using auth
   } finally {
     editor.clear();
   }
+});
+
+it('atomically switches the exact saved camera segment, restores its original free basis and protects later author edits', () => {
+  const fixture = buildProject(), shot = fixture.shots[0]!;
+  const key = (timeMs: number) => ({ timeMs, centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' as const });
+  const sequenceId = randomUUID(), occurrenceId = randomUUID();
+  const project = ProjectSchema.parse({ ...fixture,
+    editorialSequences: [{ id: sequenceId, name: '切换', occurrences: [{ id: occurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 }] }],
+    shots: [{ ...shot, camera: { mode: 'manual', keys: [key(0), key(500), key(1000)] } }, ...fixture.shots.slice(1)],
+  });
+  editor.open('camera-switch.pandastage', project);
+  try {
+    const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editor.getProjectInstanceId() };
+    let preview: Project | undefined;
+    const revision = () => editor.getSnapshot()!.revision;
+    const run = (action: object, context: Record<string, unknown> = {}) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      ...context, appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId: session.sessionId,
+      command: DesktopAutomationSocketCommandSchema.parse({ name: 'rehearsal', session, action }),
+    }), value => { preview = value; return true; });
+    const begin = (timeMs: number, inheritedZoom: number, exceptionZoom: number, prior?: unknown) => {
+      const receipt = prior === undefined ? undefined : DirectorReceiptSchema.parse(prior);
+      return run({ kind: 'style-camera-start', expectedRevision: revision(), shotId: shot.id, timeMs, inheritedZoom, exceptionZoom,
+        ...(receipt && { replaceReviewId: receipt.id }) }, receipt ? { directorReceipt: receipt } : {});
+    };
+    const choose = (begun: ReturnType<typeof begin>, label: string) => {
+      if (!begun.ok) throw Error(begun.message);
+      const setId = begun.data.setId;
+      const candidates = begun.data.candidates as { id: string; label: string }[];
+      const before = editor.getSnapshot();
+      const zooms: number[][] = [];
+      for (const { id: candidateId } of candidates) {
+        expect(run({ kind: 'preview', setId, candidateId, shotId: shot.id })).toMatchObject({ ok: true });
+        zooms.push(preview!.shots[0]!.camera!.keys.map(key => key.zoom));
+        expect(run({ kind: 'intent-note', setId, candidateId, expectedRevision: revision(), saw: '已看', unclear: '无' })).toMatchObject({ ok: true });
+      }
+      expect(editor.getSnapshot()).toBe(before);
+      const revealed = run({ kind: 'intent-reveal', setId, expectedRevision: revision() });
+      if (!revealed.ok) throw Error(revealed.message);
+      const candidateId = (revealed.data.candidates as typeof candidates).find(row => row.label.startsWith(label))!.id;
+      const confirmed = run({ kind: 'confirm', setId, candidateId, expectedRevision: revision(), directorNote: '局部风格',
+        reviewOccurrence: { shotId: shot.id, sequenceId, occurrenceId } });
+      if (!confirmed.ok) throw Error(confirmed.message);
+      expect(confirmed.data).toMatchObject({ changed: true });
+      return { receipt: DirectorReceiptSchema.parse(confirmed.data.directorReceipt), zooms };
+    };
+    const first = choose(begin(0, 1.2, 1.4), '继承');
+    const second = choose(begin(500, 1.25, 1.5), '继承');
+    const beforeSwitch = editor.getSnapshot()!.project;
+    const switched = choose(begin(0, 1.3, 1.6, first.receipt), '继承');
+    expect(switched.zooms.map(row => row[0]).sort()).toEqual([1, 1.3, 1.6]);
+    expect(switched.receipt.styleChoice?.cameraSwitch).toEqual({ previousReviewId: first.receipt.id, freeZoom: 1 });
+    expect(editor.getSnapshot()!.project.shots[0]!.camera!.keys.map(key => key.zoom)).toEqual([1.3, 1.25, 1]);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(beforeSwitch);
+    expect(editor.redo()).toBe(true);
+    const next = choose(begin(0, 1.5, 1.7, switched.receipt), '自由');
+    expect(next.receipt.styleChoice?.cameraSwitch?.freeZoom).toBe(1);
+    expect(editor.getSnapshot()!.project.shots[0]!.camera!.keys.map(key => key.zoom)).toEqual([1, 1.25, 1]);
+    editor.editProject(value => ProjectSchema.parse({ ...value, shots: value.shots.map(row => row.id !== shot.id ? row : {
+      ...row, camera: { ...row.camera!, keys: row.camera!.keys.map(key => key.timeMs !== 500 ? key : { ...key, zoom: 1.8 }) },
+    }) }), '手修另一段');
+    const edited = editor.getSnapshot();
+    expect(begin(500, 1.35, 1.6, second.receipt)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editor.getSnapshot()).toBe(edited);
+    expect(begin(0, 1.35, 1.6, second.receipt)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(editor.getSnapshot()).toBe(edited);
+    expect(editor.getSnapshot()!.project.directorStyles).toEqual(project.directorStyles);
+    expect({ ...editor.getSnapshot()!.project.shots[0], camera: shot.camera }).toEqual({ ...project.shots[0], camera: shot.camera });
+  } finally { editor.clear(); }
+});
+
+it('resolves the old style by exact durable Main receipt after reopen and records one formal switch', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-camera-switch-'));
+  const root = path.join(dir, 'camera.pandastage'), projects = new ProjectService();
+  const created = await projects.create(root, { name: '机位风格' });
+  const fixture = buildProject(), source = fixture.shots[0]!;
+  const key = (timeMs: number, zoom = 1) => ({ timeMs, centerX: 960, centerY: 540, zoom,
+    rotationDeg: 0, interpolationToNext: 'linear' as const });
+  const rawShot = { ...source, defaultSubtitleStyleId: created.project.subtitleStyles[0]?.id, backgroundLayerId: null, layers: [], dialogues: [], timelineEvents: [], audioClips: [],
+    camera: { mode: 'manual' as const, keys: [key(0), key(500), key(1000)] } };
+  const original = ProjectSchema.parse({ ...created.project, shots: [rawShot] });
+  const adopted = ProjectSchema.parse({ ...original, shots: [{ ...rawShot, camera: { ...rawShot.camera, keys: [key(0), key(500, 1.2), key(1000)] } }] });
+  const saved = await projects.save(root, adopted);
+  const before = prepareDirectorReview(original, adopted, [source.id], '旧风格');
+  const prior = DirectorReceiptSchema.parse({ ...before, styleChoice: { mode: 'style-camera', source: '旧风格', label: '继承',
+    candidateId: randomUUID(), candidateVersion: 1, shotId: source.id, startMs: 500, endMs: 500 } });
+  await createDirectorReviewStore(dir).save(adopted.id, root, prior);
+  editor.open(root, saved.project);
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 3 };
+  let seenPrior = false;
+  let preview: Project | undefined;
+  const sender = { id: 7, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    if (request.command.name === 'rehearsal' && request.command.action.kind === 'style-camera-start')
+      seenPrior = request.directorReceipt?.id === prior.id;
+    const result = executeDesktopAutomation(request, project => { preview = project; return true; });
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    queueMicrotask(() => ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result }));
+  } };
+  const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
+    userData: dir, appVersion: 'camera-style-switch-test', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+    readLiveProjectSnapshot: target => target === root ? { ...editor.getSnapshot()!, openInstanceId: editor.getProjectInstanceId()!, dirty: false } : null });
+  try {
+    const file = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const session = { sessionId: file.slice('desktop-automation-'.length, -'.json'.length), projectId: adopted.id, instanceId: editor.getProjectInstanceId()! };
+    const send = (action: object) => ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1](
+      { sender, senderFrame }, { name: 'rehearsal', session, action });
+    const start = { kind: 'style-camera-start', expectedRevision: editor.getSnapshot()!.revision, shotId: source.id,
+      timeMs: 500, inheritedZoom: 1.3, exceptionZoom: 1.6, replaceReviewId: prior.id };
+    expect(await send({ ...start, replaceReviewId: randomUUID() })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    const begun = await send(start);
+    if (!begun.ok) throw Error(begun.message);
+    expect(seenPrior).toBe(true);
+    const setId = begun.data.setId;
+    const zooms: number[] = [];
+    for (const { id: candidateId } of begun.data.candidates as { id: string }[]) {
+      expect(await send({ kind: 'preview', setId, candidateId, shotId: source.id })).toMatchObject({ ok: true });
+      zooms.push(preview!.shots[0]!.camera!.keys[1]!.zoom);
+      expect(await send({ kind: 'intent-note', setId, candidateId, expectedRevision: start.expectedRevision, saw: '看过', unclear: '无' })).toMatchObject({ ok: true });
+    }
+    expect(zooms.sort()).toEqual([1, 1.3, 1.6]);
+    const revealed = await send({ kind: 'intent-reveal', setId, expectedRevision: start.expectedRevision });
+    if (!revealed.ok) throw Error(revealed.message);
+    const candidateId = (revealed.data.candidates as { id: string; label: string }[]).find(row => row.label.startsWith('继承'))!.id;
+    const confirmed = await send({ kind: 'confirm', setId, candidateId, expectedRevision: start.expectedRevision, directorNote: '换另一种' });
+    expect(confirmed).toMatchObject({ ok: true, data: { status: 'confirmed', changed: true, directorReviewStatus: 'recorded' } });
+    const record = await createDirectorReviewStore(dir).get(adopted.id, root, confirmed.data.directorReviewId);
+    expect(record?.styleChoice?.cameraSwitch).toEqual({ previousReviewId: prior.id, freeZoom: 1 });
+    expect(editor.getSnapshot()!.project.shots[0]!.camera!.keys[1]!.zoom).toBe(1.3);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots[0]!.camera!.keys[1]!.zoom).toBe(1.2);
+  } finally { stop(); editor.clear(); await rm(dir, { recursive: true, force: true }); }
 });
 
 it.each([{ repeated: false, splice: false }, { repeated: true, splice: false }, { repeated: false, splice: true }])('blind compares one reaction sound ($repeated repeated, $splice splice) without changing camera or dialogue', async ({ repeated, splice }) => {

@@ -7,7 +7,7 @@ import { resolveEffectiveRig, activeRiglessAppearance } from '../../domain/selec
 import { Button } from '../ui';
 import type { WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import { SeriesPerformanceSearchPanel } from './SeriesPerformanceSearchPanel';
-import { captureStyleOccurrence, locateStyleOccurrence } from '../../shared/desktop-automation-director-api';
+import { captureStyleOccurrence, locateStyleOccurrence, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { editorialSequence } from '../../domain/selectors/editorialClock';
 import { editorialReviewOccurrences } from '../../shared/rehearsal-editorial-observation';
 
@@ -49,7 +49,8 @@ function DirectorStyleReference({ scope, choose }: { scope: WorkbenchPerformance
   </>;
 }
 
-export function DirectorIntentControls({ project, shot, characters, assets, directorStyles, comparisonScope, revision, blocked, dispatch }: {
+export function DirectorIntentControls({ project, shot, characters, assets, directorStyles, comparisonScope, revision, blocked, dispatch, session }: {
+  session?: { sessionId: string; projectId: string; instanceId: number };
   project?: Project; shot: Shot; characters: Project['characters']; assets: Project['assets']; directorStyles?: Project['directorStyles']; comparisonScope?: WorkbenchPerformanceScope; revision: number; blocked: boolean;
   dispatch: (task: (run: (action: Action) => Promise<Record<string, unknown>>) => Promise<void>) => void;
 }) {
@@ -57,6 +58,12 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
   const [dialogue, setDialogue] = useState('');
   const [mode, setMode] = useState<'intent' | 'wait' | 'style-camera' | 'style-sound' | 'style-gaze' | 'style-scene'>('intent');
   const [cameraTime, setCameraTime] = useState('');
+  const [replaceReviewId, setReplaceReviewId] = useState('');
+  const [oldStyles, setOldStyles] = useState<{ reviewId: string; title: string; styleChoice: NonNullable<DirectorReceipt['styleChoice']> }[]>([]);
+  const [oldStyleCursor, setOldStyleCursor] = useState<string | null | undefined>();
+  const [oldStyleError, setOldStyleError] = useState('');
+  const [loadReviews, setLoadReviews] = useState(false);
+
   const [inheritedZoom, setInheritedZoom] = useState('');
   const [inheritedStyleId, setInheritedStyleId] = useState('');
   const [exceptionZoom, setExceptionZoom] = useState('');
@@ -113,6 +120,30 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
   const isReady = !!event && !!actor && !!dialogue && (mode === 'wait' ? !!rowFor('suspicion').purpose.trim() :
     readings.every(reading => rowFor(reading).purpose.trim())) && (mode === 'intent' && !start && !end || !!start && !!end && Number(start) < Number(end));
   const styleCamera = mode === 'style-camera';
+  // Use the same durable director-review list as the history workbench. No
+  // user-supplied receipt body enters the renderer or the formal style switch.
+  useEffect(() => {
+    if (!styleCamera || !loadReviews || !session) return;
+    let live = true;
+    const afterReviewId = oldStyleCursor;
+    if (afterReviewId === null) return;
+    void window.pandaStage.desktopAutomation.rehearsal({ name: 'director.review', session, expectedRevision: revision,
+      action: { kind: 'list', limit: 20, ...(afterReviewId && { afterReviewId }) } }).then(result => {
+      if (!live) return;
+      setLoadReviews(false);
+      if (!result.ok) { setOldStyleError(result.message); return; }
+      const rows = (result.data.reviews as typeof oldStyles | undefined) ?? [];
+      setOldStyles(current => [...current, ...rows.filter(row => row.styleChoice?.mode === 'style-camera' &&
+        row.styleChoice.shotId === shot.id && !current.some(old => old.reviewId === row.reviewId))]);
+      setOldStyleCursor(typeof result.data.nextReviewId === 'string' ? result.data.nextReviewId : null);
+      setOldStyleError('');
+    }).catch(() => { if (live) { setLoadReviews(false); setOldStyleError('无法读取旧风格。'); } });
+    return () => { live = false; };
+  }, [styleCamera, loadReviews, session, revision, oldStyleCursor, shot.id]);
+  const previousStyleOptions = oldStyles.filter(row => row.styleChoice.startMs === Number(cameraTime) &&
+    row.styleChoice.endMs === Number(cameraTime));
+  const previousStyle = previousStyleOptions.find(row => row.reviewId === replaceReviewId);
+
   const styleScene = mode === 'style-scene';
   const styleSound = mode === 'style-sound' || styleScene, styleGaze = mode === 'style-gaze' || styleScene, styleBlind = styleCamera || styleSound || styleGaze;
   const reviewSequence = project && editorialSequence(project);
@@ -141,7 +172,7 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
   const pickedKey = manualKeys.find(row => String(row.timeMs) === cameraTime);
   const inheritedStyle = directorStyles?.find(row => row.id === inheritedStyleId);
   const zooms = [inheritedStyleId ? inheritedStyle?.cameraZoom ?? NaN : Number(inheritedZoom), Number(exceptionZoom)];
-  const cameraReady = !!pickedKey && zooms.every(zoom => Number.isFinite(zoom) && zoom >= 0.01 && zoom <= 20 && zoom !== pickedKey.zoom)
+  const cameraReady = !!pickedKey && zooms.every(zoom => Number.isFinite(zoom) && zoom >= 0.01 && zoom <= 20 && (previousStyle || zoom !== pickedKey.zoom))
     && zooms[0] !== zooms[1];
   const segmentReady = !!inheritedStyle && !!reactionStart.trim() && !!reactionEnd.trim() &&
     Number.isSafeInteger(Number(reactionStart)) && Number.isSafeInteger(Number(reactionEnd)) &&
@@ -161,10 +192,21 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
         <option value="intent">同句五种真实意图</option><option value="wait">只推迟一个动作，试五档对视</option>
         <option value="style-camera">同一镜头：自由、继承、破例</option><option value="style-sound">局部反应声：自由、继承、破例</option><option value="style-gaze">局部目光：自由、继承、破例</option><option value="style-scene">同段声画：逐项取舍</option></select></label>
       {styleCamera ? <>
-        <label>手动机位关键帧<select value={cameraTime} onChange={e => setCameraTime(e.target.value)}>
+        <label>手动机位关键帧<select value={cameraTime} onChange={e => { setCameraTime(e.target.value); setReplaceReviewId(''); }}>
           <option value="">选择不带对白锚点的关键帧</option>
           {manualKeys.map(key => <option key={key.timeMs} value={String(key.timeMs)}>{key.timeMs} ms · 原倍率 {key.zoom}</option>)}
         </select></label>
+        {session && pickedKey && <details><summary>切换已采纳的机位风格（保留后手修）</summary>
+          <Button disabled={blocked || loadReviews || oldStyleCursor === null} onClick={() => setLoadReviews(true)}>
+            {oldStyles.length ? '读更多正式回执' : '读取已采纳风格'}
+          </Button>
+          {oldStyleError && <p role="alert">{oldStyleError}</p>}
+          <label>旧风格<select aria-label="旧机位风格" value={replaceReviewId} onChange={event => setReplaceReviewId(event.target.value)}>
+            <option value="">新试演，不切换旧风格</option>
+            {previousStyleOptions.map(row => <option key={row.reviewId} value={row.reviewId}>{row.title} · {row.styleChoice.label}</option>)}
+          </select></label>
+          {previousStyle && <p>只撤此刻仍属旧风格的倍率；有冲突时原手修不动。</p>}
+        </details>}
         <label>继承依据<select value={inheritedStyleId} onChange={e => setInheritedStyleId(e.target.value)}>
           <option value="">本次手填倍率</option>
           {directorStyles?.map(row => <option key={row.id} value={row.id}>{row.name} · 倍率 {row.cameraZoom}</option>)}
@@ -176,9 +218,10 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
         <Button disabled={blocked || !cameraReady} onClick={() => dispatch(async run => {
           const data = await run({ kind: 'style-camera-start', expectedRevision: revision, shotId: shot.id,
             timeMs: Number(cameraTime), inheritedZoom: zooms[0]!, exceptionZoom: zooms[1]!,
-            ...(inheritedStyle && { inheritedStyleId: inheritedStyle.id }) });
+            ...(inheritedStyle && { inheritedStyleId: inheritedStyle.id }), ...(previousStyle && { replaceReviewId: previousStyle.reviewId }) });
           setGroup(String(data.setId)); setChoices(data.candidates as Candidate[]); setMissing(0);
           setOpened(''); setRest();
+          if (previousStyle?.styleChoice.occurrence) setReviewOccurrenceId(previousStyle.styleChoice.occurrence.occurrenceId);
         })}>生成机位盲比</Button>
       </> : styleSound || styleGaze ? <>
         <label>已保存反应节拍<select value={inheritedStyleId} onChange={event => setInheritedStyleId(event.target.value)}>
@@ -318,7 +361,7 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
       {missing > 0 && <p>{revealed ? `无法在允许段安排 ${unavailable.map(delay => delay / 1000 + ' 秒').join('、')}，已保留可排的短版。` :
         `有 ${missing} 个等待时长排不进允许区间；不挪动其他人的表演。`}</p>}
       {revealed && styleBlind && occurrenceOptions.length > 0 && <label>风格采纳范围<select aria-label="风格采纳出镜" value={reviewOccurrenceId}
-        disabled={blocked || !!receipt} onChange={event => setReviewOccurrenceId(event.target.value)}>
+        disabled={blocked || !!receipt || !!(styleCamera && previousStyle)} onChange={event => setReviewOccurrenceId(event.target.value)}>
         <option value="">采纳源镜头（适用所有引用）</option>
         {occurrenceOptions.map(row => <option key={row.id} value={row.id}>{row.label} · {row.canAdopt ? '可指定采纳' : '仅定位，重复出镜'}</option>)}
       </select></label>}
@@ -345,8 +388,10 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
           {!revealed && saved.includes(row.id) && <p>观察已记录。</p>}
           {revealed && <>
             <p>{row.observation?.saw}；不清楚：{row.observation?.unclear}</p>
-            <Button disabled={blocked || !reason.trim() || !row.changed || !!receipt || !!reviewOccurrenceId && !reviewOccurrence?.canAdopt} onClick={() => dispatch(async run => {
-              const result = await run({ kind: 'confirm', setId, candidateId: row.id, expectedRevision: revision, directorNote: reason, ...(reviewOccurrence?.canAdopt && { reviewOccurrence: reviewOccurrence.requested }) });
+            <Button disabled={blocked || !reason.trim() || !row.changed || !!receipt || !!reviewOccurrenceId && !reviewOccurrence?.canAdopt && !(styleCamera && previousStyle?.styleChoice.occurrence?.occurrenceId === reviewOccurrenceId)} onClick={() => dispatch(async run => {
+              const result = await run({ kind: 'confirm', setId, candidateId: row.id, expectedRevision: revision, directorNote: reason, ...(styleCamera && previousStyle?.styleChoice.occurrence
+                  ? { reviewOccurrence: { shotId: shot.id, sequenceId: previousStyle.styleChoice.occurrence.sequenceId, occurrenceId: previousStyle.styleChoice.occurrence.occurrenceId } }
+                  : reviewOccurrence?.canAdopt && { reviewOccurrence: reviewOccurrence.requested }) });
               setReceipt(result.status === 'retention-incomplete' ? '保存候选证据不完整，未采纳。' : result.changed ? '已采纳到可编辑镜头。' : '本次没有写入正式镜头。');
             })}>采纳此版</Button>
           </>}

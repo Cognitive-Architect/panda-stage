@@ -629,7 +629,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         ...(directorRevisionReceipt && { directorRevisionReceipt }) });
     }
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
-      current,
+      current, directorReceipt: request.directorReceipt,
       occurrenceKeyMediaProbe: request.occurrenceKeyMediaProbe, verifiedVisibleHandMarkId: request.verifiedVisibleHandMarkId,
       readPreviewGeneration,
       verifiedSoundAssetId: typeof verifiedIntentMedia === 'string' ? verifiedIntentMedia : undefined,
