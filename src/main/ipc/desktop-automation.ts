@@ -5314,7 +5314,7 @@ export async function startDesktopAutomation(options: {
             : command.name === 'resource.apply' && command.historicalUse
               ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, recovery: { reason: 'unknown' },
                 message: 'Historical import or placement may have completed. Check the saved Project and editor before retrying.' }
-            : stream && command.name !== 'query' && command.name !== 'state' && !command.name.endsWith('.status')
+          : stream && command.name !== 'query' && command.name !== 'state' && !command.name.endsWith('.status')
               ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'No formal reply arrived. Verify the original operation or saved Project before retrying.' }
               : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
         activeRequestId = requestId;
@@ -5333,17 +5333,24 @@ export async function startDesktopAutomation(options: {
               soundAcceptance.resolved = true;
               result = { ok: true, data: { ...result.data, acceptanceReceipt: soundAcceptance.receipt } };
             }
+            if (command.name === 'rehearsal' && command.action.kind === 'occurrence-sound-find' && command.action.expectedSetId && result.ok &&
+                (result.data.status !== 'occurrence-sound-found' || result.data.setId !== command.action.expectedSetId)) {
+              const key = soundAcceptanceKey({ session: command.session, setId: command.action.expectedSetId });
+              if (unsettledSoundAcceptances.has(key) || result.data.status === 'occurrence-sound-found') {
+                result = { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true, message: '原响点采纳结果尚不可核对。' };
+              }
+            }
             if (soundLookupPending && command.name === 'rehearsal' && result.ok &&
                 result.data.status === 'occurrence-sound-found' && typeof result.data.setId === 'string') {
               const key = soundAcceptanceKey({ session: command.session, setId: result.data.setId });
               const unsettled = unsettledSoundAcceptances.get(key);
               if (soundLookupPending.has(result.data.setId) || soundLookupPendingSets()?.has(result.data.setId) ||
                   unsettled && soundLookupUnsettled?.get(key) !== unsettled) {
-                result = failure('UNAVAILABLE', '原响点采纳仍在结算；请先核对原试听结果。');
+                result = { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true, message: '原响点采纳仍在结算；请先核对原试听结果。' };
               } else if (unsettled) {
                 const accepted = result.data.accepted as { takeId?: unknown } | undefined;
                 if (!unsettled.rejected && accepted && accepted.takeId !== unsettled.candidateTakeId) {
-                  result = failure('UNAVAILABLE', '原响点采纳身份不匹配；请核对原试听结果。');
+                  result = { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true, message: '原响点采纳身份不匹配；请核对原试听结果。' };
                 } else {
                   unsettled.resolved = true;
                   result = { ok: true, data: { ...result.data, acceptanceReceipt: unsettled.receipt } };

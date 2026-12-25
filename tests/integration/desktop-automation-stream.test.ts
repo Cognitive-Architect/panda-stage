@@ -4367,7 +4367,10 @@ it.each(['disconnect while pending', 'disconnect with unread reply'])('keeps the
       unread.destroy();
       expect(await send({ kind: 'release', setId })).toMatchObject({ ok: false });
     } finally { unread.destroy(); }
-    const found = await send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId, expectedRevision: 2 });
+    // An exact original set cannot be silently replaced by an unrelated group.
+    expect(await send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId: otherOccurrenceId, expectedSetId: setId, expectedRevision: 2 }))
+      .toMatchObject({ ok: false, outcomeUnknown: true });
+    const found = await send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId, expectedSetId: setId, expectedRevision: 2 });
     expect(found).toMatchObject({ ok: true, data: { acceptanceReceipt: expect.any(String), accepted: { takeId: candidateTakeId, revision: 2 } } });
     expect(await send({ kind: 'release', setId })).toMatchObject({ ok: false });
     const ack = { kind: 'occurrence-sound-ack', setId, acceptanceReceipt: found.data.acceptanceReceipt };

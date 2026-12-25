@@ -1004,14 +1004,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     if (action.kind === 'occurrence-sound-find') {
       if (action.expectedRevision !== editor.current.revision)
         return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新读取。' };
-      const row = [...sets.values()].find(set => set.occurrenceSound?.sequenceId === action.sequenceId &&
-        set.occurrenceSound.occurrenceId === action.occurrenceId);
+      const row = [...sets.values()].find(set => (!action.expectedSetId || set.id === action.expectedSetId) &&
+        set.occurrenceSound?.sequenceId === action.sequenceId && set.occurrenceSound.occurrenceId === action.occurrenceId);
       const proposal = row?.occurrenceSound;
       if (!row || !proposal) return result({ status: 'occurrence-sound-not-found' });
       const currentTakeId = editor.current.project.editorialSequences?.find(sequence => sequence.id === proposal.sequenceId)
         ?.occurrences.find(occurrence => occurrence.id === proposal.occurrenceId)?.takeId;
       return result({ status: 'occurrence-sound-found', setId: row.id, revision: row.revision, assetId: proposal.sourceAssetId,
         cueId: proposal.cueId, clipId: proposal.clipId, viewed: [...proposal.viewed], unavailable: proposal.unavailable,
+        recoveryState: proposal.accepted ? currentTakeId === proposal.accepted.takeId ? 'accepted' : 'conflict'
+          : row.base === editor.current.project && row.revision === editor.current.revision ? 'not-executed' : 'conflict',
         choices: [...proposal.choices].map(([takeId, choice]) => ({ takeId, mode: choice.mode, startMs: choice.plan.clip.startMs, endMs: choice.plan.clip.endMs })),
         ...(proposal.accepted && { accepted: proposal.accepted, currentPinMatches: currentTakeId === proposal.accepted.takeId }) });
     }

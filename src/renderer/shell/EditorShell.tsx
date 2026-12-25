@@ -2829,6 +2829,7 @@ export function EditorShell(): React.JSX.Element {
 
   const genesisScriptActions = useMemo<GenesisScriptActions | null>(() =>
     typeof window.pandaStage?.assets?.planGenesisScript === 'function' ? {
+      previewOpen: productPreviewOpen,
       async plan(request) {
         return window.pandaStage.assets.planGenesisScript(request);
       },
@@ -2904,7 +2905,7 @@ export function EditorShell(): React.JSX.Element {
       preview: (draft, shotId, range, geometry) => geometry?.takeAudition && geometry.readOnlySource
         ? openVerifiedLiveEditorialPreview(geometry.readOnlySource, shotId, geometry.startTimeMs ?? 0, draft, 'project', geometry.takeAudition)
         : openGenesisPreview.current(draft, shotId, range, geometry),
-    } : null, [genesisCreate, session]);
+    } : null, [genesisCreate, session, productPreviewOpen]);
   const closeCreativeDraft = () => {
     clearCreativeStagePick();
     setBuiltinActionDraft(null);

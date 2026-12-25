@@ -57,7 +57,7 @@ export function EditorialCueRetimePanel({ snapshot, sequence, disabled }: {
       {selected && span.occurrence?.takeId === selected.takeId && <Button disabled={disabled} variant="secondary" onClick={() => run(() => {
         editorProjectStore.editProject(project => withdrawEditorialCueRetime(project,sequence.id,occurrenceId,selected.takeId),'仅撤回此出镜改时'); clear();
       })}>仅撤回本次出镜改时</Button>}
-      <EditorialOccurrenceSound key={occurrenceId} snapshot={snapshot} span={span} sequenceId={sequence.id} disabled={disabled} />
+      <EditorialOccurrenceSound key={occurrenceId} snapshot={snapshot} span={span} sequenceId={sequence.id} disabled={disabled} previewOpen={bridge?.previewOpen} />
     </>}
     {notice && <p role="alert">{notice}</p>}
   </details>;
