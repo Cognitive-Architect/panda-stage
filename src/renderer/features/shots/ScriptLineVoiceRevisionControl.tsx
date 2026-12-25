@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AudioAsset, Project } from '../../../domain';
 import { describeScriptLineVoiceTarget, planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative, scriptLineSoundCueOptions, type SoundCuePolicy, type BorrowTailManualPolicy, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
-import { prepareScriptLineVoiceCandidate, type ScriptLineSubtitleOpening } from '../../shell/desktopAutomationScriptLineVoiceRevision';
-import { editShotTake, preserveShotTakes } from '../../../domain/services/ShotTakeService';
+import { prepareScriptLineVoiceCandidate, prepareScriptLineVoiceComparison, type ScriptLineSubtitleOpening } from '../../shell/desktopAutomationScriptLineVoiceRevision';
+import { editShotTake } from '../../../domain/services/ShotTakeService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import type { EditorialPreviewGeometry } from './GenesisScriptContext';
 
@@ -87,20 +87,25 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     }
     catch (failure) { setPlan(undefined); setError(failure instanceof Error ? failure.message : '无法比较录音。'); }
   }
-  async function act(mode: ScriptLineVoiceMode, adopt: boolean, useShort = false) {
+  async function act(mode: ScriptLineVoiceMode | 'original', adopt: boolean, useShort = false) {
     if (disabled || busy || !ready || (useShort && !short) || request.current || instance === null || editorProjectStore.getSnapshot() !== snapshot) return;
     const id = crypto.randomUUID();
     request.current = id;
     const live = () => request.current === id && editorProjectStore.getSnapshot() === snapshot && editorProjectStore.getProjectInstanceId() === instance;
     setPending(id); setError('');
     try {
-      const prepared = await prepareScriptLineVoiceCandidate(snapshot, useShort ? short!.input : input, mode, subtitleOpening, window.pandaStage.assets, live, id);
-      if (!live()) return;
       if (adopt) {
+        if (mode === 'original') return;
+        const prepared = await prepareScriptLineVoiceCandidate(snapshot, useShort ? short!.input : input, mode, subtitleOpening, window.pandaStage.assets, live, id);
+        if (!live()) return;
         editorProjectStore.updateProject(prepared.project, '采纳单句改稿及录音');
         onAdopt();
-      } else if (!onPreview?.(preserveShotTakes(snapshot.project, prepared.project), shotId, 'shot', { width: prepared.project.width, height: prepared.project.height,
-        fit: 'contain', startTimeMs: Math.max(0, prepared.receipt.recordingTiming.startMs - 250) })) throw new Error('请先关闭当前预览。');
+      } else {
+        const initial = mode === 'original' ? mode : (useShort ? 'short:' : 'primary:') + mode;
+        const comparison = await prepareScriptLineVoiceComparison(snapshot, input, shortAssetId || undefined, initial, subtitleOpening, window.pandaStage.assets, live, id);
+        if (!live()) return;
+        if (!onPreview?.(comparison.project, shotId, 'shot', comparison.geometry)) throw new Error('请先关闭当前预览。');
+      }
     } catch (failure) {
       if (live()) setError(failure instanceof Error ? failure.message : '新录音未应用。');
     } finally {
@@ -248,12 +253,9 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     <button type="button" className="auto-scene-secondary-btn" disabled={disabled || busy || !assetId} onClick={compare}>比较时段方案</button>
     {ready && <ul className="auto-scene-issues">
       <li>原对白 {span(ready.oldTiming)} · 原录音 {ready.oldAssetId ? span(ready.oldRecording) : '未录音'}
-        {onPreview && <button type="button" disabled={disabled || busy || ready.target.occurrences.some(row => !row.matchesEditing)} onClick={() => {
-          if (editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) return;
-          if (!onPreview(snapshot.project, shotId, 'shot', { width: snapshot.project.width, height: snapshot.project.height,
-            fit: 'contain', startTimeMs: Math.max(0, ready.oldTiming.startMs - 250) })) setError('请先关闭当前预览。');
-        }}>听原版</button>}</li>
+        {onPreview && <button type="button" disabled={disabled || busy || ready.target.occurrences.some(row => !row.matchesEditing)} onClick={() => void act('original', false)}>听原版</button>}</li>
       {ready.choices.map(choice => renderChoice(choice, false))}
+      {!short && <li>未提供另一份实际短录。</li>}
       {short && <>
         <li><strong>短录：{assets.find(row => row.id === short.plan.assetId)?.name} · {seconds(short.plan.sourceEndMs)}</strong>
           {!short.plan.choices.some(choice => choice.project) && <div>这份短录也无合法方案：{short.plan.choices[0]?.blockers.join('；')}</div>}

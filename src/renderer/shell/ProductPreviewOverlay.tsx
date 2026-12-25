@@ -138,6 +138,7 @@ export interface ProductPreviewOverlayProps {
   onSceneCut?(edit: SceneCutEdit): string;
   takeAudition?: EditorialTakeAudition;
   soundAudition?: import('../../domain/services/EditorialCueRetimeService').OccurrenceSoundAuditionPlan;
+  validateSoundAudition?: (variantId: string) => Promise<void>;
 }
 
 type ProductPreviewInitialReadiness = 'preparing' | 'ready' | 'error';
@@ -168,9 +169,9 @@ export function ProductPreviewOverlay({
   onSceneCut,
   takeAudition,
   soundAudition,
+  validateSoundAudition,
 }: ProductPreviewOverlayProps): React.JSX.Element {
   const original = draftProject ?? formalProject;
-  const previewClip = soundAudition?.window ?? requestedClip;
   const compared = useMemo(() => {
     const id = original.activeEditorialSequenceId;
     if (!draftProject || embedded || outputLayerId || !id || !original.editorialSequences?.some(row => row.id === id && row.cameraCut)) return;
@@ -179,6 +180,9 @@ export function ProductPreviewOverlay({
   }, [original, draftProject, embedded, outputLayerId]);
   const audition = useMemo(() => soundAudition ?? (takeAudition && planEditorialTakeAudition(original, takeAudition)), [original, takeAudition, soundAudition]);
   const [auditionVersion, setAuditionVersion] = useState(soundAudition?.initialTakeId ?? 'original');
+  const auditionWindow = soundAudition?.variants.find(row => row.id === auditionVersion)?.window ?? soundAudition?.window;
+  const previewClip = auditionWindow ?? requestedClip;
+  const [soundAuditionError, setSoundAuditionError] = useState('');
   const [auditionEpoch, setAuditionEpoch] = useState(0);
   const auditionEpochRef = useRef(0);
   const [cutVersion, setCutVersion] = useState<string>();
@@ -217,7 +221,7 @@ export function ProductPreviewOverlay({
   const [playing, setPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
   const playbackRateRef = useRef(1);
-  const [loop, setLoop] = useState(Boolean(soundAudition));
+  const [loop, setLoop] = useState(Boolean(soundAudition && soundAudition.kind !== 'voice-revision'));
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
   const audioVolumeRef = useRef(1);
@@ -235,6 +239,7 @@ export function ProductPreviewOverlay({
   const playbackClockAnchorRef =
     useRef<ProductPreviewClockAnchor | null>(null);
   const playbackClockGenerationRef = useRef(0);
+  useEffect(() => () => { playbackStartRequestRef.current += 1; }, []);
   const projectIdRef = useRef(project.id);
   const [initialReadiness, setInitialReadiness] =
     useState<ProductPreviewInitialReadiness>('preparing');
@@ -335,7 +340,7 @@ export function ProductPreviewOverlay({
       const sampled = anchor
         ? resolveProductPreviewClockTime(anchor, sampledAtMs, durationMs)
         : { timeMs: clampProductPreviewTime(timeMsRef.current, durationMs), ended: false };
-      const window = soundAudition?.window;
+      const window = auditionWindow;
       const masterStep = window ? {
         timeMs: Math.max(window.startMs, Math.min(window.endMs, sampled.timeMs)),
         ended: sampled.ended || sampled.timeMs >= window.endMs || sampled.timeMs < window.startMs,
@@ -363,15 +368,15 @@ export function ProductPreviewOverlay({
         volume: audioVolumeRef.current,
       };
     },
-    [listeningCurrentShot, durationMs, listeningProject, projectRoot, range, soundAudition],
+    [listeningCurrentShot, durationMs, listeningProject, projectRoot, range, auditionWindow],
   );
   const audioSyncTick = Math.floor(displayedTimeMs / PRODUCT_PREVIEW_AUDIO_SYNC_INTERVAL_MS);
   const listeningVolume = muted || suppressAudio ? 0 : volume;
   const listeningShot = useMemo(() => range === 'project' ? mapProjectTime(listeningProject, displayedTimeMs).shot : listeningCurrentShot,
     [listeningProject, displayedTimeMs, range, listeningCurrentShot]);
   const audioInput = useMemo(
-    () => ({ projectRoot, project: listeningProject, shot: listeningShot, range, playing, seekRevision, syncTick: audioSyncTick, readMasterSnapshot, listeningVolume, playbackWindow: soundAudition?.window }),
-    [audioSyncTick, playing, listeningProject, projectRoot, range, readMasterSnapshot, seekRevision, listeningShot, listeningVolume, soundAudition],
+    () => ({ projectRoot, project: listeningProject, shot: listeningShot, range, playing, seekRevision, syncTick: audioSyncTick, readMasterSnapshot, listeningVolume, playbackWindow: auditionWindow }),
+    [audioSyncTick, playing, listeningProject, projectRoot, range, readMasterSnapshot, seekRevision, listeningShot, listeningVolume, auditionWindow],
   );
   const audioInputRef = useRef(audioInput);
   audioInputRef.current = audioInput;
@@ -386,7 +391,7 @@ export function ProductPreviewOverlay({
       next: ProductPreviewTransportState,
       anchoredAtMs: number,
     ): void => {
-      const positionMs = soundAudition ? Math.max(soundAudition.window.startMs, Math.min(soundAudition.window.endMs - 1, next.timeMs)) : next.timeMs;
+      const positionMs = auditionWindow ? Math.max(auditionWindow.startMs, Math.min(auditionWindow.endMs - 1, next.timeMs)) : next.timeMs;
       playbackStartRequestRef.current += 1;
       playbackStartPendingRef.current = false;
       setPlaybackStartPending(false);
@@ -418,7 +423,7 @@ export function ProductPreviewOverlay({
       audioController.cancelPendingStartPreparation,
       audioController.cancelPlaybackImmediately,
       audioController.syncImmediately,
-      soundAudition,
+      auditionWindow,
     ],
   );
 
@@ -440,6 +445,7 @@ export function ProductPreviewOverlay({
   }, [commitTransportState]);
 
   const closePreview = useCallback((): void => {
+    playbackStartRequestRef.current += 1;
     audioController.cancelPlaybackImmediately();
     if (document.fullscreenElement === overlayRef.current) void document.exitFullscreen().catch(() => {});
     onClose();
@@ -468,8 +474,8 @@ export function ProductPreviewOverlay({
         action,
       );
       const next = action.type === 'replay' && previewClip
-        ? { ...resolved, timeMs: previewClip.startMs } : soundAudition
-          ? { ...resolved, timeMs: Math.max(soundAudition.window.startMs, Math.min(soundAudition.window.endMs - 1, resolved.timeMs)) }
+        ? { ...resolved, timeMs: previewClip.startMs } : auditionWindow
+          ? { ...resolved, timeMs: Math.max(auditionWindow.startMs, Math.min(auditionWindow.endMs - 1, resolved.timeMs)) }
           : resolved;
       if (next.playing && document.visibilityState !== 'visible') return;
       if (next.playing) {
@@ -485,7 +491,13 @@ export function ProductPreviewOverlay({
         setPlaybackStartPending(true);
         const requestId = ++playbackStartRequestRef.current;
         const clockGeneration = playbackClockGenerationRef.current;
-        void audioController.prepareForPlayback(next.timeMs).then((preparation) => {
+        setSoundAuditionError('');
+        const isCurrent = () => requestId === playbackStartRequestRef.current && clockGeneration === playbackClockGenerationRef.current;
+        void (async () => {
+          if (validateSoundAudition) await validateSoundAudition(auditionVersion);
+          // A verifying read can finish after another candidate, pause or close.
+          if (!isCurrent()) return;
+          const preparation = await audioController.prepareForPlayback(next.timeMs);
           if (requestId === playbackStartRequestRef.current) {
             playbackStartPendingRef.current = false;
             setPlaybackStartPending(false);
@@ -496,6 +508,11 @@ export function ProductPreviewOverlay({
               !previewSurfaceActive || document.visibilityState !== 'visible') return;
           initialAutoplayConsumedRef.current = true;
           commitTransportState(next, window.performance.now());
+        })().catch(error => {
+          if (!isCurrent()) return;
+          playbackStartPendingRef.current = false;
+          setPlaybackStartPending(false);
+          setSoundAuditionError(error instanceof Error ? error.message : '录音已无法核验，请重新比较。');
         });
         return;
       }
@@ -508,7 +525,9 @@ export function ProductPreviewOverlay({
       initialReadiness,
       previewSurfaceActive,
       previewClip,
-      soundAudition,
+      auditionWindow,
+      auditionVersion,
+      validateSoundAudition,
       audioController.prepareForPlayback,
       commitTransportState,
     ],
@@ -591,7 +610,7 @@ export function ProductPreviewOverlay({
       timeMsRef.current = elapsed.timeMs;
       setTimeMs(elapsed.timeMs);
       if (elapsed.ended) {
-        if (loop) {
+        if (loop && !validateSoundAudition) {
           commitTransportState({ timeMs: previewClip?.startMs ?? 0, playing: true, repositionAudio: true }, now);
           generation = playbackClockGenerationRef.current;
           frame = window.requestAnimationFrame(tick);
@@ -611,7 +630,7 @@ export function ProductPreviewOverlay({
     };
     frame = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(frame);
-  }, [commitTransportState, durationMs, loop, playbackRate, playing, previewClip]);
+  }, [commitTransportState, durationMs, loop, playbackRate, playing, previewClip, validateSoundAudition]);
 
   useEffect(() => {
     const onVisibilityChange = (): void => {
@@ -978,6 +997,7 @@ export function ProductPreviewOverlay({
   }, [handoffPhase]);
   useEffect(() => {
     if (
+      !validateSoundAudition &&
       !initialAutoplayConsumedRef.current &&
       !playbackClockAnchorRef.current &&
       document.visibilityState === 'visible' &&
@@ -1024,6 +1044,7 @@ export function ProductPreviewOverlay({
     }
   }, [
     autoPlay,
+    validateSoundAudition,
     commitTransportState,
     durationMs,
     handoffPhase,
@@ -1202,11 +1223,19 @@ export function ProductPreviewOverlay({
                 className="product-preview-transport-meta"
                 data-testid="product-preview-range"
               >
-                {audition && range === 'project' && <div className="product-preview-header-actions" aria-label={soundAudition ? '出场响点原速试演' : '未决演法原速试映'}>
-                  <SegmentedTabs aria-label={soundAudition ? '同一时钟的响点方案' : '同一时钟的原版和三个候选'} options={audition.variants.map(row => ({ value: row.id, label: row.label }))}
+                {audition && (range === 'project' || soundAudition?.kind === 'voice-revision') && <div className="product-preview-header-actions" aria-label={soundAudition?.kind === 'voice-revision' ? '本句原速试听' : soundAudition ? '出场响点原速试演' : '未决演法原速试映'}>
+                  <SegmentedTabs aria-label={soundAudition?.kind === 'voice-revision' ? '原版与换录候选' : soundAudition ? '同一时钟的响点方案' : '同一时钟的原版和三个候选'} options={audition.variants.map(row => ({ value: row.id, label: row.label }))}
                     value={auditionVersion} onChange={value => {
                       if (value === auditionVersion) return;
-                      pauseAtCurrentClock();
+                      const at = pauseAtCurrentClock();
+                      const nextWindow = soundAudition?.variants.find(row => row.id === value)?.window ?? soundAudition?.window;
+                      if (nextWindow) {
+                        // No fabricated tail when switching to a genuinely shorter recording.
+                        const position = Math.max(nextWindow.startMs, Math.min(nextWindow.endMs - 1, at));
+                        timeMsRef.current = position;
+                        setTimeMs(position);
+                      }
+                      setSoundAuditionError('');
                       // Old candidate callbacks cannot finish the next candidate's readiness,
                       // even if the user switches A -> B -> A.
                       setAuditionEpoch(++auditionEpochRef.current);
@@ -1216,7 +1245,8 @@ export function ProductPreviewOverlay({
                       setStageImageFailures([]);
                       setAuditionVersion(value);
                     }} />
-                  <span>{soundAudition ? '局部试听' : '未决试映'} · {audition.reason}；切版停在同一播放位置，继续播放核对该版声音。关闭不采纳。</span>
+                  {soundAuditionError && <span role="alert">{soundAuditionError}</span>}
+                  <span>{soundAudition ? '局部试听' : '未决试映'} · {audition.reason}；切版停在共同播放位置，超出该版时段时停在末尾。关闭不采纳。</span>
                 </div>}
                 {compared?.error && <span role="status">{compared.error}</span>}
                 {comparison && range === 'project' && <div className="product-preview-header-actions" aria-label="同一表演的三版摄影">
@@ -1240,7 +1270,7 @@ export function ProductPreviewOverlay({
                     onClick={() => writeCut(cutAngle)}>写入当前帧机位</button></>}
                   {cutNotice && <span role="status">{cutNotice}</span>}
                 </div>}
-                <SegmentedTabs
+                {soundAudition?.kind !== 'voice-revision' && <SegmentedTabs
                   aria-label="预览范围"
                   className="product-preview-range-control"
                   onChange={(value) => switchPreviewRange(value as ProductPreviewRange)}
@@ -1249,7 +1279,7 @@ export function ProductPreviewOverlay({
                     ...(audition ? [] : [{ value: 'shot', label: '当前镜头' }]),
                   ]}
                   value={range}
-                />
+                />}
                 <div className="product-preview-header-actions">
                   {!draftProject && onExport && <button type="button" title="导出成片" aria-label="导出成片" onClick={() => onExport(range)}>
                     <Download size={16} aria-hidden="true" />
@@ -1547,7 +1577,7 @@ export function ProductPreviewOverlay({
                   <button aria-label="前一帧" title="前一帧" type="button" onClick={() => stepFrame(-1)}><StepBack size={16} /></button>
                   <button aria-label="后一帧" title="后一帧" type="button" onClick={() => stepFrame(1)}><StepForward size={16} /></button>
                   <button aria-label="末帧" title="末帧" type="button" onClick={() => applyTransportAction({ type: 'seek', timeMs: durationMs })}><SkipForward size={16} /></button>
-                  <button aria-label="循环" title="循环" aria-pressed={loop} type="button" onClick={() => setLoop(value => !value)}><Repeat size={16} /></button>
+                  {!validateSoundAudition && <button aria-label="循环" title="循环" aria-pressed={loop} type="button" onClick={() => setLoop(value => !value)}><Repeat size={16} /></button>}
                   <select aria-label="播放倍速" disabled={!!soundAudition} value={playbackRate} onChange={event => {
                     const now = performance.now();
                     const anchor = playbackClockAnchorRef.current;
@@ -1587,8 +1617,8 @@ export function ProductPreviewOverlay({
                   aria-label="产品预览进度"
                   className="product-preview-scrubber"
                   data-testid="product-preview-scrubber"
-                  max={soundAudition ? soundAudition.window.endMs - 1 : durationMs}
-                  min={soundAudition?.window.startMs ?? 0}
+                  max={auditionWindow ? auditionWindow.endMs - 1 : durationMs}
+                  min={auditionWindow?.startMs ?? 0}
                   onChange={(event) => {
                     applyTransportAction({
                       type: 'seek',

@@ -12,6 +12,7 @@ import { ProjectService } from '../../src/main/services/ProjectService';
 import { AssetPreviewAudioService } from '../../src/main/services/AssetPreviewAudioService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
+import type { EditorialPreviewGeometry } from '../../src/renderer/features/shots/GenesisScriptContext';
 import { executeDesktopScriptLineVoiceRevision } from '../../src/renderer/shell/desktopAutomationScriptLineVoiceRevision';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { editShotTake, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
@@ -183,11 +184,13 @@ it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorize
   try {
     const projects = new ProjectService();
     const empty = (await projects.create(root, { name: '借镜尾换录' })).project;
-    const oldBytes = wave(600, 0), nextBytes = wave(500, 0), longBytes = wave(725, 0);
-    const [oldAsset, nextAsset, longAsset] = await Promise.all([
+    const oldBytes = wave(600, 0), nextBytes = wave(500, 0), longBytes = wave(725, 0), shortBytes = wave(400, 0), lateBytes = wave(250, 0);
+    const [oldAsset, nextAsset, longAsset, shortAsset, lateAsset] = await Promise.all([
       ['old.wav', 600, oldBytes] as const,
       ['next.wav', 500, nextBytes] as const,
       ['long.wav', 725, longBytes] as const,
+      ['short.wav', 400, shortBytes] as const,
+      ['late.wav', 250, lateBytes] as const,
     ].map(async ([name, durationMs, bytes]) => {
       const relativePath = `assets/${name}`;
       await writeFile(path.join(root, relativePath), bytes);
@@ -197,7 +200,7 @@ it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorize
     const base = buildProject();
     const originalDurationMs = mode === 'extend' ? 1200 : 4000;
     const model = ProjectSchema.parse(captureGenesisScriptSource(planScriptPerformance({ ...base, id: empty.id,
-      assets: [...base.assets, oldAsset!, nextAsset!, longAsset!], shots: [] },
+      assets: [...base.assets, oldAsset!, nextAsset!, longAsset!, shortAsset!, lateAsset!], shots: [] },
     `镜头：09 职业病\n背景：背景\n出场：熊猫\n时长：${originalDurationMs / 1000}s\n对白：\n熊猫：首句。\n熊猫：次句。` + (mode === 'borrow-pause' ? '\n熊猫：后面一句。' : ''), { bindSpeakerInstances: true })));
     const source = model.genesisScriptSources![0]!, shot = model.shots[0]!, [line1, line2, line3] = shot.dialogues;
     const service = new DialogueService();
@@ -211,7 +214,9 @@ it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorize
     project = ProjectSchema.parse({ ...project, shots: project.shots.map(s => s.id !== shot.id ? s : {
       ...s, durationMs: originalDurationMs, audioClips: [...s.audioClips,
         { id: sfxClipId, name: '绑定响点', assetId: oldAsset!.id, role: 'sfx', startMs: 300, endMs: 500, offsetMs: 0, volume: 0.7 },
-        { id: independentClipId, name: '独立响点', assetId: nextAsset!.id, role: 'sfx', startMs: 100, endMs: 300, offsetMs: 0, volume: 0.6 }],
+        { id: independentClipId, name: '独立响点', assetId: nextAsset!.id, role: 'sfx', startMs: 100, endMs: 300, offsetMs: 0, volume: 0.6 },
+        ...(mode === 'borrow-tail' ? [{ id: randomUUID(), name: '较长版末尾独立响点', assetId: lateAsset!.id, role: 'sfx' as const,
+          startMs: 1150, endMs: 1400, offsetMs: 0, volume: 0.8 }] : [])],
       effectCues: [{ id: cueId, name: '跟句声音', driver: { kind: 'dialogue', id: line2!.id, edge: 'start' },
         lastDriverMs: 600, layerIds: [], eventIds: [], audioClipIds: [sfxClipId] }],
     }) });
@@ -223,15 +228,18 @@ it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorize
       analyzeMouthPoses: (r: unknown) => native.analyzeMouthPoses(r), cancelMouthPoseAnalysis: async (id: string) => { native.cancelMouthPoseAnalysis(id); } };
     const sessionId = randomUUID(), session = { sessionId, projectId: before.project.id, instanceId: editor.getProjectInstanceId()! };
     let seen: typeof project | undefined;
-    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply', protectedRanges: {startMs: number; endMs: number}[] = [], borrowableRanges = [{startMs: 1100, endMs: mode === 'extend' ? 1200 : 1300}], authorized = true, extensionAuthorized = true) {
+    let geometry: EditorialPreviewGeometry | undefined;
+    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply', protectedRanges: {startMs: number; endMs: number}[] = [], borrowableRanges = [{startMs: 1100, endMs: mode === 'extend' ? 1200 : 1300}], authorized = true, extensionAuthorized = true, initialRecording?: 'original' | 'short', selectedShortAssetId = shortAsset!.id) {
       const request = DesktopAutomationRendererRequestSchema.parse({
         sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 30_000, appVersion: 'test',
         command: { session, sourceId: source.id, shotId: shot.id, dialogueId: line1!.id, text: '首句。', expectedCurrentText: '首句。',
-          assetId: longAsset!.id, mode, allowExtendShot: mode === 'extend' && extensionAuthorized, subtitleOpening: 'keep', expectedRevision: before.revision, name, protectedRanges, borrowableRanges, ...(authorized ? { soundCuePolicies: [{ cueId, clipId: sfxClipId, mode: 'follow' }] } : {}) },
+          assetId: longAsset!.id, mode, allowExtendShot: mode === 'extend' && extensionAuthorized, subtitleOpening: 'keep', expectedRevision: before.revision, name,
+          ...(name === 'dialogue.script-line.voice.preview' && { shortAssetId: selectedShortAssetId, initialRecording }),
+          protectedRanges, borrowableRanges, ...(authorized ? { soundCuePolicies: [{ cueId, clipId: sfxClipId, mode: 'follow' }] } : {}) },
       });
       const command = request.command;
       if (command.name !== 'dialogue.script-line.voice.preview' && command.name !== 'dialogue.script-line.voice.apply') throw Error('Invalid');
-      return executeDesktopScriptLineVoiceRevision(request, command, api, () => true, candidate => { seen = candidate; return true; });
+      return executeDesktopScriptLineVoiceRevision(request, command, api, () => true, (candidate, _shotId, _range, previewGeometry) => { seen = candidate; geometry = previewGeometry; return true; });
     }
     if (mode === 'extend') {
       expect(await call('dialogue.script-line.voice.apply', [], [{startMs: 1100, endMs: 1200}], true, false))
@@ -244,8 +252,52 @@ it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorize
     expect(editor.history.getSnapshot().undoCount).toBe(0);
     expect(await call('dialogue.script-line.voice.apply', [], [{startMs: 1100, endMs: mode === 'extend' ? 1200 : 1300}], false)).toMatchObject({ ok: false });
     expect(editor.getSnapshot()).toBe(before);
+    if (mode === 'borrow-tail') {
+      // This selected optional alternate is not actually shorter than primary.
+      const invalidShort = await call('dialogue.script-line.voice.preview', [], undefined, true, true, 'original', longAsset!.id);
+      expect(invalidShort).toMatchObject({ ok: true, data: { audition: { initialId: 'original',
+        shortRecording: 'unavailable', unavailable: expect.arrayContaining([expect.objectContaining({ id: 'short' })]) } } });
+      expect(seen).toBe(before.project);
+      expect(await call('dialogue.script-line.voice.preview', [], undefined, true, true, 'short', longAsset!.id))
+        .toMatchObject({ ok: false, message: expect.stringContaining('实际时长更短') });
+      // An incidental late SFX is audible in the longer primary window only.
+      // Its missing bytes must not prevent the legal original and short windows.
+      await writeFile(path.join(root, lateAsset!.relativePath), oldBytes);
+      const late = await call('dialogue.script-line.voice.preview', [], undefined, true, true, 'original');
+      expect(late).toMatchObject({ ok: true, data: { audition: { initialId: 'original',
+        unavailable: expect.arrayContaining([expect.objectContaining({ id: 'primary:borrow-tail', reason: expect.stringContaining('无法核验') })]) } } });
+      expect(geometry?.soundAudition?.variants.some(row => row.id === 'short:keep')).toBe(true);
+      expect(geometry?.soundAudition?.variants.some(row => row.id === 'primary:borrow-tail')).toBe(false);
+      expect(await call('dialogue.script-line.voice.preview')).toMatchObject({ ok: false, message: expect.stringContaining('无法核验') });
+      await writeFile(path.join(root, lateAsset!.relativePath), lateBytes);
+      // The explicit shorter source was replaced; don't play it, but a legal
+      // primary comparison stays available and explains the missing alternate.
+      await writeFile(path.join(root, shortAsset!.relativePath), oldBytes);
+      const fallback = await call('dialogue.script-line.voice.preview');
+      expect(fallback).toMatchObject({ ok: true, data: { audition: { shortRecording: 'unavailable',
+        unavailable: expect.arrayContaining([expect.objectContaining({ id: 'short:keep', reason: expect.stringContaining('无法核验') })]) } } });
+      expect(geometry?.soundAudition?.variants.some(row => row.id.startsWith('short:'))).toBe(false);
+      await writeFile(path.join(root, shortAsset!.relativePath), shortBytes);
+      await writeFile(path.join(root, longAsset!.relativePath), oldBytes);
+      expect(await call('dialogue.script-line.voice.preview', [], undefined, true, true, 'original'))
+        .toMatchObject({ ok: true, data: { audition: { initialId: 'original' } } });
+      expect(seen).toBe(before.project);
+      await writeFile(path.join(root, longAsset!.relativePath), longBytes);
+    }
     const previewRes = await call('dialogue.script-line.voice.preview');
     expect(previewRes).toMatchObject({ ok: true, data: { changed: false, mode, borrowTail: { borrowMs: 125, shortfallMs: 0 } } });
+    const startMs = 0;
+    const oldEndMs = mode === 'extend' ? 1200 : line3 ? 3960 : 1100;
+    const newEndMs = mode === 'borrow-tail' ? 1400 : line3 ? 3960 : 1225;
+    expect(geometry?.readOnlySource).toBe(before.project);
+    expect(geometry?.soundAudition?.variants.map(row => ({ id: row.id, window: row.window }))).toEqual(expect.arrayContaining([
+      { id: 'original', window: { startMs, endMs: oldEndMs } },
+      { id: 'primary:' + mode, window: { startMs, endMs: newEndMs } },
+      { id: 'short:keep', window: { startMs, endMs: oldEndMs } },
+    ]));
+    expect(geometry?.soundAudition?.variants.find(row => row.id === 'short:keep')?.project.shots[0]!.audioClips.find(row => row.role === 'dialogue')).toMatchObject({ assetId: shortAsset!.id, startMs: 0, endMs: 400 });
+    expect(geometry?.soundAudition?.variants.find(row => row.id === 'original')?.project).toBe(before.project);
+    expect(previewRes).toMatchObject({ ok: true, data: { audition: { initialId: 'primary:' + mode, shortRecording: 'provided' } } });
     expect(seen?.shots[0]!.dialogues[1]).toMatchObject({ startMs: 725, endMs: 1225, subtitleWindow: { startMs: 745, endMs: 1205 } });
     if (line3) expect(seen?.shots[0]!.dialogues[2]).toEqual(before.project.shots[0]!.dialogues[2]);
     expect(seen?.shots[0]!.audioClips.find(row => row.id === sfxClipId)).toMatchObject({ startMs: 425, endMs: 625, volume: 0.7, offsetMs: 0 });
@@ -257,12 +309,14 @@ it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorize
     // generated-mouth authorization. A same-revision source substitution
     // after successful preview must not be accepted into History.
     await writeFile(path.join(root, nextAsset!.relativePath), oldBytes);
+    await expect(geometry?.validateSoundAudition?.('primary:' + mode)).rejects.toThrow('无法核验');
     expect(await call('dialogue.script-line.voice.apply')).toMatchObject({ ok: false, message: expect.stringContaining('无法核验') });
     expect(editor.getSnapshot()).toBe(before);
     expect(editor.history.getSnapshot().undoCount).toBe(0);
     await writeFile(path.join(root, nextAsset!.relativePath), nextBytes);
     const applyRes = await call('dialogue.script-line.voice.apply');
     expect(applyRes).toMatchObject({ ok: true, data: { changed: true, mode } });
+    await expect(geometry?.validateSoundAudition?.('original')).rejects.toThrow('工程或会话');
     const accepted = editor.getSnapshot()!.project;
     expect(accepted.shots[0]!.durationMs).toBe(mode === 'extend' ? 1225 : 4000);
     if (mode === 'extend') expect(previewRes).toMatchObject({ ok: true, data: { extension: { addedMs: 25, shotBeforeMs: 1200, shotAfterMs: 1225, episodeBeforeMs: 1200, episodeAfterMs: 1225 } } });

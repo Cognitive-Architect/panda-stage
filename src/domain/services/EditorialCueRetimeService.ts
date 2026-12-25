@@ -345,10 +345,11 @@ export function planOccurrenceSound(project: Project, input: OccurrenceSoundInpu
 }
 
 export type OccurrenceSoundAuditionPlan = {
+  kind?: 'voice-revision';
   initialTakeId: string;
   window: { startMs: number; endMs: number };
   reason: string;
-  variants: { id: string; label: string; project: Project }[];
+  variants: { id: string; label: string; project: Project; window?: { startMs: number; endMs: number } }[];
 };
 
 /** All choices are already verified by the native occurrence planner. Keep

@@ -20,6 +20,8 @@ export interface EditorialPreviewGeometry {
   readOnlySource?: Project;
   takeAudition?: import('../../../domain/services/EditorialSequenceService').EditorialTakeAudition;
   soundAudition?: import('../../../domain/services/EditorialCueRetimeService').OccurrenceSoundAuditionPlan;
+  /** Revalidate the exact named audio sources before each explicit playback. */
+  validateSoundAudition?: (variantId: string) => Promise<void>;
   sceneCutEdits?: 'saved-version';
 }
 

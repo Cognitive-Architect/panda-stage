@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { DialogueService, ProjectSchema, planScriptPerformance, type Project } from '../../src/domain';
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
+import type { EditorialPreviewGeometry } from '../../src/renderer/features/shots/GenesisScriptContext';
 import { ScriptLineVoiceRevisionControl } from '../../src/renderer/features/shots/ScriptLineVoiceRevisionControl';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
@@ -42,7 +43,7 @@ it.each([false,true])('from the selected line compares timing, previews without 
   let before = editor.getSnapshot()!;
   vi.stubGlobal('pandaStage', { assets: { readAudio: vi.fn(async ({ assetId }: { assetId: string }) => ({ ok: true, status: 'ready', assetId,
     mimeType: 'audio/wav', bytes: new Uint8Array([1]), byteLength: 1 })), cancelMouthPoseAnalysis: vi.fn(async () => undefined) } });
-  const preview = vi.fn<(draft: Project) => boolean>(() => true);
+  const preview = vi.fn<(draft: Project, shotId: string, range: 'shot', geometry: EditorialPreviewGeometry) => boolean>(() => true);
   const rootNode = document.createElement('div'); document.body.append(rootNode);
   const root = createRoot(rootNode);
   function Surface() {
@@ -90,6 +91,13 @@ it.each([false,true])('from the selected line compares timing, previews without 
     expect(button('采纳延镜版').disabled).toBe(false);
     await click('试听延镜版');
     expect(preview.mock.calls[0]![0].shots[0]!.durationMs).toBe(5800);
+    const extension = preview.mock.calls[0]![3];
+    expect(extension.readOnlySource).toBe(before.project);
+    expect(extension.soundAudition?.variants.map(row => ({ id: row.id, window: row.window }))).toEqual(expect.arrayContaining([
+      { id: 'original', window: { startMs: 0, endMs: 4000 } },
+      { id: 'primary:extend', window: { startMs: 0, endMs: 5800 } },
+    ]));
+    expect(extension.soundAudition?.initialTakeId).toBe('primary:extend');
     if (withTakes) expect(preview.mock.calls[0]![0].editorialSequences![0]!.occurrences[0]!.sourceOutMs).toBe(5800);
     expect(editor.getSnapshot()).toBe(before);
     preview.mockClear();
@@ -123,6 +131,11 @@ it.each([false,true])('from the selected line compares timing, previews without 
     await click('试听短录保留版');
     expect(preview).toHaveBeenCalledOnce();
     expect(preview.mock.calls[0]![0].shots[0]!.audioClips[0]).toMatchObject({ assetId: short, startMs: 0, endMs: 200 });
+    const comparison = preview.mock.calls[0]![3].soundAudition!;
+    expect(comparison.variants.map(row => row.id)).toEqual(expect.arrayContaining(['original', 'primary:borrow-tail', 'short:keep']));
+    expect(comparison.variants.find(row => row.id === 'original')?.project).toBe(before.project);
+    expect(comparison.variants.find(row => row.id === 'short:keep')?.project.shots[0]!.audioClips[0]).toMatchObject({ assetId: short, startMs: 0, endMs: 200 });
+    expect(comparison.variants.find(row => row.id === 'primary:borrow-tail')?.window).toEqual({ startMs: 0, endMs: 2300 });
     expect(editor.getSnapshot()).toBe(before);
     await click('采纳短录保留版');
     expect(editor.getSnapshot()!.project.shots[0]!.dialogues[0]).toMatchObject({ text: '新句。', startMs: 0, endMs: 1000 });
