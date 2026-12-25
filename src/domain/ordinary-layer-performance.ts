@@ -2,6 +2,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { ProjectSchema, type Project } from './models/project';
 import { assertShotEditable } from './models/shotFinal';
+import { assertUnchangedParticleDriverClocks } from './models/particleEmitter';
 import { OrdinaryPopShakeRecordSchema, SecondShakeReceiptSchema, type OrdinaryLayerPopShake,
   type OrdinaryPopShakeRecord, type SecondShakeReceipt, type OrdinaryPositionComposition, type OrdinaryPositionRangeRetime,
   OrdinaryPositionGroupRetimeSchema, type OrdinaryPositionGroupRetime, type NativeGroupMember, OrdinaryTransformAmplitudeSchema, type OrdinaryTransformAmplitude } from './models/ordinaryLayerPerformance';
@@ -1157,8 +1158,12 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
   for (const row of soundGroup?.layers ?? []) member({ kind: 'layer', id: row.id, mode: row.mode,
     beforeMs: row.beforeMs, afterMs: row.afterMs });
   if (edited === base) return { project, previewProject: base, entries: results, soundGroup, members };
-  if (!span || !occurrence || !sequence) return { project: edited, previewProject: edited, entries: results, soundGroup, members };
+  // The emitter's bytes may be unchanged while the final settled native
+  // driver clock moves. Check the materialized occurrence before projecting
+  // it back into a private Take (or directly returning the source edit).
   const alternate = edited.shots.find(row => row.id === shotId)!;
+  assertUnchangedParticleDriverClocks(shot, alternate, '共同改时');
+  if (!span || !occurrence || !sequence) return { project: edited, previewProject: edited, entries: results, soundGroup, members };
   const existing = set ?? { shotId, activeId: createId(), takes: [] };
   const prior = existing.takes.length ? existing.takes : [{ id: existing.activeId, name: '原版', overrides: [] }];
   const takeId = createId();

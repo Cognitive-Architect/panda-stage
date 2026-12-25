@@ -5,6 +5,9 @@ import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema, frameTimeMs, evaluateShotAtTime, type Project } from '../../src/domain';
 import { inspectOrdinarySoundGroup, planOrdinaryPositionGroupRetime } from '../../src/domain/ordinary-layer-performance';
+import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
+import { setParticleEmitter } from '../../src/domain/services/ParticleEmitterService';
+import { sampleAttachedParticles } from '../../src/domain/particle-attachment';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { AnimationCurvePanel } from '../../src/renderer/features/timeline/AnimationCurvePanel';
 import { OrdinaryGroupRetimeControls } from '../../src/renderer/features/timeline/OrdinaryGroupRetimeControls';
@@ -1173,4 +1176,72 @@ it('requires explicit selected-key mapping for a scaled independent sound anchor
     soundGroup: { ...input.soundGroup, eventMapping: 'selected-key' } });
   expect(planned.soundGroup?.eventMapping).toEqual({ beforeMs: 333, afterMs: 583 });
   expect(editorialClock(planned.project).spans[1]!.shot.audioClips[0]).toEqual({ ...clip, startMs: 750, endMs: 1000 });
+});
+
+it.each([false, true])('protects a direct unselected particle audio clock during independent SFX group edits (occurrence=%s)', (withOccurrence) => {
+  const original = fixture(withOccurrence);
+  const shot = original.shots[0]!, driven = shot.audioClips[0]!, unrelated = { ...driven, id: randomUUID(), name: '独立拟音' };
+  const withAudio = ProjectSchema.parse({ ...original, shots: [{ ...shot, audioClips: [driven, unrelated] }] });
+  const particle = setParticleEmitter(withAudio, IDS.shot, { name: '直接响点粒子', emitter: {
+    ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ff0000' },
+    driver: { kind: 'audio', id: driven.id, edge: 'start' }, space: 'world',
+  } });
+  const project = particle.project;
+  const source = project.shots[0]!;
+  expect(source.effectCues ?? []).toEqual([]);
+  const sample = (candidate: Project, view: typeof source) => {
+    const layer = view.layers.find(row => row.id === particle.layer.id)!;
+    const at = 550;
+    const evaluated = evaluateShotAtTime(view, at, candidate).layers.find(row => row.id === layer.id)!;
+    return sampleAttachedParticles(candidate, view, layer, evaluated, at);
+  };
+  const originalParticles = sample(project, source);
+  expect(originalParticles.length).toBeGreaterThan(0);
+  editor.open('/tmp/group-retime-direct-particle.pandastage', project);
+  shotStore.select(IDS.shot);
+  const sessionId = randomUUID();
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  try {
+    const state = run({ name: 'state' });
+    if (!state.ok) throw Error(state.message);
+    const revision = editor.getSnapshot()!.revision;
+    const command = (preview: boolean, moveDriven: boolean) => run({
+      name: 'layer.keyframe', shotId: IDS.shot, layerId: layers[0], session: state.data.session,
+      expectedRevision: editor.getSnapshot()!.revision, edit: {
+        kind: 'retime-position-group', preview, startMs: 0, endMs: source.durationMs,
+        ...(withOccurrence && { sequenceId, occurrenceId }),
+        entries: [{ layerId: layers[0], property, expectedKeys: nativeKeys(project, layers[0]!).slice(1, 4), offsetFrames: 2 }],
+        soundGroup: { anchor: { layerId: layers[0], property, timeMs: frameTimeMs(8) }, markers: [],
+          clips: moveDriven ? [{ expected: driven, mode: 'independent', deltaMs: 125 }] :
+            [{ expected: driven, mode: 'fixed' }, { expected: unrelated, mode: 'independent', deltaMs: 125 }] },
+      },
+    });
+    for (const preview of [true, false]) {
+      const refused = command(preview, true);
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) expect(refused.message).toMatch(/粒子/);
+      expect(editor.getSnapshot()!.project).toEqual(project);
+      expect(editor.getSnapshot()!.revision).toBe(revision);
+      expect(editor.history.getSnapshot().undoCount).toBe(0);
+    }
+    const preview = command(true, false);
+    expect(preview.ok, preview.ok ? undefined : preview.message).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(project);
+    const adopted = command(false, false);
+    expect(adopted.ok, adopted.ok ? undefined : adopted.message).toBe(true);
+    const result = editor.getSnapshot()!.project;
+    const target = withOccurrence ? editorialClock(result).spans[0]!.shot : result.shots[0]!;
+    if (withOccurrence) {
+      expect(result.shots[0]).toEqual(source);
+      expect(editorialClock(result).spans[1]!.shot).toEqual(source);
+    }
+    expect(target.audioClips).toEqual([driven, { ...unrelated, startMs: 625, endMs: 875 }]);
+    expect(target.layers.find(row => row.id === particle.layer.id)).toEqual(particle.layer);
+    expect(sample(result, target)).toEqual(originalParticles);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(project);
+  } finally { editor.clear(); }
 });
