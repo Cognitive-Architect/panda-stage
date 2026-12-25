@@ -2,6 +2,9 @@ import { AudioClipService, CharacterService, DialogueService, resolveExpressionV
 import { planGenesisVisual } from '../../domain/services/GenesisVisualService';
 import { resolveCharacterPartVisualSource } from '../../domain';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
+import { analyzeRehearsalSharedImpact } from '../../domain/services/RehearsalChanges';
+import { artworkReturnShotBlock } from '../../domain/services/ShotArtworkReturnService';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { scanAssetReferences, scanCharacterReferences } from '../../domain/validators/referenceScanner';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
@@ -110,7 +113,7 @@ function replacementMapping(mapping: ImageMapping, { width, height }: { width: n
 }
 
 export function prepareDesktopAssetReplacement(
-  project: Project, command: Command, assertAssetAvailable: (id: string) => void,
+  project: Project, command: Pick<Command, 'sourceAssetId' | 'replacementAssetId' | 'scope'>, assertAssetAvailable: (id: string) => void,
 ) {
   const { sourceAssetId, replacementAssetId, scope } = command;
   const source = project.assets.find(asset => asset.id === sourceAssetId);
@@ -275,4 +278,34 @@ export function prepareDesktopAssetReplacement(
     requestedTargets: selection.size, omittedByLimit: 0, originalReferenceCount: before.length,
     remainingReferenceCount: remaining.length, remainingReferences: remaining.slice(0, 40), targets: rows, sharedDefinitionImpacts: sharedImpacts,
   } };
+}
+
+/** Native observation scope for the exact candidate produced by the replacement planner.
+ * An unchanged comparison Shot is only observation context, not an edit target.
+ * Repeated/private occurrences require the existing independent-copy workflow;
+ * never pretend that changing the shared source Shot changes only one occurrence. */
+export function prepareObservedAssetReplacement(project: Project, command: Pick<Command, 'sourceAssetId' | 'replacementAssetId' | 'scope'>,
+  assertAssetAvailable: (id: string) => void, controlShotIds: readonly string[] = []) {
+  const prepared = prepareDesktopAssetReplacement(project, command, assertAssetAvailable);
+  const source = project.assets.find(row => row.id === command.sourceAssetId);
+  const replacement = project.assets.find(row => row.id === command.replacementAssetId);
+  const impact = analyzeRehearsalSharedImpact(project, prepared.project);
+  const changedShots = project.shots.filter((shot, index) => stableReceiptJson(shot) !== stableReceiptJson(prepared.project.shots[index]));
+  const affectedShotIds = [...new Set([...changedShots.map(shot => shot.id), ...impact.affectedShotIds])];
+  const controls = [...new Set(controlShotIds)];
+  const shotIds = [...affectedShotIds, ...controls];
+  const repeatedLocal = command.scope.kind === 'selected' && changedShots.some(shot =>
+    (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shot.id)).length > 1);
+  const protectedShot = project.shots.find(shot => affectedShotIds.includes(shot.id) && artworkReturnShotBlock(project, shot));
+  const missingControl = controls.some(id => !project.shots.some(shot => shot.id === id) || affectedShotIds.includes(id));
+  const observationUnavailable = !prepared.receipt.canApply ? '选定范围尚未全部通过换源规划。'
+    : source?.kind !== 'image' || replacement?.kind !== 'image' || !source.sha256 || !replacement.sha256 ? '真实画面对照需要两张已有确切文件版本的图片。'
+    : protectedShot ? `受保护镜头「${protectedShot.name}」需在原编辑入口处理。`
+    : repeatedLocal ? '所选源镜头有多次出场，请先为本次出场建立独立镜头，不能把源镜修改当成单次出场。'
+    : !affectedShotIds.length ? '此定义目前没有可观察的受影响镜头。'
+    : missingControl ? '独立对照须是存在且未受影响的镜头。'
+    : shotIds.length > 32 ? '观察范围超过已有排练上限，请分组选定合法引用。' : undefined;
+  const artwork = source?.kind === 'image' && replacement?.kind === 'image' && source.sha256 && replacement.sha256
+    ? { before: { id: source.id, sha256: source.sha256 }, after: { id: replacement.id, sha256: replacement.sha256 } } : undefined;
+  return { ...prepared, affectedShotIds, shotIds, impact, observationUnavailable, artwork };
 }

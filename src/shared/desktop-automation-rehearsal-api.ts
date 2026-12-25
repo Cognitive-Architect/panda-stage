@@ -1,3 +1,4 @@
+import { AssetReplacementInputFields } from './desktop-automation-asset-replacement-api';
 import { OccurrenceKeyReworkInputSchema } from '../domain/models/occurrenceKeyRework';
 import { ReceiptModeSchema } from './receipt-mode';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
@@ -27,6 +28,7 @@ export { RehearsalSelectorSchema };
 export const ArtworkVersionSchema = z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) });
 export const ShotArtworkVersionsSchema = z.strictObject({
   shotId: z.uuid(), before: ArtworkVersionSchema, after: ArtworkVersionSchema,
+  sharedDefinition: z.literal(true).optional(),
 });
 export type ShotArtworkVersions = z.infer<typeof ShotArtworkVersionsSchema>;
 export const ShotArtworkReturnInputSchema = z.strictObject({
@@ -720,6 +722,10 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
   const variant = z.strictObject({ label: z.string().trim().min(1).max(120), operations: z.array(operation).min(1).max(48) });
   const direction = z.string().trim().min(1).max(60);
   return z.strictObject({ name: z.literal('rehearsal'), ...scope, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('asset-replacement-plan'), expectedRevision: TimeMsSchema, ...AssetReplacementInputFields }),
+    z.strictObject({ kind: z.literal('asset-replacement-start'), expectedRevision: TimeMsSchema, ...AssetReplacementInputFields,
+      controlShotIds: z.array(z.uuid()).max(8).optional(),
+    }),
     z.strictObject({ kind: z.literal('artwork-return-impact'), expectedRevision: TimeMsSchema,
       input: ShotArtworkReturnInputSchema.extend({
         targets: z.array(z.strictObject({ layerId: z.uuid(), partId: z.uuid().optional() })).min(1).max(128).optional(),

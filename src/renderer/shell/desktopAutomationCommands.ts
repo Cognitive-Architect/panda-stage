@@ -616,9 +616,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             { id: operationId, revisionOf: { kind: action.kind, reviewId: saved.id, selection, preserveConflicts, groups } });
           const styleRevisionScope = directorStyleOccurrenceScope(saved);
           if (styleRevisionScope) directorRevisionReceipt = { ...directorRevisionReceipt, styleRevisionScope };
-          const artworkVersions = saved.artworkVersions?.filter(({ shotId }) =>
-            directorRevisionReceipt?.changes.some(({ path: [, owner] }) => owner && 'id' in owner && owner.id === shotId))
-            .map(({ shotId, before, after }) => ({ shotId, before: after, after: before }));
+          const artworkVersions = saved.artworkVersions?.filter(({ shotId, sharedDefinition }) =>
+            directorRevisionReceipt?.changes.some(({ path: [root, owner] }) => root && 'field' in root &&
+              (root.field === 'shots' && owner && 'id' in owner && owner.id === shotId ||
+               sharedDefinition && root.field === 'characters' && directorRevisionReceipt?.sharedShotIds?.includes(shotId))))
+            .map(({ shotId, before, after, sharedDefinition }) => ({ shotId, before: after, after: before, ...(sharedDefinition && { sharedDefinition }) }));
           if (artworkVersions?.length) directorRevisionReceipt = { ...directorRevisionReceipt, artworkVersions };
         } } : {}) });
       return outcome(current.revision, { status: action.kind === 'restore' ? 'restored' : 'reversed', reviewId: saved.id,

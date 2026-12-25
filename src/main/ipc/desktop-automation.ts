@@ -3243,8 +3243,8 @@ export async function startDesktopAutomation(options: {
                 (receipt.sourceSelectionIds?.[index] ?? undefined) === selection.selectionId;
               return same && owner && 'id' in owner ? [owner.id] : [];
             }));
-            const sources = receipt.artworkVersions.filter(({ shotId }) =>
-              (!groups || groups.some(group => group.kind === 'content' && group.shotId === shotId)) &&
+            const sources = receipt.artworkVersions.filter(({ shotId, sharedDefinition }) =>
+              (!groups || groups.some(group => group.kind === 'content' && group.shotId === shotId || sharedDefinition && group.kind === 'shared')) &&
               (!selectedShots || selectedShots.has(shotId)));
             try {
               // Both reverse and restore invert their respective actual persisted
@@ -5205,8 +5205,9 @@ export async function startDesktopAutomation(options: {
             }
             if (sequenceMedia.data) try { await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, sequenceMedia.data); }
             catch { release?.(); return failure('REVISION_CONFLICT', '混合续排素材已变化，未采纳。'); }
-            if (comicLiveArtwork?.length) try { await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, comicLiveArtwork); }
-            catch { release?.(); return failure('REVISION_CONFLICT', '换梗现场所需画稿已变化，未采纳。'); }
+            const liveArtwork = comicLiveArtwork ?? changedArtwork;
+            if (liveArtwork?.length) try { await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, liveArtwork); }
+            catch { release?.(); return failure('REVISION_CONFLICT', '试演所需画稿已变化，未采纳。'); }
             if (!await currentComparisons()) {
               release?.(); return failure('REVISION_CONFLICT', '对照的原戏许可或保存来源已变化，未采纳新戏。');
             }

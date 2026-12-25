@@ -1,3 +1,4 @@
+import { prepareObservedAssetReplacement } from './desktopAutomationAssetReplacement';
 import { planOccurrenceSound, planOccurrenceSoundAudition, type OccurrenceSoundAuditionPlan, type OccurrenceSoundInput } from '../../domain/services/EditorialCueRetimeService';
 import { compareOccurrenceKeyNeighborhood, planOccurrenceKeyRework, type OccurrenceKeyReworkInput } from '../../domain/services/ShotTakeComposeService';
 import { selectExportAudioGroups } from '../../domain/selectors/editorialMix';
@@ -119,6 +120,7 @@ type SequencePlan = {
   inputCost: number;
 };
 type Set = {
+  assetReplacement?: true;
   occurrenceKey?: { input: OccurrenceKeyReworkInput; review?: { revision: number; source: Project;
     plan: Extract<ReturnType<typeof planOccurrenceKeyRework>, { status: 'ready' }>; viewed: boolean };
     accepted?: { revision: number; takeId: string }; conflict?: string; acceptedArchive?: RehearsalDraft };
@@ -718,6 +720,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         editor.retainedScreening?.receiptId === sets.get(action.setId)?.screeningStage))
     return { ok: false, code: 'REVISION_CONFLICT', message: '留存候选尚未通过正式素材核对。' };
 
+  if (stagedIds.some(id => sets.get(id)?.assetReplacement) &&
+      !['compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind))
+    return { ok: false, code: 'INVALID_REQUEST', message: '换源候选只允许按原范围观察、采纳或释放。' };
+
   // Ordinary set operations, particularly confirm/retain/derive, must not
   // turn this occurrence-specific authorization into a source-Shot edit.
   const occurrenceAction = action.kind === 'occurrence-key-find' || action.kind === 'occurrence-key-start' || action.kind === 'occurrence-key-review' ||
@@ -1249,6 +1255,30 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     if (action.kind === 'release' && !action.candidateId && sets.get(action.setId)?.occurrenceKey) {
       sets.delete(action.setId);
       return result({ status: 'released', setId: action.setId });
+    }
+    if (action.kind === 'asset-replacement-plan' || action.kind === 'asset-replacement-start') {
+      if (action.expectedRevision !== editor.current.revision)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新核对素材及引用。' };
+      const base = editor.current.project;
+      const prepared = prepareObservedAssetReplacement(base, action, id => editorProjectStore.assertAssetNotDeleting(id),
+        action.kind === 'asset-replacement-start' ? action.controlShotIds : undefined);
+      const receipt = { ...prepared.receipt, affectedShotIds: prepared.affectedShotIds, shotIds: prepared.shotIds,
+        observationUnavailable: prepared.observationUnavailable, revision: editor.current.revision };
+      if (action.kind === 'asset-replacement-plan') return result(receipt);
+      if (prepared.observationUnavailable || !prepared.artwork)
+        return { ok: false, code: 'INVALID_REQUEST', message: prepared.observationUnavailable ?? '素材版本未核对。' };
+      const set: Set = { id: crypto.randomUUID(), goal: '确切引用换源 · 原版与候选', shotIds: prepared.shotIds,
+        base, revision: editor.current.revision, scopeOptions: { allowSharedDefinitions: prepared.impact.hasSharedChanges },
+        candidates: new Map(), assetReplacement: true };
+      const original = makeCandidate(set, '原版', base, []);
+      const candidate = makeCandidate(set, '选定范围 · 换源', prepared.project, []);
+      // Shared definitions can change the actual image without a Shot-local
+      // delta. Pin the same two versions to every affected Shot explicitly,
+      // so the existing Main confirmation/retention gate checks real bytes.
+      candidate.artworkVersions = prepared.affectedShotIds.map(shotId => ({ shotId, ...prepared.artwork!,
+        ...(prepared.impact.affectedShotIds.includes(shotId) && { sharedDefinition: true as const }) }));
+      sets.set(set.id, set);
+      return result({ ...receipt, setId: set.id, candidates: [summary(original, base), summary(candidate, base)] });
     }
     if (action.kind === 'artwork-return-impact') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请重新检查画稿。' };
@@ -4129,6 +4159,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return { ok: false, code: 'INVALID_REQUEST', message: '请先关闭当前试听或预览窗口，再切换响点方案。' };
         const candidate = find(action.candidateId);
         const liveCandidate = action.currentCandidate;
+        if (set.assetReplacement && !liveCandidate) return { ok: false, code: 'INVALID_REQUEST', message: '换源须预览同一工程修订与确切候选版本。' };
         if (candidate.comicListenerLocal && (!liveCandidate ||
             set.candidates.get(candidate.comicListenerLocal.candidateId)?.version !== candidate.comicListenerLocal.candidateVersion))
           return { ok: false, code: 'INVALID_REQUEST', message: '局部候选须从当前完整候选版本实际原速试听。' };
@@ -4262,6 +4293,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (candidate.comicListenerLocal && (!candidate.localListenerPreviewed || action.acceptPartialMedia ||
             set.candidates.get(candidate.comicListenerLocal.candidateId)?.version !== candidate.comicListenerLocal.candidateVersion))
           return { ok: false, code: 'INVALID_REQUEST', message: '局部候选须先实际原速试听，原候选与来源版本仍须有效。' };
+        if (set.assetReplacement && !editor.prepareConfirmation && !editor.confirmationId)
+          return { ok: false, code: 'UNAVAILABLE', message: '换源采纳须由正式主进程核对真实画稿。' };
         const current = editor.current.project;
         if (set.comicOccurrenceScope) {
           const projection = candidate.comicListenerOccurrence;

@@ -1,3 +1,4 @@
+import { AssetReplacementRehearsalControls } from './AssetReplacementRehearsalControls';
 import type { StoryLocation } from '../../domain/models/editorialStoryLocation';
 import { EditorialStorySearch } from './EditorialStorySearch';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
@@ -1095,6 +1096,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         setAudition({ input, requestId, revision, audition: proposal.audition as CastingAuditionReceipt['audition'], context: proposal.context as CastingAuditionReceipt['context'] });
         showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
       })} />
+    {session && currentProject?.id === projectId && <AssetReplacementRehearsalControls key={`${session.instanceId}:${session.sessionId}:${revision}`} project={currentProject} revision={revision} session={session} disabled={pending || !visible} onStatus={setNotice} />}
     <VoiceAuditionControls key={shot.id + ':' + revision} shot={shot} shots={shots}
       projectRoot={editorProjectStore.getSnapshot()?.projectRoot} disabled={!session || pending || !visible}
       search={(search, receive) => handle(async run => {

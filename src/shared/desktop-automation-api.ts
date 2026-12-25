@@ -74,6 +74,7 @@ import { IdleModeSchema, IdleRenderActionSchema } from './export-idle';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
 import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSilhouetteProbeSchema, ObservationSilhouetteWindowSchema, ObservationSamplesSchema } from './desktop-frame-observation';
+import { AssetReplacementInputFields } from './desktop-automation-asset-replacement-api';
 import { makeDesktopRehearsalSchema, rehearseSequenceStart, RetainedBatchScreeningSchema, RehearsalDraftSchema, ShotArtworkReturnInputSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
 import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema, FlaShapeTweenTrajectorySchema } from '../domain/models/flaShapeTween';
@@ -500,31 +501,7 @@ export type DesktopRehearsalFrameSummaryCommand = z.infer<typeof DesktopRehearsa
 
 
 const AssetMetadataFields = { name: NameSchema.optional(), keywords: AssetKeywordsSchema.optional() };
-const SkinReplacementTargetIdentity = { characterId: z.uuid(), skinId: z.uuid() };
-const AssetReplacementTargetSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('character-part'), characterId: z.uuid(), partId: z.uuid() }),
-  z.strictObject({ kind: z.literal('instance-part'), shotId: z.uuid(), layerId: z.uuid(), partId: z.uuid() }),
-  z.strictObject({ kind: z.literal('dialogue-voice'), shotId: z.uuid(), dialogueId: z.uuid() }),
-  z.strictObject({ kind: z.literal('audio-clip'), shotId: z.uuid(), clipId: z.uuid() }),
-  z.strictObject({ kind: z.literal('layer'), shotId: z.uuid(), layerId: z.uuid() }),
-  z.strictObject({ kind: z.literal('character-body'), characterId: z.uuid() }),
-  z.strictObject({ kind: z.literal('character-expression'), characterId: z.uuid(), expressionId: z.uuid() }),
-  z.strictObject({ kind: z.literal('character-mouth'), characterId: z.uuid() }),
-  z.strictObject({ kind: z.literal('character-head'), characterId: z.uuid() }),
-  z.strictObject({ kind: z.literal('mouth-pose'), characterId: z.uuid(), poseId: z.uuid() }),
-  z.strictObject({ kind: z.literal('skin-whole'), ...SkinReplacementTargetIdentity }),
-  z.strictObject({ kind: z.literal('skin-part'), ...SkinReplacementTargetIdentity, partId: z.uuid() }),
-  z.strictObject({ kind: z.literal('skin-expression'), ...SkinReplacementTargetIdentity, expressionId: z.uuid() }),
-  z.strictObject({ kind: z.literal('skin-mouth'), ...SkinReplacementTargetIdentity }),
-  z.strictObject({ kind: z.literal('skin-pose'), ...SkinReplacementTargetIdentity, poseId: z.uuid() }),
-]);
-const AssetReplacementShape = {
-  ...Scene, expectedRevision: TimeMsSchema, sourceAssetId: z.uuid(), replacementAssetId: z.uuid(),
-  scope: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('project') }),
-    z.strictObject({ kind: z.literal('selected'), targets: z.array(AssetReplacementTargetSchema).min(1).max(100) }),
-  ]),
-};
+const AssetReplacementShape = { ...Scene, expectedRevision: TimeMsSchema, ...AssetReplacementInputFields };
 const AssetAuthorEditSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('image'), assetId: z.uuid(), changes: z.strictObject({
     ...AssetMetadataFields, usage: ImageAssetUsageSchema.optional(),

@@ -170,8 +170,10 @@ export const DirectorReceiptSchema = z.strictObject({
     (!receipt.revisionOf && receipt.deferredRehearsalBeats.every(beat => receipt.shotIds.includes(beat.shotId))),
   'Deferred notes only describe the original rehearsal scope.').refine(receipt => !receipt.sourceSelectionIds || receipt.sourceSelectionIds.length === receipt.changes.length,
   'Source selection IDs must match the recorded changes.').refine(receipt => receipt.artworkVersions?.every(version =>
-    receipt.shotIds.includes(version.shotId) && receipt.changes.some(({ path: [, owner] }) =>
-      owner && 'id' in owner && owner.id === version.shotId)) ?? true,
+    receipt.shotIds.includes(version.shotId) && (receipt.changes.some(({ path: [root, owner] }) =>
+      root && 'field' in root && root.field === 'shots' && owner && 'id' in owner && owner.id === version.shotId) ||
+      (version.sharedDefinition === true && receipt.sharedScope && receipt.sharedShotIds?.includes(version.shotId) &&
+        receipt.changes.some(({ path: [root] }) => root && 'field' in root && root.field === 'characters')))) ?? true,
   'Artwork versions must belong to an updated Shot.').refine(receipt => receipt.changes.every(change => {
   const [root, shot] = change.path;
   if (root && 'field' in root && root.field !== 'shots') return receipt.sharedScope === true;
