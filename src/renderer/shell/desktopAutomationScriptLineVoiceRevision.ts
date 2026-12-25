@@ -2,6 +2,7 @@ import { resolveCompositionAudioClips, resolveCompositionDialogues } from '../..
 import type { OccurrenceSoundAuditionPlan } from '../../domain/services/EditorialCueRetimeService';
 import type { EditorialPreviewGeometry } from '../features/shots/GenesisScriptContext';
 import type { Project } from '../../domain';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
@@ -72,10 +73,25 @@ export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSna
   // cannot prove either original source path still has the accepted bytes.
   await verifyCurrentAudioPins(snapshot, pins, api, live);
   if (!live()) throw new Error('工程已变化，未采纳新录音。');
-  return { project: candidate, receipt: { shotId: plan.shotId, dialogueId: plan.dialogueId, target: plan.target, mode, assetId: plan.assetId,
+  return { project: candidate, pins, scopeKey: scriptLineVoiceCandidateScope(snapshot.project, input, mode, subtitleOpening), receipt: { shotId: plan.shotId, dialogueId: plan.dialogueId, target: plan.target, mode, assetId: plan.assetId,
     recordingTiming: choice.recordingTiming, dialogueTiming: choice.dialogueTiming,
     subtitleTiming: { startMs: subtitleStartMs, endMs: choice.subtitleTiming.endMs },
     borrowTail: choice.borrowTail, extension: choice.extension, timingImpact: scriptLineVoiceTimingImpact(snapshot.project, candidate, input.shotId, input.dialogueId), soundChanges: choice.soundChanges, unassociatedSounds: plan.unassociatedSounds, mouth: plan.mouth, mouthPoseCount } };
+}
+
+/** Match only the formal author input, not command/request envelopes. Normalize
+ * omitted defaults but keep omitted and empty borrowable ranges distinct. */
+export function scriptLineVoiceCandidateScope(project: Project, input: ScriptLineVoiceRevisionInput, mode: ScriptLineVoiceMode,
+  subtitleOpening: ScriptLineSubtitleOpening) {
+  const asset = project.assets.find(row => row.id === input.assetId);
+  return stableReceiptJson({ sourceId: input.sourceId, shotId: input.shotId, dialogueId: input.dialogueId,
+    text: input.text.trim(), assetId: input.assetId, sourceStartMs: input.sourceStartMs ?? 0,
+    sourceEndMs: input.sourceEndMs ?? (asset?.kind === 'audio' ? asset.durationMs : undefined),
+    recordingStartMs: input.recordingStartMs, mode, subtitleOpening, allowExtendShot: !!input.allowExtendShot,
+    reservedTailSilenceMs: input.reservedTailSilenceMs ?? 0, lockedDialogueIds: input.lockedDialogueIds ?? [],
+    manualPerformancePolicy: input.manualPerformancePolicy ?? 'keep-in-place', protectedRanges: input.protectedRanges ?? [],
+    borrowableRanges: input.borrowableRanges, soundCuePolicies: input.soundCuePolicies ?? [],
+    followGeneratedDialogueIds: input.followGeneratedDialogueIds ?? [], followPerformanceEventIds: input.followPerformanceEventIds ?? [] });
 }
 
 const modeLabels: Record<ScriptLineVoiceMode, string> = {
@@ -87,22 +103,52 @@ type AuditionWindow = OccurrenceSoundAuditionPlan['window'];
 /** Use the formal candidate's actual affected members, not a guessed number of
  * milliseconds around the audio onset. The same neighboring line identities
  * are compared in all versions, with their real (possibly moved) ends. */
-function voiceComparisonWindows(snapshot: Project, shotId: string, dialogueId: string,
+function voiceComparisonWindows(snapshot: Project, sourceId: string, shotId: string, dialogueId: string,
   variants: { id: string; project: Project; prepared?: PreparedVoice }[]) {
   const originalShot = snapshot.shots.find(row => row.id === shotId)!;
   const dialogueIds = new Set([dialogueId]);
   const audioIds = new Set<string>();
   const eventIds = new Set<string>();
+  const pauses: AuditionWindow[] = [];
   let extendsShot = false, coversShortfall = false;
   for (const { prepared } of variants) {
     if (!prepared) continue;
-    const { borrowTail, soundChanges, extension } = prepared.receipt;
+    const { borrowTail, soundChanges, extension, timingImpact } = prepared.receipt;
     borrowTail?.movedDialogueIds.forEach(id => dialogueIds.add(id));
     borrowTail?.movedAudioClipIds.forEach(id => audioIds.add(id));
     borrowTail?.followedEventIds.forEach(id => eventIds.add(id));
     soundChanges.forEach(row => audioIds.add(row.clipId));
+    if (borrowTail?.borrowedPause) pauses.push(borrowTail.borrowedPause);
+    // Generated or detached mouths and actual changed events can fall
+    // outside the dialogue interval. Use their real impact, including IDs
+    // present on only one side, rather than inferring related performances.
+    for (const row of timingImpact) {
+      if (row.disposition === 'fixed') continue;
+      if (row.kind === 'mouth' || row.kind === 'performance') eventIds.add(row.id);
+      else if (row.kind === 'sound') audioIds.add(row.id);
+      else dialogueIds.add(row.id);
+    }
     extendsShot ||= !!extension;
     coversShortfall ||= extension?.purpose === 'cover-shortfall';
+  }
+  // Explicit source/event/cue ownership makes even a fixed reaction relevant.
+  // An unrelated expression on the same actor at a nearby time does not.
+  for (const { project } of variants) {
+    const shot = project.shots.find(row => row.id === shotId)!;
+    const anchors = (shot.dialogueAnchors ?? []).filter(row => dialogueIds.has(row.dialogueId));
+    const anchorIds = new Set(anchors.map(row => row.id));
+    anchors.forEach(row => { if (row.target.kind === 'event') eventIds.add(row.target.eventId); });
+    const captured = project.genesisScriptSources?.find(row => row.id === sourceId)?.shots.find(row => row.shotId === shotId);
+    captured?.performances.filter(row => row.dialogueId && dialogueIds.has(row.dialogueId))
+      .forEach(row => row.events.forEach(event => eventIds.add(event.id)));
+    for (const cue of shot.effectCues ?? []) {
+      if (!cue.dialogueIds?.some(id => dialogueIds.has(id)) &&
+        !(cue.driver.kind === 'dialogue' && dialogueIds.has(cue.driver.id)) &&
+        !(cue.driver.kind === 'dialogue-anchor' && anchorIds.has(cue.driver.id)) &&
+        !(cue.driver.kind === 'event' && eventIds.has(cue.driver.id))) continue;
+      cue.eventIds.forEach(id => eventIds.add(id));
+      cue.audioClipIds.forEach(id => audioIds.add(id));
+    }
   }
   const ordered = [...originalShot.dialogues].filter(row => row.endMs > row.startMs).sort((a, b) => a.startMs - b.startMs);
   const selectedPositions = ordered.flatMap((row, index) => dialogueIds.has(row.id) ? [index] : []);
@@ -117,11 +163,16 @@ function voiceComparisonWindows(snapshot: Project, shotId: string, dialogueId: s
     const lines = resolveCompositionDialogues(variant.project, shot);
     const clips = resolveCompositionAudioClips(variant.project, shot);
     const selectedLines = lines.filter(row => dialogueIds.has(row.id));
-    const bound = new Set(selectedLines.map(row => row.audioClipId));
+    const bound = new Set(selectedLines.flatMap(row => row.voiceSplice?.clips.map(clip => clip.id) ?? [row.audioClipId]));
+    // Read the original and candidate independently. Include a point
+    // expression's visible frame, not a zero-duration range ending at it.
+    const eventRanges = shot.timelineEvents.filter(row => eventIds.has(row.id) ||
+      row.type === 'mouth-pose' && row.dialogueId && dialogueIds.has(row.dialogueId)).map(row =>
+      ({ startMs: row.startMs, endMs: row.startMs === row.endMs ? row.endMs + Math.ceil(1000 / variant.project.fps) : row.endMs }));
     const ranges = [
       ...selectedLines.flatMap(row => [row, ...(row.subtitleWindow ? [row.subtitleWindow] : [])]),
       ...clips.filter(row => bound.has(row.id) || audioIds.has(row.id)),
-      ...shot.timelineEvents.filter(row => eventIds.has(row.id)),
+      ...eventRanges, ...pauses,
     ];
     if (!ranges.length) throw new Error('没有可核对的对白时段。');
     const startMs = Math.max(0, Math.min(...ranges.map(row => row.startMs)));
@@ -147,7 +198,7 @@ function voiceComparisonWindows(snapshot: Project, shotId: string, dialogueId: s
     if (window.endMs <= startMs) throw new Error('候选没有可试听的实际时段。');
     const pins = [...new Set(clips.filter(clip => clip.startMs < window.endMs && clip.endMs > startMs && !clip.muted && clip.volume > 0)
       .map(clip => clip.assetId))].map(assetId => ({ assetId, sha256: variant.project.assets.find(asset => asset.id === assetId)?.sha256 }));
-    return { id: variant.id, window, pins };
+    return { id: variant.id, window, pins: [...pins, ...(variant.prepared?.pins ?? [])] };
   });
 }
 
@@ -194,7 +245,7 @@ export async function prepareScriptLineVoiceComparison(snapshot: EditorProjectSn
   }
   // The source verification belongs to each actual variant's window. One
   // unavailable alternate must not block the selected original or primary.
-  let windows = voiceComparisonWindows(snapshot.project, input.shotId, input.dialogueId, variants);
+  let windows = voiceComparisonWindows(snapshot.project, input.sourceId, input.shotId, input.dialogueId, variants);
   const unavailableIds = new Set<string>();
   for (const row of windows) {
     try { await verifyCurrentAudioPins(snapshot, row.pins, api, live); }
@@ -209,7 +260,7 @@ export async function prepareScriptLineVoiceComparison(snapshot: EditorProjectSn
     for (let index = variants.length - 1; index >= 0; index--) {
       if (unavailableIds.has(variants[index]!.id)) variants.splice(index, 1);
     }
-    windows = voiceComparisonWindows(snapshot.project, input.shotId, input.dialogueId, variants);
+    windows = voiceComparisonWindows(snapshot.project, input.sourceId, input.shotId, input.dialogueId, variants);
   }
   const stillCurrent = () => instance !== null && editorProjectStore.getProjectInstanceId() === instance && editorProjectStore.getSnapshot() === snapshot;
   const validateSoundAudition = async (variantId: string) => {
@@ -231,14 +282,62 @@ export async function prepareScriptLineVoiceComparison(snapshot: EditorProjectSn
     }) };
   const geometry: EditorialPreviewGeometry = { width: initial.project.width, height: initial.project.height, fit: 'contain',
     startTimeMs: window.startMs, startPaused: true, readOnlySource: snapshot.project, soundAudition, validateSoundAudition };
-  return { project: initial.project, geometry, receipt: initial.prepared?.receipt,
+  const adoption = variants.flatMap(({ id, prepared }) => prepared ? [{ id, prepared, auditionKey: crypto.randomUUID(),
+    pins: windows.find(row => row.id === id)!.pins }] : []);
+  return { project: initial.project, geometry, receipt: initial.prepared?.receipt, adoption,
     audition: { initialId, variants: soundAudition.variants.map(({ id, label, window, project }) => {
       const prepared = variants.find(row => row.id === id)?.prepared?.receipt;
       return { id, label, window, shotDurationMs: project.shots.find(shot => shot.id === input.shotId)!.durationMs,
-        ...(prepared ? { mode: prepared.mode, assetId: prepared.assetId, dialogueTiming: prepared.dialogueTiming, recordingTiming: prepared.recordingTiming, timingImpact: prepared.timingImpact }
+        ...(prepared ? { auditionKey: adoption.find(row => row.id === id)!.auditionKey, mode: prepared.mode, assetId: prepared.assetId, dialogueTiming: prepared.dialogueTiming, recordingTiming: prepared.recordingTiming, timingImpact: prepared.timingImpact }
           : { assetId: plan.oldAssetId, dialogueTiming: plan.oldTiming, recordingTiming: plan.oldRecording }) };
     }),
       shortRecording, unavailable } };
+}
+
+type VoiceComparison = Awaited<ReturnType<typeof prepareScriptLineVoiceComparison>>;
+
+// The existing overlay owns playback; this short-lived receipt simply retains
+// the exact native candidate already admitted to it. At most one comparison
+// per immutable editor snapshot, collected with that snapshot. Nothing is
+// persisted and no second editor/session/undo owner is created. Remember
+// only prior proof keys (not prior projects) so eviction by another admitted
+// preview cannot accidentally turn an already-reviewed scope into a direct
+// unreviewed edit, including across a panel remount.
+const admittedComparisons = new WeakMap<EditorProjectSnapshot, {
+  instance: number | null; owner?: string; adoption: VoiceComparison['adoption']; seen: Map<string, string>;
+}>();
+const ownedVoiceScope = (owner: string | undefined, scope: string) => stableReceiptJson([owner ?? null, scope]);
+export function rememberScriptLineVoiceComparison(snapshot: EditorProjectSnapshot, comparison: VoiceComparison, owner?: string) {
+  const instance = editorProjectStore.getProjectInstanceId(), prior = admittedComparisons.get(snapshot);
+  const seen = new Map(prior && prior.instance === instance ? prior.seen : []);
+  comparison.adoption.forEach(row => seen.set(ownedVoiceScope(owner, row.prepared.scopeKey), row.auditionKey));
+  admittedComparisons.set(snapshot, { instance, owner, adoption: comparison.adoption, seen });
+}
+export function previouslyAdmittedVoiceAuditionKey(snapshot: EditorProjectSnapshot, input: ScriptLineVoiceRevisionInput,
+  mode: ScriptLineVoiceMode, subtitleOpening: ScriptLineSubtitleOpening, owner?: string) {
+  const retained = admittedComparisons.get(snapshot);
+  return retained && retained.instance === editorProjectStore.getProjectInstanceId()
+    ? retained.seen.get(ownedVoiceScope(owner, scriptLineVoiceCandidateScope(snapshot.project, input, mode, subtitleOpening))) : undefined;
+}
+
+/** GUI and Agent both adopt the actual admitted variant when still current,
+ * rechecking the same recording bytes. Explicit new unpreviewed author
+ * operations retain the existing direct native preparation path. */
+export async function prepareScriptLineVoiceAdoption(snapshot: EditorProjectSnapshot, input: ScriptLineVoiceRevisionInput,
+  mode: ScriptLineVoiceMode, subtitleOpening: ScriptLineSubtitleOpening, api: NativeAudio, live: () => boolean,
+  requestId: string, owner?: string, auditionKey?: string) {
+  const admitted = admittedComparisons.get(snapshot);
+  const key = scriptLineVoiceCandidateScope(snapshot.project, input, mode, subtitleOpening);
+  const required = auditionKey ?? previouslyAdmittedVoiceAuditionKey(snapshot, input, mode, subtitleOpening, owner);
+  const exact = admitted && admitted.instance === editorProjectStore.getProjectInstanceId() && admitted.owner === owner
+    ? admitted.adoption.find(row => row.prepared.scopeKey === key && row.auditionKey === required) : undefined;
+  if (!exact) {
+    if (required) throw new Error('已试听候选或授权范围已改变，请重新试听核对。');
+    return prepareScriptLineVoiceCandidate(snapshot, input, mode, subtitleOpening, api, live, requestId);
+  }
+  await verifyCurrentAudioPins(snapshot, exact.pins, api, live);
+  if (admittedComparisons.get(snapshot) !== admitted) throw new Error('试听候选已更新，请重新核对。');
+  return { ...exact.prepared, receipt: { ...exact.prepared.receipt, auditionKey: exact.auditionKey } };
 }
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply' }>;
@@ -261,9 +360,10 @@ export async function executeDesktopScriptLineVoiceRevision(request: DesktopAuto
         command.subtitleOpening, api, live, requestId);
       if (!live()) return { ok: false, code: 'REVISION_CONFLICT', message: '分析后工程已改变，未写入。' };
       if (!preview(comparison.project, command.shotId, 'shot', comparison.geometry)) return { ok: false, code: 'UNAVAILABLE', message: '关闭占用中的预览再试。' };
+      rememberScriptLineVoiceComparison(snapshot, comparison, request.sessionId);
       return { ok: true, data: { ...comparison.receipt, audition: comparison.audition, changed: false, revision: snapshot.revision } };
     }
-    const prepared = await prepareScriptLineVoiceCandidate(snapshot, command, command.mode, command.subtitleOpening, api, live, requestId);
+    const prepared = await prepareScriptLineVoiceAdoption(snapshot, command, command.mode, command.subtitleOpening, api, live, requestId, request.sessionId, command.auditionKey);
     if (!live()) return { ok: false, code: 'REVISION_CONFLICT', message: '分析后工程已改变，未写入。' };
     editorProjectStore.updateProject(prepared.project, '采纳单句改稿及录音');
     const after = editorProjectStore.getSnapshot()!;
