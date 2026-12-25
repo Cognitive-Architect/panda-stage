@@ -5,7 +5,7 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../stores/Editor
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { editFollowMethodLibrary, followMethodProcedure, readFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
 import type { FollowMethodAction } from '../../domain/models/rehearsalFollowMethod';
-import { EditorialRangeSupportSchema, formatEditorialFrameSpan, type editorialReviewTargets } from '../../shared/rehearsal-editorial-observation';
+import { EditorialRangeSupportSchema, formatEditorialFrameSpan, type editorialReviewTargets, type editorialContinuityChoices, type editorialContinuityDetailChoices } from '../../shared/rehearsal-editorial-observation';
 import { DEFAULT_OBSERVATION_OUTPUT_SIZE, MAX_PROJECT_REHEARSAL_FRAMES, ObservationReachProbeSchema, ObservationSamplesSchema, observationRegionFits } from '../../shared/desktop-frame-observation';
 import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, EditorialReviewClueSchema, EditorialReviewEvidenceSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, RehearsalOcclusionRuleSchema, RehearsalGripRuleSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
@@ -419,6 +419,8 @@ export interface RehearsalObservationControlsProps {
   projectWindow?: { first: number; after: number; total: number; fps: number };
   editorialObservation?: { id: string; label: string; frameCount: number; fps?: number;
     reviewOccurrences?: readonly { id: string; label: string; first: number; last: number; takeId?: string }[];
+    continuityDetails?: (rule:NonNullable<z.infer<typeof EditorialReviewClueSchema>['continuity']>,frame:number) => ReturnType<typeof editorialContinuityDetailChoices>;
+    continuityChoices?: (occurrenceId:string,frame:number,actorLayerId:string) => ReturnType<typeof editorialContinuityChoices>;
     reviewTargets?: (occurrenceId: string, frame: number, takeId: string | null, layerId?: string) => ReturnType<typeof editorialReviewTargets>;
     beatAnchors?: (occurrenceId: string) => readonly { cueId: string; clipId: string; label: string }[] };
   contactLayers?: readonly { id: string; label: string }[];
@@ -427,7 +429,7 @@ export interface RehearsalObservationControlsProps {
   soundChecks?: readonly { cueId: string; clipId: string; label: string }[];
   jumpToAudit?: (shotId: string, finding: RehearsalAuditLocator, revision: number, candidateId: string, observedCandidateVersion?: number) => void;
   jumpToEyeLocation?: (picture: OcclusionPictureReference, saved?: { before: EditorProjectSnapshot; after: EditorProjectSnapshot; markId: string }) => void;
-  jumpToEditorialClue?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId?: string | null) => void;
+  jumpToEditorialClue?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId?: string | null, endpointShotId?: string) => void;
   declareAirborne?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId: string | null) => void;
   jumpToContact?: (target: ObservedContactTarget, kind: ContactJump, receiptRevision: number) => void;
   shortlistActions?: readonly { label: string; action: ObserveRehearsalAction }[];
@@ -468,6 +470,11 @@ export function RehearsalObservationControls({
   const [clueLayer, setClueLayer] = useState('');
   const [clueSource, setClueSource] = useState('');
   const [clueAirborne, setClueAirborne] = useState(false);
+  const [continuityChoice, setContinuityChoice] = useState('');
+  const [seamDetailsDraft, setSeamDetailsDraft] = useState({prop:'',head:'',target:'',leftOwner:'selected-actor' as 'selected-actor'|'unowned',
+    rightOwner:'selected-actor' as 'selected-actor'|'unowned',leftAxis:'',rightAxis:'',
+    exemption:'' as ''|'joint-displacement'|'prop-displacement'|'grip-offset'|'ownership'|'gaze-heading'});
+  const resetSeamDetails=()=>setSeamDetailsDraft({prop:'',head:'',target:'',leftOwner:'selected-actor',rightOwner:'selected-actor',leftAxis:'',rightAxis:'',exemption:''});
   const [cluePage, setCluePage] = useState(0);
   const clueAppearance = clueSelection || undefined;
   const requestedClueFrame = clueFrame.trim() ? Number(clueFrame) : NaN;
@@ -481,13 +488,33 @@ export function RehearsalObservationControls({
   const visibleCluePage = Math.min(cluePage, maxCluePage);
   const clueOptions = clueSources.slice(visibleCluePage * REVIEW_PAGE_SIZE, (visibleCluePage + 1) * REVIEW_PAGE_SIZE);
   if (clueNative && !clueOptions.includes(clueNative)) clueOptions.unshift(clueNative);
+  const seamChoices=frameInAppearance&&clueOccurrence&&clueLayer ? editorial?.continuityChoices?.(clueOccurrence,requestedClueFrame,clueLayer)??[] : [];
+  const seamChoiceKey=(entry:NonNullable<typeof seamChoices>[number])=>JSON.stringify([clueScope,requestedClueFrame,entry.value]);
+  const seam=seamChoices.find(entry=>seamChoiceKey(entry)===continuityChoice);
+  const details=seam&&editorial?.continuityDetails?.(seam.value,requestedClueFrame);
+  const detailKey=(value:{left:unknown,right:unknown})=>JSON.stringify([continuityChoice,value.left,value.right]);
+  const prop=details?.props.find(row=>detailKey(row)===seamDetailsDraft.prop);
+  const head=details?.heads.find(row=>detailKey(row)===seamDetailsDraft.head);
+  const target=details?.targets.find(row=>detailKey(row)===seamDetailsDraft.target);
+  const gazeRequested=!!(seamDetailsDraft.head||seamDetailsDraft.target||seamDetailsDraft.leftAxis||seamDetailsDraft.rightAxis);
+  const leftAxis=seamDetailsDraft.leftAxis.trim()?Number(seamDetailsDraft.leftAxis):NaN;
+  const rightAxis=seamDetailsDraft.rightAxis.trim()?Number(seamDetailsDraft.rightAxis):NaN;
+  const seamDetailValid=!seam||(!seamDetailsDraft.prop||prop)&&(!gazeRequested||head&&target&&Number.isFinite(leftAxis)&&Number.isFinite(rightAxis));
+  const seamValue=seam&&{
+    left:{...seam.value.left,...(prop&&{prop:{...prop.left,expectedOwner:seamDetailsDraft.leftOwner}}),
+      ...(head&&target&&{gaze:{headBoneId:head.left,targetLayerId:target.left,axisDeg:leftAxis}})},
+    right:{...seam.value.right,...(prop&&{prop:{...prop.right,expectedOwner:seamDetailsDraft.rightOwner}}),
+      ...(head&&target&&{gaze:{headBoneId:head.right,targetLayerId:target.right,axisDeg:rightAxis}})},
+    ...(seamDetailsDraft.exemption&&{intentionalJump:{metric:seamDetailsDraft.exemption,reason:clueNote}}),
+  };
   const clue = EditorialReviewClueSchema.safeParse({
     occurrenceId: clueOccurrence, frame: requestedClueFrame, category: clueCategory,
     expectation: clueExpectation, note: clueNote, layerId: clueLayer || undefined,
     source: clueNative && { kind: clueNative.kind, id: clueNative.id },
+    continuity: seamValue,
     technique: clueAirborne && clueLayer && clueNative?.kind === 'timeline-event' ? { kind: 'intentional-airborne' } : undefined,
   });
-  const clueValid = clue.success && frameInAppearance && (!editorial?.reviewTargets || clueTargets) &&
+  const clueValid = clue.success && seamDetailValid && frameInAppearance && (!editorial?.reviewTargets || clueTargets) &&
     (!clueSource || clueNative) && (!clueLayer || clueTargets && clueTargets.layers.some(row => row.id === clueLayer));
   const [seqOccBinding, setSeqOccBinding] = useState<{ scope: string; occurrenceId: string }>();
   const seqOccurrences = editorial?.reviewOccurrences ?? [];
@@ -1307,13 +1334,13 @@ export function RehearsalObservationControls({
           <label>疑点出镜 <select value={clueOccurrence} onChange={event => {
             const appearance = editorial.reviewOccurrences?.find(row => row.id === event.target.value);
             setClueBinding(appearance ? { scope: clueScope, occurrenceId: appearance.id, takeId: appearance.takeId ?? null } : undefined);
-            setClueLayer(''); setClueSource(''); setClueAirborne(false); setCluePage(0);
+            setClueLayer(''); setClueSource(''); setClueAirborne(false); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
             setClueFrame(appearance ? String(appearance.first) : '');
           }} disabled={busy}><option value="">选择实际出镜</option>
             {editorial.reviewOccurrences.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>
           <label>疑点序列帧 <input type="number" min={clueAppearance?.first} max={clueAppearance?.last} value={clueFrame}
             onChange={event => {
-              setClueFrame(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0);
+              setClueFrame(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
             }} disabled={busy || !clueAppearance} /></label>
           <label>核对层次 <select value={clueCategory} onChange={event => {
             const category = event.target.value;
@@ -1322,9 +1349,44 @@ export function RehearsalObservationControls({
             <option value="composition">实播构图与遮挡</option></select></label>
           {clueTargets && <p>本次出镜源时刻：{clueTargets.sourceTimeMs} ms。</p>}
           {clueTargets && !!clueTargets.layers.length && <label>疑点对象 <select value={clueLayer} onChange={event => {
-            setClueLayer(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0);
+            setClueLayer(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
           }} disabled={busy}>
             <option value="">不指定图层</option>{clueTargets.layers.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>}
+          {seamChoices.length > 0 && <label>切前后关节 <select value={seam?continuityChoice:''} disabled={busy}
+            onChange={event=>{setContinuityChoice(event.target.value);resetSeamDetails();}}>
+            <option value="">不检查关节连续性</option>{seamChoices.map(entry=><option key={seamChoiceKey(entry)} value={seamChoiceKey(entry)}>{entry.label}</option>)}
+          </select></label>}
+          {seam && <details><summary>道具与校准头向（可选）</summary>
+            {!!details?.props.length && <label>切前后道具与握点 <select value={prop?seamDetailsDraft.prop:''} disabled={busy}
+              onChange={event=>setSeamDetailsDraft(prev=>({...prev,prop:event.target.value,exemption:''}))}>
+              <option value="">不检查道具</option>{details.props.map(row=><option key={detailKey(row)} value={detailKey(row)}>{row.label}</option>)}
+            </select></label>}
+            {prop && (['leftOwner','rightOwner'] as const).map(side=><label key={side}>{side==='leftOwner'?'切前':'切后'}预期绑定
+              <select value={seamDetailsDraft[side]} disabled={busy}
+                onChange={event=>setSeamDetailsDraft(prev=>({...prev,[side]:event.target.value==='unowned'?'unowned':'selected-actor'}))}>
+                <option value="selected-actor">随指定角色</option><option value="unowned">已释放（无父级）</option>
+              </select></label>)}
+            {!!details?.heads.length&&!!details.targets.length&&<>
+              <label>校准头部 <select value={head?seamDetailsDraft.head:''} disabled={busy}
+                onChange={event=>setSeamDetailsDraft(prev=>({...prev,head:event.target.value,exemption:'',...(!event.target.value&&{target:'',leftAxis:'',rightAxis:''})}))}>
+                <option value="">不检查头向</option>{details.heads.map(row=><option key={detailKey(row)} value={detailKey(row)}>{row.label}</option>)}
+              </select></label>
+              {head&&<><label>切前后明确目标 <select value={target?seamDetailsDraft.target:''} disabled={busy}
+                onChange={event=>setSeamDetailsDraft(prev=>({...prev,target:event.target.value}))}>
+                <option value="">选择目标</option>{details.targets.map(row=><option key={detailKey(row)} value={detailKey(row)}>{row.label}</option>)}
+              </select></label>
+              {(['leftAxis','rightAxis'] as const).map(side=><label key={side}>{side==='leftAxis'?'切前':'切后'}头部局部正向角（度）
+                <input type="number" min={-360} max={360} value={seamDetailsDraft[side]} disabled={busy}
+                  onChange={event=>setSeamDetailsDraft(prev=>({...prev,[side]:event.target.value}))}/></label>)}</>}
+            </>}
+            <label>故意跳切仅豁免 <select value={seamDetailsDraft.exemption} disabled={busy}
+              onChange={event=>setSeamDetailsDraft(prev=>({...prev,exemption:event.target.value as typeof prev.exemption}))}>
+              <option value="">不豁免</option><option value="joint-displacement">关节跳位</option>
+              {prop&&<><option value="prop-displacement">道具跳位</option><option value="grip-offset">握点偏移</option><option value="ownership">持有或释放状态</option></>}
+              {head&&target&&<option value="gaze-heading">校准头向</option>}
+            </select></label>
+            {seamDetailsDraft.exemption&&<p>理由填写在疑点记录；其他差异仍保留。</p>}
+          </details>}
           {clueOptions.length > 0 && <label>疑点原生事件 <select value={clueSource} onChange={event => {
             setClueSource(event.target.value); setClueAirborne(false);
           }} disabled={busy}>
@@ -1647,11 +1709,34 @@ export function RehearsalObservationControls({
               'outside-occurrence': '其他出镜', unavailable: '未知', 'frame-missing': '缺帧' })[sample.status]).join('；') + '（不豁免其他检查）')}
           {row.editorialEvidence.continuity && (' · 相邻出镜场景坐标核对：' +
             (row.editorialEvidence.continuity.status === 'unavailable' ? row.editorialEvidence.continuity.reason ?? '未核实' :
-              (row.editorialEvidence.continuity.status === 'difference' ? '有差异待导演核对' : '在指定容差内') +
+              (row.editorialEvidence.continuity.status === 'difference' ? '有差异待导演核对' : row.editorialEvidence.continuity.status === 'intentional-jump' ? '本项故意跳切' : '在指定容差内') +
               '；关节位移 ' + row.editorialEvidence.continuity.jointDistancePx?.toFixed(2) + ' px' +
               (row.editorialEvidence.continuity.gripOffsetDeltaPx === undefined ? '' :
                 '；握点相对关节差 ' + row.editorialEvidence.continuity.gripOffsetDeltaPx.toFixed(2) + ' px')) +
             '（非实际接触或听感证明）')}
+          {row.editorialEvidence.continuity?.differences?.length ? ' · 待核：' +
+            row.editorialEvidence.continuity.differences.map(metric => ({
+              'joint-displacement':'关节跳位','prop-displacement':'道具跳位','grip-offset':'握点偏移','ownership':'持有或释放状态','gaze-heading':'校准头向',
+            })[metric]).join('、') : null}
+          {row.editorialEvidence.continuity?.exempted && (' · 局部豁免：' + row.editorialEvidence.continuity.exempted.reason + '（其他差异不豁免）')}
+          {row.editorialEvidence.continuity?.left?.gaze && row.editorialEvidence.continuity.right?.gaze &&
+            ' · 校准头向距目标：' + row.editorialEvidence.continuity.left.gaze.headingErrorDeg.toFixed(1) + '° → ' +
+            row.editorialEvidence.continuity.right.gaze.headingErrorDeg.toFixed(1) + '°（非眼睛像素判断）'}
+          {row.editorialEvidence.continuity?.left?.prop && row.editorialEvidence.continuity.right?.prop &&
+            ' · 道具绑定：' + [row.editorialEvidence.continuity.left.prop.owner,row.editorialEvidence.continuity.right.prop.owner]
+              .map(owner => ({'selected-actor':'随指定角色','other-layer':'随其他图层','unowned':'无父级'})[owner]).join(' → ') +
+              '（非接触证明）'}
+          {row.editorialEvidence.continuity && priorRange?.editorialSequenceId && priorRange.editorialReview?.continuity &&
+            receipt.revision === revision && priorRange.editorialSequenceId === editorial?.id && row.id === setId &&
+            (['left', 'right'] as const).map(side => {
+              const endpoint = row.editorialEvidence?.continuity?.[side];
+              const selected = priorRange.editorialReview!.continuity![side];
+              return endpoint && jumpToEditorialClue && <Button key={side} variant="secondary" disabled={busy}
+                onClick={() => jumpToEditorialClue(priorRange.editorialSequenceId!, {
+                  occurrenceId: endpoint.occurrenceId, frame: endpoint.frame, layerId: selected.actorLayerId,
+                  category: 'binding', expectation: priorRange.editorialReview!.expectation, note: priorRange.editorialReview!.note,
+                }, receipt.revision, endpoint.takeId, endpoint.shotId)}>{side === 'left' ? '切前' : '切后'} F{endpoint.frame} · 源镜 {endpoint.sourceTimeMs} ms</Button>;
+            })}
           {' · '}{row.editorialEvidence.picture === 'retained' ? '邻帧已取得，未判断构图' : '画格不全'}
           {' · '}{({ 'retained-not-listened': '同期声可试听，未判断听感', unavailable: '缺可核验同期声', 'not-captured': '未取得同期声' })[row.editorialEvidence.sound]}
         </p>}

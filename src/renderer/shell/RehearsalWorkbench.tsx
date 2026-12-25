@@ -10,7 +10,7 @@ import { ANY_EVENT_TYPE_LABEL } from '../../domain/services/TimelineEventBatchSe
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
 import { RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
-import { editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, saveIntentionalAirborne, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
+import { editorialContinuityChoices, editorialContinuityDetailChoices, editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, saveIntentionalAirborne, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
 import { directorMotionKeyLocator, type DirectorReviewLocation } from '../../shared/desktop-automation-director-api';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
@@ -228,6 +228,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           return clip ? [{ cueId: cue.id, clipId, label: cue.name + ' · ' + clip.name }] : [];
         })).slice(0, 128);
       },
+      continuityChoices: (occurrenceId:string, frame:number, actorLayerId:string) => editorialContinuityChoices(currentProject,occurrenceId,frame,actorLayerId),
+      continuityDetails: (rule:NonNullable<EditorialReviewClue['continuity']>,frame:number) => editorialContinuityDetailChoices(currentProject,rule,frame),
       reviewTargets: (occurrenceId: string, frame: number, takeId: string | null, layerId?: string) =>
         editorialReviewTargets(currentProject, shot.id, occurrenceId, frame, takeId, layerId) }
     : undefined;
@@ -334,18 +336,18 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     } catch (error) { setError(error instanceof Error ? error.message : '未保存声明。'); }
   }
 
-  function jumpToEditorialClue(sequenceId: string, clue: EditorialReviewClue, observedRevision: number, expectedTakeId?: string | null) {
+  function jumpToEditorialClue(sequenceId: string, clue: EditorialReviewClue, observedRevision: number, expectedTakeId?: string | null, endpointShotId?: string) {
     const current = editorProjectStore.getSnapshot();
     if (!session || !visible || !current || current.project.id !== session.projectId ||
         current.revision !== observedRevision || current.revision !== revision ||
         editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shot.id) {
       setError('工程或镜头已变更，请重新定位。'); return;
     }
-    const position = locateLiveEditorialReview(current.project, sequenceId, shot.id, clue, expectedTakeId);
+    const position = locateLiveEditorialReview(current.project, sequenceId, endpointShotId ?? shot.id, clue, expectedTakeId, endpointShotId ? 'effective' : 'occurrence');
     if (!position) {
       setError('当前序列未找到该次出镜、指定版本或同一对象／事件；未跳到同源镜。'); return;
     }
-    if (!onEditorialPreview?.(current.project, shot.id, position.timeMs)) {
+    if (!onEditorialPreview?.(current.project, endpointShotId ?? shot.id, position.timeMs)) {
       setError('暂时不能打开当前序列播放器。'); return;
     }
     setError('');

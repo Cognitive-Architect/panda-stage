@@ -28,6 +28,7 @@ import { mapProjectTime } from '../domain/selectors/projectTime';
 import { auditSourceActiveAt, matchesAuditNoteSource, readAuditSupportPoint } from '../domain/services/rehearsalObservationAudit';
 import type { AuthoredReviewSource, EditorialReviewClue, EditorialContinuityEvidence, EditorialReviewEvidenceSchema } from './rehearsal-observation-audit';
 import { resolveExportScope } from './export-types';
+import { resolveLayerVisualParts } from '../domain/selectors/visualParts';
 import { resolveActiveSkinIdAtTime, resolveLayerCharacter, activeRiglessAppearance, resolveEffectiveRig } from '../domain/selectors/layerCharacterAppearance';
 
 export function rehearsalEditorialObservation(project: Project, sequenceId: string | undefined, startFrame: number, endFrame: number) {
@@ -358,6 +359,85 @@ export function saveIntentionalMiss(project:Project,sequenceId:string,shotId:str
       !(entry.sourceWindow&&sourceWindow ? sameMissWindow(entry.sourceWindow,sourceWindow) : sameMissFrames(entry.relation,value.relation))),value]})});
 }
 
+/** Named choices for the same native seam command used by Agent. Selection
+ * never guesses a same-name actor; both actual layer occurrences are explicit. */
+export function editorialContinuityChoices(project: Project, occurrenceId: string, frame: number, actorLayerId: string) {
+  if (!Number.isSafeInteger(frame)||frame<1) return [];
+  const spans=editorialClock(project).spans;
+  const right=spans.find(row=>row.occurrence?.id===occurrenceId);
+  const left=right&&spans[right.index-1];
+  if (!left?.occurrence||!right?.occurrence||right.transitionMs||left.reverse||right.reverse||left.rate!==1||right.rate!==1||
+      left.occurrence.dialogueOffsetMs||right.occurrence.dialogueOffsetMs) return [];
+  const before=editorialReviewFrame(project,left.shot.id,left.occurrence.id,frame-1);
+  const after=editorialReviewFrame(project,right.shot.id,right.occurrence.id,frame);
+  if (!before||!after||before.transition||after.transition) return [];
+  const actor=after.shot.layers.find(row=>row.id===actorLayerId);
+  if (actor?.source.kind!=='character') return [];
+  const characterId=actor.source.characterId;
+  const definition=project.characters.find(row=>row.id===characterId);
+  const rig=(shot:Shot,layer:Layer,time:number)=>resolveLayerCharacter(project,layer,
+    resolveActiveSkinIdAtTime(definition,layer,shot.timelineEvents,time));
+  const b=rig(after.shot,actor,after.sourceTimeMs);
+  if (b?.mode!=='adaptive-parts') return [];
+  const endpoint=(span:EditorialSpan,layer:Layer,boneId:string)=>({occurrenceId:span.occurrence!.id,shotId:span.shot.id,
+    takeId:span.occurrence!.takeId??project.shotTakes?.find(row=>row.shotId===span.shot.id)?.activeId??null,
+    actorLayerId:layer.id,boneId});
+  return before.shot.layers.flatMap(a=>{
+    if (a.source.kind!=='character'||a.source.characterId!==characterId) return [];
+    const r=rig(before.shot,a,before.sourceTimeMs);
+    if (r?.mode!=='adaptive-parts') return [];
+    return (b.bones??[]).flatMap(bone=>r.bones?.some(row=>row.id===bone.id&&stableReceiptJson(row)===stableReceiptJson(bone))
+      ? [{label:before.shot.name+' · '+a.name+' → '+after.shot.name+' · '+actor.name+' / '+(bone.name??'未命名骨骼'),
+        value:{left:endpoint(left,a,bone.id),right:endpoint(right,actor,bone.id)}}] : []);
+  });
+}
+
+/** Extra seam checks are explicit native endpoint pairs, not a second
+ * continuity model. A matching registration identifies a compatible choice;
+ * the observation itself still checks visibility, Take, coordinate and time. */
+export function editorialContinuityDetailChoices(project:Project,rule:NonNullable<EditorialReviewClue['continuity']>,frame:number) {
+  const before=editorialReviewFrame(project,rule.left.shotId,rule.left.occurrenceId,frame-1);
+  const after=editorialReviewFrame(project,rule.right.shotId,rule.right.occurrenceId,frame);
+  const empty={props:[],heads:[],targets:[]};
+  if (!before||!after||before.transition||after.transition||before.span?.index===undefined||after.span?.index!==before.span.index+1) return empty;
+  const samples=[before,after] as const;
+  const endpoints=[rule.left,rule.right] as const;
+  if (samples.some((sample,i)=>{
+    const set=project.shotTakes?.find(row=>row.shotId===sample.shot.id);
+    const take=sample.span?.occurrence?.takeId??set?.activeId??null;
+    return take!==endpoints[i]!.takeId||!!take&&!set?.takes.some(row=>row.id===take)||
+      sample.span?.reverse||sample.span?.rate!==1||!!sample.span?.occurrence?.dialogueOffsetMs;
+  })) return empty;
+  const images=(sample:typeof before,spec:typeof rule.left)=>sample.shot.layers.flatMap(layer=>{
+    if (layer.id===spec.actorLayerId||layer.id===sample.shot.backgroundLayerId||layer.source.kind!=='asset') return [];
+    const assetId=layer.source.assetId, asset=project.assets.find(row=>row.id===assetId);
+    return asset?.kind==='image'&&asset.sha256&&!asset.flaGraphicFrame ? [{layer,asset,registration:stableReceiptJson([assetId,asset.sha256])}] : [];
+  });
+  const [a,b]=samples.map((sample,i)=>images(sample,endpoints[i]!));
+  const targets=a!.flatMap(left=>b!.filter(right=>right.registration===left.registration).map(right=>({
+    label:left.layer.name+' → '+right.layer.name,
+    left:left.layer.id,right:right.layer.id,
+  })));
+  const props=a!.flatMap(left=>b!.filter(right=>right.registration===left.registration).flatMap(right=>
+    (left.layer.contactMarks??[]).filter(mark=>mark.kind==='grip'&&!mark.anchorBoneId).flatMap(mark=>
+      (right.layer.contactMarks??[]).filter(other=>stableReceiptJson(other)===stableReceiptJson(mark)).map(other=>({
+        label:left.layer.name+' · '+mark.name+' → '+right.layer.name+' · '+other.name,
+        left:{layerId:left.layer.id,gripMarkId:mark.id},right:{layerId:right.layer.id,gripMarkId:other.id},
+      })))));
+  const bones=(sample:typeof before,spec:typeof rule.left)=>{
+    const actor=sample.shot.layers.find(row=>row.id===spec.actorLayerId);
+    if (actor?.source.kind!=='character') return [];
+    const characterId=actor.source.characterId,definition=project.characters.find(row=>row.id===characterId);
+    const rig=resolveLayerCharacter(project,actor,resolveActiveSkinIdAtTime(definition,actor,sample.shot.timelineEvents,sample.sourceTimeMs));
+    return rig?.mode==='adaptive-parts'?(rig.bones??[]).filter(bone=>bone.partId):[];
+  };
+  const [leftBones,rightBones]=samples.map((sample,i)=>bones(sample,endpoints[i]!));
+  const heads=leftBones!.flatMap(left=>rightBones!.filter(right=>stableReceiptJson(left)===stableReceiptJson(right)).map(right=>({
+    label:(left.name??'未命名骨骼')+' → '+(right.name??'未命名骨骼'),left:left.id,right:right.id,
+  })));
+  return {props,heads,targets};
+}
+
 /** Native adjacent-frame comparison only. The director explicitly names both
  * occurrence-local endpoints; no same-name actor/prop or Shot fallback. */
 export function editorialContinuityEvidence(audition:Project,clue:EditorialReviewClue):EditorialContinuityEvidence|undefined {
@@ -404,15 +484,42 @@ export function editorialContinuityEvidence(audition:Project,clue:EditorialRevie
       const parent=resolveLayerParentBindingAtTime(native,sourceTimeMs).parentLayerId;
       const grip=pointThroughContactMatrix(evaluatedLayerWorldMatrix(visual),mark.start);
       if (!Number.isFinite(grip.x)||!Number.isFinite(grip.y)) return;
-      prop={grip,owner:parent===actor.id?'selected-actor':parent?'other-layer':'unowned'};
+      prop={grip,owner:parent===actor.id?'selected-actor':parent?'other-layer':'unowned',...(spec.prop.expectedOwner&&{expectedOwner:spec.prop.expectedOwner})};
       registration=stableReceiptJson({assetId,sha256:asset.sha256,mark});
     }
-    return {characterId,bone:stableReceiptJson(bone),registration,sample:{occurrenceId:spec.occurrenceId,shotId:shot.id,
-      takeId,frame,timeMs,sourceTimeMs,joint,...(prop&&{prop})}};
+    let gaze:NonNullable<NonNullable<EditorialContinuityEvidence['left']>['gaze']>|undefined;
+    let gazeRegistration:string|undefined;
+    if (spec.gaze) {
+      const headBone=effective?.mode==='adaptive-parts'?effective.bones?.find(row=>row.id===spec.gaze!.headBoneId):undefined;
+      const aim=shot.layers.find(row=>row.id===spec.gaze!.targetLayerId);
+      const aimVisual=evaluated.find(row=>row.id===aim?.id),actorVisual=evaluated.find(row=>row.id===actor.id);
+      if (!headBone||!aim||aim.id===actor.id||aim.source.kind!=='asset'||!aimVisual?.visible||aimVisual.opacity<=.01||
+          aimVisual.control||aimVisual.parentAttachmentFallback||aimVisual.parentSpaceUnavailable||aimVisual.effectiveCameraSpace==='screen'||
+          !actorVisual||Math.abs((aimVisual.effectiveDepth??0)-(actorVisual.effectiveDepth??0))>1e-6) return;
+      if (!headBone.partId||!resolveLayerVisualParts(audition,shot,actorVisual,sourceTimeMs,undefined,{omitTemporalEffects:true}).parts.some(part=>
+          part.source.kind==='adaptive-part'&&part.source.characterPartId===headBone.partId&&part.visible!==false&&
+          (part.opacity??1)*actorVisual.opacity>.01&&part.localRect.width>0&&part.localRect.height>0&&
+          !part.vectorSkin?.fallback&&!part.bitmapSkinStatus?.fallback&&
+          audition.assets.some(asset=>asset.id===part.assetId&&asset.kind==='image'))) return;
+      const aimAssetId=aim.source.assetId;
+      const asset=audition.assets.find(row=>row.id===aimAssetId);
+      if (asset?.kind!=='image'||!asset.sha256||asset.flaGraphicFrame||aimVisual.assetId!==asset.id) return;
+      const probe={layerId:actor.id,boneId:headBone.id,startFrame:frame,endFrame:frame};
+      const head=readAuditSupportPoint(audition,shot,evaluated,probe);
+      const angle=spec.gaze.axisDeg*Math.PI/180;
+      const facing=readAuditSupportPoint(audition,shot,evaluated,probe,{x:Math.cos(angle),y:Math.sin(angle)});
+      const target=pointThroughContactMatrix(evaluatedLayerWorldMatrix(aimVisual),{x:0,y:0});
+      if (!head||!facing||Math.hypot(target.x-head.x,target.y-head.y)<2||Math.hypot(facing.x-head.x,facing.y-head.y)<1e-6) return;
+      const error=Math.atan2(facing.y-head.y,facing.x-head.x)-Math.atan2(target.y-head.y,target.x-head.x);
+      gaze={head,target,headingErrorDeg:Math.abs(Math.atan2(Math.sin(error),Math.cos(error))*180/Math.PI),basis:'calibrated-head-axis-not-eye-pixels'};
+      gazeRegistration=stableReceiptJson({headBone,assetId:asset.id,sha256:asset.sha256});
+    }
+    return {characterId,bone:stableReceiptJson(bone),registration,gazeRegistration,sample:{occurrenceId:spec.occurrenceId,shotId:shot.id,
+      takeId,frame,timeMs,sourceTimeMs,joint,...(prop&&{prop}),...(gaze&&{gaze})}};
   };
   try {
     const left=endpoint(rule.left,leftFrame),right=endpoint(rule.right,rightFrame);
-    if (!left||!right||left.characterId!==right.characterId||left.bone!==right.bone||left.registration!==right.registration)
+    if (!left||!right||left.characterId!==right.characterId||left.bone!==right.bone||left.registration!==right.registration||left.gazeRegistration!==right.gazeRegistration)
       return unavailable('出镜、演法、指定关节或道具握点的同源注册未核实。');
     const distance=(a:{x:number;y:number},b:{x:number;y:number})=>Math.hypot(a.x-b.x,a.y-b.y);
     const jointDistancePx=distance(left.sample.joint,right.sample.joint);
@@ -420,9 +527,18 @@ export function editorialContinuityEvidence(audition:Project,clue:EditorialRevie
     const propDistancePx=lp&&rp?distance(lp.grip,rp.grip):undefined;
     const gripOffsetDeltaPx=lp&&rp?distance({x:lp.grip.x-left.sample.joint.x,y:lp.grip.y-left.sample.joint.y},
       {x:rp.grip.x-right.sample.joint.x,y:rp.grip.y-right.sample.joint.y}):undefined;
-    const difference=jointDistancePx>tolerancePx||propDistancePx!==undefined&&propDistancePx>tolerancePx||
-      gripOffsetDeltaPx!==undefined&&gripOffsetDeltaPx>tolerancePx||Boolean(lp&&rp&&(lp.owner!=='selected-actor'||rp.owner!=='selected-actor'));
-    return {...base,status:difference?'difference':'within-tolerance',left:left.sample,right:right.sample,jointDistancePx,
+    const measured:NonNullable<EditorialContinuityEvidence['differences']>=[];
+    if (jointDistancePx>tolerancePx) measured.push('joint-displacement');
+    if (propDistancePx!==undefined&&propDistancePx>tolerancePx) measured.push('prop-displacement');
+    if (gripOffsetDeltaPx!==undefined&&gripOffsetDeltaPx>tolerancePx) measured.push('grip-offset');
+    if (lp&&rp&&(lp.owner!==(lp.expectedOwner??'selected-actor')||rp.owner!==(rp.expectedOwner??'selected-actor'))) measured.push('ownership');
+    if ([left.sample.gaze,right.sample.gaze].some(row=>row&&row.headingErrorDeg>(rule.gazeToleranceDeg??20))) measured.push('gaze-heading');
+    // A director's explicit exception applies to one metric on these exact
+    // adjoining occurrence/Take endpoints only; measurements remain visible.
+    const exempted=rule.intentionalJump&&measured.includes(rule.intentionalJump.metric)?rule.intentionalJump:undefined;
+    const differences=measured.filter(metric=>metric!==exempted?.metric);
+    return {...base,status:differences.length?'difference':exempted?'intentional-jump':'within-tolerance',
+      differences,...(exempted&&{exempted}),left:left.sample,right:right.sample,jointDistancePx,
       ...(propDistancePx!==undefined&&{propDistancePx,gripOffsetDeltaPx})};
   } catch {return unavailable('原生关节或道具场景求值不可用。');}
 }
@@ -526,14 +642,21 @@ export function editorialTechniqueSamples(audition: Project, shotId: string, clu
 // The live Player is distinct from the frozen candidate comparison. Preserve
 // the active sequence and reject missing saved takes rather than playing the
 // editorial clock's ordinary fallback to the source shot.
-export function locateLiveEditorialReview(project: Project, sequenceId: string, shotId: string, clue: EditorialReviewClue, expectedTakeId?: string | null) {
+export function locateLiveEditorialReview(project: Project, sequenceId: string, shotId: string, clue: EditorialReviewClue,
+  expectedTakeId?: string | null, takeIdentity:'occurrence'|'effective'='occurrence') {
   if (project.activeEditorialSequenceId !== sequenceId) return;
   const located = editorialReviewPosition(project, shotId, clue);
   if (!located || located.authored === 'unavailable') return;
   const { takeId } = located.position;
-  if (expectedTakeId !== undefined && (takeId ?? null) !== expectedTakeId) return;
-  if (takeId && !project.shotTakes?.some(set => set.shotId === shotId && set.takes.some(take => take.id === takeId))) return;
-  return located.position;
+  // The original review/key selectors identify the explicit occurrence pin
+  // (null means 'implicit active'). New seam receipts pin the actual effective
+  // take even when the occurrence has no explicit pin. Keep both contracts.
+  const resolvedTakeId=takeId??(takeIdentity==='effective'
+    ? project.shotTakes?.find(set=>set.shotId===shotId)?.activeId??null : null);
+  if (takeIdentity==='effective'&&expectedTakeId===undefined) return;
+  if (expectedTakeId !== undefined && resolvedTakeId !== expectedTakeId) return;
+  if (resolvedTakeId && !project.shotTakes?.some(set => set.shotId === shotId && set.takes.some(take => take.id === resolvedTakeId))) return;
+  return takeIdentity==='effective'&&resolvedTakeId?{...located.position,takeId:resolvedTakeId}:located.position;
 }
 
 type DirectorRootKey = NonNullable<ReturnType<typeof directorMotionKeyLocator>>;

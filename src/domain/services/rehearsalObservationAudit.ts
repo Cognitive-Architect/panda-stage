@@ -1,5 +1,5 @@
 import type { AuthoredReviewSource, RehearsalAuditFinding, RehearsalAuditLocator, RehearsalAuditGroup, RehearsalAuditReport, RehearsalObservationAudit, RehearsalSupportEvidence } from '../../shared/rehearsal-observation-audit';
-import { multiplyAffineMatrices } from '../../shared/affine-matrix';
+import { multiplyAffineMatrices, projectAffinePoint } from '../../shared/affine-matrix';
 import { characterEndEffectorLayerStageMatrix } from '../character-end-effector-lock';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
 import { resolveCharacterBoneTree } from '../character-bone-pose';
@@ -19,7 +19,7 @@ export type AuditAudioClock = { kind: 'unavailable' } | { kind: 'checked'; frame
   layerIds: string[]; actualOffsetMs: number; expectedOffsetMs: number; toleranceMs: number };
 
 export function readAuditSupportPoint(project: Project, shot: Shot, layers: readonly EvaluatedLayer[],
-  input: NonNullable<RehearsalObservationAudit['fixedSupport']>): Points | undefined {
+  input: NonNullable<RehearsalObservationAudit['fixedSupport']>, local: Points = {x:0,y:0}): Points | undefined {
   const authored = shot.layers.find(layer => layer.id === input.layerId);
   if (authored?.source.kind !== 'character') return;
   const standing = layers.find(layer => layer.id === input.layerId && layer.visible && layer.opacity > .01 &&
@@ -29,7 +29,7 @@ export function readAuditSupportPoint(project: Project, shot: Shot, layers: read
   try {
     const center = authored.shotMotion?.adaptiveBasis?.fixedCharacterCenter ??
       createCharacterPartAnimationClip(project, shot.id, authored.id).adaptiveBasis.fixedCharacterCenter;
-    const { tx: x, ty: y } = multiplyAffineMatrices(characterEndEffectorLayerStageMatrix(standing, center), bone.world);
+    const { x, y } = projectAffinePoint(multiplyAffineMatrices(characterEndEffectorLayerStageMatrix(standing, center), bone.world), local);
     if (Number.isFinite(x) && Number.isFinite(y)) return { x, y };
   } catch {
     // An unresolved source basis leaves this frame unchecked, not displaced.

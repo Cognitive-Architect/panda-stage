@@ -107,6 +107,7 @@ export function previewSharedDoorContinuation(project: Project, input: SharedSce
   if (input.targetFrame !== 0 || !anchor || !equal(anchor, targetAnchor) || !sourceAsset || sourceAsset.kind !== 'image' ||
     !equal(a.source, b.source) || unsupported(a) || unsupported(b) || b.locked ||
     target.shot.backgroundLayerId === b.id || source.shot.backgroundLayerId === a.id ||
+    target.shot.sharedSceneLink?.memberOverrides[input.memberId]?.some(group => group === 'transform' || group === 'source') ||
     project.shotFinals?.some(row => row.shotId === target.shot.id) ||
     b.shotMotion?.tracks.length || target.shot.timelineEvents.some(event => event.layerId === b.id) ||
     target.shot.layers.some(layer => layer.parentLayerId === b.id || layer.parentKeys?.some(key => key.parentLayerId === b.id)) ||

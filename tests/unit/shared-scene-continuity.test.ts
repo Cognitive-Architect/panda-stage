@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ProjectSchema, LayerMotionService, createShotFromSharedScene, extractSharedSceneFromShot } from '../../src/domain';
 import { inspectSharedSceneViews, previewSharedDoorContinuation, previewSharedScenePush } from '../../src/domain/services/SharedSceneContinuityService';
+import { recordLocalOverrideOnLinkedShot } from '../../src/domain/services/SharedSceneService';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { IDS, buildProject } from './domain/testProject';
 
@@ -56,6 +57,10 @@ describe('#2000 shared scene continuity', () => {
     expect(inspectSharedSceneViews(reopened, pair)[1]?.marks[0]?.world).toEqual(a?.marks[0]?.world);
     const occupied = motion.applyTransform(edited, { shotId: b.id, layerId: b.sharedSceneLink!.memberLayerIds[member.memberId]!, timeMs: 500, autoKey: true }, { x: 1234 });
     expect(() => previewSharedDoorContinuation(occupied, pair, hingeId)).toThrow('无既有目标动作');
+    const manual=recordLocalOverrideOnLinkedShot(motion.applyTransform(edited, {shotId:b.id,
+      layerId:b.sharedSceneLink!.memberLayerIds[member.memberId]!,timeMs:0,autoKey:false},{x:1234}),
+      b.id,b.sharedSceneLink!.memberLayerIds[member.memberId]!,['transform']);
+    expect(() => previewSharedDoorContinuation(manual,pair,hingeId)).toThrow('无既有目标动作');
     expect(() => inspectSharedSceneViews(edited, { ...pair, sourceFrame: 999 })).toThrow('超出');
   });
 });
