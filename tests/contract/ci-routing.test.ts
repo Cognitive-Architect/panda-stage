@@ -89,7 +89,7 @@ it('never drops cancelled source changes, even when the next commit is docs-only
     expect(readFileSync(output, 'utf8')).toContain('docs_only=false');
     expect(readFileSync(output, 'utf8')).toContain('docs_check=true');
   } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}, 15000); // Real Git history and CLI execution exceeded 5s on Windows CI.
 
 // Independent real Git fixtures keep each scenario below the existing test
 // deadline without moving setup out of the measured test or dropping assertions.
