@@ -217,7 +217,7 @@ export function alignComicSound(project: Project, shot: Shot,
 function assertIndependentListenerShot(project: Project, shot: Shot) {
   const references = (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shot.id));
   if (project.shotTakes?.some(row => row.shotId === shot.id) || references.length > 1 || references.some(row =>
-      row.sourceInMs !== 0 || row.sourceOutMs !== shot.durationMs || row.rate !== 1 || row.reverse))
+      row.sourceInMs !== 0 || row.sourceOutMs !== shot.durationMs || (row.rate ?? 1) !== 1 || row.reverse))
     throw Error('共用或变速裁切镜头请先另留完整独立出镜，不能通过源镜改变其它出场。');
 }
 

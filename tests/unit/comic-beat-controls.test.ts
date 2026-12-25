@@ -652,7 +652,11 @@ it('uses explicitly authored action and SFX anchors for independent listener cha
   const { buildBoneFixture } = await import('../helpers/boneTreeFixtures');
   const fixture = buildBoneFixture(), [eye, head] = fixture.partIds;
   const triggerId = randomUUID(), dialogueId = randomUUID(), assetId = randomUUID(), clipId = randomUUID(), sfxId = randomUUID();
-  const project = ProjectSchema.parse({ ...fixture.project,
+  const occurrenceId = randomUUID(), sequenceId = randomUUID();
+  const project = ProjectSchema.parse({ ...fixture.project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '实际完整出场', occurrences: [{
+      id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: fixture.project.shots[0]!.durationMs,
+    }] }],
     characters: fixture.project.characters.map(row => row.id === fixture.characterId ? { ...row, headMotionBinding: { partIds: [head] } } : row),
     assets: [...fixture.project.assets, { id: assetId, kind: 'audio', name: '原声', relativePath: 'assets/voice.wav', mimeType: 'audio/wav', durationMs: 1000 }],
     shots: fixture.project.shots.map(shot => ({ ...shot, camera: { mode: 'static', keys: [] },
@@ -667,7 +671,7 @@ it('uses explicitly authored action and SFX anchors for independent listener cha
   const shot = project.shots[0]!;
   const selection = { listenerLayerId: fixture.layerId, targetLayerId: IDS.layerAsset,
     originPartId: head!, eyePartId: eye!, knowledge: 'heard', holdFrames: 4, travel: 6 };
-  const trial = (trigger: Record<string, unknown>, mode: string) => rehearseComicPerfCue(project, shot.id,
+  const trial = (trigger: Record<string, unknown>, mode: string, model = project) => rehearseComicPerfCue(model, shot.id,
     ComicPerfCueSchema.parse({ listenerGaze: { ...selection, eventTrigger: trigger, mode } }));
   const immediate = trial({ kind: 'action', eventId: triggerId }, 'immediate');
   const delayed = trial({ kind: 'sfx', clipId: sfxId, anchor: 'sync-point' }, 'pause-two');
@@ -676,6 +680,31 @@ it('uses explicitly authored action and SFX anchors for independent listener cha
   expect(x(immediate)?.find(row => row.timeMs === 500)?.value).toBeGreaterThan(0);
   expect(x(delayed)?.find(row => row.timeMs === 625)?.value).toBe(0); // 550 ms snaps to F14 (583 ms), two-frame delay begins F16 (667 ms)
   expect(x(delayed)?.find(row => row.timeMs === 667)?.value).toBeGreaterThan(0);
+  const withRate = (patch: Partial<NonNullable<Project['editorialSequences']>[number]['occurrences'][number]>) =>
+    ProjectSchema.parse({ ...project, editorialSequences: project.editorialSequences!.map(sequence => ({
+      ...sequence, occurrences: sequence.occurrences.map(row => ({ ...row, ...patch })),
+    })) });
+  const explicit = withRate({ rate: 1 });
+  expect(project.editorialSequences![0]!.occurrences[0]!.rate).toBeUndefined();
+  expect(x(trial({ kind: 'action', eventId: triggerId }, 'immediate', explicit))).toEqual(x(immediate));
+  expect(x(trial({ kind: 'sfx', clipId: sfxId, anchor: 'sync-point' }, 'pause-two', explicit))).toEqual(x(delayed));
+  const sequence = project.editorialSequences![0]!, occurrence = sequence.occurrences[0]!;
+  const anotherTake = randomUUID(), activeTake = randomUUID();
+  const blocked = [
+    withRate({ rate: 2 }), withRate({ reverse: true }), withRate({ sourceInMs: 42 }),
+    withRate({ sourceOutMs: shot.durationMs - 42 }),
+    ProjectSchema.parse({ ...project, editorialSequences: [{ ...sequence, occurrences: [occurrence, { ...occurrence, id: randomUUID() }] }] }),
+    ProjectSchema.parse({ ...project, editorialSequences: [sequence, { ...sequence, id: randomUUID(), name: '另一部成片', occurrences: [{ ...occurrence, id: randomUUID() }] }] }),
+    ProjectSchema.parse({ ...project, shotTakes: [{ shotId: shot.id, activeId: activeTake, takes: [
+      { id: activeTake, name: '当前', overrides: [] }, { id: anotherTake, name: '另版', overrides: [] },
+    ] }] }),
+  ];
+  for (const unsafe of blocked) {
+    const before = JSON.stringify(unsafe);
+    expect(() => trial({ kind: 'action', eventId: triggerId }, 'immediate', unsafe)).toThrow(/共用或变速裁切/u);
+    expect(() => trial({ kind: 'sfx', clipId: sfxId, anchor: 'sync-point' }, 'pause-two', unsafe)).toThrow(/共用或变速裁切/u);
+    expect(JSON.stringify(unsafe)).toBe(before);
+  }
   for (const value of [immediate, delayed]) {
     expect(value.shots[0]!.audioClips).toEqual(shot.audioClips);
     expect(value.shots[0]!.dialogues).toEqual(shot.dialogues);
@@ -683,6 +712,13 @@ it('uses explicitly authored action and SFX anchors for independent listener cha
     expect(value.shots[0]!.timelineEvents).toEqual(shot.timelineEvents);
     expect(value.shots[0]!.layers.filter(layer => layer.id !== fixture.layerId)).toEqual(shot.layers.filter(layer => layer.id !== fixture.layerId));
   }
+  const handEdited = ProjectSchema.parse({ ...project, shots: project.shots.map(row => ({ ...row, timelineEvents: [
+    ...row.timelineEvents, { id: randomUUID(), layerId: fixture.layerId, type: 'move',
+      startMs: 500, endMs: 750, from: { x: 650, y: 450 }, to: { x: 660, y: 450 } },
+  ] })) });
+  const untouched = JSON.stringify(handEdited);
+  expect(() => trial({ kind: 'action', eventId: triggerId }, 'immediate', handEdited)).toThrow(/保护范围/u);
+  expect(JSON.stringify(handEdited)).toBe(untouched);
   expect(() => trial({ kind: 'sfx', clipId, anchor: 'clip-start' }, 'immediate')).toThrow();
   expect(() => trial({ kind: 'action', eventId: randomUUID() }, 'immediate')).toThrow();
   expect(ComicPerfCueSchema.safeParse({ listenerGaze: { ...selection, dialogueId, eventTrigger: { kind: 'action', eventId: triggerId }, mode: 'immediate' } }).success).toBe(false);
@@ -690,7 +726,12 @@ it('uses explicitly authored action and SFX anchors for independent listener cha
 
 it('creates immediate and delayed expression candidates from a named SFX anchor, previews and adopts only the selected listener channel', async () => {
   const base = buildProject(), listener = randomUUID(), dialogueId = randomUUID(), assetId = randomUUID(), clipId = randomUUID(), sfxId = randomUUID();
-  const source = ProjectSchema.parse({ ...base, characters: base.characters.map(row => ({ ...row, mode: 'composite',
+  const occurrenceId = randomUUID(), sequenceId = randomUUID();
+  const source = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId, editorialSequences: [{
+    id: sequenceId, name: '实际完整出场', occurrences: [{
+      id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: base.shots[0]!.durationMs,
+    }],
+  }], characters: base.characters.map(row => ({ ...row, mode: 'composite',
     bodyAssetId: IDS.assetBg, facePlacement: { offsetX: 0, offsetY: 0, scale: 1 } })),
     assets: [...base.assets, { id: assetId, kind: 'audio', name: '原声', relativePath: 'assets/speech.wav', mimeType: 'audio/wav', durationMs: 1000 }],
     shots: base.shots.map(shot => ({ ...shot, camera: { mode: 'static', keys: [] }, layers: [...shot.layers, { ...shot.layers.find(layer => layer.id === IDS.layerChar)!, id: listener, name: '听者' }],
@@ -701,9 +742,13 @@ it('creates immediate and delayed expression candidates from a named SFX anchor,
     })) });
   const shot = source.shots[0]!, selection = { eventTrigger: { kind: 'sfx' as const, clipId: sfxId, anchor: 'sync-point' as const },
     listenerLayerId: listener, expressionId: IDS.expressionAngry, knowledge: 'heard' as const, holdFrames: 4 };
-  const trial = (mode: 'immediate' | 'pause-two') => rehearseComicPerfCue(source, shot.id, { listenerExpression: { ...selection, mode } });
+  const trial = (mode: 'immediate' | 'pause-two', model = source) => rehearseComicPerfCue(model, shot.id, { listenerExpression: { ...selection, mode } });
   expect(trial('immediate').shots[0]!.timelineEvents.map(row => row.startMs)).toEqual([500, 667]);
   expect(trial('pause-two').shots[0]!.timelineEvents.map(row => row.startMs)).toEqual([583, 750]);
+  const occurrence = source.editorialSequences![0]!.occurrences[0]!;
+  const explicit = ProjectSchema.parse({ ...source, editorialSequences: [{ ...source.editorialSequences![0]!, occurrences: [{ ...occurrence, rate: 1 }] }] });
+  expect(occurrence.rate).toBeUndefined();
+  expect(trial('pause-two', explicit).shots[0]!.timelineEvents.map(row => row.startMs)).toEqual(trial('pause-two').shots[0]!.timelineEvents.map(row => row.startMs));
   expect(() => rehearseComicPerfCue(source, shot.id, { listenerExpression: { ...selection, listenerLayerId: IDS.layerChar, mode: 'immediate' } })).toThrow(/口型|表演/u);
   expect(() => rehearseComicPerfCue(source, shot.id, { listenerExpression: { ...selection, expressionId: IDS.expressionNormal, mode: 'immediate' } })).toThrow(/不同/u);
   editorProjectStore.open('event-expression.pandastage', source);
@@ -748,9 +793,11 @@ it('creates immediate and delayed expression candidates from a named SFX anchor,
     expect(accepted.timelineEvents).toEqual([expect.objectContaining({ layerId: listener, startMs: 583, type: 'expression', expressionId: IDS.expressionAngry }),
       expect.objectContaining({ layerId: listener, startMs: 750, type: 'expression', expressionId: IDS.expressionNormal })]);
     expect({ ...accepted, timelineEvents: [] }).toEqual(shot);
+    expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(source.editorialSequences);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(source.shots);
+    expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(source.editorialSequences);
   } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });
 
