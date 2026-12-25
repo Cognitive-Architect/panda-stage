@@ -130,9 +130,9 @@ export function applyDesktopLayerKeyframe(
     if (!edit.entries.some(entry => entry.layerId === layerId)) throw Error('明确指定的对象不在组选段内。');
     const { kind: action, preview, ...input } = edit;
     const candidate = planOrdinaryPositionGroupRetime(project, shotId, input);
-    return { project: preview ? project : candidate.project, label: '错帧与组选段变速',
+    return { project: preview ? project : candidate.project, label: input.soundGroup ? '动作与指定拟音共同平移' : '错帧与组选段变速',
       value: { shotId, layerId, action, preview: !!preview, occurrenceId: input.occurrenceId,
-        takeId: preview ? undefined : candidate.takeId, entries: candidate.entries } };
+        takeId: preview ? undefined : candidate.takeId, entries: candidate.entries, ...(candidate.soundGroup && { soundGroup: candidate.soundGroup }) } };
   }
   if (edit.kind === 'retime-position-range') {
     const candidate = applyOrdinaryPositionRangeRetime(project, shotId, layerId, edit);

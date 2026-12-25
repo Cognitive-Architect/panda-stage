@@ -111,6 +111,9 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 对同一正式镜头和图层，可用 `layer.keyframe` 的 `edit:{kind:"upsert-many",keys:[{timeMs,values},...]}` 一次提交最多 100 个不同画格的根属性值。复用单键校验与曲线、对白锚点语义；任一项失败整批不落编辑，合法整批一笔历史，重复净零不写。
 
+普通 X/Y 组选段与拟音共同平移使用现有 `layer.keyframe` / `edit.kind:"retime-position-group"`，在精确 `entries`、授权半开范围 `startMs/endMs` 和可选 `protectedRanges` 外加 `soundGroup:{anchor:{layerId,property,timeMs},clips:[{expected:<实际音频片段完整对象>,mode:"follow"|"fixed"}],markers:[<实际选中普通时间标记>]}`。共享源镜明确传 `sequenceId/occurrenceId`，仅该出场的独立 Take 变化。节拍键必须属于所选 X/Y 键，带声平移的各项 `offsetFrames` 一致，不改变音频原速、裁切或时长；同一拟音既显式选择又由标记驱动只移动一次。固定音不移动；标记已绑定的固定音沿用正式关联锁定。未授权的其他关联、对白、接触、共享范围和不可保持的时差拒绝整组，预览 `preview:true` 返回实际键与指定声音起点变更/随动关系，零写；去除预览参数并核对当前 revision 后一次事务及 Undo。GUI 从原曲线组选段面板、精确 SFX 多选及明确标记/节拍键进入相同规划。此候选显示实际画面草稿和声位变化，不代表已完成原速听感验收。
+
+
 让一个图层停一拍，用 `layer.keyframe` 的 `edit:{kind:"hold",fromTimeMs:833,toTimeMs:1000}`。第 20 至 23 帧保持第 20 帧的姿势，第 24 帧接回原位置与原曲线。只改本层的整体运动，表情、口型、其他图层及声轨照常播放。区间内的普通整体动作键会被替换，可一次撤销。遇到跟随台词的键会指出冲突。时间轴的图层菜单可从当前帧停四帧，也可启用循环区间指定起止。
 
 要按鞋底、肩或道具握点摆动作，用 `layer.keyframe` 的 `edit:{kind:"place-points",anchorLayerId,keys:[{timeMs,localPoint,stagePoint,rotationDeg?,scaleX?,scaleY?}]}`。动作图层选本层或当帧直接父级。`localPoint` 为相对接触图层原点的像素偏移，向右、向下为正，`stagePoint` 为期望落点，二者均用 `{x,y}`；默认处于世界坐标（兼容 `editablePivot.world`），若传入相机画面点选得到的 `editablePivot.stage`，请同时传 `stagePointSpace:"stage"`（可选 `throughCamera`，默认 `true`）由后端换算回世界坐标。基于 `stage-pick`/`object` 点选结果写回时，可附带返回的 `pickToken` 作为 `expectedPick` 独立校验工程实例、镜头、目标、出场、演法、时间与相机模式，失效即拒绝写入。角度增量和缩放倍率沿用根属性含义，缺省取编辑前该帧的值；批次内任一帧修改了旋转或缩放时，本批各帧均会固定该通道，避免前帧改动静默改变后帧。要让鞋底连续几帧踩在同一点，给这些帧传同一落点。未指定的中间帧按原曲线插值。

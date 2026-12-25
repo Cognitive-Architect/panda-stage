@@ -12,6 +12,10 @@ import { evaluateTargetMotionValues, targetTracks, type TransformAnimationMotion
 import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from './timeline/frame-grid';
 import { resolveOccurrenceExclusiveBounds } from './services/EditorialCueRetimeService';
 import { shotTakeOverrides } from './services/RehearsalChanges';
+import { planEffectCueRetime } from './services/EffectCueRetimeService';
+import { planClipGroupMove, applyClipGroupMove } from './services/TimelineClipGroupService';
+import { resolveClipSyncPoint } from './services/EffectCueService';
+import type { Shot } from './models/shot';
 import { editAnimationPropertyKey, retimeAnimationPropertyRange } from './services/AnimationPropertyCurveService';
 
 export { SecondShakeReceiptSchema } from './models/ordinaryLayerPerformance';
@@ -307,6 +311,140 @@ export function applyOrdinaryPositionRangeRetime(project: Project, shotId: strin
     { startMs: start, endMs: end, mode: input.mode, frames: input.frames ?? 0 });
 }
 
+/** The native position group owns geometry; the existing cue and clip
+ * planners own audio. Work in the materialized shot (one explicit occurrence
+ * when shared), settle each marker first, then move only explicit sounds that
+ * did not already follow. All edits remain one unpublished Project candidate. */
+function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string, input: OrdinaryPositionGroupRetime, source: Shot, pinnedTake: boolean) {
+  const group = input.soundGroup;
+  if (!group) return { project: edited };
+  const shot = base.shots.find(row => row.id === shotId)!;
+  const anchor = input.entries.find(entry => entry.layerId === group.anchor.layerId && entry.property === group.anchor.property);
+  if (!anchor?.expectedKeys.some(key => key.timeMs === group.anchor.timeMs) ||
+      !anchor.offsetFrames || input.entries.some(entry => entry.offsetFrames !== anchor.offsetFrames ||
+        entry.frames !== undefined && entry.frames !== frameIndexForTimeMs(entry.expectedKeys.at(-1)!.timeMs) -
+          frameIndexForTimeMs(entry.expectedKeys[0]!.timeMs)))
+    throw Error('带声组须指定组选段中的节拍键，并统一平移；变速或分别错开需独立时间映射。');
+  if (frameIndexForTimeMs(group.anchor.timeMs) + anchor.offsetFrames < 0) throw Error('节拍起点超出授权范围。');
+  const deltaMs = frameTimeMs(frameIndexForTimeMs(group.anchor.timeMs) + anchor.offsetFrames) - group.anchor.timeMs;
+  const clips = new Map(shot.audioClips.map(clip => [clip.id, clip]));
+  const explicit = new Map(group.clips.map(row => [row.expected.id, row]));
+  const following = new Set<string>();
+  const fixed = new Set<string>();
+  const protectedRanges = input.protectedRanges ?? [];
+  const allowed = (start: number, end: number, point = false) => {
+    const first = Math.min(start, start + deltaMs), last = Math.max(end, end + deltaMs);
+    if (first < input.startMs || last > input.endMs || point && last === input.endMs ||
+        first < 0 || last > shot.durationMs) throw Error('声音或标记移出授权区间。');
+    if (protectedRanges.some(range => range.endMs > first && (point ? range.startMs <= last : range.startMs < last)))
+      throw Error('声音或标记将侵犯保护区间。');
+  };
+  for (const row of group.clips) {
+    const actual = clips.get(row.expected.id);
+    if (stableReceiptJson(actual) !== stableReceiptJson(row.expected))
+      throw Error('指定声音已变化，请重新核对。');
+    if (row.mode === 'fixed') fixed.add(row.expected.id);
+    else following.add(row.expected.id);
+  }
+  const markerCues = group.markers.map(expected => {
+    const marker = shot.timelineMarkers?.find(row => row.id === expected.id);
+    if (!marker || stableReceiptJson(marker) !== stableReceiptJson(expected))
+      throw Error('指定标记已变化，请重新核对。');
+    allowed(marker.timeMs, marker.timeMs, true);
+    const cues = shot.effectCues?.filter(row => row.driver.kind === 'marker' && row.driver.id === marker.id) ?? [];
+    if (cues.length !== 1) throw Error('指定标记没有唯一的响点关联，请分别整理。');
+    const cue = cues[0]!;
+    if (cue.layerIds.length || cue.eventIds.length || cue.parentKeys?.length || cue.cameraKeyTimes?.length || cue.dialogueIds?.length)
+      throw Error('标记还驱动其他表演、运镜或对白；请用原接点编辑入口。');
+    for (const id of cue.audioClipIds) {
+      const selection = explicit.get(id);
+      if (cue.lockedAudioClipIds?.includes(id) && selection?.mode === 'follow')
+        throw Error('声音关联已锁定；请先通过原关联编辑授权解锁。');
+      if (cue.lockedAudioClipIds?.includes(id) || selection?.mode === 'fixed') fixed.add(id);
+      else following.add(id);
+    }
+    return { marker, cue };
+  });
+  for (const id of new Set([...following, ...fixed])) {
+    const clip = clips.get(id);
+    if (!clip || clip.role !== 'sfx' || clip.endMs <= clip.startMs ||
+        shot.dialogues.some(line => line.audioClipId === id))
+      throw Error('只支持明确的独立拟音，不移动对白或其他音轨。');
+    const bindings = shot.effectCues?.filter(row => row.audioClipIds.includes(id)) ?? [];
+    if (following.has(id) && (fixed.has(id) || bindings.length > 1 ||
+        bindings.some(row => !markerCues.some(target => target.cue.id === row.id)) ||
+        shot.effectCues?.some(row => row.driver.kind === 'audio' && row.driver.id === id)))
+      throw Error('指定拟音含锁定、其他接点或共享关联；不能推断归属。');
+    if (following.has(id)) {
+      if (resolveClipSyncPoint(clip)?.outOfTrimRange) throw Error('原响点已裁出声音素材范围。');
+      allowed(clip.startMs, clip.endMs);
+    }
+  }
+  // Reuse the clip group bounds for the entire requested translation;
+  // the group must not clamp differently from the chosen native motion.
+  const refs = [...following].map(clipId => ({ kind: 'sfx' as const, clipId }));
+  if (refs.length && planClipGroupMove(base, { shotId, clips: refs, requestedDeltaMs: deltaMs }).effectiveDeltaMs !== deltaMs)
+    throw Error('拟音无法随选段精确平移。');
+  const consumed = new Set<string>();
+  let candidate = edited;
+  for (const { marker, cue } of markerCues) {
+    const policy = cue.audioClipIds.filter(id => explicit.get(id)?.mode === 'fixed' && !cue.lockedAudioClipIds?.includes(id))
+      .map(clipId => ({ clipId, mode: 'lock' as const }));
+    // Materialized occurrence playback may already pin an independently
+    // revised audio placement. Preserve its actual current sync relationship
+    // instead of restoring any older source cue offset.
+    const syncOffsets = cue.audioSyncOffsets?.map(row => {
+      const clip = clips.get(row.clipId);
+      const originalClip = source.audioClips.find(item => item.id === row.clipId);
+      return !pinnedTake || !originalClip || clip?.startMs === originalClip.startMs ||
+        clip?.syncPointSourceMs === undefined || fixed.has(row.clipId) ? row :
+        { ...row, offsetMs: clip.startMs + clip.syncPointSourceMs - clip.offsetMs - marker.timeMs };
+    });
+    if (stableReceiptJson(syncOffsets) !== stableReceiptJson(cue.audioSyncOffsets)) {
+      candidate = { ...candidate, shots: candidate.shots.map(row => row.id !== shotId ? row : {
+        ...row, effectCues: row.effectCues?.map(item => item.id === cue.id ? { ...item, audioSyncOffsets: syncOffsets } : item),
+      }) };
+    }
+    const result = planEffectCueRetime(candidate, shotId, cue.id, marker.timeMs + deltaMs, policy);
+    if (result.receipt.conflicts.length || !result.receipt.changed)
+      throw Error(result.receipt.conflicts[0] ?? '指定响点无法平移。');
+    candidate = result.project;
+    cue.audioClipIds.forEach(id => consumed.add(id));
+  }
+  const remaining = refs.filter(row => !consumed.has(row.clipId));
+  if (remaining.length) {
+    const plan = planClipGroupMove(candidate, { shotId, clips: remaining, requestedDeltaMs: deltaMs });
+    if (plan.effectiveDeltaMs !== deltaMs) throw Error('指定拟音无法精确平移。');
+    candidate = applyClipGroupMove(candidate, plan);
+  }
+  const after = candidate.shots.find(row => row.id === shotId)!;
+  const geometry = (row: Shot) => ({ ...row, audioClips: [], effectCues: undefined, timelineMarkers: undefined });
+  if (stableReceiptJson(geometry(after)) !== stableReceiptJson(geometry(edited.shots.find(row => row.id === shotId)!)) ||
+      stableReceiptJson(after.effectCues?.filter(row => !markerCues.some(({ cue }) => cue.id === row.id))) !==
+        stableReceiptJson(shot.effectCues?.filter(row => !markerCues.some(({ cue }) => cue.id === row.id))))
+    throw Error('指定声音的依赖会影响未选表演或其他关联。');
+  const expectedMarkers = shot.timelineMarkers?.map(marker => markerCues.some(row => row.marker.id === marker.id)
+    ? { ...marker, timeMs: marker.timeMs + deltaMs } : marker);
+  if (stableReceiptJson(expectedMarkers?.slice().sort((a, b) => a.id.localeCompare(b.id))) !==
+      stableReceiptJson(after.timelineMarkers?.slice().sort((a, b) => a.id.localeCompare(b.id))))
+    throw Error('指定标记或未选标记未保持准确范围。');
+  // Exact final once-only assertion, including duration/trim, unselected
+  // same-name clips and all fixed or muted tracks. No extra write is permitted.
+  for (const clip of shot.audioClips) {
+    const delta = following.has(clip.id) ? deltaMs : 0;
+    if (stableReceiptJson(after.audioClips.find(row => row.id === clip.id)) !==
+        stableReceiptJson({ ...clip, startMs: clip.startMs + delta, endMs: clip.endMs + delta }))
+      throw Error('拟音未保留准确相对时差或误动未选内容；整组不采纳。');
+  }
+  if (expectedMarkers && markerCues.length) candidate = { ...candidate, shots: candidate.shots.map(row => row.id === shotId ?
+    { ...row, timelineMarkers: expectedMarkers } : row) };
+  return { project: candidate, soundGroup: { deltaMs,
+    anchor: group.anchor, markers: markerCues.map(({ marker }) => ({ id: marker.id, beforeMs: marker.timeMs, afterMs: marker.timeMs + deltaMs })),
+    clips: [...new Set([...following, ...fixed])].map(id => ({ id, name: clips.get(id)!.name,
+      explicit: explicit.has(id), markerFollow: consumed.has(id), mode: following.has(id) ? 'follow' : 'fixed',
+      beforeMs: clips.get(id)!.startMs, afterMs: after.audioClips.find(row => row.id === id)!.startMs })) } };
+}
+
 /** Both boundaries must hold independently. An open flight holds its last value after the final key. */
 export function planOrdinaryPositionGroupRetime(project: Project, shotId: string, raw: OrdinaryPositionGroupRetime,
   createId = () => crypto.randomUUID()) {
@@ -399,8 +537,11 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
     results.push({ layerId: entry.layerId, property: entry.property,
       keys: keys.filter(key => key.timeMs >= frameTimeMs(newStartFrame) && key.timeMs <= frameTimeMs(newEndFrame)) });
   }
-  if (edited === base) return { project, previewProject: base, entries: results };
-  if (!span || !occurrence || !sequence) return { project: edited, previewProject: edited, entries: results };
+  const sounds = retimeOrdinaryGroupSound(base, edited, shotId, input, source, !!occurrence?.takeId);
+  edited = sounds.project;
+  const soundGroup = sounds.soundGroup;
+  if (edited === base) return { project, previewProject: base, entries: results, soundGroup };
+  if (!span || !occurrence || !sequence) return { project: edited, previewProject: edited, entries: results, soundGroup };
   const alternate = edited.shots.find(row => row.id === shotId)!;
   const existing = set ?? { shotId, activeId: createId(), takes: [] };
   const prior = existing.takes.length ? existing.takes : [{ id: existing.activeId, name: '原版', overrides: [] }];
@@ -412,5 +553,5 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
       ...row, occurrences: row.occurrences.map(item => item.id !== occurrence.id ? item : { ...item, takeId }),
     }),
   });
-  return { project: candidate, previewProject: edited, entries: results, takeId };
+  return { project: candidate, previewProject: edited, entries: results, takeId, soundGroup };
 }

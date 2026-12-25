@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { AnimationKeySchema } from './animationKeys';
+import { AudioClipSchema } from './audio';
+import { TimelineMarkerSchema } from './effectCue';
 
 export const OrdinaryLayerPopShakeSchema = z.strictObject({
   startFrame: z.int().min(0),
@@ -62,6 +64,13 @@ export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
   startMs: z.int().nonnegative(), endMs: z.int().positive(),
   protectedRanges: z.array(z.strictObject({ startMs: z.int().nonnegative(), endMs: z.int().positive() })
     .refine(range => range.endMs > range.startMs)).max(100).optional(),
+  soundGroup: z.strictObject({
+    anchor: z.strictObject({ layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']), timeMs: z.int().nonnegative() }),
+    clips: z.array(z.strictObject({ expected: AudioClipSchema, mode: z.enum(['follow', 'fixed']) })).max(16)
+      .refine(rows => rows.every(row => row.expected.role === 'sfx') && new Set(rows.map(row => row.expected.id)).size === rows.length),
+    markers: z.array(TimelineMarkerSchema).max(16)
+      .refine(rows => rows.every(row => !row.footContact) && new Set(rows.map(row => row.id)).size === rows.length),
+  }).refine(group => group.clips.length + group.markers.length > 0).optional(),
   entries: z.array(z.strictObject({
     layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']),
     expectedKeys: z.array(AnimationKeySchema).min(2).max(100).refine(keys =>
