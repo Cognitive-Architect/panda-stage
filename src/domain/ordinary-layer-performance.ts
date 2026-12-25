@@ -7,7 +7,7 @@ import { OrdinaryPopShakeRecordSchema, SecondShakeReceiptSchema, type OrdinaryLa
   OrdinaryPositionGroupRetimeSchema, type OrdinaryPositionGroupRetime, OrdinaryTransformAmplitudeSchema, type OrdinaryTransformAmplitude } from './models/ordinaryLayerPerformance';
 import { stableReceiptJson } from './scene/stable-receipt-json';
 import { canInsertLayerRootMotion } from './layer-animation';
-import { evaluateAnimationTrackAtTime } from './evaluate-animation-core';
+import { evaluateAnimationEase, evaluateAnimationTrackAtTime } from './evaluate-animation-core';
 import { evaluateTargetMotionValues, targetTracks, type TransformAnimationMotionValues } from './animation-track-ops';
 import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from './timeline/frame-grid';
 import { resolveOccurrenceExclusiveBounds } from './services/EditorialCueRetimeService';
@@ -382,8 +382,95 @@ function cueLayerMovedTimes(layer: Shot['layers'][number]): number[] {
   return times;
 }
 
-/** Compute before/after times for an authorized cue-driven layer using the same
- * frame-grid shift semantics as followEffectCues, without clamping negatives. */
+type MotionTrackKeys = NonNullable<Shot['layers'][number]['shotMotion']>['tracks'][number]['keys'];
+type TimeSpan = { startMs: number; endMs: number };
+
+const INTERPOLATION_PROBES = [0, 0.1, 0.25, 0.5, 0.75, 0.9] as const;
+
+function evaluateTrackContinuous(keys: MotionTrackKeys, timeMs: number): number {
+  if (!keys.length) return 0;
+  const first = keys[0]!;
+  if (timeMs <= first.timeMs) return first.value;
+  let low = 1;
+  let high = keys.length;
+  while (low < high) {
+    const mid = low + Math.floor((high - low) / 2);
+    if (keys[mid]!.timeMs < timeMs) low = mid + 1;
+    else high = mid;
+  }
+  const to = keys[low];
+  const from = keys[low - 1]!;
+  if (!to) return from.value;
+  if (timeMs === to.timeMs) return to.value;
+  const progress = evaluateAnimationEase(
+    Math.min(1, Math.max(0, (timeMs - from.timeMs) / Math.max(1e-9, to.timeMs - from.timeMs))),
+    from.interpolationToNext,
+    from.curveToNext,
+  );
+  return from.value + (to.value - from.value) * progress;
+}
+
+function mergeTimeSpans(spans: readonly TimeSpan[]): TimeSpan[] {
+  const sorted = spans
+    .filter(span => span.endMs > span.startMs)
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  const merged: TimeSpan[] = [];
+  for (const span of sorted) {
+    const prev = merged.at(-1);
+    if (prev && span.startMs <= prev.endMs) prev.endMs = Math.max(prev.endMs, span.endMs);
+    else merged.push({ startMs: span.startMs, endMs: span.endMs });
+  }
+  return merged;
+}
+
+/** Half-open spans [startMs, endMs) where a cue-driven layer's evaluated pose
+ * or visibility changes between beforeLayer and afterLayer. */
+function cueLayerAffectedSpans(
+  beforeLayer: Shot['layers'][number],
+  afterLayer: Shot['layers'][number],
+  durationMs: number,
+): TimeSpan[] {
+  const spans: TimeSpan[] = [];
+  if (beforeLayer.startTimeMs !== undefined && afterLayer.startTimeMs !== undefined &&
+      beforeLayer.startTimeMs !== afterLayer.startTimeMs) {
+    const startMs = Math.max(0, Math.min(beforeLayer.startTimeMs, afterLayer.startTimeMs));
+    const endMs = Math.min(durationMs, Math.max(beforeLayer.startTimeMs, afterLayer.startTimeMs));
+    if (endMs > startMs) spans.push({ startMs, endMs });
+  }
+  const beforeTracks = beforeLayer.shotMotion?.tracks ?? [];
+  const afterTracks = afterLayer.shotMotion?.tracks ?? [];
+  for (let index = 0; index < beforeTracks.length; index++) {
+    const beforeTrack = beforeTracks[index]!;
+    const afterTrack = afterTracks[index];
+    if (!afterTrack || !beforeTrack.keys.length || !afterTrack.keys.length) continue;
+    const points = [...new Set([
+      0,
+      ...beforeTrack.keys.map(key => key.timeMs),
+      ...afterTrack.keys.map(key => key.timeMs),
+      durationMs,
+    ])]
+      .filter(time => time >= 0 && time <= durationMs)
+      .sort((a, b) => a - b);
+    for (let i = 0; i < points.length - 1; i++) {
+      const startMs = points[i]!;
+      const endMs = points[i + 1]!;
+      if (endMs <= startMs) continue;
+      const width = endMs - startMs;
+      const changed = INTERPOLATION_PROBES.some(fraction => {
+        const sampleTime = startMs + width * fraction;
+        return Math.abs(
+          evaluateTrackContinuous(beforeTrack.keys, sampleTime) -
+          evaluateTrackContinuous(afterTrack.keys, sampleTime),
+        ) > 1e-6;
+      });
+      if (changed) spans.push({ startMs, endMs });
+    }
+  }
+  return mergeTimeSpans(spans);
+}
+
+/** Compute before/after times and value-changing span bounds for an authorized
+ * cue-driven layer using the same frame-grid shift semantics as followEffectCues. */
 export function cueLayerShiftedTimes(
   shot: Shot,
   markers: readonly { id: string; timeMs: number }[],
@@ -395,7 +482,12 @@ export function cueLayerShiftedTimes(
   const marker = markers.find(row => shot.effectCues?.some(cue =>
     cue.driver.kind === 'marker' && cue.driver.id === row.id && cue.layerIds.includes(layerId)));
   const deltaFrames = marker && deltaMs ? frameIndexForTimeMs(marker.timeMs + deltaMs) - frameIndexForTimeMs(marker.timeMs) : 0;
-  return cueLayerMovedTimes(layer).flatMap(time => [time, deltaMs ? shiftCueTimestamp(time, deltaMs, deltaFrames) : time]);
+  const times = cueLayerMovedTimes(layer).flatMap(time => [time, deltaMs ? shiftCueTimestamp(time, deltaMs, deltaFrames) : time]);
+  if (!deltaMs) return times;
+  const shifted = shiftCueLayerExpected(layer, deltaMs, deltaFrames);
+  const spanBounds = cueLayerAffectedSpans(layer, shifted, shot.durationMs)
+    .flatMap(span => [span.startMs, Math.max(span.startMs, span.endMs - 1)]);
+  return [...times, ...spanBounds];
 }
 
 function analyzeOrdinarySoundGroup(
@@ -588,6 +680,22 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
   for (const [id, entry] of analysis.drivenLayers) {
     const deltaFrames = deltaMs ? frameIndexForTimeMs(entry.marker.timeMs + deltaMs) - frameIndexForTimeMs(entry.marker.timeMs) : 0;
     if (deltaMs) {
+      for (const time of cueLayerMovedTimes(entry.layer)) {
+        const nextTime = shiftCueTimestamp(time, deltaMs, deltaFrames);
+        if (nextTime < 0 || nextTime >= shot.durationMs) {
+          throw Error(`已授权图层“${entry.layer.name}”移出镜头范围（0–${shot.durationMs}ms）；请减小改时幅度或取消授权该图层后改用原接点编辑。`);
+        }
+      }
+      const shifted = shiftCueLayerExpected(entry.layer, deltaMs, deltaFrames);
+      for (const affectedSpan of cueLayerAffectedSpans(entry.layer, shifted, shot.durationMs)) {
+        if (affectedSpan.startMs < input.startMs || affectedSpan.endMs > input.endMs) {
+          throw Error(`已授权图层“${entry.layer.name}”在 ${affectedSpan.startMs}–${affectedSpan.endMs}ms 的相邻插值会改变画面，超出授权区间 ${input.startMs}–${input.endMs}ms；请扩大授权区间、先在该图层前段补静态保持键，或取消授权该图层后改用原接点编辑。`);
+        }
+        const conflict = protectedRanges.find(range => range.endMs > affectedSpan.startMs && range.startMs < affectedSpan.endMs);
+        if (conflict) {
+          throw Error(`已授权图层“${entry.layer.name}”在 ${affectedSpan.startMs}–${affectedSpan.endMs}ms 的相邻插值会改变画面，与保护区间 ${conflict.startMs}–${conflict.endMs}ms 重叠；请调整保护区间、先在该图层前段补静态保持键，或取消授权该图层后改用原接点编辑。`);
+        }
+      }
       for (const time of cueLayerMovedTimes(entry.layer)) {
         const nextTime = shiftCueTimestamp(time, deltaMs, deltaFrames);
         checkBounds(Math.min(time, nextTime), Math.max(time, nextTime), true, `已授权图层“${entry.layer.name}”`);
