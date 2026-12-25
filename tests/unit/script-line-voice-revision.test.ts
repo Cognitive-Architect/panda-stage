@@ -548,7 +548,7 @@ it('keeps later performance after choosing a shorter recording unless the direct
   expect(protectedPlan.choices.find(row=>row.mode==='tighten')!.project).toBeNull();
 });
 
-it('reports protected-range conflict, legal shortfall, and alternatives before extension authorization while keeping Shot 20 and Shot 9 success paths intact', () => {
+it('reports protected-range conflict, legal shortfall, and alternatives before extension authorization while preserving unprotected extension and tail-borrow paths', () => {
   const base = buildProject();
   const a1 = crypto.randomUUID(), a2 = crypto.randomUUID(), aPlus250 = crypto.randomUUID(), aShort = crypto.randomUUID();
   const a9_1 = crypto.randomUUID(), a9_2 = crypto.randomUUID(), a9_3 = crypto.randomUUID(), a9_plus125 = crypto.randomUUID();
@@ -625,7 +625,24 @@ it('reports protected-range conflict, legal shortfall, and alternatives before e
   expect(protectedExtendBefore.blockers.join('；')).toContain('5920–6000ms');
   expect(protectedExtendBefore.blockers.join('；')).toMatch(/短录|停顿/);
   expect(protectedExtendBefore.blockers.join('；')).not.toContain('延长镜头需明确授权');
+  expect(protectedExtendBefore.blockers.join('；')).not.toContain('另开延镜方案');
   expect(planScriptLineVoiceRevision(project20, { ...protectedInput20, allowExtendShot: true }).choices.find(row => row.mode === 'extend')!.project).toBeNull();
+  // Single-line / last-line shot with fixed protected tail also reports legal shortfall and alternatives before approval.
+  const singleLineProject = ProjectSchema.parse({ ...project20, shots: [{ ...project20.shots[0]!,
+    dialogues: [project20.shots[0]!.dialogues[1]!], audioClips: [project20.shots[0]!.audioClips[1]!] }] });
+  const lastLineLong = crypto.randomUUID();
+  const singleLineWithLong = ProjectSchema.parse({ ...singleLineProject, assets: [...singleLineProject.assets, {
+    id: lastLineLong, name: '末句加长', durationMs: 2909, kind: 'audio', relativePath: 'assets/last-long.wav', mimeType: 'audio/wav', sha256: 'f'.repeat(64),
+  }] });
+  const singleExtend = planScriptLineVoiceRevision(singleLineWithLong, {
+    sourceId: source20Id, shotId: shot20Id, dialogueId: d20_2!.id, text: d20_2!.text, assetId: lastLineLong,
+    borrowableRanges: [{ startMs: 5764, endMs: 6000 }], protectedRanges: [{ startMs: 5920, endMs: 6000 }],
+  }).choices.find(row => row.mode === 'extend')!;
+  expect(singleExtend.project).toBeNull();
+  expect(singleExtend.extension).toMatchObject({ addedMs: 14, legalShortfallMs: 94, executableWhenAuthorized: false });
+  expect(singleExtend.blockers.join('；')).toContain('5920–6000ms');
+  expect(singleExtend.blockers.join('；')).toMatch(/短录|停顿/);
+  expect(singleExtend.blockers.join('；')).not.toContain('延长镜头需明确授权');
   // Real shorter recording (3200 ms, +95 ms <= 156 ms available) succeeds cleanly while preserving 5920–6000 ms protection.
   const shortAlt = planShortScriptLineVoiceAlternative(project20, protectedInput20, protectedPlan, aShort);
   const shortBorrow = shortAlt.plan.choices.find(row => row.mode === 'borrow-tail')!;

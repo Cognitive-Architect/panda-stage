@@ -806,16 +806,20 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
       extended.choices.find(choice => choice.mode === 'adjust' && choice.project);
     if (!candidate) {
       const failed = extended.choices.find(choice => choice.mode === (futureEnds.length ? 'borrow-tail' : 'adjust'));
-      if (failed?.borrowTail) extension.borrowTail = failed.borrowTail;
-      const protectedConflicts = (failed?.borrowTail?.conflicts ?? borrow.borrowTail?.conflicts ?? [])
-        .filter(item => item.kind === 'protected-range');
+      const failedBorrow = extended.choices.find(choice => choice.mode === 'borrow-tail');
+      const failureBorrowTail = failed?.borrowTail ?? failedBorrow?.borrowTail ?? borrow.borrowTail;
+      if (failureBorrowTail) extension.borrowTail = failureBorrowTail;
+      if (failureBorrowTail) extension.extension.legalShortfallMs = Math.max(extension.extension.legalShortfallMs, failureBorrowTail.shortfallMs);
+      const protectedConflicts = (failureBorrowTail?.conflicts ?? []).filter(item => item.kind === 'protected-range');
       if (protectedConflicts.length) {
         const spans = protectedConflicts.map(item => `${item.startMs}–${item.endMs}ms`).join('、');
         extension.blockers.push(
-          `即使授权延镜 +${addedMs}ms（至 ${requiredEnd}ms），也无法跨越固定保护区间 ${spans}（合法缺口 ${legalShortfallMs}ms）；请选择真实短录、重新划定获准停顿或调整保护区间，保留原版。`,
+          `无法跨越作者保护区间 ${spans}，即使授权延镜 +${addedMs}ms（至 ${requiredEnd}ms）也不可执行（合法缺口 ${extension.extension.legalShortfallMs}ms）；请选择真实短录、重新划定获准停顿或调整保护区间，保留原版。`,
         );
       }
-      const details = failed?.blockers.length ? failed.blockers : ['延镜后仍没有合法换录方案，保留原版。'];
+      const details = (failed?.blockers.length ? failed.blockers : ['延镜后仍没有合法换录方案，保留原版。']).filter(message =>
+        message !== '请选择短录、批准额外停顿或另开延镜方案，原版保持不变。' &&
+        !(protectedConflicts.length && /^作者保护区间 .+ 不可改动，保留原版。$/u.test(message)));
       for (const message of details) {
         if (!extension.blockers.includes(message)) extension.blockers.push(message);
       }

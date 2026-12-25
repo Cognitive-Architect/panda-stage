@@ -227,5 +227,11 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps exact 48 kHz sample c
 
     // Strict validation still rejects truncated or +1 extra sample corrupt WAVs.
     expect(() => clipObservationPcmPrefix(f88OnBeat.bytes.subarray(0, -2), 15, 24, 15)).toThrow('Incomplete observation PCM.');
+    const withExtraSample = Buffer.alloc(f88OnBeat.bytes.length + 2);
+    f88OnBeat.bytes.copy(withExtraSample);
+    withExtraSample.writeUInt32LE(withExtraSample.length - 8, 4);
+    const dataIdx = withExtraSample.indexOf('data');
+    withExtraSample.writeUInt32LE(withExtraSample.readUInt32LE(dataIdx + 4) + 2, dataIdx + 4);
+    expect(() => clipObservationPcmPrefix(withExtraSample, 15, 24, 15)).toThrow('Incomplete observation PCM.');
   } finally { await rm(directory, { recursive: true, force: true }); }
 }, 30_000);

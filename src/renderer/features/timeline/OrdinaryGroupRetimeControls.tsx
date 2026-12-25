@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { AnimationKey, Project, Shot } from '../../../domain';
 import { stagePickEditingScope } from '../../../domain';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
-import { inspectOrdinarySoundGroup, ordinarySoundAnchorMapping, planOrdinaryPositionGroupRetime } from '../../../domain/ordinary-layer-performance';
+import { cueLayerShiftedTimes, inspectOrdinarySoundGroup, ordinarySoundAnchorMapping, planOrdinaryPositionGroupRetime } from '../../../domain/ordinary-layer-performance';
 import { frameIndexForTimeMs, frameTimeMs } from '../../../domain/timeline/frame-grid';
 import type { OrdinaryPositionGroupRetime } from '../../../domain/models/ordinaryLayerPerformance';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -111,11 +111,9 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     groupMarkers,
     soundMembers.map(clip => ({ id: clip.id, mode: fixed(clip.id) ? 'fixed' : 'follow' })),
     authorizedLayerIds,
+    objects,
   ) : undefined;
-  const cueLayerOptions = soundInspection
-    ? [...soundInspection.authorizedLayers.map(row => ({ ...row, locked: false, authorized: true })),
-      ...soundInspection.needsAuthorizationLayers.map(row => ({ ...row, authorized: false }))]
-    : [];
+  const cueLayerOptions = soundInspection?.layers ?? [];
   const activeAuthorizedLayerIds = cueLayerOptions.filter(row => row.authorized).map(row => row.id);
 
   const eligible = (!target || validBinding) && rows.length > 0 && rows.every(row => row.expectedKeys.length >= 2) &&
@@ -185,19 +183,8 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       ...(activeAuthorizedLayerIds.length && { authorizedLayerIds: activeAuthorizedLayerIds }),
     } : undefined;
     const delta = soundGroup ? ordinarySoundAnchorMapping(entries, soundGroup).deltaMs : 0;
-    const authorizedLayerTimes = withSound ? activeAuthorizedLayerIds.flatMap(id => {
-      const layer = soundShot.layers.find(row => row.id === id);
-      const marker = groupMarkers.find(row => soundShot.effectCues?.some(cue =>
-        cue.driver.kind === 'marker' && cue.driver.id === row.id && cue.layerIds.includes(id)));
-      const deltaFrames = marker && delta ? frameIndexForTimeMs(marker.timeMs + delta) - frameIndexForTimeMs(marker.timeMs) : 0;
-      const keep = (value: number) => frameTimeMs(frameIndexForTimeMs(value)) === value
-        ? frameTimeMs(frameIndexForTimeMs(value) + deltaFrames) : value + delta;
-      const times = [
-        ...(layer?.startTimeMs !== undefined ? [layer.startTimeMs] : []),
-        ...(layer?.shotMotion?.tracks.flatMap(track => track.keys.filter(key => key.timeMs !== 0).map(key => key.timeMs)) ?? []),
-      ];
-      return times.flatMap(time => [time, keep(time)]);
-    }) : [];
+    const authorizedLayerTimes = withSound ? activeAuthorizedLayerIds.flatMap(id =>
+      cueLayerShiftedTimes(soundShot, groupMarkers, id, delta)) : [];
     const affected = withSound ? [
       ...soundMembers.filter(clip => !fixed(clip.id)).flatMap(clip => [clip.startMs, clip.endMs, clip.startMs + delta, clip.endMs + delta]),
       ...groupMarkers.flatMap(marker => [marker.timeMs, marker.timeMs + delta]),
@@ -316,7 +303,15 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     <label>新时长（0 保持）<input type="number" min={0} max={1000} step={1} value={frames} onChange={event => setFrames(event.target.value)} /></label>
     {cueMarkers.length > 0 && <details open={withSound || undefined}><summary>响点关联</summary>
       {cueMarkers.map(marker => <label key={marker.id}><input type="checkbox" checked={markerIds.includes(marker.id)}
-        onChange={event => { setMarkerIds(ids => event.target.checked ? [...ids, marker.id] : ids.filter(id => id !== marker.id)); }} />
+        onChange={event => {
+          const nextIds = event.target.checked ? [...markerIds, marker.id] : markerIds.filter(id => id !== marker.id);
+          setMarkerIds(nextIds);
+          if (!event.target.checked) {
+            const retained = new Set(soundShot.effectCues?.filter(cue =>
+              cue.driver.kind === 'marker' && nextIds.includes(cue.driver.id)).flatMap(cue => cue.layerIds) ?? []);
+            setAuthorizedLayerIds(ids => ids.filter(id => retained.has(id)));
+          }
+        }} />
         {marker.name} · {marker.timeMs}ms · 标记{(soundShot.timelineMarkers ?? []).findIndex(item => item.id === marker.id) + 1}</label>)}
     </details>}
     {withSound && <><label>{Number(frames) > 0 ? '变速后随节拍键' : '节拍键'}<select data-testid="group-retime-sound-anchor" value={soundAnchor}
@@ -327,12 +322,11 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       value={fixed(clip.id) ? 'fixed' : 'follow'} disabled={markerClips.some(row => row.id === clip.id && row.locked)}
       onChange={event => setFixedIds(ids => event.target.value === 'fixed' ? [...ids, clip.id] : ids.filter(id => id !== clip.id))}>
       <option value="follow">随动</option><option value="fixed">固定</option></select></label>)}
-    {cueLayerOptions.map(layer => <label key={layer.id}><input type="checkbox" disabled={layer.locked}
+    {cueLayerOptions.map(layer => <label key={layer.id}><input type="checkbox"
       checked={layer.authorized} onChange={event => setAuthorizedLayerIds(ids => event.target.checked
         ? [...ids.filter(id => id !== layer.id), layer.id] : ids.filter(id => id !== layer.id))} />
-      {layer.locked ? `冲突 · 已锁定：${layer.name}（标记“${layer.markerName}”）`
-        : layer.authorized ? `已授权跟随 · 随标记“${layer.markerName}”同移：${layer.name}`
-          : `需额外授权 · 随标记“${layer.markerName}”同移：${layer.name}`}</label>)}
+      {layer.authorized ? `已授权跟随 · 随标记“${layer.markerName}”同移：${layer.name}`
+        : `需额外授权 · 随标记“${layer.markerName}”同移：${layer.name}`}</label>)}
     {soundInspection?.conflicts.map(message => <div key={message}>{message}</div>)}</>}
     <label>{objects.length > 1 && !withSound ? '对象错开（帧）' : '移动（帧）'}<input type="number" min={-1000} max={1000} step={1}
       value={offset} onChange={event => setOffset(event.target.value)} /></label>
