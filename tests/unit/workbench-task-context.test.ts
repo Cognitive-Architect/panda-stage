@@ -5,7 +5,7 @@ import { CanvasViewportStore } from '../../src/renderer/stores/canvasViewportSto
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { LayerSelectionStore } from '../../src/renderer/stores/selectionStore';
 import { ShotStore } from '../../src/renderer/stores/shotStore';
-import { captureWorkbenchStagingContext, captureRecoveryEditingContext, restoreRecoveryEditingContext, bindWorkbenchReturnAddresses, latestRecoveryReturnAddress } from '../../src/renderer/shell/workbenchTaskContext';
+import { captureWorkbenchStagingContext, captureRecoveryEditingContext, restoreRecoveryEditingContext, bindWorkbenchReturnAddresses, latestRecoveryReturnAddress, bindBrowserWorkbenchReturnAddresses, latestBrowserRecoveryReturnAddress } from '../../src/renderer/shell/workbenchTaskContext';
 import { buildProject, IDS } from './domain/testProject';
 
 function fixture() {
@@ -279,4 +279,33 @@ it('persists clean navigation through the same UI preference owner without a Pro
     expect(latestRecoveryReturnAddress('project', project, 0, storage)?.timeMs).toBe(750);
     second.dispose();
   } finally { vi.useRealTimers(); }
+});
+
+
+it('flushes the browser-owned return address on pagehide and removes its listener on disposal', () => {
+  vi.useFakeTimers();
+  const stores = fixture();
+  const data = new Map<string, string>();
+  const storage = { getItem: (key: string) => data.get(key) ?? null,
+    setItem: vi.fn((key: string, value: string) => { data.set(key, value); }) };
+  const browser = Object.assign(new EventTarget(), { localStorage: storage });
+  vi.stubGlobal('window', browser);
+  try {
+    const dispose = bindBrowserWorkbenchReturnAddresses(stores);
+    expect(dispose).toBeTypeOf('function');
+    const before = stores.editor.getSnapshot();
+    stores.timeline.seek(1000, 3000);
+    expect(storage.setItem).not.toHaveBeenCalled();
+    browser.dispatchEvent(new Event('pagehide'));
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+    expect(latestBrowserRecoveryReturnAddress('project', before!.project, 0)?.timeMs).toBe(1000);
+    expect(stores.editor.getSnapshot()).toBe(before);
+    dispose?.();
+    stores.timeline.seek(1100, 3000);
+    browser.dispatchEvent(new Event('pagehide'));
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+    vi.stubGlobal('window', { get localStorage() { throw Error('disabled'); } });
+    expect(bindBrowserWorkbenchReturnAddresses(stores)).toBeUndefined();
+    expect(latestBrowserRecoveryReturnAddress('project', before!.project, 0)).toBeUndefined();
+  } finally { vi.unstubAllGlobals(); vi.useRealTimers(); }
 });

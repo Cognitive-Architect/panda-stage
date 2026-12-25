@@ -216,3 +216,23 @@ export function bindWorkbenchReturnAddresses(storage: ReturnAddressStorage, cont
   reconcile();
   return { flush, dispose() { unsubscribe.forEach(off => off()); flush(); } };
 }
+
+/** Browser adapter for the existing preference owner. Keep storage and
+ * window lifecycle details out of the composition shell. */
+export function latestBrowserRecoveryReturnAddress(projectRoot: string, project: Project, recoverySavedAtMs: number) {
+  try { return latestRecoveryReturnAddress(projectRoot, project, recoverySavedAtMs, window.localStorage); }
+  catch { return undefined; }
+}
+
+export function bindBrowserWorkbenchReturnAddresses(contextOwners: ContextOwners = owners) {
+  try {
+    const addresses = bindWorkbenchReturnAddresses(window.localStorage, contextOwners);
+    // Flush the last navigation on clean window close, without waiting for
+    // the debounce. Abrupt process loss retains the last bounded checkpoint.
+    window.addEventListener('pagehide', addresses.flush);
+    return () => {
+      window.removeEventListener('pagehide', addresses.flush);
+      addresses.dispose();
+    };
+  } catch { return undefined; }
+}

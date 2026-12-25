@@ -167,7 +167,7 @@ import { ProductPreviewOverlay, type ProductPreviewMediaSource } from './Product
 import { createRetainedProductPreviewAudioSource } from './productPreviewAudio';
 import { ProjectCenterScreen } from './ProjectCenterScreen';
 import { RecoveryCandidateBanner } from './RecoveryCandidateBanner';
-import { bindWorkbenchReturnAddresses, captureRecoveryEditingContext, latestRecoveryReturnAddress, restoreRecoveryEditingContext } from './workbenchTaskContext';
+import { bindBrowserWorkbenchReturnAddresses, captureRecoveryEditingContext, latestBrowserRecoveryReturnAddress, restoreRecoveryEditingContext } from './workbenchTaskContext';
 import { RightInspector, focusLayerParentBinding } from './RightInspector';
 import { RightWorkspace, type RightWorkspaceHandle } from './RightWorkspace';
 import type { WorkbenchPanel } from './editorWorkbenchLayout';
@@ -911,11 +911,8 @@ function createBrowserSession(): EditorShellSession {
     projectSaveApi: window.pandaStage.project,
     captureEditingContext: captureRecoveryEditingContext,
     restoreEditingContext: restoreRecoveryEditingContext,
-    resolveRecoveryContext: candidate => {
-      try {
-        return latestRecoveryReturnAddress(candidate.projectRoot, candidate.project, candidate.savedAtMs, window.localStorage);
-      } catch { return undefined; }
-    },
+    resolveRecoveryContext: candidate =>
+      latestBrowserRecoveryReturnAddress(candidate.projectRoot, candidate.project, candidate.savedAtMs),
   });
 }
 
@@ -1015,18 +1012,7 @@ export function EditorShell(): React.JSX.Element {
     return () => { off(); window.clearTimeout(timer); };
   }, [currentShotId, openInstanceId]);
   const [session] = useState(createBrowserSession);
-  useEffect(() => {
-    try {
-      const addresses = bindWorkbenchReturnAddresses(window.localStorage);
-      // The last navigation before a clean window close should not wait for
-      // the debounce. Abrupt process loss retains the last bounded checkpoint.
-      window.addEventListener('pagehide', addresses.flush);
-      return () => {
-        window.removeEventListener('pagehide', addresses.flush);
-        addresses.dispose();
-      };
-    } catch { return undefined; }
-  }, []);
+  useEffect(() => bindBrowserWorkbenchReturnAddresses(), []);
   const [genesisCreate] = useState(() => new GenesisActorCreationController());
   const createGenesisActor = useCallback<CreateGenesisActor>(async (input, present) => {
     session.assertNoControllerTransition();
