@@ -638,6 +638,8 @@ async function linkedPerformancePair(folder: string) {
   return { projects, root, staged, otherRoot, otherProject, series, data, resource, chosen, mainSearch };
 }
 
+// The pagination proof creates and approves 25 real disk-backed sources.
+// Keep the exact boundary and phase timing; allow Windows disk contention.
 it('finds the later approved performance beyond the first 24 saved sources', async () => {
   const started = performance.now();
   const phases: Record<string, number> = {};
@@ -687,7 +689,7 @@ it('finds the later approved performance beyond the first 24 saved sources', asy
     console.info('CI phases #2199', JSON.stringify({ totalMs: Math.round(performance.now() - started),
       ...Object.fromEntries(Object.entries(phases).map(([name, ms]) => [name, Math.round(ms)])) }));
   }
-});
+}, 10_000);
 
 it('publishes only the reviewed range and permitted text to another episode, preserving the local audit', async () => {
   const folder = await mkdtemp(path.join(tmpdir(), 'panda-series-scope-'));

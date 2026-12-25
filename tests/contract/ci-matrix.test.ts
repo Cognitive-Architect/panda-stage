@@ -255,6 +255,60 @@ describe('Flash CI II attempt provenance and shadow prediction (FC2-U06–U08)',
     expect(uncompleted.receipts.find((r:{id:string}) => r.id === 'renderer-types')).toBeUndefined();
   });
 
+
+  it('recognizes GitHub retained successful job copies without treating them as new executions', () => {
+    const first = stamped('100',1), second = stamped('100',2);
+    const timestamp = (offset: number) => new Date(Date.UTC(2026,11,25,4,13,0)+offset*1000).toISOString();
+    const execution = (offset: number) => ({
+      run_id:100, head_sha:'a'.repeat(40), started_at:timestamp(offset), completed_at:timestamp(offset+10),
+      steps:[
+        {name:'Execute assigned checks',number:11,status:'completed',conclusion:'success',started_at:timestamp(offset+1),completed_at:timestamp(offset+6)},
+        {name:'Publish compact coverage receipt',number:12,status:'completed',conclusion:'success',started_at:timestamp(offset+7),completed_at:timestamp(offset+7)},
+      ],
+    });
+    const original = jobs('100',1).map((job,i) => ({...job,...execution(i*15)}));
+    // Github may assign a new job ID to the retained record in the latest
+    // attempt although the underlying execution and upload did not recur.
+    const retained = original.slice(1).map(job => ({...job,id:job.id+100,attempt:2}));
+    const reran = {...jobs('100',2)[0]!,...execution(500)};
+    const statuses = [...original,reran,...retained];
+    const artifacts = [second[0]!,...first.slice(1)];
+    const selected = resolveAttemptReceipts('16',artifacts,statuses,'100',2);
+    expect(selected.problems).toEqual([]);
+    expect(summarizeReceipts('16',candidate,selected.receipts,selected.problems,selected.statuses).complete).toBe(true);
+    expect(selected.receipts.filter((r:{source:{attempt:number}}) => r.source.attempt === 1)).toHaveLength(15);
+    expect(selected.statuses.find((j:{name:string}) => j.name === original[1]!.name).id).toBe(original[1]!.id);
+
+    const target = retained[0]!;
+    const withTarget = (replacement: object) => [...original,reran,{...target,...replacement},...retained.slice(1)];
+    for (const replacement of [
+      execution(600), {conclusion:'failure'}, {conclusion:'cancelled'}, {status:'in_progress'},
+      {steps:[]}, {started_at:null}, {completed_at:null}, {run_id:101}, {head_sha:'b'.repeat(40)},
+      {steps:target.steps.map((step,i) => i === 0 ? {...step,completed_at:timestamp(999)} : step)},
+    ]) {
+      const rejected = resolveAttemptReceipts('16',artifacts,withTarget(replacement),'100',2);
+      expect(rejected.receipts.find((r:{id:string}) => r.id === first[1]!.id)).toBeUndefined();
+      expect(rejected.problems.length).toBeGreaterThan(0);
+    }
+    // Identically malformed metadata is not an independently proven copy.
+    for (const bad of [
+      {...target,completed_at:timestamp(0)},
+      {...target,steps:target.steps.map((step,i) => i === 1 ? {...step,number:1} : step)},
+      {...target,steps:target.steps.map((step,i) => i === 1 ? {...step,started_at:timestamp(15),completed_at:timestamp(16)} : step)},
+    ]) {
+      const old = original.map(job => job.name === target.name ? {...bad,id:job.id,attempt:1} : job);
+      const selected = resolveAttemptReceipts('16',artifacts,[...old,reran,bad,...retained.slice(1)],'100',2);
+      expect(selected.receipts.find((r:{id:string}) => r.id === first[1]!.id)).toBeUndefined();
+      expect(selected.problems.length).toBeGreaterThan(0);
+    }
+    const duplicate = resolveAttemptReceipts('16',artifacts,[...statuses,{...target,id:9999}],'100',2);
+    expect(duplicate.problems).toContain('Ambiguous job attempt: '+first[1]!.id);
+    const newer = resolveAttemptReceipts('16',[...artifacts,second[1]!],statuses,'100',2);
+    expect(newer.problems.some((p:string) => p.includes('Newer artifact contradicts'))).toBe(true);
+    const unreadable = resolveAttemptReceipts('16',artifacts,statuses,'100',2,[{name:'flash-ci-'+first[1]!.id+'-a2',problem:'unreadable new artifact'}]);
+    expect(unreadable.problems.some((p:string) => p.includes('Newer artifact contradicts'))).toBe(true);
+  });
+
   it('does not compare a native retained receipt with itself as a new observation', () => {
     const first = stamped('200',1), latest = stamped('200',2);
     const history = first.map((receipt,i) => ({receipt,job:{...jobs('200',1)[i]!,id:2000+i},

@@ -136,6 +136,53 @@ function summarizeReceipts(layout, candidate, receipts, readProblems = [], jobSt
     executionMinutes: elapsedMs / 60000 };
 }
 
+// A failed-job rerun may expose a new job ID for a retained successful job.
+// Independently recorded execution/upload timestamps must prove that the
+// latest entry represents the exact previous execution, not a new green job
+// without an artifact. Missing or contradictory metadata retains the new
+// attempt as owner; receipt/candidate checks below remain unchanged.
+function retainedExecution(job, runId) {
+  if (!job || job.status !== 'completed' || job.conclusion !== 'success' ||
+      String(job.run_id) !== runId || !/^[a-f0-9]{40}$/i.test(job.head_sha ?? '') ||
+      !Number.isSafeInteger(job.id) || job.id <= 0 || !Array.isArray(job.steps)) return null;
+  const interval = (row, allowInstant = false) => {
+    const start = Date.parse(row.started_at ?? ''), end = Date.parse(row.completed_at ?? '');
+    return Number.isFinite(start) && Number.isFinite(end) && (end > start || allowInstant && end === start) ? [start,end] : null;
+  };
+  const timing = interval(job);
+  if (!timing) return null;
+  const executions = ['Execute assigned checks','Publish compact coverage receipt'].map(name => {
+    const matches = job.steps.filter(step => step?.name === name);
+    if (matches.length !== 1) return null;
+    const step = matches[0], duration = interval(step, name === 'Publish compact coverage receipt');
+    if (step.status !== 'completed' || step.conclusion !== 'success' ||
+        !Number.isSafeInteger(step.number) || !duration) return null;
+    return [step.number,...duration];
+  });
+  if (!executions.every(Boolean)) return null;
+  const [[executeNumber,executeStart,executeEnd],[publishNumber,publishStart,publishEnd]] = executions;
+  if (executeNumber <= 0 || publishNumber <= executeNumber ||
+      timing[0] > executeStart || executeEnd > publishStart || publishEnd > timing[1]) return null;
+  return JSON.stringify([job.head_sha, timing, executions]);
+}
+
+function independentJobAttempts(jobs, runId) {
+  const attempts = [...new Set(jobs.map(job => job.attempt))].sort((a,b) => a-b);
+  const result = [];
+  let previous = null;
+  for (const attempt of attempts) {
+    const entries = jobs.filter(job => job.attempt === attempt);
+    const job = entries.length === 1 ? entries[0] : null;
+    const execution = retainedExecution(job,runId);
+    // Do not bridge ambiguity, a missing preceding attempt, or an intervening
+    // failed/new execution. Each observed copy is compared to the immediate
+    // previous authoritative entry, including any intervening retained copies.
+    if (!(execution && previous?.attempt === attempt-1 && previous.execution === execution)) result.push(...entries);
+    previous = job ? {attempt,execution} : null;
+  }
+  return result;
+}
+
 // The artifact name identifies the producer attempt; the job API determines
 // which attempt actually owns each task. A rerun must not select an earlier
 // green receipt for a task that ran again and failed or produced no receipt.
@@ -144,8 +191,8 @@ function resolveAttemptReceipts(layout, receipts, jobStatuses, runId, attempt, u
   const expected = matrixPlan(layout), ids = new Set(expected.map(task => task.id));
   const targets = new Map();
   for (const task of expected) {
-    const matchingJobs = jobStatuses.filter(j => j?.name === `CI / ${task.id}` &&
-      Number.isInteger(j.attempt) && j.attempt >= 1 && j.attempt <= attempt);
+    const matchingJobs = independentJobAttempts(jobStatuses.filter(j => j?.name === `CI / ${task.id}` &&
+      Number.isInteger(j.attempt) && j.attempt >= 1 && j.attempt <= attempt),runId);
     const latest = Math.max(0, ...matchingJobs.map(j => j.attempt));
     const owners = matchingJobs.filter(j => j.attempt === latest);
     if (owners.length > 1) problems.push(`Ambiguous job attempt: ${task.id}`);
