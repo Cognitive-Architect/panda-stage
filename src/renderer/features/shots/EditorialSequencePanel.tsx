@@ -8,6 +8,7 @@ import { VerticalCutPanel } from './VerticalCutPanel';
 import { EditorialCueRetimeBatchPanel } from './EditorialCueRetimeBatchPanel';
 import { EditorialCueRetimePanel } from './EditorialCueRetimePanel';
 import { EditorialPickupPanel } from './EditorialPickupPanel';
+import { DirectorCameraPanel } from './DirectorCameraPanel';
 import { EditorialCameraCutPanel } from './EditorialCameraCutPanel';
 import { EditorialRevealPanel } from './EditorialRevealPanel';
 import { EditorialOtioPanel } from './EditorialOtioPanel';
@@ -196,6 +197,7 @@ export function EditorialSequencePanel({ snapshot, disabled, reviewRequest }: { 
         <EditorialCueRetimePanel key={'cue-retime:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialCueRetimeBatchPanel key={'cue-retime-batch:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialPickupPanel key={'pickup:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
+        <DirectorCameraPanel key={'director-camera:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialCameraCutPanel key={'camera-cut:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialOtioPanel key={`otio:${active.id}`} snapshot={snapshot} sequenceId={active.id} />
         <EditorialPresentationPanel key={`delivery:${active.id}`} project={project} sequence={active} durationMs={clock.durationMs}

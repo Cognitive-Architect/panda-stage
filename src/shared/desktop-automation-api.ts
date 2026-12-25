@@ -23,7 +23,7 @@ import { CameraBorrowReferenceSchema, CameraBorrowSourceSchema, CameraBorrowTarg
 import { EnsembleExchangeCaptureSchema } from '../domain/models/ensembleExchange';
 import { VerticalCutRequestSchema, VerticalInsertRequestSchema } from '../domain/models/verticalCut';
 import { KneeAuditionSchema, KneePlaceholderSchema } from '../domain/models/kneeAudition';
-import { SceneCutEditSchema, SceneCutRequestSchema } from '../domain/models/editorialCameraCut';
+import { DirectorCameraRequestSchema, SceneCutEditSchema, SceneCutRequestSchema } from '../domain/models/editorialCameraCut';
 import { PartSourceUseSchema } from '../domain/models/partSourceEvidence';
 import { DoorGripInputSchema } from '../domain/models/doorGrip';
 import { AuthoredPropCatchSchema, PropHandoffSchema } from '../domain/models/propHandoff';
@@ -1584,6 +1584,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     ]) }),
   z.strictObject({ name: z.literal('editorial.camera-cut'), ...Scene, expectedRevision: TimeMsSchema,
     action: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('director.plan'), request: DirectorCameraRequestSchema, preview: z.literal(true).optional() }),
+      z.strictObject({ kind: z.literal('director.apply'), request: DirectorCameraRequestSchema, expectedDigest: z.string().regex(/^[a-f0-9]{64}$/) }),
       z.strictObject({ kind: z.literal('three.plan'), request: SceneCutRequestSchema, preview: z.literal(true).optional() }),
       z.strictObject({ kind: z.literal('three.apply'), request: SceneCutRequestSchema, expectedDigest: z.string().regex(/^[a-f0-9]{64}$/) }),
       z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid(), atMs: TimeMsSchema.optional(), preview: z.literal(true).optional() }),

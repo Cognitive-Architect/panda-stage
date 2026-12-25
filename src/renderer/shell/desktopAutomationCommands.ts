@@ -30,6 +30,7 @@ import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
 import { forkVerticalCut, planVerticalInsert, removeVerticalInsert, verticalCutDigest, verticalCutPreview } from '../../domain/services/VerticalCutService';
 import { kneeAuditionReceipt, planKneeAudition } from '../../domain/services/KneeAuditionService';
+import { directorCameraDigest, planDirectorCamera } from '../../domain/services/DirectorCameraTakeService';
 import { editSceneCut, loadSceneCutComparison, locateSceneCut, planSceneCuts, sceneCutPlanDigest } from '../../domain/services/EditorialCameraCutService';
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
@@ -1178,6 +1179,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'editorial.camera-cut') {
       const { action } = command;
+      if (action.kind === 'director.plan' || action.kind === 'director.apply') {
+        const digest = directorCameraDigest(current.revision, action.request, command.session);
+        if (action.kind === 'director.apply' && action.expectedDigest !== digest)
+          return fail('REVISION_CONFLICT', '已检查的摄影范围有变，请重新试拍。');
+        const { project, ...receipt } = planDirectorCamera(current.project, action.request);
+        if (action.kind === 'director.apply') {
+          editorProjectStore.updateProject(project, '采纳独立导演机位');
+          return outcome(current.revision, { ...receipt, status: 'applied' });
+        }
+        return { ok: true, data: { ...receipt, status: 'planned', planDigest: digest, revision: current.revision,
+          previewed: !!action.preview && previewDraft(editorialView(project, receipt.sequenceId), receipt.shotId, 'project',
+            { width: project.width, height: project.height, fit: 'contain', startTimeMs: receipt.startAtMs }) } };
+      }
       if (action.kind === 'cut.apply') {
         const { project, ...receipt } = editSceneCut(current.project, action.request);
         editorProjectStore.updateProject(project, '写入摄影切点');

@@ -33,3 +33,13 @@ export const SceneCutEditSchema = z.strictObject({
 export type SceneCutRequest = z.infer<typeof SceneCutRequestSchema>;
 export type SceneCutReceipt = z.infer<typeof SceneCutReceiptSchema>;
 export type SceneCutEdit = z.infer<typeof SceneCutEditSchema>;
+
+/** Director-authored framing constrained to one occurrence's source-frame range. */
+export const DirectorCameraRequestSchema = z.strictObject({
+  sequenceId: IdSchema, occurrenceId: IdSchema, actorLayerId: IdSchema,
+  startMs: Time, endMs: Time, framing: z.enum(['wide', 'medium', 'close']),
+  horizontal: z.enum(['left', 'center', 'right']),
+  followDelayFrames: z.int().min(0).max(24).optional(),
+  focus: z.boolean(),
+}).refine(row => row.endMs > row.startMs, '构图出点须晚于入点。');
+export type DirectorCameraRequest = z.infer<typeof DirectorCameraRequestSchema>;
