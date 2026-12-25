@@ -2729,13 +2729,18 @@ export class ExportService {
   }
 
   /** Make a temporary audition soundtrack using the exact formal mix plan. */
-  async renderObservationSoundtrack(input: FrozenExportInput, outputPath: string, signal: AbortSignal): Promise<boolean> {
+  async renderObservationSoundtrack(input: FrozenExportInput, outputPath: string, signal: AbortSignal,
+    onStage?: (stage: 'sourcePreparationMs' | 'mixMs', elapsedMs: number) => void): Promise<boolean> {
     if (!this.mediaAdapter?.renderObservationSoundtrack) throw new Error('当前媒体工具无法输出排练同期声。');
     const directory = await this.fileSystem.createJobDirectory(randomUUID());
     try {
+      const preparedAt = performance.now();
       const plan = await this.prepareFormalAudioMixPlan(input, directory, this.mediaAdapter, signal);
+      onStage?.('sourcePreparationMs', Math.round(performance.now() - preparedAt));
       if (!plan) return false;
+      const mixingAt = performance.now();
       await this.mediaAdapter.renderObservationSoundtrack(plan, outputPath, signal);
+      onStage?.('mixMs', Math.round(performance.now() - mixingAt));
       return true;
     } finally {
       await this.fileSystem.cleanupJobDirectory(directory);

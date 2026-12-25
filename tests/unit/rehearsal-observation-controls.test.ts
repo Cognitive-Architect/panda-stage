@@ -1724,6 +1724,9 @@ it('retains independent short and full replay after completion and revokes an op
     beatPreview: { status: 'available', startFrame: 86, endFrame: 97 },
     progress: { basis: 'main-admission-to-verified-artifacts', clientPresentation: 'not-observed-by-main',
       targetReadableMs: 900, openingPicturesReadableMs: 1500, openingSoundReadyMs: 2000, fullReadyMs: 6000,
+      queuedMs: 50, pictureFreezeMs: 120, pictureCaptureMs: 300, pictureVerifyMs: 30, publicationMs: 10,
+      soundtrackStages: [{ candidateId: setId, stage: 'opening', outcome: 'reused', sourceVerifyMs: 15 },
+        { candidateId: setId, stage: 'full', outcome: 'mixed', preparationMs: 25, sourcePreparationMs: 27, mixMs: 200, pcmVerifyMs: 3, filePublishMs: 1 }],
       lanes: [{ candidateId: setId, targetPngReadableMs: 500, openingSoundReadyMs: 1700, openingSound: 'verified-waveform' },
         { candidateId, targetPngReadableMs: 900, openingSoundReadyMs: 2000, openingSound: 'explicit-silent' }] },
     candidates: [{ id: setId, version: 1, label: '原版', completedFrames: 120, totalFrames: 120, missing: [] },
@@ -1741,6 +1744,11 @@ it('retains independent short and full replay after completion and revokes an op
     await act(async () => button('先看当前拍附近')!.click());
     expect(host.textContent).toContain('目标 PNG 齐 900 ms · 节拍画格齐 1500 ms · 各版节拍同期声准备 2000 ms');
     expect(host.textContent).toContain('候选 A · 目标 PNG 900 ms · 明确静音 2000 ms');
+    expect(host.textContent).toContain('排队 50 ms');
+    expect(host.textContent).toContain('原版 · 短片 · 复用同期声');
+    expect(host.textContent).toContain('源字节核验 15 ms');
+    expect(host.textContent).toContain('原版 · 整段 · 重新混音');
+    expect(host.textContent).toContain('混音 200 ms');
     expect(host.textContent).toContain('不等于实际显示或导演听感');
     expect(button('播放对照')).toBeDefined();
     preload.invoke.mockResolvedValue({ ok: true, data: {} });

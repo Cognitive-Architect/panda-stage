@@ -51,6 +51,15 @@ const ObservationReceipt = z.object({
     openingSoundReadyMs: z.number().nonnegative().optional(), firstPlayableMs: z.number().nonnegative().optional(),
     firstAudiblePlayableMs: z.number().nonnegative().optional(), fullReadyMs: z.number().nonnegative().optional(),
     settledMs: z.number().nonnegative().optional(),
+    queuedMs: z.number().nonnegative().optional(), projectionMs: z.number().nonnegative().optional(),
+    visualProofMs: z.number().nonnegative().optional(), pictureFreezeMs: z.number().nonnegative().optional(),
+    pictureCaptureMs: z.number().nonnegative().optional(), pictureVerifyMs: z.number().nonnegative().optional(),
+    publicationMs: z.number().nonnegative().optional(),
+    soundtrackStages: z.array(z.object({ candidateId: z.uuid(), stage: z.enum(['opening', 'full']),
+      outcome: z.enum(['mixed', 'reused', 'unavailable']), sourceVerifyMs: z.number().nonnegative().optional(),
+      preparationMs: z.number().nonnegative().optional(), sourcePreparationMs: z.number().nonnegative().optional(),
+      mixMs: z.number().nonnegative().optional(), pcmVerifyMs: z.number().nonnegative().optional(),
+      filePublishMs: z.number().nonnegative().optional() })).optional(),
     lanes: z.array(z.object({ candidateId: z.uuid(), targetPngReadableMs: z.number().nonnegative().optional(),
       openingSoundReadyMs: z.number().nonnegative().optional(), openingSound: z.enum(['verified-waveform', 'explicit-silent', 'unavailable']).optional() })).optional(),
   }).optional(),
@@ -100,6 +109,13 @@ function ObservationStageTimings({ receipt }: { receipt: Receipt }) {
     <summary>观察阶段统计</summary>
     <p>自 Main 受理：目标 PNG 齐 {ms(timings.targetReadableMs)} · 节拍画格齐 {ms(timings.openingPicturesReadableMs)} · 各版节拍同期声准备 {ms(timings.openingSoundReadyMs)} · 可播文件 {ms(timings.firstPlayableMs)} · 完整就绪 {ms(timings.fullReadyMs)}</p>
     {timings.lanes?.map(lane => <p key={lane.candidateId}>{receipt.candidates.find(row => row.id === lane.candidateId)?.label ?? '候选'} · 目标 PNG {ms(lane.targetPngReadableMs)} · {lane.openingSound === 'explicit-silent' ? '明确静音' : lane.openingSound === 'verified-waveform' ? '同期声文件已核验' : lane.openingSound === 'unavailable' ? '同期声不可用' : '同期声待核对'} {ms(lane.openingSoundReadyMs)}</p>)}
+    {timings.queuedMs !== undefined && <p>Main 累计分阶段（不相加）：排队 {ms(timings.queuedMs)} · 投影 {ms(timings.projectionMs)} · 画面复用证明 {ms(timings.visualProofMs)} · 冻结 {ms(timings.pictureFreezeMs)} · 捕获/写盘 {ms(timings.pictureCaptureMs)} · 画格核验 {ms(timings.pictureVerifyMs)} · 发布 {ms(timings.publicationMs)}</p>}
+    {timings.soundtrackStages?.map((stage, index) => <p key={stage.candidateId + ':' + stage.stage + ':' + index}>
+      {receipt.candidates.find(row => row.id === stage.candidateId)?.label ?? '候选'} · {stage.stage === 'opening' ? '短片' : '整段'} · {stage.outcome === 'mixed' ? '重新混音' : stage.outcome === 'reused' ? '复用同期声' : '同期声不可用'}
+      {' · '}{[['源字节核验', stage.sourceVerifyMs], ['冻结准备', stage.preparationMs], ['源准备', stage.sourcePreparationMs],
+        ['混音', stage.mixMs], ['PCM 核验', stage.pcmVerifyMs], ['文件发布', stage.filePublishMs]]
+        .filter(([, value]) => value !== undefined).map(([label, value]) => label + ' ' + ms(value as number)).join(' · ')}
+    </p>)}
     <p>客户端画布、媒体时钟与掉帧见同一观察的回放统计；不等于实际显示或导演听感。</p>
   </details>;
 }

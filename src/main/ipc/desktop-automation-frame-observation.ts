@@ -7,7 +7,7 @@ import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
 import { batchObservationStatusView } from './desktop-automation-observation-receipts';
 import { assertEditorialReviewRange, editorialContinuityEvidence, editorialReviewPosition, editorialTechniqueSamples, inspectEditorialRangeSupport, isolateEditorialOccurrenceShot, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
-import { collectExportPreparationMedia } from '../../domain/export-preparation';
+import { collectExportPreparationMedia, evaluateExportPreparationSupport } from '../../domain/export-preparation';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { exportFrameTimeMs } from '../../domain/timeline/frame-grid';
 import { flatSilhouetteProjection, planFlatSilhouette } from '../../domain/services/FlatSilhouetteObservation';
@@ -38,7 +38,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   ProjectSchema, evaluatedLayerWorldMatrix, frameIndexForTimeMs, frameTimeMs, isValidFrameTime, layerAttachmentWorldMatrix, prepareShotCamera,
-  resolveExportFrameAuthoringTime, resolveLayerCameraTransform, type Asset, type Project, type Shot,
+  resolveExportFrameAuthoringTime, resolveLayerCameraTransform, type Asset, type AudioAsset, type Project, type Shot,
 } from '../../domain';
 import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/RehearsalChanges';
 import { screeningObservationScope } from '../../shared/screening-observation-coverage';
@@ -380,6 +380,7 @@ type Job = {
   recordMotionFrames?: true;
   motionFrameKeys?: Map<number, string>;
   cancelling: boolean; waitingForRenderer?: AbortController; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
+  timing?: { pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number };
   outputPath?: string; frames?: ObservedFrame[];
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean; silhouetteWindow?: true;
   samples?: ReturnType<typeof evaluateSample>[]; fixedSupport?: RehearsalObservationAudit['fixedSupport']; loopSeam?: RehearsalObservationAudit['loopSeam'];
@@ -415,7 +416,12 @@ type Difference = {
   pairs: { firstTimeMs: number; candidateTimeMs: number; beatLabel?: string }[];
   changedLayerIds: string[]; cameraChanged: boolean; comparedFiles?: number; differingFiles?: number;
 };
-type Soundtrack = { owner: Job; path: string };
+type Soundtrack = { owner: Job; path: string; identity?: string };
+type SoundtrackStage = {
+  candidateId: string; stage: 'opening' | 'full'; outcome: 'mixed' | 'reused' | 'unavailable';
+  sourceVerifyMs?: number; preparationMs?: number; audioWorkMs?: number; sourcePreparationMs?: number; mixMs?: number;
+  pcmVerifyMs?: number; filePublishMs?: number;
+};
 
 type FlatSilhouette = {
   requestSignature: string;
@@ -445,6 +451,9 @@ type Batch = {
     admittedAt: number;
     projectionBuilds: number;
     projectionReuses: number;
+    queuedMs?: number; projectionMs?: number; pictureWorkMs?: number; publicationMs?: number; visualProofMs?: number;
+    pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number;
+    soundtrackStages?: SoundtrackStage[];
     firstReadableFrameMs?: number;
     targetReadableMs?: number;
     openingPicturesReadableMs?: number;
@@ -502,6 +511,7 @@ type Batch = {
     editorialTechniqueSamples?: ReturnType<typeof editorialTechniqueSamples>;
     audioError?: string; prefixAudioError?: string; targetSoundReady?: true; auditAudio?: AuditAudioClock; finalShotFrame?: number; noteSources?: Set<string>; performanceReview?: RehearsalPerformanceReview }>;
   soundtrackCancellation?: AbortController;
+  independentSoundtrackLeases?: Soundtrack[];
 
   sheet?: { owner: Job; contactSheetPath: string; manifestPath: string }; sheetError?: string;
   id: string; signature: string; revision: number; scope: { root: string; session: ObservationCommand['session']; setId: string; shotId: string };
@@ -984,7 +994,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const owned = prefix.owner.owned;
     // The first retained frame owns the directory. A different page may
     // still be usable even when the original HTML is no longer there.
-    if (lost.size < prefix.soundtracks.length && owned && verify(prefix.candidates[0]?.frames[0]?.path ?? null)) {
+    if (prefix.soundtracks.some(track => !lost.has(track.path)) && owned && verify(prefix.candidates[0]?.frames[0]?.path ?? null)) {
       // Standard status and open can create one immutable page on a new
       // partial loss. Alternate receipt views use retained variants or the
       // existing silent page instead, without writing another file.
@@ -1326,6 +1336,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       void clearObservation(job);
     }
   }
+  function releaseSoundtrack(sound: Soundtrack) {
+    const count = retainedSoundtracks.get(sound) ?? 1;
+    if (count > 1) retainedSoundtracks.set(sound, count - 1);
+    else {
+      retainedSoundtracks.delete(sound);
+      void clearObservation(sound.owner, new Set([sound.path]));
+    }
+  }
   const retireBatch = (batch: Batch) => {
     if (batch.expiry) clearTimeout(batch.expiry);
     batches.delete(batch.id);
@@ -1346,19 +1364,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (batch.continuousRows) {
         const continuous = batch.continuousRows.get(row.id);
         const preview = continuous?.prefixSoundtrack;
-        if (preview) void clearObservation(preview.owner, new Set([preview.path]));
+        if (preview) releaseSoundtrack(preview);
         const sound = continuous?.soundtrack;
-        if (sound) {
-          const count = retainedSoundtracks.get(sound) ?? 1;
-          if (count > 1) retainedSoundtracks.set(sound, count - 1);
-          else {
-            retainedSoundtracks.delete(sound);
-            void clearObservation(sound.owner, new Set([sound.path]));
-          }
-        }
+        if (sound) releaseSoundtrack(sound);
         for (const job of continuous?.jobs ?? []) releaseContinuousJob(job);
       } else if (row.job) void clearObservation(row.job);
     }
+    for (const sound of batch.independentSoundtrackLeases ?? []) releaseContinuousJob(sound.owner);
   };
   const makeRoom = (needed = 1, prior?: Job, priorBatch?: Batch) => {
     const batchSlots = (batch: Batch) => batch.assessment.length + Math.max(0, liveConsumers(batch) - 1);
@@ -1391,6 +1403,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     priority: ForegroundRenderPriority = job.count === 1 ? 'agent-awaited' : 'batch-analysis') {
     let selectionId: string | undefined;
     let terminal: Job['status'] = 'failed';
+    const freezeStarted = performance.now();
     try {
       job.parent = await mkdtemp(path.join(await realpath(tempDirectory), 'panda-observe-'));
       job.parentIdentity = await lstat(job.parent, { bigint: true });
@@ -1422,6 +1435,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       job.snapshotId = prepared.candidate.snapshotId;
       if (job.cancelling) return;
       const frozen = await workspace.acquireCandidateForExport(job.snapshotId);
+      if (job.timing) job.timing.pictureFreezeMs = Math.round(performance.now() - freezeStarted);
       if (job.cancelling) return;
       // Each admitted still independently freezes its actual media. Only a request
       // admitted during the other capture may borrow a verified matching result.
@@ -1486,9 +1500,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           ? exporter.startPngSequenceExport(frozen, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region, true)
           : exporter.startPngSequenceExport(frozen, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
         job.nativeJobId = native.jobId;
+        const captureStarted = performance.now();
         completed = await native.completion;
+        if (job.timing) job.timing.pictureCaptureMs = Math.round(performance.now() - captureStarted);
         if (epoch && epoch === readVisualEpoch?.()) job.flatRendererEpoch = epoch;
       } finally { finishReview?.(); releaseRenderer?.(); }
+      const verifyStarted = performance.now();
       if (completed.outputPath !== outputPath ||
           !sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) {
         throw new Error('The completed observation directory does not belong to this capture.');
@@ -1555,6 +1572,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         });
         job.comparison = { jobId: prior.id, snapshotId: prior.snapshotId, revision: prior.revision, frames: pairs };
       }
+      if (job.timing) job.timing.pictureVerifyMs = Math.round(performance.now() - verifyStarted);
       // A saved window may audition only its completely approved frame intervals.
       // Freeze the formal audio mix independently of the PNG-only snapshot; its
       // manifest must still match the saved project's declared bytes.
@@ -2167,6 +2185,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }, replacementPosition);
 
     async function runCandidates(frozenBaseline: Snapshot) {
+      if (batch.progress) batch.progress.queuedMs = Math.round(performance.now() - batch.progress.admittedAt);
       const priority = new Set(batch.priorityFrames?.map(frame => sampleTime(frame, frozenBaseline.project.fps)));
       let prefixTimes = action.continuous?.previewInitialPlayback && !batch.alignment && !batch.audit &&
         common && common.length > MAX_OBSERVATION_SAMPLES ? new Set(common.slice(targetOffset, targetOffset + MAX_OBSERVATION_SAMPLES)) : undefined;
@@ -2210,7 +2229,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           return prior;
         }
         if (progress) progress.projectionBuilds++;
+        const projectionStarted = performance.now();
         const prepared = projectVariant(variant, frozenBaseline);
+        if (progress) progress.projectionMs = (progress.projectionMs ?? 0) + Math.round(performance.now() - projectionStarted);
         const { preview, target, plan, times } = prepared;
         if (variant.id === motion?.candidateId && batch.motionScope === undefined) {
           batch.motionScope = observationMotionProof(preview, target)?.key;
@@ -2579,8 +2600,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       let releaseRendererReuse: (() => void) | undefined;
       try {
         if (invalidateStaleContinuous(batch)) return;
+        const pictureProofStarted = performance.now();
         if (verifiedFlatReuse && previousBatch) await borrowVerifiedFlatFrames(previousBatch);
         else if (verifyCutReuse && previousBatch?.status === 'completed') await borrowVerifiedCutFrames(previousBatch);
+        if (progress) progress.visualProofMs = Math.round(performance.now() - pictureProofStarted);
         if (batch.cancelling || invalidateStaleContinuous(batch)) return;
         // A failed loan discards its tentative reader. Fresh captures and
         // subsequent loans must use the same final set of fingerprints.
@@ -2771,13 +2794,21 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   cameraMode: action.cameraMode, layerIds: action.layerIds };
                 const job: Job = { id, signature: '', comparisonKey: '', projectId: session.projectId, instanceId: session.instanceId,
                   revision: batch.revision, shotId: action.shotId, count: segment.length, status: 'running', cancelling: false,
-                  renderSettings, allowPartialFrames: true,
+                  timing: {}, renderSettings, allowPartialFrames: true,
                   ...(motion?.candidateId === variant.id && { recordMotionFrames: true }), followTargets: action.continuous?.follow?.targets,
                   fixedSupport: batch.audit?.rules.fixedSupport, loopSeam: batch.audit?.rules.loopSeam, rehearsal: { baseline: frozenBaseline, project: preview } };
                 continuous.jobs.push(job);
                 active = job;
+                const pictureStarted = performance.now();
                 job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, segment, undefined, workspace, editorial, priorityOnly ? 'key-frame' : 'continuous');
                 await job.completion;
+                if (progress) {
+                  progress.pictureWorkMs = (progress.pictureWorkMs ?? 0) + Math.round(performance.now() - pictureStarted);
+                  for (const key of ['pictureFreezeMs', 'pictureCaptureMs', 'pictureVerifyMs'] as const) {
+                    const elapsed = job.timing?.[key];
+                    if (elapsed !== undefined) progress[key] = (progress[key] ?? 0) + elapsed;
+                  }
+                }
                 markFirstReadable(variant.id);
                 if (job.error) row.error = job.error;
               }
@@ -2840,9 +2871,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                     try {
                       const full = continuousSoundtrack(preview, target, times[0]!, frameIndexes!.at(-1)!);
                       if (full) {
-                        const file = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, full, batch, false, variant.id);
-                        if (!file) throw new Error('No frozen full waveform.');
-                        continuous.soundtrack = { owner, path: file };
+                        const sound = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, full, batch, false, variant.id);
+                        if (!sound) throw new Error('No frozen full waveform.');
+                        continuous.soundtrack = sound;
                         // Validate even a silent opening against the same frozen byte source.
                         const prefix = await sliceSoundtrack(continuous.soundtrack, MAX_OBSERVATION_SAMPLES, fps, frameIndexes!.length);
                         if (mix) continuous.prefixSoundtrack = prefix;
@@ -2852,22 +2883,25 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                     } catch { /* Unsupported waveform; use the existing opening/full route. */ }
                   }
                   if (!mix) continue;
-                  const soundtrack = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, mix, batch, initial, variant.id);
+                  const soundtrack = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, mix, batch, initial, variant.id,
+                    editorial ? audibleFrames.length : undefined);
+                  if (soundtrack) {
+                    if (initial) continuous.prefixSoundtrack = soundtrack;
+                    else continuous.soundtrack = soundtrack;
+                  }
                   if (initial && targetLocalPlayback) {
-                    const identity = soundtrack && owner.owned?.files.get(soundtrack);
-                    const bytes = soundtrack && identity && identity.size <= 32n * 1024n * 1024n &&
-                      await readCapturedFrame(owner, soundtrack, batch, { offset: 0, length: Number(identity.size) });
-                    if (!bytes) throw new Error('Frozen target soundtrack unavailable.');
-                    // Verify exactly the playable range on the same PCM clock.
-                    clipObservationPcmPrefix(bytes, audibleFrames.length, fps, audibleFrames.length);
+                    if (!soundtrack || !verifiedFrameReader(soundtrack.owner)(soundtrack.path)) throw new Error('Frozen target soundtrack unavailable.');
+                    if (!soundtrack.identity) {
+                      const identity = soundtrack.owner.owned?.files.get(soundtrack.path);
+                      const bytes = identity && identity.size <= 32n * 1024n * 1024n &&
+                        await readCapturedFrame(soundtrack.owner, soundtrack.path, batch, { offset: 0, length: Number(identity.size) });
+                      if (!bytes) throw new Error('Frozen target soundtrack unavailable.');
+                      clipObservationPcmPrefix(bytes, audibleFrames.length, fps, audibleFrames.length);
+                    }
                     continuous.targetSoundReady = true;
                     if (beatStage) markBeatAudio(variant.id, 'verified-waveform');
                   } else if (beatStage) markBeatAudio(variant.id,
-                    soundtrack && verifiedFrameReader(owner)(soundtrack) ? 'verified-waveform' : 'unavailable');
-                  if (soundtrack) {
-                    if (initial) continuous.prefixSoundtrack = { owner, path: soundtrack };
-                    else continuous.soundtrack = { owner, path: soundtrack };
-                  }
+                    soundtrack && verifiedFrameReader(soundtrack.owner)(soundtrack.path) ? 'verified-waveform' : 'unavailable');
                 } catch (error) {
                   if (!batch.cancelling) {
                     const message = error instanceof EditorialSoundtrackUnavailable
@@ -3047,6 +3081,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               }
             }
             if (invalidateStaleContinuous(batch)) return;
+            const publicationStarted = performance.now();
             const playbackPath = await writeContinuousComparison(owned.directory, batch.fps!, rows.map(row => ({
               follow: followsCandidate(row.id), label: row.label, alignment: 'alignment' in row ? row.alignment : undefined, audioPath: 'audioPath' in row ? row.audioPath : undefined,
               audioError: 'audioError' in row ? row.audioError : undefined, audit: 'audit' in row ? row.audit : undefined, frames: 'frames' in row && row.frames ? row.frames.map((frame, i) => ({
@@ -3055,6 +3090,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             })), (file, identity) => { owned.files.set(file, identity); },
               batch.borrowedJobs?.has(owner) ? batch.id : undefined, referenceLane, undefined, batch.editorialReview?.frame ?? (targetLocalPlayback ? batch.priorityFrames?.[0] : undefined),
               playbackDiagnostic(batch.continuousFrames![0]!));
+            if (progress) progress.publicationMs = (progress.publicationMs ?? 0) + Math.round(performance.now() - publicationStarted);
             if (!batch.cancelling && !invalidateFlatReuse(batch)) {
               const audible = new Map(rows.flatMap(row => {
                 const soundtrack = batch.continuousRows!.get(row.id)?.soundtrack;
@@ -3155,8 +3191,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }));
       const register = (file: string, identity: BigIntStats) => { owned.files.set(file, identity); };
       const prefix = { endFrame: requested.at(-1)!, ...(targetLocalPlayback && { targetLocal: true as const }) };
+      const publicationStarted = performance.now();
       const playbackPath = await writeContinuousComparison(owned.directory, currentBatch.fps!, candidates,
         register, currentBatch.id + '-start', undefined, prefix, undefined, playbackDiagnostic(frames[0]!));
+      if (currentBatch.progress) currentBatch.progress.publicationMs = (currentBatch.progress.publicationMs ?? 0) + Math.round(performance.now() - publicationStarted);
       const record: NonNullable<Batch['prefixPlayback']> = { owner, path: playbackPath, frames, soundtracks, candidates, variants: new Map(), ...(targetLocalPlayback && { targetLocal: true }) };
       currentBatch.prefixPlayback = record;
       if (soundtracks.length && !targetLocalPlayback) {
@@ -3198,7 +3236,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
 
     async function prepareContinuousSoundtrack(owner: Job, baseline: Snapshot, project: Project,
-      { audition, scope }: NonNullable<ReturnType<typeof continuousSoundtrack>>, currentBatch: Batch, initial: boolean, candidateId: string): Promise<string | undefined> {
+      { audition, scope }: NonNullable<ReturnType<typeof continuousSoundtrack>>, currentBatch: Batch, initial: boolean, candidateId: string,
+      frameCount?: number): Promise<Soundtrack | undefined> {
       if (!exporter.renderObservationSoundtrack || !owner.owned) throw new Error('No rehearsal soundtrack adapter.');
       const store = makePreparation(budget, currentBatch.frozenMedia, { root: projectRoot, baseline, project: audition });
       const controller = new AbortController();
@@ -3207,8 +3246,66 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const attemptId = randomUUID();
       let selectionId: string | undefined;
       let snapshotId: string | undefined;
+      const evidence: SoundtrackStage = { candidateId, stage: initial ? 'opening' : 'full', outcome: 'unavailable' };
+      if (currentBatch.progress) (currentBatch.progress.soundtrackStages ??= []).push(evidence);
+      // This is the same frozen, resolved mix selector used by formal export.
+      // Retain exact ranges and every clip's resolved time/rate/gain/offset/mute
+      // semantics; neither geometry nor a candidate/Job id proves sound.
       try {
+        const planned = ProjectSchema.parse(audition);
+        const range = resolveExportScope(planned, scope);
+        const groups = selectExportAudioGroups(planned, range);
+        const audioIds = [...new Set(groups.flatMap(group => group.clips.map(clip => clip.assetId)))];
+        const assets = audioIds.map(id => planned.assets.find((asset): asset is AudioAsset => asset.kind === 'audio' && asset.id === id));
+        // Re-check the same audio-only support rules on the resolved selection.
+        // Actual bytes alone cannot authorize a clip with withdrawn duration
+        // metadata, an invalid range, or unsupported audio format.
+        const supportedAudio = frameCount && !evaluateExportPreparationSupport({ ...planned, shots: range.shots },
+          action.cameraMode ?? 'static', { imagesOnly: false, workbench: true, audioOnly: true, audioGroups: groups }).length;
+        const identity = supportedAudio && frameCount && Number.isSafeInteger(frameCount * 48000 / project.fps) &&
+          (range.endMs - range.startMs) * 48 === frameCount * 48000 / project.fps && audioIds.length && assets.every(asset => asset?.kind === 'audio' && asset.sha256)
+          ? createHash('sha256').update(JSON.stringify([project.fps, frameCount, range.startMs, range.endMs, groups,
+              assets.map(asset => [asset!.id, asset!.relativePath, asset!.mimeType, asset!.sha256, asset!.durationMs])])).digest('hex') : undefined;
         if (!sameSnapshot(getSnapshot(projectRoot), baseline)) throw new Error('The candidate revision changed.');
+        if (identity) {
+          const loan = [...batches.values()].filter(source => matchesObservationScope(source, projectRoot, session, source.revision) &&
+            source.status !== 'cancelled' && !source.cancelling).flatMap(source =>
+              [...source.continuousRows?.values() ?? []].flatMap(row => [row.prefixSoundtrack, row.soundtrack].flatMap(sound =>
+                sound?.identity === identity && verifiedFrameReader(sound.owner)(sound.path) ? [{ source, sound }] : [])))
+            .at(0);
+          if (loan) {
+            const donor = loan.sound;
+            const verificationStarted = performance.now();
+            try {
+              // Do not infer byte validity from the declared hash. Use the
+              // Main asset reader on each actual current source before sharing.
+              let bytesRemaining = budget;
+              for (const asset of assets) {
+                controller.signal.throwIfAborted();
+                const length = await currentBatch.frozenMedia.getByteLength(projectRoot, asset!);
+                if (length > bytesRemaining) throw new Error('Observation audio proof exceeds the resident budget.');
+                const loaded = await currentBatch.frozenMedia.read(projectRoot, planned, asset!);
+                bytesRemaining -= loaded.bytes.byteLength;
+                if (bytesRemaining < 0 || loaded.mimeType !== asset!.mimeType ||
+                    asset!.sha256 !== createHash('sha256').update(loaded.bytes).digest('hex')) throw new Error('Observation audio source changed.');
+              }
+              controller.signal.throwIfAborted();
+              if (!sameSnapshot(getSnapshot(projectRoot), baseline) || batches.get(loan.source.id) !== loan.source ||
+                  loan.source.cancelling || !verifiedFrameReader(donor.owner)(donor.path))
+                throw new Error('The retained sound or candidate changed.');
+              // Keep an independent lease even if none of the donor's pictures
+              // were borrowed, and allow normal receipt eviction afterwards.
+              retainedSoundtracks.set(donor, (retainedSoundtracks.get(donor) ?? 1) + 1);
+              retainedJobs.set(donor.owner, (retainedJobs.get(donor.owner) ?? 1) + 1);
+              (currentBatch.independentSoundtrackLeases ??= []).push(donor);
+              evidence.outcome = 'reused';
+              return donor;
+            } catch { /* Re-enter formal media preparation, with its original checks. */ }
+            finally { evidence.sourceVerifyMs = Math.round(performance.now() - verificationStarted); }
+          }
+        }
+        controller.signal.throwIfAborted();
+        const preparationStarted = performance.now();
         const selected = await store.selectOutput({ projectRoot, projectId: session.projectId, projectName: project.name,
           openInstanceId: session.instanceId }, path.join(directory, 'soundtrack-plan.mp4'));
         if (selected.status !== 'selected') throw new Error('Unable to prepare a soundtrack.');
@@ -3216,7 +3313,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         controller.signal.throwIfAborted();
         const ready = await store.prepare({ selectionId, attemptId, projectRoot, projectId: session.projectId, openInstanceId: session.instanceId,
           revision: baseline.revision, dirty: baseline.dirty, project: audition, cameraMode: action.cameraMode ?? 'static',
-          scope, output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fps: project.fps } });
+          scope, output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fps: project.fps } }, frameCount ? { audioBus: 'mix' } : undefined);
         if (ready.status !== 'PREPARATION_READY') {
           if (currentBatch.editorialSequenceId && ready.status === 'BLOCK' &&
               ready.issues.some(issue => issue.code === 'REQUIRED_MEDIA_UNAVAILABLE')) {
@@ -3232,19 +3329,43 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         snapshotId = ready.candidate.snapshotId;
         controller.signal.throwIfAborted();
         const input = await store.acquireCandidateForExport(snapshotId);
+        evidence.preparationMs = Math.round(performance.now() - preparationStarted);
         if (!sameSnapshot(getSnapshot(projectRoot), baseline)) throw new Error('The candidate revision changed.');
         const file = path.join(directory, currentBatch.cutFrameKeys
           ? `soundtrack-${currentBatch.id}-${candidateId}-${initial ? 'start' : 'full'}.wav`
           : initial ? 'soundtrack-start-' + currentBatch.id + '.wav'
             : currentBatch.borrowedJobs?.has(owner) ? 'soundtrack-' + currentBatch.id + '.wav' : 'soundtrack.wav');
-        const available = await exporter.renderObservationSoundtrack(input, file, controller.signal);
+        const mixStarted = performance.now();
+        const available = await exporter.renderObservationSoundtrack(input, file, controller.signal, (stage, elapsed) => {
+          evidence[stage] = elapsed;
+        });
+        evidence.audioWorkMs = Math.round(performance.now() - mixStarted);
         if (!available) return;
+        const fileStarted = performance.now();
         const stat = await lstat(file, { bigint: true });
         if (!stat.isFile() || !sameDirectoryIdentity(await lstat(directory, { bigint: true }), owner.owned.identity)) {
           throw new Error('Candidate audio does not belong to this observation.');
         }
         owner.owned.files.set(file, stat);
-        return file;
+        evidence.filePublishMs = Math.round(performance.now() - fileStarted);
+        let verifiedIdentity: string | undefined;
+        if (identity && frameCount && stat.size <= 32n * 1024n * 1024n) {
+          const pcmStarted = performance.now();
+          try {
+            const bytes = await readCapturedFrame(owner, file, currentBatch, { offset: 0, length: Number(stat.size) });
+            if (!bytes) throw new Error('Frozen soundtrack changed.');
+            clipObservationPcmPrefix(bytes, frameCount, project.fps, frameCount);
+            const frozenRange = resolveExportScope(input.candidate.project, input.candidate.scope ?? scope);
+            const actual = selectExportAudioGroups(input.candidate.project, frozenRange);
+            if (isDeepStrictEqual(groups, actual) && range.startMs === frozenRange.startMs && range.endMs === frozenRange.endMs &&
+                assets.every(asset => input.candidate.project.assets.find((item): item is AudioAsset => item.kind === 'audio' && item.id === asset!.id)?.durationMs === asset!.durationMs &&
+                  input.candidate.mediaManifest.some(media => media.kind === 'audio' && media.assetId === asset!.id &&
+                    media.sourceRelativePath === asset!.relativePath && media.sha256 === asset!.sha256 && media.mimeType === asset!.mimeType)))
+              verifiedIdentity = identity;
+          } finally { evidence.pcmVerifyMs = Math.round(performance.now() - pcmStarted); }
+        }
+        evidence.outcome = 'mixed';
+        return { owner, path: file, identity: verifiedIdentity };
       } finally {
         delete currentBatch.soundtrackCancellation;
         if (snapshotId) await store.finalizeCandidateExport(snapshotId);
