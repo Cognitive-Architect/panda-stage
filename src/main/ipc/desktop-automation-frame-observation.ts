@@ -459,6 +459,9 @@ type Batch = {
     projectionReuses: number;
     queuedMs?: number; projectionMs?: number; pictureWorkMs?: number; publicationMs?: number; visualProofMs?: number;
     pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number;
+    pictureStages?: { candidateId: string; stage: 'target' | 'priority' | 'prefix' | 'intermediate' | 'remainder';
+      requestedFrames: number; keyFramesChecked: number; proofMs?: number; freezeMs?: number; captureMs?: number; verifyMs?: number }[];
+    sourceSelectionMs?: number;
     soundtrackStages?: SoundtrackStage[];
     firstReadableFrameMs?: number;
     targetReadableMs?: number;
@@ -2060,15 +2063,19 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const reuseMotion = Boolean(motionSourceId);
     const verifiedFlatReuse = reuseUnchangedShot || reuseMotion;
     const verifyCutReuse = Boolean(acrossShots && !editorialReview && !geometryOnly && !continuous?.retryOf);
+    // The target-local cut is the director's latest beat judgement. Do not
+    // make it wait for proof/capture of every later frame or neighboring still.
+    const stagedCutProof = verifyCutReuse && continuous?.previewInitialPlayback === 'target';
     if (verifyCutReuse) {
       batch.cutFrameKeys = new Map();
       batch.cutPoseKeys = new Map();
     }
     const admittedFlatEpoch = verifiedFlatReuse ? readVisualEpoch?.() : undefined;
     const reusable = new Map<string, { sourceId: string; frames: Map<number, Job> }>();
-    function matchingFrames(source: Batch, sourceId: string, visualEpoch?: string, directOnly = true) {
-      const captured = retainedContinuousFrames(source, sourceId);
-      return new Map(frameIndexes!.flatMap(frame => {
+    function matchingFrames(source: Batch, sourceId: string, visualEpoch?: string, directOnly = true,
+      indexes?: ReadonlySet<number>) {
+      const captured = retainedContinuousFrames(source, sourceId, indexes);
+      return new Map((indexes ? [...indexes] : frameIndexes!).flatMap(frame => {
         const retained = captured.get(frame);
         // Only attach direct frame owners to borrowedFrames; callers scoring
         // full-window matches pass directOnly = false to include cross-occurrence aliases.
@@ -2077,6 +2084,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           ? [[frame, retained.job] as const] : [];
       }));
     }
+    const sourceSelectionStarted = performance.now();
     if (action.continuous) {
       const previousId = action.continuous.retryOf ?? action.continuous.reuseOf;
       previousBatch = previousId ? accessibleBatch(previousId) : undefined;
@@ -2155,7 +2163,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           const sources = exact ? [variant.id] : evidence ? [...previousBatch.reusableNativeChanges ?? []]
             .flatMap(([id, key]) => key === evidence && !reserved.has(id) ? [id] : []) : [];
           for (const sourceId of sources) {
-            const frames = matchingFrames(previousBatch, sourceId);
+            const frames = matchingFrames(previousBatch, sourceId, undefined, !stagedCutProof);
             if (frames.size) {
               reusable.set(variant.id, { sourceId, frames });
               reserved.add(sourceId);
@@ -2168,6 +2176,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return fail('INVALID_REQUEST', '原观察没有可复用的重叠画格，或候选身份不匹配。');
       }
     }
+    const sourceSelectionMs = stagedCutProof ? Math.round(performance.now() - sourceSelectionStarted) : undefined;
     function projectVariant(variant: RehearsalObservationVariant, frozenBaseline: Snapshot) {
       // Keep only one projected Project resident, not a full clone per candidate.
       // The batch's validated frozen media is still reused across both passes.
@@ -2230,16 +2239,30 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (!makeRoom(variants.length, undefined, previousBatch)) {
       return fail('UNAVAILABLE', 'The observation queue has reached its resource limit.');
     }
-    function attachBorrowed(source: Batch, reuseAudio: boolean, matchFrozenSource = true) {
+    function attachBorrowed(source: Batch, reuseAudio: boolean, matchFrozenSource = true,
+      loans = reusable, includeAliases = false) {
       if (matchFrozenSource) batch.frozenMedia.matchFrozenSource(source.frozenMedia);
-      batch.borrowedJobs = new Set();
-      for (const [id, { sourceId, frames }] of reusable) {
+      batch.borrowedJobs ??= new Set();
+      for (const [id, { sourceId, frames }] of loans) {
         const row = batch.continuousRows!.get(id)!;
-        row.borrowedFrames = frames;
-        for (const job of new Set(frames.values())) {
-          retainedJobs.set(job, (retainedJobs.get(job) ?? 1) + 1);
-          row.jobs.push(job);
-          batch.borrowedJobs.add(job);
+        row.borrowedFrames ??= new Map();
+        const retained = includeAliases ? retainedContinuousFrames(source, sourceId, new Set(frames.keys())) : undefined;
+        for (const [index, job] of frames) {
+          if (includeAliases) {
+            const original = retained?.get(index);
+            if (!original || original.job !== job) continue;
+            // Cross-occurrence alias retains the actual frame metadata and
+            // its original PNG owner, not an arbitrary frame of the same job.
+            if (!job.frames?.includes(original.frame)) {
+              row.peerFrames ??= new Map();
+              row.peerFrames.set(index, original);
+            } else row.borrowedFrames.set(index, job);
+          } else row.borrowedFrames.set(index, job);
+          if (!row.jobs.includes(job)) {
+            retainedJobs.set(job, (retainedJobs.get(job) ?? 1) + 1);
+            row.jobs.push(job);
+            batch.borrowedJobs.add(job);
+          }
         }
         const sound = reuseAudio ? source.continuousRows?.get(sourceId)?.soundtrack : undefined;
         if (sameWindow && sound && row.jobs.includes(sound.owner) && verifiedFrameReader(sound.owner)(sound.path)) {
@@ -2259,6 +2282,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       batch.replacesJobId = replaceQueuedId;
     }
     if (frameIndexes || action.screening) batch.progress = { admittedAt: performance.now(), projectionBuilds: 0, projectionReuses: 0,
+      ...(sourceSelectionMs !== undefined && { sourceSelectionMs }),
       ...(action.continuous?.beatAnchor && { lanes: variants.map(variant => ({ candidateId: variant.id })) }) };
     batches.set(batch.id, batch);
     if (sharedKey) {
@@ -2302,10 +2326,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           Number.isSafeInteger(count * 48000 / fps) &&
           frameTimeMs(frameIndexes![0]! + count, fps) - common![0]! === count * 1000 / fps);
 
-      const rows = (stage: 'priority' | 'prefix' | 'intermediate' | 'remainder') =>
+      const rows = (stage: 'target' | 'priority' | 'prefix' | 'intermediate' | 'remainder') =>
         variants.map((variant, index) => ({ variant, index, stage }));
       const schedule = [
-        ...(priority.size ? rows('priority') : []),
+        ...(stagedCutProof && priority.size ? rows('target') : []),
+        ...(!stagedCutProof && priority.size ? rows('priority') : []),
         ...(beatAnchor ? [{ stage: 'plan-beat' } as const] : []),
         ...(prefixTimes ? [...rows('prefix'), { stage: 'publish' } as const] : []),
         ...(intermediateCount ? [...rows('intermediate'), { stage: 'publish-intermediate' } as const] : []),
@@ -2479,13 +2504,15 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         attachBorrowed(source, false);
       }
 
-      function cutFrameKeys(variant: RehearsalObservationVariant, editorial?: EditorialObservation) {
-        const existing = batch.cutFrameKeys!.get(variant.id);
-        if (existing) return existing;
-        const keys = new Map<number, string>();
-        const poseKeys = new Map<number, string>();
+      const checkedCutIndexes = new Map<string, Set<number>>();
+      function cutFrameKeys(variant: RehearsalObservationVariant, editorial?: EditorialObservation,
+        indices: Iterable<number> = frameIndexes!) {
+        const keys = batch.cutFrameKeys!.get(variant.id) ?? new Map<number, string>();
+        const poseKeys = batch.cutPoseKeys!.get(variant.id) ?? new Map<number, string>();
+        const checked = checkedCutIndexes.get(variant.id) ?? new Set<number>();
         batch.cutFrameKeys!.set(variant.id, keys);
         batch.cutPoseKeys!.set(variant.id, poseKeys);
+        checkedCutIndexes.set(variant.id, checked);
         if ((action.cameraMode ?? 'static') !== 'static') return keys;
         const { audition } = editorial ?? prepareVariant(variant).editorial!;
         const projection = { ...audition, activeEditorialSequenceId: undefined, editorialSequences: undefined, shotTakes: undefined };
@@ -2498,7 +2525,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         // or discrete expression/flip events, fall back to the stricter editorial
         // pose proof using the real Shot (including audioClips) and process-local fonts.
         const poses = new Map<Shot, ((time: number) => string | undefined) | undefined>();
-        for (const index of frameIndexes!) {
+        for (const index of indices) {
+          if (checked.has(index)) continue;
+          checked.add(index);
           const time = exportFrameTimeMs(index, audition.fps);
           const { shot, transition, occurrenceId, shotLocalTimeMs } = mapProjectTime(audition, time);
           if (!shot || transition) continue;
@@ -2585,44 +2614,50 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return valid;
       }
 
-      async function borrowVerifiedCutFrames(source: Batch) {
+      const exactCutDonors = new Map([...reusable].map(([id, { sourceId }]) => [id, sourceId]));
+      const cutDonors = new Map(exactCutDonors);
+      async function borrowVerifiedCutFrames(source: Batch, stage?: {
+        variant: RehearsalObservationVariant; editorial: EditorialObservation; indices: ReadonlySet<number>;
+      }) {
         const epoch = readVisualEpoch?.();
-        if (!epoch || !batches.has(source.id)) return;
-        const reserved = new Set([...reusable.values()].map(loan => loan.sourceId));
-        for (const variant of variants) {
-          let loan = reusable.get(variant.id);
-          reusable.delete(variant.id);
+        if (!epoch || !batches.has(source.id) || invalidateFlatReuse(batch)) return;
+        const reserved = new Set(cutDonors.values());
+        const loans = new Map<string, { sourceId: string; frames: Map<number, Job> }>();
+        const indices = stage?.indices ?? new Set(frameIndexes!);
+        for (const variant of stage ? [stage.variant] : variants) {
           try {
-            if (!loan) {
-              const keys = cutFrameKeys(variant);
-              // Bind each source lane to at most one recipient. Audio is
-              // recomputed below, with its own receipt and lifetime.
-              for (const [sourceId, prior] of source.cutFrameKeys ?? []) {
-                if (reserved.has(sourceId)) continue;
-                const frames = new Map([...matchingFrames(source, sourceId, epoch)].filter(([index]) =>
-                  keys.has(index) && keys.get(index) === prior.get(index)));
-                if (!frames.size) continue;
-                loan = { sourceId, frames };
-                break;
+            const exact = exactCutDonors.get(variant.id);
+            const existingDonor = cutDonors.get(variant.id);
+            const keys = stage ? batch.cutFrameKeys!.get(variant.id)! : exact ? undefined : cutFrameKeys(variant);
+            // Bind each donor lane to at most one recipient, preserving
+            // exact variant identity before matching changed candidate poses.
+            const sourceIds = existingDonor ? [existingDonor] : [...source.cutFrameKeys?.keys() ?? []]
+              .filter(id => !reserved.has(id));
+            for (const sourceId of sourceIds) {
+              const prior = source.cutFrameKeys?.get(sourceId);
+              const matches = new Set([...matchingFrames(source, sourceId, epoch, !stage, indices).keys()].filter(index =>
+                exact === sourceId || keys?.has(index) && keys.get(index) === prior?.get(index)));
+              if (!matches.size) continue;
+              const editorial = stage?.editorial ?? prepareVariant(variant).editorial!;
+              const valid = await verifiedCutIndices(editorial.audition, matches, source);
+              if (readVisualEpoch?.() !== epoch || !batches.has(source.id) || batch.cancelling ||
+                  invalidateStaleContinuous(batch) || invalidateFlatReuse(batch)) return;
+              const frames = matchingFrames(source, sourceId, epoch, !stage, valid);
+              if (frames.size) {
+                cutDonors.set(variant.id, sourceId);
+                loans.set(variant.id, { sourceId, frames });
+                reserved.add(sourceId);
               }
-            }
-            if (!loan) continue;
-            const projected = prepareVariant(variant);
-            const valid = await verifiedCutIndices(projected.editorial!.audition, loan.frames.keys(), source);
-            if (!batches.has(source.id) || batch.cancelling || invalidateStaleContinuous(batch)) continue;
-            const frames = new Map([...matchingFrames(source, loan.sourceId, epoch)].filter(([index]) => valid.has(index)));
-            if (frames.size) {
-              reusable.set(variant.id, { ...loan, frames });
-              reserved.add(loan.sourceId);
+              break;
             }
           } catch { /* Unproved picture follows the normal capture path. */ }
         }
         if (readVisualEpoch?.() !== epoch || !batches.has(source.id) || batch.cancelling ||
-            invalidateStaleContinuous(batch) || !reusable.size) return;
+            invalidateStaleContinuous(batch) || invalidateFlatReuse(batch) || !loans.size) return;
         batch.borrowedFlatEpoch = epoch;
         // Sound is prepared for this exact range again, never inherited
         // merely because the picture matches.
-        attachBorrowed(source, false, false);
+        attachBorrowed(source, false, false, loans, Boolean(stage));
       }
 
       async function borrowCurrentCutFrames(variant: RehearsalObservationVariant, editorial: EditorialObservation, desired: number[]) {
@@ -2697,8 +2732,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (invalidateStaleContinuous(batch)) return;
         const pictureProofStarted = performance.now();
         if (verifiedFlatReuse && previousBatch) await borrowVerifiedFlatFrames(previousBatch);
-        else if (verifyCutReuse && previousBatch?.status === 'completed') await borrowVerifiedCutFrames(previousBatch);
-        if (progress) progress.visualProofMs = Math.round(performance.now() - pictureProofStarted);
+        else if (verifyCutReuse && !stagedCutProof && previousBatch?.status === 'completed') await borrowVerifiedCutFrames(previousBatch);
+        if (progress && !stagedCutProof) progress.visualProofMs = Math.round(performance.now() - pictureProofStarted);
         if (batch.cancelling || invalidateStaleContinuous(batch)) return;
         // A failed loan discards its tentative reader. Fresh captures and
         // subsequent loans must use the same final set of fingerprints.
@@ -2712,7 +2747,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           // Preserve the real first priority group. Thereafter grant at most
           // one still before returning to another batch stage, so a stream of
           // short requests cannot indefinitely prevent the long batch's work.
-          if (ranStage && entry.stage !== 'priority' && !geometryOnly) {
+          if (ranStage && entry.stage !== 'priority' && entry.stage !== 'target' && !geometryOnly) {
             await serveWaitingForeground(batch);
             if (batch.cancelling || invalidateStaleContinuous(batch)) break;
           }
@@ -2771,7 +2806,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           }
           const { variant, index, stage } = entry;
           if (stage === 'intermediate' && !useIntermediate) continue;
-          const priorityOnly = stage === 'priority';
+          const priorityOnly = stage === 'priority' || stage === 'target';
           const row = batch.assessment[index]!;
           try {
             if (!sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
@@ -2780,7 +2815,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             }
             if (!priorityOnly && priority.size && !admitted.has(variant.id)) continue;
             const { preview, target, plan, times, editorial } = prepareVariant(variant);
-            if (batch.cutFrameKeys && !batch.cutFrameKeys.has(variant.id)) {
+            if (!stagedCutProof && batch.cutFrameKeys && !batch.cutFrameKeys.has(variant.id)) {
               try { cutFrameKeys(variant, editorial); } catch { /* No formal image proof for this lane. */ }
             }
             if (batch.continuousRows) {
@@ -2855,12 +2890,42 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               // Preserve the caller's priority order without changing returned order.
               // A failed priority sample remains missing for explicit retry.
               // Do not silently spend the capture budget twice on the same sample.
-              const desired = priorityOnly ? [...priority].filter(time => times.includes(time))
-                : times.filter(time => !priority.has(time) &&
-                  (!prefixTimes || prefixTimes.has(time) === (stage === 'prefix')) &&
+              const targetTime = priority.values().next().value;
+              const desired = priorityOnly ? [...priority].filter(time => times.includes(time) &&
+                (!stagedCutProof || time === targetTime))
+                : times.filter(time =>
+                  // After both targets, take neighboring stills with the
+                  // existing short-window capture, rather than paying for an
+                  // additional full preparation per lane. If no prefix can
+                  // play, keep these stills first in the background round.
+                  (stagedCutProof ? time !== targetTime : !priority.has(time)) &&
+                  (!prefixTimes || (prefixTimes.has(time) || stagedCutProof && priority.has(time)) === (stage === 'prefix')) &&
                   (!useIntermediate || stage === 'prefix' || intermediateTimes.has(time) === (stage === 'intermediate')));
+              if (stagedCutProof && !priorityOnly) {
+                const neighbors = [...priority].filter(time => desired.includes(time));
+                desired.splice(0, desired.length, ...neighbors, ...desired.filter(time => !priority.has(time)));
+              }
+              const pictureStage: NonNullable<NonNullable<Batch['progress']>['pictureStages']>[number] | undefined =
+                stagedCutProof && progress ? { candidateId: variant.id, stage, requestedFrames: desired.length, keyFramesChecked: 0 } : undefined;
+              if (pictureStage) (progress!.pictureStages ??= []).push(pictureStage);
               if (editorial && batch.cutFrameKeys) {
+                const proofStarted = performance.now();
+                if (stagedCutProof) {
+                  const indices = new Set(desired.map(time => Math.round(time * editorial.audition.fps / 1000)));
+                  const priorCount = checkedCutIndexes.get(variant.id)?.size ?? 0;
+                  try { cutFrameKeys(variant, editorial, indices); } catch { /* No formal proof for unavailable frames. */ }
+                  if (pictureStage) pictureStage.keyFramesChecked = (checkedCutIndexes.get(variant.id)?.size ?? 0) - priorCount;
+                  if (previousBatch?.status === 'completed') {
+                    await borrowVerifiedCutFrames(previousBatch, { variant, editorial, indices });
+                  }
+                }
                 await borrowCurrentCutFrames(variant, editorial, desired);
+                if (pictureStage) {
+                  pictureStage.proofMs = Math.round(performance.now() - proofStarted);
+                  progress!.visualProofMs = (progress!.visualProofMs ?? 0) + pictureStage.proofMs;
+                }
+                markFirstReadable(variant.id);
+                if (batch.cancelling || invalidateStaleContinuous(batch)) break;
               }
               const retainedFrameTimes = () => new Set(
                 [...retainedContinuousFrames(batch, variant.id).values()].map(({ frame }) => frame.editorial?.timeMs ?? frame.shotTimeMs),
@@ -2882,7 +2947,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 // reuse earlier occurrences rendered within the same batch.
                 let segment = rawSegment;
                 if (index > 0 && editorial && batch.cutPoseKeys?.get(variant.id)?.size) {
+                  const proofStarted = performance.now();
                   await borrowCurrentCutFrames(variant, editorial, rawSegment);
+                  if (pictureStage) {
+                    const proofMs = Math.round(performance.now() - proofStarted);
+                    pictureStage.proofMs = (pictureStage.proofMs ?? 0) + proofMs;
+                    progress!.visualProofMs = (progress!.visualProofMs ?? 0) + proofMs;
+                  }
                   knownTimes = retainedFrameTimes();
                   segment = rawSegment.filter(time => !knownTimes.has(time));
                 }
@@ -2905,12 +2976,19 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   progress.pictureWorkMs = (progress.pictureWorkMs ?? 0) + Math.round(performance.now() - pictureStarted);
                   for (const key of ['pictureFreezeMs', 'pictureCaptureMs', 'pictureVerifyMs'] as const) {
                     const elapsed = job.timing?.[key];
-                    if (elapsed !== undefined) progress[key] = (progress[key] ?? 0) + elapsed;
+                    if (elapsed !== undefined) {
+                      progress[key] = (progress[key] ?? 0) + elapsed;
+                      if (pictureStage) {
+                        const stageKey = key === 'pictureFreezeMs' ? 'freezeMs' : key === 'pictureCaptureMs' ? 'captureMs' : 'verifyMs';
+                        pictureStage[stageKey] = (pictureStage[stageKey] ?? 0) + elapsed;
+                      }
+                    }
                   }
                 }
                 markFirstReadable(variant.id);
                 if (job.error) row.error = job.error;
               }
+              if (stagedCutProof) markPrioritiesReadable();
               if (priorityOnly) continue;
               const beatStage = stage === 'prefix' || (batch.beatUsesFullContext && stage === 'remainder');
               if (beatStage) markBeatPicturesReadable();

@@ -515,11 +515,20 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
   let remainderReached!: () => void;
   const reachedRemainder = new Promise<void>(resolve => { remainderReached = resolve; });
   const remainderGate = new Promise<void>(resolve => { releaseRemainder = resolve; });
+  let holdNeighbor = false;
+  let releaseNeighbor!: () => void;
+  let neighborReached!: () => void;
+  const reachedNeighbor = new Promise<void>(resolve => { neighborReached = resolve; });
+  const neighborGate = new Promise<void>(resolve => { releaseNeighbor = resolve; });
   const renderer: FrameRenderer = {
     loadProbe: async () => { throw new Error('Expected formal capture'); },
     loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
     renderFrame: async request => {
       renderedOrder.push(request.timeMs);
+      if (holdNeighbor && request.timeMs === 3666) {
+        neighborReached();
+        await neighborGate;
+      }
       if (holdRemainder && request.timeMs === 0) {
         remainderReached();
         await remainderGate;
@@ -595,8 +604,23 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
     const fiveSec = { ...base, jobId: randomUUID(),
       continuous: { editorialSequenceId: sequenceId, startFrame: 0, endFrame: 119, priorityFrames: [89, 88, 90], previewInitialPlayback: 'target' } };
     holdRemainder = true;
+    holdNeighbor = true;
     expect((await run('rehearsal', { session, action: fiveSec })).ok).toBe(true);
     try {
+      await Promise.race([reachedNeighbor, observation.whenSettled(fiveSec.jobId)]);
+      // The actual F88 capture is blocked. Both exact F89 targets must already
+      // be readable, with no promise that neighbors or sound are ready yet.
+      const target = await observation.readPriorityFrame(fiveSec.jobId, root, session, revision, 89);
+      expect(target.ok && target.data.rows).toMatchObject(base.candidateIds.map(id => ({ id })));
+      const targetStatus = (await run('job.status', { jobId: fiveSec.jobId })).data;
+      expect(targetStatus).toMatchObject({ status: 'running', priorityFramesReady: false,
+        progress: { targetReadableMs: expect.any(Number) } });
+      expect(targetStatus.progress).not.toHaveProperty('firstPlayableMs');
+      expect(targetStatus.progress.pictureStages.slice(0, 2)).toMatchObject(base.candidateIds.map(candidateId =>
+        ({ candidateId, stage: 'target', requestedFrames: 1, keyFramesChecked: 1, proofMs: expect.any(Number) })));
+      expect(targetStatus.progress.pictureStages.some((row: { stage: string }) => row.stage === 'remainder')).toBe(false);
+      holdNeighbor = false;
+      releaseNeighbor();
       await Promise.race([reachedRemainder, observation.whenSettled(fiveSec.jobId)]);
       const nearby = (await run('job.status', { jobId: fiveSec.jobId })).data;
       expect(nearby).toMatchObject({ status: 'running', playbackAvailable: false,
@@ -631,6 +655,8 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
       expect((await run('job.status', { jobId: fiveSec.jobId })).data).not.toHaveProperty('prefixPlaybackPath');
       expect(observation.controls(fiveSec.jobId, root, session, revision, 'open-target-preview').ok).toBe(false);
     } finally {
+      holdNeighbor = false;
+      releaseNeighbor();
       holdRemainder = false;
       releaseRemainder();
     }
@@ -811,7 +837,8 @@ it('isolates candidate edits to the chosen occurrence even when the first occurr
           values: { 'transform.offsetX': timeMs === 1500 ? 58 : 40 } },
       })) },
     } })).data.candidate;
-    const refined = { ...action, jobId: randomUUID(), candidateIds: [set.setId, derived.id] };
+    const refined = { ...action, jobId: randomUUID(), candidateIds: [set.setId, derived.id],
+      continuous: { ...action.continuous, priorityFrames: [89, 88, 90], previewInitialPlayback: 'target' } };
     capturedTimes.length = 0;
     await run('rehearsal', { session, action: refined });
     await observation.whenSettled(refined.jobId);
@@ -819,6 +846,11 @@ it('isolates candidate edits to the chosen occurrence even when the first occurr
     expect(revised.status, revised.candidates[1]?.error).toBe('completed');
     const work = [...capturedTimes];
     expect(work).toHaveLength(23);
+    expect(revised.progress.pictureStages.slice(0, 2)).toMatchObject(refined.candidateIds.map(candidateId =>
+      ({ candidateId, stage: 'target', requestedFrames: 1, keyFramesChecked: 1 })));
+    for (const candidateId of refined.candidateIds) expect(revised.progress.pictureStages
+      .filter((row: { candidateId: string }) => row.candidateId === candidateId)
+      .reduce((sum: number, row: { keyFramesChecked: number }) => sum + row.keyFramesChecked, 0)).toBe(120);
     expect(revised.candidates.map((lane: { pictureFrames: unknown }) => lane.pictureFrames))
       .toEqual([{ reused: 120, freshlyCaptured: 0 }, { reused: 97, freshlyCaptured: 23 }]);
     expect(work.every(time => time > 3500 && time < 4500)).toBe(true);
@@ -844,6 +876,18 @@ it('isolates candidate edits to the chosen occurrence even when the first occurr
     expect(restored.status).toBe('completed');
     expect(capturedTimes).toEqual([4000]);
     expect(await allPng(restored.candidates[1])).toEqual(await allPng(full.candidates[1]));
+
+    // Actual donor alias bytes are no authority after the declared source
+    // path changes beneath the unchanged revision (same PNG dimensions).
+    const invalidBytes = encodeRgbaPng({ width: 2, height: 2, data: Buffer.alloc(16, 127) });
+    await writeFile(path.join(root, image.relativePath), invalidBytes);
+    const invalid = { ...refined, jobId: randomUUID() };
+    await run('rehearsal', { session, action: invalid });
+    await observation.whenSettled(invalid.jobId);
+    const stale = (await run('job.status', { jobId: invalid.jobId })).data;
+    expect(stale.priorityFramesReady).toBe(false);
+    expect(stale.progress).not.toHaveProperty('targetReadableMs');
+    expect((await observation.readPriorityFrame(invalid.jobId, root, session, revision, 89)).ok).toBe(false);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally {
     observation.cancelActiveCapture();
