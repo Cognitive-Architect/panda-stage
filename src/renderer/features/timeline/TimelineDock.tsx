@@ -65,6 +65,7 @@ import {
   clampTimelineLabelWidth,
   isFlaGraphicInternalTimelineInteractive,
   timelineUiStore,
+  rememberTimelineLayerGroup, recallTimelineLayerGroup,
   useTimelineUi,
   type TimelineTrackFilter,
 } from './timelineUiStore';
@@ -204,6 +205,7 @@ export function TimelineDock({
     selectionStore.getBatchLayerIds,
   );
   const ui = useTimelineUi();
+  const rememberedGroup = useSyncExternalStore(selectionStore.subscribe, selectionStore.getRememberedLayerGroup);
   const instanceScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
   const instanceSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
   const formalTimeSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedTimeItems);
@@ -1446,6 +1448,16 @@ export function TimelineDock({
                 {label}
               </button>
             ))}
+          </div>
+          <div className="timeline-filter-pills" role="group" aria-label="选组记忆">
+            <button type="button" className="timeline-filter-pill" data-testid="timeline-remember-group"
+              disabled={clipGesturesSuspended || batchLayerIds.length === 0 || !!instanceScope}
+              title="记住当前镜头、演法、对象和已选择的时间项"
+              onClick={() => rememberTimelineLayerGroup()}>记住选组</button>
+            {rememberedGroup && <button type="button" className="timeline-filter-pill" data-testid="timeline-recall-group"
+              disabled={clipGesturesSuspended || !!instanceScope}
+              title="恢复同一演法下仍合法的选组与时间位置"
+              onClick={() => recallTimelineLayerGroup(durationMs)}>恢复选组 ({rememberedGroup.layerIds.length})</button>}
           </div>
           <div className="timeline-track-search">
             <Search size={12} aria-hidden="true" />

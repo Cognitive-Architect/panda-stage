@@ -8,7 +8,7 @@ import { DialogueService } from '../../domain/services/DialogueService';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { exportFrameIndexAtOrAfter, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { reviewPosition, intentionalOcclusionStatus, locateReviewMarkPicture } from '../../domain/services/ReviewMarkService';
-import { buildStagePickToken, describeStageLayerTarget, resolveStagePickOccurrence, resolveStagePickStack } from '../../domain/services/StagePickService';
+import { buildStagePickToken, describeStageLayerTarget, resolveStagePickOccurrence, resolveStagePickStack, stagePickSelectionLocation, stagePickEditingScope, stagePickGroupCandidates } from '../../domain/services/StagePickService';
 import { inspectSharedSceneViews, previewSharedDoorContinuation, previewSharedScenePush, sharedSceneChangedShots } from '../../domain/services/SharedSceneContinuityService';
 import { updateSharedSceneDefaultCamera, updateSharedSceneMember } from '../../domain/services/SharedSceneService';
 import { inspectProductionCheck } from '../../domain/scene/productionCheck';
@@ -637,8 +637,26 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     } });
   }
   if (target.kind === 'layers') {
-    return ok({ shotId: shot.id, ...page(shot.layers.map(({ id, name, zIndex, source, locked, visible }) =>
-      ({ id, name, zIndex, source, locked, visible })), target) });
+    const time = target.timeMs;
+    if (time !== undefined && time >= shot.durationMs)
+      return { ok: false, code: 'INVALID_REQUEST', message: 'The queried frame is not in the Shot.' };
+    const location = time === undefined ? undefined : stagePickSelectionLocation(project, shot.id, time);
+    const scope = location ?? (target.takeId !== undefined ? stagePickEditingScope(project, shot.id) : undefined);
+    if (target.takeId !== undefined && target.takeId !== scope?.takeId)
+      return { ok: false, code: 'INVALID_REQUEST', message: 'The requested Take is not the active editing Take.' };
+    if (target.occurrenceId !== undefined && (location?.represented?.occurrenceId !== target.occurrenceId ||
+        location?.represented?.sequenceId !== target.sequenceId))
+      return { ok: false, code: 'INVALID_REQUEST', message: 'The queried frame does not represent the requested occurrence.' };
+    const evaluated = time !== undefined ? new Map(stagePickGroupCandidates(project, shot, time).map(row => [row.id, row])) : undefined;
+    const layers = shot.layers.filter(row => (!target.layerIds || target.layerIds.includes(row.id)) && (!evaluated || evaluated.has(row.id)));
+    return ok({ shotId: shot.id, ...(time !== undefined && { timeMs: time, timeDomain: 'shot-local', takeId: location?.takeId,
+      occurrenceStatus: location?.occurrenceStatus, ...(location?.represented && { sequenceId: location.represented.sequenceId,
+        occurrenceId: location.represented.occurrenceId }) }),
+      ...page(layers.map(({ id, name, zIndex, source, locked, visible }) => {
+        const atTime = evaluated?.get(id);
+        return { id, name, zIndex, source, locked, visible: atTime?.visible ?? visible,
+          ...(atTime && { authoredVisible: visible, opacity: atTime.opacity }) };
+      }), target) });
   }
   if (target.kind === 'dialogues' || target.kind === 'timeline-events' || target.kind === 'audio-clips' || target.kind === 'dialogue-anchors') {
     const { fromMs, toMs } = target;

@@ -269,6 +269,14 @@ export function stagePickSelectionLocation(project: Project, shotId: string, tim
     scope.occurrences.length > 1 ? 'ambiguous' as const : 'source-only' as const };
 }
 
+/** The existing ordinary group-selection contract uses actual evaluated
+ * foreground visibility and opacity at the selected shot-local time.
+ * This is not a compositor/occlusion proof. */
+export function stagePickGroupCandidates(project: Project, shot: Shot, timeMs: number) {
+  return evaluateShotAtTime(shot, timeMs, project).layers.filter(layer =>
+    layer.id !== shot.backgroundLayerId && layer.visible && layer.opacity > 0);
+}
+
 /** Return the single unambiguous active occurrence of `shotId`, or undefined when none or multiple exist. */
 export function uniqueActiveOccurrence(project: Project, shotId: string): StagePickOccurrence | undefined {
   const matches = listShotOccurrences(project, shotId);

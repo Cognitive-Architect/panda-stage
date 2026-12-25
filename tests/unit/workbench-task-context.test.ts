@@ -110,17 +110,31 @@ describe('temporary workbench task context', () => {
     expect(stores.selection.getSelectedLayerId()).toBe(IDS.layerAsset);
   });
 
-  it('does not resurrect a deleted parked object even if Undo makes its ID available again', () => {
+  it('clears all deleted parked members without discarding valid camera/time/focus and without resurrecting IDs', () => {
     const stores = fixture();
+    const base = stores.editor.getSnapshot()!.project;
+    const original = { ...base, shots: base.shots.map(shot => ({ ...shot, camera: { mode: 'manual' as const,
+      keys: [{ timeMs: 0, centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' as const }] } })) };
+    stores.editor.updateProject(original);
+    const camera = { kind: 'camera-key', timeMs: 0 } as const;
+    stores.selection.selectTimeItems([camera]);
+    stores.timeline.setTrackFilter('animated');
+    stores.timeline.setFocusedTrackLayerId(IDS.layerChar);
     const restore = captureWorkbenchStagingContext(stores)!;
-    const original = stores.editor.getSnapshot()!.project;
     stores.editor.updateProject({ ...original, shots: original.shots.map(shot => ({
       ...shot, layers: shot.layers.filter(layer => layer.id !== IDS.layerAsset),
     })) });
     stores.editor.updateProject(original);
     stores.selection.select(IDS.layerChar);
-    expect(restore.restore()).toBe(false);
-    expect(stores.selection.getSelectedLayerId()).toBe(IDS.layerChar);
+    stores.selection.clearTimeSelection();
+    stores.timeline.seek(750, 3000);
+    stores.timeline.setZoom(4, 100);
+    stores.timeline.setTrackFilter('all');
+    expect(restore.restore()).toBe(true);
+    expect(stores.selection.getSelectedLayerId()).toBeNull();
+    expect(stores.selection.getSelectedTimeItems()).toEqual([camera]);
+    expect(stores.timeline.getSnapshot()).toMatchObject({ currentTimeMs: 250, zoom: 2, scrollPx: 60,
+      trackFilter: 'animated', focusedTrackLayerId: IDS.layerChar });
   });
 
   it('does not apply a parked selection to the same IDs after closing and reopening an engineering instance', () => {
@@ -131,4 +145,88 @@ describe('temporary workbench task context', () => {
     expect(restore.restore()).toBe(false);
     expect(stores.selection.getSelectedLayerId()).toBe(IDS.layerChar);
   });
+});
+
+it('restores surviving members and their precise time selection when one same-name member was deleted during audio work', () => {
+  const stores = fixture();
+  const original = stores.editor.getSnapshot()!.project;
+  const layer = original.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!;
+  const second = '70000000-0000-4000-8000-000000000888';
+  const third = '70000000-0000-4000-8000-000000000889';
+  const project = { ...original, shots: original.shots.map(shot => ({ ...shot, layers: [
+    ...shot.layers, { ...layer, id: second, name: layer.name, zIndex: 80 }, { ...layer, id: third, name: layer.name, zIndex: 81 },
+  ] })) };
+  stores.editor.updateProject(project);
+  stores.selection.setSelectedLayerIds([layer.id, second], second);
+  stores.timeline.setTrackFilter('selected');
+  stores.timeline.setFocusedTrackLayerId(layer.id);
+  stores.timeline.seek(500, original.shots[0]!.durationMs);
+  const parked = captureWorkbenchStagingContext(stores)!;
+  stores.selection.select(third);
+  stores.timeline.setTrackFilter('all');
+  stores.editor.updateProject({ ...project, shots: project.shots.map(shot => ({ ...shot, layers: shot.layers.filter(row => row.id !== second) })) });
+  // The deleted ID returning does not resurrect it into the parked group.
+  stores.editor.updateProject(project);
+  stores.timeline.seek(750, original.shots[0]!.durationMs);
+  expect(parked.restore()).toBe(true);
+  expect(stores.selection.getSelectedLayerIds()).toEqual([layer.id]);
+  expect(stores.selection.getSelectedLayerId()).toBe(layer.id);
+  expect(stores.timeline.getSnapshot()).toMatchObject({ trackFilter: 'selected', focusedTrackLayerId: layer.id, currentTimeMs: 500 });
+});
+
+it('remembers exact group IDs and native key range, excludes the previous primary immediately, and recalls only valid same-scope members', () => {
+  const stores = fixture();
+  const original = stores.editor.getSnapshot()!.project;
+  const layer = original.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!;
+  const second = '70000000-0000-4000-8000-000000000890';
+  const third = '70000000-0000-4000-8000-000000000891';
+  const property = 'transform.offsetX' as const;
+  const make = (id: string, zIndex: number) => ({ ...layer, id, zIndex, shotMotion: { tracks: [{
+    target: { kind: 'layer' as const, layerId: id }, property,
+    keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' as const }, { timeMs: 500, value: 20, interpolationToNext: 'linear' as const }],
+  }] } });
+  const project = { ...original, shots: original.shots.map(shot => ({ ...shot, layers: [
+    ...shot.layers.filter(row => row.id !== layer.id), make(layer.id, layer.zIndex), make(second, 80), make(third, 81),
+  ] })) };
+  stores.editor.updateProject(project);
+  stores.selection.setSelectedLayerIds([layer.id, second], second);
+  const items = [layer.id, second].flatMap(layerId => [0, 500].map(timeMs => ({
+    kind: 'property-key' as const, layerId, target: { kind: 'layer' as const, layerId }, property, timeMs,
+  })));
+  stores.selection.selectTimeItems(items);
+  const snapshot = stores.editor.getSnapshot();
+  expect(stores.selection.rememberLayerGroup(500)?.layerIds).toEqual([layer.id, second]);
+  stores.selection.toggleLayerSelection(second);
+  expect(stores.selection.getSelectedLayerIds()).toEqual([layer.id]);
+  expect(stores.selection.isLayerSelectionScopeBound()).toBe(true);
+  expect(stores.selection.getSelectedTimeItems()).toEqual(items.slice(0, 2));
+  expect(stores.selection.recallLayerGroup()?.timeMs).toBe(500);
+  expect(stores.selection.getSelectedTimeItems()).toEqual(items);
+  expect(stores.editor.getSnapshot()).toBe(snapshot);
+  stores.editor.updateProject({ ...project, shots: project.shots.map(shot => ({ ...shot, layers: shot.layers.filter(row => row.id !== second) })) });
+  stores.editor.updateProject(project);
+  stores.selection.select(third);
+  expect(stores.selection.recallLayerGroup()?.layerIds).toEqual([layer.id]);
+  expect(stores.selection.getSelectedTimeItems()).toEqual(items.slice(0, 2));
+  stores.selection.setSelectedLayerIds([layer.id, second], second);
+  stores.selection.selectTimeItems(items);
+  expect(stores.selection.rememberLayerGroup(500)?.layerIds).toEqual([layer.id, second]);
+  stores.editor.updateProject({ ...project, shots: project.shots.map(shot => ({ ...shot, timelineEvents: [
+    ...shot.timelineEvents, { id: '70000000-0000-4000-8000-000000000892', type: 'visibility' as const,
+      layerId: second, startMs: 500, endMs: 500, visible: false, switchClock: 'frame' as const },
+  ] })) });
+  expect(stores.selection.getRememberedLayerGroup()?.layerIds).toEqual([layer.id]);
+  stores.editor.updateProject(project);
+  expect(stores.selection.recallLayerGroup()?.layerIds).toEqual([layer.id]);
+  // A transparent layer is likewise excluded at the saved frame, not merely
+  // when its authored visibility flag is false.
+  stores.editor.updateProject({ ...project, shots: project.shots.map(shot => ({ ...shot, timelineEvents: [
+    ...shot.timelineEvents, { id: '70000000-0000-4000-8000-000000000893', type: 'opacity' as const,
+      layerId: layer.id, startMs: 500, endMs: 600, from: 0, to: 0 },
+  ] })) });
+  expect(stores.selection.recallLayerGroup()).toBeNull();
+  stores.editor.updateProject(project);
+  expect(stores.selection.recallLayerGroup()).toBeNull();
+  stores.editor.open('project', project);
+  expect(stores.selection.recallLayerGroup()).toBeNull();
 });

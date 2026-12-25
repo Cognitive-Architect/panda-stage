@@ -68,6 +68,7 @@ import { setAdjustmentLayer } from '../../domain/services/AdjustmentLayerService
 import { editLayerEffectStack } from '../../domain/services/LayerEffectStackService';
 import { evaluateLayerEffectStack } from '../../domain/layer-effect-stack';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
+import { stagePickGroupCandidates } from '../../domain/services/StagePickService';
 import { sampleAttachedParticles } from '../../domain/particle-attachment';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
 import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeService';
@@ -134,7 +135,7 @@ import { characterAppearanceSlots } from '../../domain/services/CharacterAppeara
 import { planCharacterSteps } from '../../domain/services/CharacterGaitService';
 import { transformActionPresetApplication } from '../features/actions/actionPresetStore';
 import { clampTime, snapToFrame } from '../features/timeline/timeGeometry';
-import { timelineUiStore } from '../features/timeline/timelineUiStore';
+import { timelineUiStore, rememberTimelineLayerGroup, recallTimelineLayerGroup } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { repeatCommandStore } from '../stores/repeatCommandStore';
 import { selectionStore } from '../stores/selectionStore';
@@ -194,6 +195,7 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
       takeId: selectionScope?.takeId ?? null, occurrenceStatus: selectedOccurrence ? 'unique' : selectionScope?.occurrenceStatus === 'ambiguous' ? 'ambiguous' : 'source-only',
       ...(selectedOccurrence && { sequenceId: selectedOccurrence.sequenceId, occurrenceId: selectedOccurrence.occurrenceId }),
       focusTracks: timelineUiStore.getSnapshot().trackFilter } : null,
+    rememberedLayerGroup: selectionStore.getRememberedLayerGroup(),
     history: editorProjectStore.history.getSnapshot(),
     presets: ACTION_PRESETS.map(({ id, label }) => ({ id, label })),
     recipes: project.actionRecipes ?? [],
@@ -1690,6 +1692,23 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (!shot || (command.layerId && !shot.layers.some(({ id }) => id === command.layerId))) {
         return fail('NOT_FOUND', 'The requested Shot or Layer is not in the current Project.');
       }
+      if (command.groupAction === 'restore') {
+        const saved = shotStore.getCurrentShotId() === shot.id ? selectionStore.getRememberedLayerGroup() : null;
+        if (!saved || saved.takeId !== command.takeId)
+          return fail('INVALID_REQUEST', 'There is no remembered group in this active Shot and Take.');
+        const scope = stagePickSelectionLocation(current.project, shot.id, saved.timeMs);
+        if (command.occurrenceId !== undefined && (!scope.represented ||
+            scope.represented.occurrenceId !== command.occurrenceId || scope.represented.sequenceId !== command.sequenceId))
+          return fail('INVALID_REQUEST', 'The remembered group does not represent that occurrence.');
+        const group = recallTimelineLayerGroup(shot.durationMs);
+        if (!group) return fail('INVALID_REQUEST', 'The remembered group is no longer valid.');
+        if (command.focusTracks) timelineUiStore.setTrackFilter(command.focusTracks);
+        return outcome(current.revision, { command: command.name, shotId: shot.id, groupAction: command.groupAction,
+          takeId: group.takeId, occurrenceStatus: scope.occurrenceStatus,
+          ...(scope.represented && { sequenceId: scope.represented.sequenceId, occurrenceId: scope.represented.occurrenceId }),
+          layerId: selectionStore.getSelectedLayerId(), layerIds: group.layerIds, timeItems: group.timeItems,
+          timeMs: timelineUiStore.getSnapshot().currentTimeMs, focusTracks: timelineUiStore.getSnapshot().trackFilter });
+      }
       // Group navigation is the same transient selection/filter used by the
       // GUI. Validate the whole request before moving even the playhead.
       if (command.layerIds) {
@@ -1708,9 +1727,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         if (command.occurrenceId !== undefined && !selectionLocation.represented) {
           return fail('INVALID_REQUEST', 'The target frame is outside the occurrence source range.');
         }
-        const evaluated = evaluateShotAtTime(shot, timeMs, current.project).layers;
-        if (command.layerIds.some(id => id === shot.backgroundLayerId || !evaluated.some(row =>
-          row.id === id && row.visible && row.opacity > 0))) {
+        const evaluated = stagePickGroupCandidates(current.project, shot, timeMs);
+        if (command.layerIds.some(id => !evaluated.some(row => row.id === id))) {
           return fail('INVALID_REQUEST', 'A requested group layer is missing, hidden or transparent at the target frame.');
         }
         shotStore.select(shot.id);
@@ -1721,8 +1739,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           timelineUiStore.setTrackFilter(command.focusTracks);
           if (command.focusTracks === 'selected') timelineUiStore.setTrackSearchQuery('');
         }
+        const remembered = command.groupAction === 'remember' ? rememberTimelineLayerGroup() : null;
         return outcome(current.revision, { command: command.name, shotId: shot.id, takeId,
-          occurrenceStatus: selectionLocation.occurrenceStatus,
+          ...(remembered && { rememberedGroup: remembered }), occurrenceStatus: selectionLocation.occurrenceStatus,
           ...(selectionLocation.represented && { sequenceId: selectionLocation.represented.sequenceId,
             occurrenceId: selectionLocation.represented.occurrenceId }),
           layerId: selectionStore.getSelectedLayerId(), layerIds: selectionStore.getSelectedLayerIds(),

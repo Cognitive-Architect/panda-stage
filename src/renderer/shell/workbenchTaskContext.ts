@@ -27,10 +27,10 @@ export function captureWorkbenchStagingContext({ editor, shots, selection, timel
   if (!snapshot || !shotId) return null;
   const instance = editor.getProjectInstanceId();
   const scopeKey = stagePickEditingScope(snapshot.project, shotId).key;
-  const primary = selection.getSelectedLayerId();
+  let primary = selection.getSelectedLayerId();
   const scopeBound = selection.isLayerSelectionScopeBound();
   let anchor = selection.getSelectionAnchorLayerId();
-  const layers = selection.getSelectedLayerIds().slice();
+  let layers = selection.getSelectedLayerIds().slice();
   let timeItems = selection.getSelectedTimeItems().slice();
   const timeAnchor = selection.getTimeSelectionAnchorId();
   const time = timeline.getSnapshot();
@@ -41,12 +41,17 @@ export function captureWorkbenchStagingContext({ editor, shots, selection, timel
     const current = editor.getEditingSnapshot();
     const shot = current?.project.shots.find(row => row.id === shotId);
     return current && shot && editor.getProjectInstanceId() === instance &&
-      shots.getCurrentShotId() === shotId && stagePickEditingScope(current.project, shot.id).key === scopeKey &&
-      layers.every(id => shot.layers.some(layer => layer.id === id)) ? shot : null;
+      shots.getCurrentShotId() === shotId && stagePickEditingScope(current.project, shot.id).key === scopeKey ? shot : null;
   }
   const invalidate = () => {
     const shot = currentShot();
     if (!shot) { valid = false; return; }
+    const removed = layers.filter(id => !shot.layers.some(layer => layer.id === id));
+    if (removed.length) {
+      layers = layers.filter(id => !removed.includes(id));
+      if (primary && !layers.includes(primary)) primary = layers.at(-1) ?? null;
+      timeItems = timeItems.filter(item => !('layerId' in item && item.layerId && removed.includes(item.layerId)));
+    }
     if (anchor && (shot.backgroundLayerId === anchor || !shot.layers.some(layer => layer.id === anchor))) anchor = null;
     if (focusedTrackLayerId && !shot.layers.some(layer => layer.id === focusedTrackLayerId)) focusedTrackLayerId = null;
     timeItems = timeItems.filter(item => isTimelineTimeItemValidInShot(shot, item));
@@ -61,6 +66,7 @@ export function captureWorkbenchStagingContext({ editor, shots, selection, timel
   return {
     dispose,
     restore() {
+      if (valid) invalidate();
       const shot = valid ? currentShot() : null;
       dispose();
       if (!shot) return false;

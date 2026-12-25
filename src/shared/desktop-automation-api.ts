@@ -290,7 +290,11 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
     usage: z.union([ImageAssetUsageSchema, AudioAssetUsageSchema]).optional() }),
   z.strictObject({ kind: z.literal('shot'), shotId: z.uuid() }),
   z.strictObject({ kind: z.literal('review-marks'), shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryPage, ...QueryWindow }),
-  z.strictObject({ kind: z.literal('layers'), shotId: z.uuid(), ...QueryPage }),
+  z.strictObject({ kind: z.literal('layers'), shotId: z.uuid(), ...QueryPage,
+    layerIds: z.array(z.uuid()).min(1).max(128).optional(), timeMs: TimeMsSchema.optional(),
+    takeId: z.uuid().nullable().optional(), sequenceId: z.uuid().optional(), occurrenceId: z.uuid().optional(),
+  }).refine(target => (target.sequenceId === undefined) === (target.occurrenceId === undefined) &&
+    (target.occurrenceId === undefined || target.timeMs !== undefined && target.takeId !== undefined)),
   z.strictObject({ kind: z.literal('asset'), assetId: z.uuid() }),
   z.strictObject({ kind: z.literal('asset-references'), assetId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('graphics'), ...QueryPage }),
@@ -1526,11 +1530,14 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     layerId: z.uuid().nullable().optional(), timeMs: TimeMsSchema.optional(),
     layerIds: z.array(z.uuid()).min(1).max(128).refine(ids => new Set(ids).size === ids.length).optional(),
     takeId: z.uuid().nullable().optional(), sequenceId: z.uuid().optional(), occurrenceId: z.uuid().optional(),
-    focusTracks: z.enum(['selected', 'all']).optional(),
-  }).refine(command => command.layerIds
+    focusTracks: z.enum(['selected', 'all']).optional(), groupAction: z.enum(['remember', 'restore']).optional(),
+  }).refine(command => command.groupAction === 'restore'
+    ? command.layerIds === undefined && command.layerId === undefined && command.timeMs === undefined &&
+      command.takeId !== undefined && ((command.sequenceId === undefined) === (command.occurrenceId === undefined))
+    : command.layerIds
     ? command.layerId === undefined && command.takeId !== undefined &&
       ((command.sequenceId === undefined) === (command.occurrenceId === undefined))
-    : command.takeId === undefined && command.sequenceId === undefined && command.occurrenceId === undefined && command.focusTracks === undefined,
+    : command.takeId === undefined && command.sequenceId === undefined && command.occurrenceId === undefined && command.focusTracks === undefined && command.groupAction === undefined,
   'Group navigation requires exact layerIds, active takeId (null for no Take), and paired sequence/occurrence IDs when specified.'),
   cameraEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('redo'), session: SessionSchema, expectedRevision: TimeMsSchema }),
