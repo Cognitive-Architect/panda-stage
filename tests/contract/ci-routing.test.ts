@@ -134,7 +134,7 @@ it('keeps 41 cumulative paths separate from one local committed slice', () => {
     expect(combined.feedback).toMatchObject({ base: sliceBase, kind: 'related', files: ['src/domain/latest.ts'] });
     expect(combined.pendingFiles).toHaveLength(40);
   });
-});
+}, 15000); // Real Git history and 41 paths took 8.49s on Windows CI.
 it('keeps cloud slice feedback separate from cumulative checks', () => {
   withSliceHistory(40, ({ base, sliceBase, head, validationPlan }) => {
     const cumulative = validationPlan({ head, requested: base, event: 'pull_request', draft: true });
