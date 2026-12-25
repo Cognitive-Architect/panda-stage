@@ -923,6 +923,29 @@ it('rejects cue-driven layer interpolation and playback timing changing protecte
     .soundGroup?.markers).toEqual([{ id: stepHold.mark.id, beforeMs: 958, afterMs: 875 }]);
 });
 
+it('allows a resting cue key to cross protected frames without editing a protected key or pose', () => {
+  const { project, sackId, makeInput } = makeSackShotFixture({
+    sackX: [0, 0, 341, 372, 378], sackY: [0, 0, -53, 76, 84],
+  });
+  const tracks = project.shots[0]!.layers.find(layer => layer.id === sackId)!.shotMotion!.tracks;
+  for (const track of tracks) track.keys.splice(1, 0, { ...track.keys[0]!, timeMs: 250 });
+  const move = (offsetFrames: number, startMs: number, endMs: number) =>
+    planOrdinaryPositionGroupRetime(project, IDS.shot, makeInput({
+      startMs: 0, endMs: 2000, offsetFrames, protectedRanges: [{ startMs, endMs }],
+    }));
+
+  // The stationary key crosses F5 (208 ms) moving left, or F7 (292 ms) moving right.
+  for (const [offset, start, end, destination] of [[-2, 200, 220, 167], [2, 280, 300, 333]] as const) {
+    const shot = editorialClock(move(offset, start, end).project).spans[1]!.shot;
+    const moved = shot.layers.find(layer => layer.id === sackId)!.shotMotion!.tracks;
+    expect(moved.map(track => track.keys[1]!.timeMs)).toEqual([destination, destination]);
+    expect(() => move(offset, 250, 251)).toThrow(/麻袋.*保护/);
+    expect(() => move(offset, destination, destination + 1)).toThrow(/麻袋.*保护/);
+  }
+  tracks[0]!.keys[1]!.value = 10;
+  expect(() => move(-2, 200, 220)).toThrow(/麻袋.*相邻插值/);
+});
+
 it('deduplicates repeated sound conflicts and clears stale preview errors on selection edits', async () => {
   const { project: p, sackId, boundClip, mark, cue } = makeSackShotFixture();
 

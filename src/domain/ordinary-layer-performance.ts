@@ -771,7 +771,11 @@ function retimeOrdinaryGroupSound(base: Project, edited: Project, shotId: string
         }
       }
       for (const { time, nextTime } of movedPairs) {
-        checkBounds(Math.min(time, nextTime), Math.max(time, nextTime), true, `已授权图层“${entry.layer.name}”`);
+        // The spans above protect changes between keys. A static hold may
+        // cross a protected range, but neither key endpoint may be edited in it.
+        const subject = `已授权图层“${entry.layer.name}”`;
+        checkBounds(time, time, true, subject);
+        checkBounds(nextTime, nextTime, true, subject);
       }
     }
     cueDrivenLayerIds.set(id, { ...entry, deltaFrames });
