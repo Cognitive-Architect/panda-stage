@@ -177,7 +177,7 @@ it.skipIf(!hasFFmpeg).each([false,true])('verifies replacement audio and opening
   } finally { editor.clear(); await rm(dir, { recursive: true, force: true }); }
 }, 40_000);
 
-it.each(['borrow-tail', 'borrow-pause'] as const)('borrows authorized %s via desktop automation, previews read-only, saves/reopens, and restores in a single undo', async mode => {
+it.each(['borrow-tail', 'borrow-pause', 'extend'] as const)('auditions authorized %s via desktop automation, previews read-only, saves/reopens, and restores in a single undo', async mode => {
   const dir = await mkdtemp(path.join(tmpdir(), 'script-line-voice-borrow-'));
   const root = path.join(dir, 'borrow.pandastage');
   try {
@@ -195,9 +195,10 @@ it.each(['borrow-tail', 'borrow-pause'] as const)('borrows authorized %s via des
         sha256: createHash('sha256').update(bytes).digest('hex') };
     }));
     const base = buildProject();
+    const originalDurationMs = mode === 'extend' ? 1200 : 4000;
     const model = ProjectSchema.parse(captureGenesisScriptSource(planScriptPerformance({ ...base, id: empty.id,
       assets: [...base.assets, oldAsset!, nextAsset!, longAsset!], shots: [] },
-    '镜头：09 职业病\n背景：背景\n出场：熊猫\n时长：4s\n对白：\n熊猫：首句。\n熊猫：次句。' + (mode === 'borrow-pause' ? '\n熊猫：后面一句。' : ''), { bindSpeakerInstances: true })));
+    `镜头：09 职业病\n背景：背景\n出场：熊猫\n时长：${originalDurationMs / 1000}s\n对白：\n熊猫：首句。\n熊猫：次句。` + (mode === 'borrow-pause' ? '\n熊猫：后面一句。' : ''), { bindSpeakerInstances: true })));
     const source = model.genesisScriptSources![0]!, shot = model.shots[0]!, [line1, line2, line3] = shot.dialogues;
     const service = new DialogueService();
     let project = service.setTiming(model, { shotId: shot.id, dialogueId: line1!.id, startMs: 0, endMs: 600 });
@@ -208,7 +209,7 @@ it.each(['borrow-tail', 'borrow-pause'] as const)('borrows authorized %s via des
     project = service.update(project, { shotId: shot.id, dialogueId: line2!.id, subtitleWindow: { startMs: 620, endMs: 1080 } });
     const sfxClipId = randomUUID(), independentClipId = randomUUID(), cueId = randomUUID();
     project = ProjectSchema.parse({ ...project, shots: project.shots.map(s => s.id !== shot.id ? s : {
-      ...s, audioClips: [...s.audioClips,
+      ...s, durationMs: originalDurationMs, audioClips: [...s.audioClips,
         { id: sfxClipId, name: '绑定响点', assetId: oldAsset!.id, role: 'sfx', startMs: 300, endMs: 500, offsetMs: 0, volume: 0.7 },
         { id: independentClipId, name: '独立响点', assetId: nextAsset!.id, role: 'sfx', startMs: 100, endMs: 300, offsetMs: 0, volume: 0.6 }],
       effectCues: [{ id: cueId, name: '跟句声音', driver: { kind: 'dialogue', id: line2!.id, edge: 'start' },
@@ -222,21 +223,26 @@ it.each(['borrow-tail', 'borrow-pause'] as const)('borrows authorized %s via des
       analyzeMouthPoses: (r: unknown) => native.analyzeMouthPoses(r), cancelMouthPoseAnalysis: async (id: string) => { native.cancelMouthPoseAnalysis(id); } };
     const sessionId = randomUUID(), session = { sessionId, projectId: before.project.id, instanceId: editor.getProjectInstanceId()! };
     let seen: typeof project | undefined;
-    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply', protectedRanges: {startMs: number; endMs: number}[] = [], borrowableRanges = [{startMs: 1100, endMs: 1300}], authorized = true) {
+    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply', protectedRanges: {startMs: number; endMs: number}[] = [], borrowableRanges = [{startMs: 1100, endMs: mode === 'extend' ? 1200 : 1300}], authorized = true, extensionAuthorized = true) {
       const request = DesktopAutomationRendererRequestSchema.parse({
         sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 30_000, appVersion: 'test',
         command: { session, sourceId: source.id, shotId: shot.id, dialogueId: line1!.id, text: '首句。', expectedCurrentText: '首句。',
-          assetId: longAsset!.id, mode, subtitleOpening: 'keep', expectedRevision: before.revision, name, protectedRanges, borrowableRanges, ...(authorized ? { soundCuePolicies: [{ cueId, clipId: sfxClipId, mode: 'follow' }] } : {}) },
+          assetId: longAsset!.id, mode, allowExtendShot: mode === 'extend' && extensionAuthorized, subtitleOpening: 'keep', expectedRevision: before.revision, name, protectedRanges, borrowableRanges, ...(authorized ? { soundCuePolicies: [{ cueId, clipId: sfxClipId, mode: 'follow' }] } : {}) },
       });
       const command = request.command;
       if (command.name !== 'dialogue.script-line.voice.preview' && command.name !== 'dialogue.script-line.voice.apply') throw Error('Invalid');
       return executeDesktopScriptLineVoiceRevision(request, command, api, () => true, candidate => { seen = candidate; return true; });
     }
-    expect(await call('dialogue.script-line.voice.apply', [], [{ startMs: 1100, endMs: 1211 }])).toMatchObject({ ok: false, message: expect.stringContaining(mode === 'borrow-tail' ? '差 14ms' : '明确获准内部停顿') });
+    if (mode === 'extend') {
+      expect(await call('dialogue.script-line.voice.apply', [], [{startMs: 1100, endMs: 1200}], true, false))
+        .toMatchObject({ ok: false, message: expect.stringContaining('延长镜头需明确授权') });
+    } else {
+      expect(await call('dialogue.script-line.voice.apply', [], [{ startMs: 1100, endMs: 1211 }])).toMatchObject({ ok: false, message: expect.stringContaining(mode === 'borrow-tail' ? '差 14ms' : '明确获准内部停顿') });
+    }
     expect(await call('dialogue.script-line.voice.apply', [{ startMs: 700, endMs: 710 }])).toMatchObject({ ok: false, message: expect.stringContaining('作者保护区间') });
     expect(editor.getSnapshot()).toBe(before);
     expect(editor.history.getSnapshot().undoCount).toBe(0);
-    expect(await call('dialogue.script-line.voice.apply', [], [{startMs: 1100, endMs: 1300}], false)).toMatchObject({ ok: false });
+    expect(await call('dialogue.script-line.voice.apply', [], [{startMs: 1100, endMs: mode === 'extend' ? 1200 : 1300}], false)).toMatchObject({ ok: false });
     expect(editor.getSnapshot()).toBe(before);
     const previewRes = await call('dialogue.script-line.voice.preview');
     expect(previewRes).toMatchObject({ ok: true, data: { changed: false, mode, borrowTail: { borrowMs: 125, shortfallMs: 0 } } });
@@ -258,7 +264,8 @@ it.each(['borrow-tail', 'borrow-pause'] as const)('borrows authorized %s via des
     const applyRes = await call('dialogue.script-line.voice.apply');
     expect(applyRes).toMatchObject({ ok: true, data: { changed: true, mode } });
     const accepted = editor.getSnapshot()!.project;
-    expect(accepted.shots[0]!.durationMs).toBe(4000);
+    expect(accepted.shots[0]!.durationMs).toBe(mode === 'extend' ? 1225 : 4000);
+    if (mode === 'extend') expect(previewRes).toMatchObject({ ok: true, data: { extension: { addedMs: 25, shotBeforeMs: 1200, shotAfterMs: 1225, episodeBeforeMs: 1200, episodeAfterMs: 1225 } } });
     if (line3) {
       expect(previewRes).toMatchObject({ ok: true, data: { borrowTail: { borrowedPause: { startMs: 1100, endMs: 1225 } } } });
       expect(accepted.shots[0]!.dialogues[2]).toEqual(before.project.shots[0]!.dialogues[2]);
@@ -269,10 +276,12 @@ it.each(['borrow-tail', 'borrow-pause'] as const)('borrows authorized %s via des
     expect(accepted.shots[0]!.dialogues[1]).toMatchObject({ startMs: 725, endMs: 1225, subtitleWindow: { startMs: 745, endMs: 1205 } });
     await projects.save(root, accepted);
     const reopened = (await projects.openReadOnly(root)).project;
+    expect(reopened.shots[0]!.durationMs).toBe(accepted.shots[0]!.durationMs);
     expect(reopened.shots[0]!.dialogues).toEqual(accepted.shots[0]!.dialogues);
     expect(reopened.shots[0]!.audioClips).toEqual(accepted.shots[0]!.audioClips);
 
     expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots[0]!.durationMs).toBe(originalDurationMs);
     expect(editor.getSnapshot()!.project.shots[0]!.dialogues).toEqual(before.project.shots[0]!.dialogues);
     expect(editor.getSnapshot()!.project.shots[0]!.audioClips).toEqual(before.project.shots[0]!.audioClips);
   } finally { editor.clear(); await rm(dir, { recursive: true, force: true }); }

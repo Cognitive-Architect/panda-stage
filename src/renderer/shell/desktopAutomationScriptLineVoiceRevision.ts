@@ -71,7 +71,7 @@ export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSna
   return { project: candidate, receipt: { shotId: plan.shotId, dialogueId: plan.dialogueId, target: plan.target, mode, assetId: plan.assetId,
     recordingTiming: choice.recordingTiming, dialogueTiming: choice.dialogueTiming,
     subtitleTiming: { startMs: subtitleStartMs, endMs: choice.subtitleTiming.endMs },
-    borrowTail: choice.borrowTail, soundChanges: choice.soundChanges, unassociatedSounds: plan.unassociatedSounds, mouth: plan.mouth, mouthPoseCount } };
+    borrowTail: choice.borrowTail, extension: choice.extension, soundChanges: choice.soundChanges, unassociatedSounds: plan.unassociatedSounds, mouth: plan.mouth, mouthPoseCount } };
 }
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply' }>;

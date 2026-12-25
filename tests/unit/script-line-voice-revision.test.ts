@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { DialogueService, ProjectSchema, planScriptPerformance, applyMouthPoseDraft, setManualMouthPose } from '../../src/domain';
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
+import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { planScriptLineVoiceRevision } from '../../src/domain/scene/scriptLineVoiceRevision';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -192,6 +193,72 @@ it('reports the exact shortfall when borrowing 250ms exceeds 236ms remaining tai
   }).choices.find(row => row.mode === 'borrow-tail')!;
   expect(protectedTail.project).toBeNull();
   expect(protectedTail.borrowTail).toMatchObject({ borrowMs: 250, availableTailMs: 156, shortfallMs: 94, reservedTailSilenceMs: 80 });
+  const followingShot = { ...project.shots[0]!, id: crypto.randomUUID(), name: '21 后镜', durationMs: 1000,
+    dialogues: [], audioClips: [], timelineEvents: [] };
+  const sequenceId = crypto.randomUUID(), occurrenceId = crypto.randomUUID(), nextOccurrenceId = crypto.randomUUID();
+  const editorial = ProjectSchema.parse({ ...project, shots: [...project.shots, followingShot], activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '正片', occurrences: [
+      { id: occurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 6000 },
+      { id: nextOccurrenceId, shotId: followingShot.id, sourceInMs: 0, sourceOutMs: 1000,
+        transitionIn: { kind: 'dissolve', durationMs: 100 } },
+    ] }] });
+  const extensionInput = { sourceId: project.genesisScriptSources![0]!.id, shotId: shot.id, dialogueId: d1!.id, text: d1!.text,
+    assetId: aTooLong, reservedTailSilenceMs: 80 };
+  const noApproval = planScriptLineVoiceRevision(editorial, extensionInput).choices.find(row => row.mode === 'extend')!;
+  expect(noApproval.project).toBeNull();
+  expect(noApproval.extension).toMatchObject({ addedMs: 94, shotBeforeMs: 6000, shotAfterMs: 6094, episodeBeforeMs: 6900, episodeAfterMs: 6994 });
+  const extended = planScriptLineVoiceRevision(editorial, { ...extensionInput, allowExtendShot: true }).choices.find(row => row.mode === 'extend')!;
+  expect(extended.blockers).toEqual([]);
+  expect(extended.extension?.affectedSpans).toContainEqual(expect.objectContaining({ occurrenceId: nextOccurrenceId,
+    before: {startMs: 5900, endMs: 6900}, after: {startMs: 5994, endMs: 6994}, transitionMs: 100 }));
+  expect(extended.project!.shots[0]!.durationMs).toBe(6094);
+  expect(extended.project!.shots[0]!.dialogues[1]).toMatchObject({ startMs:3355, endMs:6014 });
+  expect(extended.project!.shots[1]).toEqual(editorial.shots[1]);
+  expect(extended.project!.editorialSequences![0]!.occurrences[0]!.sourceOutMs).toBe(6094);
+  expect(extended.project!.editorialSequences![0]!.occurrences[1]).toEqual(editorial.editorialSequences![0]!.occurrences[1]);
+  expect(editorial.shots[0]!.durationMs).toBe(6000);
+  // The duration must cover actual explicitly following sounds too: the
+  // 250ms driver shift puts this sound's end at 6230, so 80ms reserve needs 6310.
+  const tailSfx = crypto.randomUUID(), tailCue = crypto.randomUUID(), lateExpression = crypto.randomUUID();
+  const withDependencies = ProjectSchema.parse({ ...editorial, shots: editorial.shots.map(row => row.id !== shot.id ? row : {
+    ...row, audioClips: [...row.audioClips, { id: tailSfx, name: '跟句尾声', assetId: a2, role: 'sfx',
+      startMs: 5890, endMs: 5980, offsetMs: 0, volume: 1 }],
+    effectCues: [{ id: tailCue, name: '后句声效', driver: { kind: 'dialogue', id: d2!.id, edge: 'start' },
+      lastDriverMs: 3105, layerIds: [], eventIds: [], audioClipIds: [tailSfx] }],
+    timelineEvents: [...row.timelineEvents, { id: lateExpression, type: 'expression', layerId: d2!.speakerLayerId!,
+      startMs: 5700, endMs: 5990, expressionId: base.characters[0]!.expressions![0]!.id }],
+  }) });
+  const followInput = { ...extensionInput, allowExtendShot: true,
+    soundCuePolicies: [{ cueId: tailCue, clipId: tailSfx, mode: 'follow' as const }],
+    manualPerformancePolicy: 'follow-dialogue' as const, followPerformanceEventIds: [lateExpression] };
+  const withFollow = planScriptLineVoiceRevision(withDependencies, followInput).choices.find(row => row.mode === 'extend')!;
+  expect(withFollow.blockers).toEqual([]);
+  expect(withFollow.extension).toMatchObject({ addedMs: 310, shotAfterMs: 6310, episodeAfterMs: 7210 });
+  expect(withFollow.project!.shots[0]!.audioClips.find(row => row.id === tailSfx)).toMatchObject({ startMs: 6140, endMs: 6230 });
+  expect(withFollow.project!.shots[0]!.timelineEvents.find(row => row.id === lateExpression)).toMatchObject({ startMs: 5950, endMs: 6240 });
+  expect(withDependencies.shots[0]!.durationMs).toBe(6000);
+  expect(planScriptLineVoiceRevision(withDependencies, { ...followInput, soundCuePolicies: [] })
+    .choices.find(row => row.mode === 'extend')!.project).toBeNull();
+  expect(planScriptLineVoiceRevision(withDependencies, { ...followInput, protectedRanges: [{startMs: 5920,endMs:5930}] })
+    .choices.find(row => row.mode === 'extend')!.project).toBeNull();
+  // An authorized non-point visual expression can continue during silent tail.
+  // Locking the sound needs no extra silent audio budget for it.
+  const visualOnly = planScriptLineVoiceRevision(withDependencies, { ...followInput,
+    soundCuePolicies: [{ cueId: tailCue, clipId: tailSfx, mode: 'lock' }] }).choices.find(row => row.mode === 'extend')!;
+  expect(visualOnly.blockers).toEqual([]);
+  expect(visualOnly.extension).toMatchObject({ addedMs: 240, shotAfterMs: 6240 });
+  expect(visualOnly.project!.shots[0]!.audioClips.find(row => row.id === tailSfx)).toEqual(withDependencies.shots[0]!.audioClips.find(row => row.id === tailSfx));
+  const absoluteSound = ProjectSchema.parse({ ...editorial, editorialSequences: [{ ...editorial.editorialSequences![0]!,
+    audioMix: { clips: [{ id: crypto.randomUUID(), assetId: a1, name:'整集声音', bus:'effects', startMs: 5900, endMs: 6000, offsetMs: 0, gain: 1 }] } }] });
+  const guarded = planScriptLineVoiceRevision(absoluteSound, { ...extensionInput, allowExtendShot: true }).choices.find(row => row.mode === 'extend')!;
+  expect(guarded.project).toBeNull();
+  expect(guarded.blockers.join('；')).toContain('整集音轨');
+  expect(guarded.extension?.affectedAudio).toEqual([{name:'整集声音',timing:{startMs:5900,endMs:6000}}]);
+  const finalized = planScriptLineVoiceRevision(editShotApproval(editorial, followingShot.id, 'finalize'),
+    { ...extensionInput, allowExtendShot: true }).choices.find(row => row.mode === 'extend')!;
+  expect(finalized.project).toBeNull();
+  expect(finalized.extension?.affectedSpans).toContainEqual(expect.objectContaining({ shotId: followingShot.id, finalized: true }));
+  expect(finalized.blockers.join('；')).toContain('定稿');
 
   const lockedNext = ProjectSchema.parse({
     ...project,
@@ -463,4 +530,20 @@ it('borrows an explicitly authorized internal pause without moving the later dia
   expect(follow.blockers.join('；')).toContain('停顿的批准范围');
   const keep = planScriptLineVoiceRevision(withExpression, { ...input, borrowableRanges: authorized }).choices.find(row => row.mode === 'borrow-pause')!;
   expect(keep.project!.shots[0]!.timelineEvents.find(row => row.id === expression.id)).toEqual(expression);
+});
+
+it('keeps later performance after choosing a shorter recording unless the director explicitly chooses to tighten', () => {
+  const f = fixture();
+  const plan = planScriptLineVoiceRevision(f.project, { ...f.input, assetId: shortId });
+  const keep = plan.choices.find(row => row.mode === 'keep')!;
+  expect(keep.project!.shots[0]!.dialogues[1]).toEqual(f.project.shots[0]!.dialogues[1]);
+  expect(keep.remainingSilenceMs).toBe(750);
+  const tight = plan.choices.find(row => row.mode === 'tighten')!;
+  expect(tight.blockers).toEqual([]);
+  expect(tight.project!.shots[0]!.durationMs).toBe(4000);
+  expect(tight.project!.shots[0]!.dialogues[1]).toMatchObject({startMs:1050, endMs:1750});
+  expect(tight.project!.shots[0]!.timelineEvents.find(row=>row.id===f.manualId)).toMatchObject({startMs:300, endMs:750});
+  const protectedPlan = planScriptLineVoiceRevision(f.project, { ...f.input, assetId:shortId, protectedRanges:[{startMs:1200,endMs:1250}] });
+  expect(protectedPlan.choices.find(row=>row.mode==='keep')!.project).not.toBeNull();
+  expect(protectedPlan.choices.find(row=>row.mode==='tighten')!.project).toBeNull();
 });

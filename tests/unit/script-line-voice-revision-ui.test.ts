@@ -12,9 +12,9 @@ import { buildProject } from './domain/testProject';
 
 it.each([false,true])('from the selected line compares timing, previews without a write and applies an exact recording (takes: %s)', async (withTakes) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  const old = crypto.randomUUID(), short = crypto.randomUUID(), long = crypto.randomUUID();
+  const old = crypto.randomUUID(), short = crypto.randomUUID(), long = crypto.randomUUID(), extraLong = crypto.randomUUID();
   const base = buildProject();
-  base.assets.push(...[{ id: old, durationMs: 500, name: '原录音' }, { id: short, durationMs: 200, name: '新短录音' }, { id: long, durationMs: 1500, name: '长录音' }]
+  base.assets.push(...[{ id: old, durationMs: 500, name: '原录音' }, { id: short, durationMs: 200, name: '新短录音' }, { id: long, durationMs: 1500, name: '长录音' }, { id: extraLong, durationMs: 5000, name: '需要延镜' }]
     .map(row => ({ ...row, kind: 'audio' as const, relativePath: `assets/${row.id}.wav`, mimeType: 'audio/wav' as const, sha256: 'a'.repeat(64) })));
   const model = ProjectSchema.parse(captureGenesisScriptSource(planScriptPerformance({ ...base, shots: [] },
     '镜头：开场\n背景：背景\n出场：熊猫\n时长：4s\n对白：\n熊猫：原句。\n熊猫：下一句。', { bindSpeakerInstances: true })));
@@ -81,6 +81,19 @@ it.each([false,true])('from the selected line compares timing, previews without 
     });
     await click('比较时段方案');
     expect(button('试听借尾版').disabled).toBe(false); expect(button('采纳借尾版').disabled).toBe(false);
+    await choose(extraLong); await click('比较时段方案');
+    expect(button('试听延镜版').disabled).toBe(true);
+    expect(rootNode.textContent).toContain('镜头 4s → 5.8s');
+    const extend = [...rootNode.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+      .find(row => row.parentElement?.textContent?.includes('允许仅按差额延长'))!;
+    await act(() => extend.click()); await click('比较时段方案');
+    expect(button('采纳延镜版').disabled).toBe(false);
+    await click('试听延镜版');
+    expect(preview.mock.calls[0]![0].shots[0]!.durationMs).toBe(5800);
+    if (withTakes) expect(preview.mock.calls[0]![0].editorialSequences![0]!.occurrences[0]!.sourceOutMs).toBe(5800);
+    expect(editor.getSnapshot()).toBe(before);
+    preview.mockClear();
+    await choose(long); await click('比较时段方案');
     // Explicit-only with no approved ranges must refuse the very same borrow.
     const only = [...rootNode.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
       .find(row => row.parentElement?.textContent?.includes('仅借明确获准区间'))!;
@@ -116,5 +129,26 @@ it.each([false,true])('from the selected line compares timing, previews without 
     expect(editor.getSnapshot()!.project.shots[0]!.dialogues[1]).toEqual(before.project.shots[0]!.dialogues[1]);
     expect(editor.history.getSnapshot().undoCount).toBe(withTakes ? 2 : 1);
     if (withTakes) expect(editorialClock(editor.getSnapshot()!.project).spans[0]!.shot.audioClips[0]!.assetId).toBe(short);
+    // The default leaves the following dialogue in place. Tightening is a separate
+    // explicit choice and consumes only the newly released 300ms, not the old hold.
+    await act(() => { expect(editor.undo()).toBe(true); });
+    before = editor.getSnapshot()!;
+    await choose(short);
+    await act(() => {
+      const sound = rootNode.querySelector<HTMLSelectElement>('select[aria-label="声音归属 拳声"]')!;
+      sound.value = 'lock'; sound.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await click('比较时段方案');
+    expect(button('采纳收紧版').disabled, rootNode.textContent ?? '').toBe(false);
+    preview.mockClear();
+    await click('试听收紧版');
+    expect(preview.mock.calls[0]![0].shots[0]!.dialogues[1]).toMatchObject({ startMs: 900, endMs: 1700 });
+    expect(editor.getSnapshot()).toBe(before);
+    await click('采纳收紧版');
+    expect(editor.getSnapshot()!.project.shots[0]!.dialogues[1]).toMatchObject({ startMs: 900, endMs: 1700 });
+    expect(editor.getSnapshot()!.project.shots[0]!.audioClips.find(row => row.id === sfxId)).toEqual(before.project.shots[0]!.audioClips.find(row => row.id === sfxId));
+    expect(editor.history.getSnapshot().undoCount).toBe(withTakes ? 2 : 1);
+    await act(() => { expect(editor.undo()).toBe(true); });
+    expect(editor.getSnapshot()!.project.shots[0]!.dialogues).toEqual(before.project.shots[0]!.dialogues);
   } finally { await act(() => root.unmount()); rootNode.remove(); editor.clear(); vi.unstubAllGlobals(); }
 });
