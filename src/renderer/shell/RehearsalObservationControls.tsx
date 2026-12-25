@@ -59,7 +59,8 @@ const ObservationReceipt = z.object({
     pictureStages: z.array(z.object({ candidateId: z.uuid(), stage: z.enum(['target', 'priority', 'prefix', 'intermediate', 'remainder']),
       requestedFrames: z.int().nonnegative(), keyFramesChecked: z.int().nonnegative(), proofMs: z.number().nonnegative().optional(),
       freezeMs: z.number().nonnegative().optional(), captureMs: z.number().nonnegative().optional(),
-      verifyMs: z.number().nonnegative().optional() })).optional(),
+      verifyMs: z.number().nonnegative().optional(), frozenBuilds: z.int().nonnegative().optional(),
+      frozenReuses: z.int().nonnegative().optional() })).optional(),
     soundtrackStages: z.array(z.object({ candidateId: z.uuid(), stage: z.enum(['opening', 'full']),
       outcome: z.enum(['mixed', 'reused', 'unavailable']), sourceVerifyMs: z.number().nonnegative().optional(),
       preparationMs: z.number().nonnegative().optional(), sourcePreparationMs: z.number().nonnegative().optional(),
@@ -121,6 +122,8 @@ function ObservationStageTimings({ receipt }: { receipt: Receipt }) {
     {timings.sourceSelectionMs !== undefined && <p>受理前候选匹配：{ms(timings.sourceSelectionMs)}</p>}
     {timings.pictureStages?.map((stage, index) => <p key={stage.candidateId + ':' + stage.stage + ':' + index}>
       {receipt.candidates.find(row => row.id === stage.candidateId)?.label ?? '候选'} · {stage.stage === 'target' ? '目标画格' : stage.stage === 'prefix' ? '邻帧与短窗' : stage.stage === 'remainder' ? '后台余段' : '邻帧'} · 请求 {stage.requestedFrames} 格、检查 {stage.keyFramesChecked} 格画面键
+      {(stage.frozenBuilds !== undefined || stage.frozenReuses !== undefined) &&
+        ' · 冻结输入新建 ' + (stage.frozenBuilds ?? 0) + ' 次、复用 ' + (stage.frozenReuses ?? 0) + ' 次'}
       {' · '}{[['复用证明', stage.proofMs], ['冻结', stage.freezeMs], ['捕获/写盘', stage.captureMs], ['画格核验', stage.verifyMs]]
         .filter(([, value]) => value !== undefined).map(([label, value]) => label + ' ' + ms(value as number)).join(' · ')}
     </p>)}

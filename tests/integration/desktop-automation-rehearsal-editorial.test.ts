@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
@@ -1231,12 +1231,14 @@ async function setupComplexEditorialFixture(options?: {
     ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
       ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
   });
-  const makeRenderer = (renderedTimes: number[]) => {
+  let beforeCapture: ((timeMs: number) => Promise<void>) | undefined;
+  const makeRenderer = (renderedTimes: number[], loadedNativeJobs?: string[]) => {
     let frozen: ExportLoadFormalRequest;
     const renderer: FrameRenderer = {
       loadProbe: async () => { throw new Error('Expected formal capture'); },
-      loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
+      loadFormal: async request => { frozen = request; loadedNativeJobs?.push(request.jobId); return { jobId: request.jobId, acknowledged: true }; },
       renderFrame: async request => {
+        if (loadedNativeJobs) await beforeCapture?.(request.timeMs);
         renderedTimes.push(request.timeMs);
         const mapped = mapProjectTime(frozen.project, request.timeMs);
         const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
@@ -1292,7 +1294,8 @@ async function setupComplexEditorialFixture(options?: {
   }
   const sender = makeSender(24, ipc);
   const renderedTimes: number[] = [];
-  const service = new ExportService(makeRenderer(renderedTimes), new FileSystemService(directory), ff);
+  const loadedNativeJobs: string[] = [];
+  const service = new ExportService(makeRenderer(renderedTimes, loadedNativeJobs), new FileSystemService(directory), ff);
   const mix = vi.spyOn(ff, 'renderObservationSoundtrack');
   let visualEpoch = 'stable-epoch';
   let observation: ReturnType<typeof createDesktopFrameObservationJobs> | undefined;
@@ -1408,6 +1411,8 @@ async function setupComplexEditorialFixture(options?: {
     run, session, start, cand440: start.candidates[0]!.id, renderedTimes, observe,
     whenSettled: (jobId: string) => observation.whenSettled(jobId), observation, renderStandalone, readPixel, cleanup, mix,
     changeVisualEpoch: () => { visualEpoch = randomUUID(); },
+    pictureJobs: () => loadedNativeJobs.map(id => service.getJob(id)),
+    setBeforeCapture: (callback: typeof beforeCapture) => { beforeCapture = callback; },
   };
 }
 
@@ -2150,6 +2155,17 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
           { candidateId: start.setId, targetPngReadableMs: expect.any(Number), openingSoundReadyMs: expect.any(Number), openingSound: 'verified-waveform' },
           { candidateId: early, targetPngReadableMs: expect.any(Number), openingSoundReadyMs: expect.any(Number), openingSound: 'verified-waveform' },
         ], clientPresentation: 'not-observed-by-main' }, candidates: [{ completedFrames: 120 }, { completedFrames: 120 }] });
+    // The real formal job receipts distinguish snapshot preparation from
+    // per-segment renderer/output leases: each fresh candidate freezes once,
+    // then each capture has its own job. No weaker pixel or audio acceptance.
+    const pictureJobs = ctx.pictureJobs();
+    expect(pictureJobs.length).toBeGreaterThan(2);
+    expect(pictureJobs.every(job => job?.status === 'completed')).toBe(true);
+    // The other lane is pure-audio and uses the same qualified picture.
+    expect(new Set(pictureJobs.map(job => job?.jobId)).size).toBe(pictureJobs.length);
+    expect(new Set(pictureJobs.map(job => job?.snapshotId)).size).toBe(1);
+    expect(status.progress.pictureStages.reduce((sum: number, row: { frozenBuilds?: number }) => sum + (row.frozenBuilds ?? 0), 0)).toBe(1);
+    expect(status.progress.pictureStages.reduce((sum: number, row: { frozenReuses?: number }) => sum + (row.frozenReuses ?? 0), 0)).toBe(pictureJobs.length - 1);
     expect(status.progress.openingPicturesReadableMs).toBeGreaterThanOrEqual(status.progress.targetReadableMs);
     expect(status.progress.openingSoundReadyMs).toBeGreaterThanOrEqual(status.progress.openingPicturesReadableMs);
     expect(status.progress.firstPlayableMs).toBeGreaterThanOrEqual(status.progress.openingSoundReadyMs);
@@ -2169,7 +2185,7 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
     const visualOnly = (await run('rehearsal', { session, action: { kind: 'derive', setId: start.setId,
       candidateId: early, variant: { label: '视觉微调460', operations: [{ name: 'layer.keyframe', shotId: shot1.id,
         layerId: ctx.propLayerId, edit: { kind: 'upsert', timeMs: 708, values: { 'transform.offsetX': 460 } } }] } } })).data.candidate.id;
-    const visualJob = randomUUID();
+    const visualJob = randomUUID(), beforeVisualJobs = ctx.pictureJobs().length;
     // Invalidate the renderer epoch so no donor picture job can be borrowed.
     // The admitted sound must not depend on that picture lease.
     ctx.changeVisualEpoch();
@@ -2188,6 +2204,12 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
     const previousPictures = new Set(status.candidates.flatMap((row: { frames: { path: string }[] }) => row.frames.map(frame => frame.path)));
     expect(visual.candidates.every((row: { frames: { path: string }[] }) => row.frames.every(frame => !previousPictures.has(frame.path)))).toBe(true);
     expect(visual.candidates[1].pictureFrames.freshlyCaptured).toBeGreaterThan(0);
+    const visualPictures = ctx.pictureJobs().slice(beforeVisualJobs);
+    expect(visualPictures.length).toBeGreaterThan(2);
+    expect(new Set(visualPictures.map(job => job?.jobId)).size).toBe(visualPictures.length);
+    expect(new Set(visualPictures.map(job => job?.snapshotId)).size).toBe(2);
+    expect(visual.progress.pictureStages.reduce((sum: number, row: { frozenBuilds?: number }) => sum + (row.frozenBuilds ?? 0), 0)).toBe(2);
+
     expect(visual.candidates[1].audioPath).toBe(status.candidates[1].audioPath);
 
     // Same picture identity, incompatible sound: actual gain change must mix
@@ -2286,5 +2308,98 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
     ]));
     expect(missingSource.progress.soundtrackStages.every((row: { outcome: string }) => row.outcome !== 'reused')).toBe(true);
     expect(editorProjectStore.getSnapshot()?.revision).toBe(revision);
+  } finally { await ctx.cleanup(); }
+}, 30_000);
+
+it('invalidates a staged freeze when its actual same-path image changes after target capture and cleans its native leases', async () => {
+  const ctx = await setupComplexEditorialFixture();
+  try {
+    const { run, session, start, sequenceId, occ3, shot1, root, observation, whenSettled } = ctx;
+    const { revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const prop = shot1.layers.find(layer => layer.id === ctx.propLayerId)!;
+    if (prop.source.kind !== 'asset') throw new Error('The fixture must use an actual image.');
+    const assetId = prop.source.assetId;
+    const asset = ctx.project.assets.find(row => row.id === assetId)!;
+    const file = path.join(root, asset.relativePath);
+    const original = await readFile(file);
+    // Actual on-disk bytes differ, not just a declared SHA or filename.
+    const replacement = Buffer.from(original);
+    replacement[replacement.length - 1] = replacement[replacement.length - 1]! ^ 0xff;
+    let changed = false;
+    ctx.setBeforeCapture(async time => {
+      if (!changed && time !== 3708) {
+        changed = true;
+        await writeFile(file, replacement);
+      }
+    });
+    const jobId = randomUUID();
+    const action = { kind: 'observe', setId: start.setId, shotId: shot1.id, jobId, expectedRevision: revision,
+      candidateIds: [start.setId, ctx.cand440], output: { width: 2, height: 2 },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119,
+        priorityFrames: [89, 88, 90], previewInitialPlayback: 'target' } };
+    expect((await run('rehearsal', { session, action })).ok).toBe(true);
+    await whenSettled(jobId);
+    expect(changed).toBe(true);
+    const status = (await run('job.status', { jobId })).data;
+    expect(status).toMatchObject({ status: 'failed', priorityFramesReady: false, playbackAvailable: false });
+    expect((await observation.readPriorityFrame(jobId, root,
+      session as Parameters<typeof observation.readPriorityFrame>[2], revision, 89)).ok).toBe(false);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    const snapshots = new Set(ctx.pictureJobs().flatMap(job => job?.snapshotId ? [job.snapshotId] : []));
+    expect(snapshots.size).toBeGreaterThan(0);
+    for (const id of snapshots) {
+      await expect(stat(path.join(tmpdir(), 'panda-stage', 'export-preparations', id))).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+  } finally { await ctx.cleanup(); }
+}, 30_000);
+
+it('keeps the exact F88–102 beat window and all 300ms of both mapped sound tails before completing the five-second context', async () => {
+  const cueId = randomUUID(), markerId = randomUUID();
+  const ctx = await setupComplexEditorialFixture({ customizeShot1: (ids, shot) => ({ ...shot,
+    // Isolate the representative synthetic SFX waveform so the tail can be
+    // measured, rather than confusing speech or ambience with its sound.
+    audioClips: shot.audioClips.map(clip => clip.id === ids.sfxClipId
+      ? { ...clip, startMs: 838, endMs: 1258, syncPointSourceMs: 120 }
+      : { ...clip, muted: true }),
+    timelineMarkers: [{ id: markerId, name: '接点', timeMs: 958 }],
+    effectCues: [{ id: cueId, name: '接点', driver: { kind: 'marker', id: markerId }, lastDriverMs: 958,
+      layerIds: [], eventIds: [], audioClipIds: [ids.sfxClipId] }],
+  }) });
+  try {
+    const { run, session, start, shot1, sfxClipId, sequenceId, occ3, whenSettled } = ctx;
+    const { revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const early = (await run('rehearsal', { session, action: { kind: 'derive', setId: start.setId,
+      variant: { label: '提前3帧', operations: [{ name: 'audio.edit', shotId: shot1.id, clipId: sfxClipId,
+        edit: { kind: 'move', startMs: 713 } }] } } })).data.candidate.id;
+    const jobId = randomUUID();
+    expect((await run('rehearsal', { session, action: {
+      kind: 'observe', setId: start.setId, shotId: shot1.id, jobId, expectedRevision: revision,
+      candidateIds: [start.setId, early], output: { width: 2, height: 2 },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119,
+        priorityFrames: [89, 88, 90], previewInitialPlayback: 'target', beatAnchor: { cueId, clipId: sfxClipId, tailMs: 300 } },
+    } })).ok).toBe(true);
+    await whenSettled(jobId);
+    const status = (await run('job.status', { jobId })).data;
+    expect(status).toMatchObject({ status: 'completed', playbackAvailable: true, priorityFramesReady: true,
+      prefixPlaybackFrames: Array.from({ length: 15 }, (_, index) => 88 + index),
+      beatPreview: { status: 'available', startFrame: 88, endFrame: 102,
+        lanes: [{ onsetMs: 3958, tailEndMs: 4258 }, { onsetMs: 3833, tailEndMs: 4133 }] },
+      candidates: [{ completedFrames: 120 }, { completedFrames: 120 }] });
+    const page = await readFile(status.prefixPlaybackPath, 'utf8');
+    const tracks = [...page.matchAll(/"audioSrc":"([^"]+\.wav)"/gu)].map(match =>
+      path.resolve(path.dirname(status.prefixPlaybackPath), decodeURIComponent(match[1]!)));
+    expect(tracks).toHaveLength(2);
+    const waves = await Promise.all(tracks.map(track => readFile(track)));
+    const tailIsAudible = waves.map(bytes => {
+      const meta = readWaveMetadata(bytes)!;
+      expect(meta.dataBytes / meta.blockAlign).toBe(30000);
+      // F88 begins at 3666ms. Probe 4200–4230ms, after the early
+      // version's tail but inside the actual original 300ms tail.
+      const left = meta.dataOffset! + (4200 - 3666) * 48 * meta.blockAlign;
+      const right = meta.dataOffset! + (4230 - 3666) * 48 * meta.blockAlign;
+      return bytes.subarray(left, right).some(byte => byte !== 0);
+    });
+    expect(tailIsAudible).toEqual([true, false]);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally { await ctx.cleanup(); }
 }, 30_000);

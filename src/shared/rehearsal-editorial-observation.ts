@@ -836,6 +836,7 @@ export function isolateEditorialOccurrenceShot(
   shotId: string,
   changes: readonly RehearsalChange[],
   projection: RehearsalScopeOptions,
+  previewIdentity: { takeId: string; baseTakeId: string },
 ): Project {
   const sequence = edited.editorialSequences?.find(row => row.id === sequenceId);
   const occurrence = sequence?.occurrences.find(row => row.id === occurrenceId);
@@ -873,8 +874,8 @@ export function isolateEditorialOccurrenceShot(
     if (applied.conflicts.length) throw new Error('候选改动与该出镜已锁定的演法冲突。');
     targetShot = applied.project.shots.find(shot => shot.id === shotId)!;
   }
-  const previewTakeId = globalThis.crypto.randomUUID();
-  const activeId = existingSet?.activeId ?? globalThis.crypto.randomUUID();
+  const previewTakeId = previewIdentity.takeId;
+  const activeId = existingSet?.activeId ?? previewIdentity.baseTakeId;
   const usedNames = new Set(existingSet?.takes.map(take => take.name) ?? []);
   const previewName = usedNames.has('候选出镜') ? `候选出镜 ${previewTakeId.slice(0, 8)}` : '候选出镜';
   const previewTake = { id: previewTakeId, name: previewName, overrides: shotTakeOverrides(shotBefore, targetShot) };

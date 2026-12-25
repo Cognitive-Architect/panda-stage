@@ -382,7 +382,7 @@ type Job = {
   recordMotionFrames?: true;
   motionFrameKeys?: Map<number, string>;
   cancelling: boolean; waitingForRenderer?: AbortController; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
-  timing?: { pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number };
+  timing?: { pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number; frozenInput?: 'built' | 'reused' };
   outputPath?: string; frames?: ObservedFrame[];
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean; silhouetteWindow?: true;
   samples?: ReturnType<typeof evaluateSample>[]; fixedSupport?: RehearsalObservationAudit['fixedSupport']; loopSeam?: RehearsalObservationAudit['loopSeam'];
@@ -418,9 +418,13 @@ type Difference = {
   pairs: { firstTimeMs: number; candidateTimeMs: number; beatLabel?: string }[];
   changedLayerIds: string[]; cameraChanged: boolean; comparedFiles?: number; differingFiles?: number;
 };
-type AudioSourceFile = { path: string; stat: BigIntStats };
+type ObservationSourceFile = { path: string; stat: BigIntStats };
+type StageFreezeLease = { snapshotId: string; epoch: string; scopeKey: string; manifest: readonly ExportPreparationMediaManifestEntry[]; bytes: number };
+type StageFreeze = { candidateId: string; leases: Map<string, StageFreezeLease>; media: FrozenObservationMedia; budget: number;
+  invalidate(reason: string): void };
+
 type SoundtrackSourcePin = Pick<ExportPreparationMediaManifestEntry, 'assetId' | 'sourceRelativePath' | 'mimeType' | 'sha256' | 'byteLength'> & {
-  verifiedFile?: AudioSourceFile;
+  verifiedFile?: ObservationSourceFile;
 };
 type Soundtrack = { owner: Job; path: string; identity?: string; sources: SoundtrackSourcePin[] };
 type PublishedPicture = { owner: Job; path: string; reference?: true };
@@ -461,7 +465,8 @@ type Batch = {
     queuedMs?: number; projectionMs?: number; pictureWorkMs?: number; publicationMs?: number; visualProofMs?: number;
     pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number;
     pictureStages?: { candidateId: string; stage: 'target' | 'priority' | 'prefix' | 'intermediate' | 'remainder';
-      requestedFrames: number; keyFramesChecked: number; proofMs?: number; freezeMs?: number; captureMs?: number; verifyMs?: number }[];
+      requestedFrames: number; keyFramesChecked: number; proofMs?: number; freezeMs?: number; captureMs?: number; verifyMs?: number;
+      frozenBuilds?: number; frozenReuses?: number }[];
     sourceSelectionMs?: number;
     soundtrackStages?: SoundtrackStage[];
     firstReadableFrameMs?: number;
@@ -557,10 +562,11 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
   private bytes = 0;
   hits = 0;
   private fingerprints?: Map<string, string>;
-  private readonly audioFiles = new Map<string, { digest: string; file: AudioSourceFile }>();
+  private readonly sourceFiles = new Map<string, { digest: string; file: ObservationSourceFile }>();
   private retry = false;
 
-  constructor(private readonly source: ExportPreparationMediaReader, private readonly budgetBytes: number, continuous = false) {
+  constructor(private readonly source: ExportPreparationMediaReader, private readonly budgetBytes: number, continuous = false,
+    private readonly trackStillFiles = false) {
     if (continuous) this.fingerprints = new Map();
   }
 
@@ -617,7 +623,8 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
     }
     // Bind the cheap source identity to a real verified read. A changed
     // or unresolvable path is not evidence even if the frozen bytes are valid.
-    const before = asset.kind === 'audio' && this.fingerprints ? await audioSourceFile(root, asset.relativePath) : undefined;
+    const trackFile = asset.kind === 'audio' || (this.trackStillFiles && asset.kind === 'image');
+    const before = trackFile && this.fingerprints ? await observationSourceFile(root, asset.relativePath) : undefined;
     const loaded = await this.source.read(root, project, asset);
     if (this.fingerprints) {
       const prior = this.fingerprints.get(key);
@@ -626,11 +633,11 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
         throw new Error('The observation media cannot be verified against the original capture.');
       }
       this.fingerprints.set(key, digest);
-      if (asset.kind === 'audio') {
-        const after = before && await audioSourceFile(root, asset.relativePath);
+      if (trackFile) {
+        const after = before && await observationSourceFile(root, asset.relativePath);
         if (before && after && before.path === after.path && sameFileIdentity(after.stat, before.stat) &&
-            after.stat.size === BigInt(loaded.bytes.byteLength)) this.audioFiles.set(key, { digest, file: after });
-        else this.audioFiles.delete(key);
+            after.stat.size === BigInt(loaded.bytes.byteLength)) this.sourceFiles.set(key, { digest, file: after });
+        else this.sourceFiles.delete(key);
       }
     }
     if (asset.kind === 'image' && this.bytes + loaded.bytes.byteLength <= this.budgetBytes) {
@@ -640,10 +647,35 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
     return loaded;
   }
 
+  /** Only the private, resident still-image loan uses this proof. Unchanged
+   * file identities need no second source read; a changed identity must
+   * reproduce the originally verified bytes, not just the declared filename. */
+  async verifyStillSources(root: string, project: Project, manifest: readonly ExportPreparationMediaManifestEntry[]) {
+    for (const entry of manifest) {
+      const asset = project.assets.find(row => row.id === entry.assetId && row.kind === 'image' &&
+        row.relativePath === entry.sourceRelativePath && row.sha256 === entry.sha256 && row.mimeType === entry.mimeType);
+      const key = asset && this.key(root, asset);
+      const proof = key && this.sourceFiles.get(key);
+      if (!asset || !key || !proof || proof.digest !== entry.sha256) return 'unavailable';
+      const current = await observationSourceFile(root, asset.relativePath);
+      if (!current || current.stat.size !== BigInt(entry.byteLength)) return 'changed';
+      if (current.path === proof.file.path && sameFileIdentity(current.stat, proof.file.stat)) continue;
+      try {
+        const actual = await this.source.read(root, project, asset);
+        const after = await observationSourceFile(root, asset.relativePath);
+        if (!after || current.path !== after.path || !sameFileIdentity(after.stat, current.stat) ||
+            actual.bytes.byteLength !== entry.byteLength || actual.mimeType !== entry.mimeType ||
+            createHash('sha256').update(actual.bytes).digest('hex') !== entry.sha256) return 'changed';
+        this.sourceFiles.set(key, { digest: entry.sha256, file: after });
+      } catch { return 'changed'; }
+    }
+    return 'verified';
+  }
+
   soundtrackSources(root: string, project: Project, manifest: readonly ExportPreparationMediaManifestEntry[]): SoundtrackSourcePin[] {
     return manifest.filter(row => row.kind === 'audio').map(({ assetId, sourceRelativePath, mimeType, sha256, byteLength }) => {
       const asset = project.assets.find(row => row.id === assetId && row.kind === 'audio');
-      const proof = asset && this.audioFiles.get(this.key(root, asset));
+      const proof = asset && this.sourceFiles.get(this.key(root, asset));
       return { assetId, sourceRelativePath, mimeType, sha256, byteLength,
         ...(proof?.digest === sha256 && { verifiedFile: proof.file }) };
     });
@@ -651,7 +683,7 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
 
   clear() {
     this.cache.clear();
-    this.audioFiles.clear();
+    this.sourceFiles.clear();
     this.bytes = 0;
   }
 }
@@ -702,7 +734,7 @@ function sameFileIdentity(current: BigIntStats | null, original: BigIntStats): b
 }
 
 /** The source path comes only from the trusted frozen asset manifest. */
-async function audioSourceFile(root: string, relativePath: string): Promise<AudioSourceFile | undefined> {
+async function observationSourceFile(root: string, relativePath: string): Promise<ObservationSourceFile | undefined> {
   try {
     const source = await resolveProjectAssetPath(root, relativePath);
     const stat = source ? localStat(source) : null;
@@ -1493,9 +1525,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
 
   async function run(job: Job, projectRoot: string, snapshot: Snapshot, cmd: ObservationCommand, times: number[],
     prior?: Job, workspace = preparation, editorial?: EditorialObservation,
-    priority: ForegroundRenderPriority = job.count === 1 ? 'agent-awaited' : 'batch-analysis') {
+    priority: ForegroundRenderPriority = job.count === 1 ? 'agent-awaited' : 'batch-analysis', stageFreeze?: StageFreeze) {
     let selectionId: string | undefined;
     let terminal: Job['status'] = 'failed';
+    let keepFreeze: StageFreezeLease | undefined;
     const freezeStarted = performance.now();
     try {
       job.parent = await mkdtemp(path.join(await realpath(tempDirectory), 'panda-observe-'));
@@ -1503,32 +1536,103 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (job.cancelling) return;
       const outputPath = path.join(job.parent, 'frames');
       const pngSequence = { shotId: cmd.shotId, transparent: job.renderSettings.transparent };
-      const selected = await workspace.selectOutput({
-        projectRoot, projectId: job.projectId, projectName: snapshot.project.name, openInstanceId: job.instanceId, pngSequence,
-      }, outputPath);
-      if (selected.status !== 'selected') {
-        if (selected.status === 'blocked') job.issues = [selected.issue];
-        else job.cancelling = true;
-        return;
+      // The same candidate/range can span target, short-window and remainder
+      // jobs. Keep its formal frozen input, not its old output authorization.
+      // Each stage still acquires verified handles, an independent destination,
+      // and the single existing renderer turn.
+      let priorFreeze = stageFreeze?.leases.get(stageFreeze.candidateId);
+      const freezeEpoch = stageFreeze && readVisualEpoch?.();
+      const scope = editorial?.scope ?? { kind: 'shot' as const, shotId: cmd.shotId };
+      const scopeKey = JSON.stringify([scope, pngSequence, job.renderSettings, cmd.cameraMode ?? 'static']);
+      if (priorFreeze && stageFreeze) {
+        if (priorFreeze.epoch !== freezeEpoch) {
+          stageFreeze.invalidate('The rendering context changed during the staged observation.');
+          throw new Error('The rendering context changed; request a fresh observation.');
+        }
+        if (priorFreeze.scopeKey !== scopeKey || !(await workspace.getSnapshotRetryStatus(priorFreeze.snapshotId)).available) {
+          // Do not let the fallback read the previous source bytes after an
+          // actual external edit or a failed source proof.
+          if (await stageFreeze.media.verifyStillSources(projectRoot, snapshot.project, priorFreeze.manifest) !== 'verified') {
+            stageFreeze.invalidate('The frozen observation source changed during the staged observation.');
+            throw new Error('The frozen observation source changed; request a fresh observation.');
+          }
+          stageFreeze.leases.delete(stageFreeze.candidateId);
+          await workspace.finalizeCandidateExport(priorFreeze.snapshotId);
+          priorFreeze = undefined;
+        }
       }
-      selectionId = selected.selectionId;
       if (job.cancelling) return;
-      const prepared = await workspace.prepare({
-        selectionId, attemptId: job.id, projectRoot, projectId: job.projectId, openInstanceId: job.instanceId,
-        revision: job.revision, dirty: snapshot.dirty, project: snapshot.project, cameraMode: cmd.cameraMode ?? 'static',
-        scope: editorial?.scope ?? { kind: 'shot', shotId: cmd.shotId }, output: job.renderSettings,
+      const acquire = async (loan?: StageFreezeLease) => {
+        const selected = await workspace.selectOutput({
+          projectRoot, projectId: job.projectId, projectName: snapshot.project.name, openInstanceId: job.instanceId, pngSequence,
+          ...(loan && { snapshotId: loan.snapshotId }),
+        }, outputPath);
+        if (selected.status !== 'selected') {
+          if (selected.status === 'blocked') job.issues = [selected.issue];
+          else job.cancelling = true;
+          return;
+        }
+        selectionId = selected.selectionId;
+        if (loan) job.snapshotId = loan.snapshotId;
+        if (job.cancelling) return;
+        if (!job.snapshotId) {
+          const prepared = await workspace.prepare({
+            selectionId, attemptId: job.id, projectRoot, projectId: job.projectId, openInstanceId: job.instanceId,
+            revision: job.revision, dirty: snapshot.dirty, project: snapshot.project, cameraMode: cmd.cameraMode ?? 'static',
+            scope, output: job.renderSettings,
+          });
+          if (prepared.status !== 'PREPARATION_READY') {
+            if (prepared.status === 'BLOCK') {
+              job.issues = prepared.issues;
+              if (editorial) job.error = prepared.issues[0]?.problem;
+            } else job.cancelling = true;
+            return;
+          }
+          job.snapshotId = prepared.candidate.snapshotId;
+        }
+        if (job.cancelling) return;
+        return workspace.acquireCandidateForExport(job.snapshotId);
+      };
+      const frozen = await acquire(priorFreeze).catch(async error => {
+        // This is an optimization, not a new preparation gate. Rebuild from
+        // the current candidate on an unavailable or incompatible freeze,
+        // never on changed output authorization or a stale source.
+        if (!priorFreeze || !stageFreeze || job.cancelling || !job.rehearsal ||
+            !sameSnapshot(getSnapshot(projectRoot), job.rehearsal.baseline) ||
+            !(error instanceof Error) || !['PROJECT_SNAPSHOT_CHANGED', 'EXPORT_SNAPSHOT_UNAVAILABLE',
+              'FROZEN_MEDIA_UNAVAILABLE', 'FROZEN_MEDIA_CHANGED'].includes(error.message)) throw error;
+        if (await stageFreeze.media.verifyStillSources(projectRoot, snapshot.project, priorFreeze.manifest) !== 'verified') {
+          stageFreeze.invalidate('The frozen observation source changed during the staged observation.');
+          throw error;
+        }
+        stageFreeze.leases.delete(stageFreeze.candidateId);
+        await workspace.finalizeCandidateExport(priorFreeze.snapshotId);
+        job.snapshotId = undefined;
+        priorFreeze = undefined;
+        return acquire();
       });
-      if (prepared.status !== 'PREPARATION_READY') {
-        if (prepared.status === 'BLOCK') {
-          job.issues = prepared.issues;
-          if (editorial) job.error = prepared.issues[0]?.problem;
-        } else job.cancelling = true;
-        return;
+      if (!frozen || job.cancelling) return;
+      if (stageFreeze && freezeEpoch && freezeEpoch === readVisualEpoch?.() && !frozen.candidate.stageSize &&
+          frozen.media.every(isFrozenStill) && frozen.candidate.totalMediaBytes <= stageFreeze.budget -
+            [...stageFreeze.leases.entries()].reduce((sum, [id, lease]) => sum + (id === stageFreeze.candidateId ? 0 : lease.bytes), 0)) {
+        const proof = await stageFreeze.media.verifyStillSources(projectRoot, snapshot.project, frozen.candidate.mediaManifest);
+        if (proof === 'changed') {
+          stageFreeze.invalidate('The frozen observation source changed during the staged observation.');
+          throw new Error('The frozen observation source changed; request a fresh observation.');
+        }
+        if (proof === 'verified') {
+          keepFreeze = { snapshotId: job.snapshotId!, epoch: freezeEpoch, scopeKey,
+            manifest: frozen.candidate.mediaManifest, bytes: frozen.candidate.totalMediaBytes };
+        }
       }
-      job.snapshotId = prepared.candidate.snapshotId;
-      if (job.cancelling) return;
-      const frozen = await workspace.acquireCandidateForExport(job.snapshotId);
-      if (job.timing) job.timing.pictureFreezeMs = Math.round(performance.now() - freezeStarted);
+      if (priorFreeze && !keepFreeze) {
+        stageFreeze?.invalidate('The frozen observation source or rendering context could not be verified.');
+        throw new Error('The frozen observation source or rendering context changed; request a fresh observation.');
+      }
+      if (job.timing) {
+        job.timing.pictureFreezeMs = Math.round(performance.now() - freezeStarted);
+        job.timing.frozenInput = priorFreeze ? 'reused' : 'built';
+      }
       if (job.cancelling) return;
       // Each admitted still independently freezes its actual media. Only a request
       // admitted during the other capture may borrow a verified matching result.
@@ -1711,6 +1815,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           }
         }
       }
+      if (stageFreeze && keepFreeze) {
+        if (keepFreeze.epoch !== readVisualEpoch?.() ||
+            await stageFreeze.media.verifyStillSources(projectRoot, snapshot.project, keepFreeze.manifest) !== 'verified') {
+          stageFreeze.invalidate('The frozen observation source or rendering context changed during capture.');
+          throw new Error('The frozen observation source or rendering context changed; request a fresh observation.');
+        }
+      }
+      if (job.cancelling) return;
       job.outputPath = completed.outputPath;
       terminal = 'completed';
     } catch (error) {
@@ -1720,10 +1832,21 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         terminal = job.cancelling || (job.nativeJobId && exporter.getJob(job.nativeJobId)?.status === 'cancelled') ? 'cancelled' : 'failed';
         await clearObservation(job);
       }
-      if (job.snapshotId) await workspace.finalizeCandidateExport(job.snapshotId).catch(error => {
-        job.error ??= error instanceof Error ? error.message : 'Observation snapshot cleanup failed.';
-      });
-      else if (selectionId) await workspace.discard(selectionId).catch(() => false);
+      if (job.snapshotId) {
+        try {
+          if (stageFreeze && keepFreeze && terminal === 'completed' && keepFreeze.epoch === readVisualEpoch?.()) {
+            await workspace.retainCandidateForRetry(job.snapshotId);
+            stageFreeze.leases.set(stageFreeze.candidateId, keepFreeze);
+          } else {
+            stageFreeze?.leases.delete(stageFreeze.candidateId);
+            await workspace.finalizeCandidateExport(job.snapshotId);
+          }
+        } catch (error) {
+          stageFreeze?.leases.delete(stageFreeze.candidateId);
+          job.error ??= error instanceof Error ? error.message : 'Observation snapshot cleanup failed.';
+          await workspace.finalizeCandidateExport(job.snapshotId).catch(() => undefined);
+        }
+      } else if (selectionId) await workspace.discard(selectionId).catch(() => false);
       job.status = terminal;
       delete job.saved;
       delete job.rehearsal;
@@ -2025,10 +2148,15 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       consumers.set(action.jobId, { batch: inFlight, signature });
       return ok(describeConsumer(inFlight, action.jobId));
     }
+    // The normal formal workspace retains at most two inactive candidates.
+    // Other scopes, animated/video inputs and larger source sets retain the
+    // ordinary independent preparation path.
+    const stagedFreeze = acrossShots && !editorialReview && !geometryOnly && !action.screening &&
+      continuous?.previewInitialPlayback === 'target' && variants.length <= 2 && !continuous.audit && !continuous.follow && !continuous.retryOf && !action.region && !action.layerIds;
     const batch: Batch = { editorialSequenceId, editorialReview, ...(initialEditorialSupport && { editorialSupport: initialEditorialSupport }), mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, snapshotDirty: baseline.dirty, scope: { root: projectRoot, session, setId: action.setId, shotId: action.shotId }, status: 'running', cancelling: false,
       ...(action.screening && { screeningProof: { assets: baseline.project.assets, fps: baseline.project.fps, settle: settleScreening } }),
       projectTimeline, assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
-      silhouette, sharedKey, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette || action.screening)),
+      silhouette, sharedKey, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette || action.screening), stagedFreeze),
     };
     if (action.continuous?.alignFootContactLayerId) {
       const layerId = action.continuous.alignFootContactLayerId;
@@ -2178,6 +2306,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
     }
     const sourceSelectionMs = stagedCutProof ? Math.round(performance.now() - sourceSelectionStarted) : undefined;
+    // A private preview take is the same read-only candidate even across
+    // separate target and tail captures. Keep its generated identity stable
+    // within this batch; no persistent take is created.
+    const previewTakeIdentities = new Map(variants.map(variant =>
+      [variant.id, { takeId: randomUUID(), baseTakeId: randomUUID() }]));
     function projectVariant(variant: RehearsalObservationVariant, frozenBaseline: Snapshot) {
       // Keep only one projected Project resident, not a full clone per candidate.
       // The batch's validated frozen media is still reused across both passes.
@@ -2198,7 +2331,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (candidate.conflicts.length) throw new Error('The rehearsal changes no longer apply to the baseline.');
         rehearsalChanges(frozenBaseline.project, candidate.project, frozenBaseline.project.shots.map(shot => shot.id), projection);
         const isolated = editorialSequenceId && editorialOccurrenceId
-          ? isolateEditorialOccurrenceShot(frozenBaseline.project, candidate.project, editorialSequenceId, editorialOccurrenceId, action.shotId, changes, projection)
+          ? isolateEditorialOccurrenceShot(frozenBaseline.project, candidate.project, editorialSequenceId, editorialOccurrenceId, action.shotId, changes, projection, previewTakeIdentities.get(variant.id)!)
           : candidate.project;
         preview = ProjectSchema.parse(isolated);
       }
@@ -2734,6 +2867,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
 
       let releaseRendererReuse: (() => void) | undefined;
+      let freezeWorkspace: ExportPreparationService | undefined;
+      const freezeLeases = new Map<string, StageFreezeLease>();
       try {
         if (invalidateStaleContinuous(batch)) return;
         const pictureProofStarted = performance.now();
@@ -2744,6 +2879,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         // A failed loan discards its tentative reader. Fresh captures and
         // subsequent loans must use the same final set of fingerprints.
         const workspace = makePreparation(budget, batch.frozenMedia, undefined, acrossShots || undefined);
+        freezeWorkspace = workspace;
         batch.cancelPreparation = id => { workspace.cancel(id); };
         if (!geometryOnly) releaseRendererReuse = beginBoundedRendererReuse?.();
         if (batch.borrowedJobs?.size) batch.assessment.forEach(row => markFirstReadable(row.id));
@@ -2976,10 +3112,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 continuous.jobs.push(job);
                 active = job;
                 const pictureStarted = performance.now();
-                job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, segment, undefined, workspace, editorial, priorityOnly ? 'key-frame' : 'continuous');
+                job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, segment, undefined, workspace, editorial, priorityOnly ? 'key-frame' : 'continuous',
+                  stagedFreeze ? { candidateId: variant.id, leases: freezeLeases, media: batch.frozenMedia, budget,
+                    invalidate: reason => { batch.invalidated = true; batch.sheetError = reason + ' Request a fresh observation.'; } } : undefined);
                 await job.completion;
                 if (progress) {
                   progress.pictureWorkMs = (progress.pictureWorkMs ?? 0) + Math.round(performance.now() - pictureStarted);
+                  if (pictureStage && job.timing?.frozenInput) {
+                    const key = job.timing.frozenInput === 'built' ? 'frozenBuilds' : 'frozenReuses';
+                    pictureStage[key] = (pictureStage[key] ?? 0) + 1;
+                  }
                   for (const key of ['pictureFreezeMs', 'pictureCaptureMs', 'pictureVerifyMs'] as const) {
                     const elapsed = job.timing?.[key];
                     if (elapsed !== undefined) {
@@ -2994,6 +3136,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 markFirstReadable(variant.id);
                 if (job.error) row.error = job.error;
               }
+              if (batch.cancelling || invalidateStaleContinuous(batch)) break;
               if (stagedCutProof) markPrioritiesReadable();
               if (priorityOnly) continue;
               const beatStage = stage === 'prefix' || (batch.beatUsesFullContext && stage === 'remainder');
@@ -3302,6 +3445,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       } finally {
         signalIntermediate?.(0);
         invalidateStaleContinuous(batch);
+        for (const { snapshotId } of freezeLeases.values()) {
+          await freezeWorkspace?.finalizeCandidateExport(snapshotId).catch(error => {
+            batch.sheetError ??= error instanceof Error ? error.message : 'Observation snapshot cleanup failed.';
+          });
+        }
+        freezeLeases.clear();
         batch.frozenMedia.clear();
         delete batch.cancelPreparation;
         const continuous = batch.continuousRows;
@@ -4162,7 +4311,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const verifySoundSources = async (sounds: readonly Soundtrack[]) => {
         const current = getSnapshot(root);
         if (!current || !currentScope()) return false;
-        const verified = new Map<string, AudioSourceFile>();
+        const verified = new Map<string, ObservationSourceFile>();
         try {
           for (const sound of new Set(sounds)) for (const pin of sound.sources) {
             const asset = current.project.assets.find(row => row.id === pin.assetId && row.kind === 'audio');
@@ -4170,12 +4319,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 (asset.sha256 && asset.sha256 !== pin.sha256)) return false;
             const key = JSON.stringify([pin.assetId, pin.sourceRelativePath, pin.mimeType, pin.sha256, pin.byteLength]);
             const prior = verified.get(key);
-            const actual = await audioSourceFile(root, pin.sourceRelativePath);
+            const actual = await observationSourceFile(root, pin.sourceRelativePath);
             if (!actual || actual.stat.size !== BigInt(pin.byteLength) || !currentScope()) return false;
             const proof = prior ?? pin.verifiedFile;
             if (!proof || proof.path !== actual.path || !sameFileIdentity(actual.stat, proof.stat)) {
               const loaded = await mediaReader.read(root, current.project, asset);
-              const after = await audioSourceFile(root, pin.sourceRelativePath);
+              const after = await observationSourceFile(root, pin.sourceRelativePath);
               if (!after || after.path !== actual.path || !sameFileIdentity(after.stat, actual.stat) ||
                   loaded.mimeType !== pin.mimeType || loaded.bytes.byteLength !== pin.byteLength ||
                   createHash('sha256').update(loaded.bytes).digest('hex') !== pin.sha256) return false;
