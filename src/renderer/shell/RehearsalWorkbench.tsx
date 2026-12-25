@@ -54,6 +54,20 @@ type Command = z.infer<typeof DesktopRehearsalSchema>;
 type Action = Command['action'];
 type ImpactItem = { label: string; beforeMs?: number; afterMs?: number };
 type Candidate = { id: string; label: string; version: number; changed: number; paths?: RehearsalSelector[][]; directEdits?: ImpactItem[]; followingEffects?: ImpactItem[]; fixedSoundTimings?: { label: string; atMs: number }[]; historicalOnly?: true; alreadyPresent?: true; castingOnly?: true; sharedImpact?: { affectedShotIds: string[] } };
+type RepairCause = RepairAttempt['cause'];
+type RepairOutcome = { cause: RepairCause; attempt: RepairAttempt; status: 'candidate' | 'failed' | 'stopped' | 'unknown'; message: string };
+const repairCauseLabels: Record<RepairCause, string> = { ground: '试校地面', 'alternate-support': '试换支点' };
+function makeRepairAttempt(motion: Pick<RepairAttempt, 'heelLiftDeg' | 'delayFrames'>, cause: RepairCause, groundLocalYOffset: number): RepairAttempt {
+  return { ...motion, cause, ...(cause === 'ground' && groundLocalYOffset && { groundLocalYOffset }) };
+}
+function sameRepairAttempt(a: RepairAttempt, b: RepairAttempt) {
+  return a.cause === b.cause && a.heelLiftDeg === b.heelLiftDeg && a.delayFrames === b.delayFrames &&
+    (a.groundLocalYOffset ?? 0) === (b.groundLocalYOffset ?? 0);
+}
+function trustedAttemptCount(value: unknown, minimum: number, maximum: number): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum && value <= maximum;
+}
+
 export type ActorStanceDraft = {
   shotId: string; setId: string; candidate: Candidate;
   basis: EditorProjectSnapshot; instanceId: number; previewed: boolean;
@@ -131,7 +145,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [observedStanceId, setObservedStanceId] = useState<string>();
   const [repair, setRepair] = useState<{ scope: RepairScope; motion: Pick<RepairAttempt, 'heelLiftDeg' | 'delayFrames'>;
-    attempts: number; stopped?: boolean; reviewed?: string; previewed?: ReadonlyMap<string, { version: number; revision: number }> }>();
+    attempts: number; attemptsUnconfirmed?: boolean; outcomes?: RepairOutcome[]; successfulAttempts?: RepairAttempt[]; stopped?: boolean; reviewed?: string; previewed?: ReadonlyMap<string, { version: number; revision: number }> }>();
   const [repairReadOnly, setRepairReadOnly] = useState(false);
   const [groundLocalYOffset, setGroundLocalYOffset] = useState(0);
   const [audition, setAudition] = useState<CastingAuditionReceipt>();
@@ -683,24 +697,88 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     setCandidates(nextCandidates);
   }
 
-  function deriveRepairs(run: Run, reasons: RepairAttempt['cause'][]) {
-    return (async () => {
-      if (!repair || !setId) return;
-      const forCause = (cause: RepairAttempt['cause']): RepairAttempt => ({ ...repair.motion, cause,
-        ...(cause === 'ground' && groundLocalYOffset && { groundLocalYOffset }) });
-      const data: Record<string, unknown>[] = reasons.length === 1
-        ? [await run({ kind: 'repair-derive', setId, expectedRevision: revision, attempt: forCause(reasons[0]!) })]
-        : ((await run({ kind: 'repair-batch', expectedRevision: revision,
-          items: reasons.map(cause => ({ setId, attempt: forCause(cause) })) })).items as {
-            result: { ok: true; data: Record<string, unknown> } | { ok: false; message: string };
-          }[]).map(row => row.result.ok ? row.result.data : { message: row.result.message });
-      const additions = data.flatMap(row => row.status === 'repair-candidate' ? [row.candidate as Candidate] : []);
-      showCandidates(setId, previous => [...previous, ...additions]);
-      const status = data.at(-1);
-      setRepair({ ...repair, attempts: Number(status?.attempts ?? repair.attempts), stopped: status?.status === 'repair-stopped' && status.reason !== 'attempt-cap' });
-      if (status?.status === 'repair-stopped') setNotice('本处停止：' + String(status.reason) + '。已有候选与未查范围保留。');
-      else if (typeof status?.message === 'string') setNotice(status.message);
-    })();
+  async function deriveRepairs(run: Run, reasons: RepairCause[]) {
+    if (!repair || !setId || !reasons.length) return;
+    const forCause = (cause: RepairCause) => makeRepairAttempt(repair.motion, cause, groundLocalYOffset);
+    // Repeating the exact known-successful candidate isn't a continuation.
+    // A creator may explicitly choose different native parameters instead.
+    reasons = reasons.filter(cause => {
+      const prior = repair.outcomes?.find(row => row.cause === cause);
+      return prior?.status !== 'unknown' && !repair.successfulAttempts?.some(attempt => sameRepairAttempt(attempt, forCause(cause)));
+    });
+    if (!reasons.length) return;
+    // Keep the existing single-attempt/durable-budget workflow intact. The
+    // grouped receipt state is only needed for the non-durable batch and its
+    // explicitly selected incomplete causes.
+    if (reasons.length === 1 && !repair.outcomes) {
+      const data = await run({ kind: 'repair-derive', setId, expectedRevision: revision, attempt: forCause(reasons[0]!) });
+      if (data.status === 'repair-candidate') showCandidates(setId, previous => [...previous, data.candidate as Candidate]);
+      setRepair({ ...repair, attempts: trustedAttemptCount(data.attempts, repair.attempts, repair.scope.maxAttempts) ? data.attempts : repair.attempts,
+        stopped: data.status === 'repair-stopped' && data.reason !== 'attempt-cap' });
+      if (data.status === 'repair-stopped') setNotice('本处停止：' + String(data.reason) + '。已有候选与未查范围保留。');
+      else if (typeof data.message === 'string') setNotice(data.message);
+      return;
+    }
+    type Item = { setId: string; cause: RepairCause; attempts?: number;
+      result: { ok: true; data: Record<string, unknown> } | { ok: false; message: string } };
+    let items: Item[] = [];
+    let missingMessage = '结果未知，请先核对原候选，不要重复试修。';
+    try {
+      // A continuation of a batch remains a batch even with only one item.
+      // The outer call settles, while each nested rejection keeps its exact
+      // status and authoritative cumulative count.
+      const reply = await run({ kind: 'repair-batch', expectedRevision: revision,
+        items: reasons.map(cause => ({ setId, attempt: forCause(cause) })) });
+      if (reply.status === 'repair-batch' && Array.isArray(reply.items)) items = reply.items as Item[];
+    } catch (cause) {
+      missingMessage = '结果未知：' + (cause instanceof Error ? cause.message : String(cause)) + '。请先核对原候选，不要重复试修。';
+    }
+    const additions: Candidate[] = [];
+    const successfulAttempts = [...(repair.successfulAttempts ?? [])];
+    const outcomes = new Map((repair.outcomes ?? []).map(row => [row.cause, row]));
+    let attempts = repair.attempts, attemptsUnconfirmed = true, stopped = repair.stopped;
+    for (const reason of reasons) {
+      const matches = items.filter(row => row?.setId === setId && row.cause === reason);
+      const row = matches.length === 1 ? matches[0] : undefined;
+      const data = row?.result?.ok === true ? row.result.data : undefined;
+      const count = row?.attempts ?? data?.attempts;
+      attemptsUnconfirmed = !trustedAttemptCount(count, attempts, repair.scope.maxAttempts);
+      if (!attemptsUnconfirmed) attempts = count as number;
+      let outcome: RepairOutcome;
+      if (row?.result?.ok === false && typeof row.result.message === 'string') {
+        outcome = { cause: reason, attempt: forCause(reason), status: 'failed', message: row.result.message };
+      } else if (data?.status === 'repair-candidate' && data.candidate && typeof data.candidate === 'object' &&
+          typeof (data.candidate as Candidate).id === 'string') {
+        additions.push(data.candidate as Candidate);
+        if (!successfulAttempts.some(attempt => sameRepairAttempt(attempt, forCause(reason)))) successfulAttempts.push(forCause(reason));
+        outcome = { cause: reason, attempt: forCause(reason), status: 'candidate', message: '已有候选，待看片。' };
+      } else if (data?.status === 'repair-no-candidate') {
+        outcome = { cause: reason, attempt: forCause(reason), status: 'failed', message: typeof data.message === 'string' ? data.message : '未生成候选。' };
+      } else if (data?.status === 'repair-stopped') {
+        stopped ||= data.reason !== 'attempt-cap';
+        outcome = { cause: reason, attempt: forCause(reason), status: 'stopped', message: '本处停止：' + String(data.reason) + '。已有候选与未查范围保留。' };
+      } else {
+        outcome = { cause: reason, attempt: forCause(reason), status: 'unknown', message: missingMessage };
+      }
+      outcomes.set(reason, outcome);
+    }
+    if (additions.length) showCandidates(setId, previous =>
+      [...new Map([...previous, ...additions].map(candidate => [candidate.id, candidate])).values()]);
+    setRepair({ ...repair, attempts, attemptsUnconfirmed, stopped, outcomes: [...outcomes.values()], successfulAttempts });
+  }
+
+  async function recheckRepair(run: Run) {
+    if (!repair || !setId || !candidates.length || repair.scope.durableLocalBudget) return;
+    const reply = await run({ kind: 'compare', setId, candidateIds: candidates.map(candidate => candidate.id) });
+    const status = reply.repairStatus as { attempts?: unknown; stopped?: unknown; candidates?: Candidate[] } | undefined;
+    if (reply.baseRevision !== revision || reply.currentRevision !== revision ||
+        !status || !trustedAttemptCount(status.attempts, repair.attempts, repair.scope.maxAttempts) || !Array.isArray(status.candidates)) {
+      setNotice('无法核对这次试修，请保留已有候选，不要重复提交未知项。');
+      return;
+    }
+    showCandidates(setId, status.candidates);
+    setRepair({ ...repair, attempts: status.attempts, attemptsUnconfirmed: false, stopped: repair.stopped || Boolean(status.stopped) });
+    setNotice('已核对当前计次与候选；未收到的逐项结果仍未知，不会自动重试。');
   }
 
   function derive(run: Run, parent?: Candidate, sameBase = false) {
@@ -919,16 +997,30 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       })} />
     {repair && <section aria-label="单次脚部复查">
       <h3>限定范围 · F{repair.scope.range.startFrame}–F{repair.scope.range.endFrame}</h3>
-      <p>{repair.attempts}/{repair.scope.maxAttempts} 次本地试修{repair.scope.durableLocalBudget ? '已占用（结果未知仍计次）' : ''}。未自动判断听感或观感，未查范围不计为通过。</p>
-      {!repair.stopped && repair.attempts < repair.scope.maxAttempts && ['trial', 'local', 'continuous'].includes(repair.scope.tier) && <div className="rehearsal-workbench-row">
+      <p>{repair.attemptsUnconfirmed ? '至少 ' : ''}{repair.attempts}/{repair.scope.maxAttempts} 次本地试修{repair.attemptsUnconfirmed ? '（最新计次待核对）' : ''}{repair.scope.durableLocalBudget ? '已占用（结果未知仍计次）' : ''}。未自动判断听感或观感，未查范围不计为通过。</p>
+      {repair.outcomes?.map(row => <p key={row.cause} role={row.status === 'candidate' ? undefined : 'status'}>
+        {repairCauseLabels[row.cause]}：{row.message}</p>)}
+      {(repair.attemptsUnconfirmed || repair.outcomes?.some(row => row.status === 'unknown')) && !repair.scope.durableLocalBudget &&
+        <Button variant="secondary" disabled={pending} onClick={() => handle(recheckRepair)}>核对当前计次与候选</Button>}
+      {!repair.stopped && !repair.attemptsUnconfirmed && repair.attempts < repair.scope.maxAttempts && ['trial', 'local', 'continuous'].includes(repair.scope.tier) && <div className="rehearsal-workbench-row">
         <label>{repair.scope.ground ? '地面局部 Y 偏移' : '舞台 Y 偏移'} <input type="number" min={-32} max={32} value={groundLocalYOffset}
           onChange={event => setGroundLocalYOffset(Number(event.target.value))} /></label>
-        <Button variant="secondary" disabled={pending || Math.abs(groundLocalYOffset) > 32}
+        <Button variant="secondary" disabled={pending || Math.abs(groundLocalYOffset) > 32 ||
+          repair.outcomes?.some(row => row.cause === 'ground' && row.status === 'unknown') ||
+          repair.successfulAttempts?.some(attempt => sameRepairAttempt(attempt, makeRepairAttempt(repair.motion, 'ground', groundLocalYOffset)))}
           onClick={() => handle(run => deriveRepairs(run, ['ground']))}>试校地面</Button>
-        {repair.scope.alternate && <Button variant="secondary" disabled={pending}
+        {repair.scope.alternate && <Button variant="secondary" disabled={pending ||
+          repair.outcomes?.some(row => row.cause === 'alternate-support' && row.status === 'unknown') ||
+          repair.successfulAttempts?.some(attempt => sameRepairAttempt(attempt, makeRepairAttempt(repair.motion, 'alternate-support', groundLocalYOffset)))}
           onClick={() => handle(run => deriveRepairs(run, ['alternate-support']))}>试换支点</Button>}
-        {repair.scope.alternate && repair.scope.tier === 'continuous' && !repair.scope.durableLocalBudget && <Button variant="secondary" disabled={pending || Math.abs(groundLocalYOffset) > 32}
-          onClick={() => handle(run => deriveRepairs(run, ['ground', 'alternate-support']))}>同时试修两种原因</Button>}
+        {repair.scope.alternate && repair.scope.tier === 'continuous' && !repair.scope.durableLocalBudget && (() => {
+          const remaining = (['ground', 'alternate-support'] as const).filter(cause =>
+            !repair.outcomes?.some(row => row.cause === cause && row.status !== 'failed') &&
+            !repair.successfulAttempts?.some(attempt => sameRepairAttempt(attempt, makeRepairAttempt(repair.motion, cause, groundLocalYOffset))));
+          return remaining.length > 0 && <Button variant="secondary" disabled={pending || remaining.includes('ground') && Math.abs(groundLocalYOffset) > 32}
+            onClick={() => handle(run => deriveRepairs(run, remaining))}>
+            {remaining.length === 2 ? '同时试修两种原因' : '仅重试未完成原因'}</Button>;
+        })()}
       </div>}
     </section>}
     <ReferencePhaseControls shot={shot} shots={shots} characters={characters} disabled={!session || pending || !visible}

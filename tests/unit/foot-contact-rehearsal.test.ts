@@ -376,6 +376,21 @@ it('stops only the selected item for no gain, disagreement, repeated curves, ela
       { result: { data: { status: 'repair-candidate', candidate: { label: '校地面' } } } },
       { result: { data: { status: 'repair-candidate', candidate: { label: '换支点' } } } },
     ] });
+    const invalid = { ...alternate, groundLocalYOffset: 1 };
+    const firstFailure = open(), lastFailure = open();
+    const mixed = (setId: unknown, attempts: (typeof ground | typeof invalid)[]) =>
+      run({ kind: 'repair-batch', expectedRevision, items: attempts.map(attempt => ({ setId, attempt })) });
+    expect(mixed(firstFailure, [invalid, ground])).toMatchObject({ items: [
+      { cause: 'alternate-support', attempts: 0, result: { ok: false } },
+      { cause: 'ground', attempts: 1, result: { ok: true, data: { status: 'repair-candidate' } } },
+    ] });
+    expect(mixed(lastFailure, [ground, invalid])).toMatchObject({ items: [
+      { cause: 'ground', attempts: 1, result: { ok: true, data: { status: 'repair-candidate' } } },
+      { cause: 'alternate-support', attempts: 1, result: { ok: false } },
+    ] });
+    expect(mixed(lastFailure, [invalid])).toMatchObject({ items: [
+      { cause: 'alternate-support', attempts: 1, result: { ok: false } },
+    ] });
     expect(attempt(first)).toMatchObject({ status: 'repair-stopped', reason: 'oscillation', attempts: 3 });
     expect(attempt(independent)).toMatchObject({ status: 'repair-candidate', attempts: 1 });
     for (const reason of ['no-gain', 'worse', 'uncertain']) {

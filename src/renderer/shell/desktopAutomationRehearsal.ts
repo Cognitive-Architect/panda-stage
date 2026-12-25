@@ -1262,10 +1262,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (action.items.some(item => sets.get(item.setId)?.repair?.scope.durableLocalBudget))
         return { ok: false, code: 'INVALID_REQUEST', message: '已记账的事项每次只接受一项试修，不通过批量执行。' };
       return result({ status: 'repair-batch', revision: editor.current.revision, items: action.items.map(({ setId, attempt }) => {
-        const tier = sets.get(setId)?.repair?.scope.tier;
-        return { setId, result: tier !== 'continuous'
+        const repair = sets.get(setId)?.repair;
+        const outcome = repair?.scope.tier !== 'continuous'
           ? { ok: false, code: 'INVALID_REQUEST', message: '连续批量试修需要该项的连续授权。' }
-          : executeDesktopRehearsal({ name: 'rehearsal', session, action: { kind: 'repair-derive', setId, expectedRevision: action.expectedRevision, attempt } }, editor) };
+          : executeDesktopRehearsal({ name: 'rehearsal', session, action: { kind: 'repair-derive', setId, expectedRevision: action.expectedRevision, attempt } }, editor);
+        // The exact session's existing budget owner is authoritative even
+        // when a failed individual command has no attempts field.
+        return { setId, cause: attempt.cause, ...(repair && { attempts: repair.attempts }), result: outcome };
       }) });
     }
     if (action.kind === 'voice-sample-search' || action.kind === 'voice-audition') {
@@ -3491,6 +3494,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       case 'compare': {
         let remaining = 64 * 1024;
         return result({ setId: set.id, goal: set.goal, ...(set.comicListenerTrial && { comicListenerTrial: set.comicListenerTrial }), shotIds: set.shotIds, baseRevision: set.revision, currentRevision: editor.current.revision,
+          // Read-only recovery for a lost batch receipt. A candidate can be
+          // compared again; its uncertain attempt must not be executed again.
+          ...(repair && !repair.scope.durableLocalBudget && { repairStatus: {
+            ...repairReceipt(), stopped: repair.stopped, candidates: [...set.candidates.values()].map(candidate => summary(candidate, set.base)),
+          } }),
           candidates: action.candidateIds.map(id => {
             const candidate = find(id);
             const details = [];
