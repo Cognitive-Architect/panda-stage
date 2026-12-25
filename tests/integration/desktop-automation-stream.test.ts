@@ -4383,6 +4383,47 @@ it.each(['disconnect while pending', 'disconnect with unread reply'])('keeps the
   } finally { socket.destroy(); wire.stop(); await rm(dir, { recursive: true, force: true }); }
 });
 
+it('settles a definite preview-open rejection by exact receipt without replaying or discarding reviewed sound choices', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-occurrence-sound-rejected-'));
+  const projectId = randomUUID(), sequenceId = randomUUID(), occurrenceId = randomUUID();
+  const setId = randomUUID(), candidateTakeId = randomUUID(), otherTakeId = randomUUID(), sourceAssetId = randomUUID();
+  let attempts = 0, previewOpen = true, accepted = false;
+  const wire = await openWire(dir, request => {
+    if (request.command.name !== 'rehearsal') throw Error('Unexpected command');
+    const action = request.command.action;
+    if (action.kind === 'occurrence-sound-accept') {
+      attempts++;
+      if (previewOpen) return { ok: false, code: 'INVALID_REQUEST', message: '请先关闭当前预览窗口。' };
+      accepted = true;
+      return { ok: true, data: { status: 'occurrence-sound-accepted', takeId: candidateTakeId, revision: 2 } };
+    }
+    if (action.kind === 'occurrence-sound-find') return { ok: true, data: {
+      status: 'occurrence-sound-found', setId, viewed: accepted ? [] : [candidateTakeId, otherTakeId],
+      recoveryState: accepted ? 'accepted' : 'not-executed',
+      ...(accepted && { accepted: { takeId: candidateTakeId, revision: 2 } }),
+    } };
+    throw Error('Unexpected rehearsal action');
+  });
+  const session = { projectId, sessionId: wire.sessionId, instanceId: 1 };
+  const send = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action });
+  const accept = { kind: 'occurrence-sound-accept', setId, candidateTakeId, sourceAssetId, expectedRevision: 1, confirm: true };
+  try {
+    expect(await send(accept)).toMatchObject({ ok: false, code: 'INVALID_REQUEST', message: '请先关闭当前预览窗口。' });
+    expect(await send(accept)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    const original = await send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId, expectedSetId: setId, expectedRevision: 1 });
+    expect(original).toMatchObject({ ok: true, data: { recoveryState: 'not-executed', viewed: [candidateTakeId, otherTakeId],
+      acceptanceReceipt: expect.any(String) } });
+    expect(attempts).toBe(1);
+    expect(await send({ kind: 'occurrence-sound-ack', setId, acceptanceReceipt: original.data.acceptanceReceipt })).toMatchObject({ ok: true });
+    previewOpen = false;
+    const success = await send(accept);
+    expect(success).toMatchObject({ ok: true, data: { status: 'occurrence-sound-accepted', takeId: candidateTakeId, revision: 2 } });
+    expect(attempts).toBe(2);
+    expect(await send(accept)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(attempts).toBe(2);
+  } finally { wire.stop(); await rm(dir, { recursive: true, force: true }); }
+});
+
 it('rechecks the hand, prop and registered ROI media bytes at proof-bound start, review and acceptance', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-visible-grip-pin-'));
   const root = path.join(dir, 'episode.pandastage');

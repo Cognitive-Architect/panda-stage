@@ -7,6 +7,8 @@ import { Button } from '../../ui';
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
 type Choice = { takeId: string; mode: 'early-three' | 'on-beat' | 'mute' | 'detach'; startMs: number; endMs: number };
 type Unavailable = { mode: Choice['mode']; reason: string };
+type AttemptedAcceptance = { session: Command['session']; setId: string; revision: number;
+  takeId: string; rejectedMessage?: string };
 const labels = { 'early-three': '提前三帧', 'on-beat': '正拍', mute: '指定音效静音', detach: '解除跟随，保持位置' };
 
 type Props = { snapshot: EditorProjectSnapshot; span: EditorialSpan; sequenceId: string; disabled: boolean; previewOpen?: boolean };
@@ -22,7 +24,7 @@ function ScopedOccurrenceSound({ snapshot, span, sequenceId, disabled, previewOp
   const alive = useRef(true);
   const inFlight = useRef(false);
   const recoverAfterFlight = useRef(false);
-  const attemptedTake = useRef<string | undefined>(undefined);
+  const attemptedAcceptance = useRef<AttemptedAcceptance | undefined>(undefined);
   useEffect(() => {
     alive.current = true;
     return () => { alive.current = false; };
@@ -89,17 +91,27 @@ function ScopedOccurrenceSound({ snapshot, span, sequenceId, disabled, previewOp
     // The live lookup is authoritative even if the accept changed the revision
     // before the panel rendered again. Receipt acknowledgement never replays it.
     const accepted = reply.accepted as { takeId: string; revision: number } | undefined;
-    const differentAcceptance = Boolean(recovering && accepted && attemptedTake.current && accepted.takeId !== attemptedTake.current);
+    const attempted = attemptedAcceptance.current;
+    const sameAttempt = recovering && attempted !== undefined && attempted.setId === expectedSetId &&
+      attempted.setId === reply.setId && attempted.session.sessionId === session.sessionId &&
+      attempted.session.projectId === session.projectId && attempted.session.instanceId === session.instanceId;
+    const differentAcceptance = Boolean(sameAttempt && accepted && accepted.takeId !== attempted.takeId);
     const conflict = differentAcceptance || reply.recoveryState === 'conflict' || (accepted ? reply.currentPinMatches === false : reply.revision !== current.revision);
     await acknowledge(session, reply.setId, reply);
     if (liveSnapshot() !== current) throw Error('核对期间工程已变化，请核对原结果。');
     setGroup({ session, setId: reply.setId, revision: Number(reply.revision), assetId: String(reply.assetId),
       choices: reply.choices as Choice[], unavailable: (reply.unavailable as Unavailable[] | undefined) ?? [], accepted });
-    setViewed(recovering || conflict ? [] : reply.viewed as string[]);
-    setUnsettled(false); attemptedTake.current = undefined;
+    // Explicit rejection and a live, exact not-executed receipt are distinct
+    // from a lost reply. Keep still-current auditions in the former case.
+    const rejectedMessage = sameAttempt && attempted.revision === current.revision &&
+      attempted.revision === reply.revision && !accepted && reply.recoveryState === 'not-executed'
+      ? attempted.rejectedMessage : undefined;
+    setViewed(conflict || recovering && rejectedMessage === undefined ? [] : reply.viewed as string[]);
+    setUnsettled(false); attemptedAcceptance.current = undefined;
     select(String(reply.cueId) + ':' + String(reply.clipId));
     if (differentAcceptance) setNotice('已采纳其他方案，未确认本次申请；保留实际记录，可释放后重新核对。');
     else if (conflict) setNotice('原演法或目标已变化；保留原记录，可释放后重新核对。');
+    else if (rejectedMessage !== undefined) setNotice(rejectedMessage);
     else if (recovering && !accepted) setNotice('原采纳未执行，已找回原方案；重新试听后可继续。');
     return true;
   }
@@ -159,18 +171,26 @@ function ScopedOccurrenceSound({ snapshot, span, sequenceId, disabled, previewOp
           })}>试听此出场</Button>
         <Button disabled={disabled || pending || unsettled || group.revision !== snapshot.revision || !viewed.includes(choice.takeId)}
           onClick={() => void run(async () => {
-            attemptedTake.current = choice.takeId;
+            const attempted: AttemptedAcceptance = { session: group.session, setId: group.setId,
+              revision: group.revision, takeId: choice.takeId };
+            attemptedAcceptance.current = attempted;
             setUnsettled(true);
             setViewed([]);
             try {
-              const reply = await command(group.session, { kind: 'occurrence-sound-accept', setId: group.setId, candidateTakeId: choice.takeId,
-                expectedRevision: group.revision, sourceAssetId: group.assetId, confirm: true });
+              const response = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: group.session,
+                action: { kind: 'occurrence-sound-accept', setId: group.setId, candidateTakeId: choice.takeId,
+                  expectedRevision: group.revision, sourceAssetId: group.assetId, confirm: true } });
+              if (!response.ok) {
+                if (!response.outcomeUnknown) attempted.rejectedMessage = response.message;
+                throw Error(response.message);
+              }
+              const reply = response.data;
               if (reply.status !== 'occurrence-sound-accepted' || reply.takeId !== choice.takeId) throw Error('未确认采纳。');
               liveSnapshot();
               await acknowledge(group.session, group.setId, reply);
               liveSnapshot();
               setGroup({ ...group, choices: [], accepted: { takeId: String(reply.takeId), revision: Number(reply.revision) } });
-              attemptedTake.current = undefined; setUnsettled(false); setViewed([]); setNotice('已仅采纳本次出场，可一次撤销。');
+              attemptedAcceptance.current = undefined; setUnsettled(false); setViewed([]); setNotice('已仅采纳本次出场，可一次撤销。');
             } catch {
               // A rejected, lost, or late response is not permission to write again.
               // Ask for the exact original set at the actual current revision.

@@ -3747,7 +3747,10 @@ export function EditorShell(): React.JSX.Element {
   };
 
   const closeProductPreview = (): void => {
-    const sessionId = productPreviewSessionRef.current;
+    // The overlay callback belongs to this render's generation, not whatever
+    // preview happens to be current when a late callback reaches the shell.
+    const sessionId = productPreviewSessionId;
+    if (!productPreviewOpenRef.current || productPreviewSessionRef.current !== sessionId) return;
     const opener = productPreviewOpenerRef.current;
     productPreviewOpenRef.current = false;
     liveEditorialPreviewSource.current = undefined;
@@ -4547,6 +4550,7 @@ export function EditorShell(): React.JSX.Element {
               onAutoCameraChange={setAutoCameraEnabled}
               onClose={closeProductPreview}
               onExport={productPreviewDraft ? undefined : range => {
+                if (!productPreviewOpenRef.current || productPreviewSessionRef.current !== productPreviewSessionId) return;
                 closeProductPreview();
                 cancelProductPreviewFocusRestore();
                 setExportFromPreview(range);
