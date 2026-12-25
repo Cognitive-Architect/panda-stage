@@ -701,7 +701,7 @@ function sameFileIdentity(current: BigIntStats | null, original: BigIntStats): b
 async function audioSourceFile(root: string, relativePath: string): Promise<AudioSourceFile | undefined> {
   try {
     const source = await resolveProjectAssetPath(root, relativePath);
-    const stat = source && localStat(source);
+    const stat = source ? localStat(source) : null;
     if (source && stat?.isFile()) return { path: source, stat };
   } catch { /* unverified source */ }
 }

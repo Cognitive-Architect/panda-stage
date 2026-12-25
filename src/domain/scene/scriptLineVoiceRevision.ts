@@ -98,7 +98,7 @@ export function assertUnchangedVoiceParticleDependencies(project: Project, befor
       if (row.type !== 'character-action' || row.layerId !== event.layerId) return false;
       const contributor = actions.find(item => item.id === row.actionId);
       return !contributor || !('kind' in contributor) || !!contributor.boneTracks?.length ||
-        !!contributor.headAnchorPartId || !!contributor.partPivotOffsets;
+        !!contributor.headAnchorPartId || ('partPivotOffsets' in contributor && Boolean(contributor.partPivotOffsets));
     });
     const dependent = action && 'kind' in action && !hasComplexContributor
       ? findParticleAnchoredToParts(before, event.layerId, new Set(action.tracks.map(track => track.partId)))
