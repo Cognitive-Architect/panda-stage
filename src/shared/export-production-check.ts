@@ -1,6 +1,32 @@
 import { z } from 'zod';
 
 const Count = z.number().int().nonnegative();
+// Actual observed work, not a prediction or a hardware speedup certification.
+export const ExportProcessStageSchema = z.enum(['preparation', 'drawing-encoding', 'audio-mix', 'composition',
+  'audio-composition', 'verification', 'publication']);
+const ExportProcessSampleSchema = z.strictObject({ count: Count.positive(), sampledPeak: Count });
+export type ExportProcessStage = z.infer<typeof ExportProcessStageSchema>;
+export const ExportExecutionWorkSchema = z.strictObject({
+  encoder: z.enum(['software', 'hardware', 'reused', 'software-and-reuse']),
+  deviceEncoder: z.string().min(1).optional(),
+  outputAverageVideoBitrateKbps: z.number().positive().optional(),
+  hardwareEvaluation: z.enum(['platform-unavailable', 'not-requested', 'not-applicable',
+    'probe-rejected', 'attempt-failed', 'decoded-device-output']),
+  ffmpegProcessSamples: ExportProcessSampleSchema.extend({
+    stages: z.partialRecord(ExportProcessStageSchema, ExportProcessSampleSchema).optional(),
+  }).optional(),
+  renderPressure: z.strictObject({
+    peakPendingWrites: Count,
+    mainMemory: z.strictObject({ heapUsedStart: Count, heapUsedPeak: Count, heapUsedEnd: Count,
+      rssStart: Count, rssPeak: Count, rssEnd: Count }),
+  }).optional(),
+  foregroundYield: z.strictObject({
+    resumedTurns: Count, requestWaitMs: z.number().nonnegative(),
+    foregroundHoldMs: z.number().nonnegative(), resumePreparationMs: z.number().nonnegative(),
+  }),
+});
+export type ExportExecutionWork = z.infer<typeof ExportExecutionWorkSchema>;
+
 // The independent segment planner and receipt have the same actual bound.
 export const MAX_EXPORT_SEGMENT_COUNT = 384;
 const EditorialSegmentPlanSchema = z.discriminatedUnion('status', [

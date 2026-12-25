@@ -7,7 +7,7 @@ import { ExportOutputConfigurationSchema, ExportRenderSettingsSchema } from './e
 import { DialogueSilenceSchema } from './dialogue-silence';
 import { DeliveryCopySchema, DeliveryFormatSchema, DeliveryOptionsSchema, DeliveryPurposeSchema, DeliveryMutedRolesSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
-import { ExportSegmentEvidenceSchema, ExportCaptureWorkSchema, ExportDeliveryTimingSchema, ExportFrameWorkSchema, RasterDecisionsSchema, SegmentRecoveryRangesSchema, SegmentRedrawReasonsSchema } from './export-production-check';
+import { ExportExecutionWorkSchema, ExportSegmentEvidenceSchema, ExportCaptureWorkSchema, ExportDeliveryTimingSchema, ExportFrameWorkSchema, RasterDecisionsSchema, SegmentRecoveryRangesSchema, SegmentRedrawReasonsSchema } from './export-production-check';
 import { DeliveryMediaSchema, ReviewResultSchema, ReviewTargetSchema, ReviewWorkSchema } from './export-review';
 import { ExportPreparationCameraModeSchema, ExportScopeSchema, PngSequenceOptionsSchema, ExportOutputTargetIdentitySchema, ExportPreparationIssueSchema } from './export-preparation-types';
 import { CompositionExportSelectionSchema } from './composition-export';
@@ -88,7 +88,7 @@ export const QueueItemSchema = z.strictObject({
     intervals: z.record(z.string(), z.number().nonnegative()).optional(),
     publishedMs: z.number().nonnegative().optional(),
     captureWork: ExportCaptureWorkSchema.optional(), deliveryTiming: ExportDeliveryTimingSchema.optional(),
-    frameWork: ExportFrameWorkSchema.optional(),
+    frameWork: ExportFrameWorkSchema.optional(), executionWork: ExportExecutionWorkSchema.optional(),
   }).optional(),
 });
 export type QueueItem = z.infer<typeof QueueItemSchema>;

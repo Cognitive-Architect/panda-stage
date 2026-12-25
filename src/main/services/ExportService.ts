@@ -8,7 +8,7 @@ import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { IdleShotHints } from '../../shared/export-idle';
-import { countExportCapture, summarizeExportDeliveryTiming, type ExportCaptureWork, type ExportDeliveryTiming, type ExportReuseEstimate, type RasterDecision, type RasterDecisions, type ExportSegmentEvidence, type SegmentRecoveryRange, type SegmentRedrawReasons } from '../../shared/export-production-check';
+import { countExportCapture, summarizeExportDeliveryTiming, type ExportExecutionWork, type ExportProcessStage, type ExportCaptureWork, type ExportDeliveryTiming, type ExportReuseEstimate, type RasterDecision, type RasterDecisions, type ExportSegmentEvidence, type SegmentRecoveryRange, type SegmentRedrawReasons } from '../../shared/export-production-check';
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
@@ -192,6 +192,7 @@ export interface ExportJobRecord {
     intervals: Record<string, number>;
     publishedMs?: number;
     frameWork?: FrameExportMetrics['timing'];
+    executionWork?: ExportExecutionWork;
     captureWork?: ExportCaptureWork;
     deliveryTiming?: ExportDeliveryTiming;
     renderedFrames: number;
@@ -353,7 +354,7 @@ export class ExportService {
   private readonly jobs = new Map<string, ExportJobRecord>();
   private readonly completedOutputPaths = new Map<string, string>();
   private readonly listeners = new Set<JobListener>();
-  private foregroundRequest?: { priority: ForegroundRenderPriority; grant: () => Promise<void> };
+  private foregroundRequest?: { priority: ForegroundRenderPriority; requestedAt: number; grant: () => Promise<void> };
   private foregroundOwnsRenderer = false;
   private activeJob: ActiveJob | null = null;
   private readonly cacheBudget?: ExportCacheBudget;
@@ -557,7 +558,7 @@ export class ExportService {
         this.foregroundRequest = undefined;
         reject(signal.reason);
       };
-      this.foregroundRequest = { priority, grant: () => {
+      this.foregroundRequest = { priority, requestedAt: performance.now(), grant: () => {
         signal.removeEventListener('abort', abort);
         this.foregroundRequest = undefined;
         this.foregroundOwnsRenderer = true;
@@ -1659,17 +1660,68 @@ export class ExportService {
     const trace = process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1';
     let lastMark = startedAt;
     const intervals: Record<string, number> = {};
+    let ffmpegProcessSamples: ExportExecutionWork['ffmpegProcessSamples'];
+    const stageByInterval: Record<string, ExportProcessStage> = {
+      prepareMs: 'preparation', mediaPreparationMs: 'preparation', hardwarePreflightMs: 'preparation',
+      restoreEditionMs: 'preparation', restoreEncodedVideoMs: 'preparation',
+      independentSegmentsMs: 'drawing-encoding', rejectedSegmentsMs: 'drawing-encoding',
+      renderAndStreamMs: 'drawing-encoding', encoderTailMs: 'drawing-encoding', encodeMs: 'drawing-encoding',
+      rejectedAttemptAndCleanupMs: 'drawing-encoding',
+      mixSoundtrackMs: 'audio-mix', muxMs: 'composition',
+      hardwareVerificationMs: 'verification', probeMs: 'verification',
+      retainEditionMs: 'publication', cleanupAndPublishMs: 'publication',
+    };
+    const sampleProcesses = (stage: ExportProcessStage | undefined) => {
+      if (!stage) return;
+      const count = adapter.getActiveProcessCount?.();
+      if (count === undefined || !Number.isInteger(count) || count < 0) return;
+      ffmpegProcessSamples ??= { count: 0, sampledPeak: 0, stages: {} };
+      ffmpegProcessSamples.count++;
+      ffmpegProcessSamples.sampledPeak = Math.max(ffmpegProcessSamples.sampledPeak, count);
+      const row = ffmpegProcessSamples.stages![stage] ??= { count: 0, sampledPeak: 0 };
+      row.count++;
+      row.sampledPeak = Math.max(row.sampledPeak, count);
+    };
+    // Native commands may spawn after the first await and exit before their
+    // promise settles. Sample while work is live, not only at promise edges.
+    // A fixed aggregate per stage bounds memory regardless of episode length.
+    const beginProcessSampling = (stage: ExportProcessStage | undefined, signal = active.controller.signal) => {
+      if (!stage || !adapter.getActiveProcessCount || signal.aborted) return () => {};
+      sampleProcesses(stage);
+      const timer = setInterval(() => sampleProcesses(stage), 25);
+      timer.unref();
+      let stopped = false;
+      const stop = () => {
+        if (stopped) return;
+        stopped = true;
+        clearInterval(timer);
+        signal.removeEventListener('abort', stop);
+        sampleProcesses(stage);
+      };
+      signal.addEventListener('abort', stop, { once: true });
+      return stop;
+    };
     const mark = (name: string) => {
       const now = performance.now();
       intervals[name] = Math.round(now - lastMark);
       lastMark = now;
+      sampleProcesses(stageByInterval[name]);
     };
-    const measure = async <T>(name: string, work: () => Promise<T>): Promise<T> => {
+    const measure = async <T>(name: string, work: () => Promise<T>,
+      stage = stageByInterval[name]): Promise<T> => {
       const start = performance.now();
-      try { return await work(); }
-      finally {
+      const stopSampling = beginProcessSampling(stage);
+      try {
+        return await work();
+      } finally {
+        stopSampling();
         const end = performance.now();
-        intervals[name] = (intervals[name] ?? 0) + Math.round(end - start);
+        const elapsed = Math.round(end - start);
+        intervals[name] = (intervals[name] ?? 0) + elapsed;
+        if (name === 'muxMs') {
+          const detail = stage === 'audio-composition' ? 'audioCompositionMs' : 'composeSoundtrackMs';
+          intervals[detail] = (intervals[detail] ?? 0) + elapsed;
+        }
         lastMark = end;
       }
     };
@@ -1931,9 +1983,18 @@ export class ExportService {
         const mixed = path.join(mediaDirectory, 'independent-soundtrack.m4a');
         const mixSignal = AbortSignal.any([signal, stopMixing.signal]);
         const mixStarted = performance.now();
-        mixing = adapter.renderFormalMp4Soundtrack(audioMixPlan, mixed, mixSignal)
-          .then(() => mixed, () => undefined)
-          .finally(() => { intervals.mixSoundtrackMs = Math.round(performance.now() - mixStarted); });
+        const stopSampling = beginProcessSampling('audio-mix', mixSignal);
+        mixing = (async () => {
+          try {
+            await adapter.renderFormalMp4Soundtrack!(audioMixPlan, mixed, mixSignal);
+            return mixed;
+          } catch {
+            return undefined;
+          } finally {
+            stopSampling();
+            intervals.mixSoundtrackMs = Math.round(performance.now() - mixStarted);
+          }
+        })();
       }
       const retainedTrack = restoredVideo ? undefined : getEncodedCheckpoint();
       if (retainedTrack && await retainedTrack.restore(silentVideoPath, signal, publishesPicture)) {
@@ -2005,6 +2066,9 @@ export class ExportService {
       let framesInTurn = 0;
       let lastTurnStarted = performance.now();
       let idleHasYielded = false;
+      const foregroundYield: ExportExecutionWork['foregroundYield'] = {
+        resumedTurns: 0, requestWaitMs: 0, foregroundHoldMs: 0, resumePreparationMs: 0,
+      };
       const yieldToObservation = () => {
         const firstIdleTurn = idle && !idleHasYielded;
         if (!this.foregroundRequest || !rendererPrepared || (!idle && framesInTurn === 0)) return;
@@ -2021,15 +2085,24 @@ export class ExportService {
             this.renderer.releaseJob?.(active.jobId);
             rendererPrepared = false;
             active.frameRendererReleased = true;
-            const turn = this.foregroundRequest?.grant();
+            const request = this.foregroundRequest;
+            const grantedAt = performance.now();
+            const turn = request?.grant();
             if (idle && turn) idleHasYielded = true;
             if (turn) await this.waitOutForeground(turn, active.controller.signal);
             this.throwIfCancelled(active);
+            const releasedAt = performance.now();
             delete active.frameRendererReleased;
             await this.renderer.prepareJob?.('formal');
             rendererPrepared = true;
             renderPathStable &&= checkpointPath === this.renderer.visualCacheIdentity;
             this.throwIfCancelled(active);
+            if (request && turn) {
+              foregroundYield.resumedTurns++;
+              foregroundYield.requestWaitMs += grantedAt - request.requestedAt;
+              foregroundYield.foregroundHoldMs += releasedAt - grantedAt;
+              foregroundYield.resumePreparationMs += performance.now() - releasedAt;
+            }
             framesInTurn = 0;
             lastTurnStarted = performance.now();
           } finally {
@@ -2104,6 +2177,7 @@ export class ExportService {
           trace: true,
           write: (fileName, bytes, frameIndex) => {
             encoderInputFrames++;
+            sampleProcesses('drawing-encoding');
             return segments ? segments.write(frameIndex, bytes) : pipe
               ? writeEncoderFrame(pipe, bytes, signal)
               : this.fileSystem.writeFrame(renderDirectory, fileName, bytes);
@@ -2420,7 +2494,7 @@ export class ExportService {
           if (!preparedSoundtrack) {
             await measure('muxMs', () => adapter.muxAudioMix!({
               videoPath: silentVideoPath, audioMixPlan, outputPath: deliveryPath, overwrite: false,
-            }, signal));
+            }, signal), 'audio-composition');
           }
         }
         this.throwIfCancelled(active);
@@ -2488,7 +2562,31 @@ export class ExportService {
       const route = restoredEdition ? 'edition' : restoredVideo ? 'track' : segmented ? 'segments' : pipe ? 'pipe' : 'sequence';
       const rawProbe = probe.raw as { streams?: Array<{ codec_type?: unknown; bit_rate?: unknown }> } | null | undefined;
       const outputRate = Number(Array.isArray(rawProbe?.streams) ? rawProbe.streams.find(stream => stream?.codec_type === 'video')?.bit_rate : undefined) / 1000;
+      const newHardware = Boolean(!restoredVideo && !segmented && pipe && rgbaAttemptId && h264Encoder);
+      const encodedReuseFrames = restoredVideo ? record.totalFrames : render.encodedFramesReused ?? 0;
+      const executionWork: ExportExecutionWork = {
+        encoder: restoredVideo || (encoderInputFrames === 0 && encodedReuseFrames > 0)
+          ? 'reused' : newHardware ? 'hardware' : encodedReuseFrames > 0 ? 'software-and-reuse' : 'software',
+        ...(newHardware && h264Encoder && { deviceEncoder: h264Encoder }),
+        ...(Number.isFinite(outputRate) && outputRate > 0 && { outputAverageVideoBitrateKbps: outputRate }),
+        hardwareEvaluation: process.platform !== 'win32' ? 'platform-unavailable'
+          : !hardwarePreference ? 'not-requested'
+          : newHardware ? 'decoded-device-output'
+          : fallbacks.includes('hardware') ? 'attempt-failed'
+          : !mayProbeHardware || restoredVideo || segmented ? 'not-applicable'
+          : !h264Encoder ? 'probe-rejected' : 'not-applicable',
+        ...(ffmpegProcessSamples && { ffmpegProcessSamples }),
+        ...(!restoredVideo && { renderPressure: {
+          peakPendingWrites: render.peakPendingWrites,
+          mainMemory: { ...render.memory,
+            heapUsedPeak: Math.max(render.memory.heapUsedStart, render.memory.heapUsedPeak, render.memory.heapUsedEnd),
+            rssPeak: Math.max(render.memory.rssStart, render.memory.rssPeak, render.memory.rssEnd),
+          },
+        } }),
+        foregroundYield,
+      };
       record.exportStats = {
+        executionWork,
         ...(audioMixPlan && { soundtrack: reusedSoundtrack ? 'reused' as const : 'mixed' as const }),
         avMux: restoredEdition ? 'unchanged-edition' : audioMixPlan ? 'performed' : 'not-needed',
         ...(render.encodedSegmentsReused !== undefined && { encodedSegmentsReused: render.encodedSegmentsReused }),
@@ -2504,7 +2602,7 @@ export class ExportService {
         ...(renderedByShot && { renderedByShot: Object.fromEntries(renderedByShot) }),
         visualReuseFrames: render.reusedVisualFrames ?? 0, checkpointFrames: render.resumedFrames ?? 0,
         ...(render.rasterDecisions && { rasterDecisions: render.rasterDecisions }),
-        encodedReuseFrames: restoredVideo ? record.totalFrames : render.encodedFramesReused ?? 0,
+        encodedReuseFrames,
         repeatedSegmentFrames: render.repeatedSegmentFrames ?? 0,
       };
       if (record.exportStats.segmentEvidence && route === 'segments') {

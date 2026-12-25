@@ -11,6 +11,7 @@ import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Check, ChevronLeft, ChevronRight, ClipboardCheck, FolderOpen, Pause, Play, RotateCcw, Trash2, X } from 'lucide-react';
 import type { ReviewInterval, ReviewResult, ReviewTarget } from '../../shared/export-review';
+import type { ExportProcessStage } from '../../shared/export-production-check';
 import type { QueueAction, QueuePage, QueueReceipt } from '../../shared/export-queue';
 import { Button, IconButton } from '../ui/Button';
 import './export-queue-dialog.css';
@@ -70,6 +71,33 @@ function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> 
       {stats.checkpointFrames !== undefined && ` · 续接中间帧 ${stats.checkpointFrames} 帧`}
     </div>}
     {stats.rasterDecisions && <RasterDecisionList decisions={stats.rasterDecisions} />}
+    {stats.executionWork && <div>
+      <div>本次编码：{{ software: '软件编码', hardware: '设备编码', reused: '复用已编码画面', 'software-and-reuse': '软件编码及复用' }[stats.executionWork.encoder]}
+        {stats.executionWork.deviceEncoder && ' · ' + stats.executionWork.deviceEncoder}</div>
+      {stats.executionWork.outputAverageVideoBitrateKbps !== undefined && <div>成片视频平均码率：{Math.round(stats.executionWork.outputAverageVideoBitrateKbps)} kbps（探测）</div>}
+      <div>硬件验证：{{ 'platform-unavailable': '当前平台未提供设备对照入口', 'not-requested': '未启用设备试编码',
+        'not-applicable': '本次路径不适用', 'probe-rejected': '设备试编码未通过，采用软件路径',
+        'attempt-failed': '设备输出失败，已回退软件路径', 'decoded-device-output': '设备输出通过解码核对' }[stats.executionWork.hardwareEvaluation]}
+        {' · 未证明整集净加速'}</div>
+      {stats.executionWork.renderPressure && <div>本次接受的绘制路径：待写入队列最高 {stats.executionWork.renderPressure.peakPendingWrites}
+        {' · 主进程 RSS 采样最高 '}{Math.round(stats.executionWork.renderPressure.mainMemory.rssPeak / 1048576)} MiB
+        {' · 堆采样最高 '}{Math.round(stats.executionWork.renderPressure.mainMemory.heapUsedPeak / 1048576)} MiB（含进程其他工作）</div>}
+      {stats.executionWork.ffmpegProcessSamples ? <div>
+        <div>媒体工具进程采样 {stats.executionWork.ffmpegProcessSamples.count} 次
+          {' · 采样最高同时进程数 '}{stats.executionWork.ffmpegProcessSamples.sampledPeak}（非全程峰值或独占资源）</div>
+        {stats.executionWork.ffmpegProcessSamples.stages && <ul>{(Object.entries({
+          preparation: '准备', 'drawing-encoding': '绘制/送编', 'audio-mix': '独立混音',
+          composition: '独立声轨封装', 'audio-composition': '混音和封装合计', verification: '核验', publication: '发布',
+        }) as [ExportProcessStage, string][]).map(([stage, label]) => {
+          const sample = stats.executionWork?.ffmpegProcessSamples?.stages?.[stage];
+          return <li key={stage}>{label}：{sample ? sample.sampledPeak + '（' + sample.count + ' 次采样）' : '未单独测得'}</li>;
+        })}</ul>}
+      </div> : <div>媒体工具进程数未测得</div>}
+      <div>绘制中前台借用并恢复：{stats.executionWork.foregroundYield.resumedTurns} 次
+        {' · 等待 '}{Math.round(stats.executionWork.foregroundYield.requestWaitMs)} ms
+        {' · 占用 '}{Math.round(stats.executionWork.foregroundYield.foregroundHoldMs)} ms
+        {' · 恢复准备 '}{Math.round(stats.executionWork.foregroundYield.resumePreparationMs)} ms</div>
+    </div>}
     <ExportTimingDetails captureWork={stats.captureWork} deliveryTiming={stats.deliveryTiming} frameWork={stats.frameWork} intervals={stats.intervals} />
     {stats.soundtrack && <div>声音：{stats.soundtrack === 'mixed' ? '重新混音' : '复用已验证的声轨'}</div>}
     {stats.avMux && <div>音画封装：{stats.avMux === 'performed' ? '已重新封装' :
