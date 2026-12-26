@@ -930,7 +930,7 @@ async function clearObservation(job: Job, partial?: ReadonlySet<string>): Promis
 /** A short CLI receipt around the existing trusted frozen export and formal hidden PNG pipeline. */
 export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSnapshot: GetSnapshot, tempDirectory = tmpdir(),
   canLeaseRenderer = () => true, waitForRenderer?: (signal: AbortSignal, priority: ForegroundRenderPriority) => Promise<(() => void) | void>,
-  beginBoundedRendererReuse?: () => () => void,
+  beginBoundedRendererReuse?: () => (() => void) & { touch?(): void },
   readReferenceImage?: AssetCanvasImageService['readFromValidatedProject'],
   readVisualEpoch?: () => string | undefined) {
   const mediaReader = new MainProjectAssetReader();
@@ -2679,6 +2679,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
 
       function markFirstReadable(candidateId: string) {
+        // Each finished picture stage is activity, even if all frames were borrowed.
+        releaseRendererReuse?.touch?.();
         if (progress && progress.firstReadableFrameMs === undefined && !batch.cancelling && !invalidateStaleContinuous(batch) &&
             retainedContinuousFrames(batch, candidateId).size) progress.firstReadableFrameMs = elapsed();
       }
@@ -3043,7 +3045,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         for (const [index, retained] of matches) if (valid.has(index)) row.peerFrames.set(index, retained);
       }
 
-      let releaseRendererReuse: (() => void) | undefined;
+      let releaseRendererReuse: ReturnType<NonNullable<typeof beginBoundedRendererReuse>> | undefined;
       let freezeWorkspace: ExportPreparationService | undefined;
       const freezeLeases = new Map<string, StageFreezeLease>();
       try {

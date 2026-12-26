@@ -168,8 +168,12 @@ describe('HiddenWindowManager frame failure correlation', () => {
     await vi.advanceTimersByTimeAsync(1200);
     const replay = manager.beginBoundedFormalReuse();
     await vi.advanceTimersByTimeAsync(1200);
+    replay.touch();
+    await vi.advanceTimersByTimeAsync(1200);
     replay();
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(900);
+    replay.touch(); // A finished comparison no longer counts as activity.
+    await vi.advanceTimersByTimeAsync(100);
     expect(manager.getDiagnostics()).toMatchObject({ windowOpen: true, loadedJobId: null });
     await vi.advanceTimersByTimeAsync(1001);
     expect(manager.getDiagnostics().windowOpen).toBe(false);
