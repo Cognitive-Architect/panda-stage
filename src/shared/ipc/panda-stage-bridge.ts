@@ -27,6 +27,7 @@ import type { FlaFrameSequenceProgress } from '../fla-frame-sequence-api';
 import type { NativeCloseSyncRequest, NativeCloseSyncResponse } from '../native-close-sync';
 import type {
   DesktopAutomationImportGrant,
+  DesktopProjectHandoffWorkbenchRequest,
   DesktopAutomationResult,
   DesktopAutomationRendererRequest,
   DesktopAutomationRendererResponse,
@@ -54,6 +55,7 @@ export interface PandaStageBridge {
     readRehearsalAudio(request: RetainedRehearsalImageRequest): Promise<AssetPreviewAudioReadResponse>;
     readRehearsalImage(request: RetainedRehearsalImageRequest): Promise<AssetCanvasImageReadResponse>;
     rehearsal(command: DesktopRehearsalWorkbenchCommand): Promise<DesktopAutomationResult>;
+    projectHandoff(request: DesktopProjectHandoffWorkbenchRequest): Promise<DesktopAutomationResult>;
     status(): Promise<DesktopAutomationStatus>;
     rehearsalObservationControl(request: RehearsalObservationControl): Promise<DesktopAutomationResult>;
     onRequest(callback: (request: DesktopAutomationRendererRequest) => void): Unsubscribe;
@@ -146,6 +148,7 @@ export interface PandaStageBridge {
     restore: ContractInvoke<typeof recoveryInvoke.restore>;
     ignore: ContractInvoke<typeof recoveryInvoke.ignore>;
     discard: ContractInvoke<typeof recoveryInvoke.discard>;
+    copyProtected: ContractInvoke<typeof recoveryInvoke.copyProtected>;
   };
   readonly export: {
     startFormal(snapshotId: string, reuseSnapshot?: boolean): Promise<ContractResponse<typeof exportInvoke.startFormal>>;

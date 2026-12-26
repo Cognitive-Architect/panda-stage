@@ -55,6 +55,12 @@ const ObservationReceipt = z.object({
     visualProofMs: z.number().nonnegative().optional(), pictureFreezeMs: z.number().nonnegative().optional(),
     pictureCaptureMs: z.number().nonnegative().optional(), pictureVerifyMs: z.number().nonnegative().optional(),
     publicationMs: z.number().nonnegative().optional(),
+    sourceSelectionMs: z.number().nonnegative().optional(),
+    pictureStages: z.array(z.object({ candidateId: z.uuid(), stage: z.enum(['target', 'priority', 'prefix', 'intermediate', 'remainder']),
+      requestedFrames: z.int().nonnegative(), keyFramesChecked: z.int().nonnegative(), proofMs: z.number().nonnegative().optional(),
+      freezeMs: z.number().nonnegative().optional(), captureMs: z.number().nonnegative().optional(),
+      verifyMs: z.number().nonnegative().optional(), frozenBuilds: z.int().nonnegative().optional(),
+      frozenReuses: z.int().nonnegative().optional() })).optional(),
     soundtrackStages: z.array(z.object({ candidateId: z.uuid(), stage: z.enum(['opening', 'full']),
       outcome: z.enum(['mixed', 'reused', 'unavailable']), sourceVerifyMs: z.number().nonnegative().optional(),
       preparationMs: z.number().nonnegative().optional(), sourcePreparationMs: z.number().nonnegative().optional(),
@@ -113,6 +119,14 @@ function ObservationStageTimings({ receipt }: { receipt: Receipt }) {
     <p>自 Main 受理：目标 PNG 齐 {ms(timings.targetReadableMs)} · 节拍画格齐 {ms(timings.openingPicturesReadableMs)} · 各版节拍同期声准备 {ms(timings.openingSoundReadyMs)} · 可播文件 {ms(timings.firstPlayableMs)} · 完整就绪 {ms(timings.fullReadyMs)}</p>
     {timings.lanes?.map(lane => <p key={lane.candidateId}>{receipt.candidates.find(row => row.id === lane.candidateId)?.label ?? '候选'} · 目标 PNG {ms(lane.targetPngReadableMs)} · {lane.openingSound === 'explicit-silent' ? '明确静音' : lane.openingSound === 'verified-waveform' ? '同期声文件已核验' : lane.openingSound === 'unavailable' ? '同期声不可用' : '同期声待核对'} {ms(lane.openingSoundReadyMs)}</p>)}
     {timings.queuedMs !== undefined && <p>Main 累计分阶段（不相加）：排队 {ms(timings.queuedMs)} · 投影 {ms(timings.projectionMs)} · 画面复用证明 {ms(timings.visualProofMs)} · 冻结 {ms(timings.pictureFreezeMs)} · 捕获/写盘 {ms(timings.pictureCaptureMs)} · 画格核验 {ms(timings.pictureVerifyMs)} · 发布 {ms(timings.publicationMs)}</p>}
+    {timings.sourceSelectionMs !== undefined && <p>受理前候选匹配：{ms(timings.sourceSelectionMs)}</p>}
+    {timings.pictureStages?.map((stage, index) => <p key={stage.candidateId + ':' + stage.stage + ':' + index}>
+      {receipt.candidates.find(row => row.id === stage.candidateId)?.label ?? '候选'} · {stage.stage === 'target' ? '目标画格' : stage.stage === 'prefix' ? '邻帧与短窗' : stage.stage === 'remainder' ? '后台余段' : '邻帧'} · 请求 {stage.requestedFrames} 格、检查 {stage.keyFramesChecked} 格画面键
+      {(stage.frozenBuilds !== undefined || stage.frozenReuses !== undefined) &&
+        ' · 冻结输入新建 ' + (stage.frozenBuilds ?? 0) + ' 次、复用 ' + (stage.frozenReuses ?? 0) + ' 次'}
+      {' · '}{[['复用证明', stage.proofMs], ['冻结', stage.freezeMs], ['捕获/写盘', stage.captureMs], ['画格核验', stage.verifyMs]]
+        .filter(([, value]) => value !== undefined).map(([label, value]) => label + ' ' + ms(value as number)).join(' · ')}
+    </p>)}
     {timings.soundtrackStages?.map((stage, index) => <p key={stage.candidateId + ':' + stage.stage + ':' + index}>
       {receipt.candidates.find(row => row.id === stage.candidateId)?.label ?? '候选'} · {stage.stage === 'opening' ? '短片' : '整段'} · {stage.outcome === 'mixed' ? '重新混音' : stage.outcome === 'reused' ? '复用同期声' : '同期声不可用'}
       {' · '}{[['源字节核验', stage.sourceVerifyMs], ['冻结准备', stage.preparationMs], ['源准备', stage.sourcePreparationMs],
@@ -270,7 +284,7 @@ const auditSourceOption = (source: AuthoredReviewSource) => source.kind + ':' + 
 
 const AUDIT_LABEL: Record<RehearsalAuditFinding['code'], string> = {
   'off-canvas': '锚点出画', 'invisible-layer': '图层不可见', 'missing-asset': '未求出素材', 'parent-fallback': '装配回退',
-  'layer-overlap': '锚点接近', 'support-drift': '固定支撑点位移', 'loop-seam': '循环端点骨点偏差', 'contact-sound-clock': '接触声时序偏移',
+  'layer-overlap': '锚点接近', 'support-drift': '固定支撑点位移', 'loop-seam': '循环端点骨点偏差', 'contact-sound-clock': '接触声时序偏移', 'joint-step': '连续骨点位移疑点',
 };
 function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, eyeReferenceJump, selectEyePicture, eyePictureAvailable, approvePicture, problemPicture, locatePicture, preferredFrame }: { report: RehearsalAuditReport;
   problemPicture?: (frame: number) => void; locatePicture?: (frame: number) => void; preferredFrame?: number;
@@ -351,9 +365,30 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
     {report.outsideSelection.length > 0 && <p>窗口以外未查：{format(report.outsideSelection)}。</p>}
     {report.geometryIncomplete && <p>部分求值缺帧或对象不全，疑点仅代表现有证据。
       {!!report.geometryUnchecked?.length && ' 未核几何：' + format(report.geometryUnchecked)}</p>}
-    {report.loopSeamEvidence && <p>循环端点骨点（非像素或速度连续性） F{report.loopSeamEvidence.startFrame} → F{report.loopSeamEvidence.endFrame}：
-      {report.loopSeamEvidence.result.status === 'checked' ? report.loopSeamEvidence.result.distance.toFixed(1) + ' px' :
-        '未查 F' + report.loopSeamEvidence.result.missingFrames.join('、F')}。</p>}
+    {report.loopSeamEvidence && (() => {
+      const evidence = report.loopSeamEvidence;
+      const result = evidence.result;
+      return <p>循环端点骨点（非像素或速度连续性） F{evidence.startFrame} → F{evidence.endFrame}：
+        {result.status === 'checked' ? result.distance.toFixed(1) + ' px' :
+          '未查 F' + result.missingFrames.join('、F')}。
+        {jump && result.status === 'checked' && [result.start, result.end].map(point =>
+          <Button key={point.frame} variant="secondary" onClick={() => jump({
+            timeMs: point.timeMs, layerIds: [evidence.layerId], boneId: evidence.boneId,
+          })}>定位 F{point.frame} 循环端点</Button>)}
+      </p>;
+    })()}
+    {report.jointContinuityEvidence?.map(evidence => <section key={evidence.ruleId} aria-label="相邻骨点测量">
+      <p>相邻帧骨点位移（舞台世界坐标，非像素／动作意图判定）· {evidence.checked.length} 对已查 · 上限 {evidence.maxStepPx} px
+        {evidence.unchecked.length > 0 && ' · 未查相邻对的后一帧：' + format(evidence.unchecked)}</p>
+      {evidence.peak && <p>峰值 F{evidence.peak.before.frame} → F{evidence.peak.after.frame} · {evidence.peak.distance.toFixed(1)} px
+        {jump && [evidence.peak.before, evidence.peak.after].map(point =>
+          <Button key={point.frame} variant="secondary" onClick={() => jump({
+            timeMs: point.timeMs, layerIds: [evidence.layerId], boneId: evidence.boneId,
+          })}>定位 F{point.frame} 骨点</Button>)}
+      </p>}
+      {evidence.checked.length > 0 && <details><summary>已查相邻对</summary><ul>{evidence.checked.map(pair =>
+        <li key={pair.after.frame}>F{pair.before.frame} → F{pair.after.frame} · {pair.distance.toFixed(1)} px{pair.intentional && ' · 有意差异（测值保留）：'+pair.intentional}</li>)}</ul></details>}
+    </section>)}
     {report.supportUnchecked.length > 0 && <p>支撑未查：{format(report.supportUnchecked)}。</p>}
     {report.stagedOverlap && <p>有意相叠：{report.stagedOverlap.reason}。只略过两层的几何锚点接近提示：
       {format(report.stagedOverlap.excluded) || '未见相符的已查画格'}。不代表实际遮挡通过。</p>}
@@ -374,16 +409,18 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
             ' · ' + (row.status === 'intentional' ? (report.intentionalSlide && !slideApplied ? '历史有意滑行记录，需重新核对' : '有意滑行') : '固定支撑测量') + ' (' + row.x.toFixed(1) + ',' + row.y.toFixed(1) + ')'}</li>)}</ul></details>
       </section>;
     })()}
+    {report.contactClockEvidence && <p>接触排程：源事件 {report.contactClockEvidence.driverTimeMs} ms → 音效起点 {report.contactClockEvidence.clipStartMs} ms。
+      {report.contactClockEvidence.lanePcm === 'retained-not-listened' ? '本版实际混音留档，未核对单独音效贡献或听感。' : '无已核验本版混音。'}</p>}
     {report.soundClock === 'unavailable' && <p>本版没有可核对的接触声链接。</p>}
     {report.soundReview === 'available-not-listened' && <p>已取同期声音，可播放对照；自动结果只核排程。</p>}
-    <ul>{report.findings.map(finding => <li key={[finding.code, ...finding.layerIds, finding.clipId].join(':')}>
+    <ul>{report.findings.map(finding => <li key={[finding.code, ...finding.layerIds, finding.boneId, finding.ruleId, finding.clipId].join(':')}>
       {finding.firstCertainInRange ? '窗口首见 ' : '留档首见 '}F{finding.frame} · {AUDIT_LABEL[finding.code]}
       {finding.distance !== undefined && ' · 舞台位移 ' + finding.distance.toFixed(1) + ' px'}
       {finding.actualOffsetMs !== undefined && ' · 排程偏移 ' + finding.actualOffsetMs + ' ms，预期 ' + finding.expectedOffsetMs + ' ms'}
       {jump && <Button variant="secondary" onClick={() => jump({
         timeMs: finding.timeMs, layerIds: finding.layerIds, clipId: finding.clipId,
         ...(finding.boneId && { boneId: finding.boneId }),
-      })}>{finding.boneId ? '定位支撑帧' : '回跳'}</Button>}
+      })}>{finding.boneId ? finding.code === 'joint-step' ? '定位骨点帧' : '定位支撑帧' : '回跳'}</Button>}
     </li>)}</ul>
     {report.authoredNotes.length > 0 && <ul aria-label="人工记录">{report.authoredNotes.map((note, index) => <li key={index}>
       人工 · F{note.frame} · {AuthoredReviewIssueLabels[note.category]}：{note.text}
@@ -492,6 +529,8 @@ export function RehearsalObservationControls({
   const [clueLayer, setClueLayer] = useState('');
   const [clueSource, setClueSource] = useState('');
   const [clueAirborne, setClueAirborne] = useState(false);
+  const [deformation, setDeformation] = useState({bone:'', limit:'', start:'', end:''});
+  const resetDeformation=()=>setDeformation({bone:'',limit:'',start:'',end:''});
   const [continuityChoice, setContinuityChoice] = useState('');
   const [seamDetailsDraft, setSeamDetailsDraft] = useState({prop:'',head:'',target:'',leftOwner:'selected-actor' as 'selected-actor'|'unowned',
     rightOwner:'selected-actor' as 'selected-actor'|'unowned',leftAxis:'',rightAxis:'',
@@ -534,10 +573,10 @@ export function RehearsalObservationControls({
     expectation: clueExpectation, note: clueNote, layerId: clueLayer || undefined,
     source: clueNative && { kind: clueNative.kind, id: clueNative.id },
     continuity: seamValue,
-    technique: clueAirborne && clueLayer && clueNative?.kind === 'timeline-event' ? { kind: 'intentional-airborne' } : undefined,
+    technique: deformation.bone ? {kind:'intentional-deformation',rule:{kind:'joint-step',boneId:deformation.bone,maxStepPx:Number(deformation.limit)},startOffsetMs:Number(deformation.start),endOffsetMs:Number(deformation.end)} : clueAirborne && clueLayer && clueNative?.kind === 'timeline-event' ? { kind: 'intentional-airborne' } : undefined,
   });
   const clueValid = clue.success && seamDetailValid && frameInAppearance && (!editorial?.reviewTargets || clueTargets) &&
-    (!clueSource || clueNative) && (!clueLayer || clueTargets && clueTargets.layers.some(row => row.id === clueLayer));
+    (!deformation.bone || (clueTargets && clueTargets.deformationBones?.some(row=>row.id===deformation.bone) && deformation.limit.trim() && deformation.start.trim() && deformation.end.trim())) && (!clueSource || clueNative) && (!clueLayer || clueTargets && clueTargets.layers.some(row => row.id === clueLayer));
   const [seqOccBinding, setSeqOccBinding] = useState<{ scope: string; occurrenceId: string }>();
   const seqOccurrences = editorial?.reviewOccurrences ?? [];
   const selectedSeqOccurrence = (seqOccBinding?.scope === clueScope
@@ -625,6 +664,9 @@ export function RehearsalObservationControls({
   const [submissionError, setSubmissionError] = useState<{ scope: string; message: string }>();
   const [supportKey, setSupportKey] = useState('');
   const [loopSeam, setLoopSeam] = useState(false);
+  const [jointContinuity, setJointContinuity] = useState(false);
+  const [jointStepLimit, setJointStepLimit] = useState('8');
+  const [additionalJointKeys, setAdditionalJointKeys] = useState<string[]>([]);
   const [intentionalSlide, setIntentionalSlide] = useState(false);
   const [soundKey, setSoundKey] = useState(comicBeatComparison?.beatAnchor ? comicBeatComparison.beatAnchor.cueId + ':' + comicBeatComparison.beatAnchor.clipId : '');
   const [beatTail, setBeatTail] = useState(comicBeatComparison?.beatAnchor?.tailMs?.toString() ?? '');
@@ -660,6 +702,14 @@ export function RehearsalObservationControls({
   const noteInvalid = !!note.trim() && (!Number.isInteger(noteFrame) || noteFrame < first || noteFrame > last ||
     (!!noteCandidate && !chosen.some(candidate => candidate.id === noteCandidate)));
   const support = followTargets?.find(target => target.boneId && target.layerId + ':' + target.boneId === supportKey);
+  const jointOtherTargets = [...new Map((followTargets ?? []).filter(target => target.boneId &&
+    target.layerId + ':' + target.boneId !== supportKey).map(target => [target.layerId + ':' + target.boneId, target])).values()];
+  const jointTargetSelection = support?.boneId
+    ? [support, ...jointOtherTargets.filter(target => additionalJointKeys.includes(target.layerId + ':' + target.boneId))] : [];
+  const stepLimit = Number(jointStepLimit);
+  const invalidJoint = !!support && jointContinuity &&
+    (!Number.isFinite(stepLimit) || stepLimit <= 0 || stepLimit > 1000 || jointTargetSelection.length > 4);
+
   const sound = soundChecks?.find(item => item.cueId + ':' + item.clipId === soundKey);
   const occurrenceBeats = manualOccurrence && editorial?.beatAnchors ? editorial.beatAnchors(manualOccurrence.id) : undefined;
   // Preserve the lawful source-Shot contact audit choices. A source-only
@@ -1000,14 +1050,16 @@ export function RehearsalObservationControls({
     if ((reuseOf && expired) || (!context && (invalid || followInvalid || (!audit && !chosen.length)))) return;
     const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first;
     const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last;
-    if (to < from || (audit && (globalMarkerInvalid || performanceInvalid || (overlapRequested && !overlapValid) || (loopSeam && !!support && to === from)))) return;
+    if (to < from || (audit && (globalMarkerInvalid || performanceInvalid || (overlapRequested && !overlapValid) || ((loopSeam || jointContinuity) && !!support && to === from) || invalidJoint))) return;
     const rules = audit ? {
       ...(wantsEye && eyeRule.success && { eyeOcclusion: eyeRule.data }),
       ...(wantsGrip && gripRule.success && { gripSlip: gripRule.data }),
       ...(overlapRequested && overlapValid && { stagedOverlap: { layerIds: [overlap.first, overlap.second] as [string, string],
         startFrame: from, endFrame: to, reason: overlap.reason.trim() } }),
       ...(support?.boneId && loopSeam && from < to ? { loopSeam: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to } } : {}),
-      ...(support?.boneId && !loopSeam ? { fixedSupport: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to },
+      ...(jointContinuity && jointTargetSelection.length && from < to ? { jointContinuity: jointTargetSelection.flatMap(target =>
+        target.boneId ? [{ layerId: target.layerId, boneId: target.boneId, startFrame: from, endFrame: to, maxStepPx: stepLimit }] : []) } : {}),
+      ...(support?.boneId && !loopSeam && !jointContinuity ? { fixedSupport: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to },
         ...(intentionalSlide ? { intentionalSlide: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to } } : {}) } : {}),
       ...(sound ? { contactSound: { cueId: sound.cueId, clipId: sound.clipId, expectedOffsetMs: expectedOffset } } : {}),
       ...(note.trim() ? { notes: [{ candidateId: noteCandidate || setId, frame: noteFrame, category: noteCategory, text: note.trim(),
@@ -1510,13 +1562,13 @@ export function RehearsalObservationControls({
           <label>疑点出镜 <select value={clueOccurrence} onChange={event => {
             const appearance = editorial.reviewOccurrences?.find(row => row.id === event.target.value);
             setClueBinding(appearance ? { scope: clueScope, occurrenceId: appearance.id, takeId: appearance.takeId ?? null } : undefined);
-            setClueLayer(''); setClueSource(''); setClueAirborne(false); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
+            setClueLayer(''); setClueSource(''); setClueAirborne(false); resetDeformation(); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
             setClueFrame(appearance ? String(appearance.first) : '');
           }} disabled={busy}><option value="">选择实际出镜</option>
             {editorial.reviewOccurrences.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>
           <label>疑点序列帧 <input type="number" min={clueAppearance?.first} max={clueAppearance?.last} value={clueFrame}
             onChange={event => {
-              setClueFrame(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
+              setClueFrame(event.target.value); setClueSource(''); setClueAirborne(false); resetDeformation(); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
             }} disabled={busy || !clueAppearance} /></label>
           <label>核对层次 <select value={clueCategory} onChange={event => {
             const category = event.target.value;
@@ -1525,7 +1577,7 @@ export function RehearsalObservationControls({
             <option value="composition">实播构图与遮挡</option></select></label>
           {clueTargets && <p>本次出镜源时刻：{clueTargets.sourceTimeMs} ms。</p>}
           {clueTargets && !!clueTargets.layers.length && <label>疑点对象 <select value={clueLayer} onChange={event => {
-            setClueLayer(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
+            setClueLayer(event.target.value); setClueSource(''); setClueAirborne(false); resetDeformation(); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
           }} disabled={busy}>
             <option value="">不指定图层</option>{clueTargets.layers.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>}
           {seamChoices.length > 0 && <label>切前后关节 <select value={seam?continuityChoice:''} disabled={busy}
@@ -1564,7 +1616,7 @@ export function RehearsalObservationControls({
             {seamDetailsDraft.exemption&&<p>理由填写在疑点记录；其他差异仍保留。</p>}
           </details>}
           {clueOptions.length > 0 && <label>疑点原生事件 <select value={clueSource} onChange={event => {
-            setClueSource(event.target.value); setClueAirborne(false);
+            setClueSource(event.target.value); setClueAirborne(false); resetDeformation();
           }} disabled={busy}>
             <option value="">只核定位</option>{clueOptions.map(row => <option key={auditSourceOption(row)} value={auditSourceOption(row)}>
               {row.label}</option>)}</select></label>}
@@ -1576,12 +1628,23 @@ export function RehearsalObservationControls({
               onClick={() => setCluePage(visibleCluePage + 1)}>下一页事件</Button>
           </div>}
           {clueLayer && clueNative?.kind === 'timeline-event' && <label><input type="checkbox" checked={clueAirborne}
-            onChange={event => setClueAirborne(event.target.checked)} disabled={busy} />该事件内是故意腾空</label>}
+            onChange={event => { setClueAirborne(event.target.checked); resetDeformation(); }} disabled={busy} />该事件内是故意腾空</label>}
+          {clueNative?.kind==='timeline-event' && clueTargets && !!clueTargets.deformationBones?.length && <>
+            <label>有意关节逐帧位移规则 <select value={deformation.bone} disabled={busy} onChange={event=>{
+              setClueAirborne(false); setDeformation(prev=>({...prev,bone:event.target.value}));}}>
+              <option value="">不声明位移规则</option>{clueTargets.deformationBones.map(row=><option key={row.id} value={row.id}>{row.label}</option>)}
+            </select></label>
+            {deformation.bone && <>
+              <label>位移阈值 px <input type="number" min="0" value={deformation.limit} onChange={event=>setDeformation(prev=>({...prev,limit:event.target.value}))}/></label>
+              <label>事件内开始偏移 ms <input type="number" min="0" value={deformation.start} onChange={event=>setDeformation(prev=>({...prev,start:event.target.value}))}/></label>
+              <label>事件内结束偏移 ms（不含） <input type="number" min="1" value={deformation.end} onChange={event=>setDeformation(prev=>({...prev,end:event.target.value}))}/></label>
+            </>}
+          </>}
           <label>预期 <input value={clueExpectation} maxLength={180} onChange={event => setClueExpectation(event.target.value)} disabled={busy}/></label>
           <label>疑点记录 <input value={clueNote} maxLength={180} onChange={event => setClueNote(event.target.value)} disabled={busy}/></label>
-          {declareAirborne && clueAirborne && <Button variant="secondary" disabled={busy || !clueValid} onClick={() => {
+          {declareAirborne && (clueAirborne || deformation.bone) && <Button variant="secondary" disabled={busy || !clueValid} onClick={() => {
             if (clue.success && clueValid && clueAppearance) declareAirborne(editorial.id, clue.data, revision, clueAppearance.takeId ?? null);
-          }}>保存本次出镜故意腾空声明</Button>}
+          }}>{deformation.bone ? "保存本次出镜有意关节位移声明" : "保存本次出镜故意腾空声明"}</Button>}
           <Button disabled={busy || !chosen.length || !clueValid} onClick={() => {
             if (!clue.success || !clueValid) return;
             void perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
@@ -1699,13 +1762,26 @@ export function RehearsalObservationControls({
         } } : undefined} />}
     <details><summary>审片疑点</summary>
       {!!followTargets?.some(target => target.boneId) && <label>本段审查骨点
-        <select value={support ? supportKey : ''} onChange={event => { setSupportKey(event.target.value); setIntentionalSlide(false); }} disabled={busy}>
+        <select value={support ? supportKey : ''} onChange={event => { setSupportKey(event.target.value); setIntentionalSlide(false); setAdditionalJointKeys([]); }} disabled={busy}>
           <option value="">不查骨点</option>{followTargets.map((target, index) => target.boneId &&
             <option key={target.layerId + ':' + target.boneId} value={target.layerId + ':' + target.boneId}>跟拍骨点 {index + 1}</option>)}
         </select></label>}
       {support && <label><input type="checkbox" disabled={busy} checked={loopSeam}
-        onChange={event => setLoopSeam(event.target.checked)} />明示本段循环端点骨点应重合（不查固定支撑）</label>}
-      {support && !loopSeam && <label><input type="checkbox" disabled={busy} checked={intentionalSlide}
+        onChange={event => { setLoopSeam(event.target.checked); if (event.target.checked) setJointContinuity(false); }} />明示本段循环端点骨点应重合（不查固定支撑）</label>}
+      {support && <label><input type="checkbox" disabled={busy} checked={jointContinuity}
+        onChange={event => { setJointContinuity(event.target.checked); if (event.target.checked) setLoopSeam(false); }} />按相邻帧查骨点位移（不查固定支撑）</label>}
+      {support && jointContinuity && <>
+        <label>逐帧位移上限（px）<input type="number" min="0.1" max="1000" step="0.1" value={jointStepLimit}
+          onChange={event => setJointStepLimit(event.target.value)} disabled={busy} /></label>
+        {jointOtherTargets.map((target, index) => {
+          const key = target.layerId + ':' + target.boneId;
+          const checked = additionalJointKeys.includes(key);
+          return <label key={key}><input type="checkbox" checked={checked} disabled={busy || !checked && jointTargetSelection.length >= 4}
+            onChange={event => setAdditionalJointKeys(old => event.target.checked ? [...old, key] : old.filter(value => value !== key))} />
+            同时检查另一跟拍骨点 {index + 1}</label>;
+        })}
+      </>}
+      {support && !loopSeam && !jointContinuity && <label><input type="checkbox" disabled={busy} checked={intentionalSlide}
         onChange={event => setIntentionalSlide(event.target.checked)} />本段有意滑行</label>}
       {!!auditLayers && auditLayers.length > 1 && <details><summary>允许本段两层有意相叠</summary>
         {(['first', 'second'] as const).map((key, index) => <label key={key}>第 {index + 1} 层
@@ -1788,7 +1864,7 @@ export function RehearsalObservationControls({
         </select></label> : null}
         <label>疑似起因（人工选填）<input maxLength={180} value={cause} onChange={event => setCause(event.target.value)} disabled={busy} /></label>
       </details>
-      <Button variant="secondary" disabled={busy || invalid || followInvalid || noteInvalid || pictureInvalid || globalMarkerInvalid || performanceInvalid || (overlapRequested && !overlapValid) || (loopSeam && !!support && first === last) ||
+      <Button variant="secondary" disabled={busy || invalid || followInvalid || noteInvalid || pictureInvalid || globalMarkerInvalid || performanceInvalid || (overlapRequested && !overlapValid) || ((loopSeam || jointContinuity) && !!support && first === last) || invalidJoint ||
         (!!sound && (!Number.isInteger(expectedOffset) || Math.abs(expectedOffset) > 20000))}
         onClick={() => void start(undefined, true)}>取帧并查疑点</Button>
     </details>
@@ -1805,14 +1881,14 @@ export function RehearsalObservationControls({
     </div>
     {receipt?.reviewGroups?.length ? <details><summary>同源疑点 · {receipt.reviewGroups.length} 组</summary>
       {receipt.reviewGroups.map(group => <details key={group.id}>
-        <summary>{{ support: '同一脚部支撑', loop: '同一循环骨点', sound: '同一接触声', layer: '同一画面对象', note: '人工独立记录' }[group.kind]} · {group.entries.length} 条</summary>
+        <summary>{{ support: '同一脚部支撑', loop: '同一循环骨点', joint: '相同相邻骨点位移规则', sound: '同一接触声', layer: '同一画面对象', note: '人工独立记录' }[group.kind]} · {group.entries.length} 条</summary>
         {group.entries.map((entry, index) => <p key={entry.candidateId + ':' + entry.frame + ':' + index}>
           {entry.label} · F{entry.frame} · {entry.message}
           {entry.observedRun && entry.observedRun.endFrame !== entry.observedRun.startFrame &&
             ' · 连续留档 F' + entry.observedRun.startFrame + '–F' + entry.observedRun.endFrame}
           {entry.observedRun?.peak && ' · 峰值 ' + entry.observedRun.peak.distance.toFixed(1) + ' px'}
-          {entry.missingFrames.length + entry.supportUnchecked.length + entry.outsideSelection.length + (entry.geometryUnchecked?.length ?? 0) > 0 && ' · 含未查范围（见留档）'}
-          {entry.retained && entry.timeMs !== undefined && jumpToAudit &&
+          {entry.missingFrames.length + entry.supportUnchecked.length + entry.outsideSelection.length + (entry.geometryUnchecked?.length ?? 0) + (entry.jointUnchecked?.length ?? 0) > 0 && ' · 含未查范围（见留档）'}
+          {entry.retained && entry.timeMs !== undefined && receipt.editorialReview?.technique?.kind!=='intentional-deformation' && jumpToAudit &&
             <Button variant="secondary" onClick={() => jumpToAudit(group.shotId,
               { timeMs: entry.timeMs!, layerIds: entry.layerIds, clipId: group.clipId, source: entry.source,
                 ...(group.boneId && { boneId: group.boneId }) }, receipt.revision, entry.candidateId,
@@ -1874,11 +1950,14 @@ export function RehearsalObservationControls({
           {' · '}{({ matched: '原生定位已核对', unavailable: '缺同一对象或事件依据', 'not-requested': '未指定对象或事件' })[row.editorialEvidence.authored]}
           {row.editorialEvidence.technique && (' · ' + (row.editorialEvidence.technique.recorded ? '已保存声明 · ' : '') + ({
             'declared-in-window': row.editorialEvidence.technique.kind === 'intentional-miss'
-              ? '有意漏接（导演声明、实际接触未核验），其他疑点仍需核对' : '故意腾空（导演声明），其他疑点仍需核对',
+              ? '有意漏接（导演声明、实际接触未核验），其他疑点仍需核对' : row.editorialEvidence.technique.kind==='intentional-deformation' ? '指定关节位移声明（仅限规则及窗口）' : '故意腾空（导演声明），其他疑点仍需核对',
             'outside-window': '不在声明时段',
             unavailable: row.editorialEvidence.technique.kind === 'intentional-miss'
-              ? '缺少同一接手人、手骨及道具握点的原生依据' : '无同一演员的明确腾空事件依据',
+              ? '缺少同一接手人、手骨及道具握点的原生依据' : row.editorialEvidence.technique.kind==='intentional-deformation' ? '未核实声明或原生关节依据' : '无同一演员的明确腾空事件依据',
           })[row.editorialEvidence.technique.status])}
+          {row.editorialEvidence.technique?.deformation && (' · 原生关节位移 '+
+            row.editorialEvidence.technique.deformation.distancePx.toFixed(2)+' px · '+
+            ({'within-limit':'阈值内',difference:'差异待核',intentional:'有意差异（实测保留）'})[row.editorialEvidence.technique.deformation.status])}
           {row.editorialEvidence.technique?.reason && (' · 原声明：' + row.editorialEvidence.technique.reason)}
           {row.editorialEvidence.techniqueSamples && (' · 邻帧声明：' + row.editorialEvidence.techniqueSamples.map(sample =>
             'F' + sample.frame + ' ' + ({ 'declared-in-window': '有意声明', 'outside-window': '窗外',
@@ -1926,8 +2005,13 @@ export function RehearsalObservationControls({
           preferredFrame={acceptedAction?.continuous?.priorityFrames?.[0]}
           selectEyePicture={scopeApplicable && !expired && jobId ? frame => setPrioritySelection({ jobId, frame, audit: true }) : undefined}
           eyePictureAvailable={frame => receipt.candidates.some(candidate => candidate.audit?.retainedFrames.some(range => frame >= range.startFrame && frame <= range.endFrame))}
-          jump={jumpToAudit && !row.audit.performanceReview?.eye?.outputScope ? finding =>
-          jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.id, row.version) : undefined}
+          jump={receipt.editorialReview?.technique?.kind==='intentional-deformation'
+            ? (jumpToEditorialClue && acceptedAction?.continuous?.editorialSequenceId && editorial?.fps ? finding=>{
+              const frame=Math.round(finding.timeMs*editorial.fps!/1000);
+              jumpToEditorialClue(acceptedAction.continuous!.editorialSequenceId!,{...receipt.editorialReview!,frame},receipt.revision,row.editorialEvidence?.position?.takeId??null);
+            }:undefined)
+            : jumpToAudit && !row.audit.performanceReview?.eye?.outputScope ? finding =>
+              jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.id, row.version) : undefined}
           referenceJump={row.audit.pictureEvidence && jumpToAudit && !row.audit.performanceReview?.eye?.outputScope ? finding =>
             jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.audit!.pictureEvidence!.referenceId,
               receipt.candidates.find(candidate => candidate.id === row.audit!.pictureEvidence!.referenceId)?.version) : undefined}

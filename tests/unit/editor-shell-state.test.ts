@@ -252,7 +252,7 @@ describe('EditorShell state boundary', () => {
       /const openProductPreview = \(\): void => \{[\s\S]*?setProductPreviewSurfaceActive\(false\);\s*setProductPreviewOpen\(true\);\s*\};/u,
     );
     expect(shell).toMatch(
-      /const closeProductPreview = \(\): void => \{[\s\S]*?setProductPreviewSurfaceActive\(false\);\s*setProductPreviewOpen\(false\);[\s\S]*?requestAnimationFrame[\s\S]*?productPreviewSessionRef\.current !== sessionId[\s\S]*?currentIdentity\.projectRoot !== opener\.projectRoot[\s\S]*?opener\.element\.focus\(\{ preventScroll: true \}\);/u,
+      /const closeProductPreview = \(\): void => \{[\s\S]*?const sessionId = productPreviewSessionId;\s*if \(!productPreviewOpenRef\.current \|\| productPreviewSessionRef\.current !== sessionId\) return;[\s\S]*?setProductPreviewSurfaceActive\(false\);\s*setProductPreviewOpen\(false\);[\s\S]*?requestAnimationFrame[\s\S]*?productPreviewSessionRef\.current !== sessionId[\s\S]*?currentIdentity\.projectRoot !== opener\.projectRoot[\s\S]*?opener\.element\.focus\(\{ preventScroll: true \}\);/u,
     );
     expect(shell).toMatch(
       /const commitProductPreviewSurface = useCallback\(\(\): void => \{\s*const source = liveEditorialPreviewSource\.current;\s*if \(\s*!productPreviewOpenRef\.current \|\|\s*productPreviewSessionRef\.current !== productPreviewSessionId \|\|\s*\(source && !matchesLiveEditorialPreview\(source, editorProjectStore\.getSnapshot\(\), editorProjectStore\.getProjectInstanceId\(\)\)\)\s*\) \{\s*return;\s*\}\s*setProductPreviewSurfaceActive\(true\);/u,

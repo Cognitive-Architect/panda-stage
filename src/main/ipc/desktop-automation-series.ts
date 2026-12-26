@@ -1389,7 +1389,7 @@ export function createDesktopAutomationSeries(options: {
     return ok({ factId: command.factId });
   }
 
-  async function observeSaved(episode: Episode, request: { jobId: string; shotId: string; timeMs: number; frameWindow?: { startFrame: number; count: number; startMs: number; endMs: number } },
+  async function observeSaved(episode: Episode, request: { jobId: string; shotId: string; timeMs: number; frameWindow?: { startFrame: number; count: number; startMs: number; endMs: number; sound?: 'approved-range' | 'none' } },
     matchEvidence?: (project: Project, root: string) => boolean | Promise<boolean>, authorizationKey?: string): Promise<DesktopAutomationResult> {
     if (!options.frameObservation) {
       return { ok: false, code: 'UNAVAILABLE', message: 'The formal frame renderer is unavailable.' };
@@ -1416,6 +1416,11 @@ export function createDesktopAutomationSeries(options: {
     }) || request.timeMs !== frameTimeMs(frameIndexes[0]!, pinned.project.fps))) {
       return reject('仅可读取获准半开区间中的连续原生画格。');
     }
+    if (window?.sound === 'approved-range') {
+      let first = frameIndexForTimeMs(window.startMs, pinned.project.fps);
+      if (frameTimeMs(first, pinned.project.fps) < window.startMs) first++;
+      if (window.startFrame !== first) return reject('整段同期声只能从第一个获准原生画格读取。');
+    }
     if (matchEvidence && !await matchEvidence(pinned.project, root)) {
       return { ok: false, code: 'REVISION_CONFLICT', message: 'Saved frame evidence is stale; recapture it explicitly before observing.' };
     }
@@ -1426,7 +1431,7 @@ export function createDesktopAutomationSeries(options: {
       return { ok: false, code: 'INVALID_REQUEST', message: 'This jobId belongs to another command.' };
     }
     return options.frameObservation.requestSaved({ project: pinned.project, root, sourceVersion: version,
-      jobId: request.jobId, shotId: request.shotId, timeMs: request.timeMs, ...(frameIndexes && { frameIndexes, approvedEndMs: window!.endMs }),
+      jobId: request.jobId, shotId: request.shotId, timeMs: request.timeMs, ...(frameIndexes && { frameIndexes, approvedEndMs: window!.endMs, ...(window!.sound && { soundScope: window!.sound }) }),
       ...(authorizationKey && matchEvidence && { authorization: { key: authorizationKey,
         isCurrent: async () => {
           const current = await pinnedPerformanceEpisode(episode);
@@ -1762,7 +1767,11 @@ export function createDesktopAutomationSeries(options: {
         frame.shotTimeMs !== frameTimeMs(command.frameWindow!.startFrame + index, current.project.fps)))
         return reject('连续画格尚不可用、与获准时间不符或超出单次读取容量，请缩短范围。');
       return ok({ jobId: command.jobId, shotId: selected.shotId, sourceToken: selected.token, fps: current.project.fps,
-        frames, audio: audio ?? { status: 'not-rendered', reason: '本次仅提供获准的连续画格，不作为有声或原速播放凭证。' } });
+        frames, audio: audio ?? { status: 'not-rendered', reason: command.frameWindow.sound === 'none'
+          ? '后续画格窗口不重复混音。'
+          : command.frameWindow.sound === 'approved-range'
+            ? '获准整段同期声缺失、超出原读取容量或无法核对，仍可逐窗核对。'
+            : '本次仅提供获准的连续画格，不作为有声或原速播放凭证。' } });
     }
     if (!workbench) return observed;
     const png = await options.frameObservation?.readSavedStill?.(command.jobId);

@@ -1,14 +1,19 @@
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
-import type { OrdinaryPositionGroupRetime, NativeGroupMember } from '../models/ordinaryLayerPerformance';
+import type { OrdinaryPositionGroupRetime, NativeGroupMember, NativeCameraGroup } from '../models/ordinaryLayerPerformance';
 import type { Project } from '../models/project';
+import { shotWithRetainedInterpolation } from '../retained-shot-interpolation';
+import { effectDriverTime } from '../models/effectCue';
 import type { Shot } from '../models/shot';
 import { findParticleAnchoredToParts } from '../models/particleEmitter';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
-import { frameTimeMs, TIMELINE_FPS } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, isValidFrameTime, frameTimeMs, TIMELINE_FPS } from '../timeline/frame-grid';
+import { readOwnedListenerExpressionPair, retimeOwnedListenerExpressionPair } from './ComicPerfCueService';
+import { hasTimingContactDependency, resolveOccurrenceExclusiveBounds } from './EditorialCueRetimeService';
 import { planGazeFollow } from './GazeFollowService';
 import { contactHandBones } from '../character-semantic-slots';
-import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
+import { resolveCharacterFaceSourceOrNull } from '../selectors/characterFaceSource';
+import { resolveEffectiveRig, resolveActiveSkinIdAtTime, resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { animatedContactPoints } from './AnimatedContactComparisonService';
 import { inspectGripSlipVersions } from './GripSlipCheckService';
 import { hasCurrentGeneratedContactPass } from './GeneratedContactPass';
@@ -16,7 +21,7 @@ import { assertPropFlightVisible, propCopies, retimeGeneratedPropCatch } from '.
 
 const digest = (value: unknown) => bytesToHex(sha256(stableReceiptJson(value)));
 export type NativeReceipt = {
-  kind: NativeGroupMember['kind']; id: string; mode: NativeGroupMember['mode'];
+  kind: NativeGroupMember['kind'] | 'manual-camera'; id: string; mode: NativeGroupMember['mode'];
   beforeMs: number; afterMs: number; beforeEndMs: number; afterEndMs: number;
   evidence: Record<string, unknown>;
 };
@@ -115,14 +120,118 @@ type BoundCatchSettlement = {
   settle: () => { project: Project; contactGapPx: number; maxHoldGapPx: number };
 };
 
+type ExpressionScope = { sequenceId?: string; occurrenceId?: string };
+function expressionScope(project: Project, shotId: string, scope: ExpressionScope) {
+  const shot = project.shots.find(row => row.id === shotId);
+  if (!shot || project.fps !== TIMELINE_FPS || shot.sharedSceneLink || shot.recurringRules?.length || shot.projectedCompositionId) return;
+  if (scope.sequenceId && scope.occurrenceId) {
+    const bounds = resolveOccurrenceExclusiveBounds(project, scope.sequenceId, scope.occurrenceId);
+    const { span, picked, existing } = bounds;
+    if (bounds.original.id !== shotId || span.rate !== 1 || span.sourceInMs !== 0 || span.sourceOutMs !== span.shot.durationMs || span.shot.recurringRules?.length || span.shot.projectedCompositionId ||
+        picked.dialogueOffsetMs || picked.cueRetimeSelection || picked.intentionalAirborne?.length || picked.intentionalMisses?.length) return;
+    return { shot: span.shot, identity: [scope.sequenceId, scope.occurrenceId, picked.takeId ?? existing?.activeId ?? null,
+      bounds.sourceMin, bounds.sourceMax], sourceMin: bounds.sourceMin, sourceMax: bounds.sourceMax };
+  }
+  if (scope.sequenceId || scope.occurrenceId || !nativeGroupScopeAllowed(project, shot)) return;
+  return { shot, identity: [null, null, null, 0, shot.durationMs], sourceMin: 0, sourceMax: shot.durationMs };
+}
+
+function expressionTrigger(project: Project, shot: Shot, proof: NonNullable<ReturnType<typeof readOwnedListenerExpressionPair>>['proof']) {
+  if (proof.dialogueId) {
+    const line = shot.dialogues.find(row => row.id === proof.dialogueId);
+    const clip = line && shot.audioClips.find(row => row.id === line.audioClipId);
+    return line && clip && [line, clip, project.assets.find(row => row.id === clip.assetId)];
+  }
+  const trigger = proof.eventTrigger;
+  if (trigger?.kind === 'action') return shot.timelineEvents.find(row => row.id === trigger.eventId);
+  const clip = trigger?.kind === 'sfx' ? shot.audioClips.find(row => row.id === trigger.clipId) : undefined;
+  return clip && [clip, project.assets.find(row => row.id === clip.assetId)];
+}
+
+/** Query actual owned expression pairs for a source or exact private appearance.
+ * A receipt is tied to the selected Take and source window, not actor names. */
+export function readGeneratedListenerExpressionMembers(project: Project, shotId: string, layerId: string, scope: ExpressionScope = {}) {
+  try {
+    const selected = expressionScope(project, shotId, scope);
+    const shot = selected?.shot;
+    const actor = shot?.layers.find(layer => layer.id === layerId);
+    if (!selected || !shot || !actor || actor.locked || actor.source.kind !== 'character') return [];
+    return shot.timelineEvents.flatMap(event => {
+      if (event.layerId !== layerId) return [];
+      const pair = readOwnedListenerExpressionPair(shot, event.id, project.fps);
+      if (!pair || !expressionTrigger(project, shot, pair.proof) || !isValidFrameTime(pair.begin.startMs) || !isValidFrameTime(pair.restore.startMs) ||
+          pair.begin.startMs < selected.sourceMin || pair.restore.startMs >= selected.sourceMax) return [];
+      const characterId = actor.source.kind === 'character' ? actor.source.characterId : undefined;
+      const definition = project.characters.find(row => row.id === characterId);
+      const faces = [pair.begin, pair.restore].map(event => {
+        const effective = resolveLayerCharacter(project, actor, resolveActiveSkinIdAtTime(definition, actor, shot.timelineEvents, event.startMs));
+        const face = effective?.expressions?.find(row => row.id === event.expressionId);
+        const source = face?.visualSource ?? (face?.assetId ? { kind: 'image' as const, assetId: face.assetId } : undefined);
+        const actual = source && resolveCharacterFaceSourceOrNull(project, source);
+        if (!actual) return;
+        const assetIds = new Set([actual.assetId, ...(actual.flaGraphic?.resourceAssetIds ?? [])]);
+        return [source, actual, project.assets.filter(asset => assetIds.has(asset.id))];
+      });
+      if (faces.some(face => !face)) return [];
+      return [{ beginEventId: pair.begin.id, restoreEventId: pair.restore.id, expressionId: pair.begin.expressionId,
+        expectedReceipt: digest([project.id, shot.id, selected.identity, actor.source, pair, faces, expressionTrigger(project, shot, pair.proof)]),
+        startFrame: frameIndexForTimeMs(pair.begin.startMs), restoreFrame: frameIndexForTimeMs(pair.restore.startMs),
+        timeDomain: 'shot-source-frames' as const }];
+    });
+  } catch { return []; }
+}
+
+/** Explicit contiguous authored manual keys, bound to the exact Take and
+ * interpolation neighbours. Never infer a key from an auto/hybrid view. */
+export function readManualCameraGroup(project: Project, shotId: string, times: readonly number[], scope: ExpressionScope = {}) {
+  try {
+    const selected = expressionScope(project, shotId, scope);
+    const shot = selected?.shot;
+    const camera = shot?.camera;
+    if (!selected || !shot || camera?.mode !== 'manual' || camera.inheritLegacyMode ||
+        camera.overrides?.length || !times.length || times.length > 128 || new Set(times).size !== times.length) return;
+    const keys = camera.keys.filter(key => times.includes(key.timeMs));
+    const start = camera.keys.indexOf(keys[0]!);
+    const cues = (shot.effectCues ?? []).filter(cue => cue.cameraKeyTimes?.some(time => times.includes(time)));
+    if (keys.length !== times.length || keys.some((key, i) => key !== camera.keys[start + i] ||
+        !key.timeMs || key.dialogueAnchorId || !isValidFrameTime(key.timeMs) ||
+        key.timeMs < selected.sourceMin || key.timeMs >= selected.sourceMax) ||
+        cues.some(cue => effectDriverTime(shot, cue.driver) !== cue.lastDriverMs || cue.cameraKeyTimes!.some(time => !times.includes(time))) ||
+        new Set(cues.flatMap(cue => cue.cameraKeyTimes ?? [])).size !== cues.flatMap(cue => cue.cameraKeyTimes ?? []).length) return;
+    return { expectedKeys: keys, expectedReceipt: digest([project.id, selected.identity, shot.id, camera,
+      shotWithRetainedInterpolation(shot).camera?.keys, cues]), cueIds: cues.map(cue => cue.id) };
+  } catch { return; }
+}
+
+export function manualCameraRetimeRange(shot: Shot, keys: NativeCameraGroup['expectedKeys'], shift: number) {
+  const all = shotWithRetainedInterpolation(shot).camera?.keys ?? [];
+  const first = keys[0]!, last = keys.at(-1)!;
+  const before = all[all.findIndex(key => key.timeMs === first.timeMs) - 1];
+  const after = all[all.findIndex(key => key.timeMs === last.timeMs) + 1];
+  const from = frameIndexForTimeMs(first.timeMs) + shift, to = frameIndexForTimeMs(last.timeMs) + shift;
+  if (from <= 0 || to < from) throw Error('手动机位不能移动初始键或超出源镜。');
+  const start = frameTimeMs(from), end = frameTimeMs(to);
+  if (start <= (before?.timeMs ?? 0) || end >= Math.min(shot.durationMs, after?.timeMs ?? shot.durationMs))
+    throw Error('手动机位不能跨越未选关键帧或镜头边界。');
+  // The native curve is affected over adjacent non-constant continuous
+  // segments, including an immediate retained successor. A constant hold
+  // or step does not affect the entire adjacent interval.
+  const samePose = (a: typeof first, b: typeof first) => a.centerX === b.centerX && a.centerY === b.centerY &&
+    a.zoom === b.zoom && a.rotationDeg === b.rotationDeg;
+  const blends = (a: typeof first, b: typeof first) => !samePose(a, b) &&
+    (a.interpolationToNext !== 'step' || !!a.curveToNext?.bezier);
+  return { startMs: before && blends(before, first) ? before.timeMs : Math.min(first.timeMs, start),
+    endMs: Math.min(shot.durationMs, (after && blends(last, after) ? after.timeMs : Math.max(last.timeMs, end)) + 1) };
+}
+
 export function planNativeGroupRetime(base: Project, edited: Project, shotId: string,
-  input: OrdinaryPositionGroupRetime, followFrames: number | undefined, boundCatch?: BoundCatchSettlement) {
+  input: OrdinaryPositionGroupRetime, followFrames: number | undefined, boundCatch?: BoundCatchSettlement, scopeProject = base) {
   const group = input.nativeGroup;
   if (!group) return { project: edited, members: [] as NativeReceipt[] };
   if (boundCatch && (group.members.length !== 1 || group.members[0]!.kind !== 'generated-catch'))
     throw Error('绑定接住求解器只能消费一个准确生成成员。');
   const original = base.shots.find(shot => shot.id === shotId)!;
-  if (!nativeGroupScopeAllowed(base, original))
+  if (group.members.some(row => row.kind !== 'listener-expression') && !nativeGroupScopeAllowed(base, original))
     throw Error('生成接触或新视线仅可在独立完整源镜共同改时；共享、裁切或已有演法请从原接触入口另留独立镜头。');
   let project = edited;
   const members: NativeReceipt[] = [];
@@ -132,15 +241,48 @@ export function planNativeGroupRetime(base: Project, edited: Project, shotId: st
     if (input.protectedRanges?.some(range => range.endMs > startMs && range.startMs <= endMsInclusive))
       throw Error(label + '：原生影响范围与保护区间重叠；请排除此成员或重新预演。');
   };
-  const shiftFor = (row: NativeGroupMember) => {
+  const shiftFor = (row: Pick<NativeGroupMember, 'mode' | 'offsetFrames'>) => {
     if (row.mode === 'fixed') return 0;
     if (row.mode === 'independent') return row.offsetFrames!;
     if (followFrames === undefined) throw Error('原生跟随成员须明确选择普通动作节拍键。');
     return followFrames;
   };
+  if (group.camera) {
+    const row = group.camera;
+    const proof = readManualCameraGroup(scopeProject, shotId, row.expectedKeys.map(key => key.timeMs),
+      { sequenceId: input.sequenceId, occurrenceId: input.occurrenceId });
+    if (!proof || proof.expectedReceipt !== row.expectedReceipt ||
+        stableReceiptJson(proof.expectedKeys) !== stableReceiptJson(row.expectedKeys))
+      throw Error('手动机位选择或响点绑定已变化，自动、混合及不明确运镜不会共同改时。');
+    const current = project.shots.find(shot => shot.id === shotId)!;
+    if (stableReceiptJson(current.camera) !== stableReceiptJson(original.camera))
+      throw Error('手动机位已被其他成员改动。');
+    const shift = shiftFor(row);
+    const first = row.expectedKeys[0]!, last = row.expectedKeys.at(-1)!;
+    const move = (time: number) => frameTimeMs(frameIndexForTimeMs(time) + shift);
+    if (shift) {
+      const range = manualCameraRetimeRange(current, row.expectedKeys, shift);
+      check('手动机位', range.startMs, range.endMs - 1);
+      // Existing generated contact or new gaze must retain their native
+      // visibility proof. Do not guess a different camera-dependent solution.
+      if (group.members.some(member => member.kind === 'generated-catch' || member.kind === 'new-gaze') ||
+          current.layers.some(layer => layer.contactPasses?.length))
+        throw Error('手动机位与已有接触或新视线的安全依赖无法共同证明；请保留原机位。');
+      const times = new Set(row.expectedKeys.map(key => key.timeMs));
+      const camera = { ...current.camera!, keys: current.camera!.keys.map(key => times.has(key.timeMs) ?
+        { ...key, timeMs: move(key.timeMs) } : key) };
+      const alternate = { ...current, camera, effectCues: current.effectCues?.map(cue => proof.cueIds.includes(cue.id) ?
+        { ...cue, cameraKeyTimes: cue.cameraKeyTimes!.map(move) } : cue) };
+      project = { ...project, shots: project.shots.map(shot => shot.id === shotId ? alternate : shot) };
+    }
+    members.push({ kind: 'manual-camera', id: shotId, mode: row.mode, beforeMs: first.timeMs, afterMs: move(first.timeMs),
+      beforeEndMs: last.timeMs, afterEndMs: move(last.timeMs), evidence: { basis: 'authored-manual-camera-keys',
+        keyTimes: row.expectedKeys.map(key => [key.timeMs, move(key.timeMs)]), cueIds: proof.cueIds,
+        ...(shift ? { requiresVisualReview: true } : { status: 'unchanged' }) } });
+  }
   // Contacts first; new look evaluates the actual candidate object positions.
   for (const row of [...group.members].sort((a, b) => Number(a.kind === 'new-gaze') - Number(b.kind === 'new-gaze'))) {
-    const layerId = row.kind === 'generated-catch' ? row.layerId : row.gaze.layerId;
+    const layerId = row.kind === 'new-gaze' ? row.gaze.layerId : row.layerId;
     const current = project.shots.find(shot => shot.id === shotId)!;
     const sourceLayer = original.layers.find(layer => layer.id === layerId);
     const currentLayer = current.layers.find(layer => layer.id === layerId);
@@ -224,6 +366,56 @@ export function planNativeGroupRetime(base: Project, edited: Project, shotId: st
             contactGapPx: result.contactGapPx, gripCheck, requiresVisualReview: true } });
       } else members.push({ kind: row.kind, id: layerId, mode: row.mode, beforeMs: fromMs, afterMs: fromMs,
         beforeEndMs: releaseMs, afterEndMs: releaseMs, evidence: { status: 'unchanged' } });
+    } else if (row.kind === 'listener-expression') {
+      const scope = { sequenceId: input.sequenceId, occurrenceId: input.occurrenceId };
+      const receipt = readGeneratedListenerExpressionMembers(scopeProject, shotId, layerId, scope).find(info => info.beginEventId === row.beginEventId);
+      const pair = readOwnedListenerExpressionPair(original, row.beginEventId, base.fps);
+      const currentPair = readOwnedListenerExpressionPair(current, row.beginEventId, base.fps);
+      if (!receipt || receipt.expectedReceipt !== row.expectedReceipt || !pair || !currentPair ||
+          stableReceiptJson(pair) !== stableReceiptJson(currentPair) || pair.begin.layerId !== layerId)
+        throw Error(label + '：指定表情事件对、出场或收据已改变；请重新预演。');
+      const { begin, restore } = pair;
+      const from = receipt.startFrame, end = receipt.restoreFrame, to = from + shift, toEnd = end + shift;
+      const fromMs = begin.startMs, endMs = restore.startMs, toMs = frameTimeMs(to), toEndMs = frameTimeMs(toEnd);
+      if (shift) {
+        const ids = [begin.id, restore.id];
+        const eventRef = (id: string) => ids.includes(id);
+        check(label, Math.min(fromMs, toMs), Math.max(endMs, toEndMs));
+        const selected = expressionScope(scopeProject, shotId, scope)!;
+        if (toMs < selected.sourceMin || toEndMs >= selected.sourceMax ||
+            stableReceiptJson(expressionTrigger(base, original, pair.proof)) !== stableReceiptJson(expressionTrigger(project, current, pair.proof)) ||
+            sourceLayer.contactPasses?.length || sourceLayer.contactMarks?.length || sourceLayer.endEffectorLocks?.length || sourceLayer.doorGrip ||
+            sourceLayer.animationTimeLink || sourceLayer.parentAttachment || sourceLayer.parentLayerId || sourceLayer.parentKeys?.length ||
+            sourceLayer.maskTargets?.length || sourceLayer.pinWarp || sourceLayer.proceduralMotion || sourceLayer.controllerTracks?.length ||
+            sourceLayer.effectStack?.length || sourceLayer.visualEffects || sourceLayer.particleEmitter ||
+            hasTimingContactDependency(scopeProject, current, layerId, ids,
+              scope.sequenceId ? { sequenceId: scope.sequenceId, occurrenceId: scope.occurrenceId } : undefined) ||
+            current.layers.some(layer => layer.maskTargets?.includes(layerId) || layer.particleEmitter?.anchor?.layerId === layerId) ||
+            current.effectCues?.some(cue => cue.eventIds.some(eventRef) || cue.driver.kind === 'event' && eventRef(cue.driver.id) ||
+              cue.layerIds.includes(layerId) || cue.sourceLayerId === layerId || cue.anchorLayerId === layerId) ||
+            current.dialogueAnchors?.some(anchor => anchor.target.kind === 'event' && eventRef(anchor.target.eventId) ||
+              anchor.target.kind === 'motion' && anchor.target.layerId === layerId) ||
+            current.timelineMarkers?.some(marker => marker.footContact?.layerId === layerId) ||
+            scopeProject.editorialSequences?.some(sequence => sequence.reveals?.some(reveal =>
+              [reveal.happens, ...reveal.knowledge.map(row => row.at), ...reveal.evidence.map(row => row.at), ...reveal.reactions.map(row => row.at)].some(at =>
+                at.kind === 'driver' && at.shotId === shotId && at.driver.kind === 'event' && eventRef(at.driver.id)))))
+          throw Error(label + '：指定表情存在其他接点、口型或反向依赖；保留原演法，请排除冲突成员。');
+        // This view is only the already-proved materialized source. Reuse
+        // the native independent expression planner, never write the source
+        // or its editorial metadata from this temporary view.
+        const isolated = { ...project, editorialSequences: undefined, activeEditorialSequenceId: undefined, shotTakes: undefined };
+        const result = retimeOwnedListenerExpressionPair(isolated, shotId, row.beginEventId, shift);
+        const alternate = result.shots.find(shot => shot.id === shotId)!;
+        const updated = readOwnedListenerExpressionPair(alternate, row.beginEventId, base.fps);
+        if (!updated || updated.begin.startMs !== toMs || updated.restore.startMs !== toEndMs ||
+            updated.restore.id !== restore.id || stableReceiptJson({ ...alternate, timelineEvents: [] }) !== stableReceiptJson({ ...current, timelineEvents: [] }) ||
+            stableReceiptJson(alternate.timelineEvents.filter(event => !eventRef(event.id))) !== stableReceiptJson(current.timelineEvents.filter(event => !eventRef(event.id))))
+          throw Error(label + '：不能保持明确原生表情及未选内容。');
+        project = { ...project, shots: project.shots.map(shot => shot.id === shotId ? alternate : shot) };
+      }
+      members.push({ kind: row.kind, id: layerId, mode: row.mode, beforeMs: fromMs, afterMs: toMs, beforeEndMs: endMs, afterEndMs: toEndMs,
+        evidence: { basis: 'native-expression-pair', beginEventId: begin.id, restoreEventId: restore.id,
+          ...(shift ? { requiresVisualReview: true } : { status: 'unchanged' }) } });
     } else {
       const gaze = row.gaze;
       const movingParts = new Set(gaze.headTravel === 0 ? gaze.eyePartIds : [...gaze.eyePartIds, ...gaze.headPartIds]);

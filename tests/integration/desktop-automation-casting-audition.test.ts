@@ -92,6 +92,57 @@ it('places explicit trial actors in the saved scene, shows verified vs untried b
         { kind: 'table-slam', actionId: actionHand, partId: hand, pointConfirmed: true }, { kind: 'kneel', actionId: actionKnee, partId: knee, pointConfirmed: true },
       ] }, { characterId: b, try: [] }],
     };
+    {
+      const setId = randomUUID();
+      const choices = [{ id: a, characterId: a, action: { actionId: actionHand, startMs: 0, endMs: frameTimeMs(8) } },
+        { id: b, characterId: b }];
+      const registration = run({ kind: 'start-batch', planId: setId, expectedRevision: before.revision,
+        goal: '批准演员的百版方案', shotIds: [shotId],
+        grid: { version: 1, labelPrefix: '选角', sampling: { kind: 'random', count: 100, seed: 17 }, axes: [
+          { kind: 'casting-role', label: '演员', shotId, layerId, values: [a, b], choices },
+          { kind: 'layer-root-key', label: '道具偏移', shotId, layerId: cupId, timeMs: 0,
+            property: 'transform.offsetX', values: Array.from({ length: 50 }, (_, i) => i + 1) },
+        ] } });
+      expect(registration, JSON.stringify(registration)).toMatchObject({ ok: true, data: { total: 100 } });
+      const getRow = (number: number) => {
+        const page = run({ kind: 'batch-status', setId, offset: number - 1, limit: 1 });
+        if (!page.ok) throw Error(page.message);
+        return (page.data.rows as { id: string; gridRow: { number: number }; producerVersion?: string }[])[0]!;
+      };
+      const selectedRows = [1, 50, 100].map(getRow);
+      const prepared = run({ kind: 'batch-advance', setId, expectedRevision: before.revision,
+        candidateIds: selectedRows.map(row => row.id) });
+      expect(prepared, JSON.stringify(prepared)).toMatchObject({ ok: true, data: { ready: 3 } });
+      for (const number of [1, 50, 100]) {
+        const item = getRow(number);
+        expect(item.producerVersion).toMatch(/^[a-f0-9]{64}$/);
+        expect(run({ kind: 'release', setId, candidateId: item.id })).toMatchObject({ ok: true });
+        const rebuilt = run({ kind: 'batch-rebuild', setId, expectedRevision: before.revision,
+          expectedBaseline: registration.ok && registration.data.baselineDigest, number });
+        expect(rebuilt, JSON.stringify(rebuilt)).toMatchObject({ ok: true, data: { rows: [expect.objectContaining({
+          status: 'ready', gridRow: item.gridRow, producerVersion: item.producerVersion,
+        })] } });
+        expect(getRow(number).id).not.toBe(item.id);
+      }
+      const failedSet = randomUUID(), missingRecipe = randomUUID();
+      expect(run({ kind: 'start-batch', planId: failedSet, expectedRevision: before.revision,
+        goal: '一个不可用配方不能阻断独立演员', shotIds: [shotId],
+        grid: { version: 1, labelPrefix: '隔离', axes: [
+          { kind: 'casting-role', label: '演员', shotId, layerId, values: [missingRecipe, b],
+            choices: [{ id: missingRecipe, characterId: a, action: { actionId: randomUUID(), startMs: 0, endMs: frameTimeMs(8) } },
+              { id: b, characterId: b }] },
+        ] } })).toMatchObject({ ok: true });
+      const failurePage = run({ kind: 'batch-status', setId: failedSet, limit: 2 });
+      if (!failurePage.ok) throw Error(failurePage.message);
+      const failureRows = failurePage.data.rows as { id: string }[];
+      expect(run({ kind: 'batch-advance', setId: failedSet, expectedRevision: before.revision,
+        candidateIds: failureRows.map(row => row.id) })).toMatchObject({ ok: true, data: { ready: 1, failed: 1 } });
+      expect(run({ kind: 'preview', setId: failedSet, candidateId: failureRows[1]!.id, shotId }))
+        .toMatchObject({ ok: true, data: { status: 'previewed' } });
+      run({ kind: 'release', setId: failedSet });
+      expect(editor.getSnapshot()).toBe(before);
+      run({ kind: 'release', setId });
+    }
     const receipt = run({ kind: 'casting-audition', expectedRevision: before.revision, input: baseInput });
     if (!receipt.ok) throw new Error(receipt.message);
     if ((receipt.data.audition as { unavailable?: string }[]).some(row => row.unavailable)) throw new Error(JSON.stringify(receipt.data.audition));

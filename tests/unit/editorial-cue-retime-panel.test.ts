@@ -169,13 +169,17 @@ it('pins a second occurrence sound while preserving source and follows exact off
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
     let unknown: 'not-sent' | 'accepted' | undefined = 'not-sent';
     let acceptanceToken: string | undefined, acknowledgments = 0, settlementSetId: unknown;
-    let waitForClose = false, acceptRequests = 0;
+    let waitForClose = false, acceptRequests = 0, failKnownLookup = false, failKnownAck = false;
     let finishPendingLookup: (() => void) | undefined;
     let delayCloseLookup = false, finishCloseLookup: (() => void) | undefined, previewRequests = 0;
     vi.stubGlobal('pandaStage',{desktopAutomation:{rehearsal: async (request: {name:string;action?:Record<string,unknown>}) => {
       if (request.name==='query') return {ok:true,data:{session}};
       if (request.action?.kind==='occurrence-sound-ack') {
         expect(request.action).toMatchObject({setId:settlementSetId,acceptanceReceipt:acceptanceToken});
+        if (failKnownAck) {
+          failKnownAck=false;
+          return {ok:false,code:'UNAVAILABLE',message:'原采纳回执暂不能确认'};
+        }
         acceptanceToken=undefined; acknowledgments++; return {ok:true,data:{status:'occurrence-sound-acknowledged'}};
       }
       if (request.action?.kind==='occurrence-sound-accept' && unknown) {
@@ -185,11 +189,19 @@ it('pins a second occurrence sound while preserving source and follows exact off
         throw Error('transport disconnected');
       }
       if (request.action?.kind==='occurrence-sound-preview') previewRequests++;
+      if (request.action?.kind==='occurrence-sound-find' && failKnownLookup) {
+        failKnownLookup=false;
+        return {ok:false,code:'UNAVAILABLE',outcomeUnknown:true,message:'原响点采纳仍在结算'};
+      }
       if (request.action?.kind==='occurrence-sound-find' && delayCloseLookup)
         return new Promise(resolve => { finishCloseLookup = () => resolve(dispatch(request.action!,soundId)); });
       if (request.action?.kind==='occurrence-sound-find' && acceptanceToken && waitForClose)
         return new Promise(resolve => { finishPendingLookup = () => resolve({ok:false,code:'UNAVAILABLE',outcomeUnknown:true,message:'原响点采纳仍在结算'}); });
       const result=dispatch(request.action!,soundId);
+      if (request.action?.kind==='occurrence-sound-accept' && !result.ok && !result.outcomeUnknown) {
+        acceptRequests++;
+        acceptanceToken=crypto.randomUUID(); settlementSetId=request.action.setId;
+      }
       if (request.action?.kind==='occurrence-sound-find' && acceptanceToken && result.ok && result.data.setId===settlementSetId)
         return {ok:true,data:{...result.data,acceptanceReceipt:acceptanceToken}};
       return result;
@@ -228,6 +240,37 @@ it('pins a second occurrence sound while preserving source and follows exact off
       await act(async()=>finishCloseLookup!());
       expect(document.activeElement).toBe(opener);
       expect(opener.getAttribute('aria-disabled')).toBeNull();
+      // A distinct preview generation can already have reopened by the time
+      // an acceptance arrives. The native command explicitly rejects it,
+      // rather than creating a write with unknown outcome. Other already
+      // reviewed choices must survive this rejection and the actual close.
+      unknown=undefined;
+      const previewButtons = () => [...host.querySelectorAll('button')].filter(button=>button.textContent==='试听此出场');
+      const acceptButtons = () => [...host.querySelectorAll('button')].filter(button=>button.textContent==='仅采纳此响点');
+      await act(async()=>previewButtons()[1]!.click());
+      generation=undefined;
+      expect(acceptButtons().slice(0,2).every(button=>!button.disabled)).toBe(true);
+      generation=2;
+      await act(async()=>acceptButtons()[1]!.click());
+      expect(editorProjectStore.getSnapshot()).toBe(guiSnapshot);
+      expect(host.textContent).toContain('请先关闭当前预览窗口');
+      expect(acceptButtons().slice(0,2).every(button=>!button.disabled)).toBe(true);
+      // Exact rejection remains authoritative even if the first recovery
+      // lookup fails; manually finding the original receipt after close must
+      // not erase the earlier independently reviewed alternative.
+      generation=3; failKnownLookup=true;
+      await act(async()=>acceptButtons()[0]!.click());
+      expect(acceptButtons().every(button=>button.disabled)).toBe(true);
+      expect(host.textContent).toContain('原响点采纳仍在结算');
+      generation=undefined; failKnownAck=true;
+      await click('找回本次试听／采纳结果');
+      expect(host.textContent).toContain('原采纳回执暂不能确认');
+      expect(acceptButtons().every(button=>button.disabled)).toBe(true);
+      await click('找回本次试听／采纳结果');
+      expect(host.textContent).toContain('请先关闭当前预览窗口');
+      expect(acceptButtons().slice(0,2).every(button=>!button.disabled)).toBe(true);
+      expect(editorProjectStore.getSnapshot()).toBe(guiSnapshot);
+      unknown='not-sent';
       // Exercise a second close racing an unsettled accept.
       await click('试听此出场');
       await act(async()=>root.render(createElement(EditorialOccurrenceSound,{snapshot:guiSnapshot,
@@ -256,8 +299,8 @@ it('pins a second occurrence sound while preserving source and follows exact off
       expect(editorialClock(editorProjectStore.getSnapshot()!.project).spans[1]!.shot.audioClips[0]!.startMs).toBe(325);
       expect(host.textContent).toContain('当前出场仍引用该演法');
       expect(host.textContent).toContain('已采纳响点');
-      expect(acknowledgments).toBe(2);
-      expect(acceptRequests).toBe(2); // No write replay by automatic recovery.
+      expect(acknowledgments).toBe(4);
+      expect(acceptRequests).toBe(4); // No write replay by automatic or manual recovery.
       expect(host.textContent).not.toContain(editorProjectStore.getSnapshot()!.project.editorialSequences![0]!.occurrences[1]!.takeId!);
     } finally { await act(async()=>root.unmount()); host.remove(); vi.unstubAllGlobals(); }
   } finally { editorProjectStore.clear(); }

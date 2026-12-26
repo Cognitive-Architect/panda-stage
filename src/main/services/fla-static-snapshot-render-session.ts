@@ -211,6 +211,8 @@ export class FlaStaticSnapshotRenderSession {
     sourceSha256: string;
     roots?: FlaRenderableTargetDirectory;
     states?: FlaRenderableTargetDirectory;
+    omittedRoots?: FlaRenderableTargetDirectory;
+    omittedStates?: FlaRenderableTargetDirectory;
   } | null = null;
   private preparedDisplaySourceEpoch = 0;
   private closed = false;
@@ -385,10 +387,14 @@ export class FlaStaticSnapshotRenderSession {
     const mode = options.includeAuthoredStates ? 'states' : 'roots';
     const matchingCache = this.directoryCache?.sessionId === sessionId &&
       this.directoryCache.sourceSha256 === source.sha256 ? this.directoryCache : null;
-    const cachedDirectory = matchingCache?.[mode];
+    const omittedMode = options.includeAuthoredStates ? 'omittedStates' : 'omittedRoots';
+    const cachedDirectory = matchingCache?.[options.directoryFor?.onlyOmitted ? omittedMode : mode];
     if (!this.closed && options.directoryFor && cachedDirectory) {
       return { ok: true, entries: [], omittedCandidateCount: 0, summary: '候选目录',
         directory: queryRenderableTargetDirectory(cachedDirectory, options.directoryFor) };
+    }
+    if (options.directoryFor?.onlyOmitted) {
+      return { ok: false, code: 'RENDER_FAILED', message: '候选检查目录已失效，请重新读取候选。' };
     }
     const catalogOperation = this.registerCatalogOperation(source, sessionId);
     const execution: FlaStaticSnapshotDisplaySourceExecution = {
@@ -439,6 +445,11 @@ export class FlaStaticSnapshotRenderSession {
         execution,
       );
       const current = this.isCatalogOperationCurrent(catalogOperation);
+      if (current && result.ok && result.omittedDirectory) {
+        const currentCache = this.directoryCache?.sessionId === sessionId &&
+          this.directoryCache.sourceSha256 === source.sha256 ? this.directoryCache : null;
+        this.directoryCache = { ...currentCache, sessionId, sourceSha256: source.sha256, [omittedMode]: result.omittedDirectory };
+      }
       const finalResult = current
         ? result
         : {

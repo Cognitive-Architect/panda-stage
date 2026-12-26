@@ -1828,6 +1828,10 @@ it('retains independent short and full replay after completion and revokes an op
     progress: { basis: 'main-admission-to-verified-artifacts', clientPresentation: 'not-observed-by-main',
       targetReadableMs: 900, openingPicturesReadableMs: 1500, openingSoundReadyMs: 2000, fullReadyMs: 6000,
       queuedMs: 50, pictureFreezeMs: 120, pictureCaptureMs: 300, pictureVerifyMs: 30, publicationMs: 10,
+      sourceSelectionMs: 8, pictureStages: [
+        { candidateId: setId, stage: 'target', requestedFrames: 1, keyFramesChecked: 1, proofMs: 3, freezeMs: 30, captureMs: 40, verifyMs: 5 },
+        { candidateId, stage: 'prefix', requestedFrames: 11, keyFramesChecked: 11, proofMs: 16 },
+      ],
       soundtrackStages: [{ candidateId: setId, stage: 'opening', outcome: 'reused', sourceVerifyMs: 15 },
         { candidateId: setId, stage: 'full', outcome: 'mixed', preparationMs: 25, sourcePreparationMs: 27, mixMs: 200, pcmVerifyMs: 3, filePublishMs: 1 }],
       lanes: [{ candidateId: setId, targetPngReadableMs: 500, openingSoundReadyMs: 1700, openingSound: 'verified-waveform' },
@@ -1848,6 +1852,10 @@ it('retains independent short and full replay after completion and revokes an op
     expect(host.textContent).toContain('目标 PNG 齐 900 ms · 节拍画格齐 1500 ms · 各版节拍同期声准备 2000 ms');
     expect(host.textContent).toContain('候选 A · 目标 PNG 900 ms · 明确静音 2000 ms');
     expect(host.textContent).toContain('排队 50 ms');
+    expect(host.textContent).toContain('受理前候选匹配：8 ms');
+    expect(host.textContent).toContain('原版 · 目标画格 · 请求 1 格、检查 1 格画面键');
+    expect(host.textContent).toContain('候选 A · 邻帧与短窗 · 请求 11 格、检查 11 格画面键');
+    expect(host.textContent).toContain('复用证明 3 ms · 冻结 30 ms · 捕获/写盘 40 ms · 画格核验 5 ms');
     expect(host.textContent).toContain('原版 · 短片 · 复用同期声');
     expect(host.textContent).toContain('源字节核验 15 ms');
     expect(host.textContent).toContain('原版 · 整段 · 重新混音');

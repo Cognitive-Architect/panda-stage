@@ -401,6 +401,17 @@ describe('stage composite cache signature: evaluated pin-warp mesh (#1471 R3)', 
     expect(second).not.toBe(first);
   });
 
+  it('keys bitmap skin raster by exact vertices, UV and triangle order, not rounded pose', () => {
+    const base = baseInput();
+    const mesh = poseMesh(18, 24);
+    const key = (bitmapSkin: EvaluatedPinWarpMesh) => signature({
+      ...base, orderedParts: base.orderedParts.map((part, i) => i === 0 ? { ...part, bitmapSkin } : part),
+    });
+    expect(key({ ...mesh, vertices: mesh.vertices.map((v, i) => i ? v : { ...v, x: v.x + 0.00001 }) })).not.toBe(key(mesh));
+    expect(key({ ...mesh, uvPerVertex: mesh.uvPerVertex.map((v, i) => i ? v : { ...v, y: v.y + 0.00001 }) })).not.toBe(key(mesh));
+    expect(key({ ...mesh, triangles: [...mesh.triangles].reverse() })).not.toBe(key(mesh));
+  });
+
   it('stays stable for the same pose recreated with fresh mesh objects', () => {
     const base = baseInput();
     expect(signature({ ...base, pinWarp: validPose(poseMesh(18, 24)) })).toBe(

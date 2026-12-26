@@ -15,7 +15,7 @@ import { stableReceiptJson } from '../domain/scene/stable-receipt-json';
 import { applyRehearsalChanges, readRehearsalValue, readShotTake, shotTakeOverrides, type RehearsalChange, type RehearsalScopeOptions } from '../domain/services/RehearsalChanges';
 import { rehearsalSemanticContext } from '../domain/services/rehearsal-semantic-guards';
 import { reachableCompositionShots } from '../domain/composition-playback';
-import { IntentionalAirborneDeclarationSchema, IntentionalMissDeclarationSchema, type EditorialTransition } from '../domain/models/editorialSequence';
+import { IntentionalAirborneDeclarationSchema, IntentionalDeformationDeclarationSchema, IntentionalMissDeclarationSchema, type EditorialTransition } from '../domain/models/editorialSequence';
 import { ANY_EVENT_TYPE_LABEL } from '../domain/services/TimelineEventBatchService';
 import type { Project } from '../domain/models/project';
 import { editorialClock, editorialSequence, editorialView, type EditorialSpan } from '../domain/selectors/editorialClock';
@@ -88,7 +88,13 @@ export function editorialReviewTargets(audition: Project, shotId: string, occurr
     ...(shot.timelineMarkers ?? []).filter(row => (!layerId || row.footContact?.layerId === layerId) && row.timeMs === sourceTimeMs)
       .map(row => ({ kind: 'marker' as const, id: row.id, label: '标记 · ' + row.name })),
   ];
-  return { layers, sources, sourceTimeMs };
+  const actor = shot.layers.find(row => row.id === layerId && row.source.kind === 'character');
+  const actorCharacterId=actor?.source.kind==='character'?actor.source.characterId:undefined;
+  const effective = actor && resolveLayerCharacter(audition, actor,
+    resolveActiveSkinIdAtTime(audition.characters.find(row=>row.id===actorCharacterId),actor,shot.timelineEvents,sourceTimeMs));
+  const deformationBones = !sample.transition && actor && effective?.mode === 'adaptive-parts' && !activeRiglessAppearance(effective, actor)
+    ? effective.bones?.map(bone => ({ id: bone.id, label: bone.name })) ?? [] : [];
+  return { layers, sources, sourceTimeMs, deformationBones };
 }
 
 /** Pin the exact non-clock event semantics and resolved action definition.
@@ -548,12 +554,125 @@ type EditorialReviewPosition = Pick<EditorialReviewEvidence, 'authored' | 'techn
   position: NonNullable<EditorialReviewEvidence['position']>;
 };
 
+type Deformation = Extract<NonNullable<EditorialReviewClue['technique']>, {kind:'intentional-deformation'}>;
+
+function deformationSource(project: Project, shot: Shot, actor: Layer, event: TimelineEvent, sourceTimeMs: number, rule: Deformation['rule']) {
+  if (actor.source.kind!=='character') return;
+  const characterId=actor.source.characterId;
+  const effective = resolveLayerCharacter(project, actor, resolveActiveSkinIdAtTime(project.characters.find(row=>row.id===characterId),actor,shot.timelineEvents,sourceTimeMs));
+  const semanticEventIdentity = airborneEventIdentity(project, actor, event);
+  const eventIdentity=semanticEventIdentity&&bytesToHex(sha256(stableReceiptJson({semanticEventIdentity,event})));
+  const registration = airborneActorIdentity(project, shot, actor, sourceTimeMs);
+  // We have a native bone-origin measurement, not a guarantee about a
+  // transformed mesh, occluder or any unselected relation.
+  if (actor.source.kind !== 'character' || !eventIdentity || !registration || effective?.mode !== 'adaptive-parts' ||
+      activeRiglessAppearance(effective,actor) || !effective.bones?.some(bone=>bone.id===rule.boneId) ||
+      resolveLayerParentBindingAtTime(actor,sourceTimeMs).parentLayerId) return;
+  const { name, locked, zIndex, ...authored } = actor;
+  void name; void locked; void zIndex;
+  const actorIdentity = bytesToHex(sha256(stableReceiptJson({
+    registration, authored, rule, otherEvents: shot.timelineEvents.filter(row=>row.layerId===actor.id&&row.id!==event.id),
+    fps: project.fps,
+  })));
+  return {eventIdentity,actorIdentity};
+}
+
+function deformationReview(project:Project, shotId:string, clue:EditorialReviewClue, capture?: (frame:number,sourceMs:number,point:{x:number;y:number})=>void) {
+  if (clue.technique?.kind!=='intentional-deformation' || clue.source?.kind!=='timeline-event' || !clue.layerId) return;
+  const technique = clue.technique;
+  const sample = editorialReviewFrame(project,shotId,clue.occurrenceId,clue.frame);
+  if (!sample) return;
+  const actor = sample.shot.layers.find(row=>row.id===clue.layerId && row.source.kind==='character');
+  const event = sample.shot.timelineEvents.find(row=>row.id===clue.source?.id&&row.layerId===actor?.id);
+  const occurrence = sample.span?.occurrence;
+  const takeId = occurrence?.takeId??project.shotTakes?.find(row=>row.shotId===shotId)?.activeId??null;
+  const saved = occurrence?.intentionalDeformations?.find(row=>row.layerId===clue.layerId&&row.eventId===clue.source?.id&&
+    row.rule.boneId===technique.rule.boneId&&row.rule.maxStepPx===technique.rule.maxStepPx&&
+    row.startOffsetMs===technique.startOffsetMs&&row.endOffsetMs===technique.endOffsetMs);
+  const source = actor && event && deformationSource(project,sample.shot,actor,event,sample.sourceTimeMs,technique.rule);
+  const valid = !!(source && saved && occurrence && actor?.source.kind==='character' && !sample.transition &&
+    !sample.span?.reverse && sample.span?.rate===1 && saved.projectId===project.id && saved.sequenceId===project.activeEditorialSequenceId &&
+    saved.occurrenceId===clue.occurrenceId && saved.shotId===shotId && saved.takeId===takeId &&
+    saved.characterId===actor.source.characterId && saved.eventIdentity===source.eventIdentity && saved.actorIdentity===source.actorIdentity &&
+    (!takeId||project.shotTakes?.some(row=>row.shotId===shotId&&row.takes.some(take=>take.id===takeId))));
+  const start = event && event.startMs + technique.startOffsetMs;
+  const end = event && event.startMs + technique.endOffsetMs;
+  const inside = (time:number) => start!==undefined&&end!==undefined&&event!==undefined&&end<=event.endMs&&time>=start&&time<end;
+  const before = clue.frame>0 ? editorialReviewFrame(project,shotId,clue.occurrenceId,clue.frame-1) : undefined;
+  let deformation: NonNullable<EditorialReviewPosition['technique']>['deformation'] = undefined;
+  // Geometry is measured even outside the saved declaration. An exception
+  // needs both actual adjacent endpoints in the same proved source window.
+  if (before && actor && event && !sample.transition && !before.transition && !sample.span?.reverse && sample.span?.rate===1) try {
+    const pointAt = (row: typeof sample) => {
+      const evaluated = evaluateExportShotAtTime(project,row.shot,row.sourceTimeMs,undefined,undefined,undefined,undefined,clue.occurrenceId);
+      return readAuditSupportPoint(project,row.shot,evaluated.layers,{layerId:actor.id,boneId:technique.rule.boneId,startFrame:0,endFrame:0});
+    };
+    const a=pointAt(before), b=pointAt(sample);
+    if (a&&b) {
+      capture?.(clue.frame-1,before.sourceTimeMs,a); capture?.(clue.frame,sample.sourceTimeMs,b);
+      const distancePx=Math.hypot(b.x-a.x,b.y-a.y);
+      const beforeSource=deformationSource(project,before.shot,actor,event,before.sourceTimeMs,technique.rule);
+      const intentional=valid&&inside(before.sourceTimeMs)&&inside(sample.sourceTimeMs)&&beforeSource?.actorIdentity===source?.actorIdentity;
+      deformation={rule:technique.rule,beforeFrame:clue.frame-1,afterFrame:clue.frame,beforeSourceMs:before.sourceTimeMs,
+        afterSourceMs:sample.sourceTimeMs,distancePx,status:distancePx<=technique.rule.maxStepPx?'within-limit':intentional?'intentional':'difference'};
+    }
+  } catch { /* Unknown native geometry never receives an exception. */ }
+  return {kind:'intentional-deformation' as const,...(saved&&{recorded:true as const,reason:saved.reason}),
+    ...(start!==undefined&&end!==undefined&&{sourceStartMs:start,sourceEndMs:end}),...(deformation&&{deformation}),
+    status:valid&&deformation?(inside(sample.sourceTimeMs)?'declared-in-window' as const:'outside-window' as const):'unavailable' as const};
+}
+
+/** These are native points, not rendered-pixel inference. Main must match
+ * both retained output frames and source clocks before reporting them. */
+export function editorialDeformationAudit(project:Project,shotId:string,clue:EditorialReviewClue,frames:readonly number[]) {
+  if (clue.technique?.kind!=='intentional-deformation'||!clue.layerId) return;
+  const points=new Map<number,{sourceMs:number;point:{x:number;y:number}}>();
+  const intentional=new Map<number,string>();
+  const key=clue.layerId+':'+clue.technique.rule.boneId;
+  for(const frame of frames.slice(1)) {
+    const review=deformationReview(project,shotId,{...clue,frame},(f,sourceMs,point)=>points.set(f,{sourceMs,point}));
+    if(review?.deformation?.status==='intentional'&&review.reason) intentional.set(frame,review.reason);
+  }
+  return {key,points,intentional};
+}
+
+export function saveIntentionalDeformation(project:Project,sequenceId:string,shotId:string,clue:EditorialReviewClue,expectedTakeId:string|null) {
+  const sequence=editorialSequence(project,sequenceId), occurrence=sequence?.occurrences.find(row=>row.id===clue.occurrenceId);
+  const audition=editorialView(project,sequenceId);
+  const sample=editorialReviewFrame(audition,shotId,clue.occurrenceId,clue.frame);
+  const actor=sample?.shot.layers.find(row=>row.id===clue.layerId&&row.source.kind==='character');
+  const event=clue.source?.kind==='timeline-event'&&sample?.shot.timelineEvents.find(row=>row.id===clue.source?.id&&row.layerId===actor?.id);
+  const technique=clue.technique;
+  const takeId=occurrence?.takeId??project.shotTakes?.find(row=>row.shotId===shotId)?.activeId??null;
+  if (!sequence||!occurrence||!sample||sample.transition||sample.span?.reverse||sample.span?.rate!==1||!actor||actor.source.kind!=='character'||!event||
+      technique?.kind!=='intentional-deformation'||(occurrence.takeId??null)!==expectedTakeId||
+      takeId&&!project.shotTakes?.some(row=>row.shotId===shotId&&row.takes.some(take=>take.id===takeId))||
+      event.startMs+technique.endOffsetMs>event.endMs||
+      sample.sourceTimeMs<event.startMs+technique.startOffsetMs||sample.sourceTimeMs>=event.startMs+technique.endOffsetMs)
+    throw Error('请明确当前出镜、事件、关节与源相对帧段；未保存声明。');
+  const source=deformationSource(audition,sample.shot,actor,event,sample.sourceTimeMs,technique.rule);
+  if (!source) throw Error('不能核实同一原生关节和事件；未保存声明。');
+  const value=IntentionalDeformationDeclarationSchema.parse({projectId:project.id,sequenceId,occurrenceId:occurrence.id,shotId,takeId,
+    layerId:actor.id,characterId:actor.source.characterId,eventId:event.id,...source,rule:technique.rule,
+    startOffsetMs:technique.startOffsetMs,endOffsetMs:technique.endOffsetMs,reason:clue.note});
+  return saveEditorialSequence(project,{...sequence,occurrences:sequence.occurrences.map(row=>row.id!==occurrence.id?row:{
+    ...row,intentionalDeformations:[...(row.intentionalDeformations??[]).filter(item=>item.layerId!==value.layerId||
+      item.eventId!==value.eventId||item.rule.boneId!==value.rule.boneId||item.rule.maxStepPx!==value.rule.maxStepPx||
+      item.startOffsetMs!==value.startOffsetMs||item.endOffsetMs!==value.endOffsetMs),value]})});
+}
+
 export function editorialReviewPosition(audition: Project, shotId: string, clue: EditorialReviewClue): EditorialReviewPosition | undefined {
   const sample = editorialReviewFrame(audition, shotId, clue.occurrenceId, clue.frame);
   if (!sample) return;
   const { timeMs, sourceTimeMs, shot, span, transition } = sample;
   const hasTarget = (!clue.layerId || shot.layers.some(layer => layer.id === clue.layerId)) &&
     (!clue.source || matchesAuditNoteSource(shot, sourceTimeMs, clue.source, clue.layerId));
+  if (clue.technique?.kind==='intentional-deformation') {
+    const technique=deformationReview(audition,shotId,clue);
+    return {position:{occurrenceId:clue.occurrenceId,shotId,frame:clue.frame,timeMs,sourceTimeMs,
+      ...(span?.occurrence?.takeId&&{takeId:span.occurrence.takeId})},
+      ...(technique&&{technique}),authored:hasTarget?'matched':'unavailable'};
+  }
   const saved = span?.occurrence?.intentionalAirborne?.find(row => row.layerId === clue.layerId &&
     clue.source?.kind === 'timeline-event' && row.eventId === clue.source.id);
   const miss = clue.technique?.kind==='intentional-miss' ? clue.technique.relation : undefined;
@@ -836,6 +955,7 @@ export function isolateEditorialOccurrenceShot(
   shotId: string,
   changes: readonly RehearsalChange[],
   projection: RehearsalScopeOptions,
+  previewIdentity: { takeId: string; baseTakeId: string },
 ): Project {
   const sequence = edited.editorialSequences?.find(row => row.id === sequenceId);
   const occurrence = sequence?.occurrences.find(row => row.id === occurrenceId);
@@ -873,8 +993,8 @@ export function isolateEditorialOccurrenceShot(
     if (applied.conflicts.length) throw new Error('候选改动与该出镜已锁定的演法冲突。');
     targetShot = applied.project.shots.find(shot => shot.id === shotId)!;
   }
-  const previewTakeId = globalThis.crypto.randomUUID();
-  const activeId = existingSet?.activeId ?? globalThis.crypto.randomUUID();
+  const previewTakeId = previewIdentity.takeId;
+  const activeId = existingSet?.activeId ?? previewIdentity.baseTakeId;
   const usedNames = new Set(existingSet?.takes.map(take => take.name) ?? []);
   const previewName = usedNames.has('候选出镜') ? `候选出镜 ${previewTakeId.slice(0, 8)}` : '候选出镜';
   const previewTake = { id: previewTakeId, name: previewName, overrides: shotTakeOverrides(shotBefore, targetShot) };

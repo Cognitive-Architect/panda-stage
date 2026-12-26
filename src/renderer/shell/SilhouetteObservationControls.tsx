@@ -14,6 +14,14 @@ const Receipt = z.object({
   frameSamples: z.array(z.object({
     shotTimeMs: z.int().nonnegative(), status: z.enum(['unknown', 'measured']),
     protrusionPx: z.number().nullable().optional(), visibleAlphaFraction: z.number().nullable().optional(),
+    visibilityBreakdown: z.object({ scope: z.enum(['in-stage-alpha-only', 'full-contour-alpha']),
+      fullContourVisibleFraction: z.number().min(0).max(1).nullable(),
+      outOfStageLossFraction: z.number().min(0).max(1).optional(),
+      selfClipLossFraction: z.number().min(0).max(1).nullable().optional(),
+      selfOcclusionLossFraction: z.number().min(0).max(1).nullable().optional(),
+      maskLossFraction: z.number().min(0).max(1).nullable(),
+      foregroundLossFraction: z.number().min(0).max(1).nullable(),
+    }).optional(),
   })).max(MAX_SILHOUETTE_WINDOW_FRAMES),
   peakAmongMeasuredSamples: z.object({ shotTimeMs: z.int().nonnegative(), protrusionPx: z.number() }).nullable().optional(),
 });
@@ -84,8 +92,10 @@ export function SilhouetteObservationControls({ project, shot, revision, session
   }
 
   if (!choices.length || count <= 0) return null;
-  const verified = receipt?.mediaFreshness === 'verified-current' && (receipt.status === 'completed' || receipt.status === 'partial');
+  const verifiedMedia = receipt?.mediaFreshness === 'verified-current';
+  const verified = verifiedMedia && (receipt.status === 'completed' || receipt.status === 'partial');
   const format = (ms: number) => 'F' + frameIndexForTimeMs(ms, project.fps);
+  const percent = (value: number | null | undefined) => value == null ? '未知' : (value * 100).toFixed(1) + '%';
   return <details><summary>原生部件轮廓与外伸</summary>
     <p>仅测当前正式镜头中的同一角色，选择指尖部件与排除手臂的躯干部件。实际像素来自原生透明画面；出画、自遮挡及前景贡献未能证明时保持未知。不测未采用的排练候选。</p>
     <fieldset disabled={blocked || busy}>
@@ -121,10 +131,18 @@ export function SilhouetteObservationControls({ project, shot, revision, session
       <p>{receipt.status === 'running' ? '已进入观察队列，完成后核对当前证据。' : verified
         ? '已核对当前素材：' + receipt.measuredSamples + '/' + receipt.frameSamples.length + ' 帧。'
         : '尚无当前可核验的真实轮廓证据。'} {receipt.reason}</p>
-      <p>仅限画面内轮廓；全轮廓、出画与部件可见贡献未知。</p>
+      <p>外伸仍按画面内像素；仅在完整轮廓原生栅格已核对时显示全轮廓与出画比例，部件可见贡献未知（无法证明时）。</p>
       {verified && receipt.peakAmongMeasuredSamples && <p>已测帧峰值：{format(receipt.peakAmongMeasuredSamples.shotTimeMs)} · {receipt.peakAmongMeasuredSamples.protrusionPx.toFixed(2)} px。</p>}
       <ul>{receipt.frameSamples.map(sample => <li key={sample.shotTimeMs}>{format(sample.shotTimeMs)}：{verified &&
-        sample.status === 'measured' && typeof sample.protrusionPx === 'number' ? sample.protrusionPx.toFixed(2) + ' px' : '未知／未查'}</li>)}</ul>
+        sample.status === 'measured' && typeof sample.protrusionPx === 'number' ? sample.protrusionPx.toFixed(2) + ' px' : '未知／未查'}
+        {verifiedMedia && sample.visibilityBreakdown?.scope === 'full-contour-alpha' && <span>
+          {' · 出画 ' + percent(sample.visibilityBreakdown.outOfStageLossFraction) +
+            ' · 自裁 ' + percent(sample.visibilityBreakdown.selfClipLossFraction) +
+            ' · 自遮挡 ' + percent(sample.visibilityBreakdown.selfOcclusionLossFraction) +
+            ' · 遮罩 ' + percent(sample.visibilityBreakdown.maskLossFraction) +
+            ' · 前景 ' + percent(sample.visibilityBreakdown.foregroundLossFraction) +
+            ' · 全轮廓可见 ' + percent(sample.visibilityBreakdown.fullContourVisibleFraction)}
+        </span>}</li>)}</ul>
       {verified && receipt.frameSamples.some(sample => sample.status === 'unknown') &&
         <p>未知帧不桥接为连续证据。可重新测量原窗口；不会把不同冻结任务自动拼成一个结果。</p>}
     </div>}

@@ -227,8 +227,8 @@ function assertIndependentListenerShot(project: Project, shot: Shot) {
  * dialogue timing retains its original window; other events authorize a reaction
  * relative to their explicit anchor, not a retime of the triggering content. */
 function listenerAnchor(project: Project, shot: Shot, input: { dialogueId?: string; eventTrigger?: ComicListenerEventTrigger;
-  listenerLayerId: string; knowledge?: unknown }) {
-  if (Boolean(input.dialogueId) === Boolean(input.eventTrigger) || input.eventTrigger && !input.knowledge)
+  listenerLayerId: string; knowledge?: unknown }, verifiedOwnedPair = false) {
+  if (Boolean(input.dialogueId) === Boolean(input.eventTrigger) || input.eventTrigger && !input.knowledge && !verifiedOwnedPair)
     throw Error('请选择一个明确触发源和作者知情状态。');
   const trigger = input.eventTrigger;
   if (!trigger) {
@@ -468,8 +468,9 @@ export function comicListenerEnsembleObservation(project: Project, shot: Shot, g
     ...(lane && { beat }) };
 }
 
-function auditionListenerEnsemble(project: Project, shot: Shot, declaration: ComicListenerEnsemble): Project {
+function auditionListenerEnsemble(project: Project, shot: Shot, declaration: ComicListenerEnsemble, createId: () => string): Project {
   const input = ComicListenerEnsembleSchema.parse(declaration);
+  if (input.scope.privateOccurrence) throw Error('独立出场须通过原生出场候选采纳，不能写源镜。');
   // Existing native gaze plans address source-shot channels; never let this
   // declaration edit another Take, trimmed appearance or repeated source.
   assertIndependentListenerShot(project, shot);
@@ -489,17 +490,27 @@ function auditionListenerEnsemble(project: Project, shot: Shot, declaration: Com
   // The formal native planner refuses moving parts with dependent attachments.
   const changes = new Map<string, Shot['layers'][number]>();
   const events = new Map<string, TimelineEvent>();
+  const inserted: TimelineEvent[] = [];
   for (const member of input.members) {
     const layer = shot.layers.find(row => row.id === member.listenerLayerId && row.source.kind === 'character');
     if (!layer) throw Error('指定听者已不存在。');
-    listenerAnchor(project, shot, { ...trigger, listenerLayerId: layer.id, knowledge: member.knowledge });
+    const ownTrigger = input.eventTrigger;
+    if (member.channel === 'expression' &&
+      (input.dialogueId && shot.dialogues.some(row => row.id === input.dialogueId && row.speakerLayerId === layer.id) ||
+       ownTrigger?.kind === 'action' && shot.timelineEvents.some(row => row.id === ownTrigger.eventId && row.layerId === layer.id))) continue;
     if (member.channel === 'none') continue;
+    listenerAnchor(project, shot, { ...trigger, listenerLayerId: layer.id, knowledge: member.knowledge });
     const { offsetFrames } = member;
     try {
       if (member.channel === 'reaction') {
         const candidate = auditionListenerReaction(project, shot, { ...trigger, listenerLayerId: member.listenerLayerId,
           eventId: member.eventId, knowledge: member.knowledge, mode: 'delay-two' }, offsetFrames);
         events.set(member.eventId, candidate.shots.find(row => row.id === shot.id)!.timelineEvents.find(row => row.id === member.eventId)!);
+      } else if (member.channel === 'expression') {
+        const { channel: ignored, offsetFrames: expressionOffset, ...selection } = member; void ignored;
+        const candidate = auditionListenerExpression(project, shot, { ...trigger, ...selection, mode: 'immediate' }, createId, expressionOffset);
+        inserted.push(...candidate.shots.find(row => row.id === shot.id)!.timelineEvents.filter(event =>
+          !shot.timelineEvents.some(old => old.id === event.id)));
       } else {
         const { channel: ignored, offsetFrames: gazeOffset, ...look } = member; void ignored;
         const candidate = auditionListenerGaze(project, shot, { ...trigger, ...look, mode: 'immediate' }, gazeOffset);
@@ -507,54 +518,72 @@ function auditionListenerEnsemble(project: Project, shot: Shot, declaration: Com
         changes.set(layer.id, edited);
       }
     } catch (error) {
+      // A known expression-specific protection failure leaves only this actor
+      // untouched. Do not swallow failures of other native channels.
+      if (member.channel === 'expression' && error instanceof ListenerExpressionConflict) continue;
       throw Error(layer.name + '：' + (error instanceof Error ? error.message : String(error)), { cause: error });
     }
   }
-  return ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shot.id ? row : {
+  const next = ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shot.id ? row : {
     ...row, layers: row.layers.map(layer => changes.get(layer.id) ?? layer),
-    timelineEvents: row.timelineEvents.map(event => events.get(event.id) ?? event),
+    timelineEvents: [...row.timelineEvents.map(event => events.get(event.id) ?? event), ...inserted],
   }) });
+  assertUnchangedParticleDriverClocks(shot, next.shots.find(row => row.id === shot.id)!, '多人节拍');
+  return next;
+}
+
+/** Only events actually inserted by this parent candidate qualify. */
+export function insertedListenerExpressionPair(original: Shot, candidate: Shot, layerId: string) {
+  const inserted = candidate.timelineEvents.filter(event => event.layerId === layerId && !original.timelineEvents.some(old => old.id === event.id));
+  const begin = inserted.find(event => event.type === 'expression' && event.comicListenerExpressionPair);
+  if (begin?.type !== 'expression' || !begin.comicListenerExpressionPair || inserted.length !== 2) return;
+  const proof = begin.comicListenerExpressionPair;
+  const restore = inserted.find(event => event.id === proof.restoreEventId);
+  if (restore?.type !== 'expression' || proof.shotId !== original.id || begin.expressionId !== proof.expressionId ||
+      begin.startMs !== proof.startMs || restore.startMs !== proof.restoreMs || restore.expressionId !== proof.restoreExpressionId) return;
+  return [begin, restore] as const;
 }
 
 /** Temporary expression uses the native switch/restore service and an explicit
  * silent listener. Both candidates are bounded, with no generated mouth keys. */
-function auditionListenerExpression(project: Project, shot: Shot, input: NonNullable<ComicPerfCue['listenerExpression']>, createId: () => string) {
-  const anchor = listenerAnchor(project, shot, input);
+class ListenerExpressionConflict extends Error {}
+function auditionListenerExpression(project: Project, shot: Shot, input: Omit<NonNullable<ComicPerfCue['listenerExpression']>, 'knowledge'> & { knowledge?: unknown }, createId: () => string, explicitOffset?: number, verifiedOwnedPair = false) {
+  const anchor = listenerAnchor(project, shot, input, verifiedOwnedPair);
   const layer = shot.layers.find(row => row.id === input.listenerLayerId);
-  if (!layer || layer.locked || layer.source.kind !== 'character') throw Error('请选择独立可编辑听者。');
+  if (!layer || layer.locked || layer.source.kind !== 'character') throw new ListenerExpressionConflict('请选择独立可编辑听者。');
   assertIndependentListenerShot(project, shot);
   const definition = project.characters.find(row => layer.source.kind === 'character' && row.id === layer.source.characterId);
   const first = frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(anchor.startMs, project.fps), project.fps);
-  const startMs = frameTimeMs(first, project.fps), lastMs = frameTimeMs(first + 2 + input.holdFrames, project.fps);
+  const startMs = frameTimeMs(first, project.fps), lastMs = frameTimeMs(first + (explicitOffset ?? 2) + input.holdFrames, project.fps);
   const actor = resolveLayerCharacter(project, layer, resolveActiveSkinIdAtTime(definition, layer, shot.timelineEvents, startMs));
   const overlaps = (a: number, b: number) => a <= lastMs && b >= startMs;
-  if (!actor || (actor.mode !== 'composite' && !(actor.mode === 'adaptive-parts' && actor.faceBinding)) ||
+  if (!actor || (actor.mode !== 'single-image' && actor.mode !== 'composite' && !(actor.mode === 'adaptive-parts' && actor.faceBinding)) ||
       lastMs > anchor.endMs || lastMs >= shot.durationMs ||
       shot.timelineEvents.some(row => row.layerId === layer.id && overlaps(row.startMs, row.endMs)) ||
       shot.dialogues.some(row => overlaps(row.startMs, row.endMs) && (row.speakerLayerId === layer.id || !row.speakerLayerId && row.characterId === actor.id)) ||
       layer.maskTargets || shot.layers.some(row => row.maskTargets?.includes(layer.id)))
-    throw Error('表情或延迟区间含其他表演、口型、保护边界或不支持的面部结构；保留原版。');
+    throw new ListenerExpressionConflict('表情或延迟区间含其他表演、口型、保护边界或不支持的面部结构；保留原版。');
   const at = (model: Project, timeMs: number) => evaluateShotAtTime(model.shots.find(row => row.id === shot.id)!, timeMs, model)
     .layers.find(row => row.id === layer.id);
   const initial = at(project, startMs);
   const prior = initial?.currentExpressionId;
   if (!initial?.visible || initial.opacity <= 0 || !prior || prior === input.expressionId || at(project, lastMs)?.currentExpressionId !== prior)
-    throw Error('需要不同且能保留原始恢复表情的候选。');
+    throw new ListenerExpressionConflict('需要不同且能保留原始恢复表情的候选。');
   const faces = [prior, input.expressionId].map(id => {
     const face = actor.expressions?.find(row => row.id === id);
     const source = face?.visualSource ?? (face?.assetId ? { kind: 'image' as const, assetId: face.assetId } : undefined);
-    if (!source) throw Error('表情缺少可核对素材。');
+    if (!source) throw new ListenerExpressionConflict('表情缺少可核对素材。');
     const resolved = resolveCharacterFaceSourceOrNull(project, source);
-    if (!resolved) throw Error('表情缺少可核对素材。');
+    if (!resolved) throw new ListenerExpressionConflict('表情缺少可核对素材。');
     return { source, resolved };
   });
-  if (digest(faces[0]!.resolved) === digest(faces[1]!.resolved)) throw Error('两个表情使用相同视觉素材，请选择实际不同演法。');
-  const begin = input.mode === 'immediate' ? first : first + 2;
+  if (digest(faces[0]!.resolved) === digest(faces[1]!.resolved)) throw new ListenerExpressionConflict('两个表情使用相同视觉素材，请选择实际不同演法。');
+  const begin = first + (explicitOffset ?? (input.mode === 'immediate' ? 0 : 2));
   const beginMs = frameTimeMs(begin, project.fps), restoreMs = frameTimeMs(begin + input.holdFrames, project.fps);
   const projectedFace = (model: Project, timeMs: number, expressionId: string) => {
     const current = model.shots.find(row => row.id === shot.id)!;
     const node = projectShotMouth(model, current, evaluateShotAtTime(current, timeMs, model)).layers.find(row => row.id === layer.id);
-    const fail = () => new Error('指定表情的正式可见脸部未获证实；可能有原生隐藏、透明、口型或不支持的替代素材，保留原版。');
+    const fail = () => new ListenerExpressionConflict('指定表情的正式可见脸部未获证实；可能有原生隐藏、透明、口型或不支持的替代素材，保留原版。');
     if (!node?.visible || node.opacity <= 0.01 || node.parentSpaceUnavailable || node.parentAttachmentFallback ||
         node.currentExpressionId !== expressionId || node.mouthPose?.target.kind === 'face' ||
         node.talkingAnimationElapsedMs !== undefined || node.mouthOverrideAssetId) throw fail();
@@ -584,7 +613,7 @@ function auditionListenerExpression(project: Project, shot: Shot, input: NonNull
       if (parts.length !== 1 || !actual || !shown(actual) || actual.source.kind !== 'adaptive-part' ||
           actual.source.assetId !== expected.source.assetId || actual.assetId !== expected.source.assetId) throw fail();
     } else {
-      const parts = visual.parts.filter(part => part.ownerLayerId === layer.id && part.slot === 'face');
+      const parts = visual.parts.filter(part => part.ownerLayerId === layer.id && part.slot === (actor.mode === 'single-image' ? 'single' : 'face'));
       const part = parts[0];
       if (parts.length !== 1 || !part || !shown(part)) throw fail();
       if (expected.source.kind === 'image') {
@@ -605,7 +634,80 @@ function auditionListenerExpression(project: Project, shot: Shot, input: NonNull
     projectedFace(project, timeMs, prior);
     projectedFace(restored, timeMs, frame >= begin && frame < begin + input.holdFrames ? input.expressionId : prior);
   }
-  return restored;
+  if (explicitOffset === undefined) return restored;
+  const resultShot = restored.shots.find(row => row.id === shot.id)!;
+  const generated = resultShot.timelineEvents.filter(event => !shot.timelineEvents.some(old => old.id === event.id));
+  const [beginEvent, restoreEvent] = generated;
+  if (generated.length !== 2 || beginEvent?.type !== 'expression' || restoreEvent?.type !== 'expression' ||
+      beginEvent.layerId !== layer.id || restoreEvent.layerId !== layer.id ||
+      beginEvent.startMs !== beginMs || restoreEvent.startMs !== restoreMs ||
+      beginEvent.expressionId !== input.expressionId || restoreEvent.expressionId !== prior)
+    throw new ListenerExpressionConflict('不能核实独立表情的切入与恢复事件。');
+  return ProjectSchema.parse({ ...restored, shots: restored.shots.map(row => row.id !== shot.id ? row : {
+    ...row, timelineEvents: row.timelineEvents.map(event => event.id !== beginEvent.id ? event : {
+      ...event, comicListenerExpressionPair: { shotId: shot.id,
+        ...(input.dialogueId && { dialogueId: input.dialogueId }), ...(input.eventTrigger && { eventTrigger: input.eventTrigger }),
+        restoreEventId: restoreEvent.id, expressionId: input.expressionId, restoreExpressionId: prior,
+        startMs: beginMs, restoreMs, sourceFps: project.fps },
+    }),
+  }) });
+}
+
+/** The native listener switch owns only these two discrete events. An
+ * altered value, time, clock, controller or additional owner loses proof. */
+export function readOwnedListenerExpressionPair(shot: Shot, beginEventId: string, fps: number) {
+  const begin = shot.timelineEvents.find(event => event.id === beginEventId);
+  if (begin?.type !== 'expression' || !begin.comicListenerExpressionPair) return;
+  const proof = begin.comicListenerExpressionPair;
+  const restore = shot.timelineEvents.find(event => event.id === proof.restoreEventId);
+  if (restore?.type !== 'expression' || begin.layerId !== restore.layerId || proof.shotId !== shot.id || proof.sourceFps !== fps ||
+      begin.switchClock !== 'frame' || restore.switchClock !== 'frame' || begin.startMs !== begin.endMs || restore.startMs !== restore.endMs ||
+      begin.expressionId !== proof.expressionId || restore.expressionId !== proof.restoreExpressionId ||
+      begin.startMs !== proof.startMs || restore.startMs !== proof.restoreMs || begin.startMs >= restore.startMs ||
+      begin.comicCue || restore.comicCue || restore.comicListenerExpressionPair || begin.localControllerBakeId || restore.localControllerBakeId ||
+      shot.timelineEvents.some(event => event.id !== begin.id && event.type === 'expression' &&
+        (event.comicListenerExpressionPair?.restoreEventId === restore.id || event.comicListenerExpressionPair?.restoreEventId === begin.id))) return;
+  return { begin, restore, proof };
+}
+
+/** Reuse the native whole-face authoring/visual verification with the exact
+ * already-authorized pair removed, checking both original and new schedules.
+ * Preserve event IDs/order, all other authored content and the restore value. */
+export function retimeOwnedListenerExpressionPair(project: Project, shotId: string, beginEventId: string, offsetFrames: number) {
+  const shot = project.shots.find(row => row.id === shotId)!;
+  const owned = readOwnedListenerExpressionPair(shot, beginEventId, project.fps);
+  if (!owned) throw Error('原生表情事件对已改变；保留原演法。');
+  if (!offsetFrames) return project;
+  const { begin, restore, proof } = owned;
+  const ids = new Set([begin.id, restore.id]);
+  const cleanShot = { ...shot, timelineEvents: shot.timelineEvents.filter(event => !ids.has(event.id)) };
+  const clean = { ...project, shots: project.shots.map(row => row.id === shotId ? cleanShot : row) };
+  const declaration = { dialogueId: proof.dialogueId, eventTrigger: proof.eventTrigger, listenerLayerId: begin.layerId,
+    expressionId: begin.expressionId, holdFrames: frameIndexForTimeMs(restore.startMs, project.fps) - frameIndexForTimeMs(begin.startMs, project.fps),
+    mode: 'immediate' as const };
+  const anchor = listenerAnchor(clean, cleanShot, declaration, true);
+  const origin = frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(anchor.startMs, project.fps), project.fps);
+  const before = frameIndexForTimeMs(begin.startMs, project.fps) - origin;
+  const after = before + offsetFrames;
+  if (before < 0 || after < 0 || Math.max(before, after) > 1000 || declaration.holdFrames < 1 || declaration.holdFrames > 120)
+    throw Error('指定表情错帧超出明确触发或原生保持范围。');
+  const build = (position: number) => {
+    let index = 0;
+    const candidate = auditionListenerExpression(clean, cleanShot, declaration, () => [begin.id, restore.id][index++]!, position, true);
+    const candidateShot = candidate.shots.find(row => row.id === shotId)!;
+    const rebuilt = readOwnedListenerExpressionPair(candidateShot, begin.id, project.fps);
+    if (!rebuilt || index !== 2 || rebuilt.restore.id !== restore.id || rebuilt.restore.expressionId !== restore.expressionId ||
+        candidateShot.timelineEvents.length !== shot.timelineEvents.length)
+      throw Error('不能保持确切表情恢复边界；保留原演法。');
+    return rebuilt;
+  };
+  const original = build(before);
+  if (stableReceiptJson([original.begin, original.restore]) !== stableReceiptJson([begin, restore]))
+    throw Error('原表情已手修或原生归属无法证明，请保留原演法。');
+  const shifted = build(after);
+  return ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shotId ? row : {
+    ...row, timelineEvents: row.timelineEvents.map(event => event.id === begin.id ? shifted.begin : event.id === restore.id ? shifted.restore : event),
+  }) });
 }
 
 export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation, reeditCueId, listenerReaction, listenerGaze, listenerExpression, listenerEnsemble, soundTrial }: ComicPerfCue,
@@ -616,7 +718,7 @@ export function rehearseComicPerfCue(project: Project, shotId: string, { cue, ta
   if (listenerEnsemble) {
     if (cue || target || muteEffects || omitReactionEventId || linePresentation || reeditCueId || listenerReaction || listenerGaze || listenerExpression || soundTrial)
       throw Error('多人节拍只试演明确声明的独立通道。');
-    return auditionListenerEnsemble(project, shot, listenerEnsemble);
+    return auditionListenerEnsemble(project, shot, listenerEnsemble, createId);
   }
   if (soundTrial) {
     if (cue || target || muteEffects || omitReactionEventId || linePresentation || reeditCueId || listenerReaction || listenerGaze || listenerExpression) throw Error('只选择一个响点试演。');

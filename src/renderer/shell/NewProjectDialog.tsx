@@ -10,7 +10,8 @@ export interface NewProjectDialogProps {
   status: string;
   busy: boolean;
   opener?: HTMLElement | null;
-  mode?: 'project' | 'from-template' | 'save-template' | 'save-copy';
+  mode?: 'project' | 'from-template' | 'save-template' | 'save-copy' | 'save-recovery-copy';
+  recheckingCopy?: boolean;
   parentDirectoryTouched?: boolean;
   projectNameTouched?: boolean;
   templateSummary?: ProjectTemplateSummary | null;
@@ -38,6 +39,7 @@ export function NewProjectDialog({
   busy,
   opener,
   mode = 'project',
+  recheckingCopy = false,
   parentDirectoryTouched = false,
   projectNameTouched = false,
   templateSummary = null,
@@ -78,11 +80,12 @@ export function NewProjectDialog({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [busy, onCancel]);
   const savingTemplate = mode === 'save-template';
-  const savingCopy = mode === 'save-copy';
+  const historical = mode === 'save-recovery-copy';
+  const savingCopy = mode === 'save-copy' || historical;
   const heading = savingTemplate
     ? '存为模板'
     : savingCopy
-      ? '保存工程副本'
+      ? historical ? '保存历史独立副本' : '保存工程副本'
       : mode === 'from-template'
         ? '从模板创建工程'
         : '新建项目';
@@ -93,7 +96,7 @@ export function NewProjectDialog({
       : '选择或输入新项目的存放文件夹';
   const nameLabel = savingTemplate ? '模板名称' : savingCopy ? '副本名称' : '项目名称';
   const namePlaceholder = savingTemplate ? '输入模板名称' : savingCopy ? '输入副本名称，无需填写后缀' : '输入项目名称，无需填写后缀';
-  const confirmLabel = savingTemplate ? '保存模板' : savingCopy ? '保存副本' : '创建项目';
+  const confirmLabel = recheckingCopy ? '核对原副本' : savingTemplate ? '保存模板' : savingCopy ? '保存副本' : '创建项目';
   const showParentDirectoryValidation =
     parentDirectoryTouched && !validation.parentDirectory.valid;
   const showProjectNameValidation =
@@ -111,7 +114,7 @@ export function NewProjectDialog({
     >
       <div className="new-project-dialog-body">
         <h3 id="new-project-heading">{heading}</h3>
-        {savingCopy && <p>可编辑工程副本：复制当前修订和必要素材，不是审片视频，不改变源工程或授予额外素材许可。</p>}
+        {savingCopy && <p>{historical ? '只复制所选历史版本与 SHA 一致的原素材，不改变当前或原历史工程，也不授予额外素材许可。' : '可编辑工程副本：复制当前修订和必要素材，不是审片视频，不改变源工程或授予额外素材许可。'}</p>}
         {mode === 'from-template' && templateSummary ? (
           <p
             className="new-project-template-summary"
@@ -142,7 +145,7 @@ export function NewProjectDialog({
               }
               aria-labelledby="new-project-parent-field-label"
               data-testid="new-project-parent-directory"
-              disabled={busy}
+              disabled={busy || recheckingCopy}
               onBlur={onParentDirectoryBlur}
               onChange={(event) => onParentDirectoryChange(event.target.value)}
               placeholder={parentDirectoryPlaceholder}
@@ -153,7 +156,7 @@ export function NewProjectDialog({
               className="task4-hit-target"
               data-task4-core="new-project-choose-directory"
               data-testid="new-project-choose-directory"
-              disabled={busy}
+              disabled={busy || recheckingCopy}
               onClick={() => void onChooseParentDirectory()}
               type="button"
             >
@@ -179,7 +182,7 @@ export function NewProjectDialog({
             }
             autoFocus
             data-testid="new-project-name"
-            disabled={busy}
+            disabled={busy || recheckingCopy}
             onBlur={onProjectNameBlur}
             onChange={(event) => onProjectNameChange(event.target.value)}
             placeholder={namePlaceholder}

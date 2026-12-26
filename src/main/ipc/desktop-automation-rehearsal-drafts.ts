@@ -837,15 +837,23 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
     /** Only the explicit native graph has independent failure semantics. Verify
      * registered current media for its target layers once, with the existing
      * aggregate budget. Do not treat unrelated graph branches as broken. */
-    async unavailableGraphImages(projectId: string, root: string, sequence: RetainedRehearsalSequence,
+    async unavailableGraphImages(projectId: string, root: string, sequence: Pick<RetainedRehearsalSequence, 'plan' | 'mixedCheckpoint'> & Partial<Pick<RetainedRehearsalSequence, 'failure'>>,
       replacement?: RetainedRehearsalSequence['plan']['variant']['operations'][number]) {
       const { project } = await projects.openReadOnly(root);
       if (project.id !== projectId) throw new Error('Sequence Project changed.');
       const wanted = new Set(sequence.mixedCheckpoint?.steps.flatMap(step => step.assets.map(asset => asset.id)));
       const operations = [...sequence.plan.variant.operations];
-      if (replacement) operations[sequence.failure.step - 1] = replacement;
+      if (replacement && sequence.failure) operations[sequence.failure.step - 1] = replacement;
       const targets = new Set<string>();
+      const unavailable = new Set<string>();
       for (const operation of operations) {
+        if (operation.name === 'layer.place') {
+          const id = operation.source.assetId;
+          const asset = project.assets.find(row => row.id === id);
+          wanted.add(id);
+          if (asset?.kind !== 'image' || asset.usage !== 'prop' || asset.sha256 !== operation.sourceSha256)
+            unavailable.add(id);
+        }
         if (!('shotId' in operation)) continue;
         const ids = operation.name === 'layer.controller.create-and-bind' ? operation.actors.map(row=>row.layerId) :
           'layerId' in operation ? [operation.layerId] : [];
@@ -860,7 +868,6 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
           if (media.length <= 16) for (const { asset } of media) wanted.add(asset.id);
         }
       }
-      const unavailable: string[] = [];
       let remaining = mediaBudget;
       for (const asset of project.assets.filter(row => wanted.has(row.id))) {
         try {
@@ -871,9 +878,9 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
           const { bytes } = await reader.read(root, project, asset);
           remaining -= Math.max(0, bytes.byteLength - size);
           if (remaining < 0) throw new Error('Image budget exceeded.');
-        } catch { unavailable.push(asset.id); }
+        } catch { unavailable.add(asset.id); }
       }
-      return unavailable;
+      return [...unavailable];
     },
     async unavailableLiveAudio(projectId: string, root: string, requested: readonly { id: string; sha256: string }[]) {
       if (!requested.length) return [];

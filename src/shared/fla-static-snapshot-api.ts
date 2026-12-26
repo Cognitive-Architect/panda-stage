@@ -39,7 +39,7 @@ import { FLA_IMPORT_LIMITS } from './fla-import-api';
 
 // ---- R1-specific budgets (per Issue #287 R1-B and R0 spike evidence) ----
 export const FLA_STATIC_SNAPSHOT_LIMITS = {
-  maxRenderableTargetsPerFile: 64,
+  maxRenderableTargetsPerFile: 128,
   maxSnapshotBytes: FLA_IMPORT_LIMITS.maxSingleEntryBytes, // 64 MiB
   previewWallTimeMs: 30_000,
   firstPreviewReservedMs: 5_000, // cold-spawn reservation; R0 measured ~28s
@@ -146,12 +146,15 @@ export type FlaSourceFrameSuggestionQuery = z.infer<typeof FlaSourceFrameSuggest
 export const FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE = 64;
 
 export const FlaRenderableTargetDirectoryQuerySchema = z.object({
+  // Browse only the exact remainder of the already checked bounded catalog.
+  onlyOmitted: z.literal(true).optional(),
   search: z.string().max(500),
   offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER - FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE),
 }).strict();
 export type FlaRenderableTargetDirectoryQuery = z.infer<typeof FlaRenderableTargetDirectoryQuerySchema>;
 
 const FlaRenderableTargetDescriptorSchema = z.object({
+  omissionReason: z.enum(['catalog-limit', 'graphic-cover']).optional(),
   target: FlaRenderTargetSchema,
   catalogRole: FlaRenderableTargetCatalogRoleSchema,
   sourceFrameLabels: z.array(z.string().min(1).max(120)).optional(),

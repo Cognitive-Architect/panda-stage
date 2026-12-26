@@ -31,6 +31,7 @@ interface WorkbenchCommandBarProps {
   onOpen(): void;
   onSave(): void;
   onSaveCopy(): void;
+  onProjectHandoff?(): void;
   onClose(): void;
   onProjectCenter(): void;
   onFolder(): void;
@@ -75,7 +76,7 @@ function CommandMenu({ label, children, testId, triggerRef }: {
 export function WorkbenchCommandBar({
   windowMenu, fileMenuTrigger, snapshot, shotId, busy, navigationBlocked, modalOpen, previewOpen,
   exportBusy, exportOpen, saveState, saveFailureFeedbackDismissed = false, status, onDismissStatus, onShotChange, onNew, onOpen,
-  onSave, onSaveCopy, onClose, onProjectCenter, onFolder, onImport, onPreview, onExport,
+  onSave, onSaveCopy, onProjectHandoff, onClose, onProjectCenter, onFolder, onImport, onPreview, onExport,
   onExportSettings, onExportQueue, onOpenPerformanceNotes, onCanvasView, onRehearsal, onOpenTool, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
 }: WorkbenchCommandBarProps) {
   const blocked = busy || modalOpen || previewOpen;
@@ -142,6 +143,7 @@ export function WorkbenchCommandBar({
         <Menu.Item disabled={navigationDisabled} onSelect={onOpen}>打开项目…</Menu.Item>
         <Menu.Item disabled={saveDisabled} onSelect={onSave}>保存项目 <kbd>Ctrl+S</kbd></Menu.Item>
         <Menu.Item disabled={blocked} onSelect={onSaveCopy} data-testid="quick-action-save-copy">保存工程副本…</Menu.Item>
+        {onProjectHandoff && <Menu.Item disabled={navigationDisabled} onSelect={onProjectHandoff} data-testid="quick-action-project-handoff">工程封存与接收…</Menu.Item>}
         <Menu.Item disabled={blocked} onSelect={onFolder} data-testid="quick-action-folder">打开项目文件夹</Menu.Item>
         <Menu.Separator />
         <Menu.Item disabled={navigationDisabled} onSelect={() => onImport('files')}>导入素材…</Menu.Item>

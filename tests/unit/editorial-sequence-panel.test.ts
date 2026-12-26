@@ -79,10 +79,16 @@ it('opens exactly the marked repeated occurrence, selects its native key without
     expect(host.textContent).not.toContain('定位源镜对象及时间');
     await act(async () => buttons()[0]!.click());
     expect(buttons()[0]!.closest('details')?.textContent).toContain('仅授权此出场 · 83–167ms');
+    const keyEvidence = host.querySelector('[aria-label="实际相邻源键"]');
+    expect(keyEvidence?.textContent).toContain('前一源键：83ms（2） · 作品 F26 · 1083ms');
+    expect(keyEvidence?.textContent).toContain('所选源键：125ms（4） · 作品 F27 · 1125ms');
+    expect(keyEvidence?.textContent).toContain('后一源键：167ms（6） · 作品 F28 · 1166ms（实际取样源 166ms）');
+    expect(host.textContent).toContain('授权影响窗口：作品 F26–28（含）');
     expect(editor.getSnapshot()).toBe(before);
     await act(async () => { editor.editProject(p => ({ ...p, name: '新版本' }), '改名'); });
     expect(buttons()).toHaveLength(0);
     expect(host.textContent).not.toContain('仅授权此出场 · 83–167ms');
+    expect(host.querySelector('[aria-label="实际相邻源键"]')).toBeNull();
   } finally { await act(async () => root.unmount()); editor.clear(); host.remove(); vi.unstubAllGlobals(); }
 });
 
@@ -148,5 +154,69 @@ it('E2 GUI selects a continuous range and independent expression, compares three
     expect(after[1]!.shot.layers.find(layer => layer.id === IDS.layerAsset)!.shotMotion!.tracks[0]!.keys[1]!.value).toBe(99);
     expect(after[1]!.shot.timelineEvents.find(event => event.id === expressionId)).toMatchObject({ expressionId: reaction!.id });
     expect(editor.undo()).toBe(true); expect(editor.getSnapshot()!.project).toEqual(live.project);
+  } finally { await act(async () => root.unmount()); editor.clear(); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('switches the exact frozen original and candidate neighboring output frame through the native GUI preview without editing the source', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const base = buildProject(), sequenceId = crypto.randomUUID(), first = crypto.randomUUID(), second = crypto.randomUUID();
+  const project = switchEditorialSequence(saveEditorialSequence(ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, shotMotion: { tracks: [{
+      target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX',
+      keys: [0, 500, 708, 917].map(timeMs => ({ timeMs, value: 440, interpolationToNext: 'linear' })),
+    }] } } : layer),
+  })) }), { id: sequenceId, name: '两次出场', occurrences: [first, second].map(id =>
+    ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 })) }), sequenceId);
+  try {
+    editor.open('same-frame-neighbors.pandastage', project);
+    const session = { projectId: project.id, sessionId: crypto.randomUUID(), instanceId: editor.getProjectInstanceId()! };
+    const seen: { time?: number; value?: number; firstValue?: number; paused?: boolean }[] = [];
+    const send = vi.fn(async (command: object) => {
+      if ('name' in command && command.name === 'query') return { ok: true, data: { session } };
+      return executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId,
+        requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test', command,
+      }), (draft, _shotId, range, geometry) => {
+        expect(range).toBe('project');
+        const spans = editorialClock(draft).spans;
+        const keyValue = (span: typeof spans[number]) => span.shot.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks[0]?.keys[2]?.value;
+        seen.push({ time: geometry?.startTimeMs, paused: geometry?.startPaused, value: keyValue(spans[1]!), firstValue: keyValue(spans[0]!) });
+        return true;
+      });
+    });
+    vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: send } });
+    const Harness = () => createElement(EditorialOccurrenceKeyRework, {
+      snapshot: useSyncExternalStore(editor.subscribe, editor.getSnapshot)!, sequenceId, occurrenceId: second,
+    });
+    await act(async () => root.render(createElement(Harness)));
+    const field = (label: string) => [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!;
+    const change = async (label: string, value: string) => act(async () => {
+      const node = field(label).querySelector('select,input') as HTMLInputElement | HTMLSelectElement;
+      if (node instanceof HTMLInputElement) Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value);
+      else node.value = value;
+      node.dispatchEvent(new Event('input', { bubbles: true })); node.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const button = (label: string) => [...host.querySelectorAll('button')].find(row => row.textContent === label)!;
+    const click = (label: string) => act(async () => button(label).click());
+    const before = editor.getSnapshot()!;
+    await change('横移关键帧', IDS.layerAsset + ':708');
+    expect(host.textContent).toContain('前一源键：500ms');
+    expect(host.textContent).toContain('所选源键：708ms');
+    expect(host.textContent).toContain('后一源键：917ms');
+    await change('横移新值', '460'); await change('额外保护', 'none');
+    await click('建立只读返工候选'); await click('原版');
+    expect(seen).toEqual([{ time: 1708, paused: true, value: 440, firstValue: 440 }]);
+    await change('比较画格', '40'); // F41 contains the selected key; F40 is its previous output sample.
+    await click('原版'); await click('按最新版本试看候选');
+    expect(seen.slice(1)).toEqual([{ time: 1666, paused: true, value: 440, firstValue: 440 },
+      { time: 1666, paused: true, value: 460, firstValue: 440 }]);
+    expect(button('采纳此出场').disabled).toBe(true); // peripheral frame alone is not key review
+    await change('比较画格', '41'); await click('按最新版本试看候选');
+    expect(seen.at(-1)).toEqual({ time: 1708, paused: true, value: 460, firstValue: 440 });
+    expect(button('采纳此出场').disabled).toBe(false);
+    expect(editor.getSnapshot()).toBe(before);
+    await click('采纳此出场');
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true); expect(editor.getSnapshot()!.project).toEqual(before.project);
   } finally { await act(async () => root.unmount()); editor.clear(); host.remove(); vi.unstubAllGlobals(); }
 });

@@ -52,6 +52,7 @@ function geometry(row: Row) {
 function editorialTechnique(row: Row) {
   return { ...pick(row, ['kind', 'status', 'sourceStartMs', 'sourceEndMs', 'recorded', 'geometry']),
     ...nested(row, 'relation', relation => pick(relation, ['propLayerId', 'handId', 'gripMarkId', 'startFrame', 'endFrame'])),
+    ...nested(row, 'deformation', value => ({ ...pick(value, ['beforeFrame','afterFrame','beforeSourceMs','afterSourceMs','distancePx','status']), ...nested(value,'rule',rule=>pick(rule,['kind','boneId','maxStepPx'])) })),
     ...recorded(row, 'reason') };
 }
 function seamSample(row: Row) {
@@ -69,6 +70,10 @@ function editorialEvidence(row: Row) {
     })),
   };
 }
+function jointPair(row: Row) {
+  const sample = (value: Row) => pick(value, ['frame', 'timeMs', 'x', 'y']);
+  return { ...pick(row, ['distance','intentional']), ...nested(row, 'before', sample), ...nested(row, 'after', sample) };
+}
 function audit(row: Row) {
   return { ...pick(row, ['shotId', 'geometryLayerIds', 'geometryIncomplete', 'pictureReview', 'soundReview', 'soundClock',
     'intentionalSlideStatus', 'omittedFindings']),
@@ -76,8 +81,8 @@ function audit(row: Row) {
     ...each(row, 'retainedFrames', bounds), ...each(row, 'missingFrames', bounds),
     ...each(row, 'geometryUnchecked', bounds), ...each(row, 'supportUnchecked', bounds),
     ...each(row, 'findings', finding => ({
-      ...pick(finding, ['code', 'evidence', 'frame', 'timeMs', 'layerIds', 'clipId', 'boneId', 'firstCertainInRange',
-        'distance', 'actualOffsetMs', 'expectedOffsetMs']),
+      ...pick(finding, ['code', 'evidence', 'frame', 'timeMs', 'layerIds', 'clipId', 'boneId', 'intentional', 'firstCertainInRange',
+        'distance', 'actualOffsetMs', 'expectedOffsetMs', 'ruleId']),
       ...each(finding, 'observedRuns', run => ({ ...bounds(run), ...pick(run, ['timeMs']),
         ...nested(run, 'peak', peak => pick(peak, ['frame', 'timeMs', 'distance'])) })),
     })),
@@ -101,6 +106,16 @@ function audit(row: Row) {
     })),
     ...nested(row, 'loopSeamEvidence', value => ({ ...pick(value, ['layerId', 'boneId', 'basis', 'startFrame', 'endFrame', 'tolerance']),
       ...nested(value, 'result', result => pick(result, ['status', 'distance', 'missingFrames'])) })),
+    ...nested(row, 'contactClockEvidence', value => ({
+      ...pick(value, ['cueId', 'clipId', 'driverTimeMs', 'clipStartMs', 'actualOffsetMs', 'expectedOffsetMs', 'toleranceMs', 'evidence', 'lanePcm']),
+      ...nested(value, 'driver', driver => pick(driver, ['kind', 'id', 'edge'])),
+    })),
+    ...each(row, 'jointContinuityEvidence', value => ({
+      ...pick(value, ['ruleId', 'layerId', 'boneId', 'basis', 'startFrame', 'endFrame', 'maxStepPx']),
+      ...each(value, 'unchecked', bounds),
+      ...each(value, 'checked', pair => jointPair(pair)),
+      ...nested(value, 'peak', jointPair),
+    })),
     ...nested(row, 'supportEvidence', value => ({ ...pick(value, ['layerId', 'boneId', 'basis', 'tolerance']),
       ...each(value, 'samples', sample => pick(sample, ['frame', 'timeMs', 'x', 'y', 'status', 'distance', 'intentional'])) })),
   };
@@ -166,7 +181,9 @@ export function batchObservationStatusView(data: Row, mode?: ReceiptMode) {
     ...nested(data, 'progress', value => ({ ...pick(value, ['basis', 'observationId', 'clientPresentation', 'projectionBuilds', 'projectionReuses',
       'firstReadableFrameMs', 'targetReadableMs', 'prioritiesReadableMs', 'openingPicturesReadableMs', 'openingSoundReadyMs',
       'firstPlayableMs', 'firstAudiblePlayableMs', 'fullReadyMs', 'reopenedAtMs', 'settledMs',
-      'queuedMs', 'projectionMs', 'pictureWorkMs', 'publicationMs', 'visualProofMs', 'pictureFreezeMs', 'pictureCaptureMs', 'pictureVerifyMs']),
+      'queuedMs', 'projectionMs', 'pictureWorkMs', 'publicationMs', 'visualProofMs', 'pictureFreezeMs', 'pictureCaptureMs', 'pictureVerifyMs', 'sourceSelectionMs']),
+      ...each(value, 'pictureStages', row => pick(row, ['candidateId', 'stage', 'requestedFrames', 'keyFramesChecked',
+        'proofMs', 'freezeMs', 'captureMs', 'verifyMs', 'frozenBuilds', 'frozenReuses'])),
       ...each(value, 'soundtrackStages', row => pick(row, ['candidateId', 'stage', 'outcome', 'sourceVerifyMs', 'preparationMs', 'audioWorkMs', 'sourcePreparationMs', 'mixMs', 'pcmVerifyMs', 'filePublishMs'])),
       ...each(value, 'lanes', lane => pick(lane, ['candidateId', 'targetPngReadableMs', 'openingSoundReadyMs', 'openingSound'])) })),
     ...nested(data, 'unchangedShotReuse', value => pick(value, ['status', 'reason'])),

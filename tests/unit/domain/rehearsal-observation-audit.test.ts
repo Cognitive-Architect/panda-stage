@@ -67,6 +67,8 @@ it('checks a selected clip’s real authored offset without treating it as heard
   expect(rehearsalAuditReport({ shotId: shot.id, requestedFrames: [11, 12, 13], finalShotFrame: 100, samples: [],
     rules: { contactSound }, audioClock: clock, soundtrack: false })).toMatchObject({
     missingFrames: [{ startFrame: 11, endFrame: 13 }], soundReview: 'not-captured', soundClock: 'checked',
+    contactClockEvidence: { cueId, clipId, driver: { kind: 'marker', id: markerId }, driverTimeMs: 500, clipStartMs: 750,
+      actualOffsetMs: 250, expectedOffsetMs: 40, lanePcm: 'unavailable', evidence: 'authored-clock-not-clip-audibility' },
     findings: [{ code: 'contact-sound-clock', frame: 12, timeMs: 500, clipId, evidence: 'authored-clock',
       actualOffsetMs: 250, expectedOffsetMs: 40 }],
   });
@@ -312,4 +314,45 @@ it('compares only exact declared loop endpoints through native bone evaluation, 
   const unknown = inspect(12, true);
   expect(unknown.loopSeamEvidence?.result).toEqual({ status: 'unavailable', missingFrames: [2] });
   expect(unknown.findings).toEqual([]);
+});
+
+it('checks separate exact adjacent bone pairs, retains the true peak, and never bridges missing frames', () => {
+  const rig = buildLegPairFixture(), { leftFoot, rightFoot } = LEG_PAIR_BONE_IDS;
+  const frames = [0, 1, 2, 3, 4, 5, 6];
+  const rules = [leftFoot, rightFoot].map(boneId => ({
+    layerId: rig.layerId, boneId, startFrame: 0, endFrame: 6, maxStepPx: 8,
+  }));
+  const samples = frames.filter(frame => frame !== 3).map(frame => {
+    const project = structuredClone(rig.project);
+    const shot = project.shots.find(row => row.id === rig.shotId)!;
+    shot.layers.find(layer => layer.id === rig.layerId)!.x += [0, 10, 30, 100, 100, 100, 112][frame]!;
+    const shotTimeMs = frameTimeMs(frame, project.fps);
+    const evaluated = evaluateExportShotAtTime(project, shot, shotTimeMs);
+    const jointPoints = Object.fromEntries(rules.map(rule => {
+      const point = readAuditSupportPoint(project, shot, evaluated.layers, rule);
+      expect(point).toBeDefined();
+      return [rule.layerId + ':' + rule.boneId, point];
+    }));
+    return { frameIndex: frame, shotTimeMs, layerIds: [rig.layerId], anomalies: [], truncated: false, jointPoints };
+  });
+  const report = RehearsalAuditReportSchema.parse(rehearsalAuditReport({
+    shotId: rig.shotId, requestedFrames: frames, finalShotFrame: 6, samples, rules: { jointContinuity: rules }, soundtrack: false,
+  }));
+  expect(report.findings).toHaveLength(2);
+  for (const [index, boneId] of [leftFoot, rightFoot].entries()) {
+    expect(report.findings[index]).toMatchObject({
+      code: 'joint-step', evidence: 'world-joint-step', boneId, frame: 1,
+      observedRuns: [{ startFrame: 1, endFrame: 2, peak: { frame: 2, distance: expect.closeTo(20, 5) } },
+        { startFrame: 6, endFrame: 6, peak: { frame: 6, distance: expect.closeTo(12, 5) } }],
+    });
+    expect(report.jointContinuityEvidence?.[index]).toMatchObject({
+      boneId, unchecked: [{ startFrame: 3, endFrame: 4 }],
+      peak: { before: { frame: 1, timeMs: frameTimeMs(1, rig.project.fps) },
+        after: { frame: 2, timeMs: frameTimeMs(2, rig.project.fps) }, distance: expect.closeTo(20, 5) },
+    });
+  }
+  const groups = groupRehearsalAuditSources([{ id: randomUUID(), label: 'candidate', audit: report }], { jointContinuity: rules });
+  expect(groups).toHaveLength(2);
+  expect(groups.map(row => row.boneId)).toEqual([leftFoot, rightFoot]);
+  expect(report.pictureReview).toBe('not-inspected');
 });

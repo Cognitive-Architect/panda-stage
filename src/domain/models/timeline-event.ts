@@ -1,4 +1,4 @@
-import { ComicCueOwnershipSchema } from './comicPerfCue';
+import { ComicCueOwnershipSchema, ComicListenerExpressionPairSchema } from './comicPerfCue';
 import { z } from 'zod';
 import { AnimationCurveSchema, AnimationInterpolationSchema } from './animationCore';
 import { AnimationSourceRangeSchema } from './animationSourceRange';
@@ -101,6 +101,7 @@ const ExpressionEventV22Schema = z
     switchClock: z.literal('frame').optional(),
     expressionId: IdSchema,
     comicCue: ComicCueOwnershipSchema.optional(),
+    comicListenerExpressionPair: ComicListenerExpressionPairSchema.optional(),
     localControllerBakeId: IdSchema.optional(),
   })
   .strict();

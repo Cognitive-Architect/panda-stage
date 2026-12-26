@@ -1,3 +1,4 @@
+import { FlaOmittedCatalogDetails } from '../../fla-import/FlaOmittedCatalogDetails';
 import { shotStore } from '../../stores/shotStore';
 import { placeCharacterInCurrentShot } from '../characters/placeCharacterInCurrentShot';
 import { X } from 'lucide-react';
@@ -338,6 +339,7 @@ export function FlaCharacterImportFlow({
   onCreateCharacterFromGraphicRef.current = onCreateCharacterFromGraphic;
   const nameTouchedRef = useRef(false);
   const [omittedCandidateCount, setOmittedCandidateCount] = useState(0);
+  const [thumbnailFailures, setThumbnailFailures] = useState<Record<string, { label: string; reason: string }>>({});
   const [selectedTargetId, setSelectedTargetId] = useState<string | null>(null);
   const selectedTargetIdRef = useRef<string | null>(null);
   selectedTargetIdRef.current = selectedTargetId;
@@ -721,7 +723,19 @@ export function FlaCharacterImportFlow({
         activeThumbnailRequestRef.current?.requestId !== requestId
       ) return;
       activeThumbnailRequestRef.current = null;
-      if (!outcome.response?.ok || outcome.cleanupError || outcome.operationError) return;
+      if (outcome.skipped) return;
+      if (!outcome.response?.ok || outcome.cleanupError || outcome.operationError) {
+        const error = outcome.response && !outcome.response.ok ? outcome.response.error : undefined;
+        if (error?.code === 'RENDER_CANCELLED') return;
+        setThumbnailFailures(current => ({ ...current, [entry.target.renderTargetId]: {
+          label: error?.code === 'TARGET_EMPTY' ? '空白状态' : error?.code === 'TARGET_UNSUPPORTED' ? '不支持' : '加载失败',
+          reason: error?.message ?? outcome.operationError?.message ?? outcome.cleanupError?.message ?? '预览失败。',
+        } }));
+        return;
+      }
+      setThumbnailFailures(current => {
+        const next = { ...current }; delete next[entry.target.renderTargetId]; return next;
+      });
       const url = pngObjectUrl(outcome.response.bytes);
       if (!mountedRef.current || flowGenerationRef.current !== flowGeneration) {
         URL.revokeObjectURL(url);
@@ -849,6 +863,7 @@ export function FlaCharacterImportFlow({
     setSourceBasename('');
     setName('');
     setOmittedCandidateCount(0);
+    setThumbnailFailures({});
     setStatusMessage('正在读取角色…');
     transition('inspecting');
     await cancelOwnedWork();
@@ -1858,7 +1873,8 @@ export function FlaCharacterImportFlow({
   if (typeof document === 'undefined') return null;
 
   const visibleTargets = candidateEntries;
-  const multipleTargets = graphicTargets.length + visibleTargets.length > 1;
+  const multipleTargets = graphicTargets.length + visibleTargets.length > 1 || omittedCandidateCount > 0 ||
+    visibleTargets.some(entry => !entry.previewSupported || entry.isBlank);
   const editablePreview = preview?.ok &&
     preview.status === 'PREVIEW_READY' &&
     preview.capability === 'EDITABLE_PARTS_READY'
@@ -2007,10 +2023,10 @@ export function FlaCharacterImportFlow({
                   </div>
                 );
               })()}
-              {omittedCandidateCount > 0 ? (
-                <p className="fla-character-import-omitted" role="status">
-                  候选目录还有 {omittedCandidateCount} 项未列出。
-                </p>
+              {omittedCandidateCount > 0 && sessionIdRef.current ? (
+                <div className="fla-character-import-omitted">
+                  <FlaOmittedCatalogDetails key={sessionIdRef.current} sessionId={sessionIdRef.current} count={omittedCandidateCount} />
+                </div>
               ) : null}
               <div className="fla-character-import-target-list">
                 {graphicTargets.map((target) => {
@@ -2109,6 +2125,7 @@ export function FlaCharacterImportFlow({
                         </span>
                         <span className="fla-character-import-target-copy">
                           <strong>{entry.target.userLabel}</strong>
+                          <small>第 {entryFrame + 1} 帧</small>
                           <small>{entry.target.kind === 'graphic-symbol'
                             ? '独立 Graphic 姿势'
                             : enabled ? `${entry.target.frameCount} 个整体姿势` : '暂不可用'}</small>
@@ -2121,7 +2138,8 @@ export function FlaCharacterImportFlow({
                                 : cachedReady
                                   ? <span className="fla-character-import-pose-badge">已保留预览</span>
                                   : null}
-                          {!enabled ? <small>这个对象目前无法安全还原。</small> : null}
+                          {!enabled ? <small>{entry.unchecked ? '未检查' : entry.isBlank ? '空白状态' : `不支持：${entry.unsupportedReason ?? '当前无法安全还原。'}`}</small> :
+                            thumbnailFailures[targetId] ? <small>{thumbnailFailures[targetId].label}：{thumbnailFailures[targetId].reason}</small> : null}
                         </span>
                       </button>
                       {completedCharacterOnReopen && !hasPendingOperation && (

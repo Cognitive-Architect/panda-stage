@@ -1223,8 +1223,8 @@ export function ProductPreviewOverlay({
                 className="product-preview-transport-meta"
                 data-testid="product-preview-range"
               >
-                {audition && (range === 'project' || soundAudition?.kind === 'voice-revision') && <div className="product-preview-header-actions" aria-label={soundAudition?.kind === 'voice-revision' ? '本句原速试听' : soundAudition ? '出场响点原速试演' : '未决演法原速试映'}>
-                  <SegmentedTabs aria-label={soundAudition?.kind === 'voice-revision' ? '原版与换录候选' : soundAudition ? '同一时钟的响点方案' : '同一时钟的原版和三个候选'} options={audition.variants.map(row => ({ value: row.id, label: row.label }))}
+                {audition && (range === 'project' || soundAudition?.kind === 'voice-revision') && <div className="product-preview-header-actions" aria-label={soundAudition?.kind === 'voice-revision' ? '本句原速试听' : soundAudition?.kind === 'listener-expression' ? '本次出场反应原速试演' : soundAudition ? '出场响点原速试演' : '未决演法原速试映'}>
+                  <SegmentedTabs aria-label={soundAudition?.kind === 'voice-revision' ? '原版与换录候选' : soundAudition?.kind === 'listener-expression' ? '原版与反应候选' : soundAudition ? '同一时钟的响点方案' : '同一时钟的原版和三个候选'} options={audition.variants.map(row => ({ value: row.id, label: row.label }))}
                     value={auditionVersion} onChange={value => {
                       if (value === auditionVersion) return;
                       const at = pauseAtCurrentClock();

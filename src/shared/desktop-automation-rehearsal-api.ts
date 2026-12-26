@@ -1,7 +1,8 @@
+import { AssetReplacementInputFields } from './desktop-automation-asset-replacement-api';
 import { OccurrenceKeyReworkInputSchema } from '../domain/models/occurrenceKeyRework';
 import { ReceiptModeSchema } from './receipt-mode';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
-import { ComicListenerEnsembleSchema, ComicListenerLocalReceiptSchema, ComicListenerTrialReceiptSchema } from '../domain/models/comicPerfCue';
+import { ComicListenerEnsembleSchema, ComicListenerOccurrenceProjectionSchema, ComicListenerLocalReceiptSchema, ComicListenerTrialReceiptSchema } from '../domain/models/comicPerfCue';
 import { ComicArtworkChoiceSchema } from '../domain/models/comicArtworkChoice';
 import { RehearsalFollowMethodSchema } from '../domain/models/rehearsalFollowMethod';
 import { AssemblyHandRepairOperationGuardSchema } from './series-assembly-api';
@@ -27,6 +28,7 @@ export { RehearsalSelectorSchema };
 export const ArtworkVersionSchema = z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) });
 export const ShotArtworkVersionsSchema = z.strictObject({
   shotId: z.uuid(), before: ArtworkVersionSchema, after: ArtworkVersionSchema,
+  sharedDefinition: z.literal(true).optional(),
 });
 export type ShotArtworkVersions = z.infer<typeof ShotArtworkVersionsSchema>;
 export const ShotArtworkReturnInputSchema = z.strictObject({
@@ -195,6 +197,17 @@ const GridAxisSchema = z.discriminatedUnion('kind', [
     values: gridValues(z.number().min(0).max(2)) }),
   z.strictObject({ ...GridAxisFields, kind: z.literal('artwork-source'), layerId: z.uuid(), originalAssetId: z.uuid(),
     values: gridValues(z.uuid()) }),
+  // Each value is an explicitly approved recipe identity, not a display name
+  // or array position. A role-only recipe does not imply an action mapping.
+  z.strictObject({ ...GridAxisFields, kind: z.literal('casting-role'), layerId: z.uuid(),
+    values: gridValues(z.uuid()), choices: z.array(z.strictObject({
+      id: z.uuid(), characterId: z.uuid(),
+      action: z.strictObject({ actionId: z.uuid(), startMs: TimeMsSchema, endMs: TimeMsSchema })
+        .refine(row => row.startMs < row.endMs).optional(),
+    })).min(2).max(MAX_GRID_CANDIDATES) }).refine(axis =>
+      new Set(axis.choices.map(row => row.id)).size === axis.choices.length &&
+      axis.choices.length === axis.values.length && axis.values.every(id => axis.choices.some(row => row.id === id))),
+
 ]);
 export const RehearsalBatchGridSchema = z.strictObject({
   version: z.literal(1), labelPrefix: z.string().trim().min(1).max(110),
@@ -216,7 +229,8 @@ export const RehearsalBatchGridSchema = z.strictObject({
         case 'layer-root-key': return JSON.stringify([axis.kind, axis.shotId, axis.layerId, axis.timeMs, axis.property]);
         case 'camera-zoom': return JSON.stringify([axis.kind, axis.shotId, axis.timeMs]);
         case 'audio-volume': return JSON.stringify([axis.kind, axis.shotId, axis.clipId]);
-        case 'artwork-source': return JSON.stringify([axis.kind, axis.shotId, axis.layerId]);
+        case 'artwork-source':
+        case 'casting-role': return JSON.stringify([axis.kind, axis.shotId, axis.layerId]);
       }
     })).size === axes.length, 'Choose a unique label and native target for each axis.');
 const ALLOWED_ROOT_FIELDS = new Set(['shots', 'characters', 'voiceProfiles', 'sharedScenes', 'subtitleStyles']);
@@ -326,6 +340,7 @@ export const RehearsalDraftSchema = z.strictObject({
   liveComicCue: z.literal(true).optional(),
   comicListenerTrial: ComicListenerTrialReceiptSchema.optional(),
   comicListenerEnsemble: ComicListenerEnsembleSchema.optional(),
+  comicListenerOccurrence: ComicListenerOccurrenceProjectionSchema.optional(),
   comicListenerLocal: ComicListenerLocalReceiptSchema.optional(),
   comicChoiceHistory: ComicChoiceHistorySchema.optional(),
   comicLiveArtwork: z.array(ArtworkVersionSchema).min(1).max(32).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
@@ -362,6 +377,12 @@ export const RehearsalDraftSchema = z.strictObject({
 .refine(draft => !draft.comicListenerEnsemble || (draft.liveComicCue && draft.retainedForConfirmation &&
   draft.shotIds.length === 1 && !draft.comicListenerTrial),
 'A listener ensemble receipt belongs to the exact native confirmation candidate.')
+.refine(draft => !draft.comicListenerOccurrence || (draft.liveComicCue && draft.retainedForConfirmation &&
+  draft.comicListenerEnsemble?.scope.privateOccurrence && draft.comicListenerOccurrence.scope.sequenceId === draft.comicListenerEnsemble.scope.sequenceId &&
+  draft.comicListenerOccurrence.scope.occurrenceId === draft.comicListenerEnsemble.scope.occurrenceId &&
+  draft.comicListenerOccurrence.scope.takeId === draft.comicListenerEnsemble.scope.takeId &&
+  draft.comicListenerOccurrence.scope.sourceFps === draft.comicListenerEnsemble.scope.sourceFps),
+'An occurrence receipt must match the exact reviewed private ensemble.')
 .refine(draft => !draft.comicListenerLocal || (draft.comicListenerEnsemble?.members.filter(member => member.channel !== 'none').length === 1 &&
   draft.comicListenerEnsemble.members.some(member => member.channel === draft.comicListenerLocal!.channel &&
     member.listenerLayerId === draft.comicListenerLocal!.listenerLayerId)),
@@ -603,8 +624,9 @@ const ObserveRehearsalActionSchema = z.strictObject({
     endFrame >= startFrame && endFrame - startFrame < (projectTimeline || editorialSequenceId ? MAX_PROJECT_REHEARSAL_FRAMES : 2 * MAX_OBSERVATION_SAMPLES) &&
     (!priorityFrames || (new Set(priorityFrames).size === priorityFrames.length &&
       priorityFrames.every(frame => frame >= startFrame && frame <= endFrame))) &&
-    [audit?.fixedSupport, audit?.loopSeam, audit?.intentionalSlide, audit?.stagedOverlap].every(rule => !rule || rule.endFrame >= rule.startFrame &&
+    [audit?.fixedSupport, audit?.loopSeam, audit?.intentionalSlide, audit?.stagedOverlap, ...(audit?.jointContinuity ?? [])].every(rule => !rule || rule.endFrame >= rule.startFrame &&
       rule.startFrame >= startFrame && rule.endFrame <= endFrame) &&
+    (!audit?.jointContinuity || !projectTimeline && !editorialSequenceId) &&
     (audit?.notes?.every(note => note.frame >= startFrame && note.frame <= endFrame) ?? true) &&
     (!audit?.eyeOcclusion || !projectTimeline && (!editorialSequenceId || endFrame - startFrame < 24) &&
       (audit.eyeOcclusion.ignoredFrames?.every(frame => frame >= startFrame && frame <= endFrame) ?? true)) &&
@@ -680,6 +702,7 @@ export const RehearsalObservationSourceSchema = z.strictObject({
   status: z.literal('observation-ready'), setId: z.uuid(), shotId: z.uuid(), revision: z.int().nonnegative(),
   variants: z.array(z.strictObject({
     id: z.uuid(), version: z.int().positive(), label: z.string().min(1).max(120), changes: z.array(RehearsalChangeSchema),
+    comicListenerOccurrence: ComicListenerOccurrenceProjectionSchema.optional(),
   })).min(1).max(5),
 });
 export type RehearsalObservationVariant = z.infer<typeof RehearsalObservationSourceSchema>['variants'][number];
@@ -712,6 +735,10 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
   const variant = z.strictObject({ label: z.string().trim().min(1).max(120), operations: z.array(operation).min(1).max(48) });
   const direction = z.string().trim().min(1).max(60);
   return z.strictObject({ name: z.literal('rehearsal'), ...scope, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('asset-replacement-plan'), expectedRevision: TimeMsSchema, ...AssetReplacementInputFields }),
+    z.strictObject({ kind: z.literal('asset-replacement-start'), expectedRevision: TimeMsSchema, ...AssetReplacementInputFields,
+      controlShotIds: z.array(z.uuid()).max(8).optional(),
+    }),
     z.strictObject({ kind: z.literal('artwork-return-impact'), expectedRevision: TimeMsSchema,
       input: ShotArtworkReturnInputSchema.extend({
         targets: z.array(z.strictObject({ layerId: z.uuid(), partId: z.uuid().optional() })).min(1).max(128).optional(),
@@ -729,7 +756,8 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('occurrence-key-find'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid() }),
     z.strictObject({ kind: z.literal('occurrence-key-start'), expectedRevision: TimeMsSchema, input: OccurrenceKeyReworkInputSchema }),
     z.strictObject({ kind: z.literal('occurrence-key-review'), expectedRevision: TimeMsSchema, setId: z.uuid(),
-      preview: z.enum(['original', 'current', 'candidate']).optional() }),
+      preview: z.enum(['original', 'current', 'candidate']).optional(),
+      comparison: z.strictObject({ candidateTakeId: z.uuid(), frame: z.int().nonnegative() }).optional() }),
     z.strictObject({ kind: z.literal('occurrence-key-accept'), expectedRevision: TimeMsSchema, setId: z.uuid(),
       candidateTakeId: z.uuid(), confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('ensemble-rhythm-start'), expectedRevision: TimeMsSchema, shotId: z.uuid(),
@@ -846,7 +874,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       expectedRevision: z.number().int().nonnegative(), shotId: z.uuid(), layerId: z.uuid(),
       title: z.string().trim().min(1).max(120), startMs: z.number().int().nonnegative(), endMs: z.number().int().positive() }),
     z.strictObject({ kind: z.literal('retain'), setId: z.uuid(), candidateId: z.uuid(), draftId: RehearsalDraftIdSchema.optional(), expectedRevision: z.number().int().nonnegative() }),
-    z.strictObject({ kind: z.literal('resume'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative(), occurrencePreview: z.strictObject({ variant: z.enum(['original', 'candidate']), sequenceId: z.uuid(), occurrenceId: z.uuid() }).optional() }),
+    z.strictObject({ kind: z.literal('resume'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative(), occurrencePreview: z.strictObject({ variant: z.enum(['original', 'candidate']), sequenceId: z.uuid(), occurrenceId: z.uuid(), frame: z.int().nonnegative().optional() }).optional() }),
     z.strictObject({ kind: z.literal('list-drafts'), expectedRevision: z.int().nonnegative(),
       offset: z.int().nonnegative().optional(), limit: z.int().min(1).max(50).optional() }),
     z.strictObject({ kind: z.literal('discard-draft'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative(),

@@ -71,7 +71,7 @@ function applyBaseTransform(project: Project, shot: Shot, layer: Layer, edit: Tr
 
 /** Formal stage edits never consult or change the active GUI selection. */
 export function applyDesktopStagingEdit(project: Project, command: StagingCommand,
-  assertAssetAvailable: (id: string) => void, controllerLayerId?: string): {
+  assertAssetAvailable: (id: string) => void, requestedLayerId?: string): {
     project: Project; label: string; value: Record<string, unknown>;
   } {
   if (command.name === 'shot.from-template') {
@@ -114,7 +114,7 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
       const children = childLayerIds.map(id => shot.layers.find(layer => layer.id === id));
       if (children.some(layer => layer?.parentLayerId || layer?.parentKeys?.length || layer?.parentAttachment)) {
         const controller = shot.layers.find(layer => layer.id === children[0]?.parentLayerId && layer.source.kind === 'control');
-        if (!controller || controller.locked || (controllerLayerId && controllerLayerId !== controller.id) ||
+        if (!controller || controller.locked || (requestedLayerId && requestedLayerId !== controller.id) ||
             children.some(layer => !layer || layer.locked || layer.parentKeys?.length || layer.parentAttachment ||
               layer.parentLayerId !== controller.id) ||
             shot.layers.some(other => !childLayerIds.includes(other.id) && (other.parentLayerId === controller.id ||
@@ -128,7 +128,7 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
         return { project, label: '沿用控制层', value: { shotId, layerId, childLayerIds, pivot: { x, y }, reused: true } };
       }
     }
-    const created = layers.createControllerAndBindLayers(project, shotId, childLayerIds, command.timeMs, controllerLayerId, command.pivot);
+    const created = layers.createControllerAndBindLayers(project, shotId, childLayerIds, command.timeMs, requestedLayerId, command.pivot);
     const { id: layerId, x, y } = created.layer;
     return { project: created.project, label: '创建控制层并绑定', value: { shotId, layerId, childLayerIds, pivot: { x, y } } };
   }
@@ -192,7 +192,7 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
     return { project: next, label: '编辑镜头图层', value: { shotId, layerId, action: edit.kind, ...(parentKeys ? { parentKeys } : {}) } };
   }
   const { source, initialScale, depth, cameraSpace, position } = command;
-  const placed = placeLayerWithOptions(project, shotId, source, { position, initialScale, depth, cameraSpace }, assertAssetAvailable, layers);
+  const placed = placeLayerWithOptions(project, shotId, source, { position, initialScale, depth, cameraSpace }, assertAssetAvailable, layers, requestedLayerId);
   const value: Record<string, unknown> = { shotId, layerId: placed.layer.id, ...(cameraSpace !== undefined && { cameraSpace }) };
   if (initialScale !== undefined || depth) Object.assign(value, { transform: authoredTransform(placed.layer), zIndex: placed.layer.zIndex });
 

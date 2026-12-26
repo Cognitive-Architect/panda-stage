@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -144,7 +145,7 @@ it.each([1, 2])('observes a later edit without restarting idle work at pending c
 }, 15_000);
 
 
-it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
+it.each(['workbench-and-cli', 'immediate-second-lease', 'queued-still-sharing'] as const)(
   'gives a busy formal MP4 a safe resumed capture turn (%s)', async scenario => {
     const dir = await mkdtemp(path.join(tmpdir(), 'panda-formal-observe-'));
     const root = path.join(dir, 'story.pandastage');
@@ -157,21 +158,43 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
         property: 'transform.offsetX' as const, keys: [0, 2958].map(timeMs => ({
           timeMs, value: timeMs / 42, interpolationToNext: 'linear' as const,
         })) }] } };
+    const sharing = scenario === 'queued-still-sharing';
+    const soundId = randomUUID();
+    const wave = Buffer.alloc(44 + 24000 * 2);
+    wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
+    wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
+    wave.writeUInt32LE(48000, 24); wave.writeUInt32LE(96000, 28); wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34);
+    wave.write('data', 36); wave.writeUInt32LE(wave.length - 44, 40);
+    for (let i = 0; i < 24000; i++) wave.writeInt16LE(Math.round(15000 * Math.sin(i * Math.PI / 4)), 44 + i * 2);
+    const laterLayerId = randomUUID();
+    const firstShot = { ...original, durationMs: 3000, backgroundLayerId: null, dialogues: [], timelineEvents: [], audioClips: [], layers: [layer] };
     const project = ProjectSchema.parse({ ...base, characters: [], voiceProfiles: [],
       assets: [{ ...base.assets[0]!, relativePath: 'assets/prop.png', width, height,
-        sha256: createHash('sha256').update(png).digest('hex') }],
-      shots: [{ ...original, durationMs: 3000, backgroundLayerId: null, dialogues: [], timelineEvents: [], audioClips: [], layers: [layer] }] });
+        sha256: createHash('sha256').update(png).digest('hex') }, ...(sharing ? [{
+          id: soundId, kind: 'audio', name: 'synthetic test signal', relativePath: 'assets/signal.wav', mimeType: 'audio/wav',
+          durationMs: 500, sha256: createHash('sha256').update(wave).digest('hex'), metadata: { status: 'ready', warnings: [] },
+        }] : [])],
+      shots: [firstShot, ...(sharing ? [{ ...firstShot, id: randomUUID(), durationMs: 500,
+        layers: [{ ...layer, id: laterLayerId, shotMotion: { tracks: [{
+          target: { kind: 'layer', layerId: laterLayerId }, property: 'transform.offsetX',
+          keys: [0, 458].map(timeMs => ({ timeMs, value: timeMs / 42, interpolationToNext: 'linear' })),
+        }] } }],
+        audioClips: [{ id: randomUUID(), name: 'signal', role: 'sfx', assetId: soundId,
+          startMs: 0, endMs: 500, offsetMs: 0, volume: 1 }],
+      }] : [])] });
     await mkdir(path.join(root, 'assets'), { recursive: true });
     await writeFile(path.join(root, 'assets', 'prop.png'), png);
+    if (sharing) await writeFile(path.join(root, 'assets', 'signal.wav'), wave);
     editorProjectStore.open(root, project);
     const getSnapshot = (candidateRoot: string) => {
       const snapshot = editorProjectStore.getSnapshot();
       return candidateRoot === root && snapshot ? { ...snapshot, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
     };
     const preparation = new ExportPreparationService({ getCurrentProjectSnapshot: getSnapshot });
+    const ffmpegPath = process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
     const ffmpeg = new FFmpegAdapter({
-      ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
-        ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg'),
+      ffmpegPath,
       ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
         ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
     });
@@ -201,6 +224,7 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
           captures.push({ jobId: request.jobId, frame: request.frameIndex });
           captureTimes.push({ jobId: request.jobId, time: request.shotLocalTimeMs ?? request.timeMs });
           if (captures.length === 1) { entered(); await gate; }
+          if (sharing) await new Promise(resolve => setTimeout(resolve, 4));
           const rgba = Uint8Array.from({ length: width * height * 4 }, (_, i) =>
             [request.frameIndex % 255, 40, 80, 255][i % 4]!);
           return { ...request, width, height, pngBytes: Uint8Array.from(encodeRgbaPng({ width, height, data: rgba })) };
@@ -219,7 +243,7 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
         requestedPriorities.push(priority);
         requestedTurn();
         return background.acquireForegroundRenderer(signal, priority);
-      });
+      }, undefined, undefined, () => sharing ? 'test-stable-epoch' : undefined);
     const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
     const senderFrame = { routingId: 4 };
     const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
@@ -243,7 +267,7 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
       if (chosen.status !== 'selected') throw Error(JSON.stringify(chosen));
       const prepared = await preparation.prepare({ ...context, selectionId: chosen.selectionId, attemptId: randomUUID(),
         project, revision: snap.revision, dirty: snap.dirty, cameraMode: 'static',
-        output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, audio: false },
+        output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, audio: sharing },
       });
       if (prepared.status !== 'PREPARATION_READY') throw Error(JSON.stringify(prepared));
       const snapshotId = prepared.candidate.snapshotId;
@@ -294,6 +318,26 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
           .toMatchObject({ jobId: pixelsId, status: 'running', phase: 'queued', waitingForRenderer: true });
         expect((await run('observe.frames', { ...ordinary, jobId: stillId, samples: { kind: 'times', timesMs: [125] }, output: { width, height } })).data)
           .toMatchObject({ jobId: stillId, status: 'running', phase: 'queued' });
+        const joiners = sharing ? [randomUUID(), randomUUID(), randomUUID()] : [];
+        const abandoned = sharing ? [randomUUID(), randomUUID()] : [];
+        if (sharing) {
+          observationIds.push(...joiners, ...abandoned);
+          for (const jobId of abandoned) {
+            expect((await run('observe.frames', { ...ordinary, jobId,
+              samples: { kind: 'times', timesMs: [208] }, output: { width, height } })).data)
+              .toMatchObject({ jobId, status: 'running', phase: 'queued' });
+          }
+          for (const jobId of abandoned) expect((await run('job.cancel', { jobId })).data)
+            .toMatchObject({ status: 'cancelled', accepted: true });
+          await Promise.all(abandoned.map(id => observation.whenSettled(id)));
+
+          for (const [index, jobId] of joiners.entries()) {
+            expect((await run('observe.frames', { ...ordinary, jobId,
+              samples: { kind: 'times', timesMs: [index === 2 ? 166 : 125] }, output: { width, height } })).data)
+              .toMatchObject({ jobId, status: 'running', phase: 'queued' });
+          }
+          expect((await run('job.cancel', { jobId: stillId })).data).toMatchObject({ accepted: true, status: 'cancelled' });
+        }
         expect((await run('observe.frames', { ...ordinary, jobId: geometryId, delivery: 'geometry' })).data)
           .toMatchObject({ jobId: geometryId, status: 'completed', delivery: 'geometry' });
         expect(captures).toEqual([{ jobId: nativeJobId, frame: 0 }]);
@@ -302,29 +346,61 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
         await expect(run('observe.frames', { ...ordinary, session: { ...session, instanceId: session.instanceId + 1 }, jobId: randomUUID() }))
           .rejects.toMatchObject({ stdout: expect.stringMatching(/STALE_SESSION|REVISION_CONFLICT/) });
         openGate();
-        await Promise.all([observation.whenSettled(rehearsalId), observation.whenSettled(pixelsId), observation.whenSettled(stillId)]);
+        await Promise.all([rehearsalId, pixelsId, stillId, ...joiners].map(id => observation.whenSettled(id)));
         const done = (await run('job.status', { jobId: rehearsalId })).data;
         expect(done).toMatchObject({ status: 'completed', completedCandidates: 4, priorityFramesReady: true });
         expect(done).not.toHaveProperty('queued');
         expect(await control(event, { jobId: rehearsalId, session, expectedRevision: revision, operation: 'status' }))
           .toMatchObject({ ok: true, data: { completedCandidates: 4, status: 'completed', priorityFramesReady: true } });
         expect((await run('job.status', { jobId: pixelsId })).data).toMatchObject({ status: 'completed', completedFrames: 2 });
-        expect((await run('job.status', { jobId: stillId })).data).toMatchObject({ status: 'completed', completedFrames: 1 });
-        expect(captures.filter(row => row.jobId !== nativeJobId)).toHaveLength(11);
+        if (sharing) {
+          expect((await run('job.status', { jobId: stillId })).data).toMatchObject({ status: 'cancelled' });
+          const receipts = await Promise.all(joiners.map(async jobId => (await run('job.status', { jobId })).data));
+          for (const receipt of receipts) expect(receipt).toMatchObject({ status: 'completed', completedFrames: 1 });
+          expect(captureTimes.filter(row => row.jobId !== nativeJobId && row.time === 125)).toHaveLength(1);
+          expect(captureTimes.filter(row => row.jobId !== nativeJobId && row.time === 166)).toHaveLength(1);
+          expect(captureTimes.filter(row => row.jobId !== nativeJobId && row.time === 208)).toHaveLength(0);
+        } else {
+          expect((await run('job.status', { jobId: stillId })).data).toMatchObject({ status: 'completed', completedFrames: 1 });
+        }
+        expect(captures.filter(row => row.jobId !== nativeJobId)).toHaveLength(sharing ? 12 : 11);
         const observationTimes = captureTimes.filter(row => row.jobId !== nativeJobId).map(row => row.time);
         // Four explicitly requested key frames first, then one urgent CLI
         // still before the remaining native lanes; old batch resumes intact.
         expect(observationTimes.indexOf(125)).toBe(4);
         expect(requestedPriorities.slice(0, 5)).toEqual(['key-frame', 'key-frame', 'key-frame', 'key-frame', 'agent-awaited']);
-        expect(requestedPriorities.slice(5)).toEqual(['continuous', 'continuous', 'continuous', 'continuous', 'batch-analysis']);
+        const remainingTurns = requestedPriorities.slice(5);
+        expect(remainingTurns.filter(priority => priority !== 'agent-awaited'))
+          .toEqual(['continuous', 'continuous', 'continuous', 'continuous', 'batch-analysis']);
+        expect(remainingTurns.filter(priority => priority === 'agent-awaited')).toHaveLength(sharing ? 1 : 0);
+        if (sharing) {
+          // The second urgent landing is served before all continuous work
+          // completes, while the long export still receives actual frames.
+          expect(remainingTurns.indexOf('agent-awaited')).toBeLessThan(4);
+          const firstStill = captureTimes.findIndex(row => row.jobId !== nativeJobId && row.time === 125);
+          const secondStill = captureTimes.findIndex(row => row.jobId !== nativeJobId && row.time === 166);
+          expect(captureTimes.slice(firstStill + 1, secondStill).some(row => row.jobId === nativeJobId)).toBe(true);
+        }
         expect(loadedIds[0]).toBe(nativeJobId);
         expect(loadedIds[1]).not.toBe(nativeJobId);
         expect(loadedIds.slice(2)).toContain(nativeJobId);
       }
       const result = await handle.completion;
-      expect(result.probe).toMatchObject({ frameCount: 72, width, height, hasAudio: false });
+      expect(result.probe).toMatchObject({ frameCount: sharing ? 84 : 72, width, height, hasAudio: sharing });
       expect(captures.filter(row => row.jobId === nativeJobId).map(row => row.frame))
-        .toEqual(Array.from({ length: 72 }, (_, i) => i));
+        .toEqual(Array.from({ length: sharing ? 84 : 72 }, (_, i) => i));
+      if (sharing) {
+        // Check actual muxed audio, not merely that an audio stream exists.
+        const audio = execFileSync(ffmpegPath, ['-v', 'error', '-i', path.join(dir, 'formal.mp4'),
+          '-vn', '-ac', '1', '-ar', '48000', '-f', 's16le', '-']);
+        const peak = (start: number, end: number) => {
+          let value = 0;
+          for (let i = start * 48; i < end * 48; i++) value = Math.max(value, Math.abs(audio.readInt16LE(i * 2)));
+          return value;
+        };
+        expect(peak(100, 2800)).toBeLessThan(100);
+        expect(peak(3100, 3400)).toBeGreaterThan(1000);
+      }
       await preparation.finalizeCandidateExport(snapshotId);
     } finally {
       openGate(); releaseTurn?.();

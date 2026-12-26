@@ -1,4 +1,5 @@
 import { appendFile, cp, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { randomUUID, createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -333,8 +334,8 @@ it('rediscovers unique important versions after restart at the formal timestamp 
   expect(result?.staleAgainstFormal).toBe(true);
   expect(result?.protectedVersion).toBe(true);
   expect(result?.protectedVersions).toEqual([
-    { recoveryFilePath: sameMillisecond.recoveryFilePath, savedAtMs: mtime, staleAgainstFormal: true },
-    { recoveryFilePath: clockRollback.recoveryFilePath, savedAtMs: mtime - 10_000, staleAgainstFormal: true },
+    { recoveryFilePath: sameMillisecond.recoveryFilePath, savedAtMs: mtime, staleAgainstFormal: true, snapshotSha256: expect.stringMatching(/^[0-9a-f]{64}$/) },
+    { recoveryFilePath: clockRollback.recoveryFilePath, savedAtMs: mtime - 10_000, staleAgainstFormal: true, snapshotSha256: expect.stringMatching(/^[0-9a-f]{64}$/) },
   ]);
   for (const snapshot of [sameMillisecond, clockRollback]) {
     await expect(reopened.restore(root, snapshot.recoveryFilePath, formal.id)).rejects.toMatchObject({ code: 'RECOVERY_STALE' });
@@ -348,4 +349,64 @@ it('rediscovers unique important versions after restart at the formal timestamp 
   });
   expect(ordinaryOnly).toBeNull();
   expect((await projects.open(root)).project).toEqual(formal);
+});
+
+it('copies only a pinned historical named version into an independently reopenable root', async () => {
+  const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-historic-copy-'));
+  roots.push(parent);
+  const root = path.join(parent, 'scope.pandastage');
+  const projects = new ProjectService();
+  const { project: created } = await projects.create(root, { name: 'Formal' });
+  const seed = buildProject();
+  const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const assets = seed.assets.map(asset => ({ ...asset, relativePath: 'assets/' + asset.relativePath, sha256 }));
+  await Promise.all(assets.map(asset => writeFile(path.join(root, asset.relativePath), bytes)));
+  const { project: formal } = await projects.save(root, { ...seed, id: created.id, assets }, 0);
+  const original = await readFile(path.join(root, 'project.json'));
+  const mtime = await new RecoveryFileSystemService().projectModifiedAtMs(root);
+  const historical = editShotTake(formal, formal.shots[0]!.id, { kind: 'fork', name: '独立历史' });
+  const recovery = new RecoveryService({ nowMs: () => mtime - 1000 });
+  const snapshot = await recovery.writeRecovery(root, historical);
+  const detected = (await recovery.detectLatest(root, formal))!.protectedVersions![0]!;
+  const request = { projectRoot: root, projectId: formal.id, recoveryFilePath: snapshot.recoveryFilePath,
+    savedAtMs: detected.savedAtMs, snapshotSha256: detected.snapshotSha256!, parentDirectory: parent, projectName: 'Recovered',
+    operationId: randomUUID(), action: 'copy' as const };
+  const copy = (input: typeof request | (Omit<typeof request, 'action'> & { action: 'inspect' })) =>
+    projects.copyProtectedRecovery(input, formalProject => recovery.readProtectedCopy(input, formalProject));
+  const output = await copy(request);
+  expect(output.project.id).toBe(request.operationId);
+  expect(output.project.shotTakes).toEqual(historical.shotTakes);
+  expect((await new ProjectService().openReadOnly(output.projectRoot)).project).toEqual(output.project);
+  for (const asset of assets) expect(await readFile(path.join(output.projectRoot, asset.relativePath))).toEqual(bytes);
+  expect(await copy({ ...request, action: 'inspect' })).toEqual(output);
+  await expect(copy(request)).rejects.toThrow();
+  expect(await readFile(path.join(root, 'project.json'))).toEqual(original);
+  await expect(recovery.restore(root, snapshot.recoveryFilePath, formal.id)).rejects.toMatchObject({ code: 'RECOVERY_STALE' });
+  await expect(copy({ ...request, projectName: 'Bad hash', snapshotSha256: '0'.repeat(64) })).rejects.toThrow('identity');
+  await writeFile(path.join(root, assets[0]!.relativePath), 'different current bytes');
+  await expect(copy({ ...request, projectName: 'Mutated', operationId: randomUUID() })).rejects.toThrow('bytes changed');
+  await rm(path.join(root, assets[0]!.relativePath));
+  await expect(copy({ ...request, projectName: 'Missing', operationId: randomUUID() })).rejects.toThrow('bytes missing');
+  await writeFile(path.join(root, assets[0]!.relativePath), bytes);
+  const unpinned = { ...historical, assets: historical.assets.map((asset, index) => index ? asset : { ...asset, sha256: undefined }) };
+  const other = new RecoveryService({ nowMs: () => mtime - 500 });
+  const unpinnedSnapshot = await other.writeRecovery(root, unpinned);
+  const unpinnedHeader = (await other.detectLatest(root, formal))!.protectedVersions!
+    .find(item => item.recoveryFilePath === unpinnedSnapshot.recoveryFilePath)!;
+  await expect(copy({ ...request, projectName: 'Unpinned', operationId: randomUUID(), recoveryFilePath: unpinnedHeader.recoveryFilePath,
+    savedAtMs: unpinnedHeader.savedAtMs, snapshotSha256: unpinnedHeader.snapshotSha256! })).rejects.toThrow('no recorded SHA');
+  expect(await readdir(parent)).toEqual(expect.arrayContaining(['scope.pandastage', 'Recovered.pandastage']));
+  expect(await readdir(parent)).not.toEqual(expect.arrayContaining(['Mutated.pandastage']));
+  expect(await readdir(parent)).not.toEqual(expect.arrayContaining(['Missing.pandastage']));
+  expect(await readdir(parent)).not.toEqual(expect.arrayContaining(['Unpinned.pandastage']));
+  // The previous source can now be formally settled or even removed, yet the
+  // exact committed copy can be checked without replaying the write.
+  await rm(root, { recursive: true });
+  const inspect = { ...request, action: 'inspect' as const };
+  await expect(projects.copyProtectedRecovery(inspect, async () => { throw new Error('Must not read source for inspect'); })).resolves.toEqual(output);
+  await expect(copy({ ...inspect, snapshotSha256: 'b'.repeat(64) })).rejects.toThrow('unknown or changed');
+  await expect(copy({ ...inspect, projectName: 'Never published' })).rejects.toThrow();
+  await writeFile(path.join(output.projectRoot, assets[0]!.relativePath), 'mutated result bytes');
+  await expect(copy(inspect)).rejects.toThrow('bytes changed');
 });

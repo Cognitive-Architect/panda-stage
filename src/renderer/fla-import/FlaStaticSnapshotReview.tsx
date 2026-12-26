@@ -10,6 +10,7 @@ import {
 } from '../../shared/fla-performance-profile';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { boundedUnsupportedReason, FlaStageF2UnavailableDetails } from './FlaStageF';
+import { FlaOmittedCatalogDetails } from './FlaOmittedCatalogDetails';
 import { FlaPreviewFailure } from './FlaPreviewFailure';
 import type { FlaStageGTerminalState } from './FlaStageGTerminal';
 import { flaStaticSnapshotClient, listFlaRenderableTargets, type FlaStaticSnapshotCatalogClient } from './fla-static-snapshot-render';
@@ -286,10 +287,6 @@ export function FlaStaticSnapshotReview({
       ? 'loading'
       : focusedStatus?.status ?? 'needs-preview'
   );
-  const supportedEntries = useMemo(
-    () => entries.filter((entry) => candidateById.get(flaStaticSnapshotCandidateKey(entry))?.selectable),
-    [candidateById, entries],
-  );
   const visibleSupportedCount = visibleGroups.reduce(
     (count, group) => count + group.entries.filter(
       (entry) => candidateById.get(flaStaticSnapshotCandidateKey(entry))?.selectable,
@@ -300,11 +297,12 @@ export function FlaStaticSnapshotReview({
     () => entries.filter((entry) => candidateById.get(flaStaticSnapshotCandidateKey(entry))?.checked),
     [candidateById, entries],
   );
-  const blankCount = entries.filter((entry) => entry.isBlank).length;
-  const unsupportedCount = entries.filter((entry) => {
-    const candidate = candidateById.get(flaStaticSnapshotCandidateKey(entry));
-    return !entry.isBlank && candidate?.supported === false;
-  }).length;
+  const countStatus = (status: string) => candidates.filter(candidate => candidate.preview.status === status).length;
+  const blankCount = countStatus('blank');
+  const unsupportedCount = countStatus('unsupported');
+  const failedCount = countStatus('error');
+  const uncheckedCount = countStatus('unscanned');
+  const verifiedCount = countStatus('verified');
 
   const currentSelectableKeys = useMemo(
     () => new Set(candidates.filter((candidate) => candidate.selectable || candidate.discovered).map(flaUnifiedCandidateSelectionKey)),
@@ -321,8 +319,8 @@ export function FlaStaticSnapshotReview({
   const checkedCatalogSummary = entries.length === 0
     ? catalogSummary
     : phase === 'scanning'
-      ? `正在检查候选预览 ${scanProgress} / ${entries.length}；目前 ${supportedEntries.length} 项可导入、${unsupportedCount} 项暂不可导入、${blankCount} 项为空白。`
-      : `检查完成：${supportedEntries.length} 项可导入、${unsupportedCount} 项暂不可导入、${blankCount} 项为空白。`;
+      ? `正在检查候选预览 ${scanProgress} / ${entries.length}；目前 ${verifiedCount} 项可导入、${unsupportedCount} 项不支持、${blankCount} 项为空白、${failedCount} 项加载失败、${uncheckedCount} 项尚未检查。`
+      : `当前结果：${verifiedCount} 项可导入、${unsupportedCount} 项不支持、${blankCount} 项为空白、${failedCount} 项加载失败、${uncheckedCount} 项尚未检查。`;
 
   useEffect(() => {
     onWorkInProgressChange?.(phase === 'loading' || phase === 'scanning');
@@ -1038,9 +1036,9 @@ export function FlaStaticSnapshotReview({
             ) : null}
             <p className="fla-snapshot-catalog-summary" data-testid="fla-snapshot-catalog-summary">{checkedCatalogSummary}</p>
             {omittedCandidateCount > 0 ? (
-              <p className="fla-snapshot-limit-warning" data-testid="fla-snapshot-catalog-limit" role="status">
-                另有 {omittedCandidateCount} 项未列出；这些项目尚未检查，不能导入。
-              </p>
+              <div className="fla-snapshot-limit-warning" data-testid="fla-snapshot-catalog-limit">
+                <FlaOmittedCatalogDetails key={sessionId} sessionId={sessionId} count={omittedCandidateCount} />
+              </div>
             ) : null}
             <label className="fla-snapshot-target-search">
               <span>搜索素材</span>
@@ -1119,7 +1117,9 @@ export function FlaStaticSnapshotReview({
                           ? 'blank'
                           : candidatePreview?.status === 'error'
                             ? 'error'
-                          : candidatePreview?.status === 'checking' || candidatePreview?.status === 'unscanned'
+                          : candidatePreview?.status === 'unscanned'
+                            ? 'unscanned'
+                          : candidatePreview?.status === 'checking'
                             ? 'checking'
                             : 'unsupported';
                       const selectable = Boolean(candidate?.selectable) && phase === 'ready';
@@ -1175,7 +1175,7 @@ export function FlaStaticSnapshotReview({
                           />
                             ) : (
                               <span className={`fla-snapshot-candidate-placeholder is-${status}`} aria-hidden="true">
-                                {status === 'blank' ? '空白' : status === 'error' ? '加载失败' : status === 'unsupported' ? '不可预览' : status === 'checking' ? '检查中' : '预览'}
+                                {status === 'blank' ? '空白' : status === 'error' ? '加载失败' : status === 'unsupported' ? '不可预览' : status === 'checking' ? '检查中' : status === 'unscanned' ? '未检查' : '预览'}
                               </span>
                             )}
                             <span className="fla-snapshot-candidate-copy">
@@ -1194,7 +1194,7 @@ export function FlaStaticSnapshotReview({
                             <span className="sr-only">选择素材</span>
                           </label>
                           <span className={`fla-snapshot-candidate-status is-${status}`}>
-                            {status === 'supported' ? '可导入' : status === 'blank' ? '空白状态' : status === 'error' ? '加载失败' : status === 'checking' ? '检查中' : '暂不可导入'}
+                            {status === 'supported' ? '可导入' : status === 'blank' ? '空白状态' : status === 'error' ? '加载失败' : status === 'checking' ? '检查中' : status === 'unscanned' ? '未检查' : '不支持'}
                           </span>
                         </div>
                       );
@@ -1291,8 +1291,8 @@ export function FlaStaticSnapshotReview({
             <p>选择一个候选以查看来源和状态。</p>
           )}
           <dl className="fla-snapshot-details" data-testid="fla-snapshot-candidate-summary">
-            <div><dt>可导入</dt><dd>{supportedEntries.length}</dd></div>
-            <div><dt>暂不可导入</dt><dd>{unsupportedCount}</dd></div>
+            <div><dt>可导入</dt><dd>{verifiedCount}</dd></div>
+            <div><dt>不支持</dt><dd>{unsupportedCount}</dd></div>
             <div><dt>空白状态</dt><dd>{blankCount}</dd></div>
             <div><dt>已选择</dt><dd>{selectedEntries.length}</dd></div>
           </dl>

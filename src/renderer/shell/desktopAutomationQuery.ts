@@ -1,4 +1,4 @@
-import { readGeneratedCatchMember } from '../../domain/services/NativeGroupRetimeService';
+import { readGeneratedCatchMember, readGeneratedListenerExpressionMembers, readManualCameraGroup } from '../../domain/services/NativeGroupRetimeService';
 import { selectMuseSourceForNewScript } from '../../domain/scene/museAdaptation';
 import { previewMuseRuleUpgrade, readMuseAdaptation } from '../../domain/scene/museAdaptation';
 import { gaitRhythmOptions } from '../../domain/services/CharacterGaitRhythm';
@@ -631,6 +631,10 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     const capability = inspectInstanceCapabilities(project, shot, target.timeMs, target.subject);
     return capability ? ok(capability) : { ok: false, code: 'NOT_FOUND', message: 'Exact instance not found in the specified Shot.' };
   }
+  if (target.kind === 'manual-camera-group') {
+    const group = readManualCameraGroup(project, shot.id, target.keyTimes, target);
+    return group ? ok(group) : { ok: false, code: 'INVALID_REQUEST', message: 'Choose exact contiguous authored manual camera keys in the selected occurrence.' };
+  }
   if (target.kind === 'shot') {
     return ok({ shot: { id: shot.id, name: shot.name, durationMs: shot.durationMs,
       ...(project.shotTakes && { takes: listShotTakes(project, shot.id) }),
@@ -776,7 +780,9 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   }
   const catchFields = (id: string) => {
     const generatedCatch = readGeneratedCatchMember(project, shot.id, id);
-    return generatedCatch ? { generatedCatch } : {};
+    const generatedListenerExpressions = readGeneratedListenerExpressionMembers(project, shot.id, id,
+      { sequenceId: target.sequenceId, occurrenceId: target.occurrenceId });
+    return { ...(generatedCatch && { generatedCatch }), ...(generatedListenerExpressions.length && { generatedListenerExpressions }) };
   };
   const staticObjectFields = (entry: typeof layer) => {
     const { id: entryId, name, source, parentLayerId, visualPlaceholder, x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, locked } = entry;

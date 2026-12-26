@@ -117,15 +117,15 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
         } else if (action.kind === 'preview-template-upgrade') {
           if (response.value.batchId === receiptRef.current?.batchId && response.value.templateUpgrade)
             setUpgradePreview({ action, value: response.value.templateUpgrade });
-        } else if (action.kind === 'copy-template-scene') {
-          if (receiptRef.current?.batchId === action.batchId && response.value.templateSceneCopy)
-            setTemplateSceneCopy(response.value.templateSceneCopy);
-        } else if (action.kind === 'adopt-template-scene') {
-          if (receiptRef.current?.batchId === action.batchId && response.value.templateSceneAdoption) {
+        } else if (action.kind === 'copy-template-scene' || action.kind === 'adopt-template-scene' || action.kind === 'check-template-scene-import') {
+          if (receiptRef.current?.batchId !== action.batchId || !applyReceipt(response.value, order)) return;
+          if (response.value.templateSceneCopy) setTemplateSceneCopy(response.value.templateSceneCopy);
+          if (response.value.templateSceneAdoption) {
             setUpgradePreview(undefined);
             setTemplateSceneCopy(undefined);
             setIssue('选定图层已保存为新镜头方案，可切回原方案；原批次版本及其他镜头未改写。');
           }
+          if (response.value.templateSceneImportCheck) setIssue(response.value.templateSceneImportCheck.message);
         } else if (action.kind === 'plan-existing') setSavedPlan(response.value.planning);
         else if (action.kind === 'takeover') {
           const sameHandoffTarget = () => receiptRef.current?.batchId === action.batchId &&
@@ -314,6 +314,14 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
       {receipt && <fieldset disabled={busy}>
         <legend>选择新版已保存系列模板（不重新选角）</legend>
         <p>不改变已开始分集；升级只绑定新版模板，直接批准库版本升级不在此操作内。</p>
+        {receipt.pendingTemplateSceneImports?.map(operation => <div key={operation.operationId} role="status">
+          <p>素材导入待核对：{operation.destination}；原操作 {operation.operationId}。未重新执行。</p>
+          <button type="button" disabled={busy} onClick={() => void invoke({ kind: 'check-template-scene-import',
+            batchId: receipt.batchId, operationId: operation.operationId })}>核对原素材导入操作</button>
+        </div>)}
+        {!upgradePreview && templateSceneCopy && receipt.episodes.some(episode => episode.episodeId === templateSceneCopy.episodeId && episode.projectId === templateSceneCopy.originalProjectId) &&
+          <button type="button" onClick={() => onOpen(templateSceneCopy.candidateProjectRoot,
+            { projectId: templateSceneCopy.candidateProjectId, shotId: templateSceneCopy.target.shotId, layerId: templateSceneCopy.target.layerId })}>打开已核对的比较副本</button>}
         <label>新版模板目录<input value={upgradeRoot} onChange={event => { setUpgradeRoot(event.target.value); setUpgradePreview(undefined); }} /></label>
         <label>新版模板版本 ID<input value={upgradeVersion} onChange={event => { setUpgradeVersion(event.target.value); setUpgradePreview(undefined); }} /></label>
         <label>分集范围<select value={upgradeSelection} onChange={event => { setUpgradeSelection(event.target.value); setUpgradePreview(undefined); }}>
@@ -346,7 +354,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
               <summary>选定一个镜头图层建立独立可编辑比较副本</summary>
               <label>副本名称<input value={candidateName} onChange={event => setCandidateName(event.target.value)} /></label>
               {row.comparisonTargets.map(target => <button key={target.slotId + target.layerId} type="button"
-                disabled={busy || !candidateName.trim()} onClick={() => {
+                disabled={busy || !candidateName.trim() || receipt.pendingTemplateSceneImports?.some(operation => operation.episodeId === row.episodeId)} onClick={() => {
                   setTemplateSceneCopy(undefined);
                   void invoke({ kind: 'copy-template-scene', batchId: upgradePreview.action.batchId, episodeId: row.episodeId,
                     templateRoot: upgradePreview.action.templateRoot, expectedVersionId: upgradePreview.action.expectedVersionId,
@@ -354,7 +362,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
                     expectedSavedDigest: row.savedDigest!, expectedTargetSignature: upgradePreview.value.targetSignature,
                     candidateName: candidateName.trim() });
                 }}>{target.shotName} · {target.layerName}</button>)}
-              <p>仅替换已在原工程且与新版实际素材一致的选定布景/道具图层；不改原版和原批次。</p>
+              <p>仅替换选定布景/道具图层；若新版实际素材尚未登记，则只为独立候选正式导入已核对的图片，不改原版和原批次。</p>
             </details>}
             {templateSceneCopy?.episodeId === row.episodeId && templateSceneCopy.originalSavedDigest === row.savedDigest &&
               templateSceneCopy.targetSignature === upgradePreview.value.targetSignature && <div>
@@ -367,7 +375,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
                 { projectId: templateSceneCopy.candidateProjectId, shotId: templateSceneCopy.target.shotId, layerId: templateSceneCopy.target.layerId })}>打开比较副本</button>
               <p>独立候选尚未实播验收。</p>
               <p>采用将选定素材保存为新镜头方案，保留此前活动方案及其他既有方案，可切回原方案。不修改其他镜头或批次，不允许修改已定稿镜头。</p>
-              <button type="button" disabled={busy} onClick={() => {
+              <button type="button" disabled={busy || receipt.pendingTemplateSceneImports?.some(operation => operation.episodeId === row.episodeId)} onClick={() => {
                 const target = templateSceneCopy.target;
                 void invoke({ kind: 'adopt-template-scene', batchId: upgradePreview.action.batchId,
                   episodeId: row.episodeId, templateRoot: upgradePreview.action.templateRoot,

@@ -69,8 +69,22 @@ it.skipIf(!hasFFmpeg).each([false,true])('verifies replacement audio and opening
     let project = service.setTiming(model, { shotId: shot.id, dialogueId: line!.id, startMs: 0, endMs: 1000 });
     project = service.setTiming(project, { shotId: shot.id, dialogueId: other!.id, startMs: 1400, endMs: 2000 });
     project = service.bindAudio(project, { shotId: shot.id, dialogueId: line!.id, assetId: oldAsset!.id, sourceStartMs: 0, sourceEndMs: 600 });
-    const manualId = randomUUID();
+    const manualId = randomUUID(), relatedReaction = randomUUID(), independentReaction = randomUUID();
+    const linkedTail = randomUUID(), unrelatedTail = randomUUID();
     project = setManualMouthPose(project, shot.id, line!.speakerLayerId!, manualId, { dialogueId: line!.id, poseId: open, startMs: 420, endMs: 720 });
+    project = ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shot.id ? row : {
+      ...row, timelineEvents: [...row.timelineEvents,
+        { id: relatedReaction, type: 'expression', layerId: line!.speakerLayerId!, startMs: 2800, endMs: 2800, expressionId: base.characters[0]!.expressions![0]!.id },
+        { id: independentReaction, type: 'expression', layerId: line!.speakerLayerId!, startMs: 3600, endMs: 3600, expressionId: base.characters[0]!.expressions![0]!.id }],
+    }) });
+    project = editDialogueAnchor(project, { shotId: shot.id, dialogueId: line!.id, edge: 'start', eventId: relatedReaction });
+    if (withTakes) project = ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shot.id ? row : {
+      ...row, audioClips: [...row.audioClips,
+        { id: linkedTail, name: '明确关联的反应尾音', assetId: oldAsset!.id, role: 'sfx', startMs: 2900, endMs: 3100, offsetMs: 0, volume: 0.7 },
+        { id: unrelatedTail, name: '无关尾音', assetId: oldAsset!.id, role: 'sfx', startMs: 3500, endMs: 3700, offsetMs: 0, volume: 0.7 }],
+      effectCues: [{ id: randomUUID(), name: '反应声音', driver: { kind: 'event', id: relatedReaction, edge: 'start' },
+        lastDriverMs: 2800, layerIds: [], eventIds: [], audioClipIds: [linkedTail] }],
+    }) });
     let bId: string | undefined, activeTakeId: string | undefined, bShot: typeof shot | undefined;
     if (withTakes) {
       const forked = editShotTake(project, shot.id, { kind: 'fork', name: 'B' });
@@ -95,9 +109,9 @@ it.skipIf(!hasFFmpeg).each([false,true])('verifies replacement audio and opening
     const args = { session, sourceId: source.id, shotId: shot.id, dialogueId: line!.id,
       text: '新句。', expectedCurrentText: '旧句。', assetId: replacement!.id, mode: 'keep', subtitleOpening: 'onset' };
     let seen: typeof project | undefined;
-    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply') {
-      const request = DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 30_000,
-        appVersion: 'test', command: { ...args, expectedRevision: before.revision, name } });
+    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply', auditionKey?: string, subtitleOpening = args.subtitleOpening, requestedSession = sessionId) {
+      const request = DesktopAutomationRendererRequestSchema.parse({ sessionId: requestedSession, requestId: randomUUID(), deadlineMs: Date.now() + 30_000,
+        appVersion: 'test', command: { ...args, session: { ...session, sessionId: requestedSession }, subtitleOpening, expectedRevision: before.revision, name, ...(auditionKey && { auditionKey }) } });
       const command = request.command;
       if (command.name !== 'dialogue.script-line.voice.preview' && command.name !== 'dialogue.script-line.voice.apply') throw Error('Invalid fixture command');
       return executeDesktopScriptLineVoiceRevision(request, command, api, () => true, candidate => { seen = candidate; return true; });
@@ -126,8 +140,25 @@ it.skipIf(!hasFFmpeg).each([false,true])('verifies replacement audio and opening
     expect(await call('dialogue.script-line.voice.preview')).toMatchObject({ ok: false });
     expect(editor.getSnapshot()).toBe(before);
     await writeFile(path.join(root, replacement!.relativePath), afterBytes);
+    // Direct adoption has no prior approved preview: native analysis still
+    // must revalidate original bytes after asynchronous generation.
+    const analyze = api.analyzeMouthPoses;
+    api.analyzeMouthPoses = async request => {
+      const result = await analyze(request);
+      await writeFile(path.join(root, replacement!.relativePath), beforeBytes);
+      return result;
+    };
+    expect(await call('dialogue.script-line.voice.apply')).toMatchObject({ ok: false, message: expect.stringContaining('无法核验') });
+    expect(editor.getSnapshot()).toBe(before);
+    api.analyzeMouthPoses = analyze;
+    await writeFile(path.join(root, replacement!.relativePath), afterBytes);
     const audition = await call('dialogue.script-line.voice.preview');
     expect(audition).toMatchObject({ ok: true, data: { changed: false, mouth: 'analyze', dialogueTiming: { startMs: 0, endMs: 1000 }, mouthPoseCount: expect.any(Number) } });
+    expect(audition).toMatchObject({ ok: true, data: { audition: { variants: expect.arrayContaining([
+      expect.objectContaining({ id: 'original', window: { startMs: 0, endMs: withTakes ? 3100 : 2842 } }),
+      expect.objectContaining({ id: 'primary:keep', window: { startMs: 0, endMs: withTakes ? 3100 : 2842 },
+        timingImpact: expect.arrayContaining([expect.objectContaining({ id: relatedReaction, disposition: 'fixed' })]) }),
+    ]) } } });
     expect(seen?.shots[0]!.dialogues[0]!.subtitleWindow?.startMs).toBeGreaterThan(200);
     expect(seen?.shots[0]!.timelineEvents.some(row => row.type === 'mouth-pose' && row.origin === 'generated' && row.dialogueId === line!.id)).toBe(true);
     expect(editor.getSnapshot()).toBe(before);
@@ -136,22 +167,42 @@ it.skipIf(!hasFFmpeg).each([false,true])('verifies replacement audio and opening
       expect(resolveEditorialAudioMix(seen!)?.clips[0]?.assetId).toBe(replacement!.id);
       expect(otherTake(seen!)).toEqual(bShot);
     }
-    const analyze = api.analyzeMouthPoses;
-    // Main analyzes a verified temporary copy. The original path can still be
-    // replaced while that asynchronous analysis is running. Never adopt it.
-    api.analyzeMouthPoses = async request => {
-      const result = await analyze(request);
-      await writeFile(path.join(root, replacement!.relativePath), beforeBytes);
-      return result;
-    };
+    if (!audition.ok) throw Error('候选未试听');
+    const firstAuditionKey = (audition.data.audition as { variants: { id: string; auditionKey?: string }[] }).variants
+      .find(row => row.id === 'primary:keep')!.auditionKey!;
+    expect(firstAuditionKey).toMatch(/^[a-f0-9-]{36}$/u);
+    if (withTakes) {
+      // Another CLI session admits a comparison without changing the
+      // project; the first session cannot fall back to a newly generated
+      // candidate even when using the legacy keyless apply call.
+      expect(await call('dialogue.script-line.voice.preview', undefined, args.subtitleOpening, randomUUID())).toMatchObject({ ok: true });
+      expect(await call('dialogue.script-line.voice.apply')).toMatchObject({ ok: false, message: expect.stringContaining('重新试听') });
+      expect(await call('dialogue.script-line.voice.apply', firstAuditionKey)).toMatchObject({ ok: false, message: expect.stringContaining('重新试听') });
+      expect(editor.getSnapshot()).toBe(before);
+    }
+    const renewed = withTakes ? await call('dialogue.script-line.voice.preview') : audition;
+    if (!renewed.ok) throw Error('候选未重新试听');
+    const auditionKey = (renewed.data.audition as { variants: { id: string; auditionKey?: string }[] }).variants
+      .find(row => row.id === 'primary:keep')!.auditionKey!;
+    if (withTakes) expect(auditionKey).not.toBe(firstAuditionKey);
+    const selectedProject = seen!;
+    expect(await call('dialogue.script-line.voice.apply', randomUUID())).toMatchObject({ ok: false, message: expect.stringContaining('重新试听') });
+    expect(await call('dialogue.script-line.voice.apply', auditionKey, 'keep')).toMatchObject({ ok: false, message: expect.stringContaining('重新试听') });
+    expect(editor.getSnapshot()).toBe(before);
+    // The already prepared candidate is the reviewed result. Changing the
+    // source at the same revision must block adoption; restoring it permits
+    // the exact auditioned candidate without another mouth-analysis pass.
+    api.analyzeMouthPoses = async () => { throw Error('不得重新生成已试听口型'); };
+    await writeFile(path.join(root, replacement!.relativePath), beforeBytes);
     expect(await call('dialogue.script-line.voice.apply')).toMatchObject({ ok: false, message: expect.stringContaining('无法核验') });
     expect(editor.getSnapshot()).toBe(before);
     expect(editor.history.getSnapshot().undoCount).toBe(baselineHistory);
     expect(await readFile(path.join(root, oldAsset!.relativePath))).toEqual(beforeBytes);
-    api.analyzeMouthPoses = analyze;
     await writeFile(path.join(root, replacement!.relativePath), afterBytes);
-    expect(await call('dialogue.script-line.voice.apply')).toMatchObject({ ok: true, data: { changed: true } });
+    expect(await call('dialogue.script-line.voice.apply', withTakes ? auditionKey : undefined)).toMatchObject({ ok: true, data: { changed: true, auditionKey } });
+    api.analyzeMouthPoses = analyze;
     const accepted = editor.getSnapshot()!.project;
+    expect(accepted.shots[0]!.timelineEvents).toEqual(selectedProject.shots[0]!.timelineEvents);
     expect(editor.history.getSnapshot().undoCount).toBe(baselineHistory + 1);
     expect(editor.undo()).toBe(true);
     expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);

@@ -550,7 +550,8 @@ export function effectCueFollowingAudioIds(shot: Shot, cue: EffectCue): Readonly
 
 /** Move the same ordinary editable tracks in the originating editor transaction. */
 export function followEffectCues(previous: Project, edited: Project,
-  nativeCatch?: { shotId: string; cueId: string; propId: string }): Project {
+  nativeCatch?: { shotId: string; cueId: string; propId: string },
+  fixedCamera?: { shotId: string; cueId: string }): Project {
   let changed = false;
   const oldShots = new Map([...previous.shots, ...(previous.compositions ?? []).map(row => row.content)].map(shot => [shot.id, shot]));
   const apply = (raw: Shot): Shot => {
@@ -641,7 +642,7 @@ export function followEffectCues(previous: Project, edited: Project,
       }
       const updatedParents = parentKeys?.map(({ layerId, targetTimeMs }) => ({ layerId, timeMs: targetTimeMs }));
       let cameraKeyTimes = cue.cameraKeyTimes;
-      if (cameraKeyTimes?.length && shot.camera) {
+      if (cameraKeyTimes?.length && shot.camera && !(fixedCamera?.shotId === raw.id && fixedCamera.cueId === cue.id)) {
         const active = new Set(cameraKeyTimes);
         const occupied = new Set(shot.camera.keys.filter(key => !active.has(key.timeMs)).map(key => key.timeMs));
         const nextKeys = shot.camera.keys.map(key => {

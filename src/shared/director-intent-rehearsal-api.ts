@@ -34,6 +34,7 @@ export const DirectorStyleCameraStart = z.strictObject({
   // An optional explicitly selected, locally authored rule. The claimed zoom
   // is checked against its current native value rather than inferred from text.
   inheritedStyleId: DirectorStyleId.optional(),
+  replaceReviewId: Id.optional(),
 }).refine(input => input.inheritedZoom !== input.exceptionZoom, 'Provide two distinct camera readings.');
 export const DirectorStyleComparisonSchema = z.strictObject({
   selection: MuseHistorySelectionSchema, token: z.hash('sha256'),
@@ -45,7 +46,7 @@ const styleReactionFields = {
   comparison: DirectorStyleComparisonSchema.optional(),
 };
 export const DirectorStyleSoundStart = z.strictObject({
-  kind: z.literal('style-sound-start'), expectedRevision: clock, ...styleReactionFields,
+  kind: z.literal('style-sound-start'), expectedRevision: clock, ...styleReactionFields, replaceReviewId: Id.optional(),
 }).refine(input => input.inheritedReactionMs !== input.exceptionDelayMs, 'Provide two distinct reaction delays.');
 export const DirectorStyleReactionReceiptSchema = z.strictObject({ ...styleReactionFields, sourceExitMs: clock });
 export type DirectorStyleReactionReceipt = z.infer<typeof DirectorStyleReactionReceiptSchema>;

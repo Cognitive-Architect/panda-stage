@@ -11,7 +11,7 @@ import {
   RecoveryService,
   RecoveryServiceError,
 } from '../services/RecoveryService';
-import { ProjectService, ProjectServiceError } from '../services/ProjectService';
+import { ProjectService, ProjectServiceError, ProtectedCopyOutcomeUnknownError } from '../services/ProjectService';
 import { assertChannelTrustedSender } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
 
@@ -164,6 +164,24 @@ export function registerRecoveryIpcHandlers(
       return recoveryInvoke.autosaveStop.response.parse({ ok: true });
     },
   );
+
+  ipc.handle(recoveryInvoke.copyProtected, async (event, rawRequest: unknown) => {
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), recoveryInvoke.copyProtected.channel);
+    const request = recoveryInvoke.copyProtected.request.parse(rawRequest);
+    try {
+      const value = await dependencies.projectService.copyProtectedRecovery(request, async formal => {
+        if (request.action === 'copy' && dependencies.autosaveService.getSessionWrittenRecoveryFileNames(request.projectRoot)
+          .has(path.basename(request.recoveryFilePath))) {
+          throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', request.projectRoot, 'Active session snapshot cannot be copied as historical recovery.');
+        }
+        return dependencies.recoveryService.readProtectedCopy(request, formal);
+      });
+      return recoveryInvoke.copyProtected.response.parse({ ok: true, value });
+    } catch (error) {
+      return recoveryInvoke.copyProtected.response.parse({ ok: false, error: recoveryError(error, request.projectRoot, 'RECOVERY_READ_FAILED'),
+        ...(error instanceof ProtectedCopyOutcomeUnknownError && { outcomeUnknown: true }) });
+    }
+  });
 
   ipc.handle(
     recoveryInvoke.detect,

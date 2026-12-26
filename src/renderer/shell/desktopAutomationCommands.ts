@@ -6,7 +6,7 @@ import { planMusePropRevision, applyMusePropRevision, withdrawMusePropRevision }
 import { directorStyleOccurrenceScope } from '../../shared/desktop-automation-director-api';
 import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { editFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
-import { saveIntentionalAirborne, saveIntentionalMiss } from '../../shared/rehearsal-editorial-observation';
+import { saveIntentionalAirborne, saveIntentionalMiss, saveIntentionalDeformation } from '../../shared/rehearsal-editorial-observation';
 import { applyMuseRuleUpgrade } from '../../domain/scene/museAdaptation';
 import { separateArtworkOccurrence } from '../../domain/services/EditorialArtworkOccurrenceService';
 import { PropGroupService } from '../../domain/services/PropGroupService';
@@ -616,9 +616,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             { id: operationId, revisionOf: { kind: action.kind, reviewId: saved.id, selection, preserveConflicts, groups } });
           const styleRevisionScope = directorStyleOccurrenceScope(saved);
           if (styleRevisionScope) directorRevisionReceipt = { ...directorRevisionReceipt, styleRevisionScope };
-          const artworkVersions = saved.artworkVersions?.filter(({ shotId }) =>
-            directorRevisionReceipt?.changes.some(({ path: [, owner] }) => owner && 'id' in owner && owner.id === shotId))
-            .map(({ shotId, before, after }) => ({ shotId, before: after, after: before }));
+          const artworkVersions = saved.artworkVersions?.filter(({ shotId, sharedDefinition }) =>
+            directorRevisionReceipt?.changes.some(({ path: [root, owner] }) => root && 'field' in root &&
+              (root.field === 'shots' && owner && 'id' in owner && owner.id === shotId ||
+               sharedDefinition && root.field === 'characters' && directorRevisionReceipt?.sharedShotIds?.includes(shotId))))
+            .map(({ shotId, before, after, sharedDefinition }) => ({ shotId, before: after, after: before, ...(sharedDefinition && { sharedDefinition }) }));
           if (artworkVersions?.length) directorRevisionReceipt = { ...directorRevisionReceipt, artworkVersions };
         } } : {}) });
       return outcome(current.revision, { status: action.kind === 'restore' ? 'restored' : 'reversed', reviewId: saved.id,
@@ -627,7 +629,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         ...(directorRevisionReceipt && { directorRevisionReceipt }) });
     }
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
-      current,
+      current, directorReceipt: request.directorReceipt,
       occurrenceKeyMediaProbe: request.occurrenceKeyMediaProbe, verifiedVisibleHandMarkId: request.verifiedVisibleHandMarkId,
       readPreviewGeneration,
       verifiedSoundAssetId: typeof verifiedIntentMedia === 'string' ? verifiedIntentMedia : undefined,
@@ -689,6 +691,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           case 'dialogue.edit':
           case 'mouth.cue':
             return applyDesktopSoundEdit(project, { ...scope, ...operation }, checkAsset).project;
+          case 'layer.place': {
+            const asset = project.assets.find(row => row.id === operation.source.assetId);
+            if (asset?.kind !== 'image' || asset.usage !== 'prop' || asset.sha256 !== operation.sourceSha256)
+              throw new Error('道具图片的原生素材登记或版本已改变。');
+            return applyDesktopStagingEdit(project, { ...scope, name: operation.name, shotId: operation.shotId,
+              source: operation.source, position: operation.position }, checkAsset, operation.layerId).project;
+          }
           case 'layer.controller.create-and-bind': {
             const { shotId, timeMs, actors, controllerLayerId } = operation;
             const shot = project.shots.find(row => row.id === shotId);
@@ -1297,6 +1306,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const next = saveIntentionalAirborne(project, action.sequenceId, action.shotId, action.clue, action.expectedTakeId);
         editorProjectStore.editProject(() => next, '保存有意腾空声明');
         return outcome(current.revision, { status: 'airborne-declared' });
+      }
+      if (action.kind === 'deformation.declare') {
+        const next = saveIntentionalDeformation(project, action.sequenceId, action.shotId, action.clue, action.expectedTakeId);
+        editorProjectStore.editProject(() => next, '保存有意关节变形声明');
+        return outcome(current.revision, { status: 'deformation-declared' });
       }
       if (action.kind === 'take-audition') {
         const request = { sequenceId: action.sequenceId, occurrenceId: action.occurrenceId, takeIds: action.takeIds,

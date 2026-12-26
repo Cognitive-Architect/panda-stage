@@ -1372,9 +1372,10 @@ it('resumes a watched projection from its verified base after starting a fresh C
 
 
 it.each([
-  { label: 'reuses mixed native key steps after saved takeover, recomputes affected scope and adopts once', damagedImage: false },
-  { label: 'isolates a corrupt retained graph image and resumes independent steps after repair', damagedImage: true },
-])('$label', async ({ damagedImage }) => {
+  { label: 'reuses mixed native key steps after saved takeover, recomputes affected scope and adopts once', damagedImage: false, propGraph: false },
+  { label: 'isolates a corrupt retained graph image and resumes independent steps after repair', damagedImage: true, propGraph: false },
+  { label: 'reuses native placed prop output by exact ID after media repair and protects unrelated native work', damagedImage: false, propGraph: true },
+])('$label', async ({ damagedImage, propGraph }) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-mixed-sequence-'));
   const root = path.join(dir, 'original.pandastage');
   const projects = new ProjectService();
@@ -1424,6 +1425,108 @@ it.each([
       edit: { kind: 'upsert', timeMs: 500, values: { 'transform.rotationDeg': 20 } } };
     const face = { name: 'character.face.keyframe', shotId: IDS.shot, layerId: IDS.layerChar,
       edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 15 } } };
+    if (propGraph) {
+      const assetId = randomUUID(), propId = randomUUID(), producer = randomUUID(), consumer = randomUUID(), independent = randomUUID();
+      const media = encodeRgbaPng({ width: 4, height: 4, data: new Uint8Array(64).fill(255) });
+      const sha256 = createHash('sha256').update(media).digest('hex');
+      const relativePath = 'assets/prop-sequence.png';
+      const base = ProjectSchema.parse({ ...project, assets: [...project.assets, {
+        id: assetId, kind: 'image', name: '道具', usage: 'prop', keywords: [], relativePath, sha256,
+        width: 4, height: 4, mimeType: 'image/png',
+      }] });
+      await projects.save(root, base); await reopen(); await bind();
+      const steps = [{ id: producer, dependsOn: [], outputProperty: 'propLayerId' },
+        { id: consumer, dependsOn: [producer], input: { producerStepId: producer, property: 'propLayerId' } },
+        { id: independent, dependsOn: [] }];
+      const place = { name: 'layer.place', shotId: IDS.shot, layerId: propId,
+        source: { kind: 'image', assetId }, sourceSha256: sha256, position: { x: 320, y: 420 } };
+      const key = { ...rootKey, layerId: propId, edit: { ...rootKey.edit, values: { 'transform.offsetX': 60 } } };
+      const startGraph = (planId: string, operations: object[]) => send({ kind: 'start-sequence',
+        planId, goal: '补道具文件后续排', shotIds: [IDS.shot], steps, variant: { label: '新道具原生键', operations } });
+      const first = randomUUID();
+      expect(await startGraph(first, [place, key, face])).toMatchObject({ ok: true });
+      expect(await readStatus(first, 'failed')).toMatchObject({ completed: 1, failureRetention: 'retained', steps: [
+        { id: producer, status: 'failed' }, { id: consumer, status: 'blocked' }, { id: independent, status: 'ready' },
+      ] });
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      await writeFile(path.join(root, relativePath), media);
+      await reopen(); await bind();
+      const recall = await send({ kind: 'sequence-recall', setId: first });
+      const next = randomUUID();
+      expect(await send({ kind: 'sequence-continue', setId: first, planId: next,
+        expectedReceiptId: recall.data.sequence.receiptId })).toMatchObject({ ok: true });
+      const ready = await readStatus(next, 'ready');
+      expect(ready).toMatchObject({ completed: 3, reusedSteps: 1, recalculatedSteps: 2, steps: [
+        { id: producer, status: 'ready', output: { property: 'propLayerId', value: propId, version: expect.any(String) } },
+        { id: consumer, status: 'ready', consumed: { producerStepId: producer, property: 'propLayerId', version: expect.any(String) } },
+        { id: independent, status: 'ready' },
+      ] });
+      expect(ready.steps[0].output.version).toBe(ready.steps[1].consumed.version);
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.some(row => row.id === propId)).toBe(false);
+      const original = editorProjectStore.getSnapshot()!.project;
+      await writeFile(path.join(root, relativePath), Buffer.from('changed after rehearsal'));
+      expect(await send({ kind: 'confirm', setId: next, candidateId: ready.candidate.id })).toMatchObject({ ok: false });
+      expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(original.shots);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      await writeFile(path.join(root, relativePath), media);
+      expect(await send({ kind: 'confirm', setId: next, candidateId: ready.candidate.id })).toMatchObject({ ok: true, data: { changed: true } });
+      const layers = editorProjectStore.getSnapshot()!.project.shots[0]!.layers;
+      expect(layers.find(row => row.id === propId)).toMatchObject({ x: 320, y: 420, source: { kind: 'asset', assetId },
+        shotMotion: { tracks: expect.arrayContaining([expect.objectContaining({ property: 'transform.offsetX', keys: expect.arrayContaining([
+          expect.objectContaining({ timeMs: 500, value: 60 })]) })]) } });
+      expect(layers.find(row => row.id === IDS.layerAsset)).toEqual(original.shots[0]!.layers.find(row => row.id === IDS.layerAsset));
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(editorProjectStore.undo()).toBe(true);
+      expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(original.shots);
+      // A successful native producer can be retained when its consumer fails.
+      // A same-name existing prop is not the produced object.
+      await reopen(); await bind();
+      const failedPlan = randomUUID();
+      expect(await startGraph(failedPlan, [place, { ...key, layerId: IDS.layerAsset }, face])).toMatchObject({ ok: true });
+      const failed = await readStatus(failedPlan, 'failed');
+      expect(failed).toMatchObject({ completed: 2, failureRetention: 'retained', steps: [
+        { id: producer, status: 'ready', output: { value: propId } }, { id: consumer, status: 'failed' },
+        { id: independent, status: 'ready' },
+      ] });
+      expect(failed.steps[1].consumed).toBeUndefined();
+      await reopen(); await bind();
+      const retained = await send({ kind: 'sequence-recall', setId: failedPlan });
+      expect(retained).toMatchObject({ ok: true, data: { reusableSteps: 2 } });
+      const collision = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({
+        ...shot, layers: [...shot.layers, { ...shot.layers.find(row => row.id === IDS.layerAsset)!, id: propId }],
+      })) });
+      await projects.save(root, collision); await reopen(); await bind();
+      expect(await send({ kind: 'sequence-continue', setId: failedPlan, planId: randomUUID(),
+        expectedReceiptId: retained.data.sequence.receiptId, replacement: key }))
+        .toMatchObject({ ok: true, data: { status: 'sequence-suffix-conflict', step: 1 } });
+      expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(collision.shots);
+      // Use the real output, not a newly created or similarly named one.
+      await projects.save(root, base); await reopen(); await bind();
+      const finish = randomUUID();
+      expect(await send({ kind: 'sequence-continue', setId: failedPlan, planId: finish,
+        expectedReceiptId: retained.data.sequence.receiptId, replacement: key })).toMatchObject({ ok: true });
+      const finished = await readStatus(finish, 'ready');
+      expect(finished).toMatchObject({ completed: 3, reusedSteps: 2, recalculatedSteps: 1 });
+      expect(finished.steps[0].output).toEqual(failed.steps[0].output);
+      expect(finished.steps[1].consumed.version).toBe(finished.steps[0].output.version);
+      expect(await send({ kind: 'release', setId: finish })).toMatchObject({ ok: true });
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(base.shots);
+      const positionedPlan = randomUUID();
+      expect(await startGraph(positionedPlan, [place, {
+        name: 'layer.edit', shotId: IDS.shot, layerId: propId,
+        edit: { kind: 'transform', mode: 'absolute', scope: 'base', transform: { x: 720, y: 360 } },
+      }, face])).toMatchObject({ ok: true });
+      const positioned = await readStatus(positionedPlan, 'ready');
+      expect(positioned.steps[1].consumed.version).toBe(positioned.steps[0].output.version);
+      expect(await send({ kind: 'confirm', setId: positionedPlan, candidateId: positioned.candidate.id }))
+        .toMatchObject({ ok: true, data: { changed: true } });
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === propId))
+        .toMatchObject({ source: { kind: 'asset', assetId }, x: 720, y: 360 });
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(editorProjectStore.undo()).toBe(true);
+      return;
+    }
     if (damagedImage) {
       // Retained independent branches survive one corrupt registered image.
       // Continuing does not bypass material verification or expose a candidate.
@@ -2860,19 +2963,56 @@ it('checks a selected approved saved scene before audible style comparison and r
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(await readFile(path.join(sourceRoot, 'project.json'))).toEqual(oldBytes);
     await gui({ kind: 'release', setId });
+    // A local style switch goes through Main's durable receipt store and
+    // normal sound-media verification, not a renderer-supplied receipt body.
+    async function chooseSound(action: object, label: string) {
+      const current = editorProjectStore.getSnapshot()!;
+      const started = await gui({ ...action, expectedRevision: current.revision });
+      if (!started.ok) throw Error(started.message);
+      expect(started.data.soundMediaEvidence).toBe('actual-file-digests');
+      const group = started.data.setId;
+      for (const { id } of started.data.candidates as { id: string }[]) {
+        expect(await gui({ kind: 'preview', setId: group, candidateId: id, shotId: shot.id })).toMatchObject({ ok: true });
+        expect(await gui({ kind: 'intent-note', setId: group, candidateId: id, expectedRevision: current.revision,
+          saw: '反应声音', unclear: '节拍待选' })).toMatchObject({ ok: true });
+      }
+      const shown = await gui({ kind: 'intent-reveal', setId: group, expectedRevision: current.revision });
+      if (!shown.ok) throw Error(shown.message);
+      const choice = (shown.data.candidates as { id: string; label: string }[]).find(row => row.label.startsWith(label))!;
+      const result = await gui({ kind: 'confirm', setId: group, candidateId: choice.id, expectedRevision: current.revision,
+        directorNote: '局部反应声', reviewOccurrence: { shotId: shot.id, sequenceId, occurrenceId } });
+      if (!result.ok) throw Error(result.message);
+      expect(result.data).toMatchObject({ changed: true, directorReviewStatus: 'recorded' });
+      return result.data.directorReviewId;
+    }
+    const oldSound = await chooseSound(localStart, '继承');
+    const oldSoundRevision = editorProjectStore.getSnapshot()!.revision;
+    expect(await gui({ ...localStart, replaceReviewId: randomUUID(), expectedRevision: oldSoundRevision }))
+      .toMatchObject({ ok: false });
+    expect(clipTime(editorProjectStore.getSnapshot()!.project)).toBe(950);
+    const soundSwitch = await chooseSound({ ...localStart, replaceReviewId: oldSound, exceptionDelayMs: 450 }, '破例');
+    expect(clipTime(editorProjectStore.getSnapshot()!.project)).toBe(1250);
+    expect(await wire.rehearsal({ name: 'director.review', session: { sessionId: wire.sessionId, projectId: project.id, instanceId },
+      expectedRevision: editorProjectStore.getSnapshot()!.revision, action: { kind: 'detail', reviewId: soundSwitch, receiptMode: 'brief' } }))
+      .toMatchObject({ ok: true, data: { summary: { styleChoice: { soundSwitch: { previousReviewId: oldSound, freeStartMs: 1200 } } } } });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(clipTime(editorProjectStore.getSnapshot()!.project)).toBe(950);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
     const { comparison: _gazeReference, ...localGaze } = gazeStart;
     void _gazeReference;
-    const local = await gui(localGaze);
+    const localRevision = editorProjectStore.getSnapshot()!.revision;
+    const local = await gui({ ...localGaze, expectedRevision: localRevision });
     if (!local.ok) throw Error(local.message);
     const localSet = local.data.setId;
     for (const { id } of local.data.candidates as { id: string }[]) {
       expect(await gui({ kind: 'preview', setId: localSet, candidateId: id, shotId: shot.id })).toMatchObject({ ok: true });
-      expect(await gui({ kind: 'intent-note', setId: localSet, candidateId: id, expectedRevision: before.revision, saw: '局部目光', unclear: '意图未知' })).toMatchObject({ ok: true });
+      expect(await gui({ kind: 'intent-note', setId: localSet, candidateId: id, expectedRevision: localRevision, saw: '局部目光', unclear: '意图未知' })).toMatchObject({ ok: true });
     }
-    const names = await gui({ kind: 'intent-reveal', setId: localSet, expectedRevision: before.revision });
+    const names = await gui({ kind: 'intent-reveal', setId: localSet, expectedRevision: editorProjectStore.getSnapshot()!.revision });
     if (!names.ok) throw Error(names.message);
     const localChoice = (names.data.candidates as { id: string; label: string }[]).find(row => row.label.startsWith('继承'))!;
-    expect(await gui({ kind: 'confirm', setId: localSet, candidateId: localChoice.id, expectedRevision: before.revision, directorNote: '局部目光' }))
+    expect(await gui({ kind: 'confirm', setId: localSet, candidateId: localChoice.id, expectedRevision: localRevision, directorNote: '局部目光' }))
       .toMatchObject({ ok: true, data: { changed: true } });
     const adopted = editorProjectStore.getSnapshot()!.project;
     expect(adopted.shots[0]!.layers.find(row => row.id === bone.layerId)?.shotMotion)
@@ -4136,9 +4276,9 @@ it.each([false, true])('archives an occurrence-key acceptance that settles after
   let finishAccept: (() => void) | undefined;
   let dispatches = 0;
   const playback: { project: Parameters<Parameters<typeof executeDesktopAutomation>[1]>[0];
-    retained: Parameters<Parameters<typeof executeDesktopAutomation>[1]>[4] }[] = [];
-  const preview: Parameters<typeof executeDesktopAutomation>[1] = (view, _shot, _range, _geometry, retained) => {
-    playback.push({ project: view, retained }); return true;
+    retained: Parameters<Parameters<typeof executeDesktopAutomation>[1]>[4]; timeMs?: number }[] = [];
+  const preview: Parameters<typeof executeDesktopAutomation>[1] = (view, _shot, _range, geometry, retained) => {
+    playback.push({ project: view, retained, timeMs: geometry?.startTimeMs }); return true;
   };
   const wire = await openWire(dir, request => {
     if (request.command.name === 'rehearsal' && request.command.action.kind === 'occurrence-key-accept') {
@@ -4252,12 +4392,17 @@ it.each([false, true])('archives an occurrence-key acceptance that settles after
     const scope = { sequenceId, occurrenceId };
     const resume = { kind: 'resume', draftId: setId };
     const availability = await send(resume);
-    expect(availability, String(availability.data?.reason)).toMatchObject({ ok: true, data: { status: 'occurrence-key-archive', previewAvailable: true } });
+    expect(availability, String(availability.data?.reason)).toMatchObject({ ok: true, data: { status: 'occurrence-key-archive', previewAvailable: true,
+      neighborhood: { frames: [{ offset: -1, sample: { frame: 71, timeMs: 2958 } }, { offset: 0, sample: { frame: 72, timeMs: 3000 } },
+        { offset: 1, sample: { frame: 73, timeMs: 3041 } }] } } });
     expect(await send({ ...resume, occurrencePreview: { ...scope, occurrenceId: randomUUID(), variant: 'original' } }))
       .toMatchObject({ ok: true, data: { previewAvailable: false } });
     playback.length = 0;
-    for (const variant of ['original', 'candidate']) expect(await send({ ...resume, occurrencePreview: { ...scope, variant } }))
-      .toMatchObject({ ok: true, data: { previewAvailable: true, previewed: true } });
+    for (const variant of ['original', 'candidate']) expect(await send({ ...resume, occurrencePreview: { ...scope, variant, frame: 73 } }))
+      .toMatchObject({ ok: true, data: { previewAvailable: true, previewed: true, comparisonSample: { frame: 73, timeMs: 3041 } } });
+    expect(await send({ ...resume, occurrencePreview: { ...scope, variant: 'candidate', frame: 20 } }))
+      .toMatchObject({ ok: true, data: { previewAvailable: false } });
+    expect(playback.map(row => row.timeMs)).toEqual([3041, 3041]);
     expect(playback).toHaveLength(2);
     expect(playback.map(row => row.project.editorialSequences![0]!.occurrences[1]!.takeId)).toEqual([undefined, candidateTakeId]);
     expect(playback.map(row => row.project.editorialSequences![0]!.occurrences[0]!.takeId)).toEqual([undefined, undefined]);
@@ -4381,6 +4526,47 @@ it.each(['disconnect while pending', 'disconnect with unread reply'])('keeps the
     expect(await send({ kind: 'release', setId })).toMatchObject({ ok: true });
     expect(dispatches).toBe(1);
   } finally { socket.destroy(); wire.stop(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('settles a definite preview-open rejection by exact receipt without replaying or discarding reviewed sound choices', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-occurrence-sound-rejected-'));
+  const projectId = randomUUID(), sequenceId = randomUUID(), occurrenceId = randomUUID();
+  const setId = randomUUID(), candidateTakeId = randomUUID(), otherTakeId = randomUUID(), sourceAssetId = randomUUID();
+  let attempts = 0, previewOpen = true, accepted = false;
+  const wire = await openWire(dir, request => {
+    if (request.command.name !== 'rehearsal') throw Error('Unexpected command');
+    const action = request.command.action;
+    if (action.kind === 'occurrence-sound-accept') {
+      attempts++;
+      if (previewOpen) return { ok: false, code: 'INVALID_REQUEST', message: '请先关闭当前预览窗口。' };
+      accepted = true;
+      return { ok: true, data: { status: 'occurrence-sound-accepted', takeId: candidateTakeId, revision: 2 } };
+    }
+    if (action.kind === 'occurrence-sound-find') return { ok: true, data: {
+      status: 'occurrence-sound-found', setId, viewed: accepted ? [] : [candidateTakeId, otherTakeId],
+      recoveryState: accepted ? 'accepted' : 'not-executed',
+      ...(accepted && { accepted: { takeId: candidateTakeId, revision: 2 } }),
+    } };
+    throw Error('Unexpected rehearsal action');
+  });
+  const session = { projectId, sessionId: wire.sessionId, instanceId: 1 };
+  const send = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action });
+  const accept = { kind: 'occurrence-sound-accept', setId, candidateTakeId, sourceAssetId, expectedRevision: 1, confirm: true };
+  try {
+    expect(await send(accept)).toMatchObject({ ok: false, code: 'INVALID_REQUEST', message: '请先关闭当前预览窗口。' });
+    expect(await send(accept)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    const original = await send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId, expectedSetId: setId, expectedRevision: 1 });
+    expect(original).toMatchObject({ ok: true, data: { recoveryState: 'not-executed', viewed: [candidateTakeId, otherTakeId],
+      acceptanceReceipt: expect.any(String) } });
+    expect(attempts).toBe(1);
+    expect(await send({ kind: 'occurrence-sound-ack', setId, acceptanceReceipt: original.data.acceptanceReceipt })).toMatchObject({ ok: true });
+    previewOpen = false;
+    const success = await send(accept);
+    expect(success).toMatchObject({ ok: true, data: { status: 'occurrence-sound-accepted', takeId: candidateTakeId, revision: 2 } });
+    expect(attempts).toBe(2);
+    expect(await send(accept)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(attempts).toBe(2);
+  } finally { wire.stop(); await rm(dir, { recursive: true, force: true }); }
 });
 
 it('rechecks the hand, prop and registered ROI media bytes at proof-bound start, review and acceptance', async () => {
@@ -4514,4 +4700,111 @@ it('rechecks the hand, prop and registered ROI media bytes at proof-bound start,
       .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted' } });
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it.each(['initially-missing', 'fully-ready', 'preserved'] as const)(
+  'previews and adopts an independent casting row with %s media and rejects selected-byte mutation during confirmation',
+  async mode => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-grid-casting-independent-'));
+  const root = path.join(dir, 'cast.pandastage'), projects = new ProjectService();
+  const created = await projects.create(root, { name: '独立选角核对' });
+  const fixture = buildProject();
+  const originalActor = fixture.characters[0]!, originalVoice = fixture.voiceProfiles[0]!;
+  if (originalActor.mode !== 'single-image') throw Error('fixture');
+  const actorIds = [randomUUID(), randomUUID()], assetIds = [randomUUID(), randomUUID()], voiceIds = [randomUUID(), randomUUID()];
+  const assets = await Promise.all([...fixture.assets, ...assetIds.map((id, i) => ({
+    ...fixture.assets[0]!, id, name: '演员画稿' + i, relativePath: 'actor-' + i + '.png',
+  }))].map(async (asset, index) => {
+    const bytes = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(17 + index, 18, 19, 255) });
+    const relativePath = 'assets/' + asset.relativePath;
+    if (mode !== 'initially-missing' || asset.id !== assetIds[0]) await writeFile(path.join(root, relativePath), bytes);
+    return { ...asset, width: 1, height: 1, relativePath, sha256: createHash('sha256').update(bytes).digest('hex') };
+  }));
+  const characters = [...fixture.characters, ...actorIds.map((id, i) => {
+    const expressionId = randomUUID();
+    return { ...originalActor, id, name: '批准演员' + i, baseAssetId: assetIds[i], defaultVoiceProfileId: voiceIds[i],
+      expressions: [{ id: expressionId, name: '正常', assetId: assetIds[i] }], defaultExpressionId: expressionId };
+  })];
+  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets, characters,
+    voiceProfiles: [...fixture.voiceProfiles, ...voiceIds.map((id, i) => ({ ...originalVoice, id, characterId: actorIds[i] }))] }));
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
+  const selectedFile = path.join(root, assets.find(asset => asset.id === assetIds[1])!.relativePath);
+  const originalBytes = await readFile(selectedFile);
+  const damaged = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(255, 0, 0, 255) });
+  let mutateAfterRetention = false, mutatedDuringRetention = false, finalDispatches = 0;
+  const draftsModule = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+  const createDrafts = draftsModule.createRehearsalDraftStore;
+  const spy = vi.spyOn(draftsModule, 'createRehearsalDraftStore').mockImplementationOnce(location => {
+    const store = createDrafts(location);
+    const realRetain = store.retain.bind(store);
+    store.retain = async (...args) => {
+      const result = await realRetain(...args);
+      if (mutateAfterRetention) {
+        mutateAfterRetention = false;
+        // The formal retain path has already captured valid original bytes.
+        // Mutate only now, while the Main confirmation is still awaiting it.
+        await writeFile(selectedFile, damaged);
+        mutatedDuringRetention = true;
+      }
+      return result;
+    };
+    return store;
+  });
+  const wire = await openWire(dir, request => {
+    if (request.rehearsalConfirmationId && request.command.name === 'rehearsal' && request.command.action.kind === 'confirm') finalDispatches++;
+    const result = executeDesktopAutomation(request, () => true);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+      lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  }, undefined, () => true, currentRoot => currentRoot === root ? {
+    ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
+  } : null);
+  spy.mockRestore();
+  const client = startClient(wire.file);
+  const session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId };
+  const run = async (action: object) => (await client.send({ name: 'rehearsal', session, action })).result as DesktopAutomationResult;
+  const setId = randomUUID();
+  try {
+    const registration = await run({ kind: 'start-batch', planId: setId, expectedRevision: initial.revision, goal: '真实批准演员', shotIds: [IDS.shot],
+      grid: { version: 1, labelPrefix: '选角', axes: [
+        { kind: 'casting-role', label: '演员', shotId: IDS.shot, layerId: IDS.layerChar,
+          values: actorIds, choices: actorIds.map(id => ({ id, characterId: id })) },
+      ] } });
+    expect(registration, JSON.stringify(registration)).toMatchObject({ ok: true, data: { mediaEvidence: mode === 'initially-missing' ? 'unverified-media' : 'actual-file-digests' } });
+    const page = await run({ kind: 'batch-status', setId });
+    if (!page.ok) throw Error(page.message);
+    const rows = page.data.rows as { id: string }[];
+    const prepared = await run({ kind: 'batch-advance', setId, expectedRevision: initial.revision, candidateIds: rows.map(row => row.id) });
+    expect(prepared, JSON.stringify(prepared)).toMatchObject({ ok: true, data: { ready: 2 } });
+    if (mode === 'preserved') {
+      await writeFile(path.join(root, assets.find(asset => asset.id === assetIds[0])!.relativePath), damaged);
+      expect(await run({ kind: 'batch-refresh-media', setId, expectedRevision: initial.revision,
+        expectedBaseline: page.data.baselineDigest, changedAssetIds: [assetIds[0]] })).toMatchObject({ ok: true });
+    }
+    if (mode !== 'fully-ready') {
+      expect(await run({ kind: 'preview', setId, candidateId: rows[0]!.id, shotId: IDS.shot })).toMatchObject({ ok: false });
+      expect(await run({ kind: 'confirm', setId, candidateId: rows[0]!.id, expectedRevision: initial.revision })).toMatchObject({ ok: false });
+    }
+    await writeFile(selectedFile, damaged);
+    expect(await run({ kind: 'preview', setId, candidateId: rows[1]!.id, shotId: IDS.shot })).toMatchObject({ ok: false });
+    await writeFile(selectedFile, originalBytes);
+    const preview = await run({ kind: 'preview', setId, candidateId: rows[1]!.id, shotId: IDS.shot });
+    expect(preview, JSON.stringify(preview)).toMatchObject({ ok: true, data: { status: 'previewed' } });
+    const confirm = { kind: 'confirm', setId, candidateId: rows[1]!.id, expectedRevision: initial.revision };
+    mutateAfterRetention = true;
+    const blocked = await run(confirm);
+    expect(mutatedDuringRetention).toBe(true);
+    expect(blocked, JSON.stringify(blocked)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(finalDispatches).toBe(0);
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    await writeFile(selectedFile, originalBytes);
+    const confirmation = await run(confirm);
+    expect(confirmation, JSON.stringify(confirmation)).toMatchObject({ ok: true, data: { status: 'confirmed', candidateId: rows[1]!.id } });
+    expect(finalDispatches).toBe(1);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)?.source)
+      .toMatchObject({ kind: 'character', characterId: actorIds[1] });
+  } finally { client.stop(); wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 });

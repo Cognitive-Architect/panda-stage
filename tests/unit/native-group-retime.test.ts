@@ -14,11 +14,16 @@ import { ProjectSchema } from '../../src/domain/models/project';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { planOrdinaryPositionGroupRetime, generatedCatchMemberReceipt } from '../../src/domain/ordinary-layer-performance';
 import { planAuthoredPropCatch } from '../../src/domain/services/PropHandoffService';
-import { bindEffectCue, setEffectMarker } from '../../src/domain/services/EffectCueService';
+import { bindEffectCue, bindAuthoredEffectCue, setEffectMarker } from '../../src/domain/services/EffectCueService';
 import { resolveLayerParentBindingAtTime } from '../../src/domain/layer-parent-space';
 import { handoffFixture } from '../helpers/propHandoffFixture';
 import { buildBoneFixture } from '../helpers/boneTreeFixtures';
-import { IDS } from './domain/testProject';
+import { IDS, buildProject } from './domain/testProject';
+import { evaluateShotAtTime, upsertExpressionEventAtTime } from '../../src/domain';
+import { rehearseComicPerfCue } from '../../src/domain/services/ComicPerfCueService';
+import { planComicListenerOccurrence } from '../../src/domain/services/ComicListenerOccurrenceService';
+import { readGeneratedListenerExpressionMembers, readManualCameraGroup } from '../../src/domain/services/NativeGroupRetimeService';
+import { editorialClock, editorialView } from '../../src/domain/selectors/editorialClock';
 
 const property = 'transform.offsetX' as const;
 function ordinaryMember(project: ReturnType<typeof ProjectSchema.parse>, shotId: string) {
@@ -483,4 +488,302 @@ it('refuses a cue moving a same-image copy onto stage during a bound grip in eit
     expect(candidate.layers.find(row => row.id === input.propId)?.contactPasses?.[0]?.catchTiming).toMatchObject({ frame: 14, releaseFrame: 18 });
     expect(editor.getSnapshot()!.project).toEqual(bound);
   } finally { editor.clear(); }
+});
+
+function listenerGroupFixture() {
+  const base = buildProject();
+  const shot = base.shots[0]!;
+  const otherId = crypto.randomUUID(), assetId = crypto.randomUUID(), sfxId = crypto.randomUUID(), preludeId = crypto.randomUUID();
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets,
+    { id: assetId, kind: 'audio', name: '撞门', relativePath: 'assets/door.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+    shots: [{ ...shot, layers: [...shot.layers, { ...shot.layers.find(row => row.id === IDS.layerChar)!, id: otherId, name: '狗蛋' }],
+      audioClips: [
+        { id: sfxId, role: 'sfx', assetId, startMs: 400, endMs: 800, name: '撞门', syncPointSourceMs: 100, offsetMs: 0, volume: 1 },
+        { id: preludeId, role: 'sfx', assetId, startMs: 0, endMs: 250, name: '前奏', offsetMs: 0, volume: 1 },
+      ] }] });
+  const ordinary = ordinaryMember(project, shot.id), third = ordinaryMember(ordinary.project, shot.id);
+  const declaration = { scope: { sequenceId: null, occurrenceId: null, takeId: null, sourceFps: 24 },
+    eventTrigger: { kind: 'sfx' as const, clipId: sfxId, anchor: 'sync-point' as const }, members: [
+      { channel: 'expression' as const, listenerLayerId: IDS.layerChar, expressionId: IDS.expressionAngry,
+        knowledge: 'heard' as const, holdFrames: 4, offsetFrames: 0 },
+      { channel: 'expression' as const, listenerLayerId: otherId, expressionId: IDS.expressionAngry,
+        knowledge: 'heard' as const, holdFrames: 4, offsetFrames: 3 },
+    ] };
+  return { project: third.project, shotId: shot.id, entry: ordinary.entry, thirdEntry: { ...third.entry, mode: 'fixed' as const, offsetFrames: 0 },
+    declaration, otherId, sfxId };
+}
+
+it('retimes an exact native expression pair independently by three frames, keeps fixed actor/sound/third spore and later manual switch', () => {
+  const f = listenerGroupFixture();
+  let base = rehearseComicPerfCue(f.project, f.shotId, { listenerEnsemble: f.declaration });
+  base = upsertExpressionEventAtTime(base, f.shotId, f.otherId, IDS.expressionAngry, frameTimeMs(30), () => crypto.randomUUID(), 'frame');
+  const before = base.shots[0]!;
+  const info = readGeneratedListenerExpressionMembers(base, f.shotId, f.otherId)[0]!;
+  const fixed = readGeneratedListenerExpressionMembers(base, f.shotId, IDS.layerChar)[0]!;
+  expect(info).toMatchObject({ startFrame: 15, restoreFrame: 19 });
+  expect(fixed).toMatchObject({ startFrame: 12, restoreFrame: 16 });
+  const plan = { startMs: 0, endMs: before.durationMs, entries: [f.entry, f.thirdEntry], soundGroup: {
+    anchor: { layerId: f.entry.layerId, property, timeMs: 333 }, markers: [],
+    clips: [{ expected: before.audioClips.find(row => row.id === f.sfxId)!, mode: 'fixed' as const }],
+  }, nativeGroup: { members: [
+    { kind: 'listener-expression' as const, layerId: f.otherId, beginEventId: info.beginEventId, expectedReceipt: info.expectedReceipt,
+      mode: 'independent' as const, offsetFrames: 3 },
+    { kind: 'listener-expression' as const, layerId: IDS.layerChar, beginEventId: fixed.beginEventId,
+      expectedReceipt: fixed.expectedReceipt, mode: 'fixed' as const },
+  ] } };
+  const result = planOrdinaryPositionGroupRetime(base, f.shotId, plan);
+  const after = result.project.shots[0]!;
+  expect(after.timelineEvents.find(event => event.id === info.beginEventId)).toMatchObject({ startMs: 750, endMs: 750,
+    comicListenerExpressionPair: { startMs: 750, restoreMs: 917, restoreEventId: info.restoreEventId } });
+  expect(after.timelineEvents.find(event => event.id === info.restoreEventId)).toMatchObject({ startMs: 917, endMs: 917 });
+  const nativeFace = (ms: number) => evaluateShotAtTime(after, ms, result.project).layers.find(row => row.id === f.otherId)?.currentExpressionId;
+  expect([nativeFace(708), nativeFace(750), nativeFace(875), nativeFace(917), nativeFace(1250)]).toEqual([
+    IDS.expressionNormal, IDS.expressionAngry, IDS.expressionAngry, IDS.expressionNormal, IDS.expressionAngry,
+  ]);
+  expect(after.timelineEvents.filter(event => event.id !== info.beginEventId && event.id !== info.restoreEventId))
+    .toEqual(before.timelineEvents.filter(event => event.id !== info.beginEventId && event.id !== info.restoreEventId));
+  expect(after.audioClips).toEqual(before.audioClips);
+  expect(after.layers.find(row => row.id === f.thirdEntry.layerId)).toEqual(before.layers.find(row => row.id === f.thirdEntry.layerId));
+  expect(result.members.find(row => row.kind === 'listener-expression' && row.id === f.otherId)).toMatchObject({ beforeMs: 625, afterMs: 750,
+    beforeEndMs: 792, afterEndMs: 917, timeDomain: 'shot-source-ms' });
+  expect(() => planOrdinaryPositionGroupRetime(base, f.shotId, { ...plan,
+    protectedRanges: [{ startMs: 850, endMs: 950 }] })).toThrow(/保护/);
+  const edited = upsertExpressionEventAtTime(base, f.shotId, f.otherId, IDS.expressionAngry, frameTimeMs(21), () => crypto.randomUUID(), 'frame');
+  expect(() => planOrdinaryPositionGroupRetime(edited, f.shotId, plan)).toThrow(/表情|保护/);
+  const stale = structuredClone(base);
+  const key = stale.shots[0]!.timelineEvents.find(event => event.id === info.beginEventId)!;
+  if (key.type === 'expression') key.expressionId = IDS.expressionNormal;
+  expect(() => planOrdinaryPositionGroupRetime(stale, f.shotId, plan)).toThrow(/收据|表情/);
+  const replaced = ProjectSchema.parse({ ...base, assets: base.assets.map(asset => asset.id === IDS.assetChar2 ?
+    { ...asset, relativePath: 'updated-face.png' } : asset) });
+  expect(() => planOrdinaryPositionGroupRetime(replaced, f.shotId, plan)).toThrow(/收据|表情/);
+  expect(planOrdinaryPositionGroupRetime(base, f.shotId, { startMs: 0, endMs: before.durationMs,
+    entries: [{ ...f.entry, mode: 'fixed', offsetFrames: 0 }], nativeGroup: { members: [
+      { kind: 'listener-expression', layerId: f.otherId, beginEventId: info.beginEventId, expectedReceipt: info.expectedReceipt, mode: 'fixed' },
+    ] } }).project).toBe(base);
+});
+
+it('uses B2 actual private occurrence pair through exact Agent query/plan/one Undo without touching source or first appearance', () => {
+  const f = listenerGroupFixture(), shot = f.project.shots[0]!;
+  const sequenceId = crypto.randomUUID(), firstId = crypto.randomUUID(), secondId = crypto.randomUUID();
+  const repeated = ProjectSchema.parse({ ...f.project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '重复出场', occurrences: [
+      { id: firstId, shotId: f.shotId, sourceInMs: 0, sourceOutMs: shot.durationMs },
+      { id: secondId, shotId: f.shotId, sourceInMs: 0, sourceOutMs: shot.durationMs },
+    ] }] });
+  const privateProject = planComicListenerOccurrence(repeated, f.shotId, { ...f.declaration, scope: {
+    sequenceId, occurrenceId: secondId, takeId: null, sourceFps: 24, privateOccurrence: true,
+  } }).project;
+  const spans = (model: typeof repeated) => editorialClock(editorialView(model, sequenceId)).spans;
+  const before = spans(privateProject);
+  editor.open('/tmp/listener-group-private.pandastage', privateProject); shotStore.select(f.shotId);
+  const sessionId = crypto.randomUUID();
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: crypto.randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  try {
+    const state = run({ name: 'state' }); if (!state.ok) throw Error(state.message);
+    const query = run({ name: 'query', target: { kind: 'object', shotId: f.shotId, layerId: f.otherId, sequenceId, occurrenceId: secondId } });
+    if (!query.ok) throw Error(query.message);
+    const info = (query.data.object as { generatedListenerExpressions: ReturnType<typeof readGeneratedListenerExpressionMembers> }).generatedListenerExpressions[0]!;
+    expect(info).toMatchObject({ startFrame: 15, restoreFrame: 19 });
+    expect(readGeneratedListenerExpressionMembers(privateProject, f.shotId, f.otherId, { sequenceId, occurrenceId: firstId })).toEqual([]);
+    const plan = { sequenceId, occurrenceId: secondId, startMs: 0, endMs: shot.durationMs, entries: [{ ...f.entry, offsetFrames: 3 }],
+      nativeGroup: { anchor: { layerId: f.entry.layerId, property, timeMs: 333 }, members: [{ kind: 'listener-expression' as const,
+        layerId: f.otherId, beginEventId: info.beginEventId, expectedReceipt: info.expectedReceipt, mode: 'follow' as const }] } };
+    const revision = editor.getSnapshot()!.revision;
+    const call = (preview: boolean) => run({ name: 'layer.keyframe', shotId: f.shotId, layerId: f.entry.layerId, session: state.data.session,
+      expectedRevision: revision, edit: { kind: 'retime-position-group', preview, ...plan } });
+    const preview = call(true); expect(preview.ok, preview.ok ? undefined : preview.message).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(privateProject);
+    const applied = call(false); expect(applied.ok, applied.ok ? undefined : applied.message).toBe(true);
+    const revised = editor.getSnapshot()!.project;
+    const after = spans(ProjectSchema.parse(JSON.parse(JSON.stringify(revised))));
+    expect(revised.shots).toEqual(privateProject.shots);
+    expect(after[0]!.shot).toEqual(before[0]!.shot);
+    expect(after[1]!.shot.timelineEvents.find(row => row.id === info.beginEventId)?.startMs).toBe(750);
+    expect(after[1]!.shot.timelineEvents.find(row => row.id === info.restoreEventId)?.startMs).toBe(917);
+    expect(after[1]!.shot.audioClips).toEqual(before[1]!.shot.audioClips);
+    expect(after[1]!.shot.timelineEvents.filter(row => row.layerId === IDS.layerChar)).toEqual(before[1]!.shot.timelineEvents.filter(row => row.layerId === IDS.layerChar));
+    expect(call(false).ok).toBe(false);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true); expect(editor.getSnapshot()!.project).toEqual(privateProject);
+  } finally { editor.clear(); }
+});
+
+it('selects the actual private expression pair in the existing group GUI and previews/undoes only that appearance', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const f = listenerGroupFixture(), shot = f.project.shots[0]!;
+  const sequenceId = crypto.randomUUID(), firstId = crypto.randomUUID(), secondId = crypto.randomUUID();
+  const repeated = ProjectSchema.parse({ ...f.project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '第二次出场', occurrences: [
+      { id: firstId, shotId: f.shotId, sourceInMs: 0, sourceOutMs: shot.durationMs },
+      { id: secondId, shotId: f.shotId, sourceInMs: 0, sourceOutMs: shot.durationMs },
+    ] }] });
+  const project = planComicListenerOccurrence(repeated, f.shotId, { ...f.declaration, scope: {
+    sequenceId, occurrenceId: secondId, takeId: null, sourceFps: 24, privateOccurrence: true,
+  } }).project;
+  const info = readGeneratedListenerExpressionMembers(project, f.shotId, f.otherId, { sequenceId, occurrenceId: secondId })[0]!;
+  editor.open('/tmp/group-expression-gui.pandastage', project); shotStore.select(f.shotId);
+  selectionStore.setSelectedLayerIds([f.entry.layerId], f.entry.layerId);
+  const selected: TimelineTimeSelectionRef[] = f.entry.expectedKeys.map(key => ({ kind: 'property-key', layerId: f.entry.layerId,
+    target: { kind: 'layer', layerId: f.entry.layerId }, property, timeMs: key.timeMs }));
+  selectionStore.selectTimeItems(selected);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host), onDraft = vi.fn();
+  const choose = async (control: HTMLSelectElement, value: string) => act(async () => { control.value = value; control.dispatchEvent(new Event('change', { bubbles: true })); });
+  try {
+    await act(async () => root.render(createElement(OrdinaryGroupRetimeControls, {
+      snapshot: editor.getSnapshot()!, shot, layerId: f.entry.layerId, selected, onDraft,
+    })));
+    await choose([...host.querySelectorAll('label')].find(label => label.textContent?.startsWith('指定出场'))!.querySelector('select')!, sequenceId + ':' + secondId);
+    await choose(host.querySelector<HTMLSelectElement>('select[aria-label="狗蛋 独立表情事件对"]')!, info.beginEventId);
+    const strategy = host.querySelector<HTMLSelectElement>('select[aria-label="狗蛋 原生改时策略"]')!;
+    await choose(strategy, 'independent');
+    const shiftInput = strategy.parentElement!.parentElement!.querySelector('input[type=number]') as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(shiftInput, '3');
+      shiftInput.dispatchEvent(new Event('input', { bubbles: true }));
+      shiftInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await choose(host.querySelector<HTMLSelectElement>('[data-testid=group-retime-protection]')!, 'none');
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(host.querySelector('[role=alert]')).toBeNull();
+    expect(editor.getSnapshot()!.project).toEqual(project);
+    const draft = onDraft.mock.lastCall?.[0];
+    expect(draft?.timeMs).toBe(750);
+    expect(draft?.project.shots[0]!.timelineEvents.find((row: { id: string }) => row.id === info.beginEventId).startMs).toBe(750);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-adopt]')!.click());
+    const after = editor.getSnapshot()!.project;
+    expect(after.shots).toEqual(project.shots);
+    const spans = (model: typeof project) => editorialClock(editorialView(model, sequenceId)).spans;
+    expect(spans(after)[0]!.shot).toEqual(spans(project)[0]!.shot);
+    expect(spans(after)[1]!.shot.timelineEvents.find(row => row.id === info.beginEventId)?.startMs).toBe(750);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true); expect(editor.getSnapshot()!.project).toEqual(project);
+  } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
+});
+
+function manualCameraFixture() {
+  const f = listenerGroupFixture();
+  const keys = [0, 4, 8, 20].map((frame, index) => ({
+    timeMs: frameTimeMs(frame), centerX: 400 + 40 * index, centerY: 300, zoom: 1, rotationDeg: 0,
+    interpolationToNext: 'linear' as const,
+  }));
+  const project = ProjectSchema.parse({ ...f.project, shots: f.project.shots.map(shot => ({
+    ...shot, camera: { mode: 'manual', keys },
+  })) });
+  const marked = setEffectMarker(project, f.shotId, { name: '机位响点', timeMs: frameTimeMs(8) });
+  const bound = bindAuthoredEffectCue(marked.project, f.shotId, {
+    name: '机位', driver: { kind: 'marker', id: marked.marker.id }, layerIds: [], eventIds: [],
+    audioClipIds: [f.sfxId], cameraKeyTimes: keys.slice(1, 3).map(key => key.timeMs),
+  });
+  return { ...f, project: bound.project, keys, marker: marked.marker, cue: bound.cue };
+}
+
+it('retimes real authored camera and marker once with ordinary motion, fixed sound and discrete expression', () => {
+  const f = manualCameraFixture();
+  const base = rehearseComicPerfCue(f.project, f.shotId, { listenerEnsemble: f.declaration });
+  const before = base.shots[0]!;
+  const keys = f.keys.slice(1, 3);
+  const proof = readManualCameraGroup(base, f.shotId, keys.map(key => key.timeMs))!;
+  const { expectedKeys, expectedReceipt } = proof;
+  expect(expectedKeys).toEqual(keys);
+  const pair = readGeneratedListenerExpressionMembers(base, f.shotId, f.otherId)[0]!;
+  const plan = { startMs: 0, endMs: before.durationMs, entries: [f.entry, f.thirdEntry],
+    soundGroup: { anchor: { layerId: f.entry.layerId, property, timeMs: frameTimeMs(8) },
+      clips: [{ expected: before.audioClips.find(row => row.id === f.sfxId)!, mode: 'fixed' as const }],
+      markers: [f.marker] },
+    nativeGroup: { members: [{ kind: 'listener-expression' as const, layerId: f.otherId, beginEventId: pair.beginEventId,
+      expectedReceipt: pair.expectedReceipt, mode: 'independent' as const, offsetFrames: 3 }],
+      camera: { expectedKeys, expectedReceipt, mode: 'independent' as const, offsetFrames: 3 } } };
+  const result = planOrdinaryPositionGroupRetime(base, f.shotId, plan);
+  const after = result.project.shots[0]!;
+  expect(after.camera!.keys).toEqual([f.keys[0], { ...keys[0], timeMs: frameTimeMs(7) }, { ...keys[1], timeMs: frameTimeMs(11) }, f.keys[3]]);
+  expect(after.effectCues!.find(cue => cue.id === f.cue.id)).toMatchObject({
+    lastDriverMs: frameTimeMs(10), cameraKeyTimes: [frameTimeMs(7), frameTimeMs(11)],
+  });
+  expect(after.audioClips).toEqual(before.audioClips);
+  expect(after.timelineEvents.find(row => row.id === pair.beginEventId)?.startMs).toBe(frameTimeMs(18));
+  expect(after.layers.find(row => row.id === f.thirdEntry.layerId)).toEqual(before.layers.find(row => row.id === f.thirdEntry.layerId));
+  expect(result.members.find(row => row.kind === 'manual-camera')).toMatchObject({ beforeMs: frameTimeMs(4), afterMs: frameTimeMs(7) });
+  const fixed = planOrdinaryPositionGroupRetime(base, f.shotId, { ...plan, nativeGroup: { ...plan.nativeGroup,
+    camera: { expectedKeys, expectedReceipt, mode: 'fixed' } } }).project.shots[0]!;
+  expect(fixed.camera).toEqual(before.camera);
+  expect(fixed.effectCues!.find(cue => cue.id === f.cue.id)?.cameraKeyTimes).toEqual(keys.map(key => key.timeMs));
+  expect(() => planOrdinaryPositionGroupRetime(base, f.shotId, { ...plan, protectedRanges: [{ startMs: 1, endMs: 50 }] })).toThrow(/保护/);
+  expect(() => planOrdinaryPositionGroupRetime(base, f.shotId, { ...plan, nativeGroup: { ...plan.nativeGroup,
+    camera: { expectedKeys, expectedReceipt, mode: 'independent', offsetFrames: 13 } } })).toThrow(/未选|边界/);
+  expect(readManualCameraGroup(base, f.shotId, [keys[0]!.timeMs])).toBeUndefined();
+  const auto = ProjectSchema.parse({ ...base, shots: [{ ...before, camera: { ...before.camera!, mode: 'speaker-focus' } }] });
+  expect(readManualCameraGroup(auto, f.shotId, keys.map(key => key.timeMs))).toBeUndefined();
+});
+
+it('uses the real Agent query, private camera Take, preview and single Undo', () => {
+  const f = manualCameraFixture(), shot = f.project.shots[0]!;
+  const sequenceId = crypto.randomUUID(), firstId = crypto.randomUUID(), secondId = crypto.randomUUID();
+  const project = ProjectSchema.parse({ ...f.project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '机位私有出场', occurrences: [
+      { id: firstId, shotId: f.shotId, sourceInMs: 0, sourceOutMs: shot.durationMs },
+      { id: secondId, shotId: f.shotId, sourceInMs: 0, sourceOutMs: shot.durationMs },
+    ] }] });
+  editor.open('/tmp/camera-group-private.pandastage', project); shotStore.select(f.shotId);
+  const sessionId = crypto.randomUUID();
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: crypto.randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+  }), () => false);
+  try {
+    const state = run({ name: 'state' }); if (!state.ok) throw Error(state.message);
+    const query = run({ name: 'query', target: { kind: 'manual-camera-group', shotId: f.shotId, sequenceId, occurrenceId: secondId,
+      keyTimes: f.keys.slice(1, 3).map(key => key.timeMs) } });
+    if (!query.ok) throw Error(query.message);
+    const { expectedKeys, expectedReceipt } = query.data as NonNullable<ReturnType<typeof readManualCameraGroup>>;
+    const plan = { sequenceId, occurrenceId: secondId, startMs: 0, endMs: shot.durationMs, entries: [f.entry],
+      nativeGroup: { anchor: { layerId: f.entry.layerId, property, timeMs: frameTimeMs(8) }, members: [],
+        camera: { expectedKeys, expectedReceipt, mode: 'follow' } } };
+    const revision = editor.getSnapshot()!.revision;
+    const call = (preview: boolean) => run({ name: 'layer.keyframe', shotId: f.shotId, layerId: f.entry.layerId,
+      session: state.data.session, expectedRevision: revision, edit: { kind: 'retime-position-group', preview, ...plan } });
+    expect(call(true).ok).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(project);
+    const applied = call(false); expect(applied.ok, applied.ok ? undefined : applied.message).toBe(true);
+    const revised = editor.getSnapshot()!.project;
+    const spans = (model: typeof project) => editorialClock(editorialView(model, sequenceId)).spans;
+    const after = spans(ProjectSchema.parse(JSON.parse(JSON.stringify(revised))));
+    expect(revised.shots).toEqual(project.shots);
+    expect(after[0]!.shot).toEqual(spans(project)[0]!.shot);
+    expect(after[1]!.shot.camera!.keys.map(key => key.timeMs)).toEqual([0, frameTimeMs(6), frameTimeMs(10), frameTimeMs(20)]);
+    expect(after[1]!.shot.audioClips).toEqual(shot.audioClips);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true); expect(editor.getSnapshot()!.project).toEqual(project);
+  } finally { editor.clear(); }
+});
+
+it('selects real camera keys in the existing GUI, previews and adopts once', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const f = manualCameraFixture(), shot = f.project.shots[0]!;
+  editor.open('/tmp/camera-group-gui.pandastage', f.project); shotStore.select(f.shotId);
+  selectionStore.setSelectedLayerIds([f.entry.layerId], f.entry.layerId);
+  const selected: TimelineTimeSelectionRef[] = f.entry.expectedKeys.map(key => ({ kind: 'property-key',
+    layerId: f.entry.layerId, target: { kind: 'layer', layerId: f.entry.layerId }, property, timeMs: key.timeMs }));
+  selectionStore.selectTimeItems(selected);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host), onDraft = vi.fn();
+  const choose = async (control: HTMLSelectElement, value: string) => act(async () => { control.value = value; control.dispatchEvent(new Event('change', { bubbles: true })); });
+  try {
+    await act(async () => root.render(createElement(OrdinaryGroupRetimeControls, {
+      snapshot: editor.getSnapshot()!, shot, layerId: f.entry.layerId, selected, onDraft,
+    })));
+    for (const key of f.keys.slice(1, 3)) {
+      await act(async () => host.querySelector<HTMLInputElement>(`input[aria-label="手动机位键 ${key.timeMs}ms"]`)!.click());
+    }
+    await choose(host.querySelector<HTMLSelectElement>('select[aria-label="机位改时策略"]')!, 'independent');
+    await choose(host.querySelector<HTMLSelectElement>('[data-testid=group-retime-protection]')!, 'none');
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-preview]')!.click());
+    expect(host.querySelector('[role=alert]')?.textContent).toBeUndefined();
+    expect(editor.getSnapshot()!.project).toEqual(f.project);
+    expect(onDraft.mock.lastCall?.[0]?.timeMs).toBe(frameTimeMs(6));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid=group-retime-adopt]')!.click());
+    expect(editor.getSnapshot()!.project.shots[0]!.camera!.keys.map(key => key.timeMs)).toEqual([0, frameTimeMs(6), frameTimeMs(10), frameTimeMs(20)]);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true); expect(editor.getSnapshot()!.project).toEqual(f.project);
+  } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
 });

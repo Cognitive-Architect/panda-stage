@@ -1,3 +1,4 @@
+import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
@@ -1398,6 +1399,160 @@ it.each([false, true])('upgrades only explicitly selected unstarted episodes at 
       await projects.save(originalRoot, prepared);
       const originalBytes = await readFile(path.join(originalRoot, 'project.json'));
       const journalBytes = await readFile(path.join(journal, batchId + '.json'));
+      // Version 4 explicitly approves an image never present in any episode.
+      const actualBytes = Buffer.from(encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.from([0, 255, 0, 255]) }));
+      const freshAsset = { ...assets[1]!.asset, id: randomUUID(), relativePath: 'assets/newly-approved.png',
+        mimeType: 'image/png' as const, sha256: createHash('sha256').update(actualBytes).digest('hex') };
+      await writeFile(path.join(pilot.projectRoot, freshAsset.relativePath), actualBytes);
+      const freshProject = (await projects.save(pilot.projectRoot, { ...changedProject, assets: [...changedProject.assets, freshAsset] })).project;
+      const freshSpec = { ...series, version: 4, versionId: randomUUID(), slots: [{ ...slot, defaultId: freshAsset.id }] };
+      const freshTemplate = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: freshProject,
+        revision: 0, parentDirectory: root, templateName: '真新增版', series: freshSpec });
+      const freshBase = { ...base, templateRoot: freshTemplate.projectRoot, expectedVersionId: freshSpec.versionId,
+        scope: { kind: 'selected' as const, episodeIds: [originalEpisode.episodeId] } };
+      // A foreign template may contain explicit current-version restrictions.
+      // Preserve that restriction rather than treating verified bytes as permission.
+      const freshManifest = path.join(freshTemplate.projectRoot, 'project.json');
+      const freshManifestBytes = await readFile(freshManifest);
+      const restricted = recordPartSourceEvidence(freshTemplate.project, freshAsset.id, freshAsset.sha256,
+        { use: 'project-use', decision: 'restricted', basis: 'fixture restriction' });
+      await writeFile(freshManifest, JSON.stringify(restricted));
+      try {
+        const noPermission = (await restarted.command(freshBase)).templateUpgrade!.rows[0]!;
+        expect(noPermission.comparisonTargets).toBeUndefined();
+      } finally { await writeFile(freshManifest, freshManifestBytes); }
+      const freshPreview = (await restarted.command(freshBase)).templateUpgrade!;
+      const freshRow = freshPreview.rows[0]!;
+      const freshScene = freshRow.comparisonTargets![0]!;
+      expect(freshScene.newAssetId).toBe(freshAsset.id);
+      const freshRequest = { kind: 'copy-template-scene' as const, batchId, episodeId: originalEpisode.episodeId,
+        templateRoot: freshTemplate.projectRoot, expectedVersionId: freshSpec.versionId, slotId: freshScene.slotId, shotId: freshScene.shotId,
+        layerId: freshScene.layerId, oldAssetId: freshScene.oldAssetId, newAssetId: freshScene.newAssetId,
+        expectedSavedDigest: freshRow.savedDigest!, expectedTargetSignature: freshPreview.targetSignature, candidateName: '新增素材比较' };
+      const freshMedia = path.join(freshTemplate.projectRoot, freshAsset.relativePath);
+      await rename(freshMedia, freshMedia + '.missing');
+      try {
+        const unavailable = (await restarted.command(freshBase)).templateUpgrade!.rows[0]!;
+        expect(unavailable.comparisonTargets).toBeUndefined();
+        expect(unavailable.slotComparisons[0]?.proposed?.media).toBe('unknown');
+        await expect(restarted.command(freshRequest)).rejects.toThrow('重新预览');
+      } finally { await rename(freshMedia + '.missing', freshMedia); }
+      const otherBefore = await Promise.all(result.episodes.slice(1).map(row => readFile(path.join(row.projectRoot!, 'project.json'))));
+      let freshCopy;
+      if (existingTakes) {
+        // The isolated copy itself succeeds first, then the real composite
+        // image-import save loses acknowledgement. Reconcile the recorded
+        // candidate, never create another destination.
+        const writer = ProjectFileSystemService.prototype.writeProjectFileAtomically;
+        let count = 0;
+        let copyLostRead: ReturnType<typeof vi.spyOn> | undefined;
+        const copyLostWrite = vi.spyOn(ProjectFileSystemService.prototype, 'writeProjectFileAtomically')
+          .mockImplementation(async function (this: ProjectFileSystemService, ...args) {
+            await writer.call(this, ...args);
+            if (++count === 2) {
+              copyLostRead = vi.spyOn(ProjectFileSystemService.prototype, 'readProjectFile')
+                .mockRejectedValueOnce(new Error('lost candidate post-write read'));
+              throw new Error('lost candidate save acknowledgement');
+            }
+          });
+        let pendingCopy: Awaited<ReturnType<typeof restarted.command>>;
+        try { pendingCopy = await restarted.command(freshRequest); }
+        finally { copyLostWrite.mockRestore(); copyLostRead?.mockRestore(); }
+        expect(pendingCopy.templateSceneImportCheck?.status).toBe('unknown');
+        const operation = pendingCopy.pendingTemplateSceneImports![0]!;
+        expect(await realpath(operation.destination)).toBe(await realpath(path.join(root, '新增素材比较.pandastage')));
+        const copiedBytes = await readFile(path.join(operation.destination, 'project.json'));
+        const copiedFiles = await readdir(path.join(operation.destination, 'assets'));
+        const resumedCopy = new SeriesProductionService(journal, projects);
+        expect((await resumedCopy.command(freshRequest)).templateSceneImportCheck).toMatchObject({ operationId: operation.operationId, status: 'unknown' });
+        const checked = await resumedCopy.command({ kind: 'check-template-scene-import', batchId, operationId: operation.operationId });
+        expect(checked.templateSceneImportCheck?.status).toBe('committed');
+        expect(checked.pendingTemplateSceneImports).toBeUndefined();
+        expect(await readFile(path.join(operation.destination, 'project.json'))).toEqual(copiedBytes);
+        expect(await readdir(path.join(operation.destination, 'assets'))).toEqual(copiedFiles);
+        freshCopy = checked.templateSceneCopy!;
+      } else freshCopy = (await restarted.command(freshRequest)).templateSceneCopy!;
+      const playable = (await projects.openReadOnly(freshCopy.candidateProjectRoot)).project;
+      const freshLayer = playable.shots.find(shot => shot.id === freshScene.shotId)!.layers.find(layer => layer.id === freshScene.layerId)!;
+      expect(freshLayer.source.kind).toBe('asset');
+      const copiedAsset = playable.assets.find(asset => freshLayer.source.kind === 'asset' && asset.id === freshLayer.source.assetId)!;
+      expect(copiedAsset.sha256).toBe(freshAsset.sha256);
+      expect(copiedAsset.kind === 'image' && copiedAsset.importedImageOrigin?.version).toBe(freshAsset.sha256);
+      expect(await readFile(path.join(freshCopy.candidateProjectRoot, copiedAsset.relativePath))).toEqual(actualBytes);
+      expect(await readFile(path.join(originalRoot, 'project.json'))).toEqual(originalBytes);
+      const { candidateName: _freshCandidate, ...newSelection } = freshRequest;
+      void _freshCandidate;
+      const newAdoptionRequest = { ...newSelection, kind: 'adopt-template-scene' as const };
+      // Exercise a real composite importer uncertainty: its native project
+      // writer loses the acknowledgement, then the first disk read fails.
+      // The uncommitted case must reconcile owned copies before another import.
+      const realWriter = ProjectFileSystemService.prototype.writeProjectFileAtomically;
+      const originalAssetFiles = await readdir(path.join(originalRoot, 'assets'));
+      let lostRead: ReturnType<typeof vi.spyOn> | undefined;
+      const lostWrite = vi.spyOn(ProjectFileSystemService.prototype, 'writeProjectFileAtomically')
+        .mockImplementationOnce(async function (this: ProjectFileSystemService, ...args) {
+          if (existingTakes) await realWriter.call(this, ...args);
+          lostRead = vi.spyOn(ProjectFileSystemService.prototype, 'readProjectFile')
+            .mockRejectedValueOnce(new Error('lost post-write read'));
+          throw new Error('lost native save acknowledgement');
+        });
+      let uncertain: Awaited<ReturnType<typeof restarted.command>>;
+      try { uncertain = await restarted.command(newAdoptionRequest); }
+      finally { lostWrite.mockRestore(); lostRead?.mockRestore(); }
+      expect(uncertain.templateSceneImportCheck?.status).toBe('unknown');
+      const pending = uncertain.pendingTemplateSceneImports![0]!;
+      expect(pending).toMatchObject({ episodeId: originalEpisode.episodeId, kind: 'adopt-template-scene' });
+      expect(await realpath(pending.destination)).toBe(await realpath(originalRoot));
+      const beforeQuery = await readFile(path.join(originalRoot, 'project.json'));
+      const unresolvedFiles = await readdir(path.join(originalRoot, 'assets'));
+      expect(unresolvedFiles.length).toBe(originalAssetFiles.length + 1);
+      const resumed = new SeriesProductionService(journal, projects);
+      // Both a duplicate and a changed request stay query-only even after restart.
+      expect((await resumed.command(newAdoptionRequest)).templateSceneImportCheck).toMatchObject({ operationId: pending.operationId, status: 'unknown' });
+      expect((await resumed.command({ ...freshRequest, candidateName: '不得重复复制' })).templateSceneImportCheck).toMatchObject({ operationId: pending.operationId, status: 'unknown' });
+      expect(await readFile(path.join(originalRoot, 'project.json'))).toEqual(beforeQuery);
+      expect(await readdir(path.join(originalRoot, 'assets'))).toEqual(unresolvedFiles);
+      expect((await resumed.command({ kind: 'status', batchId })).pendingTemplateSceneImports).toEqual([pending]);
+      const query = { kind: 'check-template-scene-import' as const, batchId, operationId: pending.operationId };
+      const recovered = await resumed.command(query);
+      let newAdoption;
+      if (existingTakes) {
+        expect(recovered.templateSceneImportCheck?.status).toBe('committed');
+        expect(await readdir(path.join(originalRoot, 'assets'))).toEqual(unresolvedFiles);
+        newAdoption = recovered.templateSceneAdoption!;
+      } else {
+        expect(recovered.templateSceneImportCheck?.status).toBe('unknown'); // lost in-memory ownership on restart
+        // A changed copy is no longer attributable to the operation. Native
+        // reconciliation must preserve it and keep the intent non-replayable.
+        const residue = path.join(originalRoot, 'assets', unresolvedFiles.find(name => !originalAssetFiles.includes(name))!);
+        const externalBytes = Buffer.from('independent local bytes');
+        await writeFile(residue, externalBytes);
+        const preserved = await restarted.command(query);
+        expect(preserved.templateSceneImportCheck?.status).toBe('unknown');
+        expect(await readFile(residue)).toEqual(externalBytes);
+        expect((await restarted.command(newAdoptionRequest)).templateSceneImportCheck?.status).toBe('unknown');
+        // The fixture owner explicitly removes the preserved file, then the
+        // original native recovery can prove there is no remaining owned copy.
+        await rm(residue);
+        const settled = await restarted.command(query);
+        expect(settled.templateSceneImportCheck?.status).toBe('not-committed');
+        expect(await readdir(path.join(originalRoot, 'assets'))).toEqual(originalAssetFiles);
+        expect(await readFile(path.join(originalRoot, 'project.json'))).toEqual(originalBytes);
+        newAdoption = (await restarted.command(newAdoptionRequest)).templateSceneAdoption!;
+      }
+      expect((await restarted.command({ kind: 'status', batchId })).pendingTemplateSceneImports).toBeUndefined();
+      const newSave = (await projects.openReadOnly(originalRoot)).project;
+      const newLayer = newSave.shots.find(shot => shot.id === freshScene.shotId)!.layers.find(layer => layer.id === freshScene.layerId)!;
+      const newMedia = newSave.assets.find(asset => newLayer.source.kind === 'asset' && asset.id === newLayer.source.assetId)!;
+      expect(newMedia.sha256).toBe(freshAsset.sha256);
+      expect(await readFile(path.join(originalRoot, newMedia.relativePath))).toEqual(actualBytes);
+      expect(editShotTake(newSave, freshScene.shotId, { kind: 'switch', takeId: newAdoption.originalTakeId }).shots)
+        .toEqual(prepared.shots);
+      expect(await Promise.all(result.episodes.slice(1).map(row => readFile(path.join(row.projectRoot!, 'project.json'))))).toEqual(otherBefore);
+      // Restore the manifest to exercise the older enrolled-image flow separately.
+      await writeFile(path.join(originalRoot, 'project.json'), originalBytes);
+      await rm(path.join(originalRoot, newMedia.relativePath));
+
       const scenePreview = await restarted.command({ ...base, scope: { kind: 'selected', episodeIds: [originalEpisode.episodeId] } });
       const selectedScene = scenePreview.templateUpgrade!.rows[0]!;
       const scene = selectedScene.comparisonTargets![0]!;

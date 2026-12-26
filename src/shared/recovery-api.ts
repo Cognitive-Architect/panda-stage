@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ProjectDocumentSchema } from './project-api';
 import { ProjectSchema } from '../domain/models/project';
 import { ShotSchema } from '../domain/models/shot';
 import { IsoDateTimeSchema } from '../domain/models/common';
@@ -84,6 +85,7 @@ export const RecoveryCandidateHeaderSchema = z
       recoveryFilePath: FileSystemPathSchema,
       savedAtMs: z.number().int().nonnegative(),
       staleAgainstFormal: z.boolean(),
+      snapshotSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
     })).optional(),
     editingContext: RecoveryEditingContextSchema.optional(),
   })
@@ -139,6 +141,17 @@ export const RecoverySelectionRequestSchema = z
   })
   .strict();
 
+export const RecoveryProtectedCopyRequestSchema = RecoverySelectionRequestSchema.extend({
+  projectId: z.uuid(),
+  savedAtMs: z.number().int().nonnegative(),
+  snapshotSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  parentDirectory: FileSystemPathSchema,
+  projectName: z.string().trim().min(1),
+  operationId: z.uuid(),
+  action: z.enum(['copy', 'inspect']),
+});
+export type RecoveryProtectedCopyRequest = z.infer<typeof RecoveryProtectedCopyRequestSchema>;
+
 export const RecoveryErrorSchema = z
   .object({
     code: RecoveryErrorCodeSchema,
@@ -147,6 +160,11 @@ export const RecoveryErrorSchema = z
     details: z.string().trim().min(1).optional(),
   })
   .strict();
+
+export const RecoveryProtectedCopyResponseSchema = z.discriminatedUnion('ok', [
+  z.strictObject({ ok: z.literal(true), value: ProjectDocumentSchema }),
+  z.strictObject({ ok: z.literal(false), error: RecoveryErrorSchema, outcomeUnknown: z.literal(true).optional() }),
+]);
 
 export const RecoveryAcknowledgeResponseSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true) }).strict(),

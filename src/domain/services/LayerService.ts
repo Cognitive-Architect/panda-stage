@@ -625,9 +625,11 @@ export class LayerService {
     project: Project,
     shotId: string,
     input: CreateLayerInput,
+    requestedId?: string,
   ): CreateLayerResult {
     const shot = this.shot(project, shotId);
     const position = clampLayerPosition(input.position);
+    if (requestedId && input.type !== 'asset-image') throw new Error('A requested image Layer ID is only for ordinary images.');
     if (input.type === 'animation') {
       if (input.startTimeMs === undefined) {
         throw new LayerServiceError(
@@ -715,6 +717,7 @@ export class LayerService {
       position,
       scale,
       input.type === 'character-expression' ? character!.defaultFlipX : false,
+      requestedId,
     );
   }
 
@@ -5929,6 +5932,11 @@ export class LayerService {
     };
     const local = this.ownsValidatedSnapshot?.(project) ? tryParseProjectShotEdit(project, proposed) : null;
     return reconcileSharedSceneLocalOverrides(project, local ?? ProjectSchema.parse(proposed));
+  }
+
+  /** Same reservation rule as native placement for private rehearsal replay. */
+  isLayerIdAvailable(project: Project, id: string): boolean {
+    return !this.projectIds(project).has(id);
   }
 
   private appendLayer(

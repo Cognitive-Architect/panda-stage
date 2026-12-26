@@ -171,6 +171,8 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     const tip = pixelsOf('tip'), torso = pixelsOf('torso');
     expect(measureSilhouetteAlpha(1920, 1080, tip, torso, pixelsOf('opaqueFront'))).toEqual({
       tipPixels: 480, torsoPixels: 480, outsideTorsoPixels: 240, visibleAlphaFraction: 0,
+      visibilityBreakdown: { scope: 'in-stage-alpha-only', stageClipping: 'unknown', fullContourVisibleFraction: null,
+        maskLossFraction: 0, foregroundLossFraction: 1, visibleFraction: 0 },
     });
     const translucent = measureSilhouetteAlpha(1920, 1080, tip, torso, pixelsOf('halfFront'), true);
     expect(translucent.protrusionPx).toBe(12);
@@ -179,13 +181,63 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     const clipped = measureSilhouetteAlpha(1920, 1080, pixelsOf('unclippedTip'), torso, undefined, true, pixelsOf('clippedTip'));
     expect(clipped).toMatchObject({ tipPixels: 480, outsideTorsoPixels: 240, protrusionPx: 12, visibleAlphaFraction: 0 });
     expect(measureSilhouetteAlpha(1920, 1080, tip, torso, pixelsOf('clippedForeground')).visibleAlphaFraction).toBe(1);
-    const { partSilhouette } = JSON.parse(report!) as { partSilhouette: Record<string, string> };
+    const { offstageSilhouette } = JSON.parse(report!) as { offstageSilhouette: {
+      offset: { x: number; y: number }; tip: string; complete: string; front: string } };
+    const offstageBytes = (key: 'tip' | 'complete' | 'front') => Buffer.from(offstageSilhouette[key].split(',')[1]!, 'base64');
+    const full = measureSilhouetteAlpha(1920, 1080, offstageBytes('tip'), torso, offstageBytes('front'), true,
+      undefined, { offset: offstageSilhouette.offset, png: offstageBytes('complete'), contributionKnown: true });
+    expect(full.visibilityBreakdown).toMatchObject({ scope: 'full-contour-alpha', stageClipping: 'measured',
+      fullContourAlpha: 480 * 255, inStageContourAlpha: 360 * 255, outOfStageLossFraction: 0.25,
+      selfClipLossFraction: 0, selfOcclusionLossFraction: 0, maskLossFraction: 0 });
+    expect(full.visibilityBreakdown?.fullContourVisibleFraction).toBeCloseTo(0.375, 2);
+    const { partSilhouette } = JSON.parse(report!) as { partSilhouette: Record<string, string> & { completeOffset?: { x: number; y: number } } };
     const partBytes = (id: string) => Buffer.from(partSilhouette[id]!.split(',')[1]!, 'base64');
     const nativeParts = measureSilhouetteAlpha(1920, 1080, partBytes('tip'), partBytes('torso'), undefined, true);
     expect(nativeParts.tipPixels).toBe(480);
+    expect(partSilhouette.completeOffset).toEqual({ x: 0, y: 0 });
+    const completePart = measureSilhouetteAlpha(1920, 1080, partBytes('tip'), partBytes('torso'), undefined,
+      true, undefined, { offset: partSilhouette.completeOffset!, contributionKnown: false });
+    expect(completePart.visibilityBreakdown).toMatchObject({ scope: 'full-contour-alpha', fullContourAlpha: 480 * 255,
+      outOfStageLossFraction: 0, fullContourVisibleFraction: null, selfOcclusionLossFraction: null });
+
     expect(nativeParts.torsoPixels).toBe(240);
     expect(nativeParts.outsideTorsoPixels).toBeGreaterThan(240);
     expect(nativeParts.protrusionPx).toBeGreaterThan(12);
+    // Direct pixel oracle over the real native mesh render; the transparent
+    // torso notch (inside its bounding box) must count as outside, not as body.
+    const { bentSilhouette, nativeMeshParity } = JSON.parse(report!) as {
+      bentSilhouette: Record<'tip' | 'torso' | 'straight', string>;
+      nativeMeshParity: { same: boolean; changed: boolean; restored: boolean };
+    };
+    expect(nativeMeshParity).toEqual({ same: true, changed: true, restored: true });
+    const bentBytes = (role: keyof typeof bentSilhouette) => Buffer.from(bentSilhouette[role].split(',')[1]!, 'base64');
+    const alphaPoints = (role: keyof typeof bentSilhouette) => {
+      const image = decodeRgbaPng(bentBytes(role));
+      expect([image.width, image.height]).toEqual([1920, 1080]);
+      const points: { x: number; y: number; index: number }[] = [];
+      for (let pixel = 0; pixel < image.width * image.height; pixel++) if (image.data[pixel * 4 + 3]) {
+        points.push({ x: pixel % image.width, y: Math.floor(pixel / image.width), index: pixel });
+      }
+      return points;
+    };
+    const bentTip = alphaPoints('tip'), bentTorso = alphaPoints('torso'), straightTip = alphaPoints('straight');
+    expect(bentTip).not.toEqual(straightTip);
+    expect(bentTip.length).toBeGreaterThan(100); expect(bentTorso.length).toBeGreaterThan(100);
+    const torsoIndexes = new Set(bentTorso.map(point => point.index));
+    const outside = bentTip.filter(point => !torsoIndexes.has(point.index));
+    const [left, right, top, bottom] = [
+      Math.min(...bentTorso.map(point => point.x)), Math.max(...bentTorso.map(point => point.x)),
+      Math.min(...bentTorso.map(point => point.y)), Math.max(...bentTorso.map(point => point.y)),
+    ];
+    expect(outside.some(point => point.x > left! && point.x < right! && point.y > top! && point.y < bottom!)).toBe(true);
+    const nearestSquared = (point: { x: number; y: number }) => Math.min(...bentTorso.map(torsoPoint =>
+      (torsoPoint.x - point.x) ** 2 + (torsoPoint.y - point.y) ** 2));
+    const peakSquared = Math.max(...outside.map(nearestSquared));
+    const bentMeasurement = measureSilhouetteAlpha(1920, 1080, bentBytes('tip'), bentBytes('torso'), undefined, true);
+    expect(bentMeasurement).toMatchObject({ tipPixels: bentTip.length, torsoPixels: bentTorso.length,
+      outsideTorsoPixels: outside.length, protrusionPx: Math.sqrt(peakSquared) });
+    expect(peakSquared).toBeGreaterThan(0);
+    expect(nearestSquared(bentMeasurement.farthestTipPixel!)).toBe(peakSquared);
     const read = (image: typeof png, x: number, y: number) => [...image.data.slice((y * image.width + x) * 4, (y * image.width + x) * 4 + 4)];
     expect(read(png, 16, 8)).toEqual(pixels.top);
     const packer = new StreamingSpriteSheetPacker({ trim: true, scale: 1, padding: 2, extrusion: 1, anchor: { x: 0.5, y: 0.5 } });

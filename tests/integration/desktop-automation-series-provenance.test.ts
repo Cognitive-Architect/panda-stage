@@ -245,13 +245,13 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     await rm(otherAlias);
     // Both workbench and CLI now locate the same saved occurrence without
     // knowing its project name or selecting a prior fragment by hand.
-    const renders: { projectId: string; shotId: string; timeMs: number; frameIndexes?: number[] }[] = [];
+    const renders: { projectId: string; shotId: string; timeMs: number; frameIndexes?: number[]; soundScope?: 'approved-range' | 'none' }[] = [];
     let readStill = async () => 'data:image/png;base64,fixture';
     openEditor = { ...openEditor, project: otherProject };
     series = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => openEditor,
       frameObservation: {
-        requestSaved: ({ project, shotId, timeMs, frameIndexes }) => {
-          renders.push({ projectId: project.id, shotId, timeMs, ...(frameIndexes && { frameIndexes }) });
+        requestSaved: ({ project, shotId, timeMs, frameIndexes, soundScope }) => {
+          renders.push({ projectId: project.id, shotId, timeMs, ...(frameIndexes && { frameIndexes }), ...(soundScope && { soundScope }) });
           return { ok: true, data: { status: 'queued' } };
         },
         readSavedStill: () => readStill(),
@@ -331,6 +331,12 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     expect(renders.pop()).toMatchObject({ frameIndexes: [3] });
     expect(await series({ ...window, jobId: randomUUID(), frameWindow: { startFrame: 3, count: 6 } }, uiView.editor))
       .toMatchObject({ ok: false });
+    expect(await series({ ...window, jobId: randomUUID(), timeMs: frameTimeMs(4, staged.fps),
+      frameWindow: { startFrame: 4, count: 1, sound: 'approved-range' } }, uiView.editor))
+      .toMatchObject({ ok: false, message: expect.stringContaining('第一个获准') });
+    expect(await series({ ...window, jobId: randomUUID(), frameWindow: { startFrame: 3, count: 1, sound: 'approved-range' } }, uiView.editor))
+      .toMatchObject({ ok: true, data: { sourceToken: occurrence.token, audio: { status: 'not-rendered' } } });
+    expect(renders.pop()).toMatchObject({ frameIndexes: [3], soundScope: 'approved-range' });
     expect(renders).toHaveLength(1);
 
     expect(await readFile(path.join(moved, 'project.json'), 'utf8')).toBe(beforePreview);

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { FlaRenderableTargetCatalogEntry } from '../../src/shared/fla-static-snapshot-api';
 import {
   getCharacterImportEntries,
+  getMultiPoseImportEntries,
   getSelectableCharacterImportCandidateCount,
   getUniqueCharacterImportCandidate,
 } from '../../src/renderer/features/fla-import/fla-character-import-model';
@@ -71,6 +72,16 @@ describe('F1-04 character target selection', () => {
 
     expect(getUniqueCharacterImportCandidate(entries)).toBe(supported);
     expect(getSelectableCharacterImportCandidateCount(entries)).toBe(1);
+  });
+
+  it('preserves unavailable authored Graphic rows for diagnosis without treating them as selectable', () => {
+    const good = entry('good0001', 'graphic-symbol', true, false, undefined, 'scene-referenced-graphic');
+    const unsupported = entry('unsupported0001', 'graphic-symbol', false, false, undefined, 'scene-referenced-graphic');
+    const blank = entry('blank0001', 'graphic-symbol', true, true, undefined, 'scene-referenced-graphic');
+    const input = [good, unsupported, blank];
+    expect(getMultiPoseImportEntries(input)).toEqual(input);
+    expect(getSelectableCharacterImportCandidateCount(input)).toBe(1);
+    expect(getUniqueCharacterImportCandidate(input)).toBe(good);
   });
 
   it('requires user choice when more than one supported Scene is present', () => {

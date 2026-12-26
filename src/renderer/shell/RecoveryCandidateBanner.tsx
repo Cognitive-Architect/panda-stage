@@ -11,6 +11,7 @@ export interface RecoveryCandidateBannerProps {
   dirtyConflict?: boolean;
   confirmingDiscard?: boolean;
   onRestore(): Promise<void>;
+  onCopyProtected?(version: NonNullable<RecoveryCandidate['protectedVersions']>[number]): void;
   onConfirmDirtyRestore?(): Promise<void>;
   onCancelDirtyRestore?(): void;
   onIgnore(): Promise<void>;
@@ -54,6 +55,7 @@ export function RecoveryCandidateBanner({
   dirtyConflict = false,
   confirmingDiscard = false,
   onRestore,
+  onCopyProtected,
   onConfirmDirtyRestore,
   onCancelDirtyRestore,
   onIgnore,
@@ -159,9 +161,14 @@ export function RecoveryCandidateBanner({
                   <div key={version.recoveryFilePath}>
                     <span>{formatRecoveryTime(version.savedAtMs)}{version.staleAgainstFormal ? ' · 历史，禁止覆盖当前正式工程' : ''}</span>
                     <code className="recovery-path">{version.recoveryFilePath}</code>
+                    {version.snapshotSha256 && onCopyProtected ? (
+                      <Button disabled={secondaryDisabled} onClick={() => onCopyProtected(version)} type="button" variant="secondary">
+                        保存独立副本
+                      </Button>
+                    ) : null}
                   </div>
                 ))}
-                <span>这里只列出留存证据；历史重要版暂不支持独立打开。</span>
+                <span>只在历史素材原字节及快照均可验证时保存独立副本，不覆盖当前工程或替换素材。</span>
               </div>
             ) : null}
             {error?.details ? (

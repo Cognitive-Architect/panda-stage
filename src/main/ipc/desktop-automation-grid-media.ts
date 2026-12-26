@@ -1,3 +1,4 @@
+import { castingGridAlternatives } from '../../shared/rehearsal-casting-grid';
 import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
@@ -33,6 +34,8 @@ export async function pinGridMedia(root: string, project: Project, shotIds: read
     ids.add(axis.originalAssetId);
     for (const id of axis.values) ids.add(id);
   }
+  if (grid) for (const choice of castingGridAlternatives(project, grid))
+    for (const id of choice.ids) ids.add(id);
   return pinProjectMedia(root, project, ids, unresolved);
 }
 
@@ -129,6 +132,8 @@ export function isolatedGridMediaChanges(project: Project, shotIds: readonly str
     originals.add(axis.originalAssetId);
     for (const id of axis.values) alternatives.add(id);
   }
+  for (const choice of castingGridAlternatives(project, grid))
+    for (const id of choice.ids) alternatives.add(id);
   const changed: string[] = [];
   for (const row of before.rows) {
     const next = after.rows.find(item => item.assetId === row.assetId);

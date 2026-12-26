@@ -19,6 +19,7 @@ import {
   type RecoveryCandidate,
   type RecoveryEditingContext,
   type RecoveryErrorCode,
+  type RecoveryProtectedCopyRequest,
 } from '../../shared/recovery-api';
 import {
   RecoveryFileSystemService, recoveryCheckpointDigest, recoveryCheckpointPath,
@@ -346,6 +347,7 @@ export class RecoveryService {
         if (protectedVersion) protectedVersions.push({
           recoveryFilePath: candidate.recoveryFilePath, savedAtMs: candidate.savedAtMs,
           staleAgainstFormal: candidate.savedAtMs <= formalModifiedAtMs,
+          snapshotSha256: recoveryCheckpointDigest(JSON.stringify(candidate.project)),
         });
         if (candidate.savedAtMs > formalModifiedAtMs) {
           if (!latestFresh || candidate.savedAtMs > latestFresh.savedAtMs) {
@@ -385,6 +387,19 @@ export class RecoveryService {
         error,
       );
     }
+  }
+
+  async readProtectedCopy(request: RecoveryProtectedCopyRequest, formal: Project): Promise<Project> {
+    const root = path.resolve(request.projectRoot);
+    const file = this.assertRecoveryPath(root, request.recoveryFilePath);
+    const { candidate } = await this.readCandidate(root, file, request.projectId);
+    if (formal.id !== request.projectId || candidate.project.id !== request.projectId ||
+        candidate.savedAtMs !== request.savedAtMs ||
+        recoveryCheckpointDigest(JSON.stringify(candidate.project)) !== request.snapshotSha256 ||
+        !hasUnsettledImportantVersion(candidate.project, formal)) {
+      throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', root, 'Historical recovery identity or protection changed; detect again.');
+    }
+    return candidate.project;
   }
 
   async restore(
@@ -486,7 +501,14 @@ export class RecoveryService {
       );
     }
     try {
-      const existing = await this.tryReadCandidate(projectRoot, recoveryFilePath, expectedProjectId);
+      // A historically selected candidate may have become unreadable after
+      // confirmation. Do not treat corrupt, wrong-project or unsupported
+      // contents as disposable. Only the missing manifest case may finish the
+      // existing filesystem-owned companion-removal retry.
+      const existing = await this.readCandidate(projectRoot, recoveryFilePath, expectedProjectId).catch(error => {
+        if (error instanceof RecoveryServiceError && error.code === 'RECOVERY_NOT_FOUND') return null;
+        throw error;
+      });
       if (existing && (existing.candidate.project.shotTakes?.length || existing.candidate.project.shotFinals?.length)) {
         const formal = migrateProject(JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot))));
         if (hasUnsettledImportantVersion(existing.candidate.project, formal)) {

@@ -10,11 +10,12 @@ import { expect, it } from 'vitest';
 import { DialogueService, ProjectSchema } from '../../src/domain';
 import { planScriptPerformance } from '../../src/domain/scene/scriptPerformancePlanner';
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
-import { observeDirectorUnitTarget } from '../../src/domain/services/observeDirectorUnitTarget';
+import { observeDirectorRootTrackEvidence, observeDirectorUnitTarget } from '../../src/domain/services/observeDirectorUnitTarget';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { capturePortableProductionProgress, claimPortableProductionUnit, createProductionRecoveryStore, productionCopyProof, productionRevisionBaseline, productionRoot, productionRestartState, recoveryAliasesExist,
   verifyProductionRecoveryProof } from '../../src/main/ipc/desktop-automation-production-recovery';
+import { createDirectorReviewStore } from '../../src/main/ipc/desktop-automation-director';
 import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { LocalDialogueRecognition } from '../../src/main/services/LocalDialogueRecognition';
@@ -42,7 +43,8 @@ async function openRecoveryWire(dir: string, projectId: string, hooks: {
   projects?: ProjectService;
 } = {}) {
   const ipc = new EventEmitter() as EventEmitter & Pick<IpcMain, 'handle' | 'removeHandler'>;
-  ipc.handle = () => undefined;
+  const handlers = new Map<string, (event: unknown, value: unknown) => Promise<DesktopAutomationResult>>();
+  ipc.handle = (channel, handler) => { handlers.set(channel, handler as typeof handlers extends Map<string, infer H> ? H : never); };
   ipc.removeHandler = () => undefined;
   const senderFrame = { routingId: 3 };
   const readSnapshot = () => ({ ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId() });
@@ -76,7 +78,7 @@ async function openRecoveryWire(dir: string, projectId: string, hooks: {
   const run = await desktopAutomationSocket(path.join(dir, descriptor));
   const { data } = await run('session.info');
   const session = () => ({ sessionId: data.sessionId, projectId, instanceId: editorProjectStore.getProjectInstanceId() });
-  return { close, run, session, descriptor: path.join(dir, descriptor) };
+  return { close, run, session, descriptor: path.join(dir, descriptor), guiHandoff: (value: unknown) => handlers.get(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF)!({ sender, senderFrame }, value) };
 }
 const revisionUnit = (id: string, target: object, value: string | number, dependsOn?: string[]) => ({
   id, dependsOn, revise: { goal: id, shotId: IDS.shot, target, select: 'first',
@@ -258,6 +260,28 @@ it('reopens only the proved outcomes and resumes a pending independent unit with
     await rm(dir, { recursive: true, force: true });
   }
 }, 15_000);
+
+it('serializes an independent recovery observer with the same checkpoint publication', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-publication-'));
+  try {
+    const operationId = randomUUID();
+    const writer = createProductionRecoveryStore(dir);
+    const observer = createProductionRecoveryStore(path.join(dir, '.'));
+    const journal = { version: 1 as const, operationId, signature: 'publication fixture',
+      root: dir, projectId: randomUUID(), baseRevision: 0, status: 'active' as const,
+      plan: { units: [{ id: 'one', script: '镜头：开场' }] },
+      units: [{ id: 'one', state: 'settled' as const, proof: { kind: 'no-change' as const } }] };
+    await writer.write(journal);
+    const before = observer.read(operationId);
+    const finish = writer.write({ ...journal, status: 'stopped' });
+    const after = observer.read(operationId);
+    const [prior, , published] = await Promise.all([before, finish, after]);
+    expect(prior?.status).toBe('active');
+    expect(published?.status).toBe('stopped');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 it('hands a reopened durable receipt to a fresh CLI watcher without resuming it', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-restart-watch-'));
@@ -1359,3 +1383,117 @@ it('claims one explicitly unstarted portable numeric unit into the native target
     await rm(recipient, { recursive: true, force: true });
   }
 });
+
+it('continues a proved dependent native prop on a separate target through GUI claim and Agent resume; compares a late source without overwrite', async () => {
+  const sender = await mkdtemp(path.join(tmpdir(), 'panda-dependent-origin-'));
+  const recipient = await mkdtemp(path.join(tmpdir(), 'panda-dependent-target-'));
+  const projects = new ProjectService({ canRestorePortableDependency: () => true });
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  try {
+    const origin = await projects.create(path.join(sender, 'Origin.pandastage'), { name: 'Origin' });
+    const fixture = buildProject(), layer = fixture.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!;
+    const base = ProjectSchema.parse({ ...fixture, id: origin.project.id,
+      assets: fixture.assets.map(asset => ({ ...asset, relativePath: 'assets/' + asset.relativePath,
+        sha256: createHash('sha256').update(asset.id).digest('hex') })),
+      shots: [{ ...fixture.shots[0]!, layers: [layer], backgroundLayerId: null, dialogues: [], audioClips: [], timelineEvents: [] }] });
+    for (const asset of base.assets) await writeFile(path.join(origin.projectRoot, asset.relativePath), asset.id);
+    const authored = applyDesktopLayerKeyframe(base, { name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+      edit: { kind: 'upsert', timeMs: 250, values: { 'transform.offsetX': 55 } } }).project;
+    const saved = await projects.save(origin.projectRoot, authored);
+    editorProjectStore.open(saved.projectRoot, saved.project);
+    let pause!: () => void;
+    const paused = new Promise<void>(resolve => { pause = resolve; });
+    const sourceOperationId = randomUUID(), producer = revisionUnit('producer', rootXAt(250), 55);
+    const successor = revisionUnit('successor', { ...rootXAt(500), property: 'transform.offsetY' }, 82, ['producer']);
+    const pendingUnknown = revisionUnit('unknown', { kind: 'shot-title' }, '未完成');
+    wire = await openRecoveryWire(sender, saved.project.id, {
+      beforeApply: goal => { if (goal === 'unknown') { pause(); return false; } return true; },
+    });
+    await wire.run('production.submit', { operationId: sourceOperationId, session: wire.session(), durable: true, expectedRevision: 0,
+      script: { units: [producer, pendingUnknown, successor] } });
+    await paused;
+    const sourceStore = createProductionRecoveryStore(sender);
+    expect((await sourceStore.read(sourceOperationId))?.units[0]).toMatchObject({ state: 'settled', proof: { kind: 'director-root-no-change' } });
+    wire.close(); wire = undefined; editorProjectStore.clear();
+    const current = (await sourceStore.read(sourceOperationId))!;
+    // Simulate restart settlement of the original in-flight unknown operation;
+    // keep the actual native director producer receipt and untouched successor.
+    await sourceStore.write({ ...current, status: 'stopped', units: current.units.map(row =>
+      row.id === 'unknown' ? { ...row, state: 'unknown' } : row) });
+    const progress = await capturePortableProductionProgress(sourceStore, sourceOperationId, saved.projectRoot, saved.project, 3, async () => { throw Error('Unexpected receipt read'); });
+    expect(progress.units.filter(unit => unit.continuation).map(unit => unit.id)).toEqual(['successor']);
+    expect(progress.units[2]?.continuation).toMatchObject({ kind: 'dependent-root-key', producer: { unitId: 'producer', value: 55,
+      trackDigest: observeDirectorRootTrackEvidence(saved.project, DirectorUnitRevisionSchema.parse(producer.revise)) } });
+    const copy = await projects.saveAsCopy({ projectRoot: saved.projectRoot, parentDirectory: sender, projectName: 'Sealed',
+      project: saved.project, revision: 3, openInstanceId: 1 }, () => undefined);
+    const seal = await sealPortableProject(copy.projectRoot, copy.project, saved.projectRoot, saved.project, 3, progress);
+    const packagePath = await publishPortableProjectSeal(copy.projectRoot, seal);
+    const received = await projects.receivePortableCopy({ packagePath, sha256: seal.sha256, parentDirectory: recipient, projectName: 'Received' });
+    const claim = { kind: 'claim-unit' as const, projectRoot: received.projectRoot, projectId: received.projectId, sha256: seal.sha256,
+      sourceOperationId, sourceUnitId: 'successor', authorize: 'claim-unstarted-unit' as const };
+    const targetStore = createProductionRecoveryStore(recipient), targetOperationId = portableTargetOperationId(received.projectId, sourceOperationId, 'successor');
+    const before = (await projects.openReadOnly(received.projectRoot)).project;
+    editorProjectStore.open(received.projectRoot, before);
+    const applied: string[] = [];
+    wire = await openRecoveryWire(recipient, received.projectId, { projects, afterApply: async ({ goal }) => {
+      applied.push(goal); await projects.save(received.projectRoot, editorProjectStore.getSnapshot()!.project); return true;
+    } });
+    expect(await wire.guiHandoff({ kind: 'handoff', action: claim })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(await wire.guiHandoff({ kind: 'handoff', authorize: 'local-copy', action: claim })).toMatchObject({ ok: true,
+      data: { operationId: targetOperationId, status: 'claimed-unstarted', wroteProject: false } });
+    expect(await wire.run('project.handoff', { sessionId: wire.session().sessionId, action: claim })).toMatchObject({ ok: true,
+      data: { operationId: targetOperationId, status: 'already-claimed' } });
+    expect(await wire.guiHandoff({ kind: 'handoff', action: { kind: 'inspect-received', projectRoot: received.projectRoot,
+      projectId: received.projectId, sha256: seal.sha256 } })).toMatchObject({ ok: true, data: { sourceProgress: { units: expect.arrayContaining([
+        expect.objectContaining({ id: 'successor', targetClaim: { operationId: targetOperationId, status: 'target-claimed', next: 'query-target-operation-only' } })
+      ]) } } });
+    expect((await targetStore.read(targetOperationId))?.units.map(row => row.id)).toEqual(['successor']);
+    const identity = { operationId: targetOperationId, session: wire.session() };
+    expect(await wire.run('production.resume', { ...identity, expectedRevision: 0 })).toMatchObject({ ok: true });
+    await expect.poll(async () => (await wire!.run('production.status', identity)).data.status).toBe('completed');
+    expect(applied).toEqual(['交接已核验依赖的关键帧修订']);
+    const targetAfter = (await projects.openReadOnly(received.projectRoot)).project;
+    expect(targetAfter.shots[0]!.layers[0]!.shotMotion?.tracks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ property: 'transform.offsetX', keys: expect.arrayContaining([expect.objectContaining({ value: 55 })]) }),
+      expect.objectContaining({ property: 'transform.offsetY', keys: expect.arrayContaining([expect.objectContaining({ value: 82 })]) }),
+    ]));
+    // A late genuine original result is still an independent source receipt.
+    // Resume the original owner explicitly; never repeat its unknown unit.
+    wire.close(); editorProjectStore.clear(); editorProjectStore.open(saved.projectRoot, saved.project);
+    const sourceApplied: string[] = [];
+    wire = await openRecoveryWire(sender, saved.project.id, { projects, afterApply: async ({ goal }) => {
+      sourceApplied.push(goal); await projects.save(saved.projectRoot, editorProjectStore.getSnapshot()!.project); return true;
+    } });
+    const sourceIdentity = { operationId: sourceOperationId, session: wire.session() };
+    expect(await wire.run('production.resume', { ...sourceIdentity, expectedRevision: 0 })).toMatchObject({ ok: true });
+    await expect.poll(async () => (await sourceStore.read(sourceOperationId))?.units[2]?.state).toBe('settled');
+    await expect.poll(async () => (await sourceStore.read(sourceOperationId))?.status).toBe('stopped');
+    expect(sourceApplied).toEqual(['successor']);
+    const finalSource = (await projects.openReadOnly(saved.projectRoot)).project;
+    wire.close(); editorProjectStore.clear();
+    const late = await projects.save(saved.projectRoot, ProjectSchema.parse({ ...finalSource,
+      shots: finalSource.shots.map(shot => ({ ...shot, name: 'late source manual edit' })) }));
+    const lateProgress = await capturePortableProductionProgress(sourceStore, sourceOperationId, late.projectRoot, late.project, 4,
+      reviewId => createDirectorReviewStore(sender).get(late.project.id, late.projectRoot, reviewId));
+    expect(lateProgress.units[2]).toMatchObject({ id: 'successor', state: 'verified' });
+    expect(lateProgress.units[1]).toMatchObject({ id: 'unknown', state: 'unknown' });
+    const lateCopy = await projects.saveAsCopy({ projectRoot: late.projectRoot, parentDirectory: sender, projectName: 'Late',
+      project: late.project, revision: 4, openInstanceId: 1 }, () => undefined);
+    const lateSeal = await sealPortableProject(lateCopy.projectRoot, lateCopy.project, late.projectRoot, late.project, 4, lateProgress);
+    const latePath = await publishPortableProjectSeal(lateCopy.projectRoot, lateSeal);
+    editorProjectStore.open(received.projectRoot, targetAfter);
+    wire = await openRecoveryWire(recipient, received.projectId, { projects });
+    expect(await wire.guiHandoff({ kind: 'handoff', action: { kind: 'inspect-received',
+      projectRoot: received.projectRoot, projectId: received.projectId, sha256: seal.sha256,
+      latePackage: { packagePath: latePath, sha256: lateSeal.sha256 } } })).toMatchObject({ ok: true, data: { comparison: {
+        applied: false, shots: [{ shotId: IDS.shot, status: 'conflict' }],
+        sourceProgressComparison: { operationId: sourceOperationId, units: expect.arrayContaining([
+          { id: 'successor', baseState: 'unstarted', lateState: 'verified' }, { id: 'unknown', baseState: 'unknown', lateState: 'unknown' }
+        ]) } } } });
+    expect((await projects.openReadOnly(received.projectRoot)).project).toEqual(targetAfter);
+    expect((await projects.openReadOnly(saved.projectRoot)).project).toEqual(late.project);
+  } finally {
+    wire?.close(); editorProjectStore.clear();
+    await rm(sender, { recursive: true, force: true }); await rm(recipient, { recursive: true, force: true });
+  }
+}, 15_000);

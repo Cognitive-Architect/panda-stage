@@ -16,6 +16,8 @@ import {
   applyShotTakeComposition,
   planOccurrenceTakeComposition,
   planOccurrenceKeyRework,
+  inspectOccurrenceKeyNeighborhood,
+  compareOccurrenceKeyNeighborhood,
   planShotTakeComposition,
 } from '../../src/domain/services/ShotTakeComposeService';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
@@ -397,6 +399,8 @@ it('rebuilds an old permitted second appearance key on the latest take, preservi
     } : occurrence),
   })) });
   expect(planOccurrenceKeyRework(incoming, incoming, request)).toMatchObject({ status: 'conflict' });
+  expect(inspectOccurrenceKeyNeighborhood(incoming, request)).toBeUndefined();
+  expect(inspectOccurrenceKeyNeighborhood(scoped, { ...request, occurrenceId: middle })).toBeUndefined();
   expect(planOccurrenceKeyRework(scoped, incoming, request)).toMatchObject({ status: 'conflict' });
   expect(planOccurrenceKeyRework(incoming, scoped, request)).toMatchObject({ status: 'conflict' });
   const outgoing = ProjectSchema.parse({ ...scoped, editorialSequences: scoped.editorialSequences!.map(sequence => ({
@@ -498,13 +502,16 @@ it('rebuilds an old permitted second appearance key on the latest take, preservi
   editorProjectStore.open(folder, scoped);
   try {
     let session = { sessionId: crypto.randomUUID(), projectId: scoped.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const previewTimes: number[] = [];
     const run = (action: object, rehearsalDraft?: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
       rehearsalDraft, sessionId: session.sessionId, requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
       command: { name: 'rehearsal', session, action },
     }), (project, actualShotId, range, geometry) => {
       expect(actualShotId).toBe(shotId);
       expect(range).toBe('project');
-      expect(geometry?.startTimeMs).toBe(3708);
+      expect(geometry?.startPaused).toBe(true);
+      expect(geometry?.readOnlySource).toBe(editorProjectStore.getSnapshot()!.project);
+      previewTimes.push(geometry!.startTimeMs!);
       // Read-only preview uses actual selected occurrence with hand editing preserved.
       expect(editorialClock(project).spans[2]!.shot.timelineEvents).toEqual(edited.shots[0]!.timelineEvents);
       return true;
@@ -523,7 +530,25 @@ it('rebuilds an old permitted second appearance key on the latest take, preservi
     const liveBefore = editorProjectStore.getSnapshot()!.project;
     const reviewed = run({ kind: 'occurrence-key-review', setId, preview: 'candidate', expectedRevision: currentRevision() });
     if (!reviewed.ok) throw Error(reviewed.message);
-    expect(reviewed.data).toMatchObject({ status: 'occurrence-key-reviewed', previewed: true });
+    expect(reviewed.data).toMatchObject({ status: 'occurrence-key-reviewed', previewed: true, neighborhood: {
+      window: { startMs: 500, endMs: 1001 }, outputWindow: { startFrame: 84, endFrame: 97 }, keys: [{ sourceTimeMs: 500, output: { frame: 84, timeMs: 3500 } },
+        { sourceTimeMs: 708, output: { frame: 89, timeMs: 3708 } }, { sourceTimeMs: 1000, output: { frame: 96, timeMs: 4000 } }],
+      frames: [{ offset: -1, sample: { frame: 88, timeMs: 3666 } }, { offset: 0, sample: { frame: 89, timeMs: 3708 } },
+        { offset: 1, sample: { frame: 90, timeMs: 3750 } }],
+    } });
+    expect(previewTimes).toEqual([3708]);
+    for (const frame of [88, 90]) for (const preview of ['original', 'candidate']) {
+      expect(run({ kind: 'occurrence-key-review', setId, preview, expectedRevision: currentRevision(),
+        comparison: { candidateTakeId: reviewed.data.candidateTakeId, frame } })).toMatchObject({
+        ok: true, data: { status: 'occurrence-key-reviewed', previewed: true, comparisonSample: { frame } },
+      });
+    }
+    expect(previewTimes).toEqual([3708, 3666, 3666, 3750, 3750]);
+    expect(run({ kind: 'occurrence-key-review', setId, preview: 'candidate', expectedRevision: currentRevision(),
+      comparison: { candidateTakeId: reviewed.data.candidateTakeId, frame: 10 } })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(run({ kind: 'occurrence-key-review', setId, preview: 'candidate', expectedRevision: currentRevision(),
+      comparison: { candidateTakeId: crypto.randomUUID(), frame: 89 } })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(previewTimes).toHaveLength(5);
     expect(editorProjectStore.getSnapshot()!.project).toBe(liveBefore);
     const confirmed = run({ kind: 'occurrence-key-accept', setId, candidateTakeId: reviewed.data.candidateTakeId,
       confirm: true, expectedRevision: currentRevision() });
@@ -710,4 +735,59 @@ it('E2 keeps conflicting short-span keys together and adopts independently appro
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project).toEqual(liveBefore);
   } finally { editorProjectStore.clear(); await rm(folder, { recursive: true, force: true }); }
+});
+
+it.each([
+  { times: [0, 42, 83, 250], rate: 6, sourceInMs: 0, sourceSample: 246, mappedFrame: 25, frame: 25, comparisonSource: 246, endFrame: 26 },
+  { times: [0, 42, 83, 125], rate: 8, sourceInMs: 0, sourceSample: undefined, mappedFrame: undefined, frame: undefined, comparisonSource: undefined, endFrame: undefined },
+  { times: [0, 42, 83, 125], rate: 8, sourceInMs: 42, sourceSample: 42, mappedFrame: 24, frame: undefined, comparisonSource: undefined, endFrame: 25 },
+  { times: [0, 42, 83, 167], rate: 2, sourceInMs: 42, sourceSample: 42, mappedFrame: 24, frame: 25, comparisonSource: 124, endFrame: 26 },
+])('reviews only an actual changed output sample for compressed source keys $times at $rate, trim $sourceInMs', ({ times, rate, sourceInMs, sourceSample, mappedFrame, frame, comparisonSource, endFrame }) => {
+  const base = buildProject(), sequenceId = crypto.randomUUID(), first = crypto.randomUUID(), second = crypto.randomUUID();
+  const shotId = IDS.shot, property = 'transform.offsetX' as const;
+  const project = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, shotMotion: { tracks: [{
+      target: { kind: 'layer', layerId: layer.id }, property,
+      keys: times.map(timeMs => ({ timeMs, value: 440, interpolationToNext: 'linear' })),
+    }] } } : layer),
+  })), activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: 'subframe', occurrences: [first, second].map(id => ({
+    id, shotId, sourceInMs: id === second ? sourceInMs : 0, sourceOutMs: 1000, ...(id === second && { rate }),
+  })) }] });
+  const input = { projectId: project.id, sequenceId, occurrenceId: second, shotId, layerId: IDS.layerAsset, property,
+    keyTimeMs: times[2]!, startMs: times[1]!, endMs: times[3]! + 1, value: 460 };
+  const neighborhood = inspectOccurrenceKeyNeighborhood(project, input)!;
+  expect(neighborhood.frames[1]!.sample?.frame).toBe(mappedFrame);
+  expect(neighborhood.frames[1]!.sample?.sourceTimeMs).toBe(sourceSample);
+  expect(neighborhood.outputWindow).toEqual(mappedFrame === undefined ? undefined : { startFrame: mappedFrame, endFrame });
+  editorProjectStore.open('subframe-neighbor.pandastage', project);
+  try {
+    const before = editorProjectStore.getSnapshot()!;
+    const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const viewTimes: number[] = [];
+    const run = (action: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId: session.sessionId, requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'rehearsal', session, action: { expectedRevision: before.revision, ...action } },
+    }), (_project, _shotId, _range, geometry) => { viewTimes.push(geometry!.startTimeMs!); return true; });
+    const started = run({ kind: 'occurrence-key-start', input });
+    expect(started).toMatchObject({ ok: true, data: { status: 'occurrence-key-proposed' } });
+    if (!started.ok) throw Error(started.message);
+    const setId = started.data.setId;
+    const reviewed = run({ kind: 'occurrence-key-review', setId, preview: 'candidate' });
+    expect(reviewed).toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed', previewed: true,
+      candidatePreviewRequested: frame !== undefined, ...(frame === undefined && { comparisonUnavailable: true }) } });
+    if (!reviewed.ok) throw Error(reviewed.message);
+    if (frame !== undefined) {
+      expect(reviewed.data.comparisonSample).toMatchObject({ frame, sourceTimeMs: comparisonSource });
+      expect(viewTimes).toEqual([1041]);
+    } else {
+      expect(reviewed.data.comparisonSample).toBeUndefined();
+      expect(viewTimes).toEqual([1000 + Math.round((times[2]! - sourceInMs) / rate)]); // explicit source-only fallback, not a verified output picture
+      expect(run({ kind: 'occurrence-key-accept', setId, candidateTakeId: reviewed.data.candidateTakeId, confirm: true }))
+        .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    }
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    // Net-zero native property changes cannot provide a verified comparison sample.
+    expect(compareOccurrenceKeyNeighborhood(project, project, input)?.frames[1]!.sample).toBeUndefined();
+  } finally { editorProjectStore.clear(); }
 });

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AudioAsset, Project } from '../../../domain';
 import { describeScriptLineVoiceTarget, planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative, scriptLineSoundCueOptions, scriptLinePerformanceAnchorOptions, type SoundCuePolicy, type BorrowTailManualPolicy, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
-import { prepareScriptLineVoiceCandidate, prepareScriptLineVoiceComparison, type ScriptLineSubtitleOpening } from '../../shell/desktopAutomationScriptLineVoiceRevision';
+import { prepareScriptLineVoiceAdoption, prepareScriptLineVoiceComparison, rememberScriptLineVoiceComparison, previouslyAdmittedVoiceAuditionKey, scriptLineVoiceCandidateScope, type ScriptLineSubtitleOpening } from '../../shell/desktopAutomationScriptLineVoiceRevision';
 import { editShotTake } from '../../../domain/services/ShotTakeService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import type { EditorialPreviewGeometry } from './GenesisScriptContext';
@@ -41,6 +41,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   const [error, setError] = useState('');
   const [pending, setPending] = useState<string>();
   const request = useRef<string | undefined>(undefined);
+  const auditionProof = useRef<{ snapshot: EditorProjectSnapshot; keys: Map<string, string> } | undefined>(undefined);
   const busy = pending !== undefined && request.current === pending;
   const instance = editorProjectStore.getProjectInstanceId();
   const ready = plan?.snapshot === snapshot ? plan.result : undefined;
@@ -48,7 +49,10 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   useEffect(() => {
     chooseShortAsset(''); setAllowExtendShot(false); setAuthorRanges([]); setOnlyAuthorized(false); setRangeStart(''); setRangeEnd(''); setPlan(undefined);
   }, [instance, shotId, dialogueId, sourceId]);
-  useEffect(() => { setSoundCuePolicies([]); setFollowGeneratedDialogueIds([]); setFollowPerformanceEventIds([]); }, [snapshot, shotId, dialogueId]);
+  useEffect(() => {
+    if (auditionProof.current?.snapshot !== snapshot) auditionProof.current = undefined;
+    setSoundCuePolicies([]); setFollowGeneratedDialogueIds([]); setFollowPerformanceEventIds([]);
+  }, [snapshot, shotId, dialogueId]);
   const target = describeScriptLineVoiceTarget(snapshot.project, shotId);
   const cancelRequest = useCallback(() => {
     const id = request.current;
@@ -97,7 +101,11 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     try {
       if (adopt) {
         if (mode === 'original') return;
-        const prepared = await prepareScriptLineVoiceCandidate(snapshot, useShort ? short!.input : input, mode, subtitleOpening, window.pandaStage.assets, live, id);
+        const selected = useShort ? short!.input : input;
+        const scope = scriptLineVoiceCandidateScope(snapshot.project, selected, mode, subtitleOpening);
+        const key = (auditionProof.current?.snapshot === snapshot ? auditionProof.current.keys.get(scope) : undefined) ??
+          previouslyAdmittedVoiceAuditionKey(snapshot, selected, mode, subtitleOpening);
+        const prepared = await prepareScriptLineVoiceAdoption(snapshot, selected, mode, subtitleOpening, window.pandaStage.assets, live, id, undefined, key);
         if (!live()) return;
         editorProjectStore.updateProject(prepared.project, '采纳单句改稿及录音');
         onAdopt();
@@ -106,6 +114,10 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
         const comparison = await prepareScriptLineVoiceComparison(snapshot, input, shortAssetId || undefined, initial, subtitleOpening, window.pandaStage.assets, live, id);
         if (!live()) return;
         if (!onPreview?.(comparison.project, shotId, 'shot', comparison.geometry)) throw new Error('请先关闭当前预览。');
+        rememberScriptLineVoiceComparison(snapshot, comparison);
+        const keys = auditionProof.current?.snapshot === snapshot ? auditionProof.current.keys : new Map<string, string>();
+        comparison.adoption.forEach(row => keys.set(row.prepared.scopeKey, row.auditionKey));
+        auditionProof.current = { snapshot, keys };
       }
     } catch (failure) {
       if (live()) setError(failure instanceof Error ? failure.message : '新录音未应用。');

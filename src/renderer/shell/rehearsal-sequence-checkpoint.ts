@@ -2,6 +2,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import type { Project } from '../../domain/models/project';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
+import { LayerService } from '../../domain/services/LayerService';
 import { rehearsalChanges, type RehearsalChange } from '../../domain/services/RehearsalChanges';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveActiveSkinIdAtTime, resolveLayerCharacter } from '../../domain/selectors/layerCharacterAppearance';
@@ -74,10 +75,20 @@ function isControllerConsumer(step: Operation): step is Extract<Operation,{name:
   return step.name === 'layer.edit' && step.edit.kind === 'transform' && step.edit.mode === 'absolute' &&
     Object.keys(step.edit.transform).every(key => ['x','y'].includes(key));
 }
+function isPropProducer(step: Operation): step is Extract<Operation, { name: 'layer.place' }> {
+  return step.name === 'layer.place';
+}
 export function isMixedSequenceStep(step: Operation) {
-  return isMixedDirectKey(step) || isControllerProducer(step) || isControllerConsumer(step);
+  return isMixedDirectKey(step) || isControllerProducer(step) || isControllerConsumer(step) || isPropProducer(step);
 }
 function objectKeys(project: Project, step: Operation): MixedStep['beforeKeys'] | undefined {
+  if (isPropProducer(step)) {
+    // Reserve the actual ID, not a name. Any existing Layer with that ID is
+    // a separate authored object, including one in a different Shot.
+    const occupied = project.shots.flatMap(shot => shot.layers.filter(layer => layer.id === step.layerId));
+    if (!occupied.length && !new LayerService().isLayerIdAvailable(project, step.layerId)) return;
+    return JSON.parse(JSON.stringify(occupied)) as MixedStep['beforeKeys'];
+  }
   if (!isControllerProducer(step) && !isControllerConsumer(step)) return;
   const shot = project.shots.find(row=>row.id===step.shotId);
   if (!shot) return;
@@ -111,6 +122,35 @@ function controllerScope(project:Project,step:Operation) {
   return {keys,assets:media.map(row=>({id:row.id,relativePath:row.relativePath,sha256:row.sha256!})),
     seal:bytesToHex(sha256(stableReceiptJson({fps:project.fps,width:project.width,height:project.height,shot,
       characters:project.characters.filter(row=>children.some(layer=>layer.source.kind==='character'&&layer.source.characterId===row.id)),media})))};
+}
+/** Narrow ordinary-prop output; the native placement owner decides position,
+ * name and depth. Only this reserved instance, the exact registered image and
+ * the extent of the existing layer stack can affect the placement. */
+function propScope(project: Project, step: Operation) {
+  if (!isPropProducer(step) && !isControllerConsumer(step)) return;
+  const shot = project.shots.find(row => row.id === step.shotId);
+  if (!shot || shot.sharedSceneLink || project.shotFinals?.some(row => row.shotId === shot.id) ||
+      project.shotTakes?.some(row => row.shotId === shot.id)) return;
+  const layer = shot.layers.find(row => row.id === step.layerId);
+  const assetId = isPropProducer(step) ? step.source.assetId : layer?.source.kind === 'asset' ? layer.source.assetId : undefined;
+  const asset = project.assets.find(row => row.id === assetId);
+  if (asset?.kind !== 'image' || asset.usage !== 'prop' || !asset.sha256 ||
+      (isPropProducer(step) && step.sourceSha256 !== asset.sha256)) return;
+  if (layer && (layer.source.kind !== 'asset' || layer.source.assetId !== asset.id ||
+      layer.locked || layer.id === shot.backgroundLayerId || layer.parentLayerId || layer.parentKeys?.length ||
+      layer.contactPasses?.length || layer.maskTargets || layer.endEffectorLocks?.length ||
+      layer.shotMotion || shot.timelineEvents.some(event => event.layerId === layer.id) ||
+      shot.layers.some(row => row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id) ||
+        row.maskTargets?.includes(layer.id)) || shot.effectCues?.some(cue =>
+        cue.sourceLayerId === layer.id || cue.anchorLayerId === layer.id || cue.layerIds.includes(layer.id)))) return;
+  if (!isPropProducer(step) && !layer) return;
+  const keys = objectKeys(project, step);
+  if (!keys) return;
+  if (isPropProducer(step) && keys.length !== (layer ? 1 : 0)) return;
+  return { keys, assets: [{ id: asset.id, relativePath: asset.relativePath, sha256: asset.sha256 }],
+    seal: bytesToHex(sha256(stableReceiptJson({ fps: project.fps, width: project.width, height: project.height,
+      shotId: shot.id, durationMs: shot.durationMs, layer, asset, depth: isPropProducer(step)
+        ? shot.layers.filter(row => row.id !== step.layerId).map(row => [row.id, row.zIndex]) : undefined }))) };
 }
 /** Exact authored state at admission. null/undefined means an unknown
  * or incompatible target, not an empty key on a verified existing target. */
@@ -148,7 +188,7 @@ export function mixedTargetKeys(project: Project, step: Operation): MixedStep['b
  * solver, or implicit sibling transport. A changed dependency is replayed
  * through the existing key editor, not by forcing old deltas onto the new base. */
 export function mixedStepScope(project: Project, step: Operation) {
-  if (!isMixedDirectKey(step)) return controllerScope(project,step);
+  if (!isMixedDirectKey(step)) return propScope(project, step) ?? controllerScope(project,step);
   const shot = project.shots.find(row => row.id === step.shotId);
   const layer = shot?.layers.find(row => row.id === step.layerId);
   if (!shot || !layer || shot.sharedSceneLink || project.shotFinals?.some(row => row.shotId === shot.id) ||
@@ -193,6 +233,22 @@ export function mixedStepScope(project: Project, step: Operation) {
 export function mixedStepProof(before: Project, after: Project, operation: Operation): MixedStep | undefined {
   const prior = mixedStepScope(before, operation), next = mixedStepScope(after, operation);
   if (!prior || !next) return;
+  if (isPropProducer(operation) || (isControllerConsumer(operation) && propScope(before, operation))) {
+    const beforeShot = before.shots.find(row => row.id === operation.shotId)!;
+    const afterShot = after.shots.find(row => row.id === operation.shotId)!;
+    const layer = afterShot.layers.find(row => row.id === operation.layerId);
+    if (!layer || layer.source.kind !== 'asset') return;
+    if (isPropProducer(operation) && (prior.keys.length !== 0 || layer.source.assetId !== operation.source.assetId)) return;
+    const withoutTarget = (shot: typeof beforeShot) => ({ ...shot, layers: shot.layers.filter(row => row.id !== operation.layerId) });
+    if (stableReceiptJson(withoutTarget(beforeShot)) !== stableReceiptJson(withoutTarget(afterShot))) return;
+    const changes = rehearsalChanges(before, after, [operation.shotId]);
+    if (changes.length > 192 || changes.some(({ path: [root, shot, collection, member] }) =>
+      !root || !('field' in root) || root.field !== 'shots' || !shot || !('id' in shot) || shot.id !== operation.shotId ||
+      !collection || !('field' in collection) || collection.field !== 'layers' ||
+      (member ? !('id' in member) || member.id !== operation.layerId : !isPropProducer(operation)))) return;
+    return { seal: prior.seal, assets: prior.assets, beforeKeys: prior.keys, afterKeys: next.keys,
+      changes: JSON.parse(JSON.stringify(changes)) as MixedStep['changes'] };
+  }
   if (isControllerProducer(operation) || isControllerConsumer(operation)) {
     const beforeShot=before.shots.find(row=>row.id===operation.shotId)!;
     const afterShot=after.shots.find(row=>row.id===operation.shotId)!;
@@ -232,6 +288,12 @@ export function mixedCheckpointDigest(plan: Plan, steps: MixedProof['steps'],
  * the version binds the exact native key, including its authored locator.
  * Never read a display name or a positional array entry. */
 export function sequenceKeyOutput(project: Project, operation: Operation, property: string) {
+  if (property === 'propLayerId' && isPropProducer(operation)) {
+    const scope = propScope(project, operation);
+    const layer = project.shots.find(row => row.id === operation.shotId)?.layers.find(row => row.id === operation.layerId);
+    if (!scope || !layer || layer.source.kind !== 'asset' || layer.source.assetId !== operation.source.assetId) return;
+    return { property, value: layer.id, version: scope.seal };
+  }
   if (property==='controllerLayerId' && isControllerProducer(operation)) {
     const shot=project.shots.find(row=>row.id===operation.shotId);
     const layer=shot?.layers.find(row=>row.id===operation.controllerLayerId && row.source.kind==='control');

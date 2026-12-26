@@ -2,13 +2,17 @@ import { OccurrenceKeyReworkInputSchema, OccurrenceSingleKeyReworkInputSchema, t
 export type { OccurrenceKeyReworkInput } from '../models/occurrenceKeyRework';
 import { verifyVisibleHandMark } from './ReviewMarkService';
 import { inspectGripSlip, inspectGripSlipVersions, resolveGripSlipVersions } from './GripSlipCheckService';
-import { frameTimeMs } from '../timeline/frame-grid';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { evaluateAnimationTrackAtTime } from '../evaluate-animation-core';
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { assertShotEditable } from '../models/shotFinal';
 import { ProjectSchema, type Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
 import { ShotTakeSetSchema, type ShotTakeSet } from '../models/shotTake';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
-import { resolveOccurrenceExclusiveBounds } from './EditorialCueRetimeService';
+import { editingFrameForSource, resolveOccurrenceExclusiveBounds } from './EditorialCueRetimeService';
+import { editorialView } from '../selectors/editorialClock';
+import { mapProjectTime } from '../selectors/projectTime';
 import { editAnimationPropertyKey } from './AnimationPropertyCurveService';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { applyRehearsalChanges, rehearsalChanges, readShotTake, shotTakeOverrides, type RehearsalChange } from './RehearsalChanges';
@@ -841,6 +845,88 @@ function planOccurrenceSelectionRework(frozen: Project, current: Project, input:
       preserved: '冲突项、未选择项、声音、其他出场与源镜均保留当前版。' };
   } catch (error) { return conflict(error instanceof Error ? error.message : '候选无法重建。'); }
 }
+
+/** Source-key and output-clock evidence for the exact private occurrence.
+ * This locates samples, not captured pixels; a missing/cross-cut frame remains unknown. */
+type OccurrenceKeyNeighborhoodInput = Pick<OccurrenceSingleKeyReworkInput, 'projectId' | 'sequenceId' | 'occurrenceId' | 'shotId' | 'layerId' | 'keyTimeMs'>;
+function readOccurrenceKeyNeighborhood(project: Project, input: OccurrenceKeyNeighborhoodInput) {
+  try {
+    if (project.id !== input.projectId) return;
+    const { span, soleStart, soleEnd, sourceMin, sourceMax, picked, existing } = resolveOccurrenceExclusiveBounds(project, input.sequenceId, input.occurrenceId);
+    if (span.shot.id !== input.shotId) return;
+    const layer = span.shot.layers.find(row => row.id === input.layerId);
+    const track = layer?.shotMotion?.tracks.find(row => row.target.kind === 'layer' &&
+      row.target.layerId === input.layerId && row.property === 'transform.offsetX');
+    const index = track?.keys.findIndex(row => row.timeMs === input.keyTimeMs) ?? -1;
+    const before = track?.keys[index - 1], key = track?.keys[index], after = track?.keys[index + 1];
+    if (!track || !before || !key || !after || before.timeMs < sourceMin || after.timeMs + 1 > sourceMax) return;
+    const view = editorialView(project, input.sequenceId);
+    const sample = (frame: number) => {
+      if (!Number.isSafeInteger(frame) || frame < 0) return;
+      const timeMs = exportFrameTimeMs(frame, project.fps);
+      if (timeMs < soleStart || timeMs >= soleEnd) return;
+      const mapped = mapProjectTime(view, timeMs);
+      if (mapped.transition || mapped.occurrenceId !== input.occurrenceId || mapped.shot?.id !== input.shotId) return;
+      return { frame, timeMs, sourceTimeMs: mapped.shotLocalTimeMs };
+    };
+    const sourceWindow = { startMs: before.timeMs, endMs: after.timeMs + 1 };
+    const startFrame = Math.max(editingFrameForSource(span, sourceWindow.startMs, project.fps), exportFrameIndexAtOrAfter(soleStart, project.fps));
+    const endFrame = Math.min(editingFrameForSource(span, sourceWindow.endMs, project.fps), exportFrameIndexAtOrAfter(soleEnd, project.fps));
+    const firstSample = sample(startFrame), lastSample = sample(endFrame - 1);
+    const outputWindow = endFrame > startFrame && firstSample && lastSample && firstSample.sourceTimeMs >= sourceWindow.startMs &&
+      lastSample.sourceTimeMs < sourceWindow.endMs ? { startFrame, endFrame } : undefined;
+    const nearest = (sourceMs: number, eligible: (row: NonNullable<ReturnType<typeof sample>>) => boolean = () => true) => {
+      if (!outputWindow) return;
+      const right = editingFrameForSource(span, sourceMs, project.fps);
+      const candidates = [sample(right - 1), sample(right)].flatMap(row => row &&
+        row.sourceTimeMs >= sourceWindow.startMs && row.sourceTimeMs < sourceWindow.endMs && eligible(row) ? [row] : []);
+      return candidates.sort((a, b) => Math.abs(a.sourceTimeMs - sourceMs) - Math.abs(b.sourceTimeMs - sourceMs))[0];
+    };
+    const keys = [before, key, after].map(row => ({ sourceTimeMs: row.timeMs, value: row.value, output: nearest(row.timeMs) }));
+    const center = keys[1]!.output;
+    const frames = [-1, 0, 1].map(offset => ({ offset, sample: center ? sample(center.frame + offset) : undefined }));
+    return { shot: span.shot, track, sample, nearest, neighborhood: { layerId: input.layerId, sequenceId: input.sequenceId, occurrenceId: input.occurrenceId,
+      takeId: picked.takeId ?? existing?.activeId, sourceWindow, outputWindow, keys, frames } };
+  } catch { return; }
+}
+export function inspectOccurrenceKeyNeighborhood(project: Project, input: OccurrenceKeyNeighborhoodInput) {
+  return readOccurrenceKeyNeighborhood(project, input)?.neighborhood;
+}
+export type OccurrenceKeyNeighborhood = NonNullable<ReturnType<typeof inspectOccurrenceKeyNeighborhood>>;
+
+/** Require the same exact source object/key clock on both independently resolved Takes. */
+export function compareOccurrenceKeyNeighborhood(original: Project, candidate: Project, input: OccurrenceKeyReworkInput) {
+  if (input.property !== 'transform.offsetX') return;
+  const left = readOccurrenceKeyNeighborhood(original, input), right = readOccurrenceKeyNeighborhood(candidate, input);
+  if (!left || !right) return;
+  const a = left.neighborhood, b = right.neighborhood;
+  const timing = (row: OccurrenceKeyNeighborhood) => ({ window: row.sourceWindow, outputWindow: row.outputWindow,
+    keys: row.keys.map(({ sourceTimeMs, output }) => ({ sourceTimeMs, output })), frames: row.frames });
+  if (stableReceiptJson(timing(a)) !== stableReceiptJson(timing(b))) return;
+  // A mapped authored key is not proof that a delivered sample changed. Test
+  // the closest eligible samples on BOTH sides using the native track evaluator;
+  // a single value edit with unchanged easing has its largest influence near
+  // that key. Adjacent unchanged endpoints, skipped keys and net-zero are not
+  // confirmation evidence. No source/neighbor position is fabricated if neither
+  // candidate sample has a proven value difference.
+  const center = left.nearest(input.keyTimeMs, row => {
+    const paired = right.sample(row.frame);
+    if (!paired || paired.timeMs !== row.timeMs || paired.sourceTimeMs !== row.sourceTimeMs) return false;
+    const before = evaluateAnimationTrackAtTime(left.track, row.sourceTimeMs), after = evaluateAnimationTrackAtTime(right.track, paired.sourceTimeMs);
+    if (!Number.isFinite(before) || !Number.isFinite(after) || before === after) return false;
+    try {
+      const leftX = evaluateShotAtTime(left.shot, row.sourceTimeMs, original).layers.find(layer => layer.id === input.layerId)?.x;
+      const rightX = evaluateShotAtTime(right.shot, paired.sourceTimeMs, candidate).layers.find(layer => layer.id === input.layerId)?.x;
+      return leftX !== undefined && rightX !== undefined && Number.isFinite(leftX) && Number.isFinite(rightX) && leftX !== rightX;
+    } catch { return false; }
+  });
+  const frames = [-1, 0, 1].map(offset => {
+    const sample = center && left.sample(center.frame + offset), paired = center && right.sample(center.frame + offset);
+    return { offset, sample: sample && paired && sample.timeMs === paired.timeMs && sample.sourceTimeMs === paired.sourceTimeMs ? sample : undefined };
+  });
+  return { originalTakeId: a.takeId, candidateTakeId: b.takeId, ...timing(a), frames, originalKeys: a.keys, candidateKeys: b.keys };
+}
+export type OccurrenceKeyComparison = NonNullable<ReturnType<typeof compareOccurrenceKeyNeighborhood>>;
 
 export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: OccurrenceKeyReworkInput,
   createId = () => crypto.randomUUID()) {

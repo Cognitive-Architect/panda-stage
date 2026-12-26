@@ -9,12 +9,17 @@ import { ScriptLineVoiceRevisionControl } from '../../src/renderer/features/shot
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
-import { buildProject } from './domain/testProject';
+import { buildProject, IDS } from './domain/testProject';
 
 it.each([false,true])('from the selected line compares timing, previews without a write and applies an exact recording (takes: %s)', async (withTakes) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const old = crypto.randomUUID(), short = crypto.randomUUID(), long = crypto.randomUUID(), extraLong = crypto.randomUUID();
   const base = buildProject();
+  const rest = crypto.randomUUID(), open = crypto.randomUUID();
+  base.characters[0]!.mouthPoseSet = { driveMode: 'mouth-poses', restPoseId: rest, poses: [
+    { id: rest, name: '闭嘴', source: { kind: 'image', assetId: IDS.assetChar }, target: { kind: 'face' } },
+    { id: open, name: '开口', source: { kind: 'image', assetId: IDS.assetChar2 }, target: { kind: 'face' } },
+  ], analyzerMapping: { rest, closed: rest, open, wide: open, round: open } };
   base.assets.push(...[{ id: old, durationMs: 500, name: '原录音' }, { id: short, durationMs: 200, name: '新短录音' }, { id: long, durationMs: 1500, name: '长录音' }, { id: extraLong, durationMs: 5000, name: '需要延镜' }]
     .map(row => ({ ...row, kind: 'audio' as const, relativePath: `assets/${row.id}.wav`, mimeType: 'audio/wav' as const, sha256: 'a'.repeat(64) })));
   const model = ProjectSchema.parse(captureGenesisScriptSource(planScriptPerformance({ ...base, shots: [] },
@@ -41,7 +46,9 @@ it.each([false,true])('from the selected line compares timing, previews without 
   }
   editor.open('C:/synthetic-voice-revision.pandastage', voiced);
   let before = editor.getSnapshot()!;
-  vi.stubGlobal('pandaStage', { assets: { readAudio: vi.fn(async ({ assetId }: { assetId: string }) => ({ ok: true, status: 'ready', assetId,
+  const analyzeMouthPoses = vi.fn(async ({ durationMs }: { durationMs: number }) =>
+    [{ category: 'open', startMs: 0, endMs: durationMs }]);
+  vi.stubGlobal('pandaStage', { assets: { analyzeMouthPoses, readAudio: vi.fn(async ({ assetId }: { assetId: string }) => ({ ok: true, status: 'ready', assetId,
     mimeType: 'audio/wav', bytes: new Uint8Array([1]), byteLength: 1 })), cancelMouthPoseAnalysis: vi.fn(async () => undefined) } });
   const preview = vi.fn<(draft: Project, shotId: string, range: 'shot', geometry: EditorialPreviewGeometry) => boolean>(() => true);
   const rootNode = document.createElement('div'); document.body.append(rootNode);
@@ -137,7 +144,44 @@ it.each([false,true])('from the selected line compares timing, previews without 
     expect(comparison.variants.find(row => row.id === 'short:keep')?.project.shots[0]!.audioClips[0]).toMatchObject({ assetId: short, startMs: 0, endMs: 200 });
     expect(comparison.variants.find(row => row.id === 'primary:borrow-tail')?.window).toEqual({ startMs: 0, endMs: 2300 });
     expect(editor.getSnapshot()).toBe(before);
+    const otherNode = document.createElement('div'); document.body.append(otherNode);
+    const otherRoot = createRoot(otherNode);
+    const otherPreview = vi.fn(() => true);
+    try {
+      await act(() => otherRoot.render(createElement(ScriptLineVoiceRevisionControl, {
+        snapshot: before, sourceId: source.id, shotId: shot.id, dialogueId: next!.id, text: '后句。', disabled: false,
+        onPreview: otherPreview, onAdopt: () => undefined,
+      })));
+      await act(() => {
+        const select = otherNode.querySelector<HTMLSelectElement>('select[aria-label="选择本句新录音"]')!;
+        select.value = short; select.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      const clickOther = async (name: string) => act(async () => {
+        ([...otherNode.querySelectorAll('button')].find(row => row.textContent === name)! as HTMLButtonElement).click();
+      });
+      await clickOther('比较时段方案');
+      await clickOther('试听保留版');
+      expect(otherPreview).toHaveBeenCalledOnce();
+      expect(editor.getSnapshot()).toBe(before);
+      const staleAnalysisCount = analyzeMouthPoses.mock.calls.length;
+      await click('采纳短录保留版');
+      expect(editor.getSnapshot()).toBe(before);
+      expect(rootNode.querySelector('[role="alert"]')?.textContent).toContain('重新试听');
+      expect(analyzeMouthPoses).toHaveBeenCalledTimes(staleAnalysisCount);
+    } finally {
+      await act(() => otherRoot.unmount()); otherNode.remove();
+    }
+    // An explicit recheck establishes the new exact candidate. The old
+    // audition must never silently regenerate or apply after another line.
+    preview.mockClear();
+    await click('试听短录保留版');
+    const reviewedMouth = preview.mock.calls[0]![3].soundAudition!.variants
+      .find(row => row.id === 'short:keep')!.project.shots[0]!.timelineEvents;
+    expect(reviewedMouth.some(row => row.type === 'mouth-pose' && row.origin === 'generated')).toBe(true);
+    const analysisCount = analyzeMouthPoses.mock.calls.length;
     await click('采纳短录保留版');
+    expect(analyzeMouthPoses).toHaveBeenCalledTimes(analysisCount);
+    expect(editor.getSnapshot()!.project.shots[0]!.timelineEvents).toEqual(reviewedMouth);
     expect(editor.getSnapshot()!.project.shots[0]!.dialogues[0]).toMatchObject({ text: '新句。', startMs: 0, endMs: 1000 });
     expect(editor.getSnapshot()!.project.shots[0]!.dialogues[1]).toEqual(before.project.shots[0]!.dialogues[1]);
     expect(editor.history.getSnapshot().undoCount).toBe(withTakes ? 2 : 1);

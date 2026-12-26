@@ -1,3 +1,4 @@
+import { AssetReplacementRehearsalControls } from './AssetReplacementRehearsalControls';
 import type { StoryLocation } from '../../domain/models/editorialStoryLocation';
 import { EditorialStorySearch } from './EditorialStorySearch';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
@@ -10,13 +11,14 @@ import { ANY_EVENT_TYPE_LABEL } from '../../domain/services/TimelineEventBatchSe
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
 import { RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
-import { editorialContinuityChoices, editorialContinuityDetailChoices, editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, saveIntentionalAirborne, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
+import { editorialContinuityChoices, editorialContinuityDetailChoices, editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, saveIntentionalAirborne, saveIntentionalDeformation, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
 import { directorMotionKeyLocator, type DirectorReviewLocation } from '../../shared/desktop-automation-director-api';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { AnimatedContactComparisonControls } from './AnimatedContactComparisonControls';
 import { ComicBeatControls, type ComicListenerObservationGroup } from './ComicBeatControls';
+import { comicListenerOccurrenceObservation } from '../../domain/services/ComicListenerOccurrenceService';
 import { comicListenerEnsembleObservation } from '../../domain/services/ComicPerfCueService';
 import { editorialTimeForSource } from '../../domain/selectors/editorialTiming';
 import { MAX_OBSERVATION_SAMPLES, MAX_PROJECT_REHEARSAL_FRAMES } from '../../shared/desktop-frame-observation';
@@ -264,11 +266,15 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   // remain playable through native original-speed full-shot preview.
   const comicPreset: NonNullable<Extract<Action, { kind: 'observe' }>['continuous']> | undefined = (() => {
     if (!liveComicObservation || !currentProject) return;
-    const declarations = liveComicObservation.candidates.flatMap(candidate => candidate.comicListenerEnsemble ? [candidate.comicListenerEnsemble] : []);
+    const declarations = liveComicObservation.candidates.flatMap(candidate => candidate.comicListenerEnsemble ? [{
+      ...candidate.comicListenerEnsemble, members: candidate.comicListenerEnsemble.members.map(member =>
+        candidate.blockedExpressions?.includes(member.listenerLayerId)
+          ? { channel: 'none' as const, listenerLayerId: member.listenerLayerId, knowledge: member.knowledge } : member),
+    }] : []);
     if (declarations.length !== liveComicObservation.candidates.length) return;
     const scope = declarations[0]?.scope;
     let context: ReturnType<typeof comicListenerEnsembleObservation>;
-    try { context = comicListenerEnsembleObservation(currentProject, shot, declarations); }
+    try { context = scope?.privateOccurrence ? comicListenerOccurrenceObservation(currentProject, shot.id, declarations) : comicListenerEnsembleObservation(currentProject, shot, declarations); }
     catch { return; }
     if (!context || !scope) return;
     const span = scope.occurrenceId ? workingClock?.spans.find(row => row.occurrence?.id === scope.occurrenceId && row.shot.id === shot.id) :
@@ -382,9 +388,10 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       setError('工程或镜头已变更，请重新定位。'); return;
     }
     try {
-      const next = saveIntentionalAirborne(current.project, sequenceId, shot.id, clue, expectedTakeId);
-      editorProjectStore.editProject(() => next, '保存有意腾空声明');
-      setNotice('已保存有意腾空声明；其他疑点仍需核对。');
+      const deformation = clue.technique?.kind === "intentional-deformation";
+      const next = (deformation ? saveIntentionalDeformation : saveIntentionalAirborne)(current.project, sequenceId, shot.id, clue, expectedTakeId);
+      editorProjectStore.editProject(() => next, deformation ? '保存有意关节变形声明' : '保存有意腾空声明');
+      setNotice(deformation ? '已保存指定关节位移规则；其他疑点仍需核对。' : '已保存有意腾空声明；其他疑点仍需核对。');
     } catch (error) { setError(error instanceof Error ? error.message : '未保存声明。'); }
   }
 
@@ -554,10 +561,12 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     setNotice('');
     const run: Run = async action => {
       const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action });
-      if (!result.ok) throw Error(result.message);
-      if (!showConflicts && result.data.status === 'conflict') throw Error(Array.isArray(result.data.mediaChangedIds)
-        ? '候选使用旧素材。仍可预览和派生；须用当前素材重新试演才能采纳。' : '候选与当前工程有冲突，正式工程未改动。');
-      if (result.data.status === 'authorization-required') throw Error('候选会影响共享内容，需另行审阅。');
+      if (!result.ok) throw Object.assign(Error(result.message), {
+        outcomeUnknown: result.outcomeUnknown === true,
+      });
+      if (!showConflicts && result.data.status === 'conflict') throw Object.assign(Error(Array.isArray(result.data.mediaChangedIds)
+        ? '候选使用旧素材。仍可预览和派生；须用当前素材重新试演才能采纳。' : '候选与当前工程有冲突，正式工程未改动。'), { outcomeUnknown: false });
+      if (result.data.status === 'authorization-required') throw Object.assign(Error('候选会影响共享内容，需另行审阅。'), { outcomeUnknown: false });
       return result.data;
     };
     void task(run).catch(reason => setError(String(reason.message ?? reason))).finally(() => {
@@ -922,12 +931,12 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
         if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
       }} />}
-    <DirectorIntentControls key={revision} project={currentProject?.id === projectId ? currentProject : undefined} shot={shot} characters={characters} assets={assets}
+    <DirectorIntentControls key={revision} session={session ?? undefined} project={currentProject?.id === projectId ? currentProject : undefined} shot={shot} characters={characters} assets={assets}
       directorStyles={currentProject?.id === projectId ? currentProject.directorStyles : undefined}
       comparisonScope={session && currentSnapshot?.project.id === projectId && currentSnapshot.revision === revision
         ? { projectRoot: currentSnapshot.projectRoot, projectId, revision, openInstanceId: session.instanceId } : undefined} revision={revision}
       blocked={!session || pending} dispatch={task => handle(task)} />
-    <ComicBeatControls key={[session?.sessionId, session?.instanceId, shot.id].join(':')} onObserveGroup={registerComicObservation} shot={shot} project={currentProject} characters={characters} revision={revision} blocked={!session || pending || !visible} dispatch={task => handle(task)} release={async setId => {
+    <ComicBeatControls key={[session?.sessionId, session?.instanceId, shot.id].join(':')} session={session} onObserveGroup={registerComicObservation} shot={shot} project={currentProject} characters={characters} revision={revision} blocked={!session || pending || !visible} dispatch={task => handle(task)} release={async setId => {
       if (!session) return;
       const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
       if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
@@ -1071,6 +1080,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       })} />
     <BatchGridControls key={projectId + ':' + shot.id + ':' + (session?.instanceId ?? '') + ':' + (session?.sessionId ?? '')}
       shot={shot} fps={editorProjectStore.getSnapshot()?.project.fps ?? 24} revision={revision}
+      characters={characters} assets={editorProjectStore.getSnapshot()?.project.assets}
       disabled={!session || pending || !visible} dispatch={handle} session={session}
       submitObservation={session ? async action => {
         const admitted = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action });
@@ -1090,6 +1100,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         setAudition({ input, requestId, revision, audition: proposal.audition as CastingAuditionReceipt['audition'], context: proposal.context as CastingAuditionReceipt['context'] });
         showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
       })} />
+    {session && currentProject?.id === projectId && <AssetReplacementRehearsalControls key={`${session.instanceId}:${session.sessionId}:${revision}`} project={currentProject} revision={revision} session={session} disabled={pending || !visible} onStatus={setNotice} />}
     <VoiceAuditionControls key={shot.id + ':' + revision} shot={shot} shots={shots}
       projectRoot={editorProjectStore.getSnapshot()?.projectRoot} disabled={!session || pending || !visible}
       search={(search, receive) => handle(async run => {

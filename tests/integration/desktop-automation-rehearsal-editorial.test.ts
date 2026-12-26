@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
@@ -310,6 +310,24 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
       expect((await ff.probeAudioFile(lane.audioPath)).durationSeconds).toBeCloseTo(.125,2);
     }
 
+    const seamSummary = (await run('rehearsal.frame.summary', { session, expectedRevision: revision,
+      shotId: first.id, jobId: seam.jobId, budget: { level: 'custom', maxImages: 8 } })).data;
+    expect(seamSummary.auditEvidence.editorialSeams).toEqual(seamResult.candidates.map((lane: {
+      id: string; version: number; editorialEvidence: { continuity: unknown };
+    }) => expect.objectContaining({ candidateId: lane.id, candidateVersion: lane.version,
+      continuity: lane.editorialEvidence.continuity, endpoints: [
+        expect.objectContaining({ frame: 5, retained: true, editorial: expect.objectContaining({ occurrenceId: appearances[1], shotId: secondId }) }),
+        expect.objectContaining({ frame: 6, retained: true, editorial: expect.objectContaining({ occurrenceId: appearances[2], shotId: first.id }) }),
+      ] })));
+    expect(seamSummary.groups).toEqual(expect.arrayContaining([5, 6].map(frameIndex =>
+      expect.objectContaining({ frameIndex, reason: 'audit-evidence', completeGroup: true }))));
+    for (const { candidateId, endpoints } of seamSummary.auditEvidence.editorialSeams) {
+      for (const endpoint of endpoints) {
+        const read = (await run('rehearsal.frame.read', { session, expectedRevision: revision, shotId: first.id,
+          jobId: seam.jobId, candidateId, frameIndex: endpoint.frame })).data;
+        expect(read).toMatchObject({ editorial: endpoint.editorial, shotTimeMs: endpoint.sourceTimeMs, mimeType: 'image/png' });
+      }
+    }
     // A request-scoped technique for a non-actor/non-motion event cannot
     // qualify; another occurrence is explicitly not this intended target.
     const unknownIntent = { ...review, jobId: randomUUID(), continuous: {
@@ -515,11 +533,20 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
   let remainderReached!: () => void;
   const reachedRemainder = new Promise<void>(resolve => { remainderReached = resolve; });
   const remainderGate = new Promise<void>(resolve => { releaseRemainder = resolve; });
+  let holdNeighbor = false;
+  let releaseNeighbor!: () => void;
+  let neighborReached!: () => void;
+  const reachedNeighbor = new Promise<void>(resolve => { neighborReached = resolve; });
+  const neighborGate = new Promise<void>(resolve => { releaseNeighbor = resolve; });
   const renderer: FrameRenderer = {
     loadProbe: async () => { throw new Error('Expected formal capture'); },
     loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
     renderFrame: async request => {
       renderedOrder.push(request.timeMs);
+      if (holdNeighbor && request.timeMs === 3666) {
+        neighborReached();
+        await neighborGate;
+      }
       if (holdRemainder && request.timeMs === 0) {
         remainderReached();
         await remainderGate;
@@ -595,8 +622,23 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
     const fiveSec = { ...base, jobId: randomUUID(),
       continuous: { editorialSequenceId: sequenceId, startFrame: 0, endFrame: 119, priorityFrames: [89, 88, 90], previewInitialPlayback: 'target' } };
     holdRemainder = true;
+    holdNeighbor = true;
     expect((await run('rehearsal', { session, action: fiveSec })).ok).toBe(true);
     try {
+      await Promise.race([reachedNeighbor, observation.whenSettled(fiveSec.jobId)]);
+      // The actual F88 capture is blocked. Both exact F89 targets must already
+      // be readable, with no promise that neighbors or sound are ready yet.
+      const target = await observation.readPriorityFrame(fiveSec.jobId, root, session, revision, 89);
+      expect(target.ok && target.data.rows).toMatchObject(base.candidateIds.map(id => ({ id })));
+      const targetStatus = (await run('job.status', { jobId: fiveSec.jobId })).data;
+      expect(targetStatus).toMatchObject({ status: 'running', priorityFramesReady: false,
+        progress: { targetReadableMs: expect.any(Number) } });
+      expect(targetStatus.progress).not.toHaveProperty('firstPlayableMs');
+      expect(targetStatus.progress.pictureStages.slice(0, 2)).toMatchObject(base.candidateIds.map(candidateId =>
+        ({ candidateId, stage: 'target', requestedFrames: 1, keyFramesChecked: 1, proofMs: expect.any(Number) })));
+      expect(targetStatus.progress.pictureStages.some((row: { stage: string }) => row.stage === 'remainder')).toBe(false);
+      holdNeighbor = false;
+      releaseNeighbor();
       await Promise.race([reachedRemainder, observation.whenSettled(fiveSec.jobId)]);
       const nearby = (await run('job.status', { jobId: fiveSec.jobId })).data;
       expect(nearby).toMatchObject({ status: 'running', playbackAvailable: false,
@@ -631,6 +673,8 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
       expect((await run('job.status', { jobId: fiveSec.jobId })).data).not.toHaveProperty('prefixPlaybackPath');
       expect(observation.controls(fiveSec.jobId, root, session, revision, 'open-target-preview').ok).toBe(false);
     } finally {
+      holdNeighbor = false;
+      releaseNeighbor();
       holdRemainder = false;
       releaseRemainder();
     }
@@ -811,7 +855,8 @@ it('isolates candidate edits to the chosen occurrence even when the first occurr
           values: { 'transform.offsetX': timeMs === 1500 ? 58 : 40 } },
       })) },
     } })).data.candidate;
-    const refined = { ...action, jobId: randomUUID(), candidateIds: [set.setId, derived.id] };
+    const refined = { ...action, jobId: randomUUID(), candidateIds: [set.setId, derived.id],
+      continuous: { ...action.continuous, priorityFrames: [89, 88, 90], previewInitialPlayback: 'target' } };
     capturedTimes.length = 0;
     await run('rehearsal', { session, action: refined });
     await observation.whenSettled(refined.jobId);
@@ -819,6 +864,11 @@ it('isolates candidate edits to the chosen occurrence even when the first occurr
     expect(revised.status, revised.candidates[1]?.error).toBe('completed');
     const work = [...capturedTimes];
     expect(work).toHaveLength(23);
+    expect(revised.progress.pictureStages.slice(0, 2)).toMatchObject(refined.candidateIds.map(candidateId =>
+      ({ candidateId, stage: 'target', requestedFrames: 1, keyFramesChecked: 1 })));
+    for (const candidateId of refined.candidateIds) expect(revised.progress.pictureStages
+      .filter((row: { candidateId: string }) => row.candidateId === candidateId)
+      .reduce((sum: number, row: { keyFramesChecked: number }) => sum + row.keyFramesChecked, 0)).toBe(120);
     expect(revised.candidates.map((lane: { pictureFrames: unknown }) => lane.pictureFrames))
       .toEqual([{ reused: 120, freshlyCaptured: 0 }, { reused: 97, freshlyCaptured: 23 }]);
     expect(work.every(time => time > 3500 && time < 4500)).toBe(true);
@@ -844,6 +894,18 @@ it('isolates candidate edits to the chosen occurrence even when the first occurr
     expect(restored.status).toBe('completed');
     expect(capturedTimes).toEqual([4000]);
     expect(await allPng(restored.candidates[1])).toEqual(await allPng(full.candidates[1]));
+
+    // Actual donor alias bytes are no authority after the declared source
+    // path changes beneath the unchanged revision (same PNG dimensions).
+    const invalidBytes = encodeRgbaPng({ width: 2, height: 2, data: Buffer.alloc(16, 127) });
+    await writeFile(path.join(root, image.relativePath), invalidBytes);
+    const invalid = { ...refined, jobId: randomUUID() };
+    await run('rehearsal', { session, action: invalid });
+    await observation.whenSettled(invalid.jobId);
+    const stale = (await run('job.status', { jobId: invalid.jobId })).data;
+    expect(stale.priorityFramesReady).toBe(false);
+    expect(stale.progress).not.toHaveProperty('targetReadableMs');
+    expect((await observation.readPriorityFrame(invalid.jobId, root, session, revision, 89)).ok).toBe(false);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally {
     observation.cancelActiveCapture();
@@ -1187,12 +1249,14 @@ async function setupComplexEditorialFixture(options?: {
     ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
       ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
   });
-  const makeRenderer = (renderedTimes: number[]) => {
+  let beforeCapture: ((timeMs: number) => Promise<void>) | undefined;
+  const makeRenderer = (renderedTimes: number[], loadedNativeJobs?: string[]) => {
     let frozen: ExportLoadFormalRequest;
     const renderer: FrameRenderer = {
       loadProbe: async () => { throw new Error('Expected formal capture'); },
-      loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
+      loadFormal: async request => { frozen = request; loadedNativeJobs?.push(request.jobId); return { jobId: request.jobId, acknowledged: true }; },
       renderFrame: async request => {
+        if (loadedNativeJobs) await beforeCapture?.(request.timeMs);
         renderedTimes.push(request.timeMs);
         const mapped = mapProjectTime(frozen.project, request.timeMs);
         const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
@@ -1248,7 +1312,8 @@ async function setupComplexEditorialFixture(options?: {
   }
   const sender = makeSender(24, ipc);
   const renderedTimes: number[] = [];
-  const service = new ExportService(makeRenderer(renderedTimes), new FileSystemService(directory), ff);
+  const loadedNativeJobs: string[] = [];
+  const service = new ExportService(makeRenderer(renderedTimes, loadedNativeJobs), new FileSystemService(directory), ff);
   const mix = vi.spyOn(ff, 'renderObservationSoundtrack');
   let visualEpoch = 'stable-epoch';
   let observation: ReturnType<typeof createDesktopFrameObservationJobs> | undefined;
@@ -1364,6 +1429,8 @@ async function setupComplexEditorialFixture(options?: {
     run, session, start, cand440: start.candidates[0]!.id, renderedTimes, observe,
     whenSettled: (jobId: string) => observation.whenSettled(jobId), observation, renderStandalone, readPixel, cleanup, mix,
     changeVisualEpoch: () => { visualEpoch = randomUUID(); },
+    pictureJobs: () => loadedNativeJobs.map(id => service.getJob(id)),
+    setBeforeCapture: (callback: typeof beforeCapture) => { beforeCapture = callback; },
   };
 }
 
@@ -2106,6 +2173,17 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
           { candidateId: start.setId, targetPngReadableMs: expect.any(Number), openingSoundReadyMs: expect.any(Number), openingSound: 'verified-waveform' },
           { candidateId: early, targetPngReadableMs: expect.any(Number), openingSoundReadyMs: expect.any(Number), openingSound: 'verified-waveform' },
         ], clientPresentation: 'not-observed-by-main' }, candidates: [{ completedFrames: 120 }, { completedFrames: 120 }] });
+    // The real formal job receipts distinguish snapshot preparation from
+    // per-segment renderer/output leases: each fresh candidate freezes once,
+    // then each capture has its own job. No weaker pixel or audio acceptance.
+    const pictureJobs = ctx.pictureJobs();
+    expect(pictureJobs.length).toBeGreaterThan(2);
+    expect(pictureJobs.every(job => job?.status === 'completed')).toBe(true);
+    // The other lane is pure-audio and uses the same qualified picture.
+    expect(new Set(pictureJobs.map(job => job?.jobId)).size).toBe(pictureJobs.length);
+    expect(new Set(pictureJobs.map(job => job?.snapshotId)).size).toBe(1);
+    expect(status.progress.pictureStages.reduce((sum: number, row: { frozenBuilds?: number }) => sum + (row.frozenBuilds ?? 0), 0)).toBe(1);
+    expect(status.progress.pictureStages.reduce((sum: number, row: { frozenReuses?: number }) => sum + (row.frozenReuses ?? 0), 0)).toBe(pictureJobs.length - 1);
     expect(status.progress.openingPicturesReadableMs).toBeGreaterThanOrEqual(status.progress.targetReadableMs);
     expect(status.progress.openingSoundReadyMs).toBeGreaterThanOrEqual(status.progress.openingPicturesReadableMs);
     expect(status.progress.firstPlayableMs).toBeGreaterThanOrEqual(status.progress.openingSoundReadyMs);
@@ -2125,7 +2203,7 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
     const visualOnly = (await run('rehearsal', { session, action: { kind: 'derive', setId: start.setId,
       candidateId: early, variant: { label: '视觉微调460', operations: [{ name: 'layer.keyframe', shotId: shot1.id,
         layerId: ctx.propLayerId, edit: { kind: 'upsert', timeMs: 708, values: { 'transform.offsetX': 460 } } }] } } })).data.candidate.id;
-    const visualJob = randomUUID();
+    const visualJob = randomUUID(), beforeVisualJobs = ctx.pictureJobs().length;
     // Invalidate the renderer epoch so no donor picture job can be borrowed.
     // The admitted sound must not depend on that picture lease.
     ctx.changeVisualEpoch();
@@ -2144,6 +2222,12 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
     const previousPictures = new Set(status.candidates.flatMap((row: { frames: { path: string }[] }) => row.frames.map(frame => frame.path)));
     expect(visual.candidates.every((row: { frames: { path: string }[] }) => row.frames.every(frame => !previousPictures.has(frame.path)))).toBe(true);
     expect(visual.candidates[1].pictureFrames.freshlyCaptured).toBeGreaterThan(0);
+    const visualPictures = ctx.pictureJobs().slice(beforeVisualJobs);
+    expect(visualPictures.length).toBeGreaterThan(2);
+    expect(new Set(visualPictures.map(job => job?.jobId)).size).toBe(visualPictures.length);
+    expect(new Set(visualPictures.map(job => job?.snapshotId)).size).toBe(2);
+    expect(visual.progress.pictureStages.reduce((sum: number, row: { frozenBuilds?: number }) => sum + (row.frozenBuilds ?? 0), 0)).toBe(2);
+
     expect(visual.candidates[1].audioPath).toBe(status.candidates[1].audioPath);
 
     // Same picture identity, incompatible sound: actual gain change must mix
@@ -2242,5 +2326,172 @@ it('publishes one explicit F86–97 beat window for both mapped occurrence sound
     ]));
     expect(missingSource.progress.soundtrackStages.every((row: { outcome: string }) => row.outcome !== 'reused')).toBe(true);
     expect(editorProjectStore.getSnapshot()?.revision).toBe(revision);
+  } finally { await ctx.cleanup(); }
+}, 30_000);
+
+it('invalidates a staged freeze when its actual same-path image changes after target capture and cleans its native leases', async () => {
+  const ctx = await setupComplexEditorialFixture();
+  try {
+    const { run, session, start, sequenceId, occ3, shot1, root, observation, whenSettled } = ctx;
+    const { revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const prop = shot1.layers.find(layer => layer.id === ctx.propLayerId)!;
+    if (prop.source.kind !== 'asset') throw new Error('The fixture must use an actual image.');
+    const assetId = prop.source.assetId;
+    const asset = ctx.project.assets.find(row => row.id === assetId)!;
+    const file = path.join(root, asset.relativePath);
+    const original = await readFile(file);
+    // Actual on-disk bytes differ, not just a declared SHA or filename.
+    const replacement = Buffer.from(original);
+    replacement[replacement.length - 1] = replacement[replacement.length - 1]! ^ 0xff;
+    let changed = false;
+    ctx.setBeforeCapture(async time => {
+      if (!changed && time !== 3708) {
+        changed = true;
+        await writeFile(file, replacement);
+      }
+    });
+    const jobId = randomUUID();
+    const action = { kind: 'observe', setId: start.setId, shotId: shot1.id, jobId, expectedRevision: revision,
+      candidateIds: [start.setId, ctx.cand440], output: { width: 2, height: 2 },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119,
+        priorityFrames: [89, 88, 90], previewInitialPlayback: 'target' } };
+    expect((await run('rehearsal', { session, action })).ok).toBe(true);
+    await whenSettled(jobId);
+    expect(changed).toBe(true);
+    const status = (await run('job.status', { jobId })).data;
+    expect(status).toMatchObject({ status: 'failed', priorityFramesReady: false, playbackAvailable: false });
+    expect((await observation.readPriorityFrame(jobId, root,
+      session as Parameters<typeof observation.readPriorityFrame>[2], revision, 89)).ok).toBe(false);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    const snapshots = new Set(ctx.pictureJobs().flatMap(job => job?.snapshotId ? [job.snapshotId] : []));
+    expect(snapshots.size).toBeGreaterThan(0);
+    for (const id of snapshots) {
+      await expect(stat(path.join(tmpdir(), 'panda-stage', 'export-preparations', id))).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+  } finally { await ctx.cleanup(); }
+}, 30_000);
+
+it('keeps the exact F88–102 beat window and all 300ms of both mapped sound tails before completing the five-second context', async () => {
+  const cueId = randomUUID(), markerId = randomUUID();
+  const ctx = await setupComplexEditorialFixture({ customizeShot1: (ids, shot) => ({ ...shot,
+    // Isolate the representative synthetic SFX waveform so the tail can be
+    // measured, rather than confusing speech or ambience with its sound.
+    audioClips: shot.audioClips.map(clip => clip.id === ids.sfxClipId
+      ? { ...clip, startMs: 838, endMs: 1258, syncPointSourceMs: 120 }
+      : { ...clip, muted: true }),
+    timelineMarkers: [{ id: markerId, name: '接点', timeMs: 958 }],
+    effectCues: [{ id: cueId, name: '接点', driver: { kind: 'marker', id: markerId }, lastDriverMs: 958,
+      layerIds: [], eventIds: [], audioClipIds: [ids.sfxClipId] }],
+  }) });
+  try {
+    const { run, session, start, shot1, sfxClipId, sequenceId, occ3, whenSettled } = ctx;
+    const { revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const early = (await run('rehearsal', { session, action: { kind: 'derive', setId: start.setId,
+      variant: { label: '提前3帧', operations: [{ name: 'audio.edit', shotId: shot1.id, clipId: sfxClipId,
+        edit: { kind: 'move', startMs: 713 } }] } } })).data.candidate.id;
+    const jobId = randomUUID();
+    expect((await run('rehearsal', { session, action: {
+      kind: 'observe', setId: start.setId, shotId: shot1.id, jobId, expectedRevision: revision,
+      candidateIds: [start.setId, early], output: { width: 2, height: 2 },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119,
+        priorityFrames: [89, 88, 90], previewInitialPlayback: 'target', beatAnchor: { cueId, clipId: sfxClipId, tailMs: 300 } },
+    } })).ok).toBe(true);
+    await whenSettled(jobId);
+    const status = (await run('job.status', { jobId })).data;
+    expect(status).toMatchObject({ status: 'completed', playbackAvailable: true, priorityFramesReady: true,
+      prefixPlaybackFrames: Array.from({ length: 15 }, (_, index) => 88 + index),
+      beatPreview: { status: 'available', startFrame: 88, endFrame: 102,
+        lanes: [{ onsetMs: 3958, tailEndMs: 4258 }, { onsetMs: 3833, tailEndMs: 4133 }] },
+      candidates: [{ completedFrames: 120 }, { completedFrames: 120 }] });
+    const page = await readFile(status.prefixPlaybackPath, 'utf8');
+    const tracks = [...page.matchAll(/"audioSrc":"([^"]+\.wav)"/gu)].map(match =>
+      path.resolve(path.dirname(status.prefixPlaybackPath), decodeURIComponent(match[1]!)));
+    expect(tracks).toHaveLength(2);
+    const waves = await Promise.all(tracks.map(track => readFile(track)));
+    const tailIsAudible = waves.map(bytes => {
+      const meta = readWaveMetadata(bytes)!;
+      expect(meta.dataBytes / meta.blockAlign).toBe(30000);
+      // F88 begins at 3666ms. Probe 4200–4230ms, after the early
+      // version's tail but inside the actual original 300ms tail.
+      const left = meta.dataOffset! + (4200 - 3666) * 48 * meta.blockAlign;
+      const right = meta.dataOffset! + (4230 - 3666) * 48 * meta.blockAlign;
+      return bytes.subarray(left, right).some(byte => byte !== 0);
+    });
+    expect(tailIsAudible).toEqual([true, false]);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally { await ctx.cleanup(); }
+}, 30_000);
+
+it('rejects an all-borrowed warm observation when a same-path image changes during new short-window audio mixing', async () => {
+  const cueId = randomUUID(), markerId = randomUUID();
+  const ctx = await setupComplexEditorialFixture({ customizeShot1: (ids, shot) => ({ ...shot,
+    audioClips: shot.audioClips.map(clip => clip.id === ids.sfxClipId ? { ...clip, startMs: 838, endMs: 1078, syncPointSourceMs: 120 } : clip),
+    timelineMarkers: [{ id: markerId, name: '接点', timeMs: 958 }],
+    effectCues: [{ id: cueId, name: '接点', driver: { kind: 'marker', id: markerId }, lastDriverMs: 958,
+      layerIds: [], eventIds: [], audioClipIds: [ids.sfxClipId] }],
+  }) });
+  try {
+    const { run, session, start, shot1, sfxClipId, sequenceId, occ3, whenSettled, root, observation } = ctx;
+    const { revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const continuous = { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119,
+      priorityFrames: [89, 88, 90], previewInitialPlayback: 'target', beatAnchor: { cueId, clipId: sfxClipId } };
+    const gain = async (volume: number) => (await run('rehearsal', { session, action: { kind: 'derive', setId: start.setId,
+      variant: { label: '响点音量', operations: [{ name: 'audio.edit', shotId: shot1.id, clipId: sfxClipId,
+        edit: { kind: 'volume', volume } }] } } })).data.candidate.id;
+    const first = await gain(0.5), firstJob = randomUUID();
+    const action = { kind: 'observe', setId: start.setId, shotId: shot1.id, expectedRevision: revision,
+      candidateIds: [start.setId, first], output: { width: 2, height: 2 }, continuous };
+    expect((await run('rehearsal', { session, action: { ...action, jobId: firstJob } })).ok).toBe(true);
+    await whenSettled(firstJob);
+    expect((await run('job.status', { jobId: firstJob })).data).toMatchObject({ status: 'completed', playbackAvailable: true });
+    const before = ctx.pictureJobs().length;
+    const prop = shot1.layers.find(layer => layer.id === ctx.propLayerId)!;
+    if (prop.source.kind !== 'asset') throw new Error('The fixture must use an actual image.');
+    const assetId = prop.source.assetId;
+    const asset = ctx.project.assets.find(row => row.id === assetId)!;
+    const file = path.join(root, asset.relativePath), original = await readFile(file), replacement = Buffer.from(original);
+    replacement[replacement.length - 1] = replacement[replacement.length - 1]! ^ 0xff;
+    const second = await gain(0.25), secondJob = randomUUID();
+    let changed = false;
+    let ready: Awaited<ReturnType<typeof observation.readPriorityFrame>> | undefined;
+    ctx.mix.mockImplementationOnce(async function (this: FFmpegAdapter, ...args) {
+      ready = await observation.readPriorityFrame(secondJob, root,
+        session as Parameters<typeof observation.readPriorityFrame>[2], revision, 89);
+      changed = true;
+      await writeFile(file, replacement);
+      return FFmpegAdapter.prototype.renderObservationSoundtrack.call(this, ...args);
+    });
+    expect((await run('rehearsal', { session, action: { ...action, jobId: secondJob,
+      candidateIds: [start.setId, second] } })).ok).toBe(true);
+    await whenSettled(secondJob);
+    expect(changed).toBe(true);
+    expect(ready?.ok).toBe(true); // the new target had genuinely been borrowed before the mutation
+    expect(ctx.pictureJobs().length).toBe(before); // all picture inputs were loans, not a fresh capture
+    const status = (await run('job.status', { jobId: secondJob })).data;
+    expect(status).toMatchObject({ status: 'failed', playbackAvailable: false, priorityFramesReady: false });
+    expect(status).not.toHaveProperty('prefixPlaybackPath');
+    expect((await observation.readPriorityFrame(secondJob, root,
+      session as Parameters<typeof observation.readPriorityFrame>[2], revision, 89)).ok).toBe(false);
+
+    // A new request after repair can still borrow the exact intact donor.
+    // An identical byte rewrite during its next mix requires re-verification,
+    // not a spurious picture redraw or collateral cancellation.
+    await writeFile(file, original);
+    expect((await run('job.status', { jobId: firstJob })).data).toMatchObject({ status: 'completed', playbackAvailable: true });
+    const third = await gain(0.75), thirdJob = randomUUID();
+    let identicalRewrite = false;
+    ctx.mix.mockImplementationOnce(async function (this: FFmpegAdapter, ...args) {
+      identicalRewrite = true;
+      await writeFile(file, original);
+      return FFmpegAdapter.prototype.renderObservationSoundtrack.call(this, ...args);
+    });
+    expect((await run('rehearsal', { session, action: { ...action, jobId: thirdJob,
+      candidateIds: [start.setId, third] } })).ok).toBe(true);
+    await whenSettled(thirdJob);
+    expect(identicalRewrite).toBe(true);
+    expect((await run('job.status', { jobId: thirdJob })).data).toMatchObject({ status: 'completed',
+      playbackAvailable: true, priorityFramesReady: true });
+    expect(ctx.pictureJobs().length).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally { await ctx.cleanup(); }
 }, 30_000);

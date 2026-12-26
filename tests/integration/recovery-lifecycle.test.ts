@@ -95,6 +95,20 @@ afterEach(async () => {
 });
 
 describe('crash recovery lifecycle', () => {
+  it('retains a selected historical recovery if its contents become unreadable or invalid before explicit cleanup', async () => {
+    const root = await newProjectRoot();
+    const { project } = await createProject(root);
+    const recoveryService = new RecoveryService({ nowMs: () => RECOVERY_TIME });
+    const candidate = await recoveryService.writeRecovery(root, { ...project, name: '历史版本' });
+    // A selected, valid recovery may become corrupted after the confirmation screen.
+    const invalid = '{not a readable historical snapshot';
+    await writeFile(candidate.recoveryFilePath, invalid);
+    await expect(recoveryService.discardCandidate(root, candidate.recoveryFilePath, project.id))
+      .rejects.toMatchObject({ code: 'RECOVERY_INVALID' });
+    expect(await readFile(candidate.recoveryFilePath, 'utf8')).toBe(invalid);
+    expect((await new ProjectService().openReadOnly(root)).project).toEqual(project);
+  });
+
   it('serializes an in-flight autosave before formal save and leaves the live session clean', async () => {
     const projectRoot = await newProjectRoot();
     const { project: formalProject } = await createProject(projectRoot);

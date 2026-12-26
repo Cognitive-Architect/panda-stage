@@ -21,6 +21,18 @@ export const IntentionalAirborneDeclarationSchema = z.strictObject({
   endOffsetMs: Time.positive().max(10_000).optional(), reason: z.string().trim().min(1).max(180),
 }).refine(row => row.endOffsetMs === undefined || (row.startOffsetMs ?? 0) < row.endOffsetMs);
 export type IntentionalAirborneDeclaration = z.infer<typeof IntentionalAirborneDeclarationSchema>;
+// An exception is only for a measured adjacent bone-origin step, not the
+// whole actor or the rendered silhouette. Keep the exact source event window.
+export const IntentionalDeformationRuleSchema = z.strictObject({
+  kind: z.literal('joint-step'), boneId: IdSchema, maxStepPx: z.number().finite().positive().max(1000),
+});
+export const IntentionalDeformationDeclarationSchema = z.strictObject({
+  projectId: IdSchema, sequenceId: IdSchema, occurrenceId: IdSchema, shotId: IdSchema,
+  takeId: IdSchema.nullable(), layerId: IdSchema, characterId: IdSchema, eventId: IdSchema,
+  eventIdentity: z.hash('sha256'), actorIdentity: z.hash('sha256'),
+  rule: IntentionalDeformationRuleSchema, startOffsetMs: Time.max(10_000), endOffsetMs: Time.positive().max(10_000),
+  reason: z.string().trim().min(1).max(180),
+}).refine(row => row.endOffsetMs > row.startOffsetMs);
 export const IntentionalMissWindowSchema = z.strictObject({
   propLayerId: IdSchema, handId: IdSchema, gripMarkId: IdSchema,
   startFrame: Time.max(1_000_000), endFrame: Time.max(1_000_000),
@@ -53,6 +65,9 @@ export const EditorialOccurrenceSchema = z.strictObject({
   }).optional(),
   intentionalAirborne: z.array(IntentionalAirborneDeclarationSchema).max(16)
     .refine(rows => new Set(rows.map(row => row.eventId + '/' + row.layerId)).size === rows.length).optional(),
+  intentionalDeformations: z.array(IntentionalDeformationDeclarationSchema).max(16)
+    .refine(rows => new Set(rows.map(row => [row.layerId, row.eventId, row.rule.boneId, row.rule.maxStepPx,
+      row.startOffsetMs, row.endOffsetMs].join('/'))).size === rows.length).optional(),
   intentionalMisses: z.array(IntentionalMissDeclarationSchema).max(16)
     .refine(rows => new Set(rows.map(row=>[row.layerId,row.relation.propLayerId,row.relation.handId,row.relation.gripMarkId,
       row.sourceWindow ? 'source' : 'legacy',row.sourceWindow?.startMs ?? row.relation.startFrame,

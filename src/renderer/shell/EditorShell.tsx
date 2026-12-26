@@ -46,6 +46,7 @@ import type {
   AutosaveUpdateResponse,
   RecoveryAcknowledgeResponse,
   RecoveryCandidate,
+  RecoveryProtectedCopyRequest,
   RecoveryEditingContext,
   RecoveryDetectResponse,
   RecoveryDiscardResponse,
@@ -166,7 +167,9 @@ import { GenesisScriptContext, type EditorialPreviewGeometry, type GenesisScript
 import { ProductPreviewOverlay, type ProductPreviewMediaSource } from './ProductPreviewOverlay';
 import { createRetainedProductPreviewAudioSource } from './productPreviewAudio';
 import { ProjectCenterScreen } from './ProjectCenterScreen';
+import { ProjectHandoffDialog, type ProjectHandoffRecovery } from './ProjectHandoffDialog';
 import { RecoveryCandidateBanner } from './RecoveryCandidateBanner';
+import { Button } from '../ui';
 import { bindBrowserWorkbenchReturnAddresses, captureRecoveryEditingContext, latestBrowserRecoveryReturnAddress, restoreRecoveryEditingContext } from './workbenchTaskContext';
 import { RightInspector, focusLayerParentBinding } from './RightInspector';
 import { RightWorkspace, type RightWorkspaceHandle } from './RightWorkspace';
@@ -1130,11 +1133,15 @@ export function EditorShell(): React.JSX.Element {
   const [busy, setBusy] = useState(false);
   const [recentRefreshToken, setRecentRefreshToken] = useState(0);
   const [newProjectDialogOpen, setNewProjectDialogOpen] = useState(false);
+  const handoffRecovery = useRef<ProjectHandoffRecovery>({});
+  const pendingHistoricalCopies = useRef(new Map<string, RecoveryProtectedCopyRequest>());
   const newProjectOpener = useRef<HTMLButtonElement | null>(null);
   const [projectTemplateMode, setProjectTemplateMode] = useState<
     | { kind: 'save-template' }
     | { kind: 'from-template'; templateRoot: string; summary: ProjectTemplateSummary }
     | { kind: 'save-copy' }
+    | { kind: 'save-recovery-copy'; target: Pick<RecoveryProtectedCopyRequest, 'projectRoot' | 'projectId' | 'recoveryFilePath' | 'savedAtMs' | 'snapshotSha256'> }
+    | { kind: 'handoff' }
     | null
   >(null);
   const [seriesTemplateInput, setSeriesTemplateInput] = useState<SeriesTemplateOptions>();
@@ -2500,6 +2507,38 @@ export function EditorShell(): React.JSX.Element {
     setNewProjectStatus('');
   };
 
+  type HistoricalCopyTarget = Pick<RecoveryProtectedCopyRequest, 'projectRoot' | 'projectId' | 'recoveryFilePath' | 'savedAtMs' | 'snapshotSha256'>;
+  const targetOfHistoricalCopy = ({ projectRoot, projectId, recoveryFilePath, savedAtMs, snapshotSha256 }: HistoricalCopyTarget): HistoricalCopyTarget =>
+    ({ projectRoot, projectId, recoveryFilePath, savedAtMs, snapshotSha256 });
+  const findPendingHistoricalCopy = (target: HistoricalCopyTarget) =>
+    [...pendingHistoricalCopies.current.values()].find(pending =>
+      pending.projectRoot === target.projectRoot && pending.projectId === target.projectId &&
+      pending.recoveryFilePath === target.recoveryFilePath && pending.savedAtMs === target.savedAtMs &&
+      pending.snapshotSha256 === target.snapshotSha256);
+  const requestHistoricalCopyTarget = (target: HistoricalCopyTarget): void => {
+    if (blockSessionChangeDuringExport()) return;
+    const pending = findPendingHistoricalCopy(target);
+    requestNewProject();
+    setProjectTemplateMode({ kind: 'save-recovery-copy', target });
+    setNewProjectName(pending?.projectName ?? '');
+    if (pending) {
+      setNewProjectParentDirectory(pending.parentDirectory);
+      setNewProjectStatus('上次结果未知，只能核对原副本，不会重复写入。');
+    }
+  };
+  const requestHistoricalCopy = (version: NonNullable<RecoveryCandidate['protectedVersions']>[number]): void => {
+    if (!recoveryCandidate || !version.snapshotSha256) return;
+    requestHistoricalCopyTarget({ projectRoot: recoveryCandidate.projectRoot, projectId: recoveryCandidate.projectId,
+      recoveryFilePath: version.recoveryFilePath, savedAtMs: version.savedAtMs, snapshotSha256: version.snapshotSha256 });
+  };
+
+  const requestProjectHandoff = (): void => {
+    if (blockSessionChangeDuringExport()) return;
+    requestNewProject(page === 'editor' ? fileMenuTrigger.current
+      : document.activeElement instanceof HTMLButtonElement ? document.activeElement : null);
+    setProjectTemplateMode({ kind: 'handoff' });
+  };
+
   const requestCreateFromTemplate = async (): Promise<void> => {
     if (blockSessionChangeDuringExport()) return;
     setBusy(true);
@@ -2582,6 +2621,29 @@ export function EditorShell(): React.JSX.Element {
     }
     setBusy(true);
     try {
+      if (projectTemplateMode?.kind === 'save-recovery-copy') {
+        const pending = findPendingHistoricalCopy(projectTemplateMode.target);
+        const command: RecoveryProtectedCopyRequest = pending ? { ...pending, action: 'inspect' } : {
+          ...projectTemplateMode.target, parentDirectory, projectName, operationId: crypto.randomUUID(), action: 'copy',
+        };
+        pendingHistoricalCopies.current.set(command.operationId, command);
+        setNewProjectStatus(pending ? '正在核对原副本…' : '正在核验历史原字节并保存独立副本…');
+        try {
+          const response = await window.pandaStage.recovery.copyProtected(command);
+          if (!response.ok) {
+            // Explicit rejection of a first write is distinct from an unknown reconciliation.
+            if (!pending && !response.outcomeUnknown) pendingHistoricalCopies.current.delete(command.operationId);
+            setNewProjectStatus(response.error.message);
+            return;
+          }
+          pendingHistoricalCopies.current.delete(command.operationId);
+          cancelNewProject();
+          setStatus(`历史独立副本“${response.value.project.name}”已保存，原项目保持不变。`);
+        } catch {
+          setNewProjectStatus('历史副本结果未知，请核对原副本（不会重写）。');
+        }
+        return;
+      }
       if (projectTemplateMode?.kind === 'save-template') {
         setNewProjectStatus('正在保存模板…');
         const snapshot = editorProjectStore.getSnapshot();
@@ -3747,7 +3809,10 @@ export function EditorShell(): React.JSX.Element {
   };
 
   const closeProductPreview = (): void => {
-    const sessionId = productPreviewSessionRef.current;
+    // The overlay callback belongs to this render's generation, not whatever
+    // preview happens to be current when a late callback reaches the shell.
+    const sessionId = productPreviewSessionId;
+    if (!productPreviewOpenRef.current || productPreviewSessionRef.current !== sessionId) return;
     const opener = productPreviewOpenerRef.current;
     productPreviewOpenRef.current = false;
     liveEditorialPreviewSource.current = undefined;
@@ -4195,6 +4260,18 @@ export function EditorShell(): React.JSX.Element {
     },
   });
 
+  const historicalCopyFeedback = pendingHistoricalCopies.current.size ? (
+    <div className="recovery-prompt" data-testid="historical-copy-pending" role="status">
+      <strong>待核对的历史副本（结果未知，不会重写）</strong>
+      {[...pendingHistoricalCopies.current.values()].map(command => (
+        <div key={command.operationId}>
+          <span>{command.projectName} · {command.parentDirectory}</span>
+          <Button disabled={busy || newProjectDialogOpen || closeConfirmOpen} variant="secondary" type="button"
+            onClick={() => requestHistoricalCopyTarget(targetOfHistoricalCopy(command))}>核对原副本</Button>
+        </div>
+      ))}
+    </div>
+  ) : null;
   const surface = (
     <main
       className="app-shell editor-shell"
@@ -4216,6 +4293,7 @@ export function EditorShell(): React.JSX.Element {
           onRequestNewProject={() => requestNewProject()}
           onCreateFromTemplate={requestCreateFromTemplate}
           onRequestSaveTemplate={requestSaveTemplate}
+          onProjectHandoff={requestProjectHandoff}
           onReturnToEditor={returnToEditor}
           recentRefreshToken={recentRefreshToken}
           recoveryBanner={
@@ -4224,6 +4302,7 @@ export function EditorShell(): React.JSX.Element {
                 <RecoveryCandidateBanner
                   busy={busy}
                   candidate={recoveryCandidate}
+                  onCopyProtected={requestHistoricalCopy}
                   confirmingDiscard={activeDiscardTarget !== null}
                   dirtyConflict={activeRestoreConflictTarget !== null}
                   error={recoveryError}
@@ -4245,6 +4324,7 @@ export function EditorShell(): React.JSX.Element {
                   onRestore={() => restoreRecovery(false)}
                 />
               ) : null}
+              {historicalCopyFeedback}
               {genesisTaskFeedback}
               {flaCharacterRecoveryRecord.kind === 'valid' ? (
                 <FlaCharacterCreateRecoveryPanel
@@ -4279,6 +4359,7 @@ export function EditorShell(): React.JSX.Element {
               <RecoveryCandidateBanner
                 busy={busy}
                 candidate={recoveryCandidate}
+                onCopyProtected={requestHistoricalCopy}
                 confirmingDiscard={activeDiscardTarget !== null}
                 dirtyConflict={activeRestoreConflictTarget !== null}
                 error={recoveryError}
@@ -4300,6 +4381,7 @@ export function EditorShell(): React.JSX.Element {
                 onRestore={() => restoreRecovery(false)}
               />
             ) : null}
+            {historicalCopyFeedback}
             {genesisTaskFeedback}
             <ExportTaskSurface
               onCancel={() => void cancelExportTask()}
@@ -4339,6 +4421,7 @@ export function EditorShell(): React.JSX.Element {
                     onNew={() => { if (!blockSessionChangeDuringExport()) requestNewProject(fileMenuTrigger.current); }}
                     onOpen={() => void openProjectFromChooser()} onSave={() => void saveProject()}
                     onSaveCopy={requestSaveCopy}
+                    onProjectHandoff={requestProjectHandoff}
                     onClose={requestCloseProject} onFolder={() => void openProjectFolder()}
                     onProjectCenter={openProjectCenter}
                     onImport={(kind) => {
@@ -4386,6 +4469,7 @@ export function EditorShell(): React.JSX.Element {
                                 <RecoveryCandidateBanner
                                   busy={busy}
                                   candidate={recoveryCandidate}
+                                  onCopyProtected={requestHistoricalCopy}
                                   confirmingDiscard={activeDiscardTarget !== null}
                                   dirtyConflict={activeRestoreConflictTarget !== null}
                                   error={recoveryError}
@@ -4547,6 +4631,7 @@ export function EditorShell(): React.JSX.Element {
               onAutoCameraChange={setAutoCameraEnabled}
               onClose={closeProductPreview}
               onExport={productPreviewDraft ? undefined : range => {
+                if (!productPreviewOpenRef.current || productPreviewSessionRef.current !== productPreviewSessionId) return;
                 closeProductPreview();
                 cancelProductPreviewFocusRestore();
                 setExportFromPreview(range);
@@ -4600,10 +4685,16 @@ export function EditorShell(): React.JSX.Element {
           ) : null}
         </div>
       ) : null}
-      {newProjectDialogOpen ? (
+      {newProjectDialogOpen ? (projectTemplateMode?.kind === 'handoff' ? (
+        <ProjectHandoffDialog recovery={handoffRecovery.current} source={projectSnapshot && openInstanceId !== null ? {
+          name: projectSnapshot.project.name, projectId: projectSnapshot.project.id, instanceId: openInstanceId,
+          revision: projectSnapshot.revision, dirty: projectSnapshot.dirty,
+        } : null} opener={newProjectOpener.current} onClose={cancelNewProject} />
+      ) : (
         <NewProjectDialog
           busy={busy}
           mode={projectTemplateMode?.kind}
+          recheckingCopy={projectTemplateMode?.kind === 'save-recovery-copy' && Boolean(findPendingHistoricalCopy(projectTemplateMode.target))}
           onCancel={cancelNewProject}
           opener={newProjectOpener.current}
           onChooseParentDirectory={chooseNewProjectParentDirectory}
@@ -4689,7 +4780,7 @@ export function EditorShell(): React.JSX.Element {
               }).catch(error => setStatus(projectOpenErrorMessage(error)));
             }} /></> : undefined}
         />
-      ) : null}
+      )) : null}
       {performanceNotesOpen && projectSnapshot && page === 'editor' && <PerformanceNotesDialog
         key={projectSnapshot.projectRoot} snapshot={projectSnapshot} shotId={currentShotId}
         openInstanceId={editorProjectStore.getProjectInstanceId() ?? 0}

@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { ProjectSchema, type Project } from '../../domain';
 import { MAX_OBSERVATION_FRAME_CHUNK_BYTES } from '../../shared/desktop-frame-observation';
 import { ProductionRecoveryBlockerSchema } from '../../shared/structured-script-input';
-import { PortableRootKeyContinuationSchema, portableRootKeyRevision, portableRootKeyScope, portableTargetOperationId, type PortableClaimOrigin } from './portable-production-continuation';
+import { PortableRootKeyContinuationSchema, portableRootKeyRevision, portableRootKeyScope, portableRootKeyProducerMatches, portableTargetOperationId, type PortableClaimOrigin } from './portable-production-continuation';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 
 // The original bounded self-contained envelope stays the default. The
@@ -194,7 +194,11 @@ const PortableProductionProgressSchema = z.strictObject({
   return progress.units.every(unit => {
     if (seen.has(unit.id) || unit.dependsOn.some(id => !seen.has(id)) || new Set(unit.assetIds).size !== unit.assetIds.length ||
         (unit.continuation && (progress.sourceStatus !== 'stopped' || unit.state !== 'unstarted' || unit.original ||
-          unit.dependsOn.length || unit.sourceBlocker || !unit.assetIds.includes(unit.continuation.assetId)))) return false;
+          (unit.continuation.kind === 'numeric-root-key' ? unit.dependsOn.length > 0 :
+            unit.dependsOn.length !== 1 || unit.dependsOn[0] !== unit.continuation.producer.unitId ||
+              (unit.continuation.producer.property === unit.continuation.property && unit.continuation.producer.timeMs === unit.continuation.timeMs) ||
+              !progress.units.some(row => row.id === unit.dependsOn[0] && row.state === 'verified' && row.dependsOn.length === 0)) ||
+          unit.sourceBlocker || !unit.assetIds.includes(unit.continuation.assetId)))) return false;
     seen.add(unit.id);
     return true;
   });
@@ -253,7 +257,8 @@ async function readVerifiedSeal(packagePath: string, expectedSha256: string) {
   for (const unit of envelope.progress?.units ?? []) {
     if (!unit.continuation) continue;
     const scope = portableRootKeyScope(project, portableRootKeyRevision(unit.continuation));
-    if (!scope || scope.assetId !== unit.continuation.assetId || scope.scopeDigest !== unit.continuation.scopeDigest) throw denied();
+    if (!scope || scope.assetId !== unit.continuation.assetId || scope.scopeDigest !== unit.continuation.scopeDigest ||
+        !portableRootKeyProducerMatches(project, unit.continuation)) throw denied();
   }
   entries.delete('project.json');
   const managed = new Map<string, ManagedAsset>();
@@ -322,16 +327,18 @@ export async function readPortableProjectSealChunk(packagePath: string, sha256: 
 
 const ReceiveReceiptSchema = z.strictObject({
   version: z.literal(1), kind: z.literal('local-project-receipt'), recipientProjectId: z.uuid(),
+  receiveRequestSha256: z.hash('sha256').optional(),
   originProjectId: z.uuid(), sealedProjectId: z.uuid(), sourceRevision: z.int().nonnegative().safe(), sha256: z.hash('sha256'),
 });
 
 /** Local receipt and immutable base belong to the native receiving transaction.
  * Neither is a signature, source operation journal, or cross-device consent. */
-export async function retainPortableReceiveReceipt(root: string, recipientProjectId: string, packagePath: string, sha256: string) {
+export async function retainPortableReceiveReceipt(root: string, recipientProjectId: string, packagePath: string, sha256: string,
+  receiveRequestSha256?: string) {
   const seal = await readVerifiedSeal(packagePath, sha256);
   const canonical = await canonicalDirectory(root);
   await publishPortableProjectSeal(canonical, seal);
-  const receipt = ReceiveReceiptSchema.parse({ version: 1, kind: 'local-project-receipt', recipientProjectId,
+  const receipt = ReceiveReceiptSchema.parse({ version: 1, kind: 'local-project-receipt', recipientProjectId, receiveRequestSha256,
     originProjectId: seal.originProjectId, sealedProjectId: seal.sealedProjectId, sourceRevision: seal.revision, sha256 });
   const handle = await open(path.join(canonical, RECEIPT_FILENAME), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
   try { await handle.writeFile(JSON.stringify(receipt)); await handle.sync(); }
@@ -410,10 +417,14 @@ export async function verifyPortableClaimTarget(root: string, project: Project, 
   const source = progress?.units.find(unit => unit.id === sourceUnitId);
   if (!progress || progress.operationId !== sourceOperationId || progress.sourceStatus !== 'stopped' ||
       !source || source.state !== 'unstarted' || !source.continuation || source.original || source.sourceBlocker ||
-      source.dependsOn.length) throw Error('The retained source receipt contains no independent, unstarted numeric root-key unit.');
+      (source.continuation.kind === 'numeric-root-key' ? source.dependsOn.length > 0 :
+        source.dependsOn.length !== 1 || source.dependsOn[0] !== source.continuation.producer.unitId ||
+          (source.continuation.producer.property === source.continuation.property && source.continuation.producer.timeMs === source.continuation.timeMs) ||
+          !progress.units.some(row => row.id === source.dependsOn[0] && row.state === 'verified' && row.dependsOn.length === 0)))
+    throw Error('The retained source receipt contains no proved unstarted native root-key unit.');
   const revision = portableRootKeyRevision(source.continuation);
   const scope = portableRootKeyScope(project, revision);
-  if (!scope || scope.assetId !== source.continuation.assetId || scope.scopeDigest !== source.continuation.scopeDigest)
+  if (!scope || scope.assetId !== source.continuation.assetId || scope.scopeDigest !== source.continuation.scopeDigest || !portableRootKeyProducerMatches(project, source.continuation))
     throw Error('The receiving Shot or its selected scope changed.');
   const cache = await createPortableManagedReadCache(root, base);
   for (const assetId of source.assetIds) {
@@ -433,9 +444,9 @@ export async function verifyPortableClaimTarget(root: string, project: Project, 
 /** The caller's selected page refers to catalog IDs, never arbitrary paths. */
 export function portableManagedManifestPage(seal: PortableContent, offset = 0) {
   if (!Number.isSafeInteger(offset) || offset < 0) throw denied();
-  const assets = seal.project.assets.slice(offset, offset + 64).map(({ id: assetId }) => {
+  const assets = seal.project.assets.slice(offset, offset + 64).map(({ id: assetId, name }) => {
     const { item } = selectedManagedAsset(seal, assetId);
-    return { assetId, byteCount: item.byteCount, sha256: item.sha256 };
+    return { assetId, name, byteCount: item.byteCount, sha256: item.sha256 };
   });
   return { assets, assetTotal: seal.project.assets.length, nextAssetOffset: offset + assets.length < seal.project.assets.length ? offset + assets.length : null };
 }

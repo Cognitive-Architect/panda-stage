@@ -12,6 +12,8 @@ import {
   RecoveryIgnoreResponseSchema,
   RecoveryRestoreResponseSchema,
   RecoverySelectionRequestSchema,
+  RecoveryProtectedCopyRequestSchema,
+  RecoveryProtectedCopyResponseSchema,
 } from '../../recovery-api';
 import type { InvokeContract } from '../invoke-contract';
 
@@ -57,6 +59,11 @@ export const recoveryInvoke = {
     channel: IPC_CHANNELS.RECOVERY_IGNORE,
     request: RecoverySelectionRequestSchema,
     response: RecoveryIgnoreResponseSchema,
+  },
+  copyProtected: {
+    channel: IPC_CHANNELS.RECOVERY_COPY_PROTECTED,
+    request: RecoveryProtectedCopyRequestSchema,
+    response: RecoveryProtectedCopyResponseSchema,
   },
   discard: {
     channel: IPC_CHANNELS.RECOVERY_DISCARD,

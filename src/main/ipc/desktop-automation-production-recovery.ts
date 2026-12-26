@@ -14,6 +14,7 @@ import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import type { Project } from '../../domain/models/project';
 import { PROJECT_FILE_NAME } from '../services/ProjectFileSystemService';
 import { ProjectService } from '../services/ProjectService';
+import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 
 const maxBytes = 512 * 1024;
@@ -69,28 +70,35 @@ export async function productionRoot(projectRoot: string) {
   return process.platform === 'win32' ? root.toLowerCase() : root;
 }
 
+// A live runtime and a reopened read-only observer can own different store
+// instances for the same checkpoint file. Serialize the exact file's native
+// reads with atomic publication (Windows cannot always replace an open file).
+const productionCheckpointOperations = new ProjectOperationCoordinator();
+const checkpointKey = (file: string) => {
+  const resolved = path.resolve(file);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
+
 export function createProductionRecoveryStore(userData: string) {
-  const writes = new Map<string, Promise<void>>();
   function file(operationId: string) {
     return path.join(userData, 'production-recovery', z.uuid().parse(operationId) + '.json');
   }
   return {
     read: async (operationId: string) => {
-      const result = await readBoundedJsonFile(file(operationId), maxBytes, journalSchema, 'Production recovery checkpoint');
-      if (result && result.operationId !== operationId) throw Error('Production recovery identity mismatch.');
-      return result;
+      const targetPath = file(operationId);
+      return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), async () => {
+        const result = await readBoundedJsonFile(targetPath, maxBytes, journalSchema, 'Production recovery checkpoint');
+        if (result && result.operationId !== operationId) throw Error('Production recovery identity mismatch.');
+        return result;
+      });
     },
     write: (journal: ProductionRecoveryJournal, createOnly = false) => {
       const targetPath = file(journal.operationId);
+      // Freeze this call's exact checkpoint before it queues behind other I/O.
       const snapshot = journalSchema.parse(journal);
-      const previous = writes.get(journal.operationId);
-      const pending = (previous?.catch(() => undefined) ?? Promise.resolve()).then(() =>
+      return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), () =>
         writeDurableJsonFile(snapshot, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
           maxBytes, label: 'Production recovery checkpoint', ...(createOnly && { replaceExisting: false }) }));
-      writes.set(journal.operationId, pending);
-      const release = () => { if (writes.get(journal.operationId) === pending) writes.delete(journal.operationId); };
-      void pending.then(release, release);
-      return pending;
     },
   };
 }
@@ -463,17 +471,45 @@ export async function capturePortableProductionProgress(store: ReturnType<typeof
     let continuation: PortableRootKeyContinuation | undefined;
     const savedUnit = journal.units[index]!;
     if (!journal.portableClaim && state === 'unstarted' && !original && !savedUnit.directorDispatch &&
-        !savedUnit.exportDispatch && !savedUnit.step && !savedUnit.proof && !unit.dependsOn?.length &&
+        !savedUnit.exportDispatch && !savedUnit.step && !savedUnit.proof &&
         journal.status === 'stopped' && evidence.data.eligible.includes(unit.id) &&
-        'revise' in unit && unit.revise.target.kind === 'root-key' && savedUnit.takeOwner === null &&
-        savedUnit.baselineDigest && productionRevisionBaseline(project, unit.revise) === savedUnit.baselineDigest) {
+        'revise' in unit && unit.revise.target.kind === 'root-key' && savedUnit.takeOwner === null && savedUnit.baselineDigest) {
       const scope = portableRootKeyScope(project, unit.revise);
       const selected = unit.revise.candidates.find(candidate => candidate.id === unit.revise.select);
-      if (scope && typeof selected?.value === 'number') {
-        continuation = { kind: 'numeric-root-key', shotId: unit.revise.shotId,
-          layerId: unit.revise.target.layerId, timeMs: unit.revise.target.timeMs, property: unit.revise.target.property,
-          value: selected.value, baselineDigest: savedUnit.baselineDigest, ...scope };
-        assets.push(scope.assetId);
+      const baselineDigest = productionRevisionBaseline(project, unit.revise);
+      if (scope && baselineDigest && typeof selected?.value === 'number') {
+        const intent = { shotId: unit.revise.shotId, layerId: unit.revise.target.layerId,
+          timeMs: unit.revise.target.timeMs, property: unit.revise.target.property,
+          value: selected.value, baselineDigest, ...scope };
+        if (!unit.dependsOn?.length && baselineDigest === savedUnit.baselineDigest) {
+          continuation = { kind: 'numeric-root-key', ...intent };
+        } else if (unit.dependsOn?.length === 1) {
+          // Extend only the exact same native bitmap prop with one already
+          // settled authored producer. The existing restart owner verified
+          // its receipt (including the predecessor's write when computing
+          // the successor baseline). Export a narrow proof, never the plan,
+          // dispatch authority or an instruction to execute the producer.
+          const id = unit.dependsOn[0]!;
+          const priorUnit = plan.find(candidate => candidate.id === id);
+          const priorRow = journal.units.find(candidate => candidate.id === id);
+          const priorEvidence = evidence.data.units.find(candidate => candidate.id === id);
+          if (priorUnit && 'revise' in priorUnit && !priorUnit.dependsOn?.length &&
+              priorRow?.state === 'settled' && priorRow.takeOwner === null &&
+              (priorRow.proof?.kind === 'director' || priorRow.proof?.kind === 'director-root-no-change') &&
+              priorEvidence?.state === 'verified' && evidence.steps.get(id)?.status === 'succeeded' &&
+              priorUnit.revise.shotId === intent.shotId && priorUnit.revise.target.kind === 'root-key' &&
+              priorUnit.revise.target.layerId === intent.layerId &&
+              (priorUnit.revise.target.property !== intent.property || priorUnit.revise.target.timeMs !== intent.timeMs)) {
+            const priorSelected = priorUnit.revise.candidates.find(candidate => candidate.id === priorUnit.revise.select);
+            const trackDigest = observeDirectorRootTrackEvidence(project, priorUnit.revise);
+            if (trackDigest && typeof priorSelected?.value === 'number') {
+              continuation = { kind: 'dependent-root-key', ...intent, producer: {
+                unitId: id, timeMs: priorUnit.revise.target.timeMs, property: priorUnit.revise.target.property,
+                value: priorSelected.value, trackDigest } };
+            }
+          }
+        }
+        if (continuation) assets.push(scope.assetId);
       }
     }
     return { id: row.id, dependsOn: unit.dependsOn ?? [], state, ...(original && { original }), ...(continuation && { continuation }),

@@ -1,26 +1,44 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { z } from 'zod';
 import type { Project } from '../../domain/models/project';
 import type { Shot } from '../../domain/models/shot';
-import { ComicListenerEnsembleSchema, ComicListenerTrialAuthorizationSchema, type ComicListenerEnsemble, type ComicListenerLocalReceipt, type ComicListenerTrialAuthorization, type ComicListenerEventTrigger, type ComicPerfCue } from '../../domain/models/comicPerfCue';
+import { ComicListenerEnsembleSchema, ComicListenerTrialAuthorizationSchema, type ComicListenerEnsemble, type ComicListenerLocalReceipt, type ComicListenerOccurrenceProjection, type ComicListenerTrialAuthorization, type ComicListenerEventTrigger, type ComicPerfCue } from '../../domain/models/comicPerfCue';
 import { canMuteComicEffect, comicInnerVoiceClip } from '../../domain/services/ComicPerfCueService';
 import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
-import { stagePickEditingScope } from '../../domain/services/StagePickService';
+import { comicListenerOccurrenceSource } from '../../domain/services/ComicListenerOccurrenceService';
+import { stagePickEditingScope, listShotOccurrences } from '../../domain/services/StagePickService';
 import { characterTemplateHeadParts } from '../../domain/services/CharacterMotionTemplateService';
 import { resolveLayerCharacter } from '../../domain/selectors/layerCharacterAppearance';
 import { Button } from '../ui';
+import { directorReceiptScope } from './directorReceiptChecks';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 type Candidate = { id: string; version: number; label: string; changed: number; comicListenerEnsemble?: ComicListenerEnsemble;
-  comicListenerLocal?: ComicListenerLocalReceipt };
+  comicListenerLocal?: ComicListenerLocalReceipt; blockedExpressions?: string[]; comicListenerOccurrence?: ComicListenerOccurrenceProjection };
 export type ComicListenerObservationGroup = { setId: string; revision: number; candidates: Candidate[] };
 
+// Keep only the receipt coordinates across shot switches. The native set
+// owns both the candidate and the read-only acceptance record.
+type PendingOccurrence = { setId: string; candidateId: string; revision: number; projection: ComicListenerOccurrenceProjection; inFlight: boolean };
+const pendingOccurrences = new Map<string, PendingOccurrence>();
+const listeners = new Set<() => void>();
+const subscribe = (listener: () => void) => {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+};
+function trackOccurrence(scope: string, attempt?: PendingOccurrence) {
+  if (attempt) pendingOccurrences.set(scope, attempt);
+  else pendingOccurrences.delete(scope);
+  listeners.forEach(listener => listener());
+}
 
 /** One explicit comic beat, three native rehearsal versions on the same shot clock. */
-export function ComicBeatControls({ shot, project, characters = [], revision, blocked, dispatch, release, onObserveGroup }: {
+export function ComicBeatControls({ shot, project, characters = [], revision, blocked, dispatch, release, onObserveGroup, session }: {
   shot: Shot; project?: Project; characters?: Project['characters']; revision: number; blocked: boolean; dispatch: (task: (run: Run) => Promise<void>) => void; release: (setId: string) => Promise<void>;
   onObserveGroup?: (group: ComicListenerObservationGroup | undefined) => void;
+  session?: z.infer<typeof DesktopRehearsalSchema>['session'];
 }) {
   const [soundSelection, setSoundSelection] = useState('');
   const [reeditId, setReeditId] = useState('');
@@ -30,6 +48,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
   const [gaze, setGaze] = useState({ listener: '', target: '', head: '', eye: '', hold: 4, travel: 4 });
   const [listenReactionId, setListenReaction] = useState('');
   const [ensemble, setEnsemble] = useState<{ revision: number; members: ComicListenerEnsemble['members'] }>();
+  const [privateAppearance, setPrivateAppearance] = useState('');
   const [ensembleOffset, setEnsembleOffset] = useState(0);
   const [silentListener, setSilentListener] = useState('');
 
@@ -56,15 +75,17 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
   const [partial, setPartial] = useState<string>();
   const life = useRef(true);
   const owned = useRef<{ id: string; release: (setId: string) => Promise<void> } | undefined>(undefined);
+  const scope = session && directorReceiptScope(session, shot.id);
+  const pending = useSyncExternalStore(subscribe, () => scope ? pendingOccurrences.get(scope) : undefined);
   useEffect(() => {
     life.current = true;
     return () => {
       life.current = false;
       const group = owned.current;
       owned.current = undefined;
-      if (group) void group.release(group.id).catch(() => undefined);
+      if (group && (!scope || pendingOccurrences.get(scope)?.setId !== group.id)) void group.release(group.id).catch(() => undefined);
     };
-  }, []);
+  }, [scope]);
   useEffect(() => {
     if (!onObserveGroup) return;
     if (group?.ensembleTrial && group.revision === revision) {
@@ -88,13 +109,23 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
   const voiceClip = line && comicInnerVoiceClip(shot, line.id);
   const canMuteVoice = !!voiceClip && !voiceClip.muted && voiceClip.volume > 0;
   const availableEffects = shot.audioClips.filter(clip => !clip.muted && clip.volume > 0 && canMuteComicEffect(shot, clip.id));
-  const listenLine = shot.dialogues.find(row => row.id === listenLineId);
+  const appearances = project ? listShotOccurrences(project, shot.id) : [];
+  const selectedAppearance = appearances.find(row => row.occurrenceId === privateAppearance);
+  const privateScope = selectedAppearance && project ? { sequenceId: selectedAppearance.sequenceId, occurrenceId: selectedAppearance.occurrenceId,
+    takeId: selectedAppearance.takeId ?? null, sourceFps: project.fps, privateOccurrence: true as const } : undefined;
+  let reactionShot = shot;
+  let privateAvailable = false;
+  if (privateScope && project) {
+    try { reactionShot = comicListenerOccurrenceSource(project, shot.id, privateScope).span.shot; privateAvailable = true; }
+    catch { /* unsupported appearance remains explicitly selected, never source fallback */ }
+  }
+  const listenLine = reactionShot.dialogues.find(row => row.id === listenLineId);
   const eventOptions: Array<{ key: string; label: string; trigger: ComicListenerEventTrigger; layerId?: string }> = [
-    ...shot.timelineEvents.flatMap(event => event.type === 'character-action' || event.type === 'move' ? [{
-      key: 'action:' + event.id, label: '动作 · ' + (shot.layers.find(layer => layer.id === event.layerId)?.name ?? '') + ' · ' + event.startMs + ' ms',
+    ...reactionShot.timelineEvents.flatMap(event => event.type === 'character-action' || event.type === 'move' ? [{
+      key: 'action:' + event.id, label: '动作 · ' + (reactionShot.layers.find(layer => layer.id === event.layerId)?.name ?? '') + ' · ' + event.startMs + ' ms',
       trigger: { kind: 'action' as const, eventId: event.id }, layerId: event.layerId,
     }] : []),
-    ...shot.audioClips.flatMap(clip => clip.role === 'sfx' && !clip.muted && clip.volume > 0 ? [
+    ...reactionShot.audioClips.flatMap(clip => clip.role === 'sfx' && !clip.muted && clip.volume > 0 ? [
       { key: 'sfx-start:' + clip.id, label: '拟音起点 · ' + clip.name + ' · ' + clip.startMs + ' ms',
         trigger: { kind: 'sfx' as const, clipId: clip.id, anchor: 'clip-start' as const } },
       ...(clip.syncPointSourceMs !== undefined && clip.syncPointSourceMs >= clip.offsetMs && clip.syncPointSourceMs < clip.offsetMs + clip.endMs - clip.startMs ? [{
@@ -106,45 +137,48 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
   const selectedTrigger = eventOptions.find(row => row.key === listenLineId);
   const triggerInput = listenLine?.speakerLayerId ? { dialogueId: listenLine.id } : selectedTrigger ? { eventTrigger: selectedTrigger.trigger } : undefined;
   const triggerLayer = listenLine?.speakerLayerId ?? selectedTrigger?.layerId;
-  const listenerChoices = shot.timelineEvents.filter(row => (row.type === 'character-action' ||
+  const listenerChoices = reactionShot.timelineEvents.filter(row => (row.type === 'character-action' ||
     row.type === 'expression' && !!listenLine && row.comicCue?.cue.dialogueId === listenLine.id) && !!triggerInput &&
-    triggerLayer !== row.layerId && shot.layers.some(layer => layer.id === row.layerId && !layer.locked && layer.source.kind === 'character'));
+    triggerLayer !== row.layerId && reactionShot.layers.some(layer => layer.id === row.layerId && !layer.locked && layer.source.kind === 'character'));
   const listenerReaction = listenerChoices.find(row => row.id === listenReactionId);
-  const gazeActors = project ? shot.layers.flatMap(layer => {
+  const gazeActors = project ? reactionShot.layers.flatMap(layer => {
     const actor = resolveLayerCharacter(project, layer);
     if (layer.locked || layer.id === triggerLayer || actor?.mode !== 'adaptive-parts') return [];
     const heads = characterTemplateHeadParts(actor, layer);
     return heads.length ? [{ layer, actor, heads }] : [];
   }) : [];
   const gazeActor = gazeActors.find(row => row.layer.id === gaze.listener);
-  const expressionActors = project ? shot.layers.flatMap(layer => {
+  const expressionActors = project ? reactionShot.layers.flatMap(layer => {
     const actor = resolveLayerCharacter(project, layer);
-    return !layer.locked && layer.id !== triggerLayer && actor && (actor.mode === 'composite' || actor.mode === 'adaptive-parts' && actor.faceBinding) && actor.expressions?.length
+    return !layer.locked && layer.id !== triggerLayer && actor && (actor.mode === 'single-image' || actor.mode === 'composite' || actor.mode === 'adaptive-parts' && actor.faceBinding) && actor.expressions?.length
       ? [{ layer, actor }] : [];
   }) : [];
   const expressionActor = expressionActors.find(row => row.layer.id === expression.listener);
   const expressionReady = !!expressionActor?.actor.expressions?.some(row => row.id === expression.face) && Number.isInteger(expression.hold) && expression.hold > 0 && expression.hold <= 120;
-  const gazeTargets = shot.layers.filter(layer => layer.id !== shot.backgroundLayerId &&
+  const gazeTargets = reactionShot.layers.filter(layer => layer.id !== reactionShot.backgroundLayerId &&
     (layer.source.kind === 'asset' || layer.source.kind === 'animation'));
   const knowledgeLabels = { saw: '已看见', heard: '已听见', misread: '误解', pretends: '假装知道', unaware: '尚不知情' } as const;
-  const trialModeReady = !!triggerInput && !!knowledge && (!!listenerReaction || expressionReady || !!gazeActor && !!gaze.target && !!gaze.head && !!gaze.eye);
+  const trialModeReady = !privateAppearance && !!triggerInput && !!knowledge && (!!listenerReaction || expressionReady || !!gazeActor && !!gaze.target && !!gaze.head && !!gaze.eye);
   const members = ensemble?.members ?? [];
   const ensembleEditable = !ensemble || ensemble.revision === revision;
   const addMember = (member: ComicListenerEnsemble['members'][number]) => {
     setEnsemble(previous => ({ revision, members: [...(previous?.members ?? []), member].sort((a, b) =>
       (a.channel === 'none' ? Infinity : a.offsetFrames) - (b.channel === 'none' ? Infinity : b.offsetFrames)) }));
   };
-  const ensembleScope = project && soundScope ? { sequenceId: soundScope.sequenceId,
+  const ensembleScope = privateAppearance ? (privateAvailable ? privateScope : undefined) : project && soundScope ? { sequenceId: soundScope.sequenceId,
     occurrenceId: actualOccurrence?.occurrenceId ?? null, takeId: soundScope.takeId, sourceFps: project.fps } : undefined;
   const ensembleInput = triggerInput && ensembleScope && ComicListenerEnsembleSchema.safeParse({
     ...triggerInput, scope: ensembleScope, members,
   });
-  const canAddLook = ensembleEditable && members.length < 8 && !!knowledge && !!gazeActor && !!gaze.target &&
+  const canAddLook = !privateAppearance && ensembleEditable && members.length < 8 && !!knowledge && !!gazeActor && !!gaze.target &&
     !!gaze.head && !!gaze.eye && !members.some(row => row.listenerLayerId === gaze.listener) &&
     Number.isInteger(ensembleOffset) && ensembleOffset >= 0 && ensembleOffset <= 120 &&
     Number.isInteger(gaze.hold) && gaze.hold > 0 && gaze.hold <= 120 && gaze.travel > 0 && gaze.travel <= 200;
+  const canAddExpression = ensembleEditable && members.length < 8 && !!knowledge && expressionReady &&
+    !members.some(row => row.listenerLayerId === expression.listener) && Number.isInteger(ensembleOffset) &&
+    ensembleOffset >= 0 && ensembleOffset <= 120;
   const canAddSilent = ensembleEditable && members.length < 8 && !!knowledge && !!silentListener &&
-    shot.layers.some(layer => layer.id === silentListener && layer.source.kind === 'character' && layer.id !== triggerLayer) &&
+    reactionShot.layers.some(layer => layer.id === silentListener && layer.source.kind === 'character' && layer.id !== triggerLayer) &&
     !members.some(row => row.listenerLayerId === silentListener);
   const pickedReaction = shot.timelineEvents.find(row => row.type === 'character-action' && row.id === reactionId);
   const soundIds = effects.filter(id => availableEffects.some(clip => clip.id === id));
@@ -167,6 +201,20 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
   const ready = reeditId ? !!reedit && !!token.trim() && Number.isInteger(offsetFrames) && offsetFrames >= 0 &&
     Number.isInteger(durationFrames) && durationFrames > 0 : performanceMode ? performanceReady : !!pickedReaction && visualReady;
   return <details><summary>包袱节拍 · 原版／少一拍／静默</summary>
+    {pending && scope && !pending.inFlight && <div role="alert">
+      本次出场的采纳结果尚未核实。
+      <Button variant="secondary" disabled={blocked} onClick={() => dispatch(async run => {
+        const receipt = await run({ kind: 'compare', setId: pending.setId, candidateIds: [pending.candidateId] });
+        if (pendingOccurrences.get(scope) !== pending || receipt.status !== 'occurrence-listener-accepted' ||
+          receipt.setId !== pending.setId || receipt.candidateId !== pending.candidateId ||
+          typeof receipt.revision !== 'number' || receipt.revision <= pending.revision ||
+          stableReceiptJson(receipt.projection) !== stableReceiptJson(pending.projection)) return;
+        trackOccurrence(scope);
+        if (owned.current?.id === pending.setId) { owned.current = undefined; setGroup(undefined); }
+        if (life.current) setNotice(receipt.currentPinMatches ? '已核实本次出场的采纳。' : '已核实原采纳，当前出场已改动。');
+        await release(pending.setId);
+      })}>核对本次采纳</Button>
+    </div>}
     {!group ? <>
       {ownedCues.length > 0 && <label>已采纳的视觉触发<select value={reeditId} onChange={event => {
         const row = ownedCues.find(item => item.id === event.target.value);
@@ -280,8 +328,15 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
           })}>试听三个响点方案</Button>
       </details>}
       <details><summary>听者反应三版</summary>
+        {appearances.length > 0 && <label>反应出场<select value={privateAppearance} onChange={event => {
+          setPrivateAppearance(event.target.value); setEnsemble(undefined); setListenLine(''); setListenReaction('');
+          setKnowledge(''); setExpression(previous => ({ ...previous, listener: '', face: '' }));
+          setGaze(previous => ({ ...previous, listener: '', target: '', head: '', eye: '' }));
+        }}><option value="">独立完整源镜</option>{appearances.map(row => <option key={row.occurrenceId} value={row.occurrenceId}>第 {row.index} 次出场 · 私有演法</option>)}</select></label>}
+        {privateAppearance && !privateAvailable && <p>此出场的裁切、变速或保护关系不支持独立换脸，保留原版。</p>}
+        {privateAvailable && <p>本次出场仅试演整脸换表情，其它出场与原镜保持。</p>}
         <label>触发对白原声／动作／拟音<select value={listenLineId} onChange={event => { setListenLine(event.target.value); setEnsemble(undefined); setSilentListener(''); setListenReaction(''); setKnowledge(''); setExpression(previous => ({ ...previous, listener: '', face: '' })); setGaze(previous => ({ ...previous, listener: '', target: '', head: '', eye: '' })); }}>
-          <option value="">选择明确触发</option>{shot.dialogues.filter(row => row.speakerLayerId && row.audioClipId && !row.voiceSplice).map(row =>
+          <option value="">选择明确触发</option>{reactionShot.dialogues.filter(row => row.speakerLayerId && row.audioClipId && !row.voiceSplice).map(row =>
             <option key={row.id} value={row.id}>{row.text.slice(0, 60)}</option>)}
           {eventOptions.map(row => <option key={row.key} value={row.key}>{row.label}</option>)}</select></label>
         <label>作者知情标记<select value={knowledge} onChange={event => setKnowledge(event.target.value as typeof knowledge)}>
@@ -320,7 +375,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
             <label>表情持续帧数<input type="number" min={1} max={120} value={expression.hold} onChange={event => setExpression(previous => ({ ...previous, hold: Number(event.target.value) }))} /></label></>}
         </details>}
         {project && triggerInput && <details><summary>多人共同节拍</summary>
-          <p>用上方明确知情及眼神／偏头设置加入听者；不参与者保留原编排。不同帧数决定先后。</p>
+          <p>用上方明确知情及表情、眼神／偏头设置加入听者；不参与者保留原编排。不同帧数决定先后。</p>
           <label>反应偏移（帧）<input type="number" min={0} max={120} value={ensembleOffset}
             onChange={event => setEnsembleOffset(Number(event.target.value))} /></label>
           <Button variant="secondary" disabled={blocked || !canAddLook} onClick={() => {
@@ -329,21 +384,25 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
               knowledge, holdFrames: gaze.hold, travel: gaze.travel, offsetFrames: ensembleOffset };
             addMember(gaze.eye === 'head-only' ? { ...selection, channel: 'head' } : { ...selection, channel: 'gaze', eyePartId: gaze.eye });
           }}>加入所选眼神／偏头</Button>
-          <Button variant="secondary" disabled={blocked || !ensembleEditable || members.length >= 8 || !knowledge ||
+          <Button variant="secondary" disabled={blocked || !canAddExpression} onClick={() => {
+            if (canAddExpression && knowledge) addMember({ channel: 'expression', listenerLayerId: expression.listener,
+              expressionId: expression.face, holdFrames: expression.hold, offsetFrames: ensembleOffset, knowledge });
+          }}>加入所选整脸换表情</Button>
+          <Button variant="secondary" disabled={blocked || !!privateAppearance || !ensembleEditable || members.length >= 8 || !knowledge ||
             listenerReaction?.type !== 'character-action' || members.some(row => row.listenerLayerId === listenerReaction.layerId) ||
             !Number.isInteger(ensembleOffset) || ensembleOffset < 0 || ensembleOffset > 120} onClick={() => {
               if (knowledge && listenerReaction?.type === 'character-action') addMember({ channel: 'reaction', listenerLayerId: listenerReaction.layerId,
                 eventId: listenerReaction.id, knowledge, offsetFrames: ensembleOffset });
             }}>加入所选头部动作</Button>
           <label>不参与者<select value={silentListener} onChange={event => setSilentListener(event.target.value)}>
-            <option value="">选择保留原表演者</option>{shot.layers.filter(layer => layer.source.kind === 'character' && layer.id !== triggerLayer)
+            <option value="">选择保留原表演者</option>{reactionShot.layers.filter(layer => layer.source.kind === 'character' && layer.id !== triggerLayer)
               .map(layer => <option key={layer.id} value={layer.id}>{layer.name}</option>)}</select></label>
           <Button variant="secondary" disabled={blocked || !canAddSilent} onClick={() => {
             if (canAddSilent && knowledge) { addMember({ channel: 'none', listenerLayerId: silentListener, knowledge }); setSilentListener(''); }
           }}>加入不参与者</Button>
           {members.map(member => <div key={member.listenerLayerId}>
             <span>{shot.layers.find(layer => layer.id === member.listenerLayerId)?.name ?? '已失效听者'} · {knowledgeLabels[member.knowledge]} · {
-              member.channel === 'none' ? '保留原版' : (member.channel === 'gaze' ? '眼神' : member.channel === 'reaction' ? '头部动作' : '偏头') + ' · 晚 ' + member.offsetFrames + ' 帧'}</span>
+              member.channel === 'none' ? '保留原版' : (member.channel === 'expression' ? '整脸换表情' : member.channel === 'gaze' ? '眼神' : member.channel === 'reaction' ? '头部动作' : '偏头') + ' · 晚 ' + member.offsetFrames + ' 帧'}</span>
             <Button variant="secondary" disabled={blocked} onClick={() => setEnsemble(previous => {
               const next = previous?.members.filter(row => row.listenerLayerId !== member.listenerLayerId) ?? [];
               return next.length ? { revision: previous!.revision, members: next } : undefined;
@@ -416,6 +475,8 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
         {!!candidate.comicListenerEnsemble && !candidate.comicListenerLocal && <div>
           {candidate.comicListenerEnsemble.members.map(member => member.channel === 'none'
             ? <span key={member.listenerLayerId}>{shot.layers.find(layer => layer.id === member.listenerLayerId)?.name} · 保留原版</span>
+            : candidate.blockedExpressions?.includes(member.listenerLayerId)
+            ? <span key={member.listenerLayerId}>{shot.layers.find(layer => layer.id === member.listenerLayerId)?.name} · 表情、口型或手修检查未通过，保留原版</span>
             : <Button key={member.listenerLayerId} variant="secondary" disabled={blocked || revision !== group.revision}
             onClick={() => dispatch(async run => {
               const data = await run({ kind: 'comic-listener-local', setId: group.id, candidateId: candidate.id,
@@ -426,7 +487,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
                 ? previous.candidates : [...previous.candidates, local] } : previous);
               setLocalObservationId(local.id);
             })}>仅试演 {shot.layers.find(layer => layer.id === member.listenerLayerId)?.name} · {
-              member.channel === 'gaze' ? '眼神' : member.channel === 'head' ? '偏头' : '头部动作'} · 晚 {member.offsetFrames} 帧</Button>)}
+              member.channel === 'expression' ? '整脸换表情' : member.channel === 'gaze' ? '眼神' : member.channel === 'head' ? '偏头' : '头部动作'} · 晚 {member.offsetFrames} 帧</Button>)}
         </div>}
         <Button variant="secondary" disabled={blocked || revision !== group.revision} onClick={() => dispatch(async run => {
           const result = await run({ kind: 'preview', setId: group.id, candidateId: candidate.id, shotId: shot.id,
@@ -434,7 +495,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
           setPartial(undefined);
           if (result.status === 'previewed') setSeen(previous => [...previous, candidate.id]);
         })}>原速带声回看</Button>
-        {!group.soundTrial && (candidate.changed > 0 || group.listenerTrial) && <Button disabled={blocked || revision !== group.revision || !seen.includes(candidate.id)}
+        {!group.soundTrial && (candidate.changed > 0 || group.listenerTrial) && <Button disabled={blocked || revision !== group.revision || !seen.includes(candidate.id) || !!(pending && candidate.comicListenerOccurrence)}
           onClick={() => dispatch(async run => {
             if (group.listenerTrial && candidate.changed === 0) {
               await run({ kind: 'release', setId: group.id });
@@ -442,8 +503,38 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
               if (life.current) { setNotice('保留原版。'); setGroup(undefined); }
               return;
             }
-            const result = await run({ kind: 'confirm', setId: group.id, candidateId: candidate.id, expectedRevision: group.revision,
-              ...(partial === candidate.id ? { acceptPartialMedia: true } : {}) });
+            const attempt = candidate.comicListenerOccurrence && { setId: group.id, candidateId: candidate.id,
+              revision: group.revision, projection: candidate.comicListenerOccurrence, inFlight: true };
+            if (scope && attempt) {
+              if (pendingOccurrences.has(scope)) return;
+              trackOccurrence(scope, attempt);
+              setNotice('');
+            }
+            let result: Record<string, unknown>;
+            try {
+              result = await run({ kind: 'confirm', setId: group.id, candidateId: candidate.id, expectedRevision: group.revision,
+                ...(partial === candidate.id ? { acceptPartialMedia: true } : {}) });
+            } catch (error) {
+              if (scope && attempt) {
+                if (!(error instanceof Error && 'outcomeUnknown' in error && error.outcomeUnknown === false)) {
+                  trackOccurrence(scope, { ...attempt, inFlight: false });
+                  return;
+                }
+                trackOccurrence(scope);
+                if (!life.current) await release(group.id);
+              }
+              throw error;
+            }
+            if (scope && attempt) {
+              if (result.status === 'confirmed' && (result.candidateId !== attempt.candidateId ||
+                typeof result.revision !== 'number' || result.revision <= attempt.revision ||
+                stableReceiptJson(result.comicListenerOccurrence) !== stableReceiptJson(attempt.projection))) {
+                trackOccurrence(scope, { ...attempt, inFlight: false });
+                return;
+              }
+              trackOccurrence(scope);
+              if (!life.current) { await release(group.id); return; }
+            }
             if (result.status === 'confirmed') {
               await run({ kind: 'release', setId: group.id });
               if (owned.current?.id === group.id) owned.current = undefined;
@@ -451,9 +542,9 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
               setNotice(result.changed ? '已采纳这一演法，可用撤销恢复原版。' : '无变化，正式镜头保持原样。');
               setGroup(undefined);
             } else if (result.status === 'retention-incomplete') {
-              if (candidate.comicListenerLocal) {
+              if (candidate.comicListenerLocal || candidate.comicListenerEnsemble?.scope.privateOccurrence) {
                 setSeen(previous => previous.filter(id => id !== candidate.id));
-                setNotice('局部候选的来源尚未核对完整，保留原版，请恢复原素材并重新试演。');
+                setNotice('候选的来源尚未核对完整，保留原版，请恢复原素材并重新试演。');
                 return;
               }
               setPartial(candidate.id);
@@ -466,7 +557,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
           })}>{partial === candidate.id ? '接受缺件并采纳' : '采纳此版'}</Button>}
         {partial === candidate.id && <Button variant="secondary" disabled={blocked} onClick={() => setPartial(undefined)}>先不采纳</Button>}
       </div>)}
-      <Button variant="secondary" disabled={blocked} onClick={() => dispatch(async run => {
+      <Button variant="secondary" disabled={blocked || pending?.setId === group.id} onClick={() => dispatch(async run => {
         await run({ kind: 'release', setId: group.id }); if (owned.current?.id === group.id) owned.current = undefined; setGroup(undefined); setSeen([]); setPartial(undefined);
       })}>保留原版／结束试演</Button>
     </>}

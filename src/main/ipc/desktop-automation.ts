@@ -1,3 +1,4 @@
+import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { resolveEditorialStory } from '../../domain/selectors/editorialStoryLocator';
 import { OccurrenceKeyReworkInputSchema, type OccurrenceKeyReworkInput } from '../../domain/models/occurrenceKeyRework';
 import { resolveGripSlipVersions } from '../../domain/services/GripSlipCheckService';
@@ -53,7 +54,7 @@ import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
   DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, SequenceMediaIdentitySchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
-  DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
+  DesktopProjectHandoffWorkbenchSchema, type DesktopProjectHandoffWorkbenchRequest, type PortableProjectHandoffAction, DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
@@ -380,8 +381,8 @@ export async function startDesktopAutomation(options: {
   cliFile: string;
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>>;
-  exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'> &
-    Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'>>;
+  exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob'> &
+    Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob'>>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
@@ -689,6 +690,45 @@ export async function startDesktopAutomation(options: {
     if (request.onComplete) request.onComplete(result, fromRenderer);
   }
 
+  const canSealPackage = () => ![...production.values()].some(job => !job.result || (!job.result.ok && job.result.outcomeUnknown) ||
+    job.steps?.some(step => step.status === 'unknown'));
+  async function runPortableClaim(service: NonNullable<typeof options.seriesTemplates>['projects'],
+    action: Extract<PortableProjectHandoffAction, { kind: 'claim-unit' }>): Promise<DesktopAutomationResult> {
+    const operationId = portableTargetOperationId(action.projectId, action.sourceOperationId, action.sourceUnitId);
+    if (recoveryReservations.has(operationId) || [...production.values()].some(job => !job.result) ||
+        production.get(productionKey(operationId)) && !production.get(productionKey(operationId))?.recovery?.portableClaim)
+      return failure('UNAVAILABLE', 'The target operation is reserved or a production operation is still active.');
+    recoveryReservations.add(operationId);
+    try { return { ok: true, data: await claimPortableProductionUnit(recoveryStore, service, action) }; }
+    catch (error) { return failure('COMMAND_FAILED', (error instanceof Error ? error.message : String(error)).slice(0, 1200)); }
+    finally { recoveryReservations.delete(operationId); }
+  }
+  async function runPortableHandoff(service: NonNullable<typeof options.seriesTemplates>['projects'],
+    action: Exclude<PortableProjectHandoffAction, { kind: 'claim-unit' }> | Extract<DesktopProjectHandoffWorkbenchRequest, { kind: 'receive-status' }>,
+    receiveId?: string) {
+    if (action.kind === 'inspect-received' || action.kind === 'receive-status') {
+      const result = await service.inspectReceivedPortableCopy(action);
+      const progress = result.sourceProgress;
+      if (!progress) return result;
+      const root = await productionRoot(action.kind === 'inspect-received' ? action.projectRoot : result.projectRoot!);
+      // Read only the exact target operation; source progress alone is not
+      // admission. Unknown or another package never clears a pending claim.
+      const units = await Promise.all(progress.units.map(async unit => {
+        const claim = unit.targetClaim;
+        if (!claim || recoveryReservations.has(claim.operationId)) return unit;
+        const journal = await recoveryStore.read(claim.operationId).catch(() => null);
+        if (!journal || journal.root !== root || journal.projectId !== result.receipt.recipientProjectId ||
+            journal.portableClaim?.packageSha256 !== result.receipt.sha256 ||
+            journal.portableClaim.sourceOperationId !== progress.operationId || journal.portableClaim.sourceUnitId !== unit.id)
+          return unit;
+        return { ...unit, targetClaim: { ...claim, status: 'target-claimed', next: 'query-target-operation-only' } };
+      }));
+      return { ...result, sourceProgress: { ...progress, units } };
+    }
+    return action.kind === 'inspect' ? service.inspectPortableCopy(action.packagePath, action.sha256, action.assetOffset)
+      : action.kind === 'read' ? service.readPortableCopyChunk(action) : action.kind === 'read-asset' ? service.readPortableAssetChunk(action)
+        : action.kind === 'restore-dependency' ? service.restorePortableDependency(action) : service.receivePortableCopy(action, receiveId);
+  }
   function trustedSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
     const window = options.getWindow();
     return Boolean(window && !window.isDestroyed() && window.webContents.id === event.sender.id &&
@@ -1918,6 +1958,7 @@ export async function startDesktopAutomation(options: {
       }
       const window = options.getWindow();
       const readyWindow = window && !window.isDestroyed() && !window.webContents.isLoadingMainFrame() ? window : null;
+      let finalCastingMedia: (() => Promise<boolean>) | undefined;
       if (command.name === 'production.archive') {
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The desktop session changed.'));
@@ -2717,23 +2758,10 @@ export async function startDesktopAutomation(options: {
         if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
         const { action } = command;
         if (action.kind === 'claim-unit') {
-          const operationId = portableTargetOperationId(action.projectId, action.sourceOperationId, action.sourceUnitId);
-          if (recoveryReservations.has(operationId) || [...production.values()].some(job => !job.result) ||
-              production.get(productionKey(operationId)) && !production.get(productionKey(operationId))?.recovery?.portableClaim) {
-            reply(failure('UNAVAILABLE', 'The target operation is reserved or a production operation is still active.')); return;
-          }
-          recoveryReservations.add(operationId);
-          void claimPortableProductionUnit(recoveryStore, service, action).then(data => {
-            if (!socket.destroyed) reply({ ok: true, data });
-          }, () => {
-            if (!socket.destroyed) reply(failure('COMMAND_FAILED', 'No unstarted target unit could be claimed from the exact retained receipt and current saved dependencies.'));
-          }).finally(() => recoveryReservations.delete(operationId));
+          void runPortableClaim(service, action).then(result => { if (!socket.destroyed) reply(result); });
           return;
         }
-        const work = action.kind === 'inspect' ? service.inspectPortableCopy(action.packagePath, action.sha256, action.assetOffset)
-          : action.kind === 'read' ? service.readPortableCopyChunk(action) : action.kind === 'inspect-received'
-            ? service.inspectReceivedPortableCopy(action) : action.kind === 'read-asset' ? service.readPortableAssetChunk(action)
-              : action.kind === 'restore-dependency' ? service.restorePortableDependency(action) : service.receivePortableCopy(action);
+        const work = runPortableHandoff(service, action);
         void work.then(data => { if (!socket.destroyed) reply({ ok: true, data }); },
           () => { if (!socket.destroyed) reply(failure('COMMAND_FAILED', 'Package bytes, manifest, or destination could not be verified. No existing project was replaced.')); });
         return;
@@ -3071,8 +3099,6 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'export.prepare' || command.name === 'export.start' || command.name === 'export.mode' ||
         command.name === 'observe.clip' || command.name === 'project.save-as') {
         const jobs = options.exportJobs;
-        const canSealPackage = () => ![...production.values()].some(job => !job.result || (!job.result.ok && job.result.outcomeUnknown) ||
-          job.steps?.some(step => step.status === 'unknown'));
         if (command.name === 'project.save-as' && command.sealPackage && !canSealPackage()) {
           reply(failure('UNAVAILABLE', 'Settle active production before sealing a saved copy.')); return;
         }
@@ -3243,8 +3269,8 @@ export async function startDesktopAutomation(options: {
                 (receipt.sourceSelectionIds?.[index] ?? undefined) === selection.selectionId;
               return same && owner && 'id' in owner ? [owner.id] : [];
             }));
-            const sources = receipt.artworkVersions.filter(({ shotId }) =>
-              (!groups || groups.some(group => group.kind === 'content' && group.shotId === shotId)) &&
+            const sources = receipt.artworkVersions.filter(({ shotId, sharedDefinition }) =>
+              (!groups || groups.some(group => group.kind === 'content' && group.shotId === shotId || sharedDefinition && group.kind === 'shared')) &&
               (!selectedShots || selectedShots.has(shotId)));
             try {
               // Both reverse and restore invert their respective actual persisted
@@ -3867,6 +3893,16 @@ export async function startDesktopAutomation(options: {
             (action.kind === 'start-batch' && gridBusy.has(action.planId))) {
           reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return;
         }
+        if (action.kind === 'style-camera-start' && action.replaceReviewId) {
+          readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+            if (!scope.ok) { reply(scope); return; }
+            void directorReviews.get(command.session.projectId, scope.root, action.replaceReviewId!).then(receipt => {
+              if (!receipt || socket.destroyed) { if (!socket.destroyed) reply(failure('NOT_FOUND', '旧风格的正式回执不可用。')); return; }
+              dispatch(readyWindow, command, undefined, undefined, undefined, undefined, receipt);
+            }, error => reply(failure((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'NOT_FOUND' : 'COMMAND_FAILED', '无法核对旧风格的正式回执。')));
+          });
+          return;
+        }
         if (action.kind === 'style-gaze-start' || action.kind === 'style-sound-start' || action.kind === 'style-scene-start') {
           const expectedRevision = action.expectedRevision;
           const gaze = action.kind === 'style-scene-start' ? action.gaze : action.kind === 'style-gaze-start' ? (() => {
@@ -3874,8 +3910,8 @@ export async function startDesktopAutomation(options: {
             void kind; void expectedRevision; return receipt;
           })() : undefined;
           const sound = action.kind === 'style-scene-start' ? action.sound : action.kind === 'style-sound-start' ? (() => {
-            const { kind, expectedRevision, ...receipt } = action;
-            void kind; void expectedRevision; return receipt;
+            const { kind, expectedRevision, replaceReviewId, ...receipt } = action;
+            void kind; void expectedRevision; void replaceReviewId; return receipt;
           })() : undefined;
           if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', '请重新打开当前排练。')); return; }
           readObservationScope(readyWindow, command.session, expectedRevision, scope => {
@@ -3889,6 +3925,11 @@ export async function startDesktopAutomation(options: {
               }
               const proof = sound ? await pinStyleSound(scope.root, command.session, expectedRevision, sound) : undefined;
               if (sound && !proof) { reply(failure('REVISION_CONFLICT', '所选原声或反应音效的实际素材版本未核对，请检查原文件。')); return; }
+              const previous = action.kind === 'style-sound-start' && action.replaceReviewId
+                ? await directorReviews.get(command.session.projectId, scope.root, action.replaceReviewId) : undefined;
+              if (action.kind === 'style-sound-start' && action.replaceReviewId && !previous) {
+                reply(failure('NOT_FOUND', '旧风格的正式回执不可用。')); return;
+              }
               if (socket.destroyed) return;
               dispatch(readyWindow, command, undefined, result => {
                 if (!result.ok) return result;
@@ -3904,7 +3945,7 @@ export async function startDesktopAutomation(options: {
                 }
                 return { ...result, data: { ...result.data, ...(proof && { soundMediaEvidence: 'actual-file-digests' }),
                   ...(comparisons.length && { comparisonStatus: 'approved-scene-checked' }) } };
-              });
+              }, undefined, undefined, previous);
             })().catch(() => reply(failure('COMMAND_FAILED', '无法安全核对声画排练来源。')));
           });
           return;
@@ -3947,7 +3988,7 @@ export async function startDesktopAutomation(options: {
             };
             const project = live();
             if (!sameProductionSession(proof.session, command.session) || scope.root !== proof.root ||
-                !project || gridCatalogDigest(project) !== proof.baseline || !gridMediaReady(proof.media)) {
+                !project || gridCatalogDigest(project) !== proof.baseline) {
               reply(failure('REVISION_CONFLICT', '原网格实际素材证明不可用，请重新登记。')); return;
             }
             const media = await pinGridMedia(scope.root, project, proof.shotIds, proof.grid).catch(() => undefined);
@@ -3965,8 +4006,60 @@ export async function startDesktopAutomation(options: {
             const scoped = withinGridMedia && !!isolated?.length &&
               isolated.every(id => proof.isolatedInvalidation!.assetIds.includes(id)) &&
               chosenIds.every(id => proof.isolatedInvalidation!.preservedIds.includes(id));
-            if (proof.replacedArtwork && !withinGridMedia || !media || !scoped && (!gridMediaReady(media) || !isDeepStrictEqual(proof.media, media)) || !current ||
-                gridCatalogDigest(current) !== proof.baseline || gridProofs.get(action.setId) !== proof) {
+            // Casting confirmations always need their exact native ready-row
+            // proof, including a fully-ready registration or a preserved row
+            // after isolated invalidation. Unknown alternative media is only
+            // permissible when absent from the baseline and selected rows.
+            const casting = proof.grid.axes.some(axis => axis.kind === 'casting-role');
+            const castingConfirmation = casting && action.kind === 'confirm';
+            const initiallyIncomplete = !gridMediaReady(proof.media);
+            let independent = false;
+            if (withinGridMedia && media && !proof.media.unresolved && !proof.media.truncated &&
+                !media.unresolved && !media.truncated && casting && (castingConfirmation || initiallyIncomplete)) {
+              const required = new Set<string>();
+              let valid = chosenIds.length > 0;
+              for (const shotId of proof.shotIds) {
+                const closure = projectShotAssetClosure(project, shotId);
+                if (!closure || closure.issueCount) { valid = false; break; }
+                for (const id of closure.assetIds) required.add(id);
+              }
+              const remaining = new Set(chosenIds);
+              for (let offset = 0; valid && remaining.size && offset < 100; offset += 32) {
+                const page = await new Promise<DesktopAutomationResult>(resolve => dispatch(readyWindow,
+                  { name: 'rehearsal', session: command.session, action: { kind: 'batch-status', setId: action.setId, offset, limit: 32 } },
+                  undefined, async result => { resolve(result); return undefined; }));
+                if (!page.ok || page.data.status !== 'batch-status' || page.data.setId !== action.setId ||
+                    page.data.revision !== proof.revision || page.data.baselineDigest !== proof.baseline) { valid = false; break; }
+                const rows = z.array(z.object({ id: z.uuid(), status: z.string(), producerVersion: z.hash('sha256').optional(),
+                  assetIds: z.array(z.uuid()).max(256).optional() })).max(32).safeParse(page.data.rows);
+                if (!rows.success) { valid = false; break; }
+                for (const row of rows.data) if (remaining.has(row.id)) {
+                  if (row.status !== 'ready' || !row.producerVersion || !row.assetIds) { valid = false; break; }
+                  remaining.delete(row.id);
+                  for (const id of row.assetIds) required.add(id);
+                }
+              }
+              if (valid && !remaining.size && required.size <= 256) {
+                // Re-read after renderer round trips. Original unknown bytes
+                // cannot be silently promoted just because they appear later.
+                const pin = await pinProjectMedia(scope.root, project, required).catch(() => undefined);
+                const original = new Map(proof.media.rows.map(row => [row.assetId, row]));
+                const matches = (checked: GridMediaPin) => gridMediaReady(checked) && checked.rows.every(row =>
+                  original.get(row.assetId)?.health === 'ready' && original.get(row.assetId)?.sha256 === row.sha256);
+                independent = !!pin && matches(pin);
+                if (independent && castingConfirmation) finalCastingMedia = async () => {
+                  const latest = live();
+                  if (!latest || gridCatalogDigest(latest) !== proof.baseline || gridProofs.get(action.setId) !== proof) return false;
+                  const final = await pinProjectMediaForCommit(scope.root, latest, required);
+                  const current = live();
+                  return !!final && matches(final.pin) && !!current && gridCatalogDigest(current) === proof.baseline &&
+                    gridProofs.get(action.setId) === proof && final.stillCurrent();
+                };
+              }
+            }
+            if (proof.replacedArtwork && !withinGridMedia || !media || castingConfirmation && !finalCastingMedia ||
+                !scoped && !(initiallyIncomplete && independent) && (!gridMediaReady(media) || !isDeepStrictEqual(proof.media, media)) || !current ||
+                gridCatalogDigest(current) !== proof.baseline || !live() || gridCatalogDigest(live()!) !== proof.baseline || gridProofs.get(action.setId) !== proof) {
               reply(failure('REVISION_CONFLICT', media && gridMediaConflict(proof.media, media) || '原网格实际素材已变化，请重新登记。')); return;
             }
             if (socket.destroyed) return;
@@ -4693,6 +4786,27 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
+      if (command.name === 'rehearsal' && command.action.kind === 'start-sequence' &&
+          command.action.steps && command.action.variant.operations.some(operation => operation.name === 'layer.place')) {
+        const action = command.action;
+        const rejectAdmission = (result: DesktopAutomationResult) => reply(result.ok ? result : { ...result,
+          sequenceAdmission: { planId: action.planId, status: 'not-admitted' } });
+        readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+          if (!scope.ok) { rejectAdmission(scope); return; }
+          void rehearsalDrafts.unavailableGraphImages(command.session.projectId, scope.root, { plan: action })
+            .then(unavailable => {
+              if (socket.destroyed) return;
+              readObservationScope(readyWindow, command.session, action.expectedRevision, live => {
+                if (socket.destroyed) return;
+                if (!live.ok) { rejectAdmission(live); return; }
+                if (live.root !== scope.root) { rejectAdmission(failure('STALE_SESSION', '工程目录已变化。')); return; }
+                dispatch(readyWindow, command, undefined, undefined, undefined, undefined, undefined, undefined,
+                  undefined, undefined, undefined, undefined, undefined, undefined, unavailable);
+              });
+            }).catch(() => rejectAdmission(failure('COMMAND_FAILED', '无法核对新道具素材，未执行排练步骤。')));
+        });
+        return;
+      }
       if (command.name === 'rehearsal' && (command.action.kind === 'sequence-continue' || command.action.kind === 'sequence-prepare-new')) {
         const action = command.action;
         // Only this Main pre-dispatch branch can certify that the requested
@@ -5184,8 +5298,9 @@ export async function startDesktopAutomation(options: {
             }
             if (sequenceMedia.data) try { await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, sequenceMedia.data); }
             catch { release?.(); return failure('REVISION_CONFLICT', '混合续排素材已变化，未采纳。'); }
-            if (comicLiveArtwork?.length) try { await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, comicLiveArtwork); }
-            catch { release?.(); return failure('REVISION_CONFLICT', '换梗现场所需画稿已变化，未采纳。'); }
+            const liveArtwork = comicLiveArtwork ?? changedArtwork;
+            if (liveArtwork?.length) try { await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, liveArtwork); }
+            catch { release?.(); return failure('REVISION_CONFLICT', '试演所需画稿已变化，未采纳。'); }
             if (!await currentComparisons()) {
               release?.(); return failure('REVISION_CONFLICT', '对照的原戏许可或保存来源已变化，未采纳新戏。');
             }
@@ -5196,6 +5311,9 @@ export async function startDesktopAutomation(options: {
                 scope.root !== crossConfirmationProof.root || !await recheckBatchProof(crossConfirmationProof, command.session) ||
                 crossBatchProofs.get(setId) !== crossConfirmationProof)) {
               release?.(); return failure('REVISION_CONFLICT', '跨批素材在正式采纳前已变化，未采纳。');
+            }
+            if (finalCastingMedia && !await finalCastingMedia()) {
+              release?.(); return failure('REVISION_CONFLICT', '独立选角实际素材在正式采纳前已变化，未采纳。');
             }
             if (socket.destroyed) { release?.(); return; }
             dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
@@ -5557,7 +5675,7 @@ export async function startDesktopAutomation(options: {
       let sent = false;
       const unknownMuseWrite = () => sent && (command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding' || command.data.name==='script.causal-cut') && command.data.action.kind !== 'plan';
       const unknownOccurrenceWrite = () => sent && command.data.name === 'rehearsal' &&
-        (command.data.action.kind === 'occurrence-key-accept' || command.data.action.kind === 'occurrence-sound-accept');
+        (command.data.action.kind === 'confirm' || command.data.action.kind === 'occurrence-key-accept' || command.data.action.kind === 'occurrence-sound-accept');
       const transportFailure = (message: string): DesktopAutomationResult => unknownOccurrenceWrite()
         ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: '返工采纳回执未能确认，请核对原候选，不要重复提交。' }
         : unknownMuseWrite()
@@ -5594,6 +5712,39 @@ export async function startDesktopAutomation(options: {
         }
       });
     });
+  });
+  options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF, async (event, value: unknown) => {
+    const request = DesktopProjectHandoffWorkbenchSchema.safeParse(value);
+    if (!trustedSender(event) || !request.success) return failure('INVALID_REQUEST', '本机工程交接请求无效。');
+    const data = request.data;
+    if (data.kind === 'handoff' || data.kind === 'receive-status') {
+      const service = options.seriesTemplates?.projects;
+      // Both authorized workbench and Agent claims share the native reservation.
+      if (!service) return failure('UNAVAILABLE', '本机工程交接不可用。');
+      const action = data.kind === 'handoff' ? data.action : data;
+      if (action.kind === 'claim-unit') return runPortableClaim(service, action);
+      try { return { ok: true, data: await runPortableHandoff(service, action, data.receiveId) }; }
+      catch { return failure('COMMAND_FAILED', '封存字节、工程身份或接收位置无法核实。未覆盖现有工程或素材。'); }
+    }
+    const jobs = options.exportJobs;
+    if (!jobs) return failure('UNAVAILABLE', '正式工程封存不可用。');
+    const command = data.command;
+    if (command.session.sessionId !== sessionId) return failure('STALE_SESSION', '原封存会话已变更。');
+    // Query only the original exact job; a lookup never re-admits an expired job.
+    if (data.kind === 'seal-status') return jobs.inspectPortableCopyJob?.(command) ?? failure('UNAVAILABLE', '原封存回执不可用。');
+    if (!canSealPackage()) return failure('UNAVAILABLE', '请先结算活跃生产，再封存已保存工程。');
+    const window = options.getWindow();
+    if (!window) return failure('UNAVAILABLE', '无法核实当前工程。');
+    const scope = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+      readObservationScope(window, command.session, command.expectedRevision, resolve));
+    if (!scope.ok) return scope;
+    if (!trustedSender(event)) return failure('UNAVAILABLE', '编辑器已关闭。');
+    if (scope.dirty) return failure('UNSAVED_CHANGES', '请先保存源工程，再封存独立副本。');
+    if (options.frameObservation?.has(command.jobId)) return failure('INVALID_REQUEST', '本作业号属于画格观察。');
+    return jobs.request(command, scope.root, false, canSealPackage, command.sourceOperationId
+      ? async () => capturePortableProductionProgress(recoveryStore, command.sourceOperationId!, scope.root,
+        await savedProductionProject(scope.root, command.session.projectId), command.expectedRevision,
+        reviewId => directorReviews.get(command.session.projectId, scope.root, reviewId)) : undefined);
   });
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, (event, value: unknown) =>
     value === undefined && trustedSender(event) ? status : null);
@@ -5664,6 +5815,7 @@ export async function startDesktopAutomation(options: {
   options.ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
   return () => {
     status = null;
+    options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_IMAGE);
