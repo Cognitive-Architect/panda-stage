@@ -47,6 +47,8 @@ import { z } from 'zod';
 import { ANIMATION_MAX_FRAMES, ImageAssetSchema, ProjectSchema } from '../domain';
 import {
   FlaRenderTargetIdSchema,
+  FlaShotPlacementSchema,
+  FlaPlacedLayerSchema,
   FlaStaticSnapshotPreviewErrorCodeSchema,
   FlaStaticSnapshotPreviewSuccessSchema,
 } from './fla-static-snapshot-api';
@@ -220,6 +222,7 @@ export const FlaFrameSequenceCommitRequestSchema = z
     // Preserve the existing image-sequence route unless the user explicitly
     // selects the new formal animation asset mode.
     importAsAnimation: z.boolean().default(false),
+    placement: FlaShotPlacementSchema.extend({ startTimeMs: z.int().nonnegative().optional() }).optional(),
     animationName: z.string().trim().min(1).max(200).optional(),
     source: z
       .object({
@@ -266,7 +269,8 @@ export const FlaFrameSequenceCommitRequestSchema = z
   .refine(
     (request) => request.animationName === undefined || request.importAsAnimation,
     'animationName is only valid for animation imports',
-  );
+  )
+  .refine(request => !request.placement || request.importAsAnimation, 'Only an animation can be placed as a sequence.');
 
 // ---- R2-G commit result: deterministic requested-frame -> ImageAsset mapping ----
 export const FlaFrameSequenceCommitItemSchema = z
@@ -349,6 +353,7 @@ export const FlaFrameSequenceCommitResponseSchema = z.union([
       baseRevision: z.number().int().nonnegative(),
       savedRevision: z.number().int().nonnegative(),
       projectChanged: z.boolean(),
+      placement: FlaPlacedLayerSchema.optional(),
       result: FlaFrameSequenceCommitResultSchema,
     })
     .strict(),

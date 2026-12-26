@@ -1413,7 +1413,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   }),
   z.strictObject({ name: z.literal('fla.sequence.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), sequenceId: z.uuid(), mode: z.enum(['animation', 'images']), animationName: NameSchema.optional(),
-  }).refine(command => command.animationName === undefined || command.mode === 'animation', 'An animation name requires animation mode.'),
+    placement: FlaFrameSequenceCommitRequestSchema.shape.placement,
+  }).refine(command => command.animationName === undefined || command.mode === 'animation', 'An animation name requires animation mode.')
+    .refine(command => !command.placement || command.mode === 'animation', 'A placement requires animation mode.'),
   z.strictObject({ name: z.literal('fla.parts.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), previewId: z.uuid(), operationId: z.uuid(), title: NameSchema,
     confirmation: FlaCharacterCreateRequestSchema.shape.confirmation,
@@ -1425,6 +1427,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('fla.snapshot.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), previewId: z.uuid(), inspectionSessionId: z.uuid(),
     refreshExpired: z.boolean().optional(),
+    placement: FlaStaticSnapshotCommitRequestSchema.shape.placement,
     snapshot: z.strictObject({
       source: FlaStaticSnapshotCommitRequestSchema.shape.source,
       target: FlaStaticSnapshotCommitRequestSchema.shape.target,

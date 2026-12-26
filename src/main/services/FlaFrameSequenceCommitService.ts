@@ -48,6 +48,8 @@
  */
 
 import path from 'node:path';
+import { placeLayerWithOptions } from '../../domain/services/LayerPlacementService';
+import { assertShotEditable } from '../../domain/models/shotFinal';
 import { randomUUID } from 'node:crypto';
 import {
   FlaFrameSequenceCommitRequestSchema,
@@ -326,6 +328,15 @@ export class FlaFrameSequenceCommitService {
       request.baseRevision,
     );
 
+    if (request.placement) {
+      const { shotId, startTimeMs = 0 } = request.placement;
+      const shot = current.project.shots.find(item => item.id === shotId);
+      if (!shot || startTimeMs > shot.durationMs) {
+        return this.failure('INVALID_REQUEST', transaction.projectRoot, 'Choose a valid shot and time for this animation.');
+      }
+      assertShotEditable(current.project, shotId);
+    }
+
     // Per-frame PNG validation. R1 rasterizer output is already
     // bounded, but R2-G re-validates to ensure the bytes held in
     // the acceptance store are still a valid bounded PNG owned by
@@ -526,6 +537,10 @@ export class FlaFrameSequenceCommitService {
         updatedAt: this.now().toISOString(),
       });
     }
+    const placed = request.placement && animation && placeLayerWithOptions(nextProject, request.placement.shotId,
+      { kind: 'animation', animationId: animation.id, startTimeMs: request.placement.startTimeMs ?? 0 },
+      request.placement, () => { throw Error('Expected an animation, not a single image.'); });
+    if (placed) nextProject = placed.project;
     // An all-duplicate PNG animation still changes the formal Project by
     // adding a definition. Regular image imports only change it for new PNGs.
     const projectChanged = request.importAsAnimation || netNewImageAssetCount > 0;
@@ -574,6 +589,7 @@ export class FlaFrameSequenceCommitService {
         baseRevision: current.revision,
         savedRevision: current.revision + 1,
         projectChanged,
+        ...(placed && request.placement ? { placement: { shotId: request.placement.shotId, layerId: placed.layer.id } } : {}),
         result,
       } satisfies FlaFrameSequenceCommitResponse);
     } catch (error) {

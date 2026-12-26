@@ -13,6 +13,7 @@
  * R2-G commit path including the STALE_SEQUENCE guard.
  */
 
+import { ShotService } from '../../src/domain/services/ShotService';
 import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
@@ -230,6 +231,25 @@ afterEach(async () => {
 });
 
 describe('R2-G frame sequence commit: happy path', () => {
+  it('saves the verified animation directly to a shot and leaves no frames on rejected placement', async () => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Arrival', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const frames = [makeFrame(0, 0, 8, 8), makeFrame(1, 0, 9, 8)];
+    const service = h.createService({ sequenceStore: fakeSequenceStore(frames) });
+    const input = request(h, frames, { importAsAnimation: true });
+    expect((await service.commit({ ...input, placement: { shotId, startTimeMs: 4000 } })).ok).toBe(false);
+    expect(await assetEntries(h.projectRoot)).toHaveLength(0);
+    expect(h.current.revision).toBe(0);
+    const response = await service.commit({ ...input, placement: { shotId, startTimeMs: 500 } });
+    expect(response).toMatchObject({ ok: true, savedRevision: 1, placement: { shotId, layerId: expect.any(String) } });
+    if (!response.ok) throw Error('Expected completed placement.');
+    const saved = (await h.projectService.open(h.projectRoot)).project;
+    expect(saved.shots[0]?.layers).toMatchObject([{ id: response.placement?.layerId, startTimeMs: 500,
+      source: { kind: 'animation', animationId: saved.animations[0]!.id } }]);
+    expect(saved.animations[0]!.frames).toHaveLength(2);
+  });
+
   it('imports 3 frames and one formal animation in one revision', async () => {
     const h = await harness();
     const frames = [makeFrame(0, 0, 8, 8), makeFrame(1, 0, 9, 8), makeFrame(2, 0, 8, 9)];

@@ -8,6 +8,7 @@
  * consumes only the confirmed preview bytes supplied by the preview store.
  */
 
+import { ShotService } from '../../src/domain/services/ShotService';
 import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -326,6 +327,33 @@ describe('FlaStaticSnapshotCommitService', () => {
     expect(response.result.asset.name).toBe(
       'scene · 神女-cilisucai.com809 · 第 1 帧',
     );
+  });
+
+  it('saves a selected image and its layer together, reusing the image across placements', async () => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Close-up', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const { png, sha256 } = makePng(8, 8);
+    const confirmed = confirmedPreview(png, sha256);
+    const service = h.createService({ previewStore: previewStore(confirmed) });
+    const place = (id: string) => service.commit({ ...request(h, confirmed),
+      placement: { shotId: id, position: { x: 125, y: 90 }, initialScale: 0.5 } });
+    expect((await place(h.current.project.id)).ok).toBe(false);
+    expect(await assetEntries(h.projectRoot)).toHaveLength(0);
+    expect(h.current.revision).toBe(0);
+    const first = await place(shotId);
+    expect(first).toMatchObject({ ok: true, savedRevision: 1, placement: { shotId, layerId: expect.any(String) } });
+    const next = await place(shotId);
+    expect(next).toMatchObject({ ok: true, savedRevision: 2, result: { status: 'duplicate' } });
+    if (!first.ok || !next.ok) throw Error('Expected completed placements.');
+    const saved = (await h.projectService.open(h.projectRoot)).project;
+    expect(saved.shots[0]?.layers).toEqual([
+      expect.objectContaining({ id: first.placement?.layerId, x: 125, y: 90, scaleX: 0.5,
+        source: { kind: 'asset', assetId: first.result.assetId } }),
+      expect.objectContaining({ id: next.placement?.layerId }),
+    ]);
+    expect(saved.assets).toHaveLength(1);
+    expect(await assetEntries(h.projectRoot)).toHaveLength(1);
   });
 
   it('dedupes when the same snapshot PNG is committed twice', async () => {
