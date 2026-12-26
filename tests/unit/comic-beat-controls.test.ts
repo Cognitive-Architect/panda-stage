@@ -1420,9 +1420,18 @@ it('independently compares two old whole-face listeners and adopts exactly the s
     expect(projectComicListenerOccurrence(repeated, shot.id, privatePlan.projection!, privatePlan.changes)).toEqual(privatePlan.project);
     expect(() => projectComicListenerOccurrence(repeated, shot.id, privatePlan.projection!, privatePlan.changes.slice(1))).toThrow();
     expect(() => planComicListenerOccurrence(repeated, shot.id, { ...privateAlternatives[0]!, scope: { ...scope2, takeId: activeTake } })).toThrow(/演法/u);
-    const trimmed = ProjectSchema.parse({ ...repeated, editorialSequences: [{ ...repeated.editorialSequences![0]!, occurrences:
-      repeated.editorialSequences![0]!.occurrences.map(row => row.id === secondAppearance ? { ...row, sourceInMs: 42 } : row) }] });
-    expect(() => planComicListenerOccurrence(trimmed, shot.id, privateAlternatives[0]!)).toThrow(/裁切/u);
+    const trim = (sourceInMs: number, sourceOutMs: number) => ProjectSchema.parse({ ...repeated,
+      editorialSequences: [{ ...repeated.editorialSequences![0]!, occurrences: repeated.editorialSequences![0]!.occurrences
+        .map(row => row.id === secondAppearance ? { ...row, sourceInMs, sourceOutMs } : row) }] });
+    const trimmed = trim(42, 2000);
+    const afterTrim = planComicListenerOccurrence(trimmed, shot.id, privateAlternatives[0]!);
+    expect(afterTrim.changes).toHaveLength(4);
+    expect(afterTrim.project.shots).toEqual(trimmed.shots);
+    expect(spans(afterTrim.project)[0]!.shot).toEqual(beforeSpans[0]!.shot);
+    expect(spans(afterTrim.project)[1]!.shot.timelineEvents.filter(row => row.layerId === late).map(row => row.startMs))
+      .toEqual([625, 792]);
+    expect(() => planComicListenerOccurrence(trim(542, 2000), shot.id, privateAlternatives[0]!)).toThrow(/范围|裁切/u);
+    expect(() => planComicListenerOccurrence(trim(42, 750), shot.id, privateAlternatives[0]!)).toThrow(/范围|裁切/u);
 
     editorProjectStore.clear(); editorProjectStore.open('repeated-whole-face.pandastage', repeated);
     session.instanceId = editorProjectStore.getProjectInstanceId()!;

@@ -16,9 +16,9 @@ export function comicListenerOccurrenceSource(project: Project, shotId: string, 
   const bounds = resolveOccurrenceExclusiveBounds(project, scope.sequenceId, scope.occurrenceId);
   const { original, span, picked, existing } = bounds;
   if (original.id !== shotId || (picked.takeId ?? existing?.activeId ?? null) !== scope.takeId ||
-      span.rate !== 1 || span.sourceInMs !== 0 || span.sourceOutMs !== span.shot.durationMs ||
+      span.rate !== 1 ||
       picked.dialogueOffsetMs || picked.cueRetimeSelection || picked.intentionalAirborne?.length || picked.intentionalMisses?.length)
-    throw Error('出场演法、裁切、变速或保护收据不适用；保留原版。');
+    throw Error('出场演法、变速或保护收据不适用；保留原版。');
   const source = { ...project, shots: project.shots.map(row => row.id === shotId ? span.shot : row),
     editorialSequences: undefined, activeEditorialSequenceId: undefined, shotTakes: undefined };
   return { ...bounds, source };
@@ -34,8 +34,10 @@ export function comicListenerOccurrenceObservation(project: Project, shotId: str
   if (inputs.some(input => stableReceiptJson(input.scope) !== stableReceiptJson(scope))) return;
   const { source, span, sourceMin, sourceMax } = comicListenerOccurrenceSource(project, shotId, scope);
   const context = comicListenerEnsembleObservation(source, span.shot, inputs.map(nativeDeclaration));
+  // Trims move the origin, not the source clock. Keep the whole common audition
+  // (including the trigger, sound tail and restore) inside this appearance.
   if (!context || context.fromMs < sourceMin || context.toMs > sourceMax)
-    throw Error('共同原速试听越过所选出场范围或转场保护区。');
+    throw Error('试听超出本次出场的独立范围，请保留完整响点、尾音和表情恢复帧。');
   return context;
 }
 
