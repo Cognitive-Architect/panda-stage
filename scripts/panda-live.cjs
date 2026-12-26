@@ -693,7 +693,7 @@ async function findLiveSessions(options) {
 }
 
 const visualCommands = ['library.preview', 'asset.image.read', 'animation.frame.read',
-  'character.appearance.read', 'fla.inspect.preview.status', 'fla.inspect.parts.status'];
+  'character.appearance.read', 'fla.inspect.preview.status', 'fla.inspect.parts.status', 'fla.inspect.parts.refetch'];
 
 async function deliverImages(data, folder) {
   const formats = new Map([['image/png', 'png'], ['image/jpeg', 'jpg'], ['image/webp', 'webp'],

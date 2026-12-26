@@ -1614,7 +1614,6 @@ interface HeldPartPreviewResult {
 }
 
 export class FlaPartPreviewService {
-  private static readonly MAX_HELD_PLANS = 8;
   private readonly flaImportService: FlaImportService;
   private readonly renderSession: FlaStaticSnapshotRenderSession;
   private readonly rasterizer: FlaStaticSnapshotRasterizer;
@@ -1917,6 +1916,12 @@ export class FlaPartPreviewService {
         (generation !== undefined && held.plan.generation !== generation) ||
         held.parts?.some((part) => part.partStatus === 'invalidated')) return null;
     return structuredClone(held.plan);
+  }
+
+  /** Main-only read of the current units, including invalidated ones. Never a commit authorization. */
+  getPreviewParts(planId: string, sessionId: string, generation: number): readonly FlaPartPreviewPart[] | null {
+    const held = this.getValidHeldResult(planId);
+    return held?.plan.sessionId === sessionId && held.plan.generation === generation ? held.parts : null;
   }
 
   /**
@@ -3759,6 +3764,7 @@ export class FlaPartPreviewService {
           sourceAddress: part.sourceAddress,
           adapterIdentity: part.adapterIdentity,
           sourceDefinitionFrameCount: part.sourceDefinitionFrameCount,
+          graphicInstanceImportable: part.graphicInstanceImportable,
           layerName: part.layerName,
           drawOrder: part.drawOrder,
           ...(part.occurrencePath ? { occurrencePath: Object.freeze([...part.occurrencePath]) } : {}),
@@ -3798,7 +3804,7 @@ export class FlaPartPreviewService {
         this.deleteHeldPlan(existingId);
       }
     }
-    while (this.heldResultsByPlanId.size >= FlaPartPreviewService.MAX_HELD_PLANS) {
+    while (this.heldResultsByPlanId.size >= FLA_PART_PREVIEW_LIMITS.maxHeldPlans) {
       const oldestId = this.heldResultsByPlanId.keys().next().value;
       if (oldestId === undefined) break;
       this.deleteHeldPlan(oldestId);

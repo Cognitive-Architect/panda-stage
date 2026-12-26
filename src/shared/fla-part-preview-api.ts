@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { FLA_STATIC_SNAPSHOT_LIMITS, FlaRenderTargetIdSchema } from './fla-static-snapshot-api';
 
 export const FLA_PART_PREVIEW_LIMITS = Object.freeze({
+  maxHeldPlans: 8,
   maxParts: 24,
   maxOccurrenceDepth: 64,
   maxCompositionInputBytes: 32 * 1024 * 1024,
