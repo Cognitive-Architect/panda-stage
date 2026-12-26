@@ -11,13 +11,80 @@ async function fixture(packaged = false) {
   const page = path.join(root, 'hidden.html');
   await writeFile(page, '<script src="./assets/hidden-abcdef12.js"></script>');
   const window = { visualCacheIdentity: 'canvas:png:0', invalidateVisualCache: vi.fn() };
-  const gpu = vi.fn(async () => ({ gpuDevice: [{ active: true }], auxAttributes: { glRenderer: 'ANGLE' } }));
+  const gpu = vi.fn<() => Promise<unknown>>(async () => ({
+    gpuDevice: [{ active: true, vendorId: 5140 }], auxAttributes: { glRenderer: 'ANGLE' },
+  }));
   const app = {
     isPackaged: packaged, getPath: () => root, getGPUInfo: gpu, getGPUFeatureStatus: () => ({ rasterization: 'enabled' }),
     commandLine: { hasSwitch: () => false, getSwitchValue: () => '' }, getLocale: () => 'zh-CN',
   };
   return { root, page, window, gpu, start: () => startVisualReuse(app, window, page) };
 }
+
+const pendingGpu = {
+  gpuDevice: [{ active: false, vendorId: 0, deviceId: 0 }],
+  auxAttributes: { inProcessGpu: true, glImplementationParts: '(gl=none,angle=none)', skiaBackendType: 'None' },
+};
+
+it('recovers the same packaged identity after Chromium initially reports an uninitialized GPU', async ({ onTestFinished }) => {
+  vi.stubEnv('VITE_DEV_SERVER_URL', '');
+  const f = await fixture(true);
+  onTestFinished(() => rm(f.root, { recursive: true, force: true }));
+  f.gpu.mockResolvedValueOnce(pendingGpu);
+  const early = f.start();
+  await early.ready;
+  expect(early.visualIntermediate?.active).toBe(false);
+  expect(early.readVisualEpoch()).toBeUndefined();
+  await early.retryAfterWindowLoad();
+  const normal = f.start();
+  await normal.retryAfterWindowLoad();
+  expect(normal.visualIntermediate?.active).toBe(true);
+  expect(early.visualIntermediate?.rendererIdentity).toBe(normal.visualIntermediate?.rendererIdentity);
+  expect(early.readVisualEpoch()).toBe(normal.readVisualEpoch());
+  expect(f.gpu).toHaveBeenCalledTimes(3);
+});
+
+it('recovers after the startup deadline without waiting on the original request', async ({ onTestFinished }) => {
+  vi.stubEnv('VITE_DEV_SERVER_URL', '');
+  const f = await fixture();
+  onTestFinished(() => rm(f.root, { recursive: true, force: true }));
+  f.gpu.mockImplementationOnce(() => new Promise(() => {}));
+  const reuse = f.start();
+  await reuse.retryAfterWindowLoad();
+  expect(reuse.readVisualEpoch()).toBeTruthy();
+  expect(f.gpu).toHaveBeenCalledTimes(2);
+});
+
+it('bounds the retry and never persists an uninitialized or lost GPU', async ({ onTestFinished }) => {
+  vi.stubEnv('VITE_DEV_SERVER_URL', '');
+  const f = await fixture(true);
+  onTestFinished(() => rm(f.root, { recursive: true, force: true }));
+  f.gpu.mockResolvedValue(pendingGpu);
+  const unknown = f.start();
+  await unknown.retryAfterWindowLoad();
+  await unknown.retryAfterWindowLoad();
+  expect(f.gpu).toHaveBeenCalledTimes(2);
+  expect(unknown.visualIntermediate?.active).toBe(false);
+  expect(unknown.readVisualEpoch()).toBeUndefined();
+
+  const lost = f.start();
+  await lost.ready;
+  lost.invalidate();
+  await lost.retryAfterWindowLoad();
+  expect(f.gpu).toHaveBeenCalledTimes(3);
+  expect(lost.visualIntermediate?.active).toBe(false);
+});
+
+it('accepts an initialized GL vendor even without a device vendor id', async ({ onTestFinished }) => {
+  vi.stubEnv('VITE_DEV_SERVER_URL', '');
+  const f = await fixture();
+  onTestFinished(() => rm(f.root, { recursive: true, force: true }));
+  f.gpu.mockResolvedValue({ gpuDevice: [{ vendorId: 0 }], auxAttributes: { glVendor: 'Mesa' } });
+  const reuse = f.start();
+  await reuse.retryAfterWindowLoad();
+  expect(reuse.readVisualEpoch()).toBeTruthy();
+  expect(f.gpu).toHaveBeenCalledOnce();
+});
 
 it('retires the old window and frames when a static source build changes in place', async ({ onTestFinished }) => {
   vi.stubEnv('VITE_DEV_SERVER_URL', '');

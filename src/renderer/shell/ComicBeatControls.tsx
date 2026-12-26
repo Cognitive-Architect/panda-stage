@@ -333,7 +333,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
           setKnowledge(''); setExpression(previous => ({ ...previous, listener: '', face: '' }));
           setGaze(previous => ({ ...previous, listener: '', target: '', head: '', eye: '' }));
         }}><option value="">独立完整源镜</option>{appearances.map(row => <option key={row.occurrenceId} value={row.occurrenceId}>第 {row.index} 次出场 · 私有演法</option>)}</select></label>}
-        {privateAppearance && !privateAvailable && <p>此出场的裁切、变速或保护关系不支持独立换脸，保留原版。</p>}
+        {privateAppearance && !privateAvailable && <p>此出场的演法、变速或保护关系不支持独立换脸，保留原版。</p>}
         {privateAvailable && <p>本次出场仅试演整脸换表情，其它出场与原镜保持。</p>}
         <label>触发对白原声／动作／拟音<select value={listenLineId} onChange={event => { setListenLine(event.target.value); setEnsemble(undefined); setSilentListener(''); setListenReaction(''); setKnowledge(''); setExpression(previous => ({ ...previous, listener: '', face: '' })); setGaze(previous => ({ ...previous, listener: '', target: '', head: '', eye: '' })); }}>
           <option value="">选择明确触发</option>{reactionShot.dialogues.filter(row => row.speakerLayerId && row.audioClipId && !row.voiceSplice).map(row =>

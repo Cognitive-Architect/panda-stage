@@ -57,6 +57,7 @@ function probeOutput(file) {
 
 const originalShow = dialog.showOpenDialog;
 const originalSave = dialog.showSaveDialog;
+const originalMessage = dialog.showMessageBox;
 dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectRoot] });
 dialog.showSaveDialog = async () => ({ canceled: false, filePath: cancelledFile });
 require(path.join(root, 'dist-electron/main/index.js'));
@@ -85,6 +86,16 @@ async function clickTaskAction(label) {
     button?.click();
     return Boolean(button);
   })()`, true);
+}
+
+// The initial export and every retry of current content reopen the workbench.
+async function chooseOutput() {
+  await waitFor(() => {
+    const button = [...document.querySelectorAll('[data-testid="export-options-dialog"] button')]
+      .find(node => !node.disabled && node.textContent.trim() === '选择输出位置');
+    button?.click();
+    return Boolean(button);
+  }, 'choose a real output from the export settings');
 }
 
 async function waitForTerminal(previous) {
@@ -141,13 +152,7 @@ async function run() {
   }));
   assert.equal(settings.dialog, true, 'the export settings dialog opens from the command bar');
   fs.writeFileSync(path.join(acceptance, 'export-settings.png'), (await win.webContents.capturePage()).toPNG());
-  const submitted = await js(() => {
-    const button = [...document.querySelectorAll('[data-testid="export-options-dialog"] button')]
-      .find(node => node.textContent.trim() === '选择输出位置');
-    button?.click();
-    return Boolean(button);
-  });
-  assert.equal(submitted, true, 'the export dialog submits the real output request');
+  await chooseOutput();
   const cancelAttempt = await waitFor(() => {
     const task = document.querySelector('[data-testid="export-task-surface"]');
     const status = task?.dataset.taskStatus;
@@ -169,6 +174,7 @@ async function run() {
 
   dialog.showSaveDialog = async () => ({ canceled: false, filePath: exportFile });
   assert(await clickTaskAction('按当前内容重新导出'), 'cancelled task offers retry');
+  await chooseOutput();
   const taskStatus = await waitForTerminal('cancelled');
   assert.equal(taskStatus, 'completed', 'the real export task completes: ' +
     (await js(() => document.querySelector('[data-testid="export-task-surface"]')?.innerText ?? 'No export task')));
@@ -182,16 +188,36 @@ async function run() {
 
   const media = probeOutput(exportFile);
   const existingBytes = fs.readFileSync(exportFile);
+  let confirmations = 0;
+  dialog.showMessageBox = async (_window, options) => {
+    assert.equal(options.title, '替换已有作品？');
+    assert.equal(options.detail, exportFile);
+    assert.equal(options.cancelId, 0);
+    assert.equal(options.defaultId, 0);
+    if (++confirmations === 1) return { response: options.cancelId };
+    // The second attempt races a change to this fixture, never a user file.
+    const stat = fs.statSync(exportFile);
+    fs.utimesSync(exportFile, stat.atime, new Date(stat.mtimeMs - 3000));
+    return { response: 1 };
+  };
   assert(await clickTaskAction('再次导出'), 'completed receipt offers re-export');
+  await chooseOutput();
+  assert.equal(await waitForTerminal(), 'completed', 'declining replacement restores the prior receipt');
+  assert.equal(confirmations, 1);
+  assert.deepEqual(fs.readFileSync(exportFile), existingBytes, 'declining leaves existing output untouched');
+  assert(await clickTaskAction('再次导出'), 'can retry after declining replacement');
+  await chooseOutput();
   const conflictStatus = await waitForTerminal('completed');
-  assert.equal(conflictStatus, 'failed', 'choosing an existing MP4 must be rejected');
+  assert.equal(confirmations, 2);
+  assert.equal(conflictStatus, 'failed', 'approval must not replace an MP4 changed during confirmation');
   assert((await js(() => document.querySelector('.export-task-issues')?.textContent ?? ''))
-    .includes('输出文件已存在，正式导出不会覆盖现有 MP4。'), 'failure must be the overwrite protection');
+    .includes('选择输出位置后，目标文件已出现、消失或发生变化。'), 'failure must be the overwrite protection');
   assert.deepEqual(fs.readFileSync(exportFile), existingBytes, 'existing output is not overwritten');
 
   const exportFile2 = path.join(acceptance, 'R06 export 2.mp4');
   dialog.showSaveDialog = async () => ({ canceled: false, filePath: exportFile2 });
   assert(await clickTaskAction('按当前内容重新导出'), 'failed task offers retry');
+  await chooseOutput();
   const secondStatus = await waitForTerminal('failed');
   assert.equal(secondStatus, 'completed', 'recovery to a new output completes');
   const secondMedia = probeOutput(exportFile2);
@@ -211,10 +237,12 @@ async function run() {
 run().then(() => {
   dialog.showOpenDialog = originalShow;
   dialog.showSaveDialog = originalSave;
+  dialog.showMessageBox = originalMessage;
   setTimeout(() => app.exit(0), 200);
 }).catch(error => {
   console.error(error);
   dialog.showOpenDialog = originalShow;
   dialog.showSaveDialog = originalSave;
+  dialog.showMessageBox = originalMessage;
   setTimeout(() => app.exit(1), 200);
 });

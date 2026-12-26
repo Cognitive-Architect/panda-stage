@@ -127,7 +127,7 @@ function expressionScope(project: Project, shotId: string, scope: ExpressionScop
   if (scope.sequenceId && scope.occurrenceId) {
     const bounds = resolveOccurrenceExclusiveBounds(project, scope.sequenceId, scope.occurrenceId);
     const { span, picked, existing } = bounds;
-    if (bounds.original.id !== shotId || span.rate !== 1 || span.sourceInMs !== 0 || span.sourceOutMs !== span.shot.durationMs || span.shot.recurringRules?.length || span.shot.projectedCompositionId ||
+    if (bounds.original.id !== shotId || span.rate !== 1 || span.shot.recurringRules?.length || span.shot.projectedCompositionId ||
         picked.dialogueOffsetMs || picked.cueRetimeSelection || picked.intentionalAirborne?.length || picked.intentionalMisses?.length) return;
     return { shot: span.shot, identity: [scope.sequenceId, scope.occurrenceId, picked.takeId ?? existing?.activeId ?? null,
       bounds.sourceMin, bounds.sourceMax], sourceMin: bounds.sourceMin, sourceMax: bounds.sourceMax };
@@ -136,16 +136,19 @@ function expressionScope(project: Project, shotId: string, scope: ExpressionScop
   return { shot, identity: [null, null, null, 0, shot.durationMs], sourceMin: 0, sourceMax: shot.durationMs };
 }
 
-function expressionTrigger(project: Project, shot: Shot, proof: NonNullable<ReturnType<typeof readOwnedListenerExpressionPair>>['proof']) {
+function expressionTrigger(project: Project, shot: Shot, proof: NonNullable<ReturnType<typeof readOwnedListenerExpressionPair>>['proof'],
+  window?: { sourceMin: number; sourceMax: number }) {
+  const fits = (row: { startMs: number; endMs: number }) =>
+    !window || row.startMs >= window.sourceMin && row.endMs <= window.sourceMax;
   if (proof.dialogueId) {
     const line = shot.dialogues.find(row => row.id === proof.dialogueId);
     const clip = line && shot.audioClips.find(row => row.id === line.audioClipId);
-    return line && clip && [line, clip, project.assets.find(row => row.id === clip.assetId)];
+    return line && clip && fits(line) && fits(clip) && [line, clip, project.assets.find(row => row.id === clip.assetId)];
   }
   const trigger = proof.eventTrigger;
-  if (trigger?.kind === 'action') return shot.timelineEvents.find(row => row.id === trigger.eventId);
+  if (trigger?.kind === 'action') return shot.timelineEvents.find(row => row.id === trigger.eventId && fits(row));
   const clip = trigger?.kind === 'sfx' ? shot.audioClips.find(row => row.id === trigger.clipId) : undefined;
-  return clip && [clip, project.assets.find(row => row.id === clip.assetId)];
+  return clip && fits(clip) && [clip, project.assets.find(row => row.id === clip.assetId)];
 }
 
 /** Query actual owned expression pairs for a source or exact private appearance.
@@ -159,7 +162,7 @@ export function readGeneratedListenerExpressionMembers(project: Project, shotId:
     return shot.timelineEvents.flatMap(event => {
       if (event.layerId !== layerId) return [];
       const pair = readOwnedListenerExpressionPair(shot, event.id, project.fps);
-      if (!pair || !expressionTrigger(project, shot, pair.proof) || !isValidFrameTime(pair.begin.startMs) || !isValidFrameTime(pair.restore.startMs) ||
+      if (!pair || !expressionTrigger(project, shot, pair.proof, selected) || !isValidFrameTime(pair.begin.startMs) || !isValidFrameTime(pair.restore.startMs) ||
           pair.begin.startMs < selected.sourceMin || pair.restore.startMs >= selected.sourceMax) return [];
       const characterId = actor.source.kind === 'character' ? actor.source.characterId : undefined;
       const definition = project.characters.find(row => row.id === characterId);
@@ -382,10 +385,27 @@ export function planNativeGroupRetime(base: Project, edited: Project, shotId: st
         const eventRef = (id: string) => ids.includes(id);
         check(label, Math.min(fromMs, toMs), Math.max(endMs, toEndMs));
         const selected = expressionScope(scopeProject, shotId, scope)!;
+        // A selected SFX may have moved in the sound pass of this very group.
+        // Only accept the same clip, translated intact, with both members following.
+        const trigger = pair.proof.eventTrigger;
+        const oldClip = trigger?.kind === 'sfx' && row.mode === 'follow' &&
+          input.soundGroup?.clips.find(item => item.mode === 'follow' && item.expected.id === trigger.clipId)?.expected;
+        const newClip = oldClip && current.audioClips.find(clip => clip.id === oldClip.id);
+        // A difference of two integer key times may round either way (e.g.
+        // two frames at 24 fps are either 83 or 84 ms). Never drift a frame.
+        const followed = oldClip && newClip && Math.abs(newClip.startMs - oldClip.startMs - shift * 1000 / base.fps) < 1 &&
+          newClip.startMs >= selected.sourceMin && newClip.endMs <= selected.sourceMax &&
+          stableReceiptJson({ ...oldClip, startMs: newClip.startMs, endMs: oldClip.endMs + newClip.startMs - oldClip.startMs }) === stableReceiptJson(newClip);
+        // A face may ride an unchanged transform control. Native audition
+        // below still verifies its evaluated visibility at both schedules.
+        const parent = sourceLayer.parentLayerId && original.layers.find(layer => layer.id === sourceLayer.parentLayerId);
+        const stableControl = parent && parent.source.kind === 'control' && !parent.parentLayerId &&
+          !parent.parentKeys?.length && !parent.parentAttachment && !parent.animationTimeLink &&
+          stableReceiptJson(parent) === stableReceiptJson(current.layers.find(layer => layer.id === parent.id));
         if (toMs < selected.sourceMin || toEndMs >= selected.sourceMax ||
-            stableReceiptJson(expressionTrigger(base, original, pair.proof)) !== stableReceiptJson(expressionTrigger(project, current, pair.proof)) ||
+            (!followed && stableReceiptJson(expressionTrigger(base, original, pair.proof)) !== stableReceiptJson(expressionTrigger(project, current, pair.proof))) ||
             sourceLayer.contactPasses?.length || sourceLayer.contactMarks?.length || sourceLayer.endEffectorLocks?.length || sourceLayer.doorGrip ||
-            sourceLayer.animationTimeLink || sourceLayer.parentAttachment || sourceLayer.parentLayerId || sourceLayer.parentKeys?.length ||
+            sourceLayer.animationTimeLink || sourceLayer.parentAttachment || (sourceLayer.parentLayerId && !stableControl) || sourceLayer.parentKeys?.length ||
             sourceLayer.maskTargets?.length || sourceLayer.pinWarp || sourceLayer.proceduralMotion || sourceLayer.controllerTracks?.length ||
             sourceLayer.effectStack?.length || sourceLayer.visualEffects || sourceLayer.particleEmitter ||
             hasTimingContactDependency(scopeProject, current, layerId, ids,
@@ -404,7 +424,7 @@ export function planNativeGroupRetime(base: Project, edited: Project, shotId: st
         // the native independent expression planner, never write the source
         // or its editorial metadata from this temporary view.
         const isolated = { ...project, editorialSequences: undefined, activeEditorialSequenceId: undefined, shotTakes: undefined };
-        const result = retimeOwnedListenerExpressionPair(isolated, shotId, row.beginEventId, shift);
+        const result = retimeOwnedListenerExpressionPair(isolated, shotId, row.beginEventId, shift, followed ? original : undefined);
         const alternate = result.shots.find(shot => shot.id === shotId)!;
         const updated = readOwnedListenerExpressionPair(alternate, row.beginEventId, base.fps);
         if (!updated || updated.begin.startMs !== toMs || updated.restore.startMs !== toEndMs ||

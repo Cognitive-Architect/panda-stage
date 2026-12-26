@@ -270,6 +270,47 @@ it.each(['0', 'mute'])('keeps fractional frames across silent loops with selecti
     }
   }));
 
+it('recovers a pose after a short delayed refresh without seeking or building up audio lag', () =>
+  withComparisonPlayer(async ({ listen, audio, play, frame, advance }) => {
+    vi.spyOn(audio, 'play').mockResolvedValue(undefined);
+    Object.defineProperty(audio, 'paused', { get: () => false });
+    listen.value = '1';
+    play();
+    await Promise.resolve();
+    audio.currentTime = .092;
+    advance(97);
+    expect(frame()).toBe('F21');
+    expect(audio.currentTime).toBe(.092);
+    audio.currentTime = .107;
+    advance(15);
+    expect(frame()).toBe('F22');
+    audio.currentTime = .123;
+    advance(16);
+    expect(frame()).toBe('F23');
+    audio.currentTime = .282;
+    advance(159);
+    expect(frame()).toBe('F26');
+    expect(audio.currentTime).toBe(.282);
+  }));
+
+it('keeps the earliest pose still in sync after two delayed refreshes at the bag impact', () =>
+  withComparisonPlayer(async ({ listen, audio, play, frame, advance }) => {
+    vi.spyOn(audio, 'play').mockResolvedValue(undefined);
+    Object.defineProperty(audio, 'paused', { get: () => false });
+    listen.value = '1';
+    play();
+    await Promise.resolve();
+    for (const [interval, time, expected] of [
+      [42, .040, 'F21'], [117, .157, 'F22'], [50, .209, 'F23'],
+      [33, .240, 'F24'], [17, .257, 'F25'], [17, .274, 'F26'],
+    ] as const) {
+      audio.currentTime = time;
+      advance(interval);
+      expect(frame()).toBe(expected);
+      expect(audio.currentTime).toBe(time);
+    }
+  }));
+
 it('holds on buffering, resumes with the track and ignores recovery after muting', () =>
   withComparisonPlayer(async ({ view, listen, audio, play, frame, status, queuedCount, advance }) => {
     vi.spyOn(audio, 'play').mockResolvedValue(undefined);

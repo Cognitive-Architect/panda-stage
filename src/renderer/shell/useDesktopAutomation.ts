@@ -44,7 +44,7 @@ interface EditorTransportState {
   previewOpen: boolean;
   save: 'saved' | 'dirty' | 'saving' | 'failed';
 }
-type EditorState = { readPreviewGeneration?: () => number | undefined; autoCameraEnabled?: boolean; readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean };
+type EditorState = { closePreview?: () => void; readPreviewGeneration?: () => number | undefined; autoCameraEnabled?: boolean; readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean };
 
 /** Commands share the live editor and wait for locally started gestures to finish. */
 export function useDesktopAutomation(state: EditorState): void {
@@ -206,7 +206,7 @@ export function useDesktopAutomation(state: EditorState): void {
           });
           return;
         }
-        bridge?.respond({ requestId: request.requestId, result: executeDesktopAutomationEdit(request, latest.current.previewDraft, latest.current.readPreviewGeneration) });
+        bridge?.respond({ requestId: request.requestId, result: executeDesktopAutomationEdit(request, latest.current.previewDraft, latest.current.readPreviewGeneration, latest.current.closePreview) });
       }
     }
 

@@ -494,7 +494,8 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true, unavailableOcclusionAssets?: ReadonlySet<string>, occlusionLegacyCameraMode: 'static' | 'speaker-focus' = 'static', readPreviewGeneration?: () => number | undefined): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true, unavailableOcclusionAssets?: ReadonlySet<string>, occlusionLegacyCameraMode: 'static' | 'speaker-focus' = 'static', readPreviewGeneration?: () => number | undefined,
+  closePreview?: () => void): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -631,7 +632,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
       current, directorReceipt: request.directorReceipt,
       occurrenceKeyMediaProbe: request.occurrenceKeyMediaProbe, verifiedVisibleHandMarkId: request.verifiedVisibleHandMarkId,
-      readPreviewGeneration,
+      readPreviewGeneration, closePreview,
       verifiedSoundAssetId: typeof verifiedIntentMedia === 'string' ? verifiedIntentMedia : undefined,
       readLive: () => {
         const snapshot = editorProjectStore.getSnapshot();

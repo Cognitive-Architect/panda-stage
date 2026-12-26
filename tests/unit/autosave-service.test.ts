@@ -27,6 +27,23 @@ describe('AutosaveService', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
+  it('checks the live revision without copying drawings on every frame check', () => {
+    const service = new AutosaveService({ recoveryService: recoveryService(vi.fn()) });
+    const base = { projectRoot: PROJECT_ROOT, project: project('First'), openInstanceId: 11, dirty: false, revision: 0 };
+    service.track(base);
+    const clone = vi.spyOn(globalThis, 'structuredClone');
+    try {
+      expect(service.getProjectSnapshotIdentity(PROJECT_ROOT)).toEqual({
+        project: { id: base.project.id }, openInstanceId: 11, dirty: false, revision: 0,
+      });
+      expect(clone).not.toHaveBeenCalled();
+    } finally { clone.mockRestore(); }
+    service.update({ ...base, project: { ...base.project, name: 'Edited' }, revision: 1, dirty: true });
+    expect(service.getProjectSnapshotIdentity(PROJECT_ROOT)).toMatchObject({ revision: 1, dirty: true });
+    expect(service.getProjectSnapshotIdentity(PROJECT_ROOT + '-other')).toBeNull();
+    service.stopAll();
+  });
+
   it('borrows the same validated canvas snapshot until the next edit', () => {
     const service = new AutosaveService({ recoveryService: recoveryService(vi.fn()) });
     const disk = project('First');

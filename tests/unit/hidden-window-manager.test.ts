@@ -152,6 +152,33 @@ describe('HiddenWindowManager frame failure correlation', () => {
     expect(manager.getDiagnostics().windowOpen).toBe(false);
   });
 
+  it('keeps the renderer warm across a fully reused comparison without extending the previous frame lease', async () => {
+    vi.useFakeTimers();
+    const manager = new HiddenWindowManager();
+    const finish = manager.beginBoundedFormalReuse();
+    const ready = manager.prepareJob('formal');
+    manager.markReady(42);
+    await ready;
+    const jobId = randomUUID();
+    const load = manager.loadFormal({ jobId, cameraMode: 'static', project: {} as Project, media: [] });
+    manager.markFormalLoaded(42, { jobId, acknowledged: true });
+    await load;
+    manager.releaseJob(jobId);
+    finish();
+    await vi.advanceTimersByTimeAsync(1200);
+    const replay = manager.beginBoundedFormalReuse();
+    await vi.advanceTimersByTimeAsync(1200);
+    replay.touch();
+    await vi.advanceTimersByTimeAsync(1200);
+    replay();
+    await vi.advanceTimersByTimeAsync(900);
+    replay.touch(); // A finished comparison no longer counts as activity.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(manager.getDiagnostics()).toMatchObject({ windowOpen: true, loadedJobId: null });
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(manager.getDiagnostics().windowOpen).toBe(false);
+  });
+
   it('retains one quiet formal Window between authorized batch turns but releases the previous frame owner', async () => {
     const manager = new HiddenWindowManager();
     const finishBatch = manager.beginBoundedFormalReuse();

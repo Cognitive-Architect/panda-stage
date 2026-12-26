@@ -63,6 +63,14 @@ export function startVisualReuse(app: VisualRuntime, window: { readonly visualCa
     ]);
     if (probeGeneration !== generation || invalidated) return;
     if (!gpu) { reason = 'gpu-info-timeout'; return; }
+    // Electron can resolve "complete" on an unrelated GPU update. Chromium's
+    // GPUInfo::IsInitialized requires a vendor id or a GL vendor. Never bind
+    // the empty adapter to the entire session, including its disk checkpoints.
+    const info = gpu as { gpuDevice?: { vendorId?: number }[]; auxAttributes?: { glVendor?: string } };
+    if (info.gpuDevice?.[0]?.vendorId === 0 && !info.auxAttributes?.glVendor) {
+      reason = 'gpu-uninitialized';
+      return;
+    }
     const switches = ['disable-gpu', 'disable-gpu-compositing', 'use-gl', 'use-angle', 'use-vulkan',
       'force-color-profile', 'enable-features', 'disable-features'];
     const fingerprint = await fingerprintPackagedVisualRenderer(
@@ -85,8 +93,16 @@ export function startVisualReuse(app: VisualRuntime, window: { readonly visualCa
     });
   }
   let ready = probe();
+  let retried = false;
   return {
     visualIntermediate, readVisualEpoch, get ready() { return ready; },
+    async retryAfterWindowLoad() {
+      await ready;
+      if (invalidated || retried || (reason !== 'gpu-uninitialized' && reason !== 'gpu-info-timeout')) return;
+      retried = true;
+      ready = probe();
+      await ready;
+    },
     invalidate() {
       invalidated = true;
       visualIntermediate?.disable();
