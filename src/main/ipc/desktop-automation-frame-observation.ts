@@ -2390,15 +2390,15 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
     const admittedFlatEpoch = verifiedFlatReuse ? readVisualEpoch?.() : undefined;
     const reusable = new Map<string, { sourceId: string; frames: Map<number, Job> }>();
-    function matchingFrames(source: Batch, sourceId: string, visualEpoch?: string, directOnly = true,
+    function matchingFrames(source: Batch, sourceId: string, visualEpoch?: string,
       indexes?: ReadonlySet<number>) {
       const captured = retainedContinuousFrames(source, sourceId, indexes);
       return new Map((indexes ? [...indexes] : frameIndexes!).flatMap(frame => {
         const retained = captured.get(frame);
-        // Only attach direct frame owners to borrowedFrames; callers scoring
-        // full-window matches pass directOnly = false to include cross-occurrence aliases.
-        const ownsFrame = !directOnly || retained?.job.frames?.some(row => row.frameIndex === frame);
-        return retained && ownsFrame && (visualEpoch === undefined || retained.job.flatRendererEpoch === visualEpoch)
+        // A verified cut can use a repeated occurrence even if the owning PNG
+        // was drawn outside the new window. Other reuse modes need a direct owner.
+        const eligible = verifyCutReuse || retained?.job.frames?.some(row => row.frameIndex === frame);
+        return retained && eligible && (visualEpoch === undefined || retained.job.flatRendererEpoch === visualEpoch)
           ? [[frame, retained.job] as const] : [];
       }));
     }
@@ -2434,19 +2434,28 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       if (verifyCutReuse && !previousId) {
         // Ordinary repeat clicks and the CLI share the same bounded receipts.
-        // Prefer a full-window match across every variant (e.g. undo/return), then
-        // any all-variants match, then a single-variant match.
+        // Prefer donors covering every variant, then the most matching frames.
+        // A quick look at the tail must not displace an intact longer comparison.
         const epoch = readVisualEpoch?.();
         if (epoch) {
           const candidates = [...batches.values()].reverse().filter(source =>
             source.status === 'completed' && source.reusableRenderScope === batch.reusableRenderScope);
           const matchCount = (source: Batch, variantId: string) =>
             source.reusableVariants?.get(variantId) === batch.reusableVariants!.get(variantId)
-              ? matchingFrames(source, variantId, epoch, false).size : 0;
+              ? matchingFrames(source, variantId, epoch).size : 0;
           const fullWindow = frameIndexes?.length ?? 0;
-          previousBatch = (fullWindow > 0 ? candidates.find(source => variants.every(variant => matchCount(source, variant.id) === fullWindow)) : undefined)
-            ?? candidates.find(source => variants.every(variant => matchCount(source, variant.id) > 0))
-            ?? candidates.find(source => variants.some(variant => matchCount(source, variant.id) > 0));
+          let bestCoverage = 0, bestMatchesEveryVariant = false;
+          for (const source of candidates) {
+            const counts = variants.map(variant => matchCount(source, variant.id));
+            const matchesEveryVariant = counts.every(count => count > 0);
+            const coverage = counts.reduce((sum, count) => sum + count, 0);
+            if (matchesEveryVariant !== bestMatchesEveryVariant ? matchesEveryVariant : coverage > bestCoverage) {
+              previousBatch = source;
+              bestCoverage = coverage;
+              bestMatchesEveryVariant = matchesEveryVariant;
+            }
+            if (matchesEveryVariant && coverage === fullWindow * variants.length) break;
+          }
         }
       }
       if (previousBatch) {
@@ -2481,7 +2490,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           const sources = exact ? [variant.id] : evidence ? [...previousBatch.reusableNativeChanges ?? []]
             .flatMap(([id, key]) => key === evidence && !reserved.has(id) ? [id] : []) : [];
           for (const sourceId of sources) {
-            const frames = matchingFrames(previousBatch, sourceId, undefined, !stagedCutProof);
+            const frames = matchingFrames(previousBatch, sourceId);
             if (frames.size) {
               reusable.set(variant.id, { sourceId, frames });
               reserved.add(sourceId);
@@ -2568,16 +2577,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return fail('UNAVAILABLE', 'The observation queue has reached its resource limit.');
     }
     function attachBorrowed(source: Batch, reuseAudio: boolean, matchFrozenSource = true,
-      loans = reusable, includeAliases = false) {
+      loans = reusable) {
       if (matchFrozenSource) batch.frozenMedia.matchFrozenSource(source.frozenMedia);
       batch.borrowedJobs ??= new Set();
       for (const [id, { sourceId, frames }] of loans) {
         const row = batch.continuousRows!.get(id)!;
         row.borrowedFrames ??= new Map();
-        const retained = includeAliases ? retainedContinuousFrames(source, sourceId, new Set(frames.keys())) : undefined;
+        const retained = verifyCutReuse ? retainedContinuousFrames(source, sourceId, new Set(frames.keys())) : undefined;
         for (const [index, job] of frames) {
-          if (includeAliases) {
-            const original = retained?.get(index);
+          if (retained) {
+            const original = retained.get(index);
             if (!original || original.job !== job) continue;
             // Cross-occurrence alias retains the actual frame metadata and
             // its original PNG owner, not an arbitrary frame of the same job.
@@ -3004,14 +3013,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               .filter(id => !reserved.has(id));
             for (const sourceId of sourceIds) {
               const prior = source.cutFrameKeys?.get(sourceId);
-              const matches = new Set([...matchingFrames(source, sourceId, epoch, !stage, indices).keys()].filter(index =>
+              const matches = new Set([...matchingFrames(source, sourceId, epoch, indices).keys()].filter(index =>
                 exact === sourceId || keys?.has(index) && keys.get(index) === prior?.get(index)));
               if (!matches.size) continue;
               const editorial = stage?.editorial ?? prepareVariant(variant).editorial!;
               const valid = await verifiedCutIndices(editorial.audition, matches, source);
               if (readVisualEpoch?.() !== epoch || !batches.has(source.id) || batch.cancelling ||
                   invalidateStaleContinuous(batch) || invalidateFlatReuse(batch)) return;
-              const frames = matchingFrames(source, sourceId, epoch, !stage, valid);
+              const frames = matchingFrames(source, sourceId, epoch, valid);
               if (frames.size) {
                 cutDonors.set(variant.id, sourceId);
                 loans.set(variant.id, { sourceId, frames });
@@ -3026,7 +3035,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         batch.borrowedFlatEpoch = epoch;
         // Sound is prepared for this exact range again, never inherited
         // merely because the picture matches.
-        attachBorrowed(source, false, false, loans, Boolean(stage));
+        attachBorrowed(source, false, false, loans);
       }
 
       async function borrowCurrentCutFrames(variant: RehearsalObservationVariant, editorial: EditorialObservation, desired: number[]) {
