@@ -1,5 +1,7 @@
 # Windows 安装版 CLI 与动画 Skill
 
+[导演学院 · 从一句观感找课](../resources/skills/panda-stage-animation/director/README.md) 可独立离线阅读。在 Windows 安装目录打开 `resources\skills\panda-stage-animation\director\README.md`。例如搜“人物提前反应”，能找到不改配音、只动一张脸的拍法和回看办法。
+
 启动 Panda Stage。打开 **工具 → 桌面自动化**，复制读取命令；Windows 安装版使用随软件提供的 `panda-live.cmd`。也可在 PowerShell 中设置实际安装路径：
 
 ```powershell

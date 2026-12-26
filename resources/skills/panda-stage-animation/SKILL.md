@@ -5,6 +5,8 @@ description: Create, edit, inspect, save, and deliver Panda Stage animation thro
 
 # Produce a Panda Stage animation
 
+理解任务后、排镜前，从[导演学院](director/README.md)按人物认知、观众预期和素材限制选最相关的一节。遇到“他怎么像早知道了”或“配音不能动，只有一张图”，先试保声、只挪听者的反应。剧情简单时直接拍，别把整库读进上下文。
+
 Use the running desktop and its official CLI. On installed Windows use `resources/automation/panda-live.cmd` inside the installation, or copy the exact command from **工具 → 桌面自动化**. The installed entry does not require a separate Node install or source checkout. Only from a source checkout use `pnpm automation:cli`. Use `--params-file <UTF-8 JSON file>` for Chinese text, long inputs, and shell-quoting safety.
 
 1. **Set the delivery target.** Know whether this is an original, a supplied script/article, or a reuse task. Confirm authorized material folders and the editable project plus requested media outputs. Open or choose the intended session via `sessions`; don't assume the active project, overwrite existing work, or print credentials.

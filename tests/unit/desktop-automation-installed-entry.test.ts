@@ -91,3 +91,20 @@ it('returns one written JSON line and the correct exit code from the same client
   expect(raw.trim().split('\n')).toHaveLength(1);
   expect(JSON.parse(raw)).toEqual({ ok: true, data: { sessions: [] } });
 });
+
+it('can follow the director guide and all its local reading links from an installed skill offline', () => {
+  const root = path.resolve('resources/skills/panda-stage-animation');
+  const entry = path.join(root, 'SKILL.md');
+  const guide = path.join(root, 'director/README.md');
+  const pending = new Set([entry]);
+  for (const file of pending) {
+    const page = readFileSync(file, 'utf8');
+    for (const [, target] of page.matchAll(/\]\(([^)#]+\.md)(?:#[^)]*)?\)/gu)) {
+      if (/^https?:/u.test(target!)) continue;
+      const linked = path.resolve(path.dirname(file), target!);
+      expect(linked.startsWith(root + path.sep), file).toBe(true);
+      pending.add(linked);
+    }
+  }
+  expect(pending.has(guide)).toBe(true);
+});
