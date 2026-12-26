@@ -3321,6 +3321,8 @@ export interface BuildComposedSvgInput {
   readonly renderTargetId: string;
   readonly stageWidth: number;
   readonly stageHeight: number;
+  /** Isolated Parts retain their parent Graphic's fractional coordinates on the same pixel canvas. */
+  readonly stageViewBox?: Rect2D;
   /** C01 shape ids map to source DOMShape blocks held in the Main process. */
   readonly shapeBlocks: ReadonlyMap<string, string>;
   /** Classic DOMStaticText descriptors held in the Main process. */
@@ -4938,7 +4940,7 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
   const height = graphicViewport?.outputHeight ?? (blankGraphic ? 1 : stageOutputHeight);
   const viewBox = graphicViewport?.viewBox ?? (blankGraphic
     ? { x: 0, y: 0, width: 1, height: 1 }
-    : { x: 0, y: 0, width: stageOutputWidth, height: stageOutputHeight });
+    : input.stageViewBox ?? { x: 0, y: 0, width: stageOutputWidth, height: stageOutputHeight });
   const contentBounds = graphicViewport?.contentBounds ?? null;
   const formatRect = (rect: Rect2D): string =>
     `${formatSvgNumber(rect.x)} ${formatSvgNumber(rect.y)} ${formatSvgNumber(rect.width)} ${formatSvgNumber(rect.height)}`;

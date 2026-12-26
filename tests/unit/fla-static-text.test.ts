@@ -11,6 +11,7 @@ import {
   isValidFlaStaticTextGraphicFraming,
   isValidFlaStaticTextRenderItem,
   layoutFlaStaticText,
+  renderedStaticTextViewBox,
   splitGraphemes,
   staticTextRunBaselineOffset,
   type FlaStaticTextDescriptor,
@@ -384,6 +385,21 @@ describe('FLA Static Text XFL parsing, display-list, SVG bounds, masks, and fail
     expect(authoritative).not.toBeNull();
     expect(authoritative!.outputHeight).toBeGreaterThan(svg.height);
     expect(Math.ceil(authoritative!.viewBox.height)).toBe(authoritative!.outputHeight);
+  });
+
+  it('returns the measured text viewBox at the exact precision drawn, after sizing the pixel canvas', () => {
+    const measured = computeAuthoritativeGraphicViewport({
+      nonTextBounds: null,
+      textTransforms: [{
+        placeholderId: 'caption',
+        worldTransform: { a: 1, b: 0, c: 0, d: 1, tx: -2.12349, ty: 5.12376 },
+      }],
+      filterExpansion: { x: 0, y: 0 },
+      padding: 4,
+    }, new Map([['caption', { x: 0, y: 0, width: 24.00025, height: 12.00185 }]]));
+    expect(measured).toMatchObject({ outputWidth: 33, outputHeight: 21 });
+    expect(measured!.viewBox.width).toBeCloseTo(32.00025, 6);
+    expect(renderedStaticTextViewBox(measured!.viewBox)).toEqual({ x: -6.123, y: 1.124, width: 32, height: 20.002 });
   });
 
   it('allows 256 explicit lines at boundary, rejects 257 explicit lines, and flags auto-wrap truncation (P2-03)', async () => {
