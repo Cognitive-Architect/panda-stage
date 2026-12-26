@@ -1,3 +1,4 @@
+import { CHARACTER_END_EFFECTOR_LOCK_TOLERANCE } from '../../../domain/character-end-effector-lock';
 import { contactHandBones } from '../../../domain/character-semantic-slots';
 import { useState } from 'react';
 import type { Layer, Project, Shot } from '../../../domain';
@@ -79,9 +80,9 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   };
   const [catchPlan, setCatchPlan] = useState<{ snapshot: EditorProjectSnapshot; timeMs: number;
     value: ReturnType<typeof planAuthoredPropCatch> }>();
-  const [mouthHand, setMouthHand] = useState('');
   const [mouthMarkKey, setMouthMarkKey] = useState('');
   const [mouthGripMark, setMouthGripMark] = useState('');
+  const [companions, setCompanions] = useState<string[]>([]);
   const [mouthDelay, setMouthDelay] = useState(4);
   const [mouthOpenHold, setMouthOpenHold] = useState(2);
   const [mouthReleaseGap, setMouthReleaseGap] = useState(2);
@@ -91,7 +92,6 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   const [error, setError] = useState('');
   const assetId = layer.source.kind === 'asset' ? layer.source.assetId : undefined;
   const marks = layer.contactMarks?.filter(mark => mark.kind === 'grip') ?? [];
-  if (!assetId || layer.locked || !marks.length || layer.id === shot.backgroundLayerId) return null;
   const choices = shot.layers.flatMap(actor => {
     if (actor.locked || actor.source.kind !== 'character') return [];
     const definitionId = actor.source.characterId;
@@ -100,7 +100,6 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
     return contactHandBones(resolveEffectiveRig(character, actor)).map(bone =>
       ({ actorId: actor.id, handId: bone.id, key: actor.id + ':' + bone.id, name: actor.name + ' · ' + (bone.name ?? '手') }));
   });
-  if (!choices.length) return null;
   const handoffAvailable = marks.length >= 2 && new Set(choices.map(row => row.actorId)).size >= 2;
   const mouthTargets = shot.layers.flatMap(actor => {
     if (actor.locked || actor.source.kind !== 'character') return [];
@@ -113,15 +112,31 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
       name: actor.name + ' · ' + mark.name,
     }));
   });
-  const mouthCapableChoices = choices.filter(c => mouthTargets.some(m => m.actorId === c.actorId));
-  const selectedMouthActorId = mouthCapableChoices.find(c => c.key === mouthHand)?.actorId;
+  const mouthCapableChoices = [
+    ...choices.filter(c => mouthTargets.some(m => m.actorId === c.actorId)),
+    ...shot.layers.filter(row => mouthTargets.some(mark => mark.actorId === row.id)).map(row => ({
+      actorId: row.id, mode: 'align-authored' as const, key: row.id + ':authored', name: row.name + ' · 原动作',
+    })),
+  ];
+  const [mouthHand, setMouthHand] = useState(() => mouthCapableChoices.length === 1 ? mouthCapableChoices[0]!.key : '');
+  if (!assetId || layer.locked || !marks.length || layer.id === shot.backgroundLayerId) return null;
+  const actorHand = mouthCapableChoices.find(row => row.key === mouthHand);
+  const authored = actorHand && 'mode' in actorHand;
+  const releaseGap = authored ? Math.max(mouthReleaseGap, 1) : mouthReleaseGap;
+  const companionChoices = authored ? shot.layers.filter(row => row.source.kind === 'asset' &&
+    row.id !== layer.id && row.id !== shot.backgroundLayerId) : [];
+  const missingCompanions = companions.filter(id => !companionChoices.some(row => row.id === id));
+  const selectedMouthActorId = actorHand?.actorId;
   const filteredMouthTargets = selectedMouthActorId
     ? mouthTargets.filter(row => row.actorId === selectedMouthActorId)
     : mouthTargets;
+  const mouthTarget = mouthMarkKey ? filteredMouthTargets.find(row => row.key === mouthMarkKey) : filteredMouthTargets[0];
+  const gripTarget = mouthGripMark ? marks.find(mark => mark.id === mouthGripMark) : marks[0];
   const instance = editorProjectStore.getProjectInstanceId();
   const atFrame = (time: number) => frameTimeMs(frameIndexForTimeMs(time, snapshot.project.fps), snapshot.project.fps);
   const lockedCut = active.kind === 'linked' ? active.cut : undefined;
   const canPrepare = active.kind !== 'ambiguous' && active.kind !== 'counterpart' && (!old || !!saved);
+  if (!choices.length && (!mouthCapableChoices.length || old || !canPrepare)) return null;
   const exactFocus = () => {
     const now = timelineUiStore.getSnapshot().currentTimeMs;
     return atFrame(now) === atFrame(currentTimeMs) && targetKey(activeAtTime(layer, shot.id, now)) === targetKey(active);
@@ -205,16 +220,14 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   };
   const caught = catchPlan?.snapshot === snapshot && catchPlan.timeMs === atFrame(currentTimeMs) ? catchPlan.value : undefined;
   const prepareMouth = () => {
-    const actorHand = mouthCapableChoices.find(row => row.key === mouthHand);
-    const mouthTarget = filteredMouthTargets.find(row => row.key === (mouthMarkKey || filteredMouthTargets[0]?.key));
-    if (!live() || old || !canPrepare || !actorHand || !mouthTarget) {
-      setError('请选择带有嘴边接触标记的角色及手骨。');
+    if (!live() || old || !canPrepare || !actorHand || !mouthTarget || !gripTarget) {
+      setError('请选择带有嘴边标记的角色和动作。');
       return;
     }
     const graspFrame = frameIndexForTimeMs(currentTimeMs, snapshot.project.fps);
     const mouthFrame = graspFrame + mouthDelay;
     const openEndFrame = mouthFrame + mouthOpenHold;
-    const releaseFrame = openEndFrame + mouthReleaseGap;
+    const releaseFrame = openEndFrame + releaseGap;
     const flightEndFrame = releaseFrame + mouthFlightGap;
     setPlan(undefined); setCatchPlan(undefined); setMouthPlan(undefined); setError('');
     try {
@@ -224,14 +237,15 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
         value: planPropMouthAction(snapshot.project, shot.id, {
           propId: layer.id,
           actorId: actorHand.actorId,
-          handId: actorHand.handId,
-          gripMarkId: mouthGripMark || marks[0]!.id,
+          gripMarkId: gripTarget.id,
           mouthMarkId: mouthTarget.markId,
           graspFrame,
           mouthFrame,
           openEndFrame,
           releaseFrame,
-          flightEndFrame,
+          ...('mode' in actorHand
+            ? { mode: actorHand.mode, companionIds: companions }
+            : { handId: actorHand.handId, flightEndFrame }),
         }),
       });
     } catch (cause) {
@@ -242,8 +256,8 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   const controlScope = [snapshot.project.id, editorProjectStore.getProjectInstanceId(), shot.id, layer.id].join(':');
   const result = plan?.snapshot === snapshot && plan.shotId === shot.id && plan.layerId === layer.id &&
     plan.instance === instance && plan.start === atFrame(currentTimeMs) && plan.target === targetKey(active) ? plan : undefined;
-  return <details className="animation-curve-fields">
-    <summary>{handoffAvailable ? '双人道具争抢与交接' : '道具接住'}</summary>
+  return <details className="animation-curve-fields prop-handoff-control">
+    <summary>{handoffAvailable ? '双人道具争抢与交接' : choices.length ? '道具接住' : '道具与嘴边'}</summary>
     <fieldset disabled={suspended}>
       {handoffAvailable && <>
       {settings.hands.map((value, index) => <div key={index}>
@@ -291,7 +305,7 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
         }}>采纳交接</Button>
       </>}
       </>}
-      {!old && canPrepare && <details><summary>用已编好的飞行接住／生成弧线</summary>
+      {!old && canPrepare && choices.length > 0 && <details><summary>用已编好的飞行接住／生成弧线</summary>
         <label><input type="checkbox" checked={flight.enabled} onChange={event => changeFlight({ enabled: event.target.checked })} />从起点生成接住弧线</label>
         {flight.enabled && <>
           <label>脱手人物<select value={flight.giver} onChange={event => changeFlight({ giver: event.target.value })}>
@@ -357,29 +371,47 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
           }}>采纳接住</Button>
         </>}
       </details>}
-      {!old && canPrepare && mouthCapableChoices.length > 0 && <details data-testid="prop-mouth-action-panel"><summary>拿到嘴边开壳并放开</summary>
-        <p>从播放头抓起，按实际道具握点送到角色嘴边开壳，放开后独立运动。</p>
-        <label>持物手骨<select value={mouthHand} onChange={event => { setMouthHand(event.target.value); setMouthMarkKey(''); setMouthPlan(undefined); }}>
-          <option value="">选择手</option>{mouthCapableChoices.map(row =>
+      {!old && canPrepare && mouthCapableChoices.length > 0 && <details className="prop-mouth-action" data-testid="prop-mouth-action-panel">
+        <summary>{authored ? '原动作贴合嘴边' : '拿到嘴边开壳并放开'}</summary>
+        <label>持物方式<select value={actorHand?.key ?? ''} onChange={event => {
+          setMouthHand(event.target.value); setMouthMarkKey(''); setMouthPlan(undefined); setCompanions([]); setError('');
+        }}>
+          {!actorHand && <option value="">{mouthHand ? '请重选动作' : '选择动作'}</option>}{mouthCapableChoices.map(row =>
             <option key={row.key} value={row.key}>{row.name}</option>)}
         </select></label>
-        <label>嘴边标记<select value={filteredMouthTargets.some(row => row.key === mouthMarkKey) ? mouthMarkKey : (filteredMouthTargets[0]?.key ?? '')} onChange={event => { setMouthMarkKey(event.target.value); setMouthPlan(undefined); }}>
+        <label>嘴边标记<select value={mouthTarget?.key ?? ''} onChange={event => { setMouthMarkKey(event.target.value); setMouthPlan(undefined); }}>
+          {!mouthTarget && <option value="">请重选嘴边标记</option>}
           {filteredMouthTargets.map(row => <option key={row.key} value={row.key}>{row.name}</option>)}
         </select></label>
-        <label>道具握点<select value={mouthGripMark || marks[0]!.id} onChange={event => { setMouthGripMark(event.target.value); setMouthPlan(undefined); }}>
+        <label>道具握点<select value={gripTarget?.id ?? ''} onChange={event => { setMouthGripMark(event.target.value); setMouthPlan(undefined); }}>
+          {!gripTarget && <option value="">请重选握点</option>}
           {marks.map(mark => <option key={mark.id} value={mark.id}>{mark.name}</option>)}
         </select></label>
         <NumericField label="到嘴边间隔帧" scrubLabel="拖动调节到嘴边间隔帧" scope={controlScope + ':mouth-delay'}
           value={String(mouthDelay)} min={1} max={60} step={1} onCommit={value => { setMouthDelay(Math.round(value)); setMouthPlan(undefined); }} />
         <NumericField label="开壳停留帧" scrubLabel="拖动调节开壳停留帧" scope={controlScope + ':mouth-open'}
           value={String(mouthOpenHold)} min={0} max={24} step={1} onCommit={value => { setMouthOpenHold(Math.round(value)); setMouthPlan(undefined); }} />
-        <NumericField label="放开间隔帧" scrubLabel="拖动调节放开间隔帧" scope={controlScope + ':mouth-release'}
-          value={String(mouthReleaseGap)} min={0} max={24} step={1} onCommit={value => { setMouthReleaseGap(Math.round(value)); setMouthPlan(undefined); }} />
-        <NumericField label="放开后飞行帧" scrubLabel="拖动调节放开后飞行帧" scope={controlScope + ':mouth-flight'}
-          value={String(mouthFlightGap)} min={1} max={24} step={1} onCommit={value => { setMouthFlightGap(Math.round(value)); setMouthPlan(undefined); }} />
-        <Button variant="secondary" disabled={!mouthHand} onClick={prepareMouth}>检查嘴边开壳</Button>
-        {mouthed && <>
-          <output>开壳 F{mouthed.shellOpenFrame} · 握点到嘴最大偏差 {mouthed.maxMouthGapPx.toFixed(2)} px</output>
+        <NumericField label={authored ? '接回原动作间隔帧' : '放开间隔帧'} scrubLabel={authored ? "拖动调节接回间隔帧" : "拖动调节放开间隔帧"} scope={controlScope + ':mouth-release'}
+          value={String(releaseGap)} min={authored ? 1 : 0} max={24} step={1} onCommit={value => { setMouthReleaseGap(Math.round(value)); setMouthPlan(undefined); }} />
+        {!authored && <NumericField label="放开后飞行帧" scrubLabel="拖动调节放开后飞行帧" scope={controlScope + ':mouth-flight'}
+          value={String(mouthFlightGap)} min={1} max={24} step={1} onCommit={value => { setMouthFlightGap(Math.round(value)); setMouthPlan(undefined); }} />}
+        {authored && missingCompanions.length > 0 && <Button variant="secondary" onClick={() => {
+          setCompanions(companions.filter(id => !missingCompanions.includes(id))); setMouthPlan(undefined); setError('');
+        }}>移除失效的随动层（{missingCompanions.length}）</Button>}
+        {companionChoices.length > 0 && <details><summary>同步移动（{companions.length}）</summary>
+          {companionChoices.map(row => <label key={row.id}><input type="checkbox" checked={companions.includes(row.id)}
+            disabled={row.locked && !companions.includes(row.id)}
+            onChange={event => {
+              setCompanions(event.target.checked ? [...companions, row.id] : companions.filter(id => id !== row.id));
+              setMouthPlan(undefined); setError('');
+            }} />{row.name}{row.locked ? '（已锁定）' : ''}</label>)}
+        </details>}
+        <Button variant="secondary" disabled={!actorHand || !mouthTarget || !gripTarget} onClick={prepareMouth}>检查嘴边开壳</Button>
+        {mouthed && <output>碰嘴 F{mouthed.shellOpenFrame} · 最大偏差 {'maxOriginalGapPx' in mouthed && !mouthed.unchanged &&
+          mouthed.maxOriginalGapPx.toFixed(2) + ' → '}{mouthed.maxMouthGapPx.toFixed(2)} px
+          {'unchanged' in mouthed && mouthed.unchanged && '，本次未移动图层'}
+          {'maxExportGapPx' in mouthed && mouthed.maxExportGapPx > CHARACTER_END_EFFECTOR_LOCK_TOLERANCE && '，请复查快速动作的导出画面'}</output>}
+        {mouthed && !('unchanged' in mouthed && mouthed.unchanged) && <>
           {onPreview && <Button variant="secondary" onClick={() => {
             if (live()) onPreview(mouthed.project, atFrame(currentTimeMs));
           }}>预览开壳</Button>}
