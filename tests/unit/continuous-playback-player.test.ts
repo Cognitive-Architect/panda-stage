@@ -713,6 +713,75 @@ describe('comparisonHtml playback continuity and isolation', () => {
     }
   });
 
+  it('starts both distinct lanes together, limits work to two and discards a pair on seek', async () => {
+    const lanes = ['a', 'b'].map(label => ({
+      label, audioPath: '/tmp/out/' + label + '.wav',
+      frames: Array.from({ length: 42 }, (_, i) => ({
+        frameIndex: i, path: '/tmp/out/' + label + i + '.png', region: null,
+      })),
+    }));
+    const player = mountPlayer(comparisonHtml('/tmp/out', 24, lanes));
+    try {
+      const decodeResolversBySrc = new Map<string, () => void>();
+      for (const image of player.images) image.decode = () => new Promise<void>(resolve => decodeResolversBySrc.set(image.src, resolve));
+      player.loadAllAssignedImages();
+      const play = document.getElementById('play')!;
+      play.click();
+      player.loadAllAssignedImages();
+      expect([...decodeResolversBySrc.keys()]).toEqual(['a0.png', 'b0.png']);
+      const seek = document.getElementById('seek') as HTMLInputElement;
+      seek.value = '22';
+      seek.dispatchEvent(new Event('change'));
+      play.click();
+      player.loadAllAssignedImages();
+      expect([...decodeResolversBySrc.keys()].slice(2)).toEqual(['a22.png', 'b22.png']);
+      decodeResolversBySrc.get('b0.png')!();
+      decodeResolversBySrc.get('a0.png')!();
+      await flushMicrotasks();
+      expect(decodeResolversBySrc.size).toBe(4);
+      expect(player.audio.play).not.toHaveBeenCalled();
+      // One slow side must neither block the other nor release audio too early.
+      for (let i = 22; i < 34; i++) {
+        for (const label of ['a', 'b']) {
+          if (i === 22 && label === 'a') continue;
+          decodeResolversBySrc.get(label + i + '.png')!();
+          await flushMicrotasks();
+        }
+      }
+      expect(player.audio.play).not.toHaveBeenCalled();
+      decodeResolversBySrc.get('a22.png')!();
+      await flushMicrotasks();
+      expect(player.audio.play).toHaveBeenCalledTimes(1);
+    } finally {
+      player.cleanup();
+    }
+  });
+
+  it('keeps one decode slot while the visible frame is shared even with a differing pair ahead', async () => {
+    const lanes = ['a', 'b'].map(label => ({
+      label, frames: Array.from({ length: 16 }, (_, frameIndex) => ({
+        frameIndex, path: '/tmp/out/' + (frameIndex < 5 ? 's' : label) + frameIndex + '.png', region: null,
+      })),
+    }));
+    const player = mountPlayer(comparisonHtml('/tmp/out', 24, lanes));
+    try {
+      const started: string[] = [];
+      let releaseFirst!: () => void;
+      for (const image of player.images) image.decode = () => new Promise<void>(resolve => {
+        started.push(image.src);
+        if (started.length === 1) releaseFirst = resolve;
+      });
+      player.loadAllAssignedImages();
+      document.getElementById('play')!.click();
+      player.loadAllAssignedImages();
+      releaseFirst();
+      await flushMicrotasks();
+      expect(started).toEqual(['s0.png', 'a5.png']);
+    } finally {
+      player.cleanup();
+    }
+  });
+
   it('shares identical frame images across lanes, pre-decodes a bounded window on play start, releases tail images outside the window, and skips redundant redraws', async () => {
     const laneA = Array.from({ length: 40 }, (_, i) => ({ frameIndex: i, path: `/tmp/out/f${i}.png`, region: null }));
     const laneB = Array.from({ length: 40 }, (_, i) => ({ frameIndex: i, path: i === 5 ? '/tmp/out/b5.png' : `/tmp/out/f${i}.png`, region: null }));
