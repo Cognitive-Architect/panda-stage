@@ -205,7 +205,11 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     expect(nativeParts.protrusionPx).toBeGreaterThan(12);
     // Direct pixel oracle over the real native mesh render; the transparent
     // torso notch (inside its bounding box) must count as outside, not as body.
-    const { bentSilhouette } = JSON.parse(report!) as { bentSilhouette: Record<'tip' | 'torso' | 'straight', string> };
+    const { bentSilhouette, nativeMeshParity } = JSON.parse(report!) as {
+      bentSilhouette: Record<'tip' | 'torso' | 'straight', string>;
+      nativeMeshParity: { same: boolean; changed: boolean; restored: boolean };
+    };
+    expect(nativeMeshParity).toEqual({ same: true, changed: true, restored: true });
     const bentBytes = (role: keyof typeof bentSilhouette) => Buffer.from(bentSilhouette[role].split(',')[1]!, 'base64');
     const alphaPoints = (role: keyof typeof bentSilhouette) => {
       const image = decodeRgbaPng(bentBytes(role));

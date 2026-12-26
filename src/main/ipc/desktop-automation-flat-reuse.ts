@@ -91,10 +91,10 @@ export function editorialShotPoseProof(project: Project, shot: Shot): FlatShotPr
 }
 
 /** The formal renderer composites adaptive Parts into a raster before the
- * owner transform. Admit only rigid bitmap Parts with verified native sources;
- * prop/parent splits, animated graphics, meshes and dynamic source overrides
+ * owner transform. Admit rigid Parts and a bounded native bitmap skin with verified sources;
+ * prop/parent splits, animated graphics, unbounded meshes and dynamic source overrides
  * cannot share this proof. Named rigid bitmap skins remain catalog inputs. */
-function rigidAdaptiveObservationProof(project: Project, shot: Shot): FlatShotProof | undefined {
+function nativeAdaptiveObservationProof(project: Project, shot: Shot): FlatShotProof | undefined {
   if (shot.sharedSceneLink || shot.projectedCompositionId || shot.retainedBeyondDuration ||
       shot.camera || shot.layers.some(layer => layer.parentLayerId || layer.parentKeys?.length ||
         layer.parentSpaceOffset || layer.parentAttachment || layer.visualPlaceholder || layer.pinWarp ||
@@ -105,16 +105,23 @@ function rigidAdaptiveObservationProof(project: Project, shot: Shot): FlatShotPr
   if (!assets) return;
   const imageIds = new Set(assets.map(asset => asset.id));
   let adaptive = false;
+  let bitmapMesh = false;
   for (const layer of shot.layers) {
     const source = layer.source;
     if (source.kind === 'asset' || source.kind === 'control') continue;
     if (source.kind !== 'character' || layer.id === shot.backgroundLayerId) return;
     const character = project.characters.find(row => row.id === source.characterId);
-    if (character?.mode !== 'adaptive-parts' || !character.parts.length || character.bitmapSkins?.length ||
+    if (character?.mode !== 'adaptive-parts' || !character.parts.length || (character.bitmapSkins?.length ?? 0) > 1 ||
         character.vectorSkins?.length || character.riglessAppearance || character.borrowedRig || character.faceBinding ||
         character.mouthOpenVisualSource || character.talkingAnimationId || character.mouthPoseSet ||
         character.expressions?.length || (character.bones?.length ?? 0) > 32) return;
     adaptive = true;
+    if (character.bitmapSkins?.length) {
+      const skin = character.bitmapSkins[0]!;
+      if (!skin.vertices.length || skin.vertices.length > 256 || skin.triangles.length > 512 ||
+          !layer.shotMotion?.adaptiveBasis?.parts.some(part => part.target.partId === skin.partId)) return;
+      bitmapMesh = true;
+    }
     // Explicit URLs must cover every possible rigid bitmap, including the
     // native clip's frozen basis and selected named/instance skin art.
     if (character.parts.some(part => !part.assetId || !imageIds.has(part.assetId) ||
@@ -127,7 +134,7 @@ function rigidAdaptiveObservationProof(project: Project, shot: Shot): FlatShotPr
     if (character.skins?.some(skin => skin.whole || skin.mouthOpenAssetId || skin.expressionImages || skin.poseImages ||
         Object.values(skin.partImages ?? {}).some(part => !imageIds.has(part.assetId)))) return;
   }
-  return adaptive ? { assets, key: '' } : undefined;
+  return adaptive ? { assets, key: bitmapMesh ? 'mesh:' : '' } : undefined;
 }
 
 /** Broader standalone observation scope: the same conservative formal bitmap
@@ -149,11 +156,11 @@ function compositeObservationProof(project: Project, shot: Shot, motion: boolean
         character.expressions?.some(expression => expression.visualSource)) return;
   }
   const editorial = editorialShotPoseProof(project, shot);
-  const proof = editorial ?? rigidAdaptiveObservationProof(project, shot);
+  const proof = editorial ?? nativeAdaptiveObservationProof(project, shot);
   if (!proof || proof.assets.length > 12) return;
   const retainedShot = motion ? { ...shot, layers: shot.layers.map(layer => ({ ...layer, shotMotion: undefined })) } : shot;
   const projected = { ...project, shots: [retainedShot], updatedAt: undefined };
-  return { assets: proof.assets, key: 'native-observation:' + (editorial ? '' : 'adaptive:') + createHash('sha256').update(JSON.stringify(projected)).digest('hex') };
+  return { assets: proof.assets, key: 'native-observation:' + (editorial ? '' : 'adaptive:' + proof.key) + createHash('sha256').update(JSON.stringify(projected)).digest('hex') };
 }
 
 export function observationMotionProof(project: Project, shot: Shot) {

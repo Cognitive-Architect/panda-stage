@@ -19,7 +19,8 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
-import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
+import { CharacterBitmapSkinService } from '../../src/domain/services/CharacterBitmapSkinService';
+import { buildBoneFixture, withBones, withClip } from '../helpers/boneTreeFixtures';
 import { resolveLayerVisualParts } from '../../src/domain/selectors/visualParts';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
@@ -28,7 +29,7 @@ function tinyPng(red: number, green: number) {
   return encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array([...pixel, ...pixel, ...pixel, ...pixel]) });
 }
 
-it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %s Shot or edited-motion frames and rejects a changed renderer or image', async mode => {
+it.each(['flat', 'parent-control', 'adaptive', 'bitmap-skin'] as const)('reuses only verified %s Shot or edited-motion frames and rejects a changed renderer or image', async mode => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-plain-revision-'));
   const assetFile = path.join(root, 'assets/prop.png');
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -38,9 +39,11 @@ it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %
   let visualEpoch = 'fixture-packaged-route-a';
   let holdNextFrame: (() => Promise<void>) | undefined;
   let renders = 0;
+  let meshFrames = 0;
   let activeLayerId: string = IDS.layerAsset;
   const wrist = randomUUID();
-  const sourcePng = mode === 'adaptive' ? encodeRgbaPng({ width: 640, height: 640,
+  const adaptive = mode === 'adaptive' || mode === 'bitmap-skin';
+  const sourcePng = adaptive ? encodeRgbaPng({ width: 640, height: 640,
     data: Uint8Array.from({ length: 640 * 640 * 4 }, (_, i) => [20, 0, 0, 255][i % 4]!) }) : tinyPng(20, 0);
   const pendingJobs = new Set<string>();
   const renderer: FrameRenderer = {
@@ -55,9 +58,11 @@ it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %
       const layer = evaluated.layers.find(layer => layer.id === activeLayerId)!;
       // Fixture pixels are deliberately derived from the actual native Part
       // projection, not the reuse key. The renderer adapter is not Chromium.
-      const visual = mode === 'adaptive' ? resolveLayerVisualParts(draft, draft.shots[0]!, layer, evaluated.timeMs) : undefined;
+      const visual = adaptive ? resolveLayerVisualParts(draft, draft.shots[0]!, layer, evaluated.timeMs) : undefined;
       const matrix = visual?.parts.at(-1)?.imageTransform;
-      const x = Math.round(layer.x + (matrix ? matrix.b * 79 + matrix.tx * 0.07 : 0));
+      const mesh = visual?.parts.at(-1)?.bitmapSkin;
+      if (mesh && !mesh.flippedTriangleCount) meshFrames++;
+      const x = Math.round(layer.x + (matrix ? matrix.b * 79 + matrix.tx * 0.07 : 0) + (mesh?.vertices.at(-1)?.x ?? 0) * 0.13);
       const red = decodeRgbaPng(Buffer.from(loaded.media[0]!.bytes)).data[0]!;
       return { ...request, width: 2, height: 2, pngBytes: new Uint8Array(tinyPng(red, x % 255)) };
     },
@@ -73,11 +78,27 @@ it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %
     await mkdir(path.dirname(assetFile), { recursive: true });
     await writeFile(assetFile, sourcePng);
     let base = buildProject();
-    if (mode === 'adaptive') {
+    if (adaptive) {
       const f = buildBoneFixture(2);
       activeLayerId = f.layerId;
       base = withBones(f.project, f.characterId, [{ id: wrist, name: 'wrist', parentBoneId: null,
         partId: f.partIds[1]!, restLocal: { x: 120, y: 0, rotationDeg: 0 } }]);
+      if (mode === 'bitmap-skin') {
+        const rootBone = randomUUID();
+        base = withBones(f.project, f.characterId, [
+          { id: rootBone, name: 'arm', parentBoneId: null, restLocal: { x: 120, y: 0, rotationDeg: 0 } },
+          { id: wrist, name: 'wrist', parentBoneId: rootBone, restLocal: { x: 320, y: 320, rotationDeg: 0 } },
+        ]);
+        const vertices = [0, 320, 640].flatMap(u => [0, 640].map(v => ({ x: 120 + u, y: v, u, v })));
+        base = new CharacterBitmapSkinService().attachSkin(base, f.characterId, {
+          id: randomUUID(), partId: f.partIds[1]!, mode: 'flexible', vertices,
+          triangles: [[0, 2, 3], [0, 3, 1], [2, 4, 5], [2, 5, 3]],
+          weights: vertices.map(({ u }, vertexIndex) => ({ vertexIndex, influences: [{ boneId: u === 640 ? wrist : rootBone, weight: 1 }] })),
+          bindBones: [{ boneId: rootBone, restWorld: { a: 1, b: 0, c: 0, d: 1, tx: 120, ty: 0 } },
+            { boneId: wrist, restWorld: { a: 1, b: 0, c: 0, d: 1, tx: 440, ty: 320 } }],
+        });
+        base = withClip(base, f.shotId, f.layerId);
+      }
     }
     const target = { ...base.shots[0]!, durationMs: 3000, backgroundLayerId: null, timelineEvents: [],
       dialogues: [], audioClips: [], layers: [{ ...base.shots[0]!.layers.find(row => row.id === activeLayerId)! }] };
@@ -90,8 +111,8 @@ it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %
       }];
     }
     const otherId = randomUUID();
-    const project = ProjectSchema.parse({ ...base, animations: [], characters: mode === 'adaptive' ? base.characters : [], voiceProfiles: mode === 'adaptive' ? base.voiceProfiles : [], assets: [...(mode === 'adaptive' ? base.assets.filter(asset => asset.id !== IDS.assetChar) : []), {
-      ...base.assets.find(asset => asset.id === (mode === 'adaptive' ? IDS.assetChar : IDS.assetBg))!, relativePath: 'assets/prop.png', width: mode === 'adaptive' ? 640 : 2, height: mode === 'adaptive' ? 640 : 2,
+    const project = ProjectSchema.parse({ ...base, animations: [], characters: adaptive ? base.characters : [], voiceProfiles: adaptive ? base.voiceProfiles : [], assets: [...(adaptive ? base.assets.filter(asset => asset.id !== IDS.assetChar) : []), {
+      ...base.assets.find(asset => asset.id === (adaptive ? IDS.assetChar : IDS.assetBg))!, relativePath: 'assets/prop.png', width: adaptive ? 640 : 2, height: adaptive ? 640 : 2,
       sha256: createHash('sha256').update(sourcePng).digest('hex'),
     }], shots: [target, { ...target, id: otherId, layers: [], name: '后镜' }] });
     editorProjectStore.open(root, project);
@@ -109,9 +130,9 @@ it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %
       getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
     const descriptor = path.join(root, (await readdir(root)).find(name => name.startsWith('desktop-automation-'))!);
     const run = await desktopAutomationSocket(descriptor);
-    const motionAt = (timeMs: number, value: number) => mode === 'adaptive'
+    const motionAt = (timeMs: number, value: number) => adaptive
       ? { name: 'character.bone.keyframe', shotId: target.id, layerId: activeLayerId, boneId: wrist,
-          edit: { kind: 'upsert', timeMs, values: { 'transform.rotationDeg': value } } }
+          edit: { kind: 'upsert', timeMs, values: { 'transform.rotationDeg': mode === 'bitmap-skin' ? value / 4 : value } } }
       : { name: 'layer.keyframe', shotId: target.id, layerId: activeLayerId,
           edit: { kind: 'upsert', timeMs, values: { 'transform.offsetX': value } } };
     async function plan() {
@@ -135,10 +156,10 @@ it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %
     const motionWindow = { ...source.action.continuous, endFrame: 23 };
     pendingJobs.add(heldId);
     await run('rehearsal', { ...source, action: { ...source.action, jobId: heldId,
-      candidateIds: mode === 'adaptive' ? source.action.candidateIds : [originalCandidate], continuous: { ...motionWindow, flatMotionReuse: { candidateId: originalCandidate } } } });
+      candidateIds: adaptive ? source.action.candidateIds : [originalCandidate], continuous: { ...motionWindow, flatMotionReuse: { candidateId: originalCandidate } } } });
     const held = await completed(heldId);
     expect(held, JSON.stringify(held.candidates)).toMatchObject({ status: 'completed' });
-    const heldIndex = mode === 'adaptive' ? 1 : 0;
+    const heldIndex = adaptive ? 1 : 0;
     expect(held.candidates[heldIndex]).toMatchObject({ completedFrames: 24, verifiedMotionFrames: 24 });
     const derived = (await run('rehearsal', { ...source, action: {
       kind: 'derive', setId: source.action.setId, candidateId: originalCandidate,
@@ -147,7 +168,7 @@ it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %
     const motionId = randomUUID();
     pendingJobs.add(motionId);
     const beforeMotion = renders;
-    const motionAction = { ...source.action, jobId: motionId, candidateIds: mode === 'adaptive' ? [derived, ...source.action.candidateIds.filter((id: string) => id !== originalCandidate)] : [derived],
+    const motionAction = { ...source.action, jobId: motionId, candidateIds: adaptive ? [derived, ...source.action.candidateIds.filter((id: string) => id !== originalCandidate)] : [derived],
       continuous: { ...motionWindow, reuseOf: heldId, flatMotionReuse: { candidateId: derived,
         sourceCandidateId: originalCandidate } } };
     await run('rehearsal', { ...source, action: motionAction });
@@ -158,7 +179,7 @@ it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %
     expect(borrowed).toBe(13);
     expect(motionFrames.filter((frame, i) => frame.path === held.candidates[heldIndex].frames[i].path)).toHaveLength(borrowed);
     expect(renders - beforeMotion).toBe(24 - borrowed);
-    if (mode === 'adaptive') expect(motion.candidates.slice(1)).toEqual(Array(3).fill(expect.objectContaining({ reusedFrames: 24 })));
+    if (adaptive) expect(motion.candidates.slice(1)).toEqual(Array(3).fill(expect.objectContaining({ reusedFrames: 24 })));
 
     // Reference the ordinary production capture of all 24 frames without reuse.
     const freshMotionId = randomUUID();
@@ -166,17 +187,58 @@ it.each(['flat', 'parent-control', 'adaptive'] as const)('reuses only verified %
     const beforeFresh = renders;
     await run('rehearsal', { ...source, action: { ...motionAction, jobId: freshMotionId, continuous: motionWindow } });
     const freshMotion = await completed(freshMotionId);
-    expect(renders - beforeFresh).toBe(mode === 'adaptive' ? 96 : 24);
+    expect(renders - beforeFresh).toBe(adaptive ? 96 : 24);
     for (const [index, frame] of motionFrames.entries()) {
       expect(await readFile(frame.path)).toEqual(await readFile(freshMotion.candidates[0].frames[index].path));
     }
 
-    if (mode === 'adaptive') {
+    if (adaptive) {
       // All four native candidate results match the independent cold route.
       for (const [i, row] of motion.candidates.entries()) {
         for (const [f, frame] of row.frames.entries()) {
           expect(await readFile(frame.path)).toEqual(await readFile(freshMotion.candidates[i].frames[f].path));
         }
+      }
+      if (mode === 'bitmap-skin') {
+        expect(meshFrames).toBeGreaterThan(0);
+        const restoredId = (await run('rehearsal', { ...source, action: {
+          kind: 'derive', setId: source.action.setId, candidateId: derived,
+          variant: { label: '撤回后部腕骨关键帧', operations: [{
+            name: 'character.bone.keyframe', shotId: target.id, layerId: activeLayerId, boneId: wrist,
+            edit: { kind: 'delete', timeMs: 750 },
+          }] },
+        } })).data.candidate.id;
+        const restoreJob = randomUUID(); pendingJobs.add(restoreJob);
+        const restoreAction = { ...source.action, jobId: restoreJob,
+          candidateIds: [restoredId, ...source.action.candidateIds.filter(id => id !== originalCandidate)],
+          continuous: { ...source.action.continuous, reuseOf: heldId,
+            flatMotionReuse: { candidateId: restoredId, sourceCandidateId: originalCandidate } } };
+        const beforeRestore = renders;
+        await run('rehearsal', { ...source, action: restoreAction });
+        const restored = await completed(restoreJob);
+        expect(restored.candidates).toEqual(Array(4).fill(expect.objectContaining({ completedFrames: 15, reusedFrames: 15 })));
+        expect(renders - beforeRestore).toBe(0);
+        for (const [i, frame] of restored.candidates[0].frames.entries()) {
+          expect(await readFile(frame.path)).toEqual(await readFile(held.candidates[heldIndex].frames[i].path));
+        }
+        // A missing direct PNG is not evidence; recapture exactly that frame.
+        await unlink(restored.candidates[0].frames[10].path);
+        const repairJob = randomUUID(); pendingJobs.add(repairJob);
+        const beforeRepair = renders;
+        await run('rehearsal', { ...source, action: { ...restoreAction, jobId: repairJob,
+          continuous: { ...restoreAction.continuous, reuseOf: undefined, retryOf: restoreJob } } });
+        const repaired = await completed(repairJob);
+        expect(repaired.candidates[0]).toMatchObject({ completedFrames: 15, reusedFrames: 14 });
+        expect(repaired.candidates.slice(1)).toEqual(Array(3).fill(expect.objectContaining({ completedFrames: 15, reusedFrames: 15 })));
+        expect(renders - beforeRepair).toBe(1);
+        visualEpoch = 'new-skin-renderer-epoch';
+        const epochJob = randomUUID(); pendingJobs.add(epochJob);
+        const beforeEpoch = renders;
+        await run('rehearsal', { ...source, action: { ...restoreAction, jobId: epochJob,
+          continuous: { ...restoreAction.continuous, reuseOf: undefined, retryOf: repairJob } } });
+        const epoch = await completed(epochJob);
+        expect(epoch).toMatchObject({ status: 'completed', flatMotionReuse: { status: 'fresh', reason: 'renderer-epoch-not-verified' } });
+        expect(renders - beforeEpoch).toBe(60);
       }
       return;
     }

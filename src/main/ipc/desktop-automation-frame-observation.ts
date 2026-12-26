@@ -2652,6 +2652,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             if (prior?.key !== proof.key || reserved.has(sourceId)) continue;
             const frames = matchingFrames(source, sourceId, admittedFlatEpoch);
             if (!frames.size && matchingFrames(source, sourceId).size) wrongEpoch = true;
+            if (proof.key.startsWith('native-observation:adaptive:mesh:')) {
+              const keyFor = observationMotionKey({ project: prepared.preview, cameraMode: 'static' }, prepared.target, proof);
+              for (const [frame, job] of frames) {
+                const time = frameTimeMs(frame, frozenBaseline.project.fps);
+                const key = job.motionFrameKeys?.get(time);
+                let matches = false;
+                try { matches = Boolean(key) && keyFor?.(time) === key; } catch { /* Native capture. */ }
+                if (!matches) frames.delete(frame);
+              }
+            }
             if (!frames.size) continue;
             reusable.set(variant.id, { sourceId, frames });
             reserved.add(sourceId);
@@ -3149,7 +3159,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 const job: Job = { id, signature: '', comparisonKey: '', projectId: session.projectId, instanceId: session.instanceId,
                   revision: batch.revision, shotId: action.shotId, count: segment.length, status: 'running', cancelling: false,
                   timing: {}, renderSettings, allowPartialFrames: true,
-                  ...(motion?.candidateId === variant.id && { recordMotionFrames: true }), followTargets: action.continuous?.follow?.targets,
+                  ...((motion?.candidateId === variant.id || batch.flatLanes?.get(variant.id)?.key.startsWith('native-observation:adaptive:mesh:')) && { recordMotionFrames: true }), followTargets: action.continuous?.follow?.targets,
                   fixedSupport: batch.audit?.rules.fixedSupport, loopSeam: batch.audit?.rules.loopSeam, jointContinuity: batch.audit?.rules.jointContinuity, rehearsal: { baseline: frozenBaseline, project: preview } };
                 continuous.jobs.push(job);
                 active = job;

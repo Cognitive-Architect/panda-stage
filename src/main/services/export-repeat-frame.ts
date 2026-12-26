@@ -6,7 +6,18 @@ import { evaluateFormalExportFrame } from '../../export-renderer/evaluateExportS
 import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-subtitle';
 import { buildStageRenderModel } from '../../shared/stage/render-model';
 import { supportsBitmapProjection } from '../../shared/stage/direct-export-viewport';
+import type { EvaluatedPinWarpMesh } from '../../domain';
 import type { FrozenExportInput } from './ExportPreparationService';
+
+/** No rounding: the raster draws these exact triangles and UVs in order. */
+function exactBitmapMesh(mesh: EvaluatedPinWarpMesh): boolean {
+  const count = mesh.vertices.length;
+  return count > 0 && count <= 256 && mesh.triangles.length > 0 && mesh.triangles.length <= 512 &&
+    !mesh.flippedTriangleCount && mesh.uvPerVertex.length === count && mesh.restVertices.length === count &&
+    [...mesh.vertices, ...mesh.restVertices, ...mesh.uvPerVertex].every(p => Number.isFinite(p.x) && Number.isFinite(p.y)) &&
+    [...Object.values(mesh.rect), mesh.columns, mesh.rows, mesh.seamOverlap].every(Number.isFinite) &&
+    mesh.triangles.every(triangle => triangle.length === 3 && triangle.every(index => Number.isInteger(index) && index >= 0 && index < count));
+}
 
 /** Use the formal bitmap draw instructions after resolving the camera,
  * speech, head groups, and part order. A cross-job caller must provide
@@ -46,8 +57,9 @@ export function prepareRepeatFrame(candidate: Pick<FrozenExportInput['candidate'
     if (rigidAdaptiveObservation && model.layers.some(layer => layer.historyGroups?.length ||
         layer.resources?.length || layer.visual?.compositionCrop || layer.visual?.adjustedEffects?.length ||
         layer.parentSpaceUnavailable || layer.parts.some(part => !part.sourceUrl || !images[part.asset.id] ||
-          part.bitmapSkin || part.nestedGroup || part.particleBatch || part.compositionClips?.length) ||
-        layer.visual?.parts.some(part => part.vectorSkin || part.bitmapSkinStatus))) return;
+          (part.bitmapSkin && !exactBitmapMesh(part.bitmapSkin)) || part.nestedGroup || part.particleBatch || part.compositionClips?.length) ||
+        layer.visual?.parts.some(part => part.vectorSkin || (part.bitmapSkinStatus && (part.bitmapSkinStatus.fallback ||
+          part.bitmapSkinStatus.deformed !== Boolean(part.bitmapSkin)))))) return;
     const layers = model.layers.map(layer => {
       const head = layer.visual?.headGroup;
       return {
@@ -58,7 +70,7 @@ export function prepareRepeatFrame(candidate: Pick<FrozenExportInput['candidate'
         kind: layer.visual?.kind, bounds: layer.visual?.combinedLocalBounds,
         head: head && visualHeadGroupRenderTransform(head),
         parts: layer.parts.map(part => ({
-          ...(rigidAdaptiveObservation && { id: part.id, slot: part.slot, asset: part.asset }),
+          ...(rigidAdaptiveObservation && { id: part.id, slot: part.slot, asset: part.asset, bitmapSkin: part.bitmapSkin }),
           source: part.sourceUrl, order: part.drawOrder, head: head?.partIds.includes(part.id),
           render: { ...part.render, id: undefined, assetId: undefined },
         })),

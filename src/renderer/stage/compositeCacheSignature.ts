@@ -156,7 +156,7 @@ export function createStageCompositeCacheSignature({
       assetHeight: part.asset.height,
       sourceUrl: part.sourceUrl,
       flaGraphic: graphicCacheInput(part.flaGraphic),
-      ...(part.bitmapSkin ? { bitmapSkin: meshCacheInput(part.bitmapSkin) } : {}),
+      ...(part.bitmapSkin ? { bitmapSkin: part.bitmapSkin } : {}),
       ...(part.compositionClips?.length ? { compositionClips: part.compositionClips } : {}),
       ...(part.particleBatch ? { particleFrame: part.particleBatch.frameKey } : {}),
       ...(part.nestedGroup ? { nestedGroup: part.nestedGroup.sample } : {}),

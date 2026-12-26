@@ -548,6 +548,27 @@ async function verify() {
     torso: await captureFlat(bent, bentPlan.lanes[1]!.layers, bentAt, bentPlan.lanes[1]!.parts, partUrls),
     straight: await captureFlat(bent, bentPlan.lanes[0]!.layers, 0, bentPlan.lanes[0]!.parts, partUrls),
   };
+  // The exact full-mesh cache must reach the same native pixels independent
+  // of a previously drawn pose. Compare an ordinary cold mount with a warmed
+  // mount after the neighboring changed frame (not an approximate contour).
+  const nativeMeshAt = async (model: typeof bent, time: number, cold = false) => {
+    const project = ProjectSchema.parse({ ...model, shots: model.shots.map(shot => ({ ...shot, camera: undefined })) });
+    const { evaluatedShot } = evaluateFormalExportFrame(project, project.shots[0]!, time, []);
+    return new Promise<string>((resolve, reject) => flushSync(() => tree.render(<StageRenderer
+      key={cold ? 'mesh-cold-' + ++captureIndex : 'mesh-warm'} project={project} evaluatedShot={evaluatedShot}
+      camera={prepareShotCamera(project, project.shots[0]!, 'static')(time)} caption={null} assetUrls={partUrls}
+      drawMode="explicit-sync" showStageLabel={false} onError={reject} renderToken={'mesh-' + ++captureIndex}
+      onReady={ready => resolve(captureExportStageCanvas(ready).canvas.toDataURL('image/png'))} />)));
+  };
+  const meshCold = await nativeMeshAt(bent, bentAt, true);
+  await nativeMeshAt(bent, 0);
+  const meshWarm = await nativeMeshAt(bent, bentAt);
+  const meshRest = await nativeMeshAt(bent, 0);
+  const nativeMeshParity = {
+    same: meshCold === meshWarm,
+    changed: meshRest !== meshWarm,
+    restored: await nativeMeshAt(bent, bentAt) === meshCold,
+  };
   // Real shared StageRenderer caption pixels followed by the same output crop.
   const origin = buildProject(), firstShot = origin.shots[0]!, bg = firstShot.layers.find(layer => layer.id === firstShot.backgroundLayerId)!;
   const id = crypto.randomUUID(), spec = crypto.randomUUID();
@@ -746,7 +767,7 @@ async function verify() {
           resolve({ count, same, blocked, width: box.width, height: box.height });
         } catch (error) { reject(error); }
       }} />)));
-  output.textContent = JSON.stringify({ ...alpha, pathGlow, adjustmentRevision, silhouette, offstageSilhouette, partSilhouette, bentSilhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, watermarkPixels, actorReport, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  output.textContent = JSON.stringify({ ...alpha, pathGlow, adjustmentRevision, silhouette, offstageSilhouette, partSilhouette, bentSilhouette, nativeMeshParity, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, watermarkPixels, actorReport, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }
