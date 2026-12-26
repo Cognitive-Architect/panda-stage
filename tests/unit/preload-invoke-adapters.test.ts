@@ -118,13 +118,29 @@ describe('preload adapters validate a request once per trust boundary', () => {
       await hidden.frameReady({ ...frame, rgbaCanvas, rgb24: true });
       expect(close).toHaveBeenCalledTimes(2);
       expect(getImageData).toHaveBeenCalledTimes(3);
-      copyTo.mockImplementationOnce(async output => { output.fill(0); });
+      copyTo.mockImplementationOnce(async output => { output.fill(255); output[15] = 254; });
       await hidden.frameReady({ ...frame, rgbaCanvas, rgb24: true });
       expect(close).toHaveBeenCalledTimes(3);
       expect(getImageData).toHaveBeenCalledTimes(4);
       expect(preloadMocks.send).toHaveBeenLastCalledWith('export:frame-ready', {
         ...frame, rgbBytes: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
       });
+
+      // Two groups with high bits set exercise all three output words and the next group's offset.
+      const wide = { ...frame, width: 4 };
+      const native = Uint8Array.from({ length: 32 }, (_, i) => i % 4 === 3 ? 255 : (i * 73) % 256);
+      for (const format of ['BGRA', 'RGBA']) {
+        vi.stubGlobal('VideoFrame', class { format = format; copyTo = copyTo; close = close; });
+        copyTo.mockImplementationOnce(async output => { output.set(native); });
+        const expected = new Uint8Array(24);
+        for (let i = 0; i < 8; i++) {
+          const pixel = native.slice(i * 4, i * 4 + 3);
+          expected.set(format === 'BGRA' ? pixel.reverse() : pixel, i * 3);
+        }
+        await hidden.frameReady({ ...wide, rgbaCanvas: new Canvas(4, 2), rgb24: true });
+        expect(preloadMocks.send).toHaveBeenLastCalledWith('export:frame-ready', { ...wide, rgbBytes: expected });
+      }
+      expect(getImageData).toHaveBeenCalledTimes(4);
     } finally {
       vi.unstubAllGlobals();
     }

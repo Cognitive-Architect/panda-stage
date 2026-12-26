@@ -90,7 +90,7 @@ const hiddenApi = Object.freeze({
         readingNative = true;
         return readNativePixels(rgbaCanvas).then(native => {
           readingNative = false;
-          const bytes = native && packCanvasRgb(native.pixels, native.bgra, true);
+          const bytes = native && packCanvasRgb(native.pixels, native.format);
           const rgbBytes = bytes ?? packCanvasRgb(context.getImageData(0, 0, frame.width, frame.height).data);
           const readbackMs = performance.now() - started;
           sendValidated(IPC_CHANNELS.EXPORT_FRAME_READY, ExportFrameTransportReadySchema, { ...frame, rgbBytes,
@@ -136,7 +136,7 @@ async function readNativePixels(canvas: FrameCanvas) {
       if (nativePixels?.length !== size) nativePixels = new Uint8Array(size);
       const pixels = nativePixels;
       await frame.copyTo(pixels);
-      return { pixels, bgra: frame.format === 'BGRA' };
+      return { pixels, format: frame.format } as const;
     } finally {
       frame.close();
     }
@@ -148,23 +148,31 @@ async function readNativePixels(canvas: FrameCanvas) {
 
 // ipcRenderer.send serializes synchronously. Reuse the packed output on the next request.
 let packedRgb: Uint32Array | undefined;
-function swapRB(pixel: number) {
-  return ((pixel & 255) << 16) | (pixel & 0xff00) | ((pixel >>> 16) & 255);
-}
-function packCanvasRgb(pixels: Uint8ClampedArray | Uint8Array, bgra = false, requireOpaque = false) {
+function packCanvasRgb(pixels: Uint8ClampedArray | Uint8Array, nativeFormat?: 'BGRA' | 'RGBA') {
   const words = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength / 4);
   const length = words.length / 4 * 3;
   if (packedRgb?.length !== length) packedRgb = new Uint32Array(length);
-  let dest = 0;
-  for (let i = 0; i < words.length; i += 4) {
-    let a = words[i]!, b = words[i + 1]!, c = words[i + 2]!, d = words[i + 3]!;
-    if (requireOpaque && ((a & b & c & d) >>> 24) !== 255) return;
-    if (bgra) { a = swapRB(a); b = swapRB(b); c = swapRB(c); d = swapRB(d); }
-    packedRgb[dest++] = (a & 0xffffff) | (b << 24);
-    packedRgb[dest++] = ((b >>> 8) & 0xffff) | (c << 16);
-    packedRgb[dest++] = ((c >>> 16) & 0xff) | (d << 8);
+  const rgb = packedRgb;
+  if (nativeFormat === 'BGRA') {
+    // Little-endian BGRA pixels a..d become three RGB24 words in memory:
+    // Ra Ga Ba Rb | Gb Bb Rc Gc | Bc Rd Gd Bd. Pack directly without four intermediate swaps.
+    for (let i = 0, j = 0; i < words.length; i += 4, j += 3) {
+      const a = words[i]!, b = words[i + 1]!, c = words[i + 2]!, d = words[i + 3]!;
+      if (((a & b & c & d) >>> 24) !== 255) return;
+      rgb[j] = ((a >>> 16) & 255) | (a & 0xff00) | ((a << 16) & 0xff0000) | ((b << 8) & 0xff000000);
+      rgb[j + 1] = ((b >>> 8) & 255) | ((b << 8) & 0xff00) | (c & 0xff0000) | ((c << 16) & 0xff000000);
+      rgb[j + 2] = (c & 255) | ((d >>> 8) & 0xff00) | ((d << 8) & 0xff0000) | (d << 24);
+    }
+  } else {
+    for (let i = 0, j = 0; i < words.length; i += 4, j += 3) {
+      const a = words[i]!, b = words[i + 1]!, c = words[i + 2]!, d = words[i + 3]!;
+      if (nativeFormat && ((a & b & c & d) >>> 24) !== 255) return;
+      rgb[j] = (a & 0xffffff) | (b << 24);
+      rgb[j + 1] = ((b >>> 8) & 0xffff) | (c << 16);
+      rgb[j + 2] = ((c >>> 16) & 0xff) | (d << 8);
+    }
   }
-  return new Uint8Array(packedRgb.buffer);
+  return new Uint8Array(rgb.buffer);
 }
 
 contextBridge.exposeInMainWorld('pandaStageHidden', hiddenApi);
