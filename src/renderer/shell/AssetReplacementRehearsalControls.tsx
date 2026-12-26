@@ -117,7 +117,7 @@ export function AssetReplacementRehearsalControls({ project, revision, session, 
     setBusy(true); setMessage('');
     try {
       const result = await run({ kind: 'confirm', setId: group.setId, candidateId: candidate.id, expectedRevision: revision,
-        directorNote: '已审阅明确素材引用的换源范围', ...(candidate.sharedImpact && { authorizeSharedImpact: true }),
+        directorNote: '已审阅明确素材引用的换源范围', ...(candidate.sharedImpact ? { authorizeSharedImpact: true } : {}),
         ...(partial && { acceptPartialMedia: true }) });
       if (result.status === 'confirmed') {
         const status = result.directorReviewStatus === 'unavailable' ? '已采纳，返工记录未确认；请勿重复采纳。' : '已采纳选定范围。';

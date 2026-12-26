@@ -114,7 +114,7 @@ async function fixture(run: (setup: {
       // The native soundtrack fixture also carries actual complete PNG bytes
       // (still an adapter capture, not an original installed-product frame).
       return { ...request, width, height, pngBytes: actualSound
-        ? encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4).fill(255) }) : pngBytes };
+        ? new Uint8Array(encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4).fill(255) })) : pngBytes };
     },
     releaseJob,
     cancelJob: () => true,
@@ -550,7 +550,7 @@ describe('formal desktop frame observation', () => {
           const pcm = clipObservationPcmPrefix(bytes, 518, 1000, 518);
           const wave = readWaveMetadata(pcm)!;
           expect(wave.dataBytes / wave.blockAlign).toBe(24864);
-          for (const [start,end] of [[0,12000],[12000,24000],[24000,24864]])
+          for (const [start,end] of [[0,12000],[12000,24000],[24000,24864]] as const)
             expect(pcm.subarray(44+start*wave.blockAlign,44+end*wave.blockAlign).some(byte=>byte!==0)).toBe(true);
         } else expect(sound).toBeUndefined();
       }

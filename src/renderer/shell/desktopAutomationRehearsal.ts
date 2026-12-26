@@ -2371,7 +2371,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                   operation.edit.scope === 'base' && operation.edit.mode === 'absolute' &&
                   Object.keys(operation.edit.transform).every(key => ['x', 'y'].includes(key));
                 if (typeof actual?.value === 'string' && input.property === 'propLayerId' &&
-                    produced?.version === actual.version && (propKey || propPosition) && 'layerId' in operation &&
+                    produced?.version === actual.version && (propKey || propPosition) && 'layerId' in operation && 'shotId' in operation &&
                     operation.layerId === actual.value && producerOperation.name === 'layer.place' &&
                     producerOperation.shotId === operation.shotId) {
                   consumed = { producerStepId: input.producerStepId, property: input.property, version: actual.version };
@@ -2395,9 +2395,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                 consumedValue = actual.value;
                 }
               }
-              if (node && 'layerId' in operation && operation.name !== 'layer.place' &&
+              const layerTarget = 'shotId' in operation && 'layerId' in operation
+                ? { shotId: operation.shotId, layerId: operation.layerId } : undefined;
+              if (node && layerTarget && operation.name !== 'layer.place' &&
                   variant.operations.slice(0, index).some(prior => prior.name === 'layer.place' &&
-                    prior.shotId === operation.shotId && prior.layerId === operation.layerId) &&
+                    prior.shotId === layerTarget.shotId && prior.layerId === layerTarget.layerId) &&
                   consumed?.property !== 'propLayerId')
                 throw new Error('新道具的消费者必须明确引用该原生输出。');
               if (node && unavailableImages.size && mixedStepScope(draft, operation)?.assets.some(asset => unavailableImages.has(asset.id)))
@@ -2593,7 +2595,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               !isExplicitBatchArtwork(operation) && !(action.grid?.axes.some(axis => axis.kind === 'casting-role') &&
                 (operation.name === 'action.edit' && operation.edit.kind === 'place' ||
                   operation.name === 'c02.skin' && operation.operation.kind === 'replace-character'))) ||
-            !action.shotIds.includes(operation.name === 'c02.skin' ? operation.operation.shotId : 'shotId' in operation ? operation.shotId : '')))) {
+            !action.shotIds.includes(operation.name === 'c02.skin' && operation.operation.kind === 'replace-character'
+              ? operation.operation.shotId : 'shotId' in operation ? operation.shotId : '')))) {
         return { ok: false, code: 'INVALID_REQUEST', message: '轻量批次只接收已声明镜头的普通图片关键帧、显式位置换源、摄影机及音频编辑。' };
       }
       const { lockedPaths } = action;

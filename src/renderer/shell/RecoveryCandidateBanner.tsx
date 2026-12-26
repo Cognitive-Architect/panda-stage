@@ -162,7 +162,7 @@ export function RecoveryCandidateBanner({
                     <span>{formatRecoveryTime(version.savedAtMs)}{version.staleAgainstFormal ? ' · 历史，禁止覆盖当前正式工程' : ''}</span>
                     <code className="recovery-path">{version.recoveryFilePath}</code>
                     {version.snapshotSha256 && onCopyProtected ? (
-                      <Button disabled={busy} onClick={() => onCopyProtected(version)} type="button" variant="secondary">
+                      <Button disabled={secondaryDisabled} onClick={() => onCopyProtected(version)} type="button" variant="secondary">
                         保存独立副本
                       </Button>
                     ) : null}
