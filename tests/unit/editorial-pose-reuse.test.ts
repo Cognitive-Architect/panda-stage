@@ -161,6 +161,34 @@ function changedFrames(origKey: (t: number) => string | undefined, nextKey: (t: 
 }
 
 describe('editorialShotPoseProof keeps flat proofs strict while isolating complex shot edits', () => {
+  it('keeps the image inventory stable when a reaction moves past another actor and changes only six frames', () => {
+    const { project, shot } = buildComplexShotProject();
+    const second = buildProject().shots[0]!.layers.find(layer => layer.id === IDS.layerChar)!;
+    const art = { ...project.assets.find(a => a.id === IDS.assetChar2)!, id: randomUUID(), sha256: sha('other face') };
+    const other = { id: randomUUID(), layerId: second.id, type: 'expression', expressionId: IDS.expressionAngry,
+      startMs: 1125, endMs: 1125 };
+    const at = (startMs: number) => {
+      const edited = { ...shot.timelineEvents[0], startMs, endMs: startMs };
+      const candidate = ProjectSchema.parse({
+        ...project, assets: [...project.assets, art],
+        characters: project.characters.map(c => c.id !== IDS.character ? c : {
+          ...c, expressions: c.expressions!.map(e => e.id === IDS.expressionAngry ? { ...e, assetId: art.id } : e),
+        }),
+        shots: [{ ...shot, layers: [...shot.layers, { ...second, zIndex: 5 }], timelineEvents: [edited, other] }],
+      });
+      const activeShot = candidate.shots[0]!;
+      const proof = editorialShotPoseProof(candidate, activeShot)!;
+      const images = Object.fromEntries(proof.assets.map(a => [a.id, a.sha256!]));
+      return { project: candidate, shot: activeShot, proof,
+        pose: prepareRepeatFrame({ project: candidate, cameraMode: 'static' }, activeShot, images, 'font-session')! };
+    };
+    const original = at(1000), later = at(1250);
+    expect(later.proof.key).toBe(original.proof.key);
+    expect(changedFrames(original.pose, later.pose)).toEqual([24, 25, 26, 27, 28, 29]);
+    const replaced = { ...later.project, assets: later.project.assets.map(a => a.id === art.id ? { ...a, sha256: sha('new') } : a) };
+    expect(editorialShotPoseProof(replaced, later.shot)?.key).not.toBe(original.proof.key);
+  });
+
   it('binds standalone composite observation to every non-motion input without extending the flat contract', () => {
     const { project, shot, controlId } = buildComplexShotProject();
     const silent = { ...shot, dialogues: [], audioClips: [] };

@@ -85,7 +85,10 @@ export function editorialShotPoseProof(project: Project, shot: Shot): FlatShotPr
     project.width,
     project.height,
     shot.backgroundLayerId,
-    assets.map(asset => [asset.id, asset.sha256, asset.width, asset.height, asset.mimeType]),
+    // First use may change when two actors swap reaction times. Only the
+    // inventory is unordered. prepareRepeatFrame still compares draw order.
+    assets.map(asset => [asset.id, asset.sha256, asset.width, asset.height, asset.mimeType] as const)
+      .sort(([a], [b]) => a.localeCompare(b)),
   ])).digest('hex');
   return { key, assets };
 }

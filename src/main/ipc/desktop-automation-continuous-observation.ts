@@ -279,8 +279,8 @@ function adoptSharedImage(src,image){
   if(typeof image.decode!=='function'&&image.complete&&image.naturalWidth>0){entry.decoded=true;entry.decodeEvidence='loaded-only';}
   return entry;
 }
-// Single-slot serialized decode shared by active playback and idle pre-warm.
-// A stalled or throwing image never holds the only slot; late callbacks are ignored.
+// Playback and idle pre-warm share the same bounded queue. A stalled
+// decode releases its slot on timeout or seek and ignores late callbacks.
 function startEntryDecode(entry,forIdle){
   const gen=entry.gen;
   entry.warming=true;
@@ -328,7 +328,12 @@ function startEntryDecode(entry,forIdle){
 }
 function pumpDecodeQueue(){
   if(!playing){decodeQueue.length=0;return;}
-  while(inflightDecodes<1&&decodeQueue.length>0){
+  // Decode a distinct pair together. While both lanes show the same
+  // picture, avoid competing with it for the sake of a later difference.
+  const first=columns.length===2&&rowAtPosition(columns[0],index)?.entry;
+  const second=first&&rowAtPosition(columns[1],index)?.entry;
+  const slots=second&&second!==first?2:1;
+  while(inflightDecodes<slots&&decodeQueue.length>0){
     const entry=decodeQueue.shift();
     if(!entry||entry.decoded||entry.warming||entry.failed||!activeSrcs.has(entry.src))continue;
     if(!entry.image.hasAttribute('src')){entry.gen++;bindSharedImageHandlers(entry);entry.image.src=entry.src;}
@@ -337,7 +342,7 @@ function pumpDecodeQueue(){
       notifyOpeningWaiter();
       continue;
     }
-    if(startEntryDecode(entry,false))break;
+    startEntryDecode(entry,false);
   }
 }
 function nextIdleEntry(){
