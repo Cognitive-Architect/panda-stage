@@ -3909,8 +3909,8 @@ export async function startDesktopAutomation(options: {
             void kind; void expectedRevision; return receipt;
           })() : undefined;
           const sound = action.kind === 'style-scene-start' ? action.sound : action.kind === 'style-sound-start' ? (() => {
-            const { kind, expectedRevision, ...receipt } = action;
-            void kind; void expectedRevision; return receipt;
+            const { kind, expectedRevision, replaceReviewId, ...receipt } = action;
+            void kind; void expectedRevision; void replaceReviewId; return receipt;
           })() : undefined;
           if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', '请重新打开当前排练。')); return; }
           readObservationScope(readyWindow, command.session, expectedRevision, scope => {
@@ -3924,6 +3924,11 @@ export async function startDesktopAutomation(options: {
               }
               const proof = sound ? await pinStyleSound(scope.root, command.session, expectedRevision, sound) : undefined;
               if (sound && !proof) { reply(failure('REVISION_CONFLICT', '所选原声或反应音效的实际素材版本未核对，请检查原文件。')); return; }
+              const previous = action.kind === 'style-sound-start' && action.replaceReviewId
+                ? await directorReviews.get(command.session.projectId, scope.root, action.replaceReviewId) : undefined;
+              if (action.kind === 'style-sound-start' && action.replaceReviewId && !previous) {
+                reply(failure('NOT_FOUND', '旧风格的正式回执不可用。')); return;
+              }
               if (socket.destroyed) return;
               dispatch(readyWindow, command, undefined, result => {
                 if (!result.ok) return result;
@@ -3939,7 +3944,7 @@ export async function startDesktopAutomation(options: {
                 }
                 return { ...result, data: { ...result.data, ...(proof && { soundMediaEvidence: 'actual-file-digests' }),
                   ...(comparisons.length && { comparisonStatus: 'approved-scene-checked' }) } };
-              });
+              }, undefined, undefined, previous);
             })().catch(() => reply(failure('COMMAND_FAILED', '无法安全核对声画排练来源。')));
           });
           return;

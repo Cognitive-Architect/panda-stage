@@ -123,7 +123,7 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
   // Use the same durable director-review list as the history workbench. No
   // user-supplied receipt body enters the renderer or the formal style switch.
   useEffect(() => {
-    if (!styleCamera || !loadReviews || !session) return;
+    if (!(styleCamera || mode === 'style-sound') || !loadReviews || !session) return;
     let live = true;
     const afterReviewId = oldStyleCursor;
     if (afterReviewId === null) return;
@@ -133,15 +133,17 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
       setLoadReviews(false);
       if (!result.ok) { setOldStyleError(result.message); return; }
       const rows = (result.data.reviews as typeof oldStyles | undefined) ?? [];
-      setOldStyles(current => [...current, ...rows.filter(row => row.styleChoice?.mode === 'style-camera' &&
+      setOldStyles(current => [...current, ...rows.filter(row => (row.styleChoice?.mode === 'style-camera' || row.styleChoice?.mode === 'style-sound') &&
         row.styleChoice.shotId === shot.id && !current.some(old => old.reviewId === row.reviewId))]);
       setOldStyleCursor(typeof result.data.nextReviewId === 'string' ? result.data.nextReviewId : null);
       setOldStyleError('');
     }).catch(() => { if (live) { setLoadReviews(false); setOldStyleError('无法读取旧风格。'); } });
     return () => { live = false; };
-  }, [styleCamera, loadReviews, session, revision, oldStyleCursor, shot.id]);
-  const previousStyleOptions = oldStyles.filter(row => row.styleChoice.startMs === Number(cameraTime) &&
-    row.styleChoice.endMs === Number(cameraTime));
+  }, [mode, styleCamera, loadReviews, session, revision, oldStyleCursor, shot.id]);
+  const previousStyleOptions = oldStyles.filter(row => row.styleChoice.shotId === shot.id && row.styleChoice.mode === mode &&
+    (styleCamera ? row.styleChoice.startMs === Number(cameraTime) && row.styleChoice.endMs === Number(cameraTime) :
+      mode === 'style-sound' && row.styleChoice.startMs === Number(reactionStart) && row.styleChoice.endMs === Number(reactionEnd) &&
+      row.styleChoice.soundLocation?.clipId === reactionClip && row.styleChoice.soundLocation?.anchorDialogueId === reactionLine));
   const previousStyle = previousStyleOptions.find(row => row.reviewId === replaceReviewId);
 
   const styleScene = mode === 'style-scene';
@@ -256,6 +258,17 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
         </>}
         <label>局部戏段起点 (ms)<input type="number" min={0} value={reactionStart} onChange={event => setReactionStart(event.target.value)} /></label>
         <label>局部戏段终点 (ms)<input type="number" min={0} max={shot.durationMs} value={reactionEnd} onChange={event => setReactionEnd(event.target.value)} /></label>
+        {mode === 'style-sound' && session && reactionLine && reactionClip && <details><summary>切换已采纳的反应声风格（保留后手修）</summary>
+          <Button disabled={blocked || loadReviews || oldStyleCursor === null} onClick={() => setLoadReviews(true)}>
+            {oldStyles.length ? '读更多正式回执' : '读取已采纳风格'}
+          </Button>
+          {oldStyleError && <p role="alert">{oldStyleError}</p>}
+          <label>旧风格<select aria-label="旧反应声风格" value={previousStyle?.reviewId ?? ''} onChange={event => setReplaceReviewId(event.target.value)}>
+            <option value="">新试演，不切换旧风格</option>
+            {previousStyleOptions.map(row => <option key={row.reviewId} value={row.reviewId}>{row.title} · {row.styleChoice.label}</option>)}
+          </select></label>
+          {previousStyle && <p>仅切换旧反应声拥有的时点；冲突时不改后手修或原录音。</p>}
+        </details>}
         <label>破例反应延迟 (ms)<input type="number" min={0} max={3000} value={exceptionDelay} onChange={event => setExceptionDelay(event.target.value)} /></label>
         {comparisonScope && <DirectorStyleReference scope={comparisonScope} choose={value => { setReference(value); setReferenceNote(''); }} />}
         {reference ? <>
@@ -289,8 +302,9 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
           const sound = { ...common, dialogueId: reactionLine, clipId: reactionClip, ...(comparison && { comparison }) };
           const data = await run(styleScene ? { kind: 'style-scene-start', expectedRevision: revision, shotId: shot.id, sound, gaze }
             : styleGaze ? { kind: 'style-gaze-start', expectedRevision: revision, ...gaze }
-            : { kind: 'style-sound-start', expectedRevision: revision, ...sound });
+            : { kind: 'style-sound-start', expectedRevision: revision, ...sound, ...(previousStyle && { replaceReviewId: previousStyle.reviewId }) });
           setGroup(String(data.setId)); setChoices(data.candidates as Candidate[]); setMissing(0); setOpened(''); setRest();
+          if (mode === 'style-sound' && previousStyle?.styleChoice.occurrence) setReviewOccurrenceId(previousStyle.styleChoice.occurrence.occurrenceId);
           setReferenceChecked(data.comparisonStatus === 'approved-scene-checked');
         })}>{styleScene ? '生成同段声画盲比' : styleGaze ? '生成局部目光盲比' : '生成局部反应声盲比'}</Button>
       </> : <>

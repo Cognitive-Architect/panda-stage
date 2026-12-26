@@ -112,6 +112,7 @@ export const DirectorReceiptSchema = z.strictObject({
     source: z.string().min(1).max(500), ruleId: z.string().min(1).max(120).optional(), label: z.string().min(1).max(160),
     candidateId: z.uuid(), candidateVersion: z.int().positive(),
     cameraSwitch: z.strictObject({ previousReviewId: z.uuid(), freeZoom: z.number().finite().min(0.01).max(20) }).optional(),
+    soundSwitch: z.strictObject({ previousReviewId: z.uuid(), freeStartMs: z.int().nonnegative() }).optional(),
     occurrence: StyleOccurrenceSchema.optional(),
     soundLocation: z.strictObject({ clipId: z.uuid(), assetId: z.uuid(), anchorDialogueId: z.uuid(),
       anchorVoiceClipId: z.uuid(), startMs: z.int().nonnegative(), endMs: z.int().positive(), offsetMs: z.int().nonnegative(),
@@ -123,7 +124,8 @@ export const DirectorReceiptSchema = z.strictObject({
         row.anchorVoiceParts.every((part, index) => part.endMs > part.startMs &&
           (index === 0 || row.anchorVoiceParts![index - 1]!.endMs <= part.startMs)))).optional(),
     shotId: z.uuid(), startMs: z.int().nonnegative(), endMs: z.int().nonnegative(),
-  }).refine(row => (!row.cameraSwitch || row.mode === 'style-camera' && row.startMs === row.endMs) && row.startMs <= row.endMs && (!row.occurrence ||
+  }).refine(row => (!row.cameraSwitch || row.mode === 'style-camera' && row.startMs === row.endMs) && (!row.soundSwitch || row.mode === 'style-sound' && row.soundLocation && row.soundSwitch.freeStartMs >= row.startMs &&
+      row.soundSwitch.freeStartMs + row.soundLocation.endMs - row.soundLocation.startMs <= row.endMs) && row.startMs <= row.endMs && (!row.occurrence ||
     row.occurrence.sourceInMs <= row.startMs && row.startMs < row.occurrence.sourceOutMs &&
     row.endMs <= row.occurrence.sourceOutMs)).optional(),
   savedPerformance: z.strictObject({ savedAt: z.int().nonnegative(), layerId: z.uuid(),
@@ -150,6 +152,12 @@ export const DirectorReceiptSchema = z.strictObject({
         { field: 'shots' }, { id: receipt.styleChoice.shotId }, { field: 'camera' }, { field: 'keys' },
         { timeMs: receipt.styleChoice.startMs }, { field: 'zoom' },
       ])) &&
+    (!receipt.styleChoice.soundSwitch || receipt.styleChoice.soundLocation && receipt.styleChoice.soundSwitch.previousReviewId !== receipt.id &&
+      receipt.changes.length === 2 && ['startMs', 'endMs'].every(field => receipt.changes.some(change =>
+        typeof change.before === 'number' && typeof change.after === 'number' && JSON.stringify(change.path) === JSON.stringify([
+          { field: 'shots' }, { id: receipt.styleChoice!.shotId }, { field: 'audioClips' },
+          { id: receipt.styleChoice!.soundLocation!.clipId }, { field },
+        ])))) &&
     (!receipt.styleChoice.soundLocation || (
       (receipt.styleChoice.mode === 'style-sound' || receipt.styleChoice.mode === 'style-scene') &&
       receipt.styleChoice.soundLocation.startMs >= receipt.styleChoice.startMs &&

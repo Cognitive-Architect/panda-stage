@@ -46,7 +46,7 @@ const styleReactionFields = {
   comparison: DirectorStyleComparisonSchema.optional(),
 };
 export const DirectorStyleSoundStart = z.strictObject({
-  kind: z.literal('style-sound-start'), expectedRevision: clock, ...styleReactionFields,
+  kind: z.literal('style-sound-start'), expectedRevision: clock, ...styleReactionFields, replaceReviewId: Id.optional(),
 }).refine(input => input.inheritedReactionMs !== input.exceptionDelayMs, 'Provide two distinct reaction delays.');
 export const DirectorStyleReactionReceiptSchema = z.strictObject({ ...styleReactionFields, sourceExitMs: clock });
 export type DirectorStyleReactionReceipt = z.infer<typeof DirectorStyleReactionReceiptSchema>;

@@ -379,6 +379,44 @@ it.each([{ repeated: false, splice: false }, { repeated: true, splice: false }, 
     if (!applied.ok) throw Error(applied.message);
     const review = DirectorReceiptSchema.parse(applied.data.directorReceipt);
     if (repeated) expect(review.styleChoice?.occurrence).toBeUndefined();
+    // Select the exact durable prior receipt. A repeated source must not be
+    // treated as one private appearance. The free reading is the original
+    // timing, not the previous style's adopted timing.
+    const switchStart = { ...start, expectedRevision: editor.getSnapshot()!.revision, replaceReviewId: review.id, exceptionDelayMs: 450 };
+    const switched = run(switchStart, { directorReceipt: review });
+    if (repeated) expect(switched).toMatchObject({ ok: false });
+    else {
+      if (!switched.ok) throw Error(switched.message);
+      const switchSet = switched.data.setId;
+      const readings = switched.data.candidates as typeof candidates;
+      const switchTimes: number[] = [];
+      for (const row of readings) {
+        expect(run({ kind: 'preview', setId: switchSet, candidateId: row.id, shotId: shot.id })).toMatchObject({ ok: true });
+        switchTimes.push(preview!.shots[0]!.audioClips.find(clip => clip.id === sfxId)!.startMs);
+        expect(run({ kind: 'intent-note', setId: switchSet, candidateId: row.id, expectedRevision: switchStart.expectedRevision, saw: '反应声音不同', unclear: '节拍' })).toMatchObject({ ok: true });
+      }
+      expect(switchTimes.sort((a,b) => a-b)).toEqual([950, 1200, 1250]);
+      const shown = run({ kind: 'intent-reveal', setId: switchSet, expectedRevision: switchStart.expectedRevision });
+      if (!shown.ok) throw Error(shown.message);
+      const free = (shown.data.candidates as typeof candidates).find(row => row.label.startsWith('自由'))!;
+      const changed = run({ ...scoped, setId: switchSet, candidateId: free.id, expectedRevision: switchStart.expectedRevision });
+      expect(changed).toMatchObject({ ok: true, data: { changed: true, directorReceipt: { styleChoice: {
+        soundSwitch: { previousReviewId: review.id, freeStartMs: 1200 },
+        soundLocation: { startMs: 1200, endMs: 1300 },
+      } } } });
+      const normalized = editor.getSnapshot()!.project;
+      expect({ ...normalized, updatedAt: original.project.updatedAt }).toEqual(original.project);
+      expect(editor.undo()).toBe(true);
+      expect(editor.getSnapshot()!.project).toEqual(adopted);
+      editor.editProject(value => ProjectSchema.parse({ ...value, shots: value.shots.map(row => row.id !== shot.id ? row : {
+        ...row, audioClips: row.audioClips.map(item => item.id !== sfxId ? item : { ...item, startMs: 960, endMs: 1060 }),
+      }) }), '后手修反应声');
+      const edited = editor.getSnapshot();
+      expect(run({ ...switchStart, expectedRevision: edited!.revision }, { directorReceipt: review })).toMatchObject({ ok: false });
+      expect(editor.getSnapshot()).toBe(edited);
+      expect(editor.undo()).toBe(true);
+      expect(editor.getSnapshot()!.project).toEqual(adopted);
+    }
     const later = ProjectSchema.parse({ ...adopted, shots: adopted.shots.map(item =>
       item.id === shot.id ? { ...item, name: '后来保留的手修名称' } : item) });
     const reversed = reverseDirectorReview(later, review);

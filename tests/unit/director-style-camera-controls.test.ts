@@ -81,6 +81,53 @@ it('selects only a matching durable camera style receipt and sends its id, not a
   } finally { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
 
+it('selects a matching sound receipt only for the same cue, anchor and segment and submits its id', async () => {
+  const base = buildProject(), shot = base.shots[0]!, lineId = randomUUID(), voiceId = randomUUID(), sfxId = randomUUID(), audioId = randomUUID();
+  const project = ProjectSchema.parse({ ...base,
+    directorStyles: [{ id: 'author', name: '作者规则', pace: 1, spacing: 1, cameraZoom: 1.2, reactionMs: 150,
+      intensity: 0.6, tailMs: 200, composition: 'wide' }],
+    assets: [...base.assets, { id: audioId, kind: 'audio', name: '反应声', relativePath: 'assets/sfx.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+    shots: [{ ...shot, dialogues: [{ id: lineId, speakerLayerId: IDS.layerChar, characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+      subtitleStyleId: IDS.subtitle, text: '你先吃', startMs: 0, endMs: 1000, audioClipId: voiceId }],
+      audioClips: [{ id: voiceId, assetId: audioId, name: '原声', role: 'dialogue', startMs: 0, endMs: 800, offsetMs: 0, volume: 1 },
+        { id: sfxId, assetId: audioId, name: '咽口水', role: 'sfx', startMs: 950, endMs: 1050, offsetMs: 0, volume: 1 }] }],
+  });
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: 7 }, old = randomUUID();
+  const styleChoice = { mode: 'style-sound', shotId: shot.id, startMs: 800, endMs: 1600, label: '继承',
+    soundLocation: { clipId: sfxId, anchorDialogueId: lineId } };
+  const list = vi.fn(async () => ({ ok: true, data: { reviews: [
+    { reviewId: old, title: '第一段', styleChoice },
+    { reviewId: randomUUID(), title: '另一段', styleChoice: { ...styleChoice, startMs: 0 } },
+    { reviewId: randomUUID(), title: '另一声', styleChoice: { ...styleChoice, soundLocation: { ...styleChoice.soundLocation, clipId: randomUUID() } } },
+  ], nextReviewId: null } }));
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: list } });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  type Run = Parameters<Parameters<Parameters<typeof DirectorIntentControls>[0]['dispatch']>[0]>[0];
+  const run: Run = vi.fn(async () => ({ setId: 'group', candidates: [{ id: 'first', label: '盲看 1', changed: 1 }] }));
+  let pending: Promise<void> | undefined;
+  try {
+    await act(() => root.render(createElement(DirectorIntentControls, { project, shot: project.shots[0]!, characters: project.characters,
+      assets: project.assets, directorStyles: project.directorStyles, session, revision: 8, blocked: false,
+      dispatch: task => { pending = task(run); } })));
+    const label = (text: string) => [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(text))!;
+    const select = (name: string, value: string) => { const node = label(name).querySelector('select')!;
+      act(() => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); }); };
+    const fill = (name: string, value: string) => { const node = label(name).querySelector('input')!;
+      act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value); node.dispatchEvent(new Event('input', { bubbles: true })); }); };
+    select('排练', 'style-sound'); select('已保存反应节拍', 'author');
+    select('反应所依据的对白录音', lineId); select('局部反应声', sfxId);
+    fill('局部戏段起点', '800'); fill('局部戏段终点', '1600'); fill('破例反应延迟', '450');
+    await act(async () => { [...host.querySelectorAll('button')].find(row => row.textContent === '读取已采纳风格')!.click(); });
+    expect([...label('旧风格').querySelector('select')!.options].map(row => row.value)).toEqual(['', old]);
+    select('旧风格', old);
+    await act(async () => { [...host.querySelectorAll('button')].find(row => row.textContent === '生成局部反应声盲比')!.click(); await pending; });
+    expect(run).toHaveBeenCalledWith({ kind: 'style-sound-start', expectedRevision: 8, shotId: shot.id,
+      segment: { startMs: 800, endMs: 1600 }, inheritedStyleId: 'author', inheritedReactionMs: 150, exceptionDelayMs: 450,
+      dialogueId: lineId, clipId: sfxId, replaceReviewId: old });
+  } finally { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
 it('chooses a read-only approved scene reference and submits exact segment and authored reaction rule to the sound blind trial', async () => {
   const base = buildProject(), shot = base.shots[0]!, lineId = randomUUID(), voiceId = randomUUID(), sfxId = randomUUID(), audioId = randomUUID();
   const sequenceId = randomUUID(), first = randomUUID(), second = randomUUID();

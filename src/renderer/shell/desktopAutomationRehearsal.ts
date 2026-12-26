@@ -160,7 +160,7 @@ type Set = {
   sequence?: SequencePlan;
   batch?: { rows: BatchRow[]; signature: string; grid?: Grid; baselineDigest?: string; gridCost?: number; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner;
     measurement?: { basis: string; cost: number; candidates: WeakMap<Candidate, { version: number; signature: string; value: RehearsalBatchMeasurement }> } };
-  intent?: { mode?: 'style-camera' | 'style-sound' | 'style-gaze' | 'style-scene'; styleCameraTimeMs?: number; styleRuleId?: string; cameraSwitch?: NonNullable<NonNullable<DirectorReceipt['styleChoice']>['cameraSwitch']>; replacedStyleOccurrence?: NonNullable<DirectorReceipt['styleChoice']>['occurrence']; styleGaze?: DirectorStyleGazeReceipt; styleReaction?: DirectorStyleReactionReceipt; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
+  intent?: { mode?: 'style-camera' | 'style-sound' | 'style-gaze' | 'style-scene'; styleCameraTimeMs?: number; styleRuleId?: string; cameraSwitch?: NonNullable<NonNullable<DirectorReceipt['styleChoice']>['cameraSwitch']>; soundSwitch?: NonNullable<NonNullable<DirectorReceipt['styleChoice']>['soundSwitch']>; replacedStyleOccurrence?: NonNullable<DirectorReceipt['styleChoice']>['occurrence']; styleGaze?: DirectorStyleGazeReceipt; styleReaction?: DirectorStyleReactionReceipt; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
   current: { project: Project; revision: number };
@@ -1687,8 +1687,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       let draft: { trials: { title: string; project: Project }[]; skipped: number[] };
       let styleGoal = '机位风格盲比';
       let cameraSwitch: NonNullable<NonNullable<DirectorReceipt['styleChoice']>['cameraSwitch']> | undefined;
+      let soundSwitch: NonNullable<NonNullable<DirectorReceipt['styleChoice']>['soundSwitch']> | undefined;
       let replacedStyleOccurrence: NonNullable<DirectorReceipt['styleChoice']>['occurrence'];
-      function soundTrial(action: Omit<DirectorStyleReactionReceipt, 'sourceExitMs'>) {
+      function soundTrial(action: Omit<DirectorStyleReactionReceipt, 'sourceExitMs'>, replaceReviewId?: string) {
         const shot = base.shots.find(row => row.id === action.shotId);
         if (!shot || shot.sharedSceneLink) throw Error('请选择独立可编辑镜头。');
         assertShotEditable(base, shot.id);
@@ -1712,7 +1713,35 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const sourceExitMs = Math.max(...voices.map(row => row.endMs));
         const segment = action.segment, duration = clip.endMs - clip.startMs;
         const inherited = sourceExitMs + rule.reactionMs, exception = sourceExitMs + action.exceptionDelayMs;
-        const clocks = [clip.startMs, inherited, exception];
+        let freeStartMs = clip.startMs;
+        if (replaceReviewId) {
+          const prior = editor.directorReceipt, choice = prior?.styleChoice, location = choice?.soundLocation;
+          const owned = (field: string) => prior?.changes.find(change => stableReceiptJson(change.path) === stableReceiptJson([
+            { field: 'shots' }, { id: shot.id }, { field: 'audioClips' }, { id: clip.id }, { field },
+          ]));
+          const start = owned('startMs'), end = owned('endMs');
+          const uses = (base.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shot.id));
+          const voiceParts = voices.map(part => ({ clipId: part.clip.id, assetId: part.asset.id, name: part.clip.name,
+            startMs: part.startMs, endMs: part.endMs, offsetMs: part.clip.offsetMs }));
+          if (!prior || prior.id !== replaceReviewId || choice?.mode !== 'style-sound' ||
+              choice.shotId !== shot.id || choice.startMs !== segment.startMs || choice.endMs !== segment.endMs ||
+              !location || location.clipId !== clip.id || location.assetId !== clip.assetId || location.anchorDialogueId !== line.id ||
+              location.anchorVoiceClipId !== line.audioClipId || location.offsetMs !== clip.offsetMs ||
+              stableReceiptJson(location.anchorVoiceParts) !== stableReceiptJson(voiceParts) ||
+              prior.changes.length !== 2 || typeof start?.before !== 'number' || typeof start.after !== 'number' ||
+              typeof end?.before !== 'number' || typeof end.after !== 'number' ||
+              end.before - start.before !== duration || end.after - start.after !== duration ||
+              uses.length > 1 || base.shotTakes?.some(set => set.shotId === shot.id))
+            throw Error('旧反应声只支持确切的独立音效和原录音依据；私有或重复出镜保持不动。');
+          const reversed = reverseDirectorReview(base, prior, undefined, undefined, true);
+          if (reversed.conflicts.length || reversed.keptConflicts.length || start.after !== clip.startMs ||
+              end.after !== clip.endMs || location.startMs !== clip.startMs || location.endMs !== clip.endMs)
+            throw Error('反应声时点已有后手修或旧依据已变化，保留手修，不切换。');
+          freeStartMs = choice.soundSwitch?.freeStartMs ?? start.before;
+          soundSwitch = { previousReviewId: prior.id, freeStartMs };
+          replacedStyleOccurrence = choice.occurrence;
+        }
+        const clocks = [freeStartMs, inherited, exception];
         if (segment.endMs > shot.durationMs || sourceExitMs < segment.startMs || sourceExitMs >= segment.endMs ||
             new Set(clocks).size !== 3 || clocks.some(time => time < segment.startMs || time + duration > segment.endMs))
           throw Error('三版反应声必须各不相同且完整落在所选戏段内。');
@@ -1720,7 +1749,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const project = editor.edit(base, { name: 'audio.edit', shotId: shot.id, clipId: clip.id, edit: { kind: 'move', startMs: time } });
           const desired = { ...shot, audioClips: shot.audioClips.map(row => row.id === clip.id ? { ...row, startMs: time, endMs: time + duration } : row) };
           const changes = rehearsalChanges(base, project, [shot.id]);
-          if (!changes.length || stableReceiptJson(project.shots.find(row => row.id === shot.id)) !== stableReceiptJson(desired) ||
+          if ((!changes.length && time !== clip.startMs) || stableReceiptJson(project.shots.find(row => row.id === shot.id)) !== stableReceiptJson(desired) ||
               changes.some(row => stableReceiptJson(row.path.slice(0, 3)) !== stableReceiptJson([{ field: 'shots' }, { id: shot.id }, { field: 'audioClips' }])))
             throw Error('无法只调整所选反应声，保留原版和其他声画。');
           return { title, project };
@@ -1729,7 +1758,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           inheritedStyleId: rule.id, inheritedReactionMs: rule.reactionMs, exceptionDelayMs: action.exceptionDelayMs,
           ...(action.comparison && { comparison: action.comparison }) };
         const goal = `局部反应声风格盲比 · 已保存规则 ${rule.id} / 反应 ${rule.reactionMs} ms · ${segment.startMs}–${segment.endMs} ms`;
-        return { receipt, goal, original: { title: '自由 · 保留原声', project: base },
+        return { receipt, goal, original: freeStartMs === clip.startMs ? { title: '自由 · 保留原声', project: base } : trial('自由 · 恢复原声时点', freeStartMs),
           inherited: trial('继承 · 已保存反应节拍：' + rule.name.slice(0, 90), inherited),
           exception: trial('破例 · 本次指定反应节拍', exception) };
       }
@@ -1822,7 +1851,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         draft = { trials: [freeZoom === key.zoom ? { title: '自由 · 保留原镜', project: base } : trial('自由 · 恢复原倍率', freeZoom), trial(authored ? `继承 · 已保存规则：${authored.name}`.slice(0, 120) : '继承 · 本次指定倍率', authored?.cameraZoom ?? action.inheritedZoom),
           trial('破例 · 本次指定倍率', action.exceptionZoom)], skipped: [] };
       } else if (action.kind === 'style-sound-start') {
-        const row = soundTrial(action);
+        const row = soundTrial(action, action.replaceReviewId);
         styleReaction = row.receipt; styleGoal = row.goal;
         draft = { trials: [row.original, row.inherited, row.exception], skipped: [] };
       } else if (action.kind === 'style-gaze-start') {
@@ -1856,6 +1885,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           ...(style ? { mode: action.kind === 'style-sound-start' ? 'style-sound' as const : action.kind === 'style-gaze-start' ? 'style-gaze' as const : action.kind === 'style-scene-start' ? 'style-scene' as const : 'style-camera' as const } : {}),
           ...(action.kind === 'style-camera-start' && { styleCameraTimeMs: action.timeMs, styleRuleId: action.inheritedStyleId }),
           ...(cameraSwitch && { cameraSwitch, replacedStyleOccurrence }),
+          ...(soundSwitch && { soundSwitch, replacedStyleOccurrence }),
           ...(styleReaction && { styleReaction }), ...(styleGaze && { styleGaze }), revealed: false, viewed: new Map(), notes: new Map(), skipped: draft.skipped,
         } };
       const order = draft.trials.map(row => ({ row, random: crypto.randomUUID() })).sort((a, b) => a.random.localeCompare(b.random));
@@ -4575,7 +4605,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         } : undefined;
         const styleOccurrence = styleScope && requestedLocation
           ? captureStyleOccurrence(rebased.project, styleScope, requestedLocation) : undefined;
-        if (set.intent?.cameraSwitch && stableReceiptJson(styleOccurrence ?? null) !== stableReceiptJson(set.intent.replacedStyleOccurrence ?? null))
+        if ((set.intent?.cameraSwitch || set.intent?.soundSwitch) && stableReceiptJson(styleOccurrence ?? null) !== stableReceiptJson(set.intent.replacedStyleOccurrence ?? null))
           return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
             message: '请使用旧风格的确切采纳范围；不会改变其他出场。' });
         if (styleScope && requestedLocation && !styleOccurrence)
@@ -4680,6 +4710,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             ...(references.length && { references }),
             ...(styleOccurrence && { occurrence: styleOccurrence }),
             ...(set.intent?.cameraSwitch && { cameraSwitch: set.intent.cameraSwitch }),
+            ...(set.intent?.soundSwitch && { soundSwitch: set.intent.soundSwitch }),
             ...(soundLocation && { soundLocation }),
             mode: style, source: set.goal, ruleId: set.intent?.styleRuleId ?? set.intent?.styleReaction?.inheritedStyleId ?? set.intent?.styleGaze?.inheritedStyleId, label: candidate.label, candidateId: candidate.id,
             candidateVersion: candidate.version, ...styleScope!,

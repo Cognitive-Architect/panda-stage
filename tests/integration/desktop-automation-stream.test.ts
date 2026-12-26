@@ -2963,19 +2963,56 @@ it('checks a selected approved saved scene before audible style comparison and r
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(await readFile(path.join(sourceRoot, 'project.json'))).toEqual(oldBytes);
     await gui({ kind: 'release', setId });
+    // A local style switch goes through Main's durable receipt store and
+    // normal sound-media verification, not a renderer-supplied receipt body.
+    async function chooseSound(action: object, label: string) {
+      const current = editorProjectStore.getSnapshot()!;
+      const started = await gui({ ...action, expectedRevision: current.revision });
+      if (!started.ok) throw Error(started.message);
+      expect(started.data.soundMediaEvidence).toBe('actual-file-digests');
+      const group = started.data.setId;
+      for (const { id } of started.data.candidates as { id: string }[]) {
+        expect(await gui({ kind: 'preview', setId: group, candidateId: id, shotId: shot.id })).toMatchObject({ ok: true });
+        expect(await gui({ kind: 'intent-note', setId: group, candidateId: id, expectedRevision: current.revision,
+          saw: '反应声音', unclear: '节拍待选' })).toMatchObject({ ok: true });
+      }
+      const shown = await gui({ kind: 'intent-reveal', setId: group, expectedRevision: current.revision });
+      if (!shown.ok) throw Error(shown.message);
+      const choice = (shown.data.candidates as { id: string; label: string }[]).find(row => row.label.startsWith(label))!;
+      const result = await gui({ kind: 'confirm', setId: group, candidateId: choice.id, expectedRevision: current.revision,
+        directorNote: '局部反应声', reviewOccurrence: { shotId: shot.id, sequenceId, occurrenceId } });
+      if (!result.ok) throw Error(result.message);
+      expect(result.data).toMatchObject({ changed: true, directorReviewStatus: 'recorded' });
+      return result.data.directorReviewId;
+    }
+    const oldSound = await chooseSound(localStart, '继承');
+    const oldSoundRevision = editorProjectStore.getSnapshot()!.revision;
+    expect(await gui({ ...localStart, replaceReviewId: randomUUID(), expectedRevision: oldSoundRevision }))
+      .toMatchObject({ ok: false });
+    expect(clipTime(editorProjectStore.getSnapshot()!.project)).toBe(950);
+    const soundSwitch = await chooseSound({ ...localStart, replaceReviewId: oldSound, exceptionDelayMs: 450 }, '破例');
+    expect(clipTime(editorProjectStore.getSnapshot()!.project)).toBe(1250);
+    expect(await wire.rehearsal({ name: 'director.review', session: { sessionId: wire.sessionId, projectId: project.id, instanceId },
+      expectedRevision: editorProjectStore.getSnapshot()!.revision, action: { kind: 'detail', reviewId: soundSwitch, receiptMode: 'brief' } }))
+      .toMatchObject({ ok: true, data: { summary: { styleChoice: { soundSwitch: { previousReviewId: oldSound, freeStartMs: 1200 } } } } });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(clipTime(editorProjectStore.getSnapshot()!.project)).toBe(950);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
     const { comparison: _gazeReference, ...localGaze } = gazeStart;
     void _gazeReference;
-    const local = await gui(localGaze);
+    const localRevision = editorProjectStore.getSnapshot()!.revision;
+    const local = await gui({ ...localGaze, expectedRevision: localRevision });
     if (!local.ok) throw Error(local.message);
     const localSet = local.data.setId;
     for (const { id } of local.data.candidates as { id: string }[]) {
       expect(await gui({ kind: 'preview', setId: localSet, candidateId: id, shotId: shot.id })).toMatchObject({ ok: true });
-      expect(await gui({ kind: 'intent-note', setId: localSet, candidateId: id, expectedRevision: before.revision, saw: '局部目光', unclear: '意图未知' })).toMatchObject({ ok: true });
+      expect(await gui({ kind: 'intent-note', setId: localSet, candidateId: id, expectedRevision: localRevision, saw: '局部目光', unclear: '意图未知' })).toMatchObject({ ok: true });
     }
-    const names = await gui({ kind: 'intent-reveal', setId: localSet, expectedRevision: before.revision });
+    const names = await gui({ kind: 'intent-reveal', setId: localSet, expectedRevision: editorProjectStore.getSnapshot()!.revision });
     if (!names.ok) throw Error(names.message);
     const localChoice = (names.data.candidates as { id: string; label: string }[]).find(row => row.label.startsWith('继承'))!;
-    expect(await gui({ kind: 'confirm', setId: localSet, candidateId: localChoice.id, expectedRevision: before.revision, directorNote: '局部目光' }))
+    expect(await gui({ kind: 'confirm', setId: localSet, candidateId: localChoice.id, expectedRevision: localRevision, directorNote: '局部目光' }))
       .toMatchObject({ ok: true, data: { changed: true } });
     const adopted = editorProjectStore.getSnapshot()!.project;
     expect(adopted.shots[0]!.layers.find(row => row.id === bone.layerId)?.shotMotion)
