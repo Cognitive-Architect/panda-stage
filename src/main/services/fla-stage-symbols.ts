@@ -11,6 +11,10 @@ import { selectedSourceVersion } from './selected-source-version';
 
 export class StageDocumentTooLarge extends Error {}
 
+// The search parser streams the stage, discards drawing data and keeps
+// references only. Full imports and library definitions keep their XML cap.
+const STREAMED_STAGE_BYTES = FLA_IMPORT_LIMITS.maxSourceBytes;
+
 export type StageSymbol = {
   libraryItemName: string;
   scene: string;
@@ -34,13 +38,14 @@ export function stageSymbolMatcher(phrase: string) {
     matches(libraryItemName) || (!!displayName && matches(displayName));
 }
 
-async function readXml(stream: Readable | Buffer[], parser: SaxesParser<{ xmlns: true }>, signal: AbortSignal) {
+async function readXml(stream: Readable | Buffer[], parser: SaxesParser<{ xmlns: true }>, signal: AbortSignal,
+  maxBytes: number = FLA_IMPORT_LIMITS.maxXmlBytes) {
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let size = 0;
   for await (const chunk of stream) {
     signal.throwIfAborted();
     size += chunk.length;
-    if (size > FLA_IMPORT_LIMITS.maxXmlBytes) throw new StageDocumentTooLarge();
+    if (size > maxBytes) throw new StageDocumentTooLarge();
     parser.write(decoder.decode(chunk, { stream: true }));
   }
   parser.write(decoder.decode()).close();
@@ -73,7 +78,7 @@ async function readPlacementXml(stream: Readable, signal: AbortSignal) {
     else found.set(libraryItemName, { libraryItemName, scene, sceneIndex, layer, frame, occurrences: 1 });
   });
   parser.on('closetag', () => { stack.pop(); });
-  await readXml(stream, parser, signal);
+  await readXml(stream, parser, signal, STREAMED_STAGE_BYTES);
   return [...found.values()];
 }
 
@@ -112,7 +117,7 @@ export async function readFlaStageSymbols(source: string, version: string, signa
       for await (const entry of archive.eachEntry()) {
         signal.throwIfAborted();
         if (entry.fileName === 'DOMDocument.xml') {
-          if (entry.uncompressedSize > FLA_IMPORT_LIMITS.maxXmlBytes) throw new StageDocumentTooLarge();
+          if (entry.uncompressedSize > STREAMED_STAGE_BYTES) throw new StageDocumentTooLarge();
           stage = await readPlacementXml(await archive.openReadStreamPromise(entry), signal);
           if (!deep) break;
         } else if (deep && /^LIBRARY\/.*\.xml$/iu.test(entry.fileName)) {

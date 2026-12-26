@@ -79,14 +79,32 @@ it('pages by full path, refreshes after replacement and separates unsupported si
     const oversized = await poses(['大背景']);
     // Advertise a large document in the central directory without allocating a huge fixture.
     oversized.writeUInt32LE(40 * 1024 * 1024, oversized.lastIndexOf(Buffer.from([80, 75, 1, 2])) + 24);
+    await writeFile(path.join(root, 'truncated.fla'), oversized);
+    oversized.writeUInt32LE(257 * 1024 * 1024, oversized.lastIndexOf(Buffer.from([80, 75, 1, 2])) + 24);
     await writeFile(path.join(root, 'background.fla'), oversized);
     expect(await search(root, { search: '正面' })).toMatchObject({ data: {
       candidates: [{ symbol: { libraryItemName: '丙/正面 手持碗' } }],
-      diagnostics: [{ relativePath: 'background.fla', code: 'FLA_STAGE_TOO_LARGE' }],
+      diagnostics: [{ relativePath: 'background.fla', code: 'FLA_STAGE_TOO_LARGE' },
+        { relativePath: 'truncated.fla', code: 'FLA_STAGE_UNAVAILABLE' }],
     } });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it('streams a large stage document to the last reference without expanding the import budget', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-large-scene-'));
+  try {
+    const zip = new JSZip();
+    zip.file('DOMDocument.xml', Buffer.concat([Buffer.from('<DOMDocument>'), Buffer.alloc(32 * 1024 * 1024, 32),
+      Buffer.from('<timelines><DOMTimeline><layers><DOMLayer><frames><DOMFrame><elements>' +
+        '<DOMSymbolInstance libraryItemName="远山"/></elements></DOMFrame></frames></DOMLayer></layers>' +
+        '</DOMTimeline></timelines></DOMDocument>')]));
+    await writeFile(path.join(root, 'wide.fla'), await zip.generateAsync({ type: 'nodebuffer' }));
+    expect(await search(root, { search: '远山' })).toMatchObject({ data: {
+      candidates: [{ symbol: { libraryItemName: '远山' } }], diagnosticCount: 0,
+    } });
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 it('finds nested and unplaced symbols by their titles without confusing display names with full storage paths', async () => {
