@@ -90,6 +90,7 @@ export function isWithinWindowsFormalSequencePathLimit(
 }
 
 export interface FrameFileSystem {
+  resolveJobDirectory?(jobId: string): string;
   createJobDirectory(jobId: string): Promise<string>;
   writeFrame(
     jobDirectory: string,
@@ -487,7 +488,7 @@ export class FileSystemService implements FrameFileSystem {
     );
   }
 
-  private resolveJobDirectory(jobId: string): string {
+  resolveJobDirectory(jobId: string): string {
     if (!/^[0-9a-f-]{36}$/i.test(jobId)) {
       throw new Error(`Invalid export Job ID: ${jobId}`);
     }
