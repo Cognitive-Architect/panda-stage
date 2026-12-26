@@ -17,19 +17,27 @@ const { runDesktopAutomationCli } = require('../../scripts/panda-live.cjs') as {
   runDesktopAutomationCli(args: string[], output: Writable): Promise<number>;
 };
 
+const config = load(readFileSync('electron-builder.yml', 'utf8'));
+
+function readInstalledSkill(name: string) {
+  const resource = config.extraResources.find(item => item.to === 'skills/' + name);
+  if (!resource) throw new Error('Missing packaged skill ' + name);
+  const text = readFileSync(path.join(resource.from, 'SKILL.md'), 'utf8');
+  expect(load(text.split('---')[1]!)).toMatchObject({ name, description: expect.any(String) });
+  return { ...resource, text };
+}
+
 it('packages the fixed launcher, CLI script and actual skill next to installed app resources', () => {
-  const config = load(readFileSync('electron-builder.yml', 'utf8'));
   expect(config.files).toContain(pkg.main);
   expect(config.extraResources).toEqual(expect.arrayContaining([
     { from: 'resources/automation/panda-live.cmd', to: 'automation/panda-live.cmd' },
     { from: 'scripts/panda-live.cjs', to: 'automation/panda-live.cjs' },
     { from: 'resources/skills/panda-stage-animation', to: 'skills/panda-stage-animation' },
   ]));
-  expect(readFileSync('resources/automation/panda-live.cmd', 'utf8')).toContain(
-    '"%~dp0..\\..\\Panda Stage.exe" --panda-stage-cli -- %*',
-  );
-  const skill = readFileSync('resources/skills/panda-stage-animation/SKILL.md', 'utf8');
-  expect(load(skill.split('---')[1]!)).toMatchObject({ name: 'panda-stage-animation', description: expect.any(String) });
+  const launcher = readFileSync('resources/automation/panda-live.cmd', 'utf8');
+  expect(launcher).toContain('set "ELECTRON_RUN_AS_NODE=1"');
+  expect(launcher).toContain('"%~dp0..\\..\\Panda Stage.exe" "%~dp0panda-live.cjs" %*');
+  readInstalledSkill('panda-stage-animation');
   expect(pkg.scripts['automation:cli']).toBe('node scripts/panda-live.cjs');
 });
 
@@ -47,10 +55,11 @@ it('routes a packaged CLI request to the bundled client before initializing the 
   const sessionFile = path.join(os.tmpdir(), '用户 sessions', 'session.json');
   const app = { isPackaged: true, exit: vi.fn() };
   const run = vi.fn(async () => 1);
+  const startPackagedEditor = vi.fn();
   const requirePackaged = vi.fn((id: string) => {
     if (id === 'electron') return { app };
     if (id === 'node:path') return path;
-    if (id === path.join(resourcesPath, 'automation', 'panda-live.cjs')) return { runDesktopAutomationCli: run };
+    if (id === path.join(resourcesPath, 'automation', 'panda-live.cjs')) return { runDesktopAutomationCli: run, startPackagedEditor };
     throw new Error(`Unexpected import: ${id}`);
   });
   const argv = ['Panda Stage.exe', '--panda-stage-cli', '--', '--session-file', sessionFile, 'state'];
@@ -60,11 +69,39 @@ it('routes a packaged CLI request to the bundled client before initializing the 
     require: requirePackaged, process: { argv, resourcesPath, platform: 'win32', stdout, stdin },
   });
   expect(run).toHaveBeenCalledExactlyOnceWith(
-    ['--session-file', sessionFile, 'state'], stdout, stdin, expect.any(Function),
+    ['--session-file', sessionFile, 'state'], stdout, stdin, startPackagedEditor,
   );
   expect(requirePackaged).not.toHaveBeenCalledWith('node:child_process');
   expect(requirePackaged).not.toHaveBeenCalledWith('../dist-electron/main/index.js');
   await vi.waitFor(() => expect(app.exit).toHaveBeenCalledWith(1));
+});
+
+it.each([true, false])('only the installed stream can start the editor without CLI arguments or Node mode (bundled: %s)', async bundled => {
+  const exe = bundled ? 'C:\\Panda Stage\\Panda Stage.exe' : 'node.exe';
+  const env = { APPDATA: 'C:\\Test User', ELECTRON_RUN_AS_NODE: '1' };
+  const spawn = vi.fn(() => { throw new Error('No test editor'); });
+  const launcher = { exports: {} };
+  const gate = { once: vi.fn(), listen: (_: string, ready: () => void) => ready(), close: vi.fn() };
+  const imports = Object.assign((id: string) => {
+    if (id === 'node:child_process') return { spawn };
+    if (id === 'node:fs/promises') return { readdir: async () => [] };
+    if (id === 'node:net') return { createServer: () => gate };
+    return require(id);
+  }, { main: launcher });
+  const stdout = vi.fn((_line: string, done: () => void) => done());
+  runInNewContext(readFileSync('scripts/panda-live.cjs', 'utf8'), {
+    require: imports, module: launcher, console, process: {
+      platform: 'win32', versions: bundled ? { electron: '43' } : {}, execPath: exe, env,
+      argv: [exe, 'panda-live.cjs', 'stream'], stdout: { write: stdout },
+    },
+  });
+  await vi.waitFor(() => expect(stdout).toHaveBeenCalledOnce());
+  if (bundled) {
+    expect(spawn).toHaveBeenCalledExactlyOnceWith(exe, [], expect.objectContaining({
+      env: { APPDATA: env.APPDATA }, stdio: 'ignore', detached: true,
+    }));
+    expect(gate.close).toHaveBeenCalledOnce();
+  } else expect(spawn).not.toHaveBeenCalled();
 });
 
 it.each([[true, ['Panda Stage.exe']], [false, ['electron', '--panda-stage-cli', '--', 'sessions']]] as const)(
@@ -107,17 +144,14 @@ it('can follow the director guide and all its local reading links from an instal
     }
   }
   expect(pending.has(guide)).toBe(true);
+  expect(pending.has(path.join(root, 'director/update.md'))).toBe(true);
 });
 
 it('ships an independently callable study skill that opens the same offline lessons', () => {
-  const config = load(readFileSync('electron-builder.yml', 'utf8'));
-  const entry = config.extraResources.find(item => item.to === 'skills/panda-stage-director-study');
-  expect(entry).toBeDefined();
-  const study = readFileSync(path.join(entry!.from, 'SKILL.md'), 'utf8');
-  expect(load(study.split('---')[1]!)).toMatchObject({ name: 'panda-stage-director-study' });
-  const route = study.match(/\]\(([^)]+\/learn\.md)\)/u)?.[1];
+  const entry = readInstalledSkill('panda-stage-director-study');
+  const route = entry.text.match(/\]\(([^)]+\/learn\.md)\)/u)?.[1];
   expect(route).toBeTruthy();
-  const lessons = config.extraResources.find(item => item.to === 'skills/panda-stage-animation')!;
-  expect(path.join(entry!.to, route!)).toBe(path.join(lessons.to, 'director/learn.md'));
+  const lessons = readInstalledSkill('panda-stage-animation');
+  expect(path.join(entry.to, route!)).toBe(path.join(lessons.to, 'director/learn.md'));
   expect(readFileSync(path.join(lessons.from, 'director/learn.md'), 'utf8').trim()).not.toBe('');
 });

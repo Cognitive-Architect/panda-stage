@@ -37,29 +37,7 @@ Copy-Item -LiteralPath $SkillSource -Destination $SkillDestination -Recurse
 
 ## 更新时保住自己的修改
 
-上述首次复制办法也可将目录名换成 `panda-stage-director-study`。两个技能放在同一父目录下。打开正在使用的 SKILL.md，核对它旁边的 `director\README.md` 首行版本。软件显示的版本号与教材版次分开。个人副本不会随着软件自动同步。
-
-下面的 PowerShell 片段只读两个目录里的文档，列出本机缺少或内容不同的文件。保留上文的实际安装路径。自定义技能目录时把 `$SkillHome` 改成实际位置。
-
-```powershell
-$SkillHome = Join-Path $HOME '.agents\skills'
-foreach ($name in 'panda-stage-animation', 'panda-stage-director-study') {
-    $source = Join-Path $InstallRoot "resources\skills\$name"
-    if (!(Test-Path -LiteralPath $source)) { Write-Output "安装包没有 $name"; continue }
-    $source = (Get-Item -LiteralPath $source).FullName
-    Get-ChildItem -LiteralPath $source -File -Recurse -Filter '*.md' | ForEach-Object {
-        $item = $_.FullName.Substring($source.Length + 1)
-        $local = Join-Path $SkillHome "$name\$item"
-        if (!(Test-Path -LiteralPath $local -PathType Leaf)) {
-            Write-Output "本机缺少 $name\$item"
-        } elseif ([IO.File]::ReadAllText($_.FullName).Replace("`r`n", "`n") -cne [IO.File]::ReadAllText($local).Replace("`r`n", "`n")) {
-            Write-Output "请对照 $name\$item"
-        }
-    }
-}
-```
-
-先把原目录完整备份到技能目录之外。把新版放入另一个空目录，逐项带回自己的文字及仅在本地存在的文件，核对后再切换。也可以保持原样，临时直接读安装包正文。切勿将私有审美和作品记录复制进公共知识包。重开会话，用“他怎么像早知道了”查一次课，确认实际加载的目录。
+首次复制办法也适用于 `panda-stage-director-study`，两个技能在同一父目录下。更新时按[检查差异、保留修改及切换版本](../resources/skills/panda-stage-animation/director/update.md)操作。安装版离线打开 `resources\skills\panda-stage-animation\director\update.md`。
 
 ## 首次实机核对
 

@@ -1,4 +1,7 @@
 @echo off
 setlocal DisableDelayedExpansion
-"%~dp0..\..\Panda Stage.exe" --panda-stage-cli -- %*
+set "NODE_OPTIONS="
+set "NODE_PATH="
+set "ELECTRON_RUN_AS_NODE=1"
+"%~dp0..\..\Panda Stage.exe" "%~dp0panda-live.cjs" %*
 exit /b %errorlevel%

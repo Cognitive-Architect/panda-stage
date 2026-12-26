@@ -1043,11 +1043,26 @@ async function runDesktopAutomationCli(args, output = process.stdout, input = pr
   return !result.ok || result.data?.allSucceeded === false ? 1 : 0;
 }
 
+// The Windows launcher uses Electron's Node runtime for reliable stdin pipes.
+// Start the GUI with the same executable but without Node mode or CLI arguments.
+function startPackagedEditor() {
+  return new Promise((resolve, reject) => {
+    const { spawn } = require('node:child_process');
+    const env = { ...process.env };
+    delete env.ELECTRON_RUN_AS_NODE;
+    const child = spawn(process.execPath, [], { detached: true, stdio: 'ignore', env });
+    child.once('error', reject);
+    child.once('spawn', () => { child.unref(); resolve(child.pid); });
+  });
+}
+
 if (require.main === module) {
-  void runDesktopAutomationCli(process.argv.slice(2)).then(code => { process.exitCode = code; }, error => {
+  const startEditor = process.platform === 'win32' && process.versions.electron && process.env.ELECTRON_RUN_AS_NODE === '1'
+    ? startPackagedEditor : undefined;
+  void runDesktopAutomationCli(process.argv.slice(2), process.stdout, process.stdin, startEditor).then(code => { process.exitCode = code; }, error => {
     console.error('Could not write the Panda Stage CLI result:', error.message);
     process.exitCode = 1;
   });
 }
 
-module.exports = { runDesktopAutomationCli };
+module.exports = { runDesktopAutomationCli, startPackagedEditor };

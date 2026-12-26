@@ -24,7 +24,7 @@
 
 - **连麦。** [《影子大战》06:40](https://www.bilibili.com/video/BV1qjpyzfEPP/?t=400) 老白追问幕布收起时孩子消失还是倒下。到 [26:20](https://www.bilibili.com/video/BV1qjpyzfEPP/?t=1580) 后可读屏幕提纲，[27:07](https://www.bilibili.com/video/BV1qjpyzfEPP/?t=1627) 后能听到结尾构想。只有讨论和文字。**分析**可借这个追问检查「失踪的是人还是影子，谁知道」。
 - **对白分镜。** [第五期争吵作品 01:20](https://www.bilibili.com/video/BV1ZNVG6eEiM/?t=80) 机器人在两名前景人物中间反驳，[01:34](https://www.bilibili.com/video/BV1ZNVG6eEiM/?t=94) 后有人叹气、转身、引开话题。**分析**可借前后景关系同时看发言和接话。声音是角色对白，作者没有在此逐镜口授切镜理由。去[饭桌题](craft.md#t02)换成两个人试。
-- **长对白。** [02:23](https://www.bilibili.com/video/BV1E8Lj6QEsK/?t=143) 画面有人从低处探出，声音在解释任务，[02:57](https://www.bilibili.com/video/BV1E8Lj6QEsK/?t=177) 后说起装置又看见手腕。**分析**能让一条小行动陪伴解释，重要名词出现时收回注意力。反向看[冲突片 01:29 附近](https://www.bilibili.com/video/BV1k1Lb6FEmk/?t=69)，机械声抢过辩解的位置。遮住人声须先明确哪句话允许听不清。
+- **长对白。** [02:23](https://www.bilibili.com/video/BV1E8Lj6QEsK/?t=143) 画面有人从低处探出，声音在解释任务，[02:57](https://www.bilibili.com/video/BV1E8Lj6QEsK/?t=177) 后说起装置又看见手腕。**分析**能让一条小行动陪伴解释，重要名词出现时收回注意力。反向看[冲突片 01:29 附近](https://www.bilibili.com/video/BV1k1Lb6FEmk/?t=89)，机械声抢过辩解的位置。遮住人声须先明确哪句话允许听不清。
 - **基础课与实拍。** [正反打 00:32](https://www.bilibili.com/video/BV1NF411P7tU/?t=32) 教师画出同侧五个候选机位。[视觉焦点 06:16](https://www.bilibili.com/video/BV1yG4y1h7rg/?t=376) 在人物图里加猫和挂画。[控制信息 00:43](https://www.bilibili.com/video/BV1kE421g7Up/?t=43) 谈怎样先让人想知道一件事。[滑板 02:27](https://www.bilibili.com/video/BV1QQCeBoEaz/?t=147) 示范挪到脚已有向右趋势的位置再切。[拍菜 02:45](https://www.bilibili.com/video/BV1hLmKBWEk3/?t=165) 教工序时建议案板和灶台各用一个固定角度。**分析**先问场景要交代谁、哪一步、哪个方向，再取相应机位。
 - **原创对照。** [《我的机器女儿》02:40–03:10](https://www.bilibili.com/video/BV1FQQzBkEaz/?t=160) 仅看上下两列画面。挥手的人、车与车内视角可互相对照，动作时间未必对齐。**分析**精修时先核对姿态和运动方向。此处没有听过配音，也没有源工程。
 
