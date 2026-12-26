@@ -291,18 +291,19 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const { ir } = session;
       const sourceSha256 = session.originalSourceSha256 ?? ir.source.sha256;
       if (displayedIdentity.digest && displayedIdentity.digest !== sourceSha256) return null;
-      const preview = [...(current.job.parts?.values() ?? [])].at(-1);
-      const response = preview?.response;
       let editableParts: CastingCapability = 'unverified';
       let partTarget: FlaCastingEvidence['partTarget'];
-      if (preview?.purpose === 'parts' && !preview.cancelled && response?.ok) {
-        if (response.capability === 'WHOLE_IMAGE_ONLY') {
+      for (const preview of [...(current.job.parts?.values() ?? [])].reverse()) {
+        const response = preview.response;
+        if (preview.purpose !== 'parts' || preview.cancelled || !response?.ok) continue;
+        if (response.capability === 'WHOLE_IMAGE_ONLY' && !partTarget) {
           editableParts = 'unsupported';
           partTarget = preview.target;
         } else if (response.capability === 'EDITABLE_PARTS_READY' &&
             parts?.getPlan(response.planId, current.result.sessionId, preview.generation)) {
           editableParts = 'supported';
           partTarget = preview.target;
+          break;
         }
       }
       const sequence = current.job.sequence;
@@ -564,10 +565,16 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
           retained.delete(prior.id);
         }
       }
+      // Only the service evicts a sibling, after it holds a replacement. Allow one pending
+      // receipt alongside the retained plans. Keep invalidated parts available for repair.
       if (retained.size >= FLA_PART_PREVIEW_LIMITS.maxHeldPlans) {
-        const oldest = retained.keys().next().value!;
-        parts.cancel({ format: 'fla-part-preview-cancel', version: 1, requestId: oldest });
-        retained.delete(oldest);
+        for (const prior of retained.values()) {
+          const receipt = prior.response;
+          if (!receipt?.ok || receipt.capability === 'WHOLE_IMAGE_ONLY' ||
+              !(receipt.capability === 'EDITABLE_PARTS_READY'
+                ? parts.getPreviewParts(receipt.planId, result.sessionId, prior.generation)
+                : parts.getPlan(receipt.planId, result.sessionId, prior.generation))) retained.delete(prior.id);
+        }
       }
       retained.set(idPreview, preview);
       void parts.preview({

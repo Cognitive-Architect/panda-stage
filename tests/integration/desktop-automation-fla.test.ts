@@ -390,6 +390,9 @@ it('discovers the real FLA render target, polls its preview and commits only the
       expect(response).toMatchObject({ ok: true, data: { status: 'completed' } });
       return response.data;
     });
+    expect(await run('library.preview', { candidates: [{ ...card, flaJobId: jobId }] })).toMatchObject({
+      data: { results: [{ capability: { editableParts: 'supported' } }] },
+    });
     const olderPose = { jobId, previewId: partsId, unitId: partPlan.units[0].unitId };
     expect(await run('fla.inspect.parts.status', olderPose)).toMatchObject({
       ok: true, data: { confirmation: partPlan.confirmation, image: { unitId: olderPose.unitId } },

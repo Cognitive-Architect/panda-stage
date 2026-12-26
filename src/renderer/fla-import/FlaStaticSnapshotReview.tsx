@@ -880,7 +880,9 @@ export function FlaStaticSnapshotReview({
       if (result.response?.ok && result.response.bytes && !result.cleanupError) {
         if (checkedThumbnailSha && result.response.sha256 !== checkedThumbnailSha) {
           failedThumbnailLoads.current.add(upcomingKey);
-          setPreviews(current => ({ ...current, [upcomingKey]: { status: 'error', reason: '候选图像发生变化，请重新检查。' } }));
+          setPreviews(current => ({ ...current, [upcomingKey]: {
+            ...current[upcomingKey], status: 'error', reason: '候选图像发生变化，请重新检查。',
+          } }));
           return;
         }
         const url = await createCandidateThumbnailUrl(createSnapshotPng(result.response.bytes));
@@ -896,6 +898,7 @@ export function FlaStaticSnapshotReview({
         return;
       }
       setPreviews((current) => ({ ...current, [upcomingKey]: {
+        ...current[upcomingKey],
         status: error?.code === 'TARGET_EMPTY' ? 'blank' : error?.code === 'TARGET_UNSUPPORTED' ? 'unsupported' : 'error',
         reason: error?.message ?? '缩略图读取失败，可以重新检查。',
       } }));
@@ -907,6 +910,7 @@ export function FlaStaticSnapshotReview({
         return;
       }
       setPreviews((current) => ({ ...current, [upcomingKey]: {
+        ...current[upcomingKey],
         status: 'error', reason: '缩略图读取失败，可以重新检查。',
       } }));
     });

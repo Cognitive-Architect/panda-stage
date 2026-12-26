@@ -4,6 +4,7 @@ import type {
   FlaRenderableTargetCatalogEntry,
   FlaRenderableTargetCatalogRole,
   FlaRenderTarget,
+  FlaSymbolVisibility,
 } from '../../shared/fla-static-snapshot-api';
 
 export type FlaWorkbenchCandidateKind = 'raster' | 'snapshot' | 'sequence' | 'graphic';
@@ -22,6 +23,7 @@ export interface FlaWorkbenchCandidateContext {
 
 export interface FlaWorkbenchCandidatePreviewInput {
   status: 'checking' | 'unscanned' | 'supported' | 'unsupported' | 'blank' | 'error';
+  symbolVisibility?: FlaSymbolVisibility;
   previewUrl?: string;
   sha256?: string;
   reason?: string;
@@ -260,7 +262,7 @@ export function createFlaWorkbenchCandidates(
     const blank = state.status === 'blank';
     const unscanned = state.status === 'checking' || state.status === 'unscanned';
     const selectable = (supported && preview.verified && !blank) ||
-      (entry.unchecked === true && unscanned);
+      (entry.unchecked === true && unscanned && !previewInput?.symbolVisibility);
     candidates.push({
       id,
       identityKey,

@@ -70,15 +70,20 @@ describe('Snapshot failure recovery (#1107)', () => {
     const onCandidatesChange = (v: readonly FlaWorkbenchCandidate[]) => { candidates = v; };
     const onCheckCandidates = (values: readonly FlaUnifiedImportItem[]) => values.forEach(v => checked.set(v.key, v));
     client.catalog.mockResolvedValue({ ok: true, entries, summary: 'discovered' });
-    client.preview.mockImplementation(async (request: FlaStaticSnapshotPreviewRequest) =>
-      request.symbolVisibility?.hiddenId === items[1]!.id
+    let release: (() => void) | undefined;
+    client.preview.mockImplementation(async (request: FlaStaticSnapshotPreviewRequest) => {
+      if (!release && request.symbolVisibility?.hiddenId === items[1]!.id) {
+        await new Promise<void>(resolve => { release = resolve; });
+      }
+      return request.symbolVisibility?.hiddenId === items[1]!.id
         ? { ok: false, error: { code: 'TARGET_UNSUPPORTED', message: '不可预览' } }
         : { ...ready(request), targetRenderTargetId: request.target.renderTargetId,
-            sha256: (request.symbolVisibility?.hiddenId ? 'd' : 'b').repeat(64), symbolChoices: { items, truncated: false } });
+            sha256: (request.symbolVisibility?.hiddenId ? 'd' : 'b').repeat(64), symbolChoices: { items, truncated: false } };
+    });
     const show = async (index: number) => {
       await act(async () => root.render(createElement(FlaStaticSnapshotReview, {
         ...context, active: true, deferPreviewScan: true, presentation: 'unified-preview',
-        focusedCandidateIdentityKey: ids[index], checkedCandidateKeys: new Set(checked.keys()),
+        viewportCandidateIdentities: ids, focusedCandidateIdentityKey: ids[index], checkedCandidateKeys: new Set(checked.keys()),
         importLocked: false, onToggleCandidate: noop, onCheckCandidates, onClearCandidates: noop,
         onReconcileCandidates: noop, onRegisterImportRunner: noop, onImported: noop, onCandidatesChange,
       })));
@@ -98,7 +103,11 @@ describe('Snapshot failure recovery (#1107)', () => {
     await hide(0);
     expect(checked.get(original.key)?.observedSha256).toBe('d'.repeat(64));
     await hide(1);
+    expect(candidates[0]?.selectable).toBe(false);
     await show(1);
+    await act(async () => release!());
+    await flush();
+    expect(candidates[0]?.preview.status).toBe('unsupported');
     await show(0);
     const restore = [...container.querySelectorAll('button')].find(button => button.textContent === '恢复原图');
     expect(restore).toBeDefined();
