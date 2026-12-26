@@ -2421,3 +2421,77 @@ it('keeps the exact F88–102 beat window and all 300ms of both mapped sound tai
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally { await ctx.cleanup(); }
 }, 30_000);
+
+it('rejects an all-borrowed warm observation when a same-path image changes during new short-window audio mixing', async () => {
+  const cueId = randomUUID(), markerId = randomUUID();
+  const ctx = await setupComplexEditorialFixture({ customizeShot1: (ids, shot) => ({ ...shot,
+    audioClips: shot.audioClips.map(clip => clip.id === ids.sfxClipId ? { ...clip, startMs: 838, endMs: 1078, syncPointSourceMs: 120 } : clip),
+    timelineMarkers: [{ id: markerId, name: '接点', timeMs: 958 }],
+    effectCues: [{ id: cueId, name: '接点', driver: { kind: 'marker', id: markerId }, lastDriverMs: 958,
+      layerIds: [], eventIds: [], audioClipIds: [ids.sfxClipId] }],
+  }) });
+  try {
+    const { run, session, start, shot1, sfxClipId, sequenceId, occ3, whenSettled, root, observation } = ctx;
+    const { revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const continuous = { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119,
+      priorityFrames: [89, 88, 90], previewInitialPlayback: 'target', beatAnchor: { cueId, clipId: sfxClipId } };
+    const gain = async (volume: number) => (await run('rehearsal', { session, action: { kind: 'derive', setId: start.setId,
+      variant: { label: '响点音量', operations: [{ name: 'audio.edit', shotId: shot1.id, clipId: sfxClipId,
+        edit: { kind: 'volume', volume } }] } } })).data.candidate.id;
+    const first = await gain(0.5), firstJob = randomUUID();
+    const action = { kind: 'observe', setId: start.setId, shotId: shot1.id, expectedRevision: revision,
+      candidateIds: [start.setId, first], output: { width: 2, height: 2 }, continuous };
+    expect((await run('rehearsal', { session, action: { ...action, jobId: firstJob } })).ok).toBe(true);
+    await whenSettled(firstJob);
+    expect((await run('job.status', { jobId: firstJob })).data).toMatchObject({ status: 'completed', playbackAvailable: true });
+    const before = ctx.pictureJobs().length;
+    const prop = shot1.layers.find(layer => layer.id === ctx.propLayerId)!;
+    if (prop.source.kind !== 'asset') throw new Error('The fixture must use an actual image.');
+    const assetId = prop.source.assetId;
+    const asset = ctx.project.assets.find(row => row.id === assetId)!;
+    const file = path.join(root, asset.relativePath), original = await readFile(file), replacement = Buffer.from(original);
+    replacement[replacement.length - 1] = replacement[replacement.length - 1]! ^ 0xff;
+    const second = await gain(0.25), secondJob = randomUUID();
+    let changed = false;
+    let ready: Awaited<ReturnType<typeof observation.readPriorityFrame>> | undefined;
+    ctx.mix.mockImplementationOnce(async function (this: FFmpegAdapter, ...args) {
+      ready = await observation.readPriorityFrame(secondJob, root,
+        session as Parameters<typeof observation.readPriorityFrame>[2], revision, 89);
+      changed = true;
+      await writeFile(file, replacement);
+      return FFmpegAdapter.prototype.renderObservationSoundtrack.call(this, ...args);
+    });
+    expect((await run('rehearsal', { session, action: { ...action, jobId: secondJob,
+      candidateIds: [start.setId, second] } })).ok).toBe(true);
+    await whenSettled(secondJob);
+    expect(changed).toBe(true);
+    expect(ready?.ok).toBe(true); // the new target had genuinely been borrowed before the mutation
+    expect(ctx.pictureJobs().length).toBe(before); // all picture inputs were loans, not a fresh capture
+    const status = (await run('job.status', { jobId: secondJob })).data;
+    expect(status).toMatchObject({ status: 'failed', playbackAvailable: false, priorityFramesReady: false });
+    expect(status).not.toHaveProperty('prefixPlaybackPath');
+    expect((await observation.readPriorityFrame(secondJob, root,
+      session as Parameters<typeof observation.readPriorityFrame>[2], revision, 89)).ok).toBe(false);
+
+    // A new request after repair can still borrow the exact intact donor.
+    // An identical byte rewrite during its next mix requires re-verification,
+    // not a spurious picture redraw or collateral cancellation.
+    await writeFile(file, original);
+    expect((await run('job.status', { jobId: firstJob })).data).toMatchObject({ status: 'completed', playbackAvailable: true });
+    const third = await gain(0.75), thirdJob = randomUUID();
+    let identicalRewrite = false;
+    ctx.mix.mockImplementationOnce(async function (this: FFmpegAdapter, ...args) {
+      identicalRewrite = true;
+      await writeFile(file, original);
+      return FFmpegAdapter.prototype.renderObservationSoundtrack.call(this, ...args);
+    });
+    expect((await run('rehearsal', { session, action: { ...action, jobId: thirdJob,
+      candidateIds: [start.setId, third] } })).ok).toBe(true);
+    await whenSettled(thirdJob);
+    expect(identicalRewrite).toBe(true);
+    expect((await run('job.status', { jobId: thirdJob })).data).toMatchObject({ status: 'completed',
+      playbackAvailable: true, priorityFramesReady: true });
+    expect(ctx.pictureJobs().length).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally { await ctx.cleanup(); }
+}, 30_000);

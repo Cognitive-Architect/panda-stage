@@ -422,6 +422,7 @@ type Difference = {
   changedLayerIds: string[]; cameraChanged: boolean; comparedFiles?: number; differingFiles?: number;
 };
 type ObservationSourceFile = { path: string; stat: BigIntStats };
+type StillSourcePin = Pick<ExportPreparationMediaManifestEntry, 'assetId' | 'sourceRelativePath' | 'mimeType' | 'sha256' | 'byteLength'>;
 type StageFreezeLease = { snapshotId: string; epoch: string; scopeKey: string; manifest: readonly ExportPreparationMediaManifestEntry[]; bytes: number };
 type StageFreeze = { candidateId: string; leases: Map<string, StageFreezeLease>; media: FrozenObservationMedia; budget: number;
   invalidate(reason: string): void };
@@ -567,6 +568,8 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
   hits = 0;
   private fingerprints?: Map<string, string>;
   private readonly sourceFiles = new Map<string, { digest: string; file: ObservationSourceFile }>();
+  private readonly borrowedStillSources = new Map<string, StillSourcePin>();
+  private changedStillSource = false;
   private retry = false;
 
   constructor(private readonly source: ExportPreparationMediaReader, private readonly budgetBytes: number, continuous = false,
@@ -583,6 +586,8 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
     if (!assets.length || assets.length > 12 || assets.some(asset => asset.kind !== 'image')) return false;
     let remaining = this.budgetBytes;
     for (const asset of assets) {
+      const mimeType = asset.mimeType;
+      if (mimeType !== 'image/png' && mimeType !== 'image/jpeg') return false;
       const key = this.key(root, asset);
       const digest = previous.fingerprints?.get(key);
       if (!digest) return false;
@@ -590,7 +595,15 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
       const loaded = await this.read(root, project, asset);
       remaining -= loaded.bytes.byteLength;
       if (remaining < 0 || this.fingerprints?.get(key) !== digest ||
-          loaded.mimeType !== asset.mimeType || !isStillImageBytes(loaded.mimeType, loaded.bytes)) return false;
+          loaded.mimeType !== mimeType || !isStillImageBytes(mimeType, loaded.bytes)) return false;
+      if (this.trackStillFiles) {
+        // A frozen resident read proves the old bytes, not the live source
+        // path. The zero-capture warm path must use the same identity guard.
+        const proof = await this.verifyStillSources(root, project, [{ assetId: asset.id,
+          sourceRelativePath: asset.relativePath, mimeType, sha256: digest, byteLength: loaded.bytes.byteLength }]);
+        if (proof === 'changed') this.changedStillSource = true;
+        if (proof !== 'verified') return false;
+      }
     }
     return true;
   }
@@ -654,16 +667,20 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
   /** Only the private, resident still-image loan uses this proof. Unchanged
    * file identities need no second source read; a changed identity must
    * reproduce the originally verified bytes, not just the declared filename. */
-  async verifyStillSources(root: string, project: Project, manifest: readonly ExportPreparationMediaManifestEntry[]) {
+  async verifyStillSources(root: string, project: Project, manifest: readonly StillSourcePin[], knownBorrowed = false) {
     for (const entry of manifest) {
       const asset = project.assets.find(row => row.id === entry.assetId && row.kind === 'image' &&
         row.relativePath === entry.sourceRelativePath && row.sha256 === entry.sha256 && row.mimeType === entry.mimeType);
-      const key = asset && this.key(root, asset);
-      const proof = key && this.sourceFiles.get(key);
-      if (!asset || !key || !proof || proof.digest !== entry.sha256) return 'unavailable';
-      const current = await observationSourceFile(root, asset.relativePath);
+      const key = JSON.stringify([root, entry.assetId, entry.sourceRelativePath, entry.sha256, entry.mimeType]);
+      const proof = this.sourceFiles.get(key);
+      if ((!asset && !knownBorrowed) || !proof || proof.digest !== entry.sha256) return 'unavailable';
+      const current = await observationSourceFile(root, entry.sourceRelativePath);
       if (!current || current.stat.size !== BigInt(entry.byteLength)) return 'changed';
       if (current.path === proof.file.path && sameFileIdentity(current.stat, proof.file.stat)) continue;
+      // A candidate-only asset may not exist in the baseline catalogue.
+      // Its prior proof can certify an unchanged file identity, but a
+      // changed identity requires an exact validated declaration to read.
+      if (!asset) return 'changed';
       try {
         const actual = await this.source.read(root, project, asset);
         const after = await observationSourceFile(root, asset.relativePath);
@@ -674,6 +691,24 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
       } catch { return 'changed'; }
     }
     return 'verified';
+  }
+
+  rememberBorrowedStillSources(root: string, assets: Iterable<Asset>) {
+    if (!this.trackStillFiles) return;
+    for (const asset of assets) {
+      const key = this.key(root, asset);
+      const proof = this.sourceFiles.get(key);
+      if (asset.kind === 'image' && (asset.mimeType === 'image/png' || asset.mimeType === 'image/jpeg') &&
+          asset.sha256 && proof?.digest === asset.sha256) {
+        this.borrowedStillSources.set(key, { assetId: asset.id, sourceRelativePath: asset.relativePath,
+          mimeType: asset.mimeType, sha256: asset.sha256, byteLength: Number(proof.file.stat.size) });
+      }
+    }
+  }
+
+  async validateBorrowedStillSources(root: string, project: Project) {
+    return !this.changedStillSource &&
+      await this.verifyStillSources(root, project, [...this.borrowedStillSources.values()], true) === 'verified';
   }
 
   soundtrackSources(root: string, project: Project, manifest: readonly ExportPreparationMediaManifestEntry[]): SoundtrackSourcePin[] {
@@ -688,6 +723,7 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
   clear() {
     this.cache.clear();
     this.sourceFiles.clear();
+    this.borrowedStillSources.clear();
     this.bytes = 0;
   }
 }
@@ -2213,15 +2249,19 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       consumers.set(action.jobId, { batch: inFlight, signature });
       return ok(describeConsumer(inFlight, action.jobId));
     }
+    const verifyCutReuse = Boolean(acrossShots && !editorialReview && !geometryOnly && !continuous?.retryOf);
+    // Target-local proofs remain valid only while the verified source stays
+    // current, even when every stage borrows a picture without native capture.
+    const stagedCutProof = verifyCutReuse && continuous?.previewInitialPlayback === 'target';
     // The normal formal workspace retains at most two inactive candidates.
     // Other scopes, animated/video inputs and larger source sets retain the
     // ordinary independent preparation path.
-    const stagedFreeze = acrossShots && !editorialReview && !geometryOnly && !action.screening &&
-      continuous?.previewInitialPlayback === 'target' && variants.length <= 2 && !continuous.audit && !continuous.follow && !continuous.retryOf && !action.region && !action.layerIds;
+    const stagedFreeze = stagedCutProof && !action.screening && variants.length <= 2 &&
+      !continuous?.audit && !continuous?.follow && !action.region && !action.layerIds;
     const batch: Batch = { editorialSequenceId, editorialReview, ...(initialEditorialSupport && { editorialSupport: initialEditorialSupport }), mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, snapshotDirty: baseline.dirty, scope: { root: projectRoot, session, setId: action.setId, shotId: action.shotId }, status: 'running', cancelling: false,
       ...(action.screening && { screeningProof: { assets: baseline.project.assets, fps: baseline.project.fps, settle: settleScreening } }),
       projectTimeline, assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
-      silhouette, sharedKey, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette || action.screening), stagedFreeze),
+      silhouette, sharedKey, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette || action.screening), stagedCutProof),
     };
     if (action.continuous?.alignFootContactLayerId) {
       const layerId = action.continuous.alignFootContactLayerId;
@@ -2260,10 +2300,6 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const motionSourceId = motionRetry ? motion?.candidateId : motion?.sourceCandidateId;
     const reuseMotion = Boolean(motionSourceId);
     const verifiedFlatReuse = reuseUnchangedShot || reuseMotion;
-    const verifyCutReuse = Boolean(acrossShots && !editorialReview && !geometryOnly && !continuous?.retryOf);
-    // The target-local cut is the director's latest beat judgement. Do not
-    // make it wait for proof/capture of every later frame or neighboring still.
-    const stagedCutProof = verifyCutReuse && continuous?.previewInitialPlayback === 'target';
     if (verifyCutReuse) {
       batch.cutFrameKeys = new Map();
       batch.cutPoseKeys = new Map();
@@ -2794,11 +2830,24 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return keys;
       }
 
+      async function confirmBorrowedStillSources() {
+        if (!stagedCutProof) return true;
+        if (invalidateStaleContinuous(batch) || batch.cancelling) return false;
+        if (await batch.frozenMedia.validateBorrowedStillSources(projectRoot, frozenBaseline.project)) {
+          return !batch.cancelling && !invalidateStaleContinuous(batch) && !invalidateFlatReuse(batch);
+        }
+        batch.invalidated = true;
+        batch.sheetError = 'The frozen observation source changed; request a fresh observation.';
+        return false;
+      }
+
       // Verify each resolved take independently. A missing image in one shot
       // must not invalidate a different shot, or either side of an unrelated cut.
       async function verifiedCutIndices(audition: Project, indices: Iterable<number>, source: Batch) {
         const checked = new Map<Shot, boolean>();
         const checkedAssets = new Map<string, boolean>();
+        const shotAssets = new Map<Shot, Asset[]>();
+        const borrowedAssets = new Set<Asset>();
         const valid = new Set<number>();
         for (const index of indices) {
           const { shot, transition } = mapProjectTime(audition, exportFrameTimeMs(index, audition.fps));
@@ -2825,11 +2874,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 }
               }
               checked.set(item, healthy);
+              if (healthy && stagedCutProof) shotAssets.set(item, assets.map(entry => entry.asset));
             } catch { /* Re-render only the affected images. */ }
           }
-          if (shots.every(item => checked.get(item))) valid.add(index);
+          if (shots.every(item => checked.get(item))) {
+            valid.add(index);
+            if (stagedCutProof) for (const item of shots) for (const asset of shotAssets.get(item) ?? []) borrowedAssets.add(asset);
+          }
         }
-        return valid;
+        batch.frozenMedia.rememberBorrowedStillSources(projectRoot, borrowedAssets);
+        return await confirmBorrowedStillSources() ? valid : new Set<number>();
       }
 
       const exactCutDonors = new Map([...reusable].map(([id, { sourceId }]) => [id, sourceId]));
@@ -2999,10 +3053,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           }
           if (beatAnchor && !prefixTimes && (entry.stage === 'prefix' || entry.stage === 'publish')) continue;
           if (entry.stage === 'publish') {
+            if (!await confirmBorrowedStillSources()) break;
             // Publish an immutable playable prefix while capture continues.
             if (sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
               try {
-                await writePlayablePrefix(batch);
+                await writePlayablePrefix(batch, confirmBorrowedStillSources);
                 if (progress && !batch.cancelling && !invalidateStaleContinuous(batch) && batch.prefixPlayback) {
                   const verified = verifiedPrefix(batch, new Map(batch.assessment.map(row =>
                     [row.id, retainedContinuousFrames(batch, row.id)] as const)));
@@ -3504,7 +3559,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 };
               }
             }
-            if (invalidateStaleContinuous(batch)) return;
+            if (invalidateStaleContinuous(batch) || !await confirmBorrowedStillSources()) return;
             const publicationStarted = performance.now();
             const playbackPath = await writeContinuousComparison(owned.directory, batch.fps!, rows.map(row => ({
               follow: followsCandidate(row.id), label: row.label, alignment: 'alignment' in row ? row.alignment : undefined, audioPath: 'audioPath' in row ? row.audioPath : undefined,
@@ -3515,6 +3570,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               batch.borrowedJobs?.has(owner) ? batch.id : undefined, referenceLane, undefined, batch.editorialReview?.frame ?? (targetLocalPlayback ? batch.priorityFrames?.[0] : undefined),
               playbackDiagnostic(batch.continuousFrames![0]!));
             if (progress) progress.publicationMs = (progress.publicationMs ?? 0) + Math.round(performance.now() - publicationStarted);
+            if (!await confirmBorrowedStillSources()) {
+              await clearObservation(owner, new Set([playbackPath]));
+              return;
+            }
             if (!batch.cancelling && !invalidateFlatReuse(batch)) {
               const audible = new Map(rows.flatMap(row => {
                 const soundtrack = batch.continuousRows!.get(row.id)?.soundtrack;
@@ -3535,6 +3594,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           });
         }
         freezeLeases.clear();
+        await confirmBorrowedStillSources();
         batch.frozenMedia.clear();
         delete batch.cancelPreparation;
         const continuous = batch.continuousRows;
@@ -3595,7 +3655,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         }) };
     }
 
-    async function writePlayablePrefix(currentBatch: Batch) {
+    async function writePlayablePrefix(currentBatch: Batch, confirmBorrowedStillSources: () => Promise<boolean>) {
       const requested = currentBatch.continuousFrames!;
       const lanes = currentBatch.assessment.map(row => ({
         id: row.id, label: row.label, captures: retainedContinuousFrames(currentBatch, row.id), row: currentBatch.continuousRows!.get(row.id)!,
@@ -3625,6 +3685,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const playbackPath = await writeContinuousComparison(owned.directory, currentBatch.fps!, candidates,
         register, currentBatch.id + '-start', undefined, prefix, undefined, playbackDiagnostic(frames[0]!));
       if (currentBatch.progress) currentBatch.progress.publicationMs = (currentBatch.progress.publicationMs ?? 0) + Math.round(performance.now() - publicationStarted);
+      if (!await confirmBorrowedStillSources()) {
+        await clearObservation(owner, new Set([playbackPath]));
+        return;
+      }
       const record: NonNullable<Batch['prefixPlayback']> = { owner, path: playbackPath, frames, soundtracks, candidates, variants: new Map(), ...(targetLocalPlayback && { targetLocal: true }) };
       currentBatch.prefixPlayback = record;
       if (soundtracks.length && !targetLocalPlayback) {
