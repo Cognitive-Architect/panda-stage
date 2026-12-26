@@ -1336,10 +1336,17 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
     await run('rehearsal', { session, action: newer });
     const nextLease = await waiting;
     await run('rehearsal', { session, action: { ...newer, jobId: lastId } });
+    // The same revision can reference different bytes after an external edit.
+    await writeFile(assetFile, encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(36) }));
+    const changedId = randomUUID();
+    await run('rehearsal', { session, action: { ...newer, jobId: changedId } });
     const end = observation.whenSettled(newer.jobId);
     expect((await run('job.cancel', { jobId: lastId })).data).toMatchObject({ status: 'cancelled', accepted: true });
     expect(nextLease.aborted).toBe(false);
     expect((await run('job.cancel', { jobId: newer.jobId })).data).toMatchObject({ status: 'cancelled', accepted: true });
+    expect(nextLease.aborted).toBe(true);
+    await run('job.cancel', { jobId: changedId });
+    await writeFile(assetFile, png);
     await end;
     expect(nextLease.aborted).toBe(true);
     expect(captures).toHaveLength(4);

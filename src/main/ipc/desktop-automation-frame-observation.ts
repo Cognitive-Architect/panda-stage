@@ -32,7 +32,7 @@ import { comparisonHtml, continuousFootRegions, relativePlaybackSource, writeCon
 import { writeRehearsalContactSheet } from './desktop-automation-rehearsal-observation';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdtemp, open, realpath, rmdir, unlink } from 'node:fs/promises';
-import { closeSync, fstatSync, lstatSync, openSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, realpathSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -421,7 +421,7 @@ type Difference = {
   pairs: { firstTimeMs: number; candidateTimeMs: number; beatLabel?: string }[];
   changedLayerIds: string[]; cameraChanged: boolean; comparedFiles?: number; differingFiles?: number;
 };
-type ObservationSourceFile = { path: string; stat: BigIntStats };
+type ObservationSourceFile = { requestedPath: string; path: string; stat: BigIntStats };
 type StillSourcePin = Pick<ExportPreparationMediaManifestEntry, 'assetId' | 'sourceRelativePath' | 'mimeType' | 'sha256' | 'byteLength'>;
 type StageFreezeLease = { snapshotId: string; epoch: string; scopeKey: string; manifest: readonly ExportPreparationMediaManifestEntry[]; bytes: number };
 type StageFreeze = { candidateId: string; leases: Map<string, StageFreezeLease>; media: FrozenObservationMedia; budget: number;
@@ -569,7 +569,23 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
   private fingerprints?: Map<string, string>;
   private readonly sourceFiles = new Map<string, { digest: string; file: ObservationSourceFile }>();
   private readonly borrowedStillSources = new Map<string, StillSourcePin>();
+  private pendingReads = 0;
   private changedStillSource = false;
+
+  // A new subscriber must not inherit an old frozen file after an external
+  // edit, including a retargeted link. Uncertain inputs get their own batch.
+  canAttach(): boolean {
+    if (this.pendingReads || !this.fingerprints || this.changedStillSource) return false;
+    for (const [key, digest] of this.fingerprints) {
+      const proof = this.sourceFiles.get(key);
+      if (!proof || proof.digest !== digest) return false;
+      try {
+        const current = realpathSync.native(proof.file.requestedPath);
+        if (current !== proof.file.path || !sameFileIdentity(localStat(current), proof.file.stat)) return false;
+      } catch { return false; }
+    }
+    return true;
+  }
   private retry = false;
 
   constructor(private readonly source: ExportPreparationMediaReader, private readonly budgetBytes: number, continuous = false,
@@ -632,6 +648,12 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
   }
 
   async read(root: string, project: Project, asset: Asset) {
+    this.pendingReads++;
+    try { return await this.readFrozen(root, project, asset); }
+    finally { this.pendingReads--; }
+  }
+
+  private async readFrozen(root: string, project: Project, asset: Asset) {
     const key = this.key(root, asset);
     const cached = this.cache.get(key);
     if (cached) {
@@ -778,7 +800,7 @@ async function observationSourceFile(root: string, relativePath: string): Promis
   try {
     const source = await resolveProjectAssetPath(root, relativePath);
     const stat = source ? localStat(source) : null;
-    if (source && stat?.isFile()) return { path: source, stat };
+    if (source && stat?.isFile()) return { requestedPath: path.resolve(root, relativePath), path: source, stat };
   } catch { /* unverified source */ }
 }
 
@@ -2239,10 +2261,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const plain = frameIndexes && !geometryOnly && !silhouette && !action.screening && !!continuous &&
       Object.keys(continuous).every(field => ['projectTimeline', 'startFrame', 'endFrame', 'priorityFrames', 'previewInitialPlayback'].includes(field));
     const sharedKey = plain ? createHash('sha256').update(JSON.stringify([
-      { ...action, jobId: undefined, output: renderSettings }, projectRoot, session, baseline.dirty, baseline.project.fps, variants,
+      { ...action, jobId: undefined, output: renderSettings }, projectRoot, session, baseline.dirty, baseline.project.fps, variants, readVisualEpoch?.(),
     ])).digest('hex') : undefined;
     const inFlight = sharedKey && [...batches.values()].find(batch => batch.sharedKey === sharedKey &&
-      batch.status === 'running' && !batch.cancelling && !invalidateStaleContinuous(batch));
+      batch.status === 'running' && !batch.cancelling && !invalidateStaleContinuous(batch) && batch.frozenMedia.canAttach());
     if (inFlight) {
       if (!makeRoom(1, undefined, inFlight)) return fail('UNAVAILABLE', 'The observation queue has reached its resource limit.');
       inFlight.consumers!.add(action.jobId);
@@ -2261,7 +2283,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const batch: Batch = { editorialSequenceId, editorialReview, ...(initialEditorialSupport && { editorialSupport: initialEditorialSupport }), mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, snapshotDirty: baseline.dirty, scope: { root: projectRoot, session, setId: action.setId, shotId: action.shotId }, status: 'running', cancelling: false,
       ...(action.screening && { screeningProof: { assets: baseline.project.assets, fps: baseline.project.fps, settle: settleScreening } }),
       projectTimeline, assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
-      silhouette, sharedKey, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette || action.screening), stagedCutProof),
+      silhouette, sharedKey, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette || action.screening), stagedCutProof || plain === true),
     };
     if (action.continuous?.alignFootContactLayerId) {
       const layerId = action.continuous.alignFootContactLayerId;
