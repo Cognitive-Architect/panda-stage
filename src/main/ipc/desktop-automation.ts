@@ -4000,13 +4000,16 @@ export async function startDesktopAutomation(options: {
             const scoped = withinGridMedia && !!isolated?.length &&
               isolated.every(id => proof.isolatedInvalidation!.assetIds.includes(id)) &&
               chosenIds.every(id => proof.isolatedInvalidation!.preservedIds.includes(id));
-            // Casting recipes can have disjoint alternative dependencies. For
-            // an initially missing alternative, use the native ready-row proof
-            // and the unchanged original shot closure, never a guessed index.
+            // Casting confirmations always need their exact native ready-row
+            // proof, including a fully-ready registration or a preserved row
+            // after isolated invalidation. Unknown alternative media is only
+            // permissible when absent from the baseline and selected rows.
+            const casting = proof.grid.axes.some(axis => axis.kind === 'casting-role');
+            const castingConfirmation = casting && action.kind === 'confirm';
+            const initiallyIncomplete = !gridMediaReady(proof.media);
             let independent = false;
             if (withinGridMedia && media && !proof.media.unresolved && !proof.media.truncated &&
-                !media.unresolved && !media.truncated && proof.grid.axes.some(axis => axis.kind === 'casting-role') &&
-                !gridMediaReady(proof.media)) {
+                !media.unresolved && !media.truncated && casting && (castingConfirmation || initiallyIncomplete)) {
               const required = new Set<string>();
               let valid = chosenIds.length > 0;
               for (const shotId of proof.shotIds) {
@@ -4018,7 +4021,7 @@ export async function startDesktopAutomation(options: {
               for (let offset = 0; valid && remaining.size && offset < 100; offset += 32) {
                 const page = await new Promise<DesktopAutomationResult>(resolve => dispatch(readyWindow,
                   { name: 'rehearsal', session: command.session, action: { kind: 'batch-status', setId: action.setId, offset, limit: 32 } },
-                  undefined, result => { resolve(result); return undefined; }));
+                  undefined, async result => { resolve(result); return undefined; }));
                 if (!page.ok || page.data.status !== 'batch-status' || page.data.setId !== action.setId ||
                     page.data.revision !== proof.revision || page.data.baselineDigest !== proof.baseline) { valid = false; break; }
                 const rows = z.array(z.object({ id: z.uuid(), status: z.string(), producerVersion: z.hash('sha256').optional(),
@@ -4038,7 +4041,7 @@ export async function startDesktopAutomation(options: {
                 const matches = (checked: GridMediaPin) => gridMediaReady(checked) && checked.rows.every(row =>
                   original.get(row.assetId)?.health === 'ready' && original.get(row.assetId)?.sha256 === row.sha256);
                 independent = !!pin && matches(pin);
-                if (independent && action.kind === 'confirm') finalCastingMedia = async () => {
+                if (independent && castingConfirmation) finalCastingMedia = async () => {
                   const latest = live();
                   if (!latest || gridCatalogDigest(latest) !== proof.baseline || gridProofs.get(action.setId) !== proof) return false;
                   const final = await pinProjectMediaForCommit(scope.root, latest, required);
@@ -4048,7 +4051,8 @@ export async function startDesktopAutomation(options: {
                 };
               }
             }
-            if (proof.replacedArtwork && !withinGridMedia || !media || !scoped && !independent && (!gridMediaReady(media) || !isDeepStrictEqual(proof.media, media)) || !current ||
+            if (proof.replacedArtwork && !withinGridMedia || !media || castingConfirmation && !finalCastingMedia ||
+                !scoped && !(initiallyIncomplete && independent) && (!gridMediaReady(media) || !isDeepStrictEqual(proof.media, media)) || !current ||
                 gridCatalogDigest(current) !== proof.baseline || !live() || gridCatalogDigest(live()!) !== proof.baseline || gridProofs.get(action.setId) !== proof) {
               reply(failure('REVISION_CONFLICT', media && gridMediaConflict(proof.media, media) || '原网格实际素材已变化，请重新登记。')); return;
             }

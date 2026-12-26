@@ -4665,7 +4665,9 @@ it('rechecks the hand, prop and registered ROI media bytes at proof-bound start,
   } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 });
 
-it('previews and adopts a real independent casting row despite a missing alternative at registration', async () => {
+it.each(['initially-missing', 'fully-ready', 'preserved'] as const)(
+  'previews and adopts an independent casting row with %s media and rejects selected-byte mutation during confirmation',
+  async mode => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-grid-casting-independent-'));
   const root = path.join(dir, 'cast.pandastage'), projects = new ProjectService();
   const created = await projects.create(root, { name: '独立选角核对' });
@@ -4678,7 +4680,7 @@ it('previews and adopts a real independent casting row despite a missing alterna
   }))].map(async (asset, index) => {
     const bytes = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(17 + index, 18, 19, 255) });
     const relativePath = 'assets/' + asset.relativePath;
-    if (asset.id !== assetIds[0]) await writeFile(path.join(root, relativePath), bytes);
+    if (mode !== 'initially-missing' || asset.id !== assetIds[0]) await writeFile(path.join(root, relativePath), bytes);
     return { ...asset, width: 1, height: 1, relativePath, sha256: createHash('sha256').update(bytes).digest('hex') };
   }));
   const characters = [...fixture.characters, ...actorIds.map((id, i) => {
@@ -4690,7 +4692,30 @@ it('previews and adopts a real independent casting row despite a missing alterna
     voiceProfiles: [...fixture.voiceProfiles, ...voiceIds.map((id, i) => ({ ...originalVoice, id, characterId: actorIds[i] }))] }));
   editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
   const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
+  const selectedFile = path.join(root, assets.find(asset => asset.id === assetIds[1])!.relativePath);
+  const originalBytes = await readFile(selectedFile);
+  const damaged = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(255, 0, 0, 255) });
+  let mutateAfterRetention = false, mutatedDuringRetention = false, finalDispatches = 0;
+  const draftsModule = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+  const createDrafts = draftsModule.createRehearsalDraftStore;
+  const spy = vi.spyOn(draftsModule, 'createRehearsalDraftStore').mockImplementationOnce(location => {
+    const store = createDrafts(location);
+    const realRetain = store.retain.bind(store);
+    store.retain = async (...args) => {
+      const result = await realRetain(...args);
+      if (mutateAfterRetention) {
+        mutateAfterRetention = false;
+        // The formal retain path has already captured valid original bytes.
+        // Mutate only now, while the Main confirmation is still awaiting it.
+        await writeFile(selectedFile, damaged);
+        mutatedDuringRetention = true;
+      }
+      return result;
+    };
+    return store;
+  });
   const wire = await openWire(dir, request => {
+    if (request.rehearsalConfirmationId && request.command.name === 'rehearsal' && request.command.action.kind === 'confirm') finalDispatches++;
     const result = executeDesktopAutomation(request, () => true);
     if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
       hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
@@ -4700,6 +4725,7 @@ it('previews and adopts a real independent casting row despite a missing alterna
   }, undefined, () => true, currentRoot => currentRoot === root ? {
     ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
   } : null);
+  spy.mockRestore();
   const client = startClient(wire.file);
   const session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId };
   const run = async (action: object) => (await client.send({ name: 'rehearsal', session, action })).result as DesktopAutomationResult;
@@ -4710,23 +4736,37 @@ it('previews and adopts a real independent casting row despite a missing alterna
         { kind: 'casting-role', label: '演员', shotId: IDS.shot, layerId: IDS.layerChar,
           values: actorIds, choices: actorIds.map(id => ({ id, characterId: id })) },
       ] } });
-    expect(registration, JSON.stringify(registration)).toMatchObject({ ok: true, data: { mediaEvidence: 'unverified-media' } });
+    expect(registration, JSON.stringify(registration)).toMatchObject({ ok: true, data: { mediaEvidence: mode === 'initially-missing' ? 'unverified-media' : 'actual-file-digests' } });
     const page = await run({ kind: 'batch-status', setId });
     if (!page.ok) throw Error(page.message);
     const rows = page.data.rows as { id: string }[];
     const prepared = await run({ kind: 'batch-advance', setId, expectedRevision: initial.revision, candidateIds: rows.map(row => row.id) });
     expect(prepared, JSON.stringify(prepared)).toMatchObject({ ok: true, data: { ready: 2 } });
-    expect(await run({ kind: 'preview', setId, candidateId: rows[0]!.id, shotId: IDS.shot })).toMatchObject({ ok: false });
-    expect(await run({ kind: 'confirm', setId, candidateId: rows[0]!.id, expectedRevision: initial.revision })).toMatchObject({ ok: false });
-    const selectedFile = path.join(root, assets.find(asset => asset.id === assetIds[1])!.relativePath);
-    const originalBytes = await readFile(selectedFile);
-    await writeFile(selectedFile, encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(255, 0, 0, 255) }));
+    if (mode === 'preserved') {
+      await writeFile(path.join(root, assets.find(asset => asset.id === assetIds[0])!.relativePath), damaged);
+      expect(await run({ kind: 'batch-refresh-media', setId, expectedRevision: initial.revision,
+        expectedBaseline: page.data.baselineDigest, changedAssetIds: [assetIds[0]] })).toMatchObject({ ok: true });
+    }
+    if (mode !== 'fully-ready') {
+      expect(await run({ kind: 'preview', setId, candidateId: rows[0]!.id, shotId: IDS.shot })).toMatchObject({ ok: false });
+      expect(await run({ kind: 'confirm', setId, candidateId: rows[0]!.id, expectedRevision: initial.revision })).toMatchObject({ ok: false });
+    }
+    await writeFile(selectedFile, damaged);
     expect(await run({ kind: 'preview', setId, candidateId: rows[1]!.id, shotId: IDS.shot })).toMatchObject({ ok: false });
     await writeFile(selectedFile, originalBytes);
     const preview = await run({ kind: 'preview', setId, candidateId: rows[1]!.id, shotId: IDS.shot });
     expect(preview, JSON.stringify(preview)).toMatchObject({ ok: true, data: { status: 'previewed' } });
-    const confirmation = await run({ kind: 'confirm', setId, candidateId: rows[1]!.id, expectedRevision: initial.revision });
+    const confirm = { kind: 'confirm', setId, candidateId: rows[1]!.id, expectedRevision: initial.revision };
+    mutateAfterRetention = true;
+    const blocked = await run(confirm);
+    expect(mutatedDuringRetention).toBe(true);
+    expect(blocked, JSON.stringify(blocked)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(finalDispatches).toBe(0);
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    await writeFile(selectedFile, originalBytes);
+    const confirmation = await run(confirm);
     expect(confirmation, JSON.stringify(confirmation)).toMatchObject({ ok: true, data: { status: 'confirmed', candidateId: rows[1]!.id } });
+    expect(finalDispatches).toBe(1);
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)?.source)
       .toMatchObject({ kind: 'character', characterId: actorIds[1] });
   } finally { client.stop(); wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
