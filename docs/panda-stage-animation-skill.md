@@ -14,6 +14,10 @@ $PandaCli = Join-Path $InstallRoot 'resources\automation\panda-live.cmd'
 
 若有多条会话，在命令前加 `--session <会话 ID>`，或沿用工具抽屉提供的 `--session-file <路径>`。含引号、中文或复杂字段的 JSON 参数优先用 UTF-8 文件和 `--params-file <路径>`。CLI 复用已安装应用的 Electron 运行时，不需要另装 Node.js、pnpm 或源码。它只连接正在运行的编辑器，不另开编辑窗口。源码开发时原有 `pnpm automation:cli` 或 `node scripts/panda-live.cjs` 继续可用。
 
+## 离线查课和学习
+
+创作从 `$panda-stage-animation` 开始。单独补课可用 `$panda-stage-director-study`，例如“比较物证先给与反应先给的两种教法”。它在安装目录的 `resources\skills\panda-stage-director-study`，与动画技能共用[学习正文](../resources/skills/panda-stage-animation/director/learn.md)。单独看课直接打开[离线目录](../resources/skills/panda-stage-animation/director/README.md)，读正文无需在线索引或额外模型。
+
 ## 把 Skill 装到本机 Codex
 
 关闭或重新打开 Codex 会话前，先把安装目录中的 `resources\skills\panda-stage-animation` 目录完整复制到本机 Codex 用户级 Skill 目录：
@@ -30,6 +34,32 @@ Copy-Item -LiteralPath $SkillSource -Destination $SkillDestination -Recurse
 ```
 
 在本机 Codex 刷新 Skill 列表或重开会话后，用 `$panda-stage-animation` 开始，提供实际安装路径和作品要求。Skill 不添加新软件能力；它会以当前版本的 `capabilities`、`help` 和正式回执为准。参见 [OpenAI CLI 的用户级 Skill 目录](https://developers.openai.com/api/reference/cli)。
+
+## 更新时保住自己的修改
+
+上述首次复制办法也可将目录名换成 `panda-stage-director-study`。两个技能放在同一父目录下。打开正在使用的 SKILL.md，核对它旁边的 `director\README.md` 首行版本。软件显示的版本号与教材版次分开。个人副本不会随着软件自动同步。
+
+下面的 PowerShell 片段只读两个目录里的文档，列出本机缺少或内容不同的文件。保留上文的实际安装路径。自定义技能目录时把 `$SkillHome` 改成实际位置。
+
+```powershell
+$SkillHome = Join-Path $HOME '.agents\skills'
+foreach ($name in 'panda-stage-animation', 'panda-stage-director-study') {
+    $source = Join-Path $InstallRoot "resources\skills\$name"
+    if (!(Test-Path -LiteralPath $source)) { Write-Output "安装包没有 $name"; continue }
+    $source = (Get-Item -LiteralPath $source).FullName
+    Get-ChildItem -LiteralPath $source -File -Recurse -Filter '*.md' | ForEach-Object {
+        $item = $_.FullName.Substring($source.Length + 1)
+        $local = Join-Path $SkillHome "$name\$item"
+        if (!(Test-Path -LiteralPath $local -PathType Leaf)) {
+            Write-Output "本机缺少 $name\$item"
+        } elseif ([IO.File]::ReadAllText($_.FullName).Replace("`r`n", "`n") -cne [IO.File]::ReadAllText($local).Replace("`r`n", "`n")) {
+            Write-Output "请对照 $name\$item"
+        }
+    }
+}
+```
+
+先把原目录完整备份到技能目录之外。把新版放入另一个空目录，逐项带回自己的文字及仅在本地存在的文件，核对后再切换。也可以保持原样，临时直接读安装包正文。切勿将私有审美和作品记录复制进公共知识包。重开会话，用“他怎么像早知道了”查一次课，确认实际加载的目录。
 
 ## 首次实机核对
 

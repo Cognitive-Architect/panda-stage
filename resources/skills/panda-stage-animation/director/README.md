@@ -13,6 +13,8 @@
 
 **审片与接手**　[这次看到了什么](review.md#watch) · [返工还是保留](review.md#repair) · [查看、修改、删除拍摄偏好](review.md#memory) · [换人接手](review.md#resume)
 
+**练习**　[16 道原创练习](studio.md#shorts) · [完整短集《第三副碗筷》](studio.md#episode) · [陌生题和盲看](studio.md#compare)
+
 | 我现在要做什么 | 先试哪一下 |
 |---|---|
 | 他怎么像早知道了、人物提前反应、好像看过剧本 | [对齐人物知道和观众听懂的时刻](reaction.md#timing) |
