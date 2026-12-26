@@ -128,6 +128,11 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
   };
   const targetKey = (target: FlaRenderTarget) => `${target.renderTargetId}:${target.selectedFrameIndex ?? 0}`;
   const findPreview = (job: Job | undefined, previewId: string) => job?.previews?.get(previewId);
+  function rememberShown(job: Job, previewId: string, receipt: ShownSnapshot) {
+    const shown = job.shown ??= new Map<string, ShownSnapshot>();
+    shown.set(previewId, receipt);
+    if (shown.size > 64) shown.delete(shown.keys().next().value!);
+  }
   function renderSnapshot(job: Job, sessionId: string, target: FlaRenderTarget, symbolVisibility?: FlaSymbolVisibility, refetch = false) {
     const previews = job.previews ??= new Map<string, SnapshotPreview>();
     while (previews.size >= MAX_RETAINED_PREVIEWS) {
@@ -460,9 +465,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const snapshot = { source: { basename: sourceLabel, sha256: sourceSha256 }, target: preview.target,
         preview: { byteLength: bytes.byteLength, width, height, sha256 } };
       // Keep small receipts for delivered previews, never an extra PNG.
-      const shown = current.job.shown ??= new Map<string, ShownSnapshot>();
-      shown.set(previewId, { snapshot, symbolVisibility: preview.symbolVisibility });
-      if (shown.size > 64) shown.delete(shown.keys().next().value!);
+      rememberShown(current.job, previewId, { snapshot, symbolVisibility: preview.symbolVisibility });
       return ok({ jobId: id, previewId, status: 'completed',
         snapshot,
         ...(symbolChoices ? { symbolChoices } : {}),
@@ -512,9 +515,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       await done;
       if (findPreview(live(jobId)?.job, preview.id) !== preview || preview.cancelled || !preview.response?.ok ||
           preview.response.sha256 !== snapshot.preview.sha256 || !snapshots.getConfirmedPreview(preview.id)) return;
-      const retainedShown = job.shown ??= new Map<string, ShownSnapshot>();
-      retainedShown.set(preview.id, shown);
-      if (retainedShown.size > 64) retainedShown.delete(retainedShown.keys().next().value!);
+      rememberShown(job, preview.id, shown);
       // Commit still checks the full identity, pinned pixels and Project revision.
       return preview.id;
     },

@@ -3831,15 +3831,19 @@ function flattenResolvedDisplayList(
 ): {
   readonly ok: true;
   readonly symbolChoices?: FlaSymbolChoices;
+  readonly hiddenGroup?: ComposedLeaf['compositeGroups'][number];
   readonly leaves: readonly ComposedLeaf[];
   readonly groupCount: number;
   readonly expandedSymbolCount: number;
   readonly scale9Diagnostics: readonly string[];
 } | BuildSvgFailure {
   const leaves: ComposedLeaf[] = [];
-  const symbolChoices: FlaSymbolChoices | undefined = visibility ? { items: [], truncated: false } : undefined;
-  const occurrences = new Map<string, number>();
-  const leafCounts = new Map<string, number>();
+  const symbols: { name: string; id: string; leafCount: number }[] = [];
+  let visibleLeaves = 0;
+  let hiddenGroup: ComposedLeaf['compositeGroups'][number] | undefined;
+  // Catalog target IDs are source-bound. Walk order distinguishes repeated instances at this frame.
+  const scope = visibility && crypto.createHash('sha256')
+    .update(JSON.stringify([renderTargetId, displayList.frameIndex])).digest('hex').slice(0, 18);
   const scale9Diagnostics = new Set<string>();
   let visited = 0;
   let groupCount = 0;
@@ -3874,24 +3878,20 @@ function flattenResolvedDisplayList(
       if (node.rgbaTransform && (node.rgbTransform || !isFlaRgbaTransform(node.rgbaTransform))) {
         return { ok: false, code: 'RENDER_FAILED', message: 'Resolved display list contains an invalid group RGBA transform' };
       }
-      const firstLeaf = leaves.length;
-      let choiceId: string | undefined;
-      if (symbolChoices && node.symbolLibraryItemName && node.opacity !== 0 && node.children.length) {
-        if (symbolChoices.items.length >= FLA_STATIC_SNAPSHOT_LIMITS.maxSymbolChoices) {
-          symbolChoices.truncated = true;
-        } else {
-          const name = node.symbolLibraryItemName.slice(-256);
-          const occurrence = (occurrences.get(name) ?? 0) + 1;
-          occurrences.set(name, occurrence);
-          choiceId = crypto.createHash('sha256')
-            .update(JSON.stringify([renderTargetId, displayList.frameIndex, visited, node.symbolLibraryItemName]))
-            .digest('hex').slice(0, 24);
-          symbolChoices.items.push({ id: choiceId, name, occurrence });
-          // Keep the original geometry for framing. Never mutate a cached source or a sibling instance.
-          if (choiceId === visibility?.hiddenId) node = { ...node, opacity: 0 };
+      const firstLeaf = visibleLeaves;
+      const choice = scope && node.symbolLibraryItemName && node.opacity !== 0 && !compositeGroups.some(g => g.opacity === 0)
+        ? { name: node.symbolLibraryItemName.slice(-256), id: scope + visited.toString(16).padStart(6, '0'), leafCount: 0 }
+        : undefined;
+      if (choice) {
+        symbols.push(choice);
+        if (choice.id === visibility?.hiddenId) {
+          // Only change paint. Preserve original geometry and measured text for Graphic framing.
+          node = { ...node };
+          hiddenGroup = node;
         }
       }
       const childCompositeGroups =
+        node === hiddenGroup ||
         (node.opacity !== undefined && node.opacity < 1) ||
         node.rgbTransform !== undefined ||
         node.rgbaTransform !== undefined ||
@@ -3908,9 +3908,10 @@ function flattenResolvedDisplayList(
         const nestedFailure = visit(child, depth + 1, layer, childCompositeGroups, placement);
         if (nestedFailure) return nestedFailure;
       }
-      if (choiceId) leafCounts.set(choiceId, leaves.length - firstLeaf);
+      if (choice) choice.leafCount = visibleLeaves - firstLeaf;
       return null;
     }
+    if (visibility && !compositeGroups.some(g => g.opacity === 0)) visibleLeaves += 1;
     leaves.push({ layer, node, compositeGroups, ...(scale9 ? { scale9 } : {}) });
     return null;
   };
@@ -3924,16 +3925,26 @@ function flattenResolvedDisplayList(
   if (displayList.resolvedNodeCount > 100_000 || visited > displayList.resolvedNodeCount) {
     return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Resolved display-list count is inconsistent or exceeds its budget' };
   }
-  if (symbolChoices) {
-    symbolChoices.items = symbolChoices.items.filter(({ id }) => {
-      const count = leafCounts.get(id) ?? 0;
-      return count > 0 && count < leaves.length;
-    });
-    if (visibility?.hiddenId && !symbolChoices.items.some(({ id }) => id === visibility.hiddenId)) {
+  const symbolChoices: FlaSymbolChoices | undefined = visibility ? { items: [], truncated: false } : undefined;
+  if (symbolChoices && visibility) {
+    const occurrences = new Map<string, number>();
+    const size = FLA_STATIC_SNAPSHOT_LIMITS.maxSymbolChoices;
+    const start = (visibility.page ?? 0) * size;
+    let index = 0;
+    for (const { name, id, leafCount } of symbols) {
+      if (!leafCount || leafCount === visibleLeaves) continue;
+      const occurrence = (occurrences.get(name) ?? 0) + 1;
+      occurrences.set(name, occurrence);
+      if (index >= start && index < start + size) symbolChoices.items.push({ id, name, occurrence });
+      else if (id === visibility.hiddenId) symbolChoices.selectedOnOtherPage = { id, name, occurrence };
+      index += 1;
+    }
+    symbolChoices.truncated = index > start + size;
+    if (visibility.hiddenId && !symbolChoices.selectedOnOtherPage && !symbolChoices.items.some(({ id }) => id === visibility.hiddenId)) {
       return { ok: false, code: 'INVALID_REQUEST', message: '当前画面找不到可单独隐藏的这个元件，请重新选择。' };
     }
   }
-  return { ok: true, leaves, groupCount, expandedSymbolCount, symbolChoices, scale9Diagnostics: [...scale9Diagnostics] };
+  return { ok: true, leaves, groupCount, expandedSymbolCount, symbolChoices, hiddenGroup, scale9Diagnostics: [...scale9Diagnostics] };
 }
 
 /**
@@ -4492,7 +4503,8 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
     for (let index = sharedGroupCount; index < compositeGroups.length; index += 1) {
       const group = compositeGroups[index]!;
       const attributes: string[] = [];
-      const opacity = group.opacity === undefined ? '' : ` opacity="${formatSvgNumber(group.opacity)}"`;
+      const opacity = group === flattened.hiddenGroup ? ' opacity="0"' :
+        group.opacity === undefined ? '' : ` opacity="${formatSvgNumber(group.opacity)}"`;
       const svgBlend = flaBlendModeToSvgMixBlendMode(group.blendMode);
       const blendAttr = svgBlend ? ` style="mix-blend-mode:${svgBlend}"` : '';
       const colorFilterId = colorTransformFilterIdByGroup.get(group);

@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FlaStaticSnapshotReview } from '../../src/renderer/fla-import/FlaStaticSnapshotReview';
+import { describeFlaUnifiedCandidate, type FlaUnifiedImportItem } from '../../src/renderer/fla-import/fla-unified-import';
 import { flaWorkbenchSnapshotIdentityKey, type FlaWorkbenchCandidate } from '../../src/renderer/fla-import/fla-workbench-candidates';
 import type { FlaRenderableTargetCatalogEntry, FlaStaticSnapshotPreviewRequest } from '../../src/shared/fla-static-snapshot-api';
 
@@ -56,6 +57,56 @@ afterEach(async () => {
 });
 
 describe('Snapshot failure recovery (#1107)', () => {
+  it('updates an already checked pose after a visibility change and keeps recovery when switching poses', async () => {
+    const context = { sessionId: '00000000-0000-4000-8000-000000001107', source: { basename: 'preview.fla', sha256: 'a'.repeat(64) } };
+    const entries: FlaRenderableTargetCatalogEntry[] = ['a', 'b'].map(letter => ({
+      target: { ...target, kind: 'graphic-symbol', compatibility: ['unknown'], userLabel: letter, sourceLibraryItemName: letter,
+        renderTargetId: `fla-render-target-${letter.repeat(64)}` }, isBlank: false, previewSupported: false, unchecked: true,
+    }));
+    const ids = entries.map(entry => flaWorkbenchSnapshotIdentityKey(context, entry));
+    const items = ['甲/眼睛', '乙/眼睛'].map((name, i) => ({ id: String(i).repeat(24), name, occurrence: 1 }));
+    let candidates: readonly FlaWorkbenchCandidate[] = [];
+    const checked = new Map<string, FlaUnifiedImportItem>();
+    const onCandidatesChange = (v: readonly FlaWorkbenchCandidate[]) => { candidates = v; };
+    const onCheckCandidates = (values: readonly FlaUnifiedImportItem[]) => values.forEach(v => checked.set(v.key, v));
+    client.catalog.mockResolvedValue({ ok: true, entries, summary: 'discovered' });
+    client.preview.mockImplementation(async (request: FlaStaticSnapshotPreviewRequest) =>
+      request.symbolVisibility?.hiddenId === items[1]!.id
+        ? { ok: false, error: { code: 'TARGET_UNSUPPORTED', message: '不可预览' } }
+        : { ...ready(request), targetRenderTargetId: request.target.renderTargetId,
+            sha256: (request.symbolVisibility?.hiddenId ? 'd' : 'b').repeat(64), symbolChoices: { items, truncated: false } });
+    const show = async (index: number) => {
+      await act(async () => root.render(createElement(FlaStaticSnapshotReview, {
+        ...context, active: true, deferPreviewScan: true, presentation: 'unified-preview',
+        focusedCandidateIdentityKey: ids[index], checkedCandidateKeys: new Set(checked.keys()),
+        importLocked: false, onToggleCandidate: noop, onCheckCandidates, onClearCandidates: noop,
+        onReconcileCandidates: noop, onRegisterImportRunner: noop, onImported: noop, onCandidatesChange,
+      })));
+      await flush();
+    };
+    const hide = async (index: number) => {
+      const picker = container.querySelector<HTMLSelectElement>('select[aria-label="隐藏元件"]')!;
+      expect(picker.options[1]?.textContent).not.toBe(picker.options[2]?.textContent);
+      await act(async () => { picker.value = items[index]!.id; picker.dispatchEvent(new Event('change', { bubbles: true })); });
+      await flush();
+    };
+    await show(0);
+    const original = describeFlaUnifiedCandidate(candidates[0]!);
+    expect(original.observedSha256).toBe('b'.repeat(64));
+    onCheckCandidates([original]);
+    await show(0);
+    await hide(0);
+    expect(checked.get(original.key)?.observedSha256).toBe('d'.repeat(64));
+    await hide(1);
+    await show(1);
+    await show(0);
+    const restore = [...container.querySelectorAll('button')].find(button => button.textContent === '恢复原图');
+    expect(restore).toBeDefined();
+    await act(async () => restore!.click());
+    await flush();
+    expect(checked.get(original.key)).toEqual(original);
+  });
+
   it('previews one hidden occurrence, then restores the original from the same picker', async () => {
     const hiddenId = 'a'.repeat(24);
     client.preview.mockImplementation(async (request: FlaStaticSnapshotPreviewRequest) => ({

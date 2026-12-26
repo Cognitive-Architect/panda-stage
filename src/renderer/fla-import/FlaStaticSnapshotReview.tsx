@@ -4,6 +4,7 @@ import type {
   FlaRenderableTargetCatalogEntry,
   FlaStaticSnapshotCommitResponse,
   FlaSymbolChoices,
+  FlaSymbolVisibility,
 } from '../../shared/fla-static-snapshot-api';
 import {
   finishFlaProfile,
@@ -35,6 +36,7 @@ import {
   createFlaWorkbenchCandidates,
   flaWorkbenchSnapshotIdentityKey,
   focusFlaWorkbenchCandidate,
+  readableFlaCandidateLabel,
   reconcileFlaWorkbenchFocus,
   type FlaWorkbenchCandidate,
 } from './fla-workbench-candidates';
@@ -114,6 +116,43 @@ type FocusedSnapshotPreview =
   | { key: string; status: 'ready'; url: string; png: Blob; sha256: string; width: number; height: number; projectionWarning?: string; symbolChoices?: FlaSymbolChoices }
   | { key: string; status: 'error'; message: string };
 
+function SymbolVisibilitySelect({ choices, visibility, disabled, onChange }: {
+  choices: FlaSymbolChoices;
+  visibility?: FlaSymbolVisibility;
+  disabled: boolean;
+  onChange: (visibility: FlaSymbolVisibility) => void;
+}): React.JSX.Element {
+  const page = visibility?.page ?? 0;
+  const items = choices.selectedOnOtherPage ? [choices.selectedOnOtherPage, ...choices.items] : choices.items;
+  const labels = new Map<string, string>();
+  for (const { name } of items) {
+    const label = readableFlaCandidateLabel(name);
+    if (!labels.has(label)) labels.set(label, name);
+    else if (labels.get(label) !== name) labels.set(label, '');
+  }
+  return (
+    <label className="fla-snapshot-symbol-picker">
+      隐藏元件
+      <select aria-label="隐藏元件" disabled={disabled} value={visibility?.hiddenId ?? ''}
+        onChange={(event) => {
+          const value = event.currentTarget.value;
+          if (value === 'next' || value === 'previous') onChange({ ...visibility, page: page + (value === 'next' ? 1 : -1) });
+          else onChange({ page, hiddenId: value || undefined });
+        }}>
+        <option value="">显示全部</option>
+        {page > 0 ? <option value="previous">上一页元件</option> : null}
+        {items.map(({ id, name, occurrence }) => {
+          const shortName = readableFlaCandidateLabel(name);
+          return <option key={id} value={id} title={name}>
+            {labels.get(shortName) ? shortName : name}{occurrence > 1 ? `（第 ${occurrence} 个）` : ''}
+          </option>;
+        })}
+        {choices.truncated ? <option value="next">下一页元件</option> : null}
+      </select>
+    </label>
+  );
+}
+
 export function FlaStaticSnapshotReview({
   active = true,
   deferPreviewScan = false,
@@ -155,6 +194,7 @@ export function FlaStaticSnapshotReview({
   const [errorMessage, setErrorMessage] = useState('');
   const [previewRetry, setPreviewRetry] = useState(0);
   const retryIdentityRef = useRef<string | null>(null);
+  const editedSelections = useRef(new Map<string, string>());
   const activeRef = useRef(active);
   activeRef.current = active;
   const previewUrlsRef = useRef(new Set<string>());
@@ -227,6 +267,22 @@ export function FlaStaticSnapshotReview({
   useEffect(() => {
     onCandidatesChange?.(candidates);
   }, [candidates, onCandidatesChange]);
+
+  // Rebind only explicit, successful edits. Unsolicited pixel changes still fail the ordinary SHA check.
+  useLayoutEffect(() => {
+    if (importLocked || !editedSelections.current.size) return;
+    const refreshed: FlaUnifiedImportItem[] = [];
+    for (const candidate of candidates) {
+      const previous = editedSelections.current.get(candidate.identityKey);
+      if (!previous) continue;
+      if (checkedCandidateKeys.has(previous)) {
+        if (!candidate.preview.verified) continue;
+        refreshed.push(describeFlaUnifiedCandidate(candidate));
+      }
+      editedSelections.current.delete(candidate.identityKey);
+    }
+    if (refreshed.length) onCheckCandidates(refreshed);
+  }, [candidates, checkedCandidateKeys, importLocked, onCheckCandidates]);
 
   useEffect(() => {
     onCatalogProgressChange?.({
@@ -306,7 +362,11 @@ export function FlaStaticSnapshotReview({
   const verifiedCount = countStatus('verified');
 
   const currentSelectableKeys = useMemo(
-    () => new Set(candidates.filter((candidate) => candidate.selectable || candidate.discovered).map(flaUnifiedCandidateSelectionKey)),
+    () => new Set(candidates.flatMap(candidate => {
+      const pending = editedSelections.current.get(candidate.identityKey);
+      if (pending && !candidate.preview.verified) return [pending];
+      return candidate.selectable || candidate.discovered ? [flaUnifiedCandidateSelectionKey(candidate)] : [];
+    })),
     [candidates],
   );
 
@@ -368,13 +428,15 @@ export function FlaStaticSnapshotReview({
     });
   }, []);
 
-  function changeHiddenSymbol(hiddenId: string): void {
+  function changeHiddenSymbol(symbolVisibility: FlaSymbolVisibility): void {
     const key = effectiveFocusedCandidateKey;
     if (!key || importLocked || phase !== 'ready') return;
+    const candidate = candidateById.get(key);
+    if (candidate?.checked) editedSelections.current.set(candidate.identityKey, flaUnifiedCandidateSelectionKey(candidate));
     updateFocusedPreview(null);
     setPreviews(current => ({
       ...current,
-      [key]: { status: 'checking', symbolVisibility: hiddenId ? { hiddenId } : {} },
+      [key]: { status: 'checking', symbolVisibility },
     }));
   }
 
@@ -388,6 +450,7 @@ export function FlaStaticSnapshotReview({
 
   useEffect(() => {
     onTerminalStateChange?.('active');
+    editedSelections.current.clear();
     let disposed = false;
     let scanRequestId: string | null = null;
 
@@ -1279,22 +1342,11 @@ export function FlaStaticSnapshotReview({
               </div>
             )}
             {focusedPreviewForEntry?.status === 'ready' && focusedPreviewForEntry.symbolChoices?.items.length ? (
-              <label className="fla-snapshot-symbol-picker">
-                隐藏元件
-                <select aria-label="隐藏元件" disabled={importLocked || phase !== 'ready'}
-                  value={focusedStatus?.symbolVisibility?.hiddenId ?? ''}
-                  onChange={(event) => changeHiddenSymbol(event.currentTarget.value)}>
-                  <option value="">显示全部</option>
-                  {focusedPreviewForEntry.symbolChoices.items.map(({ id, name, occurrence }) => (
-                    <option key={id} value={id} title={name}>
-                      {name.split('/').at(-1)}{occurrence > 1 ? `（第 ${occurrence} 个）` : ''}
-                    </option>
-                  ))}
-                  {focusedPreviewForEntry.symbolChoices.truncated ? <option disabled>仅列出前一部分元件</option> : null}
-                </select>
-              </label>
-            ) : focusedPreviewForEntry?.status === 'error' && focusedStatus?.symbolVisibility?.hiddenId ? (
-              <button type="button" disabled={importLocked} onClick={() => changeHiddenSymbol('')}>恢复原图</button>
+              <SymbolVisibilitySelect choices={focusedPreviewForEntry.symbolChoices} visibility={focusedStatus?.symbolVisibility}
+                disabled={importLocked || phase !== 'ready'} onChange={changeHiddenSymbol} />
+            ) : focusedStatus?.symbolVisibility?.hiddenId &&
+              (focusedPreviewForEntry?.status === 'error' || ['blank', 'unsupported', 'error'].includes(focusedStatus.status)) ? (
+              <button type="button" disabled={importLocked} onClick={() => changeHiddenSymbol({})}>恢复原图</button>
             ) : null}
           </div>
         </section>

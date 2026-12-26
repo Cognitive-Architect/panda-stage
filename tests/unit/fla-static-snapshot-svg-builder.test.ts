@@ -269,6 +269,47 @@ describe('R1-B SVG builder: catalog discovery', () => {
     expect(restored).not.toHaveProperty('symbolChoices');
   });
 
+  it('pages visible occurrences only and keeps text framing when hiding a late symbol', () => {
+    const transform = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+    const group = (name: string, x: number) => ({
+      kind: 'group' as const, groupId: String(x), symbolLibraryItemName: name, localTransform: transform, worldTransform: transform,
+      children: [{ kind: 'shape' as const, shapeId: 'rect', localTransform: transform, worldTransform: transform }],
+    });
+    const displayList: FlaResolvedDisplayList = {
+      kind: 'graphic', sourceName: 'actor', frameIndex: 1, resolvedNodeCount: 517,
+      layers: [{ name: 'layer', children: [
+        { ...group('invisible', 0), opacity: 0, children: [group('Smile', 1)] },
+        ...Array.from({ length: 256 }, (_, i) => group('coat', i + 2)),
+        { ...group('Smile', 258), children: [
+          { kind: 'text', textId: 'label', localTransform: transform, worldTransform: { ...transform, tx: 300 } },
+        ] },
+      ] }],
+    };
+    function render(page: number, hiddenId?: string) {
+      const result = buildSvgForResolvedDisplayList({
+        displayList, renderTargetId: 'actor', stageWidth: 500, stageHeight: 400,
+        shapeBlocks: new Map([['rect', `<DOMShape><fills><FillStyle index="1"><SolidColor color="#336699"/></FillStyle></fills><edges><Edge fillStyle1="1" cubics="${SIMPLE_RECT_CUBICS}"/></edges></DOMShape>`]]),
+        staticTextBlocks: new Map([['label', { left: 0, width: 90, height: 30, runs: [
+          { characters: 'smile', alignment: 'left', size: 20, lineHeight: 24, lineSpacing: 0, letterSpacing: 0,
+            face: 'Arial', fillColor: '#111111', alpha: 1, bold: false, italic: false },
+        ] }]]),
+        resolveBitmapMedia: () => ({ ok: false, reason: 'missing' }), symbolVisibility: { page, hiddenId },
+      });
+      if (!result.ok) throw new Error(result.message);
+      return result;
+    }
+    const original = render(0);
+    expect(original.symbolChoices?.truncated).toBe(true);
+    expect(original.symbolChoices?.items.every((x) => x.name === 'coat')).toBe(true);
+    const next = render(1);
+    expect(next.symbolChoices).toMatchObject({ items: [{ name: 'Smile', occurrence: 1 }], truncated: false });
+    const hidden = render(0, next.symbolChoices!.items[0]!.id);
+    expect(hidden.svg.match(/<g opacity="0"/gu)).toHaveLength(2);
+    expect(hidden.graphicFraming).toEqual(original.graphicFraming);
+    expect(hidden.width).toBe(original.width);
+    expect(hidden.height).toBe(original.height);
+  });
+
   it('applies symbol alpha to the composed Graphic as one opacity group', () => {
     const transform = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
     const shape = (shapeId: string) => ({ kind: 'shape' as const, shapeId, localTransform: transform, worldTransform: transform });

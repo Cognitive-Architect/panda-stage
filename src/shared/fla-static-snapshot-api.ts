@@ -232,14 +232,19 @@ export type FlaRenderableTargetCatalogResponse = z.infer<
 // ---- R1-B preview request (renderer -> main -> sandboxed browser window) ----
 // Omitted for background thumbnails. An empty object lists occurrences without editing the source.
 const SymbolOccurrenceIdSchema = z.string().regex(/^[a-f0-9]{24}$/u);
-export const FlaSymbolVisibilitySchema = z.strictObject({ hiddenId: SymbolOccurrenceIdSchema.optional() });
+export const FlaSymbolVisibilitySchema = z.strictObject({
+  hiddenId: SymbolOccurrenceIdSchema.optional(),
+  page: z.number().int().nonnegative().max(Math.floor(100_000 / FLA_STATIC_SNAPSHOT_LIMITS.maxSymbolChoices)).optional(),
+});
 export type FlaSymbolVisibility = z.infer<typeof FlaSymbolVisibilitySchema>;
+const SymbolChoiceSchema = z.strictObject({
+  id: SymbolOccurrenceIdSchema,
+  name: z.string().min(1).max(256),
+  occurrence: z.number().int().positive(),
+});
 const FlaSymbolChoicesSchema = z.strictObject({
-  items: z.array(z.strictObject({
-    id: SymbolOccurrenceIdSchema,
-    name: z.string().min(1).max(256),
-    occurrence: z.number().int().positive(),
-  })).max(FLA_STATIC_SNAPSHOT_LIMITS.maxSymbolChoices),
+  items: z.array(SymbolChoiceSchema).max(FLA_STATIC_SNAPSHOT_LIMITS.maxSymbolChoices),
+  selectedOnOtherPage: SymbolChoiceSchema.optional(),
   truncated: z.boolean(),
 });
 export type FlaSymbolChoices = z.infer<typeof FlaSymbolChoicesSchema>;
