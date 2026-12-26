@@ -1,3 +1,5 @@
+import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
+import { readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
 import { readRehearsalValue, readShotTake } from '../../domain/services/RehearsalChanges';
 import { isDeepStrictEqual } from 'node:util';
 import { defaultSeriesCutId } from '../../shared/series-saved-scene';
@@ -274,24 +276,35 @@ async function compareSlotVersions(old: { project: Project; root: string; bindin
   }));
 }
 
-function templateSceneTargets(original: Project, target: Project, comparisons: SlotComparison[]) {
+function templateSceneTargets(original: Project, target: Project, comparisons: SlotComparison[], notices: string[]) {
   const slots = target.seriesTemplate!.spec.slots;
   return comparisons.flatMap(comparison => {
     const slot = slots.find(item => item.id === comparison.slotId);
     const old = comparison.original, next = comparison.proposed;
-    if (!slot || !['background', 'prop'].includes(slot.kind) || comparison.status !== 'changed' ||
-        old?.media !== 'verified' || next?.media !== 'verified' || old.resourceId === next.resourceId) return [];
+    if (!slot || !['background', 'prop'].includes(slot.kind) || comparison.status !== 'changed') return [];
+    if (old?.media !== 'verified' || next?.media !== 'verified') {
+      notices.push(slot.label + '：图片比较候选的素材证据不足；原分集不受影响。');
+      return [];
+    }
     const oldAsset = original.assets.find(asset => asset.id === old.resourceId);
     const newAsset = original.assets.find(asset => asset.id === next.resourceId);
     const sourceAsset = target.assets.find(asset => asset.id === next.resourceId);
-    if (oldAsset?.kind !== 'image' || newAsset?.kind !== 'image' || sourceAsset?.kind !== 'image' ||
-        !newAsset.sha256 || newAsset.sha256 !== sourceAsset.sha256 ||
-        newAsset.width !== sourceAsset.width || newAsset.height !== sourceAsset.height ||
-        newAsset.mimeType !== sourceAsset.mimeType) return [];
+    if (oldAsset?.kind !== 'image' || sourceAsset?.kind !== 'image' || !sourceAsset.sha256 ||
+        (oldAsset.id === sourceAsset.id && oldAsset.sha256 === sourceAsset.sha256)) return [];
+    if (newAsset && newAsset.kind !== 'image') return [];
+    const enrolled = newAsset?.sha256 === sourceAsset.sha256 && newAsset.width === sourceAsset.width &&
+      newAsset.height === sourceAsset.height && newAsset.mimeType === sourceAsset.mimeType;
+    // Existing byte-identical local selections retain their established path.
+    // The selected version and exact resource authorize only this local
+    // comparison, not an inferred license. Honor any explicit current restriction.
+    if (!enrolled && readImageSourceEvidence(target, sourceAsset.id, 'project-use').status === 'restricted') {
+      notices.push(slot.label + '：新版图片使用受限；未建立该候选，原分集不受影响。');
+      return [];
+    }
     return original.shots.flatMap(shot => shot.sharedSceneLink
       ? [] : shot.layers.filter(layer => layer.id !== shot.backgroundLayerId && !layer.locked && layer.source.kind === 'asset' && layer.source.assetId === oldAsset.id)
         .map(layer => ({ shotId: shot.id, shotName: shot.name, layerId: layer.id, layerName: layer.name,
-          slotId: slot.id, oldAssetId: oldAsset.id, newAssetId: newAsset.id })));
+          slotId: slot.id, oldAssetId: oldAsset.id, newAssetId: sourceAsset.id })));
   }).slice(0, 128);
 }
 
@@ -951,7 +964,7 @@ export class SeriesProductionService {
       if (!eligible) notices.push('已开始或原工程身份待核对；只比较，不改写。');
       const slotComparisons = await compareSlotVersions(oldResource, target, action.templateRoot, proposed.resolved);
       const comparisonTargets = !eligible && row.projectId && oldResource && !blocked
-        ? templateSceneTargets(oldResource.project, target, slotComparisons) : undefined;
+        ? templateSceneTargets(oldResource.project, target, slotComparisons, notices) : undefined;
       rows.push({ ...(comparisonTargets?.length && { comparisonTargets, savedDigest: digest(oldResource!.project) }),
         episodeId, fromVersionId: pin.templateVersionId, disposition, oldBindings, proposedBindings: proposed.resolved, notices, slotComparisons });
       if (eligible) eligiblePins.push({ episodeId, row, pin });
@@ -961,8 +974,8 @@ export class SeriesProductionService {
   }
 
   /** Explicitly create a separate editable candidate from the original saved scene.
-   * No target library import or in-progress pin mutation: only media already
-   * present and byte-verified in both the target template and saved episode. */
+   * Keep the in-progress template pin; a new approved image is imported only
+   * for the explicit scene selection, in the formal asset/Take save. */
   private async copyTemplateScene(journal: Journal, action: Extract<SeriesBatchAction, { kind: 'copy-template-scene' | 'adopt-template-scene' }>): Promise<SeriesBatchReceipt> {
     const row = journal.episodes.find(item => item.episode.episodeId === action.episodeId);
     if (!row?.projectRoot || !row.projectId || needsSaveProof(row) || this.activeEpisodes.get(journal.batchId.toLowerCase()) === action.episodeId)
@@ -998,40 +1011,43 @@ export class SeriesProductionService {
     if (action.kind === 'adopt-template-scene' && project.shotFinals?.some(final => final.shotId === target.shotId))
       throw new Error('镜头已定稿，只可建立独立比较副本。');
     const adoption = action.kind === 'adopt-template-scene';
-    const priorSet = project.shotTakes?.find(set => set.shotId === target.shotId);
-    const priorShot = project.shots.find(shot => shot.id === target.shotId)!;
-    const usedNames = new Set(priorSet?.takes.map(take => take.name));
-    let name = '新版素材方案';
-    for (let suffix = 2; usedNames.has(name); suffix++) name = '新版素材方案 ' + suffix;
-    const working = adoption ? editShotTake(project, target.shotId, { kind: 'fork', name }) : project;
-    const workingSet = working.shotTakes?.find(set => set.shotId === target.shotId);
-    // In a newly created set the only inactive Take is the saved baseline;
-    // in an existing set the prior active identity is the sole true baseline.
-    const originalTakeId = adoption ? priorSet?.activeId ?? workingSet?.takes.find(take => take.id !== workingSet.activeId)?.id : undefined;
-    const replaced = replaceLayerSourceInPlace(working, [{ shotId: target.shotId, layerId: target.layerId }],
-      { kind: 'asset', assetId: target.newAssetId });
-    if (replaced.applied.length !== 1) throw new Error('不能安全替换这一个选定图层。');
-    const candidate = preserveShotTakes(working, replaced.project);
-    const takes = adoption ? candidate.shotTakes!.find(set => set.shotId === target.shotId)! : undefined;
-    const originalTake = takes?.takes.find(take => take.id === originalTakeId);
-    // Rebase all existing alternatives against the new live Shot; prove every
-    // prior inactive Take still reconstructs exactly, rather than assuming
-    // that a preserved ID means unchanged authored content.
-    const candidateShot = candidate.shots.find(shot => shot.id === target.shotId)!;
-    const candidateSet = candidate.shotTakes?.find(set => set.shotId === target.shotId);
-    for (const take of priorSet?.takes ?? []) {
-      if (!adoption && take.id === priorSet?.activeId) continue; // original saved project remains intact for comparison
-      const retained = candidateSet?.takes.find(row => row.id === take.id);
-      if (!retained || retained.name !== take.name ||
-          !isDeepStrictEqual(readShotTake(candidateShot, retained.overrides), readShotTake(priorShot, take.overrides)))
-        throw new Error('已有镜头方案无法完整保留。');
-    }
-    if (adoption) {
-      if (!originalTake || !takes) throw new Error('原镜头方案无法保留。');
-      const restored = editShotTake(candidate, target.shotId, { kind: 'switch', takeId: originalTake.id });
-      if (digest(restored.shots.find(shot => shot.id === target.shotId)) !== digest(project.shots.find(shot => shot.id === target.shotId)))
-        throw new Error('原镜头方案无法完整恢复。');
-    }
+    const build = (baseProject: Project, newAssetId: string) => {
+      const priorSet = baseProject.shotTakes?.find(set => set.shotId === target.shotId);
+      const priorShot = baseProject.shots.find(shot => shot.id === target.shotId)!;
+      const usedNames = new Set(priorSet?.takes.map(take => take.name));
+      let name = '新版素材方案';
+      for (let suffix = 2; usedNames.has(name); suffix++) name = '新版素材方案 ' + suffix;
+      const working = adoption ? editShotTake(baseProject, target.shotId, { kind: 'fork', name }) : baseProject;
+      const workingSet = working.shotTakes?.find(set => set.shotId === target.shotId);
+      // In a newly created set the only inactive Take is the saved baseline;
+      // in an existing set the prior active identity is the sole true baseline.
+      const originalTakeId = adoption ? priorSet?.activeId ?? workingSet?.takes.find(take => take.id !== workingSet.activeId)?.id : undefined;
+      const replaced = replaceLayerSourceInPlace(working, [{ shotId: target.shotId, layerId: target.layerId }],
+        { kind: 'asset', assetId: newAssetId });
+      if (replaced.applied.length !== 1) throw new Error('不能安全替换这一个选定图层。');
+      const candidate = preserveShotTakes(working, replaced.project);
+      const takes = adoption ? candidate.shotTakes!.find(set => set.shotId === target.shotId)! : undefined;
+      const originalTake = takes?.takes.find(take => take.id === originalTakeId);
+      // Rebase all existing alternatives against the new live Shot; prove every
+      // prior inactive Take still reconstructs exactly, rather than assuming
+      // that a preserved ID means unchanged authored content.
+      const candidateShot = candidate.shots.find(shot => shot.id === target.shotId)!;
+      const candidateSet = candidate.shotTakes?.find(set => set.shotId === target.shotId);
+      for (const take of priorSet?.takes ?? []) {
+        if (!adoption && take.id === priorSet?.activeId) continue; // original saved project remains intact for comparison
+        const retained = candidateSet?.takes.find(row => row.id === take.id);
+        if (!retained || retained.name !== take.name ||
+            !isDeepStrictEqual(readShotTake(candidateShot, retained.overrides), readShotTake(priorShot, take.overrides)))
+          throw new Error('已有镜头方案无法完整保留。');
+      }
+      if (adoption) {
+        if (!originalTake || !takes) throw new Error('原镜头方案无法保留。');
+        const restored = editShotTake(candidate, target.shotId, { kind: 'switch', takeId: originalTake.id });
+        if (digest(restored.shots.find(shot => shot.id === target.shotId)) !== digest(baseProject.shots.find(shot => shot.id === target.shotId)))
+          throw new Error('原镜头方案无法完整恢复。');
+      }
+      return { candidate, originalTake, takes };
+    };
     // Pin the actual manifest and selected target media, not merely versionId.
     const templateRoot = await productionRoot(action.templateRoot);
     const templateFile = path.join(templateRoot, PROJECT_FILE_NAME);
@@ -1055,7 +1071,11 @@ export class SeriesProductionService {
           mediaIdentity(targetMedia) !== originalMediaIdentity)
         throw new Error('新版模板或素材在复制期间变化，请重新预览。');
     };
-    const localAssets = [target.oldAssetId, target.newAssetId].map(id => project.assets.find(asset => asset.id === id)!);
+    const localTarget = project.assets.find(asset => asset.id === target.newAssetId);
+    const enrolled = localTarget?.kind === 'image' && targetAsset.kind === 'image' &&
+      localTarget.sha256 === targetAsset.sha256 && localTarget.width === targetAsset.width &&
+      localTarget.height === targetAsset.height && localTarget.mimeType === targetAsset.mimeType;
+    const localAssets = [project.assets.find(asset => asset.id === target.oldAssetId)!, ...(enrolled ? [localTarget] : [])];
     const localMedia = await Promise.all(localAssets.map(async asset => {
       const file = await resolveProjectAssetPath(root, asset.relativePath);
       if (!file) throw new Error('原工程选定素材不可用。');
@@ -1074,7 +1094,51 @@ export class SeriesProductionService {
           throw new Error('原工程素材已变化，请重新预览。');
       }
     };
-    if (action.kind === 'adopt-template-scene') {
+    const importNewImage = async (destination: string, snapshot: Project) => {
+      if (targetAsset.kind !== 'image' || readImageSourceEvidence(template, targetAsset.id, 'project-use').status === 'restricted')
+        throw new Error('所选素材没有当前版本的使用许可。');
+      const origin = imageSourceIdentity(template.id, targetAsset);
+      if (!origin) throw new Error('所选素材缺少可核对的来源版本。');
+      const savedFile = path.join(destination, PROJECT_FILE_NAME), bytes = readFileSync(savedFile);
+      const check = () => {
+        assertSource();
+        if (this.editorOwns(destination) || !readFileSync(savedFile).equals(bytes))
+          throw new Error('目标工程在素材导入期间变化。');
+      };
+      const importer = new AssetImportService({ projectService: local,
+        getCurrentProjectSnapshot: candidateRoot => {
+          if (candidateRoot !== destination) return null;
+          check();
+          return { project: snapshot, revision: 0, openInstanceId: 1 };
+        } });
+      const sourceVersion = selectedSourceVersion(lstatSync(targetMedia, { bigint: true }));
+      let built: ReturnType<typeof build> | undefined;
+      const result = await importer.importCandidates({ projectRoot: destination, project: snapshot, baseRevision: 0,
+        candidates: [{ sourcePath: targetMedia, declaredMimeType: targetAsset.mimeType, expectedSourceVersion: sourceVersion }] }, {
+        operationId: randomUUID(), openInstanceId: 1, imageHashes: new Set([targetAsset.sha256!]), freshImageIds: true, imageSourceOrigins: [origin],
+        hasCommitted: () => false, settleRecoveredSave: () => true,
+        apply: (withAssets, imports) => {
+          check();
+          const imported = imports[0]?.asset;
+          if (imports[0]?.status !== 'imported' || imported?.kind !== 'image' ||
+              imported.sha256 !== targetAsset.sha256 || imported.width !== targetAsset.width ||
+              imported.height !== targetAsset.height || imported.mimeType !== targetAsset.mimeType)
+            throw new Error('新版素材实际内容与批准版本不符。');
+          built = build(withAssets, imported.id);
+          return built.candidate;
+        },
+      });
+      if (!result.projectChanged || !built) throw new Error('新版素材未完成导入及保存。');
+      return { ...built, project: result.project };
+    };
+    if (adoption) {
+      if (!enrolled) {
+        const built = await importNewImage(root, project);
+        return { ...publicReceipt(journal), templateSceneAdoption: { episodeId: action.episodeId,
+          projectId: built.project.id, target, originalSavedDigest: action.expectedSavedDigest,
+          savedDigest: digest(built.project), originalTakeId: built.originalTake!.id, adoptedTakeId: built.takes!.activeId, originalWritten: true } };
+      }
+      const { candidate, originalTake, takes } = build(project, target.newAssetId);
       const guard = assertSource;
       const document = await this.projects.transact(root, async transaction => {
         if (digest(transaction.existingDocument.project) !== action.expectedSavedDigest)
@@ -1087,7 +1151,7 @@ export class SeriesProductionService {
         savedDigest: digest(document.project), originalTakeId: originalTake!.id, adoptedTakeId: takes!.activeId, originalWritten: true } };
     }
     const document = await local.saveAsCopy({ projectRoot: root, parentDirectory: journal.parentDirectory,
-      projectName: action.candidateName, project: candidate, revision: 0, openInstanceId: 1 }, assertSource,
+      projectName: action.candidateName, project: enrolled ? build(project, target.newAssetId).candidate : project, revision: 0, openInstanceId: 1 }, assertSource,
       async (destination, snapshot) => {
         if ((await verifyPinnedEpisodeAssets(destination, snapshot.assets)).length)
           throw new Error('候选素材无法核对。');
@@ -1095,6 +1159,14 @@ export class SeriesProductionService {
           throw new Error('新版素材无法核对。');
         assertTarget();
       });
+    if (!enrolled) {
+      try { await importNewImage(document.projectRoot, document.project); }
+      catch (cause) {
+        // Do not delete an isolated copy after an uncertain save or an
+        // intervening editor. It is not a confirmed comparison candidate.
+        throw new Error('独立副本已建立，但新版素材导入未确认；原分集未修改。请核对副本：' + document.projectRoot, { cause });
+      }
+    }
     return { ...publicReceipt(journal), templateSceneCopy: { episodeId: action.episodeId, originalProjectId: project.id,
       originalSavedDigest: action.expectedSavedDigest, targetVersionId: action.expectedVersionId, targetSignature: preview.targetSignature, target,
       candidateProjectRoot: document.projectRoot, candidateProjectId: document.project.id, originalWritten: false,

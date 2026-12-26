@@ -354,7 +354,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
                     expectedSavedDigest: row.savedDigest!, expectedTargetSignature: upgradePreview.value.targetSignature,
                     candidateName: candidateName.trim() });
                 }}>{target.shotName} · {target.layerName}</button>)}
-              <p>仅替换已在原工程且与新版实际素材一致的选定布景/道具图层；不改原版和原批次。</p>
+              <p>仅替换选定布景/道具图层；若新版实际素材尚未登记，则只为独立候选正式导入已核对的图片，不改原版和原批次。</p>
             </details>}
             {templateSceneCopy?.episodeId === row.episodeId && templateSceneCopy.originalSavedDigest === row.savedDigest &&
               templateSceneCopy.targetSignature === upgradePreview.value.targetSignature && <div>

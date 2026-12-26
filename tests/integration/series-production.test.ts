@@ -1,3 +1,4 @@
+import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
@@ -1398,6 +1399,69 @@ it.each([false, true])('upgrades only explicitly selected unstarted episodes at 
       await projects.save(originalRoot, prepared);
       const originalBytes = await readFile(path.join(originalRoot, 'project.json'));
       const journalBytes = await readFile(path.join(journal, batchId + '.json'));
+      // Version 4 explicitly approves an image never present in any episode.
+      const actualBytes = Buffer.from(encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.from([0, 255, 0, 255]) }));
+      const freshAsset = { ...assets[1]!.asset, id: randomUUID(), relativePath: 'assets/newly-approved.png',
+        mimeType: 'image/png' as const, sha256: createHash('sha256').update(actualBytes).digest('hex') };
+      await writeFile(path.join(pilot.projectRoot, freshAsset.relativePath), actualBytes);
+      const freshProject = (await projects.save(pilot.projectRoot, { ...changedProject, assets: [...changedProject.assets, freshAsset] })).project;
+      const freshSpec = { ...series, version: 4, versionId: randomUUID(), slots: [{ ...slot, defaultId: freshAsset.id }] };
+      const freshTemplate = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: freshProject,
+        revision: 0, parentDirectory: root, templateName: '真新增版', series: freshSpec });
+      const freshBase = { ...base, templateRoot: freshTemplate.projectRoot, expectedVersionId: freshSpec.versionId,
+        scope: { kind: 'selected' as const, episodeIds: [originalEpisode.episodeId] } };
+      // A foreign template may contain explicit current-version restrictions.
+      // Preserve that restriction rather than treating verified bytes as permission.
+      const freshManifest = path.join(freshTemplate.projectRoot, 'project.json');
+      const freshManifestBytes = await readFile(freshManifest);
+      const restricted = recordPartSourceEvidence(freshTemplate.project, freshAsset.id, freshAsset.sha256,
+        { use: 'project-use', decision: 'restricted', basis: 'fixture restriction' });
+      await writeFile(freshManifest, JSON.stringify(restricted));
+      try {
+        const noPermission = (await restarted.command(freshBase)).templateUpgrade!.rows[0]!;
+        expect(noPermission.comparisonTargets).toBeUndefined();
+      } finally { await writeFile(freshManifest, freshManifestBytes); }
+      const freshPreview = (await restarted.command(freshBase)).templateUpgrade!;
+      const freshRow = freshPreview.rows[0]!;
+      const freshScene = freshRow.comparisonTargets![0]!;
+      expect(freshScene.newAssetId).toBe(freshAsset.id);
+      const freshRequest = { kind: 'copy-template-scene' as const, batchId, episodeId: originalEpisode.episodeId,
+        templateRoot: freshTemplate.projectRoot, expectedVersionId: freshSpec.versionId, slotId: freshScene.slotId, shotId: freshScene.shotId,
+        layerId: freshScene.layerId, oldAssetId: freshScene.oldAssetId, newAssetId: freshScene.newAssetId,
+        expectedSavedDigest: freshRow.savedDigest!, expectedTargetSignature: freshPreview.targetSignature, candidateName: '新增素材比较' };
+      const freshMedia = path.join(freshTemplate.projectRoot, freshAsset.relativePath);
+      await rename(freshMedia, freshMedia + '.missing');
+      try {
+        const unavailable = (await restarted.command(freshBase)).templateUpgrade!.rows[0]!;
+        expect(unavailable.comparisonTargets).toBeUndefined();
+        expect(unavailable.slotComparisons[0]?.proposed?.media).toBe('unknown');
+        await expect(restarted.command(freshRequest)).rejects.toThrow('重新预览');
+      } finally { await rename(freshMedia + '.missing', freshMedia); }
+      const otherBefore = await Promise.all(result.episodes.slice(1).map(row => readFile(path.join(row.projectRoot!, 'project.json'))));
+      const freshCopy = (await restarted.command(freshRequest)).templateSceneCopy!;
+      const playable = (await projects.openReadOnly(freshCopy.candidateProjectRoot)).project;
+      const freshLayer = playable.shots.find(shot => shot.id === freshScene.shotId)!.layers.find(layer => layer.id === freshScene.layerId)!;
+      expect(freshLayer.source.kind).toBe('asset');
+      const copiedAsset = playable.assets.find(asset => freshLayer.source.kind === 'asset' && asset.id === freshLayer.source.assetId)!;
+      expect(copiedAsset.sha256).toBe(freshAsset.sha256);
+      expect(copiedAsset.kind === 'image' && copiedAsset.importedImageOrigin?.version).toBe(freshAsset.sha256);
+      expect(await readFile(path.join(freshCopy.candidateProjectRoot, copiedAsset.relativePath))).toEqual(actualBytes);
+      expect(await readFile(path.join(originalRoot, 'project.json'))).toEqual(originalBytes);
+      const { candidateName: _freshCandidate, ...newSelection } = freshRequest;
+      void _freshCandidate;
+      const newAdoption = (await restarted.command({ ...newSelection, kind: 'adopt-template-scene' })).templateSceneAdoption!;
+      const newSave = (await projects.openReadOnly(originalRoot)).project;
+      const newLayer = newSave.shots.find(shot => shot.id === freshScene.shotId)!.layers.find(layer => layer.id === freshScene.layerId)!;
+      const newMedia = newSave.assets.find(asset => newLayer.source.kind === 'asset' && asset.id === newLayer.source.assetId)!;
+      expect(newMedia.sha256).toBe(freshAsset.sha256);
+      expect(await readFile(path.join(originalRoot, newMedia.relativePath))).toEqual(actualBytes);
+      expect(editShotTake(newSave, freshScene.shotId, { kind: 'switch', takeId: newAdoption.originalTakeId }).shots)
+        .toEqual(prepared.shots);
+      expect(await Promise.all(result.episodes.slice(1).map(row => readFile(path.join(row.projectRoot!, 'project.json'))))).toEqual(otherBefore);
+      // Restore the manifest to exercise the older enrolled-image flow separately.
+      await writeFile(path.join(originalRoot, 'project.json'), originalBytes);
+      await rm(path.join(originalRoot, newMedia.relativePath));
+
       const scenePreview = await restarted.command({ ...base, scope: { kind: 'selected', episodeIds: [originalEpisode.episodeId] } });
       const selectedScene = scenePreview.templateUpgrade!.rows[0]!;
       const scene = selectedScene.comparisonTargets![0]!;
