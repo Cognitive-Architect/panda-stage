@@ -1,5 +1,19 @@
+import { applyFlaRgbaTransform, type FlaRgbaTransform } from '../../shared/fla-instance-color';
 import type { CompositionCrop } from '../../domain/models/compositionCrop';
 import { encodeRgbaToPngBuffer, type RgbaImageData } from './autorig/RgbaImageCodec';
+
+/** White paper becomes the selected shade; black ink and opacity stay intact. */
+export function shadeExpressionPixels(original: RgbaImageData, color: string): Buffer {
+  const factor = (start: number) => Number.parseInt(color.slice(start, start + 2), 16) / 255;
+  const transform: FlaRgbaTransform = { multipliers: [factor(1), factor(3), factor(5), 1], offsets: [0, 0, 0, 0] };
+  const data = original.data.slice();
+  for (let i = 0; i < data.length; i += 4) {
+    if (!data[i + 3]) continue;
+    const result = applyFlaRgbaTransform([data[i]!, data[i + 1]!, data[i + 2]!, data[i + 3]!], transform);
+    for (let k = 0; k < 3; k++) data[i + k] = Math.round(result[k]!);
+  }
+  return encodeRgbaToPngBuffer({ ...original, data });
+}
 
 function hueOf(r: number, g: number, b: number) {
   const max = Math.max(r, g, b), min = Math.min(r, g, b), delta = max - min;

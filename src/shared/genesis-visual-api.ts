@@ -16,6 +16,8 @@ const ExternalBounds = z.strictObject({ allowedCrop: CompositionCropSchema, curr
   maxCostMinor: z.int().nonnegative().max(1_000_000_000), maxAttempts: z.int().min(1).max(32) });
 const Scope = { shotId: z.uuid() };
 export const GenesisVisualEditSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('expression-tone'), ...Scope, layerId: z.uuid(), color: Color,
+    expressionIds: z.array(z.uuid()).min(1).optional(), alsoCharacterIds: z.array(z.uuid()).optional() }),
   z.strictObject({ kind: z.literal('skin-recolor'), ...Scope, layerId: z.uuid(),
     sourceSkinId: z.uuid().nullable(), skinName: z.string().trim().min(1).max(200),
     parts: z.array(z.strictObject({ partId: z.uuid(), sourceAssetId: z.uuid(), sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u),

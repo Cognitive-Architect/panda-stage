@@ -28,6 +28,33 @@
   color: var(--ui-color-text-secondary);
 }
 
+.expression-tone fieldset {
+  display: grid;
+  gap: var(--ui-space-2);
+  padding: var(--ui-space-2) 0;
+  min-width: 0;
+  border: 0;
+}
+
+.expression-tone fieldset > div,
+.expression-tone label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ui-space-1);
+}
+
+.expression-tone input[type="color"] {
+  width: 32px;
+  height: var(--ui-touch-regular);
+}
+
+.expression-tone select {
+  min-width: 0;
+  flex: 1;
+  min-height: var(--ui-touch-regular);
+}
+
 .expression-at-time-active {
   margin-top: var(--ui-space-1);
   font: var(--ui-font-secondary);

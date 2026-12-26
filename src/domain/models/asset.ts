@@ -117,12 +117,16 @@ const ImageDerivedSourceSchema = z
   .object({
     sourceAssetId: IdSchema.optional(),
     originalFormat: z.enum(['png', 'jpeg', 'webp', 'svg', 'psd']).optional(),
-    origin: z.enum(['format-conversion', 'autorig-split', 'autorig-inpaint', 'autorig-extract', 'psd-layer', 'skin-recolor']),
+    origin: z.enum(['format-conversion', 'autorig-split', 'autorig-inpaint', 'autorig-extract', 'psd-layer', 'skin-recolor', 'expression-tone']),
+    expressionTone: z.strictObject({ sourceSha256: z.hash('sha256'), color: z.string().regex(/^#[0-9a-f]{6}$/iu) }).optional(),
     originalBasename: z.string().trim().min(1).max(260).optional(),
     partSlot: z.string().trim().min(1).max(64).optional(),
     psd: z.strictObject({ sha256: z.string().regex(/^[0-9a-f]{64}$/u), layerPath: z.array(z.int().min(0).max(160)).min(1).max(13) }).optional(),
   })
-  .strict().refine(source => source.origin === 'psd-layer'
+  .strict().refine(source => source.origin === 'expression-tone'
+    ? !!source.sourceAssetId && source.originalFormat === 'png' && !!source.expressionTone
+    : !source.expressionTone, 'Expression tone must identify its original PNG.')
+  .refine(source => source.origin === 'psd-layer'
     ? !!source.psd && source.originalFormat === 'psd'
     : source.psd === undefined && source.originalFormat !== 'psd', 'PSD layer provenance must describe the original PSD and layer index.');
 

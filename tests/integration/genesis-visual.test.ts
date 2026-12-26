@@ -16,6 +16,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { LayerService, ShotService, evaluateShotAtTime } from '../../src/domain';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { GenesisVisualService } from '../../src/main/services/GenesisVisualService';
+import * as recolorRaster from '../../src/main/services/skin-recolor-raster';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
 import { AutosaveService } from '../../src/main/services/AutosaveService';
@@ -81,6 +82,127 @@ async function workspace() {
     () => true);
   return { directory, root, projects, editor, autosave, visual, completion, controller, shotId, capture, sync, plan, commit, createRole };
 }
+
+async function toneWorkspace() {
+  const w = await workspace();
+  const { root, editor, shotId, capture, sync } = w;
+  const bytes = encodeRgbaToPngBuffer({ width: 2, height: 2,
+    data: new Uint8ClampedArray([255, 255, 255, 255, 0, 0, 0, 255, 128, 128, 128, 127, 0, 0, 0, 0]) });
+  const id = randomUUID(), relativePath = 'assets/expression.png';
+  const version = createHash('sha256').update(bytes).digest('hex');
+  await writeFile(path.join(root, relativePath), bytes);
+  const asset = { id, name: '白底', relativePath, sha256: version, mimeType: 'image/png',
+    width: 2, height: 2, kind: 'image', usage: 'character', keywords: [] };
+  let project = ProjectSchema.parse({ ...capture().project, assets: [asset] });
+  const service = new CharacterService();
+  for (const [i, name] of ['站', '坐', '另一人'].entries()) {
+    project = service.createComposite(project, {
+      name, bodyAssetId: id, mouthOpenAssetId: id, expressions: [{ name: '笑', assetId: id }],
+      facePlacement: { offsetX: 4, offsetY: i * 20, scale: 1 + i, flipX: false, rotationDeg: 0 },
+    });
+  }
+  const [standing, sitting] = project.characters;
+  const expressionId = standing!.expressions![0]!.id;
+  project = service.setExpressionFlipX(project, standing!.id, expressionId, true);
+  const { project: ready, layer } = new LayerService().createFromAsset(project, shotId, {
+    version: 2, type: 'character-expression', characterId: standing!.id, assetId: id, expressionId, position: { x: 50, y: 45 },
+  });
+  editor.updateProject(ready, '站坐两姿与共用原图的另一人');
+  await sync();
+  const edit = { kind: 'expression-tone' as const, shotId, layerId: layer.id, color: '#fae2da', alsoCharacterIds: [sitting!.id] };
+  return { ...w, edit, before: capture().project, asset, bytes };
+}
+
+it('previews one shade for shared face art, commits the selected poses only and undoes in one step', async () => {
+  const { root, plan, before, capture, edit, asset, visual, controller, sync, editor, projects, bytes } = await toneWorkspace();
+  const candidate = await plan(edit);
+  expect(capture().project).toBe(before);
+  expect(await readdir(path.join(root, 'assets'))).toEqual(['expression.png']);
+  const preview = candidate.project.assets.at(-1)!;
+  const read = visual.readCandidateImage({ projectRoot: root, assetId: preview.id, sha256: preview.sha256! });
+  if (!read?.ok || read.status !== 'ready') throw new Error('Missing candidate');
+  const pixels = decodePngBufferToRgba(Buffer.from(read.bytes));
+  expect([...pixels.data]).toEqual([250, 226, 218, 255, 0, 0, 0, 255, 125, 113, 109, 127, 0, 0, 0, 0]);
+  const committed = await controller.startVisual(candidate.request, sync, request => visual.commit(request));
+  if (!committed.ok) throw new Error(committed.message);
+  const project = capture().project;
+  expect(project.assets).toHaveLength(2);
+  const image = project.assets.at(-1)!;
+  for (const index of [0, 1]) {
+    expect(project.characters[index]).toEqual({ ...before.characters[index], baseAssetId: image.id,
+      expressions: [{ ...before.characters[index]!.expressions![0], assetId: image.id }] });
+  }
+  expect(project.characters[2]).toEqual(before.characters[2]);
+  expect(project.shots).toEqual(before.shots);
+  expect((await projects.open(root)).project.characters).toEqual(project.characters);
+  expect(await readFile(path.join(root, asset.relativePath))).toEqual(bytes);
+  expect(editor.undo()).toBe(true);
+  expect(capture().project).toEqual(before);
+  expect(editor.redo()).toBe(true);
+  expect(capture().project.characters).toEqual(project.characters);
+});
+
+it('uses the same saved expression across separate edits and verifies it again on save', async () => {
+  const { root, plan, commit, capture, visual, controller, sync, edit } = await toneWorkspace();
+  await commit({ ...edit, alsoCharacterIds: [] });
+  const first = capture().project.assets.at(-1)!;
+  const shade = vi.spyOn(recolorRaster, 'shadeExpressionPixels');
+  const candidate = await plan(edit);
+  const redraws = shade.mock.calls.length;
+  shade.mockRestore();
+  expect(redraws).toBe(0);
+  expect(candidate.note).toContain('1 个角色');
+  expect(candidate.project.assets).toHaveLength(2);
+  expect(candidate.project.characters[1]!.expressions![0]!.assetId).toBe(first.id);
+  await commit(edit);
+  expect(capture().project.assets).toHaveLength(2);
+  await commit({ ...edit, color: '#ffffff' });
+  const next = await plan(edit);
+  const before = capture().project;
+  await writeFile(path.join(root, first.relativePath), 'missing');
+  const stale = await controller.startVisual(next.request, sync, request => visual.commit(request));
+  expect(stale.ok).toBe(false);
+  expect(capture().project).toEqual(before);
+  const repaired = await commit(edit);
+  expect(repaired.project.characters[0]!.expressions![0]!.assetId).not.toBe(first.id);
+});
+
+it('reports oversized faces and respects the original drawing restrictions on reuse', async () => {
+  const { plan, commit, edit, asset, editor, sync, capture } = await toneWorkspace();
+  await commit({ ...edit, alsoCharacterIds: [] });
+  const before = capture().project;
+  editor.editProject(project => recordPartSourceEvidence(project, asset.id, asset.sha256,
+    { use: 'adaptation', decision: 'restricted', basis: '禁止改编' }));
+  await sync();
+  await expect(plan(edit)).rejects.toThrow('限制改编');
+  editor.updateProject({ ...before, assets: before.assets.map(a =>
+    a.id === asset.id && a.kind === 'image' ? { ...a, width: 4096, height: 4096 } : a) }, '大幅正脸');
+  await sync();
+  await expect(plan(edit)).rejects.toThrow('请缩小');
+});
+
+it('retints from the original, rejects stale sources and restores the original without creating more images', async () => {
+  const { root, visual, edit, asset, capture, commit, sync, plan, controller } = await toneWorkspace();
+  await commit(edit);
+  const second = { ...edit, color: '#3388cc', alsoCharacterIds: [] };
+  const next = await plan(second);
+  const source = next.project.assets.at(-1)!;
+  const read = visual.readCandidateImage({ projectRoot: root, assetId: source.id, sha256: source.sha256! });
+  if (!read?.ok || read.status !== 'ready') throw new Error('Missing retint');
+  expect([...decodePngBufferToRgba(Buffer.from(read.bytes)).data.slice(0, 4)]).toEqual([51, 136, 204, 255]);
+  expect(source.kind === 'image' && source.derivedSource?.sourceAssetId).toBe(asset.id);
+  await commit(second);
+  const count = capture().project.assets.length;
+  const restored = await commit({ ...edit, color: '#ffffff' });
+  expect(restored.project.assets).toHaveLength(count);
+  expect(restored.project.characters.map(c => c.expressions?.[0]?.assetId)).toEqual([asset.id, asset.id, asset.id]);
+  const before = capture().project;
+  const pending = await plan(edit);
+  await writeFile(path.join(root, asset.relativePath), 'changed');
+  const stale = await controller.startVisual(pending.request, sync, request => visual.commit(request));
+  expect(stale.ok).toBe(false);
+  expect(capture().project).toEqual(before);
+});
 
 it('creates real native and deliberately unfinished visuals with read-only preview, actual files, and one history entry', async () => {
   const { root, projects, editor, autosave, visual, shotId, capture, plan, commit } = await workspace();

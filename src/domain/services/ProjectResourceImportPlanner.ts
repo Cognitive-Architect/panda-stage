@@ -317,7 +317,7 @@ export function findProvablyReusableTargetAssets(
 ): Asset[] {
   const sourceHash = verifiedSourceSha256 ?? sourceAsset.sha256;
   if (!sourceHash) return [];
-  if (sourceAsset.kind === 'image' && sourceAsset.flaGraphicFrame) {
+  if (sourceAsset.kind === 'image' && (sourceAsset.flaGraphicFrame || sourceAsset.derivedSource?.origin === 'expression-tone')) {
     return [];
   }
   const matches: Asset[] = [];
@@ -331,7 +331,7 @@ export function findProvablyReusableTargetAssets(
       continue;
     }
     if (candidate.kind === 'image' && sourceAsset.kind === 'image') {
-      if (candidate.flaGraphicFrame) continue;
+      if (candidate.flaGraphicFrame || candidate.derivedSource?.origin === 'expression-tone') continue;
       if (
         candidate.width !== sourceAsset.width ||
         candidate.height !== sourceAsset.height
@@ -649,6 +649,9 @@ function collectResourceClosure(
     if (unsupported) {
       issues.push(`${ownerLabel}依赖的“${asset.name}”：${unsupported}`);
       return;
+    }
+    if (asset.kind === 'image' && asset.derivedSource?.origin === 'expression-tone' && asset.derivedSource.sourceAssetId) {
+      collectAsset(asset.derivedSource.sourceAssetId, 'image', `表情“${asset.name}”的原图`);
     }
     collectedAssets.set(asset.id, asset);
   };
@@ -1601,6 +1604,10 @@ export function collectEffectiveImportScope(
   }
   for (const assetId of templateDependencies.assetIds) {
     neededAssetIds.add(assetId);
+  }
+  for (const asset of closure.assets) {
+    if (neededAssetIds.has(asset.id) && asset.kind === 'image' && asset.derivedSource?.origin === 'expression-tone' &&
+      asset.derivedSource.sourceAssetId) neededAssetIds.add(asset.derivedSource.sourceAssetId);
   }
   const assetsToTransfer = closure.assets.filter((asset) =>
     neededAssetIds.has(asset.id),
