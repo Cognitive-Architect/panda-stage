@@ -440,6 +440,11 @@ function releaseSharedImage(entry){
   entry.image.removeAttribute('src');
   entry.decoded=false;entry.decodeEvidence=null;entry.warming=false;entry.failed=false;
 }
+// A later occurrence can replace a released Image in the shared entry.
+// Existing rows must draw the current image when revisited, too.
+function sharedRow(row,entry){
+  return {...row,entry,get image(){return entry?.image??null;}};
+}
 const columns=candidates.map(candidate=>{
   const section=create('section'), title=create('h2'), overall=create('canvas'), foot=create('canvas'), status=create('p');
   title.textContent=candidate.label; overall.setAttribute('aria-label','原景'); foot.setAttribute('aria-label','跟拍区域');
@@ -481,7 +486,7 @@ const columns=candidates.map(candidate=>{
   }
   return {label:candidate.label,overall,foot,ctx:overall.getContext('2d'),footCtx:foot.getContext('2d'),drawnKey:null,status,follow:candidate.follow,alignment:candidate.alignment,frames:candidate.frames.map(row=>{
     const entry=getSharedImage(row.src);
-    return {...row,entry,image:entry?.image??null};
+    return sharedRow(row,entry);
   })};
 });
 let length=columns[0]?.frames.length??0;
@@ -1416,7 +1421,7 @@ function receiveTail(update){
           boundarySrcs.add(row.src);
           while(boundarySrcs.size>columns.length*2)boundarySrcs.delete(boundarySrcs.values().next().value);
         }
-        return {...row,entry,image:entry?.image??null};
+        return sharedRow(row,entry);
       });
       column.frames.push(...ready);
     }

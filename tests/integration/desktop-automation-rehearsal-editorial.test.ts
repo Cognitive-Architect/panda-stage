@@ -9,6 +9,7 @@ import { evaluatedLayerWorldMatrix, ProjectSchema, type Project } from '../../sr
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { editorialView } from '../../src/domain/selectors/editorialClock';
 import { readWaveMetadata } from '../../src/shared/wave-audio-metadata';
+import type { RehearsalPlaybackTail } from '../../src/shared/rehearsal-playback';
 import { editorialReviewOccurrences } from '../../src/shared/rehearsal-editorial-observation';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
 import { sequenceSubtitleCaptions } from '../../src/domain/services/EditorialPresentationService';
@@ -1519,6 +1520,52 @@ it('reuses unchanged frames inside a complex character/control/camera editorial 
     await ctx.cleanup();
   }
 }, 60_000);
+
+it('streams two audible editorial lanes beyond the opening before the edited second appearance is ready', async () => {
+  const ctx = await setupComplexEditorialFixture();
+  try {
+    const { root, run, shot1, start, cand440, sequenceId, occ3, observation, whenSettled } = ctx;
+    const { revision, session } = (await run('query', { target: { kind: 'project' } })).data;
+    const jobId = randomUUID();
+    let page: string | undefined;
+    let tail: Promise<RehearsalPlaybackTail | null> | undefined;
+    const additions: RehearsalPlaybackTail[] = [];
+    ctx.setBeforeCapture(async time => {
+      if (page || time < 500) return;
+      const opened = observation.controls(jobId, root, session, revision, 'open');
+      if (!opened.ok) throw new Error(opened.message);
+      page = opened.data.playbackPath as string;
+      tail = observation.playbackTail(jobId, root, session, revision, page)?.(part => additions.push(part));
+    });
+    const action = { kind: 'observe', jobId, setId: start.setId, shotId: shot1.id, expectedRevision: revision,
+      candidateIds: [start.setId, cand440], output: { width: 2, height: 2 },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119, previewInitialPlayback: true } };
+    expect((await run('rehearsal', { session, action })).ok).toBe(true);
+    await whenSettled(jobId);
+    const status = (await run('job.status', { jobId })).data;
+    expect(status.status).toBe('completed');
+    expect(page).toBeTruthy();
+    const final = await tail;
+    expect(additions).toHaveLength(1);
+    const middle = additions[0]!;
+    expect(middle).toMatchObject({ afterFrame: 11, progressiveAudio: true, more: true });
+    expect(middle.lanes).toHaveLength(2);
+    expect(final).toMatchObject({ afterFrame: 65, progressiveAudio: true });
+    const jobs = ctx.pictureJobs();
+    expect(jobs.length).toBeGreaterThan(2);
+    expect(new Set(jobs.map(job => job?.snapshotId)).size).toBe(2);
+    for (const [index, lane] of middle.lanes.entries()) {
+      expect(lane.frames.map(frame => frame.frameIndex)).toEqual(Array.from({ length: 54 }, (_, i) => i + 12));
+      expect(lane.audioSrc).toBeTruthy();
+      const part = await readFile(path.resolve(path.dirname(page!), decodeURIComponent(lane.audioSrc!)));
+      const full = await readFile(status.candidates[index].audioPath);
+      const offset = readWaveMetadata(full)!.dataOffset!;
+      const size = readWaveMetadata(part)!.dataBytes;
+      expect(size).toBe(66 * 48000 / 24 * readWaveMetadata(full)!.blockAlign);
+      expect(part.subarray(readWaveMetadata(part)!.dataOffset!).equals(full.subarray(offset, offset + size))).toBe(true);
+    }
+  } finally { await ctx.cleanup(); }
+}, 30_000);
 
 it('uses the silent prefix receipt after both lanes lose one shared waveform', async () => {
   const ctx = await setupComplexEditorialFixture();
