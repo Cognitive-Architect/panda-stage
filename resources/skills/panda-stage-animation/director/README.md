@@ -9,6 +9,8 @@
 
 **创作与学习**　[接稿、自由度与改判](direct.md#choice) · [从整集挑一拍](direct.md#pick) · [借旧戏和被否的演法](direct.md#borrow) · [独立补课与修订](learn.md)
 
+**回到 Panda Stage**　[从草稿、保声到选版与撤回](practice.md) · [只动回忆中的那一次](practice.md#只动回忆中的那一次) · [整图、群戏和省工打斗](practice.md#把招拆成可微调的小动作)
+
 | 我现在要做什么 | 先试哪一下 |
 |---|---|
 | 他怎么像早知道了、人物提前反应、好像看过剧本 | [对齐人物知道和观众听懂的时刻](reaction.md#timing) |
