@@ -200,6 +200,20 @@ it('retains qualified picture dependencies across an audio-only take but not cha
   const keys = (plan: Awaited<ReturnType<typeof rows>>) => plan.map(row => row.cacheKey);
   const unchanged = await rows(settled);
   expect(unchanged.every(row => row.editorial?.identityBasis === 'resolved-sequence-picture')).toBe(true);
+  // A hard cut with native characters, captions from ordinary dialogue and a
+  // manual camera. Only the second appearance has a four-frame reaction.
+  const cut = (project: typeof settled) => ProjectSchema.parse({ ...project, editorialSequences:
+    project.editorialSequences!.map(seq => ({ ...seq, subtitleCues: undefined })) });
+  const face = pinned({ ...exact, timelineEvents: [...exact.timelineEvents,
+    { id: randomUUID(), type: 'expression', layerId: IDS.layerChar, startMs: 1083, endMs: 1083, expressionId: IDS.expressionAngry },
+    { id: randomUUID(), type: 'expression', layerId: IDS.layerChar, startMs: 1250, endMs: 1250, expressionId: IDS.expressionNormal },
+  ] });
+  const unpicked = await rows(cut(settled));
+  const reaction = await rows(cut(face));
+  expect(reaction[0]!.cacheKey).toBe(unpicked[0]!.cacheKey);
+  expect(reaction[1]!.cacheKey).not.toBe(unpicked[1]!.cacheKey);
+  expect(reaction.every(row => row.editorial?.identityBasis === 'resolved-occurrence-picture')).toBe(true);
+  expect(keys(await rows(cut(face), frozenComplex(cut(face)), 'renderer-v2'))[0]).not.toBe(unpicked[0]!.cacheKey);
   const shifted = { ...exact, audioClips: exact.audioClips.map(row => row.id === clipId
     ? { ...row, startMs: row.startMs + 125, endMs: row.endMs + 125 } : row),
     effectCues: exact.effectCues!.map(cue => ({ ...cue, audioSyncOffsets: [{ clipId, offsetMs: 125 }] })) };
