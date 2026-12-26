@@ -41,7 +41,7 @@
 
 **工程也可能存了偏好。** 私人笔记和工程设置分别管理。只在作者授权的工程内用 `script.style.list` 查 `preferences` 的个人、系列和单集设置（`personal`、`series`、`episode`）。若仅有文字意见就只改笔记。不要把“少切脸”硬套成某个缩放值。
 
-若作者明确要改工程中已保存的设置，按最新修订用 `script.style.preferences.save`，带 `expectedRevision` 和原 `scope`。它会替换该范围整组设置。比如只撤个人表演强度，`values` 中保留个人节奏等其余项，仅去掉 `performance`。只有整组都要清空才传 `null`。重新列出设置，保存工程，再用 `script.plan` 试下一镜，核对 `directorPreferences.source`。若仍有相同效果，先查是否另有系列或单集要求，不连带删除。
+若作者明确要改工程中已保存的设置，按最新修订用 `script.style.preferences.save`，带 `expectedRevision` 和原 `scope`。它会替换该范围整组设置。比如只撤个人表演强度，`values` 中保留个人节奏等其余项，仅去掉 `performance`。只有整组都要清空才传 `null`。重新列出设置，保存工程，再用不指定风格的 `script.plan` 试下一镜，在 `blocks` 中核对 `directorPreferences.source`。若刚清空了最后一组偏好，列表里的 `preferences` 和试排中的偏好记录都可能省略。若仍有相同效果，先查是否另有系列或单集要求，不连带删除。
 
 经验按[学习与修订](learn.md)处理。知识不足、素材差额、工具需求、实验建议分别放进已有反馈草稿，留在本地，由用户决定是否立项。公共包只放获准案例。
 
