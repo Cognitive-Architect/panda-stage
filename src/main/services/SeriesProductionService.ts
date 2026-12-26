@@ -32,8 +32,8 @@ import { selectedSourceVersion } from './selected-source-version';
 import type { Asset } from '../../domain/models/asset';
 import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
 import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema, SeriesProductionBriefSchema, SeriesProductionPresetSchema, SeriesPinnedMediaUnverifiedSchema, PortableEpisodeCheckPacketSchema,
-  type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview, type SeriesEpisodeTakeover } from '../../shared/series-production-api';
-import { AssetImportService, type AssetImportRevisionSnapshot } from './AssetImportService';
+  TemplateSceneTargetSchema, type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview, type SeriesEpisodeTakeover } from '../../shared/series-production-api';
+import { AssetImportSaveUncertain, AssetImportService, type AssetImportRevisionSnapshot } from './AssetImportService';
 import { GenesisScriptService } from './GenesisScriptService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
 import { ProjectService } from './ProjectService';
@@ -74,8 +74,20 @@ const Receipt = z.strictObject({
   historicalOmittedGaps: z.number().int().nonnegative().optional(),
   notices: z.array(z.string().max(1000)).max(32).optional(), uncertainty: z.string().max(1000).optional(), plannedComplete: z.boolean().optional(),
 });
+// A native image import may have saved or left owned files despite an error.
+// Store the exact intent before invoking the importer; a missing in-memory
+// recovery closure after restart is not proof that nothing was written.
+const SceneImportIntent = z.strictObject({
+  operationId: z.uuid(), episodeId: z.uuid(), kind: z.enum(['copy-template-scene', 'adopt-template-scene']),
+  actionDigest: z.string(), destination: z.string(), destinationProjectId: z.uuid(), canonicalDestinationSignature: z.string(),
+  originalProjectId: z.uuid(), originalSavedDigest: z.string(), targetVersionId: z.uuid(), targetSignature: z.string(),
+  target: TemplateSceneTargetSchema, baselineDigest: z.string(),
+  expected: z.strictObject({ digest: z.string(), assetId: z.uuid(), originalTakeId: z.uuid().optional(),
+    adoptedTakeId: z.uuid().optional() }).optional(),
+});
+type SceneImportIntent = z.infer<typeof SceneImportIntent>;
 const Journal = z.strictObject({ batchId: z.uuid(), fingerprint: z.string(), parentDirectory: z.string(),
-  ...TemplatePin.shape, seriesIdentity: z.strictObject({ seriesId: z.uuid(), templateId: z.uuid() }).optional(), episodes: z.array(Receipt).min(1).max(12), urgentEpisodeId: z.uuid().optional(), planning: SeriesProductionPlanSchema.optional(), quota: SeriesQuotaJournalSchema.optional() });
+  ...TemplatePin.shape, seriesIdentity: z.strictObject({ seriesId: z.uuid(), templateId: z.uuid() }).optional(), episodes: z.array(Receipt).min(1).max(12), urgentEpisodeId: z.uuid().optional(), planning: SeriesProductionPlanSchema.optional(), quota: SeriesQuotaJournalSchema.optional(), sceneImports: z.array(SceneImportIntent).max(12).optional() });
 type Journal = z.infer<typeof Journal>;
 type Receipt = z.infer<typeof Receipt>;
 type PriorityChange = { execute: (journal: Journal) => Promise<SeriesBatchReceipt>;
@@ -101,6 +113,7 @@ const episodeOrder = ({ episodes, urgentEpisodeId }: Journal) => urgentEpisodeId
 const publicReceipt = (journal: Journal) => {
   const { batchId, templateVersionId, planning, quota, urgentEpisodeId } = journal;
   return { batchId, templateVersionId, planning, ...(urgentEpisodeId && { urgentEpisodeId }),
+    ...(journal.sceneImports?.length ? { pendingTemplateSceneImports: journal.sceneImports.map(({ operationId, episodeId, destination, kind }) => ({ operationId, episodeId, destination, kind })) } : {}),
     ...(quota ? { quota: displaySeriesQuota(quota) } : {}), episodes: episodeOrder(journal).map(row => ({
       ...episodeReceiptIdentity(row), templateVersionId: templatePin(journal, row).templateVersionId, operationId: row.attempt.operationId, state: row.state,
       ...(row.pinnedMediaUnverified ? { pinnedMediaUnverified: row.pinnedMediaUnverified } : {}),
@@ -436,6 +449,7 @@ export class SeriesProductionService {
   // Only the current worker owns a batch journal while an episode is running.
   private readonly activeEpisodes = new Map<string, string>();
   private readonly priorityChanges = new Map<string, PriorityChange[]>();
+  private readonly sceneImportRecovery = new Map<string, { intentDigest: string; recovery?: AssetImportSaveUncertain }>();
   constructor(private readonly directory: string, private readonly projects: ProjectService,
     private readonly editorOwns: (root: string) => boolean = () => false,
     private readonly coordinator?: ProjectOperationCoordinator,
@@ -524,8 +538,22 @@ export class SeriesProductionService {
     }
     if (action.kind === 'preview-template-upgrade')
       return this.previewTemplateUpgrade(await this.require(action.batchId), action);
+    if (action.kind === 'check-template-scene-import') return this.lockBatch(action.batchId, async () => {
+      const journal = await this.require(action.batchId);
+      const intent = journal.sceneImports?.find(row => row.operationId === action.operationId);
+      if (!intent) throw new Error('找不到待核对的素材导入操作，未重新执行。');
+      return this.checkSceneImport(journal, intent);
+    });
     if (action.kind === 'copy-template-scene' || action.kind === 'adopt-template-scene') {
-      return this.lockBatch(action.batchId, async () => this.copyTemplateScene(await this.require(action.batchId), action));
+      return this.lockBatch(action.batchId, async () => {
+        const journal = await this.require(action.batchId);
+        const pending = journal.sceneImports?.find(row => row.episodeId === action.episodeId);
+        // Neither a changed request nor repeated submission can start another
+        // import while the old operation owns an unresolved result.
+        if (pending) return this.sceneImportStatus(journal, pending, 'unknown', pending.actionDigest === digest(action)
+          ? '请先核对原素材导入操作，未重新执行。' : '此分集仍有其他素材导入操作待核对，未执行新请求。');
+        return this.copyTemplateScene(journal, action);
+      });
     }
     if (action.kind === 'apply-template-upgrade') {
       const waiting = this.priorityChanges.get(action.batchId.toLowerCase());
@@ -973,6 +1001,61 @@ export class SeriesProductionService {
     return { ...publicReceipt(journal), templateUpgrade: { token, targetSignature: digest(target), targetVersionId: spec.versionId, rows } };
   }
 
+  private sceneImportStatus(journal: Journal, intent: SceneImportIntent,
+    status: 'unknown' | 'not-committed' | 'committed', text: string): SeriesBatchReceipt {
+    return { ...publicReceipt(journal), templateSceneImportCheck: { operationId: intent.operationId, status, message: text } };
+  }
+
+  private async clearSceneImport(journal: Journal, intent: SceneImportIntent) {
+    const remaining = journal.sceneImports?.filter(row => row.operationId !== intent.operationId);
+    const next = { ...journal, sceneImports: remaining?.length ? remaining : undefined };
+    await this.write(next);
+    journal.sceneImports = next.sceneImports;
+    this.sceneImportRecovery.delete(intent.operationId);
+  }
+
+  private async checkSceneImport(journal: Journal, intent: SceneImportIntent): Promise<SeriesBatchReceipt> {
+    const unknown = (text: string) => this.sceneImportStatus(journal, intent, 'unknown', text);
+    const root = intent.destination;
+    try {
+      const sameDestination = () => !this.editorOwns(root) &&
+        digest(canonicalPathKeySync(root)) === intent.canonicalDestinationSignature;
+      if (!sameDestination()) return unknown('候选或原工程身份已变，无法核对，未重新导入。');
+      const outcome = await this.projects.transact(root, async transaction => {
+        const saved = transaction.existingDocument.project;
+        if (!sameDestination() || saved.id !== intent.destinationProjectId) return 'unknown' as const;
+        if (intent.expected && digest(saved) === intent.expected.digest) {
+          const asset = saved.assets.find(row => row.id === intent.expected!.assetId);
+          if (!asset || (await verifyPinnedEpisodeAssets(root, [asset])).length || !sameDestination()) return 'unknown' as const;
+          return 'committed' as const;
+        }
+        if (digest(saved) !== intent.baselineDigest) return 'unknown' as const;
+        // Only the existing importer can prove and reconcile its owned copies.
+        // Across a process restart the callback is unavailable; baseline alone
+        // cannot prove zero-write or safe deletion of residue.
+        const record = this.sceneImportRecovery.get(intent.operationId);
+        return record?.intentDigest === digest(intent) ? record.recovery ? record.recovery.reconcile(saved) : 'not-committed' as const : 'unknown' as const;
+      });
+      if (outcome === 'unknown' || outcome === 'not-committed-preserved')
+        return unknown('无法确认原操作结果或有归属不明的残留文件；保留原操作，未重新导入。');
+      if (outcome === 'committed' && (!intent.expected || intent.kind === 'adopt-template-scene' &&
+          (!intent.expected.originalTakeId || !intent.expected.adoptedTakeId))) return unknown('缺少原操作已保存版本证明。');
+      await this.clearSceneImport(journal, intent);
+      if (outcome === 'not-committed') return this.sceneImportStatus(journal, intent, outcome, '确认原操作未保存；可重新明确选择导入。');
+      const receipt = this.sceneImportStatus(journal, intent, 'committed', '已核对原操作保存结果，未重复导入。');
+      if (intent.kind === 'adopt-template-scene') return { ...receipt, templateSceneAdoption: { episodeId: intent.episodeId,
+        projectId: intent.destinationProjectId, target: intent.target, originalSavedDigest: intent.originalSavedDigest,
+        savedDigest: intent.expected!.digest, originalTakeId: intent.expected!.originalTakeId!, adoptedTakeId: intent.expected!.adoptedTakeId!,
+        originalWritten: true } };
+      return { ...receipt, templateSceneCopy: { episodeId: intent.episodeId, originalProjectId: intent.originalProjectId,
+        originalSavedDigest: intent.originalSavedDigest, targetVersionId: intent.targetVersionId, targetSignature: intent.targetSignature,
+        target: intent.target, candidateProjectRoot: intent.destination, candidateProjectId: intent.destinationProjectId,
+        originalWritten: false, qualification: 'isolated-editable-scene-not-rendered' } };
+    } catch {
+      return unknown('原操作核对失败，保留待核对结果，未重新导入。');
+    }
+  }
+
   /** Explicitly create a separate editable candidate from the original saved scene.
    * Keep the in-progress template pin; a new approved image is imported only
    * for the explicit scene selection, in the formal asset/Take save. */
@@ -1113,27 +1196,59 @@ export class SeriesProductionService {
         } });
       const sourceVersion = selectedSourceVersion(lstatSync(targetMedia, { bigint: true }));
       let built: ReturnType<typeof build> | undefined;
-      const result = await importer.importCandidates({ projectRoot: destination, project: snapshot, baseRevision: 0,
-        candidates: [{ sourcePath: targetMedia, declaredMimeType: targetAsset.mimeType, expectedSourceVersion: sourceVersion }] }, {
-        operationId: randomUUID(), openInstanceId: 1, imageHashes: new Set([targetAsset.sha256!]), freshImageIds: true, imageSourceOrigins: [origin],
-        hasCommitted: () => false, settleRecoveredSave: () => true,
-        apply: (withAssets, imports) => {
-          check();
-          const imported = imports[0]?.asset;
-          if (imports[0]?.status !== 'imported' || imported?.kind !== 'image' ||
-              imported.sha256 !== targetAsset.sha256 || imported.width !== targetAsset.width ||
-              imported.height !== targetAsset.height || imported.mimeType !== targetAsset.mimeType)
-            throw new Error('新版素材实际内容与批准版本不符。');
-          built = build(withAssets, imported.id);
-          return built.candidate;
-        },
-      });
+      const intent: SceneImportIntent = {
+        operationId: randomUUID(), episodeId: action.episodeId, kind: action.kind, actionDigest: digest(action),
+        destination, destinationProjectId: snapshot.id, canonicalDestinationSignature: digest(canonicalPathKeySync(destination)),
+        originalProjectId: project.id, originalSavedDigest: action.expectedSavedDigest, targetVersionId: action.expectedVersionId,
+        targetSignature: preview.targetSignature, target, baselineDigest: digest(snapshot),
+      };
+      journal.sceneImports = [...journal.sceneImports ?? [], intent];
+      await this.write(journal);
+      let result: Awaited<ReturnType<AssetImportService['importCandidates']>>;
+      try {
+        result = await importer.importCandidates({ projectRoot: destination, project: snapshot, baseRevision: 0,
+          candidates: [{ sourcePath: targetMedia, declaredMimeType: targetAsset.mimeType, expectedSourceVersion: sourceVersion }] }, {
+          operationId: intent.operationId, openInstanceId: 1, imageHashes: new Set([targetAsset.sha256!]), freshImageIds: true, imageSourceOrigins: [origin],
+          hasCommitted: saved => !!intent.expected && digest(saved) === intent.expected.digest,
+          settleRecoveredSave: saved => !!intent.expected && digest(saved) === intent.expected.digest,
+          apply: async (withAssets, imports) => {
+            check();
+            const imported = imports[0]?.asset;
+            if (imports[0]?.status !== 'imported' || imported?.kind !== 'image' ||
+                imported.sha256 !== targetAsset.sha256 || imported.width !== targetAsset.width ||
+                imported.height !== targetAsset.height || imported.mimeType !== targetAsset.mimeType)
+              throw new Error('新版素材实际内容与批准版本不符。');
+            built = build(withAssets, imported.id);
+            intent.expected = { digest: digest(built.candidate), assetId: imported.id,
+              originalTakeId: built.originalTake?.id, adoptedTakeId: built.takes?.activeId };
+            // Save the exact expected manifest before the importer may publish it.
+            await this.write(journal);
+            return built.candidate;
+          },
+        });
+      } catch (cause) {
+        if (cause instanceof AssetImportSaveUncertain) {
+          this.sceneImportRecovery.set(intent.operationId, { intentDigest: digest(SceneImportIntent.parse(intent)), recovery: cause });
+          return null;
+        }
+        // Native non-uncertain failures have settled rollback or never begun.
+        // Retain that proof until the existing journal acknowledges clearing.
+        this.sceneImportRecovery.set(intent.operationId, { intentDigest: digest(SceneImportIntent.parse(intent)) });
+        try { await this.clearSceneImport(journal, intent); } catch { return null; }
+        throw cause;
+      }
+      // A successful native save is authoritative. The durable marker survives
+      // any failure to write the clearing receipt; do not start a second copy.
+      if (!result.projectChanged) this.sceneImportRecovery.set(intent.operationId, { intentDigest: digest(SceneImportIntent.parse(intent)) });
+      try { await this.clearSceneImport(journal, intent); } catch { return null; }
       if (!result.projectChanged || !built) throw new Error('新版素材未完成导入及保存。');
       return { ...built, project: result.project };
     };
     if (adoption) {
       if (!enrolled) {
         const built = await importNewImage(root, project);
+        if (!built) return this.sceneImportStatus(journal, journal.sceneImports!.find(item => item.episodeId === action.episodeId)!,
+          'unknown', '原素材导入结果待核对，未重复执行。');
         return { ...publicReceipt(journal), templateSceneAdoption: { episodeId: action.episodeId,
           projectId: built.project.id, target, originalSavedDigest: action.expectedSavedDigest,
           savedDigest: digest(built.project), originalTakeId: built.originalTake!.id, adoptedTakeId: built.takes!.activeId, originalWritten: true } };
@@ -1160,8 +1275,11 @@ export class SeriesProductionService {
         assertTarget();
       });
     if (!enrolled) {
-      try { await importNewImage(document.projectRoot, document.project); }
-      catch (cause) {
+      try {
+        if (!await importNewImage(document.projectRoot, document.project))
+          return this.sceneImportStatus(journal, journal.sceneImports!.find(item => item.episodeId === action.episodeId)!,
+            'unknown', '独立副本素材导入结果待核对，原分集未修改。');
+      } catch (cause) {
         // Do not delete an isolated copy after an uncertain save or an
         // intervening editor. It is not a confirmed comparison candidate.
         throw new Error('独立副本已建立，但新版素材导入未确认；原分集未修改。请核对副本：' + document.projectRoot, { cause });
