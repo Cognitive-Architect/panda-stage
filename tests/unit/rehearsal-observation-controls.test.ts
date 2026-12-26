@@ -1620,6 +1620,69 @@ it('submits explicitly selected eye and grip audit scope and returns exact retai
 });
 
 
+it('measures external foreground for a whole character and seeks only verified native frames', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const project = buildProject(), shot = { ...project.shots[0]!, layers: [project.shots[0]!.layers[2]!] };
+  const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: 1 };
+  const seek = vi.fn();
+  const frameSamples = Array.from({ length: 16 }, (_, i) => ({ shotTimeMs: frameTimeMs(i),
+    ...(i === 3 ? { status: 'unknown' } : { status: 'measured', visibleAlphaFraction: 0.75,
+      visibilityBreakdown: { scope: i === 5 ? 'in-stage-alpha-only' : 'full-contour-alpha',
+        fullContourVisibleFraction: i === 5 ? null : 0.6, outOfStageLossFraction: i === 5 ? undefined : 0.2,
+        maskLossFraction: 0, foregroundLossFraction: i === 5 ? 0.25 : 0.2 } }) }));
+  let changed = false, visibilityEpoch = 0;
+  preload.invoke.mockReset();
+  preload.invoke.mockImplementation(async (_channel, request) => ({ ok: true, data: {
+    jobId: request.jobId, revision: 4, kind: 'silhouette-observation', status: 'partial',
+    contourScope: 'composited-character-layer',
+    mediaFreshness: changed ? 'unverified-current' : request.operation === 'status-silhouette' ? 'verified-current' : 'frozen-only',
+    measuredSamples: 15, frameSamples, peakForegroundAmongMeasuredSamples: { shotTimeMs: 0, foregroundLossFraction: 0.2 },
+  } }));
+  try {
+    await act(async () => root.render(createElement(SilhouetteObservationControls, {
+      project, shot, revision: 4, session, currentTimeMs: 0, blocked: false, onSeek: seek,
+      getVisibilityEpoch: () => visibilityEpoch,
+    })));
+    const [target] = host.querySelectorAll('select');
+    expect(host.textContent).toContain('图层遮挡');
+    await act(async () => {
+      target!.value = IDS.layerChar; target!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(host.querySelectorAll('select')).toHaveLength(1);
+    const button = (label: string) => [...host.querySelectorAll('button')].find(row => row.textContent === label);
+    await act(async () => button('测量图层遮挡')!.click());
+    expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL,
+      expect.objectContaining({ operation: 'start-silhouette', session, expectedRevision: 4, shotId: shot.id,
+        samples: { kind: 'silhouette-window', startFrame: 0, endFrame: 15 },
+        silhouetteProbe: { tipLayerId: IDS.layerChar, includeVisibilityBreakdown: true } }));
+    expect(host.textContent).not.toContain('前景遮挡峰值');
+    expect(button('F1')).toBeUndefined();
+    await act(async () => button('核对当前轮廓证据')!.click());
+    expect(host.textContent).toContain('前景遮挡峰值：F0 · 20.0%');
+    expect(host.textContent).toContain('合成后整层可见 60.0%');
+    expect(host.textContent).toContain('画内可见 75.0%');
+    expect(button('F3')).toBeUndefined();
+    await act(async () => button('F1')!.click());
+    expect(seek).toHaveBeenCalledWith(frameTimeMs(1));
+    await act(async () => { button('F2')!.click(); visibilityEpoch += 2; });
+    expect(seek).toHaveBeenCalledTimes(1);
+    changed = true;
+    await act(async () => button('F2')!.click());
+    expect(seek).toHaveBeenCalledTimes(1);
+    expect(button('F1')).toBeUndefined();
+    expect(host.textContent).not.toContain('前景遮挡峰值');
+    await act(async () => root.render(createElement(SilhouetteObservationControls, {
+      key: 'short', project, shot: { ...shot, durationMs: 542 }, revision: 5, session, currentTimeMs: 0, blocked: false,
+    })));
+    expect(host.querySelectorAll<HTMLInputElement>('input[type=number]')[1]?.value).toBe('12');
+  } finally {
+    await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
+  }
+});
+
 it('asks Main for the native silhouette window by exact Parts and shows the missing F120 without inferring contribution', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('pandaStage', preload.api);

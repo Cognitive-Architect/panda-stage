@@ -59,7 +59,8 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
         const layerIds = evaluateExportShotAtTime(captured, captured.shots[0]!, request.shotLocalTimeMs!).layers.filter(layer => layer.visible).map(layer => layer.id);
         observedLayers.push(layerIds);
         if (observedLayers.length === 1) await held;
-        const data = new Uint8Array(captured.width * captured.height * 4);
+        const { width, height } = loaded!.stageSize ?? captured;
+        const data = new Uint8Array(width * height * 4);
         const actor = captured.shots[0]!.layers.find(layer => layer.source.kind === 'character');
         const x = layerIds.includes(torso.id) || actor?.characterPartOverrides?.[parts[1]!]?.visible === false ? 0 :
           (request.shotLocalTimeMs ?? 0) < 1 ? 1 : 2;
@@ -72,9 +73,15 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
           // Complete lane contains a second pixel beyond the original left edge.
           data[4 * (shiftedY * captured.width) + 3] = 255;
         } else if (layerIds.length && !layerIds.includes(matte.id) &&
+            !(layerIds.includes(torso.id) && captured.shots[0]!.layers.find(row => row.id === torso.id)!.y < 0) &&
             (!layerIds.includes(tip.id) || request.shotLocalTimeMs !== 83)) data[4 * x + 3] = 255;
-        return { ...request, width: captured.width, height: captured.height,
-          pngBytes: Uint8Array.from(encodeRgbaPng({ width: captured.width, height: captured.height, data })) };
+        if (loaded!.stageSize) {
+          expect(loaded!.renderSettings).toMatchObject({ width, height });
+          expect(camera).toBeUndefined();
+          data[4 * (width * captured.height + x) + 3] = 255;
+        }
+        return { ...request, width, height,
+          pngBytes: Uint8Array.from(encodeRgbaPng({ width, height, data })) };
       },
       cancelJob: () => true,
     };
@@ -196,22 +203,50 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     } });
     const breakdownId = randomUUID();
     snapshot = { ...snapshot, project: noFront, revision: 8 };
+    const single = { tipLayerId: tip.id, includeVisibilityBreakdown: true };
+    const singleCmd = { ...cmd, jobId: randomUUID(), expectedRevision: 8, silhouetteProbe: single,
+      samples: { kind: 'times', timesMs: [0] } };
+    expect(DesktopFrameObservationCommandSchema.safeParse({ ...singleCmd, silhouetteProbe: { ...single, includeProtrusion: true } }).success).toBe(false);
+    observations.request(DesktopFrameObservationCommandSchema.parse(singleCmd), root);
+    await observations.whenSettled(singleCmd.jobId);
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: singleCmd.jobId })).toMatchObject({
+      ok: true, data: { status: 'completed', mediaFreshness: 'verified-current', measuredSamples: 1,
+        foregroundBasis: 'no-drawable-layer', frameSamples: [{ outsideTorsoPixels: null, visibilityBreakdown: {
+          foregroundLossFraction: 0, fullContourVisibleFraction: 1 } }] } });
     observations.request({ ...cmd, jobId: breakdownId, expectedRevision: 8, silhouetteProbe: { ...cmd.silhouetteProbe!,
       includeVisibilityBreakdown: true }, samples: { kind: 'times', timesMs: [0] } }, root);
     await observations.whenSettled(breakdownId);
     expect(await observations.inspectAuthorized({ name: 'job.status', jobId: breakdownId })).toMatchObject({ ok: true,
-      data: { mediaFreshness: 'verified-current', frameSamples: [{ status: 'measured', visibilityBreakdown: {
+      data: { mediaFreshness: 'verified-current', peakForegroundAmongMeasuredSamples: { shotTimeMs: 0, foregroundLossFraction: 0 },
+        frameSamples: [{ status: 'measured', visibilityBreakdown: {
         scope: 'full-contour-alpha', stageClipping: 'measured', fullContourVisibleFraction: 1,
         foregroundLossFraction: 0, outOfStageLossFraction: 0, fullContourAlpha: 255, inStageContourAlpha: 255,
         selfClipLossFraction: 0, selfOcclusionLossFraction: 0, visibleFraction: 1 } }] } });
     // A complete contour needs a recentered optional raster. Its eviction
     // must not erase valid in-stage geometry, alpha or contiguous coverage.
+    const below = ProjectSchema.parse({ ...project, shots: [{ ...project.shots[0]!,
+      timelineEvents: project.shots[0]!.timelineEvents.map(event => event.layerId === tip.id ? { ...event,
+        from: { x: 400, y: project.height }, to: { x: 401, y: project.height } } : event),
+      layers: [{ ...tip, x: 400, y: project.height }, torso, front],
+    }] });
+    const belowId = randomUUID();
+    snapshot = { ...snapshot, project: below, revision: 9 };
+    observations.request({ ...cmd, jobId: belowId, expectedRevision: 9, silhouetteProbe: { ...cmd.silhouetteProbe!,
+      includeVisibilityBreakdown: true }, samples: { kind: 'silhouette-window', startFrame: 0, endFrame: 1 } }, root);
+    await observations.whenSettled(belowId);
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: belowId })).toMatchObject({ ok: true,
+      data: { mediaFreshness: 'verified-current', measuredSamples: 2, peakForegroundAmongMeasuredSamples: {
+        shotTimeMs: 0, foregroundLossFraction: 0.5 }, frameSamples: [0, 42].map(shotTimeMs => ({
+          shotTimeMs, visibilityBreakdown: { scope: 'full-contour-alpha', fullContourAlpha: 510,
+            outOfStageLossFraction: 0.5, foregroundLossFraction: 0.5, fullContourVisibleFraction: 0 } })) } });
+    expect(loaded?.stageSize?.height).toBeGreaterThan(project.height);
+    expect(loaded?.stageSize?.width).toBeLessThan(project.width);
     const offstage = ProjectSchema.parse({ ...noFront, shots: [{ ...noFront.shots[0]!,
       timelineEvents: [], layers: noFront.shots[0]!.layers.map(layer => layer.id === tip.id ? { ...layer, x: 0 } : layer),
     }] });
-    snapshot = { ...snapshot, project: offstage, revision: 9 };
+    snapshot = { ...snapshot, project: offstage, revision: 10 };
     const offstageId = randomUUID();
-    observations.request({ ...cmd, jobId: offstageId, expectedRevision: 9, silhouetteProbe: { ...cmd.silhouetteProbe!,
+    observations.request({ ...cmd, jobId: offstageId, expectedRevision: 10, silhouetteProbe: { ...cmd.silhouetteProbe!,
       includeVisibilityBreakdown: true }, samples: { kind: 'times', timesMs: [0] } }, root);
     await observations.whenSettled(offstageId);
     expect(await observations.inspectAuthorized({ name: 'job.status', jobId: offstageId })).toMatchObject({ ok: true,
@@ -223,6 +258,7 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     await unlink(path.join(temp, fullContourCaptureParent!, 'frames', 'frame_000000.png'));
     expect(await observations.inspectAuthorized({ name: 'job.status', jobId: offstageId })).toMatchObject({ ok: true,
       data: { mediaFreshness: 'verified-current', fullContourOutsideStage: 'unknown', status: 'completed', measuredSamples: 1,
+        peakForegroundAmongMeasuredSamples: null,
         coverage: { requestedSamples: 1, unknownTimesMs: [], measuredIntervals: [{ samples: 1 }] },
         frameSamples: [{ status: 'measured', visibleAlphaFraction: 1, protrusionPx: 1, visibilityBreakdown: {
           scope: 'in-stage-alpha-only', stageClipping: 'unknown', fullContourVisibleFraction: null,
@@ -230,9 +266,21 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     await writeFile(asset, encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(0, 0, 0, 128) }));
     expect(await observations.inspectAuthorized({ name: 'job.status', jobId: offstageId })).toMatchObject({ ok: true,
       data: { mediaFreshness: 'unverified-current', measuredSamples: 0, frameSamples: [{ status: 'unknown' }] } });
-    snapshot = { ...snapshot, revision: 10 };
+    snapshot = { ...snapshot, revision: 11 };
     expect(observations.inspect({ name: 'job.status', jobId: offstageId })).toMatchObject({ ok: true,
       data: { measuredSamples: 0, frameSamples: [{ status: 'unknown' }] } });
+    await writeFile(asset, image);
+    const noReference = ProjectSchema.parse({ ...project, shots: [{ ...project.shots[0]!, timelineEvents: [],
+      layers: [tip, { ...torso, y: -100 }, front] }] });
+    snapshot = { ...snapshot, project: noReference, revision: 12 };
+    const combined = randomUUID();
+    observations.request({ ...cmd, jobId: combined, expectedRevision: 12, silhouetteProbe: { ...cmd.silhouetteProbe!,
+      includeVisibilityBreakdown: true }, samples: { kind: 'times', timesMs: [0] } }, root);
+    await observations.whenSettled(combined);
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: combined })).toMatchObject({
+      ok: true, data: { mediaFreshness: 'verified-current', peakAmongMeasuredSamples: null,
+        peakForegroundAmongMeasuredSamples: { shotTimeMs: 0, foregroundLossFraction: 1 },
+        frameSamples: [{ outsideTorsoPixels: null, protrusionPx: null, visibilityBreakdown: { foregroundLossFraction: 1 } }] } });
     observations.cancelActiveCapture();
   } finally {
     await rm(temp, { recursive: true, force: true });

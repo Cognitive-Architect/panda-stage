@@ -1,5 +1,6 @@
 import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
 import { frameIndexForTimeMs, frameTimeMs } from '../../domain/timeline/frame-grid';
+import type { SilhouetteCaptureGrid } from '../../domain/services/FlatSilhouetteObservation';
 
 function readAlpha(bytes: Uint8Array, width: number, height: number) {
   if (bytes.length < 24) throw new Error('Incomplete silhouette PNG.');
@@ -90,16 +91,16 @@ type SilhouetteMeasurement = {
   farthestTipPixel?: { x: number; y: number } | null;
 };
 
-export function measureSilhouetteAlpha(width: number, height: number, tipPng: Uint8Array, torsoPng: Uint8Array, frontPng: Uint8Array | undefined,
+export function measureSilhouetteAlpha(width: number, height: number, tipPng: Uint8Array, torsoPng: Uint8Array | undefined, frontPng: Uint8Array | undefined,
   includeProtrusion = false, clippedTipPng?: Uint8Array,
-  complete?: { offset: { x: number; y: number }; png?: Uint8Array; contributionKnown: boolean }): SilhouetteMeasurement {
-  const tip = readAlpha(tipPng, width, height), torso = readAlpha(torsoPng, width, height);
+  complete?: { offset: SilhouetteCaptureGrid; png?: Uint8Array; contributionKnown: boolean; wholeCharacter?: boolean }): SilhouetteMeasurement {
+  const tip = readAlpha(tipPng, width, height), torso = torsoPng && readAlpha(torsoPng, width, height);
   const front = frontPng && readAlpha(frontPng, width, height);
   const clippedTip = clippedTipPng && readAlpha(clippedTipPng, width, height);
   const bounds = includeProtrusion ? { left: width, top: height, right: -1, bottom: -1, outsideRows: new Uint8Array(height) } : undefined;
   let tipPixels = 0, torsoPixels = 0, outsideTorsoPixels = 0, tipAlpha = 0, clippedAlpha = 0, transmittedAlpha = 0;
   for (let offset = 3; offset < tip.length; offset += 4) {
-    const alpha = tip[offset]!, body = torso[offset]!;
+    const alpha = tip[offset]!, body = torso?.[offset] ?? 0;
     if (bounds && (body || alpha)) {
       const pixel = (offset - 3) / 4, y = Math.floor(pixel / width);
       growBounds(bounds, pixel % width, y);
@@ -115,7 +116,7 @@ export function measureSilhouetteAlpha(width: number, height: number, tipPng: Ui
     clippedAlpha += visibleTipAlpha;
     transmittedAlpha += visibleTipAlpha * (255 - (front?.[offset] ?? 0));
   }
-  const protrusion = bounds ? tipPixels && torsoPixels && outsideTorsoPixels
+  const protrusion = bounds ? torso && tipPixels && torsoPixels && outsideTorsoPixels
     ? farthestOutsidePixel(tip, torso, width, bounds)
     : { protrusionPx: tipPixels && torsoPixels ? 0 : null, farthestTipPixel: null } : undefined;
   let breakdown: SilhouetteMeasurement['visibilityBreakdown'] = {
@@ -126,19 +127,24 @@ export function measureSilhouetteAlpha(width: number, height: number, tipPng: Ui
   };
   if (complete) {
     try {
-      const { x: dx, y: dy } = complete.offset;
-      const relocated = complete.png ? readAlpha(complete.png, width, height) : dx === 0 && dy === 0 ? tip : undefined;
+      const { x: dx, y: dy, stageSize } = complete.offset;
+      const { width: fullWidth, height: fullHeight } = stageSize ?? { width, height };
+      const relocated = complete.png ? readAlpha(complete.png, fullWidth, fullHeight) :
+        !stageSize && dx === 0 && dy === 0 ? tip : undefined;
       if (!relocated || !Number.isSafeInteger(dx) || !Number.isSafeInteger(dy)) throw Error('No aligned complete contour.');
-      let fullAlpha = 0;
+      let fullAlpha = tipAlpha;
+      if (relocated !== tip) {
+        fullAlpha = 0;
+        for (let i = 3; i < relocated.length; i += 4) fullAlpha += relocated[i]!;
+      }
       // Proof is on the actual native pixels at the *same* stage coordinates.
       // A pan may reveal previously clipped pixels, but it must reproduce every
       // original in-stage pixel exactly. No cross-raster alpha multiplication.
-      for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+      if (relocated !== tip) for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
         const index = 4 * (y * width + x) + 3;
-        fullAlpha += relocated[index]!;
         const tx = x + dx, ty = y + dy;
-        if (tip[index] !== (tx >= 0 && ty >= 0 && tx < width && ty < height
-          ? relocated[4 * (ty * width + tx) + 3] : 0)) throw Error('Complete contour grid changed.');
+        if (tip[index] !== (tx >= 0 && ty >= 0 && tx < fullWidth && ty < fullHeight
+          ? relocated[4 * (ty * fullWidth + tx) + 3] : 0)) throw Error('Complete contour grid changed.');
       }
       if (fullAlpha > 0 && fullAlpha >= tipAlpha) {
         const contribution = complete.contributionKnown ? transmittedAlpha / (255 * fullAlpha) : null;
@@ -146,9 +152,10 @@ export function measureSilhouetteAlpha(width: number, height: number, tipPng: Ui
           fullContourAlpha: fullAlpha, inStageContourAlpha: tipAlpha,
           outOfStageLossFraction: (fullAlpha - tipAlpha) / fullAlpha,
           // Flat PNGs have no internal compositing crop or self-occlusion.
-          // Part isolation proves its contour only, not these causes.
-          selfClipLossFraction: complete.contributionKnown ? 0 : null,
-          selfOcclusionLossFraction: complete.contributionKnown ? 0 : null,
+          // Neither whole-character output nor part isolation separates
+          // internal losses from the artist's own composition.
+          selfClipLossFraction: complete.contributionKnown && !complete.wholeCharacter ? 0 : null,
+          selfOcclusionLossFraction: complete.contributionKnown && !complete.wholeCharacter ? 0 : null,
           maskLossFraction: complete.contributionKnown ? (tipAlpha - clippedAlpha) / fullAlpha : null,
           foregroundLossFraction: complete.contributionKnown ? (255 * clippedAlpha - transmittedAlpha) / (255 * fullAlpha) : null,
           visibleFraction: contribution };
