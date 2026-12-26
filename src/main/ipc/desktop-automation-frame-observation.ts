@@ -46,7 +46,7 @@ import { screeningObservationScope } from '../../shared/screening-observation-co
 import type { ScreeningObservationEvidence, ScreeningObservationTerminalProof, ObserveRehearsalAction, RehearsalFollowMethod, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
 import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand, DesktopRehearsalFrameSummaryCommand } from '../../shared/desktop-automation-api';
-import { DEFAULT_OBSERVATION_OUTPUT_SIZE, ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, MAX_SILHOUETTE_WINDOW_FRAMES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe, type ReachFrameWindow } from '../../shared/desktop-frame-observation';
+import { DEFAULT_OBSERVATION_OUTPUT_SIZE, ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, MAX_SILHOUETTE_WINDOW_FRAMES, observationRegionFits, peakFocusForeground, type ExportObservationRegion, type ObservationReachProbe, type ReachFrameWindow } from '../../shared/desktop-frame-observation';
 import { distanceOutsideAuthoredBox, summarizeAuthoredReach } from '../../domain/services/authoredReach';
 import { resolveLayerBoneAttachmentLocalMatrix } from '../../domain/layer-attachment';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle, type ExportOutputConfiguration } from '../../shared/export-output-profile';
@@ -1380,6 +1380,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ...(stale && { invalidation: currentVersion ? 'current-media-not-verified' : 'project-version-changed' }),
       coverage: summarizeSilhouetteCoverage(frameSamples, silhouette.fps),
       ...(probe.includeVisibilityBreakdown && { peakForegroundAmongMeasuredSamples: foreground }),
+      ...(probe.focusRegion && { peakFocusAmongMeasuredSamples: peakFocusForeground(frameSamples) }),
       ...(silhouette.plan.hasTipMask && { tipVisibilityBasis: 'formal-coverage-mask' }),
       ...(silhouette.plan.wholeCharacter && { contourScope: 'composited-character-layer',
         visibilityBasis: 'external-layers-only' }),
@@ -2080,6 +2081,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (saved || times.length > (cmd.samples.kind === 'silhouette-window' ? MAX_SILHOUETTE_WINDOW_FRAMES : MAX_OBSERVATION_SAMPLES) || new Set(times).size !== times.length || snapshot.project.width * snapshot.project.height > 1920 * 1080 ||
           cmd.delivery || cmd.output || cmd.region || cmd.compareToJobId || cmd.reachProbe || cmd.cameraMode || cmd.layerIds) {
         return fail('INVALID_REQUEST', '轮廓观察使用当前工程的原生透明画面，最多十二个不同的时刻，或十六个连续原生帧。');
+      }
+      const { focusRegion } = cmd.silhouetteProbe;
+      if (focusRegion && (!ExportObservationRegionSchema.safeParse(focusRegion).success ||
+          !observationRegionFits(focusRegion, snapshot.project.width, snapshot.project.height))) {
+        return fail('INVALID_REQUEST', '请把关注框放在画面内。');
       }
       const plan = planFlatSilhouette(snapshot.project, shot, cmd.silhouetteProbe, times);
       if (plan) {
@@ -3531,7 +3537,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   silhouette.plan.fullContourOffset && {
                     offset: silhouette.plan.fullContourOffset, png: byRole.get('full-tip'), contributionKnown: !silhouette.plan.verifiedPartTimes,
                     wholeCharacter: silhouette.plan.wholeCharacter,
-                  });
+                  }, silhouette.probe.focusRegion);
                 const visibilityKnown = !silhouette.plan.verifiedPartTimes;
                 samples.set(time, visibilityKnown ? measured : { ...measured, visibleAlphaFraction: null,
                   visibilityBreakdown: measured.visibilityBreakdown?.scope === 'full-contour-alpha' ? measured.visibilityBreakdown : undefined });
@@ -4855,7 +4861,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return !!job?.unavailableSilhouette && job.revision === revision && job.unavailableSilhouette.root === root &&
         isDeepStrictEqual(job.unavailableSilhouette.session, session);
     },
-    async inspectAuthorized(cmd: JobCommand): Promise<DesktopAutomationResult> {
+    async inspectAuthorized(cmd: JobCommand, verifyEditor?: (scope: {
+      session: ObservationCommand['session']; revision: number; root: string; dirty: boolean;
+    }) => Promise<boolean>): Promise<DesktopAutomationResult> {
       const batch = batches.get(cmd.jobId);
       if (cmd.name === 'job.status' && batch?.silhouette &&
           (batch.silhouette.nativeWindow || batch.silhouette.probe.includeVisibilityBreakdown) &&
@@ -4872,6 +4880,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               batch.frozenMedia.capturedImages(batch.scope.root, snapshot.project), batch.frozenMedia);
           } catch { /* Missing or replaced managed source invalidates current evidence. */ }
           finally { verifier.clear(); }
+          if (current && verifyEditor) current = await verifyEditor({ session: batch.scope.session, revision: batch.revision,
+            root: batch.scope.root, dirty: batch.snapshotDirty });
           current = current && sameSnapshot(getIdentity(batch.scope.root), snapshot) && batches.get(cmd.jobId) === batch;
         }
         if (batches.get(cmd.jobId) !== batch) return fail('NOT_FOUND', 'The silhouette observation is no longer retained.');
