@@ -922,6 +922,51 @@ describe('comparisonHtml playback continuity and isolation', () => {
     }
   });
 
+  it('keeps decoded alternatives for real draws, falls back to the image and closes late results on invalidation', async () => {
+    const first = { width: 4, height: 4, close: vi.fn() };
+    const late = { width: 4000, height: 4000, close: vi.fn() };
+    let resolveLate!: (bitmap: typeof late) => void;
+    const prepare = vi.fn(async (image: { src: string }) => {
+      if (image.src === 'b1.png') return first;
+      if (image.src === 'b3.png') return new Promise<typeof late>(resolve => { resolveLate = resolve; });
+      throw Error('Optional bitmap unavailable');
+    });
+    vi.stubGlobal('createImageBitmap', prepare);
+    const frames = Array.from({ length: 16 }, (_, i) => ({ frameIndex: i, path: '/tmp/out/a' + i + '.png', region: null }));
+    const player = mountPlayer(comparisonHtml('/tmp/out', 24, [
+      { label: '原版', frames },
+      { label: '候选', frames: frames.map((row, i) => i > 0 && i < 5 ? { ...row, path: '/tmp/out/b' + i + '.png' } : row) },
+    ]));
+    try {
+      player.loadAllAssignedImages();
+      document.getElementById('play')!.click();
+      player.loadAllAssignedImages();
+      // b3 fits, but while its promise is pending neither large F4 image fits.
+      for (const image of player.images) {
+        if (['b3.png', 'a4.png', 'b4.png'].includes(image.src)) {
+          image.naturalWidth = image.naturalHeight = 4000;
+        }
+      }
+      await flushMicrotasks();
+      expect(prepare.mock.calls.map(([image]) => image.src).sort()).toEqual([
+        'a1.png', 'a2.png', 'a3.png', 'b1.png', 'b2.png', 'b3.png',
+      ]);
+      player.stepRaf(45);
+      expect(player.drawImage.mock.calls.some(([image]) => image === first)).toBe(true);
+      player.stepRaf(42);
+      expect(player.drawImage.mock.calls.some(([image]) => image.src === 'b2.png')).toBe(true);
+      player.stepRaf(42);
+      player.stepRaf(42);
+      expect(player.drawImage.mock.calls.some(([image]) => image.src === 'b4.png')).toBe(true);
+      player.deliverControl('invalidate');
+      resolveLate(late);
+      await flushMicrotasks();
+      expect(first.close).toHaveBeenCalledOnce();
+      expect(late.close).toHaveBeenCalledOnce();
+      expect(player.drawImage.mock.calls.some(([image]) => image === late)).toBe(false);
+    } finally { player.cleanup(); }
+  });
+
   it('prioritizes dual-lane differing frames ahead of later shared frames while keeping current frame first, survives sync decode throws, enforces REPEAT_RETAIN_CAP, and falls back on opening pre-decode timeout', async () => {
     // A) Dual-lane diffSrcs priority order: F0 first, then differing F5 (f5/b5), before shared F1..F4.
     const laneA = Array.from({ length: 20 }, (_, i) => ({ frameIndex: i, path: `/tmp/out/s${i}.png`, region: null }));
