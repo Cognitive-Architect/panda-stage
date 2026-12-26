@@ -23,7 +23,7 @@ function fixture() {
   write('scripts/verify-a.cjs', ''); write('scripts/verify-b.cjs', '');
   write('node_modules/typescript/package.json', '{"version":"test"}'); write('node_modules/eslint/package.json', '{"version":"test"}');
   write('node_modules/.modules.yaml', 'fixture installed');
-  write('.gitignore', '.cache/\nnode_modules/\ndist/\ndist-electron/\npublic/ignored.png\ncommands.log\n');
+  write('.gitignore', '.cache/\nnode_modules/\ndist/\ndist-electron/\npublic/ignored.png\ncommands.log\ncore\ncore.*\n');
   write('fake-pnpm.cjs', `
 const fs = require('node:fs'), path = require('node:path');
 const a = process.argv.slice(2);
@@ -45,13 +45,32 @@ if (process.env.SWITCH_TEST_SCRIPT === '1' && a.includes('scripts/verify-a.cjs')
   git('git',['add','package.json']); git('git',['commit','-m','switched script']);
 }
 if (process.env.MUTATE_TEST_INPUT === '1' && a.includes('--tsBuildInfoFile')) write('tsconfig.json', '{"compilerOptions":{"strict":true}}');
+if (a[0] === 'build' && fs.readFileSync('commands.log', 'utf8').trim().split('\\n').length === 1) {
+  if (process.env.FAIL_FIRST_TEST_BUILD === '1') {
+    console.error('original build failure after writing outputs');
+    process.exitCode=8;
+  }
+  if (process.env.DRIFT_FIRST_TEST_BUILD === '1') write('pnpm-lock.yaml','changed candidate during preparation');
+}
+if (process.env.INTERRUPT_TEST_VERIFIER && a.includes('scripts/verify-a.cjs')) process.exitCode=Number(process.env.INTERRUPT_TEST_VERIFIER);
+if (process.env.TERMINATE_TEST_VERIFIER && a.includes('scripts/verify-a.cjs')) {
+  const signal=process.env.TERMINATE_TEST_VERIFIER;
+  // POSIX exposes a terminated child's actual signal. On Windows use the
+  // corresponding shell status (Node cannot self-send every POSIX signal).
+  if (process.platform === 'win32') process.exitCode={SIGABRT:134,SIGKILL:137,SIGTERM:143}[signal];
+  else process.kill(process.pid,signal);
+}
+if (process.env.FAIL_TEST_VERIFIER === '1' && (a.includes('scripts/verify-a.cjs') || a.includes('verify:a'))) {
+  console.error('original verifier A assertion failure');
+  process.exitCode=7;
+}
 if (process.env.FAIL_TEST_CHECK === '1') process.exitCode=1;
 `);
   const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
   git('init'); git('config', 'user.name', 'CI Fixture'); git('config', 'user.email','fixture@example.test'); git('add','.'); git('commit','-m','fixture');
   console.info('CI phase #2200 fixture', Math.round(performance.now() - started), 'ms');
   const commands = (): string[][] => readFileSync(join(dir,'commands.log'),'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  let lastOutput = '';
+  let lastOutput = '', lastError = '';
   const run = (action: string[], env: Record<string,string> = {}, expectedStatus = 0) => {
     const began = performance.now();
     write('commands.log', '');
@@ -64,6 +83,7 @@ if (process.env.FAIL_TEST_CHECK === '1') process.exitCode=1;
       env:{...inherited, npm_execpath:join(dir,'fake-pnpm.cjs'), CI_NO_CACHE:'0', ...env}, encoding: 'utf8' });
     if (result.error) throw result.error;
     lastOutput = result.stdout;
+    lastError = result.stderr;
     console.info('CI phase #2200 CLI', action.join(' '), Math.round(performance.now() - began), 'ms',
       lastOutput.split('\n').filter(line => line.startsWith('Local observation')).map(line => {
         const row = JSON.parse(line.slice('Local observation '.length));
@@ -72,7 +92,7 @@ if (process.env.FAIL_TEST_CHECK === '1') process.exitCode=1;
     expect(result.status, result.stderr).toBe(expectedStatus);
     return commands();
   };
-  return { dir, write, run, commands, output: () => lastOutput, close: () => rmSync(dir, {recursive:true,force:true}) };
+  return { dir, write, run, commands, output: () => lastOutput, error: () => lastError, close: () => rmSync(dir, {recursive:true,force:true}) };
 }
 
 describe('Flash CI local calculation cache and verifier batch (FC14–FC17)', () => {
@@ -135,6 +155,109 @@ describe('Flash CI local calculation cache and verifier batch (FC14–FC17)', ()
     try {
       const names = ['verify','verify:a','verify:b'];
       expect(f.run(names)).toEqual([['build'],['exec','electron','scripts/verify-a.cjs'],['exec','electron','scripts/verify-b.cjs']]);
+    } finally { f.close(); }
+  });
+
+  it('runs the independent second verifier after the first fails on the same clean build', () => {
+    const f = fixture();
+    try {
+      const names = ['verify','verify:a','verify:b'];
+      expect(f.run(names, { FAIL_TEST_VERIFIER: '1' }, 1)).toEqual([
+        ['build'], ['exec','electron','scripts/verify-a.cjs'], ['exec','electron','scripts/verify-b.cjs'],
+      ]);
+      expect(f.output()).toContain('"check":"verify:a","status":"failed"');
+      expect(f.output()).toContain('"check":"verify:b","status":"passed-local"');
+      expect(f.error()).toContain('original verifier A assertion failure');
+      expect(f.error()).toContain('pnpm exec electron scripts/verify-a.cjs failed (7)');
+      expect(existsSync(join(f.dir,'.cache/flash-ci/verifier-output.lock'))).toBe(false);
+      expect(f.run(['verify','verify:a'])).toEqual([['build'],['exec','electron','scripts/verify-a.cjs']]);
+    } finally { f.close(); }
+  });
+
+  it.each([
+    [{ MUTATE_TEST_OUTPUT: '1' }, ['exec','electron','scripts/verify-b.cjs']],
+    [{ SWITCH_TEST_SCRIPT: '1' }, ['exec','electron','scripts/verify-b.cjs','alternate']],
+  ] as const)('does not loan stale outputs or commands after a failed verifier (%j)', (drift, second) => {
+    const f = fixture();
+    try {
+      expect(f.run(['verify','verify:a','verify:b'], { FAIL_TEST_VERIFIER: '1', ...drift }, 1)).toEqual([
+        ['build'], ['exec','electron','scripts/verify-a.cjs'], ['build'], second,
+      ]);
+      expect(f.output()).toContain('"check":"verify:a","status":"failed"');
+      expect(f.output()).toContain('"check":"verify:b","status":"passed-local"');
+      expect(f.error()).toContain('original verifier A assertion failure');
+    } finally { f.close(); }
+  });
+
+  it('isolates failure on the standalone path as well', () => {
+    const f = fixture();
+    try {
+      expect(f.run(['verify','verify:a','verify:b'], { CI_NO_CACHE: '1', FAIL_TEST_VERIFIER: '1' }, 1)).toEqual([
+        ['run','verify:a'], ['run','verify:b'],
+      ]);
+      expect(f.output()).toContain('"check":"verify:a","status":"failed"');
+      expect(f.output()).toContain('"check":"verify:b","status":"unverified-input"');
+      expect(f.error()).toContain('original verifier A assertion failure');
+    } finally { f.close(); }
+  });
+
+  it('keeps a consumer pending after producer failure and prepares the next independently', () => {
+    const f = fixture();
+    try {
+      // The failing producer still writes apparently complete artifacts. None
+      // may be loaned: only the next successful producer authorizes reuse.
+      expect(f.run(['verify','verify:a','verify:b'], { FAIL_FIRST_TEST_BUILD: '1' }, 1)).toEqual([
+        ['build'], ['build'], ['exec','electron','scripts/verify-b.cjs'],
+      ]);
+      expect(f.output()).toContain('"check":"build","status":"failed"');
+      expect(f.output()).not.toContain('"check":"verify:a"');
+      expect(f.output()).toContain('"check":"verify:b","status":"passed-local"');
+      expect(f.error()).toContain('original build failure after writing outputs');
+      expect(f.error()).toContain('verify:a: verification pending (preparation failed)');
+      expect(existsSync(join(f.dir,'.cache/flash-ci/verifier-output.lock'))).toBe(false);
+    } finally { f.close(); }
+  });
+
+  it('keeps the first consumer pending when its preparation drifts, then uses a standalone verifier', () => {
+    const f = fixture();
+    try {
+      expect(f.run(['verify','verify:a','verify:b'], { DRIFT_FIRST_TEST_BUILD: '1' }, 1)).toEqual([
+        ['build'], ['run','verify:b'],
+      ]);
+      expect(f.output()).toContain('"check":"build","status":"unverified-input"');
+      expect(f.output()).not.toContain('"check":"verify:a"');
+      expect(f.output()).toContain('"check":"verify:b","status":"unverified-input"');
+      expect(f.error()).toContain('verify:a: verification pending (preparation failed)');
+    } finally { f.close(); }
+  });
+
+  it.each([['SIGABRT',134], ['SIGKILL',137]] as const)('preserves independent execution after a consumer crash or unknown kill (%s)', (signal, exit) => {
+    const f = fixture();
+    try {
+      expect(f.run(['verify','verify:a','verify:b'], { TERMINATE_TEST_VERIFIER: signal }, 1)).toEqual([
+        ['build'], ['exec','electron','scripts/verify-a.cjs'], ['exec','electron','scripts/verify-b.cjs'],
+      ]);
+      expect(f.output()).toContain('"check":"verify:a","status":"failed"');
+      expect(f.output()).toContain('"check":"verify:b","status":"passed-local"');
+      expect(f.error()).toContain('pnpm exec electron scripts/verify-a.cjs failed (' + (process.platform === 'win32' ? exit : signal) + ')');
+      expect(existsSync(join(f.dir,'.cache/flash-ci/verifier-output.lock'))).toBe(false);
+    } finally { f.close(); }
+  });
+
+  it.each([
+    ['INTERRUPT_TEST_VERIFIER','130'],
+    ['TERMINATE_TEST_VERIFIER','SIGTERM'],
+    ...(process.platform === 'win32' ? [['INTERRUPT_TEST_VERIFIER','0xC000013A']] as const : []),
+  ] as const)('does not restart work after interruption and releases the slot for an explicit retry (%s %s)', (key, value) => {
+    const f = fixture();
+    try {
+      expect(f.run(['verify','verify:a','verify:b'], { [key]: value }, 1)).toEqual([
+        ['build'], ['exec','electron','scripts/verify-a.cjs'],
+      ]);
+      expect(f.output()).toContain('"check":"verify:a","status":"interrupted"');
+      expect(f.error()).toContain('verification interrupted; remaining checks pending');
+      expect(existsSync(join(f.dir,'.cache/flash-ci/verifier-output.lock'))).toBe(false);
+      expect(f.run(['verify','verify:b'])).toEqual([['build'],['exec','electron','scripts/verify-b.cjs']]);
     } finally { f.close(); }
   });
 
