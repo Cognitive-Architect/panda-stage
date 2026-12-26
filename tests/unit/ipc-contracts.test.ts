@@ -127,6 +127,7 @@ describe('IPC channel registry', () => {
       'recovery:restore',
       'recovery:ignore',
       'recovery:discard',
+      'recovery:copy-protected',
       'fla:inspect-choose',
       'fla:inspection-started',
       'fla:cancel',

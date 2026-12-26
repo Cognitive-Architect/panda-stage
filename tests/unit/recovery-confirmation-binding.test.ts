@@ -236,6 +236,7 @@ function createWindowMock(options: {
       restore,
       ignore: vi.fn(async () => ({ ok: true as const, retained: true as const })),
       discard,
+      copyProtected: vi.fn(),
     },
     export: {
       startFormal: vi.fn(),
@@ -290,6 +291,80 @@ describe('Recovery confirmation target binding in EditorShell (#1611 R09)', () =
     selectionStore.clear();
     delete (window as { pandaStage?: unknown }).pandaStage;
   });
+
+  it('selects the exact historical row and reconciles a lost copy reply without replaying it', async () => {
+    const recovered = makeCandidate(PROJECT_A, PROJECT_A_ROOT, 1000, true);
+    const historical = { recoveryFilePath: recovered.recoveryFilePath, savedAtMs: 1000,
+      staleAgainstFormal: true, snapshotSha256: 'a'.repeat(64) };
+    const other = { ...historical, savedAtMs: 2000, recoveryFilePath: historical.recoveryFilePath.replace('.1000.', '.2000.'),
+      snapshotSha256: 'b'.repeat(64) };
+    let activeRoot = PROJECT_A_ROOT;
+    const { pandaStage } = createWindowMock({
+      openProject: projectRoot => { activeRoot = projectRoot; return activeRoot === PROJECT_A_ROOT ? PROJECT_A : PROJECT_B; },
+      detectCandidate: () => activeRoot === PROJECT_A_ROOT ? { ...recovered, protectedVersion: true, protectedVersions: [historical, other] } : null,
+    });
+    const successful = (name: string) => ({ ok: true, value: { project: { ...PROJECT_A, name } } });
+    pandaStage.recovery.copyProtected.mockRejectedValueOnce(new Error('lost reply'))
+      .mockResolvedValueOnce(successful('Other')).mockResolvedValueOnce(successful('Historic'));
+    (window as { pandaStage?: unknown }).pandaStage = pandaStage;
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => { root!.render(createElement(EditorShell)); await flushMicrotasks(); });
+    const byId = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)!;
+    const click = async (element: HTMLElement) => { expect(element).not.toBeNull(); await act(async () => { element.click(); await flushMicrotasks(12); }); };
+    await click(byId('open-project'));
+    const snapshot = editorProjectStore.getSnapshot();
+    const copyButton = (index = 0) => [...container!.querySelectorAll<HTMLButtonElement>('.recovery-prompt button')]
+      .filter(button => button.textContent?.trim() === '保存独立副本')[index]!;
+    const fill = async (name: string) => act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      for (const [id, value] of [['new-project-parent-directory', 'D:/copies'], ['new-project-name', name]]) {
+        const input = byId(id!);
+        set.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      await flushMicrotasks();
+    });
+    await click(copyButton());
+    await fill('Historic');
+    await click(byId('new-project-confirm'));
+    const first = pandaStage.recovery.copyProtected.mock.calls[0]![0];
+    expect(first).toMatchObject({ recoveryFilePath: historical.recoveryFilePath, savedAtMs: historical.savedAtMs, snapshotSha256: historical.snapshotSha256, projectId: PROJECT_A.id, projectRoot: PROJECT_A_ROOT,
+      parentDirectory: 'D:/copies', projectName: 'Historic', action: 'copy' });
+    expect(byId('new-project-confirm').textContent).toBe('核对原副本');
+    await click(byId('new-project-cancel'));
+    // A different legal row remains independently writable while the first
+    // exact operation is unknown.
+    await click(copyButton(1));
+    await fill('Other');
+    await click(byId('new-project-confirm'));
+    const second = pandaStage.recovery.copyProtected.mock.calls[1]![0];
+    expect(second).toMatchObject({ recoveryFilePath: other.recoveryFilePath, snapshotSha256: other.snapshotSha256,
+      projectName: 'Other', action: 'copy' });
+    // Once the source banner disappears, the shell-owned exact operation is
+    // still accessible from the independent pending status surface.
+    await click(byId('recovery-banner-close'));
+    expect(byId('recovery-candidate-banner')).toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    await act(async () => {
+      byId('workbench-file-menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      await flushMicrotasks();
+    });
+    await click(byId('quick-action-home'));
+    pandaStage.project.chooseDirectory.mockResolvedValueOnce({ status: 'selected', projectRoot: PROJECT_B_ROOT });
+    await click(byId('open-project'));
+    const nextSnapshot = editorProjectStore.getSnapshot();
+    expect(nextSnapshot?.projectRoot).toBe(PROJECT_B_ROOT);
+    expect(byId('recovery-candidate-banner')).toBeNull();
+    await click(byId('historical-copy-pending').querySelector('button')!);
+    expect((byId('new-project-name') as HTMLInputElement).value).toBe('Historic');
+    expect((byId('new-project-name') as HTMLInputElement).disabled).toBe(true);
+    await click(byId('new-project-confirm'));
+    expect(pandaStage.recovery.copyProtected.mock.calls).toEqual([[first], [second], [{ ...first, action: 'inspect' }]]);
+    expect(byId('historical-copy-pending')).toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(nextSnapshot);
+  }, FULL_SHELL_FLOW_TIMEOUT_MS);
 
   it('#1690 preserves editing through Project Center and retries a failed save-and-close', async () => {
     const { pandaStage } = createWindowMock({

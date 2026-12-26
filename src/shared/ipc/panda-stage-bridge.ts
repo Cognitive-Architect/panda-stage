@@ -148,6 +148,7 @@ export interface PandaStageBridge {
     restore: ContractInvoke<typeof recoveryInvoke.restore>;
     ignore: ContractInvoke<typeof recoveryInvoke.ignore>;
     discard: ContractInvoke<typeof recoveryInvoke.discard>;
+    copyProtected: ContractInvoke<typeof recoveryInvoke.copyProtected>;
   };
   readonly export: {
     startFormal(snapshotId: string, reuseSnapshot?: boolean): Promise<ContractResponse<typeof exportInvoke.startFormal>>;

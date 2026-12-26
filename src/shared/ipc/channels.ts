@@ -81,6 +81,7 @@ export const IPC_CHANNELS = Object.freeze({
   RECOVERY_RESTORE: 'recovery:restore',
   RECOVERY_IGNORE: 'recovery:ignore',
   RECOVERY_DISCARD: 'recovery:discard',
+  RECOVERY_COPY_PROTECTED: 'recovery:copy-protected',
   FLA_INSPECT_CHOOSE: 'fla:inspect-choose',
   FLA_INSPECTION_STARTED: 'fla:inspection-started',
   FLA_CANCEL: 'fla:cancel',

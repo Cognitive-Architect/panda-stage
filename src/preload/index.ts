@@ -234,6 +234,7 @@ const pandaStageApi = {
     restore: invokeContract(recoveryInvoke.restore),
     ignore: invokeContract(recoveryInvoke.ignore),
     discard: invokeContract(recoveryInvoke.discard),
+    copyProtected: invokeContract(recoveryInvoke.copyProtected),
   },
   export: {
     startFormal: (snapshotId: string, reuseSnapshot = false) =>
