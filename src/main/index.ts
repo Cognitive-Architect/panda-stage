@@ -1338,6 +1338,7 @@ async function initialize(): Promise<void> {
     stopDesktopAutomation = () => ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
   }
   await createApplicationWindows();
+  void visualReuse.retryAfterWindowLoad();
 }
 
 void app
