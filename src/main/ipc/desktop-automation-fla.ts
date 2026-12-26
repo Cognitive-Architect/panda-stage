@@ -249,7 +249,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
   async function renderSymbol(job: Job, sessionId: string, selection: NonNullable<Job['symbol']>) {
     const fail = (code: string, message: string) => { selection.error = { code, message }; };
     let target: FlaRenderTarget | undefined;
-    if (parts && snapshots) {
+    if (parts && snapshots && job.result?.ok && job.result.details.ingestMode !== 'library-only') {
       // The formal Graphic workflow needs the root scene, never an arbitrary
       // symbol timeline. Failure to find that scene must not block a still.
       const first = await snapshots.catalog(sessionId, { includeAuthoredStates: false, directoryFor: { search: '', offset: 0 } });
@@ -294,7 +294,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const job: Job = { id: randomUUID(), startedAt: Date.now(), sourcePath, expectedSourceVersion,
         cancelled: false, settled: false, symbol };
       jobs.set(job.id, job);
-      void Promise.resolve().then(() => job.cancelled ? undefined : service.inspectSource(sourcePath, job.id, expectedSourceVersion)).then(
+      void Promise.resolve().then(() => job.cancelled ? undefined : service.inspectSource(sourcePath, job.id,
+        expectedSourceVersion, symbol ? 'library' : undefined)).then(
         result => {
           if (job.cancelled) {
             if (result?.ok) service.cancel({ sessionId: result.sessionId });

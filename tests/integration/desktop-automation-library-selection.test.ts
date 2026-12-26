@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -47,11 +47,8 @@ async function twoActors() {
   return zip.generateAsync({ type: 'nodebuffer' });
 }
 
-it('carries the full library path from stage search through inspection to an individual preview without an editor', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'panda-library-select-'));
-  const source = path.join(dir, 'batch-id.fla');
-  await writeFile(source, await twoActors());
-  const service = new FlaImportService({
+function inspector() {
+  return new FlaImportService({
     inspect: async ({ source }: FlaWorkerStartRequest): Promise<FlaInspectionIR> => ({
       source: { format: 'fla', basename: source.basename, byteLength: source.byteLength, sha256: source.sha256,
         parser: { package: 'lifeart/fla-viewer', entrypoint: 'FLAParser.parse', commit: '048000ccab67469980b8dedd1fc2b65a02d2b164' } },
@@ -59,6 +56,39 @@ it('carries the full library path from stage search through inspection to an ind
       media: [], timelines: [], compatibility: [], summary: { placedInstanceCount: 2, libraryOnlyMediaCount: 0 },
     }), cancel: vi.fn(),
   } as unknown as FlaParserWindowManager);
+}
+
+it('isolates an oversized stage only for library selection and preserves the original source receipt', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-library-only-'));
+  const file = path.join(dir, 'large.fla');
+  try {
+    const zip = await JSZip.loadAsync(await twoActors());
+    const document = await zip.file('DOMDocument.xml')!.async('string');
+    zip.file('DOMDocument.xml', document.replace('<elements>', '<elements>' + ' '.repeat(32 * 1024 * 1024)));
+    const source = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 1 } });
+    await writeFile(file, source);
+    const service = inspector();
+    expect(await service.inspectSource(file, randomUUID())).toMatchObject({ ok: false, error: { code: 'XML_LIMIT_EXCEEDED' } });
+    const partial = await service.inspectSource(file, randomUUID(), undefined, 'library');
+    expect(partial).toMatchObject({ ok: true, trace: { ingestMode: 'library-only', postNormalizationStrictResult: 'pass' } });
+    if (!partial.ok) throw Error('Missing library.');
+    const session = service.getSession(partial.sessionId)!;
+    expect(session.originalSourceSha256).toBe(createHash('sha256').update(source).digest('hex'));
+    const isolated = await JSZip.loadAsync(session.sourceBytes!);
+    expect(isolated.file('LIBRARY/甲/背面.xml')).toBeTruthy();
+    const header = await isolated.file('DOMDocument.xml')!.async('string');
+    expect(header).toContain('frameRate="30"');
+    expect(header).toContain('乙/背面.xml');
+    expect(header).not.toContain('<timelines>');
+    expect(await readFile(file)).toEqual(source);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+it('carries the full library path from stage search through inspection to an individual preview without an editor', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-library-select-'));
+  const source = path.join(dir, 'batch-id.fla');
+  await writeFile(source, await twoActors());
+  const service = inspector();
   const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
   const paired = path.join(dir, 'batch-id.PNG');
   await writeFile(paired, pngBytes);

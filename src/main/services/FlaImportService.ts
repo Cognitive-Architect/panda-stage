@@ -28,6 +28,7 @@ import {
   startFlaProfile,
 } from '../../shared/fla-performance-profile';
 import type { FlaAssetCommitSession } from './FlaAssetCommitService';
+import { isolateLargeFlaLibrary } from './fla-library-only';
 import { readFlaEmbeddedVideo } from './fla-native-video';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import {
@@ -131,7 +132,8 @@ export class FlaImportService {
     this.parserWindowManager = parserWindowManager;
   }
 
-  async inspectSource(sourcePath: string, requestId: string, expectedSourceVersion?: string): Promise<FlaInspectionResponse> {
+  async inspectSource(sourcePath: string, requestId: string, expectedSourceVersion?: string,
+    scope?: 'library'): Promise<FlaInspectionResponse> {
     if (this.active) {
       return errorResponse('PARSER_CRASH', 'Another FLA inspection is already in progress');
     }
@@ -159,78 +161,93 @@ export class FlaImportService {
         };
       } catch (error) {
         if (!(error instanceof FlaPreflightError)) throw error;
-        const classification = classifyForFlaRecovery(source.bytes);
-        trace = {
-          ...initialTrace(source),
-          classifierState: classification.state,
-          classifierReasonCodes: classification.reasonCodes,
-        };
-        if (classification.state !== 'RECOVERY_CANDIDATE') {
-          finishFlaProfile('fla.source.preflight', preflightStartedAt, {
-            requestId,
-            outcome: 'rejected',
-          });
-          return errorResponse(error.code, error.message, {
-            trace,
-            diagnostics: flaRecoveryFailureDiagnostics(classification.reasonCodes),
-          });
-        }
-
-        const normalized = normalizeRecoveryCandidate(source.bytes, classification);
-        trace = {
-          ...trace,
-          recoveryAttempted: true,
-          recoveryReasonCode: candidateReason(classification),
-        };
-        if (!normalized.applied) {
-          finishFlaProfile('fla.source.preflight', preflightStartedAt, {
-            requestId,
-            outcome: 'recovery-not-applied',
-          });
-          return errorResponse('MALFORMED_ARCHIVE', 'FLA compatibility recovery could not be prepared', {
-            trace,
-            diagnostics: flaRecoveryFailureDiagnostics([
-              ...classification.reasonCodes,
-              'RECOVERY_NORMALIZATION_NOT_APPLIED',
-            ]),
-          });
-        }
-
-        try {
-          // Recovery is permission to try a Panda-owned memory copy only.  The
-          // exact same strict production validator must accept that copy before
-          // any parser call is allowed.
-          preflight = preflightFlaBytes(
-            normalized.bytes,
-            source.basename,
-            source.sourcePath,
-          );
-        } catch (postError) {
+        const library = scope === 'library' && (error.code === 'XML_LIMIT_EXCEEDED' || error.code === 'MALFORMED_ARCHIVE')
+          ? await isolateLargeFlaLibrary(source.bytes, abortController.signal) : undefined;
+        if (library) {
           trace = {
-            ...trace,
+            ...initialTrace(source),
+            classifierState: library.classification.state,
+            classifierReasonCodes: library.classification.reasonCodes,
+            recoveryAttempted: true,
+            recoveryReasonCode: 'LARGE_STAGE_LIBRARY_ONLY',
             postNormalizationStrictResult: 'fail',
           };
-          if (postError instanceof FlaPreflightError) {
+          preflight = preflightFlaBytes(library.bytes, source.basename, source.sourcePath);
+          trace = { ...trace, ingestMode: 'library-only', recoveryApplied: true, postNormalizationStrictResult: 'pass' };
+        } else {
+          const classification = classifyForFlaRecovery(source.bytes);
+          trace = {
+            ...initialTrace(source),
+            classifierState: classification.state,
+            classifierReasonCodes: classification.reasonCodes,
+          };
+          if (classification.state !== 'RECOVERY_CANDIDATE') {
             finishFlaProfile('fla.source.preflight', preflightStartedAt, {
               requestId,
-              outcome: 'recovery-strict-validation-failed',
+              outcome: 'rejected',
             });
-            return errorResponse(postError.code, postError.message, {
+            return errorResponse(error.code, error.message, {
+              trace,
+              diagnostics: flaRecoveryFailureDiagnostics(classification.reasonCodes),
+            });
+          }
+
+          const normalized = normalizeRecoveryCandidate(source.bytes, classification);
+          trace = {
+            ...trace,
+            recoveryAttempted: true,
+            recoveryReasonCode: candidateReason(classification),
+          };
+          if (!normalized.applied) {
+            finishFlaProfile('fla.source.preflight', preflightStartedAt, {
+              requestId,
+              outcome: 'recovery-not-applied',
+            });
+            return errorResponse('MALFORMED_ARCHIVE', 'FLA compatibility recovery could not be prepared', {
               trace,
               diagnostics: flaRecoveryFailureDiagnostics([
                 ...classification.reasonCodes,
-                'POST_NORMALIZATION_STRICT_VALIDATION_FAILED',
+                'RECOVERY_NORMALIZATION_NOT_APPLIED',
               ]),
             });
           }
-          throw postError;
+
+          try {
+            // Recovery is permission to try a Panda-owned memory copy only.  The
+            // exact same strict production validator must accept that copy before
+            // any parser call is allowed.
+            preflight = preflightFlaBytes(
+              normalized.bytes,
+              source.basename,
+              source.sourcePath,
+            );
+          } catch (postError) {
+            trace = {
+              ...trace,
+              postNormalizationStrictResult: 'fail',
+            };
+            if (postError instanceof FlaPreflightError) {
+              finishFlaProfile('fla.source.preflight', preflightStartedAt, {
+                requestId,
+                outcome: 'recovery-strict-validation-failed',
+              });
+              return errorResponse(postError.code, postError.message, {
+                trace,
+                diagnostics: flaRecoveryFailureDiagnostics([
+                  ...classification.reasonCodes,
+                  'POST_NORMALIZATION_STRICT_VALIDATION_FAILED',
+                ]),
+              });
+            }
+            throw postError;
+          }
+          trace = {
+            ...trace,
+            ingestMode: 'compatibility-recovered',
+            recoveryApplied: true,
+            postNormalizationStrictResult: 'pass',
+          };
         }
-        trace = {
-          ...trace,
-          ingestMode: 'compatibility-recovered',
-          recoveryApplied: true,
-          postNormalizationStrictResult: 'pass',
-        };
       }
       finishFlaProfile('fla.source.preflight', preflightStartedAt, {
         requestId,
