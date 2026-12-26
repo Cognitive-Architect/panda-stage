@@ -9,7 +9,7 @@ import type { IpcMain } from 'electron';
 import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
-import { createFlaSymbolBrowser } from '../../src/main/ipc/fla-symbol-browser';
+import { createFlaSymbolBrowser, explainSymbolFailure } from '../../src/main/ipc/fla-symbol-browser';
 import { FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createDesktopFlaInspectionJobs } from '../../src/main/ipc/desktop-automation-fla';
@@ -21,6 +21,15 @@ import type { FlaParserWindowManager } from '../../src/main/windows/fla-parser-w
 import type { FlaInspectionIR, FlaWorkerStartRequest } from '../../src/shared/fla-import-api';
 
 vi.mock('electron', () => ({ BrowserWindow: class {} }));
+
+it('reports the failed frame and effect without leaking raw parser paths or changing the selected mode', () => {
+  const error = { code: 'RENDER_FAILED', message: 'private/path: unsupported frame filter interpolation: GlowFilter',
+    completedFrameCount: 1 };
+  expect(explainSymbolFailure(error)).toContain('第 2 帧');
+  expect(explainSymbolFailure(error)).toContain('发光');
+  expect(explainSymbolFailure(error)).not.toContain('private');
+  expect(explainSymbolFailure({ code: 'SOURCE_CHANGED' })).toContain('重新搜索');
+});
 
 async function twoActors() {
   const template = await JSZip.loadAsync(await readFile('tests/fixtures/fla-object-motion/R06-CHARACTER.fla'));

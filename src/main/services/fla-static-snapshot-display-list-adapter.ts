@@ -42,7 +42,7 @@ import {
 import {
   FLA_DISPLAY_LIST_IDENTITY_MATRIX,
   type FlaDisplayListElement,
-  type FlaDisplayListBlurFilter,
+  type FlaDisplayListFrameFilter,
   type FlaInstanceFilter,
   type FlaDisplayListFrameContext,
   type FlaDisplayListMatrix,
@@ -839,8 +839,8 @@ function parseStaticTextDescriptor(
   return { ok: true, value: { left, width, height, runs } };
 }
 
-function readInstanceFilters(instance: FlaXflElementBlock): readonly FlaInstanceFilter[] | null {
-  const container = directChild(instance.xml, instance.name, 'filters');
+function readInstanceFilters(instance: FlaXflElementBlock, containerName = 'filters'): readonly FlaInstanceFilter[] | null {
+  const container = directChild(instance.xml, instance.name, containerName);
   if (!container) return [];
   const nodes = getFlaXflDirectChildren(container.xml, container.name);
   if (nodes.length > 8) return null;
@@ -1888,8 +1888,8 @@ function sampleSolidShapeTween(
   };
 }
 
-type ClassicMotionFrameBlurResult =
-  | { readonly ok: true; readonly filter?: FlaDisplayListBlurFilter }
+type ClassicMotionFrameFilterResult =
+  | { readonly ok: true; readonly filter?: FlaDisplayListFrameFilter }
   | { readonly ok: false; readonly message: string };
 
 function parseClassicMotionBlurValue(raw: string | undefined): number | null {
@@ -1899,10 +1899,10 @@ function parseClassicMotionBlurValue(raw: string | undefined): number | null {
   return Number.isFinite(parsed) && parsed >= 0 && parsed <= 255 ? parsed : null;
 }
 
-function classicMotionFrameBlurFilter(
+function classicMotionFrameFilter(
   frame: FlaXflElementBlock,
   endpoint: 'start' | 'end',
-): ClassicMotionFrameBlurResult {
+): ClassicMotionFrameFilterResult {
   const frameChildren = getFlaXflDirectChildren(frame.xml, 'DOMFrame');
   const frameFilterContainers = frameChildren.filter((child) => child.name === 'frameFilters');
   if (frameFilterContainers.length > 1) {
@@ -1918,11 +1918,16 @@ function classicMotionFrameBlurFilter(
     const blurY = filter.attributes.blurY?.slice(0, 32) ?? 'default';
     return `BlurFilter (blurX=${blurX}, blurY=${blurY})`;
   };
-  const unsupported = (detail?: string): ClassicMotionFrameBlurResult => ({
+  const unsupported = (detail?: string): ClassicMotionFrameFilterResult => ({
     ok: false,
     message: `${endpoint} frame contains unsupported frame filter interpolation: ${filters
       .map(describeFilter).join(', ')}${detail ? `; ${detail}` : ''}`,
   });
+  if (filters.length === 1 && filters[0]?.name === 'GlowFilter') {
+    const glow = readInstanceFilters(frame, 'frameFilters')?.[0];
+    if (glow?.kind !== 'glow' || !glow.enabled) return unsupported();
+    return { ok: true, filter: { ...glow, kind: 'glow', enabled: true } };
+  }
   if (filters.length !== 1 || filters[0]?.name !== 'BlurFilter') return unsupported();
 
   const filter = filters[0]!;
@@ -1960,22 +1965,28 @@ function classicMotionFrameStructureRejectionReason(
       .map((child) => child.name).join(', ')}`;
   }
 
-  const filterResult = classicMotionFrameBlurFilter(frame, endpoint);
+  const filterResult = classicMotionFrameFilter(frame, endpoint);
   return filterResult.ok ? null : filterResult.message;
 }
 
-function interpolateClassicMotionFrameBlurFilter(
+function interpolateClassicMotionFrameFilter(
   startFrame: FlaXflElementBlock,
   endFrame: FlaXflElementBlock,
   progress: number,
-): ClassicMotionFrameBlurResult {
-  const startFilter = classicMotionFrameBlurFilter(startFrame, 'start');
+): ClassicMotionFrameFilterResult {
+  const startFilter = classicMotionFrameFilter(startFrame, 'start');
   if (!startFilter.ok) return startFilter;
-  const endFilter = classicMotionFrameBlurFilter(endFrame, 'end');
+  const endFilter = classicMotionFrameFilter(endFrame, 'end');
   if (!endFilter.ok) return endFilter;
   if (!startFilter.filter && !endFilter.filter) return { ok: true };
   if (!Number.isFinite(progress) || progress < 0 || progress > 1) {
     return { ok: false, message: 'motion filter progress must be finite and within 0..1' };
+  }
+  if (startFilter.filter?.kind === 'glow' || endFilter.filter?.kind === 'glow') {
+    // Both values have been normalized by the instance-filter reader. Retain
+    // an authored static glow; never invent values for an animated effect.
+    if (JSON.stringify(startFilter.filter) === JSON.stringify(endFilter.filter)) return startFilter;
+    return { ok: false, message: 'unsupported frame filter interpolation: changing GlowFilter' };
   }
   const from = startFilter.filter ?? { blurX: 0, blurY: 0, quality: 'low' as const, enabled: true as const, kind: 'blur' as const };
   const to = endFilter.filter ?? { blurX: 0, blurY: 0, quality: 'low' as const, enabled: true as const, kind: 'blur' as const };
@@ -3189,12 +3200,12 @@ function buildGraphicFrameContext(
     isMask: boolean,
   ): LayerSampleResult<{
     readonly elements: readonly FlaDisplayListElement[];
-    readonly frameFilter?: FlaDisplayListBlurFilter;
+    readonly frameFilter?: FlaDisplayListFrameFilter;
   }> => {
     // Animate's export still uses mask geometry when the mask layer is hidden.
     const sampleVisible = selection.visible || isMask;
     let elements: readonly FlaDisplayListElement[] = [];
-    let frameFilter: FlaDisplayListBlurFilter | undefined;
+    let frameFilter: FlaDisplayListFrameFilter | undefined;
     if (selection.kind === 'ik-pose' && sampleVisible) {
       const sampled = buildIkPoseFrameElements(selection.sourceFrame, selection.span, frameIndex,
         scope, selection.layerIndex, state, layerReasons);
@@ -3270,7 +3281,7 @@ function buildGraphicFrameContext(
       const incomingMotionSpan = indexedLayer?.spans.find((span) =>
         span.tweenType === 'motion' && span.endExclusive === selection.span.index);
       if (incomingMotionSpan) {
-        const authoredFilterResult = classicMotionFrameBlurFilter(frame, 'end');
+        const authoredFilterResult = classicMotionFrameFilter(frame, 'end');
         if (!authoredFilterResult.ok) return fail('RENDER_FAILED', authoredFilterResult.message);
         if (authoredFilterResult.filter) {
           const incomingPairRejectionReason = classicMotionFramePairRejectionReason(
@@ -3302,6 +3313,10 @@ function buildGraphicFrameContext(
           outgoingMotionSpan.duration,
         )) {
         motionSpanMetadata = true;
+        if (!frameFilter) {
+          const authored = classicMotionFrameFilter(frame, 'start');
+          if (authored.ok && authored.filter?.kind === 'glow') frameFilter = authored.filter;
+        }
         const rawSync = outgoingMotionSpan.sourceFrame.attributes.motionTweenSync;
         motionSync = rawSync === undefined ? undefined : rawSync === 'true';
       }
@@ -3439,7 +3454,7 @@ function buildGraphicFrameContext(
       if (syncedStartElements.length !== endParsed.value.length || syncedStartElements.length === 0) {
         return rejectTween('Classic Motion endpoints must preserve the same non-empty display element count');
       }
-      const interpolatedFrameFilter = interpolateClassicMotionFrameBlurFilter(
+      const interpolatedFrameFilter = interpolateClassicMotionFrameFilter(
         startFrame,
         endFrame,
         progress,

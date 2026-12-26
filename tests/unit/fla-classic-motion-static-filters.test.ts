@@ -17,6 +17,8 @@ function symbolItemXml(name: string, framesXml: string): string {
 }
 
 async function buildClassicMotionFla(options: {
+  readonly frameStart?: string;
+  readonly frameEnd?: string;
   readonly startFilters?: string;
   readonly endFilters?: string;
   readonly startColor?: string;
@@ -32,13 +34,13 @@ async function buildClassicMotionFla(options: {
     `<matrix><Matrix ${startMatrix}/></matrix>` +
     (options.startColor ? `<color><Color ${options.startColor}/></color>` : '') +
     (options.startFilters ? `<filters>${options.startFilters}</filters>` : '') +
-    `</DOMSymbolInstance></elements></DOMFrame>` +
+    `</DOMSymbolInstance></elements>` + (options.frameStart ?? '') + '</DOMFrame>' +
     `<DOMFrame index="4" duration="1" keyMode="9728"><elements>` +
     `<DOMSymbolInstance libraryItemName="Tile" symbolType="graphic">` +
     `<matrix><Matrix ${endMatrix}/></matrix>` +
     (options.endColor ? `<color><Color ${options.endColor}/></color>` : '') +
     (options.endFilters ? `<filters>${options.endFilters}</filters>` : '') +
-    `</DOMSymbolInstance></elements></DOMFrame>`;
+    `</DOMSymbolInstance></elements>` + (options.frameEnd ?? '') + '</DOMFrame>';
 
   const zip = new JSZip();
   zip.file('DOMDocument.xml', '<DOMDocument width="300" height="200" frameRate="24"/>');
@@ -48,6 +50,24 @@ async function buildClassicMotionFla(options: {
 }
 
 describe('Classic Motion static instance filter preservation (S01-A)', () => {
+  it('retains identical layer glow on the opening, tweened and closing frames with the original silhouette', async () => {
+    const glow = '<frameFilters><GlowFilter blurX="26" blurY="26" color="#123456"/></frameFilters>';
+    const bytes = await buildClassicMotionFla({ frameStart: glow, frameEnd: glow });
+    const prepared = await prepareFlaStaticSnapshotDisplaySource(bytes, 'preview');
+    if (!prepared.ok) throw Error(prepared.message);
+    const catalog = await buildRenderableTargetCatalog(bytes, undefined, {}, prepared.source);
+    if (!catalog.ok) throw Error(catalog.message);
+    const target = catalog.entries.find(entry => entry.target.sourceLibraryItemName === 'MotionRoot')!.target;
+    for (const selectedFrameIndex of [0, 2, 4]) {
+      const r = await buildSvgForRenderTarget(bytes, { ...target, selectedFrameIndex }, undefined, prepared.source);
+      if (!r.ok) throw Error(r.message);
+      expect(r.svg).toContain('stdDeviation="13 13"');
+      expect(r.svg).toContain('flood-color="#123456"');
+      expect(r.svg).toContain('filter="url(#fla-instance-filter-');
+      expect(r.svg).toContain('SourceGraphic');
+    }
+  });
+
   it('keeps inner knockout Glow and an explicit AIR color matrix in authored order', async () => {
     const filters = '<GlowFilter inner="true" knockout="true" blurX="6" blurY="8"/>' +
       '<AdjustColorFilter matrix="1 0 0 0 51 0 0.5 0 0 0 0 0 1 0 -51 0 0 0 1 0"/>';

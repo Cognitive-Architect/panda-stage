@@ -47,12 +47,30 @@ function data(result: DesktopAutomationResult) {
   return result.data;
 }
 
+const Failure = z.object({
+  code: z.string().optional(), message: z.string().optional(), completedFrameCount: z.int().nonnegative().optional(),
+});
+
+export function explainSymbolFailure(error: unknown) {
+  const info = Failure.safeParse(error).data;
+  const frame = info?.completedFrameCount === undefined ? '此元件' : '第 ' + (info.completedFrameCount + 1) + ' 帧';
+  const message = info?.message ?? '';
+  if (info?.code === 'SOURCE_CHANGED') return '来源已更新，请重新搜索。';
+  if (info?.code === 'SYMBOL_NOT_FOUND') return '未找到这个元件，请重新搜索。';
+  if (info?.code === 'FRAME_OUT_OF_RANGE') return '该帧已超出元件范围，请重新选帧。';
+  if (message.includes('GlowFilter')) return frame + '的发光效果暂不支持，可改用已预览的静帧。';
+  if (/filter interpolation|unsupported.*filter/iu.test(message)) return frame + '的滤镜暂不支持，可改用已预览的静帧。';
+  if (info?.code?.includes('TIMEOUT')) return frame + '处理超时，请稍后重试。';
+  if (info?.code?.includes('BUDGET') || info?.code?.includes('LIMIT')) return frame + '超出处理容量，请尝试静帧或较小的部件。';
+  return frame + '未能按当前方式生成，请换一帧或更换采用方式。';
+}
+
 async function ready(read: () => DesktopAutomationResult, signal: AbortSignal) {
   for (;;) {
     signal.throwIfAborted();
     const state = data(read());
     if (state.status === 'completed') return state;
-    if (state.status !== 'running') throw Error('该元件无法按当前方式准备，请换一帧或更换采用方式。');
+    if (state.status !== 'running') throw Error(explainSymbolFailure(state.error));
     await delay(100, undefined, { signal });
   }
 }
