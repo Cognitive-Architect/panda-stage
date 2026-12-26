@@ -10,6 +10,7 @@ import { multiplyAffineMatrices } from '../../shared/affine-matrix';
  */
 
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { FlaInstanceProjection } from '../../shared/fla-instance-projection';
 import { invertAffineMatrix } from '../../shared/affine-matrix';
 import { flaRgbaAttributeNames, readFlaRgbaTransform, type FlaRgbaTransform } from '../../shared/fla-instance-color';
@@ -243,15 +244,13 @@ function decodeXmlEntities(value: string): string {
 }
 
 function findTagEnd(xml: string, start: number): number {
-  let quote = '';
   for (let index = start + 1; index < xml.length; index += 1) {
     const char = xml[index];
-    if (quote) {
-      if (char === quote) quote = '';
-      continue;
-    }
     if (char === '"' || char === "'") {
-      quote = char;
+      // Edge paths can occupy most of the document. Skip quoted values in
+      // one native scan, preserving literal '>' and the opposite quotation.
+      index = xml.indexOf(char, index + 1);
+      if (index < 0) return -1;
       continue;
     }
     if (char === '>') return index + 1;
@@ -314,12 +313,12 @@ function parseTagToken(xml: string, start: number, readAttributes = true): XmlTo
   const nameMatch = content.match(/^([^\s/>]+)/u);
   if (!nameMatch) return null;
   const name = nameMatch[1] as string;
-  const selfClosing = !closing && /\/\s*$/u.test(content);
+  const selfClosing = !closing && content.endsWith('/');
   // Subtree-boundary scans need only structural tokens. Re-decoding every
   // descendant's attributes for each ancestor dominates large gradient inputs.
   // Keep quote-aware tag boundaries and nesting checks identical in both paths.
   if (!readAttributes) return { start, end, name, closing, selfClosing, attributes: {} };
-  const attributeText = content.slice(name.length).replace(/\/\s*$/u, '');
+  const attributeText = content.slice(name.length, selfClosing ? -1 : undefined);
   const attributes: Record<string, string> = {};
   const attributePattern = /([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/gu;
   for (const match of attributeText.matchAll(attributePattern)) {
@@ -370,12 +369,44 @@ function firstElementToken(xml: string, name?: string): XmlToken | null {
   return null;
 }
 
+// Nested timelines commonly read the very same XML for every pose, both
+// for painting and for authoring. Reuse immutable children for one batch
+// only. No display state, transforms, frame indices or failures are shared.
+type XflFrameCache = {
+  rows: Map<string, { parent: string; children: readonly FlaXflElementBlock[] }>;
+  chars: number;
+  nodes: number;
+};
+const frameCache = new AsyncLocalStorage<XflFrameCache>();
+
+export async function withFlaFrameCache<T>(work: () => Promise<T>): Promise<T> {
+  const cache: XflFrameCache = { rows: new Map(), chars: 0, nodes: 0 };
+  try { return await frameCache.run(cache, work); }
+  finally { cache.rows.clear(); }
+}
+
 /** Returns up to maxChildren immediate children, skipping each complete subtree. */
 export function getFlaXflDirectChildren(
   elementXml: string,
   parentName: string,
   maxChildren = Infinity,
 ): readonly FlaXflElementBlock[] {
+  const cache = maxChildren === Infinity ? frameCache.getStore() : undefined;
+  if (!cache) return scanDirectChildren(elementXml, parentName, maxChildren);
+  const held = cache.rows.get(elementXml);
+  if (held?.parent === parentName) return held.children;
+  const children = scanDirectChildren(elementXml, parentName, maxChildren);
+  // When full, keep scanning normally. Explicit limits always use the scanner.
+  if (!held && children.length && cache.chars + elementXml.length <= 16 * 1024 * 1024 &&
+    cache.nodes + children.length <= 32_768) {
+    cache.chars += elementXml.length;
+    cache.nodes += children.length;
+    cache.rows.set(elementXml, { parent: parentName, children });
+  }
+  return children;
+}
+
+function scanDirectChildren(elementXml: string, parentName: string, maxChildren: number): readonly FlaXflElementBlock[] {
   const opening = firstElementToken(elementXml, parentName);
   if (!opening) return [];
   const parentEnd = matchingElementEnd(elementXml, opening);

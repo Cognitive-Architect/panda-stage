@@ -81,9 +81,10 @@ import {
   resolveFlaGraphicPlaybackMode,
   type FlaNestedGraphicFrameSelection,
 } from './fla-nested-graphic-frame-selector';
-import type {
-  FlaStaticSnapshotDisplaySource,
-  FlaStaticSnapshotDisplaySourceExecution,
+import {
+  withFlaFrameCache,
+  type FlaStaticSnapshotDisplaySource,
+  type FlaStaticSnapshotDisplaySourceExecution,
 } from './fla-static-snapshot-display-list-adapter';
 import {
   buildSvgForResolvedDisplayList,
@@ -1932,9 +1933,11 @@ export class FlaPartPreviewService {
    * The preview plan remains the authority for the selected Scene0/F1
    * occurrence; child Graphic contents are flattened into SVG frame assets.
    */
-  async buildGraphicDefinitionFrameBatch(
-    identity: FlaGraphicInstancePlanIdentity,
-  ): Promise<FlaGraphicDefinitionFrameBatchResult> {
+  buildGraphicDefinitionFrameBatch(identity: FlaGraphicInstancePlanIdentity): Promise<FlaGraphicDefinitionFrameBatchResult> {
+    return withFlaFrameCache(() => this.buildFrameBatch(identity));
+  }
+
+  private async buildFrameBatch(identity: FlaGraphicInstancePlanIdentity): Promise<FlaGraphicDefinitionFrameBatchResult> {
     const held = this.getValidHeldResult(identity.planId);
     if (
       !held ||
