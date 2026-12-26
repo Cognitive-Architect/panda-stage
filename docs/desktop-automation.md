@@ -704,6 +704,8 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 
 For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <existing folder>` before the command. Inspect each returned `imagePath` and remove the generated subfolder when done. Unsupported formats retain Base64. Definition thumbnails do not prove stage rendering.
 
+- 给整图角色复用独立表情层时，在一镜把表情层挂到身体并摆好。选表情层，展开「跨镜装脸」，预览每镜已勾选的全部出场后采纳。同镜多人请按图层区分。新装的是表情层初始脸及其相对位置、大小和方向，带入目标身体当前的显隐和淡入淡出安排。后续调整显隐时应同时选中两层。每镜变脸的时点由该镜自己编排。不同身体图像、中途切换姿态、遮罩或已有其他角色挂接的出场要单独核对。已有手调默认保留，勾选「重新对位」只改基础位置关系。
+- 自动化沿用 `layer.copy.plan`，传源 `shotId / layerId` 与 `operation: {kind: "face-follow"}`。返回其他镜头中同一整图角色同一初始姿态的 `choices`。按需挑选后加 `targets: [{shotId, bodyLayerId}]`，再计划或用 `layer.copy.apply` 一次写入。调整已有位置必须同时给目标 `faceLayerId`。计划中可用 `previewShotId` 预览选中的一镜。层名只供辨认，请用编号选具体出场。
 - 用 `layer.copy.plan/apply` 预览并提交复制、阵列或平铺。复制属性键用 `timeline.keys.retime.plan/apply` 的 copy，指定 targetTimeMs，可选兼容的 targetLayerId。默认保护现有键，覆盖前核对 plan.replacedKeys。混合平移用 `timeline.shift.plan/apply`，指定 dialogueIds、eventIds、layerMotionSpans 和 deltaMs。核对实际帧吸附、共享音频 split/include 及 skipped，剔除跳过项再提交。
 - 原子 batch 共用一次版本检查。素材、角色创建与定义、实例、骨骼、图层键按 help 的子集组合。创建角色用 as 命名，后续定义编辑或建骨用 characterId 的 {ref: 别名}。独立 sequence 用真实 ID，逐项核对结果。
 - `dialogue.schedule.plan/apply` 保留原编号，重名用 manualAudioAssetId 指定，静音用 null，确认延长镜头后再提交。查 dialogue-anchors 和 timeline-events 核对联动。共享样式用 subtitle.style.edit。

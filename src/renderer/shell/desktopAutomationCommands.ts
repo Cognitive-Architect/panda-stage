@@ -104,6 +104,7 @@ import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopA
 import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
 import { applyMotionBorrow, applyMotionBorrowReapply, planMotionBorrow, planMotionBorrowReapply } from '../../domain/services/MotionBorrowService';
 import { planCharacterAppearanceSwitch, planCharacterMotionTemplate } from '../../domain/services/CharacterMotionTemplateService';
+import { facePlacementChoices, missingFace } from '../../domain/services/FacePlacementCopy';
 import { prepareDesktopLayerCopy, prepareDesktopLayerLayout } from './desktopAutomationLayerLayout';
 import { applyDesktopGraphicShape } from './desktopAutomationGraphicShape';
 import { applyDesktopGraphicNodeAuthoring } from './desktopAutomationGraphicNodeAuthoring';
@@ -1666,11 +1667,28 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'layer.copy.plan' || command.name === 'layer.copy.apply') {
-      const prepared = prepareDesktopLayerCopy(current.project, command);
+      const face = command.operation.kind === 'face-follow' ? command.operation : undefined;
+      const project = face ? canonical?.project : current.project;
+      if (!project || (face && !project.shots.some(row => row.id === command.shotId)))
+        throw new Error('请选择正式镜头中的表情层。');
+      if (face && command.name === 'layer.copy.plan' && !face.targets) {
+        const shot = project.shots.find(row => row.id === command.shotId);
+        const layer = shot?.layers.find(row => row.id === command.layerId);
+        if (!layer || !shot) throw new Error('请选择已挂在身体上的表情层。');
+        const choices = facePlacementChoices(project, shot, layer);
+        return { ok: true, data: { revision: current.revision, choices, count: choices.filter(missingFace).length } };
+      }
+      const prepared = prepareDesktopLayerCopy(project, command);
       const count = prepared.layers.length;
-      if (command.name === 'layer.copy.plan') return { ok: true, data: { revision: current.revision, count } };
-      editorProjectStore.editProject(() => prepared.project, '复制图层');
-      return outcome(current.revision, { command: command.name, count, layerIds: prepared.layers.map(layer => layer.id) });
+      const receipt = 'added' in prepared ? { added: prepared.added, adjusted: prepared.adjusted } : {};
+      if (command.name === 'layer.copy.plan') {
+        if (face?.previewShotId && !face.targets?.some(row => row.shotId === face.previewShotId))
+          throw new Error('预览镜头必须在所选出场内。');
+        const preview = face?.previewShotId ? { previewed: previewDraft(prepared.project, face.previewShotId, 'shot') } : {};
+        return { ok: true, data: { revision: current.revision, count, ...receipt, ...preview } };
+      }
+      if (count) editorProjectStore.editProject(() => prepared.project, face ? '跨镜装脸' : '复制图层');
+      return outcome(current.revision, { command: command.name, count, ...receipt, layerIds: prepared.layers.map(layer => layer.id) });
     }
     if (command.name === 'layer.layout.plan' || command.name === 'layer.layout.apply') {
       const prepared = prepareDesktopLayerLayout(current.project, command);

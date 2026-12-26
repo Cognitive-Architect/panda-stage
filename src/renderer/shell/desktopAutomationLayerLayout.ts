@@ -1,13 +1,16 @@
-import { LayerService, planLayerLayout, type Project } from '../../domain';
+import { LayerService, planLayerLayout, type Layer, type Project } from '../../domain';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'layer.layout.plan' | 'layer.layout.apply' }>;
 
 type CopyCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'layer.copy.plan' | 'layer.copy.apply' }>;
 
-export function prepareDesktopLayerCopy(project: Project, { shotId, layerId, operation }: CopyCommand) {
+export function prepareDesktopLayerCopy(project: Project, { shotId, layerId, operation }: CopyCommand): {
+  project: Project; layers: readonly Layer[]; added?: number; adjusted?: number;
+} {
   const service = new LayerService();
   switch (operation.kind) {
+    case 'face-follow': return service.copyFacePlacement(project, shotId, layerId, operation.targets ?? []);
     case 'duplicate': {
       const copy = service.duplicateLayer(project, shotId, layerId, operation.destinationShotId, operation.timeMs);
       return { project: copy.project, layers: [copy.layer] };

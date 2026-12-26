@@ -45,6 +45,25 @@
   grid-template-columns: var(--inspector-label-width) minmax(64px, 70px) minmax(0, 1fr);
 }
 
+.face-placement-copy > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-1);
+  margin-block: var(--ui-space-1);
+}
+
+.face-placement-copy label {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-1);
+  min-width: 0;
+}
+
+.face-placement-copy input[type='checkbox'] {
+  width: auto;
+}
+
 .layer-parent-handoff-target {
   display: flex;
   min-width: 0;

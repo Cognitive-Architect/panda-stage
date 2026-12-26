@@ -417,6 +417,9 @@ const DialogueScheduleShape = { ...GuardedScene, startMs: TimeMsSchema, gapMs: T
 const ArrayPlacement = { count: z.int().positive(), orientation: z.enum(['keep', 'align']) };
 const TileOptions = { startTimeMs: TimeMsSchema.optional(), hideTemplate: z.boolean().optional() };
 const LayerCopyShape = { ...GuardedScene, layerId: z.uuid(), operation: z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('face-follow'), targets: z.array(z.strictObject({
+    shotId: z.uuid(), bodyLayerId: z.uuid(), faceLayerId: z.uuid().optional(),
+  })).min(1).optional(), previewShotId: z.uuid().optional() }),
   z.strictObject({ kind: z.literal('duplicate'), destinationShotId: z.uuid().optional(), timeMs: TimeMsSchema.optional() }),
   z.strictObject({ kind: z.literal('grid'), rows: z.int().positive(), cols: z.int().positive(),
     spacingX: z.number(), spacingY: z.number(), origin: ArrayPoint.optional() }),
