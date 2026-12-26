@@ -256,12 +256,21 @@ it('discovers the real FLA render target, polls its preview and commits only the
     expect(rasterize).not.toHaveBeenCalled();
     expect(await run('fla.inspect.preview', { jobId, candidateId: 'fla-render-target-0000000000000000' }))
       .toMatchObject({ ok: false, code: 'NOT_FOUND' });
-    const { data: { previewId } } = await run('fla.inspect.preview', { jobId, candidateId: scene.target.renderTargetId });
-    const receipt = await vi.waitFor(async () => {
-      const status = await run('fla.inspect.preview.status', { jobId, previewId });
-      expect(status).toMatchObject({ ok: true, data: { status: 'completed', pngBase64: png.toString('base64') } });
-      return status.data;
-    });
+    const render = async (symbolVisibility: { hiddenId?: string }) => {
+      const started = await run('fla.inspect.preview', { jobId, candidateId: scene.target.renderTargetId, symbolVisibility });
+      expect(started.ok).toBe(true);
+      return vi.waitFor(async () => {
+        const status = await run('fla.inspect.preview.status', { jobId, previewId: started.data.previewId });
+        expect(status).toMatchObject({ ok: true, data: { status: 'completed', pngBase64: png.toString('base64') } });
+        return status.data;
+      });
+    };
+    const original = await render({});
+    expect(original.symbolChoices.items).toHaveLength(2);
+    rasterize.mockClear();
+    const receipt = await render({ hiddenId: original.symbolChoices.items[1].id });
+    const { previewId } = receipt;
+    expect(rasterize).toHaveBeenCalledWith(expect.objectContaining({ svg: expect.stringContaining('<g opacity="0"') }));
     expect(rasterize).toHaveBeenCalledTimes(1);
     const projects = new ProjectService();
     const target = await projects.createAt(dir, '快照目标', { name: '快照目标' });
@@ -310,6 +319,7 @@ it('discovers the real FLA render target, polls its preview and commits only the
     expect(jobs.snapshotSession(jobId, fresh!)).toBe(done.sessionId);
     expect(await jobs.refreshSnapshot({ ...retry, previewId: fresh! })).toBe(fresh);
     expect(rasterize).toHaveBeenCalledTimes(3);
+    expect(rasterize).toHaveBeenLastCalledWith(expect.objectContaining({ svg: expect.stringContaining('<g opacity="0"') }));
     expect(snapshots.getConfirmedPreviewCount(done.sessionId)).toBe(1);
     const refreshed = DesktopAutomationRendererRequestSchema.parse({ ...request, command: { ...retry, previewId: fresh } });
     if (refreshed.command.name !== 'fla.snapshot.import') throw new Error('Unexpected command');
@@ -372,6 +382,34 @@ it('discovers the real FLA render target, polls its preview and commits only the
         capability: { flaContents: 'unverified', editableParts: 'unverified' } }] } });
     const create = new FlaCharacterCreateService({ projectService: projects, partPreviewService: parts,
       getCurrentProjectSnapshot: () => ({ ...store.getSnapshot()!, openInstanceId: store.getProjectInstanceId() }) });
+    const sibling = directory.candidates.find((entry: { target: { kind: string } }) => entry.target.kind === 'graphic-symbol');
+    const siblingStart = await run('fla.inspect.parts', { jobId, purpose: 'parts', candidateId: sibling.target.renderTargetId });
+    const siblingKey = { jobId, previewId: siblingStart.data.previewId };
+    const siblingStatus = await vi.waitFor(async () => {
+      const response = await run('fla.inspect.parts.status', siblingKey);
+      expect(response).toMatchObject({ ok: true, data: { status: 'completed' } });
+      return response.data;
+    });
+    expect(await run('library.preview', { candidates: [{ ...card, flaJobId: jobId }] })).toMatchObject({
+      data: { results: [{ capability: { editableParts: 'supported' } }] },
+    });
+    const olderPose = { jobId, previewId: partsId, unitId: partPlan.units[0].unitId };
+    expect(await run('fla.inspect.parts.status', olderPose)).toMatchObject({
+      ok: true, data: { confirmation: partPlan.confirmation, image: { unitId: olderPose.unitId } },
+    });
+    expect(parts.invalidatePart(done.sessionId, partPlan.plan.planId, olderPose.unitId)).toBe(true);
+    expect(jobs.ownsCharacterParts(jobId, partsId, partPlan.confirmation)).toBe(false);
+    expect(await run('fla.inspect.parts.status', olderPose)).toMatchObject({
+      ok: true, data: { units: [expect.objectContaining({ partStatus: 'invalidated' }), expect.any(Object)] },
+    });
+    expect(await run('fla.inspect.parts.refetch', { ...olderPose, unitId: 'part-000000000000' })).toMatchObject({ ok: false });
+    const repaired = await run('fla.inspect.parts.refetch', olderPose);
+    expect(repaired).toMatchObject({ ok: true, data: { status: 'completed', rasterCount: 2,
+      refetchedUnitIds: [olderPose.unitId], image: { mimeType: 'image/png' } } });
+    expect(jobs.ownsCharacterParts(jobId, partsId, partPlan.confirmation)).toBe(true);
+    expect((await run('fla.inspect.parts.status', siblingKey)).data).toEqual(siblingStatus);
+    await run('fla.inspect.parts.cancel', siblingKey);
+    expect((await run('fla.inspect.parts.status', olderPose)).data.confirmation).toEqual(partPlan.confirmation);
     const api = { createCharacterFromParts: async (value: Parameters<FlaCharacterCreateService['commit']>[0]) =>
       ({ ok: true as const, status: 'COMMITTED' as const, result: await create.commit(value) }), getCharacterCreateStatus: create.getStatus.bind(create) };
     const partsRequest = DesktopAutomationRendererRequestSchema.parse({ ...request, deadlineMs: Date.now() + 4000,

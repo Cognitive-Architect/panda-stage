@@ -82,6 +82,48 @@ describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse looku
     expect(findMatchingFlaSnapshotAsset(project, 'c'.repeat(64), target, pixels)).toBeUndefined();
   });
 
+  it('does not evict a good part plan when another pose is cancelled or fails at capacity', async () => {
+    const targets = Array.from({ length: 10 }, (_, index) => fakeTarget(index));
+    const sessionId = randomUUID();
+    const held = new Set<string>();
+    const service = inspectionService(sessionId, 'a'.repeat(64));
+    const snapshots = { catalog: async () => ({
+      ok: true, directory: { items: targets.map(target => ({ target, isBlank: false, previewSupported: true })),
+        total: targets.length, hasMore: false },
+    }) };
+    const parts = {
+      preview: async ({ requestId, generation }: { requestId: string; generation: number }) => {
+        if (generation === 10) return { ok: false, error: { code: 'RENDER_FAILED', message: 'broken pose' } };
+        held.add(requestId);
+        return { ok: true, status: 'PREVIEW_READY', capability: 'EDITABLE_PARTS_READY',
+          planId: requestId, target: targets[generation - 1], poseIdentity: 'b'.repeat(64) };
+      },
+      getPlan: (id: string) => held.has(id) ? { planId: id } : null,
+      getPreviewParts: (id: string) => held.has(id) ? [] : null,
+      cancel: ({ requestId }: { requestId: string }) => ({ accepted: held.delete(requestId) }),
+    };
+    const jobs = createDesktopFlaInspectionJobs(service as unknown as Parameters<typeof createDesktopFlaInspectionJobs>[0],
+      snapshots as unknown as Parameters<typeof createDesktopFlaInspectionJobs>[1],
+      parts as unknown as Parameters<typeof createDesktopFlaInspectionJobs>[2]);
+    const started = jobs.start('D:/fixture/actor.fla');
+    if (!started.ok) throw new Error(started.message);
+    const jobId = started.data.jobId as string;
+    await vi.waitFor(() => expect(jobs.status(jobId, 0, 10)).toMatchObject({ data: { status: 'completed' } }));
+    await jobs.catalog(jobId, false, { search: '', offset: 0 });
+    const ids: string[] = [];
+    for (const [index, target] of targets.entries()) {
+      const queued = jobs.startParts(jobId, target.renderTargetId, 'parts');
+      if (!queued.ok) throw new Error(queued.message);
+      ids.push(queued.data.previewId as string);
+      await Promise.resolve();
+      if (index === 7) expect(jobs.cancelParts(jobId, ids[index]!)).toMatchObject({ data: { accepted: true } });
+    }
+    expect(held.size).toBe(8);
+    expect(jobs.partStatus(jobId, ids[0]!)).toMatchObject({ ok: true, data: { status: 'completed' } });
+    expect(jobs.partStatus(jobId, ids[9]!)).toMatchObject({ ok: true, data: { status: 'failed' } });
+    jobs.close();
+  });
+
   it('retains four distinct pose previews simultaneously and refreshes only the expired one', async () => {
     const targets = [1, 2, 3, 4].map(fakeTarget);
     const sessionId = randomUUID();

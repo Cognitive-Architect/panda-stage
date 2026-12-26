@@ -7,11 +7,11 @@ import type { DesktopFlaSequenceManifest, DesktopAutomationRendererRequest, Desk
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
 import type { FlaVideoPreviewRequest, FlaVideoPreviewResponse } from '../../shared/fla-video-api';
 import type { FlaInspectionResponse } from '../../shared/fla-import-api';
-import type { FlaRenderTarget, FlaRenderableTargetCatalogOptions, FlaStaticSnapshotPreviewResponse } from '../../shared/fla-static-snapshot-api';
+import type { FlaRenderTarget, FlaRenderableTargetCatalogOptions, FlaStaticSnapshotPreviewResponse, FlaSymbolVisibility } from '../../shared/fla-static-snapshot-api';
 import type { FlaStaticSnapshotRenderSession } from '../services/fla-static-snapshot-render-session';
 import type { FlaCharacterCreateRequest } from '../../shared/fla-character-create-api';
 import type { FlaGraphicInstanceCommitRequest } from '../../shared/fla-graphic-instance-api';
-import type { FlaPartPreviewRequest, FlaPartPreviewResponse } from '../../shared/fla-part-preview-api';
+import { FLA_PART_PREVIEW_LIMITS, type FlaPartPreviewRequest, type FlaPartPreviewResponse } from '../../shared/fla-part-preview-api';
 import type { FlaPartPreviewService } from '../services/FlaPartPreviewService';
 import type { FlaImportService } from '../services/FlaImportService';
 
@@ -41,15 +41,34 @@ type SequenceServices = {
 };
 
 type SnapshotImport = Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.snapshot.import' }>;
+type ShownSnapshot = { snapshot: SnapshotImport['snapshot']; symbolVisibility?: FlaSymbolVisibility };
 type SnapshotPreview = {
+  symbolVisibility?: FlaSymbolVisibility;
   id: string;
   target: FlaRenderTarget;
   started?: boolean;
   cancelled?: boolean;
   response?: Pick<Extract<FlaStaticSnapshotPreviewResponse, { ok: true }>,
-    'ok' | 'sha256' | 'maskWarning' | 'ikPoseWarning' | 'projectionWarning'>
+    'ok' | 'sha256' | 'maskWarning' | 'ikPoseWarning' | 'projectionWarning' | 'symbolChoices'>
     | Extract<FlaStaticSnapshotPreviewResponse, { ok: false }>;
 };
+type EditableParts = Extract<FlaPartPreviewResponse, { capability: 'EDITABLE_PARTS_READY' }>;
+type WholePose = Extract<FlaPartPreviewResponse, { capability: 'WHOLE_IMAGE_ONLY' }>;
+type PartPreview = {
+  id: string;
+  generation: number;
+  refetchGeneration: number;
+  purpose: 'parts' | 'graphic-instance';
+  target: NonNullable<FlaCastingEvidence['partTarget']>;
+  response?: Exclude<FlaPartPreviewResponse, EditableParts | WholePose>
+    | Pick<EditableParts, 'ok' | 'status' | 'capability' | 'planId' | 'poseIdentity' | 'target'>
+    | Pick<WholePose, 'ok' | 'status' | 'capability' | 'reason' | 'canPickPart' | 'stage'>;
+  cancelled?: boolean;
+  failed?: boolean;
+};
+const partImage = (bytes: Uint8Array) => ({
+  mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
+});
 type Job = {
   id: string;
   startedAt: number;
@@ -58,13 +77,14 @@ type Job = {
   cancelled: boolean;
   settled: boolean;
   result?: ReturnType<typeof inspectionReceipt>;
-  parts?: { id: string; generation: number; purpose: 'parts' | 'graphic-instance'; target: NonNullable<FlaCastingEvidence['partTarget']>; response?: FlaPartPreviewResponse; cancelled?: boolean; failed?: boolean };
+  parts?: Map<string, PartPreview>;
+  partGeneration?: number;
   sequence?: SequenceJob;
   video?: { id: string; status: 'running' | 'cancelled' | 'completed' | 'failed'; response?: FlaVideoPreviewResponse };
   targets?: Map<string, FlaRenderTarget>;
   previewTail?: Promise<void>;
   previews?: Map<string, SnapshotPreview>;
-  shown?: Map<string, SnapshotImport['snapshot']>;
+  shown?: Map<string, ShownSnapshot>;
   metrics?: {
     operationCount: number;
     preparedCount: number;
@@ -98,7 +118,7 @@ function inspectionReceipt(result: FlaInspectionResponse) {
 /** Only receipts are owned here. The existing FLA inspector owns parsing and session lifetime. */
 export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, 'inspectSource' | 'cancel' | 'getSession'>,
   snapshots?: Pick<FlaStaticSnapshotRenderSession, 'catalog' | 'preview' | 'cancel' | 'getConfirmedPreview'>,
-  parts?: Pick<FlaPartPreviewService, 'preview' | 'cancel' | 'getPlan'>,
+  parts?: Pick<FlaPartPreviewService, 'preview' | 'cancel' | 'getPlan' | 'getPreviewParts' | 'refetchPart'>,
   sequences?: SequenceServices,
   videos?: Pick<FlaEmbeddedVideoService, 'previewFromFlaSession' | 'cancelVideoPreview'>) {
   const jobs = new Map<string, Job>();
@@ -126,7 +146,12 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
   };
   const targetKey = (target: FlaRenderTarget) => `${target.renderTargetId}:${target.selectedFrameIndex ?? 0}`;
   const findPreview = (job: Job | undefined, previewId: string) => job?.previews?.get(previewId);
-  function renderSnapshot(job: Job, sessionId: string, target: FlaRenderTarget, refetch = false) {
+  function rememberShown(job: Job, previewId: string, receipt: ShownSnapshot) {
+    const shown = job.shown ??= new Map<string, ShownSnapshot>();
+    shown.set(previewId, receipt);
+    if (shown.size > 64) shown.delete(shown.keys().next().value!);
+  }
+  function renderSnapshot(job: Job, sessionId: string, target: FlaRenderTarget, symbolVisibility?: FlaSymbolVisibility, refetch = false) {
     const previews = job.previews ??= new Map<string, SnapshotPreview>();
     while (previews.size >= MAX_RETAINED_PREVIEWS) {
       const oldestNonOk = [...previews.entries()].find(([, entry]) => entry.cancelled || (entry.response && !entry.response.ok));
@@ -135,7 +160,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       previews.delete(oldestSettled[0]);
     }
     const id = randomUUID();
-    const preview: SnapshotPreview = { id, target };
+    const preview: SnapshotPreview = { id, target, symbolVisibility };
     previews.set(id, preview);
     const metrics = ensureMetrics(job);
     metrics.operationCount += 1;
@@ -152,15 +177,15 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (preview.cancelled || live(job.id)?.job !== job || previews.get(id) !== preview) return;
       preview.started = true;
       const response = await snapshots!.preview({ format: 'fla-static-snapshot-preview', version: 1, requestId: id,
-        sessionId, target });
+        sessionId, target, symbolVisibility });
       if (preview.cancelled || job.cancelled || previews.get(id) !== preview) return;
       if (!response.ok) {
         preview.response = response;
         return;
       }
       // Only the render session owns PNGs and their eviction budget.
-      const { sha256, maskWarning, ikPoseWarning, projectionWarning } = response;
-      preview.response = { ok: true, sha256, maskWarning, ikPoseWarning, projectionWarning };
+      const { sha256, maskWarning, ikPoseWarning, projectionWarning, symbolChoices } = response;
+      preview.response = { ok: true, sha256, maskWarning, ikPoseWarning, projectionWarning, symbolChoices };
       if (metrics.firstReadyMs === undefined && metrics.firstPreviewRequestedAt !== undefined) {
         metrics.firstReadyMs = Date.now() - metrics.firstPreviewRequestedAt;
       }
@@ -193,7 +218,10 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (job.sequence.status === 'running') sequences?.store.cancel(job.result.sessionId, job.sequence.id);
       sequences?.store.releaseSequence(job.sequence.id);
     }
-    if (job.parts) parts?.cancel({ format: 'fla-part-preview-cancel', version: 1, requestId: job.parts.id });
+    for (const preview of job.parts?.values() ?? []) {
+      parts?.cancel({ format: 'fla-part-preview-cancel', version: 1, requestId: preview.id });
+    }
+    job.parts?.clear();
     for (const preview of job.previews?.values() ?? []) {
       if (preview.started && !preview.response && !preview.cancelled) snapshots?.cancel({
         format: 'fla-static-snapshot-cancel', version: 1, requestId: preview.id,
@@ -263,18 +291,19 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const { ir } = session;
       const sourceSha256 = session.originalSourceSha256 ?? ir.source.sha256;
       if (displayedIdentity.digest && displayedIdentity.digest !== sourceSha256) return null;
-      const preview = current.job.parts;
-      const response = preview?.response;
       let editableParts: CastingCapability = 'unverified';
       let partTarget: FlaCastingEvidence['partTarget'];
-      if (preview?.purpose === 'parts' && !preview.cancelled && response?.ok) {
-        if (response.capability === 'WHOLE_IMAGE_ONLY') {
+      for (const preview of [...(current.job.parts?.values() ?? [])].reverse()) {
+        const response = preview.response;
+        if (preview.purpose !== 'parts' || preview.cancelled || !response?.ok) continue;
+        if (response.capability === 'WHOLE_IMAGE_ONLY' && !partTarget) {
           editableParts = 'unsupported';
           partTarget = preview.target;
         } else if (response.capability === 'EDITABLE_PARTS_READY' &&
-            parts?.getPlan(response.planId, current.result.sessionId, preview.generation) && response.partPreviews.length >= 2) {
+            parts?.getPlan(response.planId, current.result.sessionId, preview.generation)) {
           editableParts = 'supported';
           partTarget = preview.target;
+          break;
         }
       }
       const sequence = current.job.sequence;
@@ -421,7 +450,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return ok({ jobId: id, sessionId: result.sessionId, candidates: items.map(item => ({ ...item, status: 'unverified' })),
         total: page.directory?.total ?? 0, nextOffset: page.directory?.hasMore ? (directory?.offset ?? 0) + items.length : null });
     },
-    preview(id: string, candidateId: string, frameIndex?: number): DesktopAutomationResult {
+    preview(id: string, candidateId: string, frameIndex?: number, symbolVisibility?: FlaSymbolVisibility): DesktopAutomationResult {
       const current = live(id);
       if (!current) return missing();
       if (!snapshots) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA snapshot renderer is unavailable.' };
@@ -431,7 +460,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const selectedFrameIndex = frameIndex ?? candidate.selectedFrameIndex ?? 0;
       if (selectedFrameIndex >= candidate.frameCount) return { ok: false, code: 'INVALID_REQUEST', message: 'The frame is outside the selected source target.' };
       const target = { ...candidate, selectedFrameIndex };
-      const rendered = renderSnapshot(job, result.sessionId, target);
+      const rendered = renderSnapshot(job, result.sessionId, target, symbolVisibility);
       if (!rendered) return { ok: false, code: 'UNAVAILABLE', message: 'Too many FLA previews are currently running.' };
       return ok({ jobId: id, previewId: rendered.preview.id, status: 'running' });
     },
@@ -442,7 +471,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (preview.cancelled) return ok({ jobId: id, previewId, status: 'cancelled' });
       if (!preview.response) return ok({ jobId: id, previewId, status: 'running' });
       if (!preview.response.ok) return ok({ jobId: id, previewId, status: 'failed', error: preview.response.error });
-      const { maskWarning, ikPoseWarning, projectionWarning } = preview.response;
+      const { maskWarning, ikPoseWarning, projectionWarning, symbolChoices } = preview.response;
       // The formal renderer owns the retained image. Do not offer stale data for commit.
       const confirmed = snapshots?.getConfirmedPreview(previewId);
       if (!confirmed || confirmed.sessionId !== current.result.sessionId) {
@@ -458,11 +487,10 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const snapshot = { source: { basename: sourceLabel, sha256: sourceSha256 }, target: preview.target,
         preview: { byteLength: bytes.byteLength, width, height, sha256 } };
       // Keep small receipts for delivered previews, never an extra PNG.
-      const shown = current.job.shown ??= new Map<string, SnapshotImport['snapshot']>();
-      shown.set(previewId, snapshot);
-      if (shown.size > 64) shown.delete(shown.keys().next().value!);
+      rememberShown(current.job, previewId, { snapshot, symbolVisibility: preview.symbolVisibility });
       return ok({ jobId: id, previewId, status: 'completed',
         snapshot,
+        ...(symbolChoices ? { symbolChoices } : {}),
         metrics: publicMetrics(current.job),
         mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
         ...(maskWarning ? { maskWarning } : {}), ...(ikPoseWarning ? { ikPoseWarning } : {}),
@@ -491,27 +519,25 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!command.refreshExpired || !snapshots || !current || current.result.sessionId !== inspectionSessionId) return;
       const { job } = current;
       const shown = job.shown?.get(previewId);
-      if (!shown || !isDeepStrictEqual(shown, snapshot)) return;
+      if (!shown || !isDeepStrictEqual(shown.snapshot, snapshot)) return;
       const existing = findPreview(job, previewId);
       if (existing && !existing.cancelled && existing.response?.ok && snapshots.getConfirmedPreview(previewId)) {
         ensureMetrics(job).reusedCount += 1;
         return previewId;
       }
-      const selectedFrame = shown.target.selectedFrameIndex ?? 0;
+      const selectedFrame = snapshot.target.selectedFrameIndex ?? 0;
       const sameTargetInFlight = [...(job.previews?.values() ?? [])].some(entry =>
         !entry.response && !entry.cancelled &&
-        entry.target.renderTargetId === shown.target.renderTargetId &&
+        entry.target.renderTargetId === snapshot.target.renderTargetId &&
         (entry.target.selectedFrameIndex ?? 0) === selectedFrame);
       if (sameTargetInFlight) return;
-      const rendered = renderSnapshot(job, inspectionSessionId, shown.target, true);
+      const rendered = renderSnapshot(job, inspectionSessionId, snapshot.target, shown.symbolVisibility, true);
       if (!rendered) return;
       const { preview, done } = rendered;
       await done;
       if (findPreview(live(jobId)?.job, preview.id) !== preview || preview.cancelled || !preview.response?.ok ||
-          preview.response.sha256 !== shown.preview.sha256 || !snapshots.getConfirmedPreview(preview.id)) return;
-      const retainedShown = job.shown ??= new Map<string, SnapshotImport['snapshot']>();
-      retainedShown.set(preview.id, shown);
-      if (retainedShown.size > 64) retainedShown.delete(retainedShown.keys().next().value!);
+          preview.response.sha256 !== snapshot.preview.sha256 || !snapshots.getConfirmedPreview(preview.id)) return;
+      rememberShown(job, preview.id, shown);
       // Commit still checks the full identity, pinned pixels and Project revision.
       return preview.id;
     },
@@ -529,30 +555,50 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         return { ok: false, code: 'INVALID_REQUEST', message: 'Choose a valid source frame; Graphic occurrences are prepared from the scene at frame zero.' };
       }
       const idPreview = randomUUID();
-      const generation = (job.parts?.generation ?? 0) + 1;
-      const preview: NonNullable<Job['parts']> = { id: idPreview, generation, purpose,
+      const generation = job.partGeneration = (job.partGeneration ?? 0) + 1;
+      const preview: PartPreview = { id: idPreview, generation, refetchGeneration: 0, purpose,
         target: { renderTargetId: candidateId, selectedFrameIndex } };
-      job.parts = preview;
-      // The real service owns only one held Part plan. Let it supersede the previous
-      // operation and release our old response references as well.
-      for (const other of jobs.values()) {
-        if (other !== job && other.parts) {
-          other.parts.cancelled = true;
-          delete other.parts.response;
+      const retained = job.parts ??= new Map<string, PartPreview>();
+      for (const prior of retained.values()) {
+        if (prior.target.renderTargetId === candidateId && prior.target.selectedFrameIndex === selectedFrameIndex) {
+          parts.cancel({ format: 'fla-part-preview-cancel', version: 1, requestId: prior.id });
+          retained.delete(prior.id);
         }
       }
+      // Only the service evicts a sibling, after it holds a replacement. Allow one pending
+      // receipt alongside the retained plans. Keep invalidated parts available for repair.
+      if (retained.size >= FLA_PART_PREVIEW_LIMITS.maxHeldPlans) {
+        for (const prior of retained.values()) {
+          const receipt = prior.response;
+          if (!receipt?.ok || receipt.capability === 'WHOLE_IMAGE_ONLY' ||
+              !(receipt.capability === 'EDITABLE_PARTS_READY'
+                ? parts.getPreviewParts(receipt.planId, result.sessionId, prior.generation)
+                : parts.getPlan(receipt.planId, result.sessionId, prior.generation))) retained.delete(prior.id);
+        }
+      }
+      retained.set(idPreview, preview);
       void parts.preview({
         format: 'fla-part-preview', version: 1, requestId: idPreview, sessionId: result.sessionId, generation,
         ...(purpose === 'graphic-instance' ? { purpose } : {}),
         ...(pick ? { pick } : {}),
         target: { renderTargetId: candidateId, selectedFrameIndex },
-      }).then(response => { if (!preview.cancelled) preview.response = response; },
+      }).then(response => {
+        if (retained.get(idPreview) !== preview || preview.cancelled) return;
+        // The service owns the editable PNGs, including any subsequent single-part refresh.
+        if (response.ok && response.capability === 'EDITABLE_PARTS_READY') {
+          const { ok, status, capability, planId, poseIdentity, target } = response;
+          preview.response = { ok, status, capability, planId, poseIdentity, target };
+        } else if (response.ok && response.capability === 'WHOLE_IMAGE_ONLY') {
+          const { ok, status, capability, reason, canPickPart, stage } = response;
+          preview.response = { ok, status, capability, reason, canPickPart, stage };
+        } else preview.response = response;
+      },
         () => { preview.failed = true; });
       return ok({ jobId: id, previewId: idPreview, status: 'running' });
     },
     partStatus(id: string, previewId: string, unitId?: string): DesktopAutomationResult {
       const current = live(id);
-      const preview = current?.job.parts;
+      const preview = current?.job.parts?.get(previewId);
       if (!current || !preview || preview.id !== previewId) return missing();
       if (preview.cancelled) return ok({ jobId: id, previewId, status: 'cancelled' });
       if (preview.failed) return ok({ jobId: id, previewId, status: 'failed', error: { code: 'RENDER_FAILED', message: 'Part preview failed.' } });
@@ -563,24 +609,43 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         jobId: id, previewId, status: 'completed', capability: response.capability, reason: response.reason,
         ...(response.canPickPart ? { canPickPart: true, width: response.stage.width, height: response.stage.height } : {}),
       });
-      if (!parts?.getPlan(response.planId, current.result.sessionId, preview.generation)) return missing();
-      const unit = unitId ? response.partPreviews.find(part => part.unitId === unitId) : undefined;
+      const plan = parts?.getPlan(response.planId, current.result.sessionId, preview.generation);
+      const units = response.capability === 'EDITABLE_PARTS_READY'
+        ? parts?.getPreviewParts(response.planId, current.result.sessionId, preview.generation)
+        : plan && response.partPreviews;
+      if (!units) return missing();
+      const unit = unitId ? units.find(part => part.unitId === unitId) : undefined;
       if (unitId && !unit) return { ok: false, code: 'NOT_FOUND', message: 'The unit is not in the retained Part preview.' };
       return ok({ jobId: id, previewId, status: 'completed', capability: response.capability,
         plan: { sessionId: current.result.sessionId, planId: response.planId, generation: preview.generation, poseIdentity: response.poseIdentity },
-        ...(response.capability === 'EDITABLE_PARTS_READY' ? { confirmation: {
+        ...(plan && response.capability === 'EDITABLE_PARTS_READY' ? { confirmation: {
           confirmed: true, capability: response.capability, sessionId: current.result.sessionId, planId: response.planId,
           requestId: previewId, generation: preview.generation, poseIdentity: response.poseIdentity,
           target: { renderTargetId: response.target.renderTargetId, selectedFrameIndex: response.target.selectedFrameIndex },
         } } : {}),
-        target: response.target, units: response.partPreviews.map(({ image, ...part }) => ({
+        target: response.target, units: units.map(({ image, ...part }) => ({
           ...part, width: image.width, height: image.height,
         })),
-        ...(unit ? { image: { unitId: unit.unitId, mimeType: 'image/png',
-          pngBase64: Buffer.from(unit.image.bytes.buffer, unit.image.bytes.byteOffset, unit.image.bytes.byteLength).toString('base64') } } : {}) });
+        ...(unit && unit.partStatus !== 'invalidated' ? { image: { unitId: unit.unitId, ...partImage(unit.image.bytes) } } : {}) });
+    },
+    async refetchPart(id: string, previewId: string, unitId: string): Promise<DesktopAutomationResult> {
+      const current = live(id);
+      const preview = current?.job.parts?.get(previewId);
+      const response = preview?.response;
+      if (!current || !parts || !preview || preview.cancelled || !response?.ok ||
+          response.capability !== 'EDITABLE_PARTS_READY' || !parts.getPreviewParts(response.planId,
+            current.result.sessionId, preview.generation)?.some(unit => unit.unitId === unitId)) return missing();
+      const generation = ++preview.refetchGeneration;
+      const result = await parts.refetchPart({ format: 'fla-part-refetch', version: 1, requestId: randomUUID(),
+        sessionId: current.result.sessionId, planId: response.planId, generation, unitId });
+      if (live(id)?.job.parts?.get(previewId) !== preview || preview.cancelled || preview.refetchGeneration !== generation) return missing();
+      if (!result.ok) return { ok: false, code: 'COMMAND_FAILED', message: result.error.message };
+      return ok({ jobId: id, previewId, unitId, status: 'completed', rasterCount: result.rasterCount,
+        refetchedUnitIds: result.refetchedUnitIds, image: { unitId, ...partImage(result.partPreview.image.bytes) },
+        ...(result.reassembledPreview ? { reassembled: partImage(result.reassembledPreview.bytes) } : {}) });
     },
     cancelParts(id: string, previewId: string): DesktopAutomationResult {
-      const preview = live(id)?.job.parts;
+      const preview = live(id)?.job.parts?.get(previewId);
       if (!preview || preview.id !== previewId) return missing();
       if (!preview.cancelled && parts?.cancel({ format: 'fla-part-preview-cancel', version: 1, requestId: previewId }).accepted) {
         preview.cancelled = true;
@@ -590,7 +655,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     },
     ownsCharacterParts(id: string, previewId: string, confirmation: FlaCharacterCreateRequest['confirmation']): boolean {
       const current = live(id);
-      const holder = current?.job.parts;
+      const holder = current?.job.parts?.get(previewId);
       const response = holder?.response;
       if (!current || holder?.id !== previewId || holder.cancelled || !response?.ok ||
         response.capability !== 'EDITABLE_PARTS_READY' || confirmation.capability !== response.capability) return false;
@@ -602,13 +667,15 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     },
     ownsGraphic(id: string, previewId: string, plan: FlaGraphicInstanceCommitRequest['plan']): boolean {
       const current = live(id);
-      const holder = current?.job.parts;
+      const holder = current?.job.parts?.get(previewId);
       const response = holder?.response;
       return Boolean(current && holder?.id === previewId && !holder.cancelled &&
         response?.ok && response.status === 'PREVIEW_READY' && response.capability !== 'WHOLE_IMAGE_ONLY' &&
         response.planId === plan.planId && holder.generation === plan.generation &&
         current.result.sessionId === plan.sessionId && response.poseIdentity === plan.poseIdentity &&
-        response.partPreviews.some(unit => unit.unitId === plan.unitId && unit.graphicInstanceImportable === true) &&
+        (response.capability === 'EDITABLE_PARTS_READY'
+          ? parts?.getPreviewParts(response.planId, plan.sessionId, holder.generation)
+          : response.partPreviews)?.some(unit => unit.unitId === plan.unitId && unit.graphicInstanceImportable === true) &&
         parts?.getPlan(plan.planId, plan.sessionId, plan.generation));
     },
     hasSound(sessionId: string, soundId: string): boolean {

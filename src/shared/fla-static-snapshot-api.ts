@@ -39,6 +39,7 @@ import { FLA_IMPORT_LIMITS } from './fla-import-api';
 
 // ---- R1-specific budgets (per Issue #287 R1-B and R0 spike evidence) ----
 export const FLA_STATIC_SNAPSHOT_LIMITS = {
+  maxSymbolChoices: 256,
   maxRenderableTargetsPerFile: 128,
   maxSnapshotBytes: FLA_IMPORT_LIMITS.maxSingleEntryBytes, // 64 MiB
   previewWallTimeMs: 30_000,
@@ -229,6 +230,25 @@ export type FlaRenderableTargetCatalogResponse = z.infer<
 >;
 
 // ---- R1-B preview request (renderer -> main -> sandboxed browser window) ----
+// Omitted for background thumbnails. An empty object lists occurrences without editing the source.
+const SymbolOccurrenceIdSchema = z.string().regex(/^[a-f0-9]{24}$/u);
+export const FlaSymbolVisibilitySchema = z.strictObject({
+  hiddenId: SymbolOccurrenceIdSchema.optional(),
+  page: z.number().int().nonnegative().max(Math.floor(100_000 / FLA_STATIC_SNAPSHOT_LIMITS.maxSymbolChoices)).optional(),
+});
+export type FlaSymbolVisibility = z.infer<typeof FlaSymbolVisibilitySchema>;
+const SymbolChoiceSchema = z.strictObject({
+  id: SymbolOccurrenceIdSchema,
+  name: z.string().min(1).max(256),
+  occurrence: z.number().int().positive(),
+});
+const FlaSymbolChoicesSchema = z.strictObject({
+  items: z.array(SymbolChoiceSchema).max(FLA_STATIC_SNAPSHOT_LIMITS.maxSymbolChoices),
+  selectedOnOtherPage: SymbolChoiceSchema.optional(),
+  truncated: z.boolean(),
+});
+export type FlaSymbolChoices = z.infer<typeof FlaSymbolChoicesSchema>;
+
 export const FlaStaticSnapshotPreviewRequestSchema = z
   .object({
     format: z.literal('fla-static-snapshot-preview'),
@@ -238,6 +258,7 @@ export const FlaStaticSnapshotPreviewRequestSchema = z
     // preflight, sha256, parser identity). Reused from V1/V1.5.
     sessionId: z.uuid(),
     target: FlaRenderTargetSchema,
+    symbolVisibility: FlaSymbolVisibilitySchema.optional(),
   })
   .strict();
 
@@ -266,6 +287,7 @@ export const FlaStaticSnapshotPreviewSuccessSchema = z
     height: z.number().int().positive().max(FLA_STATIC_SNAPSHOT_LIMITS.maxOutputHeight),
     pixelCount: z.number().int().positive().max(FLA_STATIC_SNAPSHOT_LIMITS.maxOutputPixels),
     bytes: EncodedPngBytesSchema,
+    symbolChoices: FlaSymbolChoicesSchema.optional(),
     maskWarning: z.string().trim().min(1).max(500).optional(),
     ikPoseWarning: z.string().trim().min(1).max(500).optional(),
     projectionWarning: z.string().trim().min(1).max(500).optional(),

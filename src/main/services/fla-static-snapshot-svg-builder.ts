@@ -55,6 +55,8 @@ import type {
   FlaSourceFrameSuggestion,
   FlaSourceFrameSuggestionQuery,
   FlaStaticSnapshotPreviewErrorCode,
+  FlaSymbolChoices,
+  FlaSymbolVisibility,
 } from '../../shared/fla-static-snapshot-api';
 import { FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE, FLA_SOURCE_FRAME_SUGGESTION_PAGE_SIZE, FLA_STATIC_SNAPSHOT_LIMITS } from '../../shared/fla-static-snapshot-api';
 import {
@@ -3177,7 +3179,8 @@ export async function buildSvgForRenderTarget(
   target: FlaRenderTarget,
   resolveBitmapMedia: FlaStaticSnapshotBitmapMediaLookup = () => ({ ok: false, reason: 'missing' }),
   preparedDisplaySource?: FlaStaticSnapshotDisplaySource,
-  budgetOverrides?: {
+  options?: {
+    readonly symbolVisibility?: FlaSymbolVisibility;
     readonly maxPathCommandsPerShape?: number;
     readonly maxPathCommandsPerComposition?: number;
   },
@@ -3210,12 +3213,9 @@ export async function buildSvgForRenderTarget(
     shapeBlocks: resolved.shapeBlocks,
     staticTextBlocks: resolved.staticTextBlocks,
     resolveBitmapMedia,
-    ...(budgetOverrides?.maxPathCommandsPerShape !== undefined
-      ? { maxPathCommandsPerShape: budgetOverrides.maxPathCommandsPerShape }
-      : {}),
-    ...(budgetOverrides?.maxPathCommandsPerComposition !== undefined
-      ? { maxPathCommandsPerComposition: budgetOverrides.maxPathCommandsPerComposition }
-      : {}),
+    symbolVisibility: options?.symbolVisibility,
+    maxPathCommandsPerShape: options?.maxPathCommandsPerShape,
+    maxPathCommandsPerComposition: options?.maxPathCommandsPerComposition,
   });
   finishFlaProfile('fla.preview.svg-compose', svgStartedAt, {
     ...details,
@@ -3241,6 +3241,7 @@ export type FlaStaticSnapshotBitmapMediaLookup = (
 ) => FlaStaticSnapshotBitmapMediaLookupResult;
 
 export interface BuildComposedSvgSuccess extends BuildSvgSuccess {
+  readonly symbolChoices?: FlaSymbolChoices;
   /** Bounded Main-side receipt facts used by acceptance evidence. */
   readonly composition: {
     readonly resolvedNodeCount: number;
@@ -3314,6 +3315,7 @@ export interface BuildComposedSvgSuccess extends BuildSvgSuccess {
 export type BuildComposedSvgResult = BuildComposedSvgSuccess | BuildSvgFailure;
 
 export interface BuildComposedSvgInput {
+  readonly symbolVisibility?: FlaSymbolVisibility;
   readonly displayList: FlaResolvedDisplayList;
   /** Stable catalog identity used to scope deterministic SVG paint-server ids. */
   readonly renderTargetId: string;
@@ -3824,14 +3826,24 @@ export function diagnoseStaticScale9Fallback(
 function flattenResolvedDisplayList(
   displayList: FlaResolvedDisplayList,
   shapeBlocks: ReadonlyMap<string, string>,
+  renderTargetId: string,
+  visibility?: FlaSymbolVisibility,
 ): {
   readonly ok: true;
+  readonly symbolChoices?: FlaSymbolChoices;
+  readonly hiddenGroup?: ComposedLeaf['compositeGroups'][number];
   readonly leaves: readonly ComposedLeaf[];
   readonly groupCount: number;
   readonly expandedSymbolCount: number;
   readonly scale9Diagnostics: readonly string[];
 } | BuildSvgFailure {
   const leaves: ComposedLeaf[] = [];
+  const symbols: { name: string; id: string; leafCount: number }[] = [];
+  let visibleLeaves = 0;
+  let hiddenGroup: ComposedLeaf['compositeGroups'][number] | undefined;
+  // Catalog target IDs are source-bound. Walk order distinguishes repeated instances at this frame.
+  const scope = visibility && crypto.createHash('sha256')
+    .update(JSON.stringify([renderTargetId, displayList.frameIndex])).digest('hex').slice(0, 18);
   const scale9Diagnostics = new Set<string>();
   let visited = 0;
   let groupCount = 0;
@@ -3866,7 +3878,20 @@ function flattenResolvedDisplayList(
       if (node.rgbaTransform && (node.rgbTransform || !isFlaRgbaTransform(node.rgbaTransform))) {
         return { ok: false, code: 'RENDER_FAILED', message: 'Resolved display list contains an invalid group RGBA transform' };
       }
+      const firstLeaf = visibleLeaves;
+      const choice = scope && node.symbolLibraryItemName && node.opacity !== 0 && !compositeGroups.some(g => g.opacity === 0)
+        ? { name: node.symbolLibraryItemName.slice(-256), id: scope + visited.toString(16).padStart(6, '0'), leafCount: 0 }
+        : undefined;
+      if (choice) {
+        symbols.push(choice);
+        if (choice.id === visibility?.hiddenId) {
+          // Only change paint. Preserve original geometry and measured text for Graphic framing.
+          node = { ...node };
+          hiddenGroup = node;
+        }
+      }
       const childCompositeGroups =
+        node === hiddenGroup ||
         (node.opacity !== undefined && node.opacity < 1) ||
         node.rgbTransform !== undefined ||
         node.rgbaTransform !== undefined ||
@@ -3883,8 +3908,10 @@ function flattenResolvedDisplayList(
         const nestedFailure = visit(child, depth + 1, layer, childCompositeGroups, placement);
         if (nestedFailure) return nestedFailure;
       }
+      if (choice) choice.leafCount = visibleLeaves - firstLeaf;
       return null;
     }
+    if (visibility && !compositeGroups.some(g => g.opacity === 0)) visibleLeaves += 1;
     leaves.push({ layer, node, compositeGroups, ...(scale9 ? { scale9 } : {}) });
     return null;
   };
@@ -3898,7 +3925,26 @@ function flattenResolvedDisplayList(
   if (displayList.resolvedNodeCount > 100_000 || visited > displayList.resolvedNodeCount) {
     return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Resolved display-list count is inconsistent or exceeds its budget' };
   }
-  return { ok: true, leaves, groupCount, expandedSymbolCount, scale9Diagnostics: [...scale9Diagnostics] };
+  const symbolChoices: FlaSymbolChoices | undefined = visibility ? { items: [], truncated: false } : undefined;
+  if (symbolChoices && visibility) {
+    const occurrences = new Map<string, number>();
+    const size = FLA_STATIC_SNAPSHOT_LIMITS.maxSymbolChoices;
+    const start = (visibility.page ?? 0) * size;
+    let index = 0;
+    for (const { name, id, leafCount } of symbols) {
+      if (!leafCount || leafCount === visibleLeaves) continue;
+      const occurrence = (occurrences.get(name) ?? 0) + 1;
+      occurrences.set(name, occurrence);
+      if (index >= start && index < start + size) symbolChoices.items.push({ id, name, occurrence });
+      else if (id === visibility.hiddenId) symbolChoices.selectedOnOtherPage = { id, name, occurrence };
+      index += 1;
+    }
+    symbolChoices.truncated = index > start + size;
+    if (visibility.hiddenId && !symbolChoices.selectedOnOtherPage && !symbolChoices.items.some(({ id }) => id === visibility.hiddenId)) {
+      return { ok: false, code: 'INVALID_REQUEST', message: '当前画面找不到可单独隐藏的这个元件，请重新选择。' };
+    }
+  }
+  return { ok: true, leaves, groupCount, expandedSymbolCount, symbolChoices, hiddenGroup, scale9Diagnostics: [...scale9Diagnostics] };
 }
 
 /**
@@ -3931,7 +3977,7 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
     }
   }
 
-  const flattened = flattenResolvedDisplayList(displayList, shapeBlocks);
+  const flattened = flattenResolvedDisplayList(displayList, shapeBlocks, renderTargetId, input.symbolVisibility);
   if (!flattened.ok) return flattened;
 
   const frameBlurIdByLayer = new Map<FlaResolvedDisplayLayer, string>();
@@ -4457,7 +4503,8 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
     for (let index = sharedGroupCount; index < compositeGroups.length; index += 1) {
       const group = compositeGroups[index]!;
       const attributes: string[] = [];
-      const opacity = group.opacity === undefined ? '' : ` opacity="${formatSvgNumber(group.opacity)}"`;
+      const opacity = group === flattened.hiddenGroup ? ' opacity="0"' :
+        group.opacity === undefined ? '' : ` opacity="${formatSvgNumber(group.opacity)}"`;
       const svgBlend = flaBlendModeToSvgMixBlendMode(group.blendMode);
       const blendAttr = svgBlend ? ` style="mix-blend-mode:${svgBlend}"` : '';
       const colorFilterId = colorTransformFilterIdByGroup.get(group);
@@ -4956,6 +5003,7 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
     pathCommandCount,
     firstFillColor,
     hasRenderablePath: fillRegionCount > 0 || strokePathCount > 0,
+    ...(flattened.symbolChoices ? { symbolChoices: flattened.symbolChoices } : {}),
     ...(maskWarnings.size ? { maskWarning: [...maskWarnings].join('；').slice(0, 500) } : {}),
     ...(ikPoseWarning ? { ikPoseWarning } : {}),
     ...(projectionWarning ? { projectionWarning } : {}),

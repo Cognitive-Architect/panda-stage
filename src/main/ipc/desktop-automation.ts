@@ -1915,7 +1915,7 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'fla.inspect.preview' || command.name === 'fla.inspect.preview.status' || command.name === 'fla.inspect.preview.cancel') {
         const jobs = options.flaInspection;
         if (!jobs?.hasSnapshotPreview) reply(failure('UNAVAILABLE', 'The formal FLA snapshot renderer is unavailable.'));
-        else if (command.name === 'fla.inspect.preview') reply(jobs.preview(command.jobId, command.candidateId, command.frameIndex));
+        else if (command.name === 'fla.inspect.preview') reply(jobs.preview(command.jobId, command.candidateId, command.frameIndex, command.symbolVisibility));
         else if (command.name === 'fla.inspect.preview.status') reply(jobs.previewStatus(command.jobId, command.previewId));
         else reply(jobs.cancelPreview(command.jobId, command.previewId));
         return;
@@ -1941,11 +1941,19 @@ export async function startDesktopAutomation(options: {
         else reply(jobs.cancelSequence(command.jobId, command.sequenceId));
         return;
       }
-      if (command.name === 'fla.inspect.parts' || command.name === 'fla.inspect.parts.status' || command.name === 'fla.inspect.parts.cancel') {
+      if (command.name === 'fla.inspect.parts' || command.name === 'fla.inspect.parts.status' ||
+          command.name === 'fla.inspect.parts.refetch' || command.name === 'fla.inspect.parts.cancel') {
         const jobs = options.flaInspection;
         if (!jobs?.hasPartPreview) reply(failure('UNAVAILABLE', 'The formal FLA Part preview service is unavailable.'));
         else if (command.name === 'fla.inspect.parts') reply(jobs.startParts(command.jobId, command.candidateId, command.purpose, command.frameIndex, command.pick));
         else if (command.name === 'fla.inspect.parts.status') reply(jobs.partStatus(command.jobId, command.previewId, command.unitId));
+        else if (command.name === 'fla.inspect.parts.refetch') {
+          void jobs.refetchPart(command.jobId, command.previewId, command.unitId).then(result => {
+            if (!socket.destroyed) reply(result);
+          }, () => {
+            if (!socket.destroyed) reply(failure('COMMAND_FAILED', 'The selected FLA part could not be refreshed.'));
+          });
+        }
         else reply(jobs.cancelParts(command.jobId, command.previewId));
         return;
       }

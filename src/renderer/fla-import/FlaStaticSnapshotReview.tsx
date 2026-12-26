@@ -3,6 +3,8 @@ import type {
   FlaStaticSnapshotCommitError,
   FlaRenderableTargetCatalogEntry,
   FlaStaticSnapshotCommitResponse,
+  FlaSymbolChoices,
+  FlaSymbolVisibility,
 } from '../../shared/fla-static-snapshot-api';
 import {
   finishFlaProfile,
@@ -34,6 +36,7 @@ import {
   createFlaWorkbenchCandidates,
   flaWorkbenchSnapshotIdentityKey,
   focusFlaWorkbenchCandidate,
+  readableFlaCandidateLabel,
   reconcileFlaWorkbenchFocus,
   type FlaWorkbenchCandidate,
 } from './fla-workbench-candidates';
@@ -110,8 +113,45 @@ export interface SnapshotImportReceipt {
 
 type FocusedSnapshotPreview =
   | { key: string; status: 'loading' }
-  | { key: string; status: 'ready'; url: string; png: Blob; sha256: string; width: number; height: number; projectionWarning?: string }
+  | { key: string; status: 'ready'; url: string; png: Blob; sha256: string; width: number; height: number; projectionWarning?: string; symbolChoices?: FlaSymbolChoices }
   | { key: string; status: 'error'; message: string };
+
+function SymbolVisibilitySelect({ choices, visibility, disabled, onChange }: {
+  choices: FlaSymbolChoices;
+  visibility?: FlaSymbolVisibility;
+  disabled: boolean;
+  onChange: (visibility: FlaSymbolVisibility) => void;
+}): React.JSX.Element {
+  const page = visibility?.page ?? 0;
+  const items = choices.selectedOnOtherPage ? [choices.selectedOnOtherPage, ...choices.items] : choices.items;
+  const labels = new Map<string, string>();
+  for (const { name } of items) {
+    const label = readableFlaCandidateLabel(name);
+    if (!labels.has(label)) labels.set(label, name);
+    else if (labels.get(label) !== name) labels.set(label, '');
+  }
+  return (
+    <label className="fla-snapshot-symbol-picker">
+      隐藏元件
+      <select aria-label="隐藏元件" disabled={disabled} value={visibility?.hiddenId ?? ''}
+        onChange={(event) => {
+          const value = event.currentTarget.value;
+          if (value === 'next' || value === 'previous') onChange({ ...visibility, page: page + (value === 'next' ? 1 : -1) });
+          else onChange({ page, hiddenId: value || undefined });
+        }}>
+        <option value="">显示全部</option>
+        {page > 0 ? <option value="previous">上一页元件</option> : null}
+        {items.map(({ id, name, occurrence }) => {
+          const shortName = readableFlaCandidateLabel(name);
+          return <option key={id} value={id} title={name}>
+            {labels.get(shortName) ? shortName : name}{occurrence > 1 ? `（第 ${occurrence} 个）` : ''}
+          </option>;
+        })}
+        {choices.truncated ? <option value="next">下一页元件</option> : null}
+      </select>
+    </label>
+  );
+}
 
 export function FlaStaticSnapshotReview({
   active = true,
@@ -154,6 +194,7 @@ export function FlaStaticSnapshotReview({
   const [errorMessage, setErrorMessage] = useState('');
   const [previewRetry, setPreviewRetry] = useState(0);
   const retryIdentityRef = useRef<string | null>(null);
+  const editedSelections = useRef(new Map<string, string>());
   const activeRef = useRef(active);
   activeRef.current = active;
   const previewUrlsRef = useRef(new Set<string>());
@@ -226,6 +267,22 @@ export function FlaStaticSnapshotReview({
   useEffect(() => {
     onCandidatesChange?.(candidates);
   }, [candidates, onCandidatesChange]);
+
+  // Rebind only explicit, successful edits. Unsolicited pixel changes still fail the ordinary SHA check.
+  useLayoutEffect(() => {
+    if (importLocked || !editedSelections.current.size) return;
+    const refreshed: FlaUnifiedImportItem[] = [];
+    for (const candidate of candidates) {
+      const previous = editedSelections.current.get(candidate.identityKey);
+      if (!previous) continue;
+      if (checkedCandidateKeys.has(previous)) {
+        if (!candidate.preview.verified) continue;
+        refreshed.push(describeFlaUnifiedCandidate(candidate));
+      }
+      editedSelections.current.delete(candidate.identityKey);
+    }
+    if (refreshed.length) onCheckCandidates(refreshed);
+  }, [candidates, checkedCandidateKeys, importLocked, onCheckCandidates]);
 
   useEffect(() => {
     onCatalogProgressChange?.({
@@ -305,7 +362,11 @@ export function FlaStaticSnapshotReview({
   const verifiedCount = countStatus('verified');
 
   const currentSelectableKeys = useMemo(
-    () => new Set(candidates.filter((candidate) => candidate.selectable || candidate.discovered).map(flaUnifiedCandidateSelectionKey)),
+    () => new Set(candidates.flatMap(candidate => {
+      const pending = editedSelections.current.get(candidate.identityKey);
+      if (pending && !candidate.preview.verified) return [pending];
+      return candidate.selectable || candidate.discovered ? [flaUnifiedCandidateSelectionKey(candidate)] : [];
+    })),
     [candidates],
   );
 
@@ -362,10 +423,22 @@ export function FlaStaticSnapshotReview({
         const previous = current[evicted[0]];
         if (previous?.status === 'supported') next[evicted[0]] = { ...previous, previewUrl: undefined };
       }
-      next[id] = { status: 'supported', previewUrl: thumbnail, sha256 };
+      next[id] = { status: 'supported', previewUrl: thumbnail, sha256, symbolVisibility: current[id]?.symbolVisibility };
       return next;
     });
   }, []);
+
+  function changeHiddenSymbol(symbolVisibility: FlaSymbolVisibility): void {
+    const key = effectiveFocusedCandidateKey;
+    if (!key || importLocked || phase !== 'ready') return;
+    const candidate = candidateById.get(key);
+    if (candidate?.checked) editedSelections.current.set(candidate.identityKey, flaUnifiedCandidateSelectionKey(candidate));
+    updateFocusedPreview(null);
+    setPreviews(current => ({
+      ...current,
+      [key]: { status: 'checking', symbolVisibility },
+    }));
+  }
 
   const markFocusedPreviewUnavailable = useCallback((candidateId: string, identityKey: string, message: string, status: 'error' | 'unsupported' | 'blank' = 'error'): void => {
     updateFocusedPreview({ key: identityKey, status: 'error', message });
@@ -377,6 +450,7 @@ export function FlaStaticSnapshotReview({
 
   useEffect(() => {
     onTerminalStateChange?.('active');
+    editedSelections.current.clear();
     let disposed = false;
     let scanRequestId: string | null = null;
 
@@ -661,6 +735,7 @@ export function FlaStaticSnapshotReview({
           version: 1,
           requestId,
           sessionId,
+          symbolVisibility: status?.symbolVisibility ?? {},
           target: {
             ...entry.target,
             selectedFrameIndex: entry.target.selectedFrameIndex ?? 0,
@@ -726,6 +801,7 @@ export function FlaStaticSnapshotReview({
         width: response.width,
         height: response.height,
         projectionWarning: response.projectionWarning,
+        symbolChoices: response.symbolChoices,
       });
     })().catch((error: unknown) => {
       if (disposed || focusedCandidateIdentityKeyRef.current !== identityKey) return;
@@ -746,7 +822,7 @@ export function FlaStaticSnapshotReview({
         }).catch(() => undefined);
       }
     };
-  }, [active, deferPreviewScan, effectiveFocusedCandidateIdentityKey, effectiveFocusedCandidateKey, focusedEntry, focusedStatus?.sha256, focusedStatus?.status, markFocusedPreviewUnavailable, onDemandEntries, phase, previewRetry, rememberThumbnail, sessionId, updateFocusedPreview]);
+  }, [active, deferPreviewScan, effectiveFocusedCandidateIdentityKey, effectiveFocusedCandidateKey, focusedEntry, focusedStatus?.sha256, focusedStatus?.status, focusedStatus?.symbolVisibility, markFocusedPreviewUnavailable, onDemandEntries, phase, previewRetry, rememberThumbnail, sessionId, updateFocusedPreview]);
 
   // Keep the active viewport below the cache limit so scrolling can restore
   // images without evicting each other in a perpetual retry loop.
@@ -771,6 +847,7 @@ export function FlaStaticSnapshotReview({
     : undefined;
   const upcomingEntry = upcoming ? entryByKey.get(upcoming.id) : undefined;
   const upcomingKey = upcoming?.id;
+  const upcomingVisibility = upcomingKey ? previews[upcomingKey]?.symbolVisibility : undefined;
   const checkedThumbnailSha = upcoming?.preview.status === 'verified' ? upcoming.preview.sha256 : undefined;
   const localThumbnailSource = upcomingKey === effectiveFocusedCandidateKey ? reusableFocusedPng : undefined;
   useEffect(() => {
@@ -792,6 +869,7 @@ export function FlaStaticSnapshotReview({
     void runFlaStaticSnapshotPreviewTransaction(flaStaticSnapshotClient, {
       format: 'fla-static-snapshot-preview', version: 1, sessionId, requestId,
       target: upcomingEntry.target,
+      symbolVisibility: upcomingVisibility,
     }, flaStaticSnapshotPreviewQueue, undefined, {
       shouldRun: () => !disposed,
       onRequestStart: () => { started = true; },
@@ -802,7 +880,9 @@ export function FlaStaticSnapshotReview({
       if (result.response?.ok && result.response.bytes && !result.cleanupError) {
         if (checkedThumbnailSha && result.response.sha256 !== checkedThumbnailSha) {
           failedThumbnailLoads.current.add(upcomingKey);
-          setPreviews(current => ({ ...current, [upcomingKey]: { status: 'error', reason: '候选图像发生变化，请重新检查。' } }));
+          setPreviews(current => ({ ...current, [upcomingKey]: {
+            ...current[upcomingKey], status: 'error', reason: '候选图像发生变化，请重新检查。',
+          } }));
           return;
         }
         const url = await createCandidateThumbnailUrl(createSnapshotPng(result.response.bytes));
@@ -818,6 +898,7 @@ export function FlaStaticSnapshotReview({
         return;
       }
       setPreviews((current) => ({ ...current, [upcomingKey]: {
+        ...current[upcomingKey],
         status: error?.code === 'TARGET_EMPTY' ? 'blank' : error?.code === 'TARGET_UNSUPPORTED' ? 'unsupported' : 'error',
         reason: error?.message ?? '缩略图读取失败，可以重新检查。',
       } }));
@@ -829,6 +910,7 @@ export function FlaStaticSnapshotReview({
         return;
       }
       setPreviews((current) => ({ ...current, [upcomingKey]: {
+        ...current[upcomingKey],
         status: 'error', reason: '缩略图读取失败，可以重新检查。',
       } }));
     });
@@ -838,7 +920,7 @@ export function FlaStaticSnapshotReview({
         format: 'fla-static-snapshot-cancel', version: 1, requestId,
       }).catch(() => undefined);
     };
-  }, [checkedThumbnailSha, localThumbnailSource, rememberThumbnail, sessionId, upcomingEntry, upcomingKey]);
+  }, [checkedThumbnailSha, localThumbnailSource, rememberThumbnail, sessionId, upcomingEntry, upcomingKey, upcomingVisibility]);
 
   const toggleCandidate = (entry: FlaRenderableTargetCatalogEntry): void => {
     if (phase !== 'ready' || importLocked) return;
@@ -1263,6 +1345,13 @@ export function FlaStaticSnapshotReview({
                 {focusedStatus?.status === 'unsupported' ? <span>{boundedUnsupportedReason(focusedStatus.reason)}</span> : null}
               </div>
             )}
+            {focusedPreviewForEntry?.status === 'ready' && focusedPreviewForEntry.symbolChoices?.items.length ? (
+              <SymbolVisibilitySelect choices={focusedPreviewForEntry.symbolChoices} visibility={focusedStatus?.symbolVisibility}
+                disabled={importLocked || phase !== 'ready'} onChange={changeHiddenSymbol} />
+            ) : focusedStatus?.symbolVisibility?.hiddenId &&
+              (focusedPreviewForEntry?.status === 'error' || ['blank', 'unsupported', 'error'].includes(focusedStatus.status)) ? (
+              <button type="button" disabled={importLocked} onClick={() => changeHiddenSymbol({})}>恢复原图</button>
+            ) : null}
           </div>
         </section>
 
@@ -1443,6 +1532,11 @@ export async function runFlaStaticSnapshotBatchImport(options: {
     }
 
     const knownPreview = previews[key];
+    if (knownPreview?.symbolVisibility && knownPreview.status === 'checking') {
+      items.push({ key, label, status: 'failed', message: '元件可见性正在更新，请查看新预览后再导入。' });
+      reportProgress(index);
+      continue;
+    }
     let expectedSha256 = knownPreview?.status === 'supported' ? knownPreview.sha256 : undefined;
     if (!expectedSha256 && entry.unchecked && (!knownPreview || knownPreview.status === 'unscanned' || knownPreview.status === 'checking')) {
       const check = await runFlaStaticSnapshotPreviewTransaction(client, {
@@ -1478,6 +1572,7 @@ export async function runFlaStaticSnapshotBatchImport(options: {
         version: 1,
         requestId,
         sessionId,
+        symbolVisibility: knownPreview?.symbolVisibility,
         target: {
           ...entry.target,
           selectedFrameIndex: entry.target.selectedFrameIndex ?? 0,

@@ -561,6 +561,7 @@ export class FlaStaticSnapshotRenderSession {
       target,
       createFlaStaticSnapshotBitmapMediaLookup(media ?? []),
       prepared.source,
+      { symbolVisibility: request.symbolVisibility },
     );
     if (active.settled) return active.settledPromise;
     if (!svgResult.ok) {
@@ -634,6 +635,7 @@ export class FlaStaticSnapshotRenderSession {
             pixelCount: raster.pixelCount,
             bytes: raster.pngBytes,
             ...(svgResult.maskWarning ? { maskWarning: svgResult.maskWarning } : {}),
+            ...(svgResult.symbolChoices ? { symbolChoices: svgResult.symbolChoices } : {}),
             ...(svgResult.ikPoseWarning ? { ikPoseWarning: svgResult.ikPoseWarning } : {}),
             ...(svgResult.projectionWarning ? { projectionWarning: svgResult.projectionWarning } : {}),
             sha256,

@@ -1,6 +1,7 @@
 import type {
   FlaRenderableTargetCatalogEntry,
   FlaRenderableTargetCatalogRole,
+  FlaSymbolVisibility,
 } from '../../shared/fla-static-snapshot-api';
 import {
   createFlaWorkbenchCandidates,
@@ -15,6 +16,7 @@ export type FlaStaticSnapshotCandidateStatus = 'checking' | 'unscanned' | 'suppo
 
 export interface FlaStaticSnapshotCandidatePreview {
   status: FlaStaticSnapshotCandidateStatus;
+  symbolVisibility?: FlaSymbolVisibility;
   previewUrl?: string;
   sha256?: string;
   reason?: string;
