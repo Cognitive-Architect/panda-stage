@@ -5029,6 +5029,8 @@ export async function startDesktopAutomation(options: {
               const draft = RehearsalDraftSchema.safeParse(result.data.retainedDraft);
               if (!draft.success || draft.data.projectId !== command.session.projectId ||
                   draft.data.source.candidateId !== action.candidateId || (action.draftId && draft.data.id !== action.draftId) ||
+                  draft.data.occurrenceKeyArchive?.returnReview?.candidateTakeId !== action.returnReview?.candidateTakeId ||
+                  draft.data.occurrenceKeyArchive?.returnReview?.reason !== action.returnReview?.reason ||
                   result.data.revision !== action.expectedRevision) {
                 return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal draft.');
               }
