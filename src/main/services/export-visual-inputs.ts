@@ -223,27 +223,34 @@ export function resolvedEditorialPictureInputs(candidate: FrozenExportInput['can
   let shots = allShots;
   let scopedCandidate = candidate;
   if (selectedIndex >= 0) {
-    // This deliberately narrow local proof keeps both the source Shot and
-    // the actual resolved Take. Bitmap-only scenes with no dialogue or
-    // crosscut speech/captions have no dependence on another occurrence's
-    // pose. Everything else retains the exact whole-picture proof.
+    // A cut samples the original Shot and this resolved Take. Keep the
+    // sequence clocks, and fall back for speech/captions that cross the cut.
     if (sequence.subtitleCues?.length || sequence.subtitleViewport ||
         sequence.occurrences.some(row => row.dialogueOffsetMs !== undefined)) return;
     shots = [sources.find(shot => shot.id === sequence.occurrences[selectedIndex]!.shotId)!, resolved[selectedIndex]!];
-    if (allShots.some(shot => shot.dialogues.length) || shots.some(shot => shot.camera || shot.audioClips.some(clip => clip.role !== 'sfx' && clip.role !== 'bgm') ||
+    const complex = allShots.some(shot => shot.dialogues.length) || shots.some(shot => shot.camera || shot.audioClips.some(clip => clip.role !== 'sfx' && clip.role !== 'bgm') ||
         shot.layers.some(layer => layer.source.kind !== 'asset' || layer.visualPlaceholder ||
           layer.parentLayerId || layer.parentKeys?.length || layer.parentAttachment || layer.animationTimeLink ||
           layer.maskTargets?.length || layer.visualEffects || layer.effectStack?.length || layer.adjustment ||
           layer.pinWarp || layer.particleEmitter || layer.proceduralMotion || layer.contactMarks ||
           layer.contactPasses?.length || layer.endEffectorLocks || layer.controllerTracks?.length ||
           layer.shotMotion) ||
-        !shot.timelineEvents.every(event => ['visibility', 'flip', 'move'].includes(event.type)))) return;
-    const ids = new Set(shots.flatMap(shot =>
-      collectExportPreparationMedia({ ...view, shots: [shot] }, undefined, undefined, [])
-        .filter(row => row.asset.kind === 'image').map(row => row.asset.id)));
-    const mediaManifest = candidate.mediaManifest.filter(row => row.kind !== 'image' || ids.has(row.assetId));
-    if ([...ids].some(id => !mediaManifest.some(row => row.assetId === id && row.kind === 'image'))) return;
-    scopedCandidate = { ...candidate, mediaManifest };
+        !shot.timelineEvents.every(event => ['visibility', 'flip', 'move'].includes(event.type)));
+    if (complex) {
+      // Native acting, parenting and camera keys are shot-local on a hard
+      // cut. Keep ALL frozen images (including alternate faces and mouths),
+      // protected voices, font and actor catalog in the proof below.
+      if (candidate.presentationId || sequence.cameraCut || sequence.occurrences.some(row => row.transitionIn) ||
+          shots.some(shot => shot.layers.some(layer => layer.visualPlaceholder || layer.parentAttachment ||
+            layer.animationTimeLink || layer.particleEmitter || layer.contactPasses?.length))) return;
+    } else {
+      const ids = new Set(shots.flatMap(shot =>
+        collectExportPreparationMedia({ ...view, shots: [shot] }, undefined, undefined, [])
+          .filter(row => row.asset.kind === 'image').map(row => row.asset.id)));
+      const mediaManifest = candidate.mediaManifest.filter(row => row.kind !== 'image' || ids.has(row.assetId));
+      if ([...ids].some(id => !mediaManifest.some(row => row.assetId === id && row.kind === 'image'))) return;
+      scopedCandidate = { ...candidate, mediaManifest };
+    }
   }
   const visual = visualManifest({ ...scopedCandidate, project: view }, shots, fontEnvironment);
   if (visual.reason) return;

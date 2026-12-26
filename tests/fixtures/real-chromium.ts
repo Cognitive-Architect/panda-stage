@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 
 export type ChromiumPage = { call<T>(method: string, params?: Record<string, unknown>): Promise<T> };
@@ -6,8 +7,9 @@ export type ChromiumPage = { call<T>(method: string, params?: Record<string, unk
 /** Real compositor probe on the existing remote-debugging pipe seam. */
 export async function withChromiumPage<T>(url: string, directory: string, run: (page: ChromiumPage) => Promise<T>): Promise<T> {
   const processHandle = spawn(process.env.CHROMIUM_PATH ?? 'chromium',
-    ['--headless', '--no-sandbox', '--disable-gpu', '--no-proxy-server', '--remote-debugging-pipe'],
-    { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+    ['--headless', '--no-sandbox', '--disable-gpu', '--no-proxy-server', '--remote-debugging-pipe',
+      '--user-data-dir=' + path.join(directory, 'chromium-profile')],
+    { windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
       env: { ...process.env, HOME: directory, XDG_CACHE_HOME: directory } });
   const requests = processHandle.stdio[3] as Writable;
   const responses = processHandle.stdio[4] as Readable;

@@ -59,6 +59,7 @@ import type { ExportService, ForegroundRenderPriority } from '../services/Export
 
 type GetSnapshot = (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null;
 type Snapshot = NonNullable<ReturnType<GetSnapshot>>;
+type SnapshotIdentity = Omit<Snapshot, 'project'> & { project: Pick<Project, 'id'> };
 type ObservationAuthorization = { key: string; isCurrent: () => Promise<boolean> };
 type SavedObservation = { root: string; snapshot: Snapshot; sourceVersion: string; authorization?: ObservationAuthorization; protectedWindow?: boolean; approvedEndMs?: number; soundScope?: 'approved-range' | 'none' };
 type JobCommand = { name: 'job.status'; jobId: string; receiptMode?: ReceiptMode } | { name: 'job.cancel'; jobId: string };
@@ -567,7 +568,7 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
   private bytes = 0;
   hits = 0;
   private fingerprints?: Map<string, string>;
-  private readonly sourceFiles = new Map<string, { digest: string; file: ObservationSourceFile }>();
+  private readonly sourceFiles = new Map<string, { digest: string; file: ObservationSourceFile; still?: boolean }>();
   private readonly borrowedStillSources = new Map<string, StillSourcePin>();
   private pendingReads = 0;
   private changedStillSource = false;
@@ -607,6 +608,24 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
       const key = this.key(root, asset);
       const digest = previous.fingerprints?.get(key);
       if (!digest) return false;
+      // A settled comparison need not keep pixels resident. Its verified
+      // static-image receipt can be rechecked against the live project path.
+      // Never establish stillness from the filename or the digest alone.
+      const pin = this.sourceFiles.get(key) ?? previous.sourceFiles.get(key);
+      if (this.trackStillFiles && pin?.still && pin.digest === digest && asset.sha256 === digest &&
+          (!this.fingerprints?.has(key) || this.fingerprints.get(key) === digest)) {
+        const byteLength = Number(pin.file.stat.size);
+        if (byteLength > remaining) return false;
+        this.sourceFiles.set(key, pin);
+        const state = await this.verifyStillSources(root, project, [{ assetId: asset.id,
+          sourceRelativePath: asset.relativePath, mimeType, sha256: digest, byteLength }]);
+        if (state === 'changed') this.changedStillSource = true;
+        if (state !== 'verified') return false;
+        this.fingerprints?.set(key, digest);
+        remaining -= byteLength;
+        this.hits++;
+        continue;
+      }
       if (await this.getByteLength(root, asset) > remaining) return false;
       const loaded = await this.read(root, project, asset);
       remaining -= loaded.bytes.byteLength;
@@ -675,8 +694,10 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
       if (trackFile) {
         const after = before && await observationSourceFile(root, asset.relativePath);
         if (before && after && before.path === after.path && sameFileIdentity(after.stat, before.stat) &&
-            after.stat.size === BigInt(loaded.bytes.byteLength)) this.sourceFiles.set(key, { digest, file: after });
-        else this.sourceFiles.delete(key);
+            after.stat.size === BigInt(loaded.bytes.byteLength)) {
+          this.sourceFiles.set(key, { digest, file: after,
+            still: asset.kind === 'image' && loaded.mimeType === asset.mimeType && isStillImageBytes(loaded.mimeType, loaded.bytes) });
+        } else this.sourceFiles.delete(key);
       }
     }
     if (asset.kind === 'image' && this.bytes + loaded.bytes.byteLength <= this.budgetBytes) {
@@ -709,7 +730,7 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
         if (!after || current.path !== after.path || !sameFileIdentity(after.stat, current.stat) ||
             actual.bytes.byteLength !== entry.byteLength || actual.mimeType !== entry.mimeType ||
             createHash('sha256').update(actual.bytes).digest('hex') !== entry.sha256) return 'changed';
-        this.sourceFiles.set(key, { digest: entry.sha256, file: after });
+        this.sourceFiles.set(key, { ...proof, file: after });
       } catch { return 'changed'; }
     }
     return 'verified';
@@ -742,9 +763,11 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
     });
   }
 
-  clear() {
+  clear(keepStillReceipts = false) {
     this.cache.clear();
-    this.sourceFiles.clear();
+    if (keepStillReceipts) {
+      for (const [key, proof] of this.sourceFiles) if (!proof.still) this.sourceFiles.delete(key);
+    } else this.sourceFiles.clear();
     this.borrowedStillSources.clear();
     this.bytes = 0;
   }
@@ -785,7 +808,7 @@ export function screeningObservationPreflight(action: ObserveRehearsalAction, pr
 const imageDigestUrls = (assets: readonly Asset[]) =>
   Object.fromEntries(assets.map(({ id, sha256 }) => [id, sha256!]));
 
-function sameSnapshot(current: Snapshot | null, original: Snapshot): current is Snapshot {
+function sameSnapshot<T extends SnapshotIdentity>(current: T | null, original: Snapshot): current is T {
   return current?.project.id === original.project.id && current.openInstanceId === original.openInstanceId &&
     current.revision === original.revision && current.dirty === original.dirty;
 }
@@ -908,9 +931,10 @@ async function clearObservation(job: Job, partial?: ReadonlySet<string>): Promis
 /** A short CLI receipt around the existing trusted frozen export and formal hidden PNG pipeline. */
 export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSnapshot: GetSnapshot, tempDirectory = tmpdir(),
   canLeaseRenderer = () => true, waitForRenderer?: (signal: AbortSignal, priority: ForegroundRenderPriority) => Promise<(() => void) | void>,
-  beginBoundedRendererReuse?: () => () => void,
+  beginBoundedRendererReuse?: () => (() => void) & { touch?(): void },
   readReferenceImage?: AssetCanvasImageService['readFromValidatedProject'],
-  readVisualEpoch?: () => string | undefined) {
+  readVisualEpoch?: () => string | undefined,
+  getIdentity: (root: string) => SnapshotIdentity | null = getSnapshot) {
   const mediaReader = new MainProjectAssetReader();
   const jobs = new Map<string, Job>();
   const batches = new Map<string, Batch>();
@@ -1114,7 +1138,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   function invalidateStaleContinuous(batch: Batch) {
     if (batch.invalidated) return true;
     if (!batch.continuousRows || batch.status !== 'running') return false;
-    const current = getSnapshot(batch.scope.root);
+    const current = getIdentity(batch.scope.root);
     if (current?.project.id === batch.scope.session.projectId && current.openInstanceId === batch.scope.session.instanceId &&
         current.revision === batch.revision && current.dirty === batch.snapshotDirty) return false;
     batch.invalidated = true;
@@ -1290,7 +1314,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   };
   const describeSilhouette = (batch: Batch, silhouette: FlatSilhouette, mediaFreshness: 'frozen-only' | 'verified-current' | 'unverified-current' = 'frozen-only') => {
     const { probe, times, samples } = silhouette;
-    const current = getSnapshot(batch.scope.root);
+    const current = getIdentity(batch.scope.root);
     const currentVersion = current?.project.id === batch.scope.session.projectId && current.openInstanceId === batch.scope.session.instanceId &&
       current.revision === batch.revision && current.dirty === batch.snapshotDirty;
     const stale = !currentVersion || mediaFreshness === 'unverified-current';
@@ -1704,7 +1728,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         // the current candidate on an unavailable or incompatible freeze,
         // never on changed output authorization or a stale source.
         if (!priorFreeze || !stageFreeze || job.cancelling || !job.rehearsal ||
-            !sameSnapshot(getSnapshot(projectRoot), job.rehearsal.baseline) ||
+            !sameSnapshot(getIdentity(projectRoot), job.rehearsal.baseline) ||
             !(error instanceof Error) || !['PROJECT_SNAPSHOT_CHANGED', 'EXPORT_SNAPSHOT_UNAVAILABLE',
               'FROZEN_MEDIA_UNAVAILABLE', 'FROZEN_MEDIA_CHANGED'].includes(error.message)) throw error;
         if (await stageFreeze.media.verifyStillSources(projectRoot, snapshot.project, priorFreeze.manifest) !== 'verified') {
@@ -1790,7 +1814,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           } finally { delete job.waitingForRenderer; }
         }
         if (job.cancelling) return;
-        if (job.allowPartialFrames && job.rehearsal && !sameSnapshot(getSnapshot(projectRoot), job.rehearsal.baseline)) {
+        if (job.allowPartialFrames && job.rehearsal && !sameSnapshot(getIdentity(projectRoot), job.rehearsal.baseline)) {
           throw new Error('The Project identity changed while waiting for the renderer.');
         }
         if (!canLeaseRenderer()) throw new Error('The formal renderer is busy.');
@@ -2095,7 +2119,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       // not just during the synchronous receipt capacity check.
       if (prior) comparisonUses.set(prior, (comparisonUses.get(prior) ?? 0) + 1);
       const completion = enqueueRender(job, async () => {
-        if ((!saved && !sameSnapshot(getSnapshot(projectRoot), snapshot)) ||
+        if ((!saved && !sameSnapshot(getIdentity(projectRoot), snapshot)) ||
             (prior && jobs.get(prior.id) !== prior)) {
           job.status = 'failed';
           job.error = 'The observation source or referenced output changed while queued; request a fresh observation.';
@@ -2657,6 +2681,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
 
       function markFirstReadable(candidateId: string) {
+        // Each finished picture stage is activity, even if all frames were borrowed.
+        releaseRendererReuse?.touch?.();
         if (progress && progress.firstReadableFrameMs === undefined && !batch.cancelling && !invalidateStaleContinuous(batch) &&
             retainedContinuousFrames(batch, candidateId).size) progress.firstReadableFrameMs = elapsed();
       }
@@ -3021,7 +3047,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         for (const [index, retained] of matches) if (valid.has(index)) row.peerFrames.set(index, retained);
       }
 
-      let releaseRendererReuse: (() => void) | undefined;
+      let releaseRendererReuse: ReturnType<NonNullable<typeof beginBoundedRendererReuse>> | undefined;
       let freezeWorkspace: ExportPreparationService | undefined;
       const freezeLeases = new Map<string, StageFreezeLease>();
       try {
@@ -3077,7 +3103,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           if (entry.stage === 'publish') {
             if (!await confirmBorrowedStillSources()) break;
             // Publish an immutable playable prefix while capture continues.
-            if (sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
+            if (sameSnapshot(getIdentity(projectRoot), frozenBaseline)) {
               try {
                 await writePlayablePrefix(batch, confirmBorrowedStillSources);
                 if (progress && !batch.cancelling && !invalidateStaleContinuous(batch) && batch.prefixPlayback) {
@@ -3107,7 +3133,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           const priorityOnly = stage === 'priority' || stage === 'target';
           const row = batch.assessment[index]!;
           try {
-            if (!sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
+            if (!sameSnapshot(getIdentity(projectRoot), frozenBaseline)) {
               row.error = 'The Project revision changed before this candidate could freeze.';
               continue;
             }
@@ -3236,7 +3262,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   await serveWaitingForeground(batch);
                   if (batch.cancelling || invalidateStaleContinuous(batch)) break;
                 }
-                if (!sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
+                if (!sameSnapshot(getIdentity(projectRoot), frozenBaseline)) {
                   row.error = 'The Project revision changed before all frames could freeze.';
                   break;
                 }
@@ -3429,11 +3455,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             if (priorityOnly && (progress?.lanes || index === variants.length - 1)) markPrioritiesReadable();
           }
         }
-        if (silhouette && !batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
+        if (silhouette && !batch.cancelling && sameSnapshot(getIdentity(projectRoot), frozenBaseline)) {
           const samples = new Map<number, ReturnType<typeof measureSilhouetteAlpha>>();
           for (const time of silhouette.times) {
             if (silhouette.plan.verifiedPartTimes && !silhouette.plan.verifiedPartTimes.has(time)) continue;
-            if (batch.cancelling || !sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) break;
+            if (batch.cancelling || !sameSnapshot(getIdentity(projectRoot), frozenBaseline)) break;
             try {
               const bytes = await Promise.all(batch.assessment.map(({ job }) => {
                 const frame = job?.frames?.find(row => row.shotTimeMs === time);
@@ -3442,7 +3468,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               const byRole = new Map(silhouette.plan.lanes.map(({ role }, index) => [role, bytes[index]] as const));
               const tip = byRole.get('tip'), torso = byRole.get('torso'), front = byRole.get('front'), clippedTip = byRole.get('clipped-tip');
               if (tip && torso && (!silhouette.plan.hasFront || front) && (!silhouette.plan.hasTipMask || clippedTip) &&
-                  !batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
+                  !batch.cancelling && sameSnapshot(getIdentity(projectRoot), frozenBaseline)) {
                 const measured = measureSilhouetteAlpha(renderSettings.width, renderSettings.height,
                   tip, torso, front, silhouette.probe.includeProtrusion, clippedTip,
                   silhouette.plan.fullContourOffset && {
@@ -3454,7 +3480,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               }
             } catch { /* No pixel receipt for a missing or invalid frame. */ }
           }
-          if (!batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) silhouette.samples = samples;
+          if (!batch.cancelling && sameSnapshot(getIdentity(projectRoot), frozenBaseline)) silhouette.samples = samples;
         } else if (!batch.cancelling && !batch.continuousRows) await summarizeBatch(batch, action, variants, session.projectId);
         if (!batch.cancelling && batch.continuousRows && !invalidateStaleContinuous(batch)) {
           if (picture && frameIndexes) {
@@ -3617,7 +3643,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         }
         freezeLeases.clear();
         await confirmBorrowedStillSources();
-        batch.frozenMedia.clear();
+        batch.frozenMedia.clear(stagedCutProof && !batch.invalidated && !batch.cancelling);
         delete batch.cancelPreparation;
         const continuous = batch.continuousRows;
         const counts = batch.assessment.map(row => continuous
@@ -3782,7 +3808,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           (range.endMs - range.startMs) * 48 === frameCount * 48000 / project.fps && audioIds.length && assets.every(asset => asset?.kind === 'audio' && asset.sha256)
           ? createHash('sha256').update(JSON.stringify([project.fps, frameCount, range.startMs, range.endMs, groups,
               assets.map(asset => [asset!.id, asset!.relativePath, asset!.mimeType, asset!.sha256, asset!.durationMs])])).digest('hex') : undefined;
-        if (!sameSnapshot(getSnapshot(projectRoot), baseline)) throw new Error('The candidate revision changed.');
+        if (!sameSnapshot(getIdentity(projectRoot), baseline)) throw new Error('The candidate revision changed.');
         if (identity) {
           const loan = [...batches.values()].filter(source => matchesObservationScope(source, projectRoot, session, source.revision) &&
             source.status !== 'cancelled' && !source.cancelling).flatMap(source =>
@@ -3806,7 +3832,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                     asset!.sha256 !== createHash('sha256').update(loaded.bytes).digest('hex')) throw new Error('Observation audio source changed.');
               }
               controller.signal.throwIfAborted();
-              if (!sameSnapshot(getSnapshot(projectRoot), baseline) || batches.get(loan.source.id) !== loan.source ||
+              if (!sameSnapshot(getIdentity(projectRoot), baseline) || batches.get(loan.source.id) !== loan.source ||
                   loan.source.cancelling || !verifiedFrameReader(donor.owner)(donor.path))
                 throw new Error('The retained sound or candidate changed.');
               // Keep an independent lease even if none of the donor's pictures
@@ -3846,7 +3872,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         controller.signal.throwIfAborted();
         const input = await store.acquireCandidateForExport(snapshotId);
         evidence.preparationMs = Math.round(performance.now() - preparationStarted);
-        if (!sameSnapshot(getSnapshot(projectRoot), baseline)) throw new Error('The candidate revision changed.');
+        if (!sameSnapshot(getIdentity(projectRoot), baseline)) throw new Error('The candidate revision changed.');
         const file = path.join(directory, currentBatch.cutFrameKeys
           ? `soundtrack-${currentBatch.id}-${candidateId}-${initial ? 'start' : 'full'}.wav`
           : initial ? 'soundtrack-start-' + currentBatch.id + '.wav'
@@ -4297,7 +4323,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const bytes = await readCapturedFrame(captured.job, captured.frame.path, batch);
       const sha = bytes && createHash('sha256').update(bytes).digest('hex');
       if (!sha || sample && (sha !== sample.pngSha256 || sample.timeMs !== captured.frame.editorial.timeMs) ||
-          !sameSnapshot(getSnapshot(root), snapshot) || accessibleBatch(jobId) !== batch ||
+          !sameSnapshot(getIdentity(root), snapshot) || accessibleBatch(jobId) !== batch ||
           retainedContinuousFrames(batch, candidateId, frameIndex).get(frameIndex)?.frame !== captured.frame) {
         return fail('NOT_FOUND', '原始留档或工程版本已变化。');
       }
@@ -4335,7 +4361,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (!bytes || retainedContinuousFrames(batch, candidateId, frameIndex).get(frameIndex)?.frame !== captured.frame) {
         return fail('NOT_FOUND', '这张画格已不可读，请检查观察状态。');
       }
-      if (!sameSnapshot(getSnapshot(root), snapshot) || accessibleBatch(jobId) !== batch) {
+      if (!sameSnapshot(getIdentity(root), snapshot) || accessibleBatch(jobId) !== batch) {
         return fail('STALE_SESSION', '工程或观察已变更，请重新观察。');
       }
       const totalBytes = Number(file.size), next = byteOffset + bytes.length;
@@ -4483,7 +4509,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         rows.push({ id: row.id, version: row.version, label: row.label, width: captured.frame.width,
           height: captured.frame.height, pngBase64: bytes.toString('base64') });
       }
-      if (!sameSnapshot(getSnapshot(root), baseline) || accessibleBatch(jobId) !== batch) {
+      if (!sameSnapshot(getIdentity(root), baseline) || accessibleBatch(jobId) !== batch) {
         return fail('STALE_SESSION', '工程或观察已变更，请重新观察。');
       }
       const retained = rows.filter(row => {
@@ -4504,7 +4530,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const prefix = batch?.prefixPlayback;
       if (!batch || !matchesObservationScope(batch, root, session, expectedRevision)) return;
       const currentScope = () => {
-        const current = getSnapshot(root);
+        const current = getIdentity(root);
         return accessibleBatch(jobId) === batch && !batch.cancelling && !batch.invalidated &&
           current?.project.id === session.projectId && current.openInstanceId === session.instanceId &&
           current.revision === expectedRevision && current.dirty === batch.snapshotDirty;
@@ -4565,7 +4591,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         // only this frozen range for the viewer lifetime, not the entire job.
         const range = new Set(prefix.frames);
         const valid = () => {
-          const current = getSnapshot(root);
+          const current = getIdentity(root);
           return accessibleBatch(jobId) === batch && !batch.revokedTargetPreviews?.has(jobId) &&
             current?.project.id === session.projectId && current.openInstanceId === session.instanceId &&
             current.revision === expectedRevision && current.dirty === batch.snapshotDirty &&
@@ -4777,7 +4803,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               batch.frozenMedia.capturedImages(batch.scope.root, snapshot.project), batch.frozenMedia);
           } catch { /* Missing or replaced managed source invalidates current evidence. */ }
           finally { verifier.clear(); }
-          current = current && sameSnapshot(getSnapshot(batch.scope.root), snapshot) && batches.get(cmd.jobId) === batch;
+          current = current && sameSnapshot(getIdentity(batch.scope.root), snapshot) && batches.get(cmd.jobId) === batch;
         }
         if (batches.get(cmd.jobId) !== batch) return fail('NOT_FOUND', 'The silhouette observation is no longer retained.');
         return ok(observationStatusView(

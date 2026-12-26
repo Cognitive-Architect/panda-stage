@@ -403,6 +403,7 @@ async function initialize(): Promise<void> {
     () => hiddenWindowManager!.beginBoundedFormalReuse(),
     (project, request) => assetCanvasImageService?.readFromValidatedProject(project, request) ?? Promise.reject(Error('参考不可用。')),
     visualReuse.readVisualEpoch,
+    projectRoot => autosaveService?.getProjectSnapshotIdentity(projectRoot) ?? null,
   );
   exportService.subscribe((update) => {
     const window = mainWindow;

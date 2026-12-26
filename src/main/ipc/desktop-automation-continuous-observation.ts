@@ -219,6 +219,43 @@ function getSharedImage(src){
   }
   return entry;
 }
+// Two different PNGs can otherwise be decoded again at paint time. Keep
+// only differing pairs, capped at one 720p look-ahead per side (including
+// in-flight requests). A bitmap is optional and never gates sound or play.
+const pairPixelBudget=2*(WARM_AHEAD+1)*1280*720;
+let pairPixels=0;
+function dropPairBitmap(entry){
+  if(!entry.bitmap)return;
+  pairPixels-=entry.bitmap.width*entry.bitmap.height;
+  entry.bitmap.close();
+  entry.bitmap=null;
+}
+async function keepPairBitmap(entry){
+  if(!entry.paired||entry.bitmap||typeof createImageBitmap!=='function')return;
+  const {gen,image}=entry;
+  const w=image.naturalWidth,h=image.naturalHeight,pixels=w*h;
+  if(!pixels||pixels>pairPixelBudget-pairPixels)return;
+  pairPixels+=pixels;
+  try{
+    const bitmap=await createImageBitmap(image);
+    if(entry.gen===gen&&entry.image===image&&bitmap.width===w&&bitmap.height===h){
+      entry.bitmap=bitmap;
+      return;
+    }
+    bitmap.close();
+  }catch{ /* Continue to draw the original image. */ }
+  pairPixels-=pixels;
+}
+function markDifferingPairs(from,to){
+  for(let i=from;i<to;i++){
+    const first=columns[0].frames[i]?.entry;
+    if(!first)continue;
+    for(let lane=1;lane<columns.length;lane++){
+      const other=columns[lane].frames[i]?.entry;
+      if(other&&other!==first)first.paired=other.paired=true;
+    }
+  }
+}
 function adoptSharedImage(src,image){
   if(!src)return null;
   let entry=imagePool.get(src);
@@ -231,6 +268,7 @@ function adoptSharedImage(src,image){
     entry={src,image,gen:1,decoded:false,warming:false,failed:false};
     imagePool.set(src,entry);
   }else{
+    dropPairBitmap(entry);
     entry.image.onload=entry.image.onerror=null;
     entry.image.removeAttribute('src');
     entry.image=image;
@@ -272,6 +310,7 @@ function startEntryDecode(entry,forIdle){
         idlePrewarmed.delete(entry.src);
       }else if(entry.image.complete){
         entry.decoded=true;entry.decodeEvidence='explicit-decode';metrics.decodeCompletions++;
+        void keepPairBitmap(entry);
         if(forIdle&&!idlePaused)idlePrewarmed.add(entry.src);
         onSharedImageReady(entry.src);
       }
@@ -394,6 +433,7 @@ function predecodeOpeningPromise(epoch){
   });
 }
 function releaseSharedImage(entry){
+  dropPairBitmap(entry);
   if(!entry.image.hasAttribute('src'))return;
   entry.gen++;
   entry.cancelDecode?.();
@@ -445,6 +485,7 @@ const columns=candidates.map(candidate=>{
   })};
 });
 let length=columns[0]?.frames.length??0;
+markDifferingPairs(0,length);
 const opening=byId('opening-range'), openingLength=length;
 let awaitingTail=!!opening&&!targetLocal&&typeof globalThis.rehearsalPlayback?.onTail==='function';
 const playOpening=byId('play-opening');
@@ -689,13 +730,13 @@ let index=${Math.max(0, candidates[0]?.frames.findIndex(frame => frame.frameInde
 const pictureLoading='正在准备画面…';
 const audioLoading='正在准备同期声…';
 let pendingSeek=null, seekRedraw=null;
-function draw(canvas,img,box,cachedCtx){
+function draw(canvas,img,box,cachedCtx,bitmap){
   const region=box||{x:0,y:0,width:img.naturalWidth,height:img.naturalHeight};
   if(canvas.width!==region.width)canvas.width=region.width;
   if(canvas.height!==region.height)canvas.height=region.height;
   const ctx=cachedCtx||canvas.getContext('2d');
   ctx.globalCompositeOperation='copy';
-  ctx.drawImage(img,region.x,region.y,region.width,region.height,0,0,region.width,region.height);
+  ctx.drawImage(bitmap||img,region.x,region.y,region.width,region.height,0,0,region.width,region.height);
 }
 function renderReference(){
   if(!referenceImage)return;
@@ -880,7 +921,7 @@ function render(){
       const region=row.region;
       const drawKey=rowDrawKey(row);
       if(column.drawnKey!==drawKey){
-        draw(overall,img,null,ctx);metrics.canvasDrawSubmissions++;
+        draw(overall,img,null,ctx,row.entry?.image===img?row.entry.bitmap:null);metrics.canvasDrawSubmissions++;
         column.drawnKey=drawKey;
         if(!foot.hidden)draw(foot,img,region,footCtx);
       }
@@ -950,7 +991,7 @@ function startClock(epoch,position=index){
     pendingReplay=false;
     if(metrics.replayStartedMs===null)metrics.replayStartedMs=performance.now();
   }
-  start=position;clock=performance.now();
+  start=position;clock=performance.now();lastRefresh=clock;
   // Re-anchor after a speed/range change without flipping the current leg.
   const lower=firstFrame(), span=lastFrame()-lower;
   scanSteps=0;
@@ -1153,9 +1194,12 @@ function scan(epoch,steps){
   if(finished){move(lower,true);return;}
   scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
 }
+let lastRefresh=0;
 function tick(now,epoch){
   if(!playing||epoch!==audioEpoch)return;
   scheduled=null;
+  const refreshGap=now-lastRefresh;
+  lastRefresh=now;
   sampleAudioClock(now,epoch);
   const delta=Math.max(0,now-clock)*fps/1000*playRate();
   if(direction.value!=='forward'){scan(epoch,Math.floor(delta));return;}
@@ -1170,10 +1214,19 @@ function tick(now,epoch){
       start=audio.currentTime*fps;clock=now;offset=Math.floor(start);
     }
   }
-  // If one refresh is late but the audio has not reached the next frame
-  // yet, show the intervening pose now and catch up on the next refresh.
-  if(audible&&!audio.paused&&!audio.ended&&offset===index+2&&offset<length&&
-      audio.currentTime>index/fps&&audio.currentTime<offset/fps)offset--;
+  // After a burst of late refreshes, submit the earliest recoverable pose
+  // once per real refresh. Leave the WAV and the original clock running.
+  if(audible&&!audio.paused&&!audio.ended&&offset>index+1&&offset<length&&audio.currentTime>index/fps){
+    const mediaTime=audio.currentTime;
+    if(offset===index+2&&mediaTime<offset/fps)offset--;
+    else if(!loop.checked&&playRate()===1&&refreshGap<=3000/fps&&offset<length-1&&
+        !(index<audioFrontier&&offset>=audioFrontier)){
+      // At 24 fps allow about two frame durations (85 ms) from the pose's
+      // start. Skip only expired poses. Never queue frames across a long stall.
+      offset=Math.min(offset,Math.max(index+1,offset-3,Math.ceil((mediaTime-.085)*fps)));
+    }
+    metrics.maxAudioDriftMs=Math.max(metrics.maxAudioDriftMs,Math.round(Math.abs(mediaTime-offset/fps)*1000));
+  }
   // A nearby RAF clock can be slightly ahead of the media. Do not replace a
   // still-playing opening WAV before it has actually reached its boundary.
   if(audible&&(awaitingTail||tailAudio)&&index<audioFrontier&&offset>=audioFrontier&&
@@ -1369,6 +1422,7 @@ function receiveTail(update){
     }
     const oldLength=length;
     length+=end-published;published=end;seek.max=String(length-1);
+    markDifferingPairs(oldLength,length);
     if(!awaitingTail||update.progressiveAudio){
       tailAudio=update.lanes;
       audioReadyLength=length;

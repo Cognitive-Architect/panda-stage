@@ -673,38 +673,40 @@ export function readOwnedListenerExpressionPair(shot: Shot, beginEventId: string
 /** Reuse the native whole-face authoring/visual verification with the exact
  * already-authorized pair removed, checking both original and new schedules.
  * Preserve event IDs/order, all other authored content and the restore value. */
-export function retimeOwnedListenerExpressionPair(project: Project, shotId: string, beginEventId: string, offsetFrames: number) {
+export function retimeOwnedListenerExpressionPair(project: Project, shotId: string, beginEventId: string, offsetFrames: number,
+  beforeSoundMove?: Shot) {
   const shot = project.shots.find(row => row.id === shotId)!;
   const owned = readOwnedListenerExpressionPair(shot, beginEventId, project.fps);
   if (!owned) throw Error('原生表情事件对已改变；保留原演法。');
   if (!offsetFrames) return project;
   const { begin, restore, proof } = owned;
   const ids = new Set([begin.id, restore.id]);
-  const cleanShot = { ...shot, timelineEvents: shot.timelineEvents.filter(event => !ids.has(event.id)) };
-  const clean = { ...project, shots: project.shots.map(row => row.id === shotId ? cleanShot : row) };
   const declaration = { dialogueId: proof.dialogueId, eventTrigger: proof.eventTrigger, listenerLayerId: begin.layerId,
     expressionId: begin.expressionId, holdFrames: frameIndexForTimeMs(restore.startMs, project.fps) - frameIndexForTimeMs(begin.startMs, project.fps),
     mode: 'immediate' as const };
-  const anchor = listenerAnchor(clean, cleanShot, declaration, true);
-  const origin = frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(anchor.startMs, project.fps), project.fps);
-  const before = frameIndexForTimeMs(begin.startMs, project.fps) - origin;
-  const after = before + offsetFrames;
-  if (before < 0 || after < 0 || Math.max(before, after) > 1000 || declaration.holdFrames < 1 || declaration.holdFrames > 120)
-    throw Error('指定表情错帧超出明确触发或原生保持范围。');
-  const build = (position: number) => {
+  // Resolve each schedule against its own audible anchor. Moving the sound
+  // later can put the original expression before the new trigger entirely.
+  const build = (source: Shot, frame: number) => {
+    const cleanShot = { ...source, timelineEvents: source.timelineEvents.filter(event => !ids.has(event.id)) };
+    const clean = { ...project, shots: project.shots.map(row => row.id === shotId ? cleanShot : row) };
+    const anchor = listenerAnchor(clean, cleanShot, declaration, true);
+    const position = frame - frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(anchor.startMs, project.fps), project.fps);
+    if (position < 0 || position > 1000 || declaration.holdFrames < 1 || declaration.holdFrames > 120)
+      throw Error('指定表情错帧超出明确触发或原生保持范围。');
     let index = 0;
     const candidate = auditionListenerExpression(clean, cleanShot, declaration, () => [begin.id, restore.id][index++]!, position, true);
     const candidateShot = candidate.shots.find(row => row.id === shotId)!;
     const rebuilt = readOwnedListenerExpressionPair(candidateShot, begin.id, project.fps);
     if (!rebuilt || index !== 2 || rebuilt.restore.id !== restore.id || rebuilt.restore.expressionId !== restore.expressionId ||
-        candidateShot.timelineEvents.length !== shot.timelineEvents.length)
+        candidateShot.timelineEvents.length !== source.timelineEvents.length)
       throw Error('不能保持确切表情恢复边界；保留原演法。');
     return rebuilt;
   };
-  const original = build(before);
+  const frame = frameIndexForTimeMs(begin.startMs, project.fps);
+  const original = build(beforeSoundMove ?? shot, frame);
   if (stableReceiptJson([original.begin, original.restore]) !== stableReceiptJson([begin, restore]))
     throw Error('原表情已手修或原生归属无法证明，请保留原演法。');
-  const shifted = build(after);
+  const shifted = build(shot, frame + offsetFrames);
   return ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shotId ? row : {
     ...row, timelineEvents: row.timelineEvents.map(event => event.id === begin.id ? shifted.begin : event.id === restore.id ? shifted.restore : event),
   }) });

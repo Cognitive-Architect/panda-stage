@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, unlink, writeFile } from '
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { evaluatedLayerWorldMatrix, ProjectSchema, type Project } from '../../src/domain';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { editorialView } from '../../src/domain/selectors/editorialClock';
@@ -16,6 +16,7 @@ import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExpo
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import { MainProjectAssetReader } from '../../src/main/services/ExportPreparationService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
@@ -2452,11 +2453,15 @@ it('rejects an all-borrowed warm observation when a same-path image changes duri
     const file = path.join(root, asset.relativePath), original = await readFile(file), replacement = Buffer.from(original);
     replacement[replacement.length - 1] = replacement[replacement.length - 1]! ^ 0xff;
     const second = await gain(0.25), secondJob = randomUUID();
+    const reads = vi.spyOn(MainProjectAssetReader.prototype, 'read');
+    onTestFinished(() => reads.mockRestore());
+    let imageReadsBeforeEdit = -1;
     let changed = false;
     let ready: Awaited<ReturnType<typeof observation.readPriorityFrame>> | undefined;
     ctx.mix.mockImplementationOnce(async function (this: FFmpegAdapter, ...args) {
       ready = await observation.readPriorityFrame(secondJob, root,
         session as Parameters<typeof observation.readPriorityFrame>[2], revision, 89);
+      imageReadsBeforeEdit = reads.mock.calls.filter(([, , asset]) => asset.kind === 'image').length;
       changed = true;
       await writeFile(file, replacement);
       return FFmpegAdapter.prototype.renderObservationSoundtrack.call(this, ...args);
@@ -2466,6 +2471,7 @@ it('rejects an all-borrowed warm observation when a same-path image changes duri
     await whenSettled(secondJob);
     expect(changed).toBe(true);
     expect(ready?.ok).toBe(true); // the new target had genuinely been borrowed before the mutation
+    expect(imageReadsBeforeEdit).toBe(0); // unchanged file identities do not need a second full read
     expect(ctx.pictureJobs().length).toBe(before); // all picture inputs were loans, not a fresh capture
     const status = (await run('job.status', { jobId: secondJob })).data;
     expect(status).toMatchObject({ status: 'failed', playbackAvailable: false, priorityFramesReady: false });
@@ -2489,6 +2495,7 @@ it('rejects an all-borrowed warm observation when a same-path image changes duri
       candidateIds: [start.setId, third] } })).ok).toBe(true);
     await whenSettled(thirdJob);
     expect(identicalRewrite).toBe(true);
+    expect(reads.mock.calls.some(([, , asset]) => asset.id === assetId)).toBe(true);
     expect((await run('job.status', { jobId: thirdJob })).data).toMatchObject({ status: 'completed',
       playbackAvailable: true, priorityFramesReady: true });
     expect(ctx.pictureJobs().length).toBe(before);

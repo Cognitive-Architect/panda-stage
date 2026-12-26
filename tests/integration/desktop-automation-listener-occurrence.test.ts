@@ -23,7 +23,7 @@ import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
-it('observes private whole-face reaction variants at the exact repeated appearance through Main and real audio mixing', async () => {
+it.each([3000, 2000])('observes private whole-face reactions through Main and real audio mixing with source out at %i ms', async sourceOutMs => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-private-listener-'));
   const root = path.join(directory, 'story.pandastage');
   const source = buildProject(), original = source.shots[0]!;
@@ -52,7 +52,7 @@ it('observes private whole-face reaction variants at the exact repeated appearan
       timelineEvents: [], dialogues: [] }],
     activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '重复出场', occurrences: [
       { id: first, shotId: original.id, sourceInMs: 0, sourceOutMs: 3000 },
-      { id: second, shotId: original.id, sourceInMs: 0, sourceOutMs: 3000 },
+      { id: second, shotId: original.id, sourceInMs: 0, sourceOutMs },
     ] }],
   });
   await writeFile(path.join(root, "project.json"), JSON.stringify(project));

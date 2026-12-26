@@ -19,7 +19,7 @@ import { resolveLayerParentBindingAtTime } from '../../src/domain/layer-parent-s
 import { handoffFixture } from '../helpers/propHandoffFixture';
 import { buildBoneFixture } from '../helpers/boneTreeFixtures';
 import { IDS, buildProject } from './domain/testProject';
-import { evaluateShotAtTime, upsertExpressionEventAtTime } from '../../src/domain';
+import { evaluateShotAtTime, LayerService, upsertExpressionEventAtTime } from '../../src/domain';
 import { rehearseComicPerfCue } from '../../src/domain/services/ComicPerfCueService';
 import { planComicListenerOccurrence } from '../../src/domain/services/ComicListenerOccurrenceService';
 import { readGeneratedListenerExpressionMembers, readManualCameraGroup } from '../../src/domain/services/NativeGroupRetimeService';
@@ -561,6 +561,46 @@ it('retimes an exact native expression pair independently by three frames, keeps
     entries: [{ ...f.entry, mode: 'fixed', offsetFrames: 0 }], nativeGroup: { members: [
       { kind: 'listener-expression', layerId: f.otherId, beginEventId: info.beginEventId, expectedReceipt: info.expectedReceipt, mode: 'fixed' },
     ] } }).project).toBe(base);
+});
+
+it.each([-2, 4])('keeps the three-frame reaction delay when a trimmed private sound and its listener both move %i frames', offsetFrames => {
+  const f = listenerGroupFixture(), shot = f.project.shots[0]!;
+  const layers = new LayerService();
+  const control = layers.createControl(f.project, shot.id);
+  const parented = layers.setParent(control.project, shot.id, f.otherId, control.layer.id, 0);
+  const scope = { sequenceId: crypto.randomUUID(), occurrenceId: crypto.randomUUID() };
+  const repeated = ProjectSchema.parse({ ...parented, activeEditorialSequenceId: scope.sequenceId,
+    editorialSequences: [{ id: scope.sequenceId, name: '重复出场', occurrences: [
+      { id: crypto.randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs },
+      { id: scope.occurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1250 },
+    ] }] });
+  const project = planComicListenerOccurrence(repeated, shot.id, { ...f.declaration, scope: {
+    ...scope, takeId: null, sourceFps: 24, privateOccurrence: true,
+  } }).project;
+  const info = readGeneratedListenerExpressionMembers(project, shot.id, f.otherId, scope)[0]!;
+  expect(info).toMatchObject({ startFrame: 15, restoreFrame: 19 });
+  const clipped = structuredClone(project);
+  clipped.editorialSequences![0]!.occurrences[1]!.sourceInMs = 458; // Cuts the sound's lead-in.
+  expect(readGeneratedListenerExpressionMembers(clipped, shot.id, f.otherId, scope)).toEqual([]);
+  const anchor = { layerId: f.entry.layerId, property, timeMs: 333 };
+  const expected = shot.audioClips.find(row => row.id === f.sfxId)!;
+  const plan = { ...scope, startMs: 0, endMs: 1250, entries: [{ ...f.entry, offsetFrames }, f.thirdEntry],
+    soundGroup: { anchor, markers: [], clips: [{ expected, mode: 'follow' as const }] },
+    nativeGroup: { anchor, members: [{ kind: 'listener-expression' as const, mode: 'follow' as const,
+      layerId: f.otherId, beginEventId: info.beginEventId, expectedReceipt: info.expectedReceipt }] } };
+  const { project: result } = planOrdinaryPositionGroupRetime(project, shot.id, plan);
+  const [first, second] = editorialClock(editorialView(result, scope.sequenceId)).spans;
+  expect(result.shots).toEqual(repeated.shots);
+  expect(first!.shot).toEqual(parented.shots[0]);
+  expect(second!.shot.layers.find(row => row.id === f.otherId)?.parentLayerId).toBe(control.layer.id);
+  const moved = second!.shot.audioClips.find(row => row.id === f.sfxId)!;
+  expect(moved.startMs + moved.syncPointSourceMs!).toBe(frameTimeMs(12 + offsetFrames));
+  expect(readGeneratedListenerExpressionMembers(result, shot.id, f.otherId, scope)[0]).toMatchObject({
+    startFrame: 15 + offsetFrames, restoreFrame: 19 + offsetFrames,
+  });
+  expect(() => planOrdinaryPositionGroupRetime(project, shot.id, { ...plan, soundGroup: {
+    ...plan.soundGroup, clips: [{ expected, mode: 'independent', deltaMs: -42 }],
+  } })).toThrow();
 });
 
 it('uses B2 actual private occurrence pair through exact Agent query/plan/one Undo without touching source or first appearance', () => {
