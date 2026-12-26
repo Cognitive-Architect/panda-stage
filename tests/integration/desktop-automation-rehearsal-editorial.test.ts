@@ -1098,6 +1098,7 @@ async function setupComplexEditorialFixture(options?: {
   subtitleCues?: readonly { id: string; text: string; startMs: number; endMs: number; styleId?: string; anchorY?: number }[];
   encodeCaptionState?: boolean;
   encodeExtraLayerId?: string;
+  sequenceTailSound?: boolean;
   customizeShot1?: (ids: {
     propLayerId: string;
     controlId: string;
@@ -1231,6 +1232,8 @@ async function setupComplexEditorialFixture(options?: {
     ],
     editorialSequences: [{
       id: sequenceId, name: '复杂序列',
+      ...(options?.sequenceTailSound && { audioMix: { clips: [{ id: randomUUID(), assetId: sfxAssetId, name: '仅尾声',
+        bus: 'effects', startMs: 3800, endMs: 4200, offsetMs: 0, gain: 1 }] } }),
       ...(options?.subtitleCues !== undefined ? { subtitleCues: [...options.subtitleCues] } : {}),
       occurrences: [
         { id: occ1, shotId: shot1.id, sourceInMs: 0, sourceOutMs: 2000 },
@@ -1357,14 +1360,14 @@ async function setupComplexEditorialFixture(options?: {
     await rm(directory, { recursive: true, force: true });
     throw error;
   }
-  const observe = async (candidateId: string) => {
+  const observe = async (candidateId: string, options?: { jobId: string; startFrame: number; endFrame: number }) => {
     renderedTimes.length = 0;
-    const jobId = randomUUID();
+    const { jobId = randomUUID(), startFrame = 0, endFrame = 119 } = options ?? {};
     await run('rehearsal', {
       session, action: {
         kind: 'observe', setId: start.setId, shotId: shot1.id, jobId, expectedRevision: revision,
         candidateIds: [start.setId, candidateId],
-        continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119, previewInitialPlayback: true },
+        continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame, endFrame, previewInitialPlayback: true },
         output: { width: 2, height: 2 },
       },
     });
@@ -1521,49 +1524,107 @@ it('reuses unchanged frames inside a complex character/control/camera editorial 
   }
 }, 60_000);
 
-it('streams two audible editorial lanes beyond the opening before the edited second appearance is ready', async () => {
-  const ctx = await setupComplexEditorialFixture();
+it.each([
+  { startFrame: 0, endFrame: 119, middleEnd: 65, tailOnly: false },
+  { startFrame: 1, endFrame: 108, middleEnd: 60, tailOnly: false },
+  { startFrame: 0, endFrame: 119, middleEnd: 65, tailOnly: true },
+])('streams two audible editorial lanes from F$startFrame (late audio only: $tailOnly)', async ({ startFrame, endFrame, middleEnd, tailOnly }) => {
+  const ctx = await setupComplexEditorialFixture(tailOnly ? {
+    customizeShot1: (_ids, shot) => ({ ...shot, audioClips: [], dialogues: [] }),
+    sequenceTailSound: true,
+  } : undefined);
   try {
-    const { root, run, shot1, start, cand440, sequenceId, occ3, observation, whenSettled } = ctx;
+    const { root, run, cand440, observation } = ctx;
     const { revision, session } = (await run('query', { target: { kind: 'project' } })).data;
     const jobId = randomUUID();
     let page: string | undefined;
     let tail: Promise<RehearsalPlaybackTail | null> | undefined;
     const additions: RehearsalPlaybackTail[] = [];
     ctx.setBeforeCapture(async time => {
-      if (page || time < 500) return;
+      if (page || time < 500 + Math.floor(startFrame * 1000 / 24)) return;
       const opened = observation.controls(jobId, root, session, revision, 'open');
       if (!opened.ok) throw new Error(opened.message);
       page = opened.data.playbackPath as string;
       tail = observation.playbackTail(jobId, root, session, revision, page)?.(part => additions.push(part));
     });
-    const action = { kind: 'observe', jobId, setId: start.setId, shotId: shot1.id, expectedRevision: revision,
-      candidateIds: [start.setId, cand440], output: { width: 2, height: 2 },
-      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119, previewInitialPlayback: true } };
-    expect((await run('rehearsal', { session, action })).ok).toBe(true);
-    await whenSettled(jobId);
-    const status = (await run('job.status', { jobId })).data;
+    const status = await ctx.observe(cand440, { jobId, startFrame, endFrame });
     expect(status.status).toBe('completed');
     expect(page).toBeTruthy();
     const final = await tail;
     expect(additions).toHaveLength(1);
     const middle = additions[0]!;
-    expect(middle).toMatchObject({ afterFrame: 11, progressiveAudio: true, more: true });
+    expect(middle).toMatchObject({ afterFrame: startFrame + 11, progressiveAudio: true, more: true });
     expect(middle.lanes).toHaveLength(2);
-    expect(final).toMatchObject({ afterFrame: 65, progressiveAudio: true });
+    expect(final).toMatchObject({ afterFrame: middleEnd, progressiveAudio: true });
+    const count = middleEnd - startFrame + 1;
     const jobs = ctx.pictureJobs();
     expect(jobs.length).toBeGreaterThan(2);
     expect(new Set(jobs.map(job => job?.snapshotId)).size).toBe(2);
     for (const [index, lane] of middle.lanes.entries()) {
-      expect(lane.frames.map(frame => frame.frameIndex)).toEqual(Array.from({ length: 54 }, (_, i) => i + 12));
+      expect(lane.frames.map(frame => frame.frameIndex)).toEqual(Array.from({ length: count - 12 }, (_, i) => i + 12 + startFrame));
+      expect(final?.lanes[index]?.audioSrc).toBeTruthy();
+      if (tailOnly) {
+        expect(lane.audioSrc).toBeNull();
+        continue;
+      }
       expect(lane.audioSrc).toBeTruthy();
       const part = await readFile(path.resolve(path.dirname(page!), decodeURIComponent(lane.audioSrc!)));
       const full = await readFile(status.candidates[index].audioPath);
       const offset = readWaveMetadata(full)!.dataOffset!;
       const size = readWaveMetadata(part)!.dataBytes;
-      expect(size).toBe(66 * 48000 / 24 * readWaveMetadata(full)!.blockAlign);
+      expect(size).toBe(count * 48000 / 24 * readWaveMetadata(full)!.blockAlign);
       expect(part.subarray(readWaveMetadata(part)!.dataOffset!).equals(full.subarray(offset, offset + size))).toBe(true);
     }
+  } finally { await ctx.cleanup(); }
+}, 30_000);
+
+it('rechecks borrowed media before a late viewer can receive the editorial middle', async () => {
+  const ctx = await setupComplexEditorialFixture();
+  try {
+    const { root, observation, shot1 } = ctx;
+    const { session, revision } = (await ctx.run('query', { target: { kind: 'project' } })).data;
+    const prop = shot1.layers.find(layer => layer.id === ctx.propLayerId)!;
+    if (prop.source.kind !== 'asset') throw new Error('The fixture must use an actual image.');
+    const assetId = prop.source.assetId;
+    const file = path.join(root, ctx.project.assets.find(asset => asset.id === assetId)!.relativePath);
+    const replacement = await readFile(file);
+    replacement[replacement.length - 1] = replacement[replacement.length - 1]! ^ 0xff;
+    const jobId = randomUUID();
+    const received: RehearsalPlaybackTail[] = [];
+    let tail: Promise<RehearsalPlaybackTail | null> | undefined;
+    ctx.setBeforeCapture(async time => {
+      // The middle is already queued, and work has moved to the final segment.
+      if (tail || time < 2750) return;
+      const opened = observation.controls(jobId, root, session, revision, 'open');
+      if (!opened.ok) throw new Error(opened.message);
+      const source = observation.playbackTail(jobId, root, session, revision, opened.data.playbackPath as string)!;
+      await writeFile(file, replacement);
+      tail = source(update => received.push(update));
+    });
+    const result = await ctx.observe(ctx.cand440, { jobId, startFrame: 0, endFrame: 119 });
+    expect(tail).toBeDefined();
+    expect(await tail).toBeNull();
+    expect(received).toHaveLength(0);
+    expect(result.playbackAvailable).toBe(false);
+  } finally { await ctx.cleanup(); }
+}, 30_000);
+
+it('keeps a complete editorial lane audible when the changed lane loses a tail frame', async () => {
+  const ctx = await setupComplexEditorialFixture();
+  try {
+    ctx.setBeforeCapture(async time => {
+      // The baseline reuses F17. Only the edited second appearance needs a fresh F89.
+      if (time === 3708) throw new Error('Lost edited picture.');
+    });
+    const result = await ctx.observe(ctx.cand440);
+    const [original, changed] = result.candidates;
+    expect(original.completedFrames).toBe(120);
+    expect(changed.completedFrames).toBeLessThan(120);
+    expect(changed.audioPath).toBeUndefined();
+    expect(original.audioPath).toEqual(expect.any(String));
+    expect(original.audioError).toBeUndefined();
+    const html = await readFile(result.playbackPath, 'utf8');
+    expect([...html.matchAll(/"audioSrc":"([^"]+\.wav)"/gu)]).toHaveLength(1);
   } finally { await ctx.cleanup(); }
 }, 30_000);
 
