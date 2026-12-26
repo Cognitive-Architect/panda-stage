@@ -6,7 +6,7 @@ import { applyConfirmedEyeIntent, readEditorialEyeReview, readRehearsalPerforman
 import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
 import { batchObservationStatusView } from './desktop-automation-observation-receipts';
-import { assertEditorialReviewRange, editorialContinuityEvidence, editorialReviewPosition, editorialTechniqueSamples, inspectEditorialRangeSupport, isolateEditorialOccurrenceShot, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
+import { assertEditorialReviewRange, editorialContinuityEvidence, editorialDeformationAudit, editorialReviewPosition, editorialTechniqueSamples, inspectEditorialRangeSupport, isolateEditorialOccurrenceShot, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
 import { collectExportPreparationMedia, evaluateExportPreparationSupport } from '../../domain/export-preparation';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { exportFrameTimeMs } from '../../domain/timeline/frame-grid';
@@ -526,6 +526,7 @@ type Batch = {
   continuousRows?: Map<string, { characterId?: string; contacts?: FootContactObservation[]; jobs: Job[]; regions: (ExportObservationRegion | null)[];
     borrowedFrames?: Map<number, Job>; peerFrames?: Map<number, { frame: ObservedFrame; job: Job }>; soundtrack?: Soundtrack; prefixSoundtrack?: Soundtrack; intermediateSoundtrack?: Soundtrack;
     editorialPosition?: ReturnType<typeof editorialReviewPosition>;
+    editorialDeformation?: ReturnType<typeof editorialDeformationAudit>;
     editorialMissMediaReady?: boolean;
     editorialContinuity?: ReturnType<typeof editorialContinuityEvidence>;
     editorialTechniqueSamples?: ReturnType<typeof editorialTechniqueSamples>;
@@ -1165,6 +1166,18 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return valid ? seam : { status: 'unavailable' as const, evidence: seam.evidence, leftFrame: seam.leftFrame,
       rightFrame: seam.rightFrame, tolerancePx: seam.tolerancePx, reason: '两侧原生画格尚未完整保留。' };
   };
+  const retainedEditorialTechnique = (batch: Batch, technique: NonNullable<ReturnType<typeof editorialReviewPosition>>['technique'], available: RetainedContinuousFrames) => {
+    const value=technique?.deformation;
+    if (!value) return technique;
+    const valid=[[value.beforeFrame,value.beforeSourceMs],[value.afterFrame,value.afterSourceMs]].every(([frame,source])=>{
+      const retained=available.get(frame!)?.frame;
+      return retained?.editorial?.occurrenceId===batch.editorialReview?.occurrenceId && retained?.shotTimeMs===source;
+    });
+    if (valid) return technique;
+    const {deformation: _removed,...rest}=technique!;
+    void _removed;
+    return {...rest,status:'unavailable' as const};
+  };
   const retainedAuditPicture = (batch: Batch, retained: ReadonlyMap<string, RetainedContinuousFrames>) => {
     const rule = batch.audit?.rules.pictureComparison;
     if (!rule || !batch.picturePairs || !batch.continuousFrames) return;
@@ -1179,12 +1192,20 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       frameIndex, shotTimeMs: frame.editorial?.timeMs ?? frame.shotTimeMs, anomalies: batch.editorialSequenceId ? [] : frame.anomalies,
       layerIds: batch.editorialSequenceId ? [] : frame.state.layers.map(layer => layer.layerId),
       truncated: !!batch.editorialSequenceId || frame.state.truncated || frame.anomalies.length >= 24,
-      support: frame.auditSupportPoint, loopPoint: frame.auditLoopPoint, jointPoints: frame.auditJointPoints,
+      support: frame.auditSupportPoint, loopPoint: frame.auditLoopPoint, jointPoints: (()=>{
+        const native=continuous.editorialDeformation, point=native?.points.get(frameIndex);
+        if (batch.editorialReview?.technique?.kind!=='intentional-deformation') return frame.auditJointPoints;
+        return native&&point&&frame.editorial?.occurrenceId===batch.editorialReview?.occurrenceId&&
+          frame.editorial?.shotId===batch.audit?.shotId&&frame.editorial?.timeMs===exportFrameTimeMs(frameIndex,batch.fps!)&&frame.shotTimeMs===point.sourceMs
+          ? {[native.key]:point.point}:undefined;
+      })(),
     }));
     const report = rehearsalAuditReport({
       shotId: batch.audit.shotId, requestedFrames: batch.continuousFrames, finalShotFrame: continuous.finalShotFrame,
       samples, rules: { ...batch.audit.rules, notes: batch.audit.rules.notes?.filter(note => note.candidateId === id) },
       audioClock: continuous.auditAudio, soundtrack, noteSources: continuous.noteSources,
+      jointIntent:(rule,frame)=>continuous.editorialDeformation?.key===rule.layerId+':'+rule.boneId
+        ? continuous.editorialDeformation.intentional.get(frame):undefined,
     });
     const lane = batch.assessment.find(row => row.id === id)!;
     const comparison = batch.audit.rules.pictureComparison;
@@ -1373,9 +1394,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const continuity = retainedEditorialSeam(batch, id, available);
         const editorialEvidence = batch.editorialReview && {
           ...continuous.editorialPosition,
+          ...(continuous.editorialPosition?.technique && {technique:retainedEditorialTechnique(batch,continuous.editorialPosition.technique,available)}),
           ...(continuity && {continuity}),
           ...(continuous.editorialTechniqueSamples && { techniqueSamples: continuous.editorialTechniqueSamples.map(sample =>
-            available.has(sample.frame) ? sample : { frame: sample.frame, status: 'frame-missing' as const }) }),
+            available.has(sample.frame) ? (()=>{const technique=retainedEditorialTechnique(batch,sample.technique,available);
+              return technique ? {...sample,technique,status:technique.status}:sample;})() : { frame: sample.frame, status: 'frame-missing' as const }) }),
           ...(batch.editorialReview.technique && !continuous.editorialPosition?.technique && {
             technique: { kind: batch.editorialReview.technique.kind, status: 'unavailable' as const },
           }),
@@ -2215,6 +2238,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         widthRatio: portableFollow.width / renderSettings.width, heightRatio: portableFollow.height / renderSettings.height };
     }
     if (action.continuous?.audit) batch.audit = { rules: action.continuous.audit, shotId: shot.id };
+    if (editorialReview?.technique?.kind==='intentional-deformation'&&editorialReview.layerId&&frameIndexes&&frameIndexes.length>1) {
+      batch.audit={shotId:shot.id,rules:{jointContinuity:[{layerId:editorialReview.layerId,boneId:editorialReview.technique.rule.boneId,
+        maxStepPx:editorialReview.technique.rule.maxStepPx,startFrame:frameIndexes[0]!,endFrame:frameIndexes.at(-1)!}]}};
+    }
     if (batch.audit?.rules.eyeOcclusion && !action.region && !action.layerIds && !action.continuous?.follow &&
       renderSettings.width === baseline.project.width && renderSettings.height === baseline.project.height) batch.occlusionFullOutput = true;
     if (frameIndexes) {
@@ -3016,6 +3043,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               const continuous = batch.continuousRows.get(variant.id)!;
               if (editorialReview && editorial) {
                 continuous.editorialPosition = editorialReviewPosition(editorial.audition, action.shotId, editorialReview);
+                continuous.editorialDeformation = editorialDeformationAudit(editorial.audition,action.shotId,editorialReview,frameIndexes!);
                 continuous.editorialContinuity = editorialContinuityEvidence(editorial.audition,editorialReview);
                 continuous.editorialTechniqueSamples = editorialTechniqueSamples(editorial.audition, action.shotId, editorialReview, frameIndexes!);
                 if (editorialReview.technique?.kind==='intentional-miss') {
@@ -3993,7 +4021,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const { jobId, session, expectedRevision, shotId, focusFrames = [] } = command;
       const budget = command.budget ?? { level: 'balanced' as const };
       const batch = accessibleBatch(jobId);
-      if (!batch?.continuousFrames?.length || (batch.editorialSequenceId && !batch.audit?.rules.eyeOcclusion && !batch.editorialReview?.continuity) || batch.projectTimeline || !matchesObservationScope(batch, root, session, expectedRevision) ||
+      if (!batch?.continuousFrames?.length || (batch.editorialSequenceId && !batch.audit?.rules.eyeOcclusion && !batch.editorialReview?.continuity && !(batch.editorialReview?.technique?.kind==='intentional-deformation' && batch.audit?.rules.jointContinuity)) || batch.projectTimeline || !matchesObservationScope(batch, root, session, expectedRevision) ||
           batch.scope.shotId !== shotId) {
         return fail('NOT_FOUND', '此排练观察已不属于当前镜头或工程版本。');
       }

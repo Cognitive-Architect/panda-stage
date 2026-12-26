@@ -11,7 +11,7 @@ import { ANY_EVENT_TYPE_LABEL } from '../../domain/services/TimelineEventBatchSe
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
 import { RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
-import { editorialContinuityChoices, editorialContinuityDetailChoices, editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, saveIntentionalAirborne, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
+import { editorialContinuityChoices, editorialContinuityDetailChoices, editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, saveIntentionalAirborne, saveIntentionalDeformation, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
 import { directorMotionKeyLocator, type DirectorReviewLocation } from '../../shared/desktop-automation-director-api';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
@@ -388,9 +388,10 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       setError('工程或镜头已变更，请重新定位。'); return;
     }
     try {
-      const next = saveIntentionalAirborne(current.project, sequenceId, shot.id, clue, expectedTakeId);
-      editorProjectStore.editProject(() => next, '保存有意腾空声明');
-      setNotice('已保存有意腾空声明；其他疑点仍需核对。');
+      const deformation = clue.technique?.kind === "intentional-deformation";
+      const next = (deformation ? saveIntentionalDeformation : saveIntentionalAirborne)(current.project, sequenceId, shot.id, clue, expectedTakeId);
+      editorProjectStore.editProject(() => next, deformation ? '保存有意关节变形声明' : '保存有意腾空声明');
+      setNotice(deformation ? '已保存指定关节位移规则；其他疑点仍需核对。' : '已保存有意腾空声明；其他疑点仍需核对。');
     } catch (error) { setError(error instanceof Error ? error.message : '未保存声明。'); }
   }
 

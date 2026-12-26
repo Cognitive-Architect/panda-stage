@@ -1,5 +1,5 @@
 import { EffectDriverSchema } from '../domain/models/effectCue';
-import { IntentionalMissScopeSchema, IntentionalMissWindowSchema } from '../domain/models/editorialSequence';
+import { IntentionalDeformationRuleSchema, IntentionalMissScopeSchema, IntentionalMissWindowSchema } from '../domain/models/editorialSequence';
 import { z } from 'zod';
 import { ExportObservationRegionSchema } from './desktop-frame-observation';
 
@@ -21,12 +21,19 @@ export type AuthoredReviewSource = z.infer<typeof AuthoredReviewSourceSchema>;
 const AirborneTechnique = z.strictObject({
   kind: z.literal('intentional-airborne'), startOffsetMs: Frame.max(10000).optional(), endOffsetMs: Frame.positive().max(10000).optional(),
 }).refine(row => row.endOffsetMs === undefined || (row.startOffsetMs ?? 0) < row.endOffsetMs);
-const EditorialTechnique = z.union([AirborneTechnique,
+const DeformationTechnique = z.strictObject({
+  kind: z.literal('intentional-deformation'), rule: IntentionalDeformationRuleSchema,
+  startOffsetMs: Frame.max(10000), endOffsetMs: Frame.positive().max(10000),
+}).refine(row=>row.endOffsetMs>row.startOffsetMs);
+const EditorialTechnique = z.union([AirborneTechnique, DeformationTechnique,
   z.strictObject({kind:z.literal('intentional-miss'),relation:IntentionalMissScopeSchema})]);
 const EditorialTechniqueEvidence = z.strictObject({
-  kind: z.enum(['intentional-airborne','intentional-miss']), status: z.enum(['declared-in-window', 'outside-window', 'unavailable']),
+  kind: z.enum(['intentional-airborne','intentional-miss','intentional-deformation']), status: z.enum(['declared-in-window', 'outside-window', 'unavailable']),
   sourceStartMs: Frame.optional(), sourceEndMs: Frame.optional(), recorded: z.literal(true).optional(),
   reason: z.string().optional(),
+  deformation: z.strictObject({ rule: IntentionalDeformationRuleSchema,
+    beforeFrame: Frame, afterFrame: Frame, beforeSourceMs: Frame, afterSourceMs: Frame,
+    distancePx: z.number().nonnegative(), status: z.enum(['within-limit','difference','intentional']) }).optional(),
   relation: IntentionalMissWindowSchema.optional(), geometry: z.literal('unverified').optional(),
 });
 const SeamEndpointSchema = z.strictObject({
@@ -191,7 +198,7 @@ export const RehearsalAuditFindingSchema = z.strictObject({
   frame: Frame, timeMs: z.int().nonnegative(), layerIds: z.array(z.uuid()).max(2),
   clipId: z.uuid().optional(), boneId: z.uuid().optional(), ruleId: z.string().min(1).optional(), message: z.string(), firstCertainInRange: z.boolean(),
   observedRuns: z.array(AuditRun).max(24).optional(),
-  distance: z.number().nonnegative().optional(), actualOffsetMs: z.int().optional(), expectedOffsetMs: z.int().optional(),
+  intentional: z.string().trim().min(1).max(180).optional(), distance: z.number().nonnegative().optional(), actualOffsetMs: z.int().optional(), expectedOffsetMs: z.int().optional(),
 });
 export type RehearsalAuditFinding = z.infer<typeof RehearsalAuditFindingSchema>;
 export const RehearsalAuditLocatorSchema = RehearsalAuditFindingSchema.pick({ timeMs: true, layerIds: true, clipId: true, boneId: true })
@@ -217,7 +224,7 @@ const RetainedNoteEvidence = z.strictObject({
 });
 const MeasuredSupportPoint = z.strictObject({ frame: Frame, timeMs: Frame, x: z.number().finite(), y: z.number().finite() });
 const MeasuredJointPair = z.strictObject({ before: MeasuredSupportPoint, after: MeasuredSupportPoint,
-  distance: z.number().nonnegative() });
+  distance: z.number().nonnegative(), intentional:z.string().trim().min(1).max(180).optional() });
 // Exact retained endpoints of each adjacent sampled pair. The unchecked
 // interval uses the incoming frame of a pair, never a bridged interval.
 export const RehearsalJointContinuityEvidenceSchema = z.strictObject({

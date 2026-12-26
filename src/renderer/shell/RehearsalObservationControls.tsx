@@ -387,7 +387,7 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
           })}>定位 F{point.frame} 骨点</Button>)}
       </p>}
       {evidence.checked.length > 0 && <details><summary>已查相邻对</summary><ul>{evidence.checked.map(pair =>
-        <li key={pair.after.frame}>F{pair.before.frame} → F{pair.after.frame} · {pair.distance.toFixed(1)} px</li>)}</ul></details>}
+        <li key={pair.after.frame}>F{pair.before.frame} → F{pair.after.frame} · {pair.distance.toFixed(1)} px{pair.intentional && ' · 有意差异（测值保留）：'+pair.intentional}</li>)}</ul></details>}
     </section>)}
     {report.supportUnchecked.length > 0 && <p>支撑未查：{format(report.supportUnchecked)}。</p>}
     {report.stagedOverlap && <p>有意相叠：{report.stagedOverlap.reason}。只略过两层的几何锚点接近提示：
@@ -529,6 +529,8 @@ export function RehearsalObservationControls({
   const [clueLayer, setClueLayer] = useState('');
   const [clueSource, setClueSource] = useState('');
   const [clueAirborne, setClueAirborne] = useState(false);
+  const [deformation, setDeformation] = useState({bone:'', limit:'', start:'', end:''});
+  const resetDeformation=()=>setDeformation({bone:'',limit:'',start:'',end:''});
   const [continuityChoice, setContinuityChoice] = useState('');
   const [seamDetailsDraft, setSeamDetailsDraft] = useState({prop:'',head:'',target:'',leftOwner:'selected-actor' as 'selected-actor'|'unowned',
     rightOwner:'selected-actor' as 'selected-actor'|'unowned',leftAxis:'',rightAxis:'',
@@ -571,10 +573,10 @@ export function RehearsalObservationControls({
     expectation: clueExpectation, note: clueNote, layerId: clueLayer || undefined,
     source: clueNative && { kind: clueNative.kind, id: clueNative.id },
     continuity: seamValue,
-    technique: clueAirborne && clueLayer && clueNative?.kind === 'timeline-event' ? { kind: 'intentional-airborne' } : undefined,
+    technique: deformation.bone ? {kind:'intentional-deformation',rule:{kind:'joint-step',boneId:deformation.bone,maxStepPx:Number(deformation.limit)},startOffsetMs:Number(deformation.start),endOffsetMs:Number(deformation.end)} : clueAirborne && clueLayer && clueNative?.kind === 'timeline-event' ? { kind: 'intentional-airborne' } : undefined,
   });
   const clueValid = clue.success && seamDetailValid && frameInAppearance && (!editorial?.reviewTargets || clueTargets) &&
-    (!clueSource || clueNative) && (!clueLayer || clueTargets && clueTargets.layers.some(row => row.id === clueLayer));
+    (!deformation.bone || (clueTargets && clueTargets.deformationBones?.some(row=>row.id===deformation.bone) && deformation.limit.trim() && deformation.start.trim() && deformation.end.trim())) && (!clueSource || clueNative) && (!clueLayer || clueTargets && clueTargets.layers.some(row => row.id === clueLayer));
   const [seqOccBinding, setSeqOccBinding] = useState<{ scope: string; occurrenceId: string }>();
   const seqOccurrences = editorial?.reviewOccurrences ?? [];
   const selectedSeqOccurrence = (seqOccBinding?.scope === clueScope
@@ -1560,13 +1562,13 @@ export function RehearsalObservationControls({
           <label>疑点出镜 <select value={clueOccurrence} onChange={event => {
             const appearance = editorial.reviewOccurrences?.find(row => row.id === event.target.value);
             setClueBinding(appearance ? { scope: clueScope, occurrenceId: appearance.id, takeId: appearance.takeId ?? null } : undefined);
-            setClueLayer(''); setClueSource(''); setClueAirborne(false); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
+            setClueLayer(''); setClueSource(''); setClueAirborne(false); resetDeformation(); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
             setClueFrame(appearance ? String(appearance.first) : '');
           }} disabled={busy}><option value="">选择实际出镜</option>
             {editorial.reviewOccurrences.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>
           <label>疑点序列帧 <input type="number" min={clueAppearance?.first} max={clueAppearance?.last} value={clueFrame}
             onChange={event => {
-              setClueFrame(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
+              setClueFrame(event.target.value); setClueSource(''); setClueAirborne(false); resetDeformation(); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
             }} disabled={busy || !clueAppearance} /></label>
           <label>核对层次 <select value={clueCategory} onChange={event => {
             const category = event.target.value;
@@ -1575,7 +1577,7 @@ export function RehearsalObservationControls({
             <option value="composition">实播构图与遮挡</option></select></label>
           {clueTargets && <p>本次出镜源时刻：{clueTargets.sourceTimeMs} ms。</p>}
           {clueTargets && !!clueTargets.layers.length && <label>疑点对象 <select value={clueLayer} onChange={event => {
-            setClueLayer(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
+            setClueLayer(event.target.value); setClueSource(''); setClueAirborne(false); resetDeformation(); setCluePage(0); setContinuityChoice(''); resetSeamDetails();
           }} disabled={busy}>
             <option value="">不指定图层</option>{clueTargets.layers.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>}
           {seamChoices.length > 0 && <label>切前后关节 <select value={seam?continuityChoice:''} disabled={busy}
@@ -1614,7 +1616,7 @@ export function RehearsalObservationControls({
             {seamDetailsDraft.exemption&&<p>理由填写在疑点记录；其他差异仍保留。</p>}
           </details>}
           {clueOptions.length > 0 && <label>疑点原生事件 <select value={clueSource} onChange={event => {
-            setClueSource(event.target.value); setClueAirborne(false);
+            setClueSource(event.target.value); setClueAirborne(false); resetDeformation();
           }} disabled={busy}>
             <option value="">只核定位</option>{clueOptions.map(row => <option key={auditSourceOption(row)} value={auditSourceOption(row)}>
               {row.label}</option>)}</select></label>}
@@ -1626,12 +1628,23 @@ export function RehearsalObservationControls({
               onClick={() => setCluePage(visibleCluePage + 1)}>下一页事件</Button>
           </div>}
           {clueLayer && clueNative?.kind === 'timeline-event' && <label><input type="checkbox" checked={clueAirborne}
-            onChange={event => setClueAirborne(event.target.checked)} disabled={busy} />该事件内是故意腾空</label>}
+            onChange={event => { setClueAirborne(event.target.checked); resetDeformation(); }} disabled={busy} />该事件内是故意腾空</label>}
+          {clueNative?.kind==='timeline-event' && clueTargets && !!clueTargets.deformationBones?.length && <>
+            <label>有意关节逐帧位移规则 <select value={deformation.bone} disabled={busy} onChange={event=>{
+              setClueAirborne(false); setDeformation(prev=>({...prev,bone:event.target.value}));}}>
+              <option value="">不声明位移规则</option>{clueTargets.deformationBones.map(row=><option key={row.id} value={row.id}>{row.label}</option>)}
+            </select></label>
+            {deformation.bone && <>
+              <label>位移阈值 px <input type="number" min="0" value={deformation.limit} onChange={event=>setDeformation(prev=>({...prev,limit:event.target.value}))}/></label>
+              <label>事件内开始偏移 ms <input type="number" min="0" value={deformation.start} onChange={event=>setDeformation(prev=>({...prev,start:event.target.value}))}/></label>
+              <label>事件内结束偏移 ms（不含） <input type="number" min="1" value={deformation.end} onChange={event=>setDeformation(prev=>({...prev,end:event.target.value}))}/></label>
+            </>}
+          </>}
           <label>预期 <input value={clueExpectation} maxLength={180} onChange={event => setClueExpectation(event.target.value)} disabled={busy}/></label>
           <label>疑点记录 <input value={clueNote} maxLength={180} onChange={event => setClueNote(event.target.value)} disabled={busy}/></label>
-          {declareAirborne && clueAirborne && <Button variant="secondary" disabled={busy || !clueValid} onClick={() => {
+          {declareAirborne && (clueAirborne || deformation.bone) && <Button variant="secondary" disabled={busy || !clueValid} onClick={() => {
             if (clue.success && clueValid && clueAppearance) declareAirborne(editorial.id, clue.data, revision, clueAppearance.takeId ?? null);
-          }}>保存本次出镜故意腾空声明</Button>}
+          }}>{deformation.bone ? "保存本次出镜有意关节位移声明" : "保存本次出镜故意腾空声明"}</Button>}
           <Button disabled={busy || !chosen.length || !clueValid} onClick={() => {
             if (!clue.success || !clueValid) return;
             void perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
@@ -1875,7 +1888,7 @@ export function RehearsalObservationControls({
             ' · 连续留档 F' + entry.observedRun.startFrame + '–F' + entry.observedRun.endFrame}
           {entry.observedRun?.peak && ' · 峰值 ' + entry.observedRun.peak.distance.toFixed(1) + ' px'}
           {entry.missingFrames.length + entry.supportUnchecked.length + entry.outsideSelection.length + (entry.geometryUnchecked?.length ?? 0) + (entry.jointUnchecked?.length ?? 0) > 0 && ' · 含未查范围（见留档）'}
-          {entry.retained && entry.timeMs !== undefined && jumpToAudit &&
+          {entry.retained && entry.timeMs !== undefined && receipt.editorialReview?.technique?.kind!=='intentional-deformation' && jumpToAudit &&
             <Button variant="secondary" onClick={() => jumpToAudit(group.shotId,
               { timeMs: entry.timeMs!, layerIds: entry.layerIds, clipId: group.clipId, source: entry.source,
                 ...(group.boneId && { boneId: group.boneId }) }, receipt.revision, entry.candidateId,
@@ -1937,11 +1950,14 @@ export function RehearsalObservationControls({
           {' · '}{({ matched: '原生定位已核对', unavailable: '缺同一对象或事件依据', 'not-requested': '未指定对象或事件' })[row.editorialEvidence.authored]}
           {row.editorialEvidence.technique && (' · ' + (row.editorialEvidence.technique.recorded ? '已保存声明 · ' : '') + ({
             'declared-in-window': row.editorialEvidence.technique.kind === 'intentional-miss'
-              ? '有意漏接（导演声明、实际接触未核验），其他疑点仍需核对' : '故意腾空（导演声明），其他疑点仍需核对',
+              ? '有意漏接（导演声明、实际接触未核验），其他疑点仍需核对' : row.editorialEvidence.technique.kind==='intentional-deformation' ? '指定关节位移声明（仅限规则及窗口）' : '故意腾空（导演声明），其他疑点仍需核对',
             'outside-window': '不在声明时段',
             unavailable: row.editorialEvidence.technique.kind === 'intentional-miss'
-              ? '缺少同一接手人、手骨及道具握点的原生依据' : '无同一演员的明确腾空事件依据',
+              ? '缺少同一接手人、手骨及道具握点的原生依据' : row.editorialEvidence.technique.kind==='intentional-deformation' ? '未核实声明或原生关节依据' : '无同一演员的明确腾空事件依据',
           })[row.editorialEvidence.technique.status])}
+          {row.editorialEvidence.technique?.deformation && (' · 原生关节位移 '+
+            row.editorialEvidence.technique.deformation.distancePx.toFixed(2)+' px · '+
+            ({'within-limit':'阈值内',difference:'差异待核',intentional:'有意差异（实测保留）'})[row.editorialEvidence.technique.deformation.status])}
           {row.editorialEvidence.technique?.reason && (' · 原声明：' + row.editorialEvidence.technique.reason)}
           {row.editorialEvidence.techniqueSamples && (' · 邻帧声明：' + row.editorialEvidence.techniqueSamples.map(sample =>
             'F' + sample.frame + ' ' + ({ 'declared-in-window': '有意声明', 'outside-window': '窗外',
@@ -1989,8 +2005,13 @@ export function RehearsalObservationControls({
           preferredFrame={acceptedAction?.continuous?.priorityFrames?.[0]}
           selectEyePicture={scopeApplicable && !expired && jobId ? frame => setPrioritySelection({ jobId, frame, audit: true }) : undefined}
           eyePictureAvailable={frame => receipt.candidates.some(candidate => candidate.audit?.retainedFrames.some(range => frame >= range.startFrame && frame <= range.endFrame))}
-          jump={jumpToAudit && !row.audit.performanceReview?.eye?.outputScope ? finding =>
-          jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.id, row.version) : undefined}
+          jump={receipt.editorialReview?.technique?.kind==='intentional-deformation'
+            ? (jumpToEditorialClue && acceptedAction?.continuous?.editorialSequenceId && editorial?.fps ? finding=>{
+              const frame=Math.round(finding.timeMs*editorial.fps!/1000);
+              jumpToEditorialClue(acceptedAction.continuous!.editorialSequenceId!,{...receipt.editorialReview!,frame},receipt.revision,row.editorialEvidence?.position?.takeId??null);
+            }:undefined)
+            : jumpToAudit && !row.audit.performanceReview?.eye?.outputScope ? finding =>
+              jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.id, row.version) : undefined}
           referenceJump={row.audit.pictureEvidence && jumpToAudit && !row.audit.performanceReview?.eye?.outputScope ? finding =>
             jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.audit!.pictureEvidence!.referenceId,
               receipt.candidates.find(candidate => candidate.id === row.audit!.pictureEvidence!.referenceId)?.version) : undefined}

@@ -77,10 +77,10 @@ export function readAuditAudioClock(shot: Shot, fps: number, input: NonNullable<
 }
 
 /** First retained evidence per kind/object, independent of capture chunk or retry order. */
-export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, samples, rules, audioClock, soundtrack, noteSources }:
+export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, samples, rules, audioClock, soundtrack, noteSources, jointIntent }:
 { shotId: string; requestedFrames: readonly number[]; finalShotFrame: number; samples: readonly AuditSample[];
   rules: RehearsalObservationAudit; audioClock?: AuditAudioClock; soundtrack: boolean;
-  noteSources?: ReadonlySet<string> }): RehearsalAuditReport {
+  noteSources?: ReadonlySet<string>; jointIntent?: (rule: JointRule, frame: number) => string | undefined }): RehearsalAuditReport {
   const received = new Map(samples.map(sample => [sample.frameIndex, sample]));
   const startFrame = requestedFrames[0]!, endFrame = requestedFrames.at(-1)!;
   const geometryIds = new Set(samples.flatMap(sample => sample.layerIds));
@@ -170,14 +170,16 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
         continue;
       }
       const distance = Math.hypot(b.x - a.x, b.y - a.y);
-      const pair = { before: { ...a, frame: frame - 1, timeMs: before.shotTimeMs },
+      const intent = distance > rule.maxStepPx ? jointIntent?.(rule,frame) : undefined;
+      const pair = { ...(intent && { intentional: intent }), before: { ...a, frame: frame - 1, timeMs: before.shotTimeMs },
         after: { ...b, frame, timeMs: after.shotTimeMs }, distance };
       checked.push(pair);
       if (!peak || distance > peak.distance) peak = pair;
-      if (distance > rule.maxStepPx) note('joint:' + ruleId, {
+      if (distance > rule.maxStepPx) note('joint:' + ruleId + (intent ? ':intentional' : ''), {
         code: 'joint-step', evidence: 'world-joint-step', frame, timeMs: after.shotTimeMs,
         layerIds: [rule.layerId], boneId: rule.boneId, ruleId, distance,
-        message: 'Consecutive stage-world origins exceed the declared joint movement limit; not a pixel or intended-motion verdict.',
+        ...(intent && { intentional: intent }),
+        message: intent ? 'Declared intentional joint step; measured difference retained: '+intent : 'Consecutive stage-world origins exceed the declared joint movement limit; not a pixel or intended-motion verdict.',
         firstCertainInRange: rule.startFrame >= startFrame && unchecked.length === 0,
       });
     }

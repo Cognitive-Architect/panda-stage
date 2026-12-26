@@ -12,10 +12,11 @@ import { bindEffectCue } from '../../src/domain/services/EffectCueService';
 import { planEffectCueRetime } from '../../src/domain/services/EffectCueRetimeService';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import { EditorialReviewClueSchema } from '../../src/shared/rehearsal-observation-audit';
-import { captureDirectorReviewLocations, directorReviewOccurrences, editorialReviewPosition, editorialTechniqueSamples, liveDirectorKeyOccurrences, locateLiveEditorialReview, matchesLiveEditorialPreview, saveIntentionalAirborne } from '../../src/shared/rehearsal-editorial-observation';
+import { EditorialReviewClueSchema, RehearsalAuditReportSchema } from '../../src/shared/rehearsal-observation-audit';
+import { captureDirectorReviewLocations, directorReviewOccurrences, editorialDeformationAudit, editorialReviewPosition, editorialTechniqueSamples, liveDirectorKeyOccurrences, locateLiveEditorialReview, matchesLiveEditorialPreview, saveIntentionalAirborne, saveIntentionalDeformation } from '../../src/shared/rehearsal-editorial-observation';
+import { rehearsalAuditReport } from '../../src/domain/services/rehearsalObservationAudit';
 import { buildProject, IDS } from './domain/testProject';
-import { adaptiveCharacterOf, buildBoneFixture } from '../helpers/boneTreeFixtures';
+import { adaptiveCharacterOf, buildBoneFixture, withBones, withClip } from '../helpers/boneTreeFixtures';
 
 it('reports an authored airborne window only on the exact actor, event and occurrence, following native retime', async () => {
   const base = buildProject(), sequenceId = randomUUID(), opening = randomUUID(), repeated = randomUUID();
@@ -307,4 +308,47 @@ it('never inherits saved airborne intent across same-ID action substitution or a
       index !== 0 ? part : { ...part, restTransform: { ...part.restTransform, tx: part.restTransform.tx + 10 } }) }) });
   expect(check(actorEdited)).toMatchObject({ recorded: true, status: 'unavailable' });
 
+});
+
+it('retains measured joint steps and limits the intentional exception to one exact rule, occurrence and source window', async()=>{
+  const fixture=buildBoneFixture(), boneId=randomUUID(), otherBone=randomUUID(), sequenceId=randomUUID(), occurrenceId=randomUUID(), repeated=randomUUID(), eventId=randomUUID();
+  const bones=withBones(fixture.project,fixture.characterId,[{id:boneId,name:'关节',parentBoneId:null,restLocal:{x:0,y:0,rotationDeg:0},partId:fixture.partIds[0]},
+    {id:otherBone,name:'另一关节',parentBoneId:boneId,restLocal:{x:120,y:0,rotationDeg:0},partId:fixture.partIds[1]}]);
+  const rig=withClip(bones,fixture.shotId,fixture.layerId);
+  const project=ProjectSchema.parse({...rig,activeEditorialSequenceId:sequenceId,editorialSequences:[{id:sequenceId,name:'夸张',occurrences:[occurrenceId,repeated].map(id=>({id,shotId:fixture.shotId,sourceInMs:0,sourceOutMs:2000}))}],
+    shots:rig.shots.map(shot=>({...shot,timelineEvents:[{id:eventId,type:'move',layerId:fixture.layerId,startMs:500,endMs:1000,from:{x:650,y:450},to:{x:950,y:450},easing:'linear'}]}))});
+  const clue=EditorialReviewClueSchema.parse({occurrenceId,frame:14,category:'timing',expectation:'故意夸张',note:'仅此关节',layerId:fixture.layerId,source:{kind:'timeline-event',id:eventId},
+    technique:{kind:'intentional-deformation',rule:{kind:'joint-step',boneId,maxStepPx:1},startOffsetMs:0,endOffsetMs:125}});
+  const read=(p:typeof project,c=clue)=>editorialReviewPosition(p,fixture.shotId,c)?.technique;
+  const raw=read(project)?.deformation;
+  expect(raw).toMatchObject({status:'difference'});
+  expect(raw!.distancePx).toBeGreaterThan(1);
+  const declared=saveIntentionalDeformation(project,sequenceId,fixture.shotId,clue,null);
+  expect(read(declared)).toMatchObject({recorded:true,status:'declared-in-window',deformation:{...raw,status:'intentional'}});
+  expect(read(declared,{...clue,frame:15})?.deformation?.status).toBe('difference');
+  expect(read(declared,{...clue,frame:62,occurrenceId:repeated})?.deformation?.status).toBe('difference');
+  expect(read(declared,EditorialReviewClueSchema.parse({...clue,technique:{...clue.technique,rule:{kind:'joint-step',boneId:otherBone,maxStepPx:1}}}))?.deformation?.status).toBe('difference');
+  const changed=ProjectSchema.parse({...declared,shots:declared.shots.map(shot=>({...shot,timelineEvents:shot.timelineEvents.map(event=>event.type==='move'?{...event,to:{x:1000,y:450}}:event)}))});
+  expect(read(changed)?.deformation?.status).toBe('difference');
+  const report=(p:typeof project)=>{
+    const frames=[13,14,15], native=editorialDeformationAudit(p,fixture.shotId,clue,frames)!;
+    const rule={layerId:fixture.layerId,boneId,maxStepPx:1,startFrame:13,endFrame:15};
+    return RehearsalAuditReportSchema.parse(rehearsalAuditReport({shotId:fixture.shotId,requestedFrames:frames,finalShotFrame:47,
+      rules:{jointContinuity:[rule]},soundtrack:false,samples:frames.map(frame=>({frameIndex:frame,shotTimeMs:frameTimeMs(frame),anomalies:[],
+        layerIds:[fixture.layerId],truncated:false,jointPoints:{[native.key]:native.points.get(frame)?.point}})),
+      jointIntent:(r,frame)=>native.key===r.layerId+':'+r.boneId?native.intentional.get(frame):undefined}));
+  };
+  const evidence=report(declared);
+  expect(evidence.jointContinuityEvidence?.[0]?.checked.map(pair=>[pair.after.frame,pair.intentional??null])).toEqual([[14,clue.note],[15,null]]);
+  expect(evidence.findings.map(f=>[f.frame,f.intentional??null])).toEqual([[14,clue.note],[15,null]]);
+  expect(report(changed).findings.every(f=>!f.intentional)).toBe(true);
+
+  const editor=new EditorProjectStore(); const folder=await mkdtemp(path.join(tmpdir(),'joint-declaration-'));
+  try{
+    editor.open(folder,project); editor.editProject(()=>declared,'关节声明');
+    expect(editor.getSnapshot()!.project.shots).toEqual(project.shots);
+    expect(editor.undo()).toBe(true); expect(read(editor.getSnapshot()!.project)?.deformation?.status).toBe('difference');
+    expect(editor.redo()).toBe(true); expect(read(editor.getSnapshot()!.project)?.deformation?.status).toBe('intentional');
+    expect(read(ProjectSchema.parse(JSON.parse(JSON.stringify(declared))))?.deformation?.status).toBe('intentional');
+  }finally{await rm(folder,{recursive:true,force:true});}
 });

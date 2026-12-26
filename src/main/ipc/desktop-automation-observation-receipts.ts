@@ -52,6 +52,7 @@ function geometry(row: Row) {
 function editorialTechnique(row: Row) {
   return { ...pick(row, ['kind', 'status', 'sourceStartMs', 'sourceEndMs', 'recorded', 'geometry']),
     ...nested(row, 'relation', relation => pick(relation, ['propLayerId', 'handId', 'gripMarkId', 'startFrame', 'endFrame'])),
+    ...nested(row, 'deformation', value => ({ ...pick(value, ['beforeFrame','afterFrame','beforeSourceMs','afterSourceMs','distancePx','status']), ...nested(value,'rule',rule=>pick(rule,['kind','boneId','maxStepPx'])) })),
     ...recorded(row, 'reason') };
 }
 function seamSample(row: Row) {
@@ -71,7 +72,7 @@ function editorialEvidence(row: Row) {
 }
 function jointPair(row: Row) {
   const sample = (value: Row) => pick(value, ['frame', 'timeMs', 'x', 'y']);
-  return { ...pick(row, ['distance']), ...nested(row, 'before', sample), ...nested(row, 'after', sample) };
+  return { ...pick(row, ['distance','intentional']), ...nested(row, 'before', sample), ...nested(row, 'after', sample) };
 }
 function audit(row: Row) {
   return { ...pick(row, ['shotId', 'geometryLayerIds', 'geometryIncomplete', 'pictureReview', 'soundReview', 'soundClock',
@@ -80,7 +81,7 @@ function audit(row: Row) {
     ...each(row, 'retainedFrames', bounds), ...each(row, 'missingFrames', bounds),
     ...each(row, 'geometryUnchecked', bounds), ...each(row, 'supportUnchecked', bounds),
     ...each(row, 'findings', finding => ({
-      ...pick(finding, ['code', 'evidence', 'frame', 'timeMs', 'layerIds', 'clipId', 'boneId', 'firstCertainInRange',
+      ...pick(finding, ['code', 'evidence', 'frame', 'timeMs', 'layerIds', 'clipId', 'boneId', 'intentional', 'firstCertainInRange',
         'distance', 'actualOffsetMs', 'expectedOffsetMs', 'ruleId']),
       ...each(finding, 'observedRuns', run => ({ ...bounds(run), ...pick(run, ['timeMs']),
         ...nested(run, 'peak', peak => pick(peak, ['frame', 'timeMs', 'distance'])) })),

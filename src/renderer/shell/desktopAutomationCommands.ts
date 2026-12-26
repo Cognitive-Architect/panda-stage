@@ -6,7 +6,7 @@ import { planMusePropRevision, applyMusePropRevision, withdrawMusePropRevision }
 import { directorStyleOccurrenceScope } from '../../shared/desktop-automation-director-api';
 import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { editFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
-import { saveIntentionalAirborne, saveIntentionalMiss } from '../../shared/rehearsal-editorial-observation';
+import { saveIntentionalAirborne, saveIntentionalMiss, saveIntentionalDeformation } from '../../shared/rehearsal-editorial-observation';
 import { applyMuseRuleUpgrade } from '../../domain/scene/museAdaptation';
 import { separateArtworkOccurrence } from '../../domain/services/EditorialArtworkOccurrenceService';
 import { PropGroupService } from '../../domain/services/PropGroupService';
@@ -1306,6 +1306,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const next = saveIntentionalAirborne(project, action.sequenceId, action.shotId, action.clue, action.expectedTakeId);
         editorProjectStore.editProject(() => next, '保存有意腾空声明');
         return outcome(current.revision, { status: 'airborne-declared' });
+      }
+      if (action.kind === 'deformation.declare') {
+        const next = saveIntentionalDeformation(project, action.sequenceId, action.shotId, action.clue, action.expectedTakeId);
+        editorProjectStore.editProject(() => next, '保存有意关节变形声明');
+        return outcome(current.revision, { status: 'deformation-declared' });
       }
       if (action.kind === 'take-audition') {
         const request = { sequenceId: action.sequenceId, occurrenceId: action.occurrenceId, takeIds: action.takeIds,

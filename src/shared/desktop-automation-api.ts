@@ -1604,6 +1604,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       expectedTakeId: z.uuid().nullable(), clue: EditorialReviewClueSchema }),
     z.strictObject({ kind: z.literal('airborne.declare'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), shotId: z.uuid(),
       expectedTakeId: z.uuid().nullable(), clue: EditorialReviewClueSchema }),
+    z.strictObject({ kind: z.literal('deformation.declare'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), shotId: z.uuid(),
+      expectedTakeId: z.uuid().nullable(), clue: EditorialReviewClueSchema }),
     z.strictObject({ kind: z.literal('take-audition'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(),
       takeIds: z.tuple([z.uuid(), z.uuid(), z.uuid()]).refine(ids => new Set(ids).size === 3),
       atMs: TimeMsSchema, reason: z.string().trim().min(1).max(180) }),
