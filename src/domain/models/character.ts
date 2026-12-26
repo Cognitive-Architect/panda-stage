@@ -466,6 +466,8 @@ const CharacterFaceGraphicSourceV22Schema = z.object({
 }).strict();
 
 const CharacterExpressionV22Schema = CharacterExpressionV19Schema.extend({
+  /** Relative to the face placement. Mouth drawings have their own direction. */
+  flipX: z.boolean().optional(),
   assetId: IdSchema.optional(),
   visualSource: CharacterFaceGraphicSourceV22Schema.optional(),
 }).superRefine((expression, context) => {
@@ -1478,6 +1480,19 @@ export function resolveCharacterArmChain(
   const chains = resolveCharacterArmChains(character);
   if (chainId !== undefined) return chains.find(({ id }) => id === chainId);
   return chains.find(({ id }) => id === DEFAULT_ARM_CHAIN_ID) ?? chains[0];
+}
+
+/** Replace only the source. In particular, do not carry a stale Graphic
+ * reference into a bitmap or discard the expression's own orientation. */
+export function withExpressionArtwork(
+  expression: CharacterExpression, artwork: Pick<CharacterExpression, 'assetId' | 'visualSource'>,
+): CharacterExpression {
+  const result = { ...expression };
+  delete result.assetId;
+  delete result.visualSource;
+  if (artwork.visualSource) result.visualSource = artwork.visualSource;
+  else if (artwork.assetId) result.assetId = artwork.assetId;
+  return result;
 }
 
 export function resolveExpressionVisualSource(expression: CharacterExpression): CharacterFaceSource {

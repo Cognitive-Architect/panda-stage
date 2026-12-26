@@ -44,6 +44,7 @@ export interface ExpressionEditorProps {
   onAdd: (name: string, assetId: string) => boolean | void;
   onRename: (expressionId: string, name: string) => boolean | void;
   onSetAsset: (expressionId: string, assetId: string) => void;
+  onFlip?: (expressionId: string, flipX: boolean) => void;
   onSetSource?: (expressionId: string, source: CharacterFaceSource) => void;
   onAddGraphic?: (name: string, source: CharacterFaceGraphicSource) => boolean | void;
   onRequestResourceSwap?: (request: ExpressionResourceSwapRequest) => void;
@@ -71,6 +72,7 @@ function thumbnailLabel(thumbnail?: ThumbnailState): string {
 function ExpressionThumbnail({
   className,
   expressionName,
+  flipX,
   onThumbnailError,
   thumbnail,
   assetId,
@@ -78,6 +80,7 @@ function ExpressionThumbnail({
 }: {
   className: string;
   expressionName: string;
+  flipX?: boolean;
   onThumbnailError: (assetId: string) => void;
   thumbnail?: ThumbnailState;
   assetId: string;
@@ -104,6 +107,7 @@ function ExpressionThumbnail({
           alt={`${expressionName} 表情缩略图`}
           onError={() => onThumbnailError(assetId)}
           src={thumbnail.dataUrl}
+          style={flipX ? { transform: 'scaleX(-1)' } : undefined}
         />
       ) : (
         <span
@@ -175,6 +179,14 @@ function ExpressionWarning({
   );
 }
 
+function expressionFlip(expression: { id: string; flipX?: boolean }, onFlip: NonNullable<ExpressionEditorProps['onFlip']>) {
+  return {
+    label: expression.flipX ? '恢复方向' : '水平翻转',
+    testId: 'expression-flip-' + expression.id,
+    onSelect: () => onFlip(expression.id, !expression.flipX),
+  };
+}
+
 function LegacyExpressionEditor({
   character,
   imageAssets,
@@ -185,6 +197,7 @@ function LegacyExpressionEditor({
   onRename,
   onSetAsset,
   onSetSource,
+  onFlip,
   onAddGraphic,
   onRemove,
   onSetDefault,
@@ -203,6 +216,7 @@ function LegacyExpressionEditor({
       </div>
       <ul className="expression-list">
         {expressions.map((expression) => {
+          const flip = onFlip && expressionFlip(expression, onFlip);
           const isDefault =
             expression.id === character.defaultExpressionId;
           return (
@@ -242,6 +256,7 @@ function LegacyExpressionEditor({
                 </GraphicFacePicker>
               </div>
               <div className="expression-actions">
+                {flip && <button disabled={disabled} type="button" onClick={flip.onSelect}>{flip.label}</button>}
                 {isDefault ? (
                   <strong>默认表情</strong>
                 ) : (
@@ -350,6 +365,7 @@ function LandscapeExpressionEditor({
   onRename,
   onSetAsset,
   onSetSource,
+  onFlip,
   onAddGraphic,
   onRequestResourceSwap,
   onRemove,
@@ -708,6 +724,7 @@ function LandscapeExpressionEditor({
       {!onRequestResourceSwap ? editingPanel : null}
       <ul className="expression-card-list">
         {expressions.map((expression) => {
+          const flip = onFlip && expressionFlip(expression, onFlip);
           const asset = imageAssets.find(
             (candidate) => candidate.id === expression.assetId,
           );
@@ -777,6 +794,7 @@ function LandscapeExpressionEditor({
                         ariaLabel={`${expression.name} 更多操作`}
                         disabled={disabled}
                         items={[
+                          ...(flip ? [{ ...flip, disabled }] : []),
                           ...(!isDefault
                             ? [
                                 {
@@ -837,11 +855,13 @@ function LandscapeExpressionEditor({
                   thumbnail={
                     expression.visualSource ? (
                       <GraphicFacePreview
+                        flipX={expression.flipX}
                         label={expression.name}
                         source={expression.visualSource}
                       />
                     ) : (
                       <ExpressionThumbnail
+                        flipX={expression.flipX}
                         assetId={expression.assetId ?? ''}
                         assetAvailable={Boolean(asset)}
                         className="expression-card-preview"
@@ -866,7 +886,8 @@ function LandscapeExpressionEditor({
               key={expression.id}
             >
               <div className="expression-card-main">
-                {expression.visualSource ? <div className="expression-card-preview"><GraphicFacePreview source={expression.visualSource} label={expression.name} /></div> : <ExpressionThumbnail
+                {expression.visualSource ? <div className="expression-card-preview"><GraphicFacePreview source={expression.visualSource} flipX={expression.flipX} label={expression.name} /></div> : <ExpressionThumbnail
+                  flipX={expression.flipX}
                   assetId={expression.assetId ?? ''}
                   assetAvailable={Boolean(asset)}
                   className="expression-card-preview"
@@ -893,6 +914,7 @@ function LandscapeExpressionEditor({
                 </div>
               </div>
               <div className="expression-card-actions">
+                {flip && <button disabled={disabled} type="button" onClick={flip.onSelect}>{flip.label}</button>}
                 {onPreview ? (
                   <button
                     aria-pressed={previewExpressionId === expression.id}

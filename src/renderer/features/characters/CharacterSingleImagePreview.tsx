@@ -11,12 +11,14 @@ export function CharacterSingleImagePreview({
   preloadAssets = EMPTY_PRELOAD_ASSETS,
   projectRoot,
   label,
+  flipX,
   thumbnail,
 }: {
   asset: ImageAsset;
   preloadAssets?: readonly ImageAsset[];
   projectRoot: string;
   label: string;
+  flipX?: boolean;
   thumbnail?: ThumbnailState;
 }): React.JSX.Element {
   const sessionRef = useRef<CanvasImageResourceSession | null>(null);
@@ -51,6 +53,6 @@ export function CharacterSingleImagePreview({
 
   const decoded = imageResult.projectRoot === projectRoot ? imageResult.state.images.get(asset.id) : undefined;
   const src = decoded?.src ?? (thumbnail?.status === 'ready' ? thumbnail.dataUrl : null);
-  return src ? <img alt={label} draggable={false} src={src} /> :
+  return src ? <img alt={label} draggable={false} src={src} style={flipX ? { transform: 'scaleX(-1)' } : undefined} /> :
     <ThumbnailStateIcon kind={getThumbnailFallbackIconKind(thumbnail)} />;
 }

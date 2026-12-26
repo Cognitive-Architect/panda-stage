@@ -282,7 +282,7 @@ export function CharacterTalkingHeadMotionPreview({
                   visual.headPart.flipX,
                 )
               : null}
-            {faceSource && faceCanvas ? <div className="character-assembly-part character-assembly-graphic-face" style={{ left: centerX + character.facePlacement.offsetX - faceCanvas.width * character.facePlacement.scale / 2, top: centerY + character.facePlacement.offsetY - faceCanvas.height * character.facePlacement.scale / 2, width: faceCanvas.width * character.facePlacement.scale, height: faceCanvas.height * character.facePlacement.scale, transform: `rotate(${character.facePlacement.rotationDeg}deg) scaleX(${character.facePlacement.flipX ? -1 : 1})`, transformOrigin: 'center' }}><GraphicFacePreview source={{ kind: 'fla-graphic', animationId: faceSource.animationId, firstFrame: faceSource.firstFrame }} /></div> : facePart?.assetId
+            {faceSource && faceCanvas ? <div className="character-assembly-part character-assembly-graphic-face" style={{ left: centerX + character.facePlacement.offsetX - faceCanvas.width * character.facePlacement.scale / 2, top: centerY + character.facePlacement.offsetY - faceCanvas.height * character.facePlacement.scale / 2, width: faceCanvas.width * character.facePlacement.scale, height: faceCanvas.height * character.facePlacement.scale, transform: `rotate(${character.facePlacement.rotationDeg}deg) scaleX(${visual.facePlacement?.flipX ? -1 : 1})`, transformOrigin: 'center' }}><GraphicFacePreview source={{ kind: 'fla-graphic', animationId: faceSource.animationId, firstFrame: faceSource.firstFrame }} /></div> : facePart?.assetId
               ? renderPart(
                   facePart.assetId,
                   facePart.localRect,

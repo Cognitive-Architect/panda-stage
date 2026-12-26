@@ -190,7 +190,7 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
       detail = projectPage(expressions, input, expression => expression.name, expression => {
         const { id: expressionId, name: expressionName } = expression;
         const source = resolveExpressionVisualSource(expression);
-        return { id: expressionId, name: expressionName, source };
+        return { id: expressionId, name: expressionName, source, flipX: Boolean(expression.flipX) };
       });
       break;
     case 'arm-chains':

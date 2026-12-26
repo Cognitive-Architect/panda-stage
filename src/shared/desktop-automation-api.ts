@@ -692,6 +692,7 @@ const characterDefinitionEditStep = z.strictObject({ name: z.literal('character.
       z.strictObject({ kind: z.literal('rename'), name: NameSchema }),
       z.strictObject({ kind: z.literal('delete'), confirm: z.literal(true) }),
       z.strictObject({ kind: z.literal('expression.add'), name: NameSchema, source: CharacterFaceSourceSchema }),
+      z.strictObject({ kind: z.literal('expression.flip'), expressionId: z.uuid(), flipX: z.boolean() }),
       z.strictObject({ kind: z.literal('expression.rename'), expressionId: z.uuid(), name: NameSchema }),
       z.strictObject({ kind: z.literal('expression.source'), expressionId: z.uuid(), source: CharacterFaceSourceSchema }),
       z.strictObject({ kind: z.literal('expression.default'), expressionId: z.uuid().nullable() }),

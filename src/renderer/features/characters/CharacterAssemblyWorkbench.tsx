@@ -3019,6 +3019,11 @@ function AdaptivePartsAssemblyWorkbench({
                       characterStore.setDefaultExpression(assemblyCharacter.id, expressionId);
                     })
                   }
+                  onFlip={(expressionId, flipX) =>
+                    runImmediateCharacterMutation(() => {
+                      characterStore.setExpressionFlipX(assemblyCharacter.id, expressionId, flipX);
+                    })
+                  }
                   onSetSource={(expressionId, source) =>
                     runImmediateCharacterMutation(() => {
                       characterStore.setExpressionVisualSource(
@@ -5568,7 +5573,7 @@ function CompositeCharacterAssemblyWorkbench({
               />
             ) : null}
             {faceGraphicSource && faceGraphicCanvas ? (
-              <div className="character-assembly-part character-assembly-graphic-face" style={{ left: left + session.draft.facePlacement.offsetX - faceGraphicCanvas.width * session.draft.facePlacement.scale / 2, top: top + session.draft.facePlacement.offsetY - faceGraphicCanvas.height * session.draft.facePlacement.scale / 2, width: faceGraphicCanvas.width * session.draft.facePlacement.scale, height: faceGraphicCanvas.height * session.draft.facePlacement.scale, transform: `rotate(${session.draft.facePlacement.rotationDeg}deg) scaleX(${session.draft.facePlacement.flipX ? -1 : 1})`, transformOrigin: 'center' }}>
+              <div className="character-assembly-part character-assembly-graphic-face" style={{ left: left + session.draft.facePlacement.offsetX - faceGraphicCanvas.width * session.draft.facePlacement.scale / 2, top: top + session.draft.facePlacement.offsetY - faceGraphicCanvas.height * session.draft.facePlacement.scale / 2, width: faceGraphicCanvas.width * session.draft.facePlacement.scale, height: faceGraphicCanvas.height * session.draft.facePlacement.scale, transform: `rotate(${session.draft.facePlacement.rotationDeg}deg) scaleX(${visual?.facePlacement?.flipX ? -1 : 1})`, transformOrigin: 'center' }}>
                 <GraphicFacePreview evaluatedGraphic={facePart?.flaGraphic} source={{ kind: 'fla-graphic', animationId: faceGraphicSource.animationId, firstFrame: faceGraphicSource.firstFrame }} />
               </div>
             ) : facePart?.assetId && imageState.images.get(facePart.assetId) ? (

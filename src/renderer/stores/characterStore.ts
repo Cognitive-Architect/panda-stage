@@ -285,6 +285,10 @@ export class CharacterStore {
     );
   }
 
+  setExpressionFlipX(characterId: string, expressionId: string, flipX: boolean): Project {
+    return this.apply(project => this.service.setExpressionFlipX(project, characterId, expressionId, flipX), '水平翻转单张表情');
+  }
+
   renameExpression(
     characterId: string,
     expressionId: string,

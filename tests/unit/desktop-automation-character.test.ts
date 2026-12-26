@@ -1,6 +1,7 @@
 import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
 import { afterEach, expect, it } from 'vitest';
-import { CharacterBoneService, CharacterEndEffectorLockService, CharacterMotionService, CharacterVectorSkinService, LayerService, ShotService, characterBoneWorldRestTransforms, type Project } from '../../src/domain';
+import { saveAndReopenProject } from '../helpers/saveAndReopenProject';
+import { evaluateShotAtTime, resolveLayerVisualParts, CharacterBoneService, CharacterEndEffectorLockService, CharacterMotionService, CharacterVectorSkinService, LayerService, ShotService, characterBoneWorldRestTransforms, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -26,6 +27,34 @@ function open(project: Project) {
 }
 
 afterEach(() => { editorProjectStore.clear(); });
+
+it('changes one single-image expression direction by ID and persists it through reopen and source replacement', async () => {
+  const project = buildProject(), session = open(project);
+  const before = editorProjectStore.getSnapshot()!;
+  const characterId = project.characters[0]!.id;
+  const command = { name: 'character.definition.edit', session, characterId, expectedRevision: before.revision,
+    edit: { kind: 'expression.flip', expressionId: IDS.expressionNormal, flipX: true } };
+  expect(run({ ...command, edit: { ...command.edit, expressionId: IDS.unknownExpression } })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(run(command)).toMatchObject({ ok: true, data: { changed: true } });
+  const saved = await saveAndReopenProject(editorProjectStore.getSnapshot()!.project);
+  const expressions = saved.characters[0]!.expressions!;
+  expect(expressions[0]?.flipX).toBe(true);
+  expect(run({ name: 'query', target: { kind: 'character', characterId, section: 'expressions', search: '正常' } }))
+    .toMatchObject({ ok: true, data: { items: [{ id: IDS.expressionNormal, flipX: true }] } });
+  expect(expressions[1]).toEqual(project.characters[0]!.expressions![1]);
+  const shot = saved.shots[0]!;
+  const evaluated = evaluateShotAtTime(shot, 0, saved).layers.find(l => l.id === IDS.layerChar)!;
+  expect(resolveLayerVisualParts(saved, shot, evaluated).parts[0]).toMatchObject({ slot: 'single', flipX: true });
+  expect(run(command)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(run({ ...command, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    edit: { kind: 'expression.source', expressionId: IDS.expressionNormal, source: { kind: 'image', assetId: IDS.assetChar2 } } }))
+    .toMatchObject({ ok: true });
+  expect(editorProjectStore.getSnapshot()!.project.characters[0]!.expressions![0]?.flipX).toBe(true);
+  editorProjectStore.undo();
+  editorProjectStore.undo();
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
+});
 
 it('writes an exact vector-skin anchor weight through Animator and rejects a stale revision', () => {
   const fixture = buildVectorSkinFixture();

@@ -714,13 +714,17 @@ function characterResources(
   };
 }
 
+function withExpressionDirection<T extends { flipX: boolean }>(placement: T, flipped?: boolean): T {
+  return flipped ? { ...placement, flipX: !placement.flipX } : placement;
+}
+
 function resolveCharacterFace(
   project: Project,
   character: Extract<Project['characters'][number], { mode: 'single-image' | 'composite' }>,
   evaluated: EvaluatedLayer,
   fallbackExpressionId: string,
   isImageUnavailable?: (assetId: string) => boolean,
-): { face: ActiveCharacterFace; visualSource: CharacterFaceSource; asset: ReturnType<typeof resolveCharacterFaceSource>; fallback: ReturnType<typeof resolveCharacterFaceSource> | null } {
+): { flipExpression: boolean; face: ActiveCharacterFace; visualSource: CharacterFaceSource; asset: ReturnType<typeof resolveCharacterFaceSource>; fallback: ReturnType<typeof resolveCharacterFaceSource> | null } {
   const currentExpressionId =
     evaluated.currentExpressionId ?? fallbackExpressionId;
   const expression =
@@ -748,6 +752,7 @@ function resolveCharacterFace(
   const activeAsset = mouthAsset ?? expressionAsset;
   const source = mouthAsset ? 'mouth' : 'expression';
   return {
+    flipExpression: source === 'expression' && Boolean(expression.flipX),
     face: {
       currentExpressionId: expression.id,
       ...((mouthSource ?? expressionSource).kind === 'fla-graphic' ? { visualSource: mouthSource ?? expressionSource } : {}),
@@ -1044,7 +1049,10 @@ function projectAdaptivePartsFaceVisual(input: {
   const placementMatrix = composeAdaptiveFaceReplacementMatrix({
     targetBaseTransform,
     anchorRect: independentTarget ? targetVisual.localRect : faceBinding!.anchorRect,
-    placement: independentTarget ? { scale: 1, offsetX: 0, offsetY: 0, rotationDeg: 0, flipX: false } : faceBinding!.placement,
+    placement: withExpressionDirection(
+      independentTarget ? { scale: 1, offsetX: 0, offsetY: 0, rotationDeg: 0, flipX: false } : faceBinding!.placement,
+      chosenKind === 'expression' && expression?.flipX,
+    ),
     resolvedWidth: chosenAsset.width,
     resolvedHeight: chosenAsset.height,
   });
@@ -2691,7 +2699,7 @@ function resolveLayerVisualPartsBase(
       fallbackAssetIds.add(resolved.face.fallbackAssetId);
     }
     const part = faceVisualPart(project, resolved, evaluated, 'single',
-      singleImageArtTransform(character, resolved.visualSource, resolved.asset), 0);
+      withExpressionDirection(singleImageArtTransform(character, resolved.visualSource, resolved.asset), resolved.flipExpression), 0);
     return remember(baseResult(
       evaluated,
       'single-image-character',
@@ -2735,7 +2743,7 @@ function resolveLayerVisualPartsBase(
     drawOrder: 0,
     ownerZIndex: evaluated.zIndex,
   };
-  const facePose = pose!;
+  const facePose = withExpressionDirection(pose!, resolved.flipExpression);
   const facePart = faceVisualPart(project, resolved, evaluated, 'face', facePose, headAsset ? 2 : 1);
   const headPart: LayerVisualPart | null =
     headAsset && character.head
