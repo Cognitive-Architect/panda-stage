@@ -54,15 +54,17 @@ it('keeps the ZIP and inner paths separate, pins the exact member, and never ext
     const picked = await inspect();
     if (!picked.ok) throw Error(picked.message);
     const version = String(picked.data.version);
-    expect(picked.data.selected).toBe(await realpath(file));
-    const selected = await readFlaSourceBytes(file, signal, version);
+    const selectedPath = picked.data.selected;
+    expect(selectedPath).toBe(await realpath(file));
+    if (typeof selectedPath !== 'string') throw Error('Expected the selected canonical path.');
+    const selected = await readFlaSourceBytes(selectedPath, signal, version);
     expect(selected.basename).toBe('角色.fla');
     expect(Buffer.from(selected.bytes).equals(actors[1]!)).toBe(true);
     expect(await inspect({ archiveEntry: '甲/角色.fla' })).toMatchObject({ ok: false });
     expect(await inspect({ archiveEntry: '../角色.fla' })).toMatchObject({ ok: false });
     expect((await readdir(root)).sort()).toEqual(['unrelated.fla', '来稿.zip']);
     await writeFile(file, 'replaced');
-    await expect(readFlaSourceBytes(file, signal, version)).rejects.toThrow();
+    await expect(readFlaSourceBytes(selectedPath, signal, version)).rejects.toThrow();
     expect(await inspect()).toMatchObject({ ok: false });
   } finally { await rm(root, { recursive: true, force: true }); }
 });
