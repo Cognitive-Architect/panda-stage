@@ -52,7 +52,7 @@ if (a[0] === 'build' && fs.readFileSync('commands.log', 'utf8').trim().split('\\
   }
   if (process.env.DRIFT_FIRST_TEST_BUILD === '1') write('pnpm-lock.yaml','changed candidate during preparation');
 }
-if (process.env.INTERRUPT_TEST_VERIFIER === '1' && a.includes('scripts/verify-a.cjs')) process.exitCode=130;
+if (process.env.INTERRUPT_TEST_VERIFIER && a.includes('scripts/verify-a.cjs')) process.exitCode=Number(process.env.INTERRUPT_TEST_VERIFIER);
 if (process.env.TERMINATE_TEST_VERIFIER && a.includes('scripts/verify-a.cjs')) {
   const signal=process.env.TERMINATE_TEST_VERIFIER;
   // POSIX exposes a terminated child's actual signal. On Windows use the
@@ -244,7 +244,11 @@ describe('Flash CI local calculation cache and verifier batch (FC14–FC17)', ()
     } finally { f.close(); }
   });
 
-  it.each([['INTERRUPT_TEST_VERIFIER','1'], ['TERMINATE_TEST_VERIFIER','SIGTERM']] as const)('does not restart work after interruption and releases the slot for an explicit retry (%s)', (key, value) => {
+  it.each([
+    ['INTERRUPT_TEST_VERIFIER','130'],
+    ['TERMINATE_TEST_VERIFIER','SIGTERM'],
+    ...(process.platform === 'win32' ? [['INTERRUPT_TEST_VERIFIER','0xC000013A']] as const : []),
+  ] as const)('does not restart work after interruption and releases the slot for an explicit retry (%s %s)', (key, value) => {
     const f = fixture();
     try {
       expect(f.run(['verify','verify:a','verify:b'], { [key]: value }, 1)).toEqual([

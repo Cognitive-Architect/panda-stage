@@ -92,8 +92,9 @@ runner occupancy and end-to-end timings. The single-job compatibility layout exe
   diagnostic and makes the batch exit nonzero, but does not prevent later
   independent consumers from running. A failed or drifting shared build leaves
   its consumer pending; later consumers prepare independently and never borrow
-  its unverified outputs. SIGINT/SIGTERM (or conventional 130/143 exit statuses)
-  report an interrupted check and stop the batch with remaining checks pending;
+  its unverified outputs. SIGINT/SIGTERM, conventional 130/143 exit statuses
+  and Windows Ctrl+C (0xC000013A) report an interrupted check and stop the
+  batch with remaining checks pending;
   another signal does not prove cancellation (for example, SIGKILL may be an
   out-of-memory kill). Source edits, ignored public inputs,
   unrecognized script arguments or artifact changes fall back to rebuild or

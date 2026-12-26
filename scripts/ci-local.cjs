@@ -15,7 +15,8 @@ function pnpm(args) {
     // Only interrupt/terminate (or their conventional shell exit statuses)
     // stop the batch. Other signals are child failures, not proof that the
     // batch was cancelled: SIGKILL can also be an OOM kill, for example.
-    error.interrupted = ['SIGINT', 'SIGTERM'].includes(result.signal) || [130, 143].includes(result.status);
+    const windowsCtrlC = process.platform === 'win32' && result.status === 0xC000013A; // STATUS_CONTROL_C_EXIT
+    error.interrupted = windowsCtrlC || ['SIGINT', 'SIGTERM'].includes(result.signal) || [130, 143].includes(result.status);
     throw error;
   }
 }
