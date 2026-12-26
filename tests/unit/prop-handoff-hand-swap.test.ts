@@ -7,8 +7,10 @@ import {
   evaluateShotAtTime,
   resolveLayerVisualParts,
   type CharacterBone,
+  type Shot,
   type CharacterPart,
 } from '../../src/domain';
+import { prepareShotCamera, resolveLayerCameraTransform } from '../../src/domain/shot-camera';
 import { LayerContactKindSchema } from '../../src/domain/models/layerContactMark';
 import { CharacterPartInstanceService } from '../../src/domain/services/CharacterPartInstanceService';
 import { editLayerContactMark, resolveLayerContactMarkStagePoint } from '../../src/domain/services/LayerContactMarkService';
@@ -30,6 +32,111 @@ import { DesktopAutomationCommandSchema } from '../../src/shared/desktop-automat
 import { applyDesktopCharacterEdit } from '../../src/renderer/shell/desktopAutomationCharacter';
 import { saveAndReopenProject } from '../helpers/saveAndReopenProject';
 import { IDS, buildProject } from './domain/testProject';
+import { mouthFixture } from '../helpers/propMouthFixture';
+
+function contactReader(shot: Shot, rows: ReturnType<typeof evaluateShotAtTime>['layers']) {
+  return (id: string) => {
+    const layer = shot.layers.find(l => l.id === id)!;
+    return resolveLayerContactMarkStagePoint(layer, rows.find(l => l.id === id)!, layer.contactMarks![0]!);
+  };
+}
+
+it('fits two authored shell halves under a moving mouth without a hand rig or a new release', async () => {
+  const { project, input, shotId } = mouthFixture();
+  const before = JSON.stringify(project);
+  const result = planPropMouthAction(project, shotId, input);
+  expect(JSON.stringify(project)).toBe(before);
+  expect(result).toMatchObject({ maxEditGapPx: expect.closeTo(0, 6), maxExportGapPx: expect.closeTo(0.103081, 6) });
+  expect(result.maxMouthGapPx).toBeCloseTo(0.103081, 6);
+  const reopened = await saveAndReopenProject(result.project);
+  const read = (source: typeof project, frame: number) => {
+    const shot = source.shots[0]!;
+    const rows = evaluateShotAtTime(shot, frameTimeMs(frame), source).layers;
+    const [actor, right, left] = [input.actorId, input.propId, input.companionIds[0]!].map(id => rows.find(row => row.id === id)!);
+    const contact = contactReader(shot, rows);
+    return { actor, right: right!.x, left: left!.x, rotation: [right!.rotationDeg, left!.rotationDeg],
+      relative: [right!.x - left!.x, right!.y - left!.y], grip: contact(input.propId), mouth: contact(input.actorId) };
+  };
+  for (let frame = 0; frame <= 28; frame++) {
+    const a = read(project, frame), b = read(reopened, frame);
+    if (frame <= 5 || frame >= 22) expect(b).toEqual(a);
+    expect(b.actor).toEqual(a.actor);
+    expect(b.rotation).toEqual(a.rotation);
+    expect(b.relative[0]).toBeCloseTo(a.relative[0]!, 6);
+    expect(b.relative[1]).toBeCloseTo(a.relative[1]!, 6);
+    if (frame >= 12 && frame <= 15) {
+      expect(b.grip.x).toBeCloseTo(b.mouth.x, 6);
+      expect(b.grip.y).toBeCloseTo(b.mouth.y, 6);
+    }
+  }
+  expect(reopened.shots[0]!.layers).toHaveLength(4);
+  expect(() => planPropMouthAction(project, shotId, { ...input, companionIds: [input.propId] })).toThrow();
+  expect(() => planPropMouthAction(project, shotId, { ...input, releaseFrame: 15 })).toThrow();
+});
+
+it('keeps a hidden shell on the path until the original reveal and checks duplicates during approach', () => {
+  const { project, input, shotId } = mouthFixture();
+  const shot = project.shots[0]!, left = shot.layers.find(l => l.id === input.companionIds[0])!;
+  left.visible = false;
+  const at = frameTimeMs(16);
+  shot.timelineEvents.push({ id: randomUUID(), type: 'visibility', layerId: left.id, startMs: at, endMs: at, visible: true });
+  const { project: next } = planPropMouthAction(project, shotId, input);
+  const pose = (p: typeof project, f: number) => {
+    const rows = evaluateShotAtTime(p.shots[0]!, frameTimeMs(f), p).layers;
+    const companion = rows.find(l => l.id === left.id)!;
+    return { visible: companion.visible, offsetX: companion.x - rows.find(l => l.id === input.propId)!.x };
+  };
+  expect(pose(next, 15).visible).toBe(false);
+  expect(pose(next, 16).visible).toBe(true);
+  expect(pose(next, 16).offsetX).toBeCloseTo(pose(project, 16).offsetX, 6);
+  const right = shot.layers.find(l => l.id === input.propId)!;
+  const copy = { ...right, id: randomUUID(), zIndex: 6, shotMotion: undefined, visible: false };
+  shot.layers.push(copy);
+  for (const frame of [9, 11]) shot.timelineEvents.push({ id: randomUUID(), type: 'visibility', layerId: copy.id,
+    startMs: frameTimeMs(frame), endMs: frameTimeMs(frame), visible: frame === 9 });
+  expect(() => planPropMouthAction(project, shotId, input)).toThrow(/第 9 帧/);
+});
+
+it('reports the actual export contact on a fast move and never claims to add an uncorrected companion', () => {
+  const { project, input, shotId } = mouthFixture();
+  const move = project.shots[0]!.timelineEvents[0]!;
+  move.startMs = frameTimeMs(12);
+  move.endMs = frameTimeMs(13);
+  const result = planPropMouthAction(project, shotId, { ...input, companionIds: [] });
+  const shot = result.project.shots[0]!;
+  const rows = evaluateFormalExportFrame(result.project, shot, 541, []).evaluatedShot.layers;
+  const contact = contactReader(shot, rows);
+  const a = contact(input.actorId), b = contact(input.propId);
+  const gap = Math.hypot(a.x - b.x, a.y - b.y);
+  expect(result).toMatchObject({ maxExportGapPx: expect.closeTo(gap, 6) });
+  expect(result.maxMouthGapPx).toBeGreaterThanOrEqual(gap - 1e-6);
+  const repeated = planPropMouthAction(result.project, shotId, input);
+  expect(repeated).toMatchObject({ alignedLayerIds: [], unchanged: true });
+  expect(repeated.project).toBe(result.project);
+});
+
+it('preserves the on-screen distance of shell halves on different depth planes', () => {
+  const { project, input, shotId } = mouthFixture();
+  const shot = project.shots[0]!;
+  shot.camera = { mode: 'manual', keys: [{ timeMs: 0, centerX: 500, centerY: 540, zoom: 2,
+    rotationDeg: 0, interpolationToNext: 'linear' }] };
+  const left = shot.layers.find(l => l.id === input.companionIds[0])!;
+  left.depth = 500;
+  const spacing = (p: typeof project) => {
+    const view = p.shots[0]!, camera = prepareShotCamera(p, view, 'static')(500);
+    const rows = evaluateFormalExportFrame(p, view, 500, []).evaluatedShot.layers;
+    const projected = (id: string) => {
+      const row = rows.find(l => l.id === id)!;
+      const t = resolveLayerCameraTransform(row, camera, p.width, p.height)!;
+      return { x: t.x + (row.x - t.offsetX) * t.scaleX, y: t.y + (row.y - t.offsetY) * t.scaleY };
+    };
+    const a = projected(input.propId), b = projected(left.id);
+    return { x: a.x - b.x, y: a.y - b.y };
+  };
+  const before = spacing(project), after = spacing(planPropMouthAction(project, shotId, input).project);
+  expect(after.x).toBeCloseTo(before.x, 6);
+  expect(after.y).toBeCloseTo(before.y, 6);
+});
 
 function handFixture() {
   const base = buildProject();

@@ -1,4 +1,6 @@
 import { contactHandBones } from '../character-semantic-slots';
+import { evaluateAnimationEase } from '../evaluate-animation-core';
+import type { LayerContactMark } from '../models/layerContactMark';
 import { CHARACTER_END_EFFECTOR_LOCK_TOLERANCE, characterEndEffectorLayerStageMatrix } from '../character-end-effector-lock';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
 import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-time';
@@ -8,8 +10,9 @@ import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
+import { prepareShotCamera, resolveLayerCameraTransform } from '../shot-camera';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
-import { frameTimeMs, lastValidFrameTime, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
+import { exportFrameTimeMs, frameTimeMs, lastValidFrameTime, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { CharacterEndEffectorLockService } from './CharacterEndEffectorLockService';
 import { pointThroughContactMatrix, resolveLayerContactMarkStagePoint } from './LayerContactMarkService';
 import { LayerMotionService } from './LayerMotionService';
@@ -35,6 +38,12 @@ export interface PropMouthActionInput {
   readonly depthMode?: 'preserve' | 'inherit';
 }
 
+export type AuthoredMouthInput = Pick<PropMouthActionInput, 'propId' | 'actorId' | 'gripMarkId' | 'mouthMarkId' |
+  'graspFrame' | 'mouthFrame' | 'openEndFrame' | 'releaseFrame'> & {
+    readonly mode: 'align-authored';
+    readonly companionIds?: readonly string[];
+  };
+
 export interface PropMouthActionResult {
   readonly project: Project;
   readonly propId: string;
@@ -55,13 +64,15 @@ const sampleLayers = (project: Project, shot: Shot, timeMs: number, outputFrame 
       : undefined),
   ).layers;
 
-const findVisible = (sample: readonly EvaluatedLayer[], layer: Layer) => {
+const findWorldPose = (sample: readonly EvaluatedLayer[], layer: Layer, requireVisible: boolean) => {
   const row = sample.find(item => item.id === layer.id);
-  if (!row?.visible || row.opacity <= 0.01 || row.control || row.parentSpaceUnavailable || row.parentAttachmentFallback || row.effectiveCameraSpace === 'screen') {
+  if (!row || (requireVisible && (!row.visible || row.opacity <= 0.01)) || row.control || row.parentSpaceUnavailable || row.parentAttachmentFallback || row.effectiveCameraSpace === 'screen') {
     throw new Error(`${layer.name}在嘴边动作区间内没有可用的世界姿态。`);
   }
   return row;
 };
+
+const findVisible = (sample: readonly EvaluatedLayer[], layer: Layer) => findWorldPose(sample, layer, true);
 
 const propCopies = (shot: Shot, prop: Layer) => new Set(
   shot.layers
@@ -75,12 +86,113 @@ function assertSingleProp(
   expectedId: string,
   frame: number,
   view: { project: Project; shot: Shot; timeMs: number; outputFrame?: boolean },
+  allowAbsent = false,
 ) {
   const visible = sample.filter(row => row.visible && row.opacity > 0.01 && !row.control && copies.has(row.id) &&
     !propCopyOutsideFrame(view.project, view.shot, view.timeMs, row, view.outputFrame));
+  if (allowAbsent && visible.length === 0) return;
   if (visible.length !== 1 || visible[0]?.id !== expectedId) {
     throw new Error(`第 ${frame} 帧必须只有一个可见的道具实例。`);
   }
+}
+
+/** Correct an existing throw/bite. Keep the original launch, release and
+ * relative motion of each shell half. No rig, new hand pose or flight is
+ * synthesized. All positions are solved by the normal staged path editor. */
+function alignAuthoredMouth(saved: Project, shot: Shot, actor: Layer, prop: Layer, input: AuthoredMouthInput,
+  gripMark: LayerContactMark, mouthMark: LayerContactMark) {
+  const { graspFrame: start, mouthFrame: bite, openEndFrame: end, releaseFrame: release } = input;
+  if (![start, bite, end, release].every(Number.isSafeInteger) || start < 0 ||
+      !(start < bite && bite <= end && end < release) || frameTimeMs(release, saved.fps) >= shot.durationMs)
+    throw new Error('请在镜头内依次选定原动作起点、碰嘴、停留结束和接回原动作的帧。');
+  // Use the same local edit span as the handoff planner, including both
+  // guard frames. The desktop command runs synchronously on the editor.
+  if (release - start > 120) throw new Error('请在碰嘴前后选取不超过 120 帧的局部动作。');
+  if (actor.source.kind !== 'character') throw new Error('请选择带有嘴边标记的角色。');
+  const startMs = frameTimeMs(start, saved.fps), releaseMs = frameTimeMs(release, saved.fps);
+  const ids = [prop.id, ...(input.companionIds ?? [])];
+  if (new Set(ids).size !== ids.length) throw new Error('同一道具图层只需选一次。');
+  const targets = ids.map(id => {
+    const layer = shot.layers.find(row => row.id === id);
+    if (!layer || layer.locked || layer.id === shot.backgroundLayerId || layer.source.kind !== 'asset')
+      throw new Error('请选择可编辑的道具图片，或取消勾选已锁定的随动图层。');
+    if (layer.contactPasses?.some(pass => pass.startMs < releaseMs && pass.endMs > startMs))
+      throw new Error(`「${layer.name}」这段有已编排的接触动作，请从交接结束处开始。`);
+    return layer;
+  });
+  const contact = (rows: readonly EvaluatedLayer[]) => {
+    const owner = findVisible(rows, actor), held = findVisible(rows, prop);
+    if (owner.effectiveDepth !== held.effectiveDepth) throw new Error('道具与嘴边不在同一景深，请先对齐景深。');
+    const mouth = resolveLayerContactMarkStagePoint(actor, owner, mouthMark);
+    const grip = resolveLayerContactMarkStagePoint(prop, held, gripMark);
+    return { x: mouth.x - grip.x, y: mouth.y - grip.y };
+  };
+  const times = Array.from({ length: release - start + 1 }, (_, index) => frameTimeMs(start + index, saved.fps));
+  const original = times.map(ms => sampleLayers(saved, shot, ms));
+  const corrections = original.slice(bite - start, end - start + 1).map(contact);
+  const maxOriginalGapPx = Math.max(...corrections.map(p => Math.hypot(p.x, p.y)));
+  let project = saved;
+  const displacement = times.map((_, index) => {
+    const frame = start + index;
+    const gap = corrections[Math.min(end, Math.max(bite, frame)) - bite]!;
+    const weight = evaluateAnimationEase(frame < bite ? index / (bite - start)
+      : frame > end ? (release - frame) / (release - end) : 1, 'ease-in-out');
+    return { x: gap.x * weight, y: gap.y * weight };
+  });
+  const cameraAt = prepareShotCamera(saved, shot, 'static');
+  const shiftFor = (layer: Layer, index: number) => {
+    const delta = displacement[index]!;
+    const rows = original[index]!;
+    const main = findWorldPose(rows, prop, false), other = findWorldPose(rows, layer, false);
+    if (main.effectiveDepth === other.effectiveDepth) return delta;
+    // Both planes share camera rotation. Match the projected movement, not
+    // the world distance, when their magnifications differ.
+    const camera = cameraAt(times[index]!);
+    const a = resolveLayerCameraTransform(main, camera, saved.width, saved.height);
+    const b = resolveLayerCameraTransform(other, camera, saved.width, saved.height);
+    if (!a || !b) return delta; // A clipped plane has no visible projection.
+    return { x: delta.x * a.scaleX / b.scaleX, y: delta.y * a.scaleY / b.scaleY };
+  };
+  const unchanged = maxOriginalGapPx <= 1e-7;
+  if (!unchanged) for (const layer of targets) {
+    const samples = times.map((timeMs, index) => {
+      const pivot = evaluatedLayerWorldMatrix(findWorldPose(original[index]!, layer, false));
+      const delta = shiftFor(layer, index);
+      return { timeMs, point: { x: pivot.tx + delta.x, y: pivot.ty + delta.y } };
+    });
+    project = motion.applyStagedPositionSamples(project, { shotId: shot.id, layerId: layer.id }, samples, true, true);
+  }
+  const result = project.shots.find(row => row.id === shot.id)!;
+  const copies = propCopies(result, prop);
+  let maxEditGapPx = 0, maxExportGapPx = 0;
+  const checkPose = (rows: readonly EvaluatedLayer[], frame: number, timeMs: number, outputFrame: boolean) => {
+    const biting = frame >= bite && frame <= end;
+    assertSingleProp(rows, copies, prop.id, frame, { project, shot: result, timeMs, outputFrame }, !biting);
+    if (!biting) return 0;
+    const gap = contact(rows);
+    return Math.hypot(gap.x, gap.y);
+  };
+  for (const [index, timeMs] of times.entries()) {
+    const frame = start + index;
+    const rows = sampleLayers(project, result, timeMs);
+    for (const layer of targets) {
+      const before = evaluatedLayerWorldMatrix(findWorldPose(original[index]!, layer, false));
+      const after = evaluatedLayerWorldMatrix(findWorldPose(rows, layer, false));
+      const delta = shiftFor(layer, index);
+      if (Math.hypot(after.tx - before.tx - delta.x, after.ty - before.ty - delta.y) > 0.01)
+        throw new Error(`「${layer.name}」第 ${frame} 帧受其他动作影响，请核对父级或取消随动。`);
+    }
+    maxEditGapPx = Math.max(maxEditGapPx, checkPose(rows, frame, timeMs, false));
+    if (maxEditGapPx > CHARACTER_END_EFFECTOR_LOCK_TOLERANCE) throw new Error(`第 ${frame} 帧未贴合嘴边，请核对标记。`);
+    // A local PNG/video frame floors time, whereas the editor rounds. With a
+    // fast pose change even one millisecond can shift a grip visibly.
+    const outputMs = exportFrameTimeMs(frame, saved.fps);
+    const output = timeMs === outputMs ? rows : sampleLayers(project, result, outputMs, true);
+    maxExportGapPx = Math.max(maxExportGapPx, checkPose(output, frame, outputMs, true));
+  }
+  return { project, mode: input.mode, actorId: actor.id, propId: prop.id, alignedLayerIds: unchanged ? [] : ids,
+    shellOpenFrame: bite, releaseFrame: release, unchanged, maxEditGapPx, maxExportGapPx,
+    maxMouthGapPx: Math.max(maxEditGapPx, maxExportGapPx), maxOriginalGapPx };
 }
 
 /**
@@ -92,9 +204,9 @@ function assertSingleProp(
 export function planPropMouthAction(
   saved: Project,
   shotId: string,
-  input: PropMouthActionInput,
+  input: PropMouthActionInput | AuthoredMouthInput,
   createId: () => string = () => crypto.randomUUID(),
-): PropMouthActionResult {
+): PropMouthActionResult | ReturnType<typeof alignAuthoredMouth> {
   assertShotEditable(saved, shotId);
   const shot = saved.shots.find(row => row.id === shotId);
   const prop = shot?.layers.find(row => row.id === input.propId);
@@ -107,6 +219,7 @@ export function planPropMouthAction(
   if (!gripMark || !mouthMark) {
     throw new Error('请先标定道具握点与角色嘴边接触标记。');
   }
+  if ('mode' in input) return alignAuthoredMouth(saved, shot, actor, prop, input, gripMark, mouthMark);
   const { graspFrame, mouthFrame, openEndFrame, releaseFrame, flightEndFrame } = input;
   if (!(graspFrame < mouthFrame && mouthFrame <= openEndFrame && openEndFrame <= releaseFrame && releaseFrame < flightEndFrame)) {
     throw new Error('帧顺序须满足 抓起 < 到嘴边 ≤ 开壳结束 ≤ 放开 < 结束。');

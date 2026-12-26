@@ -17,6 +17,33 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { handoffFixture } from '../helpers/propHandoffFixture';
+import { mouthFixture } from '../helpers/propMouthFixture';
+
+it('aligns an animated pair through the existing mouth-action plan/apply command without changing the actor', () => {
+  const { project, shotId, input } = mouthFixture();
+  const sessionId = randomUUID(), preview = vi.fn(() => true);
+  editor.open('/mouth-shell.pandastage', project);
+  try {
+    const before = editor.getSnapshot()!;
+    const run = (name: 'prop.mouth-action.plan' | 'prop.mouth-action.apply') =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId,
+        command: { name, session: { sessionId, projectId: project.id, instanceId: editor.getProjectInstanceId() },
+          expectedRevision: before.revision, shotId, input, ...(name === 'prop.mouth-action.plan' && { previewInEditor: true }) },
+      }), preview);
+    const alignedLayerIds = [input.propId, ...input.companionIds];
+    expect(run('prop.mouth-action.plan')).toMatchObject({ ok: true, data: { status: 'planned', mode: 'align-authored',
+      previewed: true, alignedLayerIds, maxMouthGapPx: expect.any(Number) } });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(run('prop.mouth-action.apply')).toMatchObject({ ok: true, data: { status: 'applied', alignedLayerIds } });
+    const actor = (project: typeof before.project) => project.shots[0]!.layers.find(l => l.id === input.actorId);
+    expect(actor(editor.getSnapshot()!.project)).toEqual(actor(before.project));
+    expect(run('prop.mouth-action.apply')).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    editor.undo();
+    expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);
+  } finally { editor.clear(); }
+});
 
 it('previews both release orders, applies only the accepted cut, and preserves editable hand paths on native reopen', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-prop-handoff-'));

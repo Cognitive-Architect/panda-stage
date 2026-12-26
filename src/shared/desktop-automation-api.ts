@@ -1076,20 +1076,27 @@ const EnsembleExtractSelection = { ...Scene, expectedRevision: TimeMsSchema,
     omissionContinuation: EnsembleExtractPage.optional(),
     expectedSourceHash: z.string().regex(/^[a-f0-9]{64}$/u).optional() };
 
-const PropMouthActionInputSchema = z.strictObject({
+const PropMouthContactShape = {
   propId: z.uuid(),
   actorId: z.uuid(),
-  handId: z.uuid(),
   gripMarkId: z.uuid(),
   mouthMarkId: z.uuid(),
   graspFrame: z.number().int().nonnegative(),
   mouthFrame: z.number().int().nonnegative(),
   openEndFrame: z.number().int().nonnegative(),
   releaseFrame: z.number().int().nonnegative(),
+};
+const PropMouthActionInputSchema = z.union([z.strictObject({
+  ...PropMouthContactShape,
+  handId: z.uuid(),
   flightEndFrame: z.number().int().nonnegative(),
   releasePush: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
   depthMode: z.enum(['preserve', 'inherit']).optional(),
-});
+}), z.strictObject({
+  ...PropMouthContactShape,
+  mode: z.literal('align-authored'),
+  companionIds: z.array(z.uuid()).optional(),
+})]);
 
 export const DesktopMusePropRevisionCommandSchema = z.strictObject({ name: z.literal('script.prop-revision'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('plan'), request: MusePropRevisionRequestSchema }),

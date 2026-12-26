@@ -30,6 +30,7 @@ import { ExportVisualIntermediate } from '../../src/main/services/export-visual-
 import { encodedTrackKey, frameCheckpointIdentity } from '../../src/main/services/export-frame-checkpoint';
 import { frozenVisualInputs } from '../../src/main/services/export-visual-inputs';
 import { buildProject } from './domain/testProject';
+import { ProjectSchema } from '../../src/domain/models/project';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 
 const replacementRace = vi.hoisted(() => ({ outputPath: null as string | null, writes: 0, restoreAttempts: 0 }));
@@ -337,6 +338,35 @@ it('assembles a pair from the formal ranged schedule, and leaves no output when 
     for (const file of await readdir(output).catch(() => [])) await unlink(path.join(output, file));
     await rmdir(output).catch(() => undefined);
     await rmdir(parent);
+  }
+});
+
+it('keeps the local PNG clock and a valid hidden snapshot when an edit sequence uses other shots', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-local-png-'));
+  try {
+    const base = buildProject(), selected = base.shots[0]!;
+    const cut = { ...selected, id: crypto.randomUUID(), name: '剪辑用镜头', layers: [], backgroundLayerId: null };
+    const project = ProjectSchema.parse({ ...base, shots: [cut, selected], editorialSequences: [{
+      id: crypto.randomUUID(), name: '麻袋二次出场', occurrences: [0, 1].map(() => ({
+        id: crypto.randomUUID(), shotId: cut.id, sourceInMs: 0, sourceOutMs: 1000,
+      })),
+    }] });
+    const renderer = new MemoryRenderer();
+    const service = new ExportService(renderer, new MemoryFileSystem());
+    const output = path.join(root, 'frames');
+    const input = { candidate: { project, pngSequence: { shotId: selected.id, transparent: false,
+      range: { startMs: 500, endMs: 666 } }, renderSettings: { fps: 24 }, outputIntent: { targetPath: output },
+      cameraMode: 'static' }, media: [] } as unknown as FrozenExportInput;
+    const job = service.startPngSequenceExport(input, async () => {});
+    await job.completion;
+    const loaded = renderer.formalLoads[0]!;
+    expect(ProjectSchema.parse(loaded.project).shots).toEqual([selected]);
+    expect(loaded.initialSourceTimeMs).toBe(500);
+    expect(renderer.requests.map(row => row.shotLocalTimeMs)).toEqual([500, 541, 583, 625]);
+    expect(project.editorialSequences?.[0]?.occurrences).toHaveLength(2);
+    expect(project.shots).toHaveLength(2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

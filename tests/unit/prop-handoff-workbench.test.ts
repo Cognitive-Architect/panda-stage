@@ -13,6 +13,105 @@ import { editorProjectStore as editor } from '../../src/renderer/stores/EditorPr
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { handoffFixture } from '../helpers/propHandoffFixture';
+import { mouthFixture } from '../helpers/propMouthFixture';
+
+it('does not silently switch actors and can deselect a companion that became locked', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  try {
+    const { project, shotId, input } = mouthFixture();
+    const shot = project.shots[0]!, source = shot.layers.find(l => l.id === input.actorId)!;
+    const extra = { ...source, id: crypto.randomUUID(), name: '另一个人物', zIndex: 6 };
+    shot.layers.push(extra);
+    const left = shot.layers.find(l => l.id === input.companionIds[0])!;
+    left.visible = false;
+    editor.open('/authored-choices.pandastage', project);
+    shotStore.select(shotId);
+    selectionStore.setSelectedLayerIds([input.propId], input.propId);
+    timelineUiStore.seek(frameTimeMs(input.graspFrame), shot.durationMs);
+    const render = async () => {
+      const snapshot = editor.getEditingSnapshot()!, current = snapshot.project.shots[0]!;
+      const layer = current.layers.find(l => l.id === input.propId)!;
+      await act(() => root.render(createElement(PropHandoffControl, { snapshot, shot: current, layer, suspended: false })));
+    };
+    await render();
+    const panel = container.querySelector('[data-testid="prop-mouth-action-panel"]')!;
+    const select = panel.querySelector('select')!;
+    await act(() => {
+      select.value = input.actorId + ':authored';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const companion = () => panel.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    expect(companion()).toBeTruthy();
+    await act(() => companion()!.click());
+    const lock = async (id: string) => {
+      const before = editor.getEditingSnapshot()!.project;
+      editor.updateProject({ ...before, shots: before.shots.map(s => ({ ...s,
+        layers: s.layers.map(l => l.id === id ? { ...l, locked: true } : l) })) }, '锁定');
+      await render();
+    };
+    await lock(left.id);
+    expect(companion()?.checked).toBe(true);
+    await act(() => companion()!.click());
+    expect(panel.textContent).toContain('同步移动（0）');
+    await lock(input.actorId);
+    expect(select.value).toBe('');
+    expect([...panel.querySelectorAll('button')].find(row => row.textContent === '检查嘴边开壳')?.disabled).toBe(true);
+  } finally {
+    await act(() => root.unmount()); container.remove(); editor.clear(); vi.unstubAllGlobals();
+  }
+});
+
+it('shows the authored bite without hand bones, previews companion shells and adopts them in one undo', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  try {
+    const { project, shotId, input } = mouthFixture();
+    editor.open('/authored-mouth.pandastage', project);
+    shotStore.select(shotId);
+    selectionStore.setSelectedLayerIds([input.propId], input.propId);
+    timelineUiStore.seek(frameTimeMs(input.graspFrame), project.shots[0]!.durationMs);
+    const snapshot = editor.getEditingSnapshot()!, shot = snapshot.project.shots[0]!;
+    const layer = shot.layers.find(row => row.id === input.propId)!;
+    const onPreview = vi.fn();
+    await act(() => root.render(createElement(PropHandoffControl, { snapshot, shot, layer, suspended: false, onPreview })));
+    const panel = container.querySelector('[data-testid="prop-mouth-action-panel"]')!;
+    expect(panel?.textContent).toContain('贴合嘴边');
+    expect(panel.textContent).not.toContain('持物手骨');
+    const button = (text: string) => [...panel.querySelectorAll('button')].find(row => row.textContent === text)!;
+    const follow = [...panel.querySelectorAll('label')].find(row => row.textContent?.includes('左壳'))!.querySelector('input')!;
+    await act(() => follow.click());
+    await act(() => button('检查嘴边开壳').click());
+    expect(panel.querySelector('output')?.textContent).toContain('0.10 px');
+    await act(() => button('预览开壳').click());
+    expect(onPreview.mock.calls[0]?.[1]).toBe(frameTimeMs(5));
+    expect(editor.getEditingSnapshot()).toBe(snapshot);
+    await act(() => follow.click());
+    expect(button('采纳开壳')).toBeUndefined();
+    await act(() => follow.click());
+    await act(() => button('检查嘴边开壳').click());
+    await act(() => button('采纳开壳').click());
+    expect(editor.getEditingSnapshot()!.project.shots).toEqual(onPreview.mock.calls[0]?.[0].shots);
+    const companionMotion = (source: typeof shot) => source.layers.find(l => l.id === input.companionIds[0])!.shotMotion;
+    expect(companionMotion(editor.getEditingSnapshot()!.project.shots[0]!)).not.toEqual(companionMotion(shot));
+    const adjusted = editor.getEditingSnapshot()!;
+    const recut = adjusted.project.shots[0]!;
+    await act(() => root.render(createElement(PropHandoffControl, { snapshot: adjusted, shot: recut,
+      layer: recut.layers.find(l => l.id === input.propId)!, suspended: false, onPreview })));
+    await act(() => button('检查嘴边开壳').click());
+    expect(panel.querySelector('output')?.textContent).toContain('未移动');
+    expect(panel.querySelector('output')?.textContent).toContain('0.10 px');
+    expect(button('采纳开壳')).toBeUndefined();
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    await act(() => { editor.undo(); });
+    expect(editor.getEditingSnapshot()!.project.shots).toEqual(snapshot.project.shots);
+  } finally {
+    await act(() => root.unmount());
+    editor.clear(); container.remove(); vi.unstubAllGlobals();
+  }
+});
 
 it.each([false, true])('keeps F4 ownership while rearranging releases after project round-trip (legacy ledger: %s)', async (legacy) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

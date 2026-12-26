@@ -40,6 +40,37 @@
   min-width: 0;
 }
 
+.animation-curve-fields.prop-handoff-control {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.prop-handoff-control > fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.prop-handoff-control input[type='checkbox'] {
+  display: inline-block;
+  width: auto;
+  vertical-align: middle;
+}
+
+.prop-mouth-action[open] > :is(label, output) {
+  display: block;
+  margin-block: var(--ui-space-1);
+}
+
+.prop-mouth-action .ui-numeric-field {
+  margin-block: var(--ui-space-1);
+}
+
+.prop-mouth-action details > label {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
 .animation-curve-graph {
   width: 100%;
   touch-action: none;
