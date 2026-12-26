@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
+import { retainGraphicDrawing } from './fla-graphic-frame-storage';
 import { decodePngBufferToRgba } from './autorig/RgbaImageCodec';
 import { pickPoseMember, wrappedPose } from './fla-picked-part';
 import {
@@ -2015,6 +2017,7 @@ export class FlaPartPreviewService {
       }
     }
     let totalBytes = 0;
+    let expandedBytes = 0;
     let requiresFullFrame = false;
     let anyFrameHasPartialFidelityFeatures = false;
     for (let ordinal = 0; ordinal < frameCount; ordinal += 1) {
@@ -2086,10 +2089,11 @@ export class FlaPartPreviewService {
         }
       }
       const svgBytes = Buffer.from(finalSvg, 'utf8');
-      totalBytes += svgBytes.byteLength;
+      expandedBytes += svgBytes.byteLength;
       if (
         svgBytes.byteLength <= 0 ||
-        totalBytes > FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes ||
+        svgBytes.byteLength > FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes ||
+        expandedBytes > FLA_IMPORT_LIMITS.maxSourceBytes ||
         !Number.isSafeInteger(finalWidth) ||
         !Number.isSafeInteger(finalHeight) ||
         finalWidth <= 0 ||
@@ -2103,10 +2107,15 @@ export class FlaPartPreviewService {
       ) {
         return { ok: false, code: 'RENDER_FAILED', message: `Graphic frame ${ordinal} exceeded the bounded SVG asset dimensions or bytes.` };
       }
+      const drawing = await retainGraphicDrawing(svgBytes, frameCount);
+      totalBytes += drawing.storedBytes;
+      if (totalBytes > FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes) {
+        return { ok: false, code: 'RENDER_FAILED', message: 'The retained Graphic drawings exceed the snapshot memory budget.' };
+      }
       frames.push({
         ordinal,
         sourceFrameIndex: ordinal,
-        svg: finalSvg,
+        get svg() { return drawing.read(); },
         sha256: crypto.createHash('sha256').update(svgBytes).digest('hex'),
         byteLength: svgBytes.byteLength,
         width: finalWidth,
