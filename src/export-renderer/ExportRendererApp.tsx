@@ -340,7 +340,7 @@ export function ExportRendererApp(): React.JSX.Element {
       }
     });
     const removeFormalLoadListener = window.pandaStageHidden.onLoadFormal(
-      ({ retainedMedia, ...wire }) => {
+      ({ retainedMedia, releaseSources, ...wire }) => {
         const formalImages = formalImagesRef.current ?? (formalImagesRef.current = new FormalImageUrls());
         const media = formalImages.expand(wire.project.id, wire.media, retainedMedia);
         if (!media) {
@@ -378,7 +378,7 @@ export function ExportRendererApp(): React.JSX.Element {
         setFrameRequest(null);
         // CanvasStage resolves assets during its first commit. Publish this
         // frozen project and its URLs together, not in a later React effect.
-        const assetUrls = formalImages.replace(request.project.id, request.media, request.jobId);
+        const assetUrls = formalImages.replace(request.project.id, request.media, request.jobId, releaseSources && !retainedMedia);
         setFormalLoad({ request, assetUrls });
       },
     );

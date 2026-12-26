@@ -19,6 +19,7 @@ import {
   unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, configureFormalOutput, freezeVideoOutputProfile, withPresentationViewport, type ExportVideoFormat } from '../../shared/export-output-profile';
 import {
   ProjectSchema,
@@ -66,7 +67,7 @@ import {
   NodeExportPreparationFileStore,
   type ExportPreparationCleanupFailure,
 } from './ExportPreparationFileStore';
-import { resolveProjectAssetPath } from './project-asset-path';
+import { isInsideDirectory, resolveProjectAssetPath } from './project-asset-path';
 
 export interface TrackedProjectSnapshot {
   project: Project;
@@ -91,6 +92,8 @@ export interface ExportPreparationServiceOptions {
   getCurrentProjectSnapshot: (
     projectRoot: string,
   ) => TrackedProjectSnapshot | null;
+  /** Main may lend the immutable drawing tree for internal checks only. */
+  borrowForComparison?: (projectRoot: string) => TrackedProjectSnapshot | null;
   validateVideoOutput?: (format: import('../../shared/export-output-profile').ExportVideoFormat,
     output: import('../../shared/export-output-profile').ExportOutputConfiguration) => Promise<void>;
   assertFormalOutputLocation?: (outputPath: string) => Promise<void>;
@@ -318,7 +321,7 @@ export class ExportPreparationService {
     const selection = this.selection;
     if (!selection || selection.selectionId !== selectionId || selection.videoFormat !== 'webm' || selection.pngSequence ||
         selection.targetIdentity || selection.overwriteApproved || this.activePreparation || this.activeExportSnapshots.size) throw new Error('OUTPUT_TARGET_CHANGED');
-    const snapshot = this.currentProject(selection.projectRoot);
+    const snapshot = this.currentProject(selection.projectRoot, 'owned');
     if (!snapshot || snapshot.openInstanceId !== selection.openInstanceId || snapshot.project.id !== selection.projectId ||
         snapshot.revision !== revision) throw new Error('PROJECT_SNAPSHOT_CHANGED');
     const target = await captureTargetIdentity(selection.targetPath, false);
@@ -1311,8 +1314,9 @@ export class ExportPreparationService {
     return failures;
   }
 
-  private currentProject(projectRoot: string): TrackedProjectSnapshot | null {
+  private currentProject(projectRoot: string, usage: 'compare' | 'owned' = 'compare'): TrackedProjectSnapshot | null {
     try {
+      if (usage === 'compare' && this.options.borrowForComparison) return this.options.borrowForComparison(projectRoot);
       return this.options.getCurrentProjectSnapshot(projectRoot);
     } catch {
       return null;
@@ -1698,7 +1702,9 @@ function projectSignature(project: Project): string {
 }
 
 function projectsEqual(left: Project, right: Project): boolean {
-  return stableReceiptJson(left) === stableReceiptJson(right);
+  // Equal validated snapshots need no sorted copies. Keep receipt semantics
+  // for differences such as omitted properties versus explicit undefined.
+  return isDeepStrictEqual(left, right) || stableReceiptJson(left) === stableReceiptJson(right);
 }
 
 interface CapturedTarget {
@@ -1819,9 +1825,14 @@ async function outputConflictsWithProject(
       identity?.ino.toString(16) === selection.targetIdentity.fileId;
   };
   if (samePath(projectFile, selection.targetPath) || await aliasesExistingTarget(projectFile)) return true;
+  // A new canonical destination outside the real asset tree cannot be a
+  // resolved source. Existing files still need the hard-link checks.
+  const assetsRoot = !selection.targetIdentity && await realpath(path.join(projectRoot, 'assets')).catch(() => null);
+  const outsideAssets = assetsRoot && !isInsideDirectory(assetsRoot, selection.targetPath);
   for (const asset of project.assets) {
     const declaredPath = path.resolve(projectRoot, asset.relativePath);
     if (samePath(declaredPath, selection.targetPath)) return true;
+    if (outsideAssets) continue;
     const sourcePath = await resolveProjectAssetPath(
       projectRoot,
       asset.relativePath,

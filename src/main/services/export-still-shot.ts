@@ -3,6 +3,7 @@ import { evaluatePreparedShotAtTime, prepareShotCached } from '../../domain';
 import type { Project } from '../../domain/models';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
+import type { EncoderFrame } from './export-encoder-write';
 import { prepareRepeatFrame } from './export-repeat-frame';
 import type { RasterDecision } from '../../shared/export-production-check';
 import type { FrozenExportInput, FrozenExportMedia } from './ExportPreparationService';
@@ -99,7 +100,7 @@ export class ExportVisualCache {
 
   get previousEdition() { return this.edition; }
 
-  retain(key: string, bytes: Uint8Array, proof?: RasterProof): void {
+  retain(key: string, bytes: EncoderFrame, proof?: RasterProof): void {
     if (bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES || bytes.byteLength > this.budget) return;
     const previous = this.rasters.get(key);
     if (previous) this.bytes -= previous.byteLength;
@@ -320,7 +321,7 @@ export function prepareFrozenVisualReuse(
       const durableKey = durableKeys.get(key);
       return durableKey ? intermediate?.get(durableKey) : undefined;
     },
-    retain: (key: string, bytes: Uint8Array) => {
+    retain: (key: string, bytes: EncoderFrame) => {
       if (readRenderPath() === renderPath) pending.retain(key, bytes, proofs.get(key));
     },
     publish: async () => {

@@ -648,7 +648,16 @@ async function initialize(): Promise<void> {
       return exportFileSystem.assertFormalOutputLocation(outputPath);
     },
   };
-  exportPreparationService = new ExportPreparationService(preparationOptions);
+  exportPreparationService = new ExportPreparationService({
+    ...preparationOptions,
+    borrowForComparison(root) {
+      // Both lookups are synchronous. Edits replace the tracked tree.
+      const current = autosaveService?.getProjectSnapshotIdentity(root);
+      const project = autosaveService?.borrowProjectForCanvas(root);
+      if (!current || !project) return preparationOptions.getCurrentProjectSnapshot(root);
+      return { ...current, project, openInstanceId: current.openInstanceId ?? null };
+    },
+  });
   if (visualIntermediate) {
     idleRendering = new IdleRenderService(idleRenderer(preparationOptions, exportService), mode =>
       Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCurrentlyAudible() &&

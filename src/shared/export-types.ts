@@ -136,6 +136,7 @@ const RetainedFormalMediaSchema = z.strictObject({
 
 export const HiddenExportLoadFormalRequestSchema = ExportLoadFormalRequestSchema.safeExtend({
   retainedMedia: RetainedFormalMediaSchema.optional(),
+  releaseSources: z.literal(true).optional(),
 }).superRefine((request, context) => {
   const retained = request.retainedMedia;
   if (!retained) return;
@@ -414,7 +415,7 @@ export type ExportLoadFormalRequest = Omit<
   'project'
 > & { project: Project };
 export type RetainedFormalMedia = z.infer<typeof RetainedFormalMediaSchema>;
-export type HiddenExportLoadFormalRequest = ExportLoadFormalRequest & { retainedMedia?: RetainedFormalMedia };
+export type HiddenExportLoadFormalRequest = ExportLoadFormalRequest & { retainedMedia?: RetainedFormalMedia; releaseSources?: true };
 export type ExportFormalLoaded = z.infer<typeof ExportFormalLoadedSchema>;
 export type ExportProbeLoaded = z.infer<typeof ExportProbeLoadedSchema>;
 export type ExportRenderFrameRequest = z.infer<

@@ -8,6 +8,7 @@ import { availableParallelism, tmpdir } from 'node:os';
 import { configureFormalOutput, type ExportOutputConfiguration, type ExportVideoFormat } from '../../shared/export-output-profile';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { SegmentInput } from './export-encoder-write';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
@@ -249,6 +250,7 @@ export class NodeProcessRunner implements ProcessRunner {
         void pipeline(options.input, child.stdin, { signal: options.signal }).catch(() => {
           if (!settled && child.exitCode === null && child.signalCode === null) abort();
         });
+        if (options.input instanceof SegmentInput) options.input.releaseAfterDrain(child.stdin);
       }
       child.stdout!.on('data', (chunk: Buffer) => {
         // Joined tracks and remux comparisons report one short row per packet.

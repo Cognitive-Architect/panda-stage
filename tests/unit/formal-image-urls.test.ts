@@ -54,3 +54,30 @@ it('reconstructs omitted bytes only from its current acknowledged previous forma
   session.clear();
   expect(session.expand('project', [], { ...reuse, fromJobId: 'new' })).toBeNull();
 });
+
+it('releases exclusive job copies after the Blob snapshot without losing the image or reusing detached data', async () => {
+  const session = new FormalImageUrls();
+  const image = () => ({ assetId: 'x', mimeType: 'image/png' as const, bytes: Uint8Array.of(12, 34) });
+  const item = image();
+  try {
+    const urls = session.replace('project', [item], 'first', true);
+    expect(item.bytes.byteLength).toBe(0);
+    expect([...new Uint8Array(await (await fetch(urls.x!)).arrayBuffer())]).toEqual([12, 34]);
+    session.acknowledge('first');
+    expect(session.expand('project', [], { fromJobId: 'first', projectId: 'project',
+      assets: [{ assetId: 'x', mimeType: 'image/png', byteLength: 2 }] })).toBeNull();
+    const retained = image();
+    expect(session.replace('project', [retained], 'next').x).not.toBe(urls.x);
+    expect(retained.bytes.byteLength).toBe(2);
+  } finally {
+    session.clear();
+  }
+});
+
+it('keeps the image usable when the runtime cannot release a source buffer', () => {
+  const session = new FormalImageUrls(() => 'blob:still', () => {});
+  const bytes = Uint8Array.of(8, 9);
+  Object.defineProperty(bytes.buffer, 'transfer', { value() { throw new TypeError('not transferable'); } });
+  expect(session.replace('project', [{ assetId: 'x', mimeType: 'image/png', bytes }], 'job', true)).toEqual({ x: 'blob:still' });
+  expect([...bytes]).toEqual([8, 9]);
+});

@@ -1,7 +1,9 @@
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { setImmediate } from 'node:timers/promises';
 import { getEventListeners } from 'node:events';
 import { expect, it } from 'vitest';
-import { writeEncoderFrame } from '../../src/main/services/export-encoder-write';
+import { RgbParts, SegmentInput, writeEncoderFrame } from '../../src/main/services/export-encoder-write';
 
 it('settles an interrupted frame even when the encoder stopped reading before the write callback', async () => {
   const controller = new AbortController();
@@ -27,4 +29,37 @@ it('propagates an encoder disappearing under backpressure and releases listeners
   expect(getEventListeners(signal, 'abort')).toHaveLength(0);
   expect(live.listenerCount('close')).toBe(0);
   live.destroy();
+});
+
+it('delivers RGB parts in order and releases only consumed, single-use strips', async () => {
+  const stream = new SegmentInput({ highWaterMark: 1 });
+  const seen: Uint8Array[] = [];
+  const callbacks: (() => void)[] = [];
+  const sink = new Writable({ highWaterMark: 1, write(chunk, _encoding, done) {
+    seen.push(chunk);
+    callbacks.push(done);
+  } });
+  const end = pipeline(stream, sink);
+  stream.releaseAfterDrain(sink);
+  const first = new Uint8Array([1, 2, 3]);
+  const second = new Uint8Array([4, 5, 6]);
+  const keep = new Uint8Array([7, 8, 9]);
+  const signal = new AbortController().signal;
+  const writing = writeEncoderFrame(stream, new RgbParts([first, second]), signal);
+  await setImmediate();
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.buffer).toBe(first.buffer);
+  expect([...first]).toEqual([1, 2, 3]);
+  callbacks[0]!();
+  await writing;
+  expect(first.byteLength).toBe(0);
+  expect(seen[1]!.buffer).toBe(second.buffer);
+  expect([...second]).toEqual([4, 5, 6]);
+  callbacks[1]!();
+  await writeEncoderFrame(stream, keep, signal);
+  expect(second.byteLength).toBe(0);
+  callbacks[2]!();
+  stream.end();
+  await end;
+  expect([...keep]).toEqual([7, 8, 9]);
 });

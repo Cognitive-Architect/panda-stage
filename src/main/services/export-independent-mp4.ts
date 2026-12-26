@@ -4,7 +4,7 @@ import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
-import { writeEncoderFrame } from './export-encoder-write';
+import { SegmentInput, writeEncoderFrame, type EncoderFrame } from './export-encoder-write';
 import { evaluateAnimationTrackAtTime } from '../../domain/evaluate-animation-core';
 import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
@@ -621,7 +621,7 @@ export async function runIndependentMp4<T>(options: {
   render: (io: {
     skip: (index: number) => Promise<boolean>;
     needsFrame: (index: number) => boolean;
-    write: (index: number, bytes: Uint8Array) => Promise<void>;
+    write: (index: number, bytes: EncoderFrame) => Promise<void>;
   }) => Promise<T>;
 }) {
   const { layout, directory, cacheRoot, outputPath, profile, adapter, fs, signal, verifyRoute, render } = options;
@@ -636,6 +636,7 @@ export async function runIndependentMp4<T>(options: {
   let stream: PassThrough | undefined;
   let running: Promise<void> | undefined;
   let drainingEncoder: Promise<void> | undefined;
+  let firstWrite: Promise<void> | undefined;
   let finishing: Promise<void> | undefined;
   let finishFailure: { stage: FailureStage; error: unknown } | undefined;
   let restored = false;
@@ -824,15 +825,16 @@ export async function runIndependentMp4<T>(options: {
         const chunk = layout[currentIndex]!;
         const file = path.join(directory, chunk.name);
         if (!stream) {
-          // The next frame can already draw while the previous segment drains.
-          // While drawing in parallel avoid stacking two x264 working sets.
-          if (drainingEncoder && (options.drawingWorkers?.() ?? 1) > 1) {
-            // The decoder check and cache write still run in parallel. Their
-            // errors are observed in order by drainPrevious before joining.
-            await drainingEncoder;
+          const previous = drainingEncoder && (options.drawingWorkers?.() ?? 1) > 1 ? drainingEncoder : undefined;
+          // The RGB rawvideo reader blocks on its first frame before opening x264.
+          // Overlap process startup only. Keep other adapters serialized as before.
+          const prepareInput = profile.raw && profile.rgb24;
+          if (previous && !prepareInput) {
+            await previous;
             assertRoute();
           }
-          const input = new PassThrough({ highWaterMark: 64 * 1024 });
+          const Input = prepareInput && options.drawingWorkers ? SegmentInput : PassThrough;
+          const input = new Input({ highWaterMark: 64 * 1024 });
           input.on('error', () => {});
           stream = input;
           running = adapter.encodeIndependentMp4Segment({
@@ -840,8 +842,17 @@ export async function runIndependentMp4<T>(options: {
             ...(profile.raw && { rawVideo: { width: profile.width, height: profile.height, ...(profile.rgb24 && { rgb24: true }) } }),
           }, input, signal);
           void running.catch(error => input.destroy(error instanceof Error ? error : new Error(String(error))));
+          if (previous && prepareInput) {
+            firstWrite = previous.then(() => {
+              assertRoute();
+              return writeEncoderFrame(input, bytes, signal);
+            });
+          }
         }
-        await writeEncoderFrame(stream, bytes, signal);
+        if (firstWrite) {
+          try { await firstWrite; }
+          finally { firstWrite = undefined; }
+        } else await writeEncoderFrame(stream, bytes, signal);
         if (index + 1 !== chunk.from + chunk.count) return;
         if (finishing) await drainPrevious();
         const destination = cache;
@@ -849,6 +860,12 @@ export async function runIndependentMp4<T>(options: {
         stream.end();
         drainingEncoder = running!;
         finishing = drainingEncoder.then(async () => {
+          // Spawning the probe blocks delivery of the remaining RGB strips.
+          // The writer handles failures. Still inspect the completed segment.
+          if (firstWrite) {
+            await firstWrite.catch(() => {});
+            assertRoute();
+          }
           pendingStage = '片段校验';
           const found = await validate(file, chunk);
           if (signature && signature !== found.decoder) throw new Error('Independent MP4 segments have different decoder configuration.');

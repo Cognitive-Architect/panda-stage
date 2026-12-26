@@ -26,7 +26,7 @@ import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
 import { encodedTrack, encodedTrackKey, frameCheckpointIdentity, openExportFrameCheckpoint, type ExportFrameCheckpoint } from './export-frame-checkpoint';
 import { PassThrough, type Readable } from 'node:stream';
-import { writeEncoderFrame } from './export-encoder-write';
+import { RgbParts, writeEncoderFrame, type EncoderFrame } from './export-encoder-write';
 import { randomUUID } from 'node:crypto';
 import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -2136,10 +2136,14 @@ export class ExportService {
         renderedFrames = encoderInputFrames = 0;
         renderedByShot?.forEach((_, id) => renderedByShot.set(id, 0));
       };
+      const countInput = () => {
+        encoderInputFrames++;
+        sampleProcesses('drawing-encoding');
+      };
       const renderAttempt = (segments?: {
         skip: (index: number) => Promise<boolean>;
         needsFrame: (index: number) => boolean;
-        write: (index: number, bytes: Uint8Array) => Promise<void>;
+        write: (index: number, bytes: EncoderFrame) => Promise<void>;
       }, frames: () => Iterable<ProjectFrameScheduleEntry> = frameSchedule) => this.renderFrames(
         active,
         record,
@@ -2182,9 +2186,12 @@ export class ExportService {
             checkpointPath === this.renderer.visualCacheIdentity ? checkpoint : undefined,
           idleFrameResume,
           trace: true,
+          writeParts: segments && rgb24 && !shortDelivery ? (index, parts) => {
+            countInput();
+            return segments.write(index, parts);
+          } : undefined,
           write: (fileName, bytes, frameIndex) => {
-            encoderInputFrames++;
-            sampleProcesses('drawing-encoding');
+            countInput();
             return segments ? segments.write(frameIndex, bytes) : pipe
               ? writeEncoderFrame(pipe, bytes, signal)
               : this.fileSystem.writeFrame(renderDirectory, fileName, bytes);
@@ -2943,6 +2950,7 @@ export class ExportService {
       startingHelpers?: ExportFrameLookahead;
       readCanvas?: ExportRenderFrameRequest['readCanvas'];
       startBalanced?: boolean;
+      writeParts?: (index: number, bytes: RgbParts) => Promise<void>;
       write: (fileName: string, bytes: Uint8Array, frameIndex: number) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
   ): Promise<FrameExportMetrics> {
@@ -3091,7 +3099,8 @@ export class ExportService {
             if (diagnostics.length > 0) record.diagnostics = diagnostics;
           }
         }
-        const request: ExportRenderFrameRequest = {
+        const request: ExportRenderFrameRequest & { acceptRgbParts?: boolean } = {
+          ...(schedule?.writeParts && { acceptRgbParts: true }),
           jobId: active.jobId,
           frameIndex: frame.frameIndex,
           timeMs: (frame as ProjectFrameScheduleEntry).sourceTimeMs ?? frame.timeMs,
@@ -3106,7 +3115,7 @@ export class ExportService {
           ...(schedule?.rgbaAttemptId ? { rgbaAttemptId: schedule.rgbaAttemptId } : {}),
           ...videoUpdate,
         };
-        let frameBytes: Uint8Array;
+        let frameBytes: EncoderFrame;
         let checkpointWrite: Promise<boolean> | undefined;
         const heldKey = request.shotId && request.shotLocalTimeMs !== undefined
           ? schedule?.visualReuse?.keyFor(request.shotId, request.shotLocalTimeMs)
@@ -3228,11 +3237,15 @@ export class ExportService {
           if (schedule?.readCanvas === 'rgb24' || 'rgbBytes' in rendered) {
             if (!('rgbBytes' in rendered) || schedule?.readCanvas !== 'rgb24' ||
                 !schedule.rgbaAttemptId || rendered.rgbaAttemptId !== schedule.rgbaAttemptId ||
-                rendered.rgbBytes.byteLength !== rendered.width * rendered.height * 3 ||
                 rendered.width * rendered.height * 4 > MAX_RAW_EXPORT_FRAME_BYTES) {
               throw new Error('Renderer returned an invalid RGB export payload.');
             }
-            frameBytes = rendered.rgbBytes;
+            // Unkeyed and single-use frames have no later reader unless journaled.
+            frameBytes = schedule.writeParts && !frameCheckpoint && (!heldKey || heldKey.startsWith('local:once:')) &&
+              'rgbParts' in rendered && rendered.rgbParts instanceof RgbParts ? rendered.rgbParts : rendered.rgbBytes;
+            if (frameBytes.byteLength !== rendered.width * rendered.height * 3) {
+              throw new Error('Renderer returned an invalid RGB export payload.');
+            }
           } else if ('rgbaBytes' in rendered) {
             if (!schedule?.rgbaAttemptId || rendered.rgbaAttemptId !== schedule.rgbaAttemptId ||
                 rendered.rgbaBytes.byteLength !== rendered.width * rendered.height * 4 ||
@@ -3250,11 +3263,11 @@ export class ExportService {
           countExportCapture(captureWork, rendered.captureTiming, rendered.rasterCapture);
           if (timing) timing.renderedPayloadBytes += frameBytes.byteLength;
           if (heldKey && heldKey === schedule?.visualReuse?.keyFor(request.shotId!, request.shotLocalTimeMs!)) {
-            previousStill = { key: heldKey, bytes: frameBytes };
+            if (!(frameBytes instanceof RgbParts)) previousStill = { key: heldKey, bytes: frameBytes };
             schedule?.visualReuse?.retain(heldKey, frameBytes);
           }
         }
-        if (!checkpointBytes && (retained || (!heldBytes && (!heldKey || heldKey.startsWith('local:')))) &&
+        if (!(frameBytes instanceof RgbParts) && !checkpointBytes && (retained || (!heldBytes && (!heldKey || heldKey.startsWith('local:')))) &&
             frameCheckpoint && frameCheckpoint === schedule?.checkpoint?.()) {
           // Journal and encode the same accepted bytes concurrently within
           // the existing pending-frame limit. Neither owns the other's state.
@@ -3263,7 +3276,8 @@ export class ExportService {
 
         if (drawWhileWriting) await waitForWriteSlot();
         totalBytes += frameBytes.byteLength;
-        const sinkWrite = schedule ? schedule.write(frame.fileName, frameBytes, frame.frameIndex)
+        const sinkWrite = frameBytes instanceof RgbParts ? schedule!.writeParts!(frame.frameIndex, frameBytes)
+          : schedule ? schedule.write(frame.fileName, frameBytes, frame.frameIndex)
           : this.fileSystem.writeFrame(jobDirectory, frame.fileName, frameBytes);
         // Wait for both even on encoder failure so the accepted journal
         // finishes before any software fallback or subsequent export opens it.
