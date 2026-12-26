@@ -97,12 +97,12 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
 
   async function show(item: FlaLibraryCandidate, index?: number) {
     const id = restart('preview');
-    const { relativePath, sourceVersion, libraryItemName } = item;
+    const { relativePath, sourceVersion, libraryItemName, archiveEntry } = item;
     if (index === undefined) { setSelected(item); setPreview(undefined); setPaired(undefined); }
     try {
       const result = await invoke(index !== undefined && preview
         ? { kind: 'frame', jobId: preview.jobId, previewId: preview.previewId, frameIndex: index }
-        : { kind: 'inspect', relativePath, sourceVersion, libraryItemName });
+        : { kind: 'inspect', relativePath, sourceVersion, libraryItemName, ...(archiveEntry ? { archiveEntry } : {}) });
       if (generation.current !== id || result?.kind !== 'preview') return;
       if (result.code !== item.code || result.target.sourceLibraryItemName !== libraryItemName) throw Error('来源已变化，请重新搜索。');
       setFrame(result.target.selectedFrameIndex ?? 0);
@@ -175,8 +175,8 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
     </form>
     <div className="fla-symbol-content">
       <div className="fla-symbol-list" ref={results}>
-        {items.map(item => <button type="button" key={JSON.stringify([item.relativePath, item.libraryItemName])}
-          title={[item.relativePath, item.libraryItemName, ...(item.parents ?? [])].join('\n')} aria-label={item.libraryItemName} aria-pressed={selected === item} disabled={locked}
+        {items.map(item => <button type="button" key={JSON.stringify([item.relativePath, item.sourceVersion, item.libraryItemName])}
+          title={[item.relativePath, item.archiveEntry, item.libraryItemName, ...(item.parents ?? [])].filter(Boolean).join('\n')} aria-label={item.libraryItemName} aria-pressed={selected === item} disabled={locked}
           onClick={() => void show(item)}>
           <span>{item.displayName || item.libraryItemName}</span>
           <small>#{item.code}{item.location === 'nested' ? ' · ' + item.stageOwner

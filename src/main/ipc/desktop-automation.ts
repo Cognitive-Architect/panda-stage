@@ -336,7 +336,7 @@ function commandExamples(name: string, schema: z.ZodType) {
   ] : name === 'library.search' ? [
     { parameters: { roots: ['C:/素材库'], search: '背景', limit: 20 }, note: 'Replace the example path with a directory authorized by the user.' },
     { parameters: { roots: ['C:/素材库'], scope: 'fla-stage', search: '背面 受伤 神机百炼' },
-      note: 'Search FLA and expanded XFL stage references. Page results via nextOffset, then resume the scan via scan.nextFileOffset.' },
+      note: 'Search FLA, ZIP-contained FLA and expanded XFL stage references. Page results via nextOffset, then resume the scan via scan.nextFileOffset.' },
     { parameters: { roots: ['C:/素材库'], scope: 'fla-library', search: '握拳' },
       note: 'Include nested and unplaced library symbols. Inspect via nextCommand to preserve the exact library path.' },
   ] : name === 'help' ? [

@@ -2,7 +2,8 @@ import { basename } from 'node:path';
 import { open } from 'node:fs/promises';
 import type { Readable } from 'node:stream';
 import { SaxesParser } from 'saxes';
-import { fromFdPromise } from 'yauzl';
+import { fromBufferPromise, fromFdPromise } from 'yauzl';
+import { readZipFla } from './fla-library-zip';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import { expandedXflLibraryEntries } from './fla-import-preflight-service';
 import { definitionReader, resolveLibrarySymbols, type SymbolDefinition } from './fla-library-symbols';
@@ -76,7 +77,7 @@ async function readPlacementXml(stream: Readable, signal: AbortSignal) {
   return [...found.values()];
 }
 
-export async function readFlaStageSymbols(source: string, version: string, signal: AbortSignal, deep = false) {
+export async function readFlaStageSymbols(source: string, version: string, signal: AbortSignal, deep = false, memberVersion?: string) {
   const file = await open(source, 'r');
   let stage: StageSymbol[] | undefined;
   const definitions: SymbolDefinition[] = [];
@@ -103,7 +104,9 @@ export async function readFlaStageSymbols(source: string, version: string, signa
       }
     } else {
       // The FileHandle owns this descriptor. Never extract the archive to disk.
-      const archive = await fromFdPromise(file.fd, { autoClose: false });
+      const archive = memberVersion
+        ? await fromBufferPromise((await readZipFla(source, memberVersion, signal)).bytes)
+        : await fromFdPromise(file.fd, { autoClose: false });
       if (archive.entryCount > FLA_IMPORT_LIMITS.maxZipEntries) throw new Error('Too many archive entries.');
       let expanded = 0;
       for await (const entry of archive.eachEntry()) {

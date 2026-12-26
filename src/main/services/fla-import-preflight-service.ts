@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, promises as fs, type BigIntStats } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import JSZip from 'jszip';
+import { readZipFla } from './fla-library-zip';
 import { matchesSelectedSource, selectedSourceVersion, splitSelectedSourceVersion } from './selected-source-version';
 import { promisify } from 'node:util';
 import { inflateRaw, inflateRawSync } from 'node:zlib';
@@ -755,6 +756,16 @@ export async function readFlaSourceBytes(
     // Pin the selected regular file with a handle. Every later FLA operation
     // uses the existing inspector's retained bytes and hashes, not this path.
     const expected = splitSelectedSourceVersion(expectedSourceVersion);
+    if (extname(sourcePath).toLowerCase() === '.zip' && expected.metadata.startsWith('zip:')) {
+      const selected = await readZipFla(sourcePath, expected.metadata, signal).catch(() => {
+        if (signal?.aborted) return fail('USER_CANCELLED', 'ZIP selection cancelled.');
+        return fail('SOURCE_CHANGED', 'The selected ZIP member changed or is unavailable.');
+      });
+      const digest = sha256(selected.bytes);
+      if (expected.digest && expected.digest !== digest) return fail('SOURCE_CHANGED', 'The selected FLA changed.');
+      return { sourcePath, basename: basename(selected.archiveEntry), byteLength: selected.bytes.length,
+        sha256: digest, bytes: selected.bytes };
+    }
     if (basename(sourcePath).toLowerCase() === 'domdocument.xml' && expected.metadata.startsWith('xfl:')) {
       return readXflFolder(sourcePath, false, signal, expected);
     }

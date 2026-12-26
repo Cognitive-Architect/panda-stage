@@ -324,7 +324,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       // Only on adoption, compare the selected file to the digest pinned at
       // inspection. A same-size replacement can preserve Windows timestamps.
       try {
-        if (job.expectedSourceVersion.startsWith('xfl:')) {
+        if (job.expectedSourceVersion.startsWith('xfl:') || job.expectedSourceVersion.startsWith('zip:')) {
           await readFlaSourceBytes(job.sourcePath, undefined, job.expectedSourceVersion);
         } else await new HashService().hashFile(job.sourcePath, undefined, job.expectedSourceVersion);
         return live(id)?.job === job;

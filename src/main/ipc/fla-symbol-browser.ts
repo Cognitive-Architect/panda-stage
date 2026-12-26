@@ -17,7 +17,7 @@ export type FlaSymbolBrowser = {
 
 const Page = z.object({
   candidates: z.array(z.object({
-    relativePath: z.string(), sourceVersion: z.string(), code: z.string(),
+    relativePath: z.string(), archiveEntry: z.string().optional(), sourceVersion: z.string(), code: z.string(),
     companions: z.array(z.object({ relativePath: z.string(), sourceVersion: z.string() })).optional(),
     symbol: FlaLibrarySymbolSchema,
   })),
@@ -90,9 +90,9 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       const jobs = getJobs();
       if (!jobs?.hasSnapshotPreview) throw Error('元件预览服务未就绪。');
       if (operation.kind === 'inspect') {
-        const { relativePath, sourceVersion, libraryItemName } = operation;
+        const { relativePath, sourceVersion, libraryItemName, archiveEntry } = operation;
         const started = data(await inspectDesktopLibrary({ name: 'library.inspect', root: directory, relativePath,
-          expectedSource: sourceVersion, libraryItemName }, signal, jobs.start));
+          archiveEntry, expectedSource: sourceVersion, libraryItemName }, signal, jobs.start));
         const id = z.uuid().parse(started.jobId);
         if (signal.aborted) { jobs.cancelSymbol(id); return null; }
         active = { id, directory, relativePath, jobs };

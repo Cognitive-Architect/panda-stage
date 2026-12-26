@@ -24,7 +24,7 @@ export function identifyLibrarySource(name: string) {
   }
   const extension = path.extname(name).slice(1).toLowerCase();
   const mime = declaredMimeTypeForAssetPath(name);
-  const kind: 'fla' | 'image' | 'audio' | null = extension === 'fla' ? 'fla'
+  const kind: 'fla' | 'image' | 'audio' | null = extension === 'fla' || extension === 'zip' ? 'fla'
     : mime?.startsWith('image/') && mime !== 'image/gif' ? 'image' : mime?.startsWith('audio/') ? 'audio' : null;
   return { extension, kind, mime };
 }

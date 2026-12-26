@@ -2035,7 +2035,7 @@ export const DesktopVideoResultReadCommandSchema = z.strictObject({ name: z.lite
   ? Boolean(command.nativeJobId) && !command.sha256 : Boolean(command.sha256),
   'Use the exact original video or immutable sealed result reference.');
 export type DesktopVideoResultReadCommand = z.infer<typeof DesktopVideoResultReadCommandSchema>;
-const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla', 'xfl'])).min(1).max(9);
+const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla', 'xfl', 'zip'])).min(1).max(10);
 const LibrarySearchPhrase = z.string().trim().max(260);
 export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),
@@ -2049,13 +2049,15 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     })).min(1).max(16).optional(),
   }),
   z.strictObject({ name: z.literal('library.inspect'), root: ProjectPathSchema,
-    relativePath: z.string().min(1).max(32_767), expectedSource: z.string().min(1).max(256),
+    relativePath: z.string().min(1).max(32_767), archiveEntry: z.string().min(1).max(32_767).optional(),
+    expectedSource: z.string().min(1).max(256),
     libraryItemName: z.string().min(1).max(32_767), frameIndex: TimeMsSchema.optional() }),
   z.strictObject({ name: z.literal('library.inspect.status'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('library.inspect.cancel'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select']).optional(), candidates: z.array(z.strictObject({
     flaJobId: z.uuid().optional(),
-    root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), expectedSource: z.string().min(1).max(256).optional(),
+    root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), archiveEntry: z.string().min(1).max(32_767).optional(),
+    expectedSource: z.string().min(1).max(256).optional(),
   })).min(1).max(6) }),
 ]);
 export type DesktopLibraryCommand = z.infer<typeof DesktopLibraryCommandSchema>;

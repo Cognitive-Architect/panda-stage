@@ -10,6 +10,7 @@ import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest 
 import { expandedXflVersion, readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { createDesktopLibraryDirectoryIndex, identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
+import { listZipFlas, outerZipVersion, type ZipFlaMember } from '../services/fla-library-zip';
 import type { LibrarySymbol } from '../services/fla-library-symbols';
 import { readFlaStageSymbols, StageDocumentTooLarge, stageSymbolMatcher, type StageSymbol } from '../services/fla-stage-symbols';
 import type { FlaCastingEvidence } from './desktop-automation-fla';
@@ -21,7 +22,7 @@ type Preview = LibraryPreview & { mode?: 'preview' | 'select';
 type FlaInspectionLookup = {
   castingEvidence(jobId: string, sourcePath: string, sourceVersion: string): FlaCastingEvidence | null;
 };
-type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'ENTRY_UNAVAILABLE' | 'FLA_STAGE_UNAVAILABLE' | 'FLA_STAGE_TOO_LARGE' | 'FLA_LIBRARY_INCOMPLETE' };
+type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'ENTRY_UNAVAILABLE' | 'FLA_STAGE_UNAVAILABLE' | 'FLA_STAGE_TOO_LARGE' | 'FLA_LIBRARY_INCOMPLETE' | 'ZIP_UNAVAILABLE' | 'ZIP_INCOMPLETE'; archiveEntry?: string };
 const fold = (value: string) => value.normalize('NFC').toLowerCase();
 const inMemoryDirectoryIndex = createDesktopLibraryDirectoryIndex();
 type DirectoryRows = Awaited<ReturnType<typeof inMemoryDirectoryIndex.read>>;
@@ -33,7 +34,7 @@ const searchEntries = new WeakMap<DirectoryRows, readonly SearchEntry[]>();
 
 const stem = (name: string) => fold(name.slice(0, -path.extname(name).length));
 export function isPairedPng(source: string, png: string) {
-  return path.extname(source).toLowerCase() === '.fla' && path.extname(png).toLowerCase() === '.png' &&
+  return ['.fla', '.zip'].includes(path.extname(source).toLowerCase()) && path.extname(png).toLowerCase() === '.png' &&
     path.posix.dirname(source) === path.posix.dirname(png) && stem(source) === stem(png);
 }
 
@@ -75,7 +76,7 @@ function prepareSearchEntries(rows: DirectoryRows, prefix: string): readonly Sea
     }
   }
   for (const entry of entries) {
-    if (!entry.directory && entry.extension === 'fla') entry.pngs = pngs.get(stem(entry.name));
+    if (!entry.directory && (entry.extension === 'fla' || entry.extension === 'zip')) entry.pngs = pngs.get(stem(entry.name));
   }
   searchEntries.set(rows, entries);
   return entries;
@@ -140,9 +141,11 @@ export async function searchDesktopLibrary(
     }
     if (seenRoots.has(root)) continue;
     seenRoots.add(root);
-    for await (const { directory, relativePath, searchable, name, extension, kind, pngs } of entries(root, root, '')) {
+    for await (const { directory, relativePath, searchable, name, extension, kind, pngs, member } of entries(root, root, '')) {
+      const matchesFormat = (group: typeof groups[number]) => !group.extensions.size || group.extensions.has(extension) ||
+        (!!member && group.extensions.has('fla'));
       if (stage) {
-        if (kind !== 'fla' || fileIndex++ < fileOffset) continue;
+        if (kind !== 'fla' || !groups.some(matchesFormat) || fileIndex++ < fileOffset) continue;
         if (scan.filesScanned === command.fileLimit || groups.every(group => group.nextOffset !== null) ||
             (scan.filesScanned > 0 && performance.now() >= deadline)) {
           scan.nextFileOffset = fileOffset + scan.filesScanned;
@@ -151,19 +154,23 @@ export async function searchDesktopLibrary(
         scan.filesScanned++;
       }
       const eligible = groups.filter(group => group.nextOffset === null &&
-        (!group.extensions.size || group.extensions.has(extension)) && (stage || searchable.includes(group.query)));
+        matchesFormat(group) && (stage || searchable.includes(group.query)));
       if (!eligible.length) continue;
       const sourcePath = path.join(directory, name);
       let stats, sourceVersion;
       try {
         stats = await lstat(sourcePath, { bigint: true });
         if (!stats.isFile() || await realpath(sourcePath) !== sourcePath || !isLibraryDescendant(root, sourcePath)) throw new Error('Not a contained file.');
-        sourceVersion = extension === 'xfl' ? await expandedXflVersion(sourcePath, signal) : selectedSourceVersion(stats);
+        if (member && outerZipVersion(member.sourceVersion) !== selectedSourceVersion(stats)) throw Error('Changed ZIP.');
+        sourceVersion = member?.sourceVersion ??
+          (extension === 'xfl' ? await expandedXflVersion(sourcePath, signal) : selectedSourceVersion(stats));
       } catch {
         report({ root, relativePath, code: 'ENTRY_UNAVAILABLE' });
         continue;
       }
-      const candidate = { root, name, relativePath, sourcePath, kind, extension, bytes: Number(stats.size), modifiedAtMs: Number(stats.mtimeNs) / 1e6,
+      const archive = member ? { archiveEntry: member.archiveEntry } : {};
+      const candidate = { root, name, relativePath, ...archive, sourcePath, kind, extension,
+        bytes: member?.bytes ?? Number(stats.size), modifiedAtMs: Number(stats.mtimeNs) / 1e6,
         sourceVersion,
         preview: kind === 'image' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview',
         inspection: kind === 'fla' ? { status: 'unverified', next: 'fla.inspect.start' } :
@@ -171,12 +178,12 @@ export async function searchDesktopLibrary(
       let symbols: (StageSymbol | LibrarySymbol)[] | undefined;
       if (stage) {
         try {
-          const result = await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal, deep);
-          if (result.incomplete) report({ root, relativePath, code: 'FLA_LIBRARY_INCOMPLETE' });
+          const result = await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal, deep, member?.sourceVersion);
+          if (result.incomplete) report({ root, relativePath, ...archive, code: 'FLA_LIBRARY_INCOMPLETE' });
           symbols = result.rows;
         } catch (error) {
           signal.throwIfAborted();
-          report({ root, relativePath, code: error instanceof StageDocumentTooLarge ? 'FLA_STAGE_TOO_LARGE' : 'FLA_STAGE_UNAVAILABLE' });
+          report({ root, relativePath, ...archive, code: error instanceof StageDocumentTooLarge ? 'FLA_STAGE_TOO_LARGE' : 'FLA_STAGE_UNAVAILABLE' });
           continue;
         }
       }
@@ -196,7 +203,7 @@ export async function searchDesktopLibrary(
             group.candidates.push({ ...candidate, symbol, ...(companions?.length ? { companions } : {}),
               code: librarySymbolCode(sourcePath, candidate.sourceVersion, symbol.libraryItemName),
               inspection: { status: 'unverified', next: 'library.inspect' },
-              nextCommand: { name: 'library.inspect', params: { root, relativePath,
+              nextCommand: { name: 'library.inspect', params: { root, relativePath, ...archive,
                 expectedSource: candidate.sourceVersion, libraryItemName: symbol.libraryItemName } },
             });
           }
@@ -213,7 +220,7 @@ export async function searchDesktopLibrary(
     ({ id, candidates, nextOffset })) } : { candidates, nextOffset }), diagnostics, diagnosticCount } };
 
   async function* entries(root: string, directory: string, prefix: string): AsyncGenerator<{
-    directory: string; relativePath: string; searchable: string; name: string; extension: string; kind: 'fla' | 'image' | 'audio'; pngs?: string[];
+    directory: string; relativePath: string; searchable: string; name: string; extension: string; kind: 'fla' | 'image' | 'audio'; pngs?: string[]; member?: ZipFlaMember;
   }> {
     let listing;
     try {
@@ -226,6 +233,25 @@ export async function searchDesktopLibrary(
       signal.throwIfAborted();
       if (entry.directory) {
         yield* entries(root, path.join(directory, entry.name), entry.relativePath);
+      } else if (entry.extension === 'zip') {
+        if (!groups.some(group => group.extensions.has('zip') ||
+          (stage && (!group.extensions.size || group.extensions.has('fla'))))) continue;
+        const source = path.join(directory, entry.name);
+        const { relativePath } = entry;
+        try {
+          const stat = await lstat(source, { bigint: true });
+          if (!stat.isFile() || !isLibraryDescendant(root, source)) throw Error('Invalid ZIP.');
+          const { members, skipped } = await listZipFlas(source, selectedSourceVersion(stat), signal);
+          if (skipped) report({ root, relativePath, code: 'ZIP_INCOMPLETE' });
+          for (const member of members) {
+            signal.throwIfAborted();
+            yield { directory, relativePath, name: entry.name, extension: entry.extension, kind: 'fla', member,
+              searchable: entry.searchable + '/' + fold(member.archiveEntry), pngs: members.length === 1 ? entry.pngs : undefined };
+          }
+        } catch {
+          signal.throwIfAborted();
+          report({ root, relativePath, code: 'ZIP_UNAVAILABLE' });
+        }
       } else {
         yield { directory, relativePath: entry.relativePath, name: entry.name,
           searchable: entry.searchable, extension: entry.extension, kind: entry.kind, pngs: entry.pngs };
@@ -251,7 +277,16 @@ async function resolveLibrarySource(candidate: Preview['candidates'][number], se
   const before = await lstat(source, { bigint: true });
   if (!isLibraryDescendant(root, source) || !before.isFile()) throw new Error('Source is not a contained file.');
   const { kind, mime, extension } = identifyLibrarySource(source);
-  const sourceVersion = extension === 'xfl' ? await expandedXflVersion(source, signal) : selectedSourceVersion(before);
+  let sourceVersion = extension === 'xfl' ? await expandedXflVersion(source, signal) : selectedSourceVersion(before);
+  if (extension === 'zip') {
+    if (!candidate.archiveEntry || !candidate.expectedSource || outerZipVersion(candidate.expectedSource) !== sourceVersion) {
+      return { reason: 'SOURCE_CHANGED' } as const;
+    }
+    const { members } = await listZipFlas(source, sourceVersion, signal);
+    const member = members.find(row => row.sourceVersion === candidate.expectedSource && row.archiveEntry === candidate.archiveEntry);
+    if (!member) return { reason: 'SOURCE_CHANGED' } as const;
+    sourceVersion = member.sourceVersion;
+  } else if (candidate.archiveEntry) return { reason: 'INVALID_RELATIVE_PATH' } as const;
   if (!kind || (select && !candidate.expectedSource)) {
     return { reason: kind ? 'EXPECTED_SOURCE_REQUIRED' : 'UNSUPPORTED_SOURCE_KIND' } as const;
   }
@@ -261,7 +296,7 @@ async function resolveLibrarySource(candidate: Preview['candidates'][number], se
   // Only an explicit selection fingerprints the chosen file; search and
   // ordinary previews never hash the library or all visible candidates.
   const selectedVersion = select
-    ? withSelectedSourceDigest(sourceVersion, extension === 'xfl'
+    ? withSelectedSourceDigest(sourceVersion, extension === 'xfl' || extension === 'zip'
       ? (await readFlaSourceBytes(source, signal, sourceVersion)).sha256
       : (await hashes.hashFile(source, signal, sourceVersion)).hex)
     : sourceVersion;
@@ -270,7 +305,7 @@ async function resolveLibrarySource(candidate: Preview['candidates'][number], se
 
 async function matchesLibraryVersion(source: string, version: string, signal: AbortSignal) {
   if (version.startsWith('xfl:')) return await expandedXflVersion(source, signal) === version && await realpath(source) === source;
-  return matchesSelectedSource(source, version);
+  return matchesSelectedSource(source, version.startsWith('zip:') ? outerZipVersion(version) : version);
 }
 
 type Inspect = Extract<DesktopLibraryCommand, { name: 'library.inspect' }>;

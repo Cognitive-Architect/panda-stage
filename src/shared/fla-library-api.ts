@@ -7,7 +7,7 @@ const FileIdentity = {
   relativePath: z.string().min(1).max(32_767), sourceVersion: z.string().min(1).max(256),
 };
 const CandidateIdentity = {
-  ...FileIdentity, libraryItemName: z.string().min(1).max(32_767),
+  ...FileIdentity, archiveEntry: z.string().min(1).max(32_767).optional(), libraryItemName: z.string().min(1).max(32_767),
 };
 export const FlaLibrarySymbolSchema = z.object({
   libraryItemName: CandidateIdentity.libraryItemName,
@@ -18,7 +18,7 @@ export const FlaLibrarySymbolSchema = z.object({
 });
 const Candidate = z.strictObject({
   companions: z.array(z.strictObject(FileIdentity)).optional(),
-  ...FileIdentity, ...FlaLibrarySymbolSchema.shape, code: z.string().regex(/^[A-F0-9]{8}$/u),
+  ...CandidateIdentity, ...FlaLibrarySymbolSchema.shape, code: z.string().regex(/^[A-F0-9]{8}$/u),
 });
 const Cursor = z.strictObject({
   fileOffset: z.int().nonnegative(), fileLimit: z.int().positive().optional(), offset: z.int().nonnegative().optional(),
