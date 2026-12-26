@@ -562,6 +562,18 @@ export class AutosaveService {
     return this.getProjectSnapshot(this.sessions.keys().next().value!);
   }
 
+  /** Hot observation checks compare only these fields. Never expose the live drawing tree. */
+  getProjectSnapshotIdentity(rawProjectRoot: string) {
+    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    if (!session) return null;
+    return {
+      project: { id: session.project.id },
+      dirty: session.dirty,
+      revision: session.revision,
+      openInstanceId: session.openInstanceId ?? undefined,
+    };
+  }
+
   getProjectSnapshot(
     rawProjectRoot: string,
   ): AutosaveTrackRequest | null {
