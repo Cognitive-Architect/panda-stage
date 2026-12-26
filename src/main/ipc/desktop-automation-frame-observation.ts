@@ -377,7 +377,7 @@ type PairedFrame = {
 type Job = {
   id: string; signature: string; comparisonKey: string; projectId: string; instanceId: number; revision: number;
   shotId: string; count: number; milestones?: Milestone[]; status: 'running' | 'completed' | 'failed' | 'cancelled';
-  saved?: SavedObservation; savedVersion?: string; authorization?: ObservationAuthorization; protectedWindow?: boolean; soundtrack?: { path: string; startMs: number; endMs: number };
+  saved?: SavedObservation; savedVersion?: string; authorization?: ObservationAuthorization; protectedWindow?: boolean; soundScope?: SavedObservation['soundScope']; soundtrack?: { path: string; startMs: number; endMs: number };
   rehearsal?: { baseline: Snapshot; project: Project };
   flatRendererEpoch?: string;
   stillKey?: string; stillEpoch?: string; stillScope?: string; stillSource?: Job; stillBorrowed?: true;
@@ -1997,7 +1997,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const job: Job = {
       id: cmd.jobId, signature, comparisonKey, projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
       revision: snapshot.revision, shotId: cmd.shotId, count: times.length, milestones, status: 'running', cancelling: false,
-      region: cmd.region, renderSettings, saved, savedVersion: saved?.sourceVersion, authorization: saved?.authorization, protectedWindow: saved?.protectedWindow,
+      region: cmd.region, renderSettings, saved, savedVersion: saved?.sourceVersion, authorization: saved?.authorization, protectedWindow: saved?.protectedWindow, soundScope: saved?.soundScope,
     };
     if (!saved && !geometryOnly && !cmd.silhouetteProbe && !prior && !milestones && times.length === 1 &&
         observationShotProof(snapshot.project, shot)) {
@@ -4344,7 +4344,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const wave = bytes && readWaveMetadata(bytes);
       if (!bytes || !wave || Math.abs(wave.durationSeconds * 1000 - (sound.endMs - sound.startMs)) > 1 ||
           !await canDeliver(job)) return;
-      if (job.saved?.soundScope === 'approved-range') {
+      if (job.soundScope === 'approved-range') {
         // Neither a rounded duration nor a truncated WAV proves one
         // contiguous 48kHz soundtrack across every picture window.
         const durationMs = sound.endMs - sound.startMs;

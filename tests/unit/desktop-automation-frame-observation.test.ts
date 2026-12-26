@@ -480,6 +480,47 @@ describe('formal desktop frame observation', () => {
     }, false, false, undefined, undefined, undefined, true);
   });
 
+  it('validates exact approved-range PCM after native observation completes and retains legacy manual windows', async () => {
+    await fixture(async ({ root, observation, readProject, soundtrackMixes }) => {
+      const project = readProject();
+      const authorization = { key: 'approved-pcm-clock', isCurrent: async () => true };
+      // Exercise the real observation job lifecycle and owned-file delivery,
+      // substituting only the media encoder output to isolate malformed WAVs.
+      const cases = [
+        { sampleRate: 48000, samples: 3984, whole: true, allowed: true },
+        { sampleRate: 48000, samples: 3983, whole: true, allowed: false },
+        { sampleRate: 24000, samples: 1992, whole: true, allowed: false },
+        { sampleRate: 48000, samples: 3983, whole: false, allowed: true },
+      ];
+      for (const { sampleRate, samples, whole, allowed } of cases) {
+        const bytes = Buffer.alloc(44 + samples * 2);
+        bytes.write('RIFF', 0); bytes.writeUInt32LE(bytes.length - 8, 4);
+        bytes.write('WAVEfmt ', 8); bytes.writeUInt32LE(16, 16);
+        bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
+        bytes.writeUInt32LE(sampleRate, 24); bytes.writeUInt32LE(sampleRate * 2, 28);
+        bytes.writeUInt16LE(2, 32); bytes.writeUInt16LE(16, 34);
+        bytes.write('data', 36); bytes.writeUInt32LE(samples * 2, 40);
+        // The legacy duration check alone accepts each of these files.
+        expect(Math.abs(readWaveMetadata(bytes)!.durationSeconds * 1000 - 83)).toBeLessThan(1);
+        soundtrackMixes.mockImplementationOnce(async (_input, outputPath) => {
+          await writeFile(outputPath, bytes);
+          return true;
+        });
+        const id = randomUUID();
+        expect(data(observation.requestSaved({ jobId: id, root, sourceVersion: 'saved-version', project,
+          shotId: secondShotId, timeMs: 42, frameIndexes: [1, 2], approvedEndMs: 125, authorization,
+          soundScope: whole ? 'approved-range' : undefined }))).toMatchObject({ jobId: id });
+        await observation.whenSettled(id);
+        expect(data(observation.inspect({ name: 'job.status', jobId: id }))).toMatchObject({ status: 'completed' });
+        expect(await observation.readSavedFrameWindow(id)).toHaveLength(2);
+        const sound = await observation.readSavedSoundtrack(id);
+        if (allowed) expect(sound).toMatchObject({ status: 'retained-not-listened', startMs: 42, endMs: 125 });
+        else expect(sound).toBeUndefined();
+      }
+      expect(soundtrackMixes).toHaveBeenCalledTimes(cases.length);
+    }, false, false, undefined, undefined, undefined, true);
+  });
+
   it.runIf(process.env.PANDA_STAGE_REAL_MIX === '1')('retains one real WAV across consecutive approved PNG windows with a clipped last interval', async () => {
     await fixture(async ({ root, observation, readProject, soundtrackMixes }) => {
       const project = readProject();
