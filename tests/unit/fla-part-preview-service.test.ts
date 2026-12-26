@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import JSZip from 'jszip';
 import { deflateSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
+import { projectAffinePoint } from '../../src/shared/affine-matrix';
 import { FlaPartPreviewService } from '../../src/main/services/FlaPartPreviewService';
 import { prepareFlaStaticSnapshotDisplaySource } from '../../src/main/services/fla-static-snapshot-svg-builder';
 import type {
@@ -552,6 +553,54 @@ describe('F1-02 Main part preview service', () => {
     expect(plan?.units.every((unit) => unit.stageMapping.coordinateSpace === 'root-graphic-local-pixels')).toBe(true);
     previewService.close();
   });
+
+  it.each([undefined, { x: -5.12348, y: 0.6707, width: 9.70012, height: 8.09988 }])(
+    'uses the original viewport for Parts and refetch with measured text bounds %j', async (measured) => {
+      const data = await fixture(true, 'parts', false, DEFAULT_SCENE_MATRICES, 'Independent Graphic', undefined, true);
+      const { calls, previewService, rasterizer } = rasterizerFor(data);
+      if (measured) {
+        const rasterize = rasterizer.rasterize.bind(rasterizer);
+        vi.spyOn(rasterizer, 'rasterize').mockImplementationOnce(async input => ({
+          ...await rasterize(input), sourceViewport: measured,
+        }));
+      }
+      const response = await previewService.preview({
+        ...request(1),
+        target: { renderTargetId: data.graphicTargetId!, selectedFrameIndex: 0 },
+      });
+      if (!response.ok || response.status !== 'PREVIEW_READY' || response.capability !== 'EDITABLE_PARTS_READY') {
+        throw new Error('Expected an editable Graphic with two isolated shapes');
+      }
+      const native = calls[0]!;
+      const viewport = measured ? '-5.123 0.671 9.7 8.1'
+        : /viewBox="([^"]+)"/u.exec(native.svg)![1]!;
+      const [x, y, width, height] = viewport.split(' ').map(Number) as [number, number, number, number];
+      expect(native.width / width).not.toBeCloseTo(native.height / height);
+      const isolated = calls.slice(1, -1);
+      expect(isolated).toHaveLength(2);
+      const unit = previewService.getPlan(response.planId, SESSION_ID, 1)!.units[0]!;
+      const beforeRefetch = calls.length;
+      const refetch = await previewService.refetchPart({
+        format: 'fla-part-refetch', version: 1, requestId: randomUUID(), sessionId: SESSION_ID,
+        planId: response.planId, unitId: unit.unitId, generation: 2,
+      });
+      expect(refetch.ok).toBe(true);
+      expect(calls.length - beforeRefetch).toBe(2);
+      for (const part of [...isolated, calls[beforeRefetch]!]) {
+        expect(part.svg).toContain(`viewBox="${viewport}"`);
+        expect([part.width, part.height]).toEqual([native.width, native.height]);
+      }
+      const transform = unit.worldTransform;
+      const center = projectAffinePoint(transform, { x: x + width / 2, y: y + height / 2 });
+      expect(center.x).toBeCloseTo(native.width / 2);
+      expect(center.y).toBeCloseTo(native.height / 2);
+      expect(transform.a).toBeCloseTo(transform.d);
+      const topLeft = projectAffinePoint(transform, { x, y });
+      expect(Math.min(topLeft.x, topLeft.y)).toBeCloseTo(0);
+      expect(transform.a).toBeGreaterThan(0);
+      previewService.close();
+    },
+  );
 
   it('retains the native image for explicit whole-image creation only on a standalone Graphic preview', async () => {
     const data = await fixture();

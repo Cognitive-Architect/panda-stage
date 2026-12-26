@@ -50,6 +50,8 @@ import type { FlaGraphicGroupEditPreview } from '../../shared/fla-graphic-instan
 import {
   FLA_STATIC_TEXT_LIMITS,
   hasUnresolvedFlaStaticTextPlaceholder,
+  renderedStaticTextViewBox,
+  type FlaStaticTextBounds,
   type FlaStaticTextDescriptor,
   type FlaStaticTextGraphicFraming,
   type FlaStaticTextRenderItem,
@@ -175,6 +177,7 @@ interface NativeRenderFacts {
   readonly sourceLibraryItemName: string | null;
   readonly targetFrameCount: number;
   readonly rootTransform: FlaDisplayListMatrix;
+  readonly viewBox: FlaStaticTextBounds;
   readonly userLabel: string;
   readonly selectedFrameIndex: number;
   readonly frameContext: FlaDisplayListFrameContext;
@@ -183,6 +186,10 @@ interface NativeRenderFacts {
   readonly width: number;
   readonly height: number;
   readonly pixelCount: number;
+}
+
+function partCanvas({ width, height, viewBox }: NativeRenderFacts) {
+  return { stageWidth: width, stageHeight: height, stageViewBox: viewBox };
 }
 
 function firstFrameValue(value: string | undefined): number | null {
@@ -1599,8 +1606,6 @@ interface HeldPartRefetchContext {
   readonly staticTextBlocks: Parameters<typeof buildSvgForResolvedDisplayList>[0]['staticTextBlocks'];
   readonly mediaLookup: Parameters<typeof buildSvgForResolvedDisplayList>[0]['resolveBitmapMedia'];
   readonly nativeFacts: NativeRenderFacts;
-  readonly stageWidth: number;
-  readonly stageHeight: number;
   readonly graphicInstances: boolean;
   readonly refetchedUnitIds: string[];
 }
@@ -1801,19 +1806,15 @@ export class FlaPartPreviewService {
         candidate.unit.occurrenceId,
         ctx.graphicInstances,
       );
-      const isolatedFrameContext = ctx.nativeFacts.targetKind === 'graphic-symbol'
-        ? applyRootTransformToFrameContext(isolated.frameContext, ctx.nativeFacts.rootTransform)
-        : isolated.frameContext;
       const resolved = resolveFlaDisplayList({
-        root: { kind: 'scene', name: 'FLA single-part refetch', frameContext: isolatedFrameContext },
+        root: { kind: 'scene', name: 'FLA single-part refetch', frameContext: isolated.frameContext },
         symbols: isolated.symbols,
       });
       if (!resolved.ok) return refetchFailure('RENDER_FAILED', resolved.message, request);
       const composition = buildSvgForResolvedDisplayList({
         displayList: resolved.displayList,
         renderTargetId: `${held.plan.target.renderTargetId}-${candidate.unit.unitId}`,
-        stageWidth: ctx.stageWidth,
-        stageHeight: ctx.stageHeight,
+        ...partCanvas(ctx.nativeFacts),
         shapeBlocks: ctx.shapeBlocks,
         staticTextBlocks: ctx.staticTextBlocks,
         resolveBitmapMedia: ctx.mediaLookup,
@@ -3132,66 +3133,22 @@ export class FlaPartPreviewService {
     if (targetKind === 'graphic-symbol' && framing.mode !== 'content') {
       return this.failure('RENDER_FAILED', 'Graphic root preview did not produce a content viewport', active.request);
     }
-    const rootTransform: FlaDisplayListMatrix = targetKind === 'graphic-symbol'
-      ? {
-        a: nativeComposition.width / framing.viewBox.width,
-        b: 0,
-        c: 0,
-        d: nativeComposition.height / framing.viewBox.height,
-        tx: -framing.viewBox.x * nativeComposition.width / framing.viewBox.width,
-        ty: -framing.viewBox.y * nativeComposition.height / framing.viewBox.height,
-      }
-      : FLA_DISPLAY_LIST_IDENTITY_MATRIX;
-    if (![rootTransform.a, rootTransform.b, rootTransform.c, rootTransform.d, rootTransform.tx, rootTransform.ty]
-      .every(Number.isFinite)) {
-      return this.failure('RENDER_FAILED', 'Graphic root viewport transform is not finite', active.request);
-    }
-    let nativeFacts: NativeRenderFacts = {
-      source: prepared.source,
-      targetKind,
-      targetName,
-      sceneIndex,
-      sourceLibraryItemName,
-      targetFrameCount: frameCount,
-      rootTransform,
-      userLabel,
-      selectedFrameIndex,
-      frameContext,
-      resolvedNodeCount: nativeResolved.displayList.resolvedNodeCount,
-      svg: nativeComposition.svg,
-      width: nativeComposition.width,
-      height: nativeComposition.height,
-      pixelCount: nativeComposition.pixelCount,
-    };
     let nativePreview: FlaPartPreviewPng;
+    let viewBox = framing.viewBox;
     try {
       rasterCount += 1;
       const nativeRaster = await this.rasterize(
         active,
-        nativeFacts.svg,
-        nativeFacts.width,
-        nativeFacts.height,
-        nativeFacts.pixelCount,
+        nativeComposition.svg,
+        nativeComposition.width,
+        nativeComposition.height,
+        nativeComposition.pixelCount,
         nativeComposition.staticTexts,
         nativeComposition.graphicFraming,
       );
       nativePreview = nativeRaster.image;
       if (targetKind === 'graphic-symbol' && nativeRaster.sourceViewport) {
-        const vb = nativeRaster.sourceViewport;
-        nativeFacts = {
-          ...nativeFacts,
-          width: nativePreview.width,
-          height: nativePreview.height,
-          pixelCount: nativePreview.width * nativePreview.height,
-          rootTransform: {
-            a: nativePreview.width / vb.width,
-            b: 0,
-            c: 0,
-            d: nativePreview.height / vb.height,
-            tx: -vb.x * nativePreview.width / vb.width,
-            ty: -vb.y * nativePreview.height / vb.height,
-          },
-        };
+        viewBox = renderedStaticTextViewBox(nativeRaster.sourceViewport);
       }
     } catch (error) {
       const code = error instanceof FlaStaticSnapshotRasterizerError && error.code === 'BUDGET_EXCEEDED'
@@ -3208,6 +3165,37 @@ export class FlaPartPreviewService {
     }
 
     const graphicInstances = active.request.purpose === 'graphic-instance';
+    const { width, height, pixelCount } = nativePreview;
+    // SVG defaults to xMidYMid meet. Round the canvas, never stretch the Graphic or its pivots.
+    const scale = Math.min(width / viewBox.width, height / viewBox.height);
+    const rootTransform: FlaDisplayListMatrix = targetKind === 'graphic-symbol'
+      ? {
+        a: scale, b: 0, c: 0, d: scale,
+        tx: (width - viewBox.width * scale) / 2 - viewBox.x * scale,
+        ty: (height - viewBox.height * scale) / 2 - viewBox.y * scale,
+      }
+      : FLA_DISPLAY_LIST_IDENTITY_MATRIX;
+    if (![rootTransform.a, rootTransform.d, rootTransform.tx, rootTransform.ty].every(Number.isFinite) || scale <= 0) {
+      return this.failure('RENDER_FAILED', 'Graphic root viewport transform is not finite', active.request);
+    }
+    const nativeFacts: NativeRenderFacts = {
+      source: prepared.source,
+      targetKind,
+      targetName,
+      sceneIndex,
+      sourceLibraryItemName,
+      targetFrameCount: frameCount,
+      rootTransform,
+      viewBox,
+      userLabel,
+      selectedFrameIndex,
+      frameContext,
+      resolvedNodeCount: nativeResolved.displayList.resolvedNodeCount,
+      svg: nativeComposition.svg,
+      width,
+      height,
+      pixelCount,
+    };
     const projectionReason = frameContext.layers.some((layer) => layer.stageProjection)
       ? 'Native camera and depth are retained in the composed scene. Use a snapshot or frame sequence.'
       : undefined;
@@ -3302,11 +3290,8 @@ export class FlaPartPreviewService {
           candidate.unit.occurrenceId,
           graphicInstances,
         );
-        const isolatedFrameContext = nativeFacts.targetKind === 'graphic-symbol'
-          ? applyRootTransformToFrameContext(isolated.frameContext, nativeFacts.rootTransform)
-          : isolated.frameContext;
         const resolved = resolveFlaDisplayList({
-          root: { kind: 'scene', name: 'F1-02 isolated source occurrence', frameContext: isolatedFrameContext },
+          root: { kind: 'scene', name: 'F1-02 isolated source occurrence', frameContext: isolated.frameContext },
           symbols: isolated.symbols,
         });
         displayListResolveCount += 1;
@@ -3323,8 +3308,7 @@ export class FlaPartPreviewService {
         const composition = buildSvgForResolvedDisplayList({
           displayList: resolved.displayList,
           renderTargetId: `${active.request.target.renderTargetId}-${candidate.unit.unitId}`,
-          stageWidth: nativeFacts.targetKind === 'scene' ? prepared.source.stageWidth : nativeFacts.width,
-          stageHeight: nativeFacts.targetKind === 'scene' ? prepared.source.stageHeight : nativeFacts.height,
+          ...partCanvas(nativeFacts),
           shapeBlocks,
           staticTextBlocks,
           resolveBitmapMedia: mediaLookup,
@@ -3508,8 +3492,6 @@ export class FlaPartPreviewService {
       staticTextBlocks,
       mediaLookup,
       nativeFacts,
-      stageWidth: nativeFacts.targetKind === 'scene' ? prepared.source.stageWidth : nativeFacts.width,
-      stageHeight: nativeFacts.targetKind === 'scene' ? prepared.source.stageHeight : nativeFacts.height,
       graphicInstances,
       refetchedUnitIds: [],
     };

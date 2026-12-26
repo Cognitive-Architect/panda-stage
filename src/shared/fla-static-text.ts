@@ -700,6 +700,16 @@ export function computeAuthoritativeGraphicViewport(
   return size ? { viewBox, ...size } : null;
 }
 
+/** Match the drawn SVG while retaining unrounded measurements for frame sequence imports. */
+export function renderedStaticTextViewBox(viewBox: FlaStaticTextBounds): FlaStaticTextBounds {
+  return {
+    x: Number(viewBox.x.toFixed(3)),
+    y: Number(viewBox.y.toFixed(3)),
+    width: Number(viewBox.width.toFixed(3)),
+    height: Number(viewBox.height.toFixed(3)),
+  };
+}
+
 export function isValidFlaStaticTextGraphicFraming(value: unknown): value is FlaStaticTextGraphicFraming {
   if (typeof value !== 'object' || value === null) return false;
   const candidate = value as Record<string, unknown>;
