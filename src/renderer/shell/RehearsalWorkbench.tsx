@@ -561,10 +561,12 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     setNotice('');
     const run: Run = async action => {
       const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action });
-      if (!result.ok) throw Error(result.message);
-      if (!showConflicts && result.data.status === 'conflict') throw Error(Array.isArray(result.data.mediaChangedIds)
-        ? '候选使用旧素材。仍可预览和派生；须用当前素材重新试演才能采纳。' : '候选与当前工程有冲突，正式工程未改动。');
-      if (result.data.status === 'authorization-required') throw Error('候选会影响共享内容，需另行审阅。');
+      if (!result.ok) throw Object.assign(Error(result.message), {
+        outcomeUnknown: result.outcomeUnknown === true,
+      });
+      if (!showConflicts && result.data.status === 'conflict') throw Object.assign(Error(Array.isArray(result.data.mediaChangedIds)
+        ? '候选使用旧素材。仍可预览和派生；须用当前素材重新试演才能采纳。' : '候选与当前工程有冲突，正式工程未改动。'), { outcomeUnknown: false });
+      if (result.data.status === 'authorization-required') throw Object.assign(Error('候选会影响共享内容，需另行审阅。'), { outcomeUnknown: false });
       return result.data;
     };
     void task(run).catch(reason => setError(String(reason.message ?? reason))).finally(() => {
@@ -934,7 +936,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       comparisonScope={session && currentSnapshot?.project.id === projectId && currentSnapshot.revision === revision
         ? { projectRoot: currentSnapshot.projectRoot, projectId, revision, openInstanceId: session.instanceId } : undefined} revision={revision}
       blocked={!session || pending} dispatch={task => handle(task)} />
-    <ComicBeatControls key={[session?.sessionId, session?.instanceId, shot.id].join(':')} onObserveGroup={registerComicObservation} shot={shot} project={currentProject} characters={characters} revision={revision} blocked={!session || pending || !visible} dispatch={task => handle(task)} release={async setId => {
+    <ComicBeatControls key={[session?.sessionId, session?.instanceId, shot.id].join(':')} session={session} onObserveGroup={registerComicObservation} shot={shot} project={currentProject} characters={characters} revision={revision} blocked={!session || pending || !visible} dispatch={task => handle(task)} release={async setId => {
       if (!session) return;
       const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
       if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);

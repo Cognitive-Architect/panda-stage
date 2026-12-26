@@ -54,7 +54,7 @@ import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
   DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, SequenceMediaIdentitySchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
-  DesktopProjectHandoffWorkbenchSchema, type PortableProjectHandoffAction, DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
+  DesktopProjectHandoffWorkbenchSchema, type DesktopProjectHandoffWorkbenchRequest, type PortableProjectHandoffAction, DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
@@ -704,20 +704,21 @@ export async function startDesktopAutomation(options: {
     finally { recoveryReservations.delete(operationId); }
   }
   async function runPortableHandoff(service: NonNullable<typeof options.seriesTemplates>['projects'],
-    action: Exclude<PortableProjectHandoffAction, { kind: 'claim-unit' }>) {
-    if (action.kind === 'inspect-received') {
+    action: Exclude<PortableProjectHandoffAction, { kind: 'claim-unit' }> | Extract<DesktopProjectHandoffWorkbenchRequest, { kind: 'receive-status' }>,
+    receiveId?: string) {
+    if (action.kind === 'inspect-received' || action.kind === 'receive-status') {
       const result = await service.inspectReceivedPortableCopy(action);
       const progress = result.sourceProgress;
       if (!progress) return result;
-      const root = await productionRoot(action.projectRoot);
+      const root = await productionRoot(action.kind === 'inspect-received' ? action.projectRoot : result.projectRoot!);
       // Read only the exact target operation; source progress alone is not
       // admission. Unknown or another package never clears a pending claim.
       const units = await Promise.all(progress.units.map(async unit => {
         const claim = unit.targetClaim;
         if (!claim || recoveryReservations.has(claim.operationId)) return unit;
         const journal = await recoveryStore.read(claim.operationId).catch(() => null);
-        if (!journal || journal.root !== root || journal.projectId !== action.projectId ||
-            journal.portableClaim?.packageSha256 !== action.sha256 ||
+        if (!journal || journal.root !== root || journal.projectId !== result.receipt.recipientProjectId ||
+            journal.portableClaim?.packageSha256 !== result.receipt.sha256 ||
             journal.portableClaim.sourceOperationId !== progress.operationId || journal.portableClaim.sourceUnitId !== unit.id)
           return unit;
         return { ...unit, targetClaim: { ...claim, status: 'target-claimed', next: 'query-target-operation-only' } };
@@ -726,7 +727,7 @@ export async function startDesktopAutomation(options: {
     }
     return action.kind === 'inspect' ? service.inspectPortableCopy(action.packagePath, action.sha256, action.assetOffset)
       : action.kind === 'read' ? service.readPortableCopyChunk(action) : action.kind === 'read-asset' ? service.readPortableAssetChunk(action)
-        : action.kind === 'restore-dependency' ? service.restorePortableDependency(action) : service.receivePortableCopy(action);
+        : action.kind === 'restore-dependency' ? service.restorePortableDependency(action) : service.receivePortableCopy(action, receiveId);
   }
   function trustedSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
     const window = options.getWindow();
@@ -5674,7 +5675,7 @@ export async function startDesktopAutomation(options: {
       let sent = false;
       const unknownMuseWrite = () => sent && (command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding' || command.data.name==='script.causal-cut') && command.data.action.kind !== 'plan';
       const unknownOccurrenceWrite = () => sent && command.data.name === 'rehearsal' &&
-        (command.data.action.kind === 'occurrence-key-accept' || command.data.action.kind === 'occurrence-sound-accept');
+        (command.data.action.kind === 'confirm' || command.data.action.kind === 'occurrence-key-accept' || command.data.action.kind === 'occurrence-sound-accept');
       const transportFailure = (message: string): DesktopAutomationResult => unknownOccurrenceWrite()
         ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: '返工采纳回执未能确认，请核对原候选，不要重复提交。' }
         : unknownMuseWrite()
@@ -5716,12 +5717,13 @@ export async function startDesktopAutomation(options: {
     const request = DesktopProjectHandoffWorkbenchSchema.safeParse(value);
     if (!trustedSender(event) || !request.success) return failure('INVALID_REQUEST', '本机工程交接请求无效。');
     const data = request.data;
-    if (data.kind === 'handoff') {
+    if (data.kind === 'handoff' || data.kind === 'receive-status') {
       const service = options.seriesTemplates?.projects;
       // Both authorized workbench and Agent claims share the native reservation.
       if (!service) return failure('UNAVAILABLE', '本机工程交接不可用。');
-      if (data.action.kind === 'claim-unit') return runPortableClaim(service, data.action);
-      try { return { ok: true, data: await runPortableHandoff(service, data.action) }; }
+      const action = data.kind === 'handoff' ? data.action : data;
+      if (action.kind === 'claim-unit') return runPortableClaim(service, action);
+      try { return { ok: true, data: await runPortableHandoff(service, action, data.receiveId) }; }
       catch { return failure('COMMAND_FAILED', '封存字节、工程身份或接收位置无法核实。未覆盖现有工程或素材。'); }
     }
     const jobs = options.exportJobs;

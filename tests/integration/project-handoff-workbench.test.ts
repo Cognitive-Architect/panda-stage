@@ -209,6 +209,21 @@ it('uses actual Main portable job and receiver owners from the GUI, with exact t
     await click('核验原接收回执'); await wait('接收 ID');
     expect(recovery.receivePending?.command.projectName).toBe('UnknownResult');
     expect(host.textContent).toContain('没有可信目标 ID');
+    const pending = recovery.receivePending!;
+    const lookup = { kind: 'receive-status' as const, command: pending.command, receiveId: pending.receiveId };
+    // Neither a different request for the same target nor a different target
+    // from this package is the write whose acknowledgement went missing.
+    expect(await transport({ ...lookup, receiveId: randomUUID() })).toMatchObject({ ok: false });
+    expect(await transport({ ...lookup, command: { ...lookup.command, projectName: 'Received' } })).toMatchObject({ ok: false });
+    handoff.mockRejectedValueOnce(Error('原接收仍无法核验'));
+    await click('查回原接收结果'); await wait('原接收仍无法核验');
+    expect(recovery.receivePending).toBe(pending);
+    await click('查回原接收结果'); await wait('已核验原接收回执，未重复接收');
+    const original = await projects.openReadOnly(path.join(targetParent, 'UnknownResult.pandastage'));
+    expect(field('接收工程目录').value).toBe(original.projectRoot);
+    expect(field('接收工程 ID').value).toBe(original.project.id);
+    expect(recovery.receivePending).toBeUndefined();
+    expect(host.textContent).toContain('缺失（仅此依赖待补证）');
     expect(handoff.mock.calls.filter(([request]) => request.kind === 'handoff' && request.action.kind === 'receive')).toHaveLength(2);
 
   } finally {

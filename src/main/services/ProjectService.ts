@@ -42,11 +42,20 @@ import { PathService } from './PathService';
 import { HashService } from './HashService';
 import { resolveProjectAssetPath } from './project-asset-path';
 import type { RecoveryProtectedCopyRequest } from '../../shared/recovery-api';
+import type { DesktopProjectHandoffWorkbenchRequest } from '../../shared/desktop-automation-api';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { ProjectSnapshotEncoder } from './project-snapshot-encoder';
 
 /** A copy may have reached its exact destination. It must be inspected, not replayed. */
 export class ProtectedCopyOutcomeUnknownError extends Error {}
+
+type ReceiveStatus = Extract<DesktopProjectHandoffWorkbenchRequest, { kind: 'receive-status' }>;
+type ReceiveRequest = Omit<ReceiveStatus['command'], 'kind'>;
+// Only the digest belongs in the local receipt. The selected paths and the
+// one-time request ID stay out of the portable Project and sealed package.
+function receiveRequestDigest(request: ReceiveRequest, receiveId: string, destination: string, projectId: string) {
+  return createHash('sha256').update(stableReceiptJson({ request, receiveId, destination, projectId })).digest('hex');
+}
 
 export type ProjectSaveSource = 'explicit-save' | 'transaction';
 
@@ -491,7 +500,7 @@ export class ProjectService {
     return readPortableManagedAssetChunk(request.packagePath, request.sha256, request.assetId, request.byteOffset, request.byteLimit);
   }
 
-  async receivePortableCopy(request: { packagePath: string; sha256: string; parentDirectory: string; projectName: string; allowMissing?: true }) {
+  async receivePortableCopy(request: ReceiveRequest, receiveId?: string) {
     const sealed = await readPortableProjectSeal(request.packagePath, request.sha256);
     if (sealed.splitManifest && !request.allowMissing) throw Error('A split manifest requires explicit missing-asset receipt authorization.');
     const parent = await realpath(request.parentDirectory);
@@ -511,7 +520,8 @@ export class ProjectService {
               throw Error('Receiving asset directory was redirected.');
             await writeFile(file, bytes, { flag: 'wx' });
           }
-          await retainPortableReceiveReceipt(destination, snapshot.id, request.packagePath, request.sha256);
+          await retainPortableReceiveReceipt(destination, snapshot.id, request.packagePath, request.sha256,
+            receiveId && receiveRequestDigest(request, receiveId, destination, snapshot.id));
         },
       }));
     return { projectRoot: document.projectRoot, projectId: document.project.id, originProjectId: sealed.originProjectId,
@@ -521,13 +531,19 @@ export class ProjectService {
       productionState: sealed.progress ? 'source-progress-only' : 'not-transferred', operationState: 'unknown', resumeAvailable: false };
   }
 
-  async inspectReceivedPortableCopy(request: { projectRoot: string; projectId: string; sha256: string; operationIds?: string[]; assetOffset?: number;
+  async inspectReceivedPortableCopy(input: ReceiveStatus | { projectRoot: string; projectId: string; sha256: string; operationIds?: string[]; assetOffset?: number;
     latePackage?: { packagePath: string; sha256: string; shotOffset?: number; assetOffset?: number } }) {
-    const root = this.resolveProjectRoot(request.projectRoot);
+    const request: Pick<Exclude<typeof input, ReceiveStatus>, 'sha256' | 'operationIds' | 'assetOffset' | 'latePackage'> =
+      'command' in input ? { sha256: input.command.sha256 } : input;
+    const root = 'command' in input
+      ? this.resolveNewProjectRoot(await realpath(input.command.parentDirectory), input.command.projectName)
+      : this.resolveProjectRoot(input.projectRoot);
     return this.coordinator.runExclusive(root, async () => {
       const { project } = await this.openReadOnly(root);
-      if (project.id !== request.projectId) throw Error('Received project identity changed.');
+      if ('projectId' in input && project.id !== input.projectId) throw Error('Received project identity changed.');
       const { receipt, base } = await readPortableReceiveReceipt(root, project.id, request.sha256);
+      if ('command' in input && receipt.receiveRequestSha256 !== receiveRequestDigest(input.command, input.receiveId, root, project.id))
+        throw Error('Original receive request does not match this receipt.');
       const comparison = request.latePackage
         ? await comparePortableDependencies(root, project, base,
           await readPortableProjectSeal(request.latePackage.packagePath, request.latePackage.sha256),
@@ -535,7 +551,8 @@ export class ProjectService {
       const managedRead = base.splitManifest ? await createPortableManagedReadCache(root, base) : undefined;
       const sourceProgress = await inspectPortableProgress(root, project, base, managedRead);
       const managedDependencies = base.splitManifest ? await inspectPortableManagedPage(root, project, base, request.assetOffset, managedRead) : undefined;
-      return { receipt, purpose: 'editable-handoff' as const, confirmed: ['local-package-and-receiver-id-match'], operationState: 'unknown',
+      return { receipt, ...('command' in input && { projectRoot: root, receiveId: input.receiveId }),
+        purpose: 'editable-handoff' as const, confirmed: ['local-package-and-receiver-id-match'], operationState: 'unknown',
         originalOperations: (request.operationIds ?? []).map(operationId => ({ operationId, status: operationId === sourceProgress?.operationId ? 'source-progress-only' : 'unknown', next: 'query-original-owner-only' })),
         ...(sourceProgress && { sourceProgress }), ...(managedDependencies && { managedDependencies }),
         notStartedByReceipt: ['automatic-operation-replay', 'automatic-payment'], productionState: sourceProgress ? 'source-progress-only' : 'not-transferred',

@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { z } from 'zod';
 import type { Project } from '../../domain/models/project';
 import type { Shot } from '../../domain/models/shot';
-import { ComicListenerEnsembleSchema, ComicListenerTrialAuthorizationSchema, type ComicListenerEnsemble, type ComicListenerLocalReceipt, type ComicListenerTrialAuthorization, type ComicListenerEventTrigger, type ComicPerfCue } from '../../domain/models/comicPerfCue';
+import { ComicListenerEnsembleSchema, ComicListenerTrialAuthorizationSchema, type ComicListenerEnsemble, type ComicListenerLocalReceipt, type ComicListenerOccurrenceProjection, type ComicListenerTrialAuthorization, type ComicListenerEventTrigger, type ComicPerfCue } from '../../domain/models/comicPerfCue';
 import { canMuteComicEffect, comicInnerVoiceClip } from '../../domain/services/ComicPerfCueService';
 import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
 import { comicListenerOccurrenceSource } from '../../domain/services/ComicListenerOccurrenceService';
@@ -10,18 +10,35 @@ import { stagePickEditingScope, listShotOccurrences } from '../../domain/service
 import { characterTemplateHeadParts } from '../../domain/services/CharacterMotionTemplateService';
 import { resolveLayerCharacter } from '../../domain/selectors/layerCharacterAppearance';
 import { Button } from '../ui';
+import { directorReceiptScope } from './directorReceiptChecks';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 type Candidate = { id: string; version: number; label: string; changed: number; comicListenerEnsemble?: ComicListenerEnsemble;
-  comicListenerLocal?: ComicListenerLocalReceipt; blockedExpressions?: string[] };
+  comicListenerLocal?: ComicListenerLocalReceipt; blockedExpressions?: string[]; comicListenerOccurrence?: ComicListenerOccurrenceProjection };
 export type ComicListenerObservationGroup = { setId: string; revision: number; candidates: Candidate[] };
 
+// Keep only the receipt coordinates across shot switches. The native set
+// owns both the candidate and the read-only acceptance record.
+type PendingOccurrence = { setId: string; candidateId: string; revision: number; projection: ComicListenerOccurrenceProjection; inFlight: boolean };
+const pendingOccurrences = new Map<string, PendingOccurrence>();
+const listeners = new Set<() => void>();
+const subscribe = (listener: () => void) => {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+};
+function trackOccurrence(scope: string, attempt?: PendingOccurrence) {
+  if (attempt) pendingOccurrences.set(scope, attempt);
+  else pendingOccurrences.delete(scope);
+  listeners.forEach(listener => listener());
+}
 
 /** One explicit comic beat, three native rehearsal versions on the same shot clock. */
-export function ComicBeatControls({ shot, project, characters = [], revision, blocked, dispatch, release, onObserveGroup }: {
+export function ComicBeatControls({ shot, project, characters = [], revision, blocked, dispatch, release, onObserveGroup, session }: {
   shot: Shot; project?: Project; characters?: Project['characters']; revision: number; blocked: boolean; dispatch: (task: (run: Run) => Promise<void>) => void; release: (setId: string) => Promise<void>;
   onObserveGroup?: (group: ComicListenerObservationGroup | undefined) => void;
+  session?: z.infer<typeof DesktopRehearsalSchema>['session'];
 }) {
   const [soundSelection, setSoundSelection] = useState('');
   const [reeditId, setReeditId] = useState('');
@@ -58,15 +75,17 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
   const [partial, setPartial] = useState<string>();
   const life = useRef(true);
   const owned = useRef<{ id: string; release: (setId: string) => Promise<void> } | undefined>(undefined);
+  const scope = session && directorReceiptScope(session, shot.id);
+  const pending = useSyncExternalStore(subscribe, () => scope ? pendingOccurrences.get(scope) : undefined);
   useEffect(() => {
     life.current = true;
     return () => {
       life.current = false;
       const group = owned.current;
       owned.current = undefined;
-      if (group) void group.release(group.id).catch(() => undefined);
+      if (group && (!scope || pendingOccurrences.get(scope)?.setId !== group.id)) void group.release(group.id).catch(() => undefined);
     };
-  }, []);
+  }, [scope]);
   useEffect(() => {
     if (!onObserveGroup) return;
     if (group?.ensembleTrial && group.revision === revision) {
@@ -182,6 +201,20 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
   const ready = reeditId ? !!reedit && !!token.trim() && Number.isInteger(offsetFrames) && offsetFrames >= 0 &&
     Number.isInteger(durationFrames) && durationFrames > 0 : performanceMode ? performanceReady : !!pickedReaction && visualReady;
   return <details><summary>包袱节拍 · 原版／少一拍／静默</summary>
+    {pending && scope && !pending.inFlight && <div role="alert">
+      本次出场的采纳结果尚未核实。
+      <Button variant="secondary" disabled={blocked} onClick={() => dispatch(async run => {
+        const receipt = await run({ kind: 'compare', setId: pending.setId, candidateIds: [pending.candidateId] });
+        if (pendingOccurrences.get(scope) !== pending || receipt.status !== 'occurrence-listener-accepted' ||
+          receipt.setId !== pending.setId || receipt.candidateId !== pending.candidateId ||
+          typeof receipt.revision !== 'number' || receipt.revision <= pending.revision ||
+          stableReceiptJson(receipt.projection) !== stableReceiptJson(pending.projection)) return;
+        trackOccurrence(scope);
+        if (owned.current?.id === pending.setId) { owned.current = undefined; setGroup(undefined); }
+        if (life.current) setNotice(receipt.currentPinMatches ? '已核实本次出场的采纳。' : '已核实原采纳，当前出场已改动。');
+        await release(pending.setId);
+      })}>核对本次采纳</Button>
+    </div>}
     {!group ? <>
       {ownedCues.length > 0 && <label>已采纳的视觉触发<select value={reeditId} onChange={event => {
         const row = ownedCues.find(item => item.id === event.target.value);
@@ -462,7 +495,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
           setPartial(undefined);
           if (result.status === 'previewed') setSeen(previous => [...previous, candidate.id]);
         })}>原速带声回看</Button>
-        {!group.soundTrial && (candidate.changed > 0 || group.listenerTrial) && <Button disabled={blocked || revision !== group.revision || !seen.includes(candidate.id)}
+        {!group.soundTrial && (candidate.changed > 0 || group.listenerTrial) && <Button disabled={blocked || revision !== group.revision || !seen.includes(candidate.id) || !!(pending && candidate.comicListenerOccurrence)}
           onClick={() => dispatch(async run => {
             if (group.listenerTrial && candidate.changed === 0) {
               await run({ kind: 'release', setId: group.id });
@@ -470,8 +503,38 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
               if (life.current) { setNotice('保留原版。'); setGroup(undefined); }
               return;
             }
-            const result = await run({ kind: 'confirm', setId: group.id, candidateId: candidate.id, expectedRevision: group.revision,
-              ...(partial === candidate.id ? { acceptPartialMedia: true } : {}) });
+            const attempt = candidate.comicListenerOccurrence && { setId: group.id, candidateId: candidate.id,
+              revision: group.revision, projection: candidate.comicListenerOccurrence, inFlight: true };
+            if (scope && attempt) {
+              if (pendingOccurrences.has(scope)) return;
+              trackOccurrence(scope, attempt);
+              setNotice('');
+            }
+            let result: Record<string, unknown>;
+            try {
+              result = await run({ kind: 'confirm', setId: group.id, candidateId: candidate.id, expectedRevision: group.revision,
+                ...(partial === candidate.id ? { acceptPartialMedia: true } : {}) });
+            } catch (error) {
+              if (scope && attempt) {
+                if (!(error instanceof Error && 'outcomeUnknown' in error && error.outcomeUnknown === false)) {
+                  trackOccurrence(scope, { ...attempt, inFlight: false });
+                  return;
+                }
+                trackOccurrence(scope);
+                if (!life.current) await release(group.id);
+              }
+              throw error;
+            }
+            if (scope && attempt) {
+              if (result.status === 'confirmed' && (result.candidateId !== attempt.candidateId ||
+                typeof result.revision !== 'number' || result.revision <= attempt.revision ||
+                stableReceiptJson(result.comicListenerOccurrence) !== stableReceiptJson(attempt.projection))) {
+                trackOccurrence(scope, { ...attempt, inFlight: false });
+                return;
+              }
+              trackOccurrence(scope);
+              if (!life.current) { await release(group.id); return; }
+            }
             if (result.status === 'confirmed') {
               await run({ kind: 'release', setId: group.id });
               if (owned.current?.id === group.id) owned.current = undefined;
@@ -479,9 +542,9 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
               setNotice(result.changed ? '已采纳这一演法，可用撤销恢复原版。' : '无变化，正式镜头保持原样。');
               setGroup(undefined);
             } else if (result.status === 'retention-incomplete') {
-              if (candidate.comicListenerLocal) {
+              if (candidate.comicListenerLocal || candidate.comicListenerEnsemble?.scope.privateOccurrence) {
                 setSeen(previous => previous.filter(id => id !== candidate.id));
-                setNotice('局部候选的来源尚未核对完整，保留原版，请恢复原素材并重新试演。');
+                setNotice('候选的来源尚未核对完整，保留原版，请恢复原素材并重新试演。');
                 return;
               }
               setPartial(candidate.id);
@@ -494,7 +557,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
           })}>{partial === candidate.id ? '接受缺件并采纳' : '采纳此版'}</Button>}
         {partial === candidate.id && <Button variant="secondary" disabled={blocked} onClick={() => setPartial(undefined)}>先不采纳</Button>}
       </div>)}
-      <Button variant="secondary" disabled={blocked} onClick={() => dispatch(async run => {
+      <Button variant="secondary" disabled={blocked || pending?.setId === group.id} onClick={() => dispatch(async run => {
         await run({ kind: 'release', setId: group.id }); if (owned.current?.id === group.id) owned.current = undefined; setGroup(undefined); setSeen([]); setPartial(undefined);
       })}>保留原版／结束试演</Button>
     </>}

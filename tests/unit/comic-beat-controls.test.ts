@@ -1517,8 +1517,19 @@ it('independently compares two old whole-face listeners and adopts exactly the s
       editorProjectStore.clear(); editorProjectStore.open('whole-face-repeat-gui.pandastage', repeated);
       session.instanceId = editorProjectStore.getProjectInstanceId()!;
       const repeatGuiBefore = editorProjectStore.getSnapshot()!;
-      await act(() => root.render(createElement(ComicBeatControls, { shot, project: repeated, revision: repeatGuiBefore.revision,
-        blocked: false, dispatch, release: async id => { run({ kind: 'release', setId: id }); } })));
+      const confirm = vi.fn((action: unknown) => run(action));
+      confirm.mockImplementationOnce(() => ({ status: 'retention-incomplete', missingImageIds: [IDS.assetChar2] }))
+        .mockImplementationOnce(action => { run(action); throw Error('采纳后连接中断'); });
+      const compare = vi.fn((action: unknown) => run(action));
+      compare.mockImplementationOnce(action => ({ ...run(action), candidateId: 'different-candidate' }));
+      const release = vi.fn(async (id: string) => { run({ kind: 'release', setId: id }); });
+      const repeatDispatch: Parameters<typeof ComicBeatControls>[0]['dispatch'] = work => {
+        task = work(async action => action.kind === 'confirm' ? confirm(action) :
+          action.kind === 'compare' ? compare(action) : run(action));
+      };
+      const mount = () => root.render(createElement(ComicBeatControls, { shot, project: repeated, session,
+        revision: editorProjectStore.getSnapshot()!.revision, blocked: false, dispatch: repeatDispatch, release }));
+      await act(mount);
       select('反应出场', secondAppearance);
       select('触发对白原声', 'sfx-sync:' + sfxId);
       select('作者知情标记', 'heard');
@@ -1531,10 +1542,30 @@ it('independently compares two old whole-face listeners and adopts exactly the s
       await click(button('加入所选整脸换表情'));
       await click(button('试演多人反应'));
       const repeatRow = [...host.querySelectorAll('span')].find(node => node.textContent === '反向反应候选')!.parentElement!;
+      await click(button('原速带声回看', repeatRow));
+      await click(button('采纳此版', repeatRow));
+      expect(button('接受缺件并采纳', repeatRow)).toBeUndefined();
+      expect(button('采纳此版', repeatRow).disabled).toBe(true);
+      expect(editorProjectStore.getSnapshot()).toBe(repeatGuiBefore);
       await click(button('仅试演 狗蛋 · 整脸换表情 · 晚 0 帧', repeatRow));
       const repeatLocal = [...host.querySelectorAll('span')].find(node => node.textContent === '狗蛋 · 局部整脸换表情')!.parentElement!;
       await click(button('原速带声回看', repeatLocal));
       await click(button('采纳此版', repeatLocal));
+      expect(button('采纳此版', repeatLocal).disabled).toBe(true);
+      expect(button('保留原版／结束试演').disabled).toBe(true);
+      await act(() => root.render(null));
+      expect(release).not.toHaveBeenCalled();
+      await act(mount);
+      const attempt = confirm.mock.calls[1]![0] as { setId: string; candidateId: string };
+      await click(button('核对本次采纳'));
+      expect(release).not.toHaveBeenCalled();
+      await click(button('核对本次采纳'));
+      expect(compare).toHaveBeenCalledTimes(2);
+      expect(compare).toHaveBeenLastCalledWith({ kind: 'compare', setId: attempt.setId, candidateIds: [attempt.candidateId] });
+      expect(release).toHaveBeenCalledExactlyOnceWith(attempt.setId);
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(host.textContent).toContain('已核实本次出场的采纳');
       const guiAccepted = editorProjectStore.getSnapshot()!.project;
       expect(guiAccepted.shots).toEqual(repeated.shots);
       expect(spans(guiAccepted)[0]!.shot).toEqual(beforeSpans[0]!.shot);

@@ -2052,6 +2052,8 @@ export const DesktopProductionFeedbackDraftSchema = z.strictObject({
 });
 
 // Shared local portable-copy actions; the GUI below narrows the same native contract.
+const PortableReceiveSchema = z.strictObject({ kind: z.literal('receive'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'),
+  parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, allowMissing: z.literal(true).optional() });
 export const PortableProjectHandoffActionSchema = z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('inspect'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'), assetOffset: TimeMsSchema.optional() }),
     z.strictObject({ kind: z.literal('read'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'),
@@ -2062,8 +2064,7 @@ export const PortableProjectHandoffActionSchema = z.discriminatedUnion('kind', [
       assetId: z.uuid(), assetFile: ProjectPathSchema }),
     z.strictObject({ kind: z.literal('claim-unit'), projectRoot: ProjectPathSchema, projectId: z.uuid(), sha256: z.hash('sha256'),
       sourceOperationId: z.uuid(), sourceUnitId: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u), authorize: z.literal('claim-unstarted-unit') }),
-    z.strictObject({ kind: z.literal('receive'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'),
-      parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, allowMissing: z.literal(true).optional() }),
+    PortableReceiveSchema,
     z.strictObject({ kind: z.literal('inspect-received'), projectRoot: ProjectPathSchema, projectId: z.uuid(), sha256: z.hash('sha256'),
       operationIds: z.array(z.uuid()).max(64).optional(), assetOffset: TimeMsSchema.optional(),
       latePackage: z.strictObject({ packagePath: ProjectPathSchema, sha256: z.hash('sha256'),
@@ -2074,8 +2075,10 @@ const DesktopSealCommandSchema = DesktopSaveAsCommandSchema.extend({ sealPackage
 export const DesktopProjectHandoffWorkbenchSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('seal'), command: DesktopSealCommandSchema, authorize: z.literal('local-copy') }),
   z.strictObject({ kind: z.literal('seal-status'), command: DesktopSealCommandSchema }),
+  z.strictObject({ kind: z.literal('receive-status'), command: PortableReceiveSchema, receiveId: z.uuid() }),
   z.strictObject({ kind: z.literal('handoff'), action: PortableProjectHandoffActionSchema,
-    authorize: z.literal('local-copy').optional() }).refine(({ action, authorize }) =>
+    receiveId: z.uuid().optional(), authorize: z.literal('local-copy').optional() }).refine(({ action, authorize, receiveId }) =>
+    (!receiveId || action.kind === 'receive') &&
     !(action.kind === 'inspect-received' && action.operationIds) &&
     ((action.kind !== 'receive' && action.kind !== 'restore-dependency' && action.kind !== 'claim-unit') || authorize === 'local-copy')),
 ]);

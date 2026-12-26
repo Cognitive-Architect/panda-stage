@@ -327,16 +327,18 @@ export async function readPortableProjectSealChunk(packagePath: string, sha256: 
 
 const ReceiveReceiptSchema = z.strictObject({
   version: z.literal(1), kind: z.literal('local-project-receipt'), recipientProjectId: z.uuid(),
+  receiveRequestSha256: z.hash('sha256').optional(),
   originProjectId: z.uuid(), sealedProjectId: z.uuid(), sourceRevision: z.int().nonnegative().safe(), sha256: z.hash('sha256'),
 });
 
 /** Local receipt and immutable base belong to the native receiving transaction.
  * Neither is a signature, source operation journal, or cross-device consent. */
-export async function retainPortableReceiveReceipt(root: string, recipientProjectId: string, packagePath: string, sha256: string) {
+export async function retainPortableReceiveReceipt(root: string, recipientProjectId: string, packagePath: string, sha256: string,
+  receiveRequestSha256?: string) {
   const seal = await readVerifiedSeal(packagePath, sha256);
   const canonical = await canonicalDirectory(root);
   await publishPortableProjectSeal(canonical, seal);
-  const receipt = ReceiveReceiptSchema.parse({ version: 1, kind: 'local-project-receipt', recipientProjectId,
+  const receipt = ReceiveReceiptSchema.parse({ version: 1, kind: 'local-project-receipt', recipientProjectId, receiveRequestSha256,
     originProjectId: seal.originProjectId, sealedProjectId: seal.sealedProjectId, sourceRevision: seal.revision, sha256 });
   const handle = await open(path.join(canonical, RECEIPT_FILENAME), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
   try { await handle.writeFile(JSON.stringify(receipt)); await handle.sync(); }

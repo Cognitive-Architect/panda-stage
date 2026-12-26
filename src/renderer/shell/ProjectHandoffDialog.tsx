@@ -7,6 +7,7 @@ import { isTopmostModalElement, trapDialogTabKey } from '../ui/dialogFocus';
 
 type SealCommand = Extract<DesktopProjectHandoffWorkbenchRequest, { kind: 'seal' }>['command'];
 type ReceivePending = {
+  receiveId: string;
   command: Extract<PortableProjectHandoffAction, { kind: 'receive' }>;
   source: z.infer<typeof identity> & { revision: number };
   target?: { projectRoot: string; projectId: string; sha256: string };
@@ -47,6 +48,7 @@ const comparisonSchema = z.object({
 });
 const receivedSchema = z.object({ comparison: comparisonSchema.optional(), receipt: identity.extend({ recipientProjectId: z.uuid(), sourceRevision: z.int().nonnegative() }),
   managedDependencies: manifestPage.optional(), authorization: z.literal('not-established'), ...productionEvidence });
+const receiveStatusSchema = receivedSchema.extend({ projectRoot: z.string().min(1), receiveId: z.uuid() });
 const rangeSchema = identity.extend({ kind: z.enum(['project-package', 'project-managed-asset']),
   byteOffset: z.int().nonnegative(), byteCount: z.int().nonnegative(), totalBytes: z.int().nonnegative(),
   nextOffset: z.int().nonnegative().nullable(), assetId: z.uuid().optional(), packageSha256: sha.optional() });
@@ -224,6 +226,24 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
     resetTargetInspection();
     const proof = receivedSchema.parse(await handoff({ kind: 'inspect-received', ...exact, assetOffset: page }));
     if (proof.receipt.recipientProjectId !== exact.projectId || proof.receipt.sha256 !== exact.sha256) throw Error('接收回执身份不一致。');
+    showTarget(proof, page, exact);
+  }
+  async function recoverReceive(pending: ReceivePending) { await perform(async () => {
+    const proof = receiveStatusSchema.parse(await invoke({ kind: 'receive-status', command: pending.command, receiveId: pending.receiveId }));
+    if (recovery.receivePending !== pending || proof.receiveId !== pending.receiveId || !matchesSource(pending, proof)) {
+      throw Error('无法核实这次接收，请保留原记录。');
+    }
+    const target = { projectRoot: proof.projectRoot, projectId: proof.receipt.recipientProjectId, sha256: proof.receipt.sha256 };
+    clearPackageInspection(); setPackagePath(pending.command.packagePath); setDigest(target.sha256);
+    setTargetRoot(target.projectRoot); setTargetId(target.projectId);
+    setReceivePending({ ...pending, target });
+    showTarget(proof, 0, target);
+  }); }
+  function matchesSource(pending: ReceivePending, proof: z.infer<typeof receivedSchema>) {
+    return proof.receipt.sha256 === pending.source.sha256 && proof.receipt.originProjectId === pending.source.originProjectId &&
+      proof.receipt.sealedProjectId === pending.source.sealedProjectId && proof.receipt.sourceRevision === pending.source.revision;
+  }
+  function showTarget(proof: z.infer<typeof receivedSchema>, page: number, exact: typeof targetIdentity) {
     setReceived(proof); setTargetOffset(page);
     const pendingClaim = recovery.claimPending;
     if (pendingClaim && pendingClaim.command.projectRoot === exact.projectRoot && pendingClaim.command.projectId === exact.projectId &&
@@ -236,9 +256,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
     const pending = recovery.receivePending;
     if (pending?.target && pending.target.projectRoot === exact.projectRoot &&
         pending.target.projectId === exact.projectId && pending.target.sha256 === exact.sha256 &&
-        proof.receipt.originProjectId === pending.source.originProjectId &&
-        proof.receipt.sealedProjectId === pending.source.sealedProjectId &&
-        proof.receipt.sourceRevision === pending.source.revision) {
+        matchesSource(pending, proof)) {
       setReceivePending(undefined);
       setNotice('已核验原接收回执，未重复接收；原工程不变。');
     }
@@ -276,10 +294,10 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
       setReceiveAuthorized(false);
       const command = { kind: 'receive' as const, ...packageIdentity, parentDirectory: directory.trim(), projectName: name.trim(),
         ...(inspect.format === 'split-manifest' && allowMissing && { allowMissing: true as const }) };
-      const pending = { command, source: { originProjectId: inspect.originProjectId, sealedProjectId: inspect.sealedProjectId,
+      const pending = { command, receiveId: crypto.randomUUID(), source: { originProjectId: inspect.originProjectId, sealedProjectId: inspect.sealedProjectId,
         sha256: inspect.sha256, revision: inspect.revision } };
       setReceivePending(pending);
-      const result = await window.pandaStage.desktopAutomation.projectHandoff({ kind: 'handoff', authorize: 'local-copy', action: command });
+      const result = await window.pandaStage.desktopAutomation.projectHandoff({ kind: 'handoff', authorize: 'local-copy', action: command, receiveId: pending.receiveId });
       if (!result.ok) {
         if (!result.outcomeUnknown) setReceivePending(undefined);
         throw Error(result.message);
@@ -359,6 +377,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
             onClick={() => void receive()}>接收独立工程</Button>
         </>}
         {receiveUnknown && <p role="alert">接收结果尚未核实。原目标：{receivePending.command.parentDirectory} / {receivePending.command.projectName} · 原摘要 {receivePending.command.sha256}。{receivePending.target ? "请核验原目标工程及 ID，不要重复接收。" : "没有可信目标 ID，结果仍未知；不要重复接收。"}</p>}
+        {receivePending && !receivePending.target && <Button type="button" variant="secondary" onClick={() => void recoverReceive(receivePending)}>查回原接收结果</Button>}
         {claimPending && <p role="alert">原目标续作领取未核实：<code>{claimPending.operationId}</code>，请核验原接收回执，不要重复领取。</p>}
         <details open={!!targetRoot}><summary>已接收工程的回执与缺件</summary>
           <label className="new-project-field">接收工程目录<input value={targetRoot} onChange={e => { setTargetRoot(e.target.value); resetTargetInspection(); }} /></label>
