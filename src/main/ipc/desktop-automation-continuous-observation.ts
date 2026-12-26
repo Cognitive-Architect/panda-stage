@@ -950,7 +950,7 @@ function startClock(epoch,position=index){
     pendingReplay=false;
     if(metrics.replayStartedMs===null)metrics.replayStartedMs=performance.now();
   }
-  start=position;clock=performance.now();
+  start=position;clock=performance.now();lastRefresh=clock;
   // Re-anchor after a speed/range change without flipping the current leg.
   const lower=firstFrame(), span=lastFrame()-lower;
   scanSteps=0;
@@ -1153,9 +1153,12 @@ function scan(epoch,steps){
   if(finished){move(lower,true);return;}
   scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
 }
+let lastRefresh=0;
 function tick(now,epoch){
   if(!playing||epoch!==audioEpoch)return;
   scheduled=null;
+  const refreshGap=now-lastRefresh;
+  lastRefresh=now;
   sampleAudioClock(now,epoch);
   const delta=Math.max(0,now-clock)*fps/1000*playRate();
   if(direction.value!=='forward'){scan(epoch,Math.floor(delta));return;}
@@ -1170,10 +1173,19 @@ function tick(now,epoch){
       start=audio.currentTime*fps;clock=now;offset=Math.floor(start);
     }
   }
-  // If one refresh is late but the audio has not reached the next frame
-  // yet, show the intervening pose now and catch up on the next refresh.
-  if(audible&&!audio.paused&&!audio.ended&&offset===index+2&&offset<length&&
-      audio.currentTime>index/fps&&audio.currentTime<offset/fps)offset--;
+  // After a burst of late refreshes, submit the earliest recoverable pose
+  // once per real refresh. Leave the WAV and the original clock running.
+  if(audible&&!audio.paused&&!audio.ended&&offset>index+1&&offset<length&&audio.currentTime>index/fps){
+    const mediaTime=audio.currentTime;
+    if(offset===index+2&&mediaTime<offset/fps)offset--;
+    else if(!loop.checked&&playRate()===1&&refreshGap<=3000/fps&&offset<length-1&&
+        !(index<audioFrontier&&offset>=audioFrontier)){
+      // At 24 fps allow about two frame durations (85 ms) from the pose's
+      // start. Skip only expired poses. Never queue frames across a long stall.
+      offset=Math.min(offset,Math.max(index+1,offset-3,Math.ceil((mediaTime-.085)*fps)));
+    }
+    metrics.maxAudioDriftMs=Math.max(metrics.maxAudioDriftMs,Math.round(Math.abs(mediaTime-offset/fps)*1000));
+  }
   // A nearby RAF clock can be slightly ahead of the media. Do not replace a
   // still-playing opening WAV before it has actually reached its boundary.
   if(audible&&(awaitingTail||tailAudio)&&index<audioFrontier&&offset>=audioFrontier&&
