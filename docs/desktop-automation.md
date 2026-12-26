@@ -2,6 +2,10 @@
 
 打开要编辑的项目，在 **工具 → 桌面自动化** 中复制读取命令。Windows 安装版复制的命令使用 `resources/automation/panda-live.cmd` 和当前窗口的会话文件，不需另装 Node.js。以下 `node $PandaCli` 为兼容开发入口；安装版改用 `& $PandaCli`，把变量设为 `.cmd` 的实际路径。可复制到本地 Codex 的创作 Skill 见[安装指南](./panda-stage-animation-skill.md)。
 
+## 百宝阁独立预览版
+
+在 Windows 上执行 `pnpm dist:arsenal`，安装包写到 `release/arsenal-preview`。预览版默认在独立目录安装，运行 `Panda Stage Arsenal.exe`。预览版、原版请使用各自安装目录里的 `resources/automation/panda-live.cmd`。预览版默认仅查找自己的会话，识别自定义数据目录仍可显式传 `--session-dir`。预览安装不创建桌面和开始菜单快捷方式，不替换已有版本。
+
 ## 不打开工程也能查会话和命令
 
 `node $PandaCli sessions` 在本机应用数据目录查找仍在线的 Panda Stage 会话，不显示凭据。只有一个在线会话时自动使用；有多个时用 `--session <id>` 选定，或继续用旧版 `--session-file <路径>`。若应用使用了自定义数据目录，在命令前指定 `--session-dir <目录>`。

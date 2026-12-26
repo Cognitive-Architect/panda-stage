@@ -633,10 +633,16 @@ async function submitProduction(descriptor, params) {
   return command(descriptor, 'production.submit', staged);
 }
 
+function isArsenalPreview() {
+  return process.platform === 'win32' && Boolean(process.versions?.electron) &&
+    path.win32.basename(process.execPath).toLowerCase() === 'panda stage arsenal.exe';
+}
+
 function defaultSessionDirs() {
   const home = os.homedir();
   const appData = process.platform === 'win32' ? process.env.APPDATA || path.join(home, 'AppData', 'Roaming')
     : process.platform === 'darwin' ? path.join(home, 'Library', 'Application Support') : process.env.XDG_CONFIG_HOME || path.join(home, '.config');
+  if (isArsenalPreview()) return [path.join(appData, 'Panda Stage Arsenal')];
   return ['Panda Stage', 'panda-stage'].map(name => path.join(appData, name));
 }
 
@@ -1193,7 +1199,7 @@ function isInstalledWindowsCli() {
   if (process.platform !== 'win32' || !process.versions.electron || process.env.ELECTRON_RUN_AS_NODE !== '1') return false;
   // Development Electron can also run the source script in Node mode.
   const { dir, base } = path.win32.parse(process.execPath);
-  return base.toLowerCase() === 'panda stage.exe' &&
+  return (base.toLowerCase() === 'panda stage.exe' || isArsenalPreview()) &&
     path.win32.relative(dir, __filename).toLowerCase() === 'resources\\automation\\panda-live.cjs';
 }
 
