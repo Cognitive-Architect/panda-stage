@@ -6,7 +6,8 @@ import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
-import { inspectDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
+import type { ThumbnailGenerator } from '../services/ThumbnailService';
+import { inspectDesktopLibrary, searchDesktopLibrary, isPairedPng, previewDesktopLibrary } from './desktop-automation-library';
 
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
 export type FlaSymbolBrowser = {
@@ -17,6 +18,7 @@ export type FlaSymbolBrowser = {
 const Page = z.object({
   candidates: z.array(z.object({
     relativePath: z.string(), sourceVersion: z.string(), code: z.string(),
+    companions: z.array(z.object({ relativePath: z.string(), sourceVersion: z.string() })).optional(),
     symbol: z.object({ libraryItemName: z.string(), scene: z.string(), layer: z.string(), frame: z.int(), occurrences: z.int() }),
   })),
   nextOffset: z.int().nullable(), diagnosticCount: z.int(),
@@ -56,8 +58,8 @@ async function ready(read: () => DesktopAutomationResult, signal: AbortSignal) {
 }
 
 /** Only the selected directory and this window's own preview are accessible here. */
-export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined): FlaSymbolBrowser {
-  let active: { id: string; directory: string; jobs: Jobs } | undefined;
+export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGenerator?: () => ThumbnailGenerator): FlaSymbolBrowser {
+  let active: { id: string; directory: string; relativePath: string; jobs: Jobs } | undefined;
   let controller: AbortController | undefined;
   function close() {
     controller?.abort();
@@ -93,13 +95,24 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined): FlaSymb
           expectedSource: sourceVersion, libraryItemName }, signal, jobs.start));
         const id = z.uuid().parse(started.jobId);
         if (signal.aborted) { jobs.cancelSymbol(id); return null; }
-        active = { id, directory, jobs };
+        active = { id, directory, relativePath, jobs };
       } else if (operation.kind === 'frame') {
         data(jobs.changeSymbolFrame(operation.jobId, operation.previewId, operation.frameIndex));
       }
       const id = active!.id;
       const selection = Selection.parse(await ready(() => jobs.symbolStatus(id), signal));
       const { actions, snapshot, previewId } = selection;
+      if (operation.kind === 'companion') {
+        if (operation.previewId !== previewId || !active || !isPairedPng(active.relativePath, operation.relativePath)) {
+          throw Error('配图与当前来源不匹配。');
+        }
+        const result = data(await previewDesktopLibrary({ name: 'library.preview', candidates: [{
+          root: directory, relativePath: operation.relativePath, expectedSource: operation.sourceVersion,
+        }] }, getGenerator?.(), signal));
+        const image = z.object({ results: z.tuple([z.object({ status: z.literal('ready'), pngBase64: z.string() })]) }).safeParse(result);
+        if (!image.success) throw Error('同名 PNG 已变化或无法读取。');
+        return { kind: 'companion', pngBase64: image.data.results[0].pngBase64 };
+      }
       if (operation.kind !== 'prepare') {
         const modes: Extract<FlaLibraryResult, { kind: 'preview' }>['modes'] = ['snapshot'];
         if (actions.sequence) modes.push('sequence');

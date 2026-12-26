@@ -50,6 +50,9 @@ it('carries the full library path from stage search through inspection to an ind
     }), cancel: vi.fn(),
   } as unknown as FlaParserWindowManager);
   const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const paired = path.join(dir, 'batch-id.PNG');
+  await writeFile(paired, pngBytes);
+  await writeFile(path.join(dir, 'batch-id-1.png'), pngBytes);
   const snapshots = new FlaStaticSnapshotRenderSession({
     sourceLookup: { getSource: id => {
       const session = service.getSession(id);
@@ -73,6 +76,8 @@ it('carries the full library path from stage search through inspection to an ind
     const result = await run('library.search', { roots: [dir], scope: 'fla-stage', search: '乙 背面' });
     expect(result.data.candidates).toMatchObject([{ symbol: { libraryItemName: '乙/背面', frame: 30 },
       nextCommand: { name: 'library.inspect' } }]);
+    expect(result.data.candidates[0].companions).toMatchObject([{ relation: 'same-stem', scope: 'file', relativePath: 'batch-id.PNG',
+      nextCommand: { name: 'library.preview', params: { candidates: [{ relativePath: 'batch-id.PNG', expectedSource: expect.any(String) }] } } }]);
     const next = result.data.candidates[0].nextCommand;
     const started = await run(next.name, next.params);
     expect(started.data).toMatchObject({ status: 'running', jobId: expect.any(String) });
@@ -142,7 +147,8 @@ it('carries the full library path from stage search through inspection to an ind
     expect(html).toContain('乙/背面');
     expect(html).not.toContain('<missing>');
     expect(html).not.toContain(dir);
-    const browser = createFlaSymbolBrowser(() => jobs);
+    const generate = vi.fn(async (_input: string, output: string) => { await writeFile(output, pngBytes); });
+    const browser = createFlaSymbolBrowser(() => jobs, () => ({ generate }));
     const found = FlaLibraryResultSchema.parse(await browser.read(dir, { kind: 'search', search: '#' + preview.code }));
     if (found.kind !== 'page') throw Error('Expected search results.');
     expect(found.items).toMatchObject([{ code: preview.code, libraryItemName: '乙/背面' }]);
@@ -150,6 +156,16 @@ it('carries the full library path from stage search through inspection to an ind
     const { relativePath, sourceVersion, libraryItemName } = found.items[0]!;
     const item = FlaLibraryResultSchema.parse(await browser.read(dir, { kind: 'inspect', relativePath, sourceVersion, libraryItemName }));
     if (item.kind !== 'preview') throw Error('Expected preview.');
+    const companion = found.items[0]!.companions![0]!;
+    expect(companion).toEqual({ relativePath: 'batch-id.PNG', sourceVersion: expect.any(String) });
+    expect(generate).not.toHaveBeenCalled();
+    const compare = { kind: 'companion', jobId: item.jobId, previewId: item.previewId, ...companion } as const;
+    await expect(browser.read(dir, { ...compare, relativePath: 'batch-id-1.png' })).rejects.toThrow();
+    const pairedResult = FlaLibraryResultSchema.parse(await browser.read(dir, compare));
+    expect(pairedResult).toEqual({ kind: 'companion', pngBase64: Buffer.from(pngBytes).toString('base64') });
+    await writeFile(paired, 'updated');
+    await expect(browser.read(dir, compare)).rejects.toThrow();
+    expect(generate).toHaveBeenCalledTimes(1);
     const choose = { kind: 'prepare', jobId: item.jobId, previewId: item.previewId, mode: 'snapshot' } as const;
     await expect(browser.read(dir, { ...choose, previewId: randomUUID() })).rejects.toThrow();
     const preparedImage = FlaLibraryResultSchema.parse(await browser.read(dir, choose));

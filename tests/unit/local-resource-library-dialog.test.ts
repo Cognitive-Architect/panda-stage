@@ -16,6 +16,7 @@ const version = '10000000-0000-4000-8000-000000000052';
 it('looks up a symbol by board code, previews another frame and places only on explicit selection', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const item = { libraryItemName: '乙/背面', sourceVersion: 'v1', relativePath: 'folder/item.fla',
+    companions: [{ relativePath: 'folder/item.png', sourceVersion: 'pic1' }],
     code: '0000ABCD', frame: 30, layer: '演员', scene: '外景', occurrences: 1 };
   const submitted = vi.fn(async (request: ResourceLibraryNativeRequest) => {
     if (request.kind === 'resume') return { status: 'catalog', directoryName: '动画', libraryToken: token, entries: [] };
@@ -23,6 +24,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
     const op = request.operation;
     if (op.kind === 'cancel') return { status: 'cancelled' };
     if (op.kind === 'search') return { status: 'fla-symbols', result: { kind: 'page', items: [item], scanned: 1, skipped: 0, next: null } };
+    if (op.kind === 'companion') return { status: 'fla-symbols', result: { kind: 'companion', pngBase64: 'BBBB' } };
     if (op.kind === 'prepare') return { status: 'fla-symbols', result: { kind: 'ready', prepared: { mode: op.mode } } };
     return { status: 'fla-symbols', result: { kind: 'preview', jobId: entryId, previewId: version, code: item.code,
       pngBase64: 'AAAA', modes: ['snapshot'], target: { sourceLibraryItemName: item.libraryItemName,
@@ -50,6 +52,9 @@ it('looks up a symbol by board code, previews another frame and places only on e
       operation: { kind: 'search', search: '#0000ABCD' } });
     await act(async () => button('乙/背面').click());
     expect(document.querySelector('img[alt="乙/背面"]')).toBeTruthy();
+    await act(async () => button('对照同名 PNG').click());
+    expect(document.querySelector('img[alt="同名 PNG"]')?.getAttribute('src')).toBe('data:image/png;base64,BBBB');
+    expect(document.querySelector('img[alt="乙/背面"]')?.getAttribute('src')).toBe('data:image/png;base64,AAAA');
     await act(async () => button('下一帧').click());
     expect(submitted).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: token,
       operation: { kind: 'frame', jobId: entryId, previewId: version, frameIndex: 1 } });

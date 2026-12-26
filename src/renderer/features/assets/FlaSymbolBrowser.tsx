@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Image, Search } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Columns2, Image, Search } from 'lucide-react';
 import type { FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -27,6 +27,7 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
   const [skipped, setSkipped] = useState(0);
   const [selected, setSelected] = useState<FlaLibraryCandidate>();
   const [preview, setPreview] = useState<Preview>();
+  const [paired, setPaired] = useState<{ relativePath: string; pngBase64: string }>();
   const [frame, setFrame] = useState(0);
   const [mode, setMode] = useState<Mode>('graphic');
   const [shotId, setShotId] = useState(() => shotStore.getCurrentShotId() ?? snapshot.project.shots[0]?.id ?? '');
@@ -61,6 +62,7 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
       if (results.current) results.current.scrollTop = 0;
     }
     setSelected(undefined);
+    setPaired(undefined);
     setPreview(undefined);
     setNext(null);
     try {
@@ -93,7 +95,7 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
   async function show(item: FlaLibraryCandidate, index?: number) {
     const id = restart('preview');
     const { relativePath, sourceVersion, libraryItemName } = item;
-    if (index === undefined) { setSelected(item); setPreview(undefined); }
+    if (index === undefined) { setSelected(item); setPreview(undefined); setPaired(undefined); }
     try {
       const result = await invoke(index !== undefined && preview
         ? { kind: 'frame', jobId: preview.jobId, previewId: preview.previewId, frameIndex: index }
@@ -109,6 +111,20 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
       failed(e, id);
     } finally { finish(id); }
   }
+  async function compare(relativePath?: string) {
+    const file = selected?.companions?.find(item => item.relativePath === relativePath);
+    setPaired(undefined);
+    if (!file || !preview || activity) return;
+    const id = restart('preview');
+    try {
+      const result = await invoke({ kind: 'companion', jobId: preview.jobId, previewId: preview.previewId, ...file });
+      if (generation.current === id && result?.kind === 'companion') {
+        setPaired({ relativePath: file.relativePath, pngBase64: result.pngBase64 });
+      }
+    } catch (e) { failed(e, id); }
+    finally { finish(id); }
+  }
+
   const seek = (index: number) => {
     if (!selected || !preview || activity || index === preview.target.selectedFrameIndex) return;
     void show(selected, index);
@@ -137,6 +153,7 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
     } catch (e) { failed(e, id); }
     finally { if (id === generation.current) setBusy(false); finish(id); }
   }
+  const companions = selected?.companions ?? [];
   const locked = activity === 'commit' || activity === 'prepare';
   return <div className="fla-symbol-browser" onKeyDown={event => {
     if (event.key === 'Escape' && activity && activity !== 'commit') { event.stopPropagation(); cancel(); }
@@ -161,9 +178,16 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
         {skipped > 0 && <small>有 {skipped} 项未能读取</small>}
       </div>
       <section className="fla-symbol-detail" aria-label="元件预览">
-        <div className="fla-symbol-image">
-          {preview && selected ? <img src={'data:image/png;base64,' + preview.pngBase64} alt={selected.libraryItemName} />
-            : <Image size={36} aria-hidden="true" />}
+        <div className="fla-symbol-view" data-paired={!!(paired && preview)}>
+          <div className="fla-symbol-image">
+            {preview && selected ? <img src={'data:image/png;base64,' + preview.pngBase64} alt={selected.libraryItemName} />
+              : <Image size={36} aria-hidden="true" />}
+            {preview && paired && <small>元件</small>}
+          </div>
+          {preview && paired && <div className="fla-symbol-image" title={paired.relativePath}>
+            <img src={'data:image/png;base64,' + paired.pngBase64} alt="同名 PNG" />
+            <small>同名 PNG</small>
+          </div>}
         </div>
         {preview && selected && <>
           <div className="fla-symbol-playhead">
@@ -176,6 +200,14 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
             <output>{frame + 1} / {preview.target.frameCount}</output>
             <IconButton aria-label="下一帧" variant="secondary" icon={<ChevronRight size={16} />}
               disabled={!!activity || frame + 1 >= preview.target.frameCount} onClick={() => seek(frame + 1)} />
+            {companions.length === 1 && <IconButton aria-label="对照同名 PNG" title="对照同名 PNG" aria-pressed={!!paired}
+              disabled={!!activity} variant={paired ? 'primary' : 'secondary'} icon={<Columns2 size={16} />}
+              onClick={() => void compare(paired ? undefined : companions[0]?.relativePath)} />}
+            {companions.length > 1 && <select aria-label="选择同名 PNG" disabled={!!activity}
+              value={paired?.relativePath ?? ''} onChange={event => void compare(event.target.value)}>
+              <option value="">同名 PNG</option>
+              {companions.map(file => <option key={file.relativePath} value={file.relativePath}>{file.relativePath}</option>)}
+            </select>}
           </div>
           <div className="fla-symbol-adopt">
             <select aria-label="目标镜头" value={shotId} disabled={!!activity} onChange={e => setShotId(e.target.value)}>

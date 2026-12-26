@@ -54,6 +54,14 @@
   gap: var(--ui-space-3);
   overflow: auto;
 }
+.fla-symbol-view {
+  display: grid;
+  gap: var(--ui-space-2);
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.fla-symbol-view[data-paired=true] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.fla-symbol-view[data-paired=true] .fla-symbol-image { grid-template-rows: minmax(0, 1fr) auto; }
+.fla-symbol-playhead select { max-width: 28%; min-width: 0; }
 .fla-symbol-image {
   display: grid;
   place-items: center;

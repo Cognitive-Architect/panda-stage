@@ -3,11 +3,14 @@ import { FlaFrameSequenceCommitRequestSchema } from './fla-frame-sequence-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
 import { FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
 
-const CandidateIdentity = {
+const FileIdentity = {
   relativePath: z.string().min(1).max(32_767), sourceVersion: z.string().min(1).max(256),
-  libraryItemName: z.string().min(1).max(32_767),
+};
+const CandidateIdentity = {
+  ...FileIdentity, libraryItemName: z.string().min(1).max(32_767),
 };
 const Candidate = z.strictObject({
+  companions: z.array(z.strictObject(FileIdentity)).optional(),
   ...CandidateIdentity, code: z.string().regex(/^[A-F0-9]{8}$/u), scene: z.string(), layer: z.string(),
   frame: z.int().positive(), occurrences: z.int().positive(),
 });
@@ -19,6 +22,7 @@ const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('search'), search: z.string().trim().max(260), cursor: Cursor.optional() }),
   z.strictObject({ kind: z.literal('inspect'), ...CandidateIdentity }),
+  z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
   z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode }),
   z.strictObject({ kind: z.literal('cancel'), jobId: z.uuid().optional() }),
@@ -40,6 +44,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
     skipped: z.int().nonnegative(), next: Cursor.nullable() }),
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
     pngBase64: z.base64(), modes: z.array(Mode).max(3) }),
+  z.strictObject({ kind: z.literal('companion'), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('ready'), prepared: Prepared }),
 ]);
 export type FlaLibraryOperation = z.infer<typeof FlaLibraryOperationSchema>;

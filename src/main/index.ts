@@ -869,7 +869,7 @@ async function initialize(): Promise<void> {
   };
   removeProjectResourceImportIpcHandlers =
     registerProjectResourceImportIpcHandlers({
-      flaSymbols: createFlaSymbolBrowser(() => libraryInspection),
+      flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => thumbnailGenerator),
       getMainWindow: () => mainWindow,
       projectResourceImportService,
       resourceLibrary: { ...resourceLibrary, chooseDirectory: async window => {
