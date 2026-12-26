@@ -850,6 +850,26 @@ it('isolates candidate edits to the chosen occurrence even when the first occurr
       .toEqual([{ reused: 36, freshlyCaptured: 84 }, { reused: 72, freshlyCaptured: 48 }]);
     expect(result.candidates[1].frames.slice(0, 72).map((f: { path: string }) => f.path))
       .toEqual(result.candidates[0].frames.slice(0, 72).map((f: { path: string }) => f.path));
+    // A shorter window starts after the original PNG owner has left the cut.
+    // The repeated occurrence must retain its own timing even when sharing that PNG.
+    const shorter = { ...action, jobId: randomUUID(), continuous: { ...action.continuous,
+      startFrame: 48, priorityFrames: [89] } };
+    capturedTimes.length = 0;
+    await run('rehearsal', { session, action: shorter });
+    await observation.whenSettled(shorter.jobId);
+    const trimmed = (await run('job.status', { jobId: shorter.jobId })).data;
+    expect(trimmed).toMatchObject({ status: 'completed', playbackAvailable: true, priorityFramesReady: true });
+    expect(capturedTimes).toEqual([]);
+    for (const [index, candidateId] of action.candidateIds.entries()) {
+      const lane = trimmed.candidates[index];
+      expect(lane).toMatchObject({ id: candidateId, pictureFrames: { reused: 72, freshlyCaptured: 0 } });
+      expect(lane.frames).toEqual(result.candidates[index].frames.slice(48));
+      expect(lane.frames[24]).toMatchObject({ frameIndex: 72, shotTimeMs: 500,
+        editorial: { timeMs: 3000, occurrenceId: appearances[2] } });
+    }
+    expect(trimmed.candidates[0].frames[24].path).toBe(result.candidates[0].frames[12].path);
+    expect(trimmed.candidates[0].frames[24].path).not.toBe(trimmed.candidates[1].frames[24].path);
+    expect((await observation.readPriorityFrame(shorter.jobId, root, session, revision, 89)).ok).toBe(true);
     const derived = (await run('rehearsal', { session, action: {
       kind: 'derive', setId: set.setId, candidateId: set.candidates[0].id,
       variant: { label: '第二次出镜只微调中段', operations: [1000, 1500, 2000].map(timeMs => ({
