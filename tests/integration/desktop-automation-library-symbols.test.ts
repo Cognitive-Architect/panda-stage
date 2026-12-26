@@ -88,3 +88,43 @@ it('pages by full path, refreshes after replacement and separates unsupported si
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('finds nested and unplaced symbols by their titles without confusing display names with full storage paths', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-library-tree-'));
+  try {
+    const zip = await JSZip.loadAsync(await archive(
+      '<DOMTimeline name="第一幕"><layers><DOMLayer name="演员"><frames><DOMFrame index="1"><elements>' +
+      '<DOMSymbolInstance libraryItemName="大侠"/></elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline>'));
+    const symbol = (key: string, title: string, references: string[]) => {
+      zip.file('LIBRARY/' + key + '.xml', '<DOMSymbolItem name="' + title + '" symbolType="graphic">' +
+        '<timeline><DOMTimeline><layers><DOMLayer><frames><DOMFrame index="0"><elements>' +
+        references.map(name => '<DOMSymbolInstance libraryItemName="' + name + '"/>').join('') +
+        '</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>');
+    };
+    symbol('角色/甲', '大侠', ['左臂']);
+    symbol('甲/手臂', '左臂', ['甲/手', '大侠']);
+    symbol('甲/手', '握拳', []);
+    symbol('乙/手', '握拳', []);
+    symbol('道具/孤岛', '道具', ['道具/孤岛']);
+    const file = path.join(root, 'actors.fla');
+    await writeFile(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    expect(await search(root, { search: '握拳' })).toMatchObject({ ok: true, data: { candidates: [] } });
+    const scope = 'fla-library';
+    expect(await search(root, { scope, search: '握拳' })).toMatchObject({ ok: true, data: { candidates: [
+      { symbol: { libraryItemName: '甲/手', displayName: '握拳', location: 'nested', parents: ['甲/手臂'], stageOwner: '角色/甲' },
+        nextCommand: { params: { libraryItemName: '甲/手' } } },
+      { symbol: { libraryItemName: '乙/手', location: 'unplaced' }, nextCommand: { params: { libraryItemName: '乙/手' } } },
+    ] } });
+    expect(await search(root, { scope, search: '大侠' })).toMatchObject({ ok: true, data: { candidates: [{
+      symbol: { libraryItemName: '角色/甲', location: 'stage', frame: 2, dependencies: ['甲/手臂'] },
+    }] } });
+    expect(await search(root, { scope, search: '孤岛' })).toMatchObject({ ok: true, data: { candidates: [{
+      symbol: { location: 'unplaced' },
+    }] } });
+    symbol('角色/甲', '大侠', ['握拳']);
+    await writeFile(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    expect(await search(root, { scope, search: '握拳' })).toMatchObject({ ok: true, data: { diagnosticCount: 1, candidates: [
+      { symbol: { location: 'unknown' } }, { symbol: { location: 'unknown' } },
+    ] } });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

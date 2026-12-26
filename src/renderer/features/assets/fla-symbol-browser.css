@@ -38,8 +38,8 @@
   text-align: left;
   cursor: pointer;
 }
-.fla-symbol-list button span { white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-.fla-symbol-list small, .fla-symbol-search [role=status], .fla-symbol-search svg { color: var(--ui-color-text-secondary); }
+.fla-symbol-list button span, .fla-symbol-list button small { white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.fla-symbol-list small, .fla-symbol-search [role=status], .fla-symbol-search > svg { color: var(--ui-color-text-secondary); }
 .fla-symbol-list > button[aria-pressed]:hover { background: var(--ui-color-surface-work); }
 .fla-symbol-list > button[aria-pressed=true] {
   background: var(--ui-color-selected-surface);

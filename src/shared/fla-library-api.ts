@@ -9,10 +9,16 @@ const FileIdentity = {
 const CandidateIdentity = {
   ...FileIdentity, libraryItemName: z.string().min(1).max(32_767),
 };
+export const FlaLibrarySymbolSchema = z.object({
+  libraryItemName: CandidateIdentity.libraryItemName,
+  displayName: z.string().optional(), location: z.enum(['stage', 'nested', 'unplaced', 'unknown']).optional(),
+  stageOwner: z.string().optional(), parents: z.array(z.string()).optional(),
+  scene: z.string().optional(), layer: z.string().optional(),
+  frame: z.int().positive().optional(), occurrences: z.int().positive().optional(),
+});
 const Candidate = z.strictObject({
   companions: z.array(z.strictObject(FileIdentity)).optional(),
-  ...CandidateIdentity, code: z.string().regex(/^[A-F0-9]{8}$/u), scene: z.string(), layer: z.string(),
-  frame: z.int().positive(), occurrences: z.int().positive(),
+  ...FileIdentity, ...FlaLibrarySymbolSchema.shape, code: z.string().regex(/^[A-F0-9]{8}$/u),
 });
 const Cursor = z.strictObject({
   fileOffset: z.int().nonnegative(), fileLimit: z.int().positive().optional(), offset: z.int().nonnegative().optional(),
@@ -20,7 +26,7 @@ const Cursor = z.strictObject({
 const Selection = { jobId: z.uuid(), previewId: z.uuid() };
 const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('search'), search: z.string().trim().max(260), cursor: Cursor.optional() }),
+  z.strictObject({ kind: z.literal('search'), search: z.string().trim().max(260), includeLibrary: z.boolean().optional(), cursor: Cursor.optional() }),
   z.strictObject({ kind: z.literal('inspect'), ...CandidateIdentity }),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),

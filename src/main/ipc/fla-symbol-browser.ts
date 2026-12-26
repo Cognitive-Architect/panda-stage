@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import type { FlaLibraryOperation, FlaLibraryResult } from '../../shared/fla-library-api';
+import { FlaLibrarySymbolSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api';
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
@@ -19,7 +19,7 @@ const Page = z.object({
   candidates: z.array(z.object({
     relativePath: z.string(), sourceVersion: z.string(), code: z.string(),
     companions: z.array(z.object({ relativePath: z.string(), sourceVersion: z.string() })).optional(),
-    symbol: z.object({ libraryItemName: z.string(), scene: z.string(), layer: z.string(), frame: z.int(), occurrences: z.int() }),
+    symbol: FlaLibrarySymbolSchema,
   })),
   nextOffset: z.int().nullable(), diagnosticCount: z.int(),
   scan: z.object({ fileOffset: z.int(), filesScanned: z.int(), nextFileOffset: z.int().nullable() }),
@@ -79,7 +79,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     try {
       if (operation.kind === 'search') {
         const page = Page.parse(data(await searchDesktopLibrary({ name: 'library.search', roots: [directory],
-          scope: 'fla-stage', search: operation.search, limit: 24, ...operation.cursor }, signal)));
+          scope: operation.includeLibrary ? 'fla-library' : 'fla-stage', search: operation.search, limit: 24, ...operation.cursor }, signal)));
         const { fileOffset, filesScanned, nextFileOffset } = page.scan;
         const repeated = operation.cursor?.offset !== undefined;
         return { kind: 'page', scanned: repeated ? 0 : filesScanned, skipped: repeated ? 0 : page.diagnosticCount,

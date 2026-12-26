@@ -27,13 +27,14 @@ async function twoActors() {
   const tile = await template.file('LIBRARY/MotionTile.xml')!.async('string');
   const zip = new JSZip();
   zip.file('DOMDocument.xml', '<DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="480" height="320" frameRate="30">' +
-    '<symbols><Include href="甲/背面.xml"/><Include href="乙/背面.xml"/></symbols>' +
+    '<symbols><Include href="甲/背面.xml"/><Include href="乙/背面.xml"/><Include href="道具/空闲.xml"/></symbols>' +
     '<timelines><DOMTimeline name="外景"><layers><DOMLayer name="演员"><frames>' +
     '<DOMFrame index="0"><elements><DOMSymbolInstance libraryItemName="甲/背面" symbolType="graphic"/></elements></DOMFrame>' +
     '<DOMFrame index="29"><elements><DOMSymbolInstance libraryItemName="乙/背面" symbolType="graphic"/></elements></DOMFrame>' +
     '</frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>');
   zip.file('LIBRARY/甲/背面.xml', tile.replaceAll('MotionTile', '甲/背面'));
   zip.file('LIBRARY/乙/背面.xml', tile.replaceAll('MotionTile', '乙/背面').replace('00000123', '00000124'));
+  zip.file('LIBRARY/道具/空闲.xml', tile.replaceAll('MotionTile', '道具/空闲').replace('00000123', '00000125'));
   return zip.generateAsync({ type: 'nodebuffer' });
 }
 
@@ -201,6 +202,25 @@ it('carries the full library path from stage search through inspection to an ind
     const xfl = (await findXfl()).data.candidates;
     expect(xfl).toMatchObject([{ extension: 'xfl', relativePath: '展开/DOMDocument.xml',
       symbol: { libraryItemName: '乙/背面', frame: 30 } }]);
+    const localParts = FlaLibraryResultSchema.parse(await browser.read(dir, {
+      kind: 'search', search: '空闲', includeLibrary: true,
+    }));
+    expect(localParts).toMatchObject({ kind: 'page', items: [
+      { libraryItemName: '道具/空闲', location: 'unplaced' }, { libraryItemName: '道具/空闲', location: 'unplaced' },
+    ] });
+    browser.close();
+    const deep = await run('library.search', { roots: [dir], scope: 'fla-library', search: '空闲' });
+    expect(deep.data.candidates).toHaveLength(2);
+    for (const hit of deep.data.candidates) {
+      expect(hit.symbol).toMatchObject({ location: 'unplaced', libraryItemName: '道具/空闲' });
+      const id = (await run(hit.nextCommand.name, hit.nextCommand.params)).data.jobId;
+      await vi.waitFor(async () => {
+        expect((await run('library.inspect.status', { jobId: id })).data).toMatchObject({
+          status: 'completed', snapshot: { target: { sourceLibraryItemName: '道具/空闲' } },
+        });
+      });
+      await run('library.inspect.cancel', { jobId: id });
+    }
     const picked = xfl[0].nextCommand;
     const expandedId = (await run(picked.name, picked.params)).data.jobId;
     await vi.waitFor(async () => {

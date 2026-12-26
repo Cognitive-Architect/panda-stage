@@ -10,6 +10,7 @@ import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest 
 import { expandedXflVersion, readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { createDesktopLibraryDirectoryIndex, identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
+import type { LibrarySymbol } from '../services/fla-library-symbols';
 import { readFlaStageSymbols, StageDocumentTooLarge, stageSymbolMatcher, type StageSymbol } from '../services/fla-stage-symbols';
 import type { FlaCastingEvidence } from './desktop-automation-fla';
 
@@ -20,7 +21,7 @@ type Preview = LibraryPreview & { mode?: 'preview' | 'select';
 type FlaInspectionLookup = {
   castingEvidence(jobId: string, sourcePath: string, sourceVersion: string): FlaCastingEvidence | null;
 };
-type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'ENTRY_UNAVAILABLE' | 'FLA_STAGE_UNAVAILABLE' | 'FLA_STAGE_TOO_LARGE' };
+type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'ENTRY_UNAVAILABLE' | 'FLA_STAGE_UNAVAILABLE' | 'FLA_STAGE_TOO_LARGE' | 'FLA_LIBRARY_INCOMPLETE' };
 const fold = (value: string) => value.normalize('NFC').toLowerCase();
 const inMemoryDirectoryIndex = createDesktopLibraryDirectoryIndex();
 type DirectoryRows = Awaited<ReturnType<typeof inMemoryDirectoryIndex.read>>;
@@ -110,9 +111,10 @@ export async function searchDesktopLibrary(
     [command.search, command.extensions, command.offset, command.limit].some(value => value !== undefined))) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'Use unique query IDs and put search options inside each query.' };
   }
-  const stage = command.scope === 'fla-stage';
+  const deep = command.scope === 'fla-library';
+  const stage = deep || command.scope === 'fla-stage';
   if (!stage && (command.fileOffset !== undefined || command.fileLimit !== undefined)) {
-    return { ok: false, code: 'INVALID_REQUEST', message: 'File windows require the fla-stage scope.' };
+    return { ok: false, code: 'INVALID_REQUEST', message: 'File windows require a symbol search scope.' };
   }
   // A long scan must return its partial matches before the desktop command timeout.
   const deadline = performance.now() + 8_000;
@@ -166,10 +168,12 @@ export async function searchDesktopLibrary(
         preview: kind === 'image' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview',
         inspection: kind === 'fla' ? { status: 'unverified', next: 'fla.inspect.start' } :
           { status: 'unverified', next: 'library.preview' } };
-      let symbols: StageSymbol[] | undefined;
+      let symbols: (StageSymbol | LibrarySymbol)[] | undefined;
       if (stage) {
         try {
-          symbols = await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal);
+          const result = await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal, deep);
+          if (result.incomplete) report({ root, relativePath, code: 'FLA_LIBRARY_INCOMPLETE' });
+          symbols = result.rows;
         } catch (error) {
           signal.throwIfAborted();
           report({ root, relativePath, code: error instanceof StageDocumentTooLarge ? 'FLA_STAGE_TOO_LARGE' : 'FLA_STAGE_UNAVAILABLE' });

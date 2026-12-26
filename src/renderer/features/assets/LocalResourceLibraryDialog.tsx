@@ -42,7 +42,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
 }) {
   const [catalog, setCatalog] = useState<Catalog>();
   const [showSymbols, setShowSymbols] = useState(false);
-  const lastSymbolSearch = useRef('');
+  const lastSymbolSearch = useRef({ phrase: '', deep: false });
   const liveCatalog = useRef<Catalog | undefined>(undefined);
   useLayoutEffect(() => { liveCatalog.current = catalog; }, [catalog]);
   const [selected, setSelected] = useState('');

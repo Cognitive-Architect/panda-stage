@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Columns2, Image, Search } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Columns2, Image, Layers, Search } from 'lucide-react';
 import type { FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -19,9 +19,10 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
   onPlace?: PlaceLibrarySymbol;
   onClose(): void;
   setBusy(value: boolean): void;
-  lastSearch: { current: string };
+  lastSearch: { current: { phrase: string; deep: boolean } };
 }) {
-  const [search, setSearch] = useState(lastSearch.current);
+  const [search, setSearch] = useState(lastSearch.current.phrase);
+  const [deep, setDeep] = useState(lastSearch.current.deep);
   const [items, setItems] = useState<FlaLibraryCandidate[]>([]);
   const [next, setNext] = useState<FlaLibraryCursor | null>(null);
   const [skipped, setSkipped] = useState(0);
@@ -52,11 +53,12 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
   };
   const finish = (id: number) => { if (generation.current === id) setActivity(undefined); };
 
-  async function find(cursor?: FlaLibraryCursor) {
+  async function find(cursor?: FlaLibraryCursor, includeLibrary = deep) {
     const id = restart('search');
-    const phrase = cursor ? lastSearch.current : search.trim();
+    const phrase = cursor ? lastSearch.current.phrase : search.trim();
     if (!cursor) {
-      lastSearch.current = phrase;
+      setDeep(includeLibrary);
+      lastSearch.current = { phrase, deep: includeLibrary };
       setItems([]);
       setSkipped(0);
       if (results.current) results.current.scrollTop = 0;
@@ -68,7 +70,8 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
     try {
       let current = cursor;
       do {
-        const page = await invoke({ kind: 'search', search: phrase, ...(current ? { cursor: current } : {}) });
+        const page = await invoke({ kind: 'search', search: phrase, ...(includeLibrary ? { includeLibrary } : {}),
+          ...(current ? { cursor: current } : {}) });
         if (id !== generation.current || page?.kind !== 'page') return;
         setSkipped(n => n + page.skipped);
         setNext(page.next);
@@ -103,8 +106,10 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
       if (generation.current !== id || result?.kind !== 'preview') return;
       if (result.code !== item.code || result.target.sourceLibraryItemName !== libraryItemName) throw Error('来源已变化，请重新搜索。');
       setFrame(result.target.selectedFrameIndex ?? 0);
-      setMode(index !== undefined && result.modes.includes('snapshot') ? 'snapshot'
-        : order.find(option => result.modes.includes(option)) ?? 'snapshot');
+      const insideLibrary = (item.location && item.location !== 'stage') || (item.frame ?? 1) > 1;
+      const preferred: Mode[] = index !== undefined || (insideLibrary && result.target.frameCount === 1)
+        ? ['snapshot', 'graphic', 'sequence'] : insideLibrary ? ['sequence', 'snapshot', 'graphic'] : order;
+      setMode(preferred.find(option => result.modes.includes(option)) ?? 'snapshot');
       setPreview(result);
     } catch (e) {
       if (id === generation.current) setPreview(undefined);
@@ -162,6 +167,8 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
       <Search size={16} aria-hidden="true" />
       <input type="search" ref={input} disabled={locked} aria-label="搜索元件" placeholder="元件名或 #短号"
         value={search} onChange={event => setSearch(event.target.value)} />
+      <IconButton aria-label="深入元件库" title="含嵌套部件和未上台元件" aria-pressed={deep} disabled={locked}
+        variant={deep ? 'primary' : 'secondary'} icon={<Layers size={16} />} onClick={() => void find(undefined, !deep)} />
       <Button type="submit" variant="secondary" disabled={locked}>搜索</Button>
       {activity && <span role="status">{activities[activity]}</span>}
       {activity && activity !== 'commit' && <Button variant="secondary" onClick={cancel}>取消</Button>}
@@ -169,9 +176,11 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
     <div className="fla-symbol-content">
       <div className="fla-symbol-list" ref={results}>
         {items.map(item => <button type="button" key={JSON.stringify([item.relativePath, item.libraryItemName])}
-          title={item.relativePath} aria-label={item.libraryItemName} aria-pressed={selected === item} disabled={locked}
+          title={[item.relativePath, item.libraryItemName, ...(item.parents ?? [])].join('\n')} aria-label={item.libraryItemName} aria-pressed={selected === item} disabled={locked}
           onClick={() => void show(item)}>
-          <span>{item.libraryItemName}</span><small>#{item.code}</small>
+          <span>{item.displayName || item.libraryItemName}</span>
+          <small>#{item.code}{item.location === 'nested' ? ' · ' + item.stageOwner
+            : item.location === 'unplaced' ? ' · 未上台' : item.location === 'unknown' ? ' · 归属待核对' : ''}</small>
         </button>)}
         {!activity && !items.length && !error && <span>没有匹配的元件</span>}
         {next && !activity && <Button variant="secondary" onClick={() => void find(next)}>继续查找</Button>}

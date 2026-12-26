@@ -694,6 +694,15 @@ export async function expandedXflVersion(document: string, signal?: AbortSignal)
   return folderVersion((await indexXflFolder(dirname(document), false, signal)).entries);
 }
 
+export async function* expandedXflLibraryEntries(document: string, signal: AbortSignal) {
+  const { root, entries } = await indexXflFolder(dirname(document), false, signal);
+  for (const entry of entries) {
+    if (/^LIBRARY\/.*\.xml$/iu.test(entry.name)) {
+      yield { name: entry.name, bytes: await readXflEntry(entry, root, signal) };
+    }
+  }
+}
+
 async function readXflFolder(sourcePath: string, stub: boolean, signal?: AbortSignal,
   expected?: ReturnType<typeof splitSelectedSourceVersion>): Promise<FlaSourceBytes> {
   try {
