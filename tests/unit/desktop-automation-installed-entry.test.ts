@@ -108,3 +108,16 @@ it('can follow the director guide and all its local reading links from an instal
   }
   expect(pending.has(guide)).toBe(true);
 });
+
+it('ships an independently callable study skill that opens the same offline lessons', () => {
+  const config = load(readFileSync('electron-builder.yml', 'utf8'));
+  const entry = config.extraResources.find(item => item.to === 'skills/panda-stage-director-study');
+  expect(entry).toBeDefined();
+  const study = readFileSync(path.join(entry!.from, 'SKILL.md'), 'utf8');
+  expect(load(study.split('---')[1]!)).toMatchObject({ name: 'panda-stage-director-study' });
+  const route = study.match(/\]\(([^)]+\/learn\.md)\)/u)?.[1];
+  expect(route).toBeTruthy();
+  const lessons = config.extraResources.find(item => item.to === 'skills/panda-stage-animation')!;
+  expect(path.join(entry!.to, route!)).toBe(path.join(lessons.to, 'director/learn.md'));
+  expect(readFileSync(path.join(lessons.from, 'director/learn.md'), 'utf8').trim()).not.toBe('');
+});
