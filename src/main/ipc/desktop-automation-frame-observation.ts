@@ -567,7 +567,7 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
   private bytes = 0;
   hits = 0;
   private fingerprints?: Map<string, string>;
-  private readonly sourceFiles = new Map<string, { digest: string; file: ObservationSourceFile }>();
+  private readonly sourceFiles = new Map<string, { digest: string; file: ObservationSourceFile; still?: boolean }>();
   private readonly borrowedStillSources = new Map<string, StillSourcePin>();
   private pendingReads = 0;
   private changedStillSource = false;
@@ -607,6 +607,24 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
       const key = this.key(root, asset);
       const digest = previous.fingerprints?.get(key);
       if (!digest) return false;
+      // A settled comparison need not keep pixels resident. Its verified
+      // static-image receipt can be rechecked against the live project path.
+      // Never establish stillness from the filename or the digest alone.
+      const pin = this.sourceFiles.get(key) ?? previous.sourceFiles.get(key);
+      if (this.trackStillFiles && pin?.still && pin.digest === digest && asset.sha256 === digest &&
+          (!this.fingerprints?.has(key) || this.fingerprints.get(key) === digest)) {
+        const byteLength = Number(pin.file.stat.size);
+        if (byteLength > remaining) return false;
+        this.sourceFiles.set(key, pin);
+        const state = await this.verifyStillSources(root, project, [{ assetId: asset.id,
+          sourceRelativePath: asset.relativePath, mimeType, sha256: digest, byteLength }]);
+        if (state === 'changed') this.changedStillSource = true;
+        if (state !== 'verified') return false;
+        this.fingerprints?.set(key, digest);
+        remaining -= byteLength;
+        this.hits++;
+        continue;
+      }
       if (await this.getByteLength(root, asset) > remaining) return false;
       const loaded = await this.read(root, project, asset);
       remaining -= loaded.bytes.byteLength;
@@ -675,8 +693,10 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
       if (trackFile) {
         const after = before && await observationSourceFile(root, asset.relativePath);
         if (before && after && before.path === after.path && sameFileIdentity(after.stat, before.stat) &&
-            after.stat.size === BigInt(loaded.bytes.byteLength)) this.sourceFiles.set(key, { digest, file: after });
-        else this.sourceFiles.delete(key);
+            after.stat.size === BigInt(loaded.bytes.byteLength)) {
+          this.sourceFiles.set(key, { digest, file: after,
+            still: asset.kind === 'image' && loaded.mimeType === asset.mimeType && isStillImageBytes(loaded.mimeType, loaded.bytes) });
+        } else this.sourceFiles.delete(key);
       }
     }
     if (asset.kind === 'image' && this.bytes + loaded.bytes.byteLength <= this.budgetBytes) {
@@ -709,7 +729,7 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
         if (!after || current.path !== after.path || !sameFileIdentity(after.stat, current.stat) ||
             actual.bytes.byteLength !== entry.byteLength || actual.mimeType !== entry.mimeType ||
             createHash('sha256').update(actual.bytes).digest('hex') !== entry.sha256) return 'changed';
-        this.sourceFiles.set(key, { digest: entry.sha256, file: after });
+        this.sourceFiles.set(key, { ...proof, file: after });
       } catch { return 'changed'; }
     }
     return 'verified';
@@ -742,9 +762,11 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
     });
   }
 
-  clear() {
+  clear(keepStillReceipts = false) {
     this.cache.clear();
-    this.sourceFiles.clear();
+    if (keepStillReceipts) {
+      for (const [key, proof] of this.sourceFiles) if (!proof.still) this.sourceFiles.delete(key);
+    } else this.sourceFiles.clear();
     this.borrowedStillSources.clear();
     this.bytes = 0;
   }
@@ -3617,7 +3639,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         }
         freezeLeases.clear();
         await confirmBorrowedStillSources();
-        batch.frozenMedia.clear();
+        batch.frozenMedia.clear(stagedCutProof && !batch.invalidated && !batch.cancelling);
         delete batch.cancelPreparation;
         const continuous = batch.continuousRows;
         const counts = batch.assessment.map(row => continuous
