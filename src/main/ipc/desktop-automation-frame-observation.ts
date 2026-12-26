@@ -10,7 +10,7 @@ import { assertEditorialReviewRange, editorialContinuityEvidence, editorialDefor
 import { collectExportPreparationMedia, evaluateExportPreparationSupport } from '../../domain/export-preparation';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { exportFrameTimeMs } from '../../domain/timeline/frame-grid';
-import { flatSilhouetteProjection, planFlatSilhouette } from '../../domain/services/FlatSilhouetteObservation';
+import { flatSilhouetteProjection, planFlatSilhouette, silhouetteUnavailableReason } from '../../domain/services/FlatSilhouetteObservation';
 import { prepareRepeatFrame } from '../services/export-repeat-frame';
 import { localFontSession } from '../services/export-visual-inputs';
 import { isFrozenStill, isStillImageBytes } from '../services/export-still-shot';
@@ -392,9 +392,10 @@ type Job = {
   timing?: { pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number; frozenInput?: 'built' | 'reused' };
   outputPath?: string; frames?: ObservedFrame[];
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean; silhouetteWindow?: true;
+  silhouetteStageSize?: { width: number; height: number };
   samples?: ReturnType<typeof evaluateSample>[]; fixedSupport?: RehearsalObservationAudit['fixedSupport']; loopSeam?: RehearsalObservationAudit['loopSeam']; jointContinuity?: RehearsalObservationAudit['jointContinuity'];
   geometry?: ReturnType<typeof readGeometry>;
-  unavailableSilhouette?: { times: number[]; fps: number; includeProtrusion?: true; root: string; session: ObservationCommand['session'] };
+  unavailableSilhouette?: { times: number[]; fps: number; reason: string; includeProtrusion?: true; root: string; session: ObservationCommand['session'] };
   comparison?: { jobId: string; snapshotId: string; revision: number; frames: PairedFrame[] };
   renderSettings: ExportOutputConfiguration; region?: ExportObservationRegion; error?: string; owned?: OwnedFrames; parent?: string; parentIdentity?: BigIntStats; expiry?: ReturnType<typeof setTimeout>;
 };
@@ -1108,7 +1109,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const frameSamples = times.map(shotTimeMs => ({ shotTimeMs, status: 'unknown' }));
       return {
         jobId: job.id, kind: 'silhouette-observation', status: 'unknown', revision: job.revision, temporary: true, retentionMs,
-        reason: '此镜头不能用独立普通图片与可核对的正式遮罩测量轮廓和遮挡。', measuredSamples: 0,
+        reason: job.unavailableSilhouette.reason, measuredSamples: 0,
         ...(includeProtrusion && { protrusionBasis: 'native-pixel-centers', peakAmongMeasuredSamples: null }),
         frameSamples, coverage: summarizeSilhouetteCoverage(frameSamples, fps),
       };
@@ -1343,7 +1344,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           visibleFraction: read.visibleAlphaFraction,
         } };
       }
-      if (read.outsideTorsoPixels === null) return { shotTimeMs, status: 'unknown' as const, ...read };
+      // When a reference leaves the frame only its distance is unknown.
+      // Preserve independent, verified visibility and its measured peak.
+      const visibilityMeasured = probe.includeVisibilityBreakdown && read.visibilityBreakdown?.visibleFraction != null;
+      if (!visibilityMeasured && read.outsideTorsoPixels === null)
+        return { shotTimeMs, status: 'unknown' as const, ...read };
       return { shotTimeMs, status: 'measured' as const, ...read };
     });
     const measuredSamples = frameSamples.filter(frame => frame.status === 'measured').length;
@@ -1355,6 +1360,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       (current, sample) => sample.status === 'measured' && typeof sample.protrusionPx === 'number' &&
         (!current || sample.protrusionPx > current.protrusionPx || (sample.protrusionPx === current.protrusionPx && sample.shotTimeMs < current.shotTimeMs))
         ? { shotTimeMs: sample.shotTimeMs, protrusionPx: sample.protrusionPx, farthestTipPixel: sample.farthestTipPixel ?? null } : current, null) : undefined;
+    // Compare only full-contour denominators. A missing optional raster can
+    // still yield useful in-stage numbers but cannot win this comparison.
+    const foreground = probe.includeVisibilityBreakdown ? frameSamples.reduce<{
+      shotTimeMs: number; foregroundLossFraction: number;
+    } | null>((best, sample) => {
+      if (sample.status !== 'measured' || sample.visibilityBreakdown?.scope !== 'full-contour-alpha') return best;
+      const { foregroundLossFraction } = sample.visibilityBreakdown;
+      if (foregroundLossFraction == null || best && (best.foregroundLossFraction > foregroundLossFraction ||
+        best.foregroundLossFraction === foregroundLossFraction && best.shotTimeMs <= sample.shotTimeMs)) return best;
+      return { shotTimeMs: sample.shotTimeMs, foregroundLossFraction };
+    }, null) : undefined;
     return { jobId: batch.id, kind: 'silhouette-observation', status, revision: batch.revision,
       ...(waitingForTurn(batch) && { queued: true, waitingForRenderer: true }), temporary: true, retentionMs, ...probe,
       basis: 'native-transparent-source-over', measuredSamples, frameSamples, mediaFreshness,
@@ -1363,7 +1379,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           ? 'see-frame-breakdown' : 'unknown',
       ...(stale && { invalidation: currentVersion ? 'current-media-not-verified' : 'project-version-changed' }),
       coverage: summarizeSilhouetteCoverage(frameSamples, silhouette.fps),
+      ...(probe.includeVisibilityBreakdown && { peakForegroundAmongMeasuredSamples: foreground }),
       ...(silhouette.plan.hasTipMask && { tipVisibilityBasis: 'formal-coverage-mask' }),
+      ...(silhouette.plan.wholeCharacter && { contourScope: 'composited-character-layer',
+        visibilityBasis: 'external-layers-only' }),
       ...(!silhouette.plan.hasFront && !silhouette.plan.verifiedPartTimes && { foregroundBasis: 'no-drawable-layer' }),
       ...(silhouette.plan.verifiedPartTimes && { contourScope: 'isolated-native-character-parts-in-stage-grid',
         visibilityBasis: 'unknown', distanceScope: 'in-frame-pixel-centers-only' }),
@@ -1829,9 +1848,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (!job.rehearsal) finishReview = beginBoundedRendererReuse?.();
         // ExportService owns hidden render exclusivity, PNG capture, and output publication.
         const epoch = job.allowPartialFrames || job.stillKey ? readVisualEpoch?.() : undefined;
+        // The private full-contour lane uses the existing formal Stage size
+        // override with the exact output dimensions prepared for this lane.
+        // No fit, camera change, snapshot mutation or reusable public raster.
+        const capture = job.silhouetteStageSize ? { ...frozen,
+          candidate: { ...frozen.candidate, stageSize: job.silhouetteStageSize } } : frozen;
         const native = job.silhouetteWindow
-          ? exporter.startPngSequenceExport(frozen, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region, true)
-          : exporter.startPngSequenceExport(frozen, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
+          ? exporter.startPngSequenceExport(capture, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region, true)
+          : exporter.startPngSequenceExport(capture, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
         job.nativeJobId = native.jobId;
         const captureStarted = performance.now();
         completed = await native.completion;
@@ -2109,7 +2133,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
     }
     if (geometryOnly || cmd.silhouetteProbe) {
-      if (cmd.silhouetteProbe) job.unavailableSilhouette = { times, fps: snapshot.project.fps, includeProtrusion: cmd.silhouetteProbe.includeProtrusion, root: projectRoot, session: cmd.session };
+      if (cmd.silhouetteProbe) job.unavailableSilhouette = { times, fps: snapshot.project.fps, reason: silhouetteUnavailableReason(shot, cmd.silhouetteProbe),
+        includeProtrusion: cmd.silhouetteProbe.includeProtrusion, root: projectRoot, session: cmd.session };
       else {
         try { job.geometry = readGeometry(snapshot.project, shot, times, cmd); }
         catch { return fail('COMMAND_FAILED', 'Formal trajectory evaluation could not be completed.'); }
@@ -3453,12 +3478,15 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             }
             if (times.some(time => time >= target.durationMs)) throw new Error('The common sample times are outside this candidate.');
             const id = randomUUID();
+            const silhouetteStageSize = silhouette?.plan.lanes[action.candidateIds.indexOf(variant.id)]?.offset?.stageSize;
             const cmd: ObservationCommand = { name: 'observe.frames', session, expectedRevision: action.expectedRevision,
               jobId: id, shotId: action.shotId, samples: { kind: 'times', timesMs: times }, output: action.output,
               cameraMode: action.cameraMode, region: action.region, layerIds: action.layerIds };
             const job: Job = { id, signature: '', comparisonKey: '', projectId: session.projectId, instanceId: session.instanceId,
               revision: batch.revision, shotId: action.shotId, count: times.length, status: 'running', cancelling: false,
-              region: action.region, renderSettings, allowPartialFrames: Boolean(silhouette), ...(silhouette?.nativeWindow && { silhouetteWindow: true as const }), rehearsal: { baseline: frozenBaseline, project: preview } };
+              region: action.region, silhouetteStageSize,
+              renderSettings: silhouetteStageSize ? { ...renderSettings, ...silhouetteStageSize } : renderSettings,
+              allowPartialFrames: Boolean(silhouette), ...(silhouette?.nativeWindow && { silhouetteWindow: true as const }), rehearsal: { baseline: frozenBaseline, project: preview } };
             job.beatLabels = plan?.beatLabels;
             job.trajectory = action.includeTrajectory;
             if (geometryOnly) {
@@ -3486,7 +3514,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (silhouette && !batch.cancelling && sameSnapshot(getIdentity(projectRoot), frozenBaseline)) {
           const samples = new Map<number, ReturnType<typeof measureSilhouetteAlpha>>();
           for (const time of silhouette.times) {
-            if (silhouette.plan.verifiedPartTimes && !silhouette.plan.verifiedPartTimes.has(time)) continue;
+            const verified = silhouette.plan.verifiedPartTimes ?? silhouette.plan.verifiedLayerTimes;
+            if (verified && !verified.has(time)) continue;
             if (batch.cancelling || !sameSnapshot(getIdentity(projectRoot), frozenBaseline)) break;
             try {
               const bytes = await Promise.all(batch.assessment.map(({ job }) => {
@@ -3495,12 +3524,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               }));
               const byRole = new Map(silhouette.plan.lanes.map(({ role }, index) => [role, bytes[index]] as const));
               const tip = byRole.get('tip'), torso = byRole.get('torso'), front = byRole.get('front'), clippedTip = byRole.get('clipped-tip');
-              if (tip && torso && (!silhouette.plan.hasFront || front) && (!silhouette.plan.hasTipMask || clippedTip) &&
+              if (tip && (torso || !silhouette.probe.torsoLayerId) && (!silhouette.plan.hasFront || front) && (!silhouette.plan.hasTipMask || clippedTip) &&
                   !batch.cancelling && sameSnapshot(getIdentity(projectRoot), frozenBaseline)) {
                 const measured = measureSilhouetteAlpha(renderSettings.width, renderSettings.height,
                   tip, torso, front, silhouette.probe.includeProtrusion, clippedTip,
                   silhouette.plan.fullContourOffset && {
                     offset: silhouette.plan.fullContourOffset, png: byRole.get('full-tip'), contributionKnown: !silhouette.plan.verifiedPartTimes,
+                    wholeCharacter: silhouette.plan.wholeCharacter,
                   });
                 const visibilityKnown = !silhouette.plan.verifiedPartTimes;
                 samples.set(time, visibilityKnown ? measured : { ...measured, visibleAlphaFraction: null,

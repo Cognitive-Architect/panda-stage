@@ -50,6 +50,37 @@ import { prepareShotCamera } from '../../src/domain/shot-camera';
 import { resizeShotDurationNonDestructive } from '../../src/domain/services/TimelineIntelligenceService';
 import { buildProject, IDS } from './domain/testProject';
 
+it('isolates a held PNG character, its prop and real foreground on the shot 14 grid', () => {
+  const base = buildProject();
+  const [back, prop, actor] = base.shots[0]!.layers;
+  const control = { ...back!, source: { kind: 'control' }, x: 0, y: 0, zIndex: 2 };
+  const project = ProjectSchema.parse({ ...base, characters: [{ ...base.characters[0], mode: 'composite',
+    bodyAssetId: IDS.assetChar, facePlacement: { offsetX: 20, offsetY: -10, scale: 0.45 } }],
+    shots: [{ ...base.shots[0], backgroundLayerId: null, layers: [
+      { ...actor, x: 120, y: 440, parentLayerId: control.id, zIndex: 1, flipX: true, rotationDeg: 5 },
+      control, { ...prop, opacity: 0.5, zIndex: 3 }],
+    timelineEvents: [{ id: crypto.randomUUID(), type: 'expression', layerId: IDS.layerChar, startMs: 42, endMs: 42,
+      expressionId: IDS.expressionAngry }] }] });
+  const shot = project.shots[0]!;
+  const probe = { tipLayerId: IDS.layerChar, torsoLayerId: IDS.layerAsset, includeVisibilityBreakdown: true as const };
+  const plan = planFlatSilhouette(project, shot, probe, [0, 42]);
+  expect(plan?.lanes.find(row => row.role === 'front')?.layers).toEqual(new Set([IDS.layerAsset]));
+  expect(plan?.fullContourOffset?.x).toBeGreaterThan(0);
+  const opposite = planFlatSilhouette(project, shot, { ...probe, tipLayerId: IDS.layerAsset, torsoLayerId: IDS.layerChar }, [0, 42]);
+  expect(opposite?.hasFront).toBe(false);
+  expect(planFlatSilhouette(project, shot, { ...probe, torsoLayerId: control.id }, [0])).toBeUndefined();
+  const fade = ProjectSchema.parse({ ...project, shots: [{ ...shot, timelineEvents: [...shot.timelineEvents, {
+    id: crypto.randomUUID(), type: 'opacity', layerId: IDS.layerAsset,
+    startMs: 0, endMs: 42, from: 0.5, to: 0, easing: 'linear',
+  }] }] });
+  const one = { tipLayerId: IDS.layerChar, includeVisibilityBreakdown: true as const };
+  expect(planFlatSilhouette(fade, fade.shots[0]!, one, [0, 42])?.lanes.map(row => row.role)).toEqual(['tip', 'front', 'full-tip']);
+  const sharedZ = { ...shot, layers: shot.layers.map(row => row.id === control.id ? { ...row, zIndex: 1 } : row) };
+  expect(planFlatSilhouette(project, sharedZ, one, [0])?.hasFront).toBe(true);
+  const unsupported = { ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, depth: 1 } : layer) };
+  expect(planFlatSilhouette(project, unsupported, probe, [0])).toBeUndefined();
+});
+
 it('isolates explicit adaptive Parts without changing source pivot or pose and rejects ambiguous selection', () => {
   const base = buildProject();
   const ids = ['71000000-0000-4000-8000-000000000001', '71000000-0000-4000-8000-000000000002'];
@@ -127,6 +158,23 @@ it('isolates explicit adaptive Parts without changing source pivot or pose and r
   expect(planFlatSilhouette(hidden, hidden.shots[0]!, probe, [0])).toBeUndefined();
 });
 
+it('extends the capture without moving the native origin or accepting resampled pixels', () => {
+  const tip = png([[2, 7]]), torso = png([[2, 6]]), foreground = png([[2, 7, 128]]);
+  const stageSize = { width: 6, height: 12 };
+  const data = new Uint8Array(6 * 12 * 4);
+  data[(7 * 6 + 2) * 4 + 3] = 255;
+  data[(8 * 6 + 2) * 4 + 3] = 255;
+  const capture = () => encodeRgbaPng({ ...stageSize, data });
+  const full = { offset: { x: 0, y: 0, stageSize }, wholeCharacter: true, contributionKnown: true };
+  const read = (bytes?: Uint8Array) => measureSilhouetteAlpha(width, height, tip, torso, foreground, false, undefined,
+    { ...full, png: bytes }).visibilityBreakdown;
+  expect(read(capture())).toMatchObject({ scope: 'full-contour-alpha', fullContourAlpha: 510, outOfStageLossFraction: 0.5,
+    foregroundLossFraction: 128 / 510, fullContourVisibleFraction: 127 / 510, selfClipLossFraction: null });
+  expect(read()).toMatchObject({ scope: 'in-stage-alpha-only', fullContourVisibleFraction: null });
+  data[(7 * 6 + 2) * 4 + 3] = 254;
+  expect(read(capture())?.scope).toBe('in-stage-alpha-only');
+});
+
 it('proves complete raster alpha with integer pan, and rejects mismatched grid evidence', () => {
   const tip = png([[0, 2], [1, 2]]), torso = png([[0, 2]]), front = png([[0, 2], [1, 2, 128]]);
   const complete = png([[1, 2], [2, 2], [3, 2], [4, 2]]);
@@ -135,6 +183,10 @@ it('proves complete raster alpha with integer pan, and rejects mismatched grid e
   expect(result.visibilityBreakdown).toMatchObject({ scope: 'full-contour-alpha', outOfStageLossFraction: 0.5,
     fullContourAlpha: 1020, inStageContourAlpha: 510, maskLossFraction: 0,
     foregroundLossFraction: (255 + 128) / 1020, fullContourVisibleFraction: 127 / 1020 });
+  expect(measureSilhouetteAlpha(width, height, tip, torso, front, false, undefined,
+    { ...evidence, wholeCharacter: true }).visibilityBreakdown).toMatchObject({
+      scope: 'full-contour-alpha', outOfStageLossFraction: 0.5, fullContourVisibleFraction: 127 / 1020,
+      selfClipLossFraction: null, selfOcclusionLossFraction: null, foregroundLossFraction: (255 + 128) / 1020 });
   expect(measureSilhouetteAlpha(width, height, tip, torso, front, false, undefined,
     { ...evidence, offset: { x: 2, y: 0 } }).visibilityBreakdown?.scope).toBe('in-stage-alpha-only');
   expect(measureSilhouetteAlpha(width, height, tip, torso, front, false, undefined,

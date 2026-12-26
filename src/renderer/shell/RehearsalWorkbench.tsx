@@ -1213,6 +1213,17 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     </section>}
     {session && currentProject?.id === projectId && <SilhouetteObservationControls
       key={[session.sessionId, session.instanceId, shot.id, revision].join(':')} project={currentProject} shot={shot}
+      getVisibilityEpoch={() => currentScope.current.visibilityEpoch}
+      onSeek={timeMs => {
+        if (!currentScope.current.visible || currentScope.current.session !== session) return;
+        const current = editorProjectStore.getSnapshot();
+        if (!visible || !current || current.project.id !== session.projectId || current.revision !== revision ||
+            editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shot.id) {
+          setError('工程或镜头已变化，请重新测量图层遮挡。'); return;
+        }
+        timelineUiStore.seek(timeMs, shot.durationMs);
+        onClose();
+      }}
       revision={revision} session={session} currentTimeMs={currentTimeMs} blocked={pending || !visible} />}
     {session && observationSetId && observationGroups.length > 0 && frameCount > 0 && <>
       {observationGroups.map(group => <div key={group.setId} hidden={group.setId !== observationSetId}>
