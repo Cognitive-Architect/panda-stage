@@ -23,7 +23,7 @@
  */
 
 import path from 'node:path';
-import { placeLayerWithOptions } from '../../domain/services/LayerPlacementService';
+import { fitImportedLayer, placeLayerWithOptions } from '../../domain/services/LayerPlacementService';
 import { randomUUID } from 'node:crypto';
 import {
   FlaStaticSnapshotCommitRequestSchema,
@@ -353,7 +353,7 @@ export class FlaStaticSnapshotCommitService {
       updatedAt: this.now().toISOString(),
     }) : current.project;
     const placed = request.placement && placeLayerWithOptions(imported, request.placement.shotId,
-      { kind: 'image', assetId: asset.id }, request.placement, id => {
+      { kind: 'image', assetId: asset.id }, fitImportedLayer(imported, validatedPng, request.placement), id => {
         if (id !== asset.id) throw Error('The selected snapshot is not available.');
       });
     const nextProject = placed?.project ?? imported;

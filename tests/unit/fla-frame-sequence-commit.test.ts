@@ -231,6 +231,16 @@ afterEach(async () => {
 });
 
 describe('R2-G frame sequence commit: happy path', () => {
+  it('fits the union of all frame bounds at one scale on the first placement', async () => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Pan', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const frames = [makeFrame(0), makeFrame(1, 0, 8, 8, { x: 3832, y: 0, width: 8, height: 8 })];
+    const service = h.createService({ sequenceStore: fakeSequenceStore(frames) });
+    const response = await service.commit({ ...request(h, frames, { importAsAnimation: true }), placement: { shotId } });
+    expect(response).toMatchObject({ ok: true, project: { shots: [{ layers: [{ scaleX: 0.5, scaleY: 0.5 }] }] } });
+  });
+
   it('saves the verified animation directly to a shot and leaves no frames on rejected placement', async () => {
     const h = await harness();
     h.setCurrent(new ShotService().create(h.current.project, { name: 'Arrival', durationMs: 3000 }), 0);

@@ -329,6 +329,17 @@ describe('FlaStaticSnapshotCommitService', () => {
     );
   });
 
+  it.each([[undefined, 0.5], [0.75, 0.75]])('fits a tall snapshot unless a scale is specified (%s)', async (initialScale, expected) => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Tower', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const { png, sha256 } = makePng(8, 2160);
+    const confirmed = { ...confirmedPreview(png, sha256), height: 2160 };
+    const service = h.createService({ previewStore: previewStore(confirmed) });
+    const result = await service.commit({ ...request(h, confirmed), placement: { shotId, initialScale } });
+    expect(result).toMatchObject({ ok: true, project: { shots: [{ layers: [{ scaleX: expected, scaleY: expected }] }] } });
+  });
+
   it('saves a selected image and its layer together, reusing the image across placements', async () => {
     const h = await harness();
     h.setCurrent(new ShotService().create(h.current.project, { name: 'Close-up', durationMs: 3000 }), 0);

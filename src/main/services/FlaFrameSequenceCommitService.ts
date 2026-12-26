@@ -48,7 +48,7 @@
  */
 
 import path from 'node:path';
-import { placeLayerWithOptions } from '../../domain/services/LayerPlacementService';
+import { fitImportedLayer, placeLayerWithOptions } from '../../domain/services/LayerPlacementService';
 import { assertShotEditable } from '../../domain/models/shotFinal';
 import { randomUUID } from 'node:crypto';
 import {
@@ -539,7 +539,8 @@ export class FlaFrameSequenceCommitService {
     }
     const placed = request.placement && animation && placeLayerWithOptions(nextProject, request.placement.shotId,
       { kind: 'animation', animationId: animation.id, startTimeMs: request.placement.startTimeMs ?? 0 },
-      request.placement, () => { throw Error('Expected an animation, not a single image.'); });
+      fitImportedLayer(nextProject, animation.source.canvas, request.placement),
+      () => { throw Error('Expected an animation, not a single image.'); });
     if (placed) nextProject = placed.project;
     // An all-duplicate PNG animation still changes the formal Project by
     // adding a definition. Regular image imports only change it for new PNGs.
