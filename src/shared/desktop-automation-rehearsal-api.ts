@@ -318,6 +318,7 @@ export const RehearsalPendingAdoptionSchema = z.strictObject({
   projectId: z.uuid(), source: DraftSourceSchema, shotIds: DraftShotIdsSchema, adoptionGate: RehearsalAdoptionGateSchema,
 });
 export type RehearsalPendingAdoption = z.infer<typeof RehearsalPendingAdoptionSchema>;
+const ReturnReviewSchema = z.strictObject({ candidateTakeId: z.uuid(), reason: z.string().trim().min(1).max(240) });
 export const RehearsalDraftSchema = z.strictObject({
   version: z.literal(1), id: RehearsalDraftIdSchema, projectId: z.uuid(), projectSchemaVersion: z.number().int().positive(),
   source: DraftSourceSchema,
@@ -325,7 +326,12 @@ export const RehearsalDraftSchema = z.strictObject({
   assemblyHandRepair: AssemblyHandRepairOperationGuardSchema.optional(),
   historicalConflict: z.literal(true).optional(),
   occurrenceKeyArchive: z.strictObject({ input: OccurrenceKeyReworkInputSchema,
-    baselineRevision: TimeMsSchema, decision: z.enum(['proposed', 'conflict', 'accepted']),
+    baselineRevision: TimeMsSchema, decision: z.enum(['proposed', 'conflict', 'accepted', 'returned']),
+    returnReview: ReturnReviewSchema.extend({
+      layerName: z.string().trim().min(1).max(200), originalValue: z.number().finite(),
+      takeId: z.uuid().optional(), takeName: z.string().trim().min(1).max(200).optional(),
+      sample: z.strictObject({ frame: TimeMsSchema, timeMs: TimeMsSchema, sourceTimeMs: TimeMsSchema }),
+    }).optional(),
     conflict: z.string().max(500).optional(), takeId: z.uuid().optional(), acceptedRevision: TimeMsSchema.optional(),
     selectionItems: z.array(z.strictObject({ kind: z.enum(['motion','expression']), layerId: z.uuid(), eventId: z.uuid().optional(),
       startMs: TimeMsSchema, endMs: TimeMsSchema, status: z.enum(['ready','conflict','unchanged']), reason: z.string().max(500).optional(),
@@ -444,6 +450,11 @@ export const RehearsalDraftSchema = z.strictObject({
   draft.shotIds.length === 1 && draft.shotIds[0] === draft.occurrenceKeyArchive.input.shotId &&
   draft.projectId === draft.occurrenceKeyArchive.input.projectId &&
   !draft.allowSharedScenes && !draft.allowSharedDefinitions &&
+  (draft.occurrenceKeyArchive.decision === 'returned'
+    ? draft.occurrenceKeyArchive.input.property === 'transform.offsetX' && !draft.occurrenceKeyArchive.conflict &&
+      Boolean(draft.occurrenceKeyArchive.returnReview) &&
+      (!draft.occurrenceKeyComparison || draft.occurrenceKeyArchive.returnReview?.candidateTakeId === draft.occurrenceKeyComparison.candidateTakeId)
+    : !draft.occurrenceKeyArchive.returnReview) &&
   (draft.occurrenceKeyArchive.decision === 'accepted' ? Boolean(draft.occurrenceKeyArchive.takeId && draft.occurrenceKeyArchive.acceptedRevision !== undefined)
     : !draft.occurrenceKeyArchive.takeId && draft.occurrenceKeyArchive.acceptedRevision === undefined),
   'Occurrence archives describe facts, never authorize source changes.'
@@ -875,7 +886,8 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('extract-motion'), setId: z.uuid(), candidateId: z.uuid(),
       expectedRevision: z.number().int().nonnegative(), shotId: z.uuid(), layerId: z.uuid(),
       title: z.string().trim().min(1).max(120), startMs: z.number().int().nonnegative(), endMs: z.number().int().positive() }),
-    z.strictObject({ kind: z.literal('retain'), setId: z.uuid(), candidateId: z.uuid(), draftId: RehearsalDraftIdSchema.optional(), expectedRevision: z.number().int().nonnegative() }),
+    z.strictObject({ kind: z.literal('retain'), setId: z.uuid(), candidateId: z.uuid(), draftId: RehearsalDraftIdSchema.optional(),
+      returnReview: ReturnReviewSchema.optional(), expectedRevision: z.number().int().nonnegative() }),
     z.strictObject({ kind: z.literal('resume'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative(), occurrencePreview: z.strictObject({ variant: z.enum(['original', 'candidate']), sequenceId: z.uuid(), occurrenceId: z.uuid(), frame: z.int().nonnegative().optional() }).optional() }),
     z.strictObject({ kind: z.literal('list-drafts'), expectedRevision: z.int().nonnegative(),
       offset: z.int().nonnegative().optional(), limit: z.int().min(1).max(50).optional() }),

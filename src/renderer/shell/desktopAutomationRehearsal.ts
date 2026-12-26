@@ -124,7 +124,7 @@ type SequencePlan = {
 type Set = {
   assetReplacement?: true;
   occurrenceKey?: { input: OccurrenceKeyReworkInput; review?: { revision: number; source: Project;
-    plan: Extract<ReturnType<typeof planOccurrenceKeyRework>, { status: 'ready' }>; viewed: boolean };
+    plan: Extract<ReturnType<typeof planOccurrenceKeyRework>, { status: 'ready' }>; viewed: boolean; returned?: boolean };
     accepted?: { revision: number; takeId: string }; conflict?: string; acceptedArchive?: RehearsalDraft };
   ensembleGrip?: true;
   ensembleFraming?: true;
@@ -1076,7 +1076,23 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       collectExportPreparationMedia({ ...view, shots: editorialClock(view).spans.map(span => span.shot) },
         undefined, undefined, selectExportAudioGroups(view)).map(({ asset }) => [asset.id, asset] as const))).values()];
   }
-  function occurrenceArchive(set: Set, draftId: string, reviewed = set.occurrenceKey?.review) {
+  function readOccurrenceTarget(project: Project, input: OccurrenceKeyReworkInput) {
+    if (input.property !== 'transform.offsetX' || !project.editorialSequences?.some(row => row.id === input.sequenceId)) return;
+    const span = editorialClock(editorialView(project, input.sequenceId)).spans.find(row => row.occurrence?.id === input.occurrenceId);
+    if (!span || span.shot.id !== input.shotId || input.keyTimeMs < span.sourceInMs || input.keyTimeMs >= span.sourceOutMs) return;
+    const layer = span.shot.layers.find(row => row.id === input.layerId);
+    const track = layer?.shotMotion?.tracks.find(row => row.property === input.property && row.target.kind === 'layer' && row.target.layerId === input.layerId);
+    const key = track?.keys.find(row => row.timeMs === input.keyTimeMs);
+    if (!layer || !key) return;
+    const takeSet = project.shotTakes?.find(row => row.shotId === input.shotId);
+    const takeId = span.occurrence?.takeId ?? takeSet?.activeId;
+    const take = takeSet?.takes.find(row => row.id === takeId);
+    if (takeId && !take) return;
+    return { layerId: layer.id, layerName: layer.name, value: key.value, sourceTimeMs: key.timeMs,
+      ...(take && { takeId: take.id, takeName: take.name }) };
+  }
+  function occurrenceArchive(set: Set, draftId: string, reviewed = set.occurrenceKey?.review,
+    returnReview?: NonNullable<RehearsalDraft['occurrenceKeyArchive']>['returnReview']) {
     const proposal = set.occurrenceKey!;
     if (proposal.acceptedArchive) return { ...proposal.acceptedArchive, id: draftId };
     const original = planOccurrenceKeyRework(set.base, set.base, proposal.input);
@@ -1089,7 +1105,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       goal: set.goal, label: '限定出场 · 返工事实', shotIds: set.shotIds,
       changes: nativeReceiptChanges(reviewed?.viewed && !proposal.conflict ? reviewed.plan.changes : original.changes), baselineShots: [span.shot], historicalConflict: true,
       occurrenceKeyArchive: { input: proposal.input, baselineRevision: reviewed?.viewed && !proposal.conflict ? reviewed.revision : set.revision,
-        decision: proposal.accepted ? 'accepted' : proposal.conflict ? 'conflict' : 'proposed',
+        decision: returnReview ? 'returned' : proposal.accepted ? 'accepted' : proposal.conflict ? 'conflict' : 'proposed',
+        ...(returnReview && { returnReview }),
         ...(selected && { selectionItems: selected.map(({ kind, layerId, eventId, startMs, endMs, status, reason }) =>
           ({ kind, layerId, eventId, startMs, endMs, status, ...(reason && { reason: reason.slice(0,500) }) })) }),
         ...(proposal.conflict && { conflict: proposal.conflict.slice(0, 500) }),
@@ -1287,10 +1304,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'REVISION_CONFLICT', message: '可见手框关联实际素材尚未重新核验。' };
       }
       if (action.kind === 'occurrence-key-review') {
-        if (action.comparison && (!action.preview || action.preview === 'current' || proposal.review?.plan.takeId !== action.comparison.candidateTakeId ||
+        if (action.comparison && (!action.preview || action.preview === 'current' || proposal.review?.returned || proposal.review?.plan.takeId !== action.comparison.candidateTakeId ||
           proposal.review.source !== editor.current.project || proposal.review.revision !== editor.current.revision))
           return { ok: false, code: 'REVISION_CONFLICT', message: '邻帧比较必须来自本次已核对的同一修订与演法。' };
-        if (!proposal.review || proposal.review.source !== editor.current.project || proposal.review.revision !== editor.current.revision) {
+        if (!proposal.review || proposal.review.returned || proposal.review.source !== editor.current.project || proposal.review.revision !== editor.current.revision) {
           const plan = planOccurrenceKeyRework(set.base, editor.current.project, proposal.input);
           proposal.review = undefined;
           if (plan.status !== 'ready') {
@@ -1324,7 +1341,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       const review = proposal.review;
       if (!review || review.source !== editor.current.project || review.revision !== editor.current.revision ||
-          review.plan.takeId !== action.candidateTakeId || !review.viewed)
+          review.plan.takeId !== action.candidateTakeId || !review.viewed || review.returned)
         return { ok: false, code: 'REVISION_CONFLICT', message: '须重新预览当前版本的确切候选，不能采纳旧候选。' };
       const revision = editor.commit(review.plan.candidateProject, '采纳指定出场局部返工');
       proposal.accepted = { revision, takeId: review.plan.takeId };
@@ -1335,11 +1352,31 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         currentRevision: revision, currentPinMatches: true,
         ...(proposal.acceptedArchive ? { retainedDraft: proposal.acceptedArchive } : { archiveStatus: 'unavailable' }) });
     }
+    if (action.kind === 'retain' && action.returnReview && !sets.get(action.setId)?.occurrenceKey)
+      return { ok: false, code: 'INVALID_REQUEST', message: '请选定要退回的出场返工候选。' };
     if (action.kind === 'retain' && sets.get(action.setId)?.occurrenceKey) {
       const set = sets.get(action.setId)!;
       if (action.expectedRevision !== editor.current.revision || action.candidateId !== set.id)
         return { ok: false, code: 'REVISION_CONFLICT', message: '请确认当前留档范围。' };
-      const archive = occurrenceArchive(set, action.draftId ?? (set.occurrenceKey!.accepted ? set.id : crypto.randomUUID()));
+      const { input, review, accepted } = set.occurrenceKey!;
+      if (action.returnReview) {
+        if (input.property !== 'transform.offsetX' || accepted || !review?.viewed || review.source !== editor.current.project ||
+            review.revision !== editor.current.revision || review.plan.takeId !== action.returnReview.candidateTakeId)
+          return { ok: false, code: 'REVISION_CONFLICT', message: '请先试看当前出场的确切横移候选再退回。' };
+        const evidence = compareOccurrenceKeyNeighborhood(review.source, review.plan.candidateProject, input);
+        const sample = evidence?.frames[1]?.sample;
+        const original = readOccurrenceTarget(review.source, input);
+        if (!sample || !original)
+          return { ok: false, code: 'REVISION_CONFLICT', message: '未找到原对象或实际比较画格。' };
+        const retainedDraft = occurrenceArchive(set, action.draftId ?? review.plan.takeId, review, {
+          ...action.returnReview, layerName: original.layerName, originalValue: original.value, sample,
+          ...(original.takeId && { takeId: original.takeId, takeName: original.takeName }),
+        });
+        // Retrying storage is safe. Accepting this take after a return is not.
+        review.returned = true;
+        return result({ status: 'draft-ready', retainedDraft, revision: review.revision });
+      }
+      const archive = occurrenceArchive(set, action.draftId ?? (accepted ? set.id : crypto.randomUUID()));
       return result({ status: 'draft-ready', retainedDraft: archive, revision: editor.current.revision });
     }
     if (action.kind === 'release' && !action.candidateId && sets.get(action.setId)?.occurrenceKey) {
@@ -2670,12 +2707,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current revision; drafts from another Project schema cannot be resumed.' };
       }
       if (draft.occurrenceKeyArchive) {
+        const { input } = draft.occurrenceKeyArchive;
+        const currentTarget = draft.occurrenceKeyArchive.returnReview && readOccurrenceTarget(editor.current.project, input);
         const facts = { status: 'occurrence-key-archive', draftId: draft.id,
+          ...(currentTarget && { currentTarget }),
           archive: draft.occurrenceKeyArchive, changes: draft.changes, revision: editor.current.revision,
           message: '原返工事实仅供查看；须从当前出场重新授权，不重播旧指令。' };
         try {
           const comparison = restoreOccurrenceComparison(draft);
-          const { input } = draft.occurrenceKeyArchive;
           const neighborhood = compareOccurrenceKeyNeighborhood(comparison.original, comparison.candidate, input);
           const comparisonFacts = { ...facts, ...(neighborhood && { neighborhood }),
             ...(input.property === 'transform.offsetX' && !neighborhood?.frames[1]?.sample && { comparisonUnavailable: true }) };
