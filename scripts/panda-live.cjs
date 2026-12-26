@@ -692,7 +692,7 @@ async function findLiveSessions(options) {
   return [...new Map(sessions.map(session => [session.info.sessionId, session])).values()];
 }
 
-const visualCommands = ['library.preview', 'asset.image.read', 'animation.frame.read',
+const visualCommands = ['library.preview', 'library.inspect.status', 'asset.image.read', 'animation.frame.read',
   'character.appearance.read', 'fla.inspect.preview.status', 'fla.inspect.parts.status', 'fla.inspect.parts.refetch'];
 
 async function deliverImages(data, folder) {
@@ -845,7 +845,7 @@ async function runStoryboard(descriptor, input, folder) {
 
 const flaBatch = {
   name: 'fla.batch', limit: 4, atomic: false,
-  operations: ['fla.inspect.start', 'fla.inspect.preview', 'fla.raster.import', 'fla.snapshot.import',
+  operations: ['library.inspect', 'fla.inspect.start', 'fla.inspect.preview', 'fla.raster.import', 'fla.snapshot.import',
     'fla.graphic.import', 'fla.sequence.import', 'fla.parts.import'],
   parameters: 'operations: [{name, params}] using each command help. Imports require outer session and expectedRevision.',
 };
@@ -876,9 +876,10 @@ async function runFlaBatch(descriptor, input, folder) {
         process.stderr.write(JSON.stringify({ index: steps.length, name, ...ids }) + '\n');
         while (result.ok && result.data.status === 'running') {
           await new Promise(resolve => setTimeout(resolve, 250));
-          result = await command(descriptor, preview ? 'fla.inspect.preview.status' : 'fla.inspect.status', ids);
+          result = await command(descriptor, preview ? 'fla.inspect.preview.status'
+            : name === 'library.inspect' ? 'library.inspect.status' : 'fla.inspect.status', ids);
         }
-        if (result.ok && folder && preview) await deliverImages(result.data, folder);
+        if (result.ok && folder && (preview || name === 'library.inspect')) await deliverImages(result.data, folder);
       }
     } catch (error) {
       result = { ok: false, code: 'CLI_ERROR', message: error.message };

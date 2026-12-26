@@ -2044,6 +2044,11 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
       offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(24).optional(),
     })).min(1).max(16).optional(),
   }),
+  z.strictObject({ name: z.literal('library.inspect'), root: ProjectPathSchema,
+    relativePath: z.string().min(1).max(32_767), expectedSource: z.string().min(1).max(256),
+    libraryItemName: z.string().min(1).max(32_767), frameIndex: TimeMsSchema.optional() }),
+  z.strictObject({ name: z.literal('library.inspect.status'), jobId: z.uuid() }),
+  z.strictObject({ name: z.literal('library.inspect.cancel'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select']).optional(), candidates: z.array(z.strictObject({
     flaJobId: z.uuid().optional(),
     root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), expectedSource: z.string().min(1).max(256).optional(),

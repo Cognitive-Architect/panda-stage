@@ -402,7 +402,8 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 
   - 支持原名片段、简单的「找」「帮我找一下」和分开的乱序条件。所有词必须落在同一个完整库名。按来源顺序和舞台引用顺序返回，保留同名异路径。每个文件内同一完整库名合并展示第一次引用及 `occurrences`。结果的 `symbol` 包含 `libraryItemName / scene / sceneIndex / layer / frame`，场景序号及帧号从 1 开始。这里的帧是来源舞台引用所在的关键帧。隐藏层也可能被引用。内置相机不算素材。嵌套库内容、未上台项和视觉推断不在此范围。
   - 外层用 `fileOffset / fileLimit` 对 FLA 文件分段，内层用原有 `offset / limit` 对本段的命中分页。扫描会适时返回，`scan.filesScanned` 包括本次尝试的异常文件。先用同一 `fileOffset` 和返回的 `filesScanned` 作 `fileLimit` 取完各组非空 `nextOffset` 所指的页，再将 `scan.nextFileOffset` 用作下一段 `fileOffset`，重置各组结果偏移。两层都为 null 才到末尾。目录变动后重新检索。空页还可能有下一段。
-  - `FLA_STAGE_TOO_LARGE` 表示超过现有结构读取预算，`FLA_STAGE_UNAVAILABLE` 表示当前文件无法读出舞台结构。诊断与未命中分开处理。遇到问题仍能通过默认文件检索找到来源。正式使用前，用候选的 `root / relativePath / sourceVersion` 传给 `library.preview` 的 `root / relativePath / expectedSource` 并设 `mode: "select"`。调用回执的 `nextCommand`，精查后按完整库名与正式目录的 `target.sourceLibraryItemName` 核对，分别确认预览及可用能力。原生实例按下文场景首帧规则准备，核对对应的 `sourceSymbolId` 和来源位置，不按第一项猜选。
+  - `FLA_STAGE_TOO_LARGE` 表示超过现有结构读取预算，`FLA_STAGE_UNAVAILABLE` 表示当前文件无法读出舞台结构。诊断与未命中分开处理。遇到问题仍能通过默认文件检索找到来源。元件候选可直接调用返回的 `nextCommand`。`library.inspect` 只读取选中来源，核对版本并按完整库名精查。传 `jobId` 给 `library.inspect.status`，待 `status` 为 `completed` 后读取 `snapshot.target` 与单件 `pngBase64`，也可用 CLI 的 `--image-dir` 保存。可选的 `frameIndex` 是元件内部从 0 开始的帧，默认 0，与舞台出场帧独立。`library.inspect.cancel` 取消或释放此选择。来源换版后重新搜索，重名或缺失时不代用整场图。
+  - 如需逐步处理，用候选的 `root / relativePath / sourceVersion` 传给 `library.preview` 的 `root / relativePath / expectedSource` 并设 `mode: "select"`。调用回执的 `nextCommand`，精查后按完整库名与正式目录的 `target.sourceLibraryItemName` 核对，分别确认预览及可用能力。原生实例按下文场景首帧规则准备，核对对应的 `sourceSymbolId` 和来源位置，不按第一项猜选。
 
 
 - 一次查多个素材需求时，用同一组合法 `roots` 和 `queries: [{id:"walk",search:"走路",extensions:["fla"],limit:5},{id:"rain",search:"下雨",extensions:["wav"]}]`。程序只遍历一次，每组独立返回 `candidates / nextOffset`；同名来源不自动选，图像和 FLA 继续走既有预览／检查。本模式不要再传顶层 `search / extensions / offset / limit`。

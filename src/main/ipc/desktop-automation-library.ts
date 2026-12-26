@@ -142,7 +142,11 @@ export async function searchDesktopLibrary(
           else if (group.candidates.length === group.limit) {
             group.nextOffset = group.offset + group.candidates.length;
             break;
-          } else group.candidates.push(symbol ? { ...candidate, symbol } : candidate);
+          } else group.candidates.push(symbol ? { ...candidate, symbol,
+            inspection: { status: 'unverified', next: 'library.inspect' },
+            nextCommand: { name: 'library.inspect', params: { root, relativePath,
+              expectedSource: candidate.sourceVersion, libraryItemName: symbol.libraryItemName } },
+          } : candidate);
         }
       }
       if (!stage && groups.every(group => group.nextOffset !== null)) break source;
@@ -177,6 +181,54 @@ export async function searchDesktopLibrary(
   }
 }
 
+async function resolveLibrarySource(candidate: Preview['candidates'][number], select: boolean, hashes: HashService, signal: AbortSignal) {
+  const parts = candidate.relativePath.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..' || /[\\:]/u.test(part) || part.includes('\0'))) {
+    return { reason: 'INVALID_RELATIVE_PATH' } as const;
+  }
+  const root = await openRoot(candidate.root);
+  let source = root;
+  for (const part of parts) {
+    source = path.join(source, part);
+    if ((await lstat(source)).isSymbolicLink() || !isLibraryDescendant(root, await realpath(source))) {
+      throw new Error('Source is outside the selected root or traverses a link.');
+    }
+  }
+  source = await realpath(source);
+  const before = await lstat(source, { bigint: true });
+  if (!isLibraryDescendant(root, source) || !before.isFile()) throw new Error('Source is not a contained file.');
+  const { kind, mime } = identifyLibrarySource(source);
+  const sourceVersion = selectedSourceVersion(before);
+  if (!kind || (select && !candidate.expectedSource)) {
+    return { reason: kind ? 'EXPECTED_SOURCE_REQUIRED' : 'UNSUPPORTED_SOURCE_KIND' } as const;
+  }
+  if (candidate.expectedSource && candidate.expectedSource !== sourceVersion) {
+    return { reason: 'SOURCE_CHANGED' } as const;
+  }
+  // Only an explicit selection fingerprints the chosen file; search and
+  // ordinary previews never hash the library or all visible candidates.
+  const selectedVersion = select
+    ? withSelectedSourceDigest(sourceVersion, (await hashes.hashFile(source, signal, sourceVersion)).hex)
+    : sourceVersion;
+  return { source, sourceVersion, selectedVersion, kind, mime, before };
+}
+
+type Inspect = Extract<DesktopLibraryCommand, { name: 'library.inspect' }>;
+export async function inspectDesktopLibrary(command: Inspect, signal: AbortSignal,
+  start: (source: string, version: string, target: Pick<Inspect, 'libraryItemName' | 'frameIndex'>) => DesktopAutomationResult,
+): Promise<DesktopAutomationResult> {
+  const resolved = await resolveLibrarySource(command, true, new HashService(), signal);
+  signal.throwIfAborted();
+  if (resolved.reason || resolved.kind !== 'fla') {
+    return { ok: false, code: 'INVALID_REQUEST', message: resolved.reason ?? 'Expected an FLA candidate.' };
+  }
+  if (!await matchesSelectedSource(resolved.source, resolved.sourceVersion)) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
+  }
+  signal.throwIfAborted();
+  return start(resolved.source, resolved.selectedVersion, { libraryItemName: command.libraryItemName, frameIndex: command.frameIndex });
+}
+
 export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,
   signal: AbortSignal, audioProbe?: AudioMetadataProbe, flaInspection?: FlaInspectionLookup): Promise<DesktopAutomationResult> {
   const inspection = new MediaInspectionService();
@@ -187,38 +239,12 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
     for (const candidate of command.candidates) {
       signal.throwIfAborted();
       try {
-        const parts = candidate.relativePath.split('/');
-        if (parts.some(part => !part || part === '.' || part === '..' || /[\\:]/u.test(part) || part.includes('\0'))) {
-          results.push({ ...candidate, status: 'unavailable', reason: 'INVALID_RELATIVE_PATH' });
+        const resolved = await resolveLibrarySource(candidate, command.mode === 'select', hashes, signal);
+        if (resolved.reason) {
+          results.push({ ...candidate, status: 'unavailable', reason: resolved.reason });
           continue;
         }
-        const root = await openRoot(candidate.root);
-        let source = root;
-        for (const part of parts) {
-          source = path.join(source, part);
-          if ((await lstat(source)).isSymbolicLink() || !isLibraryDescendant(root, await realpath(source))) {
-            throw new Error('Source is outside the selected root or traverses a link.');
-          }
-        }
-        source = await realpath(source);
-        const before = await lstat(source, { bigint: true });
-        if (!isLibraryDescendant(root, source) || !before.isFile()) throw new Error('Source is not a contained file.');
-        const { kind, mime } = identifyLibrarySource(source);
-        const sourceVersion = selectedSourceVersion(before);
-        if (!kind || (command.mode === 'select' && !candidate.expectedSource)) {
-          results.push({ ...candidate, status: 'unavailable',
-            reason: kind ? 'EXPECTED_SOURCE_REQUIRED' : 'UNSUPPORTED_SOURCE_KIND' });
-          continue;
-        }
-        if (candidate.expectedSource && candidate.expectedSource !== sourceVersion) {
-          results.push({ ...candidate, status: 'unavailable', reason: 'SOURCE_CHANGED' });
-          continue;
-        }
-        // Only an explicit selection fingerprints the chosen file; search and
-        // ordinary previews never hash the library or all visible candidates.
-        const selectedVersion = command.mode === 'select'
-          ? withSelectedSourceDigest(sourceVersion, (await hashes.hashFile(source, signal, sourceVersion)).hex)
-          : sourceVersion;
+        const { source, sourceVersion, selectedVersion, kind, mime, before } = resolved;
         const nextCommand = formalNext(kind, source, selectedVersion);
         const assertSameSource = async () => {
           signal.throwIfAborted();

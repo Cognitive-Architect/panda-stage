@@ -1,0 +1,98 @@
+import { EventEmitter } from 'node:events';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { IpcMain } from 'electron';
+import JSZip from 'jszip';
+import { expect, it, vi } from 'vitest';
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
+import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { createDesktopFlaInspectionJobs } from '../../src/main/ipc/desktop-automation-fla';
+import { FlaImportService } from '../../src/main/services/FlaImportService';
+import { FlaStaticSnapshotRenderSession } from '../../src/main/services/fla-static-snapshot-render-session';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import type { FlaParserWindowManager } from '../../src/main/windows/fla-parser-window-manager';
+import type { FlaInspectionIR, FlaWorkerStartRequest } from '../../src/shared/fla-import-api';
+
+vi.mock('electron', () => ({ BrowserWindow: class {} }));
+
+async function twoActors() {
+  const template = await JSZip.loadAsync(await readFile('tests/fixtures/fla-object-motion/R06-CHARACTER.fla'));
+  const tile = await template.file('LIBRARY/MotionTile.xml')!.async('string');
+  const zip = new JSZip();
+  zip.file('DOMDocument.xml', '<DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="480" height="320" frameRate="30">' +
+    '<symbols><Include href="甲/背面.xml"/><Include href="乙/背面.xml"/></symbols>' +
+    '<timelines><DOMTimeline name="外景"><layers><DOMLayer name="演员"><frames>' +
+    '<DOMFrame index="0"><elements><DOMSymbolInstance libraryItemName="甲/背面" symbolType="graphic"/></elements></DOMFrame>' +
+    '<DOMFrame index="29"><elements><DOMSymbolInstance libraryItemName="乙/背面" symbolType="graphic"/></elements></DOMFrame>' +
+    '</frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>');
+  zip.file('LIBRARY/甲/背面.xml', tile.replaceAll('MotionTile', '甲/背面'));
+  zip.file('LIBRARY/乙/背面.xml', tile.replaceAll('MotionTile', '乙/背面').replace('00000123', '00000124'));
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+it('carries the full library path from stage search through inspection to an individual preview without an editor', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-library-select-'));
+  const source = path.join(dir, 'batch-id.fla');
+  await writeFile(source, await twoActors());
+  const service = new FlaImportService({
+    inspect: async ({ source }: FlaWorkerStartRequest): Promise<FlaInspectionIR> => ({
+      source: { format: 'fla', basename: source.basename, byteLength: source.byteLength, sha256: source.sha256,
+        parser: { package: 'lifeart/fla-viewer', entrypoint: 'FLAParser.parse', commit: '048000ccab67469980b8dedd1fc2b65a02d2b164' } },
+      document: { width: 480, height: 320, frameRate: 30, backgroundColor: '#fff' },
+      media: [], timelines: [], compatibility: [], summary: { placedInstanceCount: 2, libraryOnlyMediaCount: 0 },
+    }), cancel: vi.fn(),
+  } as unknown as FlaParserWindowManager);
+  const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const snapshots = new FlaStaticSnapshotRenderSession({
+    sourceLookup: { getSource: id => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    } },
+    rasterizer: { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
+      cancel: () => false, close: () => undefined },
+  });
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null,
+    flaInspection: createDesktopFlaInspectionJobs(service, snapshots) });
+  try {
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    const result = await run('library.search', { roots: [dir], scope: 'fla-stage', search: '乙 背面' });
+    expect(result.data.candidates).toMatchObject([{ symbol: { libraryItemName: '乙/背面', frame: 30 },
+      nextCommand: { name: 'library.inspect' } }]);
+    const next = result.data.candidates[0].nextCommand;
+    const started = await run(next.name, next.params);
+    expect(started.data).toMatchObject({ status: 'running', jobId: expect.any(String) });
+    const jobId = started.data.jobId;
+    await vi.waitFor(async () => {
+      const ready = await run('library.inspect.status', { jobId });
+      expect(ready.data).toMatchObject({ status: 'completed', jobId, previewId: expect.any(String),
+        snapshot: { source: { basename: 'batch-id.fla' }, target: {
+          kind: 'graphic-symbol', sourceLibraryItemName: '乙/背面', selectedFrameIndex: 0,
+        } }, pngBase64: Buffer.from(pngBytes).toString('base64') });
+    });
+    const release = await run('library.inspect.cancel', { jobId });
+    expect(release.data.status).toBe('cancelled');
+    expect((await run('library.inspect.status', { jobId })).data.status).toBe('cancelled');
+    for (const [overrides, code] of [
+      [{ libraryItemName: '背面' }, 'SYMBOL_NOT_FOUND'],
+      [{ frameIndex: 99 }, 'FRAME_OUT_OF_RANGE'],
+    ] as const) {
+      const other = await run(next.name, { ...next.params, ...overrides });
+      await vi.waitFor(async () => {
+        const failed = await run('library.inspect.status', { jobId: other.data.jobId });
+        expect(failed.data).toMatchObject({ status: 'failed', error: { code } });
+        expect(failed.data).not.toHaveProperty('pngBase64');
+      });
+    }
+    await expect(run(next.name, { ...next.params, relativePath: '../batch-id.fla' })).rejects.toThrow('INVALID_RELATIVE_PATH');
+    await writeFile(source, 'changed');
+    await expect(run(next.name, next.params)).rejects.toThrow('SOURCE_CHANGED');
+  } finally {
+    await close();
+    snapshots.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

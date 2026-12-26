@@ -69,7 +69,9 @@ type PartPreview = {
 const partImage = (bytes: Uint8Array) => ({
   mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
 });
+type SymbolSelection = { libraryItemName: string; frameIndex?: number };
 type Job = {
+  symbol?: SymbolSelection & { previewId?: string; error?: { code: string; message: string } };
   id: string;
   startedAt: number;
   sourcePath: string;
@@ -242,21 +244,59 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       }
     }
   }
+  async function renderSymbol(job: Job, sessionId: string, selection: NonNullable<Job['symbol']>) {
+    const fail = (code: string, message: string) => { selection.error = { code, message }; };
+    let target: FlaRenderTarget | undefined;
+    let offset = 0;
+    // A directory query is a substring search. Never substitute a neighbouring
+    // symbol, an authored pose, or a whole scene for the selected library entry.
+    while (live(job.id) && snapshots) {
+      const page = await snapshots.catalog(sessionId, {
+        includeAuthoredStates: false, directoryFor: { search: selection.libraryItemName, offset },
+      });
+      if (!page.ok) return fail(page.code, page.message);
+      for (const item of page.directory?.items ?? []) {
+        if (item.target.kind !== 'graphic-symbol' || item.target.sourceLibraryItemName !== selection.libraryItemName) continue;
+        if (target) return fail('AMBIGUOUS_SYMBOL', 'More than one target has this full library name.');
+        target = item.target;
+      }
+      if (!page.directory?.hasMore || !page.directory.items.length) break;
+      offset += page.directory.items.length;
+    }
+    if (!live(job.id)) return;
+    if (!target) return fail('SYMBOL_NOT_FOUND', 'No individual render target matches the full library name.');
+    const selectedFrameIndex = selection.frameIndex ?? 0;
+    if (selectedFrameIndex >= target.frameCount) return fail('FRAME_OUT_OF_RANGE', 'The frame is outside the selected symbol.');
+    (job.targets ??= new Map()).set(target.renderTargetId, target);
+    const rendered = renderSnapshot(job, sessionId, { ...target, selectedFrameIndex });
+    if (!rendered) return fail('RENDER_FAILED', 'The renderer is busy.');
+    selection.previewId = rendered.preview.id;
+    await rendered.done;
+  }
   return {
-    start(sourcePath: string, expectedSourceVersion?: string): DesktopAutomationResult {
+    start(sourcePath: string, expectedSourceVersion?: string, symbol?: SymbolSelection): DesktopAutomationResult {
       if ([...jobs.values()].some(job => !job.settled)) {
         return { ok: false, code: 'UNAVAILABLE', message: 'Another desktop FLA inspection is running.' };
       }
       prune();
       const job: Job = { id: randomUUID(), startedAt: Date.now(), sourcePath, expectedSourceVersion,
-        cancelled: false, settled: false };
+        cancelled: false, settled: false, symbol };
       jobs.set(job.id, job);
       void Promise.resolve().then(() => job.cancelled ? undefined : service.inspectSource(sourcePath, job.id, expectedSourceVersion)).then(
         result => {
-          job.settled = true;
           if (job.cancelled) {
             if (result?.ok) service.cancel({ sessionId: result.sessionId });
-          } else if (result) job.result = inspectionReceipt(result);
+          } else if (result) {
+            job.result = inspectionReceipt(result);
+            if (result.ok && job.symbol) {
+              const selection = job.symbol;
+              void renderSymbol(job, result.sessionId, selection).catch(() => {
+                selection.error = { code: 'RENDER_FAILED', message: 'Unable to prepare the selected symbol.' };
+              }).finally(() => { job.settled = true; });
+              return;
+            }
+          }
+          job.settled = true;
         },
         () => {
           job.settled = true;
@@ -264,6 +304,23 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         },
       );
       return ok({ jobId: job.id, status: 'running', startedAt: job.startedAt });
+    },
+    symbolStatus(id: string): DesktopAutomationResult {
+      const job = jobs.get(id);
+      if (!job?.symbol) return missing();
+      if (job.cancelled || !job.result?.ok) return this.status(id, 0, 1);
+      if (!live(id)) return missing();
+      const { previewId, error } = job.symbol;
+      if (error) return ok({ jobId: id, status: 'failed', error });
+      if (!previewId) return ok({ jobId: id, status: 'running', phase: 'catalog' });
+      return this.previewStatus(id, previewId);
+    },
+    cancelSymbol(id: string): DesktopAutomationResult {
+      const job = jobs.get(id);
+      if (!job?.symbol) return missing();
+      if (!job.cancelled) release(job);
+      job.cancelled = true;
+      return ok({ jobId: id, status: 'cancelled', accepted: true });
     },
     status(id: string, offset: number, limit: number): DesktopAutomationResult {
       const job = jobs.get(id);
