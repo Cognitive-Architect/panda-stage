@@ -13,7 +13,6 @@ import type { CharacterPartAttachmentEvent, TimelineEvent } from './models/timel
 import { evaluateFlaGraphicVisual } from './evaluate-fla-graphic';
 import { measureFlaGraphicSubtreeBounds } from './fla-graphic-subtree';
 import {
-  CharacterPartSourceBoundsSchema,
   characterPartSourceBounds,
   type CharacterPartSourceBounds,
 } from './geometry/characterPartLayout';
@@ -78,24 +77,7 @@ export function characterPartInstanceSourceBounds(
   return characterPartSourceBounds({ partId, visualSource: source }, project.animations, project.assets);
 }
 
-/** UI alpha measurements are decoded bitmap pixels; the Part uses uncropped source units. */
-export function characterPartVisibleBoundsInSource(
-  source: CharacterPartVisualSource, measured: CharacterPartSourceBounds | undefined, fallback: CharacterPartSourceBounds,
-): CharacterPartSourceBounds {
-  if (measured === undefined) return fallback;
-  const bounds = CharacterPartSourceBoundsSchema.parse(measured);
-  if (source.kind === 'fla-graphic') return bounds;
-  const { crop, exportScale } = source.imageMapping;
-  const x = crop.x + bounds.x / exportScale;
-  const y = crop.y + bounds.y / exportScale;
-  const right = Math.min(crop.x + crop.width, x + bounds.width / exportScale);
-  const bottom = Math.min(crop.y + crop.height, y + bounds.height / exportScale);
-  const clampedX = Math.max(crop.x, x);
-  const clampedY = Math.max(crop.y, y);
-  return right > clampedX && bottom > clampedY
-    ? { x: clampedX, y: clampedY, width: right - clampedX, height: bottom - clampedY }
-    : fallback;
-}
+export { characterPartVisibleBoundsInSource } from './geometry/characterPartLayout';
 
 export function characterPartInstanceAlignment(input: {
   originalBounds: CharacterPartSourceBounds;

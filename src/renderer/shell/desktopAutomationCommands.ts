@@ -122,6 +122,8 @@ import { applyDesktopCameraEdit } from './desktopAutomationCamera';
 import { applyDesktopProjectAuthoringCommand } from './desktop-project-authoring';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
 import { applyDesktopSoundEdit, prepareDesktopAudioBatch } from './desktopAutomationAudio';
+import type { MeasuredEditRequest } from './desktopFaceBinding';
+import type { FaceImageBounds } from '../features/characters/faceBindingImageBounds';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
 import { applyDesktopCasting } from './desktopAutomationCasting';
 import { applyDesktopAssetEdit } from './desktopAutomationAssetEdit';
@@ -249,7 +251,7 @@ function isSharedAuthoringEdit(operation: { name: string }): operation is Shared
   return sharedAuthoringEditNames.has(operation.name);
 }
 
-function applySharedAuthoringEdit(project: Project, operation: SharedAuthoringEdit): { project: Project; label: string; value: Record<string, unknown> } {
+function applySharedAuthoringEdit(project: Project, operation: SharedAuthoringEdit, faceBounds?: FaceImageBounds): { project: Project; label: string; value: Record<string, unknown> } {
   const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
   if (operation.name === 'asset.edit') return applyDesktopAssetEdit(project, operation.edit, checkAsset);
   if (operation.name === 'layer.keyframe') {
@@ -258,12 +260,12 @@ function applySharedAuthoringEdit(project: Project, operation: SharedAuthoringEd
       instanceId: editorProjectStore.getProjectInstanceId() ?? 0,
     });
   }
-  return applyDesktopCharacterEdit(project, operation, checkAsset);
+  return applyDesktopCharacterEdit(project, operation, checkAsset, false, faceBounds);
 }
 
-function editProject(project: Project, operation: PureEdit): { project: Project; label: string; target: Record<string, unknown> } {
+function editProject(project: Project, operation: PureEdit, faceBounds?: FaceImageBounds): { project: Project; label: string; target: Record<string, unknown> } {
   if (isSharedAuthoringEdit(operation)) {
-    const change = applySharedAuthoringEdit(project, operation);
+    const change = applySharedAuthoringEdit(project, operation, faceBounds);
     return { project: change.project, label: change.label, target: change.value };
   }
   if (operation.name === 'shot.create') {
@@ -332,7 +334,7 @@ function captureOccurrenceSelection(shotId: string) {
 }
 
 type SerialOperation = PureEdit | { name: 'undo' };
-function commitOne(operation: SerialOperation): DesktopAutomationResult {
+function commitOne(operation: SerialOperation, faceBounds?: FaceImageBounds): DesktopAutomationResult {
   const current = editorProjectStore.getSnapshot()!;
   try {
     if (operation.name === 'undo') {
@@ -341,7 +343,7 @@ function commitOne(operation: SerialOperation): DesktopAutomationResult {
       return outcome(current.revision, { command: 'undo', undone: undone ? label : null });
     }
     const { value: target } = editorProjectStore.editProjectWithResult((project) => {
-      const change = editProject(project, operation);
+      const change = editProject(project, operation, faceBounds);
       return { project: change.project, label: change.label, value: change.target };
     });
     return outcome(current.revision, { command: operation.name, ...target });
@@ -494,7 +496,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
   };
 }
 
-export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
+export function executeDesktopAutomation(request: MeasuredEditRequest,
   previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true, unavailableOcclusionAssets?: ReadonlySet<string>, occlusionLegacyCameraMode: 'static' | 'speaker-focus' = 'static', readPreviewGeneration?: () => number | undefined,
   closePreview?: () => void): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
@@ -741,7 +743,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           case 'c02.shared-scene':
             return applyDesktopProjectAuthoringCommand(project, { ...scope, ...operation }, checkAsset).project;
           default:
-            return editProject(project, operation).project;
+            return editProject(project, operation, request.faceImageBounds).project;
         }
       },
       preview: (project, shotId, retained, range, startPausedAtMs, verifyLiveSource, soundAudition) => {
@@ -1078,7 +1080,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         !command.edit.preview && command.edit.occurrenceId && shotStore.getCurrentShotId() === command.shotId
         ? captureOccurrenceSelection(command.shotId) : undefined;
       const change = editorProjectStore.editProjectWithResult<Record<string, unknown>>(
-        project => applySharedAuthoringEdit(project, command),
+        project => applySharedAuthoringEdit(project, command, request.faceImageBounds),
         { replayEffects: restore && { afterUndo: restore, afterRedo: restore } },
       );
       return outcome(current.revision, { command: command.name, ...change.value });
@@ -1947,7 +1949,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return fail('INVALID_REQUEST', 'Production edits require expectedRevision.');
     }
     if (command.name === 'sequence') {
-      const steps = command.operations.map(operation => ({ command: operation.name, result: commitOne(operation) }));
+      const steps = command.operations.map(operation => ({ command: operation.name, result: commitOne(operation, request.faceImageBounds) }));
       return outcome(current.revision, { command: command.name, steps, allSucceeded: steps.every(({ result }) => result.ok) });
     }
     if (command.name === 'batch') {
@@ -1974,7 +1976,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             } else {
               pure = operation;
             }
-            const change = editProject(next, pure);
+            const change = editProject(next, pure, request.faceImageBounds);
             if ('as' in operation && operation.as && operation.name !== 'shot.create') {
               if (references.has(operation.as)) throw new Error('Batch reference is already declared.');
               const characterId = change.target.characterId;

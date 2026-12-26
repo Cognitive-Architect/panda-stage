@@ -43,7 +43,7 @@ import {
   type Project,
   type Shot,
 } from '../models';
-import { computeAdaptiveFaceAnchorRect } from '../geometry/characterPartLayout';
+import { computeAdaptiveFaceAnchorRect, type CharacterPartSourceBounds } from '../geometry/characterPartLayout';
 import { pruneCharacterVectorSkins } from '../character-vector-skin';
 import {
   invertAffineMatrix,
@@ -984,6 +984,8 @@ export class CharacterService {
       readonly targetPartId: string;
       readonly replacePartIds?: readonly string[];
       readonly placement?: Partial<FacePlacement>;
+      /** Measured on the original bitmap, never on the substituted expression. */
+      readonly visibleBoundsByAssetId?: ReadonlyMap<string, CharacterPartSourceBounds>;
     } | null,
   ): Project {
     const character = this.adaptivePartsCharacter(project, characterId);
@@ -1005,7 +1007,12 @@ export class CharacterService {
         partId !== input.targetPartId &&
         character.parts.some((candidate) => candidate.partId === partId),
     );
-    const anchorRect = computeAdaptiveFaceAnchorRect({
+    // A new measurement must never rebase an already calibrated face.
+    const current = character.faceBinding;
+    const sameParts = current?.targetPartId === input.targetPartId &&
+      current.replacePartIds.length === replacePartIds.length && current.replacePartIds.every(id => replacePartIds.includes(id));
+    const anchorRect = sameParts ? current.anchorRect : computeAdaptiveFaceAnchorRect({
+      visibleBoundsByAssetId: input.visibleBoundsByAssetId,
       sourceRootTransform: character.sourceRootTransform,
       parts: character.parts,
       targetPartId: input.targetPartId,
@@ -1025,6 +1032,7 @@ export class CharacterService {
       scale: 1,
       rotationDeg: 0,
       flipX: false,
+      ...(sameParts ? current.placement : {}),
       ...(input.placement ?? {}),
     });
     const faceBinding = AdaptivePartsFaceBindingSchema.parse({

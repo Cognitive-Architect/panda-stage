@@ -1,3 +1,4 @@
+import { prepareDesktopFaceBinding } from './desktopFaceBinding';
 import { verifyCreativeIntentAudio } from '../features/timeline/verifyCreativeIntentAudio';
 import { executeRecordingDecision } from './desktopAutomationRecordingReview';
 import { executeKneeAuditionApply } from './KneeAuditionAutomation';
@@ -191,7 +192,10 @@ export function useDesktopAutomation(state: EditorState): void {
               : name === 'completion.plan' || name === 'completion.apply'
                 ? executeGenesisCompletionCommand(request, canCommit)
               : isAutoRigDesktopCommand(request.command)
-                ? runDesktopAutoRigCommand(request.command) : undefined;
+                ? runDesktopAutoRigCommand(request.command)
+                : prepareDesktopFaceBinding(request, canCommit, prepared => executeDesktopAutomationEdit(
+                    prepared, latest.current.previewDraft, latest.current.readPreviewGeneration, latest.current.closePreview,
+                  ));
         if (asynchronous) {
           dispatching = true;
           void asynchronous.then(result => {

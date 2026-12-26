@@ -119,6 +119,7 @@ import {
   viewportClientToAssemblyPoint,
   type AdaptivePartHitSurface,
 } from './adaptivePartHitTesting';
+import { facePartImageId, measureFaceBindingImages } from './faceBindingImageBounds';
 import {
   assessCharacterLayoutReuse,
   buildCharacterLayoutReuseUpdate,
@@ -1704,8 +1705,43 @@ function AdaptivePartsAssemblyWorkbench({
       return false;
     }
   };
+  const faceRequest = useRef(0);
+  const bindFace = (targetPartId: string, replacePartIds: string[]): void => {
+    if (hasPendingChanges) {
+      setMessage('请先应用或取消零件组装更改。');
+      return;
+    }
+    const request = ++faceRequest.current;
+    if (assemblyCharacter?.mode !== 'adaptive-parts') return;
+    const members = new Set([targetPartId, ...replacePartIds]);
+    const ids = assemblyCharacter.parts.filter(p => members.has(p.partId)).map(facePartImageId).filter(id => id !== undefined);
+    const bounds = measureFaceBindingImages(projectSnapshot, new Set(ids), imageState);
+    const apply = (visibleBoundsByAssetId: Awaited<typeof bounds>): void => {
+      runImmediateCharacterMutation(() => {
+        characterStore.setAdaptivePartsFaceBinding(session.characterId, {
+          targetPartId, replacePartIds, visibleBoundsByAssetId,
+          ...(activeFaceBinding ? { placement: activeFaceBinding.placement } : {}),
+        });
+      });
+    };
+    if (!(bounds instanceof Promise)) return apply(bounds);
+    void bounds.then(measured => {
+      if (request !== faceRequest.current || !isSameAdaptiveSession(adaptiveSessionTarget)) return;
+      if (editorProjectStore.getSnapshot()?.project !== project) {
+        setMessage('工程已变化，请重新选择表情位置。');
+        return;
+      }
+      const live = characterAssemblySessionStore.getSnapshot();
+      if (!live || isCharacterAssemblyPending(project, live)) {
+        setMessage('请先应用或取消零件组装更改。');
+        return;
+      }
+      apply(measured);
+    });
+  };
   const toggleFaceTargetPart = (partId: string): void => {
     if (activeFaceBinding?.targetPartId === partId) {
+      ++faceRequest.current;
       const unbind = (): void => {
         runImmediateCharacterMutation(() => {
           characterStore.setAdaptivePartsFaceBinding(session.characterId, null);
@@ -1738,13 +1774,7 @@ function AdaptivePartsAssemblyWorkbench({
       })();
       return;
     }
-    runImmediateCharacterMutation(() => {
-      characterStore.setAdaptivePartsFaceBinding(session.characterId, {
-        targetPartId: partId,
-        replacePartIds: (activeFaceBinding?.replacePartIds ?? []).filter((id) => id !== partId),
-        ...(activeFaceBinding ? { placement: activeFaceBinding.placement } : {}),
-      });
-    });
+    bindFace(partId, (activeFaceBinding?.replacePartIds ?? []).filter((id) => id !== partId));
   };
   const toggleFaceReplaceMember = (partId: string): void => {
     if (!activeFaceBinding || activeFaceBinding.targetPartId === partId) return;
@@ -1752,13 +1782,7 @@ function AdaptivePartsAssemblyWorkbench({
     const nextReplaceIds = isMember
       ? activeFaceBinding.replacePartIds.filter((id) => id !== partId)
       : [...activeFaceBinding.replacePartIds, partId];
-    runImmediateCharacterMutation(() => {
-      characterStore.setAdaptivePartsFaceBinding(session.characterId, {
-        targetPartId: activeFaceBinding.targetPartId,
-        replacePartIds: nextReplaceIds,
-        placement: activeFaceBinding.placement,
-      });
-    });
+    bindFace(activeFaceBinding.targetPartId, nextReplaceIds);
   };
   const changeHeadMotionParts = (
     partIds: readonly string[],

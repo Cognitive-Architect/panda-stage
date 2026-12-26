@@ -738,6 +738,16 @@ function threeWay(current: Project, change: Pick<RehearsalChange, 'path' | 'befo
     targetPresent: actual.found, afterPresent: change.after !== undefined };
 }
 
+/** The next variant starts from a frozen parent, not necessarily the active Project. */
+export function readRehearsalDerivationSource(
+  session: Command['session'], action: Extract<Command['action'], { kind: 'derive' }>,
+): Project | undefined {
+  if (boundProject?.sessionId !== session.sessionId || boundProject.projectId !== session.projectId ||
+      boundProject.instanceId !== session.instanceId) return;
+  const set = sets.get(action.setId);
+  return action.candidateId ? set?.candidates.get(action.candidateId)?.project : set?.base;
+}
+
 export function executeDesktopRehearsal({ session, action }: Command, editor: Editor): DesktopAutomationResult {
   if (action.kind === 'occurrence-sound-ack')
     return { ok: false, code: 'INVALID_REQUEST', message: '采纳回执只能由主进程核对。' };
