@@ -171,6 +171,7 @@ export interface BuildCatalogSuccess {
   entries: Array<{
     target: FlaRenderTarget;
     catalogRole: FlaRenderableTargetCatalogRole;
+    unchecked?: true;
     previewSupported: boolean;
     isBlank: boolean;
     unsupportedReason?: string;
@@ -2357,13 +2358,13 @@ function reconstructSolidStrokes(
  * target key rather than from catalog build order.
  */
 export function stableRenderTargetId(bytes: Uint8Array, logicalTargetKey: string): string {
-  const digest = crypto
-    .createHash('sha256')
-    .update(bytes)
-    .update('\u0000', 'utf8')
-    .update(logicalTargetKey, 'utf8')
-    .digest('hex');
-  return 'fla-render-target-' + digest;
+  return renderTargetIdsForSource(bytes)(logicalTargetKey);
+}
+
+function renderTargetIdsForSource(bytes: Uint8Array) {
+  const sourceDigest = crypto.createHash('sha256').update(bytes).update('\u0000', 'utf8');
+  return (logicalKey: string) =>
+    'fla-render-target-' + sourceDigest.copy().update(logicalKey, 'utf8').digest('hex');
 }
 
 interface VisibleSceneGraphicReference {
@@ -2599,7 +2600,7 @@ function hasDrawableStaticText(descriptor: FlaStaticTextDescriptor): boolean {
   return descriptor.runs.some((run) => run.alpha > 0 && run.characters.trim().length > 0);
 }
 
-function catalogSupportReason(
+export function catalogSupportReason(
   shapeBlocks: ReadonlyMap<string, string>,
   displayList: FlaResolvedDisplayList,
   resolveBitmapMedia: FlaStaticSnapshotBitmapMediaLookup,
@@ -2751,9 +2752,7 @@ export async function buildRenderableTargetDirectory(
   const entries: DirectoryEntry[] = [];
   const listedIds = listed && new Set(listed.map(entry => entry.target.renderTargetId));
   const listedSymbols = listed && new Set(listed.map(entry => entry.target.sourceLibraryItemName));
-  const sourceDigest = crypto.createHash('sha256').update(bytes).update('\u0000', 'utf8');
-  const targetId = (logicalKey: string) =>
-    'fla-render-target-' + sourceDigest.copy().update(logicalKey, 'utf8').digest('hex');
+  const targetId = renderTargetIdsForSource(bytes);
   const scene = source.sceneTimelines[0];
   if (!listed && scene && scene.frameCount > 0) {
     const frameCount = Math.min(100_000, scene.playbackFrameCount ?? scene.frameCount);
@@ -2846,6 +2845,7 @@ export async function buildRenderableTargetCatalog(
   resolveBitmapMedia: FlaStaticSnapshotBitmapMediaLookup = () => ({ ok: false, reason: 'missing' }),
   options: {
     readonly includeAuthoredStates?: boolean;
+    readonly deferChecks?: true;
     readonly metadataOnlyBitmaps?: boolean;
     readonly frameSuggestionsFor?: FlaSourceFrameSuggestionQuery;
   } = {},
@@ -2871,6 +2871,7 @@ export async function buildRenderableTargetCatalog(
       frameSuggestions: listSourceFrameSuggestions(source, options.frameSuggestionsFor),
     };
   }
+  const targetId = renderTargetIdsForSource(bytes);
   const entries: BuildCatalogSuccess['entries'] = [];
   let omittedCandidateCount: number;
   let candidateIndex = 0;
@@ -2880,6 +2881,12 @@ export async function buildRenderableTargetCatalog(
     target: FlaRenderTarget,
     catalogRole: FlaRenderableTargetCatalogRole,
   ): BuildCatalogSuccess['entries'][number] => {
+    // Use the same visible spans, scene order and long-symbol covers as the checked catalog.
+    // Later scene covers must still be checked to find the first usable frame.
+    if (options.deferChecks && options.includeAuthoredStates &&
+        (target.kind !== 'scene' || target.selectedFrameIndex === 0)) {
+      return { target, catalogRole, previewSupported: false, isBlank: false, unchecked: true };
+    }
     const candidateStartedAt = startFlaProfile();
     const currentCandidateIndex = candidateIndex++;
     const candidateDetails = {
@@ -2951,7 +2958,7 @@ export async function buildRenderableTargetCatalog(
     const coverIndices = frameZeroHasElements ? [0] : scene.laterCoverFrameIndices ?? [];
     for (const frameIndex of coverIndices) {
       const entry = evaluateCandidate({
-        renderTargetId: stableRenderTargetId(bytes, 'scene\u0000timeline\u0000' + scene.index),
+        renderTargetId: targetId('scene\u0000timeline\u0000' + scene.index),
         kind: 'scene',
         userLabel: `主场景 · 第 ${frameIndex + 1} 帧`,
         sourceTimelineIndex: scene.index,
@@ -3009,8 +3016,7 @@ export async function buildRenderableTargetCatalog(
       candidateSymbolsBySourceName.get(symbol.sourceLibraryItemName) === symbol,
   );
   const createGraphicTarget = (symbol: typeof candidateSymbols[number], frameIndex: number): FlaRenderTarget => ({
-    renderTargetId: stableRenderTargetId(
-      bytes,
+    renderTargetId: targetId(
       'graphic-symbol\u0000' + symbol.sourceLibraryItemName + '\u0000' + symbol.userLabel +
         (frameIndex === 0 ? '' : '\u0000frame\u0000' + frameIndex),
     ),
@@ -3153,13 +3159,15 @@ export async function buildRenderableTargetCatalog(
   });
 
   const supportedCount = entries.filter((entry) => entry.previewSupported && !entry.isBlank).length;
-  const unsupportedCount = entries.filter((entry) => !entry.previewSupported).length;
+  const unsupportedCount = entries.filter((entry) => !entry.previewSupported && !entry.unchecked).length;
   const blankCount = entries.filter((entry) => entry.isBlank).length;
   const omittedNote = omittedCandidateCount > 0
     ? '；另有 ' + omittedCandidateCount + ' 个候选尚未检查（数量上限或长元件按封面列出）'
     : '';
   const summary = entries.length === 0
     ? '这个 FLA 没有发现可检查的图形状态。'
+    : entries.some(entry => entry.unchecked)
+    ? '发现 ' + entries.length + ' 个候选' + omittedNote + '。'
     : '发现 ' + entries.length + ' 个已列出的状态：' + supportedCount + ' 个可预览、' +
       unsupportedCount + ' 个暂不可预览、' + blankCount + ' 个空白状态' + omittedNote + '。';
   finishFlaProfile('fla.catalog.total', catalogStartedAt, {

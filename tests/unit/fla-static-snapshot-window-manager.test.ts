@@ -153,6 +153,45 @@ describe('FlaStaticSnapshotWindowManager — request identity (Corrective A)', (
 describe('FlaStaticSnapshotWindowManager — physical cancellation (Corrective C)', () => {
   afterEach(reset);
 
+  it('releases a warm hidden preview when the editor closes and starts afresh on reactivation', async () => {
+    const mgr = manager();
+    const input = { requestId: REQUEST_A, svg: SVG, width: 8, height: 8, pixelCount: 64 };
+    const run = async (requestId: string) => {
+      const output = mgr.rasterize({ ...input, requestId });
+      const window = latestWindow();
+      makeReady(window, mgr);
+      await flush();
+      mgr.markResult(window.webContents.id, { requestId, png: [1, 2, 3], width: 8, height: 8 });
+      expect((await output).width).toBe(8);
+      return window;
+    };
+    const warm = await run(REQUEST_A);
+    expect(warm.isDestroyed()).toBe(false);
+    mgr.setEditorOpen(false);
+    expect(warm.isDestroyed()).toBe(true);
+    await expect(mgr.rasterize(input)).rejects.toMatchObject({ code: 'RENDER_CANCELLED' });
+    expect(fakeState.instances).toHaveLength(1);
+    mgr.setEditorOpen(true);
+    expect(await run(REQUEST_B)).not.toBe(warm);
+    mgr.close();
+    mgr.setEditorOpen(true);
+    await expect(mgr.rasterize(input)).rejects.toMatchObject({ code: 'RENDER_CANCELLED' });
+  });
+
+  it.each(['startup', 'drawing'])('settles a preview during %s when the editor closes', async (phase) => {
+    const mgr = manager();
+    const pending = mgr.rasterize({ requestId: REQUEST_A, svg: SVG, width: 8, height: 8, pixelCount: 64 });
+    const window = latestWindow();
+    if (phase === 'drawing') {
+      makeReady(window, mgr);
+      await flush();
+    }
+    mgr.setEditorOpen(false);
+    await expect(pending).rejects.toMatchObject({ code: 'RENDER_CANCELLED' });
+    expect(window.isDestroyed()).toBe(true);
+    mgr.close();
+  });
+
   it('destroys the hidden BrowserWindow on cancel so the canvas stops', async () => {
     const mgr = manager();
     const promise = mgr.rasterize({ requestId: REQUEST_A, svg: SVG, width: 8, height: 8, pixelCount: 64 });
