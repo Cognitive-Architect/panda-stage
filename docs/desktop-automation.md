@@ -181,7 +181,11 @@ Agent 用 `prop.handoff.plan` / `prop.handoff.apply`，传 `session / expectedRe
 
 已有拿起、开壳和抛落动作时，在角色上标嘴边、在主道具上标握点。选主道具，从「原动作贴合嘴边」设置到嘴边、停留、接回的帧数。按需勾选另一半壳等随动图层，先预览再采纳。整张角色也可用。它只修位移，沿用原来的开合、旋转和弹出时点，不会生成手势。
 
+想让角色多托几帧再抛，先在起始画面把壳摆到手上，在角色手心标一个「握点」。选择「跟随握点」里的手心，再设「托住帧数」。手心托住的是壳底，碰嘴用的是壳沿。先检查离手和碰嘴的帧号再采纳。选择「沿用原轨迹」时仅做嘴边修正。
+
 自动化入口为 `prop.mouth-action.plan` 和 `prop.mouth-action.apply`，均传 `session / expectedRevision / shotId / input`。局部修正传 `input: {mode: "align-authored", actorId, propId, gripMarkId, mouthMarkId, companionIds, graspFrame: 5, mouthFrame: 12, openEndFrame: 15, releaseFrame: 22}`。这里的帧号从 0 起，第 5 帧和第 22 帧保持原位，第 12 至 15 帧逐帧对齐。可省略 `companionIds`。改完身位或接触点后可重新检查当前动作。`maxEditGapPx` 与 `maxExportGapPx` 分别按编辑帧和单镜导出帧计算舞台间距，`maxMouthGapPx` 取两者的较大值。`unchanged` 为真时本轮没有移动任何图层。如果刚刚采纳后漏选了另一半壳，可撤销该次采纳，补选后再检查。分件角色从手骨生成整段新动作时仍传 `handId` 和 `flightEndFrame`，省略 `mode`。
+
+整图跟手时在 `align-authored` 的输入中增传 `palmHold: {markId, releaseFrame: 4}`，`markId` 指向角色手心的握点。例如从 `graspFrame: 0` 开始，第 0 至 3 帧沿用起始帧手心在道具上的接触位置，第 4 帧起离手。外层 `releaseFrame` 仍表示接回原动作的帧。返回的 `palmHold` 包含计划结束跟手的帧号、原轨迹的最大偏移及编辑和导出时的跟手偏差。该数值衡量相对起始画面是否滑动，起始画面由作者确认。缩短托举时，只在原先还紧贴手心的连续帧内提前起抛，接回第一个已有的离手位置。`departure` 区分已经分离（`separated`）、到碰嘴仍贴手（`still-touching`）、中途看不清手心（`unverified`）和角色反向跟着道具（`actor-follows`）。后两种情况保留未能确认的离手段，请复查显隐和挂接。`attachedAfterRelease` 表示离手后仍有选中图层挂在角色上，之后移动角色仍会带动它。可在离手帧解除挂接再检查。
 
 转身换面（M27）用检查器「转身换面与接续」或 `character.appearance-turn.plan` / `character.appearance-turn.apply`，传 `session / expectedRevision / shotId / input`。`input` 包含 `layerId / skinId / switchFrame / endFrame`，支撑脚使用 `supports:[{boneId,layerId,markId}]` 指定已校准的地线，`grip:{handBoneId,propLayerId,markId}` 指定真实手挂接及道具握点，`look:{headBoneId,targetLayerId,frontAxisDeg,turnedAxisDeg}` 提供两装配的头部局部朝向校准。帧号从 0 起。计划检查实际画面部件已改变，脚未离开该点、握点没有跳变、校准后的头向仍朝目标；头向不是眼球追踪。已有脚锁、手修、动作、相机和其他装配事件不改。多处共用的源镜头或演法先为当前出镜另留独立镜头，避免连带改其他出镜。换向和恢复是同一次出镜的两个原生装配事件，可传 `retime:{switchEventId,restoreEventId,oldSwitchFrame,oldEndFrame}` 原位移时；已连到效果或对白的事件须用其正式联动工具一起调整，不局部挪动。计划可带 `previewInEditor:true`。落脚、持握或头向没接好时先用现有姿态和接触工具校准；缺侧面则返已有角度和手调、另排硬切建议，不替角色生成新侧面或自动合成不同骨架。
 

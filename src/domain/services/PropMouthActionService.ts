@@ -1,10 +1,11 @@
+import { invertAffineMatrix } from '../../shared/affine-matrix';
 import { contactHandBones } from '../character-semantic-slots';
 import { evaluateAnimationEase } from '../evaluate-animation-core';
 import type { LayerContactMark } from '../models/layerContactMark';
 import { CHARACTER_END_EFFECTOR_LOCK_TOLERANCE, characterEndEffectorLayerStageMatrix } from '../character-end-effector-lock';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
 import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-time';
-import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
+import { evaluatedLayerWorldMatrix, resolveActiveLayerParentScope, resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import type { Layer } from '../models/layer';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
@@ -42,6 +43,8 @@ export type AuthoredMouthInput = Pick<PropMouthActionInput, 'propId' | 'actorId'
   'graspFrame' | 'mouthFrame' | 'openEndFrame' | 'releaseFrame'> & {
     readonly mode: 'align-authored';
     readonly companionIds?: readonly string[];
+    /** The indicated hand carries the initial placement up to, but excluding, this frame. */
+    readonly palmHold?: { readonly markId: string; readonly releaseFrame: number };
   };
 
 export interface PropMouthActionResult {
@@ -96,6 +99,69 @@ function assertSingleProp(
   }
 }
 
+function contactPair(rows: readonly EvaluatedLayer[], actor: Layer, prop: Layer, part: '手心' | '嘴边') {
+  const owner = findVisible(rows, actor), held = findVisible(rows, prop);
+  if (owner.effectiveDepth !== held.effectiveDepth) throw new Error(`道具与${part}不在同一景深，请先对齐景深。`);
+  return { owner, held };
+}
+
+function palmContact(
+  actor: Layer, prop: Layer, first: readonly EvaluatedLayer[], hold: NonNullable<AuthoredMouthInput['palmHold']>,
+  start: number, bite: number,
+) {
+  if (!Number.isSafeInteger(hold.releaseFrame) || hold.releaseFrame <= start || hold.releaseFrame > bite) {
+    throw new Error('离手帧应晚于起点，且不晚于碰嘴帧。');
+  }
+  const palm = actor.contactMarks?.find(mark => mark.id === hold.markId && mark.kind === 'grip');
+  if (!palm) throw new Error('请选择这个角色的手心握点。');
+  const hand = (row: EvaluatedLayer) => {
+    if (palm.anchorBoneId && !row.characterBonePose?.some(bone => bone.boneId === palm.anchorBoneId)) {
+      throw new Error('手心握点对应的骨骼已变化，请重新标定。');
+    }
+    return resolveLayerContactMarkStagePoint(actor, row, palm);
+  };
+  // The authored first frame defines the point resting in the palm. It is usually
+  // the underside of the shell, distinct from the rim that touches the mouth.
+  const inverse = invertAffineMatrix(evaluatedLayerWorldMatrix(findVisible(first, prop)));
+  if (!inverse) throw new Error('无法读取起始帧的道具位置，请检查缩放。');
+  const local = pointThroughContactMatrix(inverse, hand(findVisible(first, actor)));
+  return (rows: readonly EvaluatedLayer[]) => {
+    const { owner, held } = contactPair(rows, actor, prop, '手心');
+    const target = hand(owner);
+    const point = pointThroughContactMatrix(evaluatedLayerWorldMatrix(held), local);
+    return { x: target.x - point.x, y: target.y - point.y };
+  };
+}
+
+/** A previous, longer hold can leave exact hand locks in the authored keys.
+ * Bridge only that consecutive run to its first moving sample. Preserve every
+ * already moving key, including a departure the artist adjusted by hand. */
+function resolvePalmDeparture(
+  shifts: Point[], rows: readonly (readonly EvaluatedLayer[])[], firstFree: number, bite: number,
+  contact: (sample: readonly EvaluatedLayer[]) => Point,
+  actorFollows: ReadonlySet<number>,
+): 'separated' | 'still-touching' | 'unverified' | 'actor-follows' {
+  for (let index = firstFree; index <= bite; index++) {
+    if (actorFollows.has(index)) return 'actor-follows';
+    let locked: Point;
+    try {
+      locked = contact(rows[index]!);
+    } catch {
+      // Invisible after letting go. There is no reliable hand-relative path to infer.
+      return 'unverified';
+    }
+    const delta = shifts[index]!;
+    const dx = delta.x - locked.x, dy = delta.y - locked.y;
+    if (Math.hypot(dx, dy) <= 1e-7) continue;
+    for (let i = firstFree; i < index; i++) {
+      const t = (i - firstFree + 1) / (index - firstFree + 1);
+      shifts[i] = { x: shifts[i]!.x + dx * t, y: shifts[i]!.y + dy * t };
+    }
+    return 'separated';
+  }
+  return 'still-touching';
+}
+
 /** Correct an existing throw/bite. Keep the original launch, release and
  * relative motion of each shell half. No rig, new hand pose or flight is
  * synthesized. All positions are solved by the normal staged path editor. */
@@ -121,24 +187,54 @@ function alignAuthoredMouth(saved: Project, shot: Shot, actor: Layer, prop: Laye
     return layer;
   });
   const contact = (rows: readonly EvaluatedLayer[]) => {
-    const owner = findVisible(rows, actor), held = findVisible(rows, prop);
-    if (owner.effectiveDepth !== held.effectiveDepth) throw new Error('道具与嘴边不在同一景深，请先对齐景深。');
+    const { owner, held } = contactPair(rows, actor, prop, '嘴边');
     const mouth = resolveLayerContactMarkStagePoint(actor, owner, mouthMark);
     const grip = resolveLayerContactMarkStagePoint(prop, held, gripMark);
     return { x: mouth.x - grip.x, y: mouth.y - grip.y };
   };
   const times = Array.from({ length: release - start + 1 }, (_, index) => frameTimeMs(start + index, saved.fps));
   const original = times.map(ms => sampleLayers(saved, shot, ms));
+  const hold = input.palmHold;
+  const palm = hold && palmContact(actor, prop, original[0]!, hold, start, bite);
+  const held = palm && hold ? original.slice(0, hold.releaseFrame - start).map(palm) : [];
   const corrections = original.slice(bite - start, end - start + 1).map(contact);
   const maxOriginalGapPx = Math.max(...corrections.map(p => Math.hypot(p.x, p.y)));
   let project = saved;
   const displacement = times.map((_, index) => {
     const frame = start + index;
-    const gap = corrections[Math.min(end, Math.max(bite, frame)) - bite]!;
-    const weight = evaluateAnimationEase(frame < bite ? index / (bite - start)
-      : frame > end ? (release - frame) / (release - end) : 1, 'ease-in-out');
+    if (index < held.length) return held[index]!;
+    if (frame < bite) {
+      const last = held.at(-1) ?? { x: 0, y: 0 };
+      const from = Math.max(start, start + held.length - 1);
+      const weight = evaluateAnimationEase((frame - from) / (bite - from), 'ease-in-out');
+      const to = corrections[0]!;
+      return { x: last.x + (to.x - last.x) * weight, y: last.y + (to.y - last.y) * weight };
+    }
+    const gap = corrections[Math.min(end, frame) - bite]!;
+    const weight = frame > end ? evaluateAnimationEase((release - frame) / (release - end), 'ease-in-out') : 1;
     return { x: gap.x * weight, y: gap.y * weight };
   });
+  const holdReport = hold && palm && (() => {
+    const byId = new Map(shot.layers.map(row => [row.id, row]));
+    const attachedAfterRelease = targets.some(layer => times.slice(held.length).some(ms =>
+      resolveActiveLayerParentScope(byId, layer, ms)?.authored.has(actor.id)));
+    // Moving a parent would drag the actor too, making a second pass chase
+    // its own correction. Keep these keys and the author's bindings intact.
+    const actorFollows = new Set<number>();
+    for (let index = held.length; index < times.length; index++) {
+      const parents = resolveActiveLayerParentScope(byId, actor, times[index]!)?.authored;
+      if (ids.some(id => parents?.has(id))) {
+        actorFollows.add(index);
+        displacement[index] = { x: 0, y: 0 };
+      }
+    }
+    const departure = resolvePalmDeparture(displacement, original, held.length, bite - start, palm, actorFollows);
+    return {
+      releaseFrame: hold.releaseFrame, attachedAfterRelease, departure,
+      maxOriginalGapPx: Math.max(...held.map(p => Math.hypot(p.x, p.y))),
+      maxEditGapPx: 0, maxExportGapPx: 0,
+    };
+  })();
   const cameraAt = prepareShotCamera(saved, shot, 'static');
   const shiftFor = (layer: Layer, index: number) => {
     const delta = displacement[index]!;
@@ -153,7 +249,7 @@ function alignAuthoredMouth(saved: Project, shot: Shot, actor: Layer, prop: Laye
     if (!a || !b) return delta; // A clipped plane has no visible projection.
     return { x: delta.x * a.scaleX / b.scaleX, y: delta.y * a.scaleY / b.scaleY };
   };
-  const unchanged = maxOriginalGapPx <= 1e-7;
+  const unchanged = displacement.every(delta => Math.hypot(delta.x, delta.y) <= 1e-7);
   if (!unchanged) for (const layer of targets) {
     const samples = times.map((timeMs, index) => {
       const pivot = evaluatedLayerWorldMatrix(findWorldPose(original[index]!, layer, false));
@@ -167,7 +263,15 @@ function alignAuthoredMouth(saved: Project, shot: Shot, actor: Layer, prop: Laye
   let maxEditGapPx = 0, maxExportGapPx = 0;
   const checkPose = (rows: readonly EvaluatedLayer[], frame: number, timeMs: number, outputFrame: boolean) => {
     const biting = frame >= bite && frame <= end;
-    assertSingleProp(rows, copies, prop.id, frame, { project, shot: result, timeMs, outputFrame }, !biting);
+    const holding = palm && holdReport && frame < holdReport.releaseFrame;
+    assertSingleProp(rows, copies, prop.id, frame, { project, shot: result, timeMs, outputFrame }, !biting && !holding);
+    if (holding) {
+      const gap = palm(rows);
+      const field = outputFrame ? 'maxExportGapPx' : 'maxEditGapPx';
+      holdReport[field] = Math.max(holdReport[field], Math.hypot(gap.x, gap.y));
+      if (!outputFrame && holdReport.maxEditGapPx > CHARACTER_END_EFFECTOR_LOCK_TOLERANCE)
+        throw new Error(`第 ${frame} 帧未贴合手心，请检查角色是否跟随道具，或选择沿用原轨迹。`);
+    }
     if (!biting) return 0;
     const gap = contact(rows);
     return Math.hypot(gap.x, gap.y);
@@ -192,7 +296,8 @@ function alignAuthoredMouth(saved: Project, shot: Shot, actor: Layer, prop: Laye
   }
   return { project, mode: input.mode, actorId: actor.id, propId: prop.id, alignedLayerIds: unchanged ? [] : ids,
     shellOpenFrame: bite, releaseFrame: release, unchanged, maxEditGapPx, maxExportGapPx,
-    maxMouthGapPx: Math.max(maxEditGapPx, maxExportGapPx), maxOriginalGapPx };
+    maxMouthGapPx: Math.max(maxEditGapPx, maxExportGapPx), maxOriginalGapPx,
+    ...(holdReport && { palmHold: holdReport }) };
 }
 
 /**

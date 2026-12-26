@@ -1100,6 +1100,7 @@ const PropMouthActionInputSchema = z.union([z.strictObject({
   ...PropMouthContactShape,
   mode: z.literal('align-authored'),
   companionIds: z.array(z.uuid()).optional(),
+  palmHold: z.strictObject({ markId: z.uuid(), releaseFrame: z.number().int().nonnegative() }).optional(),
 })]);
 
 export const DesktopMusePropRevisionCommandSchema = z.strictObject({ name: z.literal('script.prop-revision'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
