@@ -1056,9 +1056,16 @@ function startPackagedEditor() {
   });
 }
 
+function isInstalledWindowsCli() {
+  if (process.platform !== 'win32' || !process.versions.electron || process.env.ELECTRON_RUN_AS_NODE !== '1') return false;
+  // Development Electron can also run the source script in Node mode.
+  const { dir, base } = path.win32.parse(process.execPath);
+  return base.toLowerCase() === 'panda stage.exe' &&
+    path.win32.relative(dir, __filename).toLowerCase() === 'resources\\automation\\panda-live.cjs';
+}
+
 if (require.main === module) {
-  const startEditor = process.platform === 'win32' && process.versions.electron && process.env.ELECTRON_RUN_AS_NODE === '1'
-    ? startPackagedEditor : undefined;
+  const startEditor = isInstalledWindowsCli() ? startPackagedEditor : undefined;
   void runDesktopAutomationCli(process.argv.slice(2), process.stdout, process.stdin, startEditor).then(code => { process.exitCode = code; }, error => {
     console.error('Could not write the Panda Stage CLI result:', error.message);
     process.exitCode = 1;

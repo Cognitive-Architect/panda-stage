@@ -76,8 +76,16 @@ it('routes a packaged CLI request to the bundled client before initializing the 
   await vi.waitFor(() => expect(app.exit).toHaveBeenCalledWith(1));
 });
 
-it.each([true, false])('only the installed stream can start the editor without CLI arguments or Node mode (bundled: %s)', async bundled => {
-  const exe = bundled ? 'C:\\Panda Stage\\Panda Stage.exe' : 'node.exe';
+const installedExe = 'C:\\动画工具\\Panda Stage.exe';
+const installedCli = 'C:\\动画工具\\resources\\automation\\panda-live.cjs';
+const sourceCli = 'C:\\dev\\scripts\\panda-live.cjs';
+it.each([
+  { mode: 'installed launcher', exe: installedExe, script: installedCli, electron: true, bundled: true },
+  { mode: 'Node', exe: 'C:\\node.exe', script: sourceCli, electron: false, bundled: false },
+  { mode: 'development Electron', exe: 'C:\\dev\\node_modules\\electron\\dist\\electron.exe', script: sourceCli, electron: true, bundled: false },
+  { mode: 'external script', exe: installedExe, script: sourceCli, electron: true, bundled: false },
+  { mode: 'other executable', exe: 'C:\\动画工具\\electron.exe', script: installedCli, electron: true, bundled: false },
+])('only the installed stream can start the editor without CLI arguments or Node mode ($mode)', async ({ exe, script, electron, bundled }) => {
   const env = { APPDATA: 'C:\\Test User', ELECTRON_RUN_AS_NODE: '1' };
   const spawn = vi.fn(() => { throw new Error('No test editor'); });
   const launcher = { exports: {} };
@@ -90,9 +98,9 @@ it.each([true, false])('only the installed stream can start the editor without C
   }, { main: launcher });
   const stdout = vi.fn((_line: string, done: () => void) => done());
   runInNewContext(readFileSync('scripts/panda-live.cjs', 'utf8'), {
-    require: imports, module: launcher, console, process: {
-      platform: 'win32', versions: bundled ? { electron: '43' } : {}, execPath: exe, env,
-      argv: [exe, 'panda-live.cjs', 'stream'], stdout: { write: stdout },
+    require: imports, module: launcher, __filename: script, console, process: {
+      platform: 'win32', versions: electron ? { electron: '43' } : {}, execPath: exe, env,
+      argv: [exe, script, 'stream'], stdout: { write: stdout },
     },
   });
   await vi.waitFor(() => expect(stdout).toHaveBeenCalledOnce());
@@ -101,7 +109,10 @@ it.each([true, false])('only the installed stream can start the editor without C
       env: { APPDATA: env.APPDATA }, stdio: 'ignore', detached: true,
     }));
     expect(gate.close).toHaveBeenCalledOnce();
-  } else expect(spawn).not.toHaveBeenCalled();
+  } else {
+    expect(spawn).not.toHaveBeenCalled();
+    expect(JSON.parse(stdout.mock.calls[0]![0])).toMatchObject({ ok: false, code: 'SESSION_REQUIRED' });
+  }
 });
 
 it.each([[true, ['Panda Stage.exe']], [false, ['electron', '--panda-stage-cli', '--', 'sessions']]] as const)(
