@@ -1078,6 +1078,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       })} />
     <BatchGridControls key={projectId + ':' + shot.id + ':' + (session?.instanceId ?? '') + ':' + (session?.sessionId ?? '')}
       shot={shot} fps={editorProjectStore.getSnapshot()?.project.fps ?? 24} revision={revision}
+      characters={characters} assets={editorProjectStore.getSnapshot()?.project.assets}
       disabled={!session || pending || !visible} dispatch={handle} session={session}
       submitObservation={session ? async action => {
         const admitted = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action });

@@ -197,6 +197,17 @@ const GridAxisSchema = z.discriminatedUnion('kind', [
     values: gridValues(z.number().min(0).max(2)) }),
   z.strictObject({ ...GridAxisFields, kind: z.literal('artwork-source'), layerId: z.uuid(), originalAssetId: z.uuid(),
     values: gridValues(z.uuid()) }),
+  // Each value is an explicitly approved recipe identity, not a display name
+  // or array position. A role-only recipe does not imply an action mapping.
+  z.strictObject({ ...GridAxisFields, kind: z.literal('casting-role'), layerId: z.uuid(),
+    values: gridValues(z.uuid()), choices: z.array(z.strictObject({
+      id: z.uuid(), characterId: z.uuid(),
+      action: z.strictObject({ actionId: z.uuid(), startMs: TimeMsSchema, endMs: TimeMsSchema })
+        .refine(row => row.startMs < row.endMs).optional(),
+    })).min(2).max(MAX_GRID_CANDIDATES) }).refine(axis =>
+      new Set(axis.choices.map(row => row.id)).size === axis.choices.length &&
+      axis.choices.length === axis.values.length && axis.values.every(id => axis.choices.some(row => row.id === id))),
+
 ]);
 export const RehearsalBatchGridSchema = z.strictObject({
   version: z.literal(1), labelPrefix: z.string().trim().min(1).max(110),
@@ -218,7 +229,8 @@ export const RehearsalBatchGridSchema = z.strictObject({
         case 'layer-root-key': return JSON.stringify([axis.kind, axis.shotId, axis.layerId, axis.timeMs, axis.property]);
         case 'camera-zoom': return JSON.stringify([axis.kind, axis.shotId, axis.timeMs]);
         case 'audio-volume': return JSON.stringify([axis.kind, axis.shotId, axis.clipId]);
-        case 'artwork-source': return JSON.stringify([axis.kind, axis.shotId, axis.layerId]);
+        case 'artwork-source':
+        case 'casting-role': return JSON.stringify([axis.kind, axis.shotId, axis.layerId]);
       }
     })).size === axes.length, 'Choose a unique label and native target for each axis.');
 const ALLOWED_ROOT_FIELDS = new Set(['shots', 'characters', 'voiceProfiles', 'sharedScenes', 'subtitleStyles']);

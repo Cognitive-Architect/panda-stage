@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { z } from 'zod';
 import type { Shot } from '../../domain/models/shot';
+import type { Project } from '../../domain/models/project';
 import { exportFrameIndexAtOrAfter, frameTimeMs } from '../../domain/timeline/frame-grid';
 import { DesktopRehearsalSchema, type DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { RehearsalBatchGridSchema, RehearsalBatchRankingSchema, ScreeningObservationBudgetSchema, ScreeningObservationEvidenceSchema, type ObserveRehearsalAction } from '../../shared/desktop-automation-rehearsal-api';
@@ -12,7 +13,7 @@ type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Session = z.infer<typeof DesktopRehearsalSchema>['session'];
 type Ranked = { revision: number; setId: string; recommendations: { id: string; label: string; version: number; reason: string }[]; ranking: { screening: { id: string; label: string; decision: string }[]; measurement: { newMeasurements: number; reusedMeasurements: number; stopReason?: string }; diversity?: { status: string; unfilledSlots: number; missingDirections?: number }; observationProposal: { stages?: { observation?: { pixelCheckedIds?: string[]; pixelPartialIds?: string[]; pixelMissingIds?: string[]; keyframeRequest?: unknown } }; nextKeyframe?: { action: unknown }; continuousSound?: { action?: unknown; status: string } } } };
 type Run = (action: Action) => Promise<Record<string, unknown>>;
-type Row = { id: string; label: string; status: 'pending' | 'ready' | 'failed' | 'released'; attempts: number; error?: string;
+type Row = { id: string; label: string; status: 'pending' | 'ready' | 'failed' | 'released'; attempts: number; error?: string; producerVersion?: string; confirmedRevision?: number;
   gridRow: { number: number; sourceNumber?: number; parameters: { label: string; value: number | string }[] } };
 type Page = { setId: string; revision: number; baselineDigest: string; total: number; ready: number; pending: number;
   failed: number; released: number; mediaEvidence?: string; rows: Row[]; nextOffset: number | null };
@@ -41,8 +42,27 @@ const PAGE = 20;
 const values = (text: string) => text.split(/[,，]/u).map(value => value.trim() ? Number(value) : NaN);
 const statusLabel = { pending: '等待', ready: '就绪', failed: '失败', released: '预览已释放' };
 
-export function BatchGridControls({ shot, fps, revision, disabled, dispatch, release, session, submitObservation }: {
+type CastingConfirmation = { session: Session; setId: string; candidateId: string; revision: number;
+  producerVersion: string; number: number; inFlight: boolean };
+// Same live project/session/shot only. Component remount must not erase an
+// unresolved native write or release the candidate needed to inspect it.
+const castingConfirmationChecks = new Map<string, CastingConfirmation>();
+const castingConfirmationListeners = new Set<() => void>();
+const subscribeCastingConfirmation = (listener: () => void) => {
+  castingConfirmationListeners.add(listener);
+  return () => { castingConfirmationListeners.delete(listener); };
+};
+function publishCastingConfirmation(scope: string, value?: CastingConfirmation) {
+  if (value) castingConfirmationChecks.set(scope, value);
+  else castingConfirmationChecks.delete(scope);
+  castingConfirmationListeners.forEach(listener => listener());
+}
+const castingConfirmationScope = (session: Session | undefined, shotId: string) =>
+  session && JSON.stringify([session.projectId, session.instanceId, session.sessionId, shotId]);
+
+export function BatchGridControls({ shot, fps, revision, disabled, dispatch, release, session, submitObservation, characters = [], assets = [] }: {
   shot: Shot; fps: number; revision: number; disabled: boolean;
+  characters?: Project['characters']; assets?: Project['assets'];
   dispatch(task: (run: Run) => Promise<void>): void;
   release(setId: string): Promise<void>;
   session?: Session;
@@ -51,6 +71,20 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
   const { requestConfirm, confirmDialog } = useConfirmDialog();
   const layers = shot.layers.filter(layer => !layer.locked && layer.source.kind === 'asset' && layer.id !== shot.backgroundLayerId);
   const [layerId, setLayerId] = useState(layers[0]?.id ?? '');
+  const roleLayers = shot.layers.filter(layer => !layer.locked && layer.source.kind === 'character');
+  const [roleLayer, setRoleLayer] = useState(roleLayers[0]?.id ?? '');
+  const [actors, setActors] = useState<Record<string, string>>({});
+  const [actionEnd, setActionEnd] = useState('8');
+  const [props, setProps] = useState<string[]>([]);
+  const [castEnabled, setCastEnabled] = useState(false);
+  const [propEnabled, setPropEnabled] = useState(false);
+  const approvedActors = Object.keys(actors).flatMap(id => characters.some(actor => actor.id === id && actor.appearanceStatus !== 'placeholder') ? [id] : []);
+  const source = layers.find(layer => layer.id === layerId)?.source;
+  const propSource = source?.kind === 'asset' ? source.assetId : undefined;
+  const approvedProps = props.filter(id => id !== propSource && assets.some(asset => asset.id === id && asset.kind === 'image' && asset.sha256));
+  const [reviewedRow, setReviewedRow] = useState<string>();
+  const confirmationScope = castingConfirmationScope(session, shot.id);
+  const confirmation = useSyncExternalStore(subscribeCastingConfirmation, () => confirmationScope ? castingConfirmationChecks.get(confirmationScope) : undefined);
   const [frame, setFrame] = useState('0');
   const [x, setX] = useState('0,20,40');
   const [y, setY] = useState('0,10');
@@ -101,7 +135,8 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
       alive.current = false;
       const group = owned.current;
       owned.current = undefined;
-      if (group) void group.release(group.id).catch(() => undefined);
+      if (group && (!confirmationScope || castingConfirmationChecks.get(confirmationScope)?.setId !== group.id))
+        void group.release(group.id).catch(() => undefined);
     };
   }, []);
   const timeMs = frame.trim() ? frameTimeMs(Number(frame), fps) : -1;
@@ -109,13 +144,23 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
     ? { kind: mode, count: Number(count) } : mode === 'random'
       ? { kind: mode, count: Number(count), seed: Number(seed) }
       : { kind: mode, count: Number(count), seed: Number(seed), focusRow: Number(focusRow) };
-  const grid = RehearsalBatchGridSchema.safeParse({ version: 1, labelPrefix: '图片位移试演',
+  const actionEndMs = frameTimeMs(Number(actionEnd), fps);
+  const grid = RehearsalBatchGridSchema.safeParse({ version: 1, labelPrefix: castEnabled ? '批准选角试演' : '图片位移试演',
     axes: [
-      { kind: 'layer-root-key', label: '横向偏移', shotId: shot.id, layerId, timeMs, property: 'transform.offsetX', values: values(x) },
-      ...(y.trim() ? [{ kind: 'layer-root-key', label: '纵向偏移', shotId: shot.id, layerId, timeMs, property: 'transform.offsetY', values: values(y) }] : []),
+      ...(castEnabled ? [{ kind: 'casting-role', label: '演员', shotId: shot.id, layerId: roleLayer,
+        values: approvedActors, choices: approvedActors.map(id => ({ id, characterId: id,
+          ...(actors[id] && { action: { actionId: actors[id], startMs: timeMs, endMs: actionEndMs } }) })) }] : []),
+      ...(propEnabled ? [{ kind: 'artwork-source', label: '道具', shotId: shot.id, layerId,
+        originalAssetId: propSource, values: approvedProps }] : []),
+      ...((!castEnabled || x.trim()) && layers.some(layer => layer.id === layerId) ? [{ kind: 'layer-root-key', label: '横向偏移',
+        shotId: shot.id, layerId, timeMs, property: 'transform.offsetX', values: values(x) }] : []),
+      ...(y.trim() && layers.some(layer => layer.id === layerId) ? [{ kind: 'layer-root-key', label: '纵向偏移',
+        shotId: shot.id, layerId, timeMs, property: 'transform.offsetY', values: values(y) }] : []),
     ], sampling });
   const canStart = grid.success && Number.isSafeInteger(Number(frame)) && Number(frame) >= 0 && timeMs < shot.durationMs &&
-    layers.some(layer => layer.id === layerId) && (mode === 'all' || count.trim() && (mode === 'uniform' || seed.trim()) &&
+    (castEnabled ? roleLayers.some(layer => layer.id === roleLayer) &&
+      (!approvedActors.some(id => !!actors[id]) || actionEndMs > timeMs && actionEndMs <= shot.durationMs) : layers.some(layer => layer.id === layerId)) &&
+    (!propEnabled || !!propSource) && (mode === 'all' || count.trim() && (mode === 'uniform' || seed.trim()) &&
       (mode !== 'focus' || focusRow.trim()));
 
   async function read(run: Run, setId: string, nextOffset: number) {
@@ -123,14 +168,15 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
     if (alive.current) { setPage(result as unknown as Page); setOffset(nextOffset); }
   }
   function start() {
-    if (disabled || !canStart || !grid.success || page || registering.current || owned.current) return;
+    if (disabled || !canStart || !grid.success || page || registering.current || owned.current ||
+        confirmationScope && castingConfirmationChecks.has(confirmationScope)) return;
     const planId = crypto.randomUUID();
     dispatch(async run => {
       if (registering.current || owned.current || !alive.current) return;
       registering.current = true;
       try {
-        const admitted = await run({ kind: 'start-batch', planId, expectedRevision: revision, goal: '普通图片位移网格', shotIds: [shot.id], grid: grid.data,
-          lockedPaths: ['audioClips', 'dialogues', ...(shot.camera ? ['camera'] : [])].map(field => [{ field: 'shots' }, { id: shot.id }, { field }]) });
+        const admitted = await run({ kind: 'start-batch', planId, expectedRevision: revision, goal: castEnabled ? '批准角色道具配方网格' : '普通图片位移网格', shotIds: [shot.id], grid: grid.data,
+          lockedPaths: ['audioClips', ...(!castEnabled ? ['dialogues'] : []), ...(shot.camera ? ['camera'] : [])].map(field => [{ field: 'shots' }, { id: shot.id }, { field }]) });
         if (admitted.status !== 'batch-registered' || admitted.setId !== planId) throw Error('批量登记回执不匹配。');
         const group = { id: planId, release };
         // The native reservation already exists even if its status page has
@@ -148,11 +194,70 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
     });
   }
 
+  function settleCastingConfirmation(attempt: CastingConfirmation, outcome: 'confirmed' | 'rejected' | 'unknown') {
+    if (!confirmationScope || castingConfirmationChecks.get(confirmationScope) !== attempt) return;
+    if (outcome === 'unknown') {
+      const waiting = { ...attempt, inFlight: false };
+      publishCastingConfirmation(confirmationScope, waiting);
+      if (alive.current) { setResumeNotice('采纳结果尚未核实，请补查原回执；不会重复写入。'); }
+      return;
+    }
+    publishCastingConfirmation(confirmationScope);
+    if (alive.current) {
+      setReviewedRow(undefined);
+      setResumeNotice(outcome === 'confirmed' ? '已明确采纳本次方案；不会重放。' : '本次已明确拒绝；未改正式工程，请重新预览。');
+    }
+    if (outcome === 'confirmed' || !alive.current) {
+      if (owned.current?.id === attempt.setId) owned.current = undefined;
+      if (alive.current) { setPage(undefined); setRank(undefined); setSavedReceipt(undefined); setBudgetView(undefined); setPendingJob(undefined); setBudgetEnabled(false); }
+      void release(attempt.setId).catch(() => undefined);
+    }
+  }
+  async function adoptCasting(row: Row) {
+    if (!page || !session || !confirmationScope || !row.producerVersion || castingConfirmationChecks.has(confirmationScope)) return;
+    const attempt: CastingConfirmation = { session, setId: page.setId, candidateId: row.id, revision: page.revision,
+      producerVersion: row.producerVersion, number: row.gridRow.number, inFlight: true };
+    if (!await requestConfirm({ title: '采纳本次选角方案', description: '只改当前镜头的明确候选，不修改系列默认角色。', confirmLabel: '采纳方案' }) ||
+        !alive.current || castingConfirmationChecks.has(confirmationScope) || owned.current?.id !== attempt.setId) return;
+    publishCastingConfirmation(confirmationScope, attempt);
+    let submitted = false;
+    dispatch(async () => {
+      submitted = true;
+      try {
+        const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: attempt.session,
+          action: { kind: 'confirm', setId: attempt.setId, candidateId: attempt.candidateId, expectedRevision: attempt.revision } });
+        if (!reply.ok) {
+          settleCastingConfirmation(attempt, reply.outcomeUnknown || reply.code === 'TIMEOUT' || reply.code === 'UNAVAILABLE' ? 'unknown' : 'rejected');
+        } else if (reply.data.status === 'confirmed' && reply.data.candidateId === attempt.candidateId &&
+            typeof reply.data.revision === 'number' && reply.data.revision >= attempt.revision) {
+          settleCastingConfirmation(attempt, 'confirmed');
+        } else if (['retention-incomplete', 'conflict', 'authorization-required', 'adoption-blocked'].includes(String(reply.data.status)) &&
+            (reply.data.candidateId === attempt.candidateId || reply.data.status === 'retention-incomplete' &&
+             reply.data.retainedDraftId === attempt.candidateId && reply.data.revision === attempt.revision)) settleCastingConfirmation(attempt, 'rejected');
+        else settleCastingConfirmation(attempt, 'unknown');
+      } catch { settleCastingConfirmation(attempt, 'unknown'); }
+    });
+    if (!submitted) settleCastingConfirmation(attempt, 'rejected');
+  }
+  function recoverCastingConfirmation() {
+    const attempt = confirmationScope && castingConfirmationChecks.get(confirmationScope);
+    if (!attempt || attempt.inFlight) return;
+    dispatch(async run => {
+      const receipt = await run({ kind: 'batch-status', setId: attempt.setId, offset: attempt.number - 1, limit: 1 });
+      const row = Array.isArray(receipt.rows) ? receipt.rows[0] as Row | undefined : undefined;
+      if (receipt.status === 'batch-status' && receipt.setId === attempt.setId && receipt.revision === attempt.revision &&
+          row?.id === attempt.candidateId && row.producerVersion === attempt.producerVersion &&
+          typeof row.confirmedRevision === 'number' && row.confirmedRevision >= attempt.revision) {
+        settleCastingConfirmation(attempt, 'confirmed');
+      } else if (alive.current) setResumeNotice('原采纳仍不可核对；保留原候选，不重复提交。');
+    });
+  }
+
   function update(action: Action) {
-    if (disabled || !page || page.revision !== revision) return;
+    if (disabled || confirmation || !page || page.revision !== revision) return;
     dispatch(async run => { await run(action); setRankRequest(undefined); await read(run, page.setId, offset); });
   }
-  if (!layers.length && !page) return null;
+  if (!layers.length && !roleLayers.length && !page && !confirmation) return null;
   const frozen = disabled || Boolean(page);
   const stale = Boolean(page && page.revision !== revision);
   const currentRank = rank?.setId === page?.setId && rank?.revision === revision ? rank : undefined;
@@ -349,8 +454,29 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
           onClick={() => { void discardSaved(plan); }}>清理 {plan.discardable.length} 条旧历史</Button>}</div>)}
       {historicalBudget && <p role="status">历史预约 {historicalBudget.reservedPictures}/{historicalBudget.imageLimit} 张，核验 {historicalBudget.acquiredPictures} 张，耗时 {Math.round(historicalBudget.elapsedMs)} 毫秒。{reasonLabel[historicalBudget.stopReason] ?? historicalBudget.stopReason}。未核验当前文件是否仍可播放。</p>}</>}
     {resumeNotice && <p role="status">{resumeNotice}</p>}
+    {confirmation && <><p>原选角采纳待核对，不重复写入。</p><Button disabled={disabled || confirmation.inFlight} onClick={recoverCastingConfirmation}>补查原选角采纳回执</Button></>}
     <p>按当前镜头原生帧排列明确参数；仅生成私有候选，不改正式工程、对白或声音。</p>
     <fieldset disabled={frozen}>
+      {roleLayers.length > 0 && <details><summary>批准演员与动作配方</summary>
+        <label><input type="checkbox" checked={castEnabled} onChange={event => setCastEnabled(event.currentTarget.checked)} />加入选角轴</label>
+        {castEnabled && <><label>角色图层<select value={roleLayer} onChange={event => setRoleLayer(event.target.value)}>
+          {roleLayers.map(layer => <option key={layer.id} value={layer.id}>{layer.name}</option>)}
+        </select></label>
+        {characters.filter(actor => actor.appearanceStatus !== 'placeholder').map(actor => <div key={actor.id}>
+          <label><input type="checkbox" checked={actor.id in actors} onChange={event => { const checked = event.currentTarget.checked; setActors(current => {
+            const next = { ...current }; if (checked) next[actor.id] = ''; else delete next[actor.id]; return next;
+          }); }} />{actor.name}</label>
+          {actor.id in actors && <label>明确动作<select aria-label={actor.name + '动作'} value={actors[actor.id]} onChange={event => { const value = event.target.value; setActors(current => ({ ...current, [actor.id]: value })); }}><option value="">仅换角，不猜动作</option>{actor.actions?.map(action => <option key={action.id} value={action.id}>{action.name}</option>)}</select></label>}
+        </div>)}
+        {approvedActors.some(id => !!actors[id]) && <label>动作结束原生帧<input type="number" min={1} value={actionEnd} onChange={event => setActionEnd(event.target.value)} /></label>}
+        </>}
+      </details>}
+      {layers.length > 0 && <details><summary>批准道具画稿</summary>
+        <label><input type="checkbox" checked={propEnabled} onChange={event => setPropEnabled(event.currentTarget.checked)} />加入道具轴</label>
+        {propEnabled && assets.filter(asset => asset.kind === 'image' && !!asset.sha256 && asset.id !== propSource).map(asset =>
+          <label key={asset.id}><input type="checkbox" checked={props.includes(asset.id)} onChange={event => { const checked = event.currentTarget.checked; setProps(current =>
+            checked ? [...current, asset.id] : current.filter(id => id !== asset.id)); }} />{asset.name}</label>)}
+      </details>}
       <label>图片<select value={layerId} onChange={event => setLayerId(event.target.value)}>
         {layers.map(layer => <option key={layer.id} value={layer.id}>{layer.name}</option>)}
       </select></label>
@@ -365,7 +491,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
       {(mode === 'random' || mode === 'focus') && <label>种子<input type="number" min={0} max={0xffffffff} value={seed} onChange={event => setSeed(event.target.value)} /></label>}
       {mode === 'focus' && <label>原网格重点编号<input type="number" min={1} max={100} value={focusRow} onChange={event => setFocusRow(event.target.value)} /></label>}
       {!canStart && <p>请提供镜头内准确帧、每轴不同的有限数值，合计不超过 100 个组合。</p>}
-      <Button disabled={frozen || !canStart} onClick={start}>登记批量计划</Button>
+      <Button disabled={frozen || !canStart || !!confirmation} onClick={start}>登记批量计划</Button>
     </fieldset>
     {page && <section aria-label="批量计划结果">
       <p>{page.mediaEvidence === 'actual-file-digests' ? '已记录登记时实际素材字节摘要，重建前重新核验；仍须通过正式预览核对画音。' : '实际素材版本未完整核对，原编号仅为计划记录，不能认作可精确重建。'}<br />请求 {page.total}；就绪 {page.ready}；等待 {page.pending}；失败 {page.failed}；已释放 {page.released}。</p>
@@ -418,11 +544,14 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
       </details>
       {page.rows.map(row => <div key={row.gridRow.number}>
         <p>方案 {row.gridRow.number}{row.gridRow.sourceNumber !== undefined && '（原网格 ' + row.gridRow.sourceNumber + '）'} ·
-          {' ' + row.gridRow.parameters.map(item => item.label + ' ' + item.value).join(' / ')} · {statusLabel[row.status]}{row.error && '：' + row.error}</p>
+          {' ' + row.gridRow.parameters.map(item => item.label + ' ' + (characters.find(actor => actor.id === item.value)?.name ?? assets.find(asset => asset.id === item.value)?.name ?? item.value)).join(' / ')} · {statusLabel[row.status]}{row.error && '：' + row.error}</p>
         {row.status === 'ready' && <>
           <Button disabled={disabled || stale} onClick={() => dispatch(async run => {
-            await run({ kind: 'preview', setId: page.setId, candidateId: row.id, shotId: shot.id });
+            const result = await run({ kind: 'preview', setId: page.setId, candidateId: row.id, shotId: shot.id });
+            if (result.status === 'previewed') setReviewedRow(row.id);
           })}>预览方案 {row.gridRow.number}</Button>
+          {row.producerVersion && reviewedRow === row.id && <Button disabled={disabled || stale || !!confirmation}
+            onClick={() => void adoptCasting(row)}>采纳方案 {row.gridRow.number}</Button>}
           <Button disabled={disabled || stale} onClick={() => update({ kind: 'release', setId: page.setId, candidateId: row.id })}>释放方案 {row.gridRow.number} 预览</Button>
         </>}
         {row.status === 'failed' && <Button disabled={disabled || stale} onClick={() => update({ kind: 'batch-advance',
@@ -433,7 +562,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
       <Button disabled={disabled} onClick={() => dispatch(run => read(run, page.setId, offset))}>刷新本页</Button>
       <Button disabled={disabled || offset === 0} onClick={() => dispatch(run => read(run, page.setId, Math.max(0, offset - PAGE)))}>上一页</Button>
       <Button disabled={disabled || page.nextOffset === null} onClick={() => dispatch(run => read(run, page.setId, page.nextOffset!))}>下一页</Button>
-      <Button disabled={disabled} onClick={() => dispatch(async () => {
+      <Button disabled={disabled || !!confirmation} onClick={() => dispatch(async () => {
         const group = owned.current;
         if (group?.id !== page.setId) return;
         owned.current = undefined;

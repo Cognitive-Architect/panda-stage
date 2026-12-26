@@ -1,3 +1,4 @@
+import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { resolveEditorialStory } from '../../domain/selectors/editorialStoryLocator';
 import { OccurrenceKeyReworkInputSchema, type OccurrenceKeyReworkInput } from '../../domain/models/occurrenceKeyRework';
 import { resolveGripSlipVersions } from '../../domain/services/GripSlipCheckService';
@@ -1956,6 +1957,7 @@ export async function startDesktopAutomation(options: {
       }
       const window = options.getWindow();
       const readyWindow = window && !window.isDestroyed() && !window.webContents.isLoadingMainFrame() ? window : null;
+      let finalCastingMedia: (() => Promise<boolean>) | undefined;
       if (command.name === 'production.archive') {
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The desktop session changed.'));
@@ -3980,7 +3982,7 @@ export async function startDesktopAutomation(options: {
             };
             const project = live();
             if (!sameProductionSession(proof.session, command.session) || scope.root !== proof.root ||
-                !project || gridCatalogDigest(project) !== proof.baseline || !gridMediaReady(proof.media)) {
+                !project || gridCatalogDigest(project) !== proof.baseline) {
               reply(failure('REVISION_CONFLICT', '原网格实际素材证明不可用，请重新登记。')); return;
             }
             const media = await pinGridMedia(scope.root, project, proof.shotIds, proof.grid).catch(() => undefined);
@@ -3998,8 +4000,56 @@ export async function startDesktopAutomation(options: {
             const scoped = withinGridMedia && !!isolated?.length &&
               isolated.every(id => proof.isolatedInvalidation!.assetIds.includes(id)) &&
               chosenIds.every(id => proof.isolatedInvalidation!.preservedIds.includes(id));
-            if (proof.replacedArtwork && !withinGridMedia || !media || !scoped && (!gridMediaReady(media) || !isDeepStrictEqual(proof.media, media)) || !current ||
-                gridCatalogDigest(current) !== proof.baseline || gridProofs.get(action.setId) !== proof) {
+            // Casting recipes can have disjoint alternative dependencies. For
+            // an initially missing alternative, use the native ready-row proof
+            // and the unchanged original shot closure, never a guessed index.
+            let independent = false;
+            if (withinGridMedia && media && !proof.media.unresolved && !proof.media.truncated &&
+                !media.unresolved && !media.truncated && proof.grid.axes.some(axis => axis.kind === 'casting-role') &&
+                !gridMediaReady(proof.media)) {
+              const required = new Set<string>();
+              let valid = chosenIds.length > 0;
+              for (const shotId of proof.shotIds) {
+                const closure = projectShotAssetClosure(project, shotId);
+                if (!closure || closure.issueCount) { valid = false; break; }
+                for (const id of closure.assetIds) required.add(id);
+              }
+              const remaining = new Set(chosenIds);
+              for (let offset = 0; valid && remaining.size && offset < 100; offset += 32) {
+                const page = await new Promise<DesktopAutomationResult>(resolve => dispatch(readyWindow,
+                  { name: 'rehearsal', session: command.session, action: { kind: 'batch-status', setId: action.setId, offset, limit: 32 } },
+                  undefined, result => { resolve(result); return undefined; }));
+                if (!page.ok || page.data.status !== 'batch-status' || page.data.setId !== action.setId ||
+                    page.data.revision !== proof.revision || page.data.baselineDigest !== proof.baseline) { valid = false; break; }
+                const rows = z.array(z.object({ id: z.uuid(), status: z.string(), producerVersion: z.hash('sha256').optional(),
+                  assetIds: z.array(z.uuid()).max(256).optional() })).max(32).safeParse(page.data.rows);
+                if (!rows.success) { valid = false; break; }
+                for (const row of rows.data) if (remaining.has(row.id)) {
+                  if (row.status !== 'ready' || !row.producerVersion || !row.assetIds) { valid = false; break; }
+                  remaining.delete(row.id);
+                  for (const id of row.assetIds) required.add(id);
+                }
+              }
+              if (valid && !remaining.size && required.size <= 256) {
+                // Re-read after renderer round trips. Original unknown bytes
+                // cannot be silently promoted just because they appear later.
+                const pin = await pinProjectMedia(scope.root, project, required).catch(() => undefined);
+                const original = new Map(proof.media.rows.map(row => [row.assetId, row]));
+                const matches = (checked: GridMediaPin) => gridMediaReady(checked) && checked.rows.every(row =>
+                  original.get(row.assetId)?.health === 'ready' && original.get(row.assetId)?.sha256 === row.sha256);
+                independent = !!pin && matches(pin);
+                if (independent && action.kind === 'confirm') finalCastingMedia = async () => {
+                  const latest = live();
+                  if (!latest || gridCatalogDigest(latest) !== proof.baseline || gridProofs.get(action.setId) !== proof) return false;
+                  const final = await pinProjectMediaForCommit(scope.root, latest, required);
+                  const current = live();
+                  return !!final && matches(final.pin) && !!current && gridCatalogDigest(current) === proof.baseline &&
+                    gridProofs.get(action.setId) === proof && final.stillCurrent();
+                };
+              }
+            }
+            if (proof.replacedArtwork && !withinGridMedia || !media || !scoped && !independent && (!gridMediaReady(media) || !isDeepStrictEqual(proof.media, media)) || !current ||
+                gridCatalogDigest(current) !== proof.baseline || !live() || gridCatalogDigest(live()!) !== proof.baseline || gridProofs.get(action.setId) !== proof) {
               reply(failure('REVISION_CONFLICT', media && gridMediaConflict(proof.media, media) || '原网格实际素材已变化，请重新登记。')); return;
             }
             if (socket.destroyed) return;
@@ -5251,6 +5301,9 @@ export async function startDesktopAutomation(options: {
                 scope.root !== crossConfirmationProof.root || !await recheckBatchProof(crossConfirmationProof, command.session) ||
                 crossBatchProofs.get(setId) !== crossConfirmationProof)) {
               release?.(); return failure('REVISION_CONFLICT', '跨批素材在正式采纳前已变化，未采纳。');
+            }
+            if (finalCastingMedia && !await finalCastingMedia()) {
+              release?.(); return failure('REVISION_CONFLICT', '独立选角实际素材在正式采纳前已变化，未采纳。');
             }
             if (socket.destroyed) { release?.(); return; }
             dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {

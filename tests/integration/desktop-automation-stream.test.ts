@@ -4664,3 +4664,70 @@ it('rechecks the hand, prop and registered ROI media bytes at proof-bound start,
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 });
+
+it('previews and adopts a real independent casting row despite a missing alternative at registration', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-grid-casting-independent-'));
+  const root = path.join(dir, 'cast.pandastage'), projects = new ProjectService();
+  const created = await projects.create(root, { name: '独立选角核对' });
+  const fixture = buildProject();
+  const originalActor = fixture.characters[0]!, originalVoice = fixture.voiceProfiles[0]!;
+  if (originalActor.mode !== 'single-image') throw Error('fixture');
+  const actorIds = [randomUUID(), randomUUID()], assetIds = [randomUUID(), randomUUID()], voiceIds = [randomUUID(), randomUUID()];
+  const assets = await Promise.all([...fixture.assets, ...assetIds.map((id, i) => ({
+    ...fixture.assets[0]!, id, name: '演员画稿' + i, relativePath: 'actor-' + i + '.png',
+  }))].map(async (asset, index) => {
+    const bytes = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(17 + index, 18, 19, 255) });
+    const relativePath = 'assets/' + asset.relativePath;
+    if (asset.id !== assetIds[0]) await writeFile(path.join(root, relativePath), bytes);
+    return { ...asset, width: 1, height: 1, relativePath, sha256: createHash('sha256').update(bytes).digest('hex') };
+  }));
+  const characters = [...fixture.characters, ...actorIds.map((id, i) => {
+    const expressionId = randomUUID();
+    return { ...originalActor, id, name: '批准演员' + i, baseAssetId: assetIds[i], defaultVoiceProfileId: voiceIds[i],
+      expressions: [{ id: expressionId, name: '正常', assetId: assetIds[i] }], defaultExpressionId: expressionId };
+  })];
+  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets, characters,
+    voiceProfiles: [...fixture.voiceProfiles, ...voiceIds.map((id, i) => ({ ...originalVoice, id, characterId: actorIds[i] }))] }));
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, () => true);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+      lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  }, undefined, () => true, currentRoot => currentRoot === root ? {
+    ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
+  } : null);
+  const client = startClient(wire.file);
+  const session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId };
+  const run = async (action: object) => (await client.send({ name: 'rehearsal', session, action })).result as DesktopAutomationResult;
+  const setId = randomUUID();
+  try {
+    const registration = await run({ kind: 'start-batch', planId: setId, expectedRevision: initial.revision, goal: '真实批准演员', shotIds: [IDS.shot],
+      grid: { version: 1, labelPrefix: '选角', axes: [
+        { kind: 'casting-role', label: '演员', shotId: IDS.shot, layerId: IDS.layerChar,
+          values: actorIds, choices: actorIds.map(id => ({ id, characterId: id })) },
+      ] } });
+    expect(registration, JSON.stringify(registration)).toMatchObject({ ok: true, data: { mediaEvidence: 'unverified-media' } });
+    const page = await run({ kind: 'batch-status', setId });
+    if (!page.ok) throw Error(page.message);
+    const rows = page.data.rows as { id: string }[];
+    const prepared = await run({ kind: 'batch-advance', setId, expectedRevision: initial.revision, candidateIds: rows.map(row => row.id) });
+    expect(prepared, JSON.stringify(prepared)).toMatchObject({ ok: true, data: { ready: 2 } });
+    expect(await run({ kind: 'preview', setId, candidateId: rows[0]!.id, shotId: IDS.shot })).toMatchObject({ ok: false });
+    expect(await run({ kind: 'confirm', setId, candidateId: rows[0]!.id, expectedRevision: initial.revision })).toMatchObject({ ok: false });
+    const selectedFile = path.join(root, assets.find(asset => asset.id === assetIds[1])!.relativePath);
+    const originalBytes = await readFile(selectedFile);
+    await writeFile(selectedFile, encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(255, 0, 0, 255) }));
+    expect(await run({ kind: 'preview', setId, candidateId: rows[1]!.id, shotId: IDS.shot })).toMatchObject({ ok: false });
+    await writeFile(selectedFile, originalBytes);
+    const preview = await run({ kind: 'preview', setId, candidateId: rows[1]!.id, shotId: IDS.shot });
+    expect(preview, JSON.stringify(preview)).toMatchObject({ ok: true, data: { status: 'previewed' } });
+    const confirmation = await run({ kind: 'confirm', setId, candidateId: rows[1]!.id, expectedRevision: initial.revision });
+    expect(confirmation, JSON.stringify(confirmation)).toMatchObject({ ok: true, data: { status: 'confirmed', candidateId: rows[1]!.id } });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)?.source)
+      .toMatchObject({ kind: 'character', characterId: actorIds[1] });
+  } finally { client.stop(); wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
+});

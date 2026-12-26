@@ -1,3 +1,5 @@
+import { castingChoiceAssets, castingGridAlternatives } from '../../shared/rehearsal-casting-grid';
+import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { prepareObservedAssetReplacement } from './desktopAutomationAssetReplacement';
 import { planOccurrenceSound, planOccurrenceSoundAudition, type OccurrenceSoundAuditionPlan, type OccurrenceSoundInput } from '../../domain/services/EditorialCueRetimeService';
 import { compareOccurrenceKeyNeighborhood, planOccurrenceKeyRework, type OccurrenceKeyReworkInput } from '../../domain/services/ShotTakeComposeService';
@@ -96,7 +98,7 @@ type Candidate = { id: string; label: string; version: number; parentIds: string
   comicListenerOccurrence?: ComicListenerOccurrenceProjection; comicListenerTrial?: ComicListenerTrialReceipt; comicListenerEnsemble?: ComicListenerEnsemble; comicListenerLocal?: ComicListenerLocalReceipt; localListenerPreviewed?: true; adoptionGate?: AdoptionGate; followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; retimeBaseline?: RetimeBaseline; combined?: true };
 
 type BatchRow = { id: string; label: string; direction?: string; gridRow?: GridRow; operations?: Variant['operations']; cost: number; attempts: number;
-  status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
+  status: 'pending' | 'ready' | 'failed' | 'released'; error?: string; producerVersion?: string; assetIds?: string[]; confirmedRevision?: number };
 
 type AutoBatchStatus = 'running' | 'completed' | 'stopped-session' | 'stopped-revision' | 'stopped-error';
 type BatchRunner = { session: Command['session']; readLive: NonNullable<Editor['readLive']>; edit: Editor['edit'] };
@@ -293,7 +295,17 @@ function isExplicitBatchArtwork(operation: Variant['operations'][number]) {
   return operation.name === 'shot.artwork-return' && operation.input.targets?.every(target => target.partId === undefined);
 }
 
-function gridStep(axis: Grid['axes'][number], index: number): Variant['operations'][number] {
+function gridSteps(axis: Grid['axes'][number], index: number): Variant['operations'] {
+  if (axis.kind !== 'casting-role') return [gridStep(axis, index)];
+  const choice = axis.choices.find(item => item.id === axis.values[index]);
+  if (!choice) throw Error('选角配方缺少明确映射。');
+  return [{ name: 'c02.skin', operation: { kind: 'replace-character', shotId: axis.shotId, layerId: axis.layerId,
+    targetCharacterId: choice.characterId, migrateDialogues: true } },
+    ...(choice.action ? [{ name: 'action.edit' as const, shotId: axis.shotId, layerId: axis.layerId,
+      edit: { kind: 'place' as const, ...choice.action } }] : [])];
+}
+
+function gridStep(axis: Exclude<Grid['axes'][number], { kind: 'casting-role' }>, index: number): Variant['operations'][number] {
   const shot = { shotId: axis.shotId };
   switch (axis.kind) {
     case 'layer-root-key': return { ...shot, name: 'layer.keyframe', layerId: axis.layerId,
@@ -344,7 +356,7 @@ function expandBatchGrid(grid: Grid): BatchVariant[] {
       return index;
     });
     const number = offset + 1;
-    return { label: `${grid.labelPrefix} ${number}`, operations: grid.axes.map((axis, i) => gridStep(axis, indexes[i]!)),
+    return { label: `${grid.labelPrefix} ${number}`, operations: grid.axes.flatMap((axis, i) => gridSteps(axis, indexes[i]!)),
       gridRow: { number, ...(grid.sampling && { sourceNumber: row + 1 }), parameters: grid.axes.map((axis, i) => ({ label: axis.label, value: axis.values[indexes[i]!]! })) } };
   });
 }
@@ -695,6 +707,29 @@ const screeningSignature = (candidate: Candidate) => {
     return bytesToHex(sha256(JSON.stringify(ordered)));
   };
 
+// A rebuilt private recipe obtains new native event IDs. Content evidence is
+// stable across that reconstruction, without treating it as the old candidate
+// or transferring any approval. Only newly created action events are normalized.
+function castingProducerVersion(base: Project, candidate: Candidate) {
+  const originalIds = new globalThis.Set(base.shots.flatMap(shot => shot.timelineEvents.map(event => event.id)));
+  const created = new Map<string, string>();
+  for (const shot of candidate.project.shots) {
+    for (const event of shot.timelineEvents) {
+      if (event.type === 'character-action' && !originalIds.has(event.id))
+        created.set(event.id, '@new-action:' + created.size);
+    }
+  }
+  const normalize = (value: unknown): unknown => {
+    if (typeof value === 'string') return created.get(value) ?? value;
+    if (Array.isArray(value)) return value.map(normalize);
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, normalize(entry)]));
+    return value;
+  };
+  const ordered = candidate.changes.map(change => [pathKey(normalize(change.path) as RehearsalSelector[]), change.after !== undefined, normalize(change.after)] as const)
+    .sort(([first], [second]) => first.localeCompare(second));
+  return bytesToHex(sha256(stableReceiptJson(ordered)));
+}
+
 function threeWay(current: Project, change: Pick<RehearsalChange, 'path' | 'before' | 'after'>) {
   const actual = readRehearsalValue(current, change.path);
   return { path: change.path, before: change.before, current: actual.value, after: change.after,
@@ -867,8 +902,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       ready: rows.filter(row => row.status === 'ready').length, pending: rows.filter(row => row.status === 'pending').length,
       failed: rows.filter(row => row.status === 'failed').length, released: rows.filter(row => row.status === 'released').length };
   }
-  const batchRow = ({ id, label, direction, gridRow, status, attempts, error }: BatchRow) =>
-    ({ id, label, ...(direction && { direction }), ...(gridRow && { gridRow }), status, attempts, ...(error && { error }) });
+  const batchRow = ({ id, label, direction, gridRow, status, attempts, error, producerVersion, assetIds, confirmedRevision }: BatchRow) =>
+    ({ id, label, ...(direction && { direction }), ...(gridRow && { gridRow }), status, attempts, ...(error && { error }),
+      ...(producerVersion && { producerVersion, assetIds }), ...(confirmedRevision !== undefined && { confirmedRevision }) });
   function makeOccurrenceListenerCandidate(set: Set, label: string, plan: ReturnType<typeof planComicListenerOccurrence>,
     parent?: Candidate): Candidate {
     const cost = JSON.stringify(plan.changes).length * 2 + 256;
@@ -912,10 +948,34 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     let moves = inheritedMoves;
     const direct = variant.operations.reduce((next, operation, index) => {
       try {
+        if (set.batch?.grid?.axes.some(axis => axis.kind === 'casting-role') && operation.name === 'c02.skin' &&
+            operation.operation.kind === 'replace-character') {
+          const cast = operation.operation;
+          const layer = next.shots.find(shot => shot.id === cast.shotId)?.layers.find(item => item.id === cast.layerId);
+          if (layer?.source.kind === 'character' && layer.source.characterId === cast.targetCharacterId) return next;
+        }
         const updated = operation.name === 'character.part.instance.edit' && operation.edit.kind === 'attachment-key' &&
           operation.edit.mode === 'source' && operation.edit.assemblyRepair
           ? applyDesktopCharacterEdit(next, operation, id => editorProjectStore.assertAssetNotDeleting(id), true).project
           : editor.edit(next, operation);
+        if (set.batch?.grid?.axes.some(axis => axis.kind === 'casting-role') && operation.name === 'c02.skin' &&
+            operation.operation.kind === 'replace-character') {
+          const cast = operation.operation;
+          const oldShot = next.shots.find(shot => shot.id === cast.shotId);
+          const newShot = updated.shots.find(shot => shot.id === cast.shotId);
+          const otherObjects = (shot: Project['shots'][number]) => ({ ...shot,
+            layers: shot.layers.filter(layer => layer.id !== cast.layerId),
+            timelineEvents: shot.timelineEvents.filter(event => event.layerId !== cast.layerId),
+            dialogues: shot.dialogues.map(dialogue => dialogue.speakerLayerId === cast.layerId
+              ? { ...dialogue, characterId: undefined, voiceProfileId: undefined } : dialogue),
+          });
+          if (!oldShot || !newShot || stableReceiptJson(otherObjects(oldShot)) !== stableReceiptJson(otherObjects(newShot)) ||
+              stableReceiptJson(next.assets) !== stableReceiptJson(updated.assets) ||
+              stableReceiptJson(next.characters) !== stableReceiptJson(updated.characters) ||
+              stableReceiptJson(next.shots.filter(shot => shot.id !== cast.shotId)) !==
+              stableReceiptJson(updated.shots.filter(shot => shot.id !== cast.shotId)))
+            throw Error('换角需要同时改动未选对象；保留原场，不扩大配方范围。');
+        }
         moves = advanceDirectRootMoves(next, updated, operation, moves);
         return updated;
       } catch (error) {
@@ -2500,8 +2560,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           variants.some(variant => variant.operations.some(operation =>
             (operation.name !== 'layer.keyframe' && operation.name !== 'camera.edit' &&
               operation.name !== 'audio.place' && operation.name !== 'audio.edit' &&
-              !isExplicitBatchArtwork(operation)) ||
-            !('shotId' in operation) || !action.shotIds.includes(operation.shotId)))) {
+              !isExplicitBatchArtwork(operation) && !(action.grid?.axes.some(axis => axis.kind === 'casting-role') &&
+                (operation.name === 'action.edit' && operation.edit.kind === 'place' ||
+                  operation.name === 'c02.skin' && operation.operation.kind === 'replace-character'))) ||
+            !action.shotIds.includes(operation.name === 'c02.skin' ? operation.operation.shotId : 'shotId' in operation ? operation.shotId : '')))) {
         return { ok: false, code: 'INVALID_REQUEST', message: '轻量批次只接收已声明镜头的普通图片关键帧、显式位置换源、摄影机及音频编辑。' };
       }
       const { lockedPaths } = action;
@@ -2732,6 +2794,20 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             stableReceiptJson(rehearsalChanges(restored.base, project, restored.shotIds).map(nativeChange)) !==
             stableReceiptJson(changes.map(nativeChange)))
           throw Error('留存候选不能原样还原。');
+        // Restore the producer evidence from actual retained native output,
+        // not from a saved hash supplied by an older receipt.
+        if (saved.grid.axes.some(axis => axis.kind === 'casting-role')) {
+          const ids = new globalThis.Set<string>();
+          for (const shotId of saved.shotIds) {
+            const closure = projectShotAssetClosure(native.project, shotId);
+            if (!closure || closure.issueCount) throw Error('留存选角素材依赖无法核对。');
+            for (const id of closure.assetIds) ids.add(id);
+          }
+          if (ids.size > 256) throw Error('选角素材证明超过核对范围。');
+          row.assetIds = [...ids].sort();
+          row.producerVersion = castingProducerVersion(restored.base, native);
+          row.cost += JSON.stringify(row.assetIds).length * 2 + 128;
+        }
         restored.candidates.set(row.id, native);
         const observed = saved.rows.find(item => item.id === row.id);
         if (observed?.status === 'scored' || observed?.status === 'insufficient-evidence') {
@@ -3214,7 +3290,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             id, label, version, parentIds, changes, followingPaths, cost, artworkVersions, batchArtworkBindings,
           }));
         }
-        return row;
+        const { confirmedRevision: _oldConfirmation, ...retainedRow } = row;
+        void _oldConfirmation;
+        return retainedRow;
       });
       // Different objects cannot inherit confirmation. Transfer only exact
       // native point/clock measurements for unchanged, verified rows.
@@ -3273,20 +3351,30 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'UNAVAILABLE', message: '请先释放非网格派生候选，再核对素材。' };
       const changed = new Set(action.changedAssetIds);
       const axes = batch.grid.axes.filter(axis => axis.kind === 'artwork-source');
-      if ([...changed].some(id => !axes.some(axis => axis.values.includes(id))))
-        return { ok: false, code: 'INVALID_REQUEST', message: '变化素材不是原网格指定的换源选项。' };
+      const cast = castingGridAlternatives(set.base, batch.grid);
+      if ([...changed].some(id => !axes.some(axis => axis.values.includes(id)) &&
+          !cast.some(choice => choice.ids.includes(id))))
+        return { ok: false, code: 'INVALID_REQUEST', message: '变化素材不是原网格指定的演员或换源选项。' };
       const variants = expandBatchGrid(batch.grid);
       if (variants.length !== batch.rows.length || batch.rows.some((row, i) =>
         stableReceiptJson(row.gridRow) !== stableReceiptJson(variants[i]?.gridRow)))
         return { ok: false, code: 'REVISION_CONFLICT', message: '原网格行编号与取样参数不一致。' };
-      const affected = batch.rows.filter(row => axes.some(axis => row.gridRow?.parameters.some(
-        parameter => parameter.label === axis.label && typeof parameter.value === 'string' && changed.has(parameter.value))));
+      const affected = batch.rows.filter(row => row.assetIds
+        ? row.assetIds.some(id => changed.has(id))
+        : axes.some(axis => row.gridRow?.parameters.some(
+          parameter => parameter.label === axis.label && typeof parameter.value === 'string' && changed.has(parameter.value))) ||
+          cast.some(choice => row.gridRow?.parameters.some(parameter => parameter.label === choice.label &&
+            parameter.value === choice.value) && (choice.unavailable || choice.ids.some(id => changed.has(id)))));
+
       for (const row of affected) {
         set.candidates.delete(row.id);
         row.status = 'released';
         row.cost = retainedBatchRowCost(row);
         delete row.operations;
         delete row.error;
+        delete row.assetIds;
+        delete row.producerVersion;
+        delete row.confirmedRevision;
       }
       // Rebuild only these exact stable display numbers via batch-rebuild,
       // which issues fresh candidate IDs. Old measurements cannot migrate.
@@ -3313,6 +3401,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       // candidate. Issue a fresh short-lived candidate id and use precisely
       // the same native preparation and lock enforcement as batch-advance.
       row.id = crypto.randomUUID();
+      delete row.confirmedRevision;
       row.status = 'pending';
       row.cost = cost;
       row.operations = variant.operations;
@@ -3345,11 +3434,49 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               throw new Error('此候选需要冻结镜头中的普通图片。');
             }
           }
-          build(set, { label: row.label, operations }, undefined, row.id);
+          const castAxes = set.batch!.grid?.axes.filter(axis => axis.kind === 'casting-role') ?? [];
+          const selected = castAxes.map(axis => {
+            const parameter = row.gridRow?.parameters.find(item => item.label === axis.label);
+            const choice = axis.choices.find(item => item.id === parameter?.value);
+            const actor = choice && set.base.characters.find(item => item.id === choice.characterId);
+            const layer = set.base.shots.find(shot => shot.id === axis.shotId)?.layers.find(item => item.id === axis.layerId);
+            if (!choice || !actor || layer?.source.kind !== 'character' || layer.locked ||
+                castingChoiceAssets(set.base, choice).unavailable ||
+                choice.action && !actor.actions?.some(item => item.id === choice.action!.actionId))
+              throw Error('选角配方缺少批准角色、动作或素材映射。');
+            return { axis, choice };
+          });
+          const candidate = build(set, { label: row.label, operations }, undefined, row.id);
+          if (selected.length) {
+            const projection = candidate.project;
+            for (const { axis, choice } of selected) {
+              const shot = projection.shots.find(item => item.id === axis.shotId);
+              const layer = shot?.layers.find(item => item.id === axis.layerId);
+              if (layer?.source.kind !== 'character' || layer.source.characterId !== choice.characterId ||
+                  choice.action && !shot?.timelineEvents.some(event => event.layerId === axis.layerId &&
+                    event.type === 'character-action' && event.actionId === choice.action!.actionId &&
+                    event.startMs === choice.action!.startMs && event.endMs === choice.action!.endMs))
+                throw Error('原生选角产物与批准配方不一致。');
+            }
+            const ids = new globalThis.Set<string>();
+            for (const shotId of set.shotIds) {
+              const closure = projectShotAssetClosure(projection, shotId);
+              if (!closure || closure.issueCount) throw Error('原生选角产物依赖未完整。');
+              for (const id of closure.assetIds) ids.add(id);
+            }
+            if (ids.size > 256) throw Error('选角素材证明超过核对范围。');
+            row.assetIds = [...ids].sort();
+            row.producerVersion = castingProducerVersion(set.base, candidate);
+            row.cost += JSON.stringify(row.assetIds).length * 2 + 128;
+            if (totalUse() > CHANGE_BUDGET) throw Error('原生依赖证据超过排练容量。');
+          }
           row.status = 'ready';
           delete row.operations;
           delete row.error;
         } catch (error) {
+          set.candidates.delete(row.id);
+          delete row.assetIds;
+          delete row.producerVersion;
           row.cost = planCost;
           row.status = 'failed';
           row.error = (error instanceof Error ? error.message : '本候选未能生成。').slice(0, 240);
@@ -4506,10 +4633,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             ...(deferred && { deferredRehearsalBeats: deferred }) });
         }
         if (editor.prepareConfirmation) {
-          if (rebased.project === current) return result({ status: 'confirmed', candidateId: candidate.id,
+          if (rebased.project === current) {
+            const row = set.batch?.rows.find(row => row.id === candidate.id && row.producerVersion);
+            if (row) row.confirmedRevision = editor.current.revision;
+            return result({ status: 'confirmed', candidateId: candidate.id,
             revision: editor.current.revision, changed: false, ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
             ...(candidate.comicListenerEnsemble && { comicListenerEnsemble: candidate.comicListenerEnsemble }),
             ...(candidate.comicListenerLocal && { comicListenerLocal: candidate.comicListenerLocal }) });
+          }
           if (adoption?.mode === 'produce' && proof) candidate.adoptionGate = { required: adoption.required, proof, deferred };
           const changes = withSources(rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.changes);
           const confirmationId = preparedConfirmations.get(candidate) ?? crypto.randomUUID();
@@ -4605,6 +4736,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }
         const revision = rebased.project === editor.current.project ? editor.current.revision : editor.commit(rebased.project);
         if (repair && revision !== editor.current.revision) repair.accepted = candidate.id;
+        const castRow = set.batch?.rows.find(row => row.id === candidate.id && row.producerVersion);
+        if (castRow) castRow.confirmedRevision = revision;
         return result({
           status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
           ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
@@ -4648,6 +4781,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             row.cost = retainedBatchRowCost(row);
             delete row.operations;
             delete row.error;
+            delete row.assetIds;
+            delete row.producerVersion;
+            delete row.confirmedRevision;
           }
         }
         else sets.delete(set.id);

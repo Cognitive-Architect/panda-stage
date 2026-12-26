@@ -392,3 +392,73 @@ it('offers only two new candidates after a real native rerank overlaps three acq
     host.remove(); vi.unstubAllGlobals(); editorProjectStore.clear();
   }
 });
+
+it('does not replay an unresolved cast confirmation across unmount and can open a new plan after the exact native receipt', async () => {
+  const fixture = buildProject(), actor = fixture.characters[0]!, voice = fixture.voiceProfiles[0]!;
+  const otherId = crypto.randomUUID(), voiceId = crypto.randomUUID();
+  const project = { ...fixture, characters: [...fixture.characters, { ...actor, id: otherId, name: '第二演员', defaultVoiceProfileId: voiceId }],
+    voiceProfiles: [...fixture.voiceProfiles, { ...voice, id: voiceId, characterId: otherId }] };
+  editorProjectStore.open('casting-grid-receipt.pandastage', project);
+  const initial = editorProjectStore.getSnapshot()!;
+  const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const native = (action: object) =>
+    executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId: session.sessionId, requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'rehearsal', session, action },
+    }), () => true);
+  let pending: Promise<void> | undefined;
+  const dispatch: ComponentProps<typeof BatchGridControls>['dispatch'] = task => {
+    pending = task(async action => {
+      const result = native(action);
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    });
+  };
+  const release = vi.fn(async (setId: string) => { native({ kind: 'release', setId }); });
+  const confirm = vi.fn(async (command: { action: Parameters<typeof native>[0] }) => {
+    const result = native(command.action);
+    expect(result).toMatchObject({ ok: true, data: { status: 'confirmed' } });
+    throw Error('reply lost after native confirmation');
+  });
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: confirm } });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div'));
+  let root = createRoot(host);
+  const render = async () => {
+    const now = editorProjectStore.getSnapshot()!;
+    await act(async () => root.render(createElement(BatchGridControls, { shot: now.project.shots[0]!, fps: project.fps, revision: now.revision,
+      disabled: false, dispatch, release, session, characters: project.characters, assets: project.assets })));
+  };
+  const checkbox = (label: string) => [...host.querySelectorAll('label')].find(item => item.textContent === label)!.querySelector('input')!;
+  const button = (label: string) => [...document.querySelectorAll('button')].find(item => item.textContent === label)!;
+  const click = (label: string) => act(async () => { expect(button(label).disabled).toBe(false); button(label).click(); await pending; });
+  try {
+    await render();
+    await act(async () => checkbox('加入选角轴').click());
+    await act(async () => checkbox('熊猫').click());
+    await act(async () => checkbox('第二演员').click());
+    await click('登记批量计划');
+    await click('推进本页最多八项');
+    await click('预览方案 7');
+    await click('采纳方案 7');
+    await click('采纳方案');
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain('原选角采纳待核对');
+    await act(async () => root.unmount());
+    expect(release).not.toHaveBeenCalled();
+    root = createRoot(host);
+    await render();
+    expect(button('登记批量计划').disabled).toBe(true);
+    await click('补查原选角采纳回执');
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(host.textContent).not.toContain('原选角采纳待核对');
+    expect(button('登记批量计划').disabled).toBe(false);
+    expect(editorProjectStore.getSnapshot()!.revision).toBeGreaterThan(initial.revision);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)?.source)
+      .toMatchObject({ kind: 'character', characterId: otherId });
+  } finally {
+    await act(async () => root.unmount());
+    host.remove(); vi.unstubAllGlobals(); editorProjectStore.clear();
+  }
+});
