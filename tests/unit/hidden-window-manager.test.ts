@@ -778,7 +778,7 @@ it('offers only the accepted raw baseline, reconstructs bounded patches and retr
   }
 });
 
-it('assembles only ordered RGB parts for the active request and forgets cancelled or replaced parts', async () => {
+it.each([false, true])('assembles only ordered RGB parts and forgets cancelled or replaced parts (deferred %s)', async acceptRgbParts => {
   const manager = new HiddenWindowManager({ formalDrawMode: 'explicit-sync' });
   try {
     const startup = manager.prepareJob('formal');
@@ -795,12 +795,15 @@ it('assembles only ordered RGB parts for the active request and forgets cancelle
     const part = (n: number, rgbOffset: number) => ({ ...request(n), width: 4, height: 2, rgbOffset,
       rgbBytes: new Uint8Array(12).fill(rgbOffset + 1) });
 
-    const result = render(0);
-    manager.markFrameReady(42, part(0, 0));
+    const result = manager.renderFrame({ ...request(0), readCanvas: 'rgb24', acceptRgbParts });
+    const firstPart = part(0, 0);
+    manager.markFrameReady(42, firstPart);
     await expect(render(1)).rejects.toThrow(/busy/u);
     manager.markFrameReady(42, part(0, 12));
     const complete = await result;
+    expect(firstPart.rgbBytes.byteLength).toBe(acceptRgbParts ? 12 : 0);
     expect(complete).not.toHaveProperty('rgbOffset');
+    if ('rgbBytes' in complete) expect(complete.rgbBytes).toBe(complete.rgbBytes);
     expect('rgbBytes' in complete && [...complete.rgbBytes]).toEqual([...part(0, 0).rgbBytes, ...part(0, 12).rgbBytes]);
 
     const fallback = render(1);

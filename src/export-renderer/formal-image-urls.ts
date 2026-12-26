@@ -1,3 +1,4 @@
+import { releaseExportBuffer } from '../shared/release-export-buffer';
 import type { ExportLoadFormalRequest, RetainedFormalMedia } from '../shared/export-types';
 
 type Media = ExportLoadFormalRequest['media'][number];
@@ -47,7 +48,7 @@ export class FormalImageUrls {
     if (this.jobId === jobId) this.acknowledgedJobId = jobId;
   }
 
-  replace(projectId: string, media: readonly Media[], jobId?: string): Readonly<Record<string, string>> {
+  replace(projectId: string, media: readonly Media[], jobId?: string, releaseSources = false): Readonly<Record<string, string>> {
     const previous = this.entries;
     const sameProject = this.projectId === projectId;
     const next = new Map<string, Entry>();
@@ -68,6 +69,11 @@ export class FormalImageUrls {
     }
     for (const [id, entry] of previous) {
       if (entry.url !== next.get(id)?.url) this.revoke(entry.url);
+    }
+    // Blob has snapshotted the bytes. Only the sender knows whether a
+    // future job may reuse this generation, so retention is the default.
+    if (releaseSources) {
+      for (const { bytes } of media) releaseExportBuffer(bytes);
     }
     this.entries = next;
     this.projectId = projectId;

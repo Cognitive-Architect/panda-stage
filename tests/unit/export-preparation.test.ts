@@ -10,6 +10,7 @@ import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { asExpressionCharacter } from '../helpers/characterAssertions';
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  link,
   mkdir,
   mkdtemp,
   readFile,
@@ -3045,6 +3046,22 @@ describe('ExportPreparationService', () => {
     });
     expect(await readFile(target)).toEqual(expected);
     expect(await readDirectoryOrEmpty(fixture.fileStore.rootDirectory)).toEqual([]);
+  });
+
+  it('rejects an external hard link to an asset before asking to overwrite it', async () => {
+    const fixture = await harness();
+    const asset = fixture.project.assets[0]!;
+    const source = path.join(fixture.projectRoot, asset.relativePath);
+    const target = path.join(fixture.outputDirectory, 'alias.mp4');
+    await writeFile(source, fixture.media.get(asset.id)!);
+    await link(source, target);
+    const confirm = vi.fn(async () => true);
+    const result = await fixture.service.selectOutput({
+      projectRoot: fixture.projectRoot, projectId: fixture.project.id,
+      projectName: fixture.project.name, openInstanceId: OPEN_INSTANCE_ID,
+    }, target, confirm);
+    expect(result).toMatchObject({ status: 'blocked', issue: { code: 'OUTPUT_TARGET_CHANGED' } });
+    expect(confirm).not.toHaveBeenCalled();
   });
 
   it('blocks a file created after output selection and preserves its bytes', async () => {

@@ -1,4 +1,6 @@
 import { BrowserWindow } from 'electron';
+import { releaseExportBuffer } from '../../shared/release-export-buffer';
+import { RgbParts } from '../services/export-encoder-write';
 import { randomUUID } from 'node:crypto';
 import { endianness } from 'node:os';
 import path from 'node:path';
@@ -90,7 +92,8 @@ export class HiddenWindowManager {
   > & {
     offeredBase?: RawBaseProof;
     retryBase?: RawBaseProof;
-    rgbParts?: { bytes: Uint8Array<ArrayBuffer>; width: number; next: number };
+    acceptRgbParts?: boolean;
+    rgbParts?: { buffer: Uint8Array<ArrayBuffer> | Uint8Array<ArrayBuffer>[]; width: number; size: number; next: number };
   } | null = null;
   private formalReuseScopes = 0;
   private formalReuseIdle: NodeJS.Timeout | null = null;
@@ -395,7 +398,8 @@ export class HiddenWindowManager {
     const lock = this.jobModeLock;
     const plan: ReturnType<typeof planFormalMediaTransport> = this.formalReuseScopes > 0 && lock?.kind === 'formal'
       ? planFormalMediaTransport(request, this.previousFormalMedia) : { request, next: undefined };
-    const ack = await this.sendFormalLoad(initialWindow, plan.request, plan.next);
+    const wire = !plan.next && request.rgbaAttemptId ? { ...plan.request, releaseSources: true as const } : plan.request;
+    const ack = await this.sendFormalLoad(initialWindow, wire, plan.next);
     if (ack.acknowledged) return ack;
 
     // A previous generation may have been dropped (e.g. reload). Main still
@@ -456,10 +460,12 @@ export class HiddenWindowManager {
   }
 
   async renderFrame(
-    rawRequest: ExportRenderFrameRequest,
+    rawRequest: ExportRenderFrameRequest & { acceptRgbParts?: boolean },
     retryBase?: RawBaseProof,
   ): Promise<ExportFrameReady> {
-    const request = ExportRenderFrameRequestSchema.parse(rawRequest);
+    // Main-process storage preference only. Never forward it over IPC.
+    const { acceptRgbParts, ...wireRequest } = rawRequest;
+    const request = ExportRenderFrameRequestSchema.parse(wireRequest);
     const window = this.requireWindow();
     if (this.loadedJobId !== request.jobId) {
       throw new Error(`Hidden window has not loaded Job ${request.jobId}.`);
@@ -479,7 +485,7 @@ export class HiddenWindowManager {
 
     const promise = new Promise<ExportFrameReady>((resolve, reject) => {
       this.pendingFrame = {
-        request,
+        request, acceptRgbParts,
         retryBase,
         ...(offerBase && { offeredBase: { generation: this.visualCacheGeneration, width: base.width, height: base.height } }),
         resolve,
@@ -566,25 +572,34 @@ export class HiddenWindowManager {
       const size = meta.width * meta.height * 3;
       const parts = pending.rgbParts;
       if (pending.request.readCanvas !== 'rgb24' || pending.request.rgbaAttemptId !== meta.rgbaAttemptId ||
-          rgbOffset !== (parts?.next ?? 0) || (parts && (parts.width !== meta.width || parts.bytes.length !== size))) {
+          rgbOffset !== (parts?.next ?? 0) || (parts && (parts.width !== meta.width || parts.size !== size))) {
         clearTimeout(pending.timeout);
         this.pendingFrame = null;
         this.canRetainLoadedWindow = false;
         pending.reject(new Error('Unexpected RGB part for the active frame.'));
         return;
       }
-      const bytes = parts?.bytes ?? new Uint8Array(size);
-      bytes.set(rgbBytes, rgbOffset);
-      const next = rgbOffset + rgbBytes.byteLength;
-      // IPC owns this standalone copy. Drop the consumed backing store before the next part arrives.
-      const buffer = rgbBytes.buffer;
-      if (buffer instanceof ArrayBuffer && buffer.byteLength === rgbBytes.byteLength &&
-          'transfer' in buffer && typeof buffer.transfer === 'function') buffer.transfer(0);
+      const next = rgbOffset + rgbBytes.byteLength; // Releasing a part detaches its storage.
+      const buffer = parts?.buffer ?? (pending.acceptRgbParts ? [] : new Uint8Array(size));
+      if (Array.isArray(buffer)) {
+        buffer.push(rgbBytes);
+      } else {
+        buffer.set(rgbBytes, rgbOffset);
+        releaseExportBuffer(rgbBytes);
+      }
       if (next < size) {
-        pending.rgbParts = { bytes, next, width: meta.width };
+        pending.rgbParts = { buffer, next, size, width: meta.width };
         return;
       }
-      payload = { ...meta, rgbBytes: bytes };
+      // Only expose complete, ordered frames. Readers of rgbBytes still get
+      // one contiguous raster, including the cache and recovery paths.
+      if (Array.isArray(buffer)) {
+        const rgbParts = new RgbParts(buffer);
+        const complete = { ...meta, rgbParts, get rgbBytes() { return rgbParts.join(); } };
+        payload = complete;
+      } else {
+        payload = { ...meta, rgbBytes: buffer };
+      }
     }
 
     clearTimeout(pending.timeout);

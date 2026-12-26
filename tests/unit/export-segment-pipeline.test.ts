@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { PassThrough } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
@@ -426,3 +427,68 @@ it('marks a legacy fixed-size group with comparison identity only if every frame
   expect(layout![1]?.comparisonBasis).toMatchObject({ shotId: secondId, localStartMs: 1000, sourceShotStartMs: 1000 });
   expect(layout!.every(chunk => chunk.shotId === undefined)).toBe(true); // no change to legacy matching
 });
+
+it.each(['complete', 'failure', 'cancel', 'renderer change', 'input failure'] as const)(
+  'prepares the next RGB input without sending pixels before the previous exit (%s)', async outcome => {
+    const controller = new AbortController();
+    let valid = true;
+    const events: string[] = [];
+    const join = vi.fn(async () => {});
+    const result = runIndependentMp4({
+      layout: ['a', 'b'].map((name, from) => ({ from, count: 1, name, cacheKey: name })),
+      directory: '.', cacheRoot: '.', outputPath: 'result', drawingWorkers: () => 2,
+      cachePlan: { slotLimit: 0, writes: 0 },
+      profile: { width: 2, height: 2, fps: 24, raw: true, rgb24: true },
+      signal: controller.signal, verifyRoute: () => valid,
+      fs: { cleanupFinalOutputStaging: vi.fn(async () => {}) },
+      adapter: {
+        async encodeIndependentMp4Segment({ outputPath }, stream) {
+          const name = path.basename(outputPath);
+          events.push('prepare ' + name);
+          if (name === 'b' && stream instanceof PassThrough && (outcome === 'complete' || outcome === 'input failure')) {
+            stream.cork();
+            // Hold the first write across the probe's launch turn.
+            void setImmediate().then(() => setImmediate()).then(() => setImmediate()).then(() => {
+              if (outcome === 'input failure') stream.destroy(new Error('Next input failed'));
+              else stream.uncork();
+            });
+          }
+          stream.on('data', () => events.push('pixels ' + name));
+          await new Promise<void>(resolve => stream.once('close', resolve));
+          if (name === 'a') {
+            await setImmediate();
+            if (outcome === 'cancel') controller.abort();
+            if (outcome === 'renderer change') valid = false;
+            if (outcome === 'failure') throw new Error('Previous encoder failed');
+          }
+          events.push('exit ' + name);
+        },
+        async inspectIndependentMp4(file) {
+          if (path.basename(file) === 'a') events.push('inspect a');
+          return 'same decoder';
+        },
+        joinIndependentMp4Segments: join,
+      },
+      async render(io) {
+        for (const index of [0, 1]) {
+          expect(await io.skip(index)).toBe(false);
+          await io.write(index, new Uint8Array(12));
+        }
+      },
+    });
+    if (outcome === 'complete') {
+      await result;
+      expect(events.filter(step => step !== 'inspect a')).toEqual(['prepare a', 'pixels a', 'prepare b', 'exit a', 'pixels b', 'exit b']);
+      expect(events.indexOf('inspect a')).toBeGreaterThan(events.indexOf('pixels b'));
+      expect(join).toHaveBeenCalledOnce();
+    } else {
+      await expect(result).rejects.toThrow();
+      expect(events).toContain('prepare b');
+      expect(events).not.toContain('pixels b');
+      expect(events).toContain('exit b');
+      if (outcome === 'input failure') expect(events).toContain('inspect a');
+      else expect(events).not.toContain('inspect a');
+      expect(join).not.toHaveBeenCalled();
+    }
+  },
+);

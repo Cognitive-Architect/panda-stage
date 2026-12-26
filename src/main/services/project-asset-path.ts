@@ -61,7 +61,7 @@ export async function resolveMissingProjectAssetWatchPath(
   }
 }
 
-function isInsideDirectory(directory: string, candidate: string): boolean {
+export function isInsideDirectory(directory: string, candidate: string): boolean {
   const relative = path.relative(directory, candidate);
   return (
     relative.length > 0 &&
