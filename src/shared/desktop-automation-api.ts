@@ -98,6 +98,7 @@ import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSche
 import { FlaCharacterCreateRequestSchema } from './fla-character-create-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
 import { FlaVideoImportRequestSchema, FlaVideoPreviewRequestSchema } from './fla-video-api';
+import { FlaLibrarySequenceManifestSchema } from './fla-library-api';
 import { FlaFrameSequenceCommitRequestSchema, FlaFrameSequenceRangeSchema } from './fla-frame-sequence-api';
 import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema, FlaSymbolVisibilitySchema } from './fla-static-snapshot-api';
 import { FlaPartPickSchema, FlaPartRefetchRequestSchema } from './fla-part-preview-api';
@@ -2217,12 +2218,7 @@ export const DesktopAutomationAvailabilityContextSchema = z.strictObject({
 export type DesktopAutomationAvailabilityContext = z.infer<typeof DesktopAutomationAvailabilityContextSchema>;
 
 // Filled by Main after checking the inspection-owned sequence. Not part of the socket schema.
-export const DesktopFlaSequenceManifestSchema = z.strictObject({
-  sessionId: FlaFrameSequenceCommitRequestSchema.shape.sessionId,
-  source: FlaFrameSequenceCommitRequestSchema.shape.source,
-  range: FlaFrameSequenceRangeSchema,
-  sequence: FlaFrameSequenceCommitRequestSchema.shape.sequence,
-});
+export const DesktopFlaSequenceManifestSchema = FlaLibrarySequenceManifestSchema;
 export type DesktopFlaSequenceManifest = z.infer<typeof DesktopFlaSequenceManifestSchema>;
 
 export const DesktopAutomationRendererRequestSchema = z.object({

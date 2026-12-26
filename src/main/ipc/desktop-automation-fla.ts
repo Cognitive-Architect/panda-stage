@@ -349,6 +349,19 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       };
       return ok({ ...result.data, code: job.symbol.code, actions });
     },
+    changeSymbolFrame(id: string, previewId: string, frameIndex: number): DesktopAutomationResult {
+      const current = live(id);
+      const symbol = current?.job.symbol;
+      const shown = current?.job.shown?.get(previewId);
+      if (!symbol || previewId !== symbol.previewId || !shown) return missing();
+      if (shown.snapshot.target.selectedFrameIndex === frameIndex) return ok({ jobId: id, previewId });
+      const next = this.preview(id, shown.snapshot.target.renderTargetId, frameIndex);
+      if (next.ok && typeof next.data.previewId === 'string') {
+        symbol.previewId = next.data.previewId;
+        symbol.frameIndex = frameIndex;
+      }
+      return next;
+    },
     cancelSymbol(id: string): DesktopAutomationResult {
       const job = jobs.get(id);
       if (!job?.symbol) return missing();

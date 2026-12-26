@@ -62,6 +62,7 @@ import {
 } from './windows/unsaved-close-guard';
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
 import { AssetImportService } from './services/AssetImportService';
+import { createFlaSymbolBrowser } from './ipc/fla-symbol-browser';
 import { createDesktopFlaInspectionJobs } from './ipc/desktop-automation-fla';
 import { castApprovedTrials } from './services/SeriesApprovedTrialCasting';
 import { LocalResourceLibraryService } from './services/LocalResourceLibraryService';
@@ -868,6 +869,7 @@ async function initialize(): Promise<void> {
   };
   removeProjectResourceImportIpcHandlers =
     registerProjectResourceImportIpcHandlers({
+      flaSymbols: createFlaSymbolBrowser(() => libraryInspection),
       getMainWindow: () => mainWindow,
       projectResourceImportService,
       resourceLibrary: { ...resourceLibrary, chooseDirectory: async window => {
@@ -1296,6 +1298,11 @@ async function initialize(): Promise<void> {
       onNativeCloseSyncResponse,
     );
 
+  const libraryInspection = createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
+    flaFrameSequenceService ? {
+      store: flaFrameSequenceService,
+      render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
+    } : undefined, flaEmbeddedVideoService ?? undefined);
   try {
     desktopExportJobs = createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
       (root, usage) => usage === 'compare' ? borrowForComparison(root) : preparationOptions.getCurrentProjectSnapshot(root),
@@ -1321,11 +1328,7 @@ async function initialize(): Promise<void> {
       seriesContinuity,
       seriesDelivery,
       readLiveProjectSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
-      flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
-        flaFrameSequenceService ? {
-          store: flaFrameSequenceService,
-          render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
-        } : undefined, flaEmbeddedVideoService ?? undefined),
+      flaInspection: libraryInspection,
       frameObservation: frameObservationJobs ?? undefined,
       openRehearsalObservation: openRehearsalPlayer,
       idleRenderer: idleRendering,

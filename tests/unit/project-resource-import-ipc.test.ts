@@ -26,6 +26,42 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
     handlers.clear();
   });
 
+  it('binds symbol discovery to the granted catalog and discards replies from the prior directory', async () => {
+    const sender = { id: 42 };
+    const trustedWindow = { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow;
+    const service = {} as ProjectResourceImportService;
+    const chooseDirectory = vi.fn().mockResolvedValueOnce('/first').mockResolvedValueOnce('/next');
+    const page = { kind: 'page' as const, items: [], scanned: 1, skipped: 0, next: null };
+    let finish!: (value: typeof page) => void;
+    const read = vi.fn(() => new Promise<typeof page>(resolve => { finish = resolve; }));
+    const close = vi.fn();
+    const dispose = registerProjectResourceImportIpcHandlers({
+      getMainWindow: () => trustedWindow, projectResourceImportService: service,
+      selectSourceProjectDirectory: vi.fn(),
+      resourceLibrary: {
+        library: { list: vi.fn().mockResolvedValue([]), rememberDirectory: vi.fn().mockResolvedValue(undefined) } as never,
+        resources: service, readSnapshot: vi.fn(), chooseDirectory,
+      },
+      flaSymbols: { read, close },
+    });
+    try {
+      const event = { sender } as unknown as IpcMainInvokeEvent;
+      const handle = handlers.get(IPC_CHANNELS.RESOURCE_LIBRARY_NATIVE)!;
+      const { libraryToken } = await handle(event, { kind: 'choose' }) as { libraryToken: string };
+      const operation = { kind: 'search', search: '背面' };
+      const request = { kind: 'fla-symbols', libraryToken, operation };
+      await expect(handle(event, { ...request, operation: { ...operation, root: '/ungranted' } })).rejects.toThrow();
+      const pending = handle(event, request);
+      expect(read).toHaveBeenCalledWith('/first', operation);
+      await handle(event, { kind: 'choose' });
+      expect(close).toHaveBeenCalled();
+      finish(page);
+      await expect(pending).resolves.toMatchObject({ status: 'cancelled' });
+      await expect(handle(event, request)).resolves.toMatchObject({ status: 'error' });
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally { dispose(); }
+  });
+
   it('uses a native directory grant and does not accept raw renderer paths', async () => {
     const trustedWindow = { isDestroyed: () => false, webContents: { id: 42 } } as unknown as BrowserWindow;
     const service = {} as ProjectResourceImportService;

@@ -13,11 +13,13 @@ import {
   ProjectResourceImportServiceError,
 } from '../services/ProjectResourceImportService';
 import { assertChannelTrustedSender } from './trusted-sender';
+import type { FlaSymbolBrowser } from './fla-symbol-browser';
 import { createIpcRegistrar } from './registration';
 
 export interface ProjectResourceImportIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
   projectResourceImportService: ProjectResourceImportService;
+  flaSymbols?: FlaSymbolBrowser;
   resourceLibrary?: ResourceLibraryAccess & { chooseDirectory(window: BrowserWindow): Promise<string | null> };
   selectSourceProjectDirectory: (
     window: BrowserWindow,
@@ -72,12 +74,20 @@ export function registerProjectResourceImportIpcHandlers(
           const entries = await libraryAccess.library.list(directory, { includeRetired: true });
           if (request.kind === 'choose') await libraryAccess.library.rememberDirectory(directory).catch(() => undefined);
           if (chosen?.senderId !== event.sender.id || chosen.directory !== directory) {
+            if (chosen) dependencies.flaSymbols?.close();
             chosen = { senderId: event.sender.id, directory, token: randomUUID() };
           }
           return contract.response.parse({ status: 'catalog', libraryToken: chosen.token, directoryName: path.basename(directory), entries });
         }
         if (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)
           throw new Error('资源库窗口已变化，请重新选取目录。');
+        if (request.kind === 'fla-symbols') {
+          if (!dependencies.flaSymbols) throw Error('元件预览服务未就绪。');
+          const current = chosen;
+          const result = await dependencies.flaSymbols.read(current.directory, request.operation);
+          if (current !== chosen || !result) return contract.response.parse({ status: 'cancelled' });
+          return contract.response.parse({ status: 'fla-symbols', result });
+        }
         const result = await runLibraryOperation(libraryAccess, chosen.directory, request, 'scope' in request ? request.scope : undefined);
         if (request.kind === 'sync' && request.proposalPartId &&
             (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)) {
@@ -222,6 +232,7 @@ export function registerProjectResourceImportIpcHandlers(
   });
 
   return () => {
+    dependencies.flaSymbols?.close();
     ipc.dispose();
   };
 }
