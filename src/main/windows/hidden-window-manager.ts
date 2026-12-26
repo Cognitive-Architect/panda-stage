@@ -155,12 +155,16 @@ export class HiddenWindowManager {
   /** One existing renderer, no extra reservation. Each formal job still owns
    * its normal lease; releaseJob starts the short idle timer for a replay. */
   beginBoundedFormalReuse(): () => void {
+    // A fully borrowed comparison loads no new job, but is still review
+    // activity. Refresh only an already retired window, never its frame lease.
+    this.formalReuseIdle?.refresh();
     this.formalReuseScopes++;
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this.formalReuseScopes--;
+      this.formalReuseIdle?.refresh();
     };
   }
 
