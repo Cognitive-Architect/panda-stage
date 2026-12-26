@@ -334,6 +334,8 @@ function commandExamples(name: string, schema: z.ZodType) {
     { parameters: { target: { kind: 'shots', limit: 10 } }, note: 'With a Project open, list up to ten Shots.' },
   ] : name === 'library.search' ? [
     { parameters: { roots: ['C:/素材库'], search: '背景', limit: 20 }, note: 'Replace the example path with a directory authorized by the user.' },
+    { parameters: { roots: ['C:/素材库'], scope: 'fla-stage', search: '背面 受伤 神机百炼' },
+      note: 'Search FLA stage references. Page results via nextOffset, then resume the scan via scan.nextFileOffset.' },
   ] : name === 'help' ? [
     { parameters: { command: 'query' }, note: 'Read the registered query schema and its current availability.' },
   ] : name === 'project.settings' ? [

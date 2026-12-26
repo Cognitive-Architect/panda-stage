@@ -4,6 +4,13 @@ This file records upstream sources that materially informed Panda Stage code.
 It is intentionally small: only sources with a concrete implementation or
 compatibility relationship belong here.
 
+## FLA stage search
+
+Main uses [yauzl 3.4.0](https://github.com/thejoshwolfe/yauzl) and pend 1.2.0
+(MIT) for on-demand ZIP entry reading. [saxes 6.0.0](https://github.com/lddubeau/saxes/tree/211fa0ebec9b628affc09219199639887174bfc3)
+(ISC) and xmlchars 2.2.0 (MIT) parse the stage XML stream. The
+[notices](../resources/licenses/FLA-STAGE-SEARCH-NOTICES.txt) ship with the desktop app.
+
 ## ag-psd 34.2.3
 
 [Upstream source](https://github.com/Agamnentzar/ag-psd) (MIT), pinned in the

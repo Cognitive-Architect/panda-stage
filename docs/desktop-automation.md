@@ -386,6 +386,25 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 - 跨工程：`resource.source` 用 `sourceRoot` 选择本地工程，返回只读候选和 `sourceToken`；用 `resource.preview` 查看依赖和预计结果，再用 `resource.apply` 正式提交选定 `resources: [{kind, id}]`。三者都传当前 `session / expectedRevision`。提交后从 `continuation` 取新令牌，用当前 revision 才能继续同源导入；旧令牌不会重新生效。 运动预设（`motion-preset`）和表演配方（`action-recipe`）可独立选中。配方引用的运动预设随同导入，在目标中重映射新 ID；目录会列出必须在应用时选择的角色动作／表情绑定，不按重名自动绑定。提交返回 `importedMotionPresetIds / importedActionRecipeIds`，同名项不覆盖。 若失败回执含 `recovery`，按 `reason` 核对回滚或提交结果，保留 `residualPaths` 列出的文件供检查；`outcomeUnknown: true` 时先核对目标工程，不能视为未执行或直接重试。
 - `resource.part-source` 按当前 `session / expectedRevision` 只读核对部件来源。传 `target: {kind:"part", shotId, layerId, partId, timeMs}` 或 `{kind:"asset", assetId}`，以及 `use: "project-use" | "adaptation" | "external-distribution"`。实例使用该时刻正式画面中的素材，图片按实际来源／文件版本回查，复合图形不能沿用单一依赖的许可。返回当前用途的 `allowed / restricted / unknown`、已有依据和历史；文件不存在、换版或无法复核时返回 `unknown`，旧目录依据不作为当前许可；实例同时列出有允许记录、尚需核对实物的候选。记录由人在素材详情核对录入，只对当时文件版本和本工程的所选用途生效；定稿认可不等于许可。资源包、另存为新工程及跨工程导入不带本工程的私密记录。此命令不申请授权、不发送内容、不增加编辑或导出门禁。
 - 外部素材库：无需打开工程。按用户指定范围调用 `library.search`，传本地绝对目录数组 `roots`，可选路径或文件名片段 `search`、`extensions`、`offset / limit`。按输入目录顺序及目录内名称顺序遍历；`nextOffset: null` 表示到尾，文件有增删时重新查询。不跟随子目录链接，也不读取未选文件的媒体内容。相同名称的文件按各自路径识别；无法访问的目录或文件见 `diagnostics`。应用可跨重启复用有限的目录名录，只保存已遍历目录的索引，不保存素材内容或授权；每次仍核验当前请求的目录和候选文件，索引失效或不可用时实时扫描。
+- 查 FLA 舞台元件时给 `library.search` 传 `scope: "fla-stage"`。只读取获准目录下散放 FLA 的压缩目录及工程 XML 流，不提取库文件、不执行脚本、不启动 Animate。默认文件查询保持原样。可以省略搜索词列出引用，也可让多组词共用一次扫描。
+
+```json
+{
+  "roots": ["D:/素材库"],
+  "scope": "fla-stage",
+  "queries": [
+    { "id": "byName", "search": "神机百炼新形态 受伤 背面" },
+    { "id": "byTerms", "search": "背面 受伤 神机百炼" },
+    { "id": "sentence", "search": "找神机百炼新形态受伤的背面" }
+  ]
+}
+```
+
+  - 支持原名片段、简单的「找」「帮我找一下」和分开的乱序条件。所有词必须落在同一个完整库名。按来源顺序和舞台引用顺序返回，保留同名异路径。每个文件内同一完整库名合并展示第一次引用及 `occurrences`。结果的 `symbol` 包含 `libraryItemName / scene / sceneIndex / layer / frame`，场景序号及帧号从 1 开始。这里的帧是来源舞台引用所在的关键帧。隐藏层也可能被引用。内置相机不算素材。嵌套库内容、未上台项和视觉推断不在此范围。
+  - 外层用 `fileOffset / fileLimit` 对 FLA 文件分段，内层用原有 `offset / limit` 对本段的命中分页。扫描会适时返回，`scan.filesScanned` 包括本次尝试的异常文件。先用同一 `fileOffset` 和返回的 `filesScanned` 作 `fileLimit` 取完各组非空 `nextOffset` 所指的页，再将 `scan.nextFileOffset` 用作下一段 `fileOffset`，重置各组结果偏移。两层都为 null 才到末尾。目录变动后重新检索。空页还可能有下一段。
+  - `FLA_STAGE_TOO_LARGE` 表示超过现有结构读取预算，`FLA_STAGE_UNAVAILABLE` 表示当前文件无法读出舞台结构。诊断与未命中分开处理。遇到问题仍能通过默认文件检索找到来源。正式使用前，用候选的 `root / relativePath / sourceVersion` 传给 `library.preview` 的 `root / relativePath / expectedSource` 并设 `mode: "select"`。调用回执的 `nextCommand`，精查后按完整库名与正式目录的 `target.sourceLibraryItemName` 核对，分别确认预览及可用能力。原生实例按下文场景首帧规则准备，核对对应的 `sourceSymbolId` 和来源位置，不按第一项猜选。
+
+
 - 一次查多个素材需求时，用同一组合法 `roots` 和 `queries: [{id:"walk",search:"走路",extensions:["fla"],limit:5},{id:"rain",search:"下雨",extensions:["wav"]}]`。程序只遍历一次，每组独立返回 `candidates / nextOffset`；同名来源不自动选，图像和 FLA 继续走既有预览／检查。本模式不要再传顶层 `search / extensions / offset / limit`。
 - FLA 检查后可给 `library.preview` 的候选附上 `flaJobId`。仅同一来源、版本和仍有效的检查结果参与判定。元件、补间、拆件、逐帧呈现和独立骨骼分别报告，`unverified` 表示尚未核实。
 - 外部缩略图：`library.preview` 传最多六个搜索结果的 `{root, relativePath}`（不传另造路径）。PNG/JPEG 经正式缩略图生成器返回 PNG 的 `pngBase64`，同时返回原图尺寸；坏文件、越界及不可预览项单独返回状态。FLA 需要先按选中结果的 `sourcePath` 检查，不能把搜到当作能预览或正式导入。普通素材仍用 `asset.import` 提交到明确目标工程；检索和预览不改变源文件、工程或选区。

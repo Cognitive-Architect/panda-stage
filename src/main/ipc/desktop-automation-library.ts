@@ -8,6 +8,7 @@ import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { createDesktopLibraryDirectoryIndex, identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
+import { readFlaStageSymbols, StageDocumentTooLarge, stageSymbolMatcher, type StageSymbol } from '../services/fla-stage-symbols';
 import type { FlaCastingEvidence } from './desktop-automation-fla';
 
 type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }>;
@@ -17,7 +18,7 @@ type Preview = LibraryPreview & { mode?: 'preview' | 'select';
 type FlaInspectionLookup = {
   castingEvidence(jobId: string, sourcePath: string, sourceVersion: string): FlaCastingEvidence | null;
 };
-type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'ENTRY_UNAVAILABLE' };
+type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'ENTRY_UNAVAILABLE' | 'FLA_STAGE_UNAVAILABLE' | 'FLA_STAGE_TOO_LARGE' };
 const fold = (value: string) => value.normalize('NFC').toLowerCase();
 const inMemoryDirectoryIndex = createDesktopLibraryDirectoryIndex();
 type DirectoryRows = Awaited<ReturnType<typeof inMemoryDirectoryIndex.read>>;
@@ -70,8 +71,17 @@ export async function searchDesktopLibrary(
     [command.search, command.extensions, command.offset, command.limit].some(value => value !== undefined))) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'Use unique query IDs and put search options inside each query.' };
   }
+  const stage = command.scope === 'fla-stage';
+  if (!stage && (command.fileOffset !== undefined || command.fileLimit !== undefined)) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'File windows require the fla-stage scope.' };
+  }
+  // A long scan must return its partial matches before the desktop command timeout.
+  const deadline = performance.now() + 8_000;
+  const fileOffset = command.fileOffset ?? 0;
+  const scan = { fileOffset, filesScanned: 0, nextFileOffset: null as number | null };
+  let fileIndex = 0;
   const groups = (command.queries ?? [{ ...command, id: 'default' }]).map(query => ({
-    id: query.id, query: fold(query.search ?? ''), offset: query.offset ?? 0,
+    id: query.id, query: fold(query.search ?? ''), symbolMatches: stageSymbolMatcher(query.search ?? ''), offset: query.offset ?? 0,
     limit: query.limit ?? (command.queries ? 12 : 25), extensions: new Set<string>(query.extensions),
     candidates: [] as object[], skipped: 0, nextOffset: null as number | null,
   }));
@@ -89,8 +99,17 @@ export async function searchDesktopLibrary(
     if (seenRoots.has(root)) continue;
     seenRoots.add(root);
     for await (const { directory, relativePath, searchable, name, extension, kind } of entries(root, root, '')) {
+      if (stage) {
+        if (kind !== 'fla' || fileIndex++ < fileOffset) continue;
+        if (scan.filesScanned === command.fileLimit || groups.every(group => group.nextOffset !== null) ||
+            (scan.filesScanned > 0 && performance.now() >= deadline)) {
+          scan.nextFileOffset = fileOffset + scan.filesScanned;
+          break source;
+        }
+        scan.filesScanned++;
+      }
       const eligible = groups.filter(group => group.nextOffset === null &&
-        (!group.extensions.size || group.extensions.has(extension)) && searchable.includes(group.query));
+        (!group.extensions.size || group.extensions.has(extension)) && (stage || searchable.includes(group.query)));
       if (!eligible.length) continue;
       const sourcePath = path.join(directory, name);
       let stats;
@@ -106,19 +125,34 @@ export async function searchDesktopLibrary(
         preview: kind === 'image' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview',
         inspection: kind === 'fla' ? { status: 'unverified', next: 'fla.inspect.start' } :
           { status: 'unverified', next: 'library.preview' } };
-      for (const group of eligible) {
-        if (group.skipped < group.offset) group.skipped++;
-        else if (group.candidates.length === group.limit) group.nextOffset = group.offset + group.candidates.length;
-        else group.candidates.push(candidate);
+      let symbols: StageSymbol[] | undefined;
+      if (stage) {
+        try {
+          symbols = await readFlaStageSymbols(sourcePath, candidate.sourceVersion, signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          report({ root, relativePath, code: error instanceof StageDocumentTooLarge ? 'FLA_STAGE_TOO_LARGE' : 'FLA_STAGE_UNAVAILABLE' });
+          continue;
+        }
       }
-      if (groups.every(group => group.nextOffset !== null)) break source;
+      for (const group of eligible) {
+        for (const symbol of symbols ?? [undefined]) {
+          if (symbol && !group.symbolMatches(symbol)) continue;
+          if (group.skipped < group.offset) group.skipped++;
+          else if (group.candidates.length === group.limit) {
+            group.nextOffset = group.offset + group.candidates.length;
+            break;
+          } else group.candidates.push(symbol ? { ...candidate, symbol } : candidate);
+        }
+      }
+      if (!stage && groups.every(group => group.nextOffset !== null)) break source;
     }
   }
   signal.throwIfAborted();
   await directoryIndex.flush();
   signal.throwIfAborted();
   const { candidates, nextOffset } = groups[0]!;
-  return { ok: true, data: { ...(command.queries ? { groups: groups.map(({ id, candidates, nextOffset }) =>
+  return { ok: true, data: { ...(stage ? { scan } : {}), ...(command.queries ? { groups: groups.map(({ id, candidates, nextOffset }) =>
     ({ id, candidates, nextOffset })) } : { candidates, nextOffset }), diagnostics, diagnosticCount } };
 
   async function* entries(root: string, directory: string, prefix: string): AsyncGenerator<{
