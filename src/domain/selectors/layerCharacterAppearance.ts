@@ -1,5 +1,5 @@
 import { isBundledGenesisFace } from '../services/genesis-face-art';
-import { resolveCharacterPartVisualSource, type Character, type AdaptivePartsCharacter, type CharacterSkin, type RiglessCharacterAppearance, type BorrowedRig } from '../models/character';
+import { resolveCharacterPartVisualSource, type Character, type CharacterFaceSource, type AdaptivePartsCharacter, type CharacterSkin, type RiglessCharacterAppearance, type BorrowedRig } from '../models/character';
 import type { Layer, LayerCharacterAppearance } from '../models/layer';
 import type { Project } from '../models/project';
 import type { TimelineEvent } from '../models/timeline-event';
@@ -89,6 +89,26 @@ function riglessProjection(character: AdaptivePartsCharacter, art: RiglessCharac
   return { ...base, mode: 'single-image', baseAssetId: art.assetId, defaultExpressionId: expressionId,
     expressions, singleImageFraming: art.framing, ...(mouthPoseSet ? { mouthPoseSet } : {}),
     ...(character.mouthOpenAssetId || character.mouthOpenVisualSource ? { mouthOpenAssetId: art.assetId } : {}),
+  };
+}
+
+export function singleImageArtTransform(
+  character: Extract<Character, { mode: 'single-image' }>, visualSource: CharacterFaceSource,
+  asset: { width: number; height: number },
+) {
+  const framing = character.singleImageFraming;
+  const defaultArt = visualSource.kind === 'image' && visualSource.assetId === character.baseAssetId;
+  // Fitting is specific to the new default Art. Deliberate whole-character
+  // adjustments stay active through expressions, mouth poses and speaking.
+  const widthFit = framing ? framing.width / asset.width : 1;
+  const heightFit = framing ? framing.height / asset.height : 1;
+  const fit = !framing || !defaultArt || framing.fit === 'native' ? 1
+    : framing.fit === 'height' ? heightFit
+      : framing.fit === 'width' ? widthFit : Math.min(widthFit, heightFit);
+  const factor = fit * (framing?.scale ?? 1);
+  return {
+    offsetX: framing?.offsetX ?? 0, offsetY: framing?.offsetY ?? 0,
+    scaleX: factor, scaleY: factor, rotationDeg: 0, flipX: false,
   };
 }
 

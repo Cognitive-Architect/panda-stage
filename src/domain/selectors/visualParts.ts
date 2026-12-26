@@ -14,7 +14,7 @@ import { buildCoverageMaskClips, resolveCoverageMaskGeometry, type CoverageMaskC
 import { sampleCompositionSource } from '../composition-source-time';
 import { effectiveCompositionContent } from '../services/CompositionParameterService';
 import { projectShotDialogueVisual } from './temporalRender';
-import { resolveLayerCharacter } from './layerCharacterAppearance';
+import { resolveLayerCharacter, singleImageArtTransform } from './layerCharacterAppearance';
 import { hasAdaptiveBasis } from '../models/animationCore';
 import {
   hasFlaGraphicTemporalPlayback,
@@ -2690,20 +2690,8 @@ function resolveLayerVisualPartsBase(
     if (resolved.face.fallbackAssetId) {
       fallbackAssetIds.add(resolved.face.fallbackAssetId);
     }
-    const framing = character.singleImageFraming;
-    const defaultArt = resolved.visualSource.kind === 'image' && resolved.visualSource.assetId === character.baseAssetId;
-    // Fitting is specific to the new default Art. Deliberate whole-character
-    // adjustments stay active through expressions, mouth poses and speaking.
-    const widthFit = framing ? framing.width / resolved.asset.width : 1;
-    const heightFit = framing ? framing.height / resolved.asset.height : 1;
-    const fit = !framing || !defaultArt || framing.fit === 'native' ? 1
-      : framing.fit === 'height' ? heightFit
-        : framing.fit === 'width' ? widthFit : Math.min(widthFit, heightFit);
-    const factor = fit * (framing?.scale ?? 1);
-    const part = faceVisualPart(project, resolved, evaluated, 'single', {
-      offsetX: framing?.offsetX ?? 0, offsetY: framing?.offsetY ?? 0,
-      scaleX: factor, scaleY: factor, rotationDeg: 0, flipX: false,
-    }, 0);
+    const part = faceVisualPart(project, resolved, evaluated, 'single',
+      singleImageArtTransform(character, resolved.visualSource, resolved.asset), 0);
     return remember(baseResult(
       evaluated,
       'single-image-character',

@@ -7,6 +7,7 @@ import { CameraBorrowControl } from '../features/canvas/CameraBorrowControl';
 import { KneeAuditionControl, type KneePoseHandoff } from '../features/properties/KneeAuditionControl';
 import { PartSourceEvidenceDetails } from '../features/assets/PartSourceEvidenceDetails';
 import { DoorGripControl } from '../features/properties/DoorGripControl';
+import { FacePlacementCopyControl } from '../features/properties/FacePlacementCopyControl';
 import { PropHandoffControl } from '../features/properties/PropHandoffControl';
 import { PropReboundControl } from '../features/properties/PropReboundControl';
 import type { Project } from '../../domain/models/project';
@@ -367,11 +368,13 @@ export interface RightInspectorProps {
   autoCameraEnabled?: boolean;
   onClose?(): void;
   onPreviewDraft?(project: Project, startMs: number, fullProject?: boolean): void;
+  onPreviewShot?(project: Project, shotId: string): void;
 }
 
 export function RightInspector({
   onClose,
   onPreviewDraft,
+  onPreviewShot,
   layerListDocked = false,
   editingSuspended = false,
   autoCameraEnabled = false,
@@ -947,6 +950,8 @@ export function RightInspector({
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && <DoorGripControl key={`door:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
+      {snapshot && characterSelected && <FacePlacementCopyControl key={`face-copy:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewShot} />}
       {snapshot && <PropHandoffControl key={"handoff:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && <PropReboundControl key={`rebound:${projectInstance}:${currentShot.id}:${selection.layer.id}`}

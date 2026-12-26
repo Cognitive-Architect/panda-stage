@@ -1,3 +1,4 @@
+import { facePlacementChoices, fitAttachedFace, type FaceDestination } from './FacePlacementCopy';
 import { assertShotEditable } from '../models/shotFinal';
 import { LayerProceduralControllersSchema, type LayerProceduralController } from '../models/layerProceduralMotion';
 import { parkedRigRecords } from '../selectors/parkedRigResources';
@@ -4114,6 +4115,71 @@ export class LayerService {
       );
     }
     return this.duplicateLayer(project, shotId, layerId);
+  }
+
+  copyFacePlacement(project: Project, shotId: string, layerId: string, targets: readonly FaceDestination[]) {
+    const shot = this.shot(project, shotId), source = shot.layers[this.layerIndex(shot, layerId)]!;
+    const choices = facePlacementChoices(project, shot, source);
+    if (!targets.length) throw new Error('请选择要装脸的出场。');
+    const byShot = new Map<string, Map<string, FaceDestination>>();
+    for (const target of targets) {
+      const choice = choices.find(row => row.shotId === target.shotId && row.bodyLayerId === target.bodyLayerId);
+      if (!choice || choice.faceLayerId !== target.faceLayerId) throw new Error('出场或已有表情发生变化，请重新选择。');
+      if (choice.action === 'skip') throw new Error(`第 ${choice.shotNumber} 镜${choice.reason}，请取消该项或单独处理。`);
+      if (choice.action === 'matched') continue;
+      assertShotEditable(project, target.shotId);
+      const picked = byShot.get(target.shotId) ?? new Map<string, FaceDestination>();
+      if (picked.has(target.bodyLayerId)) throw new Error('同一次出场只需选择一次。');
+      picked.set(target.bodyLayerId, target);
+      byShot.set(target.shotId, picked);
+    }
+    const layers: Layer[] = [], used = this.projectIds(project);
+    let added = 0;
+    const shots = project.shots.map(dest => {
+      const picked = byShot.get(dest.id);
+      if (!picked) return dest;
+      const faceIdsToAlign = new Set([...picked.values()].flatMap(value => value.faceLayerId ? [value.faceLayerId] : []));
+      const presence: TimelineEvent[] = [];
+      let inserted = false;
+      const next = dest.layers.flatMap(row => {
+        if (faceIdsToAlign.has(row.id)) {
+          const fitted = fitAttachedFace(project, source, row);
+          layers.push(fitted);
+          return [fitted];
+        }
+        const target = picked.get(row.id);
+        if (!target || target.faceLayerId) return [row];
+        const id = this.nextUniqueId(used);
+        used.add(id);
+        const face: Layer = {
+          id, name: source.name, source: { ...source.source }, anchor: source.anchor,
+          x: source.x, y: source.y, scaleX: source.scaleX, scaleY: source.scaleY, rotationDeg: source.rotationDeg,
+          ...(source.characterAppearance && { characterAppearance: source.characterAppearance }),
+          flipX: source.flipX, opacity: source.opacity * row.opacity, visible: row.visible, locked: false, zIndex: row.zIndex,
+          parentLayerId: row.id, parentSpaceOffset: source.parentSpaceOffset,
+        };
+        // Parent transforms do not carry opacity or visibility. Seed only the
+        // destination's own entrances and exits, never the source performance.
+        for (const event of dest.timelineEvents) {
+          if (event.layerId !== row.id || (event.type !== 'opacity' && event.type !== 'visibility')) continue;
+          const eventId = this.nextUniqueId(used);
+          used.add(eventId);
+          const owner = { layerId: id, id: eventId };
+          presence.push(event.type === 'visibility' ? { ...event, ...owner }
+            : { ...event, ...owner, from: event.from * source.opacity, to: event.to * source.opacity });
+        }
+        layers.push(face); added++; inserted = true;
+        return [row, face];
+      });
+      // Stable sort keeps each new face immediately above its own actor.
+      return { ...dest, timelineEvents: [...dest.timelineEvents, ...presence],
+        layers: inserted ? this.normalizeLayerOrder(dest, next.filter(l => l.id !== dest.backgroundLayerId)
+        .sort((a, b) => a.zIndex - b.zIndex)) : next };
+    });
+    const next = layers.length ? reconcileSharedSceneLocalOverrides(project, ProjectSchema.parse({
+      ...project, shots, updatedAt: this.now().toISOString(),
+    })) : project;
+    return { project: next, layers, added, adjusted: layers.length - added };
   }
 
   duplicateLayer(project: Project, shotId: string, layerId: string, destinationShotId = shotId, timeMs = 0, sourceProject = project): CreateLayerResult {

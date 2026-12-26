@@ -4,6 +4,8 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { sealComposition } from '../../src/domain/services/CompositionService';
+import { facePlacementFixture } from '../helpers/facePlacementFixture';
 import { buildProject, IDS } from './domain/testProject';
 
 const id = (n: number) => `13801000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -273,6 +275,43 @@ it('plans visible-bounds alignment and commits only the explicitly accepted elig
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   expect(editorProjectStore.undo()).toBe(true);
   expect(projectNow()).toEqual(snapshot.project);
+});
+
+it('keeps temporary composition editor shots out of cross-shot placement', () => {
+  const { project, shotId, layerId, add } = facePlacementFixture();
+  const sealed = sealComposition(project, add.shotId, { name: '临时合成', layerIds: [add.bodyLayerId] });
+  const { edit } = open(sealed.project);
+  const temporary = editorProjectStore.enterComposition(sealed.definition.id);
+  try {
+    const before = projectNow();
+    const args = { shotId, layerId, operation: { kind: 'face-follow' } };
+    expect(edit({ name: 'layer.copy.plan', ...args })).toMatchObject({ ok: true, data: { count: 0, choices: [{ action: 'align' }] } });
+    expect(edit({ name: 'layer.copy.apply', ...args, operation: { ...args.operation, targets: [{ ...add, shotId: temporary }] } }))
+      .toMatchObject({ ok: false });
+    expect(projectNow()).toBe(before);
+  } finally {
+    editorProjectStore.exitComposition();
+  }
+});
+
+it('copies the attached face placement, keeping other performances and the source untouched', () => {
+  const { project, shotId, layerId, add, adjust } = facePlacementFixture();
+  const { edit } = open(project);
+  const before = projectNow();
+  const args = { shotId, layerId, operation: { kind: 'face-follow', targets: [add, adjust] } };
+  expect(edit({ name: 'layer.copy.plan', ...args })).toMatchObject({ ok: true, data: { count: 2, added: 1, adjusted: 1 } });
+  expect(projectNow()).toBe(before);
+  expect(edit({ name: 'layer.copy.apply', ...args, operation: { kind: 'face-follow', targets: [add, { ...adjust, faceLayerId: undefined }] } }))
+    .toMatchObject({ ok: false });
+  expect(projectNow()).toBe(before);
+  expect(edit({ name: 'layer.copy.apply', ...args })).toMatchObject({ ok: true, data: { changed: true, count: 2 } });
+  const applied = projectNow();
+  expect(applied.shots[0]).toEqual(before.shots[0]);
+  expect(applied.shots[1]!.layers[1]).toMatchObject({ zIndex: 1, parentLayerId: add.bodyLayerId });
+  expect(applied.shots.map(s => s.timelineEvents)).toEqual(before.shots.map(s => s.timelineEvents));
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  editorProjectStore.undo();
+  expect(projectNow()).toEqual(before);
 });
 
 it('plans without allocating persistent identities and returns committed copy IDs in one undo', () => {

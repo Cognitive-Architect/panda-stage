@@ -4566,6 +4566,7 @@ export function EditorShell(): React.JSX.Element {
                                   closeCreativeDraft();
                                 }} />
                             : <RightInspector layerListDocked autoCameraEnabled={autoCameraEnabled} onPreviewDraft={openDraftPreview}
+                              onPreviewShot={(draft, shotId) => openGenesisPreview.current(draft, shotId, 'shot')}
                               editingSuspended={panelVisibility.props === false || productPreviewOpen || assemblyActive || editorPlaybackActive || Boolean(characterFloatMode)} />}
                       </RightWorkspace>
                     </div>,
