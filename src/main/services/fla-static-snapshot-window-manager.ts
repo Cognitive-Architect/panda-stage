@@ -77,6 +77,7 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
   // Set once close() is called; forces any in-flight ensureWindow() to
   // reject immediately instead of hanging on the ready handshake.
   private disposed = false;
+  private editorOpen = true;
 
   constructor(
     timing: Partial<FlaStaticSnapshotWindowTiming> = {},
@@ -87,7 +88,7 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
   }
 
   async rasterize(input: FlaStaticSnapshotRasterizeInput): Promise<FlaStaticSnapshotRasterizeOutput> {
-    if (this.disposed) {
+    if (this.disposed || !this.editorOpen) {
       throw new FlaStaticSnapshotRasterizerError('RENDER_CANCELLED', 'Snapshot rasterizer closed');
     }
     const requestId = input.requestId;
@@ -309,21 +310,19 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
     return true;
   }
 
-  close(): void {
-    this.disposed = true;
-    // Settle the startup owner and every pending raster request BEFORE
-    // tearing down the window. destroyWindow() clears owner/readyResolve,
-    // so a deferred reject would never reach the awaiting ensureWindow()
-    // / READY handshake (a startup promise leak). close() means the work
-    // is closed now; correctness must not depend on when a caller attaches
-    // its rejection listener.
-    if (this.owner) {
-      const { rejectStartup } = this.owner;
-      this.owner = null;
-      rejectStartup(new FlaStaticSnapshotRasterizerError('RENDER_CANCELLED', 'Snapshot rasterizer closed'));
-    }
+  // A warm preview is a real BrowserWindow. Release it before Electron waits for
+  // window-all-closed, but allow a fresh editor after macOS activation.
+  setEditorOpen(open: boolean): void {
+    this.editorOpen = open;
+    if (open) return;
+    // Settle the READY handshake and pending draws before destroyWindow clears their owners.
     this.settlePendingError(new FlaStaticSnapshotRasterizerError('RENDER_CANCELLED', 'Snapshot rasterizer closed'));
     this.destroyWindow();
+  }
+
+  close(): void {
+    this.disposed = true;
+    this.setEditorOpen(false);
   }
 
   private async ensureWindow(requestId: string): Promise<BrowserWindow> {
