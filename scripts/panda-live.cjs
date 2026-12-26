@@ -843,6 +843,72 @@ async function runStoryboard(descriptor, input, folder) {
   return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count, allSucceeded, ...(page ? { page } : {}) } };
 }
 
+const libraryBoard = {
+  name: 'library.board', requiresImageDir: true, limit: 12,
+  parameters: 'candidates: 1–12 library.search nextCommand.params for exact FLA symbols. Optional columns: 1–4.',
+};
+
+async function buildLibraryBoard(descriptor, input, folder) {
+  const { candidates, columns = 3, ...extra } = input;
+  if (!folder || !Array.isArray(candidates) || !candidates.length || candidates.length > libraryBoard.limit ||
+      !Number.isInteger(columns) || columns < 1 || columns > 4 || Object.keys(extra).length ||
+      !candidates.every(item => item && typeof item.libraryItemName === 'string' && typeof item.relativePath === 'string')) {
+    throw new Error('Provide --image-dir and ' + libraryBoard.parameters);
+  }
+  const directory = await fs.mkdtemp(path.join(path.resolve(folder), 'panda-board-'));
+  const items = [];
+  for (const [index, params] of candidates.entries()) {
+    const number = String(index + 1).padStart(2, '0');
+    const item = { number, status: 'failed', nextCommand: { name: 'library.inspect', params } };
+    items.push(item);
+    let jobId;
+    try {
+      const started = await command(descriptor, 'library.inspect', params);
+      if (!started.ok) { item.reason = started.message; continue; }
+      jobId = started.data.jobId;
+      let result;
+      do {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        result = await command(descriptor, 'library.inspect.status', { jobId });
+      } while (result.ok && result.data.status === 'running');
+      if (!result.ok || result.data.status !== 'completed') {
+        item.reason = result.message ?? result.data?.error?.message ?? 'Preview unavailable.';
+        continue;
+      }
+      const { snapshot, code, pngBase64 } = result.data;
+      const { sourceLibraryItemName, frameCount, selectedFrameIndex } = snapshot.target;
+      if (sourceLibraryItemName !== params.libraryItemName || selectedFrameIndex !== (params.frameIndex ?? 0)) {
+        item.reason = 'The preview does not match the requested symbol and frame.';
+        continue;
+      }
+      const imagePath = path.join(directory, number + '.png');
+      await fs.writeFile(imagePath, Buffer.from(pngBase64, 'base64'), { flag: 'wx', mode: 0o600 });
+      Object.assign(item, { status: 'completed', imagePath, code, frameCount, selectedFrameIndex,
+        width: snapshot.preview.width, height: snapshot.preview.height });
+    } catch (error) { item.reason = error.message; }
+    finally {
+      if (jobId) await command(descriptor, 'library.inspect.cancel', { jobId }).catch(() => undefined);
+    }
+  }
+  const boardPath = path.join(directory, 'index.html');
+  const figures = items.map(({ number, code, imagePath, nextCommand: { params }, frameCount, selectedFrameIndex }) =>
+    `<figure><div>${imagePath ? `<a href="${number}.png"><img src="${number}.png" alt="${htmlEscape(params.libraryItemName)}"></a>` : '预览不可用'}</div>
+      <figcaption><b>${number}</b> ${htmlEscape(params.libraryItemName)}</figcaption>
+      <small title="${htmlEscape(params.relativePath)}">${code ? `#${htmlEscape(code)} · ${selectedFrameIndex + 1} / ${frameCount} 帧` : ''}</small></figure>`).join('');
+  await fs.writeFile(boardPath, `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'">
+    <meta name="viewport" content="width=device-width, initial-scale=1"><title>素材图板</title>
+    <style>body{margin:24px;background:#191c21;color:#f3f5fa;font:15px/1.5 system-ui,sans-serif}
+    main{display:grid;grid-template-columns:repeat(${Math.min(items.length, columns)},minmax(0,1fr));gap:24px 16px;max-width:1520px;margin:auto}
+    figure{margin:0;overflow-wrap:anywhere}div,a{display:grid;place-items:center;width:100%;height:100%}
+    div{aspect-ratio:4/3;height:auto;box-sizing:border-box;padding:10px;background:repeating-conic-gradient(#373b43 0 25%,#30343c 0 50%) 0/24px 24px;overflow:hidden}
+    a{min-height:0;grid-template-rows:minmax(0,1fr)}a:focus-visible{outline:2px solid #94e6d4}img{width:100%;height:100%;min-height:0;object-fit:contain}figcaption{margin:8px 0 2px}
+    b{color:#94e6d4;font:600 17px monospace;margin-right:6px}small{color:#b5bcc9;cursor:help}
+    @media(max-width:600px){main{grid-template-columns:1fr}}</style><main>${figures}</main></html>`,
+  { flag: 'wx', mode: 0o600 });
+  return { ok: true, data: { boardPath, items, allSucceeded: items.every(item => item.status === 'completed') } };
+}
+
 const libraryPlace = {
   name: 'library.place', modes: ['snapshot', 'sequence', 'graphic'],
   parameters: 'jobId, previewId from library.inspect.status, mode, session, expectedRevision, shotId. Optional position and initialScale for snapshot/sequence, startTimeMs for graphic/sequence.',
@@ -1073,6 +1139,8 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   }
   if (!params || Array.isArray(params) || typeof params !== 'object') throw new Error('Parameters must be a JSON object.');
   const folder = options['--image-dir'];
+  if (name === 'library.board') return buildLibraryBoard(descriptor, params, folder);
+  if (name === 'help' && params.command === 'library.board') return { ok: true, data: libraryBoard };
   if (name === 'help' && params.command === 'library.place') return { ok: true, data: libraryPlace };
   if (name === 'fla.batch') return runFlaBatch(descriptor, params, folder);
   if (name === 'observe.storyboard') return runStoryboard(descriptor, params, folder);
@@ -1085,6 +1153,7 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   if (fullCapabilities && result.ok) {
     result.data.cliFlaBatch = flaBatch;
     result.data.cliLibraryPlace = libraryPlace;
+    result.data.cliLibraryBoard = libraryBoard;
     result.data.cliStoryboard = storyboardHelp;
   }
   if (result.ok && folder) await deliverImages(result.data, folder);

@@ -1,5 +1,6 @@
 import { lstat, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMetadataService';
@@ -43,6 +44,9 @@ function prepareSearchEntries(rows: DirectoryRows, prefix: string): readonly Sea
   searchEntries.set(rows, entries);
   return entries;
 }
+// A short label for people, never a substitute for file version + full symbol name.
+export const librarySymbolCode = (source: string, version: string, name: string) =>
+  createHash('sha256').update(JSON.stringify([source, version, name])).digest('hex').slice(0, 8).toUpperCase();
 const MAX_AUDIO_PREVIEW_BYTES = 1024 * 1024;
 
 const formalNext = (kind: 'image' | 'audio' | 'fla', source: string, expectedSourceVersion: string) => kind === 'fla'
@@ -81,6 +85,7 @@ export async function searchDesktopLibrary(
   const scan = { fileOffset, filesScanned: 0, nextFileOffset: null as number | null };
   let fileIndex = 0;
   const groups = (command.queries ?? [{ ...command, id: 'default' }]).map(query => ({
+    code: /^#([a-f0-9]{8})$/iu.exec(query.search?.trim() ?? '')?.[1]?.toUpperCase(),
     id: query.id, query: fold(query.search ?? ''), symbolMatches: stageSymbolMatcher(query.search ?? ''), offset: query.offset ?? 0,
     limit: query.limit ?? (command.queries ? 12 : 25), extensions: new Set<string>(query.extensions),
     candidates: [] as object[], skipped: 0, nextOffset: null as number | null,
@@ -137,12 +142,15 @@ export async function searchDesktopLibrary(
       }
       for (const group of eligible) {
         for (const symbol of symbols ?? [undefined]) {
-          if (symbol && !group.symbolMatches(symbol)) continue;
+          if (symbol && !(group.code
+            ? librarySymbolCode(sourcePath, candidate.sourceVersion, symbol.libraryItemName) === group.code
+            : group.symbolMatches(symbol))) continue;
           if (group.skipped < group.offset) group.skipped++;
           else if (group.candidates.length === group.limit) {
             group.nextOffset = group.offset + group.candidates.length;
             break;
           } else group.candidates.push(symbol ? { ...candidate, symbol,
+            code: librarySymbolCode(sourcePath, candidate.sourceVersion, symbol.libraryItemName),
             inspection: { status: 'unverified', next: 'library.inspect' },
             nextCommand: { name: 'library.inspect', params: { root, relativePath,
               expectedSource: candidate.sourceVersion, libraryItemName: symbol.libraryItemName } },
@@ -215,7 +223,7 @@ async function resolveLibrarySource(candidate: Preview['candidates'][number], se
 
 type Inspect = Extract<DesktopLibraryCommand, { name: 'library.inspect' }>;
 export async function inspectDesktopLibrary(command: Inspect, signal: AbortSignal,
-  start: (source: string, version: string, target: Pick<Inspect, 'libraryItemName' | 'frameIndex'>) => DesktopAutomationResult,
+  start: (source: string, version: string, target: Pick<Inspect, 'libraryItemName' | 'frameIndex'> & { code: string }) => DesktopAutomationResult,
 ): Promise<DesktopAutomationResult> {
   const resolved = await resolveLibrarySource(command, true, new HashService(), signal);
   signal.throwIfAborted();
@@ -226,7 +234,10 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
     return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
   }
   signal.throwIfAborted();
-  return start(resolved.source, resolved.selectedVersion, { libraryItemName: command.libraryItemName, frameIndex: command.frameIndex });
+  return start(resolved.source, resolved.selectedVersion, {
+    code: librarySymbolCode(resolved.source, resolved.sourceVersion, command.libraryItemName),
+    libraryItemName: command.libraryItemName, frameIndex: command.frameIndex,
+  });
 }
 
 export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,

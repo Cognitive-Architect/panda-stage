@@ -117,6 +117,29 @@ it('carries the full library path from stage search through inspection to an ind
       });
     }
     await expect(run(next.name, { ...next.params, relativePath: '../batch-id.fla' })).rejects.toThrow('INVALID_RELATIVE_PATH');
+    const board = await promisify(execFile)(process.execPath, ['scripts/panda-live.cjs', '--session-file',
+      path.join(dir, descriptor), '--image-dir', dir, 'library.board', JSON.stringify({
+        candidates: [next.params, { ...next.params, libraryItemName: '<missing>' }, { ...next.params, libraryItemName: '甲/背面' }],
+      })]).catch((error: { stdout: string; code: number }) => {
+      expect(error.code).toBe(1);
+      return error;
+    });
+    const boardResult = JSON.parse(board.stdout).data;
+    expect(boardResult.allSucceeded).toBe(false);
+    expect(boardResult.items).toMatchObject([
+      { number: '01', status: 'completed', code: result.data.candidates[0].code, nextCommand: next },
+      { number: '02', status: 'failed' },
+      { number: '03', status: 'completed' },
+    ]);
+    expect(boardResult.items[0].code).toMatch(/^[A-F0-9]{8}$/u);
+    expect(boardResult.items[0].code).not.toBe(boardResult.items[2].code);
+    const byCode = await run('library.search', { roots: [dir], scope: 'fla-stage', search: '#' + boardResult.items[0].code });
+    expect(byCode.data.candidates).toMatchObject([{ nextCommand: next }]);
+    expect(await readFile(boardResult.items[0].imagePath)).toEqual(Buffer.from(pngBytes));
+    const html = await readFile(boardResult.boardPath, 'utf8');
+    expect(html).toContain('乙/背面');
+    expect(html).not.toContain('<missing>');
+    expect(html).not.toContain(dir);
     const firstResult = await run(next.name, { ...next.params, libraryItemName: '甲/背面' });
     const firstId = firstResult.data.jobId;
     const firstActor = await vi.waitFor(async () => {

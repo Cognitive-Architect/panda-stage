@@ -70,7 +70,7 @@ type PartPreview = {
 const partImage = (bytes: Uint8Array) => ({
   mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
 });
-type SymbolSelection = { libraryItemName: string; frameIndex?: number };
+type SymbolSelection = { code: string; libraryItemName: string; frameIndex?: number };
 type Job = {
   symbol?: SymbolSelection & { sceneId?: string; previewId?: string; error?: { code: string; message: string } };
   id: string;
@@ -347,7 +347,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         ...(job.symbol.sceneId ? { graphic: { name: 'fla.inspect.parts',
           params: { jobId: id, candidateId: job.symbol.sceneId, purpose: 'graphic-instance' } } } : {}),
       };
-      return ok({ ...result.data, actions });
+      return ok({ ...result.data, code: job.symbol.code, actions });
     },
     cancelSymbol(id: string): DesktopAutomationResult {
       const job = jobs.get(id);
