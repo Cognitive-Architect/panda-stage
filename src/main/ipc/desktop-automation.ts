@@ -380,6 +380,7 @@ export async function startDesktopAutomation(options: {
   retainedVideoDecoder?: Pick<import('../services/FlaEmbeddedVideoService').FlaEmbeddedVideoService, 'readSampleFrame'>;
   getWindow: () => BrowserWindow | null;
   userData: string;
+  libraryDirectoryIndex?: ReturnType<typeof createDesktopLibraryDirectoryIndex>;
   appVersion: string;
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
@@ -662,7 +663,7 @@ export async function startDesktopAutomation(options: {
   const feedbackDrafts = createProductionFeedbackDraftStore(options.userData);
   const museReading = createMuseReadingArchive(options.userData);
   const feedbackPublication = createFeedbackPublication(options.controlledFeedbackBoard);
-  const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(options.userData);
+  const libraryDirectoryIndex = options.libraryDirectoryIndex ?? createDesktopLibraryDirectoryIndex(options.userData);
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();

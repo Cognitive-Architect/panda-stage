@@ -120,7 +120,7 @@ export async function searchDesktopLibrary(
   // A long scan must return its partial matches before the desktop command timeout.
   const deadline = performance.now() + 8_000;
   const fileOffset = command.fileOffset ?? 0;
-  const scan = { fileOffset, filesScanned: 0, nextFileOffset: null as number | null };
+  const scan = { fileOffset, filesScanned: 0, reusedFiles: 0, nextFileOffset: null as number | null };
   let fileIndex = 0;
   const groups = (command.queries ?? [{ ...command, id: 'default' }]).map(query => ({
     code: /^#([a-f0-9]{8})$/iu.exec(query.search?.trim() ?? '')?.[1]?.toUpperCase(),
@@ -178,9 +178,15 @@ export async function searchDesktopLibrary(
       let symbols: (StageSymbol | LibrarySymbol)[] | undefined;
       if (stage) {
         try {
-          const result = await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal, deep, member?.sourceVersion);
-          if (result.incomplete) report({ root, relativePath, ...archive, code: 'FLA_LIBRARY_INCOMPLETE' });
-          symbols = result.rows;
+          const entry = directoryIndex.symbols.entry(sourcePath, sourceVersion, deep, member?.archiveEntry);
+          symbols = entry.read();
+          if (symbols) scan.reusedFiles++;
+          else {
+            const result = await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal, deep, member?.sourceVersion);
+            if (result.incomplete) report({ root, relativePath, ...archive, code: 'FLA_LIBRARY_INCOMPLETE' });
+            else entry.write(result.rows);
+            symbols = result.rows;
+          }
         } catch (error) {
           signal.throwIfAborted();
           report({ root, relativePath, ...archive, code: error instanceof StageDocumentTooLarge ? 'FLA_STAGE_TOO_LARGE' : 'FLA_STAGE_UNAVAILABLE' });

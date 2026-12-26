@@ -27,6 +27,7 @@ import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/ex
 import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
 import { createDesktopExportJobs } from './ipc/desktop-automation-export';
 import { createDesktopAutomationSeries } from './ipc/desktop-automation-series';
+import { createDesktopLibraryDirectoryIndex } from './ipc/desktop-automation-library-index';
 import { startDesktopAutomation } from './ipc/desktop-automation';
 import { registerExportPreparationIpcHandlers } from './ipc/register-export-preparation-ipc-handlers';
 import { ExportService, type FullProbeExportResult } from './services/ExportService';
@@ -867,10 +868,11 @@ async function initialize(): Promise<void> {
     },
     readSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
   };
+  const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(app.getPath('userData'));
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
   removeProjectResourceImportIpcHandlers =
     registerProjectResourceImportIpcHandlers({
-      flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview),
+      flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex),
       getMainWindow: () => mainWindow,
       projectResourceImportService,
       resourceLibrary: { ...resourceLibrary, chooseDirectory: async window => {
@@ -1311,6 +1313,7 @@ async function initialize(): Promise<void> {
     const footReferenceVideo = flaEmbeddedVideoService;
     const footReferenceModel = new LocalOnnxRuntimeService();
     stopDesktopAutomation = await startDesktopAutomation({
+      libraryDirectoryIndex,
       retainedVideoDecoder: flaEmbeddedVideoService ?? undefined,
       referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
         analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, footReferenceModel) } : undefined,
@@ -1347,7 +1350,10 @@ async function initialize(): Promise<void> {
   } catch (error) {
     console.error('Desktop automation could not start.', error);
     ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, () => null);
-    stopDesktopAutomation = () => ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
+    stopDesktopAutomation = () => {
+      libraryDirectoryIndex.close();
+      ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
+    };
   }
   await createApplicationWindows();
   void visualReuse.retryAfterWindowLoad();

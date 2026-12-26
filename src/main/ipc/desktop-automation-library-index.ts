@@ -5,6 +5,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import { writeDurableJsonFile } from '../services/fla-commit-primitives';
+import { createLibrarySymbolIndex } from './desktop-library-symbol-index';
 import { selectedSourceVersion } from '../services/selected-source-version';
 
 const MAX_SHARED_LISTINGS = 16;
@@ -62,6 +63,7 @@ function isFresh(listing: Listing, now = Date.now()) {
 
 /** A disposable search hint, never an authorization or import receipt. */
 export function createDesktopLibraryDirectoryIndex(userData?: string) {
+  const symbols = createLibrarySymbolIndex(userData);
   const targetPath = userData && path.join(userData, INDEX_NAME);
   const listings = new Map<string, Listing>();
   const pending = new Map<string, Promise<readonly Row[]>>();
@@ -222,8 +224,9 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
   }
   function close(): void {
     stopped = true;
+    symbols.close();
     for (const { watcher } of watched.values()) watcher.close();
     watched.clear();
   }
-  return { read, flush, close };
+  return { read, flush, close, symbols };
 }

@@ -76,7 +76,8 @@ async function ready(read: () => DesktopAutomationResult, signal: AbortSignal) {
 }
 
 /** Only the selected directory and this window's own preview are accessible here. */
-export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGenerator?: () => ThumbnailGenerator): FlaSymbolBrowser {
+export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGenerator?: () => ThumbnailGenerator,
+  index?: Parameters<typeof searchDesktopLibrary>[2]): FlaSymbolBrowser {
   let active: { id: string; directory: string; relativePath: string; jobs: Jobs } | undefined;
   let controller: AbortController | undefined;
   function close() {
@@ -97,7 +98,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     try {
       if (operation.kind === 'search') {
         const page = Page.parse(data(await searchDesktopLibrary({ name: 'library.search', roots: [directory],
-          scope: operation.includeLibrary ? 'fla-library' : 'fla-stage', search: operation.search, limit: 24, ...operation.cursor }, signal)));
+          scope: operation.includeLibrary ? 'fla-library' : 'fla-stage', search: operation.search, limit: 24, ...operation.cursor }, signal, index)));
         const { fileOffset, filesScanned, nextFileOffset } = page.scan;
         const repeated = operation.cursor?.offset !== undefined;
         return { kind: 'page', scanned: repeated ? 0 : filesScanned, skipped: repeated ? 0 : page.diagnosticCount,
