@@ -370,6 +370,9 @@ type OwnedFrames = { directory: string; identity: BigIntStats; files: Map<string
 type ObservedFrame = ReturnType<typeof evaluateSample> & { path: string; width: number; height: number;
   editorial?: { timeMs: number; shotId: string; occurrenceId?: string } };
 type EditorialObservation = ReturnType<typeof rehearsalEditorialObservation>;
+function hasEditorialSound({ audition, range }: EditorialObservation) {
+  return selectExportAudioGroups(audition, range).some(group => group.clips.length);
+}
 class EditorialSoundtrackUnavailable extends Error {}
 type PairedFrame = {
   shotTimeMs: number; beforePath: string | null; afterPath: string;
@@ -1366,7 +1369,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         visibilityBasis: 'unknown', distanceScope: 'in-frame-pixel-centers-only' }),
       ...(probe.includeProtrusion ? { protrusionBasis: 'native-pixel-centers', peakAmongMeasuredSamples: peak } : {}) };
   };
-  const describeBatch = (batch: Batch, gui = false, materializePrefix = true, suppressPrefix = false) => {
+  const describeBatch = (batch: Batch, audience: 'api' | 'gui' | 'player' = 'api', materializePrefix = true, suppressPrefix = false) => {
+    const gui = audience === 'gui';
     const retained = new Map(batch.continuousRows && batch.assessment.map(row =>
       [row.id, retainedContinuousFrames(batch, row.id)] as const));
     const pictureRows = retainedAuditPicture(batch, retained);
@@ -1458,7 +1462,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         });
         const reusedFrameCount = batch.cutFrameKeys && [...available.entries()].filter(([index, { job }]) =>
           continuous.peerFrames?.get(index)?.job === job || continuous.borrowedFrames?.get(index) === job).length;
-        const sharedReady = !batch.progressiveAudio || batch.assessment.every(item =>
+        // Synchronize growing lanes only. The final page and the settled
+        // receipt can play an intact lane even if another lost a late frame.
+        const sharedReady = !batch.progressiveAudio || batch.status !== 'running' || audience === 'player' || batch.assessment.every(item =>
           retained.get(item.id)?.size === batch.continuousFrames!.length);
         const audioPath = sharedReady && !missing.length && continuous.soundtrack &&
           verifiedFrameReader(continuous.soundtrack.owner)(continuous.soundtrack.path);
@@ -1542,7 +1548,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     ? { jobId: id, kind: 'rehearsal-observation', status: 'cancelled', revision: batch.revision,
       mode: batch.mode, playbackAvailable: false, completedCandidates: 0, candidates: [],
       temporary: true, retentionMs }
-    : { ...describeBatch(batch, gui, materializePrefix, batch.revokedTargetPreviews?.has(id)), jobId: id };
+    : { ...describeBatch(batch, gui ? 'gui' : 'api', materializePrefix, batch.revokedTargetPreviews?.has(id)), jobId: id };
 
   const liveConsumers = (batch: Batch) => batch.consumers
     ? [...batch.consumers].filter(id => !consumers.get(id)?.cancelled).length : 1;
@@ -2302,12 +2308,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     // The normal formal workspace retains at most two inactive candidates.
     // Other scopes, animated/video inputs and larger source sets retain the
     // ordinary independent preparation path.
-    const stagedFreeze = stagedCutProof && !action.screening && variants.length <= 2 &&
+    const stagedFreeze = verifyCutReuse && continuous?.previewInitialPlayback && !action.screening && variants.length <= 2 &&
       !continuous?.audit && !continuous?.follow && !action.region && !action.layerIds;
+    const stagedMedia = stagedCutProof || Boolean(stagedFreeze);
     const batch: Batch = { editorialSequenceId, editorialReview, ...(initialEditorialSupport && { editorialSupport: initialEditorialSupport }), mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, snapshotDirty: baseline.dirty, scope: { root: projectRoot, session, setId: action.setId, shotId: action.shotId }, status: 'running', cancelling: false,
       ...(action.screening && { screeningProof: { assets: baseline.project.assets, fps: baseline.project.fps, settle: settleScreening } }),
       projectTimeline, assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
-      silhouette, sharedKey, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette || action.screening), stagedCutProof || plain === true),
+      silhouette, sharedKey, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette || action.screening), stagedMedia || plain === true),
     };
     if (action.continuous?.alignFootContactLayerId) {
       const layerId = action.continuous.alignFootContactLayerId;
@@ -2611,10 +2618,21 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const progressiveLanes = new Set<string>();
       let intermediateAudioFailed = false;
       const fps = frozenBaseline.project.fps;
-      const progressiveEligible = intermediateCount > 0 && !acrossShots &&
+      const progressiveEligible = intermediateCount > 0 && (!acrossShots || verifyCutReuse) &&
         [MAX_OBSERVATION_SAMPLES, intermediateCount, frameIndexes!.length].every(count =>
           Number.isSafeInteger(count * 48000 / fps) &&
-          frameTimeMs(frameIndexes![0]! + count, fps) - common![0]! === count * 1000 / fps);
+          sampleTime(frameIndexes![0]! + count, fps) - common![0]! === count * 1000 / fps);
+      // Two lanes can share the exact same verified mix. Keep a single
+      // bounded WAV for each published frontier, scoped to this observation.
+      const slices = new Map<string, Soundtrack>();
+      async function progressiveSlice(sound: Soundtrack, count: number) {
+        const key = count + ':' + sound.path;
+        const prior = slices.get(key);
+        if (prior && verifiedFrameReader(sound.owner)(sound.path) && verifiedFrameReader(prior.owner)(prior.path)) return prior;
+        const slice = await sliceSoundtrack(sound, count, fps, frameIndexes!.length);
+        slices.set(key, slice);
+        return slice;
+      }
 
       const rows = (stage: 'target' | 'priority' | 'prefix' | 'intermediate' | 'remainder') =>
         variants.map((variant, index) => ({ variant, index, stage }));
@@ -2879,7 +2897,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
 
       async function confirmBorrowedStillSources() {
-        if (!stagedCutProof) return true;
+        if (!stagedMedia) return true;
         if (invalidateStaleContinuous(batch) || batch.cancelling) return false;
         if (await batch.frozenMedia.validateBorrowedStillSources(projectRoot, frozenBaseline.project)) {
           return !batch.cancelling && !invalidateStaleContinuous(batch) && !invalidateFlatReuse(batch);
@@ -2922,12 +2940,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 }
               }
               checked.set(item, healthy);
-              if (healthy && stagedCutProof) shotAssets.set(item, assets.map(entry => entry.asset));
+              if (healthy && stagedMedia) shotAssets.set(item, assets.map(entry => entry.asset));
             } catch { /* Re-render only the affected images. */ }
           }
           if (shots.every(item => checked.get(item))) {
             valid.add(index);
-            if (stagedCutProof) for (const item of shots) for (const asset of shotAssets.get(item) ?? []) borrowedAssets.add(asset);
+            if (stagedMedia) for (const item of shots) for (const asset of shotAssets.get(item) ?? []) borrowedAssets.add(asset);
           }
         }
         batch.frozenMedia.rememberBorrowedStillSources(projectRoot, borrowedAssets);
@@ -3125,6 +3143,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             continue;
           }
           if (entry.stage === 'publish-intermediate') {
+            if (useIntermediate && !await confirmBorrowedStillSources()) break;
             if (useIntermediate) signalIntermediate?.(intermediateAudioFailed ? 0 : intermediateCount);
             continue;
           }
@@ -3169,7 +3188,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 // Even an opening with no WAV can have audio later. Ask the
                 // same full-range mix planner, not the prefix artifact.
                 try {
-                  if (editorial ? !selectExportAudioGroups(editorial.audition, editorial.range).some(group => group.clips.length)
+                  if (editorial ? !hasEditorialSound(editorial)
                     : !continuousSoundtrack(preview, target, times[0]!, frameIndexes!.at(-1)!)) silentLanes.add(variant.id);
                 } catch { /* An unavailable mix plan is not proof of silence. */ }
               }
@@ -3327,8 +3346,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               if (stage === 'intermediate') {
                 if (batch.progressiveAudio && progressiveLanes.has(variant.id)) {
                   try {
-                    const mix = continuousSoundtrack(preview, target, times[0]!, frameIndexes![intermediateCount - 1]!);
-                    if (mix) continuous.intermediateSoundtrack = await sliceSoundtrack(continuous.soundtrack!, intermediateCount, fps);
+                    const endFrame = frameIndexes![intermediateCount - 1]!;
+                    if (editorial ? hasEditorialSound(rehearsalEditorialObservation(preview, editorialSequenceId, frameIndexes![0]!, endFrame))
+                      : continuousSoundtrack(preview, target, times[0]!, endFrame)) {
+                      continuous.intermediateSoundtrack = await progressiveSlice(continuous.soundtrack!, intermediateCount);
+                    }
                   } catch { intermediateAudioFailed = true; }
                 }
                 continue;
@@ -3357,7 +3379,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   const audible = editorial && initial
                     ? rehearsalEditorialObservation(preview, editorialSequenceId, audibleFrames[0]!, audibleFrames.at(-1)!) : editorial;
                   const mix = audible
-                    ? selectExportAudioGroups(audible.audition, audible.range).some(group => group.clips.length) ? audible : undefined
+                    ? hasEditorialSound(audible) ? audible : undefined
                     : continuousSoundtrack(preview, target, initial ? times[targetOffset]! : times[0]!, audibleFrames.at(-1)!);
                   if (!mix && !(initial && progressiveEligible)) {
                     if (initial && targetLocalPlayback) {
@@ -3376,15 +3398,21 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                     if (beatStage) markBeatAudio(variant.id, 'unavailable');
                     continue;
                   }
-                  if (initial && progressiveEligible && frameTimeMs(frameIndexes!.at(-1)! + 1, fps) <= target.durationMs && !silentLanes.has(variant.id)) {
+                  if (initial && progressiveEligible && !silentLanes.has(variant.id) && (editorial
+                    ? editorial.range.endMs - editorial.range.startMs === frameIndexes!.length * 1000 / fps &&
+                      supportsObservationMix(editorial.audition, editorial.range)
+                    : frameTimeMs(frameIndexes!.at(-1)! + 1, fps) <= target.durationMs)) {
                     try {
-                      const full = continuousSoundtrack(preview, target, times[0]!, frameIndexes!.at(-1)!);
+                      // Resolve retiming, cuts and repeated occurrences once on
+                      // the sequence clock. Never substitute the source Shot.
+                      const full = editorial ?? continuousSoundtrack(preview, target, times[0]!, frameIndexes!.at(-1)!);
                       if (full) {
-                        const sound = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, full, batch, false, variant.id);
+                        const sound = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, full, batch, false, variant.id,
+                          editorial ? frameIndexes!.length : undefined);
                         if (!sound) throw new Error('No frozen full waveform.');
                         continuous.soundtrack = sound;
                         // Validate even a silent opening against the same frozen byte source.
-                        const prefix = await sliceSoundtrack(continuous.soundtrack, MAX_OBSERVATION_SAMPLES, fps, frameIndexes!.length);
+                        const prefix = await progressiveSlice(continuous.soundtrack, MAX_OBSERVATION_SAMPLES);
                         if (mix) continuous.prefixSoundtrack = prefix;
                         progressiveLanes.add(variant.id);
                         continue;
@@ -3551,7 +3579,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           const owner = [...batch.continuousRows.values()].flatMap(row => row.jobs).find(job => job.owned && job.status === 'completed');
           const owned = owner?.owned;
           if (owner && owned && !invalidateStaleContinuous(batch)) {
-            const rows = describeBatch(batch).candidates;
+            const rows = describeBatch(batch, 'player').candidates;
             // Preserve the actual non-null page inputs before any async
             // reference image work. A deleted previously-published frame
             // cannot become an implicitly absent lane on warm replay.
@@ -3643,7 +3671,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         }
         freezeLeases.clear();
         await confirmBorrowedStillSources();
-        batch.frozenMedia.clear(stagedCutProof && !batch.invalidated && !batch.cancelling);
+        batch.frozenMedia.clear(stagedMedia && !batch.invalidated && !batch.cancelling);
         delete batch.cancelPreparation;
         const continuous = batch.continuousRows;
         const counts = batch.assessment.map(row => continuous
@@ -3777,6 +3805,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (selectExportAudioGroups(audition, range).some(group => group.clips.length)) return { audition, scope };
     }
 
+    function supportsObservationMix(project: Project, range: ReturnType<typeof resolveExportScope>,
+      groups = selectExportAudioGroups(project, range)) {
+      return !evaluateExportPreparationSupport({ ...project, shots: range.shots },
+        action.cameraMode ?? 'static', { imagesOnly: false, workbench: true, audioOnly: true, audioGroups: groups }).length;
+    }
+
     async function prepareContinuousSoundtrack(owner: Job, baseline: Snapshot, project: Project,
       { audition, scope }: NonNullable<ReturnType<typeof continuousSoundtrack>>, currentBatch: Batch, initial: boolean, candidateId: string,
       frameCount?: number): Promise<Soundtrack | undefined> {
@@ -3802,8 +3836,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         // Re-check the same audio-only support rules on the resolved selection.
         // Actual bytes alone cannot authorize a clip with withdrawn duration
         // metadata, an invalid range, or unsupported audio format.
-        const supportedAudio = frameCount && !evaluateExportPreparationSupport({ ...planned, shots: range.shots },
-          action.cameraMode ?? 'static', { imagesOnly: false, workbench: true, audioOnly: true, audioGroups: groups }).length;
+        const supportedAudio = frameCount && supportsObservationMix(planned, range, groups);
         const identity = supportedAudio && frameCount && Number.isSafeInteger(frameCount * 48000 / project.fps) &&
           (range.endMs - range.startMs) * 48 === frameCount * 48000 / project.fps && audioIds.length && assets.every(asset => asset?.kind === 'audio' && asset.sha256)
           ? createHash('sha256').update(JSON.stringify([project.fps, frameCount, range.startMs, range.endMs, groups,
@@ -4693,7 +4726,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           ...(batch.progressiveAudio && { progressiveAudio: true }) }, pictures: added, sounds };
       };
       const acceptTail = async (staged: NonNullable<ReturnType<typeof buildTail>>) => {
-        if (!await verifySoundSources([...publishedSounds, ...staged.sounds]) || !valid() ||
+        if (!await verifySoundSources([...publishedSounds, ...staged.sounds])) return false;
+        // A viewer may subscribe after the intermediate segment was ready.
+        if (staged.tail.more) {
+          const current = getSnapshot(root);
+          if (!current || !await batch.frozenMedia.validateBorrowedStillSources(root, current.project)) return false;
+        }
+        if (!valid() ||
             !staged.pictures.every(picture => verifiedFrameReader(picture.owner)(picture.path)) ||
             !staged.sounds.every(sound => verifiedFrameReader(sound.owner)(sound.path))) return false;
         pictures.add(staged.pictures);

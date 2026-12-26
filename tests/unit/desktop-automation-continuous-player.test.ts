@@ -775,6 +775,35 @@ it('does not start sound from a tail if the opening selected lane explicitly los
     expect(media).not.toHaveBeenCalled();
   }, false, true, true, false, true));
 
+it('can replay an evicted first appearance after a later packet adopts the same picture again', () =>
+  withComparisonPlayer(({ view, seek, frame, receiveTail, decodeBoundary }) => {
+    const packet = (afterFrame: number, sources: string[], more?: true): RehearsalPlaybackTail => ({
+      afterFrame, progressiveAudio: true, ...(more && { more }),
+      lanes: Array.from({ length: 3 }, () => ({
+        audioSrc: more ? 'middle.wav' : 'full.wav',
+        frames: sources.map((src, i) => ({ frameIndex: afterFrame + 1 + i, src, region: null })),
+      })),
+    });
+    const go = (position: number) => {
+      seek.value = String(position);
+      seek.dispatchEvent(new view.Event('change'));
+      decodeBoundary(30);
+      return [...view.document.querySelectorAll('#lanes section')].filter(section => !section.querySelector('canvas')!.hidden).length;
+    };
+    receiveTail(packet(27, ['sack.png', 'b.png', 'c.png', 'd.png', 'e.png'], true));
+    decodeBoundary(15);
+    expect(go(8)).toBe(3);
+    expect(frame()).toBe('F28');
+    // Leave the paused window, then append a later use of the same source.
+    expect(go(12)).toBe(3);
+    receiveTail(packet(32, ['sack.png']));
+    decodeBoundary(3);
+    expect(go(13)).toBe(3);
+    expect(frame()).toBe('F33');
+    expect(go(8)).toBe(3);
+    expect(frame()).toBe('F28');
+  }, false, true));
+
 it('switches through two cumulative audible frontiers only after all three lanes decode', () =>
   withComparisonPlayer(async ({ view, listen, audio, play, frame, seek, advance, receiveTail, decodeBoundary }) => {
     vi.spyOn(audio, 'play').mockResolvedValue();
