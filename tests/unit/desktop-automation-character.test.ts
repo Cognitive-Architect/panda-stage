@@ -1,5 +1,7 @@
 import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import * as measurement from '../../src/renderer/features/characters/faceBindingImageBounds';
+import { prepareDesktopFaceBinding } from '../../src/renderer/shell/desktopFaceBinding';
 import { saveAndReopenProject } from '../helpers/saveAndReopenProject';
 import { evaluateShotAtTime, resolveLayerVisualParts, CharacterBoneService, CharacterEndEffectorLockService, CharacterMotionService, CharacterVectorSkinService, LayerService, ShotService, characterBoneWorldRestTransforms, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -256,6 +258,74 @@ it('creates a composite with actual face and voice resources and blocks pending 
   for (let i = 0; i < 3; i++) expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
+});
+
+it('measures original face pixels for single, sequence and newly created batch references without stale commits', async () => {
+  const fixture = buildBoneFixture();
+  const { characterId } = fixture;
+  const session = open(fixture.project);
+  const before = editorProjectStore.getSnapshot()!;
+  const actor = adaptiveCharacterOf(before.project, characterId);
+  const part = actor.parts[0]!;
+  const edit = { kind: 'face.binding', binding: { targetPartId: part.partId } };
+  const op = { name: 'character.definition.edit', characterId, edit };
+  const create = { name: 'character.parts.create', title: '新分件', parts: actor.parts,
+    sourceRootTransform: actor.sourceRootTransform, as: 'new-actor' };
+  const request = (input: object) => DesktopAutomationRendererRequestSchema.parse({
+    requestId, sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000,
+    command: { ...input, session, ...('action' in input ? {} : { expectedRevision: editorProjectStore.getSnapshot()!.revision }) },
+  });
+  const measure = vi.spyOn(measurement, 'measureFaceBindingImages')
+    .mockImplementation(async () => new Map([[part.assetId!, { x: 2, y: 3, width: 4, height: 5 }]]));
+  const execute = vi.fn((r: ReturnType<typeof request>) => executeDesktopAutomation(r, () => false));
+  try {
+    const batch = { name: 'batch', operations: [create, { ...op, characterId: { ref: 'new-actor' } }] };
+    const prepared = prepareDesktopFaceBinding(request(batch), () => true, execute);
+    expect(prepared).toBeDefined();
+    expect(await prepared).toMatchObject({ ok: true });
+    const created = editorProjectStore.getSnapshot()!.project.characters.at(-1)!;
+    expect(created).toMatchObject({ faceBinding: { anchorRect: { x: 2, y: 3, width: 4, height: 5 } } });
+    editorProjectStore.undo();
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+    const source = { ...op, edit: { kind: 'part.source', partId: part.partId,
+      source: { kind: 'image', assetId: IDS.assetChar2 } } };
+    const newer = { x: 12, y: 8, width: 44, height: 55 };
+    measure.mockImplementation(async (_snapshot, ids) => {
+      expect([...ids]).toContain(IDS.assetChar2);
+      return new Map([[IDS.assetChar2, newer]]);
+    });
+    const replacement = request({ name: 'sequence', operations: [source, op] });
+    expect(await prepareDesktopFaceBinding(replacement, () => true, execute))
+      .toMatchObject({ ok: true, data: { allSucceeded: true } });
+    expect(adaptiveCharacterOf(editorProjectStore.getSnapshot()!.project, characterId).faceBinding?.anchorRect)
+      .toEqual(newer);
+    editorProjectStore.undo();
+    editorProjectStore.undo();
+    const rehearsal = request({ name: 'rehearsal', action: { kind: 'start', goal: '先换图再装脸',
+      shotIds: before.project.shots.map(s => s.id), expectedRevision: editorProjectStore.getSnapshot()!.revision,
+      allowSharedDefinitions: true, variants: [{ label: '新脸', operations: [source, op] }] } });
+    const trial = await prepareDesktopFaceBinding(rehearsal, () => true, execute);
+    if (!trial?.ok) throw new Error(trial?.message ?? 'Expected candidate');
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+    const candidate = (trial.data.candidates as { id: string; label: string }[]).find(c => c.label === '新脸')!;
+    const accepted = run({ name: 'rehearsal', session, action: { kind: 'confirm', setId: trial.data.setId,
+      candidateId: candidate.id, expectedRevision: editorProjectStore.getSnapshot()!.revision, authorizeSharedImpact: true } });
+    expect(accepted).toMatchObject({ ok: true });
+    expect(adaptiveCharacterOf(editorProjectStore.getSnapshot()!.project, characterId).faceBinding?.anchorRect)
+      .toEqual(newer);
+    editorProjectStore.undo();
+    measure.mockResolvedValue(new Map());
+    execute.mockClear();
+    const sequence = { name: 'sequence', operations: [op] };
+    const pause = prepareDesktopFaceBinding(request(sequence), () => false, execute);
+    expect(await pause).toMatchObject({ ok: false, code: 'PAUSED' });
+    const stale = prepareDesktopFaceBinding(request(op), () => true, execute);
+    editorProjectStore.open('C:/tmp/new-session.pandastage', fixture.project);
+    expect(await stale).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(execute).not.toHaveBeenCalled();
+  } finally {
+    measure.mockRestore();
+  }
 });
 
 it('creates editable Parts from registered art with one undo, preserving authored transforms and painter order', () => {
