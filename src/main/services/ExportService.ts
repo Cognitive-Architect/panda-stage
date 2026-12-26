@@ -2810,7 +2810,7 @@ export class ExportService {
         .map((entry) => [entry.assetId, entry]),
     );
     const sourcePaths = new Map<string, string>();
-    const sourceDurations = new Map<string, number>();
+    const sourceDurationSeconds = new Map<string, number>();
     const mappedClips: Array<{
       shotStartMs: number;
       clip: EditorialMixClip;
@@ -2871,13 +2871,14 @@ export class ExportService {
             throw new Error(`Audio asset ${asset.id} has invalid media metadata.`);
           }
           sourcePaths.set(clip.assetId, sourcePath);
-          sourceDurations.set(clip.assetId, probe.durationSeconds * 1_000);
+          // Compare in probe units. 1.009 * 1000 is slightly less than 1009.
+          sourceDurationSeconds.set(clip.assetId, probe.durationSeconds);
         }
         const requestedSourceEndMs =
           clip.sourceEndMs ?? clip.offsetMs + (clip.endMs - clip.startMs);
         if (
           !Number.isSafeInteger(requestedSourceEndMs) ||
-          requestedSourceEndMs > (sourceDurations.get(clip.assetId) ?? 0)
+          requestedSourceEndMs / 1_000 > (sourceDurationSeconds.get(clip.assetId) ?? 0)
         ) {
           throw new Error(
             `Audio clip ${clip.id} exceeds the frozen source duration.`,

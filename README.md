@@ -43,7 +43,7 @@ FLA 是一个仍在扩展的工作流：不同源文件、元件类型和动画�
 
 ## 开始使用
 
-Windows 安装版的使用者无需安装开发工具。要使用命令行或本机 Codex 创作，参阅 [Windows 安装版 CLI 与动画 Skill](./docs/panda-stage-animation-skill.md)。
+Windows 安装版的使用者无需安装开发工具。要使用命令行或本机 Codex 创作，参阅 [Windows 安装版 CLI 与动画 Skill](./docs/panda-stage-animation-skill.md)。拍戏遇到“他怎么像提前知道了”，从[导演学院](./resources/skills/panda-stage-animation/director/README.md)查找拍法、练习和审片办法。
 
 ### 源码开发环境
 

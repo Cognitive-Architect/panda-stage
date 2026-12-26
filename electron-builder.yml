@@ -42,6 +42,8 @@ extraResources:
     to: automation/panda-live.cmd
   - from: resources/skills/panda-stage-animation
     to: skills/panda-stage-animation
+  - from: resources/skills/panda-stage-director-study
+    to: skills/panda-stage-director-study
 win:
   target:
     - target: nsis

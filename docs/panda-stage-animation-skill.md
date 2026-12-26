@@ -1,5 +1,7 @@
 # Windows 安装版 CLI 与动画 Skill
 
+[导演学院 · 从一句观感找课](../resources/skills/panda-stage-animation/director/README.md) 可独立离线阅读。在 Windows 安装目录打开 `resources\skills\panda-stage-animation\director\README.md`。例如搜“人物提前反应”，能找到不改配音、只动一张脸的拍法和回看办法。
+
 启动 Panda Stage。打开 **工具 → 桌面自动化**，复制读取命令；Windows 安装版使用随软件提供的 `panda-live.cmd`。也可在 PowerShell 中设置实际安装路径：
 
 ```powershell
@@ -11,6 +13,10 @@ $PandaCli = Join-Path $InstallRoot 'resources\automation\panda-live.cmd'
 ```
 
 若有多条会话，在命令前加 `--session <会话 ID>`，或沿用工具抽屉提供的 `--session-file <路径>`。含引号、中文或复杂字段的 JSON 参数优先用 UTF-8 文件和 `--params-file <路径>`。CLI 复用已安装应用的 Electron 运行时，不需要另装 Node.js、pnpm 或源码。它只连接正在运行的编辑器，不另开编辑窗口。源码开发时原有 `pnpm automation:cli` 或 `node scripts/panda-live.cjs` 继续可用。
+
+## 离线查课和学习
+
+创作从 `$panda-stage-animation` 开始。单独补课可用 `$panda-stage-director-study`，例如“比较物证先给与反应先给的两种教法”。它在安装目录的 `resources\skills\panda-stage-director-study`，与动画技能共用[学习正文](../resources/skills/panda-stage-animation/director/learn.md)。单独看课直接打开[离线目录](../resources/skills/panda-stage-animation/director/README.md)，读正文无需在线索引或额外模型。
 
 ## 把 Skill 装到本机 Codex
 
@@ -28,6 +34,10 @@ Copy-Item -LiteralPath $SkillSource -Destination $SkillDestination -Recurse
 ```
 
 在本机 Codex 刷新 Skill 列表或重开会话后，用 `$panda-stage-animation` 开始，提供实际安装路径和作品要求。Skill 不添加新软件能力；它会以当前版本的 `capabilities`、`help` 和正式回执为准。参见 [OpenAI CLI 的用户级 Skill 目录](https://developers.openai.com/api/reference/cli)。
+
+## 更新时保住自己的修改
+
+首次复制办法也适用于 `panda-stage-director-study`，两个技能在同一父目录下。更新时按[检查差异、保留修改及切换版本](../resources/skills/panda-stage-animation/director/update.md)操作。安装版离线打开 `resources\skills\panda-stage-animation\director\update.md`。
 
 ## 首次实机核对
 

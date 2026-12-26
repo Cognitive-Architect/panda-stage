@@ -874,7 +874,7 @@ export class FFmpegAdapter {
         !Number.isFinite(probe.durationSeconds) ||
         probe.durationSeconds <= 0 ||
         !Number.isSafeInteger(requestedSourceEndMs) ||
-        requestedSourceEndMs > probe.durationSeconds * 1_000
+        requestedSourceEndMs / 1_000 > probe.durationSeconds
       ) {
         throw new FFmpegAdapterError(
           'AUDIO_INPUT_INVALID',

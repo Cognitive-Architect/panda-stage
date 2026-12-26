@@ -47,6 +47,9 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
     const saved = buildProject();
     const { shots: [original] } = saved;
     const audioId = randomUUID();
+    // Exact 1009 ms WAV. Converting the probe's 1.009 seconds back to
+    // milliseconds in floating point falls just short of the final sample.
+    const toneMs = target === 6500 ? 1009 : 200;
     const exclusiveId = randomUUID();
     const exclusive = saved.assets.find(asset => asset.kind === 'image')!;
     const shots = [2000, 2000, 500].map((durationMs, index) => ({
@@ -58,7 +61,7 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
     const common = ProjectSchema.parse({ ...saved, shots, assets: [...saved.assets,
       { ...exclusive, id: exclusiveId, name: 'Exclusive mid-shot still', relativePath: 'assets/exclusive.png' }, {
       id: audioId, kind: 'audio', name: 'Tone', relativePath: 'assets/tone.wav', mimeType: 'audio/wav',
-      durationMs: 200, metadata: { status: 'ready', warnings: [] },
+      durationMs: toneMs, metadata: { status: 'ready', warnings: [] },
     }] });
     const project = new AudioClipService().create(common, { shotId: shots[1]!.id, assetId: audioId, role: 'sfx', startMs: 70 });
     // A shot rename is metadata. Move a visible layer to exercise a real
@@ -67,7 +70,8 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
     const changedX = edited.shots[1]!.layers[1]!.x + 10;
     edited.shots[1]!.layers[1]!.x = changedX;
     const audioPath = path.join(root, 'tone.wav');
-    await run(ffmpegPath, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=520:duration=0.2', audioPath], { timeout: 5000 });
+    await run(ffmpegPath, ['-v', 'error', '-y', '-f', 'lavfi', '-i',
+      `sine=frequency=520:sample_rate=48000:duration=${toneMs / 1000}`, audioPath], { timeout: 5000 });
     const width = 16, height = 16, fps = 24;
     const pixelFrame = (frameIndex: number, alternate: boolean) => Uint8Array.from(encodeRgbaPng({
       width, height, data: Uint8Array.from({ length: width * height * 4 },
@@ -299,6 +303,10 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
         { comparisonBasis: { shotId: shots[1]!.id }, history: { differences: expect.arrayContaining(['camera-declaration']) } },
       ]);
       expect(await decoded(changedCamera.outputPath)).not.toEqual(await decoded(otherRate.outputPath));
+
+      const tooLong = structuredClone(project);
+      tooLong.shots[1]!.audioClips[0]!.endMs += 1;
+      await expect(deliver('audio-past-end', tooLong)).rejects.toThrow('exceeds the frozen source duration');
 
     }
 
