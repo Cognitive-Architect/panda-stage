@@ -1311,6 +1311,7 @@ export class FFmpegAdapter {
     signal?: AbortSignal,
     previouslyDecodedFrames?: number,
     includeMp4Packets = false,
+    onCleanDecode?: (frames: number) => void,
   ): Promise<VideoProbeResult> {
     const resolvedVideoPath = path.resolve(videoPath);
     const args = [
@@ -1389,6 +1390,12 @@ export class FFmpegAdapter {
     );
     const frameCountRaw = video.nb_read_frames ?? video.nb_frames;
     const frameCount = Number(frameCountRaw);
+    // Metadata and packet counts remain useful for inspection, but neither
+    // proves that this invocation decoded every frame without errors.
+    if (onCleanDecode && previouslyDecodedFrames === undefined && !result.stderr.trim() &&
+        video.nb_read_frames != null && Number.isSafeInteger(frameCount) && frameCount > 0) {
+      onCleanDecode(frameCount);
+    }
     return {
       codecName: String(video.codec_name ?? ''),
       pixelFormat: String(video.pix_fmt ?? ''),

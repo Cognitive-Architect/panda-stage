@@ -1028,6 +1028,23 @@ describe('FFmpegAdapter', () => {
     expect(runner.calls[2]?.args).toContain('-count_frames');
   });
 
+  it('only reports a clean decode for an actual error-free frame count', async () => {
+    const reply = (stream: Record<string, string>, stderr = '') => ({ code: 0, signal: null, stderr,
+      stdout: JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'h264', nb_frames: '72', ...stream }] }) });
+    const runner = new FakeRunner([reply({}), reply({ nb_read_packets: '72' }),
+      reply({ nb_read_frames: '72' }, 'decoder error'), reply({ nb_read_frames: '72' })]);
+    const adapter = new FFmpegAdapter({ runner });
+    const counts: number[] = [];
+    const check = (previous?: number) => adapter.probeVideo('video.mp4', undefined, previous, false,
+      count => counts.push(count));
+    await check();
+    await check(72);
+    await check();
+    expect(counts).toEqual([]);
+    await check();
+    expect(counts).toEqual([72]);
+  });
+
   it('parses ffprobe output and rejects media parameter mismatches', async () => {
     const rawProbe = {
       streams: [

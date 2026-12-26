@@ -221,9 +221,28 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
     const invalid = await readFile(corrupt);
     invalid[invalid.length >> 1] = invalid[invalid.length >> 1]! ^ 0xff;
     await writeFile(corrupt, invalid);
-    const intact = await deliver('intact-edition', edited);
+    const reopened = startSession();
+    // If the probe changes during a decode, even the new tool must check
+    // the next restore itself before we can reuse its result.
+    const changing = vi.spyOn(adapter, 'getProbeIdentity').mockResolvedValueOnce('before-update');
+    try {
+      const unstable = await deliver('probe-updated', edited, false, videoBitrateKbps, reopened);
+      expect(unstable.result.exportStats?.route).toBe('edition');
+    } finally { changing.mockRestore(); }
+    probeVideo.mockClear();
+    const intact = await deliver('intact-edition', edited, false, videoBitrateKbps, reopened);
     expect(intact.result.exportStats).toMatchObject({ route: 'edition', renderedFrames: 0, encodedReuseFrames: 108 });
     expect(await decoded(intact.outputPath)).toEqual(revisedPixels);
+    // A disk marker cannot vouch for a decode across a restart. Only the
+    // stable decode of this published edition can serve the next copy.
+    expect(probeVideo.mock.calls.map(args => args[2])).toEqual([undefined]);
+    probeVideo.mockClear();
+    intact.result.probe!.width = 1;
+    const again = await deliver('reopened-again', edited, false, videoBitrateKbps, reopened);
+    expect(again.result.exportStats?.route).toBe('edition');
+    expect(again.result.probe).toMatchObject({ width, height, frameCount: 108, hasAudio: true });
+    expect(probeVideo).not.toHaveBeenCalled();
+    expect(await readFile(again.outputPath)).toEqual(await readFile(intact.outputPath));
     // Even a matching disk marker for a replacement cannot certify its bytes.
     const broken = Buffer.from('invalid mixed copy');
     const marker = path.join(mediaRoot, 'edition', 'silent.json');
