@@ -1241,7 +1241,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           const clip = shot.audioClips.find(item => item.id === clipId && !item.muted && item.volume > 0);
           return clip ? [{ cueId: cue.id, clipId, label: cue.name + ' · ' + clip.name }] : [];
         })).slice(0, 128)}
-        auditLayers={shot.layers.map(layer => ({ id: layer.id, label: layer.name }))}
+        auditLayers={shot.layers.map(layer => ({ id: layer.id, label: layer.name,
+          grips: layer.contactMarks?.filter(mark => mark.kind === 'grip').map(({ id, name, start }) => ({ id, name, start })) }))}
         auditSources={[
           ...shot.dialogues.slice(0, 50).map(row => ({ kind: 'dialogue' as const, id: row.id, label: '对白 · ' + row.text.slice(0, 45) })),
           ...shot.audioClips.slice(0, 50).map(row => ({ kind: 'audio-clip' as const, id: row.id, label: '音轨 · ' + row.name })),

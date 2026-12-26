@@ -1487,6 +1487,22 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
       expect(Buffer.from(read.chunkBase64, 'base64')).toEqual(Buffer.from(png));
     }
 
+    const noMark = { ...review, jobId: randomUUID(), continuous: { startFrame: 10, endFrame: 12,
+      audit: { gripSlip: { ...review.continuous.audit.gripSlip,
+        propPoint: { layerId: IDS.layerAsset, markId: randomUUID() }, gripStartFrame: 11, releaseFrame: 13,
+        intentionalOffsetFrames: [] } } } };
+    await run('rehearsal', { session, action: noMark });
+    await observation.whenSettled(noMark.jobId);
+    const unknown = (await run('job.status', { jobId: noMark.jobId })).data;
+    expect(unknown.candidates[1].audit.performanceReview.grip).toMatchObject({
+      status: 'unverifiable', unverifiableRanges: [{ firstFrame: 11, lastFrame: 12 }],
+    });
+    expect(await observation.readPriorityFrame(noMark.jobId, root, session, revision, 11)).toMatchObject({
+      ok: true, data: { frameIndex: 11, rows: unknown.candidates.map(({ id, version }: { id: string; version: number }) =>
+        ({ id, version, pngBase64: Buffer.from(png).toString('base64') })) },
+    });
+    expect(await observation.readPriorityFrame(noMark.jobId, root, session, revision, 12)).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
     await expect(run('rehearsal', { session, action: { ...review, jobId: randomUUID(),
       continuous: { ...review.continuous, endFrame: 9 } } })).rejects.toThrow();
     expect(editorProjectStore.getSnapshot()).toBe(before);

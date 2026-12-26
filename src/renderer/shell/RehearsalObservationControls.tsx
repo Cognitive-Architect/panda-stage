@@ -7,7 +7,7 @@ import { editFollowMethodLibrary, followMethodProcedure, readFollowMethodLibrary
 import type { FollowMethodAction } from '../../domain/models/rehearsalFollowMethod';
 import { EditorialRangeSupportSchema, formatEditorialFrameSpan, type editorialReviewTargets, type editorialContinuityChoices, type editorialContinuityDetailChoices } from '../../shared/rehearsal-editorial-observation';
 import { DEFAULT_OBSERVATION_OUTPUT_SIZE, MAX_PROJECT_REHEARSAL_FRAMES, ObservationReachProbeSchema, ObservationSamplesSchema, observationRegionFits } from '../../shared/desktop-frame-observation';
-import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, EditorialReviewClueSchema, EditorialReviewEvidenceSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, RehearsalOcclusionRuleSchema, RehearsalGripRuleSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
+import { performancePictureFrames, AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, EditorialReviewClueSchema, EditorialReviewEvidenceSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, RehearsalOcclusionRuleSchema, RehearsalGripRuleSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -286,10 +286,10 @@ const AUDIT_LABEL: Record<RehearsalAuditFinding['code'], string> = {
   'off-canvas': '锚点出画', 'invisible-layer': '图层不可见', 'missing-asset': '未求出素材', 'parent-fallback': '装配回退',
   'layer-overlap': '锚点接近', 'support-drift': '固定支撑点位移', 'loop-seam': '循环端点骨点偏差', 'contact-sound-clock': '接触声时序偏移', 'joint-step': '连续骨点位移疑点',
 };
-function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, eyeReferenceJump, selectEyePicture, eyePictureAvailable, approvePicture, problemPicture, locatePicture, preferredFrame }: { report: RehearsalAuditReport;
+function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, eyeReferenceJump, selectAuditPicture, auditPictureAvailable, approvePicture, problemPicture, locatePicture, preferredFrame }: { report: RehearsalAuditReport;
   problemPicture?: (frame: number) => void; locatePicture?: (frame: number) => void; preferredFrame?: number;
   approvePicture?: (frame: number) => void;
-  selectEyePicture?: (frame: number) => void; eyePictureAvailable?: (frame: number) => boolean;
+  selectAuditPicture?: (frame: number) => void; auditPictureAvailable?: (frame: number) => boolean;
   jump?: (finding: RehearsalAuditLocator) => void; referenceJump?: (finding: RehearsalAuditLocator) => void; performanceReferenceJump?: (finding: RehearsalAuditLocator) => void; eyeReferenceJump?: (finding: RehearsalAuditLocator) => void }) {
   const format = (ranges: RehearsalAuditReport['missingFrames']) => ranges.map(({ startFrame, endFrame }) =>
     startFrame === endFrame ? 'F' + startFrame : 'F' + startFrame + '–F' + endFrame).join('、');
@@ -340,8 +340,8 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
           {eye.peakPictureFrames.map(frame => {
             const available = report.retainedFrames.some(range => frame.frame >= range.startFrame && frame.frame <= range.endFrame);
             return <p key={frame.frame}>F{frame.frame} · {available ? '已留档' : '缺帧'}
-              {selectEyePicture && eyePictureAvailable?.(frame.frame) ? <Button variant="secondary" onClick={() => selectEyePicture(frame.frame)}>选择 F{frame.frame} 留档对照</Button>
-                : !eyePictureAvailable?.(frame.frame) ? ' · 无可读取的对照画格' : null}
+              {selectAuditPicture && auditPictureAvailable?.(frame.frame) ? <Button variant="secondary" onClick={() => selectAuditPicture(frame.frame)}>选择 F{frame.frame} 留档对照</Button>
+                : !auditPictureAvailable?.(frame.frame) ? ' · 无可读取的对照画格' : null}
               {available && jump && frame.frame !== peak?.frame &&
                 <Button variant="secondary" onClick={() => jump({ timeMs: frame.timeMs, layerIds: [eye.input.occluderLayerId, eye.input.subjectLayerId] })}>定位 F{frame.frame} 邻帧</Button>}</p>;
           })}
@@ -356,7 +356,11 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
         <p>握持滑动（舞台世界握点，非像素裁判） · [F{grip.input.gripStartFrame}, F{grip.input.releaseFrame}) ·
           {{ clear: '未见新增滑动', 'slip-detected': '发现新增滑动', 'partial-unverifiable': '部分未核', unverifiable: '未能核对' }[grip.status]}</p>
         {grip.input.intentionalOffsetFrames?.length ? <p>声明故意偏移 F{grip.input.intentionalOffsetFrames.join('、F')}；不抹去实际测量。</p> : null}
-        {grip.unverifiableRanges.map(range => <p key={range.firstFrame}>未查 F{range.firstFrame}–F{range.lastFrame}：{range.reason}</p>)}
+        {grip.unverifiableRanges.map(({ firstFrame, lastFrame, reason }) => <p key={firstFrame}>
+          未查 F{firstFrame}–F{lastFrame}：{reason}
+          {auditPictureAvailable?.(firstFrame) ? selectAuditPicture &&
+            <Button variant="secondary" onClick={() => selectAuditPicture(firstFrame)}>查看未核握点 F{firstFrame}</Button>
+            : ' · 首帧无留档'}</p>)}
         {peak && <p>峰帧 F{peak.frame} · 新增偏移 {peak.addedSlipPx.toFixed(1)} px
           {jump && retained && <Button variant="secondary" onClick={() => jump({ timeMs: peak.timeMs, layerIds: layers })}>定位握持峰帧</Button>}
           {performanceReferenceJump && <Button variant="secondary" onClick={() => performanceReferenceJump({ timeMs: peak.timeMs, layerIds: layers })}>回参考版同帧</Button>}{!retained && ' · 对应成像缺失'}</p>}
@@ -459,6 +463,26 @@ function computeCutWindow(total: number, fps: number, first: number, after: numb
 }
 
 type AdjacentShot = { id: string; label: string; frameCount: number };
+interface GripMarkChoice { id: string; name: string; start?: { x: number; y: number } }
+
+function gripMarkLabel(mark: GripMarkChoice, marks: readonly GripMarkChoice[]) {
+  const same = marks.filter(row => row.name === mark.name);
+  if (same.length < 2) return mark.name;
+  const location = mark.start ? ' (' + Math.round(mark.start.x) + ', ' + Math.round(mark.start.y) + ')' : '';
+  return mark.name + ' ' + (same.indexOf(mark) + 1) + location;
+}
+
+const emptyPerformanceDraft = {
+  scope: '', eyeLayer: '', subject: '', region: '', ignored: '',
+  handLayer: '', handMark: '', handPart: '', handPoint: '',
+  propLayer: '', propMark: '', propPart: '', propPoint: '',
+  gripStart: '', release: '', occluded: '', intentional: '',
+};
+
+function selectedGripPoint(layerId: string, markId: string, partId: string, [x, y]: number[]) {
+  return markId ? { layerId, markId } : { layerId, partId, x, y };
+}
+
 export interface RehearsalObservationControlsProps {
   setId: string;
   shotId: string;
@@ -482,7 +506,7 @@ export interface RehearsalObservationControlsProps {
     beatAnchors?: (occurrenceId: string) => readonly { cueId: string; clipId: string; label: string }[] };
   contactLayers?: readonly { id: string; label: string }[];
   auditSources?: readonly (AuthoredReviewSource & { label: string })[];
-  auditLayers?: readonly { id: string; label: string }[];
+  auditLayers?: readonly { id: string; label: string; grips?: readonly GripMarkChoice[] }[];
   soundChecks?: readonly { cueId: string; clipId: string; label: string }[];
   jumpToAudit?: (shotId: string, finding: RehearsalAuditLocator, revision: number, candidateId: string, observedCandidateVersion?: number) => void;
   jumpToEyeLocation?: (picture: OcclusionPictureReference, saved?: { before: EditorProjectSnapshot; after: EditorProjectSnapshot; markId: string }) => void;
@@ -688,8 +712,7 @@ export function RehearsalObservationControls({
   const [pictureCandidate, setPictureCandidate] = useState('');
   const [pictureLayer, setPictureLayer] = useState('');
   const [pictureRegion, setPictureRegion] = useState('');
-  const [performanceDraft, setPerformanceDraft] = useState({ scope: '', eyeLayer: '', subject: '', region: '', ignored: '',
-    handLayer: '', handPart: '', handPoint: '', propLayer: '', propPart: '', propPoint: '', gripStart: '', release: '', occluded: '', intentional: '' });
+  const [performanceDraft, setPerformanceDraft] = useState(emptyPerformanceDraft);
   const [noteFrame, setNoteFrame] = useState(currentFrame);
   const [noteCandidate, setNoteCandidate] = useState('');
   const chosen = candidates.filter((candidate, i) => currentChoice ? currentChoice.has(candidate.id) : i < 2);
@@ -723,11 +746,12 @@ export function RehearsalObservationControls({
   const beatTailInvalid = !!beatSound && beatTailMs !== undefined && (!Number.isInteger(beatTailMs) || beatTailMs <= 0 || beatTailMs > 30_000);
   const beatAnchor = beatSound && !beatTailInvalid ? { cueId: beatSound.cueId, clipId: beatSound.clipId, ...(beatTailMs !== undefined && { tailMs: beatTailMs }) } : undefined;
   const overlapScope = JSON.stringify([scope, shotId, first, last, output.width, output.height, chosen.map(row => [row.id, row.version]), targetScope, targetFrame]);
-  const perf = performanceDraft.scope === overlapScope ? performanceDraft : { scope: overlapScope, eyeLayer: '', subject: '', region: '', ignored: '',
-    handLayer: '', handPart: '', handPoint: '', propLayer: '', propPart: '', propPoint: '', gripStart: '', release: '', occluded: '', intentional: '' };
+  const perf = performanceDraft.scope === overlapScope ? performanceDraft : { ...emptyPerformanceDraft, scope: overlapScope };
   const [pictureMarker, setPictureMarker] = useState<{ binding: string; source: PictureMarkerSource; editorial: boolean; stale?: true }>();
   const setPerf = (key: keyof typeof perf, value: string) => {
-    setPerformanceDraft({ ...perf, [key]: value });
+    setPerformanceDraft({ ...perf, [key]: value,
+      ...(key === 'handLayer' && { handMark: '', handPart: '', handPoint: '' }),
+      ...(key === 'propLayer' && { propMark: '', propPart: '', propPoint: '' }) });
     if (key === 'region') { setPictureMarker(undefined); setRegionKindDraft(undefined); }
   };
   const [regionKindDraft, setRegionKindDraft] = useState<{ scope: string; kind: 'eye' | 'hand' | 'mouth' }>();
@@ -739,14 +763,18 @@ export function RehearsalObservationControls({
     perf.gripStart || perf.release || perf.occluded || perf.intentional);
   const eyeRule = RehearsalOcclusionRuleSchema.safeParse({ occluderLayerId: perf.eyeLayer, subjectLayerId: perf.subject,
     eyeRegion: { x: regionParts[0], y: regionParts[1], width: regionParts[2], height: regionParts[3] }, eyeRegionSpace: 'display', ...(regionKind && { regionKind }), ignoredFrames: optionalNumbers(perf.ignored) });
+  const handMarks = auditLayers?.find(row => row.id === perf.handLayer)?.grips ?? [];
+  const propMarks = auditLayers?.find(row => row.id === perf.propLayer)?.grips ?? [];
+  const handValid = perf.handMark ? handMarks.some(mark => mark.id === perf.handMark) : hand.length === 2;
+  const propValid = perf.propMark ? propMarks.some(mark => mark.id === perf.propMark) : prop.length === 2;
   const gripRule = RehearsalGripRuleSchema.safeParse({ referenceId: setId,
-    handPoint: { layerId: perf.handLayer, partId: perf.handPart, x: hand[0], y: hand[1] },
-    propPoint: { layerId: perf.propLayer, partId: perf.propPart, x: prop[0], y: prop[1] },
+    handPoint: selectedGripPoint(perf.handLayer, perf.handMark, perf.handPart, hand),
+    propPoint: selectedGripPoint(perf.propLayer, perf.propMark, perf.propPart, prop),
     gripStartFrame: perf.gripStart.trim() ? Number(perf.gripStart) : first, releaseFrame: perf.release.trim() ? Number(perf.release) : last + 1,
     occludedFrames: optionalNumbers(perf.occluded), intentionalOffsetFrames: optionalNumbers(perf.intentional) });
   const performanceInvalid = (wantsEye && (!eyeRule.success || regionParts.length !== 4 ||
       optionalNumbers(perf.ignored).some(frame => frame < first || frame > last))) ||
-    (wantsGrip && (!gripRule.success || hand.length !== 2 || prop.length !== 2 || !chosen.length ||
+    (wantsGrip && (!gripRule.success || !handValid || !propValid || !chosen.length ||
       gripRule.data.gripStartFrame < first || gripRule.data.releaseFrame > last + 1));
   const overlap = overlapDraft.scope === overlapScope ? overlapDraft : { scope: overlapScope, first: '', second: '', reason: '' };
   const overlapRequested = Boolean(overlap.first || overlap.second || overlap.reason.trim());
@@ -1170,7 +1198,7 @@ export function RehearsalObservationControls({
   const [prioritySelection, setPrioritySelection] = useState<{ jobId: string; frame: number; audit?: true }>();
   const priorityOptions = receipt?.priorityFrames ?? [];
   const auditFrames = [...new Set(receipt?.candidates.flatMap(row =>
-    row.audit?.performanceReview?.eye?.peakPictureFrames?.map(frame => frame.frame) ?? []) ?? [])];
+    performancePictureFrames(row.audit?.performanceReview)) ?? [])];
   const auditSelected = !!prioritySelection?.audit && prioritySelection.jobId === jobId && auditFrames.includes(prioritySelection.frame);
   const selectedPriorityFrame = prioritySelection && prioritySelection.jobId === jobId &&
     (auditSelected || priorityOptions.includes(prioritySelection.frame)) ? prioritySelection.frame : priorityOptions[0];
@@ -1193,7 +1221,7 @@ export function RehearsalObservationControls({
     receipt.candidates.every(row => row.id === setId || candidates.some(candidate =>
       candidate.id === row.id && (candidate.version === undefined || candidate.version === row.version)));
   const priorityApplicable = scopeApplicable && actionPriority === expectedPose;
-  const auditApplicable = scopeApplicable && auditSelected && !running && !!acceptedAction?.continuous?.audit?.eyeOcclusion;
+  const auditApplicable = scopeApplicable && auditSelected && !running && !!acceptedAction?.continuous?.audit;
   const priorityFrame = (priorityApplicable && !auditSelected || auditApplicable) && selectedPriorityFrame !== undefined &&
     (auditApplicable ? receipt?.candidates.some(row => row.audit?.retainedFrames.some(range =>
       selectedPriorityFrame >= range.startFrame && selectedPriorityFrame <= range.endFrame))
@@ -1487,7 +1515,7 @@ export function RehearsalObservationControls({
       {priorityApplicable && !auditSelected && priorityOptions.length > 1 && <label>优先画格 <select aria-label="优先画格" value={selectedPriorityFrame}
         onChange={event => jobId && setPrioritySelection({ jobId, frame: Number(event.target.value) })}>
         {priorityOptions.map(frame => <option key={frame} value={frame}>F{frame}</option>)}</select></label>}
-      {priorityFrame !== undefined && !shownPreview && <span role="status">{auditApplicable ? '遮挡疑点留档可读取；实际遮眼须看片。' : receipt?.priorityFramesReady
+      {priorityFrame !== undefined && !shownPreview && <span role="status">{auditApplicable ? '可查看疑点画格。' : receipt?.priorityFramesReady
         ? 'Main 优先画格已可读；客户端尚未确认呈现。' : '部分优先画格可读；其余画格尚未齐全。'}</span>}
       {(shownPreview || priorityFrame !== undefined) && <Button disabled={readingPriority} onClick={() => void showPriority()}>
         {shownPreview ? '收起优先画格' : '查看 F' + priorityFrame + ' 对照'}
@@ -1793,16 +1821,25 @@ export function RehearsalObservationControls({
           onChange={event => setOverlapDraft({ ...overlap, reason: event.currentTarget.value })} /></label>
         {overlapRequested && !overlapValid && <p role="alert">须选择两个不同图层并填写理由。</p>}
       </details>}
-      {!!auditLayers && auditLayers.length > 1 && <details><summary>眼部遮挡及握持滑动（明确对象及源坐标）</summary>
+      {!!auditLayers && auditLayers.length > 1 && <details><summary>眼部遮挡及握持滑动</summary>
         {([['eyeLayer', '遮挡物'], ['subject', '眼部角色'], ['handLayer', '手所在图层'], ['propLayer', '道具图层']] as const).map(([key, label]) =>
           <label key={key}>{label}<select value={perf[key]} disabled={busy} onChange={event => setPerf(key, event.currentTarget.value)}>
             <option value="">不指定</option>{auditLayers.map(layer => <option key={layer.id} value={layer.id}>{layer.label}</option>)}
+          </select></label>)}
+        {([['handMark', '手上标记', handMarks], ['propMark', '道具标记', propMarks]] as const).map(([key, label, marks]) =>
+          (marks.length > 0 || perf[key]) && <label key={key}>{label}<select value={perf[key]} disabled={busy}
+            onChange={event => setPerf(key, event.currentTarget.value)}>
+            <option value="">手动标点</option>
+            {perf[key] && !marks.some(mark => mark.id === perf[key]) && <option value={perf[key]} disabled>标记已失效</option>}
+            {marks.map(mark => <option key={mark.id} value={mark.id}>{gripMarkLabel(mark, marks)}</option>)}
           </select></label>)}
         {([['region', '眼框舞台显示坐标 x,y,宽,高', '120,80,32,16'], ['ignored', '故意遮眼帧（逗号分隔）', ''],
           ['handPart', '手部件 ID', ''], ['handPoint', '手握点（部件归一化 x,y）', '0.5,0.5'],
           ['propPart', '道具部件 ID', ''], ['propPoint', '道具握点（部件归一化 x,y）', '0.5,0.5'],
           ['gripStart', '握住帧（含，默认窗口首帧）', String(first)], ['release', '松手帧（不含，默认窗口尾帧之后）', String(last + 1)],
-          ['occluded', '已知遮挡帧（逗号分隔）', ''], ['intentional', '故意偏移帧（保留测量）', '']] as const).map(([key, label, placeholder]) =>
+          ['occluded', '已知遮挡帧（逗号分隔）', ''], ['intentional', '故意偏移帧（保留测量）', '']] as const).filter(([key]) =>
+            !(perf.handMark && (key === 'handPart' || key === 'handPoint')) &&
+            !(perf.propMark && (key === 'propPart' || key === 'propPoint'))).map(([key, label, placeholder]) =>
           <label key={key}>{label}<input value={perf[key]} placeholder={placeholder} maxLength={200} disabled={busy}
             onChange={event => setPerf(key, event.currentTarget.value)} /></label>)}
         {pictureMarker && <p role={markerCurrent ? 'status' : 'alert'}>{markerCurrent
@@ -2003,8 +2040,8 @@ export function RehearsalObservationControls({
           locatePicture={jumpToEyeLocation && row.id === setId && row.version && scopeApplicable && !expired && !busy && row.audit.performanceReview?.eye?.outputScope
             ? frame => void approveOcclusionPicture(frame, row.version!, 'locate') : undefined}
           preferredFrame={acceptedAction?.continuous?.priorityFrames?.[0]}
-          selectEyePicture={scopeApplicable && !expired && jobId ? frame => setPrioritySelection({ jobId, frame, audit: true }) : undefined}
-          eyePictureAvailable={frame => receipt.candidates.some(candidate => candidate.audit?.retainedFrames.some(range => frame >= range.startFrame && frame <= range.endFrame))}
+          selectAuditPicture={scopeApplicable && !expired && jobId ? frame => setPrioritySelection({ jobId, frame, audit: true }) : undefined}
+          auditPictureAvailable={frame => receipt.candidates.some(candidate => candidate.audit?.retainedFrames.some(range => frame >= range.startFrame && frame <= range.endFrame))}
           jump={receipt.editorialReview?.technique?.kind==='intentional-deformation'
             ? (jumpToEditorialClue && acceptedAction?.continuous?.editorialSequenceId && editorial?.fps ? finding=>{
               const frame=Math.round(finding.timeMs*editorial.fps!/1000);

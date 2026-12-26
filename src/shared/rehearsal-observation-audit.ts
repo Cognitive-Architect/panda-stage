@@ -103,7 +103,10 @@ const StagedOverlap = z.strictObject({
 });
 // Directly specified source-space coordinates; no inference from unrelated pixel crops.
 const EyeRegion = z.strictObject({ x: z.number().finite(), y: z.number().finite(), width: z.number().finite().positive(), height: z.number().finite().positive() });
-const MarkedGripPoint = z.strictObject({ layerId: z.uuid(), partId: z.string().min(1).max(200), x: z.number().min(0).max(1), y: z.number().min(0).max(1) });
+export const MarkedGripPoint = z.union([
+  z.strictObject({ layerId: z.uuid(), markId: z.uuid() }),
+  z.strictObject({ layerId: z.uuid(), partId: z.string().min(1).max(200), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
+]);
 export const RehearsalOcclusionRuleSchema = z.strictObject({
   occluderLayerId: z.uuid(), subjectLayerId: z.uuid(), eyeRegion: EyeRegion,
   eyeRegionSpace: z.enum(['display', 'subject-head']).optional(),
@@ -158,6 +161,14 @@ export const RehearsalPerformanceReviewSchema = z.strictObject({
   }).optional(),
 });
 export type RehearsalPerformanceReview = z.infer<typeof RehearsalPerformanceReviewSchema>;
+
+/** Only nominated frames in the frozen review are eligible for paired stills. */
+export function performancePictureFrames(review?: RehearsalPerformanceReview) {
+  return [
+    ...review?.eye?.peakPictureFrames?.map(sample => sample.frame) ?? [],
+    ...review?.grip?.unverifiableRanges.map(range => range.firstFrame) ?? [],
+  ];
+}
 
 export const RehearsalObservationAuditSchema = z.strictObject({
   // Explicit fixed ground contract. A moving prop or intentional slide is

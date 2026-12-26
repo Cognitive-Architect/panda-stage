@@ -20,7 +20,7 @@ import { clipObservationPcmPrefix, readWaveMetadata } from '../../shared/wave-au
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
 import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditJointPoints, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
-import type { EditorialReviewClue, RehearsalObservationAudit, RehearsalPerformanceReview } from '../../shared/rehearsal-observation-audit';
+import { performancePictureFrames, type EditorialReviewClue, type RehearsalObservationAudit, type RehearsalPerformanceReview } from '../../shared/rehearsal-observation-audit';
 import { referenceContactPlayback } from '../../domain/services/ReferenceContactPlayback';
 import type { AssetCanvasImageService } from '../services/AssetCanvasImageService';
 import { alignFootContacts, footContactObservation, hasSharedFollowAnchor, type FootContactObservation } from '../../domain/services/FootContactAlignment';
@@ -4546,10 +4546,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     async readPriorityFrame(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number,
       frameIndex: number): Promise<DesktopAutomationResult> {
       const batch = accessibleBatch(jobId);
-      const auditedEyeFrame = batch?.continuousFrames?.includes(frameIndex) &&
+      const auditedFrame = batch?.continuousFrames?.includes(frameIndex) &&
         [...batch.continuousRows?.values() ?? []].some(row =>
-          row.performanceReview?.eye?.peakPictureFrames?.some(frame => frame.frame === frameIndex));
-      if (!batch || !(batch.priorityFrames?.includes(frameIndex) || auditedEyeFrame) || !matchesObservationScope(batch, root, session, expectedRevision)) {
+          performancePictureFrames(row.performanceReview).includes(frameIndex));
+      if (!batch || !(batch.priorityFrames?.includes(frameIndex) || auditedFrame) || !matchesObservationScope(batch, root, session, expectedRevision)) {
         return fail('NOT_FOUND', '此观察不包含所选优先画格，或已不属于当前工程。');
       }
       const baseline = getSnapshot(root);
