@@ -328,6 +328,47 @@ it('measures original face pixels for single, sequence and newly created batch r
   }
 });
 
+it('uses the surviving source after Undo or a failed swap and measures a derived rehearsal from its parent', async () => {
+  const { project, characterId } = buildBoneFixture();
+  const session = open(project);
+  const current = () => editorProjectStore.getSnapshot()!;
+  const actor = () => adaptiveCharacterOf(current().project, characterId);
+  const partId = actor().parts[0]!.partId;
+  const op = { name: 'character.definition.edit', characterId };
+  const bind = { ...op, edit: { kind: 'face.binding', binding: { targetPartId: partId } } };
+  const swap = (assetId: string) => ({ ...op, edit: { kind: 'part.source', partId, source: { kind: 'image', assetId } } });
+  const prepare = (command: object) => prepareDesktopFaceBinding(DesktopAutomationRendererRequestSchema.parse({
+    requestId, sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000, command: { ...command, session },
+  }), () => true, r => executeDesktopAutomation(r, () => false));
+  const original = { x: 20, y: 30, width: 40, height: 50 };
+  const swapped = { ...original, width: 90 };
+  const measure = vi.spyOn(measurement, 'measureFaceBindingImages').mockImplementation(async (_snapshot, ids) =>
+    new Map([...ids].map(id => [id, id === IDS.assetChar ? original : swapped])));
+  try {
+    for (const operations of [[swap(IDS.assetChar2), { name: 'undo' }, bind], [swap(requestId), bind]]) {
+      const result = await prepare({ name: 'sequence', expectedRevision: current().revision, operations });
+      expect(result).toMatchObject({ ok: true });
+      expect(actor().faceBinding?.anchorRect).toEqual(original);
+      editorProjectStore.undo();
+    }
+    const trial = run({ name: 'rehearsal', session, action: { kind: 'start', goal: '试换图',
+      shotIds: project.shots.map(s => s.id), expectedRevision: current().revision, allowSharedDefinitions: true,
+      variants: [{ label: '只换图', operations: [swap(IDS.assetChar2)] }] } });
+    if (!trial.ok) throw new Error(trial.message);
+    const parent = (trial.data.candidates as { id: string; label: string }[]).find(c => c.label === '只换图')!;
+    const derived = await prepare({ name: 'rehearsal', action: { kind: 'derive', setId: trial.data.setId,
+      candidateId: parent.id, variant: { label: '装脸', operations: [bind] } } });
+    if (!derived?.ok) throw new Error(derived?.message ?? 'Missing derived face');
+    expect(actor().faceBinding).toBeUndefined();
+    const accepted = run({ name: 'rehearsal', session, action: { kind: 'confirm', setId: trial.data.setId,
+      candidateId: (derived.data.candidate as { id: string }).id, expectedRevision: current().revision, authorizeSharedImpact: true } });
+    expect(accepted).toMatchObject({ ok: true });
+    expect(actor().faceBinding?.anchorRect).toEqual(swapped);
+  } finally {
+    measure.mockRestore();
+  }
+});
+
 it('creates editable Parts from registered art with one undo, preserving authored transforms and painter order', () => {
   const fixture = buildBoneFixture();
   const session = open(fixture.project);
