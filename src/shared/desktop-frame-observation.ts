@@ -51,9 +51,35 @@ export const ObservationReachProbeSchema = z.strictObject({
 });
 export type ObservationReachProbe = z.infer<typeof ObservationReachProbeSchema>;
 
+const fraction = z.number().min(0).max(1).nullable();
+export const FocusVisibilitySchema = z.strictObject({
+  targetAlpha: z.int().nonnegative(), maskLossFraction: fraction, foregroundLossFraction: fraction, visibleFraction: fraction,
+});
+export type FocusVisibility = z.infer<typeof FocusVisibilitySchema>;
+
+/** The full layer and a fixed screen box have different denominators. A
+ * temporarily empty box is not a zero-occlusion sample. */
+export function peakFocusForeground(
+  samples: readonly { shotTimeMs: number; status: string; focusVisibility?: FocusVisibility }[],
+  ignoredTimes?: ReadonlySet<number>,
+) {
+  let peak: { shotTimeMs: number; foregroundLossFraction: number } | null = null;
+  for (const { shotTimeMs, status, focusVisibility } of samples) {
+    if (status !== 'measured' || ignoredTimes?.has(shotTimeMs) || !focusVisibility?.targetAlpha) continue;
+    const { foregroundLossFraction } = focusVisibility;
+    if (foregroundLossFraction != null && (!peak || foregroundLossFraction > peak.foregroundLossFraction ||
+        (foregroundLossFraction === peak.foregroundLossFraction && shotTimeMs < peak.shotTimeMs))) {
+      peak = { shotTimeMs, foregroundLossFraction };
+    }
+  }
+  return peak;
+}
+
 export const ObservationSilhouetteProbeSchema = z.strictObject({ tipLayerId: z.uuid(), torsoLayerId: z.uuid().optional(), includeProtrusion: z.literal(true).optional(),
-  includeVisibilityBreakdown: z.literal(true).optional(),
+  includeVisibilityBreakdown: z.literal(true).optional(), focusRegion: ExportObservationRegionSchema.optional(),
   tipPartId: z.string().min(1).max(160).optional(), torsoPartIds: z.array(z.string().min(1).max(160)).min(1).max(32).optional() })
+  .refine(probe => !probe.focusRegion || (probe.includeVisibilityBreakdown && !probe.tipPartId && !probe.torsoPartIds),
+    'A focus region requires whole-layer visibility.')
   .refine(probe => probe.tipPartId || probe.torsoPartIds
     ? probe.tipLayerId === probe.torsoLayerId && !!probe.tipPartId && !!probe.torsoPartIds &&
       !probe.torsoPartIds.includes(probe.tipPartId) && new Set(probe.torsoPartIds).size === probe.torsoPartIds.length &&

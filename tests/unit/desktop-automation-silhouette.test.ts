@@ -11,6 +11,19 @@ function png(pixels: readonly Pixel[]) {
   return encodeRgbaPng({ width, height, data });
 }
 
+it('measures only subject alpha in the fixed director box without treating empty space as a clear face', () => {
+  const tip = png([[1, 1], [2, 2], [3, 2, 128], [4, 2], [3, 4]]);
+  const clipped = png([[1, 1], [2, 2, 128], [3, 2, 128], [4, 2], [3, 4]]);
+  const front = png([[1, 1], [3, 2, 128], [2, 3]]);
+  const focus = (x: number) => measureSilhouetteAlpha(width, height, tip, undefined, front, false, clipped,
+    undefined, { x, y: 2, width: 2, height: 2 });
+  const measured = focus(2);
+  expect(measured.focusVisibility).toEqual({ targetAlpha: 383, maskLossFraction: 127 / 383,
+    foregroundLossFraction: 128 * 128 / (383 * 255), visibleFraction: (128 * 255 + 128 * 127) / (383 * 255) });
+  expect(measured.visibilityBreakdown).toEqual(measureSilhouetteAlpha(width, height, tip, undefined, front, false, clipped).visibilityBreakdown);
+  expect(focus(7).focusVisibility).toEqual({ targetAlpha: 0, maskLossFraction: null, foregroundLossFraction: null, visibleFraction: null });
+});
+
 it('measures the farthest tip pixel to the nearest real torso pixel, including a gap inside its bounding box', () => {
   const torso = png([[1, 1], [8, 1], [1, 7], [8, 7]]);
   const tip = png([[4, 5], [4, 4, 80], [1, 1]]);
@@ -75,6 +88,19 @@ it('isolates a held PNG character, its prop and real foreground on the shot 14 g
   }] }] });
   const one = { tipLayerId: IDS.layerChar, includeVisibilityBreakdown: true as const };
   expect(planFlatSilhouette(fade, fade.shots[0]!, one, [0, 42])?.lanes.map(row => row.role)).toEqual(['tip', 'front', 'full-tip']);
+  const fixedKey = { timeMs: 0, centerX: 440, centerY: 340, zoom: 1.5, rotationDeg: 10, interpolationToNext: 'linear' };
+  const framed = ProjectSchema.parse({ ...project, shots: [{ ...shot, camera: { mode: 'manual', keys: [fixedKey] } }] });
+  const focus = { ...one, focusRegion: { x: 20, y: 20, width: 50, height: 20 } };
+  const view = planFlatSilhouette(framed, framed.shots[0]!, focus, [0, 42]);
+  expect(view?.verifiedLayerTimes).toEqual(new Set([0, 42]));
+  expect(view?.fullContourOffset).toBeUndefined();
+  for (const lane of view!.lanes) {
+    const isolated = flatSilhouetteProjection(framed, shot.id, lane.layers, lane.parts, lane.offset);
+    expect(isolated.shots[0]!.camera).toEqual(framed.shots[0]!.camera);
+  }
+  const moving = ProjectSchema.parse({ ...project, shots: [{ ...shot, camera: { mode: 'manual',
+    keys: [fixedKey, { ...fixedKey, timeMs: 42, zoom: 2 }] } }] });
+  expect(planFlatSilhouette(moving, moving.shots[0]!, focus, [0, 42])).toBeUndefined();
   const sharedZ = { ...shot, layers: shot.layers.map(row => row.id === control.id ? { ...row, zIndex: 1 } : row) };
   expect(planFlatSilhouette(project, sharedZ, one, [0])?.hasFront).toBe(true);
   const unsupported = { ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, depth: 1 } : layer) };

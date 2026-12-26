@@ -1620,6 +1620,85 @@ it('submits explicitly selected eye and grip audit scope and returns exact retai
 });
 
 
+it('checks a director box on the chosen layer and ignores one peak only in the current readout', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const base = buildProject();
+  const sequenceId = crypto.randomUUID(), second = crypto.randomUUID();
+  const project = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '重复出场', occurrences: [crypto.randomUUID(), second].map(id =>
+      ({ id, shotId: base.shots[0]!.id, sourceInMs: 0, sourceOutMs: 1000 })) }] });
+  const mark = { id: crypto.randomUUID(), tool: 'box' as const, timeMs: 0, text: '右眼', camera: true,
+    occurrence: { sequenceId, occurrenceId: second },
+    points: [{ x: 79, y: 59 }, { x: 30, y: 24 }] };
+  const shot = { ...project.shots[0]!, layers: [project.shots[0]!.layers[2]!], reviewMarks: [
+    mark, { ...mark, id: crypto.randomUUID(), tool: 'arrow' as const },
+    { ...mark, id: crypto.randomUUID(), occurrence: { sequenceId: crypto.randomUUID(), occurrenceId: crypto.randomUUID() } },
+  ] };
+  const original = structuredClone(shot);
+  const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: 1 };
+  const focusRegion = { x: 30, y: 24, width: 49, height: 35 };
+  const frameSamples = Array.from({ length: 16 }, (_, i) => {
+    const loss = i === 2 ? 1 : i === 1 ? 0.5 : 0;
+    return { shotTimeMs: frameTimeMs(i), status: 'measured',
+      visibilityBreakdown: { scope: 'in-stage-alpha-only', fullContourVisibleFraction: null,
+        maskLossFraction: 0, foregroundLossFraction: 0.04 },
+      focusVisibility: i === 0 ? { targetAlpha: 0, foregroundLossFraction: null, maskLossFraction: null, visibleFraction: null }
+        : { targetAlpha: 510, foregroundLossFraction: loss, maskLossFraction: 0, visibleFraction: 1 - loss } };
+  });
+  let wrongRegion = false;
+  preload.invoke.mockReset();
+  preload.invoke.mockImplementation(async (_channel, request) => ({ ok: true, data: {
+    jobId: request.jobId, revision: 4, kind: 'silhouette-observation', status: 'completed',
+    mediaFreshness: 'verified-current', tipLayerId: IDS.layerChar, measuredSamples: 16, frameSamples,
+    focusRegion: wrongRegion ? { ...focusRegion, x: 0 } : focusRegion,
+  } }));
+  try {
+    const seek = vi.fn();
+    await act(async () => root.render(createElement(SilhouetteObservationControls, {
+      project, shot, revision: 4, session, currentTimeMs: 0, blocked: false, onSeek: seek,
+    })));
+    const choose = (field: HTMLSelectElement, value: string) => act(() => {
+      field.value = value; field.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const button = (label: string) => [...host.querySelectorAll('button')].find(row => row.textContent === label);
+    const press = (label: string) => act(async () => button(label)!.click());
+    await choose(host.querySelector('select')!, IDS.layerChar);
+    const box = host.querySelector<HTMLSelectElement>('select[aria-label="关注范围"]')!;
+    expect(box.options).toHaveLength(2);
+    expect(box.options[1]?.textContent).toContain('右眼');
+    expect(box.options[1]?.textContent).toContain('出场 2');
+    await choose(box, mark.id);
+    await press('测量图层遮挡');
+    expect(preload.invoke.mock.calls.at(-1)?.[1].silhouetteProbe).toEqual({
+      tipLayerId: IDS.layerChar, includeVisibilityBreakdown: true, focusRegion,
+    });
+    expect(host.textContent).toContain('框内没有目标');
+    expect(host.textContent).toContain('框内前景最多 F2 · 100.0%');
+    await press('对照整层');
+    expect(host.textContent).toContain('前景合计 4.0%');
+    await press('本次忽略 F2');
+    expect(host.textContent).toContain('框内前景最多 F1 · 50.0%');
+    expect(preload.invoke).toHaveBeenCalledTimes(1);
+    await press('恢复 F2');
+    await press('F2');
+    expect(seek).toHaveBeenCalledWith(frameTimeMs(2));
+    await press('本次忽略 F2');
+    await press('测量图层遮挡');
+    expect(button('本次忽略 F2')).toBeDefined();
+    wrongRegion = true;
+    await press('F2');
+    expect(seek).toHaveBeenCalledTimes(1);
+    expect(host.textContent).not.toContain('框内前景最多');
+    expect(shot).toEqual(original);
+  } finally {
+    await act(() => root.unmount());
+    host.remove(); vi.unstubAllGlobals();
+  }
+});
+
 it('measures external foreground for a whole character and seeks only verified native frames', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('pandaStage', preload.api);

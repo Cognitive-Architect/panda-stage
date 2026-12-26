@@ -145,6 +145,29 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     });
     expect(observedLayers).toHaveLength(6);
     snapshot = { ...snapshot, revision: 4, project };
+    const focusRegion = { x: 0, y: 0, width: 2, height: 2 };
+    const focusCmd = { ...cmd, expectedRevision: 4, jobId: randomUUID(), silhouetteProbe: { tipLayerId: tip.id, focusRegion,
+      includeVisibilityBreakdown: true as const } };
+    expect(observations.request({ ...focusCmd, jobId: randomUUID(),
+      silhouetteProbe: { ...focusCmd.silhouetteProbe, focusRegion: { ...focusRegion, x: project.width - 1 } } }, root))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    const beforeFocus = observedLayers.length;
+    expect(observations.request(DesktopFrameObservationCommandSchema.parse(focusCmd), root)).toMatchObject({ ok: true });
+    await observations.whenSettled(focusCmd.jobId);
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: focusCmd.jobId })).toMatchObject({
+      ok: true, data: { focusRegion, measuredSamples: 2, mediaFreshness: 'verified-current',
+        peakFocusAmongMeasuredSamples: { shotTimeMs: 0, foregroundLossFraction: 1 },
+        frameSamples: [{ focusVisibility: { targetAlpha: 255, foregroundLossFraction: 1, visibleFraction: 0 } },
+          { focusVisibility: { targetAlpha: 0, foregroundLossFraction: null, visibleFraction: null } }] } });
+    // An edit can already have returned to the CLI while the autosave snapshot is still the old one.
+    const oldReceipt = await observations.inspectAuthorized({ name: 'job.status', jobId: focusCmd.jobId },
+      async ({ session, revision, root: observedRoot, dirty }) => {
+        expect({ session, revision, observedRoot, dirty }).toEqual({ session: cmd.session, revision: 4, observedRoot: root, dirty: false });
+        return false;
+      });
+    expect(oldReceipt).toMatchObject({ ok: true, data: { mediaFreshness: 'unverified-current', measuredSamples: 0,
+      peakFocusAmongMeasuredSamples: null, frameSamples: [{ status: 'unknown' }, { status: 'unknown' }] } });
+    expect(observedLayers.slice(beforeFocus)).toEqual([[tip.id], [tip.id], [front.id], [front.id]]);
     const emptyId = randomUUID();
     observations.request({ ...cmd, jobId: emptyId, expectedRevision: 4,
       samples: { kind: 'sequence', startFrame: 0, count: 4 } }, root);
