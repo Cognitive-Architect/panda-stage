@@ -5,6 +5,8 @@ description: Create, edit, inspect, save, and deliver Panda Stage animation thro
 
 # Produce a Panda Stage animation
 
+续拍先按[交接与偏好](director/review.md#resume)找上次选用、否决、锁定和缺项。只读取用户指定的私人偏好，按[个人档案](director/review.md#memory)查看、修改或忘掉明确授权的长期意见。看片或自然语言返工按[审片指南](director/review.md#repair)在实际出场试一次最小修改，保留手调与原版。
+
 先读全篇或梗概，确认谁知道什么、观众在等什么、用户锁定了什么。按[导演创作](director/direct.md)执行，默认自主导演加 D2，切换联合或教学不扩大权限。排镜前从[导演学院](director/README.md)按观感、人物关系和素材限制取最相关的小节，可[改编旧例](director/direct.md#borrow)。已有经验且剧情简单就直接拍。要独立学课或修订知识时走[学习流程](director/learn.md)。
 
 Use the running desktop and its official CLI. On installed Windows use `resources/automation/panda-live.cmd` inside the installation, or copy the exact command from **工具 → 桌面自动化**. The installed entry does not require a separate Node install or source checkout. Only from a source checkout use `pnpm automation:cli`. Use `--params-file <UTF-8 JSON file>` for Chinese text, long inputs, and shell-quoting safety.
