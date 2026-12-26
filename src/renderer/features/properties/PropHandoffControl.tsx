@@ -42,6 +42,13 @@ export function PropHandoffControl(props: Props) {
   return <HandoffDraft key={targetKey(active)} {...props} active={active} currentTimeMs={currentTimeMs} />;
 }
 
+// An already aligned editor frame can still have subpixel export drift.
+// Show the measured maximum alone if this contact needed no correction.
+function contactGap(maximum: number, original?: number) {
+  const before = original && original >= 0.005 ? original.toFixed(2) + ' → ' : '';
+  return before + maximum.toFixed(2) + ' px';
+}
+
 type SavedTiming = NonNullable<ReturnType<typeof readHandoffTiming>>;
 const handKey = (value: PropHandoff['first']) => value.actorId + ':' + value.handId;
 
@@ -84,6 +91,9 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   const [mouthGripMark, setMouthGripMark] = useState('');
   const [companions, setCompanions] = useState<string[]>([]);
   const [mouthDelay, setMouthDelay] = useState(4);
+  const [palmMark, setPalmMark] = useState('');
+  const [holdFrames, setHoldFrames] = useState(3);
+  const [holdDraft, setHoldDraft] = useState<string | null>(null);
   const [mouthOpenHold, setMouthOpenHold] = useState(2);
   const [mouthReleaseGap, setMouthReleaseGap] = useState(2);
   const [mouthFlightGap, setMouthFlightGap] = useState(4);
@@ -127,6 +137,12 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
     row.id !== layer.id && row.id !== shot.backgroundLayerId) : [];
   const missingCompanions = companions.filter(id => !companionChoices.some(row => row.id === id));
   const selectedMouthActorId = actorHand?.actorId;
+  const proposedHold = holdDraft === null ? holdFrames : Number(holdDraft);
+  const invalidHold = Boolean(authored && palmMark &&
+    (!Number.isSafeInteger(proposedHold) || proposedHold < 1 || proposedHold > mouthDelay));
+  const palms = authored
+    ? shot.layers.find(row => row.id === selectedMouthActorId)?.contactMarks?.filter(mark => mark.kind === 'grip') ?? []
+    : [];
   const filteredMouthTargets = selectedMouthActorId
     ? mouthTargets.filter(row => row.actorId === selectedMouthActorId)
     : mouthTargets;
@@ -220,7 +236,7 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   };
   const caught = catchPlan?.snapshot === snapshot && catchPlan.timeMs === atFrame(currentTimeMs) ? catchPlan.value : undefined;
   const prepareMouth = () => {
-    if (!live() || old || !canPrepare || !actorHand || !mouthTarget || !gripTarget) {
+    if (!live() || old || !canPrepare || !actorHand || !mouthTarget || !gripTarget || invalidHold) {
       setError('请选择带有嘴边标记的角色和动作。');
       return;
     }
@@ -230,6 +246,10 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
     const releaseFrame = openEndFrame + releaseGap;
     const flightEndFrame = releaseFrame + mouthFlightGap;
     setPlan(undefined); setCatchPlan(undefined); setMouthPlan(undefined); setError('');
+    if (authored && palmMark) {
+      setHoldFrames(proposedHold);
+      setHoldDraft(null);
+    }
     try {
       setMouthPlan({
         snapshot,
@@ -244,7 +264,8 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
           openEndFrame,
           releaseFrame,
           ...('mode' in actorHand
-            ? { mode: actorHand.mode, companionIds: companions }
+            ? { mode: actorHand.mode, companionIds: companions,
+              ...(palmMark ? { palmHold: { markId: palmMark, releaseFrame: graspFrame + proposedHold } } : {}) }
             : { handId: actorHand.handId, flightEndFrame }),
         }),
       });
@@ -252,7 +273,9 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
       setError(cause instanceof Error ? cause.message : '无法准备嘴边开壳。');
     }
   };
-  const mouthed = mouthPlan?.snapshot === snapshot && mouthPlan.timeMs === atFrame(currentTimeMs) ? mouthPlan.value : undefined;
+  const mouthed = mouthPlan?.snapshot === snapshot && mouthPlan.timeMs === atFrame(currentTimeMs) &&
+    mouthPlan.value.propId === layer.id ? mouthPlan.value : undefined;
+  const held = mouthed && 'palmHold' in mouthed ? mouthed.palmHold : undefined;
   const controlScope = [snapshot.project.id, editorProjectStore.getProjectInstanceId(), shot.id, layer.id].join(':');
   const result = plan?.snapshot === snapshot && plan.shotId === shot.id && plan.layerId === layer.id &&
     plan.instance === instance && plan.start === atFrame(currentTimeMs) && plan.target === targetKey(active) ? plan : undefined;
@@ -374,7 +397,7 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
       {!old && canPrepare && mouthCapableChoices.length > 0 && <details className="prop-mouth-action" data-testid="prop-mouth-action-panel">
         <summary>{authored ? '原动作贴合嘴边' : '拿到嘴边开壳并放开'}</summary>
         <label>持物方式<select value={actorHand?.key ?? ''} onChange={event => {
-          setMouthHand(event.target.value); setMouthMarkKey(''); setMouthPlan(undefined); setCompanions([]); setError('');
+          setMouthHand(event.target.value); setMouthMarkKey(''); setPalmMark(''); setHoldDraft(null); setMouthPlan(undefined); setCompanions([]); setError('');
         }}>
           {!actorHand && <option value="">{mouthHand ? '请重选动作' : '选择动作'}</option>}{mouthCapableChoices.map(row =>
             <option key={row.key} value={row.key}>{row.name}</option>)}
@@ -387,6 +410,23 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
           {!gripTarget && <option value="">请重选握点</option>}
           {marks.map(mark => <option key={mark.id} value={mark.id}>{mark.name}</option>)}
         </select></label>
+        {authored && (palms.length > 0 || palmMark) && <label>跟随握点
+          <select aria-label="跟随握点" value={palmMark} onChange={event => {
+            setPalmMark(event.currentTarget.value); setHoldDraft(null); setMouthPlan(undefined); setError('');
+          }}>
+            <option value="">沿用原轨迹</option>
+            {palmMark && !palms.some(mark => mark.id === palmMark) && <option value={palmMark}>请重选握点</option>}
+            {palms.map(mark => <option key={mark.id} value={mark.id}>{mark.name}</option>)}
+          </select>
+        </label>}
+        {authored && palmMark && <NumericField label="托住帧数" scrubLabel="拖动调节托住帧数" scope={controlScope + ':palm-hold'}
+          value={holdDraft ?? String(holdFrames)} committedValue={String(holdFrames)} min={1} max={mouthDelay} step={1}
+          onTextChange={value => { setHoldDraft(value); setMouthPlan(undefined); setError(''); }}
+          onCancel={() => { setHoldDraft(null); setMouthPlan(undefined); }}
+          onCommit={value => {
+            setHoldFrames(Math.round(value)); setHoldDraft(null); setMouthPlan(undefined); setError('');
+          }} />}
+        {invalidHold && <span role="alert">托住帧数请输入 1 至 {mouthDelay} 的整数。</span>}
         <NumericField label="到嘴边间隔帧" scrubLabel="拖动调节到嘴边间隔帧" scope={controlScope + ':mouth-delay'}
           value={String(mouthDelay)} min={1} max={60} step={1} onCommit={value => { setMouthDelay(Math.round(value)); setMouthPlan(undefined); }} />
         <NumericField label="开壳停留帧" scrubLabel="拖动调节开壳停留帧" scope={controlScope + ':mouth-open'}
@@ -406,11 +446,18 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
               setMouthPlan(undefined); setError('');
             }} />{row.name}{row.locked ? '（已锁定）' : ''}</label>)}
         </details>}
-        <Button variant="secondary" disabled={!actorHand || !mouthTarget || !gripTarget} onClick={prepareMouth}>检查嘴边开壳</Button>
-        {mouthed && <output>碰嘴 F{mouthed.shellOpenFrame} · 最大偏差 {'maxOriginalGapPx' in mouthed && !mouthed.unchanged &&
-          mouthed.maxOriginalGapPx.toFixed(2) + ' → '}{mouthed.maxMouthGapPx.toFixed(2)} px
+        <Button variant="secondary" disabled={!actorHand || !mouthTarget || !gripTarget || invalidHold} onClick={prepareMouth}>检查嘴边开壳</Button>
+        {mouthed && <output>
+          {held && <>{held.departure === 'separated' ? '离手' : '结束跟手'} F{held.releaseFrame} · 跟手偏差 {
+            contactGap(Math.max(held.maxEditGapPx, held.maxExportGapPx), held.maxOriginalGapPx)} · </>}
+          碰嘴 F{mouthed.shellOpenFrame} · 最大偏差 {
+            contactGap(mouthed.maxMouthGapPx, 'maxOriginalGapPx' in mouthed ? mouthed.maxOriginalGapPx : undefined)}
+          {held?.departure === 'still-touching' && '，原轨迹仍贴手，请调整抛出位置'}
+          {held?.departure === 'unverified' && '，看不清手心，请复查离手帧'}
+          {held?.departure === 'actor-follows' && '，角色跟着道具，请检查挂接'}
+          {held?.attachedAfterRelease && '，离手后仍挂在角色上，如需独立飞行请解除挂接'}
           {'unchanged' in mouthed && mouthed.unchanged && '，本次未移动图层'}
-          {'maxExportGapPx' in mouthed && mouthed.maxExportGapPx > CHARACTER_END_EFFECTOR_LOCK_TOLERANCE && '，请复查快速动作的导出画面'}</output>}
+          {'maxExportGapPx' in mouthed && Math.max(mouthed.maxExportGapPx, held?.maxExportGapPx ?? 0) > CHARACTER_END_EFFECTOR_LOCK_TOLERANCE && '，请复查快速动作的导出画面'}</output>}
         {mouthed && !('unchanged' in mouthed && mouthed.unchanged) && <>
           {onPreview && <Button variant="secondary" onClick={() => {
             if (live()) onPreview(mouthed.project, atFrame(currentTimeMs));
