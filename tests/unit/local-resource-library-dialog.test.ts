@@ -13,6 +13,60 @@ const token = '10000000-0000-4000-8000-000000000050';
 const entryId = '10000000-0000-4000-8000-000000000051';
 const version = '10000000-0000-4000-8000-000000000052';
 
+it('looks up a symbol by board code, previews another frame and places only on explicit selection', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const item = { libraryItemName: '乙/背面', sourceVersion: 'v1', relativePath: 'folder/item.fla',
+    code: '0000ABCD', frame: 30, layer: '演员', scene: '外景', occurrences: 1 };
+  const submitted = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind === 'resume') return { status: 'catalog', directoryName: '动画', libraryToken: token, entries: [] };
+    if (request.kind !== 'fla-symbols') throw Error('Unexpected request.');
+    const op = request.operation;
+    if (op.kind === 'cancel') return { status: 'cancelled' };
+    if (op.kind === 'search') return { status: 'fla-symbols', result: { kind: 'page', items: [item], scanned: 1, skipped: 0, next: null } };
+    if (op.kind === 'prepare') return { status: 'fla-symbols', result: { kind: 'ready', prepared: { mode: op.mode } } };
+    return { status: 'fla-symbols', result: { kind: 'preview', jobId: entryId, previewId: version, code: item.code,
+      pngBase64: 'AAAA', modes: ['snapshot'], target: { sourceLibraryItemName: item.libraryItemName,
+        frameCount: 60, selectedFrameIndex: op.kind === 'frame' ? op.frameIndex : 0 } } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: submitted } });
+  editorProjectStore.open('D:/director.pandastage', buildProject());
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const onClose = vi.fn();
+  const onPlaceFlaSymbol = vi.fn().mockResolvedValue(undefined);
+  const button = (label: string) => Array.from(document.querySelectorAll('button')).find(item =>
+    item.getAttribute('aria-label') === label || item.textContent?.trim() === label)!;
+  try {
+    await act(async () => root.render(createElement(LocalResourceLibraryDialog, { snapshot, onClose, onSelect: vi.fn(), onPlaceFlaSymbol })));
+    await act(async () => button('查找元件').click());
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="搜索元件"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '#0000ABCD');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => input.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token,
+      operation: { kind: 'search', search: '#0000ABCD' } });
+    await act(async () => button('乙/背面').click());
+    expect(document.querySelector('img[alt="乙/背面"]')).toBeTruthy();
+    await act(async () => button('下一帧').click());
+    expect(submitted).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: token,
+      operation: { kind: 'frame', jobId: entryId, previewId: version, frameIndex: 1 } });
+    expect(input.value).toBe('#0000ABCD');
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(onPlaceFlaSymbol).not.toHaveBeenCalled();
+    await act(async () => button('放入镜头').click());
+    expect(onPlaceFlaSymbol).toHaveBeenCalledWith({ mode: 'snapshot' }, snapshot.project.shots[0]!.id, snapshot);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
 it('chooses a directory, publishes explicitly, and hands the selected version to the normal import preview', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const entry = { id: entryId, kind: 'character' as const, name: '邮差', category: '演员', tags: ['双皮肤'],

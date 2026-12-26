@@ -133,6 +133,7 @@ import type {
   FlaCharacterCreateOperationState,
   QueryFlaCharacterCreateStatus,
 } from '../features/fla-import/FlaCharacterImportFlow';
+import { placeLibrarySymbol } from '../features/assets/placeLibrarySymbol';
 import { commitFlaGraphicInstanceWithLease, type ImportFlaGraphicInstance } from '../features/fla-import/fla-graphic-instance-import';
 import type { AdaptivePartsAssemblyActionsRef } from '../features/characters/CharacterManager';
 import { PendingDialoguePlacementProvider } from '../features/timeline/PendingDialoguePlacement';
@@ -4458,6 +4459,12 @@ export function EditorShell(): React.JSX.Element {
                             onCreateCharacterFromGraphic={createFlaCharacterFromGraphic}
                             onCreateGenesisActor={typeof window.pandaStage?.assets?.createGenesisActor === 'function' ? createGenesisActor : undefined}
                             onImportGraphicInstance={importFlaGraphicInstance}
+                            onPlaceFlaSymbol={(input, shotId, before) => placeLibrarySymbol(input, shotId, before, async current => {
+                              session.assertNoControllerTransition();
+                              const synced = await session.syncAutosave(current);
+                              if (synced && !synced.ok) throw Error(synced.error.message);
+                              session.assertNoControllerTransition();
+                            })}
                             onQueryFlaCharacterCreateStatus={queryFlaCreateStatus}
                             flaCharacterRecoveryRecord={flaCharacterRecoveryRecord}
                             onQueryPendingFlaCharacterCreateStatus={queryPendingFlaCreateStatus}

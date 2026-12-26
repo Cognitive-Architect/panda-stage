@@ -1,6 +1,8 @@
 import { adoptApprovedArtwork } from './adoptApprovedArtwork';
 import { prepareApprovedArtworkShotPreview, type ApprovedArtworkBitmap, type ApprovedArtworkShotPreview } from './approvedArtworkShotPreview';
 import { ApprovedArtworkComparison, type ApprovedArtworkComparisonScope } from './ApprovedArtworkComparison';
+import { FlaSymbolBrowser } from './FlaSymbolBrowser';
+import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
 import { MuseSearchPanel } from './MuseSearchPanel';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
@@ -31,13 +33,16 @@ const resourceNames: Record<ResourceLibraryResourceKind, string> = {
 };
 type NamedResource = { id: string; name: string; kind: ResourceLibraryResourceKind };
 
-export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPreviewApprovedArtwork }: {
+export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPreviewApprovedArtwork, onPlaceFlaSymbol }: {
+  onPlaceFlaSymbol?: PlaceLibrarySymbol;
   snapshot: EditorProjectSnapshot;
   onClose(): void;
   onSelect(session: ProjectResourceImportSessionState): void;
   onPreviewApprovedArtwork?(preview: ApprovedArtworkShotPreview): boolean;
 }) {
   const [catalog, setCatalog] = useState<Catalog>();
+  const [showSymbols, setShowSymbols] = useState(false);
+  const lastSymbolSearch = useRef('');
   const liveCatalog = useRef<Catalog | undefined>(undefined);
   useLayoutEffect(() => { liveCatalog.current = catalog; }, [catalog]);
   const [selected, setSelected] = useState('');
@@ -429,8 +434,14 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
       }}>
       <header className="project-resource-import-header">
         <h2 id={titleId}>{catalog ? `本地资源库 · ${catalog.directoryName}` : '本地资源库'}</h2>
-        <Button disabled={busy} variant="secondary" onClick={onClose}>关闭</Button>
+        <div className="project-import-tools">
+          {catalog && <Button disabled={busy} variant="secondary" aria-pressed={showSymbols}
+            onClick={() => setShowSymbols(!showSymbols)}>{showSymbols ? '返回资源库' : '查找元件'}</Button>}
+          <Button disabled={busy} variant="secondary" onClick={onClose}>关闭</Button>
+        </div>
       </header>
+      {showSymbols && catalog ? <FlaSymbolBrowser key={catalog.libraryToken} libraryToken={catalog.libraryToken}
+        snapshot={snapshot} lastSearch={lastSymbolSearch} onPlace={onPlaceFlaSymbol} onClose={onClose} setBusy={setBusy} /> :
       <div className="project-resource-import-body">
         <div className="animation-curve-fields">
           <Button disabled={busy} variant="secondary" onClick={choose}>{catalog ? '重新定位目录' : '选择资源库目录'}</Button>
@@ -714,7 +725,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
         </section>}
         {notice && <p role="status">{notice}</p>}
         {error && <p role="alert">{error}</p>}
-      </div>
+      </div>}
     </div>
     {confirmDialog}
   </div>, document.body);
