@@ -634,14 +634,13 @@ describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse looku
         target: { renderTargetId: poseTargets[0]!.renderTargetId, selectedFrameIndex: 0 },
       });
       expect(singleResp.ok).toBe(true);
-      if (singleResp.ok) {
-        const singleCancel = service.cancel({ format: 'fla-part-preview-cancel', version: 1, requestId: singleReqId });
-        expect(singleCancel.accepted).toBe(true);
-        expect(service.getPlan(singleResp.planId, sessionId, 5)).toBeNull();
-        // Sibling F1-F3 remain completely intact!
-        for (let i = 1; i < 4; i++) {
-          expect(service.getPlan(planIds[i]!, sessionId, i + 1)).not.toBeNull();
-        }
+      if (!singleResp.ok || singleResp.status !== 'PREVIEW_READY') throw new Error('Expected a retained pose');
+      const singleCancel = service.cancel({ format: 'fla-part-preview-cancel', version: 1, requestId: singleReqId });
+      expect(singleCancel.accepted).toBe(true);
+      expect(service.getPlan(singleResp.planId, sessionId, 5)).toBeNull();
+      // Sibling F1-F3 remain completely intact!
+      for (let i = 1; i < 4; i++) {
+        expect(service.getPlan(planIds[i]!, sessionId, i + 1)).not.toBeNull();
       }
     } finally {
       service.close();

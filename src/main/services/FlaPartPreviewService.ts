@@ -86,6 +86,7 @@ import type {
 import {
   buildSvgForResolvedDisplayList,
   buildSvgForRenderTarget,
+  catalogSupportReason,
   extractFlaGraphicMaskPathData,
   extractFlaGraphicShapeCoverage,
   planStaticScale9Placement,
@@ -3113,6 +3114,11 @@ export class FlaPartPreviewService {
     const media = sourceIdentity.loadMedia ? await sourceIdentity.loadMedia() : sourceIdentity.media;
     if (active.settled) return active.settledPromise;
     const mediaLookup = createFlaStaticSnapshotBitmapMediaLookup(media ?? []);
+    if (active.request.checkCandidate) {
+      const check = catalogSupportReason(shapeBlocks, nativeResolved.displayList, mediaLookup, true, staticTextBlocks);
+      if (check.unsupportedReason) return this.failure('UNSUPPORTED_SOURCE', check.unsupportedReason, active.request);
+      if (check.isBlank) return this.failure('TARGET_EMPTY', '该姿势是空白画格。', active.request);
+    }
     const nativeComposition = buildSvgForResolvedDisplayList({
       displayList: nativeResolved.displayList,
       renderTargetId: active.request.target.renderTargetId,
@@ -3132,6 +3138,30 @@ export class FlaPartPreviewService {
     const framing = nativeComposition.composition.framing;
     if (targetKind === 'graphic-symbol' && framing.mode !== 'content') {
       return this.failure('RENDER_FAILED', 'Graphic root preview did not produce a content viewport', active.request);
+    }
+    const graphicInstances = active.request.purpose === 'graphic-instance';
+    const nativePreviewWarning = nativeComposition.maskWarning ?? nativeComposition.ikPoseWarning ??
+      nativeComposition.projectionWarning;
+    const collect = (transform: FlaDisplayListMatrix) => makeCandidateCollection(
+      prepared.source, frameContext, symbols, selectionsBySourceAddress,
+      (sourceIdentity.originalSourceSha256 ?? sourceIdentity.sha256).toLowerCase(),
+      target, transform, graphicInstances,
+    );
+    // Graphic instances always use the first Scene. List the same source occurrences as a full
+    // preview, without allocating a raster or storing an import plan until the artist chooses.
+    const listed = graphicInstances && active.request.deferMultiple && !selectionFallbackReason && !nativePreviewWarning
+      ? collect(FLA_DISPLAY_LIST_IDENTITY_MATRIX) : null;
+    const choices = listed && !listed.fallbackReason ? listed.candidates : [];
+    if (graphicInstances && active.request.deferMultiple && choices.length !== 1) {
+      const { requestId, sessionId, generation } = active.request;
+      return FlaPartPreviewResponseSchema.parse({
+        ok: true, status: 'CHOICES_READY', capability: 'GRAPHIC_CHOICES', requestId, sessionId, generation,
+        choices: choices.map(({ unit }) => ({
+          unitId: unit.unitId,
+          sourceSymbolId: unit.sourceSymbolId,
+          sourceDefinitionFrameCount: unit.sourceDefinitionFrameCount,
+        })),
+      });
     }
     let nativePreview: FlaPartPreviewPng;
     let viewBox = framing.viewBox;
@@ -3164,7 +3194,6 @@ export class FlaPartPreviewService {
       return this.failure(active.cancelCode ?? 'RENDER_CANCELLED', 'Preview is stale or cancelled', active.request);
     }
 
-    const graphicInstances = active.request.purpose === 'graphic-instance';
     const { width, height, pixelCount } = nativePreview;
     // SVG defaults to xMidYMid meet. Round the canvas, never stretch the Graphic or its pivots.
     const scale = Math.min(width / viewBox.width, height / viewBox.height);
@@ -3199,8 +3228,6 @@ export class FlaPartPreviewService {
     const projectionReason = frameContext.layers.some((layer) => layer.stageProjection)
       ? 'Native camera and depth are retained in the composed scene. Use a snapshot or frame sequence.'
       : undefined;
-    const nativePreviewWarning = nativeComposition.maskWarning ?? nativeComposition.ikPoseWarning ??
-      nativeComposition.projectionWarning;
     const wholeImageReason = selectionFallbackReason ?? nativePreviewWarning ?? (graphicInstances ? undefined : projectionReason);
     if (wholeImageReason) {
       return this.wholeImageOnly(active, sourceIdentity, nativeFacts, nativePreview, wholeImageReason, {
@@ -3244,16 +3271,7 @@ export class FlaPartPreviewService {
           { canCreateWholeImageCharacter });
       }
     }
-    const collection = makeCandidateCollection(
-      prepared.source,
-      frameContext,
-      symbols,
-      selectionsBySourceAddress,
-      (sourceIdentity.originalSourceSha256 ?? sourceIdentity.sha256).toLowerCase(),
-      target,
-      nativeFacts.rootTransform,
-      graphicInstances,
-    );
+    const collection = listed ?? collect(nativeFacts.rootTransform);
     if (collection.fallbackReason) {
       return this.wholeImageOnly(active, sourceIdentity, nativeFacts, nativePreview, collection.fallbackReason, {
         sourcePreparationCountForRequest,
@@ -3852,7 +3870,7 @@ export class FlaPartPreviewService {
   ): FlaPartPreviewResponse {
     const boundedMessage = message.trim().slice(0, 1_000) || 'FLA part preview failed';
     const cancelled = code === 'RENDER_CANCELLED' || code === 'RENDER_TIMEOUT';
-    const unsupported = code === 'UNSUPPORTED_SOURCE' || code === 'TARGET_NOT_FOUND';
+    const unsupported = code === 'UNSUPPORTED_SOURCE' || code === 'TARGET_NOT_FOUND' || code === 'TARGET_EMPTY';
     return FlaPartPreviewResponseSchema.parse({
       ok: false,
       status: cancelled ? 'CANCELLED' : 'ERROR',

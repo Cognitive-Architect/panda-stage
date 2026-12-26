@@ -555,11 +555,22 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
     expect(createdChar.parts.every((p) => p.visualSource?.kind === 'fla-graphic')).toBe(true);
   });
 
-  it.each([11, 27])('creates %i editable parts from the role import entry and opens assembly', async (partCount) => {
+  it.each([
+    { partCount: 11, deferred: false }, { partCount: 27, deferred: false }, { partCount: 11, deferred: true },
+  ])('creates $partCount editable parts from the role picker (deferred $deferred) and opens assembly', async ({ partCount, deferred }) => {
     const baseProject = buildProject();
     editorProjectStore.open('D:\\Temp\\FlowProject', baseProject);
     const sessionId = '00000000-0000-4000-8000-000000000401';
     const preview = makeGraphicPreview(sessionId);
+    const partPreview = vi.fn(async (request: { deferMultiple?: true; generation: number; requestId: string }) =>
+      deferred && request.deferMultiple ? {
+        ok: true, status: 'CHOICES_READY', capability: 'GRAPHIC_CHOICES', sessionId,
+        generation: request.generation, requestId: request.requestId,
+        choices: [
+          { unitId: 'part-002-graphic0002', sourceSymbolId: 'Lib/Other', sourceDefinitionFrameCount: 2 },
+          { unitId: 'part-001-graphic0001', sourceSymbolId: 'Lib/HeroRig', sourceDefinitionFrameCount: 1 },
+        ],
+      } : { ...preview, generation: request.generation, requestId: request.requestId });
     const nodes = Array.from({ length: partCount }, (_, index) =>
       makeSubtreeGroupNode(`part-${index}`, `部件-${index + 1}`, index, (index % 12) * 20, Math.floor(index / 12) * 30),
     );
@@ -651,7 +662,7 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
           cancel: vi.fn(async () => undefined),
           staticSnapshotCatalog: vi.fn(async () => catalogResponse),
           staticSnapshotCancel: vi.fn(async () => ({ accepted: true })),
-          partPreview: vi.fn(async () => preview),
+          partPreview,
           partPreviewCancel: vi.fn(async () => ({ accepted: true })),
           commitGraphicInstance,
         },
@@ -694,6 +705,15 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
 
+    if (deferred) {
+      const options = document.querySelectorAll<HTMLButtonElement>('[data-candidate-mode="graphic"]');
+      expect(options).toHaveLength(2);
+      expect(options[1]!.textContent).toContain('HeroRig');
+      expect(document.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-create"]')!.disabled).toBe(true);
+      expect(commitGraphicInstance).not.toHaveBeenCalled();
+      await act(async () => options[1]!.click());
+      expect(partPreview.mock.calls.map(([input]) => input.deferMultiple)).toEqual([true, undefined]);
+    }
     const createButton = document.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-create"]');
     expect(createButton).not.toBeNull();
     expect(createButton!.disabled).toBe(false);

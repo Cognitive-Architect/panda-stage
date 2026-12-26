@@ -60,7 +60,7 @@ type PartPreview = {
   refetchGeneration: number;
   purpose: 'parts' | 'graphic-instance';
   target: NonNullable<FlaCastingEvidence['partTarget']>;
-  response?: Exclude<FlaPartPreviewResponse, EditableParts | WholePose>
+  response?: Exclude<FlaPartPreviewResponse, EditableParts | WholePose | { status: 'CHOICES_READY' }>
     | Pick<EditableParts, 'ok' | 'status' | 'capability' | 'planId' | 'poseIdentity' | 'target'>
     | Pick<WholePose, 'ok' | 'status' | 'capability' | 'reason' | 'canPickPart' | 'stage'>;
   cancelled?: boolean;
@@ -584,6 +584,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         target: { renderTargetId: candidateId, selectedFrameIndex },
       }).then(response => {
         if (retained.get(idPreview) !== preview || preview.cancelled) return;
+        if (response.ok && response.status === 'CHOICES_READY') { preview.failed = true; return; }
         // The service owns the editable PNGs, including any subsequent single-part refresh.
         if (response.ok && response.capability === 'EDITABLE_PARTS_READY') {
           const { ok, status, capability, planId, poseIdentity, target } = response;

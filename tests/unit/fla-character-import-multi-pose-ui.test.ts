@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import type { FlaPartPreviewResponse, FlaPartRefetchResponse } from '../../src/shared/fla-part-preview-api';
+import type { FlaPartPreviewRequest, FlaPartPreviewResponse, FlaPartRefetchResponse } from '../../src/shared/fla-part-preview-api';
 import type { FlaRenderableTargetCatalogEntry } from '../../src/shared/fla-static-snapshot-api';
 import { FlaCharacterImportFlow } from '../../src/renderer/features/fla-import/FlaCharacterImportFlow';
 import { FlaInspectionLifecycle } from '../../src/renderer/fla-import/fla-inspection-lifecycle';
@@ -126,6 +126,140 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  });
+
+  it.each(['late', 'cancelled at capacity', 'batch'] as const)(
+    'keeps pose repairs when duplicate Graphics are selected (%s)', async (scenario) => {
+    editorProjectStore.open('fla-scene-and-poses', buildProject());
+    const sessionId = randomUUID();
+    const scene = {
+      target: { ...makePoseEntry(0, '主场景').target, kind: 'scene', sourceTimelineIndex: 0 },
+      catalogRole: 'scene',
+    };
+    const otherPoses = Array.from({ length: 8 }, (_, index) => '备用' + index);
+    const poses = ['站立', '转身', '侧身', ...otherPoses].map((label, i) => ({
+      target: makePoseEntry(i + 1, label).target, catalogRole: 'scene-referenced-graphic',
+    }));
+    const catalog = vi.fn(async () => ({
+      ok: true, sessionId, omittedCandidateCount: 0,
+      entries: [...poses, scene].map(entry => ({ ...entry, unchecked: true, isBlank: false, previewSupported: false })),
+    }));
+    const cancel = vi.fn(async () => ({ accepted: true }));
+    let release: (() => void) | undefined;
+    let fullPreviews = 0;
+    const partPreview = vi.fn(async (request: FlaPartPreviewRequest) => {
+      if (request.target.renderTargetId === poses[1]!.target.renderTargetId) {
+        return { ok: false, status: 'ERROR', capability: 'UNSUPPORTED', error: {
+          code: 'TARGET_EMPTY', message: '该姿势是空白画格。',
+        } };
+      }
+      if (request.target.renderTargetId === poses[2]!.target.renderTargetId) {
+        return { ok: false, status: 'ERROR', capability: 'UNSUPPORTED', error: {
+          code: 'UNSUPPORTED_SOURCE', message: 'Shape has no supported path data: fla-shape-internal',
+        } };
+      }
+      const pose = makePartPreviewResponse(request, '站立', randomUUID(), 'invalidated');
+      if (request.purpose !== 'graphic-instance') return pose;
+      if (!pose.ok || pose.capability !== 'EDITABLE_PARTS_READY') throw new Error('Expected a pose');
+      const parts = pose.partPreviews.map(part => ({
+        ...part, sourceSymbolId: '站立/右手', graphicInstanceImportable: true, partStatus: 'ready',
+      }));
+      if (request.deferMultiple) return {
+        ok: true, status: 'CHOICES_READY', capability: 'GRAPHIC_CHOICES', requestId: request.requestId,
+        sessionId, generation: request.generation,
+        choices: parts.map(({ unitId, sourceSymbolId, sourceDefinitionFrameCount }) =>
+          ({ unitId, sourceSymbolId, sourceDefinitionFrameCount })),
+      };
+      if (scenario !== 'late' || ++fullPreviews === 2) {
+        await new Promise<void>(resolve => { release = resolve; });
+        if (scenario !== 'late') return { ok: false, status: 'CANCELLED', error: { code: 'RENDER_CANCELLED', message: 'Cancelled' } };
+      }
+      return { ...pose, capability: 'GRAPHIC_INSTANCES_READY', reassembledPreview: null, partPreviews: parts };
+    });
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:test'), revokeObjectURL: vi.fn() }));
+    vi.stubGlobal('pandaStage', { fla: {
+      chooseAndInspect: vi.fn(async () => ({ ok: true, sessionId, ir: { source: { basename: 'pose.fla', sha256: 'a'.repeat(64) } } })),
+      onInspectionStarted: vi.fn(() => () => undefined), cancel: vi.fn(async () => undefined),
+      staticSnapshotCatalog: catalog, partPreview, partPreviewCancel: cancel,
+    } });
+    const lifecycle = new FlaInspectionLifecycle({
+      chooseAndInspect: id => window.pandaStage.fla.chooseAndInspect(id),
+      onInspectionStarted: cb => window.pandaStage.fla.onInspectionStarted(cb),
+      cancel: id => window.pandaStage.fla.cancel(id),
+    });
+    const root = createRoot(document.body.appendChild(document.createElement('div')));
+    const target = (mode: string, label: string) =>
+      [...document.querySelectorAll<HTMLButtonElement>(`button[data-candidate-mode="${mode}"]`)]
+        .find(button => button.textContent?.includes(label))!;
+    try {
+      await act(async () => root.render(createElement(FlaCharacterImportFlow, {
+        snapshot: editorProjectStore.getSnapshot(), attempt: { lifecycle, operation: lifecycle.start() },
+        onCreateCharacter: vi.fn(), onCreateCharacterFromGraphic: vi.fn(), onQueryCharacterCreateStatus: vi.fn(),
+        onCreatedCharacter: () => true, onClose: vi.fn(),
+      })));
+      await vi.waitFor(() => expect(catalog).toHaveBeenCalledWith(expect.objectContaining({ deferChecks: true })));
+      expect(target('graphic', '右手 · 1')).toBeTruthy();
+      const standing = target('png', '站立');
+      expect(standing.disabled).toBe(false);
+      await act(async () => standing.click());
+      expect(standing.textContent).toContain('待补取');
+      if (scenario !== 'late') {
+        if (scenario === 'cancelled at capacity') {
+          // Fill the remaining seven slots. A real cancellation preserves all eight.
+          for (const label of otherPoses.slice(0, 7)) await act(async () => target('png', label).click());
+          expect(standing.textContent).toContain('待补取');
+        }
+        await act(async () => target('graphic', '右手 · 1').click());
+        if (scenario === 'batch') {
+          for (const label of ['站立', '备用7']) {
+            await act(async () => document.querySelector<HTMLInputElement>(`[aria-label="勾选姿势 ${label}"]`)!.click());
+          }
+          await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="fla-batch-prepare-checked"]')!.click());
+        } else {
+          await act(async () => standing.click());
+        }
+        await act(async () => release!());
+        expect(partPreview.mock.calls.filter(([r]) => r.target.renderTargetId === poses[0]!.target.renderTargetId)).toHaveLength(1);
+        expect(standing.textContent).toContain('待补取');
+        if (scenario === 'batch') expect(target('png', '备用7').textContent).toContain('待补取');
+        return;
+      }
+      await act(async () => target('graphic', '右手 · 2').click());
+      expect(target('graphic', '右手 · 2').getAttribute('aria-pressed')).toBe('true');
+      await act(async () => standing.click());
+      expect(standing.textContent).toContain('待补取');
+      expect(partPreview.mock.calls.filter(([request]) => !request.purpose)).toHaveLength(1);
+      const unsupported = target('png', '侧身');
+      await act(async () => unsupported.click());
+      expect(unsupported.textContent).toContain('图形缺少可用轮廓');
+      expect(document.body.textContent).not.toContain('fla-shape-internal');
+      const blank = target('png', '转身');
+      const check = document.querySelector<HTMLInputElement>('[aria-label="勾选姿势 转身"]')!;
+      await act(async () => check.click());
+      await act(async () => blank.click());
+      expect(blank.disabled).toBe(true);
+      expect(blank.textContent).toContain('空白状态');
+      expect(check.disabled).toBe(false);
+      await act(async () => check.click());
+      expect(check.checked).toBe(false);
+
+      const sceneButton = target('png', '主场景');
+      await act(async () => sceneButton.click());
+      await act(async () => target('graphic', '右手 · 1').click());
+      const lateId = partPreview.mock.calls.at(-1)![0].requestId;
+      expect(release).toBeTypeOf('function');
+      await act(async () => standing.click());
+      expect(cancel).toHaveBeenCalledWith(expect.objectContaining({ requestId: lateId }));
+      await act(async () => release!());
+      expect(standing.getAttribute('aria-pressed')).toBe('true');
+      expect(standing.textContent).toContain('待补取');
+      expect(blank.textContent).toContain('空白状态');
+      await act(async () => sceneButton.click());
+      expect(partPreview.mock.calls.filter(([r]) => !r.purpose && r.target.renderTargetId === scene.target.renderTargetId)).toHaveLength(2);
+      expect(catalog).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+    }
   });
 
   it('checks 4 poses, retains previews & compare mode across switches, localizes/refetches one broken part, guards stale responses, and marks completed poses on reopen', async () => {
