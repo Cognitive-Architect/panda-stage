@@ -162,7 +162,7 @@ export interface FullProbeMediaAdapter {
     request: MuxAudioMixRequest,
     signal?: AbortSignal,
   ): Promise<unknown>;
-  probeVideo(videoPath: string, signal?: AbortSignal, previouslyDecodedFrames?: number): Promise<VideoProbeResult>;
+  probeVideo: FFmpegAdapter['probeVideo'];
   getActiveProcessCount?(): number;
 }
 
@@ -1897,7 +1897,7 @@ export class ExportService {
         checkpointPath === this.renderer.visualCacheIdentity
         ? checkpoint?.encodedVideo(encoderIdentity, owner) : undefined;
       const signal = active.controller.signal;
-      const probeMp4 = async (file: string, digest?: string) => {
+      const probeMp4 = async (file: string, digest?: string, onCleanDecode?: (frames: number) => void) => {
         const old = this.previousMp4;
         const known = digest && digest === old?.edition && Date.now() < old.expiresAt ? old : this.lastMp4;
         // Only a published, fully decoded edition can supply metadata.
@@ -1912,7 +1912,7 @@ export class ExportService {
           return saved;
         }
         return digest && known && (known.picture === digest || known.edition === digest)
-          ? adapter.probeVideo(file, signal, known.frames) : adapter.probeVideo(file, signal);
+          ? adapter.probeVideo(file, signal, known.frames) : adapter.probeVideo(file, signal, undefined, false, onCleanDecode);
       };
       let checkedSilentPicture: string | undefined;
       let closedStarts: number[] | undefined;
@@ -1922,16 +1922,20 @@ export class ExportService {
       const probeDelivery = (file: string, digest?: string) => measure('probeMs', async () => {
         const copied = checkedSilentPicture && await adapter.matchesMp4Picture?.(
           checkedSilentPicture, file, record.totalFrames, signal);
-        const before = closedStarts && !digest && currentEdition() && adapter.getProbeIdentity
+        const uncached = digest && digest !== this.lastMp4?.edition && digest !== this.previousMp4?.edition;
+        const before = (closedStarts || uncached) && currentEdition() && adapter.getProbeIdentity
           ? await Promise.all([probeIdentity(), deliveryIdentity(file)]) : undefined;
         const revision = closedStarts && await adapter.checkMp4Revision?.(file, record.totalFrames, settings.fps,
           closedStarts, this.lastDecodedSegments, signal);
+        let decodedFrames: number | undefined;
         const result = revision?.probe ?? (copied || revision?.decoded
-          ? await adapter.probeVideo(file, signal, record.totalFrames) : await probeMp4(file, digest));
+          ? await adapter.probeVideo(file, signal, record.totalFrames)
+          : await probeMp4(file, digest, frames => { decodedFrames = frames; }));
         if (webmAlpha) await adapter.verifyWebmAlphaDecode!(file, signal);
         this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
         inspectedSegments = revision?.candidate;
-        inspectedEdition = revision?.probe && before?.[0] && before[1] ? { tool: before[0], file: before[1] } : undefined;
+        inspectedEdition = (revision?.probe || decodedFrames === record.totalFrames) && before?.[0] && before[1]
+          ? { tool: before[0], file: before[1] } : undefined;
         return result;
       });
       const fallbacks: string[] = [];
@@ -2513,15 +2517,12 @@ export class ExportService {
         if (!sameWebmFrames(verifiedWebmPicture.frames, afterMux.frames)) throw Error('透明 WebM 混音封装后画面或透明序列不一致，未发布。');
       }
       this.throwIfCancelled(active);
-      let verified: { tool: string; probe: VideoProbeResult } | undefined;
       if (!restoredEdition && currentEdition()) {
         await edition?.retain(finalOutputStagingPath, signal);
-        if (edition?.verifiedDigest && inspectedEdition && await deliveryIdentity(finalOutputStagingPath) === inspectedEdition.file &&
-            await probeIdentity() === inspectedEdition.tool) {
-          verified = { tool: inspectedEdition.tool, probe: structuredClone(probe) };
-        }
         mark('retainEditionMs');
       }
+      const decoded = inspectedEdition && edition?.verifiedDigest && await probeIdentity() === inspectedEdition.tool
+        ? { tool: inspectedEdition.tool, probe: structuredClone(probe) } : undefined;
       if (publishesPicture && !restoredVideo && this.visualIntermediate?.active && cachePlan?.writable !== false) {
         await encodedToRetain?.retain(silentVideoPath, signal, true, cachePlan?.trackWriteBytes);
       }
@@ -2550,8 +2551,11 @@ export class ExportService {
           stagedIdentity.split(':').slice(0, 4).join(':') === publishedIdentity.split(':').slice(0, 4).join(':')) {
         record.publishedFileIdentity = publishedIdentity;
       }
-      // The output was decoded and published. Keep receipts in this session only.
-      if (!restoredEdition && probe.codecName === 'h264' && probe.frameCount === record.totalFrames) {
+      // A cold restore can be our first real decode in this session. Learn
+      // only from the same file after publication. A cache hit alone must
+      // never displace the current cut when switching back to a prior one.
+      const verified = record.publishedFileIdentity && stagedIdentity === inspectedEdition?.file ? decoded : undefined;
+      if ((!restoredEdition || verified) && probe.codecName === 'h264' && probe.frameCount === record.totalFrames) {
         if (inspectedSegments) this.lastDecodedSegments = inspectedSegments;
         this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest, verified, shortKey,
           picture: (restoredVideo ? retainedTrack : encodedToRetain)?.verifiedDigest };
