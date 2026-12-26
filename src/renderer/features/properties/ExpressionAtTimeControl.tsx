@@ -16,6 +16,7 @@ import { thumbnailStateFromResponse } from '../assets/AssetCard';
 import { GraphicFacePreview } from '../characters/GraphicFacePicker';
 import { formatTimecode } from '../timeline/timeGeometry';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { ExpressionToneControl } from './ExpressionToneControl';
 import { expressionAuthoringStore } from './expressionAuthoringStore';
 
 interface ExpressionAtTimeControlProps {
@@ -152,6 +153,10 @@ export function ExpressionAtTimeControl({
           </button>
         ))}
       </div>
+      {validTime && character.mode !== 'single-image' && (
+        <ExpressionToneControl key={shot.id + '/' + layer.id} project={project} layer={layer}
+          shotId={shot.id} timeMs={timeMs} activeId={activeExpressionId ?? undefined} />
+      )}
       {!validTime ? <p className="expression-at-time-note">请把播放头移到镜头内。</p> : null}
       {events.length > 0 ? (
         <div className="expression-at-time-events">

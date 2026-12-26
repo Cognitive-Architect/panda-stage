@@ -9,6 +9,7 @@ import {
   type AdaptivePartsFaceAnchorRect,
   type CharacterPart,
   type CharacterPartImageMapping,
+  type CharacterPartVisualSource,
   type CharacterPartStaticAdjustment,
   type CharacterPartTransform,
   type FacePlacement,
@@ -89,6 +90,25 @@ function transformPoint(
     x: transform.a * point.x + transform.c * point.y + transform.tx,
     y: transform.b * point.x + transform.d * point.y + transform.ty,
   };
+}
+
+/** UI alpha measurements are decoded bitmap pixels; the Part uses uncropped source units. */
+export function characterPartVisibleBoundsInSource(
+  source: CharacterPartVisualSource, measured: CharacterPartSourceBounds | undefined, fallback: CharacterPartSourceBounds,
+): CharacterPartSourceBounds {
+  if (measured === undefined) return fallback;
+  const bounds = CharacterPartSourceBoundsSchema.parse(measured);
+  if (source.kind === 'fla-graphic') return bounds;
+  const { crop, exportScale } = source.imageMapping;
+  const x = crop.x + bounds.x / exportScale;
+  const y = crop.y + bounds.y / exportScale;
+  const right = Math.min(crop.x + crop.width, x + bounds.width / exportScale);
+  const bottom = Math.min(crop.y + crop.height, y + bounds.height / exportScale);
+  const clampedX = Math.max(crop.x, x);
+  const clampedY = Math.max(crop.y, y);
+  return right > clampedX && bottom > clampedY
+    ? { x: clampedX, y: clampedY, width: right - clampedX, height: bottom - clampedY }
+    : fallback;
 }
 
 function resolveSourceBoundsRect(
@@ -467,14 +487,21 @@ export function computeAdaptiveFaceAnchorRect(input: {
   readonly replacePartIds?: readonly string[];
   readonly animations: readonly ProjectAnimationDefinition[];
   readonly assets?: readonly FlaGraphicAssetDimensionLike[];
+  readonly visibleBoundsByAssetId?: ReadonlyMap<string, CharacterPartSourceBounds>;
 }): AdaptivePartsFaceAnchorRect | null {
   const sourceRoot = CharacterPartTransformSchema.parse(input.sourceRootTransform);
   const targetPart = input.parts.find((part) => part.partId === input.targetPartId);
   if (!targetPart) return null;
 
-  const targetBounds =
-    characterPartSourceBounds(targetPart, input.animations, input.assets ?? []) ??
-    characterPartRegionAnchorBounds(targetPart, input.animations);
+  const boundsFor = (part: (typeof input.parts)[number]) => {
+    const source = resolveCharacterPartVisualSource(part);
+    if (source.kind === 'image') {
+      return characterPartVisibleBoundsInSource(source, input.visibleBoundsByAssetId?.get(source.assetId), source.imageMapping.crop);
+    }
+    return characterPartSourceBounds(part, input.animations, input.assets ?? []) ??
+      characterPartRegionAnchorBounds(part, input.animations);
+  };
+  const targetBounds = boundsFor(targetPart);
   if (!targetBounds || targetBounds.width <= 0 || targetBounds.height <= 0) {
     return null;
   }
@@ -495,35 +522,22 @@ export function computeAdaptiveFaceAnchorRect(input: {
     sourceRoot,
     CharacterPartTransformSchema.parse(targetPart.restTransform),
   );
-  const poseCorners: Point[] = [];
+  // Go directly into target space. Boxing once in stage space and then
+  // again after undoing the rotation would enlarge an already fitting face.
+  const invTargetPose = inverse(targetPose);
+  const localCorners: Point[] = [];
   for (const partId of [input.targetPartId, ...replaceIds]) {
     const part = input.parts.find((candidate) => candidate.partId === partId);
     if (!part) return null;
-    const bounds =
-      characterPartSourceBounds(part, input.animations, input.assets ?? []) ??
-      characterPartRegionAnchorBounds(part, input.animations);
+    const bounds = boundsFor(part);
     if (!bounds || bounds.width <= 0 || bounds.height <= 0) return null;
-    const partPose = multiply(
-      sourceRoot,
-      CharacterPartTransformSchema.parse(part.restTransform),
-    );
+    const toFace = multiply(invTargetPose, multiply(sourceRoot, CharacterPartTransformSchema.parse(part.restTransform)));
     for (const x of [bounds.x, bounds.x + bounds.width]) {
       for (const y of [bounds.y, bounds.y + bounds.height]) {
-        poseCorners.push(transformPoint(partPose, { x, y }));
+        localCorners.push(transformPoint(toFace, { x, y }));
       }
     }
   }
-  const minPoseX = Math.min(...poseCorners.map((point) => point.x));
-  const maxPoseX = Math.max(...poseCorners.map((point) => point.x));
-  const minPoseY = Math.min(...poseCorners.map((point) => point.y));
-  const maxPoseY = Math.max(...poseCorners.map((point) => point.y));
-  const invTargetPose = inverse(targetPose);
-  const localCorners = [
-    transformPoint(invTargetPose, { x: minPoseX, y: minPoseY }),
-    transformPoint(invTargetPose, { x: maxPoseX, y: minPoseY }),
-    transformPoint(invTargetPose, { x: minPoseX, y: maxPoseY }),
-    transformPoint(invTargetPose, { x: maxPoseX, y: maxPoseY }),
-  ];
   const x = Math.min(...localCorners.map((point) => point.x));
   const y = Math.min(...localCorners.map((point) => point.y));
   const width = Math.max(...localCorners.map((point) => point.x)) - x;

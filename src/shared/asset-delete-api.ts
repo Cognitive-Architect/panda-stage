@@ -13,6 +13,7 @@ export const AssetReferenceSchema = z
       'character-part',
       'character-part-instance',
       'character-part-attachment',
+      'expression-tone-source',
       'character-expression',
       'character-mouth',
       'shot-background',

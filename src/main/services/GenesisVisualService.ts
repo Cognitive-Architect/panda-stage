@@ -4,8 +4,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { genesisVisualNames, genesisVisualUsage, planGenesisVisual } from '../../domain/services/GenesisVisualService';
 import { resolveSkinRecolorSources, saveRecoloredSkin } from '../../domain/services/CharacterSkinRecolorService';
-import { recolorSkinPixels } from './skin-recolor-raster';
-import { externalPropReview, localPropCropSource } from '../../domain/services/LocalPropService';
+import { applyExpressionTone, resolveExpressionTone } from '../../domain/services/ExpressionToneService';
+import { recolorSkinPixels, shadeExpressionPixels } from './skin-recolor-raster';
+import { externalPropReview, localPropCropSource, LOCAL_PROP_PIXEL_LIMIT } from '../../domain/services/LocalPropService';
 import type { ImageAsset } from '../../domain/models/asset';
 import type { Project } from '../../domain/models/project';
 import type { AssetCanvasImageReadRequest, AssetCanvasImageReadResponse } from '../../shared/asset-canvas-image-api';
@@ -25,7 +26,24 @@ type Options = {
   settleRecoveredSave(root: string, project: Project, baseRevision: number, openInstanceId: number): boolean;
 };
 type Planned = { request: GenesisVisualPlanRequest; result: Extract<GenesisVisualPlanResponse, { ok: true }>;
+  tones?: Map<string, ImageAsset>;
   staged: { image: ImageAsset; bytes: Uint8Array }[]; image?: ImageAsset; repair?: ImageAsset; original?: ImageAsset; skinImages?: ImageAsset[] };
+
+function needsFreshImageIds(edit: GenesisVisualPlanRequest['edit']) {
+  return edit.kind === 'expression-tone' || edit.kind === 'prop-cutout' || edit.kind === 'prop-placeholder' || edit.kind === 'skin-recolor';
+}
+
+// Match the exact white paper and its version before doing any pixel work.
+async function reusableTone(request: GenesisVisualPlanRequest, source: ImageAsset, color: string) {
+  for (const saved of request.project.assets) {
+    if (saved.kind !== 'image' || !saved.sha256 || saved.mimeType !== 'image/png' ||
+      saved.width !== source.width || saved.height !== source.height ||
+      saved.derivedSource?.origin !== 'expression-tone' || saved.derivedSource.sourceAssetId !== source.id ||
+      saved.derivedSource.expressionTone?.sourceSha256 !== source.sha256 ||
+      saved.derivedSource.expressionTone?.color !== color) continue;
+    if (await inspectGenesisAsset(request.projectRoot, saved) === 'ready') return saved;
+  }
+}
 
 export class GenesisVisualService {
   private readonly plans = new Map<string, Planned>();
@@ -38,11 +56,12 @@ export class GenesisVisualService {
     try {
       let project = request.project;
       const staged: Planned['staged'] = [];
-      const freshImageIds = edit.kind === 'prop-cutout' || edit.kind === 'prop-placeholder' || edit.kind === 'skin-recolor';
+      const freshImageIds = needsFreshImageIds(edit);
       let image: ImageAsset | undefined;
       let repair: ImageAsset | undefined;
       let original: ImageAsset | undefined;
       let skinImages: ImageAsset[] | undefined;
+      let tones: Map<string, ImageAsset> | undefined;
       const existing = (id: string) => {
         const asset = project.assets.find((row): row is ImageAsset => row.kind === 'image' && row.id === id);
         if (!asset?.sha256) throw new Error('请选择有确切版本的本地图片。');
@@ -50,8 +69,8 @@ export class GenesisVisualService {
       };
       const prepare = async (bytes: Uint8Array, name: string, usage: ImageAsset['usage'], derivedSource?: ImageAsset['derivedSource']) => {
         const sha256 = createHash('sha256').update(bytes).digest('hex');
-        const saved = project.assets.find((item): item is ImageAsset => item.kind === 'image' && item.sha256 === sha256);
-        if (saved && !freshImageIds) {
+        const saved = !freshImageIds && project.assets.find((item): item is ImageAsset => item.kind === 'image' && item.sha256 === sha256);
+        if (saved) {
           if (!staged.some(row => row.image.id === saved.id)) await this.assertAvailable(request.projectRoot, saved);
           return saved;
         }
@@ -76,7 +95,36 @@ export class GenesisVisualService {
         // Scope report only: no pending plan, transmission or execution.
         return { ok: true, token, shotId: edit.shotId, layerId: edit.propLayerId ?? edit.backgroundLayerId, project, externalReview: proof };
       }
-      if (edit.kind === 'skin-recolor') {
+      if (edit.kind === 'expression-tone') {
+        const { sources, color } = resolveExpressionTone(project, edit);
+        tones = new Map();
+        for (const source of sources) {
+          if (color === '#ffffff') {
+            await this.assertAvailable(request.projectRoot, source);
+            tones.set(source.id, source);
+            continue;
+          }
+          const saved = await reusableTone(request, source, color);
+          if (saved) {
+            await this.assertAvailable(request.projectRoot, source);
+            tones.set(source.id, saved);
+            continue;
+          }
+          if (staged.length >= 100) throw new Error('请分批选择，每次最多新增 100 张图片。');
+          if (source.width * source.height > LOCAL_PROP_PIXEL_LIMIT) {
+            throw new Error(`表情「${source.name}」过大，请缩小到 ${LOCAL_PROP_PIXEL_LIMIT / 10000} 万像素以内再试色。`);
+          }
+          const pixels = await readLocalPropPng(request.projectRoot, source).catch(() => {
+            throw new Error(`表情「${source.name}」原图无法读取或已变化，请重新选择有效的 PNG 表情。`);
+          });
+          const bytes = shadeExpressionPixels(pixels, color);
+          const image = await prepare(bytes, `${source.name.slice(0, 108)} · ${color}`, source.usage, {
+            origin: 'expression-tone', sourceAssetId: source.id, originalFormat: 'png',
+            expressionTone: { sourceSha256: source.sha256!, color },
+          });
+          tones.set(source.id, image);
+        }
+      } else if (edit.kind === 'skin-recolor') {
         const scope = resolveSkinRecolorSources(project, edit);
         skinImages = [];
         for (const { part, asset, operation } of scope.rows) {
@@ -110,7 +158,9 @@ export class GenesisVisualService {
         if (!registered) throw new Error('此图层没有独立道具登记。');
         image = await prepare(paintLocalPropPlaceholder(registered.crop, edit.color), '桌子 · 占位', 'prop');
       }
-      const plan = edit.kind === 'skin-recolor'
+      const plan = edit.kind === 'expression-tone'
+        ? applyExpressionTone(project, resolveExpressionTone(project, edit), tones!)
+        : edit.kind === 'skin-recolor'
         ? { ...saveRecoloredSkin(project, edit, token, skinImages!), note: '仅保存新的具名造型；旧镜头、默认皮肤与局部手修不变。' }
         : planGenesisVisual(project, edit, image, token, repair);
       const asset = plan.layer.source.kind === 'asset'
@@ -121,7 +171,7 @@ export class GenesisVisualService {
       const result = { ok: true as const, token, shotId: edit.shotId, layerId: plan.layer.id, project: plan.project,
         ...(edit.kind === 'skin-recolor' ? { skinId: token } : {}),
         ...(plan.note ? { note: plan.note } : {}) };
-      this.plans.set(token, { request, staged, result, image, repair, original, skinImages });
+      this.plans.set(token, { request, staged, result, image, repair, original, skinImages, tones });
       for (const old of this.plans.keys()) {
         if (this.plans.size <= 6) break;
         if (old !== this.settling) this.plans.delete(old);
@@ -146,8 +196,8 @@ export class GenesisVisualService {
   async commit(request: GenesisVisualCommitRequest): Promise<GenesisVisualCommitResponse> {
     const prepared = this.plans.get(request.token);
     if (!prepared) return { ok: false, message: '预演已过期，请重新预演。', ...(request.checkOnly ? { uncertain: true } : {}) };
-    const { request: captured, result, staged, image, original, repair, skinImages } = prepared;
-    const freshImageIds = captured.edit.kind === 'prop-cutout' || captured.edit.kind === 'prop-placeholder' || captured.edit.kind === 'skin-recolor';
+    const { request: captured, result, staged, image, original, repair, skinImages, tones } = prepared;
+    const freshImageIds = needsFreshImageIds(captured.edit);
     if (request.projectRoot !== captured.projectRoot || request.openInstanceId !== captured.openInstanceId ||
       request.baseRevision !== captured.baseRevision || JSON.stringify(request.project) !== JSON.stringify(captured.project)) {
       return { ok: false, message: '工程已变更，请重新预演。' };
@@ -170,6 +220,27 @@ export class GenesisVisualService {
               JSON.stringify({ ...actual, source: expected.source }) === JSON.stringify(expected)
               : JSON.stringify(actual) === JSON.stringify(expected);
           };
+          if (captured.edit.kind === 'expression-tone') {
+            if (!tones || JSON.stringify(project.shots) !== JSON.stringify(captured.project.shots)) return false;
+            const scope = resolveExpressionTone(captured.project, captured.edit);
+            const actual = new Map<string, ImageAsset>();
+            for (const row of scope.rows) {
+              const actor = project.characters.find(c => c.id === row.characterId);
+              const id = actor?.expressions?.find(e => e.id === row.expressionId)?.assetId;
+              const image = project.assets.find(a => a.id === id);
+              const expected = tones.get(row.source.id);
+              if (!expected || image?.kind !== 'image' || image.sha256 !== expected.sha256 ||
+                JSON.stringify(image.derivedSource) !== JSON.stringify(expected.derivedSource)) return false;
+              const stagedImage = staged.some(entry => entry.image.id === expected.id);
+              if (stagedImage ? captured.project.assets.some(a => a.id === image.id) : image.id !== expected.id) return false;
+              actual.set(row.source.id, image);
+            }
+            const rebuilt = applyExpressionTone({ ...captured.project, assets: project.assets }, scope, actual).project;
+            return JSON.stringify(project.characters) === JSON.stringify(rebuilt.characters) &&
+              (rebuilt.partSourceEvidence ?? []).every(note => project.partSourceEvidence?.some(saved =>
+                saved.assetId === note.assetId && saved.version === note.version &&
+                JSON.stringify(saved.declaration) === JSON.stringify(note.declaration)));
+          }
           if (captured.edit.kind === 'skin-recolor') {
             const { character } = resolveSkinRecolorSources(captured.project, captured.edit);
             const actual = project.characters.find(row => row.id === character.id);
@@ -233,6 +304,17 @@ export class GenesisVisualService {
                 const newRows = new Map([...mapped.values()].map(asset => [asset.id, asset]));
                 const base = { ...project, assets: project.assets.map(row => newRows.get(row.id) ?? row) };
                 if (original) await this.assertAvailable(request.projectRoot, original);
+                if (captured.edit.kind === 'expression-tone') {
+                  const scope = resolveExpressionTone(base, captured.edit);
+                  const images = new Map<string, ImageAsset>();
+                  for (const source of scope.sources) {
+                    await this.assertAvailable(request.projectRoot, source);
+                    const planned = tones!.get(source.id)!;
+                    if (planned.id !== source.id && !mapped.has(planned.id)) await this.assertAvailable(request.projectRoot, planned);
+                    images.set(source.id, mapped.get(planned.id) ?? planned);
+                  }
+                  return applyExpressionTone(base, scope, images).project;
+                }
                 if (captured.edit.kind === 'skin-recolor') {
                   const scope = resolveSkinRecolorSources(base, captured.edit);
                   // A replacement preserves the recorded slot/size but does not read the old pixels.

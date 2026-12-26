@@ -648,16 +648,14 @@ async function initialize(): Promise<void> {
       return exportFileSystem.assertFormalOutputLocation(outputPath);
     },
   };
-  exportPreparationService = new ExportPreparationService({
-    ...preparationOptions,
-    borrowForComparison(root) {
-      // Both lookups are synchronous. Edits replace the tracked tree.
-      const current = autosaveService?.getProjectSnapshotIdentity(root);
-      const project = autosaveService?.borrowProjectForCanvas(root);
-      if (!current || !project) return preparationOptions.getCurrentProjectSnapshot(root);
-      return { ...current, project, openInstanceId: current.openInstanceId ?? null };
-    },
-  });
+  const borrowForComparison = (root: string) => {
+    // Both lookups are synchronous. Edits replace the tracked tree.
+    const current = autosaveService?.getProjectSnapshotIdentity(root);
+    const project = autosaveService?.borrowProjectForCanvas(root);
+    if (!current || !project) return preparationOptions.getCurrentProjectSnapshot(root);
+    return { ...current, project, openInstanceId: current.openInstanceId ?? null };
+  };
+  exportPreparationService = new ExportPreparationService({ ...preparationOptions, borrowForComparison });
   if (visualIntermediate) {
     idleRendering = new IdleRenderService(idleRenderer(preparationOptions, exportService), mode =>
       Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCurrentlyAudible() &&
@@ -1300,7 +1298,8 @@ async function initialize(): Promise<void> {
 
   try {
     desktopExportJobs = createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
-      projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService);
+      (root, usage) => usage === 'compare' ? borrowForComparison(root) : preparationOptions.getCurrentProjectSnapshot(root),
+      projectService);
     const footReferenceVideo = flaEmbeddedVideoService;
     const footReferenceModel = new LocalOnnxRuntimeService();
     stopDesktopAutomation = await startDesktopAutomation({

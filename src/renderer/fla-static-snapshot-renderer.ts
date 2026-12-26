@@ -19,6 +19,7 @@ import {
   FLA_STATIC_TEXT_LIMITS,
   computeAuthoritativeGraphicViewport,
   layoutFlaStaticText,
+  renderedStaticTextViewBox,
   type FlaStaticTextBounds,
   type FlaStaticTextGraphicFraming,
   type FlaStaticTextRenderItem,
@@ -158,8 +159,8 @@ function resolveStaticTextPlaceholders(
         `BUDGET_EXCEEDED: Measured Graphic viewport ${authoritative.outputWidth}x${authoritative.outputHeight} exceeds snapshot budget`,
       );
     }
-    const vb = authoritative.viewBox;
-    const vbAttr = `${formatNum(vb.x)} ${formatNum(vb.y)} ${formatNum(vb.width)} ${formatNum(vb.height)}`;
+    const vb = renderedStaticTextViewBox(authoritative.viewBox);
+    const vbAttr = `${vb.x} ${vb.y} ${vb.width} ${vb.height}`;
     resolvedSvg = resolvedSvg.replace(
       /<svg\b([^>]*)>/u,
       (_match, attrs: string) => {
@@ -174,14 +175,14 @@ function resolveStaticTextPlaceholders(
       /<filter\b([^>]*filterUnits="userSpaceOnUse"[^>]*)>/gu,
       (_match, attrs: string) => {
         const updated = attrs
-          .replace(/\bx="[^"]*"/u, `x="${formatNum(vb.x)}"`)
-          .replace(/\by="[^"]*"/u, `y="${formatNum(vb.y)}"`)
-          .replace(/\bwidth="[^"]*"/u, `width="${formatNum(vb.width)}"`)
-          .replace(/\bheight="[^"]*"/u, `height="${formatNum(vb.height)}"`);
+          .replace(/\bx="[^"]*"/u, `x="${vb.x}"`)
+          .replace(/\by="[^"]*"/u, `y="${vb.y}"`)
+          .replace(/\bwidth="[^"]*"/u, `width="${vb.width}"`)
+          .replace(/\bheight="[^"]*"/u, `height="${vb.height}"`);
         return `<filter${updated}>`;
       },
     );
-    sourceViewport = vb;
+    sourceViewport = authoritative.viewBox;
   }
 
   return {

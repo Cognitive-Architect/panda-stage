@@ -2271,7 +2271,9 @@ export class FFmpegAdapter {
       String(request.fps),
       ...(request.independent ? ['-g', String(request.fps * 2), '-bf', request.reordered ? '3' : '0',
         '-x264-params', x264Params, '-video_track_timescale', String(request.fps * 1000)] : []),
-      ...(webm ? [] : ['-movflags', '+faststart']),
+      // Only the joined movie needs its index at the front. Avoid a second
+      // pass over every private segment while the next input is waiting.
+      ...(webm || request.independent ? [] : ['-movflags', '+faststart']),
       request.outputPath,
     ];
   }

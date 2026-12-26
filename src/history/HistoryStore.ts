@@ -1,3 +1,4 @@
+import { ProjectCommand } from './commands/ProjectCommand';
 import type {
   ExecuteHistoryOptions,
   HistoryCoalescing,
@@ -36,6 +37,13 @@ export class HistoryStore {
   }
 
   readonly getSnapshot = (): HistorySnapshot => this.snapshot;
+
+  /** Read a potential Undo result without replaying any command or selection effects. */
+  projectBeforeUndo(depth: number): ProjectCommand['before'] | undefined {
+    if (!Number.isInteger(depth) || depth < 1) return;
+    const command = this.undoStack.at(-depth)?.command;
+    return command instanceof ProjectCommand ? command.before : undefined;
+  }
 
   readonly subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener);

@@ -15,6 +15,7 @@ export type AssetReferenceKind =
   | 'character-part'
   | 'character-part-instance'
   | 'character-part-attachment'
+  | 'expression-tone-source'
   | 'character-expression'
   | 'character-mouth'
   | 'shot-background'
@@ -145,6 +146,15 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
       }
     }
   };
+
+  project.assets.forEach((asset, index) => {
+    if (asset.kind !== 'image' || asset.derivedSource?.origin !== 'expression-tone') return;
+    add(asset.derivedSource.sourceAssetId, {
+      kind: 'expression-tone-source',
+      path: `assets[${index}].derivedSource.sourceAssetId`,
+      label: `表情“${asset.name}”恢复原色用的底图`,
+    });
+  });
 
   project.animations.forEach((animation, animationIndex) => {
     if ('kind' in animation && animation.kind === 'fla-graphic' && animation.structure) {

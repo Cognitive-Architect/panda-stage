@@ -1,4 +1,5 @@
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import type { MeasuredEditRequest } from './desktopFaceBinding';
 import { executeDesktopAutomation } from './desktopAutomationCommands';
 
 type BatchCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'batch' }>;
@@ -9,7 +10,7 @@ type Receipt = { operationId: string; session: BatchCommand['session']; result: 
 const receipts = new Map<string, Receipt>();
 const MAX_RECEIPTS = 256;
 
-export function executeDesktopAutomationEdit(request: DesktopAutomationRendererRequest,
+export function executeDesktopAutomationEdit(request: MeasuredEditRequest,
   previewDraft: Parameters<typeof executeDesktopAutomation>[1], readPreviewGeneration?: () => number | undefined,
   closePreview?: () => void): DesktopAutomationResult {
   const { command, directEditOperationId } = request;

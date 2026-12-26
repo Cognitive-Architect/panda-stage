@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { scanAssetReferences } from '../../src/domain/validators/referenceScanner';
 import { describe, expect, it } from 'vitest';
 import {
   buildImportedProjectCandidate,
@@ -645,6 +646,36 @@ describe('ProjectResourceImportPlanner', () => {
         expect(importedChain.chain.tip).toEqual(sourceChain.chain.tip);
       }
     }
+  });
+
+  it('protects the original white paper and remaps it when importing just the shaded expression', () => {
+    const original = makeImageAsset({ id: randomUUID(), name: '白底原件' });
+    const shaded = makeImageAsset({ id: randomUUID(), name: '肤色', sha256: SHA_B, derivedSource: {
+      origin: 'expression-tone', sourceAssetId: original.id, originalFormat: 'png',
+      expressionTone: { sourceSha256: SHA_A, color: '#fae2da' },
+    } });
+    const sourceProject = makeBaseProject({ assets: [shaded, original] });
+    expect(scanAssetReferences(sourceProject, original.id)).toContainEqual(expect.objectContaining({
+      kind: 'expression-tone-source', path: 'assets[0].derivedSource.sourceAssetId',
+    }));
+    const selections = [{ kind: 'image' as const, id: shaded.id }];
+    const closure = collectProjectResourceClosure(sourceProject, selections);
+    const scope = collectEffectiveImportScope(sourceProject, selections, closure);
+    expect(scope.assetsToTransfer.map(a => a.id).sort()).toEqual([original.id, shaded.id].sort());
+    const plannedAssets = scope.assetsToTransfer.map((sourceAsset, i) => ({
+      sourceAsset, targetId: randomUUID(), reused: false, sha256: sourceAsset.sha256,
+      targetRelativePath: `assets/expression-${i}.png`,
+    }));
+    const candidate = buildImportedProjectCandidate({
+      sourceProject, targetProject: makeBaseProject(), closure, plannedAssets, selections,
+      createId: randomUUID, updatedAtIso: '2026-12-26T00:10:00.000Z',
+    });
+    const result = ProjectSchema.parse(candidate.project);
+    expect(result.assets.find(a => a.id === candidate.assetIdMap.get(shaded.id))).toMatchObject({
+      derivedSource: { sourceAssetId: candidate.assetIdMap.get(original.id), expressionTone: { color: '#fae2da' } },
+    });
+    const samePixels = makeBaseProject({ assets: [makeImageAsset({ id: randomUUID(), name: '同图不同来源', sha256: SHA_B })] });
+    expect(findProvablyReusableTargetAsset(samePixels, shaded)).toBeNull();
   });
 
   it('only reuses provably compatible target assets (never by name or UUID alone)', () => {

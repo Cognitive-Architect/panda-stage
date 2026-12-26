@@ -25,6 +25,29 @@ export function readImageSourceEvidence(project: Project, assetId: string, use: 
   return imageSourceEvidence(project, asset, use);
 }
 
+export function assertRecolorSource(project: Project, image: ImageAsset): void {
+  for (const use of ['adaptation', 'project-use'] as const) {
+    if (readImageSourceEvidence(project, image.id, use).status === 'restricted') {
+      throw new Error('原画当前版本已注明限制改编或工程使用；请选择其他获准画稿。');
+    }
+  }
+}
+
+export function inheritRecoloredImageEvidence(project: Project, source: ImageAsset, image: ImageAsset): Project {
+  if (!image.sha256 || source.id === image.id) return project;
+  let next = project;
+  for (const use of ['project-use', 'adaptation', 'external-distribution'] as const) {
+    const proof = readImageSourceEvidence(project, source.id, use);
+    if (!proof.evidence) continue;
+    const declaration = proof.evidence.declaration;
+    if (declaration.decision !== 'restricted' && readImageSourceEvidence(next, image.id, use).evidence) continue;
+    next = recordPartSourceEvidence(next, image.id, image.sha256, {
+      ...declaration, decision: declaration.decision === 'restricted' ? 'restricted' : 'unknown',
+    });
+  }
+  return next;
+}
+
 export function readPartSourceEvidence(project: Project, source: CharacterPartVisualSource, use: PartSourceUse) {
   if (source.kind === 'image') return readImageSourceEvidence(project, source.assetId, use);
   const graphic = project.animations.find(animation => animation.id === source.animationId);

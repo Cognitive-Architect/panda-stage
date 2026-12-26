@@ -1,3 +1,4 @@
+import type { FaceImageBounds } from '../features/characters/faceBindingImageBounds';
 import { planAssemblyHandRepair } from '../../domain/services/AssemblyHandRepairService';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { CharacterBoneService, CharacterService, resolveCharacterPartVisualSource, type Project } from '../../domain';
@@ -22,7 +23,8 @@ type CharacterEdit = Extract<ProductionEdit, {
   name: 'character.create' | 'character.composite.create' | 'character.parts.create' | 'character.definition.edit' | 'character.part.instance.edit' | 'character.bone.create' | 'character.bone.edit';
 }>;
 
-export function applyDesktopCharacterEdit(project: Project, command: CharacterEdit, assertAssetAvailable: (id: string) => void, allowAssemblyRepair = false): {
+export function applyDesktopCharacterEdit(project: Project, command: CharacterEdit, assertAssetAvailable: (id: string) => void, allowAssemblyRepair = false,
+  faceBounds?: FaceImageBounds): {
   project: Project; label: string; value: Record<string, unknown>;
 } {
   if (command.name === 'character.create') {
@@ -61,7 +63,7 @@ export function applyDesktopCharacterEdit(project: Project, command: CharacterEd
     if (character?.mode !== 'adaptive-parts') throw new Error('The adaptive Parts Character was not created.');
     return { project: next, label: '新建分件角色', value: { characterId: character.id, partIds: character.parts.map(({ partId }) => partId) } };
   }
-  if (command.name === 'character.definition.edit') return editDefinition(project, command, assertAssetAvailable);
+  if (command.name === 'character.definition.edit') return editDefinition(project, command, assertAssetAvailable, faceBounds);
   if (command.name === 'character.part.instance.edit') return editPartInstance(project, command, assertAssetAvailable, allowAssemblyRepair);
   if (command.name === 'character.bone.edit') return editBone(project, command);
   const next = bones.createBone(project, command.characterId, command.bone);
@@ -112,6 +114,7 @@ function editDefinition(
   project: Project,
   { characterId, edit }: Extract<CharacterEdit, { name: 'character.definition.edit' }>,
   assertAssetAvailable: (id: string) => void,
+  visibleBoundsByAssetId?: FaceImageBounds,
 ) {
   const current = project.characters.find(character => character.id === characterId);
   if (!current) throw new Error('This Character definition is no longer in the Project.');
@@ -175,7 +178,10 @@ function editDefinition(
       break;
     case 'skin.create': next = skins.create(project, characterId, edit); break;
     case 'skin.delete': next = skins.delete(project, characterId, edit.skinId); break;
-    case 'face.binding': next = characters.setAdaptivePartsFaceBinding(project, characterId, edit.binding); break;
+    case 'face.binding':
+      next = characters.setAdaptivePartsFaceBinding(project, characterId,
+        edit.binding && { ...edit.binding, visibleBoundsByAssetId });
+      break;
     case 'head.binding': {
       if (current.mode !== 'adaptive-parts' || edit.partIds?.some(id => !current.parts.some(part => part.partId === id))) {
         throw new Error('Choose existing head parts.');

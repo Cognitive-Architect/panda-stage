@@ -1,7 +1,10 @@
 // @vitest-environment happy-dom
 import { act, createElement, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as measurement from '../../src/renderer/features/characters/faceBindingImageBounds';
+import * as hitTesting from '../../src/renderer/features/characters/adaptivePartHitTesting';
+import { CanvasImageResourceSession, EMPTY_CANVAS_IMAGE_STATE } from '../../src/renderer/features/canvas/canvasImageResources';
 import {
   CharacterService,
   LayerService,
@@ -276,6 +279,122 @@ it('registers the first action from the character list and protects a pending as
 });
 
 describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () => {
+  it('does not overwrite a part draft made while a hidden face is being decoded', async () => {
+    const { project, characterId } = buildAdaptiveExpressionProject();
+    editorProjectStore.open(PROJECT_ROOT, project);
+    characterAssemblySessionStore.beginAdaptiveParts(characterId);
+    characterAssemblySessionStore.setAssemblyContinuityOwner(characterId);
+    act(() => root.render(createElement(LiveAdaptiveWorkbench)));
+    act(() => container.querySelector<HTMLButtonElement>(
+      `[data-part-id="${PART_FACE}"] [data-testid="adaptive-parts-assembly-row-select"]`,
+    )!.click());
+    let finish!: () => void;
+    const pending = new Promise<Map<string, never>>(resolve => { finish = () => resolve(new Map<string, never>()); });
+    const measuring = vi.spyOn(measurement, 'measureFaceBindingImages').mockReturnValue(pending);
+    try {
+      act(() => container.querySelector<HTMLButtonElement>('[data-testid="adaptive-parts-set-face-button"]')!.click());
+      const active = characterAssemblySessionStore.getActiveAdaptivePartsAssemblySessionHandle()!;
+      const session = characterAssemblySessionStore.getSnapshot()!;
+      if (!isAdaptivePartsAssemblySnapshot(session)) throw new Error('Expected adaptive assembly');
+      act(() => {
+        active.setDraft({ ...session.draft, parts: session.draft.parts.map((part, index) =>
+          index === 0 ? { ...part, visible: false } : part) });
+      });
+      const draft = characterAssemblySessionStore.getSnapshot();
+      const before = editorProjectStore.getSnapshot();
+      await act(async () => finish());
+      expect(measuring).toHaveBeenCalledOnce();
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+      expect(characterAssemblySessionStore.getSnapshot()).toBe(draft);
+    } finally {
+      measuring.mockRestore();
+    }
+  });
+
+  it('unions rotated parts in face space only once', () => {
+    const { project, characterId } = buildAdaptiveExpressionProject();
+    const actor = project.characters.at(-1)! as AdaptivePartsCharacter;
+    const a = Math.SQRT1_2;
+    actor.sourceRootTransform = { a, b: a, c: -a, d: a, tx: 50, ty: -35 };
+    const next = service.setAdaptivePartsFaceBinding(project, characterId, {
+      targetPartId: PART_FACE, replacePartIds: [PART_EYE_EXTRA],
+    });
+    const { anchorRect } = (next.characters.at(-1)! as AdaptivePartsCharacter).faceBinding!;
+    expect(anchorRect.width).toBeCloseTo(90);
+    expect(anchorRect.height).toBeCloseTo(60);
+  });
+
+  it('fits only visible pixels in a padded portrait and keeps that anchor through later placement edits', () => {
+    const { project, characterId } = buildAdaptiveExpressionProject();
+    const actor = project.characters.at(-1)! as AdaptivePartsCharacter;
+    const target = actor.parts.find(p => p.partId === PART_FACE)!;
+    const asset = project.assets.find(row => row.id === FACE_PART_ASSET_ID)!;
+    if (asset.kind !== 'image') throw new Error('image expected');
+    asset.width = 698; asset.height = 949;
+    target.imageMapping = { sourceWidth: 698, sourceHeight: 949, crop: { x: 0, y: 0, width: 698, height: 949 }, exportScale: 1 };
+    const visible = { x: 149, y: 111, width: 237, height: 265 };
+    const binding = { targetPartId: PART_FACE };
+    const bind = (owner: Project, measured?: typeof visible) =>
+      service.setAdaptivePartsFaceBinding(owner, characterId, { ...binding,
+        ...(measured && { visibleBoundsByAssetId: new Map([[FACE_PART_ASSET_ID, measured]]) }) });
+    const result = bind(project, visible);
+    const face = (owner: Project) => (owner.characters.at(-1)! as AdaptivePartsCharacter).faceBinding!;
+    expect(face(result).anchorRect).toEqual(visible);
+    const moved = service.updateAdaptivePartsFacePlacement(result, characterId, { ...face(result).placement, offsetX: 21 });
+    expect(face(moved).anchorRect).toEqual(visible);
+    expect(face(moved).placement.offsetX).toBe(21);
+    expect(face(bind(project)).anchorRect).toEqual(target.imageMapping.crop);
+    expect(face(bind(bind(project), visible)).anchorRect).toEqual(target.imageMapping.crop);
+  });
+
+  it('maps cropped image pixels into the original source and accounts for each replacement part', () => {
+    const { project, characterId } = buildAdaptiveExpressionProject();
+    const actor = project.characters.at(-1)! as AdaptivePartsCharacter;
+    const target = actor.parts.find(p => p.partId === PART_FACE)!;
+    target.imageMapping = { sourceWidth: 80, sourceHeight: 90, crop: { x: 10, y: 8, width: 45, height: 30 }, exportScale: 2 };
+    const visibleBoundsByAssetId = new Map([
+      [FACE_PART_ASSET_ID, { x: 10, y: 4, width: 40, height: 20 }],
+      [EYE_EXTRA_ASSET_ID, { x: 15, y: 10, width: 6, height: 10 }],
+    ]);
+    const bind = (replacePartIds: string[]) => service.setAdaptivePartsFaceBinding(project,
+      characterId, { targetPartId: PART_FACE, replacePartIds, visibleBoundsByAssetId });
+    const rect = (p: Project) => (p.characters.at(-1)! as AdaptivePartsCharacter).faceBinding!.anchorRect;
+    expect(rect(bind([]))).toEqual({ x: 15, y: 10, width: 20, height: 10 });
+    expect(rect(bind([PART_EYE_EXTRA]))).toEqual({ x: 15, y: 10, width: 31, height: 20 });
+  });
+
+  it('measures just the requested original images and uses the current decoded version', async () => {
+    const { project } = buildAdaptiveExpressionProject();
+    const image = project.assets.find(a => a.id === FACE_PART_ASSET_ID)!;
+    const extra = project.assets.find(a => a.id === EYE_EXTRA_ASSET_ID)!;
+    image.sha256 = 'a'.repeat(64);
+    extra.sha256 = 'b'.repeat(64);
+    editorProjectStore.open(PROJECT_ROOT, project);
+    const map = hitTesting.createAdaptivePartAlphaHitMapFromRgba(
+      new Uint8ClampedArray([0, 0, 0, 0, 0, 0, 0, 255]), 2, 1, 90, 60);
+    const alpha = vi.spyOn(hitTesting, 'getAdaptivePartAlphaHitMap').mockReturnValue(map);
+    const session = vi.spyOn(CanvasImageResourceSession.prototype, 'reconcile')
+      .mockImplementation((input, listener) => {
+        expect(input.assets.map(a => a.id)).toEqual([EYE_EXTRA_ASSET_ID]);
+        listener({ ...EMPTY_CANVAS_IMAGE_STATE, missing: new Set([EYE_EXTRA_ASSET_ID]) });
+      });
+    const dispose = vi.spyOn(CanvasImageResourceSession.prototype, 'dispose');
+    try {
+      const ids = new Set([image.id, extra.id]);
+      const loaded = document.createElement('img');
+      const state = { ...EMPTY_CANVAS_IMAGE_STATE,
+        images: new Map([[image.id, loaded], [extra.id, document.createElement('img')]]),
+        sourceKeys: new Map([[image.id, image.sha256], [extra.id, 'stale']]) };
+      const result = await measurement.measureFaceBindingImages(editorProjectStore.getSnapshot()!, ids, state);
+      expect(session).toHaveBeenCalledTimes(1);
+      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(alpha).toHaveBeenCalledWith(loaded);
+      expect(result).toEqual(new Map([[image.id, { x: 45, y: 0, width: 45, height: 60 }]]));
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it('rejects expression authoring before faceBinding, switches PNG & Graphic SingleFrame expressions with fixed anchor and preserved drawOrder', () => {
     const { project: seed, characterId, layerId } = buildAdaptiveExpressionProject();
     expect(() =>
