@@ -3990,25 +3990,10 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
   const flattened = flattenResolvedDisplayList(displayList, shapeBlocks, renderTargetId, input.symbolVisibility);
   if (!flattened.ok) return flattened;
 
-  const frameBlurIdByLayer = new Map<FlaResolvedDisplayLayer, string>();
+  const frameFilterIdByLayer = new Map<FlaResolvedDisplayLayer, string>();
   const frameBlurById = new Map<string, FlaDisplayListBlurFilter>();
-  let maxFrameBlurExpansionX = 0;
-  let maxFrameBlurExpansionY = 0;
-  for (const [layerIndex, layer] of displayList.layers.entries()) {
-    if (!layer.frameFilter) continue;
-    if (!isSupportedFrameBlurFilter(layer.frameFilter)) {
-      return { ok: false, code: 'TARGET_UNSUPPORTED', message: `Layer ${layer.name} contains an unsupported frame filter` };
-    }
-    if (!flattened.leaves.some((leaf) => leaf.layer === layer)) continue;
-    const filterId = `fla-frame-blur-${crypto.createHash('sha256')
-      .update(`${renderTargetId}\u0000${layerIndex}`)
-      .digest('hex').slice(0, 24)}`;
-    frameBlurIdByLayer.set(layer, filterId);
-    frameBlurById.set(filterId, layer.frameFilter);
-    maxFrameBlurExpansionX = Math.max(maxFrameBlurExpansionX, Math.ceil(layer.frameFilter.blurX * 3));
-    maxFrameBlurExpansionY = Math.max(maxFrameBlurExpansionY, Math.ceil(layer.frameFilter.blurY * 3));
-  }
-
+  let maxFrameFilterExpansionX = 0;
+  let maxFrameFilterExpansionY = 0;
   type CompositeGroup = Extract<FlaResolvedDisplayNode, { readonly kind: 'group' }>;
   type ResolvedTextNode = Extract<FlaResolvedDisplayNode, { readonly kind: 'text' }>;
   const instanceFilterByGroup = new Map<CompositeGroup, { id: string; x: number; y: number }>();
@@ -4092,6 +4077,36 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
     instancePrimitivesById.set(id, markup);
     return { id, x: expansionX, y: expansionY };
   };
+  for (const [layerIndex, layer] of displayList.layers.entries()) {
+    if (!layer.frameFilter) continue;
+    if (layer.frameFilter.kind === 'glow') {
+      const glow = layer.frameFilter;
+      if (glow.enabled !== true || !/^#[0-9a-f]{6}$/iu.test(glow.color) || glow.distance !== 0 ||
+          !Number.isFinite(glow.angle) || !Number.isFinite(glow.alpha) || glow.alpha < 0 || glow.alpha > 1 ||
+          ![glow.blurX, glow.blurY, glow.strength].every(value => Number.isFinite(value) && value >= 0 && value <= 255)) {
+        return { ok: false, code: 'TARGET_UNSUPPORTED', message: `Layer ${layer.name} contains an invalid frame glow` };
+      }
+      if (!flattened.leaves.some(leaf => leaf.layer === layer)) continue;
+      const effect = compileInstanceFilters([glow]);
+      if (!effect) return { ok: false, code: 'TARGET_UNSUPPORTED', message: 'Cannot render frame glow.' };
+      frameFilterIdByLayer.set(layer, effect.id);
+      maxFrameFilterExpansionX = Math.max(maxFrameFilterExpansionX, effect.x);
+      maxFrameFilterExpansionY = Math.max(maxFrameFilterExpansionY, effect.y);
+      continue;
+    }
+    if (!isSupportedFrameBlurFilter(layer.frameFilter)) {
+      return { ok: false, code: 'TARGET_UNSUPPORTED', message: `Layer ${layer.name} contains an unsupported frame filter` };
+    }
+    if (!flattened.leaves.some((leaf) => leaf.layer === layer)) continue;
+    const filterId = `fla-frame-blur-${crypto.createHash('sha256')
+      .update(`${renderTargetId}\u0000${layerIndex}`)
+      .digest('hex').slice(0, 24)}`;
+    frameFilterIdByLayer.set(layer, filterId);
+    frameBlurById.set(filterId, layer.frameFilter);
+    maxFrameFilterExpansionX = Math.max(maxFrameFilterExpansionX, Math.ceil(layer.frameFilter.blurX * 3));
+    maxFrameFilterExpansionY = Math.max(maxFrameFilterExpansionY, Math.ceil(layer.frameFilter.blurY * 3));
+  }
+
   let instanceExpansionX = 0;
   let instanceExpansionY = 0;
   for (const { node, compositeGroups } of flattened.leaves) {
@@ -4139,8 +4154,8 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
     return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Composition exceeds the cumulative instance filter expansion budget' };
   }
   const filterExpansion = {
-    x: maxFrameBlurExpansionX + instanceExpansionX,
-    y: maxFrameBlurExpansionY + instanceExpansionY,
+    x: maxFrameFilterExpansionX + instanceExpansionX,
+    y: maxFrameFilterExpansionY + instanceExpansionY,
   };
 
   const graphicBounds = framingMode === 'content' ? createBounds() : null;
@@ -4493,7 +4508,7 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
         openLayerFilter = false;
       }
       openLayer = layer;
-      const filterId = frameBlurIdByLayer.get(layer);
+      const filterId = frameFilterIdByLayer.get(layer);
       if (filterId) {
         const openFailure = appendCompositeGroupTag(`<g filter="url(#${filterId})">`);
         if (openFailure) return openFailure;

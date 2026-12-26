@@ -67,6 +67,7 @@
  *     R2 does NOT add a parallel renderer.
  */
 
+import { withFlaFrameCache } from './fla-static-snapshot-display-list-adapter';
 import { createHash, randomUUID } from 'node:crypto';
 import type {
   FlaFrameSequenceErrorCode,
@@ -304,7 +305,7 @@ export class FlaFrameSequenceService {
     const deadline = setTimeout(() => this.settleInFlightAsFailed(
       sequence, 'SEQUENCE_TIMEOUT', `Sequence exceeded ${this.limits.sequenceTimeoutMs}ms`,
     ), this.limits.sequenceTimeoutMs);
-    void this.renderFrames(sequence, range, source);
+    void withFlaFrameCache(() => this.renderFrames(sequence, range, source));
     return responsePromise.finally(() => clearTimeout(deadline));
   }
 

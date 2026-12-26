@@ -1,3 +1,4 @@
+import type { PlaceLibrarySymbol } from '../features/assets/placeLibrarySymbol';
 import type { OccurrenceReviewRequest } from '../features/shots/EditorialSequencePanel';
 import type { CharacterAppearanceLaunch } from '../features/actions/actionWorkbench';
 import * as Menu from '@radix-ui/react-dropdown-menu';
@@ -82,6 +83,7 @@ export interface ResourceActivityDockProps {
   onCreateFlaCharacter?: CreateFlaCharacter;
   onCreateGenesisActor?: CreateGenesisActor;
   onCreateCharacterFromGraphic?: CreateAdaptiveCharacterFromGraphic;
+  onPlaceFlaSymbol?: PlaceLibrarySymbol;
   onImportGraphicInstance?: ImportFlaGraphicInstance;
   onQueryFlaCharacterCreateStatus?: QueryFlaCharacterCreateStatus;
   flaCharacterRecoveryRecord?: PendingFlaCharacterCreateRecord;
@@ -126,6 +128,7 @@ export function ResourceActivityDock({
   onCreateFlaCharacter,
   onCreateGenesisActor,
   onCreateCharacterFromGraphic,
+  onPlaceFlaSymbol,
   onImportGraphicInstance,
   onQueryFlaCharacterCreateStatus,
   flaCharacterRecoveryRecord,
@@ -482,6 +485,7 @@ export function ResourceActivityDock({
                 localResourceLibraryRequestToken={localResourceLibraryRequest}
                 flaReviewRequestToken={assetFlaReviewRequest}
                 importRequestToken={assetImportRequest}
+                onPlaceFlaSymbol={onPlaceFlaSymbol}
                 onImportGraphicInstance={onImportGraphicInstance}
                 onCreateCharacterFromGraphic={onCreateCharacterFromGraphic}
                 onGraphicCharacterCreated={handleGraphicCharacterCreated}

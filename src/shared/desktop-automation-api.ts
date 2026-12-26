@@ -98,6 +98,7 @@ import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSche
 import { FlaCharacterCreateRequestSchema } from './fla-character-create-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
 import { FlaVideoImportRequestSchema, FlaVideoPreviewRequestSchema } from './fla-video-api';
+import { FlaLibrarySequenceManifestSchema } from './fla-library-api';
 import { FlaFrameSequenceCommitRequestSchema, FlaFrameSequenceRangeSchema } from './fla-frame-sequence-api';
 import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema, FlaSymbolVisibilitySchema } from './fla-static-snapshot-api';
 import { FlaPartPickSchema, FlaPartRefetchRequestSchema } from './fla-part-preview-api';
@@ -1414,7 +1415,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   }),
   z.strictObject({ name: z.literal('fla.sequence.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), sequenceId: z.uuid(), mode: z.enum(['animation', 'images']), animationName: NameSchema.optional(),
-  }).refine(command => command.animationName === undefined || command.mode === 'animation', 'An animation name requires animation mode.'),
+    placement: FlaFrameSequenceCommitRequestSchema.shape.placement,
+  }).refine(command => command.animationName === undefined || command.mode === 'animation', 'An animation name requires animation mode.')
+    .refine(command => !command.placement || command.mode === 'animation', 'A placement requires animation mode.'),
   z.strictObject({ name: z.literal('fla.parts.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), previewId: z.uuid(), operationId: z.uuid(), title: NameSchema,
     confirmation: FlaCharacterCreateRequestSchema.shape.confirmation,
@@ -1426,6 +1429,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('fla.snapshot.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), previewId: z.uuid(), inspectionSessionId: z.uuid(),
     refreshExpired: z.boolean().optional(),
+    placement: FlaStaticSnapshotCommitRequestSchema.shape.placement,
     snapshot: z.strictObject({
       source: FlaStaticSnapshotCommitRequestSchema.shape.source,
       target: FlaStaticSnapshotCommitRequestSchema.shape.target,
@@ -2032,10 +2036,12 @@ export const DesktopVideoResultReadCommandSchema = z.strictObject({ name: z.lite
   ? Boolean(command.nativeJobId) && !command.sha256 : Boolean(command.sha256),
   'Use the exact original video or immutable sealed result reference.');
 export type DesktopVideoResultReadCommand = z.infer<typeof DesktopVideoResultReadCommandSchema>;
-const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla'])).min(1).max(8);
+const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla', 'xfl', 'zip'])).min(1).max(10);
 const LibrarySearchPhrase = z.string().trim().max(260);
 export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),
+    scope: z.enum(['fla-stage', 'fla-library']).optional(),
+    fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().optional(),
     search: LibrarySearchPhrase.optional(), extensions: LibraryExtensions.optional(),
     offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional(),
     queries: z.array(z.strictObject({ id: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u),
@@ -2043,9 +2049,16 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
       offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(24).optional(),
     })).min(1).max(16).optional(),
   }),
+  z.strictObject({ name: z.literal('library.inspect'), root: ProjectPathSchema,
+    relativePath: z.string().min(1).max(32_767), archiveEntry: z.string().min(1).max(32_767).optional(),
+    expectedSource: z.string().min(1).max(256),
+    libraryItemName: z.string().min(1).max(32_767), frameIndex: TimeMsSchema.optional() }),
+  z.strictObject({ name: z.literal('library.inspect.status'), jobId: z.uuid() }),
+  z.strictObject({ name: z.literal('library.inspect.cancel'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select']).optional(), candidates: z.array(z.strictObject({
     flaJobId: z.uuid().optional(),
-    root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), expectedSource: z.string().min(1).max(256).optional(),
+    root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), archiveEntry: z.string().min(1).max(32_767).optional(),
+    expectedSource: z.string().min(1).max(256).optional(),
   })).min(1).max(6) }),
 ]);
 export type DesktopLibraryCommand = z.infer<typeof DesktopLibraryCommandSchema>;
@@ -2208,12 +2221,7 @@ export const DesktopAutomationAvailabilityContextSchema = z.strictObject({
 export type DesktopAutomationAvailabilityContext = z.infer<typeof DesktopAutomationAvailabilityContextSchema>;
 
 // Filled by Main after checking the inspection-owned sequence. Not part of the socket schema.
-export const DesktopFlaSequenceManifestSchema = z.strictObject({
-  sessionId: FlaFrameSequenceCommitRequestSchema.shape.sessionId,
-  source: FlaFrameSequenceCommitRequestSchema.shape.source,
-  range: FlaFrameSequenceRangeSchema,
-  sequence: FlaFrameSequenceCommitRequestSchema.shape.sequence,
-});
+export const DesktopFlaSequenceManifestSchema = FlaLibrarySequenceManifestSchema;
 export type DesktopFlaSequenceManifest = z.infer<typeof DesktopFlaSequenceManifestSchema>;
 
 export const DesktopAutomationRendererRequestSchema = z.object({

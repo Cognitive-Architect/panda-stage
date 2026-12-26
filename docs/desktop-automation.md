@@ -2,6 +2,10 @@
 
 打开要编辑的项目，在 **工具 → 桌面自动化** 中复制读取命令。Windows 安装版复制的命令使用 `resources/automation/panda-live.cmd` 和当前窗口的会话文件，不需另装 Node.js。以下 `node $PandaCli` 为兼容开发入口；安装版改用 `& $PandaCli`，把变量设为 `.cmd` 的实际路径。可复制到本地 Codex 的创作 Skill 见[安装指南](./panda-stage-animation-skill.md)。
 
+## 百宝阁独立预览版
+
+在 Windows 上执行 `pnpm dist:arsenal`，安装包写到 `release/arsenal-preview`。预览版默认在独立目录安装，运行 `Panda Stage Arsenal.exe`。预览版、原版请使用各自安装目录里的 `resources/automation/panda-live.cmd`。预览版默认仅查找自己的会话，识别自定义数据目录仍可显式传 `--session-dir`。预览安装不创建桌面和开始菜单快捷方式，不替换已有版本。
+
 ## 不打开工程也能查会话和命令
 
 `node $PandaCli sessions` 在本机应用数据目录查找仍在线的 Panda Stage 会话，不显示凭据。只有一个在线会话时自动使用；有多个时用 `--session <id>` 选定，或继续用旧版 `--session-file <路径>`。若应用使用了自定义数据目录，在命令前指定 `--session-dir <目录>`。
@@ -394,12 +398,41 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 - 跨工程：`resource.source` 用 `sourceRoot` 选择本地工程，返回只读候选和 `sourceToken`；用 `resource.preview` 查看依赖和预计结果，再用 `resource.apply` 正式提交选定 `resources: [{kind, id}]`。三者都传当前 `session / expectedRevision`。提交后从 `continuation` 取新令牌，用当前 revision 才能继续同源导入；旧令牌不会重新生效。 运动预设（`motion-preset`）和表演配方（`action-recipe`）可独立选中。配方引用的运动预设随同导入，在目标中重映射新 ID；目录会列出必须在应用时选择的角色动作／表情绑定，不按重名自动绑定。提交返回 `importedMotionPresetIds / importedActionRecipeIds`，同名项不覆盖。 若失败回执含 `recovery`，按 `reason` 核对回滚或提交结果，保留 `residualPaths` 列出的文件供检查；`outcomeUnknown: true` 时先核对目标工程，不能视为未执行或直接重试。
 - `resource.part-source` 按当前 `session / expectedRevision` 只读核对部件来源。传 `target: {kind:"part", shotId, layerId, partId, timeMs}` 或 `{kind:"asset", assetId}`，以及 `use: "project-use" | "adaptation" | "external-distribution"`。实例使用该时刻正式画面中的素材，图片按实际来源／文件版本回查，复合图形不能沿用单一依赖的许可。返回当前用途的 `allowed / restricted / unknown`、已有依据和历史；文件不存在、换版或无法复核时返回 `unknown`，旧目录依据不作为当前许可；实例同时列出有允许记录、尚需核对实物的候选。记录由人在素材详情核对录入，只对当时文件版本和本工程的所选用途生效；定稿认可不等于许可。资源包、另存为新工程及跨工程导入不带本工程的私密记录。此命令不申请授权、不发送内容、不增加编辑或导出门禁。
 - 外部素材库：无需打开工程。按用户指定范围调用 `library.search`，传本地绝对目录数组 `roots`，可选路径或文件名片段 `search`、`extensions`、`offset / limit`。按输入目录顺序及目录内名称顺序遍历；`nextOffset: null` 表示到尾，文件有增删时重新查询。不跟随子目录链接，也不读取未选文件的媒体内容。相同名称的文件按各自路径识别；无法访问的目录或文件见 `diagnostics`。应用可跨重启复用有限的目录名录，只保存已遍历目录的索引，不保存素材内容或授权；每次仍核验当前请求的目录和候选文件，索引失效或不可用时实时扫描。
+- 查 FLA 和展开 XFL 的舞台元件时给 `library.search` 传 `scope: "fla-stage"`。检索读取获准目录内的文件记录和工程 XML，不提取库文件、不执行脚本、不启动 Animate。展开工程以 `DOMDocument.xml` 为唯一入口，按 `extensions: ["xfl"]` 筛选，保留所在文件夹。`.xfl` 启动文件不重复计数。精查选中工程时读取其库与媒体，采用前再次核对，部件有变化就重新搜索。可以省略搜索词列出引用，也可让多组词共用一次扫描。
+
+```json
+{
+  "roots": ["D:/素材库"],
+  "scope": "fla-stage",
+  "queries": [
+    { "id": "byName", "search": "神机百炼新形态 受伤 背面" },
+    { "id": "byTerms", "search": "背面 受伤 神机百炼" },
+    { "id": "sentence", "search": "找神机百炼新形态受伤的背面" }
+  ]
+}
+```
+
+  - 支持原名片段、简单的「找」「帮我找一下」和分开的乱序条件。所有词必须落在同一个完整库名。按来源顺序和舞台引用顺序返回，保留同名异路径。每个文件内同一完整库名合并展示第一次引用及 `occurrences`。结果的 `symbol` 包含 `libraryItemName / scene / sceneIndex / layer / frame`，场景序号及帧号从 1 开始。这里的帧是来源舞台引用所在的关键帧。隐藏层也可能被引用。内置相机不算素材。嵌套库内容、未上台项和视觉推断不在此范围。
+  - 外层用 `fileOffset / fileLimit` 对 FLA 文件分段，内层用原有 `offset / limit` 对本段的命中分页。扫描会适时返回，`scan.filesScanned` 包括本次尝试的异常文件。先用同一 `fileOffset` 和返回的 `filesScanned` 作 `fileLimit` 取完各组非空 `nextOffset` 所指的页，再将 `scan.nextFileOffset` 用作下一段 `fileOffset`，重置各组结果偏移。两层都为 null 才到末尾。目录变动后重新检索。空页还可能有下一段。
+  - `scan.reusedFiles` 是这一段复用了多少份未改变的元件目录。桌面与命令行共用本机目录。只保留已完整读出的名字、出场和引用关系，舞台和深入搜索分开记录。目录不含素材图片、文件正文或权限。每次从当前授权目录和文件版本重新核对，精查与采用仍读取原件。缓存不可用时继续直接搜索。退出应用后可删除用户数据目录里的 `desktop-library-symbols-v1.sqlite`，下次查询时自动重建。
+  - FLA 内的舞台结构按流读取，查名时可读取最多 256 MiB 的舞台 XML。精查和正式采用另外核对单项大小与 XML 预算。选中元件时若仅舞台过大，`library.inspect` 可尝试在内存保留元件库、媒体表和文档设置，去掉场景时间轴。这个副本仍须通过原有导入检查，并以原件版本核对采用。此时只提供单件静帧及可用的逐帧方式，普通整场导入不变。`FLA_STAGE_TOO_LARGE` 表示超过查名的结构读取预算，`FLA_STAGE_UNAVAILABLE` 表示当前文件无法读出舞台结构。诊断与未命中分开处理。遇到问题仍能通过默认文件检索找到来源。元件候选可直接调用返回的 `nextCommand`。`library.inspect` 只读取选中来源，核对版本并按完整库名精查。传 `jobId` 给 `library.inspect.status`，待 `status` 为 `completed` 后读取 `snapshot.target` 与单件 `pngBase64`，也可用 CLI 的 `--image-dir` 保存。可选的 `frameIndex` 是元件内部从 0 开始的帧，默认 0，与舞台出场帧独立。`library.inspect.cancel` 取消或释放此选择。来源换版后重新搜索，重名或缺失时不代用整场图。
+  - **编号图板**　CLI 使用 `--image-dir <已存在目录> library.board`，传 `candidates`（1–12 个搜索结果中 `nextCommand.params`，可各自加 `frameIndex`）和可选的 `columns`（1–4）。按给定顺序返回 `items`，`boardPath` 指向可离线打开的页面，和 PNG 放在同一子目录。失败项保留原号，部分成功时仍有图板，`allSucceeded` 为 false 且退出码为 1。每项处理后释放预览。放大或正式采用时重走该项的 `nextCommand`。
+  - 编号只在本页有效。`#` 加八位短号可在同一来源范围内回查。短号来自文件位置、版本和元件名，移动或更新来源后请重新查询。发生短号冲突时显示所有命中，精查和采用始终使用完整身份。
+  - **ZIP 内的 FLA**　两种元件范围都查一层 ZIP。只查压缩包可传 `extensions: ["zip"]`。普通文件查询按原方式运行，显式指定 `zip` 时也可查包内 FLA 文件名。候选的 `relativePath` 是外层 ZIP，`archiveEntry` 是内部 FLA，版本还区分同包内同名位置，沿用返回的 `nextCommand` 精查。软件不在素材目录解压，也不执行包内文件。单件读取受现有 FLA 大小和解压预算约束，`ZIP_INCOMPLETE` 表示部分条目被跳过，`ZIP_UNAVAILABLE` 表示压缩包本身无法读取。诊断中可查到具体的外层包名。
+  - **深入元件库**　`scope: "fla-library"` 会按需读元件 XML，覆盖已上台、内部嵌套和库内未上台的定义。桌面用叠层按钮「深入元件库」切换，返回时保留词与范围。`symbol.libraryItemName` 为实际完整路径，`displayName` 为作者所起名称。可按二者之一查询，短号也沿用发现时的范围。`location` 中 `stage` 指直接出场，`nested` 会给出一位可追到的整体 `stageOwner`，`unplaced` 指没有从舞台沿引用找到，`unknown` 指有缺口。`parents` 和 `dependencies` 分别列至多 8 个直接所属元件和子元件，另给总数。同名有歧义、部分定义不可读时保留能确认的结果，并给出 `FLA_LIBRARY_INCOMPLETE`。是否支持单件、动画或编辑，以精查返回的能力和实际采用为准。
+  - **配图对照**　有同目录、同主文件名的 PNG 时，元件候选的 `companions` 会列出独立的文件版本和 `library.preview` 调用。`same-stem` 指同名，`scope: "file"` 表示关系属于整份来源。配图可能是合照或包含隐藏部件。桌面从「素材 → 导入方式 → 本地资源库 → 查找元件」打开，选择元件后按「对照同名 PNG」。左图始终是当前采用对象，配图更新或缺失仍可使用元件。
+  - **从预览采用到镜头**　选定目标工程与镜头后，用 CLI `library.place`，传 `library.inspect.status` 返回的 `jobId / previewId`、当前工程的 `session / expectedRevision`、`shotId` 和明确的 `mode`。可在打开工程前选材。静帧选 `snapshot`，整段逐帧动画选 `sequence`，按来源实例保留原生播放方式选 `graphic`。静帧及逐帧可传 `position / initialScale`，两种动画可传 `startTimeMs`。准备失败时不改用其他方式。先读 `help library.place` 可查参数。
+  - 这是 CLI 对正式命令的组合。长连接客户端也可沿 `actions.snapshot` 传入写入参数，或对 `actions.sequence / graphic` 做准备并轮询相应的 `.status`，再给 `nextCommand` 补上工程参数、目标镜头并调用。`actions.graphic` 仅代表可尝试准备。先打开工程再准备，切换工程会使旧的原生准备结果失效。按完整库名、主场景首帧的唯一直系实例和实际内部帧核对，缺失、歧义或不兼容时不给自动采用指令。确需手选时查看 `units` 和来源位置。逐帧仅在可一次准备全段时提供快捷操作，仍可按下文指定区间。
+  - 如需逐步处理，用候选的 `root / relativePath / sourceVersion` 传给 `library.preview` 的 `root / relativePath / expectedSource` 并设 `mode: "select"`。调用回执的 `nextCommand`，精查后按完整库名与正式目录的 `target.sourceLibraryItemName` 核对，分别确认预览及可用能力。原生实例按下文场景首帧规则准备，核对对应的 `sourceSymbolId` 和来源位置，不按第一项猜选。
+
+
 - 一次查多个素材需求时，用同一组合法 `roots` 和 `queries: [{id:"walk",search:"走路",extensions:["fla"],limit:5},{id:"rain",search:"下雨",extensions:["wav"]}]`。程序只遍历一次，每组独立返回 `candidates / nextOffset`；同名来源不自动选，图像和 FLA 继续走既有预览／检查。本模式不要再传顶层 `search / extensions / offset / limit`。
 - FLA 检查后可给 `library.preview` 的候选附上 `flaJobId`。仅同一来源、版本和仍有效的检查结果参与判定。元件、补间、拆件、逐帧呈现和独立骨骼分别报告，`unverified` 表示尚未核实。
 - 外部缩略图：`library.preview` 传最多六个搜索结果的 `{root, relativePath}`（不传另造路径）。PNG/JPEG 经正式缩略图生成器返回 PNG 的 `pngBase64`，同时返回原图尺寸；坏文件、越界及不可预览项单独返回状态。FLA 需要先按选中结果的 `sourcePath` 检查，不能把搜到当作能预览或正式导入。普通素材仍用 `asset.import` 提交到明确目标工程；检索和预览不改变源文件、工程或选区。
 - 选角验证：保留搜索返回的 `sourceVersion`，预览时作为候选的 `expectedSource`。图片返回真实缩略图；支持的音频返回时长，小文件可试听（大文件只回元数据）；FLA 走正式元件检查，不从文件名推断能力。决定使用后传 `mode: "select"` 重新核对同一来源，并取得 `nextCommand`。这一步不写工程；照回执走正式检查或素材导入，写入仍须目标会话和版本。文件变动须重搜。
 - FLA：`fla.inspect.start` 传本地 `.fla` 绝对路径 `sourcePath`，立即返回 `jobId`。`fla.inspect.status` 按 `offset / limit` 返回位图与音频目录、结构摘要和诊断，不输出原始媒体字节；`fla.inspect.cancel` 可取消仍运行的检查。位图用 `fla.raster.import`，把检查回执中的 `sessionId` 填入 `inspectionSessionId`，附 `sourceLabel / sourceSha256 / mediaIds` 和目标工程的 `session / expectedRevision`。声音用 `fla.sound.import`，传同一活跃检查的 `inspectionSessionId / soundId` 和目标 `session / expectedRevision`；只导入素材库，不自动放上时间轴。目录里可见不代表解码成功；不支持或丢失回执时按实际结果返回。同内容重复导入复用已有素材 ID。
 - FLA 静态画面隐藏元件（可选）。给 `fla.inspect.preview` 传 `symbolVisibility: {}`，从完成回执的 `symbolChoices.items` 按名称和同名次序找出一个元件。对同一候选、同一帧再次预览，传 `symbolVisibility: {hiddenId: 选中的id}`。确认新图后用这次的回执导入，过期补取自动沿用选择。传空对象恢复原图。每页最多列出 256 个，`truncated` 为真时给 `symbolVisibility` 增加从零开始的 `page` 翻页，保留 `hiddenId` 可继续隐藏其他页上的选择。只影响当前静态画面，原始 FLA 和其他姿态不变。
+- **直接入镜**　`fla.snapshot.import` 和动画模式的 `fla.sequence.import` 可传 `placement: {shotId, position?, initialScale?}`，逐帧动画还可指定 `placement.startTimeMs`。省略位置时放在画布中心。创建素材、图层和保存共用一次提交，返回 `shotId / layerId / savedRevision / editorSynced`。撤销及重做各一步。再次使用同一张图会复用图片文件，独立创建新图层。省略 `placement` 保持原来的入库行为。原生 `fla.graphic.import` 维持已有的顶层 `shotId`。
 - FLA 静态画面：检查完成后，用 `fla.inspect.catalog`（`jobId`，可选 `directory: {search, offset}`）分页发现实际渲染目标。其 `unverified` 只表示识别；用 `fla.inspect.preview`（`jobId / candidateId`，可选零起点 `frameIndex`）启动正式渲染，以 `fla.inspect.preview.status` 或 `fla.inspect.preview.cancel` 和返回的 `previewId` 查询或取消。成功返回正式 PNG 及 `snapshot` 令牌元数据；`fla.snapshot.import` 附这份 `snapshot`、`jobId / previewId / inspectionSessionId` 和实际目标工程的 `session / expectedRevision`，导入为单张素材，不是可编辑 Graphic。默认提交当前保留的预览。一次挑好几个姿势时，先导入最新一张，再给其他项带上 `refreshExpired: true`。同一次检查中，最近 64 个已看过的姿势可按原凭据单独重绘，只有与原图一致才会导入，成功补取的回执带 `previewRefreshed: true`。原文件检查会话已结束时重新检查。不在项目中临时放置对象进行预览。
 - FLA 逐帧动画：对已发现的候选用 `fla.inspect.sequence`（`jobId` 和 `range: {renderTargetId, startFrameIndex, endFrameIndex}`；零起点，两端均包含）。用 `fla.inspect.sequence.status` / `.cancel` 传 `jobId / sequenceId` 查询真实进度或取消，准备阶段不写入工程。成功后用 `fla.sequence.import` 传同一 `jobId / sequenceId`、目标工程 `session / expectedRevision` 和 `mode: "animation"`（可添 `animationName`）或 `"images"`（只导入分帧图片）。主进程持有并验证帧清单，命令不回传 PNG、文件路径或校验值。成功返回正式帧素材 ID；动画模式另有可在工程中编排的 `animationId`，不自动放上舞台。
 - FLA 内嵌视频：检查结果中 `kind: "video"` 只表示识别；用 `fla.inspect.video`（`jobId / videoName`，可选 `mode: "frame" | "video"`，默认首帧），再用 `fla.inspect.video.status` 或 `.cancel` 传 `jobId / previewId`。读取成功返回编码预览和 MIME，不导入工程。用 `fla.video.import` 传同一检查的确切 `videoName`、`jobId`、目标 `shotId / session / expectedRevision` 和新 `operationId`。可按正式支持传 `startTimeMs / playbackMode / trimStartMs / trimEndMs / heldFrameIndex / includeAudio / x / y`。命令立即给出作业回执；`fla.video.import.status` 用原 `operationId` 查询，成功返回已保存的媒体、图层及音频 ID。相同操作参数重送只读回执；超时或回执未知先核对已保存工程，不能按未执行重试。仅支持原有内嵌视频格式，不读取 FLA 引用的外部视频，不自动改选区。

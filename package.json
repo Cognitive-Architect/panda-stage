@@ -84,6 +84,7 @@
     "verify:project:filesystem": "vitest run --config vitest.integration.config.ts tests/integration/project-lifecycle.test.ts tests/integration/day14-lifecycle.test.ts tests/integration/unsaved-close-lifecycle.test.ts tests/integration/recovery-lifecycle.test.ts",
     "verify:gate-a": "node scripts/verify-gate-a.cjs",
     "dist": "pnpm build && node scripts/build-distribution.cjs",
+    "dist:arsenal": "pnpm build && node scripts/build-distribution.cjs --arsenal",
     "build": "pnpm typecheck && pnpm build:renderer && pnpm build:electron",
     "build:renderer": "vite build",
     "build:electron": "tsc -p tsconfig.electron.json && cross-env PRELOAD_ENTRY=index vite build --config vite.preload.config.ts && cross-env PRELOAD_ENTRY=hidden vite build --config vite.preload.config.ts && cross-env PRELOAD_ENTRY=fla-parser vite build --config vite.preload.config.ts && cross-env PRELOAD_ENTRY=fla-static-snapshot vite build --config vite.preload.config.ts && cross-env PRELOAD_ENTRY=rehearsal-player vite build --config vite.preload.config.ts",
@@ -112,6 +113,8 @@
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
     "react-konva": "^19.2.5",
+    "saxes": "6.0.0",
+    "yauzl": "3.4.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
@@ -122,6 +125,7 @@
     "@types/pako": "1.0.3",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
+    "@types/yauzl": "3.4.0",
     "@vitejs/plugin-react": "^6.0.3",
     "concurrently": "^10.0.3",
     "cross-env": "^10.1.0",

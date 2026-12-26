@@ -5,6 +5,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import { writeDurableJsonFile } from '../services/fla-commit-primitives';
+import { createLibrarySymbolIndex } from './desktop-library-symbol-index';
 import { selectedSourceVersion } from '../services/selected-source-version';
 
 const MAX_SHARED_LISTINGS = 16;
@@ -19,9 +20,12 @@ const INDEX_NAME = 'desktop-library-index-v1.json';
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
 export function identifyLibrarySource(name: string) {
+  if (path.basename(name).toLowerCase() === 'domdocument.xml') {
+    return { extension: 'xfl', kind: 'fla' as const, mime: undefined };
+  }
   const extension = path.extname(name).slice(1).toLowerCase();
   const mime = declaredMimeTypeForAssetPath(name);
-  const kind: 'fla' | 'image' | 'audio' | null = extension === 'fla' ? 'fla'
+  const kind: 'fla' | 'image' | 'audio' | null = extension === 'fla' || extension === 'zip' ? 'fla'
     : mime?.startsWith('image/') && mime !== 'image/gif' ? 'image' : mime?.startsWith('audio/') ? 'audio' : null;
   return { extension, kind, mime };
 }
@@ -59,6 +63,7 @@ function isFresh(listing: Listing, now = Date.now()) {
 
 /** A disposable search hint, never an authorization or import receipt. */
 export function createDesktopLibraryDirectoryIndex(userData?: string) {
+  const symbols = createLibrarySymbolIndex(userData);
   const targetPath = userData && path.join(userData, INDEX_NAME);
   const listings = new Map<string, Listing>();
   const pending = new Map<string, Promise<readonly Row[]>>();
@@ -219,8 +224,9 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
   }
   function close(): void {
     stopped = true;
+    symbols.close();
     for (const { watcher } of watched.values()) watcher.close();
     watched.clear();
   }
-  return { read, flush, close };
+  return { read, flush, close, symbols };
 }

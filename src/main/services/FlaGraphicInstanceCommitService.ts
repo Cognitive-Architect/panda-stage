@@ -585,11 +585,12 @@ export class FlaGraphicInstanceCommitService {
     }
     if (!batch.frames.length || batch.frames.length > FLA_GRAPHIC_MAX_FRAMES ||
         [...batch.frames, ...(batch.fallbacks ?? [])].some((frame) => {
-          const bytes = Buffer.from(frame.svg, 'utf8');
+          const svg = frame.svg;
+          const bytes = Buffer.from(svg, 'utf8');
           return bytes.byteLength !== frame.byteLength ||
             this.hashService.hashBytes(bytes).hex !== frame.sha256 ||
             !isSafeGeneratedFlaSvg(bytes, frame.width, frame.height) ||
-            hasUnresolvedFlaStaticTextPlaceholder(frame.svg) ||
+            hasUnresolvedFlaStaticTextPlaceholder(svg) ||
             bytes.byteLength > FLA_IMPORT_LIMITS.maxSingleEntryBytes;
         })) {
       return this.failure('FRAME_RENDER_FAILED', transaction.projectRoot, 'A generated SVG frame failed content validation.', request);

@@ -50,6 +50,9 @@ export interface FlaInstanceFilter {
   readonly matrix?: readonly number[];
 }
 
+export type FlaDisplayListFrameFilter = FlaDisplayListBlurFilter |
+  (FlaInstanceFilter & { readonly kind: 'glow'; readonly enabled: true });
+
 export interface FlaDisplayListBlurFilter {
   readonly kind: 'blur';
   readonly blurX: number;
@@ -82,7 +85,7 @@ export interface FlaDisplayListLayer {
   readonly visible: boolean;
   readonly elements: readonly FlaDisplayListElement[];
   /** One source-supported DOMFrame BlurFilter scoped to this layer's contents. */
-  readonly frameFilter?: FlaDisplayListBlurFilter;
+  readonly frameFilter?: FlaDisplayListFrameFilter;
   /** Source XFL mask identity. Mask geometry is not painted as ordinary artwork. */
   readonly maskLayerId?: string;
   readonly unsupportedMaskReason?: string;
@@ -312,7 +315,7 @@ export type FlaResolvedDisplayNode =
 export interface FlaResolvedDisplayLayer {
   readonly name: string;
   readonly children: readonly FlaResolvedDisplayNode[];
-  readonly frameFilter?: FlaDisplayListBlurFilter;
+  readonly frameFilter?: FlaDisplayListFrameFilter;
 }
 
 export interface FlaResolvedDisplayList {

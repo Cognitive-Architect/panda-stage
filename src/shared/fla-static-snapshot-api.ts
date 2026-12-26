@@ -347,9 +347,17 @@ export const FlaStaticSnapshotPreviewResponseSchema = z.union([
 //      accepted preview per session and rejects commits that pin
 //      anything other than the latest. -----------------------------
 // ---- R1-E commit request (renderer -> main) ----
+export const FlaShotPlacementSchema = z.strictObject({
+  shotId: z.uuid(),
+  position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
+  initialScale: z.number().positive().finite().optional(),
+});
+export const FlaPlacedLayerSchema = z.strictObject({ shotId: z.uuid(), layerId: z.uuid() });
+
 export const FlaStaticSnapshotCommitRequestSchema = z
   .object({
     format: z.literal('fla-static-snapshot-commit'),
+    placement: FlaShotPlacementSchema.optional(),
     version: z.literal(1),
     projectRoot: z.string().trim().min(1).max(32_767),
     project: ProjectSchema,
@@ -440,6 +448,7 @@ export const FlaStaticSnapshotCommitResponseSchema = z.union([
       baseRevision: z.number().int().nonnegative(),
       savedRevision: z.number().int().nonnegative(),
       projectChanged: z.boolean(),
+      placement: FlaPlacedLayerSchema.optional(),
       result: FlaStaticSnapshotCommitResultSchema,
     })
     .strict(),

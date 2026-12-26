@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { readFlaSourceBytes } from '../services/fla-import-preflight-service';
+import { HashService } from '../services/HashService';
 import { splitSelectedSourceVersion } from '../services/selected-source-version';
-import type { FlaFrameSequenceRange, FlaFrameSequenceRequest, FlaFrameSequenceResponse } from '../../shared/fla-frame-sequence-api';
+import { FlaFrameSequenceRangeSchema, type FlaFrameSequenceRange, type FlaFrameSequenceRequest, type FlaFrameSequenceResponse } from '../../shared/fla-frame-sequence-api';
 import type { FlaFrameSequenceService } from '../services/fla-frame-sequence-service';
 import type { DesktopFlaSequenceManifest, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
@@ -69,7 +71,9 @@ type PartPreview = {
 const partImage = (bytes: Uint8Array) => ({
   mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
 });
+type SymbolSelection = { code: string; libraryItemName: string; frameIndex?: number };
 type Job = {
+  symbol?: SymbolSelection & { sceneId?: string; previewId?: string; error?: { code: string; message: string } };
   id: string;
   startedAt: number;
   sourcePath: string;
@@ -242,21 +246,70 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       }
     }
   }
+  async function renderSymbol(job: Job, sessionId: string, selection: NonNullable<Job['symbol']>) {
+    const fail = (code: string, message: string) => { selection.error = { code, message }; };
+    let target: FlaRenderTarget | undefined;
+    if (parts && snapshots && job.result?.ok && job.result.details.ingestMode !== 'library-only') {
+      // The formal Graphic workflow needs the root scene, never an arbitrary
+      // symbol timeline. Failure to find that scene must not block a still.
+      const first = await snapshots.catalog(sessionId, { includeAuthoredStates: false, directoryFor: { search: '', offset: 0 } });
+      const scene = first.ok && first.directory?.items.find(item => item.target.kind === 'scene')?.target;
+      if (scene) {
+        selection.sceneId = scene.renderTargetId;
+        (job.targets ??= new Map()).set(scene.renderTargetId, scene);
+      }
+    }
+    let offset = 0;
+    // A directory query is a substring search. Never substitute a neighbouring
+    // symbol, an authored pose, or a whole scene for the selected library entry.
+    while (live(job.id) && snapshots) {
+      const page = await snapshots.catalog(sessionId, {
+        includeAuthoredStates: false, directoryFor: { search: selection.libraryItemName, offset },
+      });
+      if (!page.ok) return fail(page.code, page.message);
+      for (const item of page.directory?.items ?? []) {
+        if (item.target.kind !== 'graphic-symbol' || item.target.sourceLibraryItemName !== selection.libraryItemName) continue;
+        if (target) return fail('AMBIGUOUS_SYMBOL', 'More than one target has this full library name.');
+        target = item.target;
+      }
+      if (!page.directory?.hasMore || !page.directory.items.length) break;
+      offset += page.directory.items.length;
+    }
+    if (!live(job.id)) return;
+    if (!target) return fail('SYMBOL_NOT_FOUND', 'No individual render target matches the full library name.');
+    const selectedFrameIndex = selection.frameIndex ?? 0;
+    if (selectedFrameIndex >= target.frameCount) return fail('FRAME_OUT_OF_RANGE', 'The frame is outside the selected symbol.');
+    (job.targets ??= new Map()).set(target.renderTargetId, target);
+    const rendered = renderSnapshot(job, sessionId, { ...target, selectedFrameIndex });
+    if (!rendered) return fail('RENDER_FAILED', 'The renderer is busy.');
+    selection.previewId = rendered.preview.id;
+    await rendered.done;
+  }
   return {
-    start(sourcePath: string, expectedSourceVersion?: string): DesktopAutomationResult {
+    start(sourcePath: string, expectedSourceVersion?: string, symbol?: SymbolSelection): DesktopAutomationResult {
       if ([...jobs.values()].some(job => !job.settled)) {
         return { ok: false, code: 'UNAVAILABLE', message: 'Another desktop FLA inspection is running.' };
       }
       prune();
       const job: Job = { id: randomUUID(), startedAt: Date.now(), sourcePath, expectedSourceVersion,
-        cancelled: false, settled: false };
+        cancelled: false, settled: false, symbol };
       jobs.set(job.id, job);
-      void Promise.resolve().then(() => job.cancelled ? undefined : service.inspectSource(sourcePath, job.id, expectedSourceVersion)).then(
+      void Promise.resolve().then(() => job.cancelled ? undefined : service.inspectSource(sourcePath, job.id,
+        expectedSourceVersion, symbol ? 'library' : undefined)).then(
         result => {
-          job.settled = true;
           if (job.cancelled) {
             if (result?.ok) service.cancel({ sessionId: result.sessionId });
-          } else if (result) job.result = inspectionReceipt(result);
+          } else if (result) {
+            job.result = inspectionReceipt(result);
+            if (result.ok && job.symbol) {
+              const selection = job.symbol;
+              void renderSymbol(job, result.sessionId, selection).catch(() => {
+                selection.error = { code: 'RENDER_FAILED', message: 'Unable to prepare the selected symbol.' };
+              }).finally(() => { job.settled = true; });
+              return;
+            }
+          }
+          job.settled = true;
         },
         () => {
           job.settled = true;
@@ -264,6 +317,61 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         },
       );
       return ok({ jobId: job.id, status: 'running', startedAt: job.startedAt });
+    },
+    async verifyLibrarySource(id: string): Promise<boolean> {
+      const job = jobs.get(id);
+      if (!job?.symbol) return true;
+      if (!job.expectedSourceVersion || !live(id)) return false;
+      // Only on adoption, compare the selected file to the digest pinned at
+      // inspection. A same-size replacement can preserve Windows timestamps.
+      try {
+        if (job.expectedSourceVersion.startsWith('xfl:') || job.expectedSourceVersion.startsWith('zip:')) {
+          await readFlaSourceBytes(job.sourcePath, undefined, job.expectedSourceVersion);
+        } else await new HashService().hashFile(job.sourcePath, undefined, job.expectedSourceVersion);
+        return live(id)?.job === job;
+      } catch { return false; }
+    },
+    symbolStatus(id: string): DesktopAutomationResult {
+      const job = jobs.get(id);
+      if (!job?.symbol) return missing();
+      if (job.cancelled || !job.result?.ok) return this.status(id, 0, 1);
+      if (!live(id)) return missing();
+      const { previewId, error } = job.symbol;
+      if (error) return ok({ jobId: id, status: 'failed', error });
+      if (!previewId) return ok({ jobId: id, status: 'running', phase: 'catalog' });
+      const result = this.previewStatus(id, previewId);
+      const shown = job.shown?.get(previewId);
+      if (!result.ok || result.data?.status !== 'completed' || !shown) return result;
+      const { snapshot } = shown;
+      const range = FlaFrameSequenceRangeSchema.safeParse({ renderTargetId: snapshot.target.renderTargetId,
+        startFrameIndex: 0, endFrameIndex: snapshot.target.frameCount - 1 });
+      const actions = {
+        snapshot: { name: 'fla.snapshot.import', params: { jobId: id, previewId, inspectionSessionId: job.result.sessionId, snapshot } },
+        ...(sequences && range.success ? { sequence: { name: 'fla.inspect.sequence', params: { jobId: id, range: range.data } } } : {}),
+        ...(job.symbol.sceneId ? { graphic: { name: 'fla.inspect.parts',
+          params: { jobId: id, candidateId: job.symbol.sceneId, purpose: 'graphic-instance' } } } : {}),
+      };
+      return ok({ ...result.data, code: job.symbol.code, actions });
+    },
+    changeSymbolFrame(id: string, previewId: string, frameIndex: number): DesktopAutomationResult {
+      const current = live(id);
+      const symbol = current?.job.symbol;
+      const shown = current?.job.shown?.get(previewId);
+      if (!symbol || previewId !== symbol.previewId || !shown) return missing();
+      if (shown.snapshot.target.selectedFrameIndex === frameIndex) return ok({ jobId: id, previewId });
+      const next = this.preview(id, shown.snapshot.target.renderTargetId, frameIndex);
+      if (next.ok && typeof next.data.previewId === 'string') {
+        symbol.previewId = next.data.previewId;
+        symbol.frameIndex = frameIndex;
+      }
+      return next;
+    },
+    cancelSymbol(id: string): DesktopAutomationResult {
+      const job = jobs.get(id);
+      if (!job?.symbol) return missing();
+      if (!job.cancelled) release(job);
+      job.cancelled = true;
+      return ok({ jobId: id, status: 'cancelled', accepted: true });
     },
     status(id: string, offset: number, limit: number): DesktopAutomationResult {
       const job = jobs.get(id);
@@ -399,7 +507,13 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!current || !sequence || sequence.id !== sequenceId) return missing();
       if (sequence.status === 'completed' && (!sequences?.store.isLatestAcceptedSequence(current.result.sessionId, sequenceId) ||
           !sequences.store.getConfirmedSequence(sequenceId))) return missing();
+      const symbol = current.job.symbol;
+      const shown = symbol?.previewId && current.job.shown?.get(symbol.previewId);
+      const selected = shown && shown.snapshot.target.renderTargetId === sequence.range.renderTargetId;
       return ok({ jobId: id, sequenceId, status: sequence.status, range: sequence.range,
+        ...(selected && sequence.status === 'completed' ? { nextCommand: {
+          name: 'fla.sequence.import', params: { jobId: id, sequenceId, mode: 'animation' },
+        } } : {}),
         completedFrameCount: sequence.completedFrameCount, totalFrameCount: sequence.range.endFrameIndex - sequence.range.startFrameIndex + 1,
         ...(sequence.error ? { error: sequence.error } : {}) });
     },
@@ -617,8 +731,22 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!units) return missing();
       const unit = unitId ? units.find(part => part.unitId === unitId) : undefined;
       if (unitId && !unit) return { ok: false, code: 'NOT_FOUND', message: 'The unit is not in the retained Part preview.' };
+      const identity = { sessionId: current.result.sessionId, planId: response.planId, generation: preview.generation, poseIdentity: response.poseIdentity };
+      const symbol = current.job.symbol;
+      const shown = symbol?.previewId ? current.job.shown?.get(symbol.previewId) : undefined;
+      const matching = shown && preview.purpose === 'graphic-instance' && preview.target.renderTargetId === symbol?.sceneId
+        ? plan?.units.filter(item => item.sourceKind === 'graphic-symbol-occurrence' &&
+          item.sourceSymbolId === shown.snapshot.target.sourceLibraryItemName && item.occurrencePath.length === 1)
+        : undefined;
+      const selected = matching?.length === 1 ? matching[0] : undefined;
+      const canPlace = selected && selected.sourceAddress && selected.selectedEffectiveChildFrameIndex === shown?.snapshot.target.selectedFrameIndex &&
+        units.some(item => item.unitId === selected.unitId && item.sourceAddress === selected.sourceAddress && item.graphicInstanceImportable);
       return ok({ jobId: id, previewId, status: 'completed', capability: response.capability,
-        plan: { sessionId: current.result.sessionId, planId: response.planId, generation: preview.generation, poseIdentity: response.poseIdentity },
+        plan: identity,
+        ...(canPlace ? { nextCommand: { name: 'fla.graphic.import',
+          params: { jobId: id, previewId, plan: { ...identity, unitId: selected.unitId } } } } : {}),
+        ...(matching && !canPlace ? { selectionIssue: matching.length > 1 ? 'AMBIGUOUS_OCCURRENCE'
+          : selected ? 'OCCURRENCE_NOT_COMPATIBLE' : 'NO_MATCHING_OCCURRENCE' } : {}),
         ...(plan && response.capability === 'EDITABLE_PARTS_READY' ? { confirmation: {
           confirmed: true, capability: response.capability, sessionId: current.result.sessionId, planId: response.planId,
           requestId: previewId, generation: preview.generation, poseIdentity: response.poseIdentity,

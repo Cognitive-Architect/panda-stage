@@ -5,6 +5,7 @@ import {
   adaptFlaXflDisplaySource,
   adaptFlaXflDisplaySourceCooperatively,
   getFlaXflDirectChildren,
+  withFlaFrameCache,
   type FlaXflGraphicSymbolDescriptor,
 } from '../../src/main/services/fla-static-snapshot-display-list-adapter';
 
@@ -20,6 +21,25 @@ it('keeps quote-aware subtree boundaries and decodes attributes of returned chil
   ]);
   expect(getFlaXflDirectChildren('<root><item name="unterminated>child</item></root>', 'root')).toEqual([]);
   expect(getFlaXflDirectChildren('<root><root/></root>', 'root', 0)).toEqual([]);
+});
+
+it('reuses only exact XML reads inside one frame batch, preserving bounded reads and separate tasks', async () => {
+  const xml = '<root><item><a/></item><item><b/></item></root>';
+  const read = () => getFlaXflDirectChildren(xml, 'root');
+  const cold = read();
+  const [one, two] = await Promise.all([1, 2].map(() => withFlaFrameCache(async () => {
+    expect(getFlaXflDirectChildren(xml, 'root', 1)).toEqual(cold.slice(0, 1));
+    const frame = read();
+    expect(frame).toEqual(cold);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(read()).toBe(frame);
+    expect(getFlaXflDirectChildren(xml, 'root', 0)).toHaveLength(0);
+    expect(getFlaXflDirectChildren(xml, 'item')[0]?.name).toBe('a');
+    expect(getFlaXflDirectChildren(xml.replace('<a/>', '<c/>'), 'root')[0]?.xml).toContain('<c/>');
+    return frame;
+  })));
+  expect(one).not.toBe(two);
+  expect(read()).not.toBe(one);
 });
 
 function matrix(tx = 0, ty = 0): string {

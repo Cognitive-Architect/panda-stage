@@ -15,6 +15,14 @@ export interface LayerPlacementOptions {
   cameraSpace?: 'world' | 'screen';
 }
 
+/** Fit a new import as a whole. Keep small artwork at its natural size and respect authored scales. */
+export function fitImportedLayer(project: Pick<Project, 'width' | 'height'>,
+  canvas: { width: number; height: number }, options: LayerPlacementOptions): LayerPlacementOptions {
+  if (options.initialScale !== undefined) return options;
+  const scale = Math.min(1, project.width / canvas.width, project.height / canvas.height);
+  return { ...options, initialScale: Math.max(LAYER_MIN_SCALE, scale) };
+}
+
 /** Compose creation and precise initial staging without committing any intermediate Project. */
 export function placeLayerWithOptions(project: Project, shotId: string, source: LayerPlacementSource,
   options: LayerPlacementOptions, assertAssetAvailable: (id: string) => void, layers = new LayerService(), requestedImageLayerId?: string): CreateLayerResult {

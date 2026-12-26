@@ -23,6 +23,7 @@
  */
 
 import path from 'node:path';
+import { fitImportedLayer, placeLayerWithOptions } from '../../domain/services/LayerPlacementService';
 import { randomUUID } from 'node:crypto';
 import {
   FlaStaticSnapshotCommitRequestSchema,
@@ -319,7 +320,7 @@ export class FlaStaticSnapshotCommitService {
       });
     }
 
-    if (!isFirst) {
+    if (!isFirst && !request.placement) {
       this.previewStore.releasePreview(request.confirmedPreviewRequestId);
       return FlaStaticSnapshotCommitResponseSchema.parse({
         ok: true,
@@ -346,24 +347,26 @@ export class FlaStaticSnapshotCommitService {
 
     const operationId = this.createId();
     const temporaryFileName = `.fla-snapshot-commit.${operationId}.tmp`;
-    const nextProject = ProjectSchema.parse({
+    const imported = isFirst ? ProjectSchema.parse({
       ...current.project,
       assets: [...current.project.assets, asset],
       updatedAt: this.now().toISOString(),
-    });
+    }) : current.project;
+    const placed = request.placement && placeLayerWithOptions(imported, request.placement.shotId,
+      { kind: 'image', assetId: asset.id }, fitImportedLayer(imported, validatedPng, request.placement), id => {
+        if (id !== asset.id) throw Error('The selected snapshot is not available.');
+      });
+    const nextProject = placed?.project ?? imported;
 
     let projectSaved = false;
     let targetCreated = false;
     try {
-      await this.fileSystem.writeFlaCommitTemporary(transaction.projectRoot, bytes, temporaryFileName);
-      await this.fileSystem.finalizeFlaCommitTemporary(
-        transaction.projectRoot,
-        temporaryFileName,
-        targetFileName,
-        () => {
-          targetCreated = true;
-        },
-      );
+      if (isFirst) {
+        await this.fileSystem.writeFlaCommitTemporary(transaction.projectRoot, bytes, temporaryFileName);
+        await this.fileSystem.finalizeFlaCommitTemporary(
+          transaction.projectRoot, temporaryFileName, targetFileName, () => { targetCreated = true; },
+        );
+      }
       await this.faults.beforeProjectSave?.(nextProject);
       const savedDocument = await transaction.save(nextProject, current.revision + 1, () => {
         this.assertCurrentRevision(transaction.projectRoot, current.project, current.revision);
@@ -389,18 +392,19 @@ export class FlaStaticSnapshotCommitService {
         baseRevision: current.revision,
         savedRevision: current.revision + 1,
         projectChanged: true,
+        ...(placed && request.placement ? { placement: { shotId: request.placement.shotId, layerId: placed.layer.id } } : {}),
         result: {
           assetId: asset.id,
           sourceName: request.target.userLabel,
           width: validatedPng.width,
           height: validatedPng.height,
-          status: 'imported',
+          status: isFirst ? 'imported' : 'duplicate',
           sha256,
           asset,
           duplicateOfAssetId,
           targetFileName,
           renamed,
-          message: `Imported ${request.target.userLabel} as ${targetFileName}.`,
+          message: !isFirst ? 'Reused existing Asset ' + targetFileName + '.' : `Imported ${request.target.userLabel} as ${targetFileName}.`,
         },
       } satisfies FlaStaticSnapshotCommitResponse);
     } catch (error) {

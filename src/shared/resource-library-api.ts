@@ -1,3 +1,4 @@
+import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from './fla-library-api';
 import { MuseSearchRequestSchema, MuseSearchResultSchema } from './muse-search-api';
 import { z } from 'zod';
 import { ProjectResourceImportChooseRequestSchema, ProjectResourceImportChooseResponseSchema } from './project-resource-import-api';
@@ -122,6 +123,7 @@ export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('choose') }),
   z.strictObject({ kind: z.literal('resume') }),
   Browse.extend(NativeScope),
+  z.strictObject({ kind: z.literal('fla-symbols'), ...NativeScope, operation: FlaLibraryOperationSchema }),
   MuseSearch.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   MuseOpenHistory.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   MuseOpenLibraryUse.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
@@ -144,6 +146,7 @@ export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status'
   z.strictObject({ status: z.literal('catalog'), libraryToken: z.uuid(), directoryName: z.string(),
     entries: z.array(ResourceLibraryEntrySchema) }),
   z.strictObject({ status: z.literal('muse-opened') }),
+  z.strictObject({ status: z.literal('fla-symbols'), result: FlaLibraryResultSchema }),
   z.strictObject({ status: z.literal('muse-history-stale'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-history-unavailable'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-frame'), image: z.string().max(32 * 1024 * 1024)
