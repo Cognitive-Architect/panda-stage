@@ -206,6 +206,8 @@ Agent 用 `prop.handoff.plan` / `prop.handoff.apply`，传 `session / expectedRe
 
 ## 非破坏性排练
 
+收到 `preview` 或 `occurrence-sound-preview` 的 `previewGeneration` 后，可向同一 `rehearsal` 会话提交 `action: { kind: "close-preview", setId, expectedRevision, previewGeneration }`。收到 `preview-closed` 即可继续采纳或释放候选。重复关闭同一次预览安全，工程修订或正在看的预览已经切换时会保留新窗口。
+
 「视图 → 排练 → 新画稿回旧镜」从本项目已入库的原画和新图查引用，按镜头勾选，也可只勾一个部件。分别试播原画和新稿，核对尺寸、朝向、遮挡、关节和握点；工具保留原坐标、蒙版、挂接及时间轴，不自动识别新画的解剖或视觉遮挡。普通图层须等尺寸；可兼容的分件图片保持原裁切比例和编排，像素绑定、私有画稿、换装事件、定稿、共享场景和已有独立方案原样保留，可改用合尺寸替代图另做局部试演。原资源与已导出的文件不会被覆盖。 Agent 使用 `rehearsal artwork-return-impact` 的 `scopeShotIds`（最多32个明确镜头）取得相同命中预览、阻塞原因及 `matchPlan`；只搬运 `matchPlan.shotIds/operations` 进入原有 `rehearsal start`（需当前 revision），可先删去未获授权的命中项。若检查时已传 `input.targets`，须同时传明确镜头范围，计划仅含该精确图层/部件；未知或跨镜歧义拒绝，已阻塞项保留。若超过正式候选上限则为 split-required，不截断也不写；GUI 可一次选择所有合法匹配项，仍逐镜看片并明确采用。失联先读取原排演或生产操作回执，续未完成步骤，不重放采用。
 
 Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,input:{originalAssetId,replacementAssetId}}` 取得同一影响清单。再用 `start` 声明选中的镜头清单和一个候选；每镜一个 `shot.artwork-return` 操作，包含 `shotId` 与上述 `input`，可加 `targets:[{layerId,partId?}]` 指定镜内部件。使用同一套正式 `preview / confirm`，返回自动记录的 `directorReviewId`；两侧画稿实际文件都不能缺失或与入库内容不符，即使允许其他历史素材缺失也不例外。保存重开后，进入指定镜头的「采纳历史 → 预览撤回 → 只预览撤回本镜」；Agent 用 `director.review / reverse` 的 `groups:[{shotId,kind:"content"}]`，先预览，再附新 `operationId` 确认。复用 `restore` 和原撤回回执恢复此次实际撤回，不回滚另一镜或原画定义。撤回与恢复均核对将重新呈现的文件与回执指纹，缺失或改写则不动正式工程。

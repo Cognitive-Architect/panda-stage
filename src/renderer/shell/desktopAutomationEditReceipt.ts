@@ -10,9 +10,10 @@ const receipts = new Map<string, Receipt>();
 const MAX_RECEIPTS = 256;
 
 export function executeDesktopAutomationEdit(request: DesktopAutomationRendererRequest,
-  previewDraft: Parameters<typeof executeDesktopAutomation>[1], readPreviewGeneration?: () => number | undefined): DesktopAutomationResult {
+  previewDraft: Parameters<typeof executeDesktopAutomation>[1], readPreviewGeneration?: () => number | undefined,
+  closePreview?: () => void): DesktopAutomationResult {
   const { command, directEditOperationId } = request;
-  const result = executeDesktopAutomation(request, previewDraft, undefined, undefined, undefined, undefined, undefined, readPreviewGeneration);
+  const result = executeDesktopAutomation(request, previewDraft, undefined, undefined, undefined, undefined, undefined, readPreviewGeneration, closePreview);
   if (directEditOperationId && command.name === 'batch' && (result.ok || !result.outcomeUnknown)) {
     if (receipts.size >= MAX_RECEIPTS) receipts.delete(receipts.keys().next().value!);
     receipts.set(request.requestId, { operationId: directEditOperationId, session: command.session, result });

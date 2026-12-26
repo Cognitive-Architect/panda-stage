@@ -571,6 +571,7 @@ it('tries exactly the native authored impact offset without changing any picture
   const session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
   const seen: Project[] = []; let latestSet = ''; let latestCandidate = ''; let task: Promise<void> | undefined;
   let previewGeneration: number | undefined; let generation = 0;
+  let previewReceipt: number | undefined;
   const readPreviewGeneration = () => previewGeneration;
   const preview = (model: Project) => {
     if (previewGeneration !== undefined) return false;
@@ -578,10 +579,14 @@ it('tries exactly the native authored impact offset without changing any picture
   };
   const run: Parameters<Parameters<Parameters<typeof ComicBeatControls>[0]['dispatch']>[0]>[0] = async action => {
     const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(), appVersion: 'test',
-      deadlineMs: Date.now() + 5000, command: { name: 'rehearsal', session, action } }), preview, undefined, undefined, undefined, undefined, undefined, readPreviewGeneration);
+      deadlineMs: Date.now() + 5000, command: { name: 'rehearsal', session, action } }), preview, undefined, undefined, undefined, undefined, undefined, readPreviewGeneration,
+    () => { previewGeneration = undefined; });
     if (!result.ok) throw Error(result.message);
     if (action.kind === 'start') latestSet = String(result.data.setId);
-    if (action.kind === 'preview') latestCandidate = action.candidateId;
+    if (action.kind === 'preview') {
+      latestCandidate = action.candidateId;
+      previewReceipt = Number(result.data.previewGeneration);
+    }
     return result.data;
   };
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -613,8 +618,18 @@ it('tries exactly the native authored impact offset without changing any picture
     await expect(run({ kind: 'preview', setId: latestSet, candidateId: latestCandidate, shotId: shot.id,
       currentCandidate: { revision: before.revision, version: 1 } })).rejects.toThrow(/关闭当前/u);
     expect(seen).toHaveLength(3);
+    expect(previewReceipt).toBe(3);
+    const close = { kind: 'close-preview' as const, setId: latestSet, previewGeneration: 3, expectedRevision: before.revision };
+    await expect(run({ ...close, previewGeneration: 2 })).rejects.toThrow();
+    expect(previewGeneration).toBe(3);
+    expect(await run(close)).toMatchObject({ status: 'preview-closed' });
+    expect(previewGeneration).toBeUndefined();
+    expect(await run(close)).toMatchObject({ status: 'preview-closed' });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
     // Explicitly closing this player permits release even if a different player opened subsequently.
     previewGeneration = ++generation;
+    await expect(run(close)).rejects.toThrow();
+    expect(previewGeneration).toBe(4);
     await act(async () => { [...host.querySelectorAll('button')].find(node => node.textContent === '保留原版／结束试演')!.click(); await task; });
     expect(previewGeneration).toBe(4);
   } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }

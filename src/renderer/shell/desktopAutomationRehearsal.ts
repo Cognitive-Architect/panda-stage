@@ -140,7 +140,7 @@ type Set = {
   comicOccurrenceScope?: ComicListenerEnsemble['scope'];
   comicOccurrenceAccepted?: { candidateId: string; projection: ComicListenerOccurrenceProjection; revision: number };
   soundTrial?: true;
-  soundTrialPreview?: number;
+  previewGeneration?: number;
   occurrenceSound?: { sourceAssetId: string; sequenceId: string; occurrenceId: string; cueId: string; clipId: string; unavailable: { mode: OccurrenceSoundInput['mode']; reason: string }[]; accepted?: { takeId: string; revision: number }; choices: Map<string, { mode: OccurrenceSoundInput['mode']; plan: ReturnType<typeof planOccurrenceSound> }>; viewed: globalThis.Set<string> };
   comicChoiceHistory?: ComicChoiceHistory;
   comicLiveArtwork?: Map<string, NonNullable<RehearsalDraft['comicLiveArtwork']>>;
@@ -184,6 +184,7 @@ type Editor = {
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
   preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot' | 'project', startPausedAtMs?: number, verifyLiveSource?: true, soundAudition?: OccurrenceSoundAuditionPlan) => boolean;
   readPreviewGeneration?: () => number | undefined;
+  closePreview?: () => void;
   verifiedSoundAssetId?: string;
   commit: (project: Project, label?: string) => number;
 };
@@ -744,6 +745,23 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     sets.clear();
     boundProject = session;
   }
+  if (action.kind === 'close-preview') {
+    // Close only the session we opened. A late retry must not dismiss a
+    // subsequent preview (including a later audition in the same set).
+    const owner = sets.get(action.setId);
+    const current = editor.readPreviewGeneration?.();
+    if (!owner || owner.previewGeneration === undefined || owner.previewGeneration !== action.previewGeneration ||
+        editor.current.revision !== action.expectedRevision ||
+        (current !== undefined && current !== action.previewGeneration))
+      return { ok: false, code: 'REVISION_CONFLICT', message: '预览或工程已切换，保留当前窗口。' };
+    if (!editor.readPreviewGeneration || !editor.closePreview)
+      return { ok: false, code: 'UNAVAILABLE', message: '请在编辑器中关闭本次预览。' };
+    if (current !== undefined) editor.closePreview();
+    if (editor.readPreviewGeneration() !== undefined)
+      return { ok: false, code: 'UNAVAILABLE', message: '预览尚未退出，请稍后重试。' };
+    return result({ status: 'preview-closed', setId: owner.id, previewGeneration: action.previewGeneration,
+      revision: editor.current.revision });
+  }
   const stagedIds = [
     ...('setId' in action ? [action.setId] : []),
     ...('planId' in action ? [action.planId] : []),
@@ -1192,9 +1210,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           proposal.cueId, [...proposal.choices.values()], action.candidateTakeId);
         if (!editor.preview(view, choice.plan.shotId, undefined, 'project', audition.window.startMs, true, audition))
           return { ok: false, code: 'COMMAND_FAILED', message: '无法打开当前出场试听。' };
-        set.soundTrialPreview = editor.readPreviewGeneration();
+        set.previewGeneration = editor.readPreviewGeneration();
         proposal.viewed.add(action.candidateTakeId);
-        return result({ status: 'occurrence-sound-previewed', candidateTakeId: choice.plan.takeId, revision: set.revision });
+        return result({ status: 'occurrence-sound-previewed', candidateTakeId: choice.plan.takeId, revision: set.revision,
+          previewGeneration: set.previewGeneration });
       }
       if (!proposal.viewed.has(action.candidateTakeId))
         return { ok: false, code: 'INVALID_REQUEST', message: '先试听这一确切候选，再明确采纳。' };
@@ -4378,7 +4397,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           if (!editor.preview(view, action.shotId, undefined, 'project', window.startMs, true, audition))
             throw Error('无法打开确切出场试听。');
           candidate.localListenerPreviewed = true;
-          return result({ status: 'previewed', candidateId: candidate.id, version: candidate.version, shotId: action.shotId, revision: set.revision });
+          set.previewGeneration = editor.readPreviewGeneration?.();
+          return result({ status: 'previewed', candidateId: candidate.id, version: candidate.version, shotId: action.shotId,
+            previewGeneration: set.previewGeneration, revision: set.revision });
         }
         const retained = candidate.retained;
         const imageIds = new Set(retained?.images?.map(image => image.id));
@@ -4415,14 +4436,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return { ok: false, code: 'COMMAND_FAILED', message: 'Select a Shot in this rehearsal and close any existing preview first.' };
         }
         if (candidate.comicListenerLocal && !action.auditLocation) candidate.localListenerPreviewed = true;
-        if (set.soundTrial) set.soundTrialPreview = editor.readPreviewGeneration?.();
+        set.previewGeneration = editor.readPreviewGeneration?.();
         if (!action.auditLocation) set.voiceAudition?.previewed.add(candidate.id);
         if (set.assemblyHandRepair && set.revision === editor.current.revision) set.assemblyHandPreviewed = true;
         if (!action.auditLocation && repair && set.revision === editor.current.revision && action.shotId === repair.scope.shotId && candidate.changes.length) {
           repair.previewed.set(candidate.id, { version: candidate.version, revision: editor.current.revision });
         }
         return result({ status: 'previewed', candidateId: candidate.id, version: candidate.version, shotId: action.shotId,
-          revision: editor.current.revision, ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
+          revision: editor.current.revision, previewGeneration: set.previewGeneration,
+          ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
           ...(candidate.comicListenerEnsemble && { comicListenerEnsemble: candidate.comicListenerEnsemble }),
           ...(candidate.comicListenerLocal && { comicListenerLocal: candidate.comicListenerLocal }), ...(action.auditLocation ? { auditLocation: action.auditLocation } : {}),
           ...(retained ? retainedRehearsalCoverage(retained) : {}) });
@@ -4805,8 +4827,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return result({ status: 'extracted', candidateId: candidate.id, revision, recipeId: recipe.id, presetId: motion.id });
       }
       case 'release':
-        if (set.soundTrial && set.soundTrialPreview !== undefined &&
-          (!editor.readPreviewGeneration || editor.readPreviewGeneration() === set.soundTrialPreview))
+        if (set.soundTrial && set.previewGeneration !== undefined &&
+          (!editor.readPreviewGeneration || editor.readPreviewGeneration() === set.previewGeneration))
           return { ok: false, code: 'INVALID_REQUEST', message: '请先关闭本组正在播放的试听窗口，再结束试演。' };
         if (action.candidateId) {
           set.candidates.delete(action.candidateId);
