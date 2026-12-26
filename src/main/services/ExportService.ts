@@ -954,6 +954,16 @@ export class ExportService {
     return supply;
   }
 
+  private pngSourceProject(input: FrozenExportInput, local: FrozenExportInput['candidate']['project']) {
+    // Scoped frames carry project time. A local PNG or atlas instead starts at
+    // the selected shot, so editor-only references to other shots cannot travel
+    // to the hidden renderer. Keep the frozen source intact for later exports.
+    if (input.candidate.scope) return input.candidate.project;
+    return { ...local, editorialSequences: undefined, activeEditorialSequenceId: undefined,
+      shotFinals: undefined, shotTakes: undefined, shotSplitReceipts: undefined,
+      libraryInstallations: undefined, genesisScriptSources: undefined };
+  }
+
   private firstPngSourceTime(schedule: ReturnType<typeof planPngSequenceFrames>): number {
     const first = schedule.frames().next().value;
     return first?.sourceTimeMs ?? first?.timeMs ?? 0;
@@ -984,7 +994,7 @@ export class ExportService {
     const visualReuse = !input.candidate.project.activeEditorialSequenceId && !input.candidate.stageSize &&
       !this.renderer.directTargetOutput && !observationRegion && !schedule.selectedLayer
       ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity) : undefined;
-    const sourceProject = input.candidate.scope ? input.candidate.project : project;
+    const sourceProject = this.pngSourceProject(input, project);
     const render = await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
       ...(observationRegion ? { width: observationRegion.width, height: observationRegion.height } : {}) },
       directory, () => this.renderer.loadFormal!({
@@ -1031,7 +1041,7 @@ export class ExportService {
         ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
       const visualReuse = input.candidate.stageSize || this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
         prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity);
-      const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
+      const sourceProject = this.pngSourceProject(input, scopedProject);
       record.phase = 'preparing';
       this.emit(record);
       const videoSupply = await this.prepareVideoFrameSupply(
@@ -1232,7 +1242,7 @@ export class ExportService {
       // legacy grid). Share the decoded-frame input only for matching pixels.
       const visualReuse = input.candidate.stageSize || this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
         prepareFrozenVisualReuse(input, schedule.shots, 'png', false, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity);
-      const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
+      const sourceProject = this.pngSourceProject(input, scopedProject);
       const anchor =
         atlasOptions.anchor ??
         (schedule.selectedLayer
