@@ -2435,7 +2435,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               }
               updated ??= editor.edit(draft, operation);
               if (consumed?.property === 'propLayerId') {
-                const layer = 'shotId' in operation && updated.shots.find(row => row.id === operation.shotId)?.layers
+                const consumerShotId = 'shotId' in operation ? operation.shotId : undefined;
+                const layer = consumerShotId !== undefined && updated.shots.find(row => row.id === consumerShotId)?.layers
                   .find(row => row.id === consumedValue && row.source.kind === 'asset');
                 if (!layer || (operation.name === 'layer.keyframe' && operation.edit.kind === 'upsert'
                   ? Object.entries(operation.edit.values).some(([property, value]) =>

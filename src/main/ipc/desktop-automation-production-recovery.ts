@@ -14,6 +14,7 @@ import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import type { Project } from '../../domain/models/project';
 import { PROJECT_FILE_NAME } from '../services/ProjectFileSystemService';
 import { ProjectService } from '../services/ProjectService';
+import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 
 const maxBytes = 512 * 1024;
@@ -69,28 +70,35 @@ export async function productionRoot(projectRoot: string) {
   return process.platform === 'win32' ? root.toLowerCase() : root;
 }
 
+// A live runtime and a reopened read-only observer can own different store
+// instances for the same checkpoint file. Serialize the exact file's native
+// reads with atomic publication (Windows cannot always replace an open file).
+const productionCheckpointOperations = new ProjectOperationCoordinator();
+const checkpointKey = (file: string) => {
+  const resolved = path.resolve(file);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
+
 export function createProductionRecoveryStore(userData: string) {
-  const writes = new Map<string, Promise<void>>();
   function file(operationId: string) {
     return path.join(userData, 'production-recovery', z.uuid().parse(operationId) + '.json');
   }
   return {
     read: async (operationId: string) => {
-      const result = await readBoundedJsonFile(file(operationId), maxBytes, journalSchema, 'Production recovery checkpoint');
-      if (result && result.operationId !== operationId) throw Error('Production recovery identity mismatch.');
-      return result;
+      const targetPath = file(operationId);
+      return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), async () => {
+        const result = await readBoundedJsonFile(targetPath, maxBytes, journalSchema, 'Production recovery checkpoint');
+        if (result && result.operationId !== operationId) throw Error('Production recovery identity mismatch.');
+        return result;
+      });
     },
     write: (journal: ProductionRecoveryJournal, createOnly = false) => {
       const targetPath = file(journal.operationId);
+      // Freeze this call's exact checkpoint before it queues behind other I/O.
       const snapshot = journalSchema.parse(journal);
-      const previous = writes.get(journal.operationId);
-      const pending = (previous?.catch(() => undefined) ?? Promise.resolve()).then(() =>
+      return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), () =>
         writeDurableJsonFile(snapshot, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
           maxBytes, label: 'Production recovery checkpoint', ...(createOnly && { replaceExisting: false }) }));
-      writes.set(journal.operationId, pending);
-      const release = () => { if (writes.get(journal.operationId) === pending) writes.delete(journal.operationId); };
-      void pending.then(release, release);
-      return pending;
     },
   };
 }

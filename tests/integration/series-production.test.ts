@@ -1460,7 +1460,7 @@ it.each([false, true])('upgrades only explicitly selected unstarted episodes at 
         finally { copyLostWrite.mockRestore(); copyLostRead?.mockRestore(); }
         expect(pendingCopy.templateSceneImportCheck?.status).toBe('unknown');
         const operation = pendingCopy.pendingTemplateSceneImports![0]!;
-        expect(operation.destination).toBe(path.join(root, '新增素材比较.pandastage'));
+        expect(await realpath(operation.destination)).toBe(await realpath(path.join(root, '新增素材比较.pandastage')));
         const copiedBytes = await readFile(path.join(operation.destination, 'project.json'));
         const copiedFiles = await readdir(path.join(operation.destination, 'assets'));
         const resumedCopy = new SeriesProductionService(journal, projects);
@@ -1501,7 +1501,8 @@ it.each([false, true])('upgrades only explicitly selected unstarted episodes at 
       finally { lostWrite.mockRestore(); lostRead?.mockRestore(); }
       expect(uncertain.templateSceneImportCheck?.status).toBe('unknown');
       const pending = uncertain.pendingTemplateSceneImports![0]!;
-      expect(pending).toMatchObject({ episodeId: originalEpisode.episodeId, destination: originalRoot, kind: 'adopt-template-scene' });
+      expect(pending).toMatchObject({ episodeId: originalEpisode.episodeId, kind: 'adopt-template-scene' });
+      expect(await realpath(pending.destination)).toBe(await realpath(originalRoot));
       const beforeQuery = await readFile(path.join(originalRoot, 'project.json'));
       const unresolvedFiles = await readdir(path.join(originalRoot, 'assets'));
       expect(unresolvedFiles.length).toBe(originalAssetFiles.length + 1);

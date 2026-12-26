@@ -261,6 +261,28 @@ it('reopens only the proved outcomes and resumes a pending independent unit with
   }
 }, 15_000);
 
+it('serializes an independent recovery observer with the same checkpoint publication', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-publication-'));
+  try {
+    const operationId = randomUUID();
+    const writer = createProductionRecoveryStore(dir);
+    const observer = createProductionRecoveryStore(path.join(dir, '.'));
+    const journal = { version: 1 as const, operationId, signature: 'publication fixture',
+      root: dir, projectId: randomUUID(), baseRevision: 0, status: 'active' as const,
+      plan: { units: [{ id: 'one', script: '镜头：开场' }] },
+      units: [{ id: 'one', state: 'settled' as const, proof: { kind: 'no-change' as const } }] };
+    await writer.write(journal);
+    const before = observer.read(operationId);
+    const finish = writer.write({ ...journal, status: 'stopped' });
+    const after = observer.read(operationId);
+    const [prior, , published] = await Promise.all([before, finish, after]);
+    expect(prior?.status).toBe('active');
+    expect(published?.status).toBe('stopped');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it('hands a reopened durable receipt to a fresh CLI watcher without resuming it', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-restart-watch-'));
   const projects = new ProjectService();
