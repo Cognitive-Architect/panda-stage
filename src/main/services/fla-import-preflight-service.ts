@@ -595,11 +595,7 @@ async function readXflEntry(entry: XflFolderEntry, root: string, signal?: AbortS
   }
 }
 
-async function readXflFolder(
-  sourcePath: string,
-  stub: boolean,
-  signal?: AbortSignal,
-): Promise<FlaSourceBytes> {
+async function indexXflFolder(sourcePath: string, stub: boolean, signal?: AbortSignal) {
   try {
     const selectedRoot = stub ? dirname(sourcePath) : sourcePath;
     const selectedStat = await fs.lstat(selectedRoot, { bigint: true });
@@ -675,8 +671,37 @@ async function readXflFolder(
 
     await walk(root, '', 0, selectedStat);
     if (!foundDocument) fail('MALFORMED_XFL', 'Choose the XFL project folder that contains DOMDocument.xml.');
-    const zip = new JSZip();
     entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    return { root, entries, directories };
+  } catch (error) { return xflReadFailure(error, signal); }
+}
+
+function xflReadFailure(error: unknown, signal?: AbortSignal): never {
+  if (signal?.aborted) fail('USER_CANCELLED', 'XFL inspection was cancelled before parsing');
+  if (error instanceof FlaPreflightError) throw error;
+  return fail('MALFORMED_XFL', 'The XFL project could not be read. Open the project folder again.');
+}
+
+// One identity per folder, regardless of how many .xfl launchers are beside
+// the document. Discovery fingerprints only the names and filesystem metadata.
+function folderVersion(entries: readonly XflFolderEntry[]) {
+  const metadata = createHash('sha256');
+  for (const entry of entries) metadata.update(JSON.stringify([entry.name, selectedSourceVersion(entry.stat)]));
+  return 'xfl:' + metadata.digest('hex');
+}
+
+export async function expandedXflVersion(document: string, signal?: AbortSignal) {
+  return folderVersion((await indexXflFolder(dirname(document), false, signal)).entries);
+}
+
+async function readXflFolder(sourcePath: string, stub: boolean, signal?: AbortSignal,
+  expected?: ReturnType<typeof splitSelectedSourceVersion>): Promise<FlaSourceBytes> {
+  try {
+    const { root, entries, directories } = await indexXflFolder(expected ? dirname(sourcePath) : sourcePath, stub, signal);
+    if (expected && (folderVersion(entries) !== expected.metadata || await fs.realpath(sourcePath) !== sourcePath)) {
+      fail('SOURCE_CHANGED', 'The expanded XFL project changed. Select it again.');
+    }
+    const zip = new JSZip();
     for (const entry of entries) {
       const bytes = await readXflEntry(entry, root, signal);
       if (/\.xml$/iu.test(entry.name)) {
@@ -701,12 +726,10 @@ async function readXflFolder(
     if (bytes.byteLength > FLA_IMPORT_LIMITS.maxSourceBytes) {
       fail('ARCHIVE_LIMIT_EXCEEDED', 'The XFL project exceeds the source byte limit.');
     }
-    return { sourcePath, basename: (basename(root).slice(0, 256) || 'Animate') + '.xfl', byteLength: bytes.byteLength, sha256: sha256(bytes), bytes };
-  } catch (error) {
-    if (signal?.aborted) fail('USER_CANCELLED', 'XFL inspection was cancelled before parsing');
-    if (error instanceof FlaPreflightError) throw error;
-    fail('MALFORMED_XFL', 'The XFL project could not be read. Open the project folder again.');
-  }
+    const digest = sha256(bytes);
+    if (expected?.digest && digest !== expected.digest) fail('SOURCE_CHANGED', 'The selected XFL content changed.');
+    return { sourcePath, basename: (basename(root).slice(0, 256) || 'Animate') + '.xfl', byteLength: bytes.byteLength, sha256: digest, bytes };
+  } catch (error) { return xflReadFailure(error, signal); }
 }
 
 /**
@@ -723,6 +746,9 @@ export async function readFlaSourceBytes(
     // Pin the selected regular file with a handle. Every later FLA operation
     // uses the existing inspector's retained bytes and hashes, not this path.
     const expected = splitSelectedSourceVersion(expectedSourceVersion);
+    if (basename(sourcePath).toLowerCase() === 'domdocument.xml' && expected.metadata.startsWith('xfl:')) {
+      return readXflFolder(sourcePath, false, signal, expected);
+    }
     const changed = () => fail('SOURCE_CHANGED', 'The selected FLA source changed; select it again.');
     if (!(await matchesSelectedSource(sourcePath, expectedSourceVersion))) return changed();
     const opened = await fs.open(sourcePath, 'r').catch(() => changed());

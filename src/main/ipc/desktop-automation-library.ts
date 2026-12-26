@@ -7,6 +7,7 @@ import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMeta
 import { MediaInspectionService } from '../services/MediaInspectionService';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
+import { expandedXflVersion, readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { createDesktopLibraryDirectoryIndex, identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
 import { readFlaStageSymbols, StageDocumentTooLarge, stageSymbolMatcher, type StageSymbol } from '../services/fla-stage-symbols';
@@ -117,23 +118,24 @@ export async function searchDesktopLibrary(
         (!group.extensions.size || group.extensions.has(extension)) && (stage || searchable.includes(group.query)));
       if (!eligible.length) continue;
       const sourcePath = path.join(directory, name);
-      let stats;
+      let stats, sourceVersion;
       try {
         stats = await lstat(sourcePath, { bigint: true });
         if (!stats.isFile() || await realpath(sourcePath) !== sourcePath || !isLibraryDescendant(root, sourcePath)) throw new Error('Not a contained file.');
+        sourceVersion = extension === 'xfl' ? await expandedXflVersion(sourcePath, signal) : selectedSourceVersion(stats);
       } catch {
         report({ root, relativePath, code: 'ENTRY_UNAVAILABLE' });
         continue;
       }
       const candidate = { root, name, relativePath, sourcePath, kind, extension, bytes: Number(stats.size), modifiedAtMs: Number(stats.mtimeNs) / 1e6,
-        sourceVersion: selectedSourceVersion(stats),
+        sourceVersion,
         preview: kind === 'image' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview',
         inspection: kind === 'fla' ? { status: 'unverified', next: 'fla.inspect.start' } :
           { status: 'unverified', next: 'library.preview' } };
       let symbols: StageSymbol[] | undefined;
       if (stage) {
         try {
-          symbols = await readFlaStageSymbols(sourcePath, candidate.sourceVersion, signal);
+          symbols = await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal);
         } catch (error) {
           signal.throwIfAborted();
           report({ root, relativePath, code: error instanceof StageDocumentTooLarge ? 'FLA_STAGE_TOO_LARGE' : 'FLA_STAGE_UNAVAILABLE' });
@@ -205,8 +207,8 @@ async function resolveLibrarySource(candidate: Preview['candidates'][number], se
   source = await realpath(source);
   const before = await lstat(source, { bigint: true });
   if (!isLibraryDescendant(root, source) || !before.isFile()) throw new Error('Source is not a contained file.');
-  const { kind, mime } = identifyLibrarySource(source);
-  const sourceVersion = selectedSourceVersion(before);
+  const { kind, mime, extension } = identifyLibrarySource(source);
+  const sourceVersion = extension === 'xfl' ? await expandedXflVersion(source, signal) : selectedSourceVersion(before);
   if (!kind || (select && !candidate.expectedSource)) {
     return { reason: kind ? 'EXPECTED_SOURCE_REQUIRED' : 'UNSUPPORTED_SOURCE_KIND' } as const;
   }
@@ -216,9 +218,16 @@ async function resolveLibrarySource(candidate: Preview['candidates'][number], se
   // Only an explicit selection fingerprints the chosen file; search and
   // ordinary previews never hash the library or all visible candidates.
   const selectedVersion = select
-    ? withSelectedSourceDigest(sourceVersion, (await hashes.hashFile(source, signal, sourceVersion)).hex)
+    ? withSelectedSourceDigest(sourceVersion, extension === 'xfl'
+      ? (await readFlaSourceBytes(source, signal, sourceVersion)).sha256
+      : (await hashes.hashFile(source, signal, sourceVersion)).hex)
     : sourceVersion;
   return { source, sourceVersion, selectedVersion, kind, mime, before };
+}
+
+async function matchesLibraryVersion(source: string, version: string, signal: AbortSignal) {
+  if (version.startsWith('xfl:')) return await expandedXflVersion(source, signal) === version && await realpath(source) === source;
+  return matchesSelectedSource(source, version);
 }
 
 type Inspect = Extract<DesktopLibraryCommand, { name: 'library.inspect' }>;
@@ -230,7 +239,7 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
   if (resolved.reason || resolved.kind !== 'fla') {
     return { ok: false, code: 'INVALID_REQUEST', message: resolved.reason ?? 'Expected an FLA candidate.' };
   }
-  if (!await matchesSelectedSource(resolved.source, resolved.sourceVersion)) {
+  if (!await matchesLibraryVersion(resolved.source, resolved.sourceVersion, signal)) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
   }
   signal.throwIfAborted();
@@ -259,7 +268,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         const nextCommand = formalNext(kind, source, selectedVersion);
         const assertSameSource = async () => {
           signal.throwIfAborted();
-          if (!(await matchesSelectedSource(source, sourceVersion))) {
+          if (!(await matchesLibraryVersion(source, sourceVersion, signal))) {
             throw new Error('Source changed while it was inspected.');
           }
         };

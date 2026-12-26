@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import { HashService } from '../services/HashService';
 import { splitSelectedSourceVersion } from '../services/selected-source-version';
 import { FlaFrameSequenceRangeSchema, type FlaFrameSequenceRange, type FlaFrameSequenceRequest, type FlaFrameSequenceResponse } from '../../shared/fla-frame-sequence-api';
@@ -323,7 +324,9 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       // Only on adoption, compare the selected file to the digest pinned at
       // inspection. A same-size replacement can preserve Windows timestamps.
       try {
-        await new HashService().hashFile(job.sourcePath, undefined, job.expectedSourceVersion);
+        if (job.expectedSourceVersion.startsWith('xfl:')) {
+          await readFlaSourceBytes(job.sourcePath, undefined, job.expectedSourceVersion);
+        } else await new HashService().hashFile(job.sourcePath, undefined, job.expectedSourceVersion);
         return live(id)?.job === job;
       } catch { return false; }
     },

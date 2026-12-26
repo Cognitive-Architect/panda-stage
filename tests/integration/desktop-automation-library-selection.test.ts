@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { IpcMain } from 'electron';
@@ -169,6 +169,34 @@ it('carries the full library path from stage search through inspection to an ind
       expect(result.data.nextCommand).toMatchObject({ name: 'fla.graphic.import',
         params: { jobId: firstId, previewId: native.data.previewId, plan: { unitId: result.data.units[0].unitId } } });
     });
+    // An expanded folder and its .xfl stub describe one project. A change
+    // in LIBRARY must invalidate the preview even when DOMDocument is unchanged.
+    const expanded = path.join(dir, '展开');
+    await mkdir(expanded);
+    const contents = await JSZip.loadAsync(await twoActors());
+    for (const item of Object.values(contents.files)) {
+      if (item.dir) continue;
+      const file = path.join(expanded, item.name);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, await item.async('nodebuffer'));
+    }
+    await writeFile(path.join(expanded, '角色.xfl'), 'PROXY-CS5');
+    const findXfl = () => run('library.search', { roots: [dir], extensions: ['xfl'], scope: 'fla-stage', search: '乙 背面' });
+    const xfl = (await findXfl()).data.candidates;
+    expect(xfl).toMatchObject([{ extension: 'xfl', relativePath: '展开/DOMDocument.xml',
+      symbol: { libraryItemName: '乙/背面', frame: 30 } }]);
+    const picked = xfl[0].nextCommand;
+    const expandedId = (await run(picked.name, picked.params)).data.jobId;
+    await vi.waitFor(async () => {
+      const state = (await run('library.inspect.status', { jobId: expandedId })).data;
+      expect(state).toMatchObject({ status: 'completed', code: xfl[0].code,
+        snapshot: { target: { sourceLibraryItemName: '乙/背面' } } });
+    });
+    expect(await jobs.verifyLibrarySource(expandedId)).toBe(true);
+    await writeFile(path.join(expanded, 'LIBRARY/乙/背面.xml'), '<DOMSymbolItem name="乙/背面"/>');
+    expect(await jobs.verifyLibrarySource(expandedId)).toBe(false);
+    await expect(run(picked.name, picked.params)).rejects.toThrow('SOURCE_CHANGED');
+    expect((await findXfl()).data.candidates[0].sourceVersion).not.toBe(xfl[0].sourceVersion);
     await writeFile(source, 'changed');
     expect(await jobs.verifyLibrarySource(firstId)).toBe(false);
     await expect(run(next.name, next.params)).rejects.toThrow('SOURCE_CHANGED');

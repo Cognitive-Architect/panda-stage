@@ -2035,7 +2035,7 @@ export const DesktopVideoResultReadCommandSchema = z.strictObject({ name: z.lite
   ? Boolean(command.nativeJobId) && !command.sha256 : Boolean(command.sha256),
   'Use the exact original video or immutable sealed result reference.');
 export type DesktopVideoResultReadCommand = z.infer<typeof DesktopVideoResultReadCommandSchema>;
-const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla'])).min(1).max(8);
+const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla', 'xfl'])).min(1).max(9);
 const LibrarySearchPhrase = z.string().trim().max(260);
 export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),

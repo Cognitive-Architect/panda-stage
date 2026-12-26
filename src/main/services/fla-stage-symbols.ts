@@ -1,3 +1,4 @@
+import { basename } from 'node:path';
 import { open } from 'node:fs/promises';
 import type { Readable } from 'node:stream';
 import { SaxesParser } from 'saxes';
@@ -72,6 +73,12 @@ export async function readFlaStageSymbols(source: string, version: string, signa
   try {
     const info = await file.stat({ bigint: true });
     if (!info.isFile() || selectedSourceVersion(info) !== version) throw new Error('FLA source changed.');
+    if (basename(source).toLowerCase() === 'domdocument.xml') {
+      if (info.size > BigInt(FLA_IMPORT_LIMITS.maxXmlBytes)) throw new StageDocumentTooLarge();
+      const rows = await readPlacementXml(file.createReadStream({ autoClose: false }), signal);
+      if (selectedSourceVersion(await file.stat({ bigint: true })) !== version) throw new Error('XFL source changed.');
+      return rows;
+    }
     // The FileHandle owns this descriptor. Never extract the archive to disk.
     const archive = await fromFdPromise(file.fd, { autoClose: false });
     if (archive.entryCount > FLA_IMPORT_LIMITS.maxZipEntries) throw new Error('Too many archive entries.');

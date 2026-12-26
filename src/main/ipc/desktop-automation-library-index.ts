@@ -19,6 +19,9 @@ const INDEX_NAME = 'desktop-library-index-v1.json';
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
 export function identifyLibrarySource(name: string) {
+  if (path.basename(name).toLowerCase() === 'domdocument.xml') {
+    return { extension: 'xfl', kind: 'fla' as const, mime: undefined };
+  }
   const extension = path.extname(name).slice(1).toLowerCase();
   const mime = declaredMimeTypeForAssetPath(name);
   const kind: 'fla' | 'image' | 'audio' | null = extension === 'fla' ? 'fla'
