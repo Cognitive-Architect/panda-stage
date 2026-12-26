@@ -351,6 +351,13 @@ it('uses the surviving source after Undo or a failed swap and measures a derived
       expect(actor().faceBinding?.anchorRect).toEqual(original);
       editorProjectStore.undo();
     }
+    expect(run({ ...swap(IDS.assetChar2), session, expectedRevision: current().revision })).toMatchObject({ ok: true });
+    const undoPrevious = await prepare({
+      name: 'sequence', expectedRevision: current().revision, operations: [{ name: 'undo' }, bind],
+    });
+    expect(undoPrevious).toMatchObject({ ok: true });
+    expect(actor().faceBinding?.anchorRect).toEqual(original);
+    editorProjectStore.undo();
     const trial = run({ name: 'rehearsal', session, action: { kind: 'start', goal: '试换图',
       shotIds: project.shots.map(s => s.id), expectedRevision: current().revision, allowSharedDefinitions: true,
       variants: [{ label: '只换图', operations: [swap(IDS.assetChar2)] }] } });

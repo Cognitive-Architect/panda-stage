@@ -30,10 +30,18 @@ function collectImageIds(project: Project, steps: readonly Step[], ids: Set<stri
     const id = facePartImageId(part);
     if (id) ids.add(id);
   };
-  for (const actor of project.characters) {
-    if (actor.mode === 'adaptive-parts' && selected.has(actor.id)) actor.parts.forEach(p => include(actor.id, p));
-  }
+  const originals = (base: Project) => {
+    for (const actor of base.characters) {
+      if (actor.mode === 'adaptive-parts' && selected.has(actor.id)) actor.parts.forEach(p => include(actor.id, p));
+    }
+  };
+  originals(project);
+  let undoDepth = 0;
   for (const step of steps) {
+    if (step.name === 'undo') {
+      const restored = editorProjectStore.history.projectBeforeUndo(++undoDepth);
+      if (restored?.id === project.id) originals(restored);
+    }
     if (step.name === 'character.parts.create' && 'as' in step && step.as) {
       const key = actorKey({ ref: step.as });
       step.parts.forEach(p => include(key, p));
