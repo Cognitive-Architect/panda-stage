@@ -777,3 +777,47 @@ it('offers only the accepted raw baseline, reconstructs bounded patches and retr
     vi.unstubAllEnvs();
   }
 });
+
+it('assembles only ordered RGB parts for the active request and forgets cancelled or replaced parts', async () => {
+  const manager = new HiddenWindowManager({ formalDrawMode: 'explicit-sync' });
+  try {
+    const startup = manager.prepareJob('formal');
+    manager.markReady(42);
+    await startup;
+    const jobId = randomUUID(), shotId = randomUUID(), rgbaAttemptId = randomUUID();
+    const loading = manager.loadFormal({ jobId, project: {} as unknown as Project, cameraMode: 'static', media: [], rgbaAttemptId,
+      renderSettings: { width: 4, height: 2, fps: 24, fit: 'fit', quality: 'standard', audio: false, transparent: false,
+        format: 'mp4', videoCodec: 'h264', audioCodec: 'aac' } });
+    manager.markFormalLoaded(42, { jobId, acknowledged: true });
+    await loading;
+    const request = (frameIndex: number) => ({ jobId, shotId, rgbaAttemptId, frameIndex, timeMs: 0, shotLocalTimeMs: 0 });
+    const render = (n: number) => manager.renderFrame({ ...request(n), readCanvas: 'rgb24' });
+    const part = (n: number, rgbOffset: number) => ({ ...request(n), width: 4, height: 2, rgbOffset,
+      rgbBytes: new Uint8Array(12).fill(rgbOffset + 1) });
+
+    const result = render(0);
+    manager.markFrameReady(42, part(0, 0));
+    await expect(render(1)).rejects.toThrow(/busy/u);
+    manager.markFrameReady(42, part(0, 12));
+    const complete = await result;
+    expect(complete).not.toHaveProperty('rgbOffset');
+    expect('rgbBytes' in complete && [...complete.rgbBytes]).toEqual([...part(0, 0).rgbBytes, ...part(0, 12).rgbBytes]);
+
+    const fallback = render(1);
+    manager.markFrameReady(42, part(1, 0));
+    const full = { ...request(1), width: 4, height: 2, rgbBytes: new Uint8Array(24).fill(9) };
+    manager.markFrameReady(42, full);
+    expect(await fallback).toEqual(full);
+
+    const gap = render(2);
+    manager.markFrameReady(42, part(2, 12));
+    await expect(gap).rejects.toThrow(/RGB/u);
+    const cancelled = render(3);
+    manager.markFrameReady(42, part(3, 0));
+    manager.cancelJob(jobId);
+    await expect(cancelled).rejects.toThrow(/cancel/u);
+    manager.markFrameReady(42, part(3, 12));
+  } finally {
+    manager.close();
+  }
+});

@@ -439,6 +439,11 @@ function StagePartImagesBody({
     // Flatten the Body + Head + Face overlap before owner opacity is applied by
     // the outer Group. The nested Head Group is rasterized inside this
     // Character-local cache, so changing its transform leaves Body fixed.
+    // Konva 10.3 replaces the canvas without releasing its pixels. clearCache()
+    // also clears child caches, so leave prepared history and nested groups intact.
+    if (previouslyCached && !historyGroups?.length && !orderedParts.some(part => part.nestedGroup)) {
+      visual.clearCache();
+    }
     visual.cache({
       x: visualBounds.x,
       y: visualBounds.y,

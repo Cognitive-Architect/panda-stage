@@ -120,7 +120,8 @@ it('reuses the decoder check only for the same verified bytes and profile in the
   }
 });
 
-async function plan(project: ReturnType<typeof buildProject>, scope?: { kind: 'range'; startMs: number; endMs: number }) {
+async function plan(project: ReturnType<typeof buildProject>, scope?: { kind: 'range'; startMs: number; endMs: number },
+  onPose?: Parameters<typeof planShotSegments>[8]) {
   const shots = scope ? resolveExportScope(project, scope).shots : project.shots;
   const sources = collectExportPreparationMedia({ ...project, shots }, undefined, undefined, []);
   const renderSettings = configureFormalOutput({
@@ -138,10 +139,40 @@ async function plan(project: ReturnType<typeof buildProject>, scope?: { kind: 'r
   } as unknown as Parameters<typeof planShotSegments>[0];
   const frames = scope ? [...iterateScopedExportFrames(project, scope, 24)] : [...iterateFormalProjectFrameSchedule(project, 24)];
   const layout = await planShotSegments(candidate, visualManifest(candidate, shots, 'font-session-1'),
-    frames, frames.length, 'renderer-1', 'encoder-1', true);
+    frames, frames.length, 'renderer-1', 'encoder-1', true, undefined, onPose);
   expect(layout).toBeDefined();
   return layout!;
 }
+
+it('recognizes the same drawing across shots without sharing its range key', async () => {
+  const project = buildProject();
+  const first = project.shots[0]!;
+  const second = { ...structuredClone(first), id: randomUUID() };
+  project.shots = [first, second];
+  const drawing = new Map<string, { range: string; local: string }>();
+  await plan(project, undefined, (id, time, range, local) => {
+    if (time === 0) drawing.set(id, { range, local });
+  });
+  expect(drawing.get(first.id)?.local).toMatch(/^local:pose:/);
+  expect(drawing.get(second.id)?.local).toEqual(drawing.get(first.id)?.local);
+  expect(drawing.get(second.id)?.range).not.toEqual(drawing.get(first.id)?.range);
+});
+
+it('does not treat the same image with two different blur effects as one drawing', async () => {
+  const project = buildProject();
+  const first = project.shots[0]!;
+  const second = { ...structuredClone(first), id: randomUUID() };
+  project.shots = [first, second];
+  for (const shot of project.shots) {
+    shot.layers[1]!.effectStack = [{
+      id: randomUUID(), enabled: true, settings: { kind: 'blur', radius: shot === first ? 2 : 12 },
+    }];
+  }
+  const drawing = vi.fn();
+  const layout = await plan(project, undefined, drawing);
+  expect(drawing).not.toHaveBeenCalled();
+  expect(layout[0]!.cacheKey).not.toBe(layout.at(-1)!.cacheKey);
+});
 
 it('invalidates an episode segment when a single authored image frame changes inside a range', async () => {
   const project = buildProject();

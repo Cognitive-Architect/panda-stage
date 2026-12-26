@@ -84,6 +84,8 @@ describe('preload adapters validate a request once per trust boundary', () => {
         shotId: validProject.shots[0]!.id, shotLocalTimeMs: 0, frameIndex: 0, timeMs: 0, width: 2, height: 2,
       };
       const rgbaCanvas = new Canvas();
+      expect(() => hidden.frameReady({ ...frame, rgbOffset: 0, rgbBytes: new Uint8Array(1) })).toThrow();
+      expect(() => hidden.frameReady({ ...frame, rgbaCanvas, rgbOffset: 0 })).toThrow();
       expect(() => hidden.frameReady({ ...frame, rgbaCanvas, rgbBytes: new Uint8Array(12) })).toThrow();
       expect(() => hidden.frameReady({ ...frame, rgbaCanvas, rgbaBytes: new Uint8Array(16) })).toThrow();
       expect(() => hidden.frameReady({ ...frame, rgbaCanvas: new Canvas(4, 2) })).toThrow();
@@ -142,6 +144,88 @@ describe('preload adapters validate a request once per trust boundary', () => {
       }
       expect(getImageData).toHaveBeenCalledTimes(4);
     } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('sends packed RGB parts in order and falls back before sending on late transparency', async () => {
+    await import('../../src/preload/hidden');
+    const hidden = preloadMocks.exposed.pandaStageHidden as { frameReady: (payload: unknown) => Promise<number> };
+    let width = 1280, height = 720;
+    const frame = {
+      jobId: preparationRequest.attemptId, rgbaAttemptId: preparationRequest.selectionId,
+      shotId: validProject.shots[0]!.id, shotLocalTimeMs: 0, frameIndex: 0, timeMs: 0, width, height,
+    };
+    const read = vi.fn(() => ({ data: new Uint8ClampedArray(width * height * 4).fill(17) }));
+    class Canvas {
+      width = width;
+      height = height;
+      getContext() { return { getImageData: read }; }
+    }
+    let transparent = false;
+    vi.stubGlobal('HTMLCanvasElement', Canvas);
+    vi.stubGlobal('VideoFrame', class {
+      format = 'BGRA';
+      async copyTo(output: Uint8Array) {
+        output.fill(255);
+        for (let i = 0; i < height; i++) output[i * width * 4 + 2] = i & 255;
+        if (transparent) output[output.length - 1] = 254;
+      }
+      close() {}
+    });
+    const sent: { rgbOffset?: number; rgbBytes: Uint8Array }[] = [];
+    // Electron snapshots the output synchronously before the next capture.
+    preloadMocks.send.mockImplementation((channel, payload) => {
+      expect(channel).toBe('export:frame-ready');
+      sent.push(structuredClone(payload));
+    });
+    try {
+      const capture = () => hidden.frameReady({ ...frame, width, height, rgbaCanvas: new Canvas(), rgb24: true });
+      await capture();
+      expect(read).not.toHaveBeenCalled();
+      expect(sent.length).toBeGreaterThan(1);
+      let offset = 0;
+      for (const part of sent) {
+        expect(part.rgbOffset).toBe(offset);
+        expect(part.rgbBytes[0]).toBe((offset / (width * 3)) & 255);
+        expect(part.rgbBytes.buffer.byteLength).toBe(part.rgbBytes.length);
+        offset += part.rgbBytes.length;
+      }
+      expect(offset).toBe(width * height * 3);
+
+      transparent = true;
+      sent.length = 0;
+      await capture();
+      expect(read).toHaveBeenCalledOnce();
+      expect(sent).toHaveLength(1);
+      const full = sent.at(-1)!;
+      expect(full.rgbOffset).toBeUndefined();
+      expect(full.rgbBytes.length).toBe(width * height * 3);
+      expect(full.rgbBytes[0]).toBe(17);
+
+      // Repeated fallback must reuse the full-size IPC buffer.
+      const fallback = preloadMocks.send.mock.calls.at(-1)![1] as { rgbBytes: Uint8Array };
+      await capture();
+      const next = preloadMocks.send.mock.calls.at(-1)![1] as { rgbBytes: Uint8Array };
+      expect(next.rgbBytes.buffer === fallback.rgbBytes.buffer).toBe(true);
+      expect(read).toHaveBeenCalledTimes(2);
+      transparent = false;
+      await capture();
+      sent.length = 0;
+      await capture();
+      expect(sent.length).toBeGreaterThan(1);
+      expect(sent[0]!.rgbBytes[0]).toBe(0);
+
+      // A whole 640x480 frame is exactly one old 720p strip.
+      width = 640;
+      height = 480;
+      sent.length = 0;
+      await capture();
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.rgbOffset).toBeUndefined();
+      expect(sent[0]!.rgbBytes.length).toBe(width * height * 3);
+    } finally {
+      preloadMocks.send.mockReset();
       vi.unstubAllGlobals();
     }
   });

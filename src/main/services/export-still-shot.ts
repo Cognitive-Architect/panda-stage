@@ -249,7 +249,15 @@ export function prepareFrozenVisualReuse(
     applyPlan(owner?: string, previous?: ExportVisualCache) {
       usePlan = poses.size > 0;
       seen.clear();
-      if (!usePlan || !owner || !plan?.writable || !plan.memoryBytes) return;
+      if (!usePlan) return;
+      if (!owner) {
+        // Whole exports use the plan only to rule out single-use drawings.
+        // For repeats, keep the writer's original asset and time comparison.
+        for (const [sample, key] of poses) if (repeatsInPlan.has(key)) poses.delete(sample);
+        repeatsInPlan.clear();
+        return;
+      }
+      if (!plan?.writable || !plan.memoryBytes) return;
       const selected = new Set<string>();
       for (const [sample, key] of poses) {
         // Repeated poses keep their original within-job reuse. Only
