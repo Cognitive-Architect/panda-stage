@@ -91,6 +91,12 @@ function buildHeldBagFixture() {
 describe('grip slip inspection (#2140)', () => {
   it('pinpoints mid-hold bag slip frame while ignoring intentional baseline offset and post-release free-fall', () => {
     const f = buildHeldBagFixture();
+    const palm = { id: randomUUID(), kind: 'grip' as const, name: '掌心', start: { x: 0, y: 0 } };
+    const rim = { ...palm, id: randomUUID(), name: '袋口' };
+    const wrong = { ...palm, id: randomUUID(), kind: 'mouth' as const };
+    const missingBone = { ...palm, id: randomUUID(), anchorBoneId: randomUUID() };
+    f.project.shots[0]!.layers.find(row => row.id === f.handLayerId)!.contactMarks = [palm, wrong, missingBone];
+    f.project.shots[0]!.layers.find(row => row.id === f.bagLayerId)!.contactMarks = [rim];
     // Create candidate take where bag slips by +60px at frame 5 while keeping exact same landing at frame 20
     let withTakes = editShotTake(f.project, f.shotId, { kind: 'fork', name: '滑开版' });
     const origTakeId = listShotTakes(withTakes, f.shotId)!.find(t => t.name === '原版')!.id;
@@ -164,6 +170,18 @@ describe('grip slip inspection (#2140)', () => {
       const command = { name: 'review.grip-slip.check', session: state.data.session, expectedRevision: snapshot.revision,
         shotId: f.shotId, handPoint: f.handPoint, propPoint: f.propPoint, gripStartFrame: 0, releaseFrame: 10,
         baselineTakeId: origTakeId, candidateTakeId: slipTakeId };
+      const marked = { ...command, handPoint: { layerId: f.handLayerId, markId: palm.id },
+        propPoint: { layerId: f.bagLayerId, markId: rim.id } };
+      const expected = { ok: true, data: { status: 'slip-detected', samples: slipped.samples,
+        worstSlipFrame: { frame: 5, addedSlipPx: 60 } } };
+      expect(run(marked)).toMatchObject(expected);
+      expect(run({ ...marked, propPoint: f.propPoint })).toMatchObject(expected);
+      expect(run({ ...marked, handPoint: f.handPoint })).toMatchObject(expected);
+      for (const markId of [randomUUID(), wrong.id, missingBone.id, rim.id]) {
+        expect(run({ ...marked, handPoint: { layerId: f.handLayerId, markId } })).toMatchObject({
+          ok: true, data: { status: 'unverifiable', samples: [], worstSlipFrame: null },
+        });
+      }
       for (const version of ['baseline', 'candidate']) {
         expect(run({ ...command, preview: version })).toMatchObject({ ok: true, data: { previewed: true, previewFrame: 5 } });
       }
@@ -277,6 +295,16 @@ describe('grip slip inspection (#2140)', () => {
       } });
       expect(editorProjectStore.getSnapshot()).toBe(before);
       expect(preview).not.toHaveBeenCalled();
+      expect(run({ ...command, gripStartFrame: 78, releaseFrame: 82, preview: 'candidate' })).toMatchObject({
+        ok: true, data: { status: 'unverifiable' },
+      });
+      expect(preview).not.toHaveBeenCalled();
+      const unmarked = { ...command, handPoint: { layerId: f.handLayerId, markId: randomUUID() },
+        gripStartFrame: 3, releaseFrame: 5, preview: 'candidate' };
+      expect(run(unmarked)).toMatchObject({ ok: true, data: { status: 'unverifiable', previewed: true, previewFrame: 3 } });
+      expect(run({ ...unmarked, previewFrameOffset: -1 })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+      expect(preview).toHaveBeenCalledTimes(1);
+      expect(editorProjectStore.getSnapshot()).toBe(before);
       editorProjectStore.editProject(source => ProjectSchema.parse({ ...source, shots: source.shots.map(row => row.id !== f.shotId ? row : {
         ...row, layers: row.layers.map(layer => layer.id === f.bagLayerId ? { ...layer, visible: false } : layer),
       }) }), '隐藏握点');
@@ -294,6 +322,8 @@ describe('grip slip inspection (#2140)', () => {
 it('adapts actual frozen rehearsal lanes to the same native occlusion and grip checks without editing the project', async () => {
   const f = buildHeldBagFixture();
   const bag = f.project.shots[0]!.layers.find(row => row.id === f.bagLayerId)!;
+  const rim = { id: randomUUID(), name: '袋口', kind: 'grip' as const, start: { x: -12, y: 6 } };
+  bag.contactMarks = [rim];
   if (bag.source.kind !== 'asset') throw new Error('fixture');
   // Source has only the bottom half opaque. Authored layer rectangle alone
   // intersects the eye ROI, while the actual transparent top does not.
@@ -325,6 +355,16 @@ it('adapts actual frozen rehearsal lanes to the same native occlusion and grip c
     peakNeighborFrames: [4, 5, 6], slipFrames: [{ frame: 5 }], input: { intentionalOffsetFrames: [5] },
     unverifiableRanges: [{ firstFrame: 3, lastFrame: 3 }],
     verifiableRanges: [{ firstFrame: 0, lastFrame: 2 }, { firstFrame: 4, lastFrame: 9 }] });
+  const marked = { gripSlip: { ...rules.gripSlip, propPoint: { layerId: bag.id, markId: rim.id } } };
+  const reuse = await readRehearsalPerformanceReview('', media, marked, lane, 0, 10, reference, 'static');
+  expect(RehearsalPerformanceReviewSchema.parse(reuse).grip).toMatchObject({
+    status: 'slip-detected', peak: { frame: 5, addedSlipPx: 60 }, input: marked.gripSlip,
+  });
+  const rebound = structuredClone(lane);
+  rebound.shot.layers.find(row => row.id === bag.id)!.contactMarks![0]!.start.x += 30;
+  const changed = await readRehearsalPerformanceReview('', media, marked, rebound, 0, 10, reference, 'static');
+  expect(changed.grip).toMatchObject({ status: 'unverifiable', slipFrames: [], verifiableRanges: [] });
+  expect(changed.grip?.unverifiableRanges[0]?.reason).toContain('已变化');
   const corrected = await readRehearsalPerformanceReview('', media, rules,
     { ...lane, project, shot: project.shots[0]!, version: 3 }, 0, 10, reference, 'static');
   expect(corrected.grip?.status).toBe('partial-unverifiable');

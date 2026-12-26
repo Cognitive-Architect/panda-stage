@@ -2278,11 +2278,16 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
     if (command.name === 'review.grip-slip.check') {
       const project = current.project;
       const report = inspectGripSlip(project, command);
-      if (command.preview && report.worstSlipFrame) {
-        const frame = report.worstSlipFrame.frame + (command.previewFrameOffset ?? 0);
-        if (!report.peakNeighborFrames.includes(frame)) return fail('INVALID_REQUEST', '该相邻帧不在本次有效握持区间。');
+      const focus = report.worstSlipFrame?.frame ?? report.unverifiableRanges[0]?.firstFrame;
+      if (command.preview && focus !== undefined) {
         const shot = project.shots.find(row => row.id === command.shotId)!;
-        const selected = resolveGripSlipVersions(project, shot, command)[command.preview];
+        const versions = resolveGripSlipVersions(project, shot, command);
+        const duration = Math.min(versions.baseline.shot.durationMs, versions.candidate.shot.durationMs);
+        if (frameTimeMs(focus, project.fps) >= duration) return outcome(current.revision, { command: command.name, ...report });
+        const frame = focus + (command.previewFrameOffset ?? 0);
+        if (frame < report.gripStartFrame || frame >= report.releaseFrame || frameTimeMs(frame, project.fps) >= duration)
+          return fail('INVALID_REQUEST', '该相邻帧不在本次有效握持区间。');
+        const selected = versions[command.preview];
         // The preview owns a detached view, not a live Take switch or History edit.
         const view = { ...project, shots: project.shots.map(row => row.id === shot.id ? selected.shot : row) };
         const previewed = previewDraft(view, shot.id, 'shot', { width: view.width, height: view.height, fit: 'contain',

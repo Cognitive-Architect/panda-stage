@@ -2,7 +2,7 @@ import { StoryLocationSchema } from '../domain/models/editorialStoryLocation';
 import { ComicInstanceEditSchema } from '../domain/models/comicInstance';
 import { OcclusionPictureReferenceSchema } from '../domain/models/reviewMark';
 import { ReceiptModeSchema } from './receipt-mode';
-import { EditorialReviewClueSchema } from './rehearsal-observation-audit';
+import { EditorialReviewClueSchema, MarkedGripPoint } from './rehearsal-observation-audit';
 import { MuseReadingActionSchema } from './muse-reading-archive';
 import { FollowMethodActionSchema } from '../domain/models/rehearsalFollowMethod';
 import { RecordingReviewRowSchema } from '../domain/models/genesisScriptSource';
@@ -1255,8 +1255,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   effectBindStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   effectAudioTimingStep.extend(GuardedScene),
   z.strictObject({ name: z.literal('review.grip-slip.check'), ...GuardedScene,
-    handPoint: z.strictObject({ layerId: z.uuid(), partId: z.string().min(1).max(200), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
-    propPoint: z.strictObject({ layerId: z.uuid(), partId: z.string().min(1).max(200), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
+    handPoint: MarkedGripPoint,
+    propPoint: MarkedGripPoint,
     gripStartFrame: z.number().int().nonnegative(),
     releaseFrame: z.number().int().positive(),
     baselineTakeId: z.uuid().optional(),
