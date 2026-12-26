@@ -256,12 +256,21 @@ it('discovers the real FLA render target, polls its preview and commits only the
     expect(rasterize).not.toHaveBeenCalled();
     expect(await run('fla.inspect.preview', { jobId, candidateId: 'fla-render-target-0000000000000000' }))
       .toMatchObject({ ok: false, code: 'NOT_FOUND' });
-    const { data: { previewId } } = await run('fla.inspect.preview', { jobId, candidateId: scene.target.renderTargetId });
-    const receipt = await vi.waitFor(async () => {
-      const status = await run('fla.inspect.preview.status', { jobId, previewId });
-      expect(status).toMatchObject({ ok: true, data: { status: 'completed', pngBase64: png.toString('base64') } });
-      return status.data;
-    });
+    const render = async (symbolVisibility: { hiddenId?: string }) => {
+      const started = await run('fla.inspect.preview', { jobId, candidateId: scene.target.renderTargetId, symbolVisibility });
+      expect(started.ok).toBe(true);
+      return vi.waitFor(async () => {
+        const status = await run('fla.inspect.preview.status', { jobId, previewId: started.data.previewId });
+        expect(status).toMatchObject({ ok: true, data: { status: 'completed', pngBase64: png.toString('base64') } });
+        return status.data;
+      });
+    };
+    const original = await render({});
+    expect(original.symbolChoices.items).toHaveLength(2);
+    rasterize.mockClear();
+    const receipt = await render({ hiddenId: original.symbolChoices.items[1].id });
+    const { previewId } = receipt;
+    expect(rasterize).toHaveBeenCalledWith(expect.objectContaining({ svg: expect.stringContaining('<g opacity="0"') }));
     expect(rasterize).toHaveBeenCalledTimes(1);
     const projects = new ProjectService();
     const target = await projects.createAt(dir, '快照目标', { name: '快照目标' });
@@ -310,6 +319,7 @@ it('discovers the real FLA render target, polls its preview and commits only the
     expect(jobs.snapshotSession(jobId, fresh!)).toBe(done.sessionId);
     expect(await jobs.refreshSnapshot({ ...retry, previewId: fresh! })).toBe(fresh);
     expect(rasterize).toHaveBeenCalledTimes(3);
+    expect(rasterize).toHaveBeenLastCalledWith(expect.objectContaining({ svg: expect.stringContaining('<g opacity="0"') }));
     expect(snapshots.getConfirmedPreviewCount(done.sessionId)).toBe(1);
     const refreshed = DesktopAutomationRendererRequestSchema.parse({ ...request, command: { ...retry, previewId: fresh } });
     if (refreshed.command.name !== 'fla.snapshot.import') throw new Error('Unexpected command');

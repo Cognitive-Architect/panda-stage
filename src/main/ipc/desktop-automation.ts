@@ -1915,7 +1915,7 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'fla.inspect.preview' || command.name === 'fla.inspect.preview.status' || command.name === 'fla.inspect.preview.cancel') {
         const jobs = options.flaInspection;
         if (!jobs?.hasSnapshotPreview) reply(failure('UNAVAILABLE', 'The formal FLA snapshot renderer is unavailable.'));
-        else if (command.name === 'fla.inspect.preview') reply(jobs.preview(command.jobId, command.candidateId, command.frameIndex));
+        else if (command.name === 'fla.inspect.preview') reply(jobs.preview(command.jobId, command.candidateId, command.frameIndex, command.symbolVisibility));
         else if (command.name === 'fla.inspect.preview.status') reply(jobs.previewStatus(command.jobId, command.previewId));
         else reply(jobs.cancelPreview(command.jobId, command.previewId));
         return;

@@ -55,6 +55,8 @@ import type {
   FlaSourceFrameSuggestion,
   FlaSourceFrameSuggestionQuery,
   FlaStaticSnapshotPreviewErrorCode,
+  FlaSymbolChoices,
+  FlaSymbolVisibility,
 } from '../../shared/fla-static-snapshot-api';
 import { FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE, FLA_SOURCE_FRAME_SUGGESTION_PAGE_SIZE, FLA_STATIC_SNAPSHOT_LIMITS } from '../../shared/fla-static-snapshot-api';
 import {
@@ -3177,7 +3179,8 @@ export async function buildSvgForRenderTarget(
   target: FlaRenderTarget,
   resolveBitmapMedia: FlaStaticSnapshotBitmapMediaLookup = () => ({ ok: false, reason: 'missing' }),
   preparedDisplaySource?: FlaStaticSnapshotDisplaySource,
-  budgetOverrides?: {
+  options?: {
+    readonly symbolVisibility?: FlaSymbolVisibility;
     readonly maxPathCommandsPerShape?: number;
     readonly maxPathCommandsPerComposition?: number;
   },
@@ -3210,12 +3213,9 @@ export async function buildSvgForRenderTarget(
     shapeBlocks: resolved.shapeBlocks,
     staticTextBlocks: resolved.staticTextBlocks,
     resolveBitmapMedia,
-    ...(budgetOverrides?.maxPathCommandsPerShape !== undefined
-      ? { maxPathCommandsPerShape: budgetOverrides.maxPathCommandsPerShape }
-      : {}),
-    ...(budgetOverrides?.maxPathCommandsPerComposition !== undefined
-      ? { maxPathCommandsPerComposition: budgetOverrides.maxPathCommandsPerComposition }
-      : {}),
+    symbolVisibility: options?.symbolVisibility,
+    maxPathCommandsPerShape: options?.maxPathCommandsPerShape,
+    maxPathCommandsPerComposition: options?.maxPathCommandsPerComposition,
   });
   finishFlaProfile('fla.preview.svg-compose', svgStartedAt, {
     ...details,
@@ -3241,6 +3241,7 @@ export type FlaStaticSnapshotBitmapMediaLookup = (
 ) => FlaStaticSnapshotBitmapMediaLookupResult;
 
 export interface BuildComposedSvgSuccess extends BuildSvgSuccess {
+  readonly symbolChoices?: FlaSymbolChoices;
   /** Bounded Main-side receipt facts used by acceptance evidence. */
   readonly composition: {
     readonly resolvedNodeCount: number;
@@ -3314,6 +3315,7 @@ export interface BuildComposedSvgSuccess extends BuildSvgSuccess {
 export type BuildComposedSvgResult = BuildComposedSvgSuccess | BuildSvgFailure;
 
 export interface BuildComposedSvgInput {
+  readonly symbolVisibility?: FlaSymbolVisibility;
   readonly displayList: FlaResolvedDisplayList;
   /** Stable catalog identity used to scope deterministic SVG paint-server ids. */
   readonly renderTargetId: string;
@@ -3824,14 +3826,20 @@ export function diagnoseStaticScale9Fallback(
 function flattenResolvedDisplayList(
   displayList: FlaResolvedDisplayList,
   shapeBlocks: ReadonlyMap<string, string>,
+  renderTargetId: string,
+  visibility?: FlaSymbolVisibility,
 ): {
   readonly ok: true;
+  readonly symbolChoices?: FlaSymbolChoices;
   readonly leaves: readonly ComposedLeaf[];
   readonly groupCount: number;
   readonly expandedSymbolCount: number;
   readonly scale9Diagnostics: readonly string[];
 } | BuildSvgFailure {
   const leaves: ComposedLeaf[] = [];
+  const symbolChoices: FlaSymbolChoices | undefined = visibility ? { items: [], truncated: false } : undefined;
+  const occurrences = new Map<string, number>();
+  const leafCounts = new Map<string, number>();
   const scale9Diagnostics = new Set<string>();
   let visited = 0;
   let groupCount = 0;
@@ -3866,6 +3874,23 @@ function flattenResolvedDisplayList(
       if (node.rgbaTransform && (node.rgbTransform || !isFlaRgbaTransform(node.rgbaTransform))) {
         return { ok: false, code: 'RENDER_FAILED', message: 'Resolved display list contains an invalid group RGBA transform' };
       }
+      const firstLeaf = leaves.length;
+      let choiceId: string | undefined;
+      if (symbolChoices && node.symbolLibraryItemName && node.opacity !== 0 && node.children.length) {
+        if (symbolChoices.items.length >= FLA_STATIC_SNAPSHOT_LIMITS.maxSymbolChoices) {
+          symbolChoices.truncated = true;
+        } else {
+          const name = node.symbolLibraryItemName.slice(-256);
+          const occurrence = (occurrences.get(name) ?? 0) + 1;
+          occurrences.set(name, occurrence);
+          choiceId = crypto.createHash('sha256')
+            .update(JSON.stringify([renderTargetId, displayList.frameIndex, visited, node.symbolLibraryItemName]))
+            .digest('hex').slice(0, 24);
+          symbolChoices.items.push({ id: choiceId, name, occurrence });
+          // Keep the original geometry for framing. Never mutate a cached source or a sibling instance.
+          if (choiceId === visibility?.hiddenId) node = { ...node, opacity: 0 };
+        }
+      }
       const childCompositeGroups =
         (node.opacity !== undefined && node.opacity < 1) ||
         node.rgbTransform !== undefined ||
@@ -3883,6 +3908,7 @@ function flattenResolvedDisplayList(
         const nestedFailure = visit(child, depth + 1, layer, childCompositeGroups, placement);
         if (nestedFailure) return nestedFailure;
       }
+      if (choiceId) leafCounts.set(choiceId, leaves.length - firstLeaf);
       return null;
     }
     leaves.push({ layer, node, compositeGroups, ...(scale9 ? { scale9 } : {}) });
@@ -3898,7 +3924,16 @@ function flattenResolvedDisplayList(
   if (displayList.resolvedNodeCount > 100_000 || visited > displayList.resolvedNodeCount) {
     return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Resolved display-list count is inconsistent or exceeds its budget' };
   }
-  return { ok: true, leaves, groupCount, expandedSymbolCount, scale9Diagnostics: [...scale9Diagnostics] };
+  if (symbolChoices) {
+    symbolChoices.items = symbolChoices.items.filter(({ id }) => {
+      const count = leafCounts.get(id) ?? 0;
+      return count > 0 && count < leaves.length;
+    });
+    if (visibility?.hiddenId && !symbolChoices.items.some(({ id }) => id === visibility.hiddenId)) {
+      return { ok: false, code: 'INVALID_REQUEST', message: '当前画面找不到可单独隐藏的这个元件，请重新选择。' };
+    }
+  }
+  return { ok: true, leaves, groupCount, expandedSymbolCount, symbolChoices, scale9Diagnostics: [...scale9Diagnostics] };
 }
 
 /**
@@ -3931,7 +3966,7 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
     }
   }
 
-  const flattened = flattenResolvedDisplayList(displayList, shapeBlocks);
+  const flattened = flattenResolvedDisplayList(displayList, shapeBlocks, renderTargetId, input.symbolVisibility);
   if (!flattened.ok) return flattened;
 
   const frameBlurIdByLayer = new Map<FlaResolvedDisplayLayer, string>();
@@ -4956,6 +4991,7 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
     pathCommandCount,
     firstFillColor,
     hasRenderablePath: fillRegionCount > 0 || strokePathCount > 0,
+    ...(flattened.symbolChoices ? { symbolChoices: flattened.symbolChoices } : {}),
     ...(maskWarnings.size ? { maskWarning: [...maskWarnings].join('；').slice(0, 500) } : {}),
     ...(ikPoseWarning ? { ikPoseWarning } : {}),
     ...(projectionWarning ? { projectionWarning } : {}),

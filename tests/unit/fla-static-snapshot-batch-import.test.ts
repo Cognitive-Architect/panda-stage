@@ -108,6 +108,26 @@ function createContext() {
 }
 
 describe('FLA static snapshot batch import settlement', () => {
+  it('imports a hidden occurrence only for its confirmed pose and never imports a pending edit', async () => {
+    const { client, first, options } = createContext();
+    const key = flaStaticSnapshotCandidateKey(first);
+    const symbolVisibility = { hiddenId: 'a'.repeat(24) };
+    const receipt = await runFlaStaticSnapshotBatchImport({
+      ...options,
+      previews: { ...options.previews, [key]: { ...options.previews[key]!, symbolVisibility } },
+    });
+    expect(receipt.items[0]?.status).toBe('imported');
+    expect(vi.mocked(client.preview).mock.calls.map(([request]) => request.symbolVisibility))
+      .toEqual([symbolVisibility, undefined]);
+    const pending = await runFlaStaticSnapshotBatchImport({
+      ...options,
+      selectedEntries: [{ ...first, unchecked: true }],
+      previews: { [key]: { status: 'checking', symbolVisibility } },
+    });
+    expect(pending.items[0]?.status).toBe('failed');
+    expect(client.commit).toHaveBeenCalledTimes(2);
+  });
+
   it('verifies a frozen unchecked target before any commit and uses the confirmed request', async () => {
     const { client, first, options } = createContext();
     const receipt = await runFlaStaticSnapshotBatchImport({

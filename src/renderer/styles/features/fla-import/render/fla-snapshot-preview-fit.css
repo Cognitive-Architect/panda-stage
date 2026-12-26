@@ -4,3 +4,27 @@
   max-width: 100%;
   max-height: 100%;
 }
+
+.fla-snapshot-preview-stage:has(.fla-snapshot-symbol-picker) {
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.fla-snapshot-symbol-picker {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  position: relative;
+  min-width: 0;
+  padding: 4px 8px;
+  justify-self: stretch;
+  background: var(--ui-color-surface-panel);
+  white-space: nowrap;
+}
+
+.fla-snapshot-symbol-picker select {
+  min-width: 0;
+  max-width: 70%;
+  text-overflow: ellipsis;
+}

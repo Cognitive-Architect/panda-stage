@@ -7,7 +7,7 @@ import type { DesktopFlaSequenceManifest, DesktopAutomationRendererRequest, Desk
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
 import type { FlaVideoPreviewRequest, FlaVideoPreviewResponse } from '../../shared/fla-video-api';
 import type { FlaInspectionResponse } from '../../shared/fla-import-api';
-import type { FlaRenderTarget, FlaRenderableTargetCatalogOptions, FlaStaticSnapshotPreviewResponse } from '../../shared/fla-static-snapshot-api';
+import type { FlaRenderTarget, FlaRenderableTargetCatalogOptions, FlaStaticSnapshotPreviewResponse, FlaSymbolVisibility } from '../../shared/fla-static-snapshot-api';
 import type { FlaStaticSnapshotRenderSession } from '../services/fla-static-snapshot-render-session';
 import type { FlaCharacterCreateRequest } from '../../shared/fla-character-create-api';
 import type { FlaGraphicInstanceCommitRequest } from '../../shared/fla-graphic-instance-api';
@@ -41,13 +41,15 @@ type SequenceServices = {
 };
 
 type SnapshotImport = Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.snapshot.import' }>;
+type ShownSnapshot = { snapshot: SnapshotImport['snapshot']; symbolVisibility?: FlaSymbolVisibility };
 type SnapshotPreview = {
+  symbolVisibility?: FlaSymbolVisibility;
   id: string;
   target: FlaRenderTarget;
   started?: boolean;
   cancelled?: boolean;
   response?: Pick<Extract<FlaStaticSnapshotPreviewResponse, { ok: true }>,
-    'ok' | 'sha256' | 'maskWarning' | 'ikPoseWarning' | 'projectionWarning'>
+    'ok' | 'sha256' | 'maskWarning' | 'ikPoseWarning' | 'projectionWarning' | 'symbolChoices'>
     | Extract<FlaStaticSnapshotPreviewResponse, { ok: false }>;
 };
 type Job = {
@@ -64,7 +66,7 @@ type Job = {
   targets?: Map<string, FlaRenderTarget>;
   previewTail?: Promise<void>;
   previews?: Map<string, SnapshotPreview>;
-  shown?: Map<string, SnapshotImport['snapshot']>;
+  shown?: Map<string, ShownSnapshot>;
   metrics?: {
     operationCount: number;
     preparedCount: number;
@@ -126,7 +128,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
   };
   const targetKey = (target: FlaRenderTarget) => `${target.renderTargetId}:${target.selectedFrameIndex ?? 0}`;
   const findPreview = (job: Job | undefined, previewId: string) => job?.previews?.get(previewId);
-  function renderSnapshot(job: Job, sessionId: string, target: FlaRenderTarget, refetch = false) {
+  function renderSnapshot(job: Job, sessionId: string, target: FlaRenderTarget, symbolVisibility?: FlaSymbolVisibility, refetch = false) {
     const previews = job.previews ??= new Map<string, SnapshotPreview>();
     while (previews.size >= MAX_RETAINED_PREVIEWS) {
       const oldestNonOk = [...previews.entries()].find(([, entry]) => entry.cancelled || (entry.response && !entry.response.ok));
@@ -135,7 +137,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       previews.delete(oldestSettled[0]);
     }
     const id = randomUUID();
-    const preview: SnapshotPreview = { id, target };
+    const preview: SnapshotPreview = { id, target, symbolVisibility };
     previews.set(id, preview);
     const metrics = ensureMetrics(job);
     metrics.operationCount += 1;
@@ -152,15 +154,15 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (preview.cancelled || live(job.id)?.job !== job || previews.get(id) !== preview) return;
       preview.started = true;
       const response = await snapshots!.preview({ format: 'fla-static-snapshot-preview', version: 1, requestId: id,
-        sessionId, target });
+        sessionId, target, symbolVisibility });
       if (preview.cancelled || job.cancelled || previews.get(id) !== preview) return;
       if (!response.ok) {
         preview.response = response;
         return;
       }
       // Only the render session owns PNGs and their eviction budget.
-      const { sha256, maskWarning, ikPoseWarning, projectionWarning } = response;
-      preview.response = { ok: true, sha256, maskWarning, ikPoseWarning, projectionWarning };
+      const { sha256, maskWarning, ikPoseWarning, projectionWarning, symbolChoices } = response;
+      preview.response = { ok: true, sha256, maskWarning, ikPoseWarning, projectionWarning, symbolChoices };
       if (metrics.firstReadyMs === undefined && metrics.firstPreviewRequestedAt !== undefined) {
         metrics.firstReadyMs = Date.now() - metrics.firstPreviewRequestedAt;
       }
@@ -421,7 +423,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return ok({ jobId: id, sessionId: result.sessionId, candidates: items.map(item => ({ ...item, status: 'unverified' })),
         total: page.directory?.total ?? 0, nextOffset: page.directory?.hasMore ? (directory?.offset ?? 0) + items.length : null });
     },
-    preview(id: string, candidateId: string, frameIndex?: number): DesktopAutomationResult {
+    preview(id: string, candidateId: string, frameIndex?: number, symbolVisibility?: FlaSymbolVisibility): DesktopAutomationResult {
       const current = live(id);
       if (!current) return missing();
       if (!snapshots) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA snapshot renderer is unavailable.' };
@@ -431,7 +433,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const selectedFrameIndex = frameIndex ?? candidate.selectedFrameIndex ?? 0;
       if (selectedFrameIndex >= candidate.frameCount) return { ok: false, code: 'INVALID_REQUEST', message: 'The frame is outside the selected source target.' };
       const target = { ...candidate, selectedFrameIndex };
-      const rendered = renderSnapshot(job, result.sessionId, target);
+      const rendered = renderSnapshot(job, result.sessionId, target, symbolVisibility);
       if (!rendered) return { ok: false, code: 'UNAVAILABLE', message: 'Too many FLA previews are currently running.' };
       return ok({ jobId: id, previewId: rendered.preview.id, status: 'running' });
     },
@@ -442,7 +444,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (preview.cancelled) return ok({ jobId: id, previewId, status: 'cancelled' });
       if (!preview.response) return ok({ jobId: id, previewId, status: 'running' });
       if (!preview.response.ok) return ok({ jobId: id, previewId, status: 'failed', error: preview.response.error });
-      const { maskWarning, ikPoseWarning, projectionWarning } = preview.response;
+      const { maskWarning, ikPoseWarning, projectionWarning, symbolChoices } = preview.response;
       // The formal renderer owns the retained image. Do not offer stale data for commit.
       const confirmed = snapshots?.getConfirmedPreview(previewId);
       if (!confirmed || confirmed.sessionId !== current.result.sessionId) {
@@ -458,11 +460,12 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const snapshot = { source: { basename: sourceLabel, sha256: sourceSha256 }, target: preview.target,
         preview: { byteLength: bytes.byteLength, width, height, sha256 } };
       // Keep small receipts for delivered previews, never an extra PNG.
-      const shown = current.job.shown ??= new Map<string, SnapshotImport['snapshot']>();
-      shown.set(previewId, snapshot);
+      const shown = current.job.shown ??= new Map<string, ShownSnapshot>();
+      shown.set(previewId, { snapshot, symbolVisibility: preview.symbolVisibility });
       if (shown.size > 64) shown.delete(shown.keys().next().value!);
       return ok({ jobId: id, previewId, status: 'completed',
         snapshot,
+        ...(symbolChoices ? { symbolChoices } : {}),
         metrics: publicMetrics(current.job),
         mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
         ...(maskWarning ? { maskWarning } : {}), ...(ikPoseWarning ? { ikPoseWarning } : {}),
@@ -491,25 +494,25 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!command.refreshExpired || !snapshots || !current || current.result.sessionId !== inspectionSessionId) return;
       const { job } = current;
       const shown = job.shown?.get(previewId);
-      if (!shown || !isDeepStrictEqual(shown, snapshot)) return;
+      if (!shown || !isDeepStrictEqual(shown.snapshot, snapshot)) return;
       const existing = findPreview(job, previewId);
       if (existing && !existing.cancelled && existing.response?.ok && snapshots.getConfirmedPreview(previewId)) {
         ensureMetrics(job).reusedCount += 1;
         return previewId;
       }
-      const selectedFrame = shown.target.selectedFrameIndex ?? 0;
+      const selectedFrame = snapshot.target.selectedFrameIndex ?? 0;
       const sameTargetInFlight = [...(job.previews?.values() ?? [])].some(entry =>
         !entry.response && !entry.cancelled &&
-        entry.target.renderTargetId === shown.target.renderTargetId &&
+        entry.target.renderTargetId === snapshot.target.renderTargetId &&
         (entry.target.selectedFrameIndex ?? 0) === selectedFrame);
       if (sameTargetInFlight) return;
-      const rendered = renderSnapshot(job, inspectionSessionId, shown.target, true);
+      const rendered = renderSnapshot(job, inspectionSessionId, snapshot.target, shown.symbolVisibility, true);
       if (!rendered) return;
       const { preview, done } = rendered;
       await done;
       if (findPreview(live(jobId)?.job, preview.id) !== preview || preview.cancelled || !preview.response?.ok ||
-          preview.response.sha256 !== shown.preview.sha256 || !snapshots.getConfirmedPreview(preview.id)) return;
-      const retainedShown = job.shown ??= new Map<string, SnapshotImport['snapshot']>();
+          preview.response.sha256 !== snapshot.preview.sha256 || !snapshots.getConfirmedPreview(preview.id)) return;
+      const retainedShown = job.shown ??= new Map<string, ShownSnapshot>();
       retainedShown.set(preview.id, shown);
       if (retainedShown.size > 64) retainedShown.delete(retainedShown.keys().next().value!);
       // Commit still checks the full identity, pinned pixels and Project revision.

@@ -99,7 +99,7 @@ import { FlaCharacterCreateRequestSchema } from './fla-character-create-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
 import { FlaVideoImportRequestSchema, FlaVideoPreviewRequestSchema } from './fla-video-api';
 import { FlaFrameSequenceCommitRequestSchema, FlaFrameSequenceRangeSchema } from './fla-frame-sequence-api';
-import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
+import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema, FlaSymbolVisibilitySchema } from './fla-static-snapshot-api';
 import { FlaPartPickSchema } from './fla-part-preview-api';
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
 import { AssetImportErrorSchema, ReferenceMediaRangeSchema, SelectedSourceVersionSchema } from './asset-import-api';
@@ -2118,7 +2118,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('session.info') }),
   z.strictObject({ name: z.literal('fla.inspect.catalog'), jobId: z.uuid(),
     includeAuthoredStates: z.boolean().optional(), directory: FlaRenderableTargetDirectoryQuerySchema.optional() }),
-  z.strictObject({ name: z.literal('fla.inspect.preview'), jobId: z.uuid(),
+  z.strictObject({ name: z.literal('fla.inspect.preview'), jobId: z.uuid(), symbolVisibility: FlaSymbolVisibilitySchema.optional(),
     candidateId: FlaRenderTargetIdSchema, frameIndex: TimeMsSchema.max(99_999).optional() }),
   z.strictObject({ name: z.literal('fla.inspect.preview.status'), jobId: z.uuid(), previewId: z.uuid() }),
   z.strictObject({ name: z.literal('fla.inspect.video'), jobId: z.uuid(), videoName: FlaVideoPreviewRequestSchema.shape.videoName,

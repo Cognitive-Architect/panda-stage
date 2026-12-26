@@ -243,6 +243,32 @@ function pickFirst<T>(arr: ReadonlyArray<T> | undefined): T | null {
 
 // ---- Tests ----
 describe('R1-B SVG builder: catalog discovery', () => {
+  it('hides one occurrence by preview identity above the parts limit and restores the source', async () => {
+    const bytes = await buildSyntheticFla({
+      symbolName: 'Smile',
+      sceneSymbolNames: Array.from({ length: 26 }, () => 'Smile'),
+    });
+    const catalog = await buildRenderableTargetCatalog(bytes);
+    if (!catalog.ok) throw new Error(catalog.message);
+    const target = catalog.entries.find((entry) => entry.target.kind === 'scene')!.target;
+    const preview = (hiddenId?: string) =>
+      buildSvgForRenderTarget(bytes, target, undefined, undefined, { symbolVisibility: { hiddenId } });
+    const original = await preview();
+    if (!original.ok) throw new Error(original.message);
+    const choices = original.symbolChoices!;
+    expect(choices?.items).toHaveLength(26);
+    expect(choices.items[25]).toMatchObject({ name: 'Smile', occurrence: 26 });
+    expect(new Set(choices.items.map((item) => item.id)).size).toBe(26);
+    const hidden = await preview(choices.items[25]!.id);
+    if (!hidden.ok) throw new Error(hidden.message);
+    expect(hidden.svg.match(/<g opacity="0"/gu)).toHaveLength(1);
+    expect(hidden).toMatchObject({ width: original.width, height: original.height, symbolChoices: choices });
+    expect(await preview('0'.repeat(24))).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    const restored = await buildSvgForRenderTarget(bytes, target);
+    expect(restored).toMatchObject({ ok: true, svg: original.svg });
+    expect(restored).not.toHaveProperty('symbolChoices');
+  });
+
   it('applies symbol alpha to the composed Graphic as one opacity group', () => {
     const transform = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
     const shape = (shapeId: string) => ({ kind: 'shape' as const, shapeId, localTransform: transform, worldTransform: transform });

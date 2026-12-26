@@ -56,6 +56,31 @@ afterEach(async () => {
 });
 
 describe('Snapshot failure recovery (#1107)', () => {
+  it('previews one hidden occurrence, then restores the original from the same picker', async () => {
+    const hiddenId = 'a'.repeat(24);
+    client.preview.mockImplementation(async (request: FlaStaticSnapshotPreviewRequest) => ({
+      ...ready(request),
+      sha256: (request.symbolVisibility?.hiddenId ? 'd' : 'b').repeat(64),
+      ...(request.symbolVisibility ? {
+        symbolChoices: { items: [{ id: hiddenId, name: '人物/红脸', occurrence: 2 }], truncated: false },
+      } : {}),
+    }));
+    await render();
+    const picker = () => container.querySelector<HTMLSelectElement>('select[aria-label="隐藏元件"]');
+    expect(picker()?.textContent).toContain('红脸');
+    for (const id of [hiddenId, '']) {
+      await act(async () => {
+        const select = picker()!;
+        select.value = id;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flush();
+      expect(picker()?.value).toBe(id);
+      expect(client.preview.mock.calls.at(-1)?.[0].symbolVisibility.hiddenId ?? '').toBe(id);
+      expect(container.querySelector('[data-testid="fla-snapshot-preview-image"]')).not.toBeNull();
+    }
+  });
+
   it('shows one centered recovery group with collapsed diagnostics and retries this candidate', async () => {
     client.preview.mockResolvedValueOnce({ ok: false, error: { code: 'RENDERER_CRASH', message: 'ERR_FAILED raster worker' } });
     await render();
