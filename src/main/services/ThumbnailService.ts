@@ -33,7 +33,7 @@ export class ThumbnailGenerationError extends Error {
 }
 
 export class FFmpegThumbnailGenerator implements ThumbnailGenerator {
-  constructor(private readonly ffmpegPath: string) {}
+  constructor(private readonly ffmpegPath: string, private readonly maxEdge: number = THUMBNAIL_MAX_EDGE) {}
 
   async generate(
     sourcePath: string,
@@ -42,8 +42,8 @@ export class FFmpegThumbnailGenerator implements ThumbnailGenerator {
     sourceHeight: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    const boxWidth = Math.min(THUMBNAIL_MAX_EDGE, sourceWidth);
-    const boxHeight = Math.min(THUMBNAIL_MAX_EDGE, sourceHeight);
+    const boxWidth = Math.min(this.maxEdge, sourceWidth);
+    const boxHeight = Math.min(this.maxEdge, sourceHeight);
     const args = [
       '-v',
       'error',

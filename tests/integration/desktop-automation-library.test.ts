@@ -11,6 +11,23 @@ import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 
 const exec = promisify(execFile);
 
+const ffmpegPath = process.env.PANDA_TEST_FFMPEG ??
+  (process.platform === 'win32' ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
+
+it('keeps detail for an explicit side-by-side view without enlarging the thumbnail cache', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-compare-'));
+  try {
+    const source = path.resolve('tests/fixtures/fla-object-motion/animate-5.png');
+    const width = async (generator: FFmpegThumbnailGenerator) => {
+      const output = path.join(dir, 'preview.png');
+      await generator.generate(source, output, 480, 320);
+      return (await readFile(output)).readUInt32BE(16);
+    };
+    expect(await width(new FFmpegThumbnailGenerator(ffmpegPath))).toBe(256);
+    expect(await width(new FFmpegThumbnailGenerator(ffmpegPath, 1024))).toBe(480);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 it('discovers two authorized roots without an editor, keeping duplicate names and stable pages', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-cli-library-'));
   const a = path.join(dir, '素材 甲');
@@ -29,8 +46,7 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
   const cli = path.resolve('scripts/panda-live.cjs');
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null,
     userData: dir, cliFile: cli, appVersion: '0.1.0',
-    thumbnailGenerator: new FFmpegThumbnailGenerator(process.env.PANDA_TEST_FFMPEG ??
-      (process.platform === 'win32' ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg')),
+    thumbnailGenerator: new FFmpegThumbnailGenerator(ffmpegPath),
   });
   try {
     const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;

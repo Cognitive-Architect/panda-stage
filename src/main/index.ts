@@ -867,9 +867,10 @@ async function initialize(): Promise<void> {
     },
     readSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
   };
+  const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
   removeProjectResourceImportIpcHandlers =
     registerProjectResourceImportIpcHandlers({
-      flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => thumbnailGenerator),
+      flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview),
       getMainWindow: () => mainWindow,
       projectResourceImportService,
       resourceLibrary: { ...resourceLibrary, chooseDirectory: async window => {
