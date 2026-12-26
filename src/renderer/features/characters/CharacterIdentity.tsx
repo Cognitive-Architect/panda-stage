@@ -334,12 +334,14 @@ function CharacterAvatarVisual({
       {graphicSource && !graphicFailed ? (
         <GraphicFacePreview
           label={character.name}
+          flipX={defaultExpression?.flipX}
           onThumbnailResult={setGraphicResult}
           source={graphicSource}
         />
       ) : thumbnail?.status === 'ready' && assetId ? (
         <img
           alt={defaultExpression ? `${character.name} 默认表情` : `${character.name} 部件`}
+          style={defaultExpression?.flipX ? { transform: 'scaleX(-1)' } : undefined}
           decoding="async"
           loading="lazy"
           onError={() => onThumbnailError(assetId)}
@@ -634,9 +636,10 @@ export function CharacterExpressionThumbnail({
         .join(' ')}
       data-thumbnail-status={status}
     >
-      {expression.visualSource ? <GraphicFacePreview source={expression.visualSource} label={expression.name} /> : thumbnail?.status === 'ready' ? (
+      {expression.visualSource ? <GraphicFacePreview flipX={expression.flipX} source={expression.visualSource} label={expression.name} /> : thumbnail?.status === 'ready' ? (
         <img
           alt={`${expression.name} 表情缩略图`}
+          style={expression.flipX ? { transform: 'scaleX(-1)' } : undefined}
           decoding="async"
           loading="lazy"
           onError={() => onThumbnailError(expression.assetId ?? '')}

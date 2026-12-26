@@ -8,6 +8,7 @@ import {
   isFlaGraphicDefinition,
   resolveCharacterPartVisualSource,
   resolveLayerVisualParts,
+  withExpressionArtwork,
   transformVisualRectByPart,
   type Character,
   type CharacterFaceGraphicSource,
@@ -664,12 +665,8 @@ function previewCharacter(
       expression,
     ]),
   );
-  const expressions = existing.expressions.map((expression) => ({
-    id: expression.id,
-    name: expression.name,
-    assetId: assets.get(expression.id)?.assetId,
-    visualSource: assets.get(expression.id)?.visualSource,
-  }));
+  const expressions = existing.expressions.map(expression =>
+    withExpressionArtwork(expression, assets.get(expression.id) ?? expression));
   const defaultExpression =
     expressions.find(
       (expression) => expression.id === existing.defaultExpressionId,

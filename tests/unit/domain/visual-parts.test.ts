@@ -311,6 +311,37 @@ describe('BFM-S03 unified visual-parts resolver', () => {
     expect(display({ zIndex: 50 }).visual?.parts.every(part => part.ownerZIndex === 50)).toBe(true);
   });
 
+  it('mirrors only the chosen drawing, composing with face orientation and leaving mouth poses untouched', () => {
+    const base = compositeProject({ head: true });
+    const actor = base.characters[0]!;
+    if (actor.mode !== 'composite') throw new Error('expected composite face');
+    actor.facePlacement.flipX = true;
+    const service = new CharacterService();
+    const changed = service.setExpressionFlipX(base, actor.id, IDS.expressionAngry, true);
+    expect(service.setExpressionFlipX(changed, actor.id, IDS.expressionAngry, true)).toBe(changed);
+    const visual = (project: Project, time: number, talk = false) => {
+      const shot = project.shots[0]!;
+      const state = evaluateShotAtTime(shot, time, project);
+      const sample = talk ? projectShotMouth(project, shot, state, DIALOGUE_ID) : state;
+      return resolveLayerVisualParts(project, shot, sample.layers.find(layer => layer.id === IDS.layerChar)!);
+    };
+    expect(visual(changed, 500).facePlacement?.flipX).toBe(false);
+    const adjusted = service.applyCompositeUpdate(changed, actor.id, {
+      facePlacement: { ...actor.facePlacement, offsetY: 32 },
+    });
+    expect(visual(adjusted, 500).parts.at(-1)?.flipX).toBe(false);
+    expect(visual(changed, 499).parts).toEqual(visual(base, 499).parts);
+    const old = visual(base, 500).parts;
+    const next = visual(changed, 500).parts;
+    expect(old.at(-1)?.flipX).toBe(true);
+    expect(next).toEqual(old.map(part => part.slot === 'face' ? { ...part, flipX: false } : part));
+    expect(visual(changed, 750, true).parts).toEqual(visual(base, 750, true).parts);
+    expect(changed.shots).toEqual(base.shots);
+    expect(changed.assets).toEqual(base.assets);
+    const restored = service.setExpressionFlipX(changed, actor.id, IDS.expressionAngry, false);
+    expect(restored.characters).toEqual(base.characters);
+  });
+
   it('resolves composite Body plus one placed Face and keeps root transform out of local geometry', () => {
     const project = compositeProject();
     const shot = project.shots[0]!;

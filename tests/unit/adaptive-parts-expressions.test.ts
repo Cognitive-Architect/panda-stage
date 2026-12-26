@@ -331,7 +331,7 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
     // Switch default expression to SMILE PNG (240x180)
     project = service.setDefaultExpression(project, characterId, smileExpr.id);
     const pngShot = project.shots[0]!;
-    const pngVisual = resolveLayerVisualParts(project, pngShot, {
+    const pngFrame = (owner: typeof project) => resolveLayerVisualParts(owner, pngShot, {
       id: layer.id,
       assetId: '',
       currentExpressionId: smileExpr.id,
@@ -347,6 +347,14 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
       visible: true,
       zIndex: layer.zIndex,
     });
+    const pngVisual = pngFrame(project);
+    const mirrored = pngFrame(service.setExpressionFlipX(project, characterId, smileExpr.id, true));
+    const determinant = (visual: typeof pngVisual) => {
+      const matrix = visual.parts[3]!.imageTransform!;
+      return matrix.a * matrix.d - matrix.b * matrix.c;
+    };
+    expect(determinant(mirrored)).toBeCloseTo(-determinant(pngVisual), 6);
+    expect(mirrored.parts.filter((_, i) => i !== 3)).toEqual(pngVisual.parts.filter((_, i) => i !== 3));
     expect(pngVisual.parts.map((p) => p.drawOrder)).toEqual([0, 1, 2, 3, 4, 5]);
     const backHairPng = pngVisual.parts[0]!;
     const frontHairPng = pngVisual.parts[5]!;

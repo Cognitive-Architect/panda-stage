@@ -364,6 +364,7 @@ export interface CharacterEditorProps {
   onAddExpression: (name: string, assetId: string) => boolean | void;
   onRenameExpression: (expressionId: string, name: string) => boolean | void;
   onSetExpressionAsset: (expressionId: string, assetId: string) => void;
+  onFlipExpression?: (expressionId: string, flipX: boolean) => void;
   onSetExpressionSource?: (expressionId: string, source: CharacterFaceSource) => void;
   onAddGraphicExpression?: (name: string, source: CharacterFaceGraphicSource) => boolean | void;
   onSetTalkingAnimation?: (animationId: string | null, playback?: TalkingAnimationPlayback) => void;
@@ -411,6 +412,7 @@ export function CharacterEditor({
   onAddExpression,
   onRenameExpression,
   onSetExpressionAsset,
+  onFlipExpression,
   onSetExpressionSource,
   onAddGraphicExpression,
   onSetMouthSource,
@@ -1270,6 +1272,7 @@ export function CharacterEditor({
                 onRemove={onRemoveExpression}
                 onRename={onRenameExpression}
                 onSetAsset={onSetExpressionAsset}
+                onFlip={onFlipExpression}
                 onSetSource={onSetExpressionSource}
                 onAddGraphic={onAddGraphicExpression}
                 onRequestResourceSwap={floatMode ? (request) => {
@@ -1539,6 +1542,7 @@ export function CharacterEditor({
             : shownExpression?.assetId
               ? { kind: 'image', assetId: shownExpression.assetId }
               : null;
+    const flipExpression = !talkingFace && !mouthPoseSource && !showMouth && shownExpression?.flipX;
     const shownAssetId = shownVisual?.kind === 'image' ? shownVisual.assetId : undefined;
     const shownAsset = shownAssetId ? imageAssets.find(asset => asset.id === shownAssetId) : undefined;
     const shownThumbnail = shownAssetId ? thumbnails[shownAssetId] : undefined;
@@ -2140,9 +2144,9 @@ export function CharacterEditor({
               }}
             /> : null
           ) : shownVisual?.kind === 'fla-graphic' ? (
-            <GraphicFacePreview evaluatedGraphic={shownVisual.evaluatedGraphic} source={shownVisual.source} label={character.name} />
+            <GraphicFacePreview flipX={flipExpression} evaluatedGraphic={shownVisual.evaluatedGraphic} source={shownVisual.source} label={character.name} />
           ) : shownAsset && projectSnapshot ? (
-            <CharacterSingleImagePreview asset={shownAsset} preloadAssets={talkingPreloadAssets} projectRoot={projectSnapshot.projectRoot} label={character.name} thumbnail={shownThumbnail} />
+            <CharacterSingleImagePreview flipX={flipExpression} asset={shownAsset} preloadAssets={talkingPreloadAssets} projectRoot={projectSnapshot.projectRoot} label={character.name} thumbnail={shownThumbnail} />
           ) : (
             <CharacterThumbnailFallback assetConfigured={Boolean(shownVisual || defaultExpression)} assetResolved={shownVisual ? Boolean(shownAsset) : defaultAssetResolved} thumbnail={shownVisual ? shownThumbnail : defaultThumbnail} />
           )}
@@ -2377,9 +2381,10 @@ export function CharacterEditor({
                 (defaultAssetResolved ? 'loading' : 'missing')
               }
             >
-              {defaultExpression?.visualSource ? <GraphicFacePreview source={defaultExpression.visualSource} label={character.name} /> : defaultThumbnail?.status === 'ready' && defaultImageAssetId ? (
+              {defaultExpression?.visualSource ? <GraphicFacePreview flipX={defaultExpression.flipX} source={defaultExpression.visualSource} label={character.name} /> : defaultThumbnail?.status === 'ready' && defaultImageAssetId ? (
                 <img
                   alt={character.name + ' 默认表情'}
+                  style={defaultExpression?.flipX ? { transform: 'scaleX(-1)' } : undefined}
                   onError={() =>
                     onThumbnailError(defaultImageAssetId)
                   }
@@ -2740,6 +2745,7 @@ export function CharacterEditor({
           onRemove={onRemoveExpression}
           onRename={onRenameExpression}
           onSetAsset={onSetExpressionAsset}
+          onFlip={onFlipExpression}
           onSetSource={onSetExpressionSource}
           onAddGraphic={onAddGraphicExpression}
           onSetDefault={onSetDefaultExpression}

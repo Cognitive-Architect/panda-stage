@@ -13,8 +13,9 @@ import './graphic-face-picker.css';
 export type GraphicFacePreviewResult = 'pending' | 'ready' | 'failed';
 
 /** Uses the same structured renderer and decoded-image cache contract as Stage. */
-export function GraphicFacePreview({ source, evaluatedGraphic, label = '表情预览', onResult, onThumbnailResult }: {
+export function GraphicFacePreview({ source, flipX, evaluatedGraphic, label = '表情预览', onResult, onThumbnailResult }: {
   source: Extract<MouthPoseSource, { kind: 'fla-graphic' }>;
+  flipX?: boolean;
   evaluatedGraphic?: EvaluatedFlaGraphicVisual;
   label?: string;
   onResult?: (snapshot: EditorProjectSnapshot, result: GraphicFacePreviewResult) => void;
@@ -115,7 +116,7 @@ export function GraphicFacePreview({ source, evaluatedGraphic, label = '表情�
   const thumbnailScale = resolved ? Math.min(1, 480 / resolved.width, 360 / resolved.height) : 1;
   const width = resolved ? Math.max(1, Math.round(resolved.width * thumbnailScale)) : 240;
   const height = resolved ? Math.max(1, Math.round(resolved.height * thumbnailScale)) : 180;
-  return <canvas ref={canvas} width={width} height={height} role="img" aria-label={failed || !resolved ? `${label}：素材不可用` : label} data-first-frame={source.firstFrame} />;
+  return <canvas ref={canvas} style={flipX ? { transform: 'scaleX(-1)' } : undefined} width={width} height={height} role="img" aria-label={failed || !resolved ? `${label}：素材不可用` : label} data-first-frame={source.firstFrame} />;
 }
 
 export function TalkingAnimationPicker({ animationId, playback, onApply, disabled, active = true, forClaim = false, forExpression = false }: {

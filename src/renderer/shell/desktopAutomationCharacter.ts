@@ -129,6 +129,7 @@ function editDefinition(
       next = characters.addExpression(project, characterId, edit.source.kind === 'image'
         ? { name: edit.name, assetId: edit.source.assetId } : { name: edit.name, visualSource: edit.source });
       break;
+    case 'expression.flip': next = characters.setExpressionFlipX(project, characterId, edit.expressionId, edit.flipX); break;
     case 'expression.rename': next = characters.renameExpression(project, characterId, edit.expressionId, edit.name); break;
     case 'expression.source':
       guardFace(edit.source);

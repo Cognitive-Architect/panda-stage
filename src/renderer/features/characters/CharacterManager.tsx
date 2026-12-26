@@ -1499,6 +1499,9 @@ export function CharacterManager({
             );
             if (next) showBindingReminder(next, [assetId]);
           }}
+          onFlipExpression={(expressionId, flipX) => {
+            if (selectedCharacter) mutate(() => characterStore.setExpressionFlipX(selectedCharacter.id, expressionId, flipX));
+          }}
           onSetExpressionSource={(expressionId, source) => {
             if (selectedCharacter) mutate(() => characterStore.setExpressionVisualSource(selectedCharacter.id, expressionId, source));
           }}

@@ -20,6 +20,7 @@ import {
   isFlaGraphicDefinition,
   resolveCharacterPartVisualSource,
   resolveExpressionVisualSource,
+  withExpressionArtwork,
   type AdaptivePartsFaceBinding,
   type AdaptivePartsHeadMotionBinding,
   type CharacterFaceSource,
@@ -1403,6 +1404,17 @@ export class CharacterService {
     });
   }
 
+  setExpressionFlipX(project: Project, characterId: string, expressionId: string, flipX: boolean): Project {
+    const character = this.expressionHostCharacter(project, characterId, { requireFaceBinding: true });
+    const current = this.expression(character, expressionId);
+    if (Boolean(current.flipX) === flipX) return project;
+    const edited = { ...current };
+    if (flipX) edited.flipX = true;
+    else delete edited.flipX;
+    const expressions = character.expressions!.map(row => row.id === expressionId ? edited : row);
+    return this.replaceCharacter(project, { ...character, expressions });
+  }
+
   renameExpression(
     project: Project,
     characterId: string,
@@ -1439,7 +1451,7 @@ export class CharacterService {
     const currentExpressions = character.expressions ?? [];
     const expressions = currentExpressions.map((candidate) =>
       candidate.id === expression.id
-        ? { id: candidate.id, name: candidate.name, ...fields }
+        ? withExpressionArtwork(candidate, fields)
         : candidate,
     );
     return this.replaceCharacter(project, {
@@ -1960,11 +1972,7 @@ export class CharacterService {
         'A composite Character update must preserve every Expression identity.',
       );
     }
-    return character.expressions.map((expression) => ({
-      id: expression.id,
-      name: expression.name,
-      ...byExpressionId.get(expression.id)!,
-    }));
+    return character.expressions.map(expression => withExpressionArtwork(expression, byExpressionId.get(expression.id)!));
   }
 
   private sameCompositeDefinition(
