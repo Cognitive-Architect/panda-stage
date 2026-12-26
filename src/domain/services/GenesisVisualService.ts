@@ -33,6 +33,7 @@ export function planGenesisVisual(
 ): { project: Project; layer: Layer; note?: string } {
   const shot = project.shots.find(({ id }) => id === edit.shotId);
   if (!shot) throw new Error('镜头已不存在。');
+  if (edit.kind === 'expression-tone') throw new Error('表情底色须通过原图试色。');
   if (edit.kind === 'skin-recolor') throw new Error('改色造型须通过局部服饰预演。');
   if (edit.kind === 'prop-external-review') throw new Error('外制范围核对不写入工程。');
   if (edit.kind === 'prop-cutout') {

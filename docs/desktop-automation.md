@@ -655,6 +655,7 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 ### Genesis 视觉图层
 
 `visual.plan` 接收 `session` 与 `edit`，返回只读候选的 `token`、`revision` 与 `layerId`。编辑类型为
+- 在「表情 → 表情底色」试色，或传 `{kind: "expression-tone", shotId, layerId, color: "#fae2da"}`。调整组合角色或已绑脸分件角色的 PNG 表情，作用于角色定义，保留造型与单次出场的替换图。可点选尚未出场的表情临时试看，保存不写入表情切换。可用 `expressionIds` 指定其中几张，`alsoCharacterIds` 指定另几个使用相同表情原图的姿态。以原图白色对应目标色按通道相乘，黑色与透明度保持原样。同原图、同色且文件完好时复用上次结果。重新选色从原图开始，`#ffffff` 恢复原色。整图角色、元件、独立口型和动作不参与。先核对返回的影响范围，再用 `visual.apply` 保存。
 - 背景里的桌子可在视觉属性里框选源图局部，或用 `visual.plan` 的 `prop-cutout`：传 `shotId/backgroundLayerId/sourceVersion/crop`（文件 SHA-256 和原图像素边界）。`foreground` 选 `crop`（本地 PNG 矩形裁片）、`placeholder`（指定颜色）或 `imported`（工程里已导入的同尺寸图片）；`repair` 必须选 `clean-plate`（同尺寸清洁底图）或 `color-fill`（明确暂用补色，不是自动还原）。只接受不透明、未做动态变换或效果／遮罩处理的背景；保留给角色表情的图片不可回填。只有 `visual.apply` 才保存，取消预演不写；新裁片和补色使用独立的素材身份，同字节也不沿用别的素材许可。正式结果保留原图、背景原定位和所有现有动作／音轨。独立道具沿用普通图层动作和 `replace` 换人工成品，可用 `prop-placeholder` 按原框回退占位，不影响已写键。`prop-external-review` 仅核对 M30 当前文件版本对外记录、声明允许的 `bounds:{allowedCrop,currency,maxCostMinor,maxAttempts}` 与 `requested:{currency,costMinor,attempts}`；已有独立道具可用 `propLayerId` 查原范围。范围不足不产生提交凭证；满足也只返回外制不可用、未调用，不发送任何图像或工程。
 `create`（`shotId`、`art`、`placeholder`）、`restyle`（`shotId`、`layerId`、`art`）、
 `replace`（`shotId`、`layerId`、`assetId`）或 `finish`（`shotId`、`layerId`）。
