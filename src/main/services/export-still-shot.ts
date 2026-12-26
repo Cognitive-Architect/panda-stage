@@ -52,7 +52,8 @@ function compareRasterProof(previous: RasterProof, next: RasterProof): RasterDec
 
 /** Derived rasters only. The cache never owns source files or output paths. */
 export class ExportVisualCache {
-  private readonly rasters = new Map<string, Uint8Array>();
+  // A one-use drawing counts towards eviction but never pins its pixels.
+  private readonly rasters = new Map<string, Uint8Array | { byteLength: number }>();
   private readonly proofs = new Map<string, RasterProof>();
   private bytes = 0;
   private edition?: Uint8Array;
@@ -82,11 +83,11 @@ export class ExportVisualCache {
 
   get(key: string): Uint8Array | undefined {
     const hit = this.rasters.get(key);
-    if (hit) {
+    if (hit instanceof Uint8Array) {
       this.rasters.delete(key);
       this.rasters.set(key, hit);
+      return hit;
     }
-    return hit;
   }
 
   /** A displaced MP4 may borrow unused space, never evict a raster. */
@@ -112,7 +113,7 @@ export class ExportVisualCache {
       this.rasters.delete(oldest);
       this.proofs.delete(oldest);
     }
-    this.rasters.set(key, bytes);
+    this.rasters.set(key, key.startsWith('local:once:') ? { byteLength: bytes.byteLength } : bytes);
     if (proof) this.proofs.set(key, proof);
     this.bytes += bytes.byteLength;
     if (this.edition && (this.bytes + this.edition.byteLength > this.budget || this.rasters.size >= MAX_ENTRIES)) {
@@ -126,7 +127,7 @@ export class ExportVisualCache {
   }
 
   publishTo(target: ExportVisualCache): void {
-    for (const [key, bytes] of this.rasters) if (!key.startsWith('local:')) target.retain(key, bytes, this.proofs.get(key));
+    for (const [key, bytes] of this.rasters) if (!key.startsWith('local:') && bytes instanceof Uint8Array) target.retain(key, bytes, this.proofs.get(key));
   }
 }
 
@@ -253,7 +254,10 @@ export function prepareFrozenVisualReuse(
       if (!owner) {
         // Whole exports use the plan only to rule out single-use drawings.
         // For repeats, keep the writer's original asset and time comparison.
-        for (const [sample, key] of poses) if (repeatsInPlan.has(key)) poses.delete(sample);
+        for (const [sample, key] of poses) {
+          if (repeatsInPlan.has(key)) poses.delete(sample);
+          else poses.set(sample, 'local:once:' + sample);
+        }
         repeatsInPlan.clear();
         return;
       }
@@ -283,7 +287,7 @@ export function prepareFrozenVisualReuse(
             return pending.has(key) || (poses.has(shotId + ':' + (timeMs - step)) &&
               poses.has(shotId + ':' + (timeMs + step))) ? key : undefined;
           }
-          if (key) return repeatsInPlan.has(key) ? key : undefined;
+          if (key) return key.startsWith('local:once:') || repeatsInPlan.has(key) ? key : undefined;
         }
         try { return repeats.get(shotId)?.(timeMs); }
         catch {
