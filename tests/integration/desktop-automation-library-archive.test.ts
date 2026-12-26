@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
@@ -54,7 +54,7 @@ it('keeps the ZIP and inner paths separate, pins the exact member, and never ext
     const picked = await inspect();
     if (!picked.ok) throw Error(picked.message);
     const version = String(picked.data.version);
-    expect(picked.data.selected).toBe(file);
+    expect(picked.data.selected).toBe(await realpath(file));
     const selected = await readFlaSourceBytes(file, signal, version);
     expect(selected.basename).toBe('角色.fla');
     expect(Buffer.from(selected.bytes).equals(actors[1]!)).toBe(true);
