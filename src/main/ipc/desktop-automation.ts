@@ -3171,6 +3171,14 @@ export async function startDesktopAutomation(options: {
         reply(failure('UNAVAILABLE', 'Cross-project source selection is unavailable in this session.'));
         return;
       }
+      if ((command.name === 'fla.graphic.import' || command.name === 'fla.snapshot.import' ||
+          command.name === 'fla.sequence.import' || command.name === 'fla.parts.import') && options.flaInspection) {
+        if (!await options.flaInspection.verifyLibrarySource(command.jobId)) {
+          reply(failure('NOT_FOUND', 'The selected library source changed or expired. Select and inspect it again.'));
+          return;
+        }
+        if (socket.destroyed) return;
+      }
       if ((command.name === 'fla.parts.import' || command.name === 'fla.parts.import.status') && !options.flaInspection?.hasPartPreview) {
         reply(failure('UNAVAILABLE', 'The formal FLA Part preview service is unavailable.'));
         return;

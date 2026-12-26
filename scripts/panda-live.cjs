@@ -843,6 +843,66 @@ async function runStoryboard(descriptor, input, folder) {
   return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count, allSucceeded, ...(page ? { page } : {}) } };
 }
 
+const libraryPlace = {
+  name: 'library.place', modes: ['snapshot', 'sequence', 'graphic'],
+  parameters: 'jobId, previewId from library.inspect.status, mode, session, expectedRevision, shotId. Optional position and initialScale for snapshot/sequence, startTimeMs for graphic/sequence.',
+  writes: 'One guarded import into the specified shot. Preparation never writes. No automatic fallback.',
+};
+
+async function placeLibrarySymbol(descriptor, input) {
+  const { jobId, previewId, mode, session, expectedRevision, shotId, startTimeMs, position, initialScale, ...extra } = input;
+  if (!libraryPlace.modes.includes(mode) || !session || !Number.isInteger(expectedRevision) || !shotId || !jobId || !previewId ||
+      Object.keys(extra).length || (mode === 'graphic' && (position !== undefined || initialScale !== undefined)) ||
+      (mode === 'snapshot' && startTimeMs !== undefined)) {
+    return { ok: false, code: 'INVALID_REQUEST', message: libraryPlace.parameters };
+  }
+  const inspected = await command(descriptor, 'library.inspect.status', { jobId });
+  if (!inspected.ok) return inspected;
+  if (inspected.data.status !== 'completed' || inspected.data.previewId !== previewId) {
+    return { ok: false, code: 'NOT_FOUND', message: 'Read the completed preview of this exact selection before placing it.' };
+  }
+  let next = inspected.data.actions?.[mode];
+  if (!next) return { ok: false, code: 'UNAVAILABLE', message: 'This mode is unavailable for the selected preview.' };
+  if (mode !== 'snapshot') {
+    // Prepare in the destination context. Switching projects invalidates a native plan.
+    const before = await command(descriptor, 'query', { target: { kind: 'project' } });
+    if (!before.ok) return before;
+    const active = before.data.session;
+    if (!active || session.sessionId !== active.sessionId || session.projectId !== active.projectId ||
+        session.instanceId !== active.instanceId) return { ok: false, code: 'STALE_SESSION', message: 'Read the active Project session again.' };
+    if (expectedRevision !== before.data.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'The Project changed before placement.' };
+    const native = mode === 'graphic';
+    const prepare = native ? 'fla.inspect.parts' : 'fla.inspect.sequence';
+    if (next.name !== prepare || next.params.jobId !== jobId) throw Error('Unexpected preparation for this selection.');
+    const started = await command(descriptor, prepare, next.params);
+    if (!started.ok) return started;
+    const ids = native ? { jobId, previewId: started.data.previewId } : { jobId, sequenceId: started.data.sequenceId };
+    process.stderr.write(JSON.stringify({ name: prepare, ...ids }) + '\n');
+    let result;
+    do {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      result = await command(descriptor, prepare + '.status', ids);
+      if (!result.ok) return result;
+    } while (result.data.status === 'running');
+    next = result.data.nextCommand;
+    if (result.data.status !== 'completed' || !next) {
+      return { ok: false, code: 'COMMAND_FAILED', message: result.data.selectionIssue ?? result.data.error?.message ??
+        result.data.reason ?? 'This preparation did not produce a unique placeable target.', preparation: ids };
+    }
+  }
+  const expected = { snapshot: 'fla.snapshot.import', sequence: 'fla.sequence.import', graphic: 'fla.graphic.import' }[mode];
+  if (next.name !== expected || next.params.jobId !== jobId ||
+      (mode === 'snapshot' && next.params.previewId !== previewId)) throw Error('Unexpected import for this selection.');
+  const placement = mode === 'graphic' ? { shotId, startTimeMs } : { placement: { shotId, position, initialScale, startTimeMs } };
+  try {
+    const result = await command(descriptor, expected, { ...next.params, ...placement, session, expectedRevision });
+    if (result.ok) result.data = { ...result.data, mode, jobId, previewId, shotId };
+    return result;
+  } catch (error) {
+    return { ok: false, code: 'CLI_ERROR', outcomeUnknown: true, message: error.message + ' Check the saved shot before retrying.' };
+  }
+}
+
 const flaBatch = {
   name: 'fla.batch', limit: 4, atomic: false,
   operations: ['library.inspect', 'fla.inspect.start', 'fla.inspect.preview', 'fla.raster.import', 'fla.snapshot.import',
@@ -1013,15 +1073,18 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   }
   if (!params || Array.isArray(params) || typeof params !== 'object') throw new Error('Parameters must be a JSON object.');
   const folder = options['--image-dir'];
+  if (name === 'help' && params.command === 'library.place') return { ok: true, data: libraryPlace };
   if (name === 'fla.batch') return runFlaBatch(descriptor, params, folder);
   if (name === 'observe.storyboard') return runStoryboard(descriptor, params, folder);
   if (name === 'help' && params.command === 'observe.storyboard') return { ok: true, data: storyboardHelp };
   if (name === 'help' && params.command === 'fla.batch') return { ok: true, data: flaBatch };
   if (folder && !visualCommands.includes(name)) throw new Error('Use --image-dir only for visual reads.');
+  if (name === 'library.place') return placeLibrarySymbol(descriptor, params);
   const result = name === 'production.submit' ? await submitProduction(descriptor, params) : await command(descriptor, name, params);
   const fullCapabilities = name === 'capabilities' && Object.keys(params).length === 0;
   if (fullCapabilities && result.ok) {
     result.data.cliFlaBatch = flaBatch;
+    result.data.cliLibraryPlace = libraryPlace;
     result.data.cliStoryboard = storyboardHelp;
   }
   if (result.ok && folder) await deliverImages(result.data, folder);

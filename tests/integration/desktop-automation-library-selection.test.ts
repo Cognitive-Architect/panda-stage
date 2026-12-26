@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -8,6 +11,7 @@ import { expect, it, vi } from 'vitest';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createDesktopFlaInspectionJobs } from '../../src/main/ipc/desktop-automation-fla';
+import { FlaPartPreviewService } from '../../src/main/services/FlaPartPreviewService';
 import { FlaImportService } from '../../src/main/services/FlaImportService';
 import { FlaStaticSnapshotRenderSession } from '../../src/main/services/fla-static-snapshot-render-session';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
@@ -52,10 +56,15 @@ it('carries the full library path from stage search through inspection to an ind
     rasterizer: { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
       cancel: () => false, close: () => undefined },
   });
+  const parts = new FlaPartPreviewService({ flaImportService: service, renderSession: snapshots,
+    rasterizer: { rasterize: async ({ width, height, pixelCount }) => ({
+      pngBytes: encodeRgbaPng({ width, height, data: Buffer.alloc(4 * pixelCount, 255) }), width, height, pixelCount,
+    }), cancel: () => false, close: () => undefined } });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots, parts);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
     cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null,
-    flaInspection: createDesktopFlaInspectionJobs(service, snapshots) });
+    flaInspection: jobs });
   try {
     const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
     const run = await desktopAutomationSocket(path.join(dir, descriptor));
@@ -73,6 +82,26 @@ it('carries the full library path from stage search through inspection to an ind
           kind: 'graphic-symbol', sourceLibraryItemName: '乙/背面', selectedFrameIndex: 0,
         } }, pngBase64: Buffer.from(pngBytes).toString('base64') });
     });
+    const { data: preview } = await run('library.inspect.status', { jobId });
+    expect(preview.actions.snapshot).toEqual({ name: 'fla.snapshot.import', params: {
+      jobId, previewId: preview.previewId, inspectionSessionId: expect.any(String), snapshot: preview.snapshot,
+    } });
+    const prepare = preview.actions.graphic;
+    expect(prepare.name).toBe('fla.inspect.parts');
+    const prepared = await run(prepare.name, prepare.params);
+    await vi.waitFor(async () => {
+      const result = await run('fla.inspect.parts.status', { jobId, previewId: prepared.data.previewId });
+      expect(result.data.status).toBe('completed');
+      expect(result.data.nextCommand).toBeUndefined();
+    });
+    const invalidPreview = await promisify(execFile)(process.execPath,
+      ['scripts/panda-live.cjs', '--session-file', path.join(dir, descriptor), 'library.place', JSON.stringify({
+        mode: 'snapshot', jobId, previewId: randomUUID(), shotId: randomUUID(), expectedRevision: 0,
+        session: { sessionId: randomUUID(), projectId: randomUUID(), instanceId: 1 },
+      })]).catch((error: { stdout: string }) => error);
+    expect(JSON.parse(invalidPreview.stdout)).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    expect(preview.actions.sequence).toBeUndefined();
+    expect(await jobs.verifyLibrarySource(jobId)).toBe(true);
     const release = await run('library.inspect.cancel', { jobId });
     expect(release.data.status).toBe('cancelled');
     expect((await run('library.inspect.status', { jobId })).data.status).toBe('cancelled');
@@ -88,10 +117,25 @@ it('carries the full library path from stage search through inspection to an ind
       });
     }
     await expect(run(next.name, { ...next.params, relativePath: '../batch-id.fla' })).rejects.toThrow('INVALID_RELATIVE_PATH');
+    const firstResult = await run(next.name, { ...next.params, libraryItemName: '甲/背面' });
+    const firstId = firstResult.data.jobId;
+    const firstActor = await vi.waitFor(async () => {
+      const first = await run('library.inspect.status', { jobId: firstId });
+      expect(first.data.status).toBe('completed');
+      return first.data;
+    });
+    const native = await run(firstActor.actions.graphic.name, firstActor.actions.graphic.params);
+    await vi.waitFor(async () => {
+      const result = await run('fla.inspect.parts.status', { jobId: firstId, previewId: native.data.previewId });
+      expect(result.data.nextCommand).toMatchObject({ name: 'fla.graphic.import',
+        params: { jobId: firstId, previewId: native.data.previewId, plan: { unitId: result.data.units[0].unitId } } });
+    });
     await writeFile(source, 'changed');
+    expect(await jobs.verifyLibrarySource(firstId)).toBe(false);
     await expect(run(next.name, next.params)).rejects.toThrow('SOURCE_CHANGED');
   } finally {
     await close();
+    parts.close();
     snapshots.close();
     await rm(dir, { recursive: true, force: true });
   }
