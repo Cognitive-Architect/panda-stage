@@ -265,8 +265,22 @@ const ExportFramePatchSchema = z.object({
   }
 });
 
-/** Only the hidden IPC transport uses patches; the formal encoder still consumes full CFR slots. */
-export const ExportFrameTransportReadySchema = z.union([ExportFrameReadySchema, ExportFramePatchSchema]);
+/** A part belongs to one in-flight canvas capture. Only the complete frame reaches the encoder. */
+export const ExportRgbPartSchema = z.object({
+  ...frameReadyShape, shotId: z.uuid(), shotLocalTimeMs: FrameTimeSchema, rgbaAttemptId: JobIdSchema,
+  rgbOffset: z.number().int().nonnegative(),
+  rgbBytes: z.instanceof(Uint8Array),
+}).strict().superRefine((part, context) => {
+  const size = part.width * part.height * 3;
+  if (part.width % 2 || part.height % 2 || part.width * part.height * 4 > MAX_RAW_EXPORT_FRAME_BYTES ||
+      !part.rgbBytes.byteLength || part.rgbOffset + part.rgbBytes.byteLength > size) {
+    context.addIssue({ code: 'custom', message: 'Invalid RGB frame part.' });
+  }
+});
+
+/** Only the hidden IPC transport uses partial images. The encoder still consumes complete CFR slots. */
+export const ExportFrameCaptureBytesSchema = z.union([ExportFrameReadySchema, ExportFramePatchSchema]);
+export const ExportFrameTransportReadySchema = z.union([ExportRgbPartSchema, ExportFrameCaptureBytesSchema]);
 
 export const ExportFrameFailedSchema = z
   .object({
@@ -409,7 +423,7 @@ export type ExportRenderFrameRequest = z.infer<
 export type ExportFrameReady = z.infer<typeof ExportFrameReadySchema>;
 export type ExportFrameTransportReady = z.infer<typeof ExportFrameTransportReadySchema>;
 // Only the isolated preload sees the canvas. Main still receives validated bytes.
-export type ExportFrameCapture<Canvas> = ExportFrameTransportReady |
+export type ExportFrameCapture<Canvas> = z.infer<typeof ExportFrameCaptureBytesSchema> |
   (Omit<Extract<ExportFrameTransportReady, { rgbaBytes: Uint8Array }>, 'rgbaBytes'> & { rgbaCanvas: Canvas; rgb24?: true });
 export type ExportFrameFailed = z.infer<typeof ExportFrameFailedSchema>;
 export type ExportJobStatus = z.infer<typeof ExportJobStatusSchema>;

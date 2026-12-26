@@ -82,9 +82,13 @@ function shotSegmentInputs(shot: Shot) {
   })]);
 }
 
+// A range can reuse drawings in another export only within its qualified shot.
+// Within one frozen job, identical drawings may also recur in other shots.
+type PlannedPose = (shotId: string, time: number, rangeKey: string, drawingKey: string) => void;
+
 export async function planShotSegments(candidate: FrozenExportInput['candidate'], visual: ReturnType<typeof visualManifest>,
   frames: Iterable<ProjectFrameScheduleEntry>, frameCount: number, route: string, encoder: string,
-  raw: boolean, signal?: AbortSignal, onPose?: (shotId: string, time: number, key: string) => void, mixedMedia = false): Promise<Layout[] | undefined> {
+  raw: boolean, signal?: AbortSignal, onPose?: PlannedPose, mixedMedia = false): Promise<Layout[] | undefined> {
   const { project } = candidate;
   const renderSettings = pictureSettings(candidate.renderSettings);
   if (visual.reason) return undefined;
@@ -141,7 +145,7 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
       if (proven && onPose && drawings) {
         const shotId = current.id;
         drawings.forEach((key, i) => {
-          if (key) onPose(shotId, group[i]!, 'local:pose:' + hash([currentCommon, shotId, key]));
+          if (key) onPose(shotId, group[i]!, 'local:pose:' + hash([currentCommon, shotId, key]), key);
         });
       }
       layout.push({ from: emitted, count: group.length, cacheKey, shotId: current.id, localStartMs: group[0]!,
@@ -377,7 +381,7 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
 export async function planIndependentMp4Segments(input: FrozenExportInput, frames: Iterable<ProjectFrameScheduleEntry>,
   frameCount: number, route: string, encoder: string, shotPayload?: 'rgba' | 'png',
   scopedShots = input.candidate.project.shots, signal?: AbortSignal, fontEnvironment?: string,
-  onPose?: (shotId: string, time: number, key: string) => void): Promise<Layout[] | undefined> {
+  onPose?: PlannedPose): Promise<Layout[] | undefined> {
   const { candidate } = input;
   const { project } = candidate;
   const settings = pictureSettings(candidate.renderSettings);

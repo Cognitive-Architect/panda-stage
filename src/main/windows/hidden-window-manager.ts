@@ -87,7 +87,11 @@ export class HiddenWindowManager {
   private pendingFrame: PendingRequest<
     ExportRenderFrameRequest,
     ExportFrameReady
-  > & { offeredBase?: RawBaseProof; retryBase?: RawBaseProof } | null = null;
+  > & {
+    offeredBase?: RawBaseProof;
+    retryBase?: RawBaseProof;
+    rgbParts?: { bytes: Uint8Array<ArrayBuffer>; width: number; next: number };
+  } | null = null;
   private formalReuseScopes = 0;
   private formalReuseIdle: NodeJS.Timeout | null = null;
   private canRetainLoadedWindow = false;
@@ -541,7 +545,7 @@ export class HiddenWindowManager {
 
   markFrameReady(senderId: number, rawPayload: ExportFrameTransportReady): void {
     this.assertSender(senderId);
-    const payload = ExportFrameTransportReadySchema.parse(rawPayload);
+    let payload = ExportFrameTransportReadySchema.parse(rawPayload);
     if (this.cancelledJobIds.has(payload.jobId)) return;
     const pending = this.pendingFrame;
     if (
@@ -555,6 +559,32 @@ export class HiddenWindowManager {
       throw new Error(
         `Unexpected frame-ready response for Job ${payload.jobId}, frame ${payload.frameIndex}.`,
       );
+    }
+
+    if ('rgbOffset' in payload) {
+      const { rgbBytes, rgbOffset, ...meta } = payload;
+      const size = meta.width * meta.height * 3;
+      const parts = pending.rgbParts;
+      if (pending.request.readCanvas !== 'rgb24' || pending.request.rgbaAttemptId !== meta.rgbaAttemptId ||
+          rgbOffset !== (parts?.next ?? 0) || (parts && (parts.width !== meta.width || parts.bytes.length !== size))) {
+        clearTimeout(pending.timeout);
+        this.pendingFrame = null;
+        this.canRetainLoadedWindow = false;
+        pending.reject(new Error('Unexpected RGB part for the active frame.'));
+        return;
+      }
+      const bytes = parts?.bytes ?? new Uint8Array(size);
+      bytes.set(rgbBytes, rgbOffset);
+      const next = rgbOffset + rgbBytes.byteLength;
+      // IPC owns this standalone copy. Drop the consumed backing store before the next part arrives.
+      const buffer = rgbBytes.buffer;
+      if (buffer instanceof ArrayBuffer && buffer.byteLength === rgbBytes.byteLength &&
+          'transfer' in buffer && typeof buffer.transfer === 'function') buffer.transfer(0);
+      if (next < size) {
+        pending.rgbParts = { bytes, next, width: meta.width };
+        return;
+      }
+      payload = { ...meta, rgbBytes: bytes };
     }
 
     clearTimeout(pending.timeout);

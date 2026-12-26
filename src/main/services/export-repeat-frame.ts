@@ -26,7 +26,9 @@ export function prepareRepeatFrame(candidate: Pick<FrozenExportInput['candidate'
   images: Readonly<Record<string, string>>, fontEnvironment?: string, rigidAdaptiveObservation = false) {
   const { project } = candidate;
   if (shot.sharedSceneLink || shot.layers.some(layer => {
-    if (layer.pinWarp || layer.visualEffects || layer.maskTargets?.length) return true;
+    // These passes change the pixels after the bitmap draw instructions below.
+    if (layer.pinWarp || layer.visualEffects || layer.maskTargets?.length ||
+        layer.effectStack?.length || layer.adjustment || layer.particleEmitter) return true;
     const { source } = layer;
     if (source.kind === 'asset') return !images[source.assetId];
     if (source.kind !== 'character') return source.kind !== 'control';

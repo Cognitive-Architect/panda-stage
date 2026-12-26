@@ -2225,7 +2225,9 @@ export class ExportService {
           ? await planMixedMp4Segments(input, frameSchedule(), record.totalFrames, route, encoder, shots, signal,
             this.visualIntermediate.subtitleEnvironment)
           : await planIndependentMp4Segments(input, frameSchedule(), record.totalFrames, route, encoder, shotPayload, shots, signal,
-            this.visualIntermediate.subtitleEnvironment, shortRange && shotPayload === 'rgba' ? reuse?.planPose : undefined)
+            this.visualIntermediate.subtitleEnvironment, !idle && shotPayload === 'rgba' && reuse
+              ? (id, time, rangeKey, drawingKey) => reuse.planPose(id, time, shortRange ? rangeKey : drawingKey)
+              : undefined)
           : undefined;
         if (plan) {
           attemptedWebmSegments = webmSegments;
@@ -2234,7 +2236,7 @@ export class ExportService {
           rgb24 = packed;
           visualReuse = reuse;
           try {
-            if (rangeOwner && shotPayload === 'rgba') visualReuse?.applyPlan(rangeOwner, rangeFrames);
+            if (!idle && shotPayload === 'rgba') visualReuse?.applyPlan(rangeOwner, rangeFrames);
             const schedule = segmentSchedule(plan, frameSchedule, idle, active.idleHints, active.idlePredictionLimit);
             const webm = webmSegments ? independentWebmAdapter({
               encodePngStream: adapter.encodePngStream!.bind(adapter),
