@@ -34,8 +34,9 @@ async function harness(estimateReuse?: ExportService['estimateReuse']) {
   });
   const getActiveJobId = vi.fn<() => string | null>(() => null);
   const setDrawingMode = vi.fn(() => true);
+  const getSnapshot = vi.fn(snapshot);
   const jobs = createDesktopExportJobs(preparation,
-    { getActiveJobId, setDrawingMode, estimateReuse, getJob: () => null, cancelJob: () => false, getCompletedOutputPath: () => null }, start, snapshot);
+    { getActiveJobId, setDrawingMode, estimateReuse, getJob: () => null, cancelJob: () => false, getCompletedOutputPath: () => null }, start, getSnapshot);
   const session = { sessionId: randomUUID(), projectId: project.id, instanceId: 4 };
   const parameters = { session, expectedRevision: 3 };
   const request = (raw: unknown) => {
@@ -44,7 +45,7 @@ async function harness(estimateReuse?: ExportService['estimateReuse']) {
     return jobs.request(command, root);
   };
   const status = (jobId: string) => request({ name: 'job.status', jobId });
-  return { root, project, request, status, parameters, session, preparation, start, getActiveJobId, setDrawingMode, jobs,
+  return { root, project, request, status, parameters, session, preparation, start, getSnapshot, getActiveJobId, setDrawingMode, jobs,
     changeRevision: () => { revision += 1; } };
 }
 
@@ -59,6 +60,8 @@ describe('CLI over formal export preparation (native renderer start observed at 
       checkProduction: true, estimateReuse: true, target: { format: 'mp4', scope: { kind: 'project' } } });
     await vi.waitFor(() => expect(h.status(jobId)).toMatchObject({ ok: true, data: { phase: 'prepared',
       reuseEstimate: reuse, preflight: { fonts: 'not-needed', captions: 0, assets: 0, notes: [] } } }));
+    expect(h.getSnapshot).toHaveBeenCalledWith(h.root, 'compare');
+    expect(estimate.mock.calls[0]![0].project).not.toBe(h.project);
     expect(estimate).toHaveBeenCalledTimes(1);
     expect(h.start).not.toHaveBeenCalled();
     h.request({ name: 'export.start', jobId, session: h.session });

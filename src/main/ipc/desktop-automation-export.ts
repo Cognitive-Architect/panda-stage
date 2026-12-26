@@ -55,7 +55,7 @@ export function createDesktopExportJobs(
   exporter: Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'getCompletedOutputPath'>
     & Partial<Pick<ExportService, 'waitForJob' | 'estimateReuse' | 'manageExportCache' | 'setDrawingMode'>>,
   startFormalExport: (request: ExportStartFormalRequest, onMedia: (metadata: FullProbeExportResult['probe']) => void) => Promise<ExportStartResponse>,
-  getSnapshot: (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null,
+  getSnapshot: (root: string, usage?: 'compare') => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null,
   projectService?: Pick<ProjectService, 'saveAsCopy'>,
 ) {
   const jobs = new Map<string, Job>();
@@ -290,7 +290,7 @@ export function createDesktopExportJobs(
       const job = jobs.get(jobId);
       const rootKey = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
       const matchesSnapshot = () => {
-        const current = getSnapshot(root);
+        const current = getSnapshot(root, 'compare');
         return current?.project.id === session.projectId && current.openInstanceId === session.instanceId &&
           current.revision === expectedRevision;
       };
@@ -426,7 +426,8 @@ export function createDesktopExportJobs(
         ? ok(describe(existing))
         : { ok: false, code: 'INVALID_REQUEST', message: 'This jobId is already assigned to a different request.' };
       if (command.name !== 'project.save-as' && busy()) return { ok: false, code: 'UNAVAILABLE', message: 'Another formal export is active.' };
-      const snapshot = getSnapshot(projectRoot);
+      // Preparation validates into a separate Project. Only Save As takes ownership.
+      const snapshot = command.name === 'project.save-as' ? getSnapshot(projectRoot) : getSnapshot(projectRoot, 'compare');
       if (!snapshot || snapshot.project.id !== command.session.projectId || snapshot.openInstanceId !== command.session.instanceId) {
         return { ok: false, code: 'STALE_SESSION', message: 'The Main export snapshot is not available for the active Project.' };
       }

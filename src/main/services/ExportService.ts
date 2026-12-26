@@ -11,6 +11,7 @@ import type { IdleShotHints } from '../../shared/export-idle';
 import { countExportCapture, summarizeExportDeliveryTiming, type ExportExecutionWork, type ExportProcessStage, type ExportCaptureWork, type ExportDeliveryTiming, type ExportReuseEstimate, type RasterDecision, type RasterDecisions, type ExportSegmentEvidence, type SegmentRecoveryRange, type SegmentRedrawReasons } from '../../shared/export-production-check';
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
+import { readCanonicalPcm16 } from '../../shared/wave-audio-metadata';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
 import type { ExportCacheAction } from '../../shared/export-cache';
 import { inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheckpoint, soundtrackKey } from './export-edition-checkpoint';
@@ -1657,7 +1658,6 @@ export class ExportService {
     const range = exportScope ? resolveExportScope(project, exportScope) : null;
     const durationMs = range?.durationMs ?? projectDurationMs(project);
     const { targetPath: outputPath, overwriteApproved, targetIdentity } = input.candidate.outputIntent;
-    let jobDirectory: string | null = null;
     let finalOutputStagingPath: string | null = null;
     let rendererPrepared = false;
     let startingHelpers: ExportFrameLookahead | undefined;
@@ -1796,20 +1796,25 @@ export class ExportService {
           }
         }
       }
+      // A verified edition needs no frame or mixer files. Plan their paths
+      // first. Only a successful exclusive creation grants cleanup ownership.
+      const planned = deferRenderer && wantsEdition ? this.fileSystem.resolveJobDirectory?.(active.jobId) : undefined;
+      const ensureDirectory = async () => {
+        if (!record.outputDirectory) record.outputDirectory = await this.fileSystem.createJobDirectory(active.jobId);
+        if (planned && record.outputDirectory !== planned) throw new Error('Export staging directory changed.');
+        return record.outputDirectory;
+      };
+      const deferred = planned ? { ensureDirectory, sources: new Map<string, FrozenExportInput['media'][number]>() } : undefined;
       // Drain both startup operations before cleanup on failure or cancellation.
       const [hidden, staging] = await Promise.allSettled([
         (async () => { if (!deferRenderer) await this.renderer.prepareJob?.('formal'); })(),
-        (async () => this.fileSystem.createJobDirectory(active.jobId))(),
+        planned ?? ensureDirectory(),
       ]);
       rendererPrepared = !deferRenderer && hidden.status === 'fulfilled';
-      if (staging.status === 'fulfilled') {
-        jobDirectory = staging.value;
-        record.outputDirectory = jobDirectory;
-      }
       this.throwIfCancelled(active);
       if (hidden.status === 'rejected') throw hidden.reason;
       if (staging.status === 'rejected') throw staging.reason;
-      jobDirectory = staging.value;
+      const jobDirectory = staging.value;
       mark('prepareMs');
       if (webmAlpha) {
         if (!adapter.ensureWebmAlpha || !adapter.verifyWebmAlphaDecode) throw new Error('当前媒体工具未提供透明 WebM；请改用 PNG 序列。');
@@ -1832,7 +1837,7 @@ export class ExportService {
       const mediaDirectory = jobDirectory;
       const [audioPreparation, videoPreparation] = await Promise.allSettled([
         prepareMedium(() => idle || gif || ('audio' in settings && !settings.audio) ? Promise.resolve(null) :
-          this.prepareFormalAudioMixPlan(input, mediaDirectory, adapter, preparationSignal)),
+          this.prepareFormalAudioMixPlan(input, mediaDirectory, adapter, preparationSignal, undefined, deferred)),
         prepareMedium(() => this.prepareVideoFrameSupply(
           range ? { ...project, shots: range.shots } : project,
           input.media, mediaDirectory, adapter, preparationSignal, record,
@@ -1988,6 +1993,13 @@ export class ExportService {
           await this.fileSystem.cleanupFinalOutputStaging(finalOutputStagingPath);
           this.throwIfCancelled(active);
           fallbacks.push('edition-verification');
+        }
+      }
+      if (deferred && !restoredEdition) {
+        await ensureDirectory();
+        for (const [name, media] of deferred.sources) {
+          this.throwIfCancelled(active);
+          await this.fileSystem.writeFrozenAudio(jobDirectory, name, await readFrozenMediaBytes(media));
         }
       }
       // The mix reads only frozen audio, independent of picture restore,
@@ -2464,7 +2476,6 @@ export class ExportService {
         // approval token consumption, or claim that a deliverable was created.
         const ready = restoredVideo || await encodedToRetain?.available();
         await this.cleanupDirectory(record, jobDirectory);
-        jobDirectory = null;
         this.throwIfCancelled(active);
         await visualReuse?.publish();
         return { status: ready ? 'ready' : 'partial', ...(firstSegment && { firstSegment }),
@@ -2546,8 +2557,7 @@ export class ExportService {
         await encodedToRetain?.retain(silentVideoPath, signal, true, cachePlan?.trackWriteBytes);
       }
 
-      await this.cleanupDirectory(record, jobDirectory);
-      jobDirectory = null;
+      if (record.outputDirectory) await this.cleanupDirectory(record, record.outputDirectory);
       this.throwIfCancelled(active);
       record.phase = 'committing';
       active.acceptsCancellation = false;
@@ -2680,7 +2690,7 @@ export class ExportService {
       throw await this.finishFailedJob(
         active,
         record,
-        jobDirectory,
+        record.outputDirectory,
         failure,
       );
     } finally {
@@ -2812,6 +2822,7 @@ export class ExportService {
     adapter: FullProbeMediaAdapter,
     signal: AbortSignal,
     stem?: SeriesAudioBus,
+    deferred?: { ensureDirectory(): Promise<string>; sources: Map<string, FrozenExportInput['media'][number]> },
   ): Promise<ExportAudioMixPlan | null> {
     const project = input.candidate.project;
     const range = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : null;
@@ -2869,17 +2880,18 @@ export class ExportService {
           if (!extension) {
             throw new Error(`Audio asset ${asset.id} has an unsupported format.`);
           }
-          const sourcePath = await this.fileSystem.writeFrozenAudio(
-            jobDirectory,
-            `audio-${asset.id}${extension}`,
-            await readFrozenMediaBytes(media),
-          );
+          const name = `audio-${asset.id}${extension}`;
+          const bytes = await readFrozenMediaBytes(media);
           signal.throwIfAborted();
-          const probe = await adapter.probeAudioFile(
-            sourcePath,
-            signal,
-            'mix',
-          );
+          // Same two-chunk PCM rule as probeAudioFile('mix'). Keep the
+          // verified reader, not the audio body, until a cache miss.
+          const pcm = deferred && !media.bytes && extension === '.wav' ? readCanonicalPcm16(bytes, bytes.byteLength) : undefined;
+          if (pcm && deferred) deferred.sources.set(name, media);
+          else await deferred?.ensureDirectory();
+          const sourcePath = pcm ? path.join(jobDirectory, name) :
+            await this.fileSystem.writeFrozenAudio(jobDirectory, name, bytes);
+          signal.throwIfAborted();
+          const probe = pcm ?? await adapter.probeAudioFile(sourcePath, signal, 'mix');
           signal.throwIfAborted();
           if (
             !Number.isFinite(probe.durationSeconds) ||

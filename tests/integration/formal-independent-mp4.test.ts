@@ -71,7 +71,8 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
     edited.shots[1]!.layers[1]!.x = changedX;
     const audioPath = path.join(root, 'tone.wav');
     await run(ffmpegPath, ['-v', 'error', '-y', '-f', 'lavfi', '-i',
-      `sine=frequency=520:sample_rate=48000:duration=${toneMs / 1000}`, audioPath], { timeout: 5000 });
+      `sine=frequency=520:sample_rate=48000:duration=${toneMs / 1000}`,
+      ...(target === 6500 ? ['-fflags', '+bitexact'] : []), audioPath], { timeout: 5000 });
     const width = 16, height = 16, fps = 24;
     const pixelFrame = (frameIndex: number, alternate: boolean) => Uint8Array.from(encodeRgbaPng({
       width, height, data: Uint8Array.from({ length: width * height * 4 },
@@ -119,7 +120,10 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
         ? { ...item, bytes: pixelFrame(1, true) } : item) : media;
       const mediaManifest = frozen.map(item => ({ assetId: item.assetId, kind: item.kind, mimeType: item.mimeType,
         sha256: createHash('sha256').update(item.bytes!).digest('hex') }));
-      const result = await service.startFormalExport({ media: frozen, candidate: {
+      // Workbench audio is a verified reader. Preserve a direct-byte case too.
+      const inputs = frozen.map(item => target === 6500 && item.kind === 'audio'
+        ? { ...item, bytes: undefined, readBytes: async () => item.bytes!.slice() } : item);
+      const result = await service.startFormalExport({ media: inputs, candidate: {
         project: doc, projectId: doc.id, openInstanceId: 1, projectRoot: root, dirtyAtCapture: false,
         cameraMode: 'static', mediaManifest, outputIntent: { targetPath: outputPath, overwriteApproved: false },
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps, videoBitrateKbps: target }, 'mp4'),
@@ -181,8 +185,16 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
     // The current copy still needs its actual byte digest. The previous
     // session result is never owned by the caller or by the disk marker.
     initial.result.probe!.width = 1;
+    const stage = vi.spyOn(fs, 'createJobDirectory');
+    const writeAudio = vi.spyOn(fs, 'writeFrozenAudio');
     const duplicate = await deliver('same-edition', project, false, videoBitrateKbps, firstSession);
     expect(duplicate.result.exportStats?.route).toBe('edition');
+    if (target === 6500) {
+      expect(stage).not.toHaveBeenCalled();
+      expect(writeAudio).not.toHaveBeenCalled();
+    }
+    stage.mockRestore();
+    writeAudio.mockRestore();
     expect(duplicate.result.probe).toMatchObject({ width, height, hasAudio: true, frameCount: 108 });
     expect(probeVideo).not.toHaveBeenCalled();
     const changedTool = vi.spyOn(adapter, 'getProbeIdentity').mockResolvedValue('other-binary');

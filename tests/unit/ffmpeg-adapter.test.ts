@@ -106,6 +106,7 @@ describe('FFmpegAdapter', () => {
       preset ? 'open-gop=0:scenecut=0:sync-lookahead=0' : 'open-gop=0:scenecut=0',
       videoBitrateKbps ? '4800k' : '-crf']));
     expect(args.includes('-preset') ? args[args.indexOf('-preset') + 1] : undefined).toBe(preset);
+    expect(args).not.toContain('+faststart');
   });
 
   it('decodes short first deliveries and collects the exact video-only revision table in one process', async () => {
