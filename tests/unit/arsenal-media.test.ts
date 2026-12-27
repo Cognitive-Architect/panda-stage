@@ -33,12 +33,15 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     if (op.kind === 'media-preview') return { status: 'fla-symbols', result: { kind: 'media-preview',
       ...(op.sourceVersion === 'v2' ? { audioBase64: 'AAAA', mimeType: 'audio/wav', durationMs: 23000,
           previewRange: op.auditionRange ? { startMs: 22000, endMs: 23000 } : { startMs: 0, endMs: 20000 } }
-        : { pngBase64: op.referenceRange ? 'BBBB' : 'AAAA', durationMs: op.referenceRange ? 500 : 2000, frameCount: 10 }) } };
+        : { pngBase64: op.referenceRange ? 'BBBB' : 'AAAA', durationMs: op.referenceRange ? 500 : 2000, frameCount: 10,
+            ...(op.motion ? { motionBase64: 'AQID', motionMimeType: 'video/webm', motionDurationMs: 500 } : {}) }) } };
     return { status: 'fla-symbols', result: { kind: 'page', items: [], next: null, scanned: 0, skipped: 0 } };
   });
   vi.stubGlobal('pandaStage', { projectResourceImport: { library } });
   editorProjectStore.open('D:/test.pandastage', project);
   shotStore.select(IDS.shot);
+  const makeUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:motion-sample');
+  const release = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
   const snapshot = editorProjectStore.getSnapshot()!;
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
@@ -64,11 +67,23 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     await act(async () => button('预览选段').click());
     expect(host.querySelector('img')?.getAttribute('src')).toContain('BBBB');
     expect(library.mock.calls.some(([r]) => r.kind === 'media-import')).toBe(false);
+    expect(host.querySelector('video')).toBeNull();
+    await act(async () => button('试播').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token', operation: {
+      kind: 'media-preview', ...video, referenceRange: { startMs: 500, endMs: 1000 }, motion: true,
+    } });
+    expect(makeUrl).toHaveBeenCalledTimes(1);
+    const player = host.querySelector('video');
+    expect(player?.src).toBe('blob:motion-sample');
+    expect(player?.muted).toBe(true);
+    expect(player?.controls).toBe(true);
     await act(async () => button('导入选段').click());
     expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...video, scope: {
       projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
       openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 500, endMs: 1000 } });
     await act(async () => button('叫卖.wav').click());
+    expect(release).toHaveBeenCalledWith('blob:motion-sample');
+    expect(host.querySelector('video')).toBeNull();
     expect(button('试听')).toBeTruthy();
     expect(host.querySelector('img')).toBeNull();
     await act(async () => root.render(createElement(FlaSymbolBrowser, {
@@ -106,5 +121,5 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     await act(async () => button('返回影音列表').click());
     expect(host.querySelector<HTMLElement>('[aria-label="影音列表"]')?.hidden).toBe(false);
     expect(button('叫卖.wav')).toBeTruthy();
-  } finally { await act(async () => root.unmount()); host.remove(); timelineUiStore.seek(0, 3000); editorProjectStore.clear(); vi.unstubAllGlobals(); }
+  } finally { await act(async () => root.unmount()); host.remove(); timelineUiStore.seek(0, 3000); editorProjectStore.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
 });

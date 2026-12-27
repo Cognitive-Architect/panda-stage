@@ -99,7 +99,7 @@ export function AdoptMedia({ libraryToken, selection, audioRange, locked, onBusy
   </>;
 }
 
-function audioBytes(value: string) { return Uint8Array.from(atob(value), char => char.charCodeAt(0)); }
+function mediaBytes(value: string) { return Uint8Array.from(atob(value), char => char.charCodeAt(0)); }
 
 function Sound({ item, data, mimeType }: { item: Item; data: string; mimeType: string }) {
   const [playing, play] = useState(false);
@@ -108,7 +108,7 @@ function Sound({ item, data, mimeType }: { item: Item; data: string; mimeType: s
   useEffect(() => {
     let gone = false;
     if (typeof OfflineAudioContext === 'undefined') return;
-    void new OfflineAudioContext(1, 1, 24000).decodeAudioData(audioBytes(data).buffer).then(buffer => {
+    void new OfflineAudioContext(1, 1, 24000).decodeAudioData(mediaBytes(data).buffer).then(buffer => {
       if (gone) return;
       const peaks = buildWaveformPeaks(buffer);
       const step = buffer.duration * 1000 / 240;
@@ -125,9 +125,46 @@ function Sound({ item, data, mimeType }: { item: Item; data: string; mimeType: s
       : <AudioLines size={42} />}
     {playing ? <AssetAudioPreview name={name} startMs={0} onClose={() => play(false)}
       projectRoot="" assetId={item.relativePath} sha256={item.sourceVersion}
-      readSavedRecording={async () => ({ bytes: audioBytes(data), mimeType })} />
+      readSavedRecording={async () => ({ bytes: mediaBytes(data), mimeType })} />
       : <Button variant="secondary" onClick={() => play(true)}><Play size={15} />试听</Button>}
   </div>;
+}
+
+function MotionPreview({ item, preview, range, invoke, locked }: Pick<Controls, 'invoke' | 'locked'> & {
+  item: Item; preview: Sample; range?: ReferenceMediaRange;
+}) {
+  const [playing, play] = useState(false);
+  const [url, setUrl] = useState('');
+  const [failed, setFailed] = useState(false);
+  const { relativePath, sourceVersion } = item;
+  function fallback() {
+    setUrl('');
+    setFailed(true);
+    play(false);
+  }
+  useEffect(() => {
+    if (!playing) return;
+    let gone = false;
+    let src: string | undefined;
+    void invoke({ kind: 'media-preview', relativePath, sourceVersion, motion: true,
+      ...(range ? { referenceRange: range } : {}) }).then(value => {
+      if (gone) return;
+      if (value?.kind !== 'media-preview' || !value.motionBase64 || !value.motionMimeType) { fallback(); return; }
+      src = URL.createObjectURL(new Blob([mediaBytes(value.motionBase64)], { type: value.motionMimeType }));
+      setUrl(src);
+    }).catch(() => { if (!gone) fallback(); });
+    return () => { gone = true; if (src) URL.revokeObjectURL(src); };
+  }, [invoke, playing, relativePath, sourceVersion, range]);
+  const name = leaf(relativePath);
+  const short = (preview.durationMs ?? 0) > 10000;
+  if (url) return <video aria-label={name} src={url} controls autoPlay muted loop playsInline onError={fallback} />;
+  return <>
+    <img alt={name} src={'data:image/png;base64,' + preview.pngBase64} />
+    {(preview.frameCount ?? 0) > 1 && <Button className="arsenal-motion" disabled={locked || playing}
+      title={failed ? '无法试播，请重试或缩短选段' : '静音预览'} onClick={() => play(true)}>
+      <Play size={15} />{playing ? '准备中' : failed ? '重试' : short ? '试播前 10 秒' : '试播'}
+    </Button>}
+  </>;
 }
 
 function Clip({ item, invoke, ...scope }: Controls & { item: Item }) {
@@ -157,8 +194,9 @@ function Clip({ item, invoke, ...scope }: Controls & { item: Item }) {
   return <section className="arsenal-clip" aria-label="影音预览">
     {preview?.audioBase64 && preview.mimeType
       ? <Sound item={item} data={preview.audioBase64} mimeType={preview.mimeType} />
-      : <div className="fla-symbol-image">
-        {preview?.pngBase64 ? <img alt={leaf(relativePath)} src={'data:image/png;base64,' + preview.pngBase64} />
+      : <div className="fla-symbol-image arsenal-film" title={leaf(relativePath)}>
+        {preview?.pngBase64 ? <MotionPreview key={JSON.stringify(range)} item={item} preview={preview} range={range}
+          invoke={invoke} locked={scope.locked || changed} />
           : error ? <span role="alert">{error}</span> : <span role="status">{!preview ? '正在读取'
             : kind === 'video' ? '暂无画面，可缩短选段' : '仅显示音频信息'}</span>}
       </div>}
