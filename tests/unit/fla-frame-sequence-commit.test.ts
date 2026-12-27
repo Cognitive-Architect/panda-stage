@@ -357,7 +357,7 @@ describe('R2-G frame sequence commit: happy path', () => {
       getAnimationContext: async () => ({
         ...ANIMATION_CONTEXT,
         sourceFps: 24,
-        target: { ...ANIMATION_CONTEXT.target, kind: 'scene', frameCount: 400 },
+        target: { ...ANIMATION_CONTEXT.target, kind: 'scene', userLabel: '主场景 · 第 1 帧', frameCount: 400 },
       }),
     });
     const result = await service.commit(request(h, frames, { importAsAnimation: true }));
@@ -367,9 +367,9 @@ describe('R2-G frame sequence commit: happy path', () => {
     const animation = project.animations[0];
     expect(animation).not.toHaveProperty('kind');
     expect(animation).toMatchObject({
-      durationMs: 2500,
+      name: 'attack · 主场景 · 第 301–360 帧', durationMs: 2500,
       source: {
-        targetKind: 'scene', startFrameIndex: 300, endFrameIndex: 359, sourceFps: 24,
+        targetName: '主场景', targetKind: 'scene', startFrameIndex: 300, endFrameIndex: 359, sourceFps: 24,
         canvas: { width: 126, height: 8 }, anchor: { x: 0, y: -10 },
       },
     });

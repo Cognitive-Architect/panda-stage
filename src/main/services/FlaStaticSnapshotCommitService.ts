@@ -52,6 +52,7 @@ import {
   checkSavedFlaImageAsset,
   cleanupFlaCommitFiles,
   collectFlaAssetFileNameIndex,
+  flaTargetName,
   findFirstFlaImageAssetBySha256,
   isStaleProjectRevisionError,
   runExclusiveFlaSessionCommit,
@@ -268,6 +269,7 @@ export class FlaStaticSnapshotCommitService {
     const baseName = `fla-snapshot-${request.target.renderTargetId}-${sha256.slice(0, 12)}`.slice(0, 120);
     const preferredFileName = sanitizeAssetFileName(baseName, '.png');
     let targetFileName: string;
+    const targetName = flaTargetName(request.target);
     let asset: ImageAsset;
     let duplicateOfAssetId: string | null = null;
     let renamed = false;
@@ -293,7 +295,7 @@ export class FlaStaticSnapshotCommitService {
         name: safeUtf16Slice(
           (request.target.suggestedFrameName ? request.target.suggestedFrameName + ' · ' : '') +
             assetDisplayName(request.source.basename) + ' · ' +
-            snapshotTargetDisplayName(request.target.userLabel) + ' · 第 ' +
+            snapshotTargetDisplayName(targetName) + ' · 第 ' +
             String((request.target.selectedFrameIndex ?? 0) + 1) + ' 帧',
           200,
         ),
@@ -309,7 +311,7 @@ export class FlaStaticSnapshotCommitService {
           sourceBasename: request.source.basename,
           sourceSha256:
             confirmed.source.originalSourceSha256 ?? request.source.sha256,
-          targetName: request.target.userLabel,
+          targetName,
           ...(request.target.sourceLibraryItemName
             ? { sourceLibraryItemName: request.target.sourceLibraryItemName }
             : {}),
@@ -331,7 +333,7 @@ export class FlaStaticSnapshotCommitService {
         projectChanged: false,
         result: {
           assetId: asset.id,
-          sourceName: request.target.userLabel,
+          sourceName: targetName,
           width: validatedPng.width,
           height: validatedPng.height,
           status: 'duplicate',
@@ -395,7 +397,7 @@ export class FlaStaticSnapshotCommitService {
         ...(placed && request.placement ? { placement: { shotId: request.placement.shotId, layerId: placed.layer.id } } : {}),
         result: {
           assetId: asset.id,
-          sourceName: request.target.userLabel,
+          sourceName: targetName,
           width: validatedPng.width,
           height: validatedPng.height,
           status: isFirst ? 'imported' : 'duplicate',
@@ -404,7 +406,7 @@ export class FlaStaticSnapshotCommitService {
           duplicateOfAssetId,
           targetFileName,
           renamed,
-          message: !isFirst ? 'Reused existing Asset ' + targetFileName + '.' : `Imported ${request.target.userLabel} as ${targetFileName}.`,
+          message: !isFirst ? 'Reused existing Asset ' + targetFileName + '.' : `Imported ${targetName} as ${targetFileName}.`,
         },
       } satisfies FlaStaticSnapshotCommitResponse);
     } catch (error) {

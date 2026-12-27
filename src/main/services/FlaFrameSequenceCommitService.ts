@@ -79,6 +79,7 @@ import {
   checkSavedFlaImageAsset,
   cleanupFlaCommitFiles,
   collectFlaAssetFileNameIndex,
+  flaTargetName,
   findFirstFlaImageAssetBySha256,
   isStaleProjectRevisionError,
   runExclusiveFlaSessionCommit,
@@ -495,12 +496,16 @@ export class FlaFrameSequenceCommitService {
     let animation: AnimationDefinition | null = null;
     if (request.importAsAnimation && animationGeometry) {
       const frameDurationMs = 1_000 / animationContext.sourceFps;
+      const targetName = flaTargetName(animationContext.target);
+      const { startFrameIndex: start, endFrameIndex: end } = request.range;
+      const rangeLabel = start === end ? String(start + 1) : (start + 1) + '–' + (end + 1);
+      const defaultName = assetDisplayName(stripFlaExtension(request.source.basename)) +
+        (animationContext.target.kind === 'scene' ? ' · ' + targetName + ' · 第 ' + rangeLabel + ' 帧' : '');
       animation = AnimationDefinitionSchema.parse({
         id: this.createId(),
         name: allocateUniqueAnimationName(
           current.project,
-          request.animationName ??
-            assetDisplayName(stripFlaExtension(request.source.basename)),
+          request.animationName ?? defaultName,
           { fallback: 'Animation', maxLength: 200, throwOnExhausted: true },
         ),
         source: {
@@ -510,7 +515,7 @@ export class FlaFrameSequenceCommitService {
             animationContext.source.sha256,
           renderTargetId: animationContext.target.renderTargetId,
           targetKind: animationContext.target.kind,
-          targetName: animationContext.target.userLabel,
+          targetName,
           startFrameIndex: request.range.startFrameIndex,
           endFrameIndex: request.range.endFrameIndex,
           sourceFps: animationContext.sourceFps,

@@ -311,6 +311,18 @@ describe('FlaStaticSnapshotCommitService', () => {
     expect(response.result.asset.flaSnapshot?.sourceSha256).toBe(SOURCE.sha256);
   });
 
+  it('names a later scene still after its actual frame instead of repeating the cover frame', async () => {
+    const h = await harness();
+    const { png, sha256 } = makePng(8, 8);
+    const confirmed = confirmedPreview(png, sha256, target('第 2 场 · 第 1 帧', {
+      kind: 'scene', sourceTimelineIndex: 1, frameCount: 20, selectedFrameIndex: 14,
+    }));
+    const response = await h.createService({ previewStore: previewStore(confirmed) }).commit(request(h, confirmed));
+    if (!response.ok) throw Error(response.error.message);
+    expect(response.result.asset.name).toBe('scene · 第 2 场 · 第 15 帧');
+    expect(response.result.asset.flaSnapshot).toMatchObject({ targetName: '第 2 场', selectedFrameIndex: 14 });
+  });
+
   it('preserves dotted composed target labels in the visible asset name', async () => {
     const h = await harness();
     const { png, sha256 } = makePng(8, 8);
