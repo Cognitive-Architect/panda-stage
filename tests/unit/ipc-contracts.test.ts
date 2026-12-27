@@ -58,6 +58,8 @@ describe('IPC channel registry', () => {
       'export:encode-aac-result',
       'export:encode-video-batch',
       'export:encode-video-batch-result',
+      'export:encode-png-batch',
+      'export:encode-png-batch-result',
       'export:cancel-render',
       'export:start-formal',
       'export:cancel-job',
