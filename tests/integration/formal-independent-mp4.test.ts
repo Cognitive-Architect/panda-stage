@@ -212,7 +212,6 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
       expect(writeAudio).not.toHaveBeenCalled();
     }
     stage.mockRestore();
-    writeAudio.mockRestore();
     expect(duplicate.result.probe).toMatchObject({ width, height, hasAudio: true, frameCount: 108 });
     expect(probeVideo).not.toHaveBeenCalled();
     const changedTool = vi.spyOn(adapter, 'getProbeIdentity').mockResolvedValue('other-binary');
@@ -225,6 +224,11 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
     probeVideo.mockClear();
     const sameSession = videoBitrateKbps !== undefined;
     const revised = await deliver('revised', edited, false, videoBitrateKbps, sameSession ? firstSession : startSession());
+    if (target === 6500) {
+      expect(revised.result.exportStats?.soundtrack).toBe('reused');
+      expect(writeAudio).not.toHaveBeenCalled();
+    }
+    writeAudio.mockRestore();
     // A complete packet walk plus the changed closed interval replaces only
     // the second full decode. The decoded pixels are still checked below.
     expect(probeVideo.mock.calls.at(-1)?.[2]).toBe(sameSession ? 108 : undefined);
@@ -239,6 +243,9 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
     const revisedPixels = await decoded(revised.outputPath);
     const firstPixels = await decoded(initial.outputPath);
     expect(revisedPixels).not.toEqual(firstPixels);
+    const audioRows = (pixels: string) => pixels.split(/\r?\n/u).filter(row => /^1\s*,/u.test(row));
+    expect(audioRows(firstPixels).length).toBeGreaterThan(0);
+    expect(audioRows(revisedPixels)).toEqual(audioRows(firstPixels));
     if (sameSession) {
       // Switching A → B → A must preserve the checked bytes without a
       // second mix, segment join, or a read from the user's old output.
@@ -291,7 +298,22 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
 
     // The middle Shot's exclusive frozen image changes without editing the
     // original Project snapshot. Outer plain bitmap scopes remain provably valid.
+    // Replacing one picture keeps the previous mix eligible. If its attach
+    // fails, stage the original PCM exactly once and render the same sound.
+    const retryWrites = vi.spyOn(fs, 'writeFrozenAudio');
+    let writesAtAttach: number | undefined;
+    const attach = target === 6500 ? vi.spyOn(adapter, 'attachVerifiedSoundtrack').mockImplementationOnce(async () => {
+      writesAtAttach = retryWrites.mock.calls.length;
+      throw new Error('Cannot attach restored soundtrack');
+    }) : undefined;
     const relinked = await deliver('relinked-mid-shot', edited, true);
+    if (attach) {
+      expect(relinked.result.exportStats?.fallbacks).toContain('soundtrack');
+      expect(writesAtAttach).toBe(0);
+      expect(retryWrites).toHaveBeenCalledTimes(1);
+      attach.mockRestore();
+    }
+    retryWrites.mockRestore();
     expect(relinked.result.render).toMatchObject({ encodedSegmentsReused: 2, encodedFramesReused: 60 });
     expect(relinked.captures).toEqual(Array.from({ length: 48 }, (_, index) => index + 48));
     expect(await decoded(relinked.outputPath)).toEqual(firstPixels);
