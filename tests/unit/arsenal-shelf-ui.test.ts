@@ -1,0 +1,55 @@
+// @vitest-environment happy-dom
+import { act, createElement, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { expect, it, vi } from 'vitest';
+import { ArsenalShelf } from '../../src/renderer/features/assets/ArsenalShelf';
+import type { Invoke } from '../../src/renderer/features/assets/FlaPictureGrid';
+import type { ArsenalCard, ArsenalFilter } from '../../src/shared/fla-library-api';
+
+it('saves a live search, adds tags without replacing earlier labels, and undoes the batch', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let filters: ArsenalFilter[] = [];
+  const cards: ArsenalCard[] = ['侠客', '女侠'].map((libraryItemName, index) => ({
+    id: crypto.randomUUID(), source: 'agent', candidate: { libraryItemName, code: 'AAAA000' + index, relativePath: 'a.fla', sourceVersion: '1' },
+    frameIndex: 0, frameCount: 1, decision: 'keep', favorite: false, approved: false, note: '', tags: [libraryItemName],
+  }));
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind !== 'shelf') return null;
+    const action = op.action;
+    if (action.type === 'save-filter') filters.push({ id: crypto.randomUUID(), query: action.query, group: action.group });
+    if (action.type === 'remove-filter') filters = filters.filter(f => f.id !== action.id);
+    if (action.type === 'batch') for (const edit of action.edits) {
+      const row = cards.findIndex(card => card.id === edit.id);
+      cards[row] = { ...cards[row]!, ...edit.change };
+    }
+    return { kind: 'shelf' as const, items: [...cards], next: null, filters: [...filters] };
+  });
+  function Host() {
+    const [query, onQuery] = useState('侠');
+    return createElement(ArsenalShelf, { query, onQuery, invoke, onPick: vi.fn(), isSelected: () => false,
+      locked: false, revision: 0 });
+  }
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  const click = async (label: string, index = 0) => act(async () =>
+    el.querySelectorAll<HTMLButtonElement>('[aria-label="' + label + '"]')[index]!.click());
+  try {
+    await act(async () => root.render(createElement(Host)));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: expect.objectContaining({ type: 'list', query: '侠' }) });
+    await click('保存智能集合');
+    expect(filters).toMatchObject([{ query: '侠', group: 'active' }]);
+    await click('加入对比'); await click('加入对比', 1);
+    await click('批量编辑');
+    const tags = el.querySelector<HTMLInputElement>('[aria-label=批量标签]')!;
+    tags.value = '夜景、侠客、夜景';
+    await act(async () => tags.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(cards.map(c => c.tags)).toEqual([['侠客', '夜景'], ['女侠', '夜景', '侠客']]);
+    await click('撤销选集修改');
+    expect(cards.map(c => c.tags)).toEqual([['侠客'], ['女侠']]);
+    await click('移除智能集合');
+    expect(filters).toEqual([]);
+  } finally {
+    await act(async () => root.unmount());
+    el.remove(); vi.unstubAllGlobals();
+  }
+});

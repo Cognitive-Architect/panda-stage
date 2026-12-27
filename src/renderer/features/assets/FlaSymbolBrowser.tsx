@@ -465,7 +465,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         {actor && <ArsenalActor draggable={draggable} query={actorQuery} anchor={actor.anchor} selected={selected} preview={preview} busy={!!activity}
           invoke={invoke} onClose={closeActor}
           onPick={item => void show(item, undefined, item.code === actor.anchor.code ? actor.frame : undefined)} />}
-        {viewingShelf && <ArsenalShelf draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery}
+        {viewingShelf && <ArsenalShelf draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
           isSelected={card => selectedSymbol(card.candidate, selected) && frame === card.frameIndex}
           onPick={(card, resolve) => void show(card.candidate, undefined, card.frameIndex, resolve)} />}
         {viewingSymbols && source && <div className="arsenal-scope">

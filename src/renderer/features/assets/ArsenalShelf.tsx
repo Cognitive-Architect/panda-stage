@@ -1,18 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
-import { Ban, CheckCheck, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
-import type { ArsenalCard, ArsenalShelfAction } from '../../../shared/fla-library-api';
+import { Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
+import type { ArsenalCard, ArsenalFilter, ArsenalShelfAction } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
 import type { Invoke } from './FlaPictureGrid';
+import { ArsenalBatch, editCard, parseTags, type BatchEdit } from './ArsenalBatch';
 import { useArsenalMotion } from './useArsenalMotion';
 import './arsenal-shelf.css';
 
 type Edit = Extract<ArsenalShelfAction, { type: 'edit' }>;
 type Group = NonNullable<Extract<ArsenalShelfAction, { type: 'list' }>['group']>;
-const groups = { active: '本轮保留', favorites: '收藏', approved: '已认可', excluded: '本轮排除' };
+const groups = { active: '本轮保留', favorites: '收藏', approved: '已认可', locked: '已锁定', excluded: '本轮排除', all: '全部记录' };
 
-export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revision, draggable }: {
+export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revision, draggable, onQuery }: {
   invoke: Invoke; onPick(card: ArsenalCard, resolve: () => Promise<ArsenalCard['candidate']>): void; isSelected(card: ArsenalCard): boolean;
-  locked: boolean; query: string; revision: number; draggable?: boolean;
+  locked: boolean; query: string; revision: number; draggable?: boolean; onQuery?(value: string): void;
 }) {
   const [group, setGroup] = useState<Group>('active');
   const [items, setItems] = useState<ArsenalCard[]>([]);
@@ -21,7 +22,10 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
   const [pair, setPair] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [undo, setUndo] = useState<Edit>();
+  const [undo, setUndo] = useState<Edit | BatchEdit[]>();
+  const [filters, setFilters] = useState<ArsenalFilter[]>([]);
+  const [batch, setBatch] = useState(false);
+  const saved = filters.find(filter => filter.group === group && filter.query === query.trim());
   const ticket = useRef(0);
   const motion = useArsenalMotion(invoke, busy || locked);
   useEffect(() => motion.stop, [motion.stop, pair, query, items]);
@@ -31,8 +35,9 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
     setBusy(true);
     setError('');
     try {
-      const response = await invoke({ kind: 'shelf', action: { type: 'list', group, offset } });
+      const response = await invoke({ kind: 'shelf', action: { type: 'list', group, offset, ...(query.trim() ? { query: query.trim() } : {}) } });
       if (ticket.current !== id || response?.kind !== 'shelf') return;
+      if (response.filters) setFilters(response.filters);
       setItems(old => offset ? [...old, ...response.items] : response.items);
       setNext(response.next);
     } catch (e) {
@@ -41,11 +46,13 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
   }
   useEffect(() => {
     setItems([]);
+    setBatch(false);
+    setNext(null);
     setPair(false);
     setCompared([]);
     void read();
     return () => { ticket.current++; };
-  }, [group, revision, invoke]);
+  }, [group, revision, invoke, query]);
 
   async function reconnect(card: ArsenalCard) {
     const id = ticket.current;
@@ -63,11 +70,12 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
       const result = await invoke({ kind: 'shelf', action });
       if (result?.kind !== 'shelf' || !result.items.length) throw Error('未能保存本次修改。');
       const updated = result.items[0]!;
-      const revert = before && Object.fromEntries(Object.keys(action.change).map(k => [k, before[k as keyof ArsenalCard]]));
-      setUndo(revert ? { type: 'edit', id: action.id, change: revert } : undefined);
+      const revert = before && editCard(before, action.change).expected;
+      setUndo(revert ? { type: 'edit', id: action.id, change: revert, expected: action.change } : undefined);
       if (!before) { await read(); return; }
-      const belongs = group === 'active' ? ['keep', 'locked'].includes(updated.decision) :
-        group === 'favorites' ? updated.favorite : group === 'approved' ? updated.approved : updated.decision === 'exclude';
+      if (query.trim()) { await read(); return; }
+      const belongs = group === 'all' || (group === 'locked' && updated.decision === 'locked') || (group === 'active' ? ['keep', 'locked'].includes(updated.decision) :
+        group === 'favorites' ? updated.favorite : group === 'approved' ? updated.approved : group === 'excluded' && updated.decision === 'exclude');
       setItems(rows => rows.flatMap(c => c.id !== action.id ? [c] : belongs ? [updated] : []));
       if (!belongs) {
         setCompared(ids => ids.filter(id => id !== action.id));
@@ -77,24 +85,81 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
     finally { setBusy(false); }
   }
 
-  const matches = items.filter(c => pair ? compared.includes(c.id) : !query ||
-    [c.candidate.libraryItemName, c.note, ...c.tags].join(' ').toLowerCase().includes(query.trim().toLowerCase()));
+  async function saveFilter() {
+    setBusy(true);
+    setError('');
+    try {
+      const action = saved ? { type: 'remove-filter', id: saved.id } as const :
+        { type: 'save-filter', group, query: query.trim() } as const;
+      const result = await invoke({ kind: 'shelf', action });
+      if (result?.kind !== 'shelf' || !result.filters) throw Error('未能更新集合。');
+      setFilters(result.filters);
+    } catch (e) { setError(e instanceof Error ? e.message : '未能更新集合。'); }
+    finally { setBusy(false); }
+  }
+
+  async function applyBatch(edits: BatchEdit[], reversing = false) {
+    setBusy(true);
+    setError('');
+    let skipped = 0;
+    const reverse: BatchEdit[] = [];
+    let failure = '';
+    try {
+      for (let index = 0; index < edits.length; index += 48) {
+        const page = edits.slice(index, index + 48);
+        const result = await invoke({ kind: 'shelf', action: { type: 'batch', edits: page } });
+        if (result?.kind !== 'shelf') throw Error('未能保存本次修改。');
+        const changed = new Set(result.items.map(c => c.id));
+        skipped += page.length - changed.size;
+        for (const { id, change, expected } of page) {
+          if (expected && changed.has(id)) reverse.push({ id, change: expected, expected: change });
+        }
+      }
+    } catch (e) { failure = e instanceof Error ? e.message : '未能保存本次修改。'; }
+    if (reverse.length || reversing) setUndo(reversing ? undefined : reverse);
+    setCompared([]);
+    setBatch(false);
+    setPair(false);
+    await read();
+    if (failure || skipped) setError(failure || (skipped + ' 件已变化，保留最新记录。'));
+  }
+
+  const selection = items.filter(c => compared.includes(c.id));
+  const matches = pair ? selection : items;
   return <div className="arsenal-shelf">
     <div className="arsenal-shelf-bar">
-      <select aria-label="选集分类" value={group} onChange={e => setGroup(e.target.value as Group)} disabled={busy}>
+      <select aria-label="选集分类" value={saved?.id ?? group} disabled={busy} onChange={e => {
+        const filter = filters.find(item => item.id === e.target.value);
+        if (filter) { setGroup(filter.group); onQuery?.(filter.query); }
+        else {
+          if (saved) onQuery?.('');
+          setGroup(e.target.value as Group);
+        }
+      }}>
         {Object.entries(groups).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        {!!filters.length && <optgroup label="智能集合">
+          {filters.map(filter => <option key={filter.id} value={filter.id}>{filter.query} · {groups[filter.group]}</option>)}
+        </optgroup>}
       </select>
+      {!!query.trim() && <IconButton aria-label={saved ? '移除智能集合' : '保存智能集合'}
+        title={saved ? '移除智能集合' : '保存智能集合'} variant="secondary" disabled={busy}
+        icon={saved ? <BookmarkMinus size={16} /> : <BookmarkPlus size={16} />} onClick={() => void saveFilter()} />}
       <IconButton aria-label="刷新选集" title="刷新选集" variant="secondary" disabled={busy}
         icon={<RefreshCw size={16} />} onClick={() => void read()} />
       <IconButton aria-label="悬停试播" aria-pressed={motion.enabled} title={motion.enabled ? '关闭悬停试播' : '开启悬停试播'}
         icon={<Play size={16} />} variant={motion.enabled ? 'primary' : 'secondary'} onClick={motion.toggle} />
       {undo && <IconButton aria-label="撤销选集修改" title="撤销选集修改" variant="secondary"
-        disabled={busy} icon={<Undo2 size={16} />} onClick={() => void change(undo)} />}
+        disabled={busy} icon={<Undo2 size={16} />} onClick={() => void (Array.isArray(undo) ? applyBatch(undo, true) : change(undo))} />}
+      {!!compared.length && <IconButton aria-label="批量编辑" title="批量编辑" aria-pressed={batch}
+        variant={batch ? 'primary' : 'secondary'} disabled={busy || locked}
+        icon={<ListChecks size={16} />} onClick={() => setBatch(!batch)} />}
       {!!compared.length && <Button variant={pair ? 'primary' : 'secondary'}
         onClick={() => setPair(!pair)} disabled={compared.length < 2 && !pair}>
         {pair ? '返回选集' : '对比 ' + compared.length}
       </Button>}
     </div>
+    {batch && !!selection.length && <ArsenalBatch cards={selection} disabled={busy || locked}
+      onApply={edits => void applyBatch(edits)} onClose={() => setBatch(false)} />}
     {error && <span role="alert">{error}</span>}
     <div className="arsenal-shelf-list" data-compare={pair}>
       {matches.map((card, index) => <ShelfItem key={card.id} draggable={draggable} card={card} invoke={invoke}
@@ -168,7 +233,7 @@ function ShelfItem({ card, invoke, selected, press, checked, compare, edit, lock
     {note && <form className="arsenal-card-note" onSubmit={event => {
       event.preventDefault();
       const values = new FormData(event.currentTarget);
-      const tags = [...new Set(String(values.get('tags') ?? '').split(/[,，、\n]/u).map(s => s.trim()).filter(Boolean))];
+      const tags = parseTags(values.get('tags'));
       edit({ note: String(values.get('note') ?? '').trim(), tags });
       setNote(false);
     }}>
