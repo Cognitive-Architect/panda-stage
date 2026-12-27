@@ -115,7 +115,7 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
           encodeMs: 12,
           segments: req.segments.map((s) => ({
             segmentIndex: s.segmentIndex,
-            avcC: parsed.avcC,
+            avcC: Uint8Array.from(parsed.avcC),
             hardwareAccelerated: false,
             codec: 'avc1.42001F',
             totalFrames: 24,
