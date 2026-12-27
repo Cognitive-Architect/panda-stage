@@ -2205,7 +2205,7 @@ export class ExportService {
           maxPendingWrites: segments ? 1 : pipe ? (rgbaAttemptId && rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? 2 : 1) : MAX_PENDING_FRAMES,
           rgbaAttemptId,
           coalesceFrameUpdates: true,
-          // Stagger three-window startup to limit peak commit on Windows.
+          overlapRangeStartup: shortRange && lazySegments && !!segments,
           beforeCapture: () => rendererPrepared ? yieldToObservation() : prepareDrawing(),
           captureCompleted: shotId => {
             framesInTurn++;
@@ -2982,6 +2982,7 @@ export class ExportService {
       skipFrame?: (frameIndex: number) => Promise<boolean>;
       needsFrame?: (frameIndex: number) => boolean;
       startingHelpers?: ExportFrameLookahead;
+      overlapRangeStartup?: boolean;
       readCanvas?: ExportRenderFrameRequest['readCanvas'];
       startBalanced?: boolean;
       writeParts?: (index: number, bytes: RgbParts) => Promise<void>;
@@ -3061,6 +3062,20 @@ export class ExportService {
     let checkExtra = mode === 'full' ? helperFor(2) : undefined;
     if (checkHelper && totalFrames >= 2 * config.fps) record.drawing = { mode, workers: 1, drawn: 0 };
     let lookahead = schedule?.startingHelpers;
+    const prepareHelpers = () => {
+      const remaining = record.totalFrames - record.completedFrames;
+      if (!lookahead && checkHelper) {
+        const helper = checkHelper(remaining);
+        if (helper) lookahead = new ExportFrameLookahead(helper, active.jobId, active.controller.signal, loadProject);
+      }
+      if (lookahead && checkExtra && mode === record.drawing?.mode) {
+        const extra = checkExtra(remaining);
+        if (extra) {
+          lookahead.addHelper(extra);
+          checkExtra = undefined;
+        }
+      }
+    };
     let rendererLoaded = schedule?.skipLoad === true;
     const ensureRendererLoaded = async () => {
       record.phase = 'preparing';
@@ -3202,18 +3217,13 @@ export class ExportService {
             checkExtra = mode === 'full' ? helperFor(2) : undefined;
           }
           const turn = activeVideoSupply || active.idleProgress || lookahead?.holdsPrimary ? undefined : schedule?.beforeCapture?.();
-          if (turn) { await turn; rendererLoaded = false; }
-          if (!lookahead && checkHelper) {
-            const remaining = record.totalFrames - record.completedFrames;
-            const helper = checkHelper(remaining);
-            if (helper) lookahead = new ExportFrameLookahead(helper, active.jobId, active.controller.signal, loadProject);
-          }
-          if (lookahead && checkExtra && mode === record.drawing?.mode) {
-            const extra = checkExtra(record.totalFrames - record.completedFrames);
-            if (extra) {
-              lookahead.addHelper(extra);
-              checkExtra = undefined;
-            }
+          // Only a real miss starts the windows. Keep foreground handoffs and
+          // longer exports staggered, and drain primary startup even on failure.
+          if (turn && !rendererLoaded && schedule?.overlapRangeStartup) {
+            try { prepareHelpers(); } finally { await turn; }
+          } else {
+            if (turn) { await turn; rendererLoaded = false; }
+            prepareHelpers();
           }
           const workers = lookahead?.workers ?? 1;
           if (record.drawing && record.drawing.workers !== workers) record.drawing = { ...record.drawing, workers };

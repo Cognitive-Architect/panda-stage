@@ -477,7 +477,8 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
       const secondary = { ...renderer, releaseJob: vi.fn(), renderFrame: vi.fn(renderer.renderFrame) };
       const third = { ...renderer, releaseJob: vi.fn(), renderFrame: vi.fn(renderer.renderFrame) };
       const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, cache), 'gpu'),
-        undefined, undefined, held ? (_, slot) => slot === 1 ? secondary : third : mode === 'value-only' ? () => secondary : undefined, options?.prediction);
+        undefined, undefined, held ? (_, slot) => slot === 1 ? secondary : third
+          : mode === 'value-only' || (mode === 'moved-cut' && name !== 'fresh') ? () => secondary : undefined, options?.prediction);
       const targetPath = path.join(root, name + '.mp4');
       const input = { media: frozen, candidate: {
         project, projectId: project.id, openInstanceId: options?.instance ?? 1, projectRoot: root, revision: 0, dirtyAtCapture: false,
@@ -485,7 +486,7 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps,
           audio: retime, quality: 'high', videoBitrateKbps: 6500 }, 'mp4'),
       } } as unknown as FrozenExportInput;
-      return { captures, input, project, service, targetPath, secondary, third };
+      return { captures, input, project, service, targetPath, renderer, secondary, third };
     };
     const warmUp = async (prepared: ReturnType<typeof fixture>, reused: number, signal = new AbortController().signal) => {
       const { input, service, targetPath } = prepared;
@@ -548,7 +549,19 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
         return { stats: result.exportStats!, bytes: await readFile(targetPath) };
       };
       await cut('first-cut', 0);
+      const startup: string[] = [];
+      initial.renderer.prepareJob = async () => {
+        startup.push('primary');
+        await Promise.resolve();
+        startup.push('ready');
+      };
+      initial.secondary.prepareJob = async () => { startup.push('helper'); };
       const shifted = await cut('moved', 42);
+      expect(startup).toEqual(['primary', 'helper', 'ready']);
+      startup.length = 0;
+      const unchanged = await cut('same', 42);
+      expect(unchanged.bytes.equals(shifted.bytes)).toBe(true);
+      expect(startup).toEqual([]);
       const fresh = await cut('reference', 42, fixture('fresh', 0, 'empty').service);
       expect(shifted.bytes.equals(fresh.bytes)).toBe(true);
       expect(shifted.stats.visualReuseFrames).toBeGreaterThan(0);
