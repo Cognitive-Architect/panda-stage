@@ -20,7 +20,7 @@ type Reference = NonNullable<Visual['references']>[number];
 type Framing = NonNullable<Visual['framing']>;
 type Index = ReturnType<typeof createDesktopLibraryDirectoryIndex>;
 type RankedImage = { root: string; relativePath: string; sourceVersion: string; score: number; similarities: number[] };
-const extensions = ['png', 'jpg', 'jpeg', 'webp'] as const;
+const extensions = ['png', 'jpg', 'jpeg', 'webp', 'svg'] as const;
 const fold = (s: string) => s.normalize('NFC').toLowerCase();
 
 function trimSubject(image: NativeImage) {
@@ -81,7 +81,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   const hashes = new HashService();
 
   async function feature(ref: Reference, encoder: VisualEncoder, framing: Framing, signal: AbortSignal) {
-    if (!/\.(png|jpe?g|webp)$/iu.test(ref.relativePath)) throw Error('UNSUPPORTED_IMAGE');
+    if (!/\.(png|jpe?g|webp|svg)$/iu.test(ref.relativePath)) throw Error('UNSUPPORTED_IMAGE');
     const item = await resolveLibrarySource(ref, false, hashes, signal);
     if (item.reason || item.kind !== 'image' || !item.mime) throw Error(item.reason ?? 'INVALID_IMAGE');
     const { source, sourceVersion } = item;
@@ -94,9 +94,9 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     if (!width || !height || width * height > MAX_IMAGE_PIXELS) throw Error('IMAGE_TOO_LARGE');
     signal.throwIfAborted();
     let pixels: Buffer;
-    if (mimeType === 'image/webp' && thumbnail) {
-      // Electron nativeImage cannot decode WebP on all builds. Use the same
-      // bounded, transparent PNG as the director's large preview, before cropping.
+    if ((mimeType === 'image/webp' || mimeType === 'image/svg+xml') && thumbnail) {
+      // Compare the same rendered pixels as the gallery, including SVG transforms.
+      // The cropper and visual encoder only consume decoded bitmap data.
       const scratch = await mkdtemp(path.join(tmpdir(), 'panda-visual-'));
       try {
         const png = path.join(scratch, 'cover.png');
@@ -187,7 +187,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       for (const item of rows) {
         const file = prefix ? prefix + '/' + item.name : item.name;
         if (item.directory) yield* images(root, file);
-        else if (/\.(png|jpe?g|webp)$/iu.test(file) && fold(file).includes(query)) yield file;
+        else if (/\.(png|jpe?g|webp|svg)$/iu.test(file) && fold(file).includes(query)) yield file;
       }
     }
     sources: for (const requested of command.roots) {

@@ -2,6 +2,10 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
+import { createFlaSymbolBrowser } from '../../src/main/ipc/fla-symbol-browser';
+import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
+import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
+import { FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
 import { previewDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { convertImageToDerivedPng } from '../../src/main/services/SafeImageConversionService';
 import { FFmpegThumbnailGenerator } from '../../src/main/services/ThumbnailService';
@@ -46,4 +50,38 @@ it('keeps SVG path colours, transforms, stroke and alpha in the preview and adop
     expect((await preview()).status).toBe('unavailable');
     await expect(convertImageToDerivedPng(input, 'svg', png)).rejects.toThrow('script');
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('browses SVG in pictures, matches companions and ranks its rendered pixels without sending XML to the grid', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-svg-')));
+  const index = createDesktopLibraryDirectoryIndex();
+  const thumbnail = new FFmpegThumbnailGenerator('unused', 100);
+  const visual = createLibraryVisualSearch(root, index, async (file, side) => {
+    const decoded = decodePngBufferToRgba(await readFile(file));
+    expect(decoded.width).toBe(100);
+    return Buffer.alloc(side * side * 4, 255);
+  }, thumbnail);
+  const browser = createFlaSymbolBrowser(() => undefined, () => thumbnail, index, { visual, thumbnail });
+  const relativePath = '迎风.SVG';
+  try {
+    await writeFile(path.join(root, relativePath), svg);
+    await writeFile(path.join(root, '迎风.fla'), 'companion');
+    const page = FlaLibraryResultSchema.parse(await browser.read(root, { kind: 'visual' }));
+    if (page.kind !== 'pictures') throw Error('Expected pictures');
+    expect(page.items).toMatchObject([{ relativePath, related: ['迎风.fla'] }]);
+    const sourceVersion = page.items[0]!.sourceVersion;
+    const request = { kind: 'thumbnail' as const, relativePath, sourceVersion, preferBitmap: true };
+    const preview = await browser.read(root, request);
+    expect(preview).toMatchObject({ kind: 'thumbnail', pngBase64: expect.stringMatching(/^iVBOR/u) });
+    expect(JSON.stringify(preview)).not.toContain('<svg');
+    const result = await browser.read(root, { kind: 'visual', reference: { relativePath, sourceVersion } });
+    expect(result).toMatchObject({ kind: 'pictures', method: 'color-layout', scanned: 1, items: [{ relativePath }] });
+    await writeFile(path.join(root, relativePath), 'changed');
+    await expect(browser.read(root, request)).rejects.toThrow();
+  } finally {
+    browser.close();
+    await visual.close();
+    index.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });

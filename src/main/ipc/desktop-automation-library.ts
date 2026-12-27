@@ -47,7 +47,7 @@ const searchEntries = new WeakMap<DirectoryRows, readonly SearchEntry[]>();
 
 const stem = (name: string) => fold(name.slice(0, -path.extname(name).length));
 const isPairSource = (extension: string) => extension === 'fla' || extension === 'zip';
-const previewTypes = new Set(['png', 'jpg', 'jpeg', 'webp', 'apng', 'gif', 'mov', 'mp4', 'webm']);
+const previewTypes = new Set(['png', 'jpg', 'jpeg', 'webp', 'svg', 'apng', 'gif', 'mov', 'mp4', 'webm']);
 export function isPairedPreview(source: string, preview: string) {
   return isPairSource(path.extname(source).slice(1).toLowerCase()) && previewTypes.has(path.extname(preview).slice(1).toLowerCase()) &&
     path.posix.dirname(source) === path.posix.dirname(preview) && stem(source) === stem(preview);

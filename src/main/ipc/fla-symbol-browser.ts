@@ -104,7 +104,7 @@ async function coverSource(root: string, operation: Extract<FlaLibraryOperation,
 
 async function picture(directory: string, operation: Extract<FlaLibraryOperation, { kind: 'thumbnail' | 'companion' }>,
   generator: ThumbnailGenerator | undefined, signal: AbortSignal) {
-  if (!/\.(png|jpe?g|webp)$/iu.test(operation.relativePath)) throw Error('请选择图片。');
+  if (!/\.(png|jpe?g|webp|svg)$/iu.test(operation.relativePath)) throw Error('请选择图片。');
   const result = data(await previewDesktopLibrary({ name: 'library.preview', candidates: [{
     root: directory, relativePath: operation.relativePath, expectedSource: operation.sourceVersion,
   }] }, generator, signal));
@@ -222,7 +222,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       const request = new AbortController();
       thumbnails.add(request);
       try {
-        if (operation.preferBitmap && !operation.large) {
+        if (operation.preferBitmap && !operation.large && !/\.svg$/iu.test(operation.relativePath)) {
           const cover = await coverSource(directory, operation, request.signal);
           if (cover) return cover;
         }
