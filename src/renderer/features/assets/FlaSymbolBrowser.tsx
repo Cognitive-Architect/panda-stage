@@ -26,7 +26,8 @@ const names: Record<Mode, string> = { graphic: '原生元件', sequence: '逐帧
 const order: Mode[] = ['graphic', 'sequence', 'snapshot'];
 const activities = { search: '查找中', preview: '预览中', prepare: '准备中', commit: '正在放入镜头' } as const;
 
-export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, onClose, setBusy, lastSearch, docked, onExpand, initialShelf }: {
+export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, onClose, setBusy, lastSearch, docked, onExpand, initialShelf, onOpenShelf }: {
+  onOpenShelf?(plan: string): void;
   initialShelf?: boolean;
   docked?: boolean;
   onExpand?(): void;
@@ -481,7 +482,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         {actor && <ArsenalActor draggable={draggable} query={actorQuery} anchor={actor.anchor} selected={selected} preview={preview} busy={!!activity}
           invoke={invoke} onClose={closeActor}
           onPick={item => void show(item, undefined, item.code === actor.anchor.code ? actor.frame : undefined)} />}
-        {viewingShelf && <ArsenalShelf draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
+        {viewingShelf && <ArsenalShelf libraryToken={libraryToken} onOpen={onOpenShelf} draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
           isSelected={card => selectedSymbol(card.candidate, selected) && frame === card.frameIndex}
           onPick={(card, resolve) => resolve ? void show(card.candidate, undefined, card.frameIndex, resolve)
             : void showStored(card.candidate, card.id, card.frameIndex)} />}

@@ -47,6 +47,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
   const [catalog, setCatalog] = useState<Catalog>();
   const [showNotes, setShowNotes] = useState(false);
   const [showSymbols, setShowSymbols] = useState(false);
+  const [movedShelf, setMovedShelf] = useState('');
   const [docked, setDocked] = useState(false);
   const [portal] = useState(() => document.createElement('div'));
   // Move one host between the two layouts. Switching the React portal target
@@ -215,6 +216,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
       if (!isCurrent()) return;
       if (response.status === 'error') setError(response.message);
       if (response.status === 'catalog') {
+        setMovedShelf(request.kind === 'shelf-open' ? response.libraryToken : '');
         setCatalog(response);
         setSelected('');
         setVersionId('');
@@ -462,7 +464,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
           <Button disabled={busy} variant="secondary" onClick={onClose}>关闭</Button>
         </div>
       </header>
-      {showSymbols && catalog ? <FlaSymbolBrowser key={catalog.libraryToken} libraryToken={catalog.libraryToken} directory={catalog.directoryName} initialShelf={catalog.offline}
+      {showSymbols && catalog ? <FlaSymbolBrowser key={catalog.libraryToken} libraryToken={catalog.libraryToken} directory={catalog.directoryName} initialShelf={catalog.offline || catalog.libraryToken === movedShelf}
+        onOpenShelf={plan => void operate(() => ({ kind: 'shelf-open', plan, libraryToken: catalog.libraryToken }))}
         docked={docked} onExpand={() => setDocked(false)}
         snapshot={snapshot} lastSearch={lastSymbolSearch} onPlace={onPlaceFlaSymbol} onClose={onClose} setBusy={setBusy} /> :
       <div className="project-resource-import-body">

@@ -26,6 +26,48 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
     handlers.clear();
   });
 
+  it('exports only to a native selection, requires preview before write, and invalidates the plan on directory switch', async () => {
+    const sender = { id: 42 };
+    const service = {} as ProjectResourceImportService;
+    const chooseDirectory = vi.fn().mockResolvedValueOnce('/first').mockResolvedValueOnce('/second').mockResolvedValueOnce('/third');
+    const chooseFile = vi.fn().mockResolvedValue('/private/picks.arsenal');
+    const transfer = vi.fn().mockResolvedValue({ total: 1, matched: 1, added: 0, existing: 0, missing: 0, changed: 0,
+      conflicts: 0, unverified: 0, filters: 0, issues: [], next: null, bytes: 1024, samples: [], detached: 0, damaged: 0 });
+    const dispose = registerProjectResourceImportIpcHandlers({
+      getMainWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+      projectResourceImportService: service, selectSourceProjectDirectory: vi.fn(),
+      shelfTools: { chooseFile, transfer },
+      resourceLibrary: {
+        library: { list: vi.fn().mockResolvedValue([]), rememberDirectory: vi.fn().mockResolvedValue(undefined) } as never,
+        resources: service, readSnapshot: vi.fn(), chooseDirectory,
+      },
+    });
+    try {
+      const event = { sender } as unknown as IpcMainInvokeEvent;
+      const handle = handlers.get(IPC_CHANNELS.RESOURCE_LIBRARY_NATIVE)!;
+      const { libraryToken } = await handle(event, { kind: 'choose' }) as { libraryToken: string };
+      const request = { kind: 'shelf-transfer', libraryToken, mode: 'backup' };
+      await expect(handle(event, { ...request, file: '/ungranted' })).rejects.toThrow();
+      await expect(handle(event, { ...request, apply: true })).resolves.toMatchObject({ status: 'error' });
+      expect(transfer).not.toHaveBeenCalled();
+      const response = await handle(event, request) as { plan: string };
+      expect(response).toMatchObject({ status: 'shelf-transfer', label: 'picks.arsenal', report: { matched: 1 } });
+      expect(JSON.stringify(response)).not.toContain('/private');
+      expect(transfer.mock.calls[0]![1]).toMatchObject({ type: 'backup', file: '/private/picks.arsenal' });
+      expect(transfer.mock.calls[0]![1].apply).toBeFalsy();
+      const confirmed = { ...request, plan: response.plan, apply: true };
+      await expect(handle(event, { ...confirmed, mode: 'restore' })).resolves.toMatchObject({ status: 'error' });
+      await expect(handle(event, confirmed)).resolves.toMatchObject({ status: 'shelf-transfer' });
+      expect(transfer.mock.calls[1]![1]).toMatchObject({ type: 'backup', apply: true });
+      expect(chooseFile).toHaveBeenCalledTimes(1);
+      await expect(handle(event, confirmed)).resolves.toMatchObject({ status: 'error' });
+      const next = await handle(event, { ...request, mode: 'restore' }) as { plan: string };
+      await handle(event, { kind: 'choose' });
+      await expect(handle(event, { ...confirmed, mode: 'restore', plan: next.plan })).resolves.toMatchObject({ status: 'error' });
+      expect(transfer).toHaveBeenCalledTimes(3);
+    } finally { dispose(); }
+  });
+
   it('resumes only an existing local shelf if the remembered drive is offline', async () => {
     const sender = { id: 42 };
     const service = {} as ProjectResourceImportService;

@@ -88,3 +88,53 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
     el.remove(); vi.unstubAllGlobals();
   }
 });
+
+it('restores selected cards only after a native preview and keeps unavailable frames viewable without dragging', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const libraryToken = crypto.randomUUID(), plan = crypto.randomUUID();
+  const id = crypto.randomUUID(), spare = crypto.randomUUID();
+  const card: ArsenalCard = { id, source: 'director', candidate: { relativePath: '岸边.fla', libraryItemName: '守夜人',
+    sourceVersion: 'shelf:11223344', code: '11223344' }, frameIndex: 1, frameCount: 4, note: '多留一帧',
+    decision: 'locked', approved: false, tags: [], favorite: true };
+  const report = { total: 2, matched: 1, added: 0, existing: 0, missing: 1, changed: 0, conflicts: 0, unverified: 0,
+    filters: 1, issues: [], next: null, bytes: 2048, samples: [
+      { id, name: '守夜人', relativePath: '岸边.fla', frameIndex: 1 },
+      { id: spare, name: '海鸟', relativePath: '海鸟.fla', frameIndex: 0 },
+    ], detached: 1, damaged: 0 };
+  let restored = false;
+  const api = vi.fn(async req => {
+    if (req.apply) restored = true;
+    return { status: 'shelf-transfer', label: '港口.arsenal', plan, report: { ...report, added: restored ? 1 : 0 } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind !== 'shelf') return null;
+    if (op.action.type === 'cover') return { kind: 'thumbnail' as const, pngBase64: 'AQID' };
+    return { kind: 'shelf' as const, items: restored ? [card] : [], next: null };
+  });
+  const onPick = vi.fn();
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  const press = async (name: string) => act(async () =>
+    [...el.querySelectorAll('button')].find(e => e.getAttribute('aria-label') === name || e.textContent?.trim() === name)!.click());
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, {
+      libraryToken, query: '', invoke, onPick, isSelected: () => false, locked: false, revision: 0, draggable: true,
+    })));
+    await press('备份与迁移');
+    await press('恢复选集');
+    expect(restored).toBe(false);
+    expect(el.textContent).toContain('港口.arsenal');
+    expect(el.textContent).toContain('仅封面');
+    await act(async () => el.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    await press('恢复 1 项');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: true, ids: [id] }));
+    await press('返回选集');
+    const button = el.querySelector<HTMLButtonElement>('.arsenal-shelf-item')!;
+    expect(button.getAttribute('draggable')).toBe('false');
+    await act(async () => button.click());
+    expect(onPick).toHaveBeenCalledWith(card, undefined);
+    await press('重连原件');
+    expect(onPick).toHaveBeenLastCalledWith(card, expect.any(Function));
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});

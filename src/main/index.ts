@@ -882,6 +882,20 @@ async function initialize(): Promise<void> {
   const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview);
   removeProjectResourceImportIpcHandlers =
     registerProjectResourceImportIpcHandlers({
+      shelfTools: {
+        transfer: libraryShelf.transfer,
+        chooseFile: async (window, mode, directory) => {
+          const filters = [{ name: '百宝阁选集', extensions: ['arsenal'] }];
+          if (mode === 'backup') {
+            const picked = await dialog.showSaveDialog(window, { title: '备份选集', filters,
+              defaultPath: directory + '.arsenal', buttonLabel: '预览备份' });
+            return picked.canceled ? null : picked.filePath ?? null;
+          }
+          const picked = await dialog.showOpenDialog(window, { title: '恢复选集', filters,
+            buttonLabel: '预览选集', properties: ['openFile'] });
+          return picked.canceled ? null : picked.filePaths[0] ?? null;
+        },
+      },
       flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex,
         { visual: libraryVisualSearch, thumbnail: thumbnailGenerator, shelf: libraryShelf,
           shrink(bytes, edge) {

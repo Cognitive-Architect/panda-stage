@@ -1,4 +1,4 @@
-import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from './fla-library-api';
+import { ArsenalTransferReportSchema, FlaLibraryOperationSchema, FlaLibraryResultSchema } from './fla-library-api';
 import { MuseSearchRequestSchema, MuseSearchResultSchema } from './muse-search-api';
 import { z } from 'zod';
 import { ProjectResourceImportChooseRequestSchema, ProjectResourceImportChooseResponseSchema } from './project-resource-import-api';
@@ -122,6 +122,10 @@ const NativeScope = { libraryToken: z.uuid() };
 export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('choose') }),
   z.strictObject({ kind: z.literal('resume') }),
+  z.strictObject({ kind: z.literal('shelf-transfer'), ...NativeScope, mode: z.enum(['backup', 'restore', 'relocate']),
+    plan: z.uuid().optional(), apply: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
+    sampleOffset: z.int().nonnegative().optional(), issueOffset: z.int().nonnegative().optional() }),
+  z.strictObject({ kind: z.literal('shelf-open'), ...NativeScope, plan: z.uuid() }),
   Browse.extend(NativeScope),
   z.strictObject({ kind: z.literal('fla-symbols'), ...NativeScope, operation: FlaLibraryOperationSchema }),
   MuseSearch.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
@@ -147,6 +151,7 @@ export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status'
     entries: z.array(ResourceLibraryEntrySchema) }),
   z.strictObject({ status: z.literal('muse-opened') }),
   z.strictObject({ status: z.literal('fla-symbols'), result: FlaLibraryResultSchema }),
+  z.strictObject({ status: z.literal('shelf-transfer'), plan: z.uuid(), label: z.string(), report: ArsenalTransferReportSchema }),
   z.strictObject({ status: z.literal('muse-history-stale'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-history-unavailable'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-frame'), image: z.string().max(32 * 1024 * 1024)

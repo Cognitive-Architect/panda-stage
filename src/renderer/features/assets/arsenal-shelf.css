@@ -72,3 +72,37 @@
 .arsenal-batch input { flex: 1 1 86px; min-width: 64px; }
 .arsenal-batch-impact { flex-basis: 100%; overflow-wrap: anywhere; font: var(--ui-font-secondary); }
 .arsenal-shelf-item small { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.arsenal-transfer {
+  display: grid;
+  gap: var(--ui-space-3);
+  padding: var(--ui-space-1);
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+}
+.arsenal-transfer-tools, .arsenal-transfer-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-2);
+  overflow-wrap: anywhere;
+}
+.arsenal-transfer-tools strong { flex: 1; min-width: 0; }
+.arsenal-transfer-stats span, .arsenal-transfer-samples small {
+  color: var(--ui-color-text-secondary);
+}
+.arsenal-transfer-samples { max-height: 38vh; overflow: auto; }
+.arsenal-transfer-samples label, .arsenal-transfer-issue {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--ui-space-2);
+  row-gap: var(--ui-space-1);
+  align-items: center;
+  padding: var(--ui-space-2);
+  overflow-wrap: anywhere;
+}
+.arsenal-transfer-samples label, .arsenal-transfer summary { cursor: pointer; }
+.arsenal-transfer-samples label:hover { background: var(--ui-color-action-hover); }
+.arsenal-transfer-samples label:has(:checked) { background: var(--ui-color-selected-surface); }
+.arsenal-transfer-samples small { grid-column: 2; }
+.arsenal-transfer-samples input[type=checkbox] { width: auto; }

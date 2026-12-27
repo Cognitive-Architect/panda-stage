@@ -14,12 +14,14 @@ import {
 } from '../services/ProjectResourceImportService';
 import { assertChannelTrustedSender } from './trusted-sender';
 import type { FlaSymbolBrowser } from './fla-symbol-browser';
+import { createShelfPicker, type ShelfTools } from './arsenal-shelf-picker';
 import { createIpcRegistrar } from './registration';
 
 export interface ProjectResourceImportIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
   projectResourceImportService: ProjectResourceImportService;
   flaSymbols?: FlaSymbolBrowser;
+  shelfTools?: ShelfTools;
   resourceLibrary?: ResourceLibraryAccess & { chooseDirectory(window: BrowserWindow): Promise<string | null> };
   selectSourceProjectDirectory: (
     window: BrowserWindow,
@@ -61,6 +63,7 @@ export function registerProjectResourceImportIpcHandlers(
   const ipc = createIpcRegistrar();
 
   const libraryAccess = dependencies.resourceLibrary;
+  const picker = dependencies.shelfTools && createShelfPicker(dependencies.shelfTools);
   if (libraryAccess) {
     const contract = projectResourceImportInvoke.library;
     let chosen: { senderId: number; directory: string; token: string } | undefined;
@@ -68,9 +71,12 @@ export function registerProjectResourceImportIpcHandlers(
       const window = assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
       const request = contract.request.parse(raw);
       try {
-        if (request.kind === 'choose' || request.kind === 'resume') {
+        if (request.kind === 'choose' || request.kind === 'resume' || request.kind === 'shelf-open') {
           const prior = chosen;
-          const directory = request.kind === 'choose' ? await libraryAccess.chooseDirectory(window) : await libraryAccess.library.knownDirectory();
+          if (request.kind === 'shelf-open' && (chosen?.senderId !== event.sender.id || request.libraryToken !== chosen.token))
+            throw Error('选集已切换，请重新选择。');
+          const directory = request.kind === 'shelf-open' ? picker?.destination(request)
+            : request.kind === 'choose' ? await libraryAccess.chooseDirectory(window) : await libraryAccess.library.knownDirectory();
           if (!directory) return contract.response.parse({ status: 'cancelled' });
           let offline = false;
           const entries = await libraryAccess.library.list(directory, { includeRetired: true }).catch(async error => {
@@ -80,10 +86,11 @@ export function registerProjectResourceImportIpcHandlers(
             offline = true;
             return [];
           });
-          if (request.kind === 'resume' && prior !== chosen && directory !== chosen?.directory)
+          if (request.kind !== 'choose' && prior !== chosen && directory !== chosen?.directory)
             return contract.response.parse({ status: 'cancelled' });
-          if (request.kind === 'choose') await libraryAccess.library.rememberDirectory(directory).catch(() => undefined);
+          if (request.kind !== 'resume') await libraryAccess.library.rememberDirectory(directory).catch(() => undefined);
           if (chosen?.senderId !== event.sender.id || chosen.directory !== directory) {
+            picker?.reset();
             if (chosen) dependencies.flaSymbols?.close();
             chosen = { senderId: event.sender.id, directory, token: randomUUID() };
           }
@@ -92,6 +99,10 @@ export function registerProjectResourceImportIpcHandlers(
         }
         if (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)
           throw new Error('资源库窗口已变化，请重新选取目录。');
+        if (request.kind === 'shelf-transfer') {
+          if (!picker) throw Error('选集服务未就绪。');
+          return contract.response.parse(await picker.start(window, chosen.directory, () => libraryAccess.chooseDirectory(window), request));
+        }
         if (request.kind === 'fla-symbols') {
           if (!dependencies.flaSymbols) throw Error('元件预览服务未就绪。');
           const current = chosen;
@@ -243,6 +254,7 @@ export function registerProjectResourceImportIpcHandlers(
   });
 
   return () => {
+    picker?.reset();
     dependencies.flaSymbols?.close();
     ipc.dispose();
   };
