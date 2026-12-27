@@ -4,8 +4,42 @@ import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { LocalDialogueRecognition, parseLocalRecognition } from '../../src/main/services/LocalDialogueRecognition';
+import { localDialogueCues } from '../../src/shared/local-dialogue-timing';
 
 describe('local dialogue recognition boundaries', () => {
+  it('ignores an already cancelled request before attempting to read the model', async () => {
+    const service = new LocalDialogueRecognition('missing-engine', 'must-not-run');
+    expect(await service.recognize('missing-project', { relativePath: 'assets/source.wav', sha256: 'a'.repeat(64) },
+      { startMs: 0, endMs: 1000 }, AbortSignal.abort())).toEqual({ status: 'cancelled' });
+  });
+  it('joins split Zipformer byte tokens and keeps a measured pause on the source clock', () => {
+    const result = { text: '对我',
+      tokenStarts: [{ token: '▁ƌŕş', startMs: 1210 }, { token: '▁ƍ', startMs: 1340 },
+        { token: 'ĩ', startMs: 1380 }, { token: 'Ĵ', startMs: 1420 }],
+      pauses: [[1590, 1890] as [number, number]] };
+    const read = (value = result) => localDialogueCues(value, 1000, 2000);
+    expect(read()).toEqual([{ text: '对我', startMs: 1210, endMs: 1590 }]);
+    expect(read({ ...result, tokenStarts: result.tokenStarts.slice(0, -1) })).toEqual([]);
+    expect(read({ ...result, text: '对她' })).toEqual([]);
+    expect(read({ ...result, pauses: [] })).toEqual([]);
+    expect(read({ ...result, pauses: [[1590, 2200]] })).toEqual([]);
+  });
+
+  it('retains both repetitions and never stretches a phrase over a long rest', () => {
+    const result = { text: '继续继续', tokenStarts: [...'继续继续'].map((token, i) =>
+      ({ token, startMs: [100, 260, 5100, 5370][i]! })), pauses: [[510, 4900], [5660, 6000]] as [number, number][] };
+    expect(localDialogueCues(result, 0, 6000)).toEqual([
+      { text: '继续', startMs: 100, endMs: 510 }, { text: '继续', startMs: 5100, endMs: 5660 },
+    ]);
+    expect(localDialogueCues({ ...result, pauses: [[5660, 6000]] }, 0, 6000)).toEqual([]);
+    expect(localDialogueCues({ ...result, pauses: [[510, 5300]] }, 0, 6000)).toEqual([]);
+  });
+
+  it('allows CTC lead-in only when the following speech is bounded and corroborated', () => {
+    expect(localDialogueCues({ text: '开始继续', tokenStarts: [...'开始继续'].map((token, i) =>
+      ({ token, startMs: [160, 460, 900, 1240][i]! })), pauses: [[0, 320], [690, 1130], [1580, 1900]] },
+    0, 2000)).toEqual([{ text: '开始', startMs: 160, endMs: 690 }, { text: '继续', startMs: 900, endMs: 1580 }]);
+  });
   it('retains only engine token starts, not inferred word ends', () => {
     expect(parseLocalRecognition('{"text":"你好","tokens":["你","好"],"timestamps":[0.1,0.8]}', 1000))
       .toEqual({ text: '你好', tokenStarts: [{ token: '你', startMs: 100 }, { token: '好', startMs: 800 }] });

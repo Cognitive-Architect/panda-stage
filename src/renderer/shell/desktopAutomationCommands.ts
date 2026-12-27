@@ -25,7 +25,7 @@ import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/en
 import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../domain/services/EditorialVoiceGuard';
 import { editorialCueRetimeAlternativeDigest, planEditorialCueRetime, planEditorialCueRetimeBatch, withdrawEditorialCueRetime } from '../../domain/services/EditorialCueRetimeService';
 import { adoptPropPickup, inspectPropPickupContinuity, planPropPickupComparison, planShorterPropPickup, shortenPropPickup, withdrawPropPickup } from '../../domain/services/PropPickupContinuityService';
-import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
+import { inspectDialogueAlignment } from '../../shared/dialogue-alignment';
 import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
 import { applyEditorialTransitionChoice, commitEditorialTransitionChoice, discardEditorialTransitionReceipt, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';

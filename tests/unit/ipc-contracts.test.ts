@@ -115,6 +115,7 @@ describe('IPC channel registry', () => {
       'asset-canvas-image:source-changes',
       'asset-preview-audio:read',
       'asset-preview-audio:info',
+      'asset-preview-audio:dialogue-recognition',
       'asset-preview-audio:mouth-pose-analysis',
       'asset-preview-audio:mouth-pose-cancel',
       'asset-preview-audio:dialogue-silence',

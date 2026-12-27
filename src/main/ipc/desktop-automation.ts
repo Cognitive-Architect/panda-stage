@@ -8,6 +8,8 @@ import { applyMuseCausalShorten, museCausalCutPicturePins, withdrawMuseCausalSho
 import { planMuseCausalBinding } from '../../domain/scene/museCausalBinding';
 import type { Project } from '../../domain';
 import type { LocalDialogueRecognition } from '../services/LocalDialogueRecognition';
+import { inspectDialogueAlignment } from '../../shared/dialogue-alignment';
+import { localDialogueFailure } from '../../shared/local-dialogue-timing';
 import { previewMuseCausalReview } from '../../domain/scene/museAdaptation';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { weightRehearsalBatchMeasurement } from '../../shared/rehearsal-batch-measurement';
@@ -3016,19 +3018,17 @@ export async function startDesktopAutomation(options: {
             const current = await scopeNow();
             if (!current.ok) return current;
             if (current.root !== scope.root || !same()) return failure('STALE_SESSION', '工程已切换。');
-            const output = await recognition.recognize(scope.root, { relativePath: asset.relativePath, sha256: asset.sha256 }, range);
+            const cancellation = new AbortController();
+            const cancel = () => cancellation.abort();
+            socket.once('close', cancel);
+            const output = await recognition.recognize(scope.root, { relativePath: asset.relativePath, sha256: asset.sha256 }, range,
+              cancellation.signal).finally(() => socket.off('close', cancel));
             if (!same()) return failure('REVISION_CONFLICT', '录音或工程版本已变化。');
             if (output.status !== 'recognized') {
               const after = await scopeNow();
               if (!after.ok) return after;
               if (after.root !== scope.root || !same()) return failure('STALE_SESSION', '工程已切换。');
-              const message = {
-                busy: '本地识别正在处理另一段录音，请稍后重试或手工校对。',
-                failed: '本地识别执行失败，请使用 SRT、时间表或手工校对。',
-                unavailable: '当前没有完整且已核验的本地识别运行时及模型，请使用 SRT、时间表或手工校对。',
-                'unsupported-window-or-format': '本地识别目前仅支持不超过 64 MiB 的 WAV 录音及最长 30 秒的目标小窗，请手工校对。',
-                'recording-changed': '录音文件缺失、不可读或版本已变化，请重新核对录音后再识别。',
-              }[output.status];
+              const message = localDialogueFailure[output.status];
               return { ...result, data: { ...result.data, engineStatus: output.status, issues: [{ block: 0, message }] } };
             }
             const pin = await pinProjectMedia(scope.root, project, new Set([asset.id]));
@@ -3037,10 +3037,10 @@ export async function startDesktopAutomation(options: {
             const after = await scopeNow();
             if (!after.ok) return after;
             if (after.root !== scope.root || !same()) return failure('STALE_SESSION', '工程已切换。');
-            return { ...result, data: { ...result.data, recognized: true, method: 'local-asr-token-starts',
-              engineStatus: 'recognized', recordingMediaEvidence: 'actual-file-digest', recognition: output,
-              // Token starts alone are not trustworthy dialogue end times.
-              fallback: 'manual', issues: [{ block: 0, message: '本地识别提供词元起点；结束时间及说话人需试听校对。' }] } };
+            const inspected = inspectDialogueAlignment(project, command, output);
+            return { ...result, data: { revision: command.expectedRevision, ...inspected,
+              recordingMediaEvidence: 'actual-file-digest', recognition: output,
+              ...(!inspected.rows.some(row => row.recordingReviewCandidate) && { fallback: 'manual' }) } };
           });
         });
         return;

@@ -182,6 +182,7 @@ const pandaStageApi = {
         raw => AssetCanvasImageSourceChangesSchema.parse(raw), callback),
     readAudio: invokeContract(assetsInvoke.readAudio),
     analyzeMouthPoses: invokeContract(assetsInvoke.analyzeMouthPoses),
+    recognizeDialogue: invokeContract(assetsInvoke.recognizeDialogue),
     /** Fire-and-forget: the channel answers with nothing. */
     cancelMouthPoseAnalysis: async (requestId: string) => {
       await cancelMouthPoseAnalysis({ requestId });

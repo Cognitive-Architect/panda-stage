@@ -972,6 +972,8 @@ async function initialize(): Promise<void> {
     getMainWindow: () => mainWindow,
     assetMetadataService,
   });
+  const localDialogueRecognition = app.isPackaged
+    ? new LocalDialogueRecognition(path.join(process.resourcesPath, 'local-asr'), mediaTools.ffmpegPath) : undefined;
   removeAssetLibraryIpcHandlers = registerAssetLibraryIpcHandlers({
     readCandidateImage: request => genesisVisual.readCandidateImage(request) ?? genesisScript.readCandidateImage(request),
     getMainWindow: () => mainWindow,
@@ -999,6 +1001,7 @@ async function initialize(): Promise<void> {
       })),
     })),
     assetPreviewAudioService: new AssetPreviewAudioService({
+      localDialogueRecognition,
       getCurrentProjectSnapshot: (projectRoot) =>
         autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       enableValidatedHashIndex: true,
@@ -1327,7 +1330,7 @@ async function initialize(): Promise<void> {
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       thumbnailGenerator,
       libraryAudioProbe: ffmpegAdapter,
-      localDialogueRecognition: app.isPackaged ? new LocalDialogueRecognition(path.join(process.resourcesPath, 'local-asr'), mediaTools.ffmpegPath) : undefined,
+      localDialogueRecognition,
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
       seriesContinuity,

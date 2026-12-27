@@ -12,10 +12,10 @@ import { verifyCurrentAudioPins } from './desktopAutomationDialogueSplice';
 import { prepareScriptLineVoiceCandidate } from './desktopAutomationScriptLineVoiceRevision';
 import { DIALOGUE_SPEAKER_NARRATOR, ProjectSchema, type Project } from '../../domain';
 import { effectiveMuseAdaptationMode } from '../../domain/scene/museAdaptation';
-import { matchesGenesisDialogueBaseline } from '../../domain/scene/genesisScriptUpdate';
+import { allowsFirstRecording, matchesGenesisDialogueBaseline } from '../../domain/scene/genesisScriptUpdate';
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
-import { locateDialogueRecording } from './desktopAutomationDialogueAlignment';
+import { locateDialogueRecording } from '../../shared/dialogue-alignment';
 
 type Review = Extract<DesktopAutomationRendererRequest['command'], { name: 'dialogue.recording-review' }>;
 
@@ -45,10 +45,10 @@ export function reviewDialogueRecording(project: Project, command: ReviewInput) 
         (script.speakerType === DIALOGUE_SPEAKER_NARRATOR ? heard.speaker.kind === 'narrator'
           : heard.speaker.kind === 'character' && heard.speaker.characterId === script.characterId) ? 'same' : 'different';
       const layer = live && resolveDialogueSpeakerLayer(span.shot, live);
-      const keep = !!script && !!live && (Boolean(script.confirmationReceipt || script.creationReceipt) ||
-        !matchesGenesisDialogueBaseline(span.shot, live, script) ||
+      const keepTiming = !!script && !!live && (!matchesGenesisDialogueBaseline(span.shot, live, script) ||
         Boolean(project.shotFinals?.some(item => item.shotId === span.shot.id)) || Boolean(layer?.locked) ||
         authoredLinks.some(item => item.action === 'keep'));
+      const keep = keepTiming || Boolean(script?.confirmationReceipt || script?.creationReceipt);
       const status = dialogueId ? !script || !live ? 'unknown-target' : !heard ? 'missing' : !range ? 'outside-shot'
         : speaker === 'different' ? 'different-speaker' : speaker === 'unknown' ? 'speaker-unverified'
         : heard.judgment?.meaning === 'changed' ? 'meaning-changed'
@@ -64,7 +64,8 @@ export function reviewDialogueRecording(project: Project, command: ReviewInput) 
       // granting creative rewriting permission. Never replace an existing
       // recording, a manually altered baseline, or a live accepted decision.
       // A withdrawn or declined attempt leaves evidence but owns no live edit.
-      const mayConfirmTiming = status === 'same-text' && !keep && previous?.decision !== 'accepted' && !!live &&
+      const mayConfirmTiming = status === 'same-text' && !keepTiming && !!script && allowsFirstRecording(source, origin, script) &&
+        previous?.decision !== 'accepted' && !!live &&
         !live.audioClipId && !live.preparedAudio && !live.voiceSplice &&
         !span.shot.sharedSceneLink && !project.shotSplitReceipts?.some(item => item.leftId === span.shot.id || item.rightId === span.shot.id) &&
         !!asset.sha256 && heard?.judgment?.meaning === 'unchanged';

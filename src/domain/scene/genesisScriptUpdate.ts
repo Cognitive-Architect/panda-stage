@@ -131,6 +131,22 @@ export function matchesGenesisDialogueBaseline(shot: Shot, dialogue: Dialogue, b
   return dialogue.id === baseline.dialogueId && dialogueSnapshot(shot, dialogue) === baseline.snapshot;
 }
 
+/** A first script import stamps every line, including lines with no audio.
+ * This permits audition of unchanged text only. Later revisions stay protected. */
+export function allowsFirstRecording(source: GenesisScriptSource, origin: GenesisScriptShotBaseline,
+  line: GenesisScriptDialogueBaseline): boolean {
+  if (line.creationReceipt) return false;
+  if (!line.confirmationReceipt) return true;
+  if (source.lastOperationId || !origin.confirmationReceipt) return false;
+  try {
+    const block: unknown = JSON.parse(origin.confirmationReceipt);
+    const row: unknown = JSON.parse(line.confirmationReceipt);
+    return Array.isArray(block) && block.length === 2 && /^[a-f0-9]{64}$/u.test(block[0]) &&
+      /^block:\d+$/u.test(block[1]) && Array.isArray(row) && row.length === 4 && row[0] === block[0] &&
+      row[1] === origin.shotId && row[2] === 'dialogue' && Number.isSafeInteger(row[3]) && row[3] > 0;
+  } catch { return false; }
+}
+
 function speaker(dialogue: Dialogue): Pick<GenesisScriptDialogueBaseline, 'characterId' | 'speakerType' | 'speakerLayerId'> {
   return { characterId: dialogue.characterId ?? null, speakerType: dialogue.speakerType, speakerLayerId: dialogue.speakerLayerId };
 }
