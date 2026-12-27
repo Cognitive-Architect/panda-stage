@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
+import * as zipReader from '../../src/main/services/fla-library-zip';
 import { stageSymbolMatcher } from '../../src/main/services/fla-stage-symbols';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { librarySymbolCode, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
@@ -230,5 +231,52 @@ it('keeps only same-version short labels and folded name hints hot without query
     expect(newer.read(stageSymbolMatcher('另一件').maybeIn)).toHaveLength(1);
     expect(entry.codes()).toBeUndefined();
     expect(entry.read(stageSymbolMatcher('小摊').maybeIn)).toBeUndefined();
+  } finally { index.close(); await rm(profile, { recursive: true, force: true }); }
+});
+
+it('reuses versioned ZIP listings, preserving skipped entries, and reopens replaced archives', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-zip-names-'));
+  const index = createDesktopLibraryDirectoryIndex(profile);
+  const root = path.join(profile, '素材');
+  const file = path.join(root, '动画.zip');
+  const listing = vi.spyOn(zipReader, 'listZipFlas');
+  const find = async () => {
+    const r = await searchDesktopLibrary({ name: 'library.search', scope: 'fla-stage', roots: [root] },
+      new AbortController().signal, index);
+    if (!r.ok) throw Error(r.message);
+    return r.data;
+  };
+  try {
+    await mkdir(root);
+    const first = new JSZip().file('雨.fla', await actor('落雨')).file('../outside.fla', 'outside');
+    await writeFile(file, await first.generateAsync({ type: 'nodebuffer' }));
+    for (let i = 0; i < 2; i++) {
+      expect(await find()).toMatchObject({ candidates: [{ archiveEntry: '雨.fla', symbol: { libraryItemName: '落雨' } }],
+        diagnostics: [{ code: 'ZIP_INCOMPLETE' }] });
+    }
+    expect(listing).toHaveBeenCalledTimes(1);
+    await writeFile(file, 'partial download');
+    expect(await find()).toMatchObject({ candidates: [], diagnostics: [{ code: 'ZIP_UNAVAILABLE' }] });
+    await writeFile(file, await new JSZip().file('雪景.fla', await actor('晴雪')).generateAsync({ type: 'nodebuffer' }));
+    expect(await find()).toMatchObject({ candidates: [{ archiveEntry: '雪景.fla', symbol: { libraryItemName: '晴雪' } }], diagnosticCount: 0 });
+  } finally { listing.mockRestore(); index.close(); await rm(profile, { recursive: true, force: true }); }
+});
+
+it('keeps fresh folder names when a large library cycles the active directory watches', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-folder-names-'));
+  const index = createDesktopLibraryDirectoryIndex(profile);
+  try {
+    const root = await realpath(profile);
+    const first = path.join(root, '0');
+    await mkdir(first);
+    const names = await index.read(root, first);
+    for (let i = 1; i <= 34; i++) {
+      const directory = path.join(root, String(i));
+      await mkdir(directory);
+      await index.read(root, directory);
+    }
+    expect(await index.read(root, first)).toBe(names);
+    await writeFile(path.join(first, 'new.fla'), 'new');
+    expect(await index.read(root, first)).toEqual([{ name: 'new.fla', directory: false }]);
   } finally { index.close(); await rm(profile, { recursive: true, force: true }); }
 });

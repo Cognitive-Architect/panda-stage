@@ -326,9 +326,9 @@ export async function searchDesktopLibrary(
         const source = path.join(directory, entry.name);
         const { relativePath } = entry;
         try {
-          const stat = await lstat(source, { bigint: true });
-          if (!stat.isFile() || !isLibraryDescendant(root, source)) throw Error('Invalid ZIP.');
-          const { members, skipped } = await listZipFlas(source, selectedSourceVersion(stat), signal);
+          const stat = await checkedFile(root, source);
+          if (!stat) throw Error('Invalid ZIP.');
+          const { members, skipped } = await directoryIndex.readArchive(source, selectedSourceVersion(stat), signal);
           if (skipped) report({ root, relativePath, code: 'ZIP_INCOMPLETE' });
           for (const member of members) {
             signal.throwIfAborted();

@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import { writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { createLibrarySymbolIndex } from './desktop-library-symbol-index';
+import { listZipFlas } from '../services/fla-library-zip';
 import { selectedSourceVersion } from '../services/selected-source-version';
 
 const MAX_SHARED_LISTINGS = 16;
@@ -57,13 +58,39 @@ const persistedIndexSchema = z.object({
 type Row = z.infer<typeof rowSchema>;
 type Listing = z.infer<typeof storedListingSchema>;
 
-function isFresh(listing: Listing, now = Date.now()) {
+function isFresh(listing: Pick<Listing, 'indexedAtMs'>, now = Date.now()) {
   return listing.indexedAtMs <= now && now - listing.indexedAtMs < FRESH_FOR_MS;
 }
 
 /** A disposable search hint, never an authorization or import receipt. */
 export function createDesktopLibraryDirectoryIndex(userData?: string) {
   const symbols = createLibrarySymbolIndex(userData);
+  type Members = Awaited<ReturnType<typeof listZipFlas>>;
+  const archives = new Map<string, { version: string; listing: Members; weight: number; indexedAtMs: number }>();
+  let archiveSize = 0;
+
+  // The caller checks the live, contained outer file first. Reuse only
+  // member names and versions. Explicit selection always reopens the ZIP.
+  async function readArchive(source: string, version: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const cached = archives.get(source);
+    if (cached?.version === version && isFresh(cached)) return cached.listing;
+    if (cached) { archives.delete(source); archiveSize -= cached.weight; }
+    const listing = await listZipFlas(source, version, signal);
+    const weight = source.length + 128 + listing.members.reduce((sum, member) =>
+      sum + member.archiveEntry.length + member.sourceVersion.length + 128, 0);
+    const budget = 2 * 1024 * 1024;
+    if (!stopped && weight <= budget && !archives.has(source)) {
+      archives.set(source, { version, listing, weight, indexedAtMs: Date.now() });
+      archiveSize += weight;
+      while (archiveSize > budget) {
+        const oldest = archives.keys().next().value!;
+        archiveSize -= archives.get(oldest)!.weight;
+        archives.delete(oldest);
+      }
+    }
+    return listing;
+  }
   const targetPath = userData && path.join(userData, INDEX_NAME);
   const listings = new Map<string, Listing>();
   const pending = new Map<string, Promise<readonly Row[]>>();
@@ -113,7 +140,8 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
         const oldest = watched.keys().next().value!;
         watched.get(oldest)!.watcher.close();
         watched.delete(oldest);
-        if (listings.delete(oldest)) changed = true;
+        // Keep the listing just like an unwatched volume. Each read
+        // still validates its directory version, containment and expiry.
       }
       return record;
     } catch {
@@ -225,8 +253,10 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
   function close(): void {
     stopped = true;
     symbols.close();
+    archives.clear();
+    archiveSize = 0;
     for (const { watcher } of watched.values()) watcher.close();
     watched.clear();
   }
-  return { read, flush, close, symbols };
+  return { read, readArchive, flush, close, symbols };
 }
