@@ -1,0 +1,91 @@
+import { randomUUID } from 'node:crypto';
+import type { FlaLibraryOperation, FlaLibraryResult } from '../../shared/fla-library-api';
+import { HashService } from '../services/HashService';
+import { readFlaSourceBytes } from '../services/fla-import-preflight-service';
+import type { FlaStaticSnapshotRasterizer } from '../services/fla-static-snapshot-render-session';
+import {
+  buildRenderableTargetDirectory, buildSvgForRenderTarget, prepareFlaStaticSnapshotDisplaySource,
+} from '../services/fla-static-snapshot-svg-builder';
+import { resolveLibrarySource } from './desktop-automation-library';
+
+type Target = Extract<FlaLibraryOperation, { kind: 'motion' }>;
+type Sample = Extract<FlaLibraryResult, { kind: 'motion' }>;
+type Painter = Pick<FlaStaticSnapshotRasterizer, 'rasterize' | 'cancel'> & { isBusy(): boolean };
+
+async function prepare(path: string, version: string, signal: AbortSignal) {
+  const { bytes } = await readFlaSourceBytes(path, signal, version);
+  const execution = { shouldContinue: () => !signal.aborted,
+    yieldToEventLoop: () => new Promise<void>(resolve => setImmediate(resolve)) };
+  const source = await prepareFlaStaticSnapshotDisplaySource(bytes, 'preview', execution);
+  if (!source.ok || signal.aborted) return;
+  const directory = await buildRenderableTargetDirectory(bytes, source.source, false, execution);
+  if (!directory || signal.aborted) return;
+  return { path, version, bytes, source: source.source, directory };
+}
+
+// Keep one prepared display source for the current hover. It has no inspection
+// lease and cannot create a commit receipt, replace a chosen frame or retain a project.
+export function createArsenalMotion(painter: Painter) {
+  const hashes = new HashService();
+  let cached: Awaited<ReturnType<typeof prepare>>;
+  let current: AbortController | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  function clear() {
+    current?.abort();
+    current = undefined;
+    cached = undefined;
+    clearTimeout(timer);
+  }
+  async function sample(root: string, request: Target): Promise<Sample | null> {
+    if (painter.isBusy()) return null;
+    current?.abort();
+    const controller = current = new AbortController();
+    const { signal } = controller;
+    const { relativePath, sourceVersion, archiveEntry, libraryItemName, position } = request;
+    clearTimeout(timer);
+    try {
+      const file = await resolveLibrarySource({ root, relativePath, expectedSource: sourceVersion, archiveEntry },
+        false, hashes, signal);
+      if (signal.aborted || file.reason || file.kind !== 'fla') return null;
+      if (cached?.path !== file.source || cached.version !== file.sourceVersion) {
+        cached = undefined;
+        const prepared = await prepare(file.source, file.sourceVersion, signal);
+        if (!prepared || signal.aborted) return null;
+        cached = prepared;
+      }
+      const { directory, source, bytes } = cached;
+      const matches = directory.filter(({ descriptor: { target } }) =>
+        target.kind === 'graphic-symbol' && target.sourceLibraryItemName === libraryItemName);
+      if (matches.length !== 1 || painter.isBusy()) return null;
+      const { target } = matches[0]!.descriptor;
+      const frameIndex = Math.round((target.frameCount - 1) * position);
+      const result = await buildSvgForRenderTarget(bytes, { ...target, selectedFrameIndex: frameIndex }, undefined, source);
+      if (!result.ok || signal.aborted || painter.isBusy() || result.staticTexts?.length) return null;
+      // Only change the outer viewport of the trusted, Main-generated SVG.
+      // Its viewBox and nested transforms still describe the authored drawing.
+      const scale = Math.min(1, 320 / Math.max(result.width, result.height));
+      const width = Math.max(1, Math.round(result.width * scale)), height = Math.max(1, Math.round(result.height * scale));
+      const svg = result.svg.replace(/<svg\b[^>]+>/u, tag =>
+        tag.replace(/ width="[^"]+"/u, ' width="' + width + '"').replace(/ height="[^"]+"/u, ' height="' + height + '"'));
+      const requestId = randomUUID();
+      const cancel = () => painter.cancel(requestId);
+      signal.addEventListener('abort', cancel, { once: true });
+      try {
+        const image = await painter.rasterize({ requestId, svg, width, height, pixelCount: width * height });
+        if (signal.aborted || width !== image.width || height !== image.height) return null;
+        return { kind: 'motion', frameIndex, frameCount: target.frameCount,
+          pngBase64: Buffer.from(image.pngBytes).toString('base64') };
+      } finally { signal.removeEventListener('abort', cancel); }
+    } catch {
+      // A damaged or unavailable sample leaves the still and exact inspection usable.
+      return null;
+    } finally {
+      if (current === controller) {
+        current = undefined;
+        timer = setTimeout(clear, 30_000);
+        timer.unref();
+      }
+    }
+  }
+  return { sample, clear };
+}

@@ -50,6 +50,8 @@ export type ArsenalShelfAction = z.infer<typeof ArsenalShelfActionSchema>;
 const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
+  z.strictObject({ kind: z.literal('motion'), ...CandidateIdentity, position: z.number().min(0).max(1) }),
+  z.strictObject({ kind: z.literal('motion-stop') }),
   z.strictObject({ kind: z.literal('visual'), text: z.string().trim().min(1).max(260).optional(),
     reference: z.strictObject({ ...FileIdentity, region: LibraryFrameRegion.optional() }).optional(),
     fileOffset: z.int().nonnegative().optional() }),
@@ -75,6 +77,7 @@ const Prepared = z.discriminatedUnion('mode', [
 ]);
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('shelf'), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable() }),
+  z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),
     items: z.array(Picture).max(48), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('thumbnail'), pngBase64: z.base64() }),

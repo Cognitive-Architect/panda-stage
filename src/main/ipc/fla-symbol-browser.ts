@@ -6,6 +6,7 @@ import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
+import type { createArsenalMotion } from './arsenal-motion';
 import type { ArsenalShelf } from './arsenal-shelf';
 import type { createLibraryVisualSearch } from './desktop-library-visual';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
@@ -26,7 +27,7 @@ const Page = z.object({
   nextOffset: z.int().nullable(), diagnosticCount: z.int(),
   scan: z.object({ fileOffset: z.int(), filesScanned: z.int(), nextFileOffset: z.int().nullable() }),
 });
-type PictureServices = { shelf?: ArsenalShelf; visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
+type PictureServices = { motion?: ReturnType<typeof createArsenalMotion>; shelf?: ArsenalShelf; visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
 const Pictures = z.object({
   candidates: z.array(z.object({
     root: z.string(), relativePath: z.string(), sourceVersion: z.string(), score: z.number().optional(),
@@ -133,6 +134,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     resetSelection();
   }
   function resetSelection() {
+    pictures.motion?.clear();
     controller?.abort();
     controller = undefined;
     if (active) active.jobs.cancelSymbol(active.id);
@@ -142,6 +144,11 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     if (operation.kind === 'cancel') {
       if (!operation.jobId || operation.jobId === active?.id) close();
       return null;
+    }
+    if (operation.kind === 'motion-stop') { pictures.motion?.clear(); return null; }
+    if (operation.kind === 'motion') {
+      if (controller || !pictures.motion) return null;
+      return pictures.motion.sample(directory, operation);
     }
     if (operation.kind === 'shelf') {
       if (!pictures.shelf) throw Error('选集服务暂不可用。');
@@ -167,6 +174,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     else if (operation.kind !== 'visual' && (active?.id !== operation.jobId || active.directory !== directory)) {
       throw Error('请选择当前目录中的元件。');
     }
+    pictures.motion?.clear();
     controller?.abort();
     const { signal } = controller = new AbortController();
     try {
@@ -237,6 +245,6 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     } catch (error) {
       if (signal.aborted) return null;
       throw error;
-    }
+    } finally { if (controller?.signal === signal) controller = undefined; }
   } };
 }

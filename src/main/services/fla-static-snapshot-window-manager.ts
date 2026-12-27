@@ -86,6 +86,8 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
     this.windowFactory = windowFactory;
   }
 
+  isBusy() { return !!this.owner || !!this.activeRequestId || this.disposed; }
+
   async rasterize(input: FlaStaticSnapshotRasterizeInput): Promise<FlaStaticSnapshotRasterizeOutput> {
     if (this.disposed) {
       throw new FlaStaticSnapshotRasterizerError('RENDER_CANCELLED', 'Snapshot rasterizer closed');

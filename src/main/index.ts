@@ -27,6 +27,7 @@ import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/ex
 import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
 import { createDesktopExportJobs } from './ipc/desktop-automation-export';
 import { createDesktopAutomationSeries } from './ipc/desktop-automation-series';
+import { createArsenalMotion } from './ipc/arsenal-motion';
 import { createArsenalShelf } from './ipc/arsenal-shelf';
 import { createLibraryVisualSearch } from './ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from './ipc/desktop-automation-library-index';
@@ -872,13 +873,15 @@ async function initialize(): Promise<void> {
   };
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(app.getPath('userData'));
   const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
+  const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
   const libraryShelf = createArsenalShelf(app.getPath('userData'));
   const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex);
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
   removeProjectResourceImportIpcHandlers =
     registerProjectResourceImportIpcHandlers({
       flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex,
-        { visual: libraryVisualSearch, thumbnail: thumbnailGenerator, shelf: libraryShelf }),
+        { visual: libraryVisualSearch, thumbnail: thumbnailGenerator, shelf: libraryShelf,
+          motion: createArsenalMotion(flaSnapshotWindowManager) }),
       getMainWindow: () => mainWindow,
       projectResourceImportService,
       resourceLibrary: { ...resourceLibrary, chooseDirectory: async window => {
@@ -1031,7 +1034,6 @@ async function initialize(): Promise<void> {
   // V2-R1 Static Snapshot (Issue #287).  The render session reuses the
   // existing FLA inspection session to obtain source bytes (same
   // sessionId), and delegates rasterization to a sandboxed window.
-  const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
   const flaSessionSourceLookup = {
     getSource: (sessionId: string) => {
       const session = flaImportService.getSession(sessionId);
