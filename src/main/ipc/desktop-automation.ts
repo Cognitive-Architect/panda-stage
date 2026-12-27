@@ -699,7 +699,7 @@ export async function startDesktopAutomation(options: {
   const libraryDirectoryIndex = options.libraryDirectoryIndex ?? createDesktopLibraryDirectoryIndex(options.userData);
   const libraryShelf = options.libraryShelf ?? createArsenalShelf(options.userData);
   const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(
-    options.userData, libraryDirectoryIndex, undefined, options.thumbnailGenerator);
+    options.userData, libraryDirectoryIndex, undefined, options.thumbnailGenerator, options.libraryVideo);
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();

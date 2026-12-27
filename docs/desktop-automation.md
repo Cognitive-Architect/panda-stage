@@ -407,6 +407,7 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 - PSD 分层选材在设定目录内按 `extensions: ["psd"]` 搜索，选中的候选交给 `library.preview`，返回可拆图层按原位置绘制的小样、`psd.layers`（绘制顺序、组名、层路径与尺寸）和 `psd.omitted`（未参与的图层与原因）。需要逐层看图时再给候选传 `layerImages: true`。正式采用时以 `mode: "select"` 核对所选版本，再给 `character.autorig.import.psd` 补工程会话、修订号、目标镜头、操作 ID 和可选的 `layerPaths`。
 - WAV、MP3 使用 `library.preview` 试听。较小的文件直接返回原始音频。大文件或主动传入 `auditionRange: { "startMs": 22000, "endMs": 24000 }` 时，返回最多 20 秒的单声道 WAV 试听样本。看 `previewRange` 确认实际范围，`durationMs` 仍为整段时长。导入使用完整原件。镜头使用时可在 `audio.place` 中以 `offsetMs` 指定原声起点，以 `startMs` 和 `endMs` 决定镜头上的位置。
 - SVG 可以在图片页浏览、圈选、找相似和查看同名 FLA。图墙、`library.visual` 和 `library.preview` 都使用渲染后的像素，按图片导入时保存带透明度的 PNG。外部链接及脚本不会执行。
+- 图片页和 `library.visual` 也能查 GIF、APNG 和动态 WebP。相似度依据首帧，可在详情里试播并逐帧入镜。若要选取时间段，使用影音页或给 `library.preview` 指定 `referenceRange`。
 - 查影音可用 `library.search` 的 `scope: "media"`。搜索 `extensions: ["gif","apng","png","webp"]` 会列出动图，跳过普通 PNG 和 WebP。按名称与路径先筛选，再读文件头。动态 PNG 和 WebP 归入 `kind: "video"`，`animatedImage` 标明 `apng` 或 `webp`。普通文件检索继续按扩展名列出图片。
 - `library.preview` 可用 `motion:"frames"` 按正式入镜的时间逐帧试播 GIF 或短视频，支持最多 10 秒、120 帧。返回 `motionFrames` 时每张图带 `pngBase64` 或压缩缩略图 `webpBase64` 及实际显示时长 `durationMs`，裁切两端按选段计算。超出范围或完整序列超过 1 MiB 时沿用 `motionBase64` 快速视频预览。正式采用始终使用原件。
 - GIF 的 `library.preview` 会在读到循环设置时给出总播放次数 `playCount`，包含第一遍，0 代表无限循环。按原图次数试播画面或用 `videoFramesCommand` 放进镜头，`durationMs` 始终对应一遍。原视频参考导入不变。

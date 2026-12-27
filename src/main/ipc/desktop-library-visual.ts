@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import path from 'node:path';
@@ -12,7 +12,7 @@ import { MediaInspectionService } from '../services/MediaInspectionService';
 import { matchesSelectedSource } from '../services/selected-source-version';
 import { createLibraryEncoder, rankVisualMatch, type VisualEncoder, type VisualTerm } from '../services/library-visual-encoder';
 import { createVisualCache } from '../services/library-visual-cache';
-import { isPairedPreview, relatedSource, openLibraryRoot, resolveLibrarySource, searchDesktopLibrary } from './desktop-automation-library';
+import { libraryPictureCover, type LibraryVideoReader, isPairedPreview, relatedSource, openLibraryRoot, resolveLibrarySource, searchDesktopLibrary } from './desktop-automation-library';
 import type { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
 
 type Visual = Extract<DesktopLibraryCommand, { name: 'library.visual' }>;
@@ -20,7 +20,7 @@ type Reference = NonNullable<Visual['references']>[number];
 type Framing = NonNullable<Visual['framing']>;
 type Index = ReturnType<typeof createDesktopLibraryDirectoryIndex>;
 type RankedImage = { root: string; relativePath: string; sourceVersion: string; score: number; similarities: number[] };
-const extensions = ['png', 'jpg', 'jpeg', 'webp', 'svg'] as const;
+const extensions = ['png', 'jpg', 'jpeg', 'webp', 'svg', 'gif', 'apng'] as const;
 const fold = (s: string) => s.normalize('NFC').toLowerCase();
 
 function trimSubject(image: NativeImage) {
@@ -73,7 +73,8 @@ function frameBitmap(rgba: Uint8Array, side: number) {
   return new Uint8Array(result.buffer);
 }
 
-export function createLibraryVisualSearch(userData: string, index: Index, decode = readBitmap, thumbnail?: ThumbnailGenerator) {
+export function createLibraryVisualSearch(userData: string, index: Index, decode = readBitmap,
+  thumbnail?: ThumbnailGenerator, media?: LibraryVideoReader) {
   const model = createLibraryEncoder(path.join(userData, 'models', 'chinese-clip-vit-b-16'));
   const basic = createLibraryEncoder();
   const cache = createVisualCache(userData);
@@ -81,26 +82,29 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   const hashes = new HashService();
 
   async function feature(ref: Reference, encoder: VisualEncoder, framing: Framing, signal: AbortSignal) {
-    if (!/\.(png|jpe?g|webp|svg)$/iu.test(ref.relativePath)) throw Error('UNSUPPORTED_IMAGE');
+    if (!/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(ref.relativePath)) throw Error('UNSUPPORTED_IMAGE');
     const item = await resolveLibrarySource(ref, false, hashes, signal);
-    if (item.reason || item.kind !== 'image' || !item.mime) throw Error(item.reason ?? 'INVALID_IMAGE');
+    if (item.reason || (item.kind !== 'image' && item.kind !== 'video') || !item.mime) throw Error(item.reason ?? 'INVALID_IMAGE');
     const { source, sourceVersion } = item;
     signal.throwIfAborted();
     const entry = cache.entry(source, sourceVersion, encoder.method, framing, ref.region);
     const stored = entry.read(encoder.method === 'color-layout' ? 768 : 512);
     if (stored) return { feature: stored, sourceVersion, reused: true };
     if (item.before.size > 64n * 1024n * 1024n) throw Error('IMAGE_TOO_LARGE');
-    const { width, height, mimeType } = await inspect.inspectForPreview(source, item.mime);
-    if (!width || !height || width * height > MAX_IMAGE_PIXELS) throw Error('IMAGE_TOO_LARGE');
+    const image = item.kind === 'image' ? await inspect.inspectForPreview(source, item.mime) : undefined;
+    if (image && (!image.width || !image.height || image.width * image.height > MAX_IMAGE_PIXELS)) throw Error('IMAGE_TOO_LARGE');
     signal.throwIfAborted();
     let pixels: Buffer;
-    if ((mimeType === 'image/webp' || mimeType === 'image/svg+xml') && thumbnail) {
-      // Compare the same rendered pixels as the gallery, including SVG transforms.
-      // The cropper and visual encoder only consume decoded bitmap data.
+    if (!image || (thumbnail && (image.mimeType === 'image/webp' || image.mimeType === 'image/svg+xml'))) {
       const scratch = await mkdtemp(path.join(tmpdir(), 'panda-visual-'));
       try {
         const png = path.join(scratch, 'cover.png');
-        await thumbnail.generate(source, png, width, height, signal);
+        if (image) await thumbnail!.generate(source, png, image.width!, image.height!, signal);
+        else {
+          const cover = await libraryPictureCover({ root: ref.root, relativePath: ref.relativePath,
+            expectedSource: sourceVersion }, thumbnail, signal, media);
+          await writeFile(png, Buffer.from(cover.pngBase64, 'base64'));
+        }
         pixels = await decode(png, encoder.side, framing, ref.region);
       } finally { await rm(scratch, { recursive: true, force: true }); }
     } else pixels = await decode(source, encoder.side, framing, ref.region);
@@ -187,7 +191,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       for (const item of rows) {
         const file = prefix ? prefix + '/' + item.name : item.name;
         if (item.directory) yield* images(root, file);
-        else if (/\.(png|jpe?g|webp|svg)$/iu.test(file) && fold(file).includes(query)) yield file;
+        else if (/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(file) && fold(file).includes(query)) yield file;
       }
     }
     sources: for (const requested of command.roots) {

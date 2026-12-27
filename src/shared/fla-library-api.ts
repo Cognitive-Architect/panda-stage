@@ -172,6 +172,9 @@ const Rehearsal = z.strictObject({
   })).nonempty(),
 });
 export type ArsenalRehearsal = z.infer<typeof Rehearsal>;
+const CoverData = { pngBase64: z.base64(), frameCount: LibraryMediaPreview.shape.frameCount,
+  durationMs: LibraryMediaPreview.shape.durationMs, playCount: LibraryMediaPreview.shape.playCount,
+  animatedImage: LibraryMediaPreview.shape.animatedImage };
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   ArsenalProfileSchema, Rehearsal,
   z.strictObject({ kind: z.literal('media'), items: z.array(LibraryMediaItem).max(48), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
@@ -185,13 +188,12 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
     items: z.array(Picture).max(48), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('cover'), mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
     bytes: z.instanceof(Uint8Array).refine(bytes => bytes.length > 0 && bytes.length <= MAX_LIBRARY_COVER_BYTES) }),
-  z.strictObject({ kind: z.literal('thumbnail'), pngBase64: z.base64() }),
+  z.strictObject({ kind: z.literal('thumbnail'), ...CoverData }),
   z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), scanned: z.int().nonnegative(),
     skipped: z.int().nonnegative(), next: Cursor.nullable() }),
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
     pngBase64: z.base64(), modes: z.array(Mode).max(3), suggestedClip: FlaFrameIntervalSchema.optional() }),
-  z.strictObject({ kind: z.literal('companion'), pngBase64: z.base64(),
-    frameCount: LibraryMediaPreview.shape.frameCount, durationMs: LibraryMediaPreview.shape.durationMs }),
+  z.strictObject({ kind: z.literal('companion'), ...CoverData }),
   z.strictObject({ kind: z.literal('ready'), prepared: Prepared }),
 ]);
 export type FlaLibraryOperation = z.infer<typeof FlaLibraryOperationSchema>;

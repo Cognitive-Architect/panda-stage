@@ -6,6 +6,10 @@ import { promisify } from 'node:util';
 import { crc32 } from 'node:zlib';
 import { expect, it } from 'vitest';
 import { previewDesktopLibrary, searchDesktopLibrary, type LibraryVideoReader } from '../../src/main/ipc/desktop-automation-library';
+import { createFlaSymbolBrowser } from '../../src/main/ipc/fla-symbol-browser';
+import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
+import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
+import { FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
 
 const ffmpeg = process.env.PANDA_TEST_FFMPEG ??
@@ -83,3 +87,41 @@ it('finds animated PNG and WebP as motion without mixing in static pictures or t
     await rm(root, { recursive: true, force: true });
   }
 }, 20000);
+
+it('uses the first visible picture for matching and keeps animation metadata on the selected cover', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-moving-covers-')));
+  const index = createDesktopLibraryDirectoryIndex();
+  const video: LibraryVideoReader = {
+    async probeReferenceVideo() { throw Error('Unexpected movie probe'); },
+    async decodeFlaVideoFramesSequential() { throw Error('Unexpected movie decode'); },
+    async readAnimatedImage(request, emit) {
+      expect(request.mode).toBe('cover');
+      await emit({ index: 0, startMs: 0, durationMs: 200, png: Uint8Array.of(1) });
+      return { width: 80, height: 48, frameCount: 4, startMs: 0, endMs: 800, durationMs: 800, playCount: 2 };
+    },
+  };
+  const visual = createLibraryVisualSearch(root, index, async (_source, side) => Buffer.alloc(side * side * 4, 255),
+    undefined, video);
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, index, { visual,
+    media: { ...video, async probeAudioFile() { throw Error('Unexpected audio'); } } });
+  try {
+    await samples(root);
+    const page = FlaLibraryResultSchema.parse(await browser.read(root, { kind: 'visual' }));
+    if (page.kind !== 'pictures') throw Error('missing pictures');
+    expect(page.items).toHaveLength(6);
+    for (const relativePath of ['光点.apng', '光球.webp', '透明动图.png']) {
+      const { sourceVersion } = page.items.find(row => row.relativePath === relativePath)!;
+      const info = { relativePath, sourceVersion };
+      const result = FlaLibraryResultSchema.parse(await browser.read(root, { kind: 'thumbnail', preferBitmap: true, ...info }));
+      expect(result).toMatchObject({ kind: 'thumbnail', pngBase64: 'AQ==', frameCount: 4, playCount: 2 });
+      expect(await browser.read(root, { kind: 'visual', reference: info })).toMatchObject({
+        kind: 'pictures', scanned: 6, skipped: 0, items: expect.arrayContaining([expect.objectContaining(info)]),
+      });
+    }
+  } finally {
+    browser.close();
+    await visual.close();
+    index.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -17,7 +17,7 @@ import { castDesktopLibrary } from './desktop-library-casting';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion } from '../services/selected-source-version';
 import { MediaInspectionService } from '../services/MediaInspectionService';
-import { resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
+import { libraryPictureCover, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
 
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
 export type FlaSymbolBrowser = {
@@ -84,6 +84,7 @@ async function coverSource(root: string, operation: Extract<FlaLibraryOperation,
   const { relativePath, sourceVersion } = operation;
   if (!/\.(png|jpe?g|webp)$/iu.test(relativePath)) throw Error('请选择图片。');
   const current = await resolveLibrarySource({ root, relativePath, expectedSource: sourceVersion }, false, new HashService(), signal);
+  if (!current.reason && current.animatedImage) return null;
   if (current.reason || current.kind !== 'image' || !current.mime) throw Error('图片已变化或无法读取。');
   if (current.before.size > BigInt(MAX_LIBRARY_COVER_BYTES)) return null;
   const { source } = current;
@@ -100,17 +101,6 @@ async function coverSource(root: string, operation: Extract<FlaLibraryOperation,
     signal.throwIfAborted();
     return { kind: 'cover', mimeType, bytes };
   } finally { await file.close(); }
-}
-
-async function picture(directory: string, operation: Extract<FlaLibraryOperation, { kind: 'thumbnail' | 'companion' }>,
-  generator: ThumbnailGenerator | undefined, signal: AbortSignal) {
-  if (!/\.(png|jpe?g|webp|svg)$/iu.test(operation.relativePath)) throw Error('请选择图片。');
-  const result = data(await previewDesktopLibrary({ name: 'library.preview', candidates: [{
-    root: directory, relativePath: operation.relativePath, expectedSource: operation.sourceVersion,
-  }] }, generator, signal));
-  const image = z.object({ results: z.tuple([z.object({ status: z.literal('ready'), pngBase64: z.string() })]) }).safeParse(result);
-  if (!image.success) throw Error('图片已变化或无法读取。');
-  return image.data.results[0].pngBase64;
 }
 
 const Snapshot = FlaStaticSnapshotCommitRequestSchema.shape;
@@ -222,12 +212,15 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       const request = new AbortController();
       thumbnails.add(request);
       try {
-        if (operation.preferBitmap && !operation.large && !/\.svg$/iu.test(operation.relativePath)) {
+        const { relativePath, sourceVersion } = operation;
+        if (!/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(relativePath)) throw Error('请选择图片。');
+        if (operation.preferBitmap && !operation.large && /\.(png|jpe?g|webp)$/iu.test(relativePath)) {
           const cover = await coverSource(directory, operation, request.signal);
           if (cover) return cover;
         }
         const generator = operation.large ? getGenerator?.() : pictures.thumbnail;
-        return { kind: 'thumbnail', pngBase64: await picture(directory, operation, generator, request.signal) };
+        return { kind: 'thumbnail', ...await libraryPictureCover({ root: directory, relativePath,
+          expectedSource: sourceVersion }, generator, request.signal, pictures.media) };
       } catch (error) {
         if (request.signal.aborted) return null;
         throw error;
@@ -321,15 +314,8 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         if (operation.previewId !== previewId || !active || !isPairedPreview(active.relativePath, operation.relativePath)) {
           throw Error('配图与当前来源不匹配。');
         }
-        if (/\.(gif|mov|mp4|webm)$/iu.test(operation.relativePath)) {
-          const reply = data(await previewDesktopLibrary({ name: 'library.preview', candidates: [{
-            root: directory, relativePath: operation.relativePath, expectedSource: operation.sourceVersion,
-          }] }, getGenerator?.() ?? pictures.thumbnail, signal, pictures.media, undefined, pictures.media));
-          const [sample] = z.array(LibraryMediaPreview).parse(reply.results);
-          if (!sample?.pngBase64) throw Error('配套动画无法预览，请检查原件。');
-          return { kind: 'companion', pngBase64: sample.pngBase64, frameCount: sample.frameCount, durationMs: sample.durationMs };
-        }
-        return { kind: 'companion', pngBase64: await picture(directory, operation, getGenerator?.(), signal) };
+        return { kind: 'companion', ...await libraryPictureCover({ root: directory, relativePath: operation.relativePath,
+          expectedSource: operation.sourceVersion }, getGenerator?.() ?? pictures.thumbnail, signal, pictures.media) };
       }
       if (operation.kind !== 'prepare' && operation.kind !== 'rehearse') {
         const modes: Extract<FlaLibraryResult, { kind: 'preview' }>['modes'] = ['snapshot'];

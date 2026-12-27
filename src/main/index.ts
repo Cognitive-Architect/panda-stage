@@ -897,7 +897,7 @@ async function initialize(): Promise<void> {
   const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
   const libraryShelf = createArsenalShelf(app.getPath('userData'));
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
-  const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview);
+  const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview, libraryMedia);
   const resourceImportHandlers =
     registerProjectResourceImportIpcHandlers({
       importAssets,

@@ -2,6 +2,7 @@ import { lstat, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { hash } from 'node:crypto';
 import path from 'node:path';
+import { LibraryMediaPreview } from '../../shared/fla-library-api';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMetadataService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
@@ -583,6 +584,17 @@ async function previewVideo(source: string, range: ReferenceMediaRange | undefin
       durationMs: Math.ceil(clip.durationSeconds * 1000 - 1e-8), hasAudio: clip.hasAudio,
       mimeType: 'image/png', pngBase64: (await readFile(cover)).toString('base64') };
   } finally { await rm(outputDirectory, { force: true, recursive: true }); }
+}
+
+export async function libraryPictureCover(ref: { root: string; relativePath: string; expectedSource: string },
+  generator: ThumbnailGenerator | undefined, signal: AbortSignal, video?: LibraryVideoReader) {
+  const reply = await previewDesktopLibrary({ name: 'library.preview', candidates: [ref] },
+    generator, signal, undefined, undefined, video);
+  const results = reply.ok ? reply.data.results : undefined;
+  const cover = Array.isArray(results) && results[0]?.status === 'ready' ? LibraryMediaPreview.parse(results[0]) : undefined;
+  if (!cover?.pngBase64) throw Error('图片已变化或无法读取。');
+  const { pngBase64, frameCount, durationMs, playCount, animatedImage } = cover;
+  return { pngBase64, ...(frameCount && { frameCount, durationMs, playCount, animatedImage }) };
 }
 
 export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,

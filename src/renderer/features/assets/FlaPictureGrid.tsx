@@ -127,7 +127,7 @@ export function FlaPictureGrid({ page, invoke, view, selected, select, more, loc
   const showNames = view.captions && (view.layout === 'list' || names.length <= 1 || new Set(names).size > 1);
   return <div className="arsenal-pictures" hidden={!show} ref={root} aria-label="图片结果">
     {page.method !== 'browse' && <div className="arsenal-method">
-      {page.aspect && page.aspect !== 'appearance' ? focusNames[page.aspect] : methods[page.method]} · {page.scanned} 张{page.skipped > 0 && ' · 未读取 ' + page.skipped}
+      {page.aspect && page.aspect !== 'appearance' ? focusNames[page.aspect] : methods[page.method]} · {page.items.length} 张{page.skipped > 0 && ' · 未读取 ' + page.skipped}
     </div>}
     <div className="arsenal-tiles" data-layout={view.layout} data-captions={view.captions}
       style={{ '--cover-size': view.size + 'px' } as CSSProperties}>

@@ -74,7 +74,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [pictures, setPictures] = useState(false);
   const [gallery, setGallery] = useState<Pictures>();
   const [chosen, setChosen] = useState<FlaLibraryPicture>();
-  const [cover, setCover] = useState<string>();
+  const [picturePreview, setCover] = useState<Extract<FlaLibraryResult, { kind: 'thumbnail' }>>();
+  const cover = picturePreview?.pngBase64;
   const [description, setDescription] = useState('');
   const [source, setSource] = useState<string>();
   const [recent, setRecent] = useState<FlaLibraryCandidate[]>([]);
@@ -170,7 +171,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     setCover(undefined);
     try {
       const result = await invoke({ kind: 'thumbnail', ...pictureFile(item), large: true });
-      if (generation.current === id && result?.kind === 'thumbnail') setCover(result.pngBase64);
+      if (generation.current === id && result?.kind === 'thumbnail') setCover(result);
     } catch (e) { failed(e, id); }
     finally { finish(id); }
   }
@@ -606,9 +607,13 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         min={20} max={48} side="right" onChange={setRightWidth} />}
       {!docked && (!expanded || view.right) && (viewingPictures ?
         <section className="fla-symbol-detail" aria-label="图片预览">
-          <div className="fla-symbol-image" onClick={() => { if (cover) openQuick(); }}>
-            {cover && chosen ? <img src={'data:image/png;base64,' + cover} alt={leaf(chosen.relativePath)} />
-              : <Image size={36} aria-hidden="true" />}
+          <div className={picturePreview?.frameCount ? 'fla-symbol-image arsenal-film' : 'fla-symbol-image'}
+            onClick={() => { if (cover && !picturePreview?.frameCount) openQuick(); }}>
+            {picturePreview?.frameCount && chosen ? <MotionPreview key={pictureKey(chosen)}
+              item={{ ...pictureFile(chosen), kind: 'video' }} invoke={invoke} locked={locked || !!activity}
+              preview={{ ...picturePreview, kind: 'media-preview' }} />
+              : cover && chosen ? <img src={'data:image/png;base64,' + cover} alt={leaf(chosen.relativePath)} />
+                : <Image size={36} aria-hidden="true" />}
           </div>
           {chosen && <>
             <span title={chosen.relativePath} className="arsenal-caption">{fileCaption(chosen.relativePath) || '图片'}</span>
@@ -621,7 +626,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
                 setDescription('');
                 void look({ kind: 'visual', reference: pictureFile(chosen) });
               }}><ScanSearch size={16} />找相似</Button>
-              {cover && <AdoptMedia {...mediaScope} key={pictureKey(chosen)} selection={pictureFile(chosen)} locked={locked || !!activity} />}
+              {cover && <AdoptMedia {...mediaScope} key={pictureKey(chosen)} selection={pictureFile(chosen)}
+                timedVideo={!!picturePreview?.frameCount} animatedImage={!!picturePreview?.animatedImage} locked={locked || !!activity} />}
               {chosen.related.map(file => <Button key={file} disabled={!!activity} title={file}
                 onClick={() => scopeTo(file)}>{chosen.related.length === 1 ? '查看文件中的元件' : leaf(file)}</Button>)}
             </div>
@@ -639,7 +645,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             {paired.frameCount ? <div className="arsenal-film fla-symbol-companion">
               <MotionPreview key={paired.relativePath + paired.sourceVersion} invoke={invoke} locked={!!activity}
                 item={{ kind: 'video', relativePath: paired.relativePath, sourceVersion: paired.sourceVersion }}
-                preview={{ kind: 'media-preview', pngBase64: paired.pngBase64, frameCount: paired.frameCount, durationMs: paired.durationMs }} />
+                preview={{ ...paired, kind: 'media-preview' }} />
             </div> : <img src={'data:image/png;base64,' + paired.pngBase64} alt={companionLabel(paired.relativePath)} />}
             <small>{companionLabel(paired.relativePath)}</small>
           </div>}
