@@ -26,6 +26,7 @@ import { registerRecoveryIpcHandlers } from '../../src/main/ipc/register-recover
 import type { AutosaveService } from '../../src/main/services/AutosaveService';
 import { ProjectOperationCoordinator } from '../../src/main/services/ProjectOperationCoordinator';
 import {
+  HistoricalAssetError,
   ProjectServiceError,
   type ProjectService,
 } from '../../src/main/services/ProjectService';
@@ -102,6 +103,34 @@ describe('recovery IPC handlers', () => {
 
     remove();
     expect(electronMocks.handlers.size).toBe(0);
+  });
+
+  it.each([
+    ['missing', 'copy', '找不到可用的旧素材'],
+    ['changed', 'copy', '文件内容不同'],
+    ['changed', 'inspect', '文件内容不同'],
+    ['missing', 'inspect', '找不到可用的旧素材'],
+    ['unverified', 'copy', '无法确认原文件'],
+  ] as const)('identifies the historical file without leaking the project root (%s, %s)', async (reason, action, hint) => {
+    const services = dependencies();
+    const failure = new HistoricalAssetError(reason, 'assets/72破门.wav');
+    const copy = vi.fn().mockRejectedValue(failure);
+    services.projectService.copyProtectedRecovery = copy;
+    registerRecoveryIpcHandlers({ getMainWindow: () => mainWindow(), ...services });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_COPY_PROTECTED)!;
+    const request = {
+      projectRoot, projectId: project.id, savedAtMs: 123, recoveryFilePath: projectRoot + '/recovery/test.json',
+      snapshotSha256: 'a'.repeat(64), operationId: 'f1000000-0000-4000-8000-000000000002',
+      parentDirectory: 'D:/copies', projectName: '旧稿', action,
+    };
+    const result = await handler(event(), request) as { error: { message: string } };
+    expect(result).toMatchObject({
+      ok: false, error: { code: 'RECOVERY_READ_FAILED', details: failure.message, message: expect.stringContaining(hint) },
+    });
+    expect(result.error.message).toContain('72破门.wav');
+    expect(result.error.message).not.toContain(projectRoot);
+    expect(result.error.message.includes('原副本')).toBe(action === 'inspect');
+    expect(copy).toHaveBeenCalledExactlyOnceWith(request, expect.any(Function));
   });
 
   it('runtime-validates dirty state before tracking autosave', async () => {
