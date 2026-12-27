@@ -161,6 +161,7 @@ interface CandidateCollection {
 
 interface ActivePartPreview {
   readonly request: FlaPartPreviewRequest;
+  readonly selectedSymbol?: string;
   readonly startedAt: number;
   readonly sourceBytes: Uint8Array;
   readonly normalizedSha256: string;
@@ -300,6 +301,7 @@ function makeCandidateCollection(
   target: FlaRenderTarget,
   rootTransform: FlaDisplayListMatrix,
   graphicInstances: boolean,
+  selectedSymbol?: string,
 ): CandidateCollection {
   const candidates: PartCandidate[] = [];
   const descriptorsByName = new Map<string, FlaStaticSnapshotDisplaySource['graphicSymbols'][number] | null>();
@@ -518,6 +520,10 @@ function makeCandidateCollection(
           Boolean(element.instanceFilters?.some((filter) => filter.enabled)) ||
           Boolean(element.blendMode);
         if (graphicInstances) {
+          // A library selection requests a single full symbol path. Count every
+          // matching occurrence so duplicates stay ambiguous, without spending
+          // the part budget or rendering PNGs for unrelated sheet neighbors.
+          if (selectedSymbol !== undefined && element.libraryItemName !== selectedSymbol) continue;
           // The shared definition cannot carry filters authored on this occurrence.
           if (hasOccurrenceEffects) continue;
           if (descriptor && element.sourceAddress && definition?.kind === 'graphic' && element.symbolType === 'graphic' &&
@@ -1643,7 +1649,7 @@ export class FlaPartPreviewService {
     this.wallTimeMs = options.wallTimeMs ?? FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs;
   }
 
-  async preview(rawRequest: unknown): Promise<FlaPartPreviewResponse> {
+  async preview(rawRequest: unknown, selectedSymbol?: string): Promise<FlaPartPreviewResponse> {
     let request: FlaPartPreviewRequest;
     try {
       request = FlaPartPreviewRequestSchema.parse(rawRequest);
@@ -1670,7 +1676,7 @@ export class FlaPartPreviewService {
     let resolve!: (response: FlaPartPreviewResponse) => void;
     const settledPromise = new Promise<FlaPartPreviewResponse>((complete) => { resolve = complete; });
     const active: ActivePartPreview = {
-      request,
+      request, selectedSymbol,
       startedAt: Date.now(),
       sourceBytes: staticSource.bytes,
       normalizedSha256: staticSource.sha256,
@@ -3157,7 +3163,7 @@ export class FlaPartPreviewService {
     const collect = (transform: FlaDisplayListMatrix) => makeCandidateCollection(
       prepared.source, frameContext, symbols, selectionsBySourceAddress,
       (sourceIdentity.originalSourceSha256 ?? sourceIdentity.sha256).toLowerCase(),
-      target, transform, graphicInstances,
+      target, transform, graphicInstances, active.selectedSymbol,
     );
     // Graphic instances always use the first Scene. List the same source occurrences as a full
     // preview, without allocating a raster or storing an import plan until the artist chooses.

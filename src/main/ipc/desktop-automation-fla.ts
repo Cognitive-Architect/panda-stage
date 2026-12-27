@@ -755,7 +755,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         ...(purpose === 'graphic-instance' ? { purpose } : {}),
         ...(pick ? { pick } : {}),
         target: { renderTargetId: candidateId, selectedFrameIndex },
-      }).then(response => {
+      }, purpose === 'graphic-instance' && candidateId === job.symbol?.sceneId ? job.symbol.libraryItemName : undefined).then(response => {
         if (retained.get(idPreview) !== preview || preview.cancelled) return;
         if (response.ok && response.status === 'CHOICES_READY') { preview.failed = true; return; }
         // The service owns the editable PNGs, including any subsequent single-part refresh.

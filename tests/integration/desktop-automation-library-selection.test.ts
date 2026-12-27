@@ -371,6 +371,30 @@ it('carries the full library path from stage search through inspection to an ind
     await writeFile(source, 'changed');
     expect(await jobs.verifyLibrarySource(firstId)).toBe(false);
     await expect(run(next.name, next.params)).rejects.toThrow('SOURCE_CHANGED');
+
+    // A sheet may contain dozens of unrelated expressions on frame 1.
+    // The selected source occurs once, after all those other instances.
+    const sheet = await JSZip.loadAsync(await twoActors());
+    const document = await sheet.file('DOMDocument.xml')!.async('string');
+    const extra = '<DOMSymbolInstance libraryItemName="道具/空闲" symbolType="graphic"/>';
+    sheet.file('DOMDocument.xml', document.replace('<elements>', '<elements>' + extra.repeat(39)));
+    await writeFile(path.join(dir, '表情.fla'), await sheet.generateAsync({ type: 'nodebuffer' }));
+    const lookup = await run('library.search', { roots: [dir], file: '表情.fla', scope: 'fla-stage', search: '甲 背面' });
+    const candidate = lookup.data.candidates[0].nextCommand;
+    const sheetId = (await run(candidate.name, candidate.params)).data.jobId;
+    const selected = await vi.waitFor(async () => {
+      const response = await run('library.inspect.status', { jobId: sheetId });
+      expect(response.data.status).toBe('completed');
+      return response.data.actions.graphic;
+    });
+    const plan = (await run(selected.name, selected.params)).data;
+    await vi.waitFor(async () => {
+      const result = await run('fla.inspect.parts.status', { jobId: sheetId, previewId: plan.previewId });
+      expect(result.data.status).toBe('completed');
+      expect(result.data.units).toHaveLength(1);
+      expect(result.data.nextCommand).toMatchObject({ name: 'fla.graphic.import',
+        params: { plan: { unitId: result.data.units[0].unitId } } });
+    });
   } finally {
     await close();
     parts.close();
