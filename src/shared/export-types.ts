@@ -71,9 +71,9 @@ export const ExportVideoFrameMediaSchema = z
   })
   .strict();
 
-// Initial raw transport is bounded to one HD frame in flight. UHD and
-// transparency-sensitive jobs continue to use the PNG compatibility path.
-export const MAX_RAW_EXPORT_FRAME_BYTES = 8 * 1024 * 1024;
+// Raw transport covers up to 4K UHD RGBA (3840x2160x4 = 33,177,600 bytes) and
+// permits 2-in-flight 1080p pipelining while bounding oversized frames.
+export const MAX_RAW_EXPORT_FRAME_BYTES = 3840 * 2160 * 4;
 
 export const ExportLoadFormalRequestSchema = z
   .object({
@@ -105,7 +105,7 @@ export const ExportLoadFormalRequestSchema = z
     }
     if (request.rgbaAttemptId && (!request.renderSettings ||
         request.renderSettings.width * request.renderSettings.height * 4 > MAX_RAW_EXPORT_FRAME_BYTES ||
-        request.observationRegion || request.outputLayerId)) {
+        request.observationRegion)) {
       context.addIssue({ code: 'custom', message: 'Unsupported RGBA export load.' });
     }
     const totalBytes = request.media.reduce(

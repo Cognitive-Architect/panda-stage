@@ -1,9 +1,17 @@
-import { execFile } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { access, readFile, rename, unlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
+import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 
+type HelperChildProcess = ChildProcessByStdio<Writable, Readable, null>;
+
 const execFileAsync = promisify(execFile);
+const HELPER_IDLE_MS = 30_000;
+const HELPER_REQUEST_TIMEOUT_MS = 5_000;
+const FONT_CACHE_TTL_MS = 60_000;
 
 async function runProbe(exe: string, args: string[], directory: string) {
   const { stdout } = await execFileAsync(exe, args, {
@@ -19,11 +27,272 @@ function volumeDetails(reply: string) {
   return { driveType, fileSystem };
 }
 
+interface PendingCommand {
+  resolve: (value: string) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+class PersistentWindowsNativeHelper {
+  private exePromise: Promise<string | undefined> | null = null;
+  private child: HelperChildProcess | null = null;
+  private buffer = '';
+  private pending: PendingCommand | null = null;
+  private queue: Promise<unknown> = Promise.resolve();
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async request(command: string, resources?: string, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
+    const run = async (): Promise<string> => {
+      signal?.throwIfAborted();
+      try {
+        return await this.sendOnce(command, resources, signal);
+      } catch (firstError) {
+        if (signal?.aborted) throw firstError;
+        // One clean restart in case the idle helper exited between calls.
+        this.dispose();
+        return await this.sendOnce(command, resources, signal);
+      }
+    };
+    const next = this.queue.then(run, run);
+    this.queue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  dispose() {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const child = this.child;
+    this.child = null;
+    this.buffer = '';
+    if (this.pending) {
+      clearTimeout(this.pending.timer);
+      this.pending.reject(new Error('Windows native helper disposed.'));
+      this.pending = null;
+    }
+    if (child && !child.killed) {
+      try { child.stdin.end('QUIT\n'); } catch { /* ignore */ }
+      try { child.kill(); } catch { /* ignore */ }
+    }
+  }
+
+  private async resolveHelperExecutable(resources?: string): Promise<string | undefined> {
+    if (process.platform !== 'win32') return undefined;
+    if (resources) {
+      const packaged = path.join(resources, 'volume-probe.exe');
+      try {
+        await access(packaged);
+        return packaged;
+      } catch { /* fall through to cached dev/unpackaged helper */ }
+    }
+    const sourcePath = path.resolve(__dirname, '../../../scripts/windows-volume.cs');
+    const source = await readFile(sourcePath, 'utf8').catch(() => '');
+    if (!source) return undefined;
+    const digest = createHash('sha256').update(source).digest('hex').slice(0, 16);
+    const cachedExe = path.join(tmpdir(), `panda-stage-volume-probe-${digest}.exe`);
+    try {
+      await access(cachedExe);
+      return cachedExe;
+    } catch { /* compile once */ }
+
+    const compiler = path.join(
+      process.env.SystemRoot ?? 'C:\\Windows',
+      'Microsoft.NET',
+      'Framework64',
+      'v4.0.30319',
+      'csc.exe',
+    );
+    try {
+      await access(compiler);
+    } catch {
+      return undefined;
+    }
+    const stagedExe = `${cachedExe}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      await execFileAsync(compiler, ['/nologo', '/optimize+', '/target:exe', `/out:${stagedExe}`, sourcePath], {
+        windowsHide: true,
+        timeout: 15_000,
+        maxBuffer: 64 * 1024,
+      });
+      await rename(stagedExe, cachedExe).catch(async () => {
+        // Another concurrent worker compiled the exact same content-addressed binary.
+        await unlink(stagedExe).catch(() => undefined);
+      });
+      await access(cachedExe);
+      return cachedExe;
+    } catch {
+      await unlink(stagedExe).catch(() => undefined);
+      return undefined;
+    }
+  }
+
+  private async ensureChild(resources?: string): Promise<HelperChildProcess> {
+    if (this.child && !this.child.killed && this.child.exitCode === null) {
+      return this.child;
+    }
+    this.exePromise ??= this.resolveHelperExecutable(resources);
+    const exe = await this.exePromise;
+    if (!exe) {
+      this.exePromise = null;
+      throw new Error('Windows native helper executable unavailable.');
+    }
+    const child = spawn(exe, ['--serve'], {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    child.unref();
+    (child.stdin as unknown as { unref?: () => void }).unref?.();
+    (child.stdout as unknown as { unref?: () => void }).unref?.();
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      this.buffer += chunk;
+      const nl = this.buffer.indexOf('\n');
+      if (nl < 0) return;
+      const line = this.buffer.slice(0, nl).replace(/\r$/u, '');
+      this.buffer = this.buffer.slice(nl + 1);
+      const active = this.pending;
+      if (!active) return;
+      this.pending = null;
+      clearTimeout(active.timer);
+      this.armIdleTimer();
+      if (line.startsWith('OK ')) {
+        active.resolve(Buffer.from(line.slice(3), 'base64').toString('utf8'));
+      } else if (line.startsWith('ERR ')) {
+        active.reject(new Error(Buffer.from(line.slice(4), 'base64').toString('utf8') || 'Helper error'));
+      } else {
+        active.reject(new Error('Unexpected reply from Windows native helper.'));
+      }
+    });
+    const onExit = () => {
+      if (this.child === child) this.child = null;
+      if (this.pending) {
+        const active = this.pending;
+        this.pending = null;
+        clearTimeout(active.timer);
+        active.reject(new Error('Windows native helper exited unexpectedly.'));
+      }
+    };
+    child.once('error', onExit);
+    child.once('exit', onExit);
+    this.child = child;
+    this.buffer = '';
+    return child;
+  }
+
+  private armIdleTimer() {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      if (!this.pending) this.dispose();
+    }, HELPER_IDLE_MS);
+    this.idleTimer.unref();
+  }
+
+  private async sendOnce(command: string, resources?: string, signal?: AbortSignal): Promise<string> {
+    const child = await this.ensureChild(resources);
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    return await new Promise<string>((resolve, reject) => {
+      const onAbort = () => {
+        if (this.pending?.resolve === resolve) {
+          clearTimeout(this.pending.timer);
+          this.pending = null;
+        }
+        reject(signal?.reason instanceof Error ? signal.reason : new Error('Aborted'));
+      };
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        if (this.pending?.resolve === resolve) {
+          this.pending = null;
+        }
+        this.dispose();
+        reject(new Error('Windows native helper timed out.'));
+      }, HELPER_REQUEST_TIMEOUT_MS);
+      timer.unref();
+      this.pending = {
+        resolve: (value) => {
+          cleanup();
+          resolve(value);
+        },
+        reject: (error) => {
+          cleanup();
+          reject(error);
+        },
+        timer,
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      child.stdin.write(`${command}\n`, (err) => {
+        if (err && this.pending) {
+          const active = this.pending;
+          this.pending = null;
+          clearTimeout(active.timer);
+          active.reject(err);
+        }
+      });
+    });
+  }
+}
+
+const nativeHelper = new PersistentWindowsNativeHelper();
+let cachedFonts: { families: Set<string>; expiresAt: number } | null = null;
+
+process.once('exit', () => {
+  nativeHelper.dispose();
+});
+
+export function disposeWindowsNativeHelper(): void {
+  nativeHelper.dispose();
+}
+
+export function resetWindowsFontCacheForTests(): void {
+  cachedFonts = null;
+}
+
+/** Enumerate installed Windows font families via the persistent native helper (~5 ms cold, <0.01 ms cached). */
+export async function queryWindowsInstalledFontFamilies(
+  signal?: AbortSignal,
+  resources = process.resourcesPath,
+): Promise<Set<string> | undefined> {
+  if (process.platform !== 'win32') return undefined;
+  if (cachedFonts && cachedFonts.expiresAt > Date.now()) {
+    return cachedFonts.families;
+  }
+  try {
+    const raw = await nativeHelper.request('FONTS', resources, signal);
+    const names = raw.split(/\r?\n/u).map((name) => name.trim().toLowerCase()).filter(Boolean);
+    if (!names.length) return undefined;
+    const families = new Set(names);
+    cachedFonts = { families, expiresAt: Date.now() + FONT_CACHE_TTL_MS };
+    return families;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Inspect the current mount on every call, including immediately before committing the file. */
-export async function inspectWindowsVolume(directory: string, run = runProbe, resources = process.resourcesPath) {
+export async function inspectWindowsVolume(
+  directory: string,
+  run?: typeof runProbe,
+  resources = process.resourcesPath,
+) {
+  if (!run && process.platform === 'win32') {
+    try {
+      const encoded = Buffer.from(directory, 'utf8').toString('base64');
+      return volumeDetails(await nativeHelper.request(`VOL ${encoded}`, resources));
+    } catch {
+      // Fall through to the direct executable / PowerShell fallback below.
+    }
+  }
+  const execute = run ?? runProbe;
   if (resources) {
     try {
-      return volumeDetails(await run(path.join(resources, 'volume-probe.exe'), [], directory));
+      return volumeDetails(await execute(path.join(resources, 'volume-probe.exe'), [], directory));
     } catch { /* Missing helper, runtime or mount information. Try the system tools below. */ }
   }
   const source = await readFile(path.resolve(__dirname, '../../../scripts/windows-volume.cs'), 'utf8').catch(() => '');
@@ -42,5 +311,5 @@ ${source}
 }
 `;
   const shell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  return volumeDetails(await run(shell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], directory));
+  return volumeDetails(await execute(shell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], directory));
 }

@@ -1240,10 +1240,23 @@ export class ExportService {
       rendererPrepared = true;
       const directory = jobDirectory;
       const scopedProject = { ...input.candidate.project, shots: schedule.shots };
+      const rawRgbaAttemptId = Boolean(this.renderer.supportsRawRgba) &&
+        process.env.PANDA_STAGE_EXPORT_FRAME_TRANSPORT !== 'png' &&
+        width * height * 4 <= MAX_RAW_EXPORT_FRAME_BYTES
+        ? randomUUID()
+        : undefined;
       // Packed atlas composition has no explicit solidClear (unlike the
       // legacy grid). Share the decoded-frame input only for matching pixels.
       const visualReuse = input.candidate.stageSize || this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
-        prepareFrozenVisualReuse(input, schedule.shots, 'png', false, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity);
+        prepareFrozenVisualReuse(
+          input,
+          schedule.shots,
+          rawRgbaAttemptId ? 'rgba' : 'png',
+          false,
+          this.publishedVisuals,
+          this.visualIntermediate,
+          () => this.renderer.visualCacheIdentity,
+        );
       const sourceProject = this.pngSourceProject(input, scopedProject);
       const anchor =
         atlasOptions.anchor ??
@@ -1302,6 +1315,7 @@ export class ExportService {
             initialSourceTimeMs: this.firstPngSourceTime(schedule),
             cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
             renderSettings: input.candidate.renderSettings,
+            ...(rawRgbaAttemptId ? { rgbaAttemptId: rawRgbaAttemptId } : {}),
             ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
             ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
             ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
@@ -1312,14 +1326,23 @@ export class ExportService {
           frames: schedule.frames(),
           totalFrames: schedule.totalFrames,
           maxPendingWrites: 1,
+          ...(rawRgbaAttemptId ? { rgbaAttemptId: rawRgbaAttemptId, readCanvas: true as const } : {}),
           videoSupply: packedVideoSupply,
           visualReuse,
           outputLayerId: schedule.selectedLayer?.id,
           write: async (_fileName, bytes) => {
-            assertExportPngSize(bytes, width, height);
             const entry = manifestFrames.next().value;
             if (!entry) throw new Error('图集清单帧超出预定范围。');
-            const decoded = decodeRgbaPng(bytes);
+            let decoded: { width: number; height: number; data: Uint8Array };
+            if (rawRgbaAttemptId) {
+              if (bytes.byteLength !== width * height * 4) {
+                throw new Error('图集原始 RGBA 帧尺寸不匹配。');
+              }
+              decoded = { width, height, data: bytes };
+            } else {
+              assertExportPngSize(bytes, width, height);
+              decoded = decodeRgbaPng(bytes);
+            }
             const scaled = scaleRgbaImage(decoded, atlasOptions.scale);
             const trimmed = trimRgbaImage(scaled, atlasOptions.trim);
             const nextTimeMs = frameTimeMs(schedule.firstFrameIndex + entry.frameIndex + 1, fps);

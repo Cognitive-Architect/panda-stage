@@ -14,9 +14,9 @@
 
 | 阶段 / 切片 | 状态 | Commit SHA | 核心产出与实测收益 |
 | --- | --- | --- | --- |
-| **Slice 0**：调研报告落库与专用 PR | 进行中 | 待提交 | 固化基线数据、架构设计与接手契约 |
-| **Phase 0**：止血与消除性能悬崖 | 待开始 | — | 消除 PowerShell 1,276 ms 税、修复 1080p `rgbParts` 与 8 MiB/`maxPendingWrites` 限制、解锁 `speaker-focus` 分段、VP9 多线程、消除 Sprite Sheet PNG 往返与准备阶段重复哈希 |
-| **Phase 1**：进程内封装、校验与音频 | 待开始 | — | 进程内 0.013 ms MP4/IDR 校验、进程内单遍 `+faststart` MP4 封装、进程内 Float32 混音 + WebCodecs `AudioEncoder` (MFT AAC 109×) |
+| **Slice 0**：调研报告落库与专用 PR | 已完成 | `ae68f1dc` | 固化基线数据、架构设计与接手契约，已创建 Draft PR #2391 |
+| **Phase 0**：止血与消除性能悬崖 | 已完成 | 本次提交 | 持久化 Win32 卷/字体助手（`prepareMs` 404→5ms、`cleanupAndPublishMs` 425→6ms、`W2-Warm` 897→62ms **14.5×**）；1080p `rgbParts` 修复 + 4K 原始帧上限（`renderRoundTripMs` 降 2s、Peak RSS 降 55%）；解锁 `speaker-focus` 分段（`W2b` 28.3→12.5s **2.26×**）；WebM VP9 多线程（`W7` 21.6→15.1s **+43%**）；Packed Sprite Sheet 零 PNG 往返。单测/集成测试/typecheck/lint 全绿 |
+| **Phase 1**：进程内封装、校验与音频 | 进行中（下一刀） | — | 进程内 0.013 ms MP4/IDR 校验、进程内单遍 `+faststart` MP4 封装、进程内 Float32 混音 + WebCodecs `AudioEncoder` (MFT AAC 109×) |
 | **Phase 2**：统一 `StageRenderModel` 直绘引擎 | 待开始 | — | 无头 `DirectStagePainter`（WebGL2 Shader 覆盖 PinWarp/Blur/Glow/Outline + 8-Worker `OffscreenCanvas` 降级）、字幕/FLA 纹理缓存、收口为单隐藏窗口、FLA 嵌入视频 `VideoDecoder` |
 | **Phase 3**：零拷贝双轨编码 + 7B P-Skip | 待开始 | — | WebCodecs `VideoEncoder` 零拷贝硬/软编（IPC 体积降 250×）、并行 GOP YUV420P `libx264` CRF 轨、严格 ITU-T `poc_type=0` 7 字节 H.264 P-Skip、并行 WebM/GIF/PNG |
 | **Phase 4**：升级 FFmpeg + 推测 GOP + 复审 | 待开始 | — | 升级内置 FFmpeg 4.1 → 7.x/8.x、接入后台推测 GOP 编译、双轴独立 Code Review 与全量回归验收 |

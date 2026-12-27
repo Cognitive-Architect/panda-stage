@@ -1,6 +1,17 @@
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it, vi } from 'vitest';
-import { inspectWindowsVolume } from '../../src/main/services/windows-volume';
+import { afterAll, expect, it, vi } from 'vitest';
+import {
+  disposeWindowsNativeHelper,
+  inspectWindowsVolume,
+  queryWindowsInstalledFontFamilies,
+  resetWindowsFontCacheForTests,
+} from '../../src/main/services/windows-volume';
+
+afterAll(() => {
+  disposeWindowsNativeHelper();
+  resetWindowsFontCacheForTests();
+});
 
 it('checks the resolved folder each time and respects a volume change without consulting another tool', async () => {
   const folder = 'D:\\成片 (测试)\\入口';
@@ -21,4 +32,30 @@ it.each(['missing', 'incomplete'])('falls back to the same Windows check for a %
   expect(exe).toMatch(/powershell\.exe$/u);
   expect(args.join(' ')).not.toContain(folder);
   expect(target).toBe(folder);
+});
+
+it.runIf(process.platform === 'win32')('inspects live Windows volume and installed fonts via persistent native helper in milliseconds', async () => {
+  const folder = tmpdir();
+  const first = await inspectWindowsVolume(folder);
+  expect(first.driveType).toBe('Fixed');
+  expect(first.fileSystem.length).toBeGreaterThan(0);
+
+  // Subsequent live volume checks must hit the warm persistent helper (< 50 ms, not 400+ ms PowerShell).
+  const started = performance.now();
+  const second = await inspectWindowsVolume(folder);
+  const warmVolumeMs = performance.now() - started;
+  expect(second).toEqual(first);
+  expect(warmVolumeMs).toBeLessThan(50);
+
+  resetWindowsFontCacheForTests();
+  const fonts = await queryWindowsInstalledFontFamilies();
+  expect(fonts).toBeDefined();
+  expect(fonts!.size).toBeGreaterThan(5);
+  expect(fonts!.has('arial') || fonts!.has('segoe ui')).toBe(true);
+
+  const fontCachedStart = performance.now();
+  const cachedFonts = await queryWindowsInstalledFontFamilies();
+  const fontCachedMs = performance.now() - fontCachedStart;
+  expect(cachedFonts).toBe(fonts);
+  expect(fontCachedMs).toBeLessThan(5);
 });

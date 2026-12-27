@@ -14,6 +14,7 @@ import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../
 import { DEFAULT_SUBTITLE_STYLE, estimateSubtitleLineWidth, layoutSubtitleStack, layoutSubtitleText,
   subtitleStyleOrDefault, subtitleY } from '../../shared/preview/subtitle-layout';
 import { STAGE_CAPTION_SAFE_AREA as safeArea } from '../../shared/stage/layout';
+import { queryWindowsInstalledFontFamilies } from './windows-volume';
 
 type Note = ProductionCheck['notes'][number];
 interface CheckInput {
@@ -46,6 +47,8 @@ try {
 } finally { $fonts.Dispose() }`;
 export async function installedFamilies(signal?: AbortSignal): Promise<Set<string> | undefined> {
   if (process.platform !== 'win32' || !process.env.SystemRoot) return;
+  const fast = await queryWindowsInstalledFontFamilies(signal);
+  if (fast) return fast;
   const exe = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const result = await promisify(execFile)(exe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', listFamilies], {
     timeout: 4000, windowsHide: true, signal,

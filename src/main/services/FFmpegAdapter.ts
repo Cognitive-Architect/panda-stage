@@ -2312,6 +2312,13 @@ export class FFmpegAdapter {
       ...output,
       '-c:v',
       webm ? 'libvpx-vp9' : request.h264Encoder ?? 'libx264',
+      ...(webm ? [
+        '-deadline', 'good',
+        '-cpu-used', request.quality === 'high' ? '2' : request.quality === 'compact' ? '5' : '4',
+        '-row-mt', '1',
+        '-tile-columns', '2',
+        '-threads', String(Math.min(8, Math.max(2, availableParallelism()))),
+      ] : []),
       ...(fixedPreset ? ['-preset', 'faster'] : []),
       ...(request.videoBitrateKbps !== undefined ? ['-b:v', String(request.videoBitrateKbps) + 'k'] : request.quality ? ['-crf', String(webm
         ? { high: 22, standard: 31, compact: 39 }[request.quality]
