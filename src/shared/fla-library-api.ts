@@ -31,6 +31,10 @@ export const FlaLibrarySymbolSchema = z.object({
   frame: z.int().positive().optional(), occurrences: z.int().positive().optional(),
 });
 const SceneIndex = z.int().min(0).max(10_000);
+const TimelineIdentity = { ...CandidateIdentity, libraryItemName: CandidateIdentity.libraryItemName.optional(),
+  sourceTimelineIndex: SceneIndex.optional() };
+const oneTimeline = (op: { libraryItemName?: string; sourceTimelineIndex?: number }) =>
+  (op.sourceTimelineIndex !== undefined) !== (op.libraryItemName !== undefined);
 const Candidate = z.strictObject({
   sourceTimelineIndex: SceneIndex.optional(),
   companions: z.array(z.strictObject(FileIdentity)).optional(),
@@ -119,7 +123,7 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
   z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
     includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional() }),
-  z.strictObject({ kind: z.literal('motion'), ...CandidateIdentity, position: z.number().min(0).max(1) }),
+  z.strictObject({ kind: z.literal('motion'), ...TimelineIdentity, position: z.number().min(0).max(1) }).refine(oneTimeline),
   z.strictObject({ kind: z.literal('motion-stop') }),
   z.strictObject({ kind: z.literal('visual'), text: z.string().trim().min(1).max(260).optional(),
     reference: z.strictObject({ ...FileIdentity, region: LibraryFrameRegion.optional() }).optional(),
@@ -129,9 +133,7 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional(), preferBitmap: z.boolean().optional() }),
   z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), includeLibrary: z.boolean().optional(),
     scenes: z.boolean().optional(), cursor: Cursor.optional() }).refine(op => !(op.scenes && op.includeLibrary)),
-  z.strictObject({ kind: z.literal('inspect'), ...CandidateIdentity, libraryItemName: CandidateIdentity.libraryItemName.optional(),
-    sourceTimelineIndex: SceneIndex.optional(), frameIndex: z.int().nonnegative().optional() })
-    .refine(op => (op.sourceTimelineIndex !== undefined) !== (op.libraryItemName !== undefined)),
+  z.strictObject({ kind: z.literal('inspect'), ...TimelineIdentity, frameIndex: z.int().nonnegative().optional() }).refine(oneTimeline),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
   z.strictObject({ kind: z.literal('rehearse'), ...Selection }),

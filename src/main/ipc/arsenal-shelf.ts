@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { ArsenalCardSchema, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult } from '../../shared/fla-library-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
-import { librarySymbolCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
+import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
 import { HashService } from '../services/HashService';
 import { splitSelectedSourceVersion } from '../services/selected-source-version';
 import { isLibraryDescendant } from './desktop-automation-library-index';
@@ -155,7 +155,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
       if (!latest || latest.identity !== row.identity) throw new ShelfNotice('选集已变化，请刷新。');
       // A director may have edited the note or decision while the file was read.
       const updated = ArsenalCardSchema.parse(JSON.parse(String(latest.card)));
-      const code = librarySymbolCode(current.source, current.sourceVersion, old.libraryItemName);
+      const code = libraryTargetCode(current.source, current.sourceVersion, old.libraryItemName, old.sourceTimelineIndex);
       updated.candidate = { ...old, relativePath, sourceVersion: current.sourceVersion, code };
       const identity = keyFor(updated.candidate, card.frameIndex, digest);
       const changed = db.prepare('UPDATE OR IGNORE choices SET card=?,identity=? WHERE root=? AND id=?')
@@ -199,7 +199,8 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     if (!item || !isLibraryDescendant(root, item.sourcePath)) throw Error('请先预览当前目录中的元件。');
     const relativePath = path.relative(root, item.sourcePath).split(path.sep).join('/');
     const { sourceVersion, archiveEntry, libraryItemName, code, frameIndex, frameCount, originalSize } = item;
-    const candidate = { relativePath, sourceVersion, archiveEntry, libraryItemName, code };
+    const candidate = { relativePath, sourceVersion, archiveEntry, libraryItemName, code,
+      ...(item.sourceTimelineIndex !== undefined ? { sourceTimelineIndex: item.sourceTimelineIndex } : {}) };
     const identity = keyFor(candidate, frameIndex, item.sourceDigest);
     const lookup = db.prepare('SELECT card FROM choices WHERE root=? AND identity=?');
     let row = lookup.get(root, identity);

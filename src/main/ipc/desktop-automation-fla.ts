@@ -396,12 +396,13 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const symbol = job?.symbol;
       if (!job?.expectedSourceVersion || !symbol || symbol.previewId !== previewId) return;
       const shown = job.shown?.get(previewId)?.snapshot;
-      if (!shown || shown.target.sourceLibraryItemName !== symbol.libraryItemName) return;
+      if (!shown || !matchesSelection(shown.target, symbol)) return;
       const result = this.previewStatus(id, previewId);
       if (!result.ok || result.data.status !== 'completed' || typeof result.data.pngBase64 !== 'string') return;
       const { metadata, digest } = splitSelectedSourceVersion(job.expectedSourceVersion);
       return { sourcePath: job.sourcePath, sourceVersion: metadata, ...(digest ? { sourceDigest: digest } : {}),
         libraryItemName: symbol.libraryItemName, code: symbol.code, archiveEntry: symbol.archiveEntry,
+        ...(symbol.sourceTimelineIndex !== undefined ? { sourceTimelineIndex: symbol.sourceTimelineIndex } : {}),
         frameIndex: shown.target.selectedFrameIndex ?? 0, frameCount: shown.target.frameCount,
         originalSize: { width: shown.preview.width, height: shown.preview.height }, pngBase64: result.data.pngBase64 };
     },

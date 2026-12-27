@@ -7,19 +7,19 @@ import { openLibraryRoot } from './desktop-automation-library';
 export class ShelfNotice extends Error {}
 
 // Actor membership is shared by frames, never by similar-looking names or by a replacement file.
-export function actorKey(source: Pick<ArsenalCard['candidate'], 'relativePath' | 'sourceVersion' | 'archiveEntry'>, name: string) {
-  return JSON.stringify([source.relativePath, source.archiveEntry ?? null, source.sourceVersion, name]);
+export function actorKey(source: Pick<ArsenalCard['candidate'], 'relativePath' | 'sourceVersion' | 'archiveEntry' | 'sourceTimelineIndex'>, name: string) {
+  return JSON.stringify([source.relativePath, source.archiveEntry ?? null, source.sourceVersion, source.sourceTimelineIndex ?? name]);
 }
 export const symbolExpression = `json_array(json_extract(card,'$.candidate.relativePath'),
   json_extract(card,'$.candidate.archiveEntry'),json_extract(card,'$.candidate.sourceVersion'),
-  json_extract(card,'$.candidate.libraryItemName'))`;
+  coalesce(json_extract(card,'$.candidate.sourceTimelineIndex'),json_extract(card,'$.candidate.libraryItemName')))`;
 export const sameSymbol = `root=? AND ${symbolExpression}=?`;
 
 // Old cards used metadata alone. New cards keep the inspection digest inside
 // the private database key, never in a renderer-provided field or thumbnail.
 export function keyFor(candidate: ArsenalCard['candidate'], index: number, digest?: string) {
   const { relativePath, sourceVersion, archiveEntry, libraryItemName } = candidate;
-  return JSON.stringify([relativePath, digest ? 'sha256:' + digest : sourceVersion, archiveEntry, libraryItemName, index]);
+  return JSON.stringify([relativePath, digest ? 'sha256:' + digest : sourceVersion, archiveEntry, candidate.sourceTimelineIndex ?? libraryItemName, index]);
 }
 
 export function savedDigest(card: ArsenalCard, identity: string) {

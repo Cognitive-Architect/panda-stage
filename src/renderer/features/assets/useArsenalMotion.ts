@@ -48,8 +48,9 @@ export function useArsenalMotion(invoke: Invoke, locked: boolean) {
           }
           const candidate = current.get(id);
           if (!candidate) continue;
-          const { relativePath, sourceVersion, archiveEntry, libraryItemName } = candidate;
-          const sample = await invoke({ kind: 'motion', relativePath, sourceVersion, libraryItemName,
+          const { relativePath, sourceVersion, archiveEntry, libraryItemName, sourceTimelineIndex } = candidate;
+          const sample = await invoke({ kind: 'motion', relativePath, sourceVersion,
+            ...(sourceTimelineIndex === undefined ? { libraryItemName } : { sourceTimelineIndex }),
             ...(archiveEntry ? { archiveEntry } : {}), position: slot / last }).catch(() => null);
           if (sample?.kind === 'motion') frames.set(id, sample);
         }

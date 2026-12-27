@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArchiveRestore, Link2, Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
 import type { ArsenalCard, ArsenalFilter, ArsenalShelfAction } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
-import type { Invoke } from './FlaPictureGrid';
+import { fileCaption, type Invoke } from './FlaPictureGrid';
 import { ArsenalBatch, editCard, parseTags, type BatchEdit } from './ArsenalBatch';
 import { panComparison, useComparison } from './ArsenalCompare';
 import { useArsenalMotion } from './useArsenalMotion';
@@ -224,7 +224,9 @@ function ShelfItem({ card, invoke, selected, relink, press, checked, compare, ed
     } else load();
     return () => { disposed = true; observer?.disconnect(); };
   }, [card.id, invoke]);
-  const { libraryItemName: name, relativePath } = card.candidate;
+  const { libraryItemName, relativePath, archiveEntry, sourceTimelineIndex } = card.candidate;
+  const name = sourceTimelineIndex === undefined ? libraryItemName
+    : [fileCaption(archiveEntry ?? relativePath), libraryItemName].filter(Boolean).join(' · ');
   const sample = motion.samples?.get(card.id);
   const picture = sample?.pngBase64 ?? cover;
   const frame = '第 ' + (card.frameIndex + 1) + ' 帧';

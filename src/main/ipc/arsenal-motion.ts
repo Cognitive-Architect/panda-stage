@@ -59,13 +59,13 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
     current?.abort();
     const controller = current = new AbortController();
     const { signal } = controller;
-    const { relativePath, sourceVersion, archiveEntry, libraryItemName, position } = request;
+    const { relativePath, sourceVersion, archiveEntry, libraryItemName, sourceTimelineIndex, position } = request;
     clearTimeout(timer);
     try {
       const file = await resolveLibrarySource({ root, relativePath, expectedSource: sourceVersion, archiveEntry },
         false, hashes, signal);
       if (signal.aborted || file.reason || file.kind !== 'fla') return null;
-      const key = JSON.stringify([file.source, file.sourceVersion, archiveEntry, libraryItemName, position]);
+      const key = JSON.stringify([file.source, file.sourceVersion, archiveEntry, sourceTimelineIndex ?? libraryItemName, position]);
       const previous = recent.get(key);
       if (previous) {
         recent.delete(key);
@@ -81,7 +81,8 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
       const prepared = cached;
       const { directory, source, bytes } = prepared;
       const matches = directory.filter(({ descriptor: { target } }) =>
-        target.kind === 'graphic-symbol' && target.sourceLibraryItemName === libraryItemName);
+        sourceTimelineIndex === undefined ? target.kind === 'graphic-symbol' && target.sourceLibraryItemName === libraryItemName
+          : target.kind === 'scene' && target.sourceTimelineIndex === sourceTimelineIndex);
       if (matches.length !== 1 || painter.isBusy()) return null;
       const { target } = matches[0]!.descriptor;
       const frameIndex = Math.round((target.frameCount - 1) * position);

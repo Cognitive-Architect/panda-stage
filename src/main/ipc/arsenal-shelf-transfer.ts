@@ -6,7 +6,7 @@ import { backupShelf, restoreShelf, sample } from './arsenal-shelf-backup';
 import { HashService } from '../services/HashService';
 import { splitSelectedSourceVersion } from '../services/selected-source-version';
 import { actorKey, keyFor, sameSymbol, savedShelf, type ShelfRecords, type ShelfRecord } from './arsenal-shelf-records';
-import { librarySymbolCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
+import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
 
 type Reason = 'missing' | 'changed' | 'conflicts' | 'unverified';
 
@@ -60,7 +60,7 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
     signal.throwIfAborted();
     const { card, digest } = item;
     sample(report, card, report.total++, action.sampleOffset);
-    const { relativePath, archiveEntry, libraryItemName } = card.candidate;
+    const { relativePath, archiveEntry, libraryItemName, sourceTimelineIndex } = card.candidate;
     const key = JSON.stringify([relativePath, archiveEntry]);
     const file = digest ? files.get(key) ?? await locate(dest, card.candidate, hashes, signal) : 'unverified';
     signal.throwIfAborted();
@@ -72,11 +72,11 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
       // browsable without treating its metadata or cover as a live source.
       issue(card, typeof file === 'string' ? file : 'changed');
       if (action.type !== 'restore') continue;
-      candidate = { relativePath, archiveEntry, libraryItemName,
+      candidate = { relativePath, archiveEntry, libraryItemName, sourceTimelineIndex,
         sourceVersion: 'shelf:' + card.candidate.code, code: card.candidate.code };
     } else {
-      candidate = { relativePath, archiveEntry, libraryItemName, sourceVersion: file.sourceVersion,
-        code: librarySymbolCode(file.source, file.sourceVersion, libraryItemName) };
+      candidate = { relativePath, archiveEntry, libraryItemName, sourceTimelineIndex, sourceVersion: file.sourceVersion,
+        code: libraryTargetCode(file.source, file.sourceVersion, libraryItemName, sourceTimelineIndex) };
     }
     const identity = keyFor(candidate, card.frameIndex, digest);
     if (existing.get(dest, identity)) { report.existing++; continue; }

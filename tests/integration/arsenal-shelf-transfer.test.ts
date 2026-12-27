@@ -5,6 +5,7 @@ import path from 'node:path';
 import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
+import { libraryTargetCode } from '../../src/main/ipc/desktop-automation-library';
 import { HashService } from '../../src/main/services/HashService';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
 import { FlaLibraryOperationSchema } from '../../src/shared/fla-library-api';
@@ -36,6 +37,38 @@ async function fixture() {
   return { root, destination, shelf, keep, list, profile,
     async close() { shelf.close(); await rm(profile, { recursive: true, force: true }); } };
 }
+
+it('keeps a scene and an identically named symbol independent through a shelf move', async () => {
+  const { root, destination, shelf, list, close } = await fixture();
+  try {
+    const relativePath = '灯光.fla', sourcePath = path.join(root, relativePath);
+    const bytes = 'stage and symbol';
+    await writeFile(sourcePath, bytes);
+    await writeFile(path.join(destination, relativePath), bytes);
+    const target = { sourcePath, sourceVersion: 'old', libraryItemName: '第 1 场', frameIndex: 0, frameCount: 3,
+      code: 'ABCD1234', archiveEntry: undefined, sourceDigest: createHash('sha256').update(bytes).digest('hex'),
+      pngBase64: png, originalSize: { width: 8, height: 16 } };
+    const keep = { type: 'keep', previewId: randomUUID(), jobId: randomUUID() } as const;
+    const symbol = await shelf.run(root, keep, 'agent', () => target);
+    if (symbol.kind !== 'shelf') throw Error('Missing symbol');
+    const id = symbol.items[0]!.id;
+    await shelf.run(root, { type: 'edit', id, change: { actor: '小灯' } }, 'director');
+    const scene = () => ({ ...target, sourceTimelineIndex: 0, code: '4321ABCD' });
+    await shelf.run(root, keep, 'director', scene);
+    await shelf.run(root, keep, 'director', scene);
+    const cards = (await list(root)).items;
+    expect(cards).toHaveLength(2);
+    expect(cards[0]).toMatchObject({ candidate: { sourceTimelineIndex: 0, code: '4321ABCD' } });
+    expect(cards[0]!.actor).toBeFalsy();
+    await shelf.run(root, { type: 'edit', id, change: { actor: '新名' } }, 'director');
+    expect((await list(root)).items[0]!.actor).toBeFalsy();
+    expect(await shelf.transfer(root, { type: 'relocate', destination, apply: true })).toMatchObject({ added: 2, conflicts: 0 });
+    const moved = (await list()).items;
+    const saved = moved.find(c => c.candidate.sourceTimelineIndex === 0)!.candidate;
+    expect(saved.code).toBe(libraryTargetCode(path.join(destination, relativePath), saved.sourceVersion, saved.libraryItemName, 0));
+    expect(moved.find(c => c.actor === '新名')!.candidate.code).not.toBe(saved.code);
+  } finally { await close(); }
+});
 
 it('previews an offline move, verifies only selected files once, and never clobbers the destination on retry', async () => {
   const { root, destination, shelf, keep, list, close } = await fixture();

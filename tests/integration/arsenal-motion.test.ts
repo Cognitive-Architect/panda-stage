@@ -60,8 +60,11 @@ it('samples a real symbol at reduced size without preempting a formal render, ac
     expect(loadMedia).toHaveBeenCalledOnce();
     expect(rasterize).toHaveBeenCalledTimes(2);
     expect(await motion.sample(root, { ...target, libraryItemName: '鸟' })).toBeNull();
+    const scene = { kind: 'motion' as const, relativePath: target.relativePath, sourceVersion, sourceTimelineIndex: 0, position: 0 };
+    expect(await motion.sample(root, scene)).toMatchObject({ frameIndex: 0, originalSize: { width: 2400, height: 1800 } });
+    expect(await motion.sample(root, { ...scene, sourceTimelineIndex: 1 })).toBeNull();
     await writeFile(source, 'updated');
     expect(await motion.sample(root, target)).toBeNull();
-    expect(rasterize).toHaveBeenCalledTimes(2);
+    expect(rasterize).toHaveBeenCalledTimes(3);
   } finally { motion.clear(); await rm(root, { recursive: true, force: true }); }
 });
