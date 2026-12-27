@@ -851,10 +851,75 @@ async function runStoryboard(descriptor, input, folder) {
 
 const libraryBoard = {
   name: 'library.board', requiresImageDir: true, limit: 12,
-  parameters: 'candidates: 1–12 library.search nextCommand.params for exact FLA symbols. Optional columns: 1–4.',
+  parameters: 'Use candidates for 1–12 library.search nextCommand.params, or candidate for one timeline with sampleLimit (2–12) or frameIndexes (1–12 distinct zero-based values). Optional columns: 1–4.',
 };
 
+async function buildMotionBoard(descriptor, input, folder) {
+  const { candidate, columns = 3, sampleLimit = 5, frameIndexes, ...extra } = input;
+  if (!folder || !candidate || typeof candidate.libraryItemName !== 'string' || Object.keys(extra).length ||
+      !Number.isInteger(columns) || columns < 1 || columns > 4 ||
+      !Number.isInteger(sampleLimit) || sampleLimit < 2 || sampleLimit > libraryBoard.limit ||
+      (frameIndexes !== undefined && (!Array.isArray(frameIndexes) || !frameIndexes.length ||
+        frameIndexes.length > libraryBoard.limit || new Set(frameIndexes).size !== frameIndexes.length ||
+        !frameIndexes.every(n => Number.isInteger(n) && n >= 0 && n < 100000)))) {
+    throw new Error('Provide --image-dir and ' + libraryBoard.parameters);
+  }
+  const started = await command(descriptor, 'library.inspect', candidate);
+  if (!started.ok) return started;
+  const { jobId } = started.data;
+  async function waitForImage(previewId) {
+    let result;
+    do {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      result = previewId
+        ? await command(descriptor, 'fla.inspect.preview.status', { jobId, previewId })
+        : await command(descriptor, 'library.inspect.status', { jobId });
+    } while (result.ok && result.data.status === 'running');
+    if (!result.ok || result.data.status !== 'completed') {
+      throw Error(result.message || result.data?.error?.message || 'Frame unavailable.');
+    }
+    return result.data;
+  }
+  try {
+    const first = await waitForImage();
+    const info = await command(descriptor, 'library.inspect.frames', { jobId, previewId: first.previewId, sampleLimit });
+    if (!info.ok) return info;
+    const { samples, sourceLibraryItemName, frameCount, frameRate, durationMs, renderTargetId, authored } = info.data;
+    if (sourceLibraryItemName !== candidate.libraryItemName) throw Error('The selected timeline changed.');
+    const indexes = frameIndexes ?? samples;
+    const directory = await fs.mkdtemp(path.join(path.resolve(folder), 'panda-board-'));
+    const items = [], distinct = new Set();
+    for (const frameIndex of indexes) {
+      const number = String(items.length + 1).padStart(2, '0');
+      const item = { number, status: 'failed', code: first.code, selectedFrameIndex: frameIndex, frameCount,
+        nextCommand: { name: 'library.inspect', params: { ...candidate, frameIndex } } };
+      items.push(item);
+      try {
+        let preview = first;
+        if (frameIndex !== first.snapshot.target.selectedFrameIndex) {
+          const next = await command(descriptor, 'fla.inspect.preview', { jobId, candidateId: renderTargetId, frameIndex });
+          if (!next.ok) throw Error(next.message);
+          preview = await waitForImage(next.data.previewId);
+        }
+        const { target, preview: image } = preview.snapshot;
+        if (target.renderTargetId !== renderTargetId || target.selectedFrameIndex !== frameIndex) throw Error('Frame changed.');
+        const imagePath = path.join(directory, number + '.png');
+        await fs.writeFile(imagePath, Buffer.from(preview.pngBase64, 'base64'), { flag: 'wx', mode: 0o600 });
+        distinct.add(image.sha256);
+        Object.assign(item, { status: 'completed', imagePath, width: image.width, height: image.height });
+      } catch (error) { item.reason = error.message; }
+    }
+    const board = await writeLibraryBoard(directory, items, columns);
+    board.data.motion = { frameCount, frameRate, durationMs, authored, sampleCount: items.length,
+      distinctImages: distinct.size, coverage: items.length === frameCount && board.data.allSucceeded ? 'all' : 'sampled' };
+    return board;
+  } finally {
+    await command(descriptor, 'library.inspect.cancel', { jobId }).catch(() => undefined);
+  }
+}
+
 async function buildLibraryBoard(descriptor, input, folder) {
+  if (input.candidate) return buildMotionBoard(descriptor, input, folder);
   const { candidates, columns = 3, ...extra } = input;
   if (!folder || !Array.isArray(candidates) || !candidates.length || candidates.length > libraryBoard.limit ||
       !Number.isInteger(columns) || columns < 1 || columns > 4 || Object.keys(extra).length ||
@@ -896,6 +961,10 @@ async function buildLibraryBoard(descriptor, input, folder) {
       if (jobId) await command(descriptor, 'library.inspect.cancel', { jobId }).catch(() => undefined);
     }
   }
+  return writeLibraryBoard(directory, items, columns);
+}
+
+async function writeLibraryBoard(directory, items, columns) {
   const boardPath = path.join(directory, 'index.html');
   const figures = items.map(({ number, code, imagePath, nextCommand: { params }, frameCount, selectedFrameIndex }) =>
     `<figure><div>${imagePath ? `<a href="${number}.png"><img src="${number}.png" alt="${htmlEscape(params.libraryItemName)}"></a>` : '预览不可用'}</div>

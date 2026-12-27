@@ -1896,6 +1896,17 @@ export async function startDesktopAutomation(options: {
         void seriesContinuity(command).then(reply, () => reply(failure('COMMAND_FAILED', 'Could not complete the requested series operation.')));
         return;
       }
+      if (command.name === 'library.inspect.frames' || command.name === 'library.inspect.frame') {
+        const jobs = options.flaInspection;
+        if (!jobs?.hasSnapshotPreview) reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
+        else if (command.name === 'library.inspect.frame') {
+          reply(jobs.changeSymbolFrame(command.jobId, command.previewId, command.frameIndex));
+        } else {
+          void jobs.symbolFrames(command.jobId, command.previewId, command.search, command.offset, command.sampleLimit)
+            .then(reply, () => reply(failure('COMMAND_FAILED', 'Cannot read the selected timeline.')));
+        }
+        return;
+      }
       if (command.name === 'library.inspect.status' || command.name === 'library.inspect.cancel') {
         const jobs = options.flaInspection;
         if (!jobs?.hasSnapshotPreview) reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));

@@ -353,6 +353,43 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       };
       return ok({ ...result.data, code: job.symbol.code, actions });
     },
+    async symbolFrames(id: string, previewId: string, search = '', offset = 0, sampleLimit = 5): Promise<DesktopAutomationResult> {
+      const current = live(id);
+      const selected = current?.job.symbol;
+      const shown = current?.job.shown?.get(previewId);
+      if (!snapshots || !current || !selected || selected.previewId !== previewId || !shown) return missing();
+      const { frameCount, sourceLibraryItemName, renderTargetId } = shown.snapshot.target;
+      if (!sourceLibraryItemName || sourceLibraryItemName !== selected.libraryItemName) return missing();
+      const response = await snapshots.catalog(current.result.sessionId, {
+        frameSuggestionsFor: { sourceLibraryItemName, search, offset },
+      });
+      if (!live(id) || selected.previewId !== previewId) return missing();
+      if (!response.ok) return { ok: false, code: 'COMMAND_FAILED', message: response.message };
+      const authored = response.frameSuggestions?.items ?? [];
+      const end = frameCount - 1;
+      const slots = Math.min(sampleLimit, frameCount);
+      const samples = new Set<number>([0, end]);
+      for (const entry of authored) {
+        if (samples.size === slots) break;
+        if (entry.label && entry.sourceFrameIndex <= end) samples.add(entry.sourceFrameIndex);
+      }
+      // Fill the largest gaps first, including when keyframes live only in children.
+      while (samples.size < slots) {
+        const positions = [...samples].sort((a, b) => a - b);
+        let start = 0, gap = 0;
+        for (let i = 1; i < positions.length; i++) {
+          const width = positions[i]! - positions[i - 1]!;
+          if (width > gap) { gap = width; start = positions[i - 1]!; }
+        }
+        if (gap < 2) break;
+        samples.add(start + Math.round(gap / 2));
+      }
+      const frameRate = current.result.details.document.frameRate;
+      return ok({ jobId: id, previewId, sourceLibraryItemName, renderTargetId, frameCount, frameRate,
+        ...(frameRate > 0 ? { durationMs: Math.round(frameCount * 1000 / frameRate) } : {}),
+        authored, nextOffset: response.frameSuggestions?.hasMore ? offset + authored.length : null,
+        samples: [...samples].sort((a, b) => a - b) });
+    },
     changeSymbolFrame(id: string, previewId: string, frameIndex: number): DesktopAutomationResult {
       const current = live(id);
       const symbol = current?.job.symbol;

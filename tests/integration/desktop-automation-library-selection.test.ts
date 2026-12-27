@@ -133,6 +133,12 @@ it('carries the full library path from stage search through inspection to an ind
     expect(preview.actions.snapshot).toEqual({ name: 'fla.snapshot.import', params: {
       jobId, previewId: preview.previewId, inspectionSessionId: expect.any(String), snapshot: preview.snapshot,
     } });
+    const frames = await run('library.inspect.frames', { jobId, previewId: preview.previewId });
+    expect(frames.data).toMatchObject({ frameCount: preview.snapshot.target.frameCount, frameRate: 30,
+      sourceLibraryItemName: '乙/背面', samples: [0], authored: [{ sourceFrameIndex: 0 }], nextOffset: null });
+    expect((await run('library.inspect.frame', { jobId, previewId: preview.previewId, frameIndex: 0 })).data)
+      .toMatchObject({ jobId, previewId: preview.previewId });
+    await expect(run('library.inspect.frames', { jobId, previewId: randomUUID() })).rejects.toThrow();
     const prepare = preview.actions.graphic;
     expect(prepare.name).toBe('fla.inspect.parts');
     const prepared = await run(prepare.name, prepare.params);
@@ -187,6 +193,14 @@ it('carries the full library path from stage search through inspection to an ind
     expect(html).toContain('乙/背面');
     expect(html).not.toContain('<missing>');
     expect(html).not.toContain(dir);
+    const strip = await promisify(execFile)(process.execPath, ['scripts/panda-live.cjs', '--session-file',
+      path.join(dir, descriptor), '--image-dir', dir, 'library.board', JSON.stringify({
+        candidate: next.params, sampleLimit: 5,
+      })]);
+    const still = JSON.parse(strip.stdout).data;
+    expect(still).toMatchObject({ allSucceeded: true, motion: { frameCount: 1, sampleCount: 1, distinctImages: 1 },
+      items: [{ selectedFrameIndex: 0, nextCommand: { params: { libraryItemName: '乙/背面', frameIndex: 0 } } }] });
+    expect(await readFile(still.items[0].imagePath)).toEqual(Buffer.from(pngBytes));
     const generate = vi.fn(async (_input: string, output: string) => { await writeFile(output, pngBytes); });
     const browser = createFlaSymbolBrowser(() => jobs, () => ({ generate }));
     const found = FlaLibraryResultSchema.parse(await browser.read(dir, { kind: 'search', search: '#' + preview.code }));

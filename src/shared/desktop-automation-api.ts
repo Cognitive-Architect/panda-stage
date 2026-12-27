@@ -2084,6 +2084,11 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     expectedSource: z.string().min(1).max(256),
     libraryItemName: z.string().min(1).max(32_767), frameIndex: TimeMsSchema.optional() }),
   z.strictObject({ name: z.literal('library.inspect.status'), jobId: z.uuid() }),
+  z.strictObject({ name: z.literal('library.inspect.frames'), jobId: z.uuid(), previewId: z.uuid(),
+    search: z.string().trim().max(120).optional(), offset: TimeMsSchema.max(100_000).optional(),
+    sampleLimit: z.int().min(2).max(12).optional() }),
+  z.strictObject({ name: z.literal('library.inspect.frame'), jobId: z.uuid(), previewId: z.uuid(),
+    frameIndex: TimeMsSchema.max(99_999) }),
   z.strictObject({ name: z.literal('library.inspect.cancel'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select']).optional(), candidates: z.array(z.strictObject({
     flaJobId: z.uuid().optional(),

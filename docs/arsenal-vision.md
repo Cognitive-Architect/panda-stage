@@ -53,3 +53,10 @@
 - `name-match` 表示这些名字满足条件，画面、动作和衔接另验。`split` 表示单个元件无法同时满足，所需词散落在不同项里。`partial` 标出没对上的动作或锁定项缺少的条件。
 - `unsearched` 表示仍有未覆盖范围，按 `scan.nextFileOffset` 继续。`no-name-match` 只覆盖已查目录和名称，仍可以看图、换用其他表述或深入元件库。
 - `detail` 可选 `summary`、`standard`、`full`。标准结果给出单件精查命令，完整结果附带位置和命中词。分组中的短号可与图板、单件预览和正式采用共用。
+
+## 看动作与选中画格
+
+- 先用单件精查并等待 `library.inspect.status` 完成。把同一对 `jobId`、`previewId` 传给 `library.inspect.frames`，返回原帧率、时长、所在元件的作者关键帧、标签及建议抽帧位置。可用 `search` 过滤帧号或标签，`offset` 续读标签，`sampleLimit` 为 2–12。首尾帧优先，再看标签和间隔中点。子元件内部可能仍在运动。
+- `library.inspect.frame` 带上当前 `jobId`、`previewId` 和从零计数的 `frameIndex`，在同一会话中换帧。重新读取完成状态和新预览编号后，可用 `library.place` 放置这一帧。
+- 命令行 `library.board` 保留原来的 `candidates` 多元件模式。把一个精查参数对象放进单数 `candidate`，再指定 `sampleLimit`，即可得到同一元件的动作图板。也可提供明确的 `frameIndexes` 数组，最多 12 个不同位置。使用 `--image-dir` 选择输出目录。
+- 图板按原件实际画格出图，返回每张的精查命令、不同图像数量和覆盖范围。同图计数使用已有预览记录。局部失败保留其他成功帧，抽样结果不能据以判定动作流畅或能否循环。
