@@ -106,16 +106,18 @@ it('uses the first visible picture for matching and keeps animation metadata on 
     media: { ...video, async probeAudioFile() { throw Error('Unexpected audio'); } } });
   try {
     await samples(root);
+    await promisify(execFile)(ffmpeg, ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=80x48:rate=5:duration=0.8',
+      '-loop', '1', path.join(root, '跳灯.gif')]);
     const page = FlaLibraryResultSchema.parse(await browser.read(root, { kind: 'visual' }));
     if (page.kind !== 'pictures') throw Error('missing pictures');
-    expect(page.items).toHaveLength(6);
-    for (const relativePath of ['光点.apng', '光球.webp', '透明动图.png']) {
+    expect(page.items).toHaveLength(7);
+    for (const relativePath of ['光点.apng', '光球.webp', '透明动图.png', '跳灯.gif']) {
       const { sourceVersion } = page.items.find(row => row.relativePath === relativePath)!;
       const info = { relativePath, sourceVersion };
       const result = FlaLibraryResultSchema.parse(await browser.read(root, { kind: 'thumbnail', preferBitmap: true, ...info }));
       expect(result).toMatchObject({ kind: 'thumbnail', pngBase64: 'AQ==', frameCount: 4, playCount: 2 });
       expect(await browser.read(root, { kind: 'visual', reference: info })).toMatchObject({
-        kind: 'pictures', scanned: 6, skipped: 0, items: expect.arrayContaining([expect.objectContaining(info)]),
+        kind: 'pictures', scanned: 7, skipped: 0, items: expect.arrayContaining([expect.objectContaining(info)]),
       });
     }
   } finally {

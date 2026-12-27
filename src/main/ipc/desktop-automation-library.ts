@@ -542,6 +542,16 @@ async function previewFrameSequence(clip: FlaNativeVideoProbe, paths: readonly s
 
 // Use the same display timestamps and local-only decoder as formal import.
 // Ordinary covers decode one picture. Explicit frame previews include all holds across the cut.
+async function gifCover(file: string, version: string, read: AnimatedImageReader, signal: AbortSignal) {
+  let pngBase64: string | undefined;
+  const info = await read({ file, version, format: 'gif', mode: 'cover' }, async frame => {
+    pngBase64 = Buffer.from(frame.png).toString('base64');
+  }, signal);
+  return pngBase64 ? { width: info.width, height: info.height, frameCount: info.frameCount, codec: 'gif',
+    durationMs: Math.ceil(info.durationMs), playCount: info.playCount, hasAudio: false,
+    mimeType: 'image/png', pngBase64 } : undefined;
+}
+
 async function previewVideo(source: string, range: ReferenceMediaRange | undefined,
   video: LibraryVideoReader, generator: ThumbnailGenerator, signal: AbortSignal, motion: boolean | 'with-audio' | 'frames' = false) {
   const clip = await video.probeReferenceVideo(source, range, signal);
@@ -763,9 +773,14 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           continue;
         }
         if (kind === 'video') {
-          const frame = generator && video
-            ? await previewVideo(source, candidate.referenceRange, video, generator, signal, candidate.motion).catch(() => undefined)
+          // Grid covers need no video probe, scratch frames or additional thumbnail process.
+          // Use the full video reader for ranges, playback and GIFs the browser cannot decode.
+          const cover = mime === 'image/gif' && !candidate.referenceRange && !candidate.motion && video?.readAnimatedImage
+            ? await gifCover(source, sourceVersion, video.readAnimatedImage, signal).catch(() => { signal.throwIfAborted(); return undefined; })
             : undefined;
+          const frame = cover ?? (generator && video
+            ? await previewVideo(source, candidate.referenceRange, video, generator, signal, candidate.motion).catch(() => undefined)
+            : undefined);
           await assertSameSource();
           results.push({ ...candidate, sourceVersion, sourceMimeType: mime, nextCommand,
             ...(frame ? { ...frame, status: 'ready', ...videoActions(frame.hasAudio) } : { status: 'metadata-only',

@@ -17,7 +17,7 @@ async function encodePng(image: VideoFrame, longEdge?: number) {
 export async function decodeAnimatedImage(request: AnimatedImageRequest,
   emit: (frame: AnimatedImageFrame) => Promise<void>, Decoder = ImageDecoder, encode = encodePng): Promise<AnimatedImageInfo> {
   const { bytes, format, mode, range } = request;
-  const decoder = new Decoder({ data: bytes, type: format === 'apng' ? 'image/png' : 'image/webp', preferAnimation: true });
+  const decoder = new Decoder({ data: bytes, type: format === 'apng' ? 'image/png' : 'image/' + format, preferAnimation: true });
   try {
     await decoder.tracks.ready;
     const track = decoder.tracks.selectedTrack;

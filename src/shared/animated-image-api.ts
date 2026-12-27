@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { ReferenceMediaRangeSchema } from './asset-import-api';
 
 export const AnimatedImageRequest = z.strictObject({
-  format: z.enum(['apng', 'webp']),
+  format: z.enum(['apng', 'webp', 'gif']),
   bytes: z.instanceof(Uint8Array),
   mode: z.enum(['cover', 'motion', 'still', 'frames']),
   range: ReferenceMediaRangeSchema.optional(),

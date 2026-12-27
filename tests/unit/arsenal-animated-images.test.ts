@@ -35,3 +35,16 @@ it('clips the frame already visible at the left edge, preserves the final hold a
     Fixture as unknown as typeof ImageDecoder, async () => Uint8Array.of(1))).rejects.toThrow('选段');
   expect(closed).toEqual(opened);
 });
+
+it('reads a GIF cover through the image decoder, encoding only the first frame', async () => {
+  const urls: string[] = [];
+  class GifFixture extends Fixture {
+    constructor(input: { type: string }) { super(); urls.push(input.type); }
+  }
+  const shown: number[] = [];
+  const info = await decodeAnimatedImage({ format: 'gif', bytes: Uint8Array.of(1), mode: 'cover' },
+    async frame => { shown.push(frame.index); }, GifFixture as unknown as typeof ImageDecoder, async () => Uint8Array.of(1));
+  expect(urls).toEqual(['image/gif']);
+  expect(shown).toEqual([0]);
+  expect(info).toMatchObject({ durationMs: 1100, frameCount: 4, playCount: 3 });
+});

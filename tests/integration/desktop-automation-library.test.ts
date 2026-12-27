@@ -218,6 +218,8 @@ it('finds motion references, previews only the chosen interval, and keeps that r
   const media = new FFmpegAdapter({ ffmpegPath, ffprobePath: process.platform === 'win32'
     ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe' });
   const generator = new FFmpegThumbnailGenerator(ffmpegPath);
+  let coverAttempts = 0;
+  Object.assign(media, { async readAnimatedImage() { coverAttempts++; throw Error('GIF cover unsupported'); } });
   const file = path.join(dir, '变色.GIF');
   try {
     await exec(ffmpegPath, ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=80x48:rate=10:duration=2', '-loop', '2', file]);
@@ -241,6 +243,7 @@ it('finds motion references, previews only the chosen interval, and keeps that r
       return result.data.results as { pngBase64?: string; motionBase64?: string }[];
     };
     const pictures = await preview([one, cut, { root, relativePath: '片段.mp4' }]);
+    expect(coverAttempts).toBe(1); // The failed cover falls back, while the cut goes straight to the video reader.
     expect(pictures).toMatchObject([
       { status: 'ready', frameCount: 20, playCount: 3, durationMs: 2000, width: 80, height: 48, pngBase64: expect.any(String) },
       { status: 'ready', frameCount: 5, playCount: 3, durationMs: 500, referenceRange, pngBase64: expect.any(String),
