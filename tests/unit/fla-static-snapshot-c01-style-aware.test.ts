@@ -233,6 +233,18 @@ describe('P2-C01 style-aware Shape reconstruction', () => {
     }
   });
 
+  it('keeps painted cubics but does not bill editor-only cubic guides as painted edges', async () => {
+    const shape = shapeWithEdges(solidFill(1, '#112233'), '', 'fillStyle1="1"', RECT_CUBICS);
+    const guide = '<Edge cubics="!300 300|350 300"/>';
+    const painted = '<Edge fillStyle1="1" cubics="!150 0|250 0|250 100|150 100|150 0"/>';
+    const render = (extra: string) => renderScene(shape.replace('</edges>', extra + painted + '</edges>'));
+    const clean = await render(''), withGuides = await render(guide.repeat(8));
+    if (!clean.ok || !withGuides.ok) throw Error('expected both drawings to render');
+    expect(withGuides.composition.styleRunCount).toBe(2);
+    expect(withGuides.composition.pathCommandCount).toBe(clean.composition.pathCommandCount);
+    expect(pathData(withGuides.svg)).toEqual(pathData(clean.svg));
+  });
+
   it('ignores repeated bounded selection markers without consuming style-run budget', async () => {
     const repeatedMarkers = 'S1'.repeat(16_385);
     const edgeAttributes = 'fillStyle1="1"';

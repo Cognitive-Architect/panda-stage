@@ -696,9 +696,15 @@ function buildStyleAwareShapeRepresentation(
     return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Shape style-source budget exceeded' };
   }
 
+  // Animate can append thousands of unpainted cubic editing guides to
+  // ordinary painted edges. They draw neither ink nor a fill. Keep standalone
+  // paths (including masks), and cubics that carry any paint of their own.
+  const hasPaint = (edge: ParsedShapeEdge) =>
+    edge.fillStyle0 !== null || edge.fillStyle1 !== null || edge.strokeStyle !== null;
+  const hasPaintedEdges = shape.edgeStrings.some(edge => edge.edges && hasPaint(edge));
   for (let edgeIndex = 0; edgeIndex < shape.edgeStrings.length; edgeIndex += 1) {
     const edge = shape.edgeStrings[edgeIndex];
-    if (!edge) continue;
+    if (!edge || (hasPaintedEdges && edge.cubics && !edge.edges && !hasPaint(edge))) continue;
     edgeReferences.push({
       fillStyle0: edge.fillStyle0,
       fillStyle1: edge.fillStyle1,
