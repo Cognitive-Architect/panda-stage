@@ -89,6 +89,7 @@ function internalTimeGraphicFixture(): InternalTimeGraphicFixture {
     durationMs: frameDurationMs,
     source: {
       ...baseAnimation.source,
+      targetKind: 'graphic-symbol',
       sourceFps: 24,
       endFrameIndex: baseAnimation.source.startFrameIndex,
     },

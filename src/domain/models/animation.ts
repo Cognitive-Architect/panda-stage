@@ -34,10 +34,11 @@ const AnimationFrameV22Schema = z
 
 const AnimationSourceSchema = z
   .object({
+    frameNames: z.array(z.string().min(1).max(260)).max(ANIMATION_MAX_FRAMES).optional(),
     basename: z.string().trim().min(1).max(260),
     sha256: Sha256Schema,
     renderTargetId: z.string().trim().min(1).max(180),
-    targetKind: z.enum(['scene', 'timeline', 'graphic-symbol', 'unknown']),
+    targetKind: z.enum(['scene', 'timeline', 'graphic-symbol', 'unknown', 'image-sequence']),
     targetName: z.string().trim().min(1).max(500),
     startFrameIndex: z.number().int().nonnegative(),
     endFrameIndex: z.number().int().nonnegative(),
@@ -75,6 +76,9 @@ function validateAnimationDefinition(
   },
   context: z.RefinementCtx,
 ): void {
+    if (animation.source.targetKind === 'image-sequence' && animation.source.frameNames?.length !== animation.frames.length) {
+      context.addIssue({ code: 'custom', path: ['source', 'frameNames'], message: 'Each sequence frame needs its original basename.' });
+    }
     const expectedCount =
       animation.source.endFrameIndex - animation.source.startFrameIndex + 1;
     if (

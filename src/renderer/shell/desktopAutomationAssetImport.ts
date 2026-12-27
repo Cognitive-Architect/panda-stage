@@ -32,7 +32,7 @@ export async function executeDesktopAssetImport(
     return fail('UNAVAILABLE', 'The editor could not synchronize this Project before import.');
   }
   let lease: EditorProjectOperationLease | undefined;
-  if (request.productionMediaImport) {
+  if (request.productionMediaImport || command.imageSequence) {
     try {
       lease = editorProjectStore.acquireProjectOperationLease({
         projectRoot: before.projectRoot, projectId: before.project.id, revision: before.revision, openInstanceId: instanceId,
@@ -50,7 +50,7 @@ export async function executeDesktopAssetImport(
     if (editorSynced) {
       try {
         if (lease && response.projectChanged) {
-          editorProjectStore.acceptSavedProjectCommand(lease, response.project, response.savedRevision, '导入制作素材');
+          editorProjectStore.acceptSavedProjectCommand(lease, response.project, response.savedRevision, command.imageSequence ? '导入图片序列' : '导入制作素材');
         } else if (!lease) applyAssetImportResponse(response, editorProjectStore);
       } catch { editorSynced = false; }
     }
@@ -60,7 +60,13 @@ export async function executeDesktopAssetImport(
       assetKind: after?.project.assets.find(asset => asset.id === (result.asset?.id ?? result.duplicateOfAssetId))?.kind,
       code: result.code, message: result.message,
     }));
+    const animation = command.imageSequence && response.projectChanged ? response.project.animations.at(-1) : undefined;
+    const layer = animation && command.imageSequence?.placement && response.project.shots
+      .find(shot => shot.id === command.imageSequence?.placement?.shotId)?.layers
+      .find(row => row.source.kind === 'animation' && row.source.animationId === animation.id);
     return { ok: true, data: { changed: response.projectChanged, savedRevision: response.savedRevision,
+      ...(animation ? { animationId: animation.id, durationMs: animation.durationMs, frameCount: animation.frames.length } : {}),
+      ...(layer ? { layerId: layer.id } : {}),
       revision: after?.revision ?? null, dirty: after?.dirty ?? null, editorSynced,
       allSucceeded: editorSynced && results.every(({ status }) => status === 'imported' || status === 'duplicate'), results } };
   } catch {

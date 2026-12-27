@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { ANIMATION_MAX_FRAMES } from '../../domain/models/animation';
 import { inspectGenesisAsset } from './genesis-asset-health';
 import { randomUUID } from 'node:crypto';
 import { unlink } from 'node:fs/promises';
@@ -11,6 +13,7 @@ import {
   type Project,
 } from '../../domain';
 import {
+  AssetImportCandidateSchema,
   AssetImportDroppedRequestSchema,
   AssetImportProjectRequestSchema,
   type AssetImportDroppedRequest,
@@ -189,10 +192,10 @@ export class AssetImportService {
   ): Promise<AssetImportOperation> {
     let request: AssetImportDroppedRequest;
     try {
-      request = completion && rawRequest.candidates.length === 0
-        ? { ...AssetImportProjectRequestSchema.parse({
-          project: rawRequest.project, projectRoot: rawRequest.projectRoot, baseRevision: rawRequest.baseRevision,
-        }), candidates: [] }
+      request = completion
+        ? AssetImportProjectRequestSchema.extend({
+          candidates: z.array(AssetImportCandidateSchema).max(ANIMATION_MAX_FRAMES),
+        }).parse(rawRequest)
         : AssetImportDroppedRequestSchema.parse(rawRequest);
     } catch (error) {
       throw new AssetImportServiceError(

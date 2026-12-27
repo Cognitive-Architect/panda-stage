@@ -523,7 +523,9 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             return selectedSourceVersion(stat);
           }, signal);
           await assertSameSource();
-          results.push({ ...candidate, sourceVersion, status: 'ready', sequence });
+          results.push({ ...candidate, sourceVersion, status: 'ready', sequence, ...(sequence.frames.length ? {
+            nextCommand: { name: 'asset.import', params: { paths: [root], imageSequence: { frames: sequence.frames, fps: 12 } } },
+          } : {}) });
           continue;
         }
         if (kind === 'fla') {

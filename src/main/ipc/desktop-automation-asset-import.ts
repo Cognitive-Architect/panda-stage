@@ -1,6 +1,7 @@
 import { declaredMimeTypeForAssetPath, type AssetImportResponse } from '../../shared/asset-import-api';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 import { AssetImportServiceError, type AssetImportRevisionSnapshot, type AssetImportService } from '../services/AssetImportService';
+import { prepareImageSequence } from './asset-import-image-sequence';
 import { assetImportFailure } from './asset-import-result';
 
 type Request = Extract<DesktopAutomationRendererRequest['command'], { name: 'asset.import' }>;
@@ -20,6 +21,16 @@ export function createDesktopAutomationAssetImporter(
         '工程会话或版本已变化，请重新读取。'), projectRoot);
     }
     try {
+      if (command.imageSequence) {
+        if (command.paths.length !== 1 || command.referenceRange || command.expectedSourceVersion) {
+          throw Error('请指定一个素材库目录和要导入的图片序列。');
+        }
+        const { candidates, completion } = await prepareImageSequence(command.paths[0]!, command.imageSequence, command.session.instanceId);
+        const operation = await importer.importCandidates({
+          projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision, candidates,
+        }, completion, command.session.instanceId);
+        return { ok: true, status: 'completed', ...operation };
+      }
       if ((command.expectedSourceVersion || command.referenceRange) && command.paths.length !== 1) {
         throw new AssetImportServiceError('ASSET_IMPORT_OPERATION_FAILED', snapshot.projectRoot,
           '带来源版本的导入只接受一个选中的文件。');
