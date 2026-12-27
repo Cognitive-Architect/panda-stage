@@ -11,7 +11,12 @@ import { inspectGenesisAsset, inspectGenesisAssetVersion } from './genesis-asset
 import { editShotTake, preserveShotTakes } from '../../domain/services/ShotTakeService';
 import { BUILTIN_DIRECTOR_STYLES } from '../../domain/scene/director-style-pass';
 import { LayerService } from '../../domain/services/LayerService';
-import { replaceLayerSourceInPlace } from '../../domain/services/BatchLayerEditService';
+import { audioClipSourceTimeMs, inspectPreviewAudioAsset, resolveRecordingSourceRange } from '../../domain/audio-contract';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
+import { dialogueSpeakerCandidates, resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
+import { reconcileDialogueMouthPoses } from '../../domain/services/mouthPoses';
+import { characterFaceBindings, replaceCharacterDefinitionInPlace, type ImportedFaceIds } from '../../domain/services/CharacterSkinAndMigrationService';
+import { replaceAudioAssetInPlace, replaceLayerSourceInPlace } from '../../domain/services/BatchLayerEditService';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
 import { planAutoScenes } from '../../domain/scene/scenePlanner';
 import { parseScriptSceneInput } from '../../domain/scene/scriptPerformanceInput';
@@ -26,14 +31,14 @@ import path from 'node:path';
 import { z } from 'zod';
 import type { Project } from '../../domain/models/project';
 import { seriesEpisodeScriptDefaults, planSeriesEpisode, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
-import { collectProjectResourceClosure, projectShotAssetClosure, type ProjectResourceImportSelection } from '../../domain/services/ProjectResourceImportPlanner';
+import { buildImportedProjectCandidate, collectProjectResourceClosure, projectShotAssetClosure, type ProjectResourceImportSelection } from '../../domain/services/ProjectResourceImportPlanner';
 import { HashService } from './HashService';
 import { selectedSourceVersion } from './selected-source-version';
 import type { Asset } from '../../domain/models/asset';
 import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
 import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema, SeriesProductionBriefSchema, SeriesProductionPresetSchema, SeriesPinnedMediaUnverifiedSchema, PortableEpisodeCheckPacketSchema,
-  TemplateSceneTargetSchema, type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview, type SeriesEpisodeTakeover } from '../../shared/series-production-api';
-import { AssetImportSaveUncertain, AssetImportService, type AssetImportRevisionSnapshot } from './AssetImportService';
+  SceneComparisonSchema, TemplateSceneTargetSchema, type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview, type SeriesEpisodeTakeover } from '../../shared/series-production-api';
+import { AssetImportSaveUncertain, AssetImportService, type AssetImportRevisionSnapshot, type AssetImportServiceOptions } from './AssetImportService';
 import { GenesisScriptService } from './GenesisScriptService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
 import { ProjectService } from './ProjectService';
@@ -74,19 +79,20 @@ const Receipt = z.strictObject({
   historicalOmittedGaps: z.number().int().nonnegative().optional(),
   notices: z.array(z.string().max(1000)).max(32).optional(), uncertainty: z.string().max(1000).optional(), plannedComplete: z.boolean().optional(),
 });
-// A native image import may have saved or left owned files despite an error.
+// A native media import may have saved or left owned files despite an error.
 // Store the exact intent before invoking the importer; a missing in-memory
 // recovery closure after restart is not proof that nothing was written.
 const SceneImportIntent = z.strictObject({
   operationId: z.uuid(), episodeId: z.uuid(), kind: z.enum(['copy-template-scene', 'adopt-template-scene']),
   actionDigest: z.string(), destination: z.string(), destinationProjectId: z.uuid(), canonicalDestinationSignature: z.string(),
   originalProjectId: z.uuid(), originalSavedDigest: z.string(), targetVersionId: z.uuid(), targetSignature: z.string(),
-  target: TemplateSceneTargetSchema, baselineDigest: z.string(),
-  expected: z.strictObject({ digest: z.string(), assetId: z.uuid(), originalTakeId: z.uuid().optional(),
+  target: TemplateSceneTargetSchema, baselineDigest: z.string(), templateRoot: z.string().optional(),
+  expected: z.strictObject({ digest: z.string(), assetId: z.uuid(), additionalAssetIds: z.array(z.uuid()).optional(), originalTakeId: z.uuid().optional(),
     adoptedTakeId: z.uuid().optional() }).optional(),
 });
 type SceneImportIntent = z.infer<typeof SceneImportIntent>;
-const Journal = z.strictObject({ batchId: z.uuid(), fingerprint: z.string(), parentDirectory: z.string(),
+const SavedComparison = SceneComparisonSchema.extend({ mediaIds: z.array(z.uuid()) });
+const Journal = z.strictObject({ sceneComparisons: z.array(SavedComparison).optional(), batchId: z.uuid(), fingerprint: z.string(), parentDirectory: z.string(),
   ...TemplatePin.shape, seriesIdentity: z.strictObject({ seriesId: z.uuid(), templateId: z.uuid() }).optional(), episodes: z.array(Receipt).min(1).max(12), urgentEpisodeId: z.uuid().optional(), planning: SeriesProductionPlanSchema.optional(), quota: SeriesQuotaJournalSchema.optional(), sceneImports: z.array(SceneImportIntent).max(12).optional() });
 type Journal = z.infer<typeof Journal>;
 type Receipt = z.infer<typeof Receipt>;
@@ -113,6 +119,7 @@ const episodeOrder = ({ episodes, urgentEpisodeId }: Journal) => urgentEpisodeId
 const publicReceipt = (journal: Journal) => {
   const { batchId, templateVersionId, planning, quota, urgentEpisodeId } = journal;
   return { batchId, templateVersionId, planning, ...(urgentEpisodeId && { urgentEpisodeId }),
+    ...(journal.sceneComparisons?.length ? { sceneComparisons: journal.sceneComparisons.map(proof => SceneComparisonSchema.strip().parse(proof)) } : {}),
     ...(journal.sceneImports?.length ? { pendingTemplateSceneImports: journal.sceneImports.map(({ operationId, episodeId, destination, kind }) => ({ operationId, episodeId, destination, kind })) } : {}),
     ...(quota ? { quota: displaySeriesQuota(quota) } : {}), episodes: episodeOrder(journal).map(row => ({
       ...episodeReceiptIdentity(row), templateVersionId: templatePin(journal, row).templateVersionId, operationId: row.attempt.operationId, state: row.state,
@@ -289,15 +296,79 @@ async function compareSlotVersions(old: { project: Project; root: string; bindin
   }));
 }
 
-function templateSceneTargets(original: Project, target: Project, comparisons: SlotComparison[], notices: string[]) {
+type SceneTarget = z.infer<typeof TemplateSceneTargetSchema>;
+
+function sceneMedia(project: Project, resource: ProjectResourceImportSelection) {
+  const observed = new Map<string, Asset>();
+  const closure = collectProjectResourceClosure(project, [resource], asset => observed.set(asset.id, asset));
+  return { closure, assets: [...observed.values()] };
+}
+
+function templateSceneTargets(original: Project, target: Project, comparisons: SlotComparison[], notices: string[], row: Receipt) {
+  const source = original.genesisScriptSources?.find(s => s.id === row.sourceId);
+  const revisions = [...new Set([row.input.script, row.attempt.input.script])].map(script =>
+    createHash('sha256').update(script).digest('hex'));
   const slots = target.seriesTemplate!.spec.slots;
-  return comparisons.flatMap(comparison => {
+  return comparisons.flatMap<SceneTarget>(comparison => {
     const slot = slots.find(item => item.id === comparison.slotId);
     const old = comparison.original, next = comparison.proposed;
-    if (!slot || !['background', 'prop'].includes(slot.kind) || comparison.status !== 'changed') return [];
+    const prior = original.seriesTemplate?.spec.slots.find(item => item.id === comparison.slotId);
+    if (!slot || prior?.kind !== slot.kind || !['background', 'prop', 'actor', 'voice'].includes(slot.kind) ||
+        comparison.status === 'unchanged') return [];
     if (old?.media !== 'verified' || next?.media !== 'verified') {
-      notices.push(slot.label + '：图片比较候选的素材证据不足；原分集不受影响。');
+      notices.push(slot.label + '：缺少可核对的素材，暂不能试用。');
       return [];
+    }
+    if (comparison.status !== 'changed') return [];
+    const address = { slotId: slot.id, oldAssetId: old.resourceId, newAssetId: next.resourceId };
+    if (slot.kind === 'voice') {
+      // Resolve the approved line from the saved script, never by current shot order or a matching filename.
+      const ordinal = slot.dialogueOrdinal;
+      const matches = ordinal && ordinal === prior.dialogueOrdinal
+        ? source?.shots.flatMap(s => s.dialogues.filter(line => revisions.some(key =>
+          line.confirmationReceipt === stableReceiptJson([key, s.shotId, 'dialogue', ordinal])))
+          .map(line => ({ shotId: s.shotId, dialogueId: line.dialogueId }))) : undefined;
+      const baseline = matches?.length === 1 ? matches[0] : undefined;
+      const shot = original.shots.find(s => s.id === baseline?.shotId);
+      const line = shot?.dialogues.find(d => d.id === baseline?.dialogueId);
+      const clip = shot?.audioClips.find(c => c.id === line?.audioClipId);
+      const approved = inspectPreviewAudioAsset(target.assets.find(a => a.id === next.resourceId));
+      const speaker = shot && line && resolveDialogueSpeakerLayer(shot, line);
+      if (!shot || !line || speaker?.locked || line.voiceSplice || !clip || clip.assetId !== old.resourceId ||
+          shot.dialogues.some(d => d.id !== line.id && d.audioClipId === clip.id) || !approved.ok) {
+        notices.push(slot.label + '：无法核对这句对白的单段原声。');
+        return [];
+      }
+      const range = resolveRecordingSourceRange(clip.offsetMs, audioClipSourceTimeMs(clip, clip.endMs), approved.asset.durationMs!);
+      if (!range) {
+        notices.push(slot.label + '：新录音无法覆盖已剪好的原声区间。');
+        return [];
+      }
+      return [{ ...address, resourceKind: 'voice', shotId: shot.id, shotName: shot.name,
+        ...(speaker && { layerId: speaker.id }), layerName: line.text, dialogueId: line.id,
+        voiceClock: { startMs: clip.startMs, endMs: clip.endMs, sourceStartMs: range.startMs, sourceEndMs: range.endMs } }];
+    }
+    if (slot.kind === 'actor') {
+      const { assets, closure } = sceneMedia(target, { kind: 'character', id: next.resourceId });
+      if (closure.issues.length || !assets.length || assets.some(a => a.kind !== 'image' ||
+        readImageSourceEvidence(target, a.id, 'project-use').status === 'restricted')) {
+        notices.push(slot.label + '：新版角色画稿不完整或使用受限。');
+        return [];
+      }
+      const from = original.characters.find(c => c.id === old.resourceId);
+      const to = target.characters.find(c => c.id === next.resourceId);
+      if (!from || !to) return [];
+      return original.shots.flatMap(shot => {
+        const instances = dialogueSpeakerCandidates(shot, from.id);
+        // Removing one of two ambiguous speakers would silently make the other speak.
+        if (instances.length === 2 && shot.dialogues.some(d => d.characterId === from.id && d.speakerLayerId === undefined))
+          return [];
+        return instances.filter(layer => !layer.locked &&
+          !Object.values(shot.sharedSceneLink?.memberLayerIds ?? {}).includes(layer.id) &&
+          characterFaceBindings(from, to, shot, layer))
+          .map(layer => ({ ...address, resourceKind: 'actor' as const, shotId: shot.id, shotName: shot.name,
+            layerId: layer.id, layerName: layer.name }));
+      });
     }
     const oldAsset = original.assets.find(asset => asset.id === old.resourceId);
     const newAsset = original.assets.find(asset => asset.id === next.resourceId);
@@ -319,6 +390,41 @@ function templateSceneTargets(original: Project, target: Project, comparisons: S
         .map(layer => ({ shotId: shot.id, shotName: shot.name, layerId: layer.id, layerName: layer.name,
           slotId: slot.id, oldAssetId: oldAsset.id, newAssetId: sourceAsset.id })));
   }).slice(0, 128);
+}
+
+/** Change just the selected instance. The caller owns the native Take transaction. */
+function applySceneResource(project: Project, target: SceneTarget, resourceId: string, importedFaceIds?: ImportedFaceIds): Project {
+  const { shotId, layerId, dialogueId } = target;
+  if (target.resourceKind === 'voice') {
+    const voice = inspectPreviewAudioAsset(project.assets.find(a => a.id === resourceId));
+    if (!dialogueId || !target.voiceClock || !voice.ok || voice.asset.durationMs! < target.voiceClock.sourceEndMs)
+      throw new Error('新录音没有覆盖已确认的原声区间。');
+    const change = replaceAudioAssetInPlace(project, [{ kind: 'dialogue', shotId, dialogueId }], resourceId);
+    if (change.applied.length !== 1) throw new Error('无法保留选定对白的原声区间。');
+    const before = project.shots.find(s => s.id === shotId)!;
+    return { ...change.project, shots: change.project.shots.map(shot => {
+      if (shot.id !== shotId) return shot;
+      const generated = shot.timelineEvents.filter(e => e.type === 'mouth-pose' && e.dialogueId === dialogueId && e.origin === 'generated');
+      const retained = new Set(reconcileDialogueMouthPoses(before, { ...shot, timelineEvents: generated }).map(e => e.id));
+      return { ...shot, timelineEvents: shot.timelineEvents.filter(e => !generated.includes(e) || retained.has(e.id)) };
+    }) };
+  }
+  if (!layerId) throw new Error('选定的图层已变化。');
+  if (target.resourceKind === 'actor') {
+    // Follow the selected speaker only. Recordings stay attached to their original clips.
+    const shot = project.shots.find(s => s.id === shotId)!;
+    const layer = shot.layers.find(l => l.id === layerId)!;
+    const from = project.characters.find(c => c.id === target.oldAssetId)!;
+    const to = project.characters.find(c => c.id === resourceId)!;
+    if (!characterFaceBindings(from, to, shot, layer, importedFaceIds)) throw new Error('新版角色无法核对手调表情或口型。');
+    const dialogues = shot.dialogues.map(line => line.speakerLayerId === undefined &&
+      resolveDialogueSpeakerLayer(shot, line)?.id === layerId ? { ...line, speakerLayerId: layerId } : line);
+    const bound = { ...project, shots: project.shots.map(s => s.id === shotId ? { ...s, dialogues } : s) };
+    return replaceCharacterDefinitionInPlace(bound, { shotId, layerId, targetCharacterId: resourceId, migrateDialogues: true, importedFaceIds }).project;
+  }
+  const change = replaceLayerSourceInPlace(project, [{ shotId, layerId }], { kind: 'asset', assetId: resourceId });
+  if (change.applied.length !== 1) throw new Error('不能安全替换这一个选定图层。');
+  return change.project;
 }
 
 async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySet<string>, occurrenceShots: readonly Project['shots'][number][] = []) {
@@ -454,7 +560,8 @@ export class SeriesProductionService {
     private readonly editorOwns: (root: string) => boolean = () => false,
     private readonly coordinator?: ProjectOperationCoordinator,
     private readonly recoveryProfile?: string,
-    private readonly originalDelivery?: () => Pick<SeriesDeliveryService, 'inspectOriginalForEpisode'> | undefined) {}
+    private readonly originalDelivery?: () => Pick<SeriesDeliveryService, 'inspectOriginalForEpisode'> | undefined,
+    private readonly audioProbe?: AssetImportServiceOptions['audioProbe']) {}
 
   private file(batchId: string) { return path.join(this.directory, validId.parse(batchId).toLowerCase() + '.json'); }
   private read(batchId: string) { return readBoundedJsonFile(this.file(batchId), MAX_RECORD, Journal, 'Series production journal'); }
@@ -991,8 +1098,8 @@ export class SeriesProductionService {
       const disposition = !eligible ? 'read-only' : blocked ? 'blocked' : 'eligible';
       if (!eligible) notices.push('已开始或原工程身份待核对；只比较，不改写。');
       const slotComparisons = await compareSlotVersions(oldResource, target, action.templateRoot, proposed.resolved);
-      const comparisonTargets = !eligible && row.projectId && oldResource && !blocked
-        ? templateSceneTargets(oldResource.project, target, slotComparisons, notices) : undefined;
+      const comparisonTargets = !eligible && row.projectId && oldResource && !sameVersion && !notNewer
+        ? templateSceneTargets(oldResource.project, target, slotComparisons, notices, row) : undefined;
       rows.push({ ...(comparisonTargets?.length && { comparisonTargets, savedDigest: digest(oldResource!.project) }),
         episodeId, fromVersionId: pin.templateVersionId, disposition, oldBindings, proposedBindings: proposed.resolved, notices, slotComparisons });
       if (eligible) eligiblePins.push({ episodeId, row, pin });
@@ -1006,10 +1113,24 @@ export class SeriesProductionService {
     return { ...publicReceipt(journal), templateSceneImportCheck: { operationId: intent.operationId, status, message: text } };
   }
 
-  private async clearSceneImport(journal: Journal, intent: SceneImportIntent) {
+  private async clearSceneImport(journal: Journal, intent: SceneImportIntent, committed = false) {
     const remaining = journal.sceneImports?.filter(row => row.operationId !== intent.operationId);
     const next = { ...journal, sceneImports: remaining?.length ? remaining : undefined };
+    // Commit the comparison in the same journal update that retires the native import.
+    // A restart or recovery can resume it without recreating a candidate.
+    if (committed && intent.target.resourceKind && intent.expected && intent.templateRoot) {
+      const copy = intent.kind === 'copy-template-scene';
+      const proofs = (journal.sceneComparisons ?? []).filter(p => p.episodeId !== intent.episodeId ||
+        (copy && p.originalSavedDigest === intent.originalSavedDigest && p.target.slotId !== intent.target.slotId));
+      if (copy) proofs.push({ episodeId: intent.episodeId, originalProjectId: intent.originalProjectId,
+        originalSavedDigest: intent.originalSavedDigest, targetVersionId: intent.targetVersionId, targetSignature: intent.targetSignature,
+        target: intent.target, candidateProjectRoot: intent.destination, candidateProjectId: intent.destinationProjectId,
+        originalWritten: false, qualification: 'isolated-editable-scene-not-rendered', templateRoot: intent.templateRoot,
+        candidateSavedDigest: intent.expected.digest, mediaIds: [intent.expected.assetId, ...intent.expected.additionalAssetIds ?? []] });
+      next.sceneComparisons = proofs.length ? proofs : undefined;
+    }
     await this.write(next);
+    journal.sceneComparisons = next.sceneComparisons;
     journal.sceneImports = next.sceneImports;
     this.sceneImportRecovery.delete(intent.operationId);
   }
@@ -1025,8 +1146,9 @@ export class SeriesProductionService {
         const saved = transaction.existingDocument.project;
         if (!sameDestination() || saved.id !== intent.destinationProjectId) return 'unknown' as const;
         if (intent.expected && digest(saved) === intent.expected.digest) {
-          const asset = saved.assets.find(row => row.id === intent.expected!.assetId);
-          if (!asset || (await verifyPinnedEpisodeAssets(root, [asset])).length || !sameDestination()) return 'unknown' as const;
+          const ids = new Set([intent.expected.assetId, ...intent.expected.additionalAssetIds ?? []]);
+          const assets = saved.assets.filter(asset => ids.has(asset.id));
+          if (assets.length !== ids.size || (await verifyPinnedEpisodeAssets(root, assets)).length || !sameDestination()) return 'unknown' as const;
           return 'committed' as const;
         }
         if (digest(saved) !== intent.baselineDigest) return 'unknown' as const;
@@ -1040,7 +1162,7 @@ export class SeriesProductionService {
         return unknown('无法确认原操作结果或有归属不明的残留文件；保留原操作，未重新导入。');
       if (outcome === 'committed' && (!intent.expected || intent.kind === 'adopt-template-scene' &&
           (!intent.expected.originalTakeId || !intent.expected.adoptedTakeId))) return unknown('缺少原操作已保存版本证明。');
-      await this.clearSceneImport(journal, intent);
+      await this.clearSceneImport(journal, intent, outcome === 'committed');
       if (outcome === 'not-committed') return this.sceneImportStatus(journal, intent, outcome, '确认原操作未保存；可重新明确选择导入。');
       const receipt = this.sceneImportStatus(journal, intent, 'committed', '已核对原操作保存结果，未重复导入。');
       if (intent.kind === 'adopt-template-scene') return { ...receipt, templateSceneAdoption: { episodeId: intent.episodeId,
@@ -1057,7 +1179,7 @@ export class SeriesProductionService {
   }
 
   /** Explicitly create a separate editable candidate from the original saved scene.
-   * Keep the in-progress template pin; a new approved image is imported only
+   * Keep the in-progress template pin; approved resources are imported only
    * for the explicit scene selection, in the formal asset/Take save. */
   private async copyTemplateScene(journal: Journal, action: Extract<SeriesBatchAction, { kind: 'copy-template-scene' | 'adopt-template-scene' }>): Promise<SeriesBatchReceipt> {
     const row = journal.episodes.find(item => item.episode.episodeId === action.episodeId);
@@ -1078,7 +1200,7 @@ export class SeriesProductionService {
       throw new Error('新版模板内容已变化，请重新预览。');
     const selection = preview.rows[0];
     const target = selection?.comparisonTargets?.find(item => item.shotId === action.shotId &&
-      item.layerId === action.layerId && item.slotId === action.slotId &&
+      item.layerId === action.layerId && item.dialogueId === action.dialogueId && item.slotId === action.slotId &&
       item.oldAssetId === action.oldAssetId && item.newAssetId === action.newAssetId);
     if (!target || selection?.savedDigest !== action.expectedSavedDigest) throw new Error('该镜头素材不支持安全独立比较，请重新预览。');
     const sourceInfo = await lstat(root);
@@ -1089,12 +1211,25 @@ export class SeriesProductionService {
     const file = path.join(root, PROJECT_FILE_NAME), originalBytes = readFileSync(file);
     if (digest((await this.projects.openReadOnly(root)).project) !== action.expectedSavedDigest) throw new Error('原保存版本已变化。');
     const project = base.project;
-    if ((await verifyPinnedEpisodeAssets(root, project.assets)).length)
+    if (action.kind === 'adopt-template-scene' && target.resourceKind) {
+      const proof = journal.sceneComparisons?.find(p => p.candidateProjectId === action.candidateProjectId &&
+        p.episodeId === action.episodeId && p.originalProjectId === project.id && p.originalSavedDigest === action.expectedSavedDigest &&
+        p.targetVersionId === action.expectedVersionId && p.targetSignature === preview.targetSignature &&
+        isDeepStrictEqual(p.target, target));
+      if (!proof) throw new Error('请先为当前镜头和选定版本建立比较副本。');
+      if (this.editorOwns(proof.candidateProjectRoot)) throw new Error('请先关闭比较副本。');
+      const compared = await this.projects.openReadOnly(proof.candidateProjectRoot).catch(() => null);
+      const media = compared?.project.assets.filter(a => proof.mediaIds.includes(a.id)) ?? [];
+      if (!compared || compared.project.id !== proof.candidateProjectId || digest(compared.project) !== proof.candidateSavedDigest ||
+          media.length !== proof.mediaIds.length || (await verifyPinnedEpisodeAssets(proof.candidateProjectRoot, media)).length)
+        throw new Error('比较副本已变化，请重新试用。');
+    }
+    if (!target.resourceKind && (await verifyPinnedEpisodeAssets(root, project.assets)).length)
       throw new Error('原工程包含不能核对的素材，未建立比较副本。');
     if (action.kind === 'adopt-template-scene' && project.shotFinals?.some(final => final.shotId === target.shotId))
       throw new Error('镜头已定稿，只可建立独立比较副本。');
     const adoption = action.kind === 'adopt-template-scene';
-    const build = (baseProject: Project, newAssetId: string) => {
+    const build = (baseProject: Project, newAssetId: string, importedFaceIds?: ImportedFaceIds) => {
       const priorSet = baseProject.shotTakes?.find(set => set.shotId === target.shotId);
       const priorShot = baseProject.shots.find(shot => shot.id === target.shotId)!;
       const usedNames = new Set(priorSet?.takes.map(take => take.name));
@@ -1105,10 +1240,7 @@ export class SeriesProductionService {
       // In a newly created set the only inactive Take is the saved baseline;
       // in an existing set the prior active identity is the sole true baseline.
       const originalTakeId = adoption ? priorSet?.activeId ?? workingSet?.takes.find(take => take.id !== workingSet.activeId)?.id : undefined;
-      const replaced = replaceLayerSourceInPlace(working, [{ shotId: target.shotId, layerId: target.layerId }],
-        { kind: 'asset', assetId: newAssetId });
-      if (replaced.applied.length !== 1) throw new Error('不能安全替换这一个选定图层。');
-      const candidate = preserveShotTakes(working, replaced.project);
+      const candidate = preserveShotTakes(working, applySceneResource(working, target, newAssetId, importedFaceIds));
       const takes = adoption ? candidate.shotTakes!.find(set => set.shotId === target.shotId)! : undefined;
       const originalTake = takes?.takes.find(take => take.id === originalTakeId);
       // Rebase all existing alternatives against the new live Shot; prove every
@@ -1138,34 +1270,43 @@ export class SeriesProductionService {
     const template = await this.projects.readSeriesTemplate(action.templateRoot);
     if (digest(template) !== action.expectedTargetSignature)
       throw new Error('新版模板内容已变化，请重新预览。');
-    const targetAsset = template.assets.find(asset => asset.id === target.newAssetId);
-    const targetMedia = targetAsset && await resolveProjectAssetPath(templateRoot, targetAsset.relativePath);
-    if (!targetAsset?.sha256 || !targetMedia) throw new Error('新版素材已变化，请重新预览。');
+    const kind = target.resourceKind === 'actor' ? 'character' : target.resourceKind === 'voice' ? 'audio' : 'image';
+    const selectionResource = { kind, id: target.newAssetId } as const;
+    const { assets: approved, closure } = sceneMedia(template, selectionResource);
+    if (!approved.length || closure.issues.length) throw new Error('新版素材已变化，请重新预览。');
     const mediaIdentity = (media: string) => {
       const entry = lstatSync(media, { bigint: true });
       if (!entry.isFile()) throw new Error('新版素材已变化，请重新预览。');
       return [entry.dev, entry.ino, entry.size, entry.ctimeNs, entry.mtimeNs].map(String).join(':');
     };
-    const originalMediaIdentity = mediaIdentity(targetMedia);
+    const sourceFiles = await Promise.all(approved.map(async asset => {
+      const media = await resolveProjectAssetPath(templateRoot, asset.relativePath);
+      if (!asset.sha256 || !media) throw new Error('新版素材已变化，请重新预览。');
+      return { asset, media, identity: mediaIdentity(media), version: selectedSourceVersion(lstatSync(media, { bigint: true })) };
+    }));
     const assertTarget = () => {
       if (canonicalPathKeySync(action.templateRoot) !== portablePathKey(templateRoot) ||
           !readFileSync(templateFile).equals(templateBytes) ||
-          canonicalPathKeySync(path.join(templateRoot, targetAsset.relativePath)) !== portablePathKey(targetMedia) ||
-          mediaIdentity(targetMedia) !== originalMediaIdentity)
+          sourceFiles.some(({ asset, media, identity }) =>
+            canonicalPathKeySync(path.join(templateRoot, asset.relativePath)) !== portablePathKey(media) ||
+            mediaIdentity(media) !== identity))
         throw new Error('新版模板或素材在复制期间变化，请重新预览。');
     };
     const localTarget = project.assets.find(asset => asset.id === target.newAssetId);
-    const enrolled = localTarget?.kind === 'image' && targetAsset.kind === 'image' &&
+    const targetAsset = approved.find(a => a.id === target.newAssetId);
+    const enrolled = kind === 'image' && localTarget?.kind === 'image' && targetAsset?.kind === 'image' &&
       localTarget.sha256 === targetAsset.sha256 && localTarget.width === targetAsset.width &&
       localTarget.height === targetAsset.height && localTarget.mimeType === targetAsset.mimeType;
-    const localAssets = [project.assets.find(asset => asset.id === target.oldAssetId)!, ...(enrolled ? [localTarget] : [])];
+    const old = sceneMedia(project, { kind, id: target.oldAssetId });
+    if (old.closure.issues.length || !old.assets.length) throw new Error('原工程选定素材不可用。');
+    const localAssets = [...old.assets, ...(enrolled ? [localTarget] : [])];
     const localMedia = await Promise.all(localAssets.map(async asset => {
       const file = await resolveProjectAssetPath(root, asset.relativePath);
       if (!file) throw new Error('原工程选定素材不可用。');
       return { asset, file, identity: mediaIdentity(file) };
     }));
     if ((await verifyPinnedEpisodeAssets(root, localAssets)).length ||
-        (await verifyPinnedEpisodeAssets(templateRoot, [targetAsset])).length)
+        (await verifyPinnedEpisodeAssets(templateRoot, approved)).length)
       throw new Error('选定素材无法核对。');
     const local = new ProjectService({ coordinator: this.coordinator });
     const assertSource = () => {
@@ -1177,49 +1318,74 @@ export class SeriesProductionService {
           throw new Error('原工程素材已变化，请重新预览。');
       }
     };
-    const importNewImage = async (destination: string, snapshot: Project) => {
-      if (targetAsset.kind !== 'image' || readImageSourceEvidence(template, targetAsset.id, 'project-use').status === 'restricted')
-        throw new Error('所选素材没有当前版本的使用许可。');
-      const origin = imageSourceIdentity(template.id, targetAsset);
-      if (!origin) throw new Error('所选素材缺少可核对的来源版本。');
+    const importSceneMedia = async (destination: string, snapshot: Project) => {
+      const origins = kind === 'audio' ? undefined : approved.map(asset => {
+        if (asset.kind !== 'image' || readImageSourceEvidence(template, asset.id, 'project-use').status === 'restricted')
+          throw new Error('所选素材没有当前版本的使用许可。');
+        const origin = imageSourceIdentity(template.id, asset);
+        if (!origin) throw new Error('所选素材缺少可核对的来源版本。');
+        return origin;
+      });
       const savedFile = path.join(destination, PROJECT_FILE_NAME), bytes = readFileSync(savedFile);
       const check = () => {
         assertSource();
         if (this.editorOwns(destination) || !readFileSync(savedFile).equals(bytes))
           throw new Error('目标工程在素材导入期间变化。');
       };
-      const importer = new AssetImportService({ projectService: local,
+      const importer = new AssetImportService({ projectService: local, audioProbe: this.audioProbe,
         getCurrentProjectSnapshot: candidateRoot => {
           if (candidateRoot !== destination) return null;
           check();
           return { project: snapshot, revision: 0, openInstanceId: 1 };
         } });
-      const sourceVersion = selectedSourceVersion(lstatSync(targetMedia, { bigint: true }));
       let built: ReturnType<typeof build> | undefined;
       const intent: SceneImportIntent = {
         operationId: randomUUID(), episodeId: action.episodeId, kind: action.kind, actionDigest: digest(action),
         destination, destinationProjectId: snapshot.id, canonicalDestinationSignature: digest(canonicalPathKeySync(destination)),
         originalProjectId: project.id, originalSavedDigest: action.expectedSavedDigest, targetVersionId: action.expectedVersionId,
-        targetSignature: preview.targetSignature, target, baselineDigest: digest(snapshot),
+        targetSignature: preview.targetSignature, target, baselineDigest: digest(snapshot), templateRoot,
       };
       journal.sceneImports = [...journal.sceneImports ?? [], intent];
       await this.write(journal);
       let result: Awaited<ReturnType<AssetImportService['importCandidates']>>;
       try {
         result = await importer.importCandidates({ projectRoot: destination, project: snapshot, baseRevision: 0,
-          candidates: [{ sourcePath: targetMedia, declaredMimeType: targetAsset.mimeType, expectedSourceVersion: sourceVersion }] }, {
-          operationId: intent.operationId, openInstanceId: 1, imageHashes: new Set([targetAsset.sha256!]), freshImageIds: true, imageSourceOrigins: [origin],
+          candidates: sourceFiles.map(({ media, asset, version }) =>
+            ({ sourcePath: media, declaredMimeType: asset.mimeType, expectedSourceVersion: version })) }, {
+          operationId: intent.operationId, openInstanceId: 1, imageHashes: new Set(approved.map(a => a.sha256!)),
+          freshImageIds: true, imageSourceOrigins: origins,
           hasCommitted: saved => !!intent.expected && digest(saved) === intent.expected.digest,
           settleRecoveredSave: saved => !!intent.expected && digest(saved) === intent.expected.digest,
           apply: async (withAssets, imports) => {
             check();
-            const imported = imports[0]?.asset;
-            if (imports[0]?.status !== 'imported' || imported?.kind !== 'image' ||
-                imported.sha256 !== targetAsset.sha256 || imported.width !== targetAsset.width ||
-                imported.height !== targetAsset.height || imported.mimeType !== targetAsset.mimeType)
-              throw new Error('新版素材实际内容与批准版本不符。');
-            built = build(withAssets, imported.id);
-            intent.expected = { digest: digest(built.candidate), assetId: imported.id,
+            const transfers = approved.map((sourceAsset, i) => {
+              const imported = imports[i]?.asset;
+              if (imports[i]?.status !== 'imported' || !imported || sourceAsset.sha256 !== imported.sha256 ||
+                  sourceAsset.kind !== imported.kind || sourceAsset.mimeType !== imported.mimeType ||
+                  (sourceAsset.kind === 'image' && imported.kind === 'image' &&
+                    (sourceAsset.width !== imported.width || sourceAsset.height !== imported.height)) ||
+                  (sourceAsset.kind === 'audio' && imported.kind === 'audio' && sourceAsset.durationMs !== imported.durationMs))
+                throw new Error('新版素材实际内容与批准版本不符。');
+              return { sourceAsset, targetId: imported.id, reused: true, targetRelativePath: imported.relativePath, sha256: imported.sha256 };
+            });
+            // The native importer has staged the media. The formal resource planner
+            // remaps the character, expressions and profiles onto those exact new IDs.
+            if (kind === 'character') {
+              const candidate = buildImportedProjectCandidate({
+                sourceProject: template, targetProject: withAssets, closure, plannedAssets: transfers,
+                createId: randomUUID, updatedAtIso: withAssets.updatedAt, selections: [selectionResource],
+              });
+              const actor = candidate.importedCharacters.find(c => c.importProvenance?.sourceDefinitionId === target.newAssetId);
+              if (!actor) throw new Error('无法核对新版角色定义。');
+              built = build(candidate.project, actor.id, {
+                expressions: candidate.characterExpressionIdMaps.get(target.newAssetId),
+                poses: candidate.characterMouthPoseIdMaps.get(target.newAssetId),
+              });
+            } else {
+              built = build(withAssets, transfers[0]!.targetId);
+            }
+            intent.expected = { digest: digest(built.candidate), assetId: transfers[0]!.targetId,
+              additionalAssetIds: transfers.slice(1).map(t => t.targetId),
               originalTakeId: built.originalTake?.id, adoptedTakeId: built.takes?.activeId };
             // Save the exact expected manifest before the importer may publish it.
             await this.write(journal);
@@ -1240,13 +1406,13 @@ export class SeriesProductionService {
       // A successful native save is authoritative. The durable marker survives
       // any failure to write the clearing receipt; do not start a second copy.
       if (!result.projectChanged) this.sceneImportRecovery.set(intent.operationId, { intentDigest: digest(SceneImportIntent.parse(intent)) });
-      try { await this.clearSceneImport(journal, intent); } catch { return null; }
+      try { await this.clearSceneImport(journal, intent, result.projectChanged && !!built); } catch { return null; }
       if (!result.projectChanged || !built) throw new Error('新版素材未完成导入及保存。');
       return { ...built, project: result.project };
     };
     if (adoption) {
       if (!enrolled) {
-        const built = await importNewImage(root, project);
+        const built = await importSceneMedia(root, project);
         if (!built) return this.sceneImportStatus(journal, journal.sceneImports!.find(item => item.episodeId === action.episodeId)!,
           'unknown', '原素材导入结果待核对，未重复执行。');
         return { ...publicReceipt(journal), templateSceneAdoption: { episodeId: action.episodeId,
@@ -1265,18 +1431,28 @@ export class SeriesProductionService {
         projectId: document.project.id, target, originalSavedDigest: action.expectedSavedDigest,
         savedDigest: digest(document.project), originalTakeId: originalTake!.id, adoptedTakeId: takes!.activeId, originalWritten: true } };
     }
+    // Like episode creation, tolerate absent unused catalog entries only. The filesystem
+    // still rejects non-files, unsafe paths, permission failures and missing shot media.
+    let requiredPaths: Set<string> | undefined;
+    const allowUnusedMissing = (relativePath: string) => {
+      requiredPaths ??= new Set(episodeDependencyAssets(project, [...presentationSelections(project),
+        ...(project.editorialSequences ?? []).flatMap(sequence => (sequence.audioMix?.clips ?? [])
+          .map(clip => ({ kind: 'audio' as const, id: clip.assetId }))),
+        ...project.shots.map(shot => ({ kind: 'whole-shot' as const, id: shot.id }))]).map(a => a.relativePath));
+      return !requiredPaths.has(relativePath);
+    };
     const document = await local.saveAsCopy({ projectRoot: root, parentDirectory: journal.parentDirectory,
       projectName: action.candidateName, project: enrolled ? build(project, target.newAssetId).candidate : project, revision: 0, openInstanceId: 1 }, assertSource,
       async (destination, snapshot) => {
-        if ((await verifyPinnedEpisodeAssets(destination, snapshot.assets)).length)
+        if ((await verifyPinnedEpisodeAssets(destination, target.resourceKind ? localAssets : snapshot.assets)).length)
           throw new Error('候选素材无法核对。');
-        if ((await verifyPinnedEpisodeAssets(templateRoot, [targetAsset])).length)
+        if ((await verifyPinnedEpisodeAssets(templateRoot, approved)).length)
           throw new Error('新版素材无法核对。');
         assertTarget();
-      });
+      }, target.resourceKind ? allowUnusedMissing : undefined);
     if (!enrolled) {
       try {
-        if (!await importNewImage(document.projectRoot, document.project))
+        if (!await importSceneMedia(document.projectRoot, document.project))
           return this.sceneImportStatus(journal, journal.sceneImports!.find(item => item.episodeId === action.episodeId)!,
             'unknown', '独立副本素材导入结果待核对，原分集未修改。');
       } catch (cause) {

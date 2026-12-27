@@ -594,7 +594,7 @@ async function initialize(): Promise<void> {
   });
   let seriesDelivery: SeriesDeliveryService | undefined;
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
-    root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator, app.getPath('userData'), () => seriesDelivery);
+    root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator, app.getPath('userData'), () => seriesDelivery, ffmpegAdapter);
   const seriesContinuity = createDesktopAutomationSeries({
     selectFlashback: (...args) => projectResourceImportService.selectSourceProject(...args),
     userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,

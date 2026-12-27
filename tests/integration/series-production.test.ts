@@ -104,22 +104,177 @@ it('saves A→B→A as three distinct continuations without replaying an old ope
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+async function writeSeriesVoice(root: string, durationMs: number, index: number, id: string = randomUUID()) {
+  const name = `本集录音 ${index + 1}`, relativePath = `assets/slot-voice-${index}.wav`;
+  const count = durationMs * 8, bytes = Buffer.alloc(44 + count * 2);
+  bytes.write('RIFF', 0); bytes.writeUInt32LE(bytes.length - 8, 4); bytes.write('WAVEfmt ', 8);
+  bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
+  bytes.writeUInt32LE(8000, 24); bytes.writeUInt32LE(16000, 28); bytes.writeUInt16LE(2, 32);
+  bytes.writeUInt16LE(16, 34); bytes.write('data', 36); bytes.writeUInt32LE(count * 2, 40);
+  for (let n = 0; n < count; n++) bytes.writeInt16LE(Math.round(2500 * Math.sin(n * Math.PI / (index + 5))), 44 + n * 2);
+  await writeFile(path.join(root, relativePath), bytes);
+  return { id, name, relativePath, durationMs, kind: 'audio' as const, mimeType: 'audio/wav', sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
+// #2340
+it('compares approved actor and voice revisions in isolated takes, retaining the original clock and hand edits', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-actor-voice-'));
+  try {
+    const projects = new ProjectService();
+    const series = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true } };
+    const actor = randomUUID(), voice = randomUUID(), image = randomUUID(), recording = randomUUID();
+    const actorSlot = randomUUID(), voiceSlot = randomUUID(), expression = randomUUID(), pose = randomUUID();
+    const template = async (version: number, durationMs: number) => {
+      const pilot = await projects.createAt(root, '样片' + version, { name: '样片' + version });
+      const wav = await writeSeriesVoice(pilot.projectRoot, durationMs, version, recording);
+      const bytes = Buffer.from(encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(20 * version, 30, 40, 255) }));
+      await writeFile(path.join(pilot.projectRoot, 'assets', 'hero.png'), bytes);
+      const project = ProjectSchema.parse({ ...pilot.project,
+        assets: [wav, { id: image, name: '身体', kind: 'image', relativePath: 'assets/hero.png', mimeType: 'image/png',
+          width: 1, height: 1, usage: 'character', keywords: [], sha256: createHash('sha256').update(bytes).digest('hex') }],
+        characters: [{ id: actor, mode: 'single-image', name: '张三', baseAssetId: image, defaultVoiceProfileId: voice,
+          expressions: [{ id: expression, name: version === 1 ? '普通' : '改名', assetId: image },
+            ...(version === 2 ? [{ id: randomUUID(), name: '普通', assetId: image }] : [])],
+          defaultExpressionId: expression, defaultScale: 1, defaultFlipX: false,
+          mouthPoseSet: { driveMode: 'mouth-poses', restPoseId: pose, poses: [{
+            id: pose, name: version === 1 ? '静止' : '闭嘴', source: { kind: 'image', assetId: image }, target: { kind: 'face' } },
+            ...(version === 2 ? [{ id: randomUUID(), name: '静止', source: { kind: 'image', assetId: image }, target: { kind: 'face' } }] : [])],
+            analyzerMapping: { rest: pose, closed: pose, open: pose, round: pose, wide: pose } },
+        }],
+        voiceProfiles: [{ id: voice, name: '对白', characterId: actor, locale: 'zh-CN', rate: 1, pitch: 0 }],
+      });
+      await projects.save(pilot.projectRoot, project);
+      const spec = { ...series, version, versionId: randomUUID(), slots: [
+        { id: actorSlot, kind: 'actor' as const, label: '张三', required: true, defaultId: actor },
+        { id: voiceSlot, kind: 'voice' as const, label: '开场', required: true, dialogueOrdinal: 1, defaultId: recording },
+        ...(version === 2 ? [{ id: randomUUID(), kind: 'prop' as const, label: '另需的道具', required: true }] : []),
+      ] };
+      const saved = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project, revision: 0,
+        parentDirectory: root, templateName: '模板' + version, series: spec });
+      return { root: saved.projectRoot, versionId: spec.versionId, wav };
+    };
+    const original = await template(1, 600), next = await template(2, 950);
+    const batchId = randomUUID(), journal = path.join(root, 'journal');
+    const worker = new SeriesProductionService(journal, projects);
+    const episodes = [1, 2, 3].map(i => ({
+      name: '试播' + i, episode: { episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: original.versionId,
+        productionOrder: i, storyStart: i - 1, storyEnd: i, resourceMode: 'frozen' as const },
+      input: { script: script(i), allowPartial: true },
+    }));
+    await worker.command({ kind: 'submit', value: { batchId, parentDirectory: root, templateRoot: original.root, episodes } });
+    await worker.settled(batchId);
+    const result = await worker.command({ kind: 'status', batchId });
+    expect(result.episodes.map(e => e.state)).toEqual(['completed', 'completed', 'completed']);
+    const first = result.episodes[0]!, originalRoot = first.projectRoot!;
+    const reopen = async (dir = originalRoot) => (await projects.openReadOnly(dir)).project;
+    const baseline = await reopen();
+    const shot = baseline.shots[0]!, hero = shot.layers.find(l => l.source.kind === 'character' && l.source.characterId === actor)!;
+    expect(hero).toBeDefined();
+    const manual = { id: randomUUID(), layerId: hero.id, type: 'mouth-pose' as const, origin: 'manual' as const,
+      dialogueId: shot.dialogues[0]!.id, poseId: pose, startMs: 100, endMs: 210 };
+    const generated = { ...manual, id: randomUUID(), origin: 'generated' as const, generationId: randomUUID(), startMs: 300, endMs: 390 };
+    const unused = { ...baseline.assets.find(a => a.id === image)!, id: randomUUID(),
+      name: '未使用的旧画稿', relativePath: 'assets/unused.png', sha256: undefined };
+    await projects.save(originalRoot, { ...baseline, assets: [...baseline.assets, unused], shots: baseline.shots.map(s => s.id !== shot.id ? s : {
+      ...s, timelineEvents: [...s.timelineEvents, manual, generated],
+      layers: s.layers.map(l => l.id !== hero.id ? l : { ...l, x: 723, flipX: true, characterAppearance: {
+        skinId: null, expressionImages: { [expression]: image }, poseImages: { [pose]: image },
+      } }),
+    }) });
+    const before = await reopen(), savedShot = before.shots[0]!;
+    const otherBytes = await Promise.all(result.episodes.slice(1).map(e => readFile(path.join(e.projectRoot!, 'project.json'))));
+    const common = { batchId, templateRoot: next.root, expectedVersionId: next.versionId };
+    const preview = async () => (await worker.command({ ...common, kind: 'preview-template-upgrade',
+      scope: { kind: 'selected', episodeIds: [first.episodeId] } })).templateUpgrade!;
+    const view = await preview(), row = view.rows[0]!;
+    expect(row.notices).toContain('缺少槽位：另需的道具');
+    expect(row.slotComparisons.filter(c => c.slotId === actorSlot || c.slotId === voiceSlot)
+      .every(c => c.status === 'changed' && c.original?.mediaDigest !== c.proposed?.mediaDigest)).toBe(true);
+    expect(row.comparisonTargets?.map(item => item.slotId)).toEqual([actorSlot, voiceSlot]);
+    const selection = (plan: typeof view, slotId: string) => {
+      const current = plan.rows[0]!, target = current.comparisonTargets!.find(t => t.slotId === slotId)!;
+      return { ...common, episodeId: first.episodeId, shotId: shot.id, slotId, layerId: target.layerId,
+        dialogueId: target.dialogueId, oldAssetId: target.oldAssetId, newAssetId: target.newAssetId,
+        expectedSavedDigest: current.savedDigest!, expectedTargetSignature: plan.targetSignature };
+    };
+    const actorRequest = selection(view, actorSlot), voiceRequest = selection(view, voiceSlot);
+    const voiceFile = path.join(next.root, next.wav.relativePath);
+    await rename(voiceFile, voiceFile + '.missing');
+    try {
+      expect((await preview()).rows[0]!.comparisonTargets?.map(t => t.slotId)).toEqual([actorSlot]);
+    } finally { await rename(voiceFile + '.missing', voiceFile); }
+    expect(await reopen()).toEqual(before);
+    await expect(worker.command({ ...actorRequest, kind: 'adopt-template-scene' })).rejects.toThrow('比较副本');
+    const copyActor = (await worker.command({ ...actorRequest, kind: 'copy-template-scene', candidateName: '试角' })).templateSceneCopy!;
+    const trial = await reopen(copyActor.candidateProjectRoot);
+    const newLayer = trial.shots[0]!.layers.find(l => l.id === hero.id)!;
+    expect(newLayer).toMatchObject({ x: 723, flipX: true, source: { kind: 'character', characterId: expect.not.stringMatching(actor) } });
+    const imported = trial.characters.find(c => c.id !== actor)!;
+    const newPose = imported.mouthPoseSet!.restPoseId;
+    expect(newLayer.source).toMatchObject({ expressionId: imported.defaultExpressionId });
+    expect(newLayer.characterAppearance).toMatchObject({ skinId: null,
+      expressionImages: { [imported.defaultExpressionId!]: image }, poseImages: { [newPose]: image } });
+    expect(trial.shots[0]!.timelineEvents).toContainEqual({ ...manual, poseId: newPose });
+    expect(trial.shots[0]!.audioClips).toEqual(savedShot.audioClips);
+    expect(trial.characters.find(c => c.id === actor)).toEqual(before.characters.find(c => c.id === actor));
+    const copyVoice = (await worker.command({ ...voiceRequest, kind: 'copy-template-scene', candidateName: '试声' })).templateSceneCopy!;
+    const spoken = await reopen(copyVoice.candidateProjectRoot);
+    const clip = spoken.shots[0]!.audioClips[0]!;
+    expect(clip).toEqual({ ...savedShot.audioClips[0], assetId: expect.not.stringMatching(recording) });
+    expect(spoken.assets.find(a => a.id === clip.assetId)?.sha256).toBe(next.wav.sha256);
+    expect(spoken.shots[0]!.layers).toEqual(savedShot.layers);
+    expect(spoken.shots[0]!.timelineEvents).toContainEqual(manual);
+    expect(spoken.shots[0]!.timelineEvents.some(e => e.id === generated.id)).toBe(false);
+    expect(await reopen()).toEqual(before);
+    const restarted = new SeriesProductionService(journal, projects);
+    const resumed = await restarted.command({ kind: 'status', batchId });
+    expect(resumed.sceneComparisons?.map(c => c.candidateProjectId)).toEqual([copyActor.candidateProjectId, copyVoice.candidateProjectId]);
+    await expect(restarted.command({ ...actorRequest, kind: 'adopt-template-scene', candidateProjectId: copyVoice.candidateProjectId }))
+      .rejects.toThrow('比较副本');
+    const adoption = (await restarted.command({ ...actorRequest, kind: 'adopt-template-scene',
+      candidateProjectId: copyActor.candidateProjectId })).templateSceneAdoption!;
+    const adopted = await reopen();
+    expect(adopted.shots[0]!.audioClips).toEqual(savedShot.audioClips);
+    expect(editShotTake(adopted, shot.id, { kind: 'switch', takeId: adoption.originalTakeId }).shots[0]).toEqual(savedShot);
+    await expect(worker.command({ ...voiceRequest, kind: 'adopt-template-scene' })).rejects.toThrow('重新预览');
+    const afterActor = await preview();
+    const fresh = selection(afterActor, voiceSlot);
+    await expect(worker.command({ ...fresh, kind: 'adopt-template-scene', candidateProjectId: copyVoice.candidateProjectId }))
+      .rejects.toThrow('比较副本');
+    const compared = (await worker.command({ ...fresh, kind: 'copy-template-scene', candidateName: '换角后试声' })).templateSceneCopy!;
+    const voiceReceipt = (await worker.command({ ...fresh, kind: 'adopt-template-scene',
+      candidateProjectId: compared.candidateProjectId })).templateSceneAdoption!;
+    const final = await reopen();
+    expect(final.seriesTemplate?.spec.versionId).toBe(original.versionId);
+    expect(final.shots[0]!.layers).toEqual(adopted.shots[0]!.layers);
+    expect(final.shots[0]!.audioClips[0]).toEqual({ ...savedShot.audioClips[0], assetId: expect.not.stringMatching(recording) });
+    expect(editShotTake(final, shot.id, { kind: 'switch', takeId: voiceReceipt.originalTakeId }).shots[0]).toEqual(adopted.shots[0]);
+    expect(await Promise.all(result.episodes.slice(1).map(e => readFile(path.join(e.projectRoot!, 'project.json'))))).toEqual(otherBytes);
+    const impact = { ...before.assets.find(a => a.id === recording)!, id: randomUUID(), relativePath: 'assets/impact.wav' };
+    await projects.save(originalRoot, ProjectSchema.parse({ ...before, assets: [...before.assets, impact],
+      editorialSequences: [{ id: randomUUID(), name: '跨镜音效', occurrences: [
+        { id: randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: 500 },
+      ], audioMix: { clips: [{ id: randomUUID(), assetId: impact.id, name: '门响', bus: 'effects',
+        startMs: 5, endMs: 400, offsetMs: 0, gain: 1 }] } }] }));
+    await expect(worker.command({ ...selection(await preview(), actorSlot), kind: 'copy-template-scene',
+      candidateName: '缺门响' })).rejects.toThrow('impact.wav');
+    // A locked speaker and an unconfirmed ordinal must not borrow another line's recording.
+    await projects.save(originalRoot, { ...before, shots: before.shots.map(s => ({ ...s,
+      layers: s.layers.map(l => l.id === hero.id ? { ...l, locked: true } : l) })) });
+    expect((await preview()).rows[0]?.comparisonTargets ?? []).toHaveLength(0);
+    await projects.save(originalRoot, { ...before, genesisScriptSources: before.genesisScriptSources?.map(s => ({ ...s,
+      shots: s.shots.map(b => ({ ...b, dialogues: b.dialogues.map(d => ({ ...d, confirmationReceipt: undefined })) })) })) });
+    expect((await preview()).rows[0]?.comparisonTargets?.map(item => item.slotId)).toEqual([actorSlot]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 30000);
+
 it('reopens episodes using their actual selected recording, recipe and director, with explicit script input overriding template slots', async () => {
   const parent = await mkdtemp(path.join(tmpdir(), 'series-slot-routing-'));
   try {
     const projects = new ProjectService();
     const source = await projects.createAt(parent, 'Slot pilot', { name: 'Slot pilot' });
-    const voices = await Promise.all([600, 1200].map(async (durationMs, index) => {
-      const id = randomUUID(), name = `本集录音 ${index + 1}`, relativePath = `assets/slot-voice-${index}.wav`;
-      const count = durationMs * 8, bytes = Buffer.alloc(44 + count * 2);
-      bytes.write('RIFF', 0); bytes.writeUInt32LE(bytes.length - 8, 4); bytes.write('WAVEfmt ', 8);
-      bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
-      bytes.writeUInt32LE(8000, 24); bytes.writeUInt32LE(16000, 28); bytes.writeUInt16LE(2, 32);
-      bytes.writeUInt16LE(16, 34); bytes.write('data', 36); bytes.writeUInt32LE(count * 2, 40);
-      for (let n = 0; n < count; n++) bytes.writeInt16LE(Math.round(2500 * Math.sin(n * Math.PI / (index + 5))), 44 + n * 2);
-      await writeFile(path.join(source.projectRoot, relativePath), bytes);
-      return { id, name, relativePath, durationMs, kind: 'audio' as const, mimeType: 'audio/wav', sha256: createHash('sha256').update(bytes).digest('hex') };
-    }));
+    const voices = await Promise.all([600, 1200].map((ms, i) => writeSeriesVoice(source.projectRoot, ms, i)));
     let authored = ProjectSchema.parse({ ...source.project, assets: [...source.project.assets, ...voices] });
     authored = saveActionRecipe(authored, { name: '慢慢出现', steps: [
       { id: randomUUID(), kind: 'preset', presetId: 'fade-in', offsetMs: 0, durationMs: 300 },
