@@ -54,6 +54,7 @@ it('publishes the right PNG and atlas pixels across composition, event and froze
     // The hidden Chromium transport is replaced with a 4×2 software fixture.
     // The formal Shot evaluator, fitted geometry, PNG/atlas sinks and disk I/O are real.
     const renderer: FrameRenderer = {
+      visualCacheIdentity: 'fixture-software-png',
       loadProbe: async () => { throw new Error('Expected formal rendering'); },
       loadFormal: async request => { loaded = request; return { jobId: request.jobId, acknowledged: true }; },
       renderFrame: async ({ jobId, frameIndex, timeMs, shotId, shotLocalTimeMs }) => {

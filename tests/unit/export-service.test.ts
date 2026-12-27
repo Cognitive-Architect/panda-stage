@@ -656,7 +656,7 @@ describe('ExportService', () => {
   });
 
   it('reuses a published still across tasks, preserving CFR and invalidating changed frozen pixels', async () => {
-    const renderer = Object.assign(new MemoryRenderer(), { supportsRawRgba: true });
+    const renderer = Object.assign(new MemoryRenderer(), { supportsRawRgba: true, visualCacheIdentity: 'fixture-memory-rgba' });
     renderer.renderFrame = async request => {
       renderer.requests.push(request);
       return { ...request, rgbaAttemptId: request.rgbaAttemptId!, width: 2, height: 2,

@@ -158,7 +158,7 @@ export function countExportCapture(work: ExportCaptureWork, timing?: ExportCaptu
 export const RasterDecisionSchema = z.enum([
   'same-job-held', 'matching-raster', 'checkpoint-raster', 'cache-miss', 'scope-unverified',
   'dimensions', 'precision', 'source', 'framing', 'clock-pose', 'color-or-alpha',
-  'camera', 'subtitles-or-motion', 'effects-or-composition', 'media-unverified', 'pose-unverified', 'renderer-changed',
+  'camera', 'subtitles-or-motion', 'effects-or-composition', 'media-unverified', 'pose-unverified', 'renderer-changed', 'placeholder',
 ]);
 export const RasterDecisionsSchema = z.partialRecord(RasterDecisionSchema, Count);
 export type RasterDecision = z.infer<typeof RasterDecisionSchema>;
