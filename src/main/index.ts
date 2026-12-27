@@ -27,6 +27,7 @@ import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/ex
 import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
 import { createDesktopExportJobs } from './ipc/desktop-automation-export';
 import { createDesktopAutomationSeries } from './ipc/desktop-automation-series';
+import { createLibraryVisualSearch } from './ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from './ipc/desktop-automation-library-index';
 import { startDesktopAutomation } from './ipc/desktop-automation';
 import { registerExportPreparationIpcHandlers } from './ipc/register-export-preparation-ipc-handlers';
@@ -869,10 +870,13 @@ async function initialize(): Promise<void> {
     readSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
   };
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(app.getPath('userData'));
+  const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
+  const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex);
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
   removeProjectResourceImportIpcHandlers =
     registerProjectResourceImportIpcHandlers({
-      flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex),
+      flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex,
+        { visual: libraryVisualSearch, thumbnail: thumbnailGenerator }),
       getMainWindow: () => mainWindow,
       projectResourceImportService,
       resourceLibrary: { ...resourceLibrary, chooseDirectory: async window => {
@@ -948,7 +952,6 @@ async function initialize(): Promise<void> {
       autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
   });
   const thumbnailCache = new CacheService();
-  const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
   const thumbnailService = new ThumbnailService(
     thumbnailCache,
     thumbnailGenerator,
@@ -1313,7 +1316,7 @@ async function initialize(): Promise<void> {
     const footReferenceVideo = flaEmbeddedVideoService;
     const footReferenceModel = new LocalOnnxRuntimeService();
     stopDesktopAutomation = await startDesktopAutomation({
-      libraryDirectoryIndex,
+      libraryDirectoryIndex, libraryVisualSearch,
       retainedVideoDecoder: flaEmbeddedVideoService ?? undefined,
       referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
         analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, footReferenceModel) } : undefined,
@@ -1351,6 +1354,7 @@ async function initialize(): Promise<void> {
     console.error('Desktop automation could not start.', error);
     ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, () => null);
     stopDesktopAutomation = () => {
+      void libraryVisualSearch.close();
       libraryDirectoryIndex.close();
       ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
     };

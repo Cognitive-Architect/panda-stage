@@ -6,6 +6,7 @@ import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
+import type { createLibraryVisualSearch } from './desktop-library-visual';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { inspectDesktopLibrary, searchDesktopLibrary, isPairedPng, previewDesktopLibrary } from './desktop-automation-library';
 
@@ -24,6 +25,49 @@ const Page = z.object({
   nextOffset: z.int().nullable(), diagnosticCount: z.int(),
   scan: z.object({ fileOffset: z.int(), filesScanned: z.int(), nextFileOffset: z.int().nullable() }),
 });
+type PictureServices = { visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
+const Pictures = z.object({
+  candidates: z.array(z.object({
+    relativePath: z.string(), sourceVersion: z.string(), score: z.number().optional(),
+    related: z.array(z.object({ nextCommand: z.object({ params: z.object({ file: z.string() }) }) })).optional(),
+  })),
+  method: z.enum(['filename', 'color-layout', 'chinese-clip-vit-b-16']).optional(),
+  nextOffset: z.int().nullable().optional(), diagnosticCount: z.int().optional(),
+  scan: z.object({ filesScanned: z.int(), nextFileOffset: z.int().nullable(), unreadable: z.int(),
+    unavailableDirectories: z.int() }).optional(),
+});
+async function findPictures(visual: PictureServices['visual'], directory: string,
+  operation: Extract<FlaLibraryOperation, { kind: 'visual' }>, signal: AbortSignal): Promise<FlaLibraryResult> {
+  if (!visual) throw Error('图片检索服务未就绪。');
+  const { text, reference, fileOffset } = operation;
+  const result = text || reference
+    ? await visual.search({ name: 'library.visual', roots: [directory], text, fileOffset, limit: 48,
+      references: reference ? [{ root: directory, relativePath: reference.relativePath,
+        expectedSource: reference.sourceVersion, region: reference.region }] : undefined }, signal)
+    : await visual.browse(directory, fileOffset, signal);
+  const { candidates, method, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));
+  const items = [];
+  for (const candidate of candidates) {
+    signal.throwIfAborted();
+    const related = candidate.related ?? await visual.related({ root: directory, relativePath: candidate.relativePath });
+    items.push({ ...candidate, related: related.map(x => x.nextCommand.params.file) });
+  }
+  return { kind: 'pictures', method: method ?? 'browse', items, scanned: scan?.filesScanned ?? items.length,
+    skipped: scan ? scan.unreadable + scan.unavailableDirectories : diagnosticCount ?? 0,
+    next: scan?.nextFileOffset ?? nextOffset ?? null };
+}
+
+async function picture(directory: string, operation: Extract<FlaLibraryOperation, { kind: 'thumbnail' | 'companion' }>,
+  generator: ThumbnailGenerator | undefined, signal: AbortSignal) {
+  if (!/\.(png|jpe?g)$/iu.test(operation.relativePath)) throw Error('请选择图片。');
+  const result = data(await previewDesktopLibrary({ name: 'library.preview', candidates: [{
+    root: directory, relativePath: operation.relativePath, expectedSource: operation.sourceVersion,
+  }] }, generator, signal));
+  const image = z.object({ results: z.tuple([z.object({ status: z.literal('ready'), pngBase64: z.string() })]) }).safeParse(result);
+  if (!image.success) throw Error('图片已变化或无法读取。');
+  return image.data.results[0].pngBase64;
+}
+
 const Snapshot = FlaStaticSnapshotCommitRequestSchema.shape;
 const Selection = z.object({
   jobId: z.uuid(), previewId: z.uuid(), code: z.string(), pngBase64: z.string(),
@@ -77,10 +121,16 @@ async function ready(read: () => DesktopAutomationResult, signal: AbortSignal) {
 
 /** Only the selected directory and this window's own preview are accessible here. */
 export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGenerator?: () => ThumbnailGenerator,
-  index?: Parameters<typeof searchDesktopLibrary>[2]): FlaSymbolBrowser {
+  index?: Parameters<typeof searchDesktopLibrary>[2], pictures: PictureServices = {}): FlaSymbolBrowser {
+  const thumbnails = new Set<AbortController>();
   let active: { id: string; directory: string; relativePath: string; jobs: Jobs } | undefined;
   let controller: AbortController | undefined;
   function close() {
+    for (const entry of thumbnails) entry.abort();
+    thumbnails.clear();
+    resetSelection();
+  }
+  function resetSelection() {
     controller?.abort();
     controller = undefined;
     if (active) active.jobs.cancelSymbol(active.id);
@@ -91,14 +141,28 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (!operation.jobId || operation.jobId === active?.id) close();
       return null;
     }
-    if (operation.kind === 'search' || operation.kind === 'inspect') close();
-    else if (active?.id !== operation.jobId || active.directory !== directory) throw Error('请选择当前目录中的元件。');
+    if (operation.kind === 'thumbnail') {
+      const request = new AbortController();
+      thumbnails.add(request);
+      try {
+        const generator = operation.large ? getGenerator?.() : pictures.thumbnail;
+        return { kind: 'thumbnail', pngBase64: await picture(directory, operation, generator, request.signal) };
+      } catch (error) {
+        if (request.signal.aborted) return null;
+        throw error;
+      } finally { thumbnails.delete(request); }
+    }
+    if (operation.kind === 'search' || operation.kind === 'inspect') resetSelection();
+    else if (operation.kind !== 'visual' && (active?.id !== operation.jobId || active.directory !== directory)) {
+      throw Error('请选择当前目录中的元件。');
+    }
     controller?.abort();
     const { signal } = controller = new AbortController();
     try {
+      if (operation.kind === 'visual') return await findPictures(pictures.visual, directory, operation, signal);
       if (operation.kind === 'search') {
         const page = Page.parse(data(await searchDesktopLibrary({ name: 'library.search', roots: [directory],
-          scope: operation.includeLibrary ? 'fla-library' : 'fla-stage', search: operation.search, limit: 24, ...operation.cursor }, signal, index)));
+          scope: operation.includeLibrary ? 'fla-library' : 'fla-stage', search: operation.search, file: operation.file, limit: 24, ...operation.cursor }, signal, index)));
         const { fileOffset, filesScanned, nextFileOffset } = page.scan;
         const repeated = operation.cursor?.offset !== undefined;
         return { kind: 'page', scanned: repeated ? 0 : filesScanned, skipped: repeated ? 0 : page.diagnosticCount,
@@ -125,12 +189,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         if (operation.previewId !== previewId || !active || !isPairedPng(active.relativePath, operation.relativePath)) {
           throw Error('配图与当前来源不匹配。');
         }
-        const result = data(await previewDesktopLibrary({ name: 'library.preview', candidates: [{
-          root: directory, relativePath: operation.relativePath, expectedSource: operation.sourceVersion,
-        }] }, getGenerator?.(), signal));
-        const image = z.object({ results: z.tuple([z.object({ status: z.literal('ready'), pngBase64: z.string() })]) }).safeParse(result);
-        if (!image.success) throw Error('同名 PNG 已变化或无法读取。');
-        return { kind: 'companion', pngBase64: image.data.results[0].pngBase64 };
+        return { kind: 'companion', pngBase64: await picture(directory, operation, getGenerator?.(), signal) };
       }
       if (operation.kind !== 'prepare') {
         const modes: Extract<FlaLibraryResult, { kind: 'preview' }>['modes'] = ['snapshot'];

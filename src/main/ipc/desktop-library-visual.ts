@@ -80,7 +80,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     return { feature: vector, sourceVersion, reused: false };
   }
 
-  async function related(row: RankedImage) {
+  async function related(row: Pick<RankedImage, 'relativePath' | 'root'>) {
     const parent = path.posix.dirname(row.relativePath);
     const siblings = await index.read(row.root, path.join(row.root, parent)).catch(() => []);
     return siblings.flatMap(item => {
@@ -184,6 +184,11 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       elapsedMs: Math.round(performance.now() - started) } };
   }
 
+  async function browse(root: string, fileOffset: number | undefined, signal: AbortSignal) {
+    return searchDesktopLibrary({ name: 'library.search', roots: [root], extensions: [...extensions],
+      limit: 48, offset: fileOffset }, signal, index);
+  }
+
   async function close() { cache.close(); await model.close(); }
-  return { search, close };
+  return { search, browse, related, close };
 }

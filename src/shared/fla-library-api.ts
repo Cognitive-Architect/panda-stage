@@ -6,6 +6,12 @@ import { FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api'
 const FileIdentity = {
   relativePath: z.string().min(1).max(32_767), sourceVersion: z.string().min(1).max(256),
 };
+export const LibraryFrameRegion = z.strictObject({
+  x: z.number().min(0).lt(1), y: z.number().min(0).lt(1),
+  width: z.number().positive().max(1), height: z.number().positive().max(1),
+}).refine(r => r.x + r.width <= 1 && r.y + r.height <= 1, 'Keep the crop within the reference image.');
+
+const Picture = z.strictObject({ ...FileIdentity, score: z.number().optional(), related: z.array(FileIdentity.relativePath).max(8) });
 const CandidateIdentity = {
   ...FileIdentity, archiveEntry: z.string().min(1).max(32_767).optional(), libraryItemName: z.string().min(1).max(32_767),
 };
@@ -26,7 +32,11 @@ const Cursor = z.strictObject({
 const Selection = { jobId: z.uuid(), previewId: z.uuid() };
 const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('search'), search: z.string().trim().max(260), includeLibrary: z.boolean().optional(), cursor: Cursor.optional() }),
+  z.strictObject({ kind: z.literal('visual'), text: z.string().trim().min(1).max(260).optional(),
+    reference: z.strictObject({ ...FileIdentity, region: LibraryFrameRegion.optional() }).optional(),
+    fileOffset: z.int().nonnegative().optional() }),
+  z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional() }),
+  z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), includeLibrary: z.boolean().optional(), cursor: Cursor.optional() }),
   z.strictObject({ kind: z.literal('inspect'), ...CandidateIdentity }),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
@@ -46,6 +56,9 @@ const Prepared = z.discriminatedUnion('mode', [
   z.strictObject({ mode: z.literal('graphic'), plan: FlaGraphicInstanceCommitRequestSchema.shape.plan }),
 ]);
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),
+    items: z.array(Picture).max(48), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
+  z.strictObject({ kind: z.literal('thumbnail'), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), scanned: z.int().nonnegative(),
     skipped: z.int().nonnegative(), next: Cursor.nullable() }),
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
@@ -55,6 +68,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
 ]);
 export type FlaLibraryOperation = z.infer<typeof FlaLibraryOperationSchema>;
 export type FlaLibraryResult = z.infer<typeof FlaLibraryResultSchema>;
+export type FlaLibraryPicture = z.infer<typeof Picture>;
 export type FlaLibraryCandidate = z.infer<typeof Candidate>;
 export type FlaLibraryPrepared = z.infer<typeof Prepared>;
 export type FlaLibraryCursor = z.infer<typeof Cursor>;

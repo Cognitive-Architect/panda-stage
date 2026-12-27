@@ -93,6 +93,7 @@ import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisAdaptationUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
 import { DesktopLocalProjectPathSchema, DesktopScriptInputSchema, FormalFlaRasterSelectionSchema, ProductionScriptSchema, ProductionSlotAliasesSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
 import { z } from 'zod';
+import { LibraryFrameRegion } from './fla-library-api';
 import { ShotTakeActionSchema } from '../domain/models/shotTake';
 import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
 import { FlaCharacterCreateRequestSchema } from './fla-character-create-api';
@@ -2037,11 +2038,6 @@ export const DesktopVideoResultReadCommandSchema = z.strictObject({ name: z.lite
 export type DesktopVideoResultReadCommand = z.infer<typeof DesktopVideoResultReadCommandSchema>;
 const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla', 'xfl', 'zip'])).min(1).max(10);
 const LibrarySearchPhrase = z.string().trim().max(260);
-const LibraryFrameRegion = z.strictObject({
-  x: z.number().min(0).lt(1), y: z.number().min(0).lt(1),
-  width: z.number().positive().max(1), height: z.number().positive().max(1),
-}).refine(r => r.x + r.width <= 1 && r.y + r.height <= 1, 'Keep the crop within the reference image.');
-
 const CastTerms = z.array(z.string().trim().min(1).max(120)).min(1).max(12);
 const CastRole = z.strictObject({
   id: z.string().trim().min(1).max(64), must: CastTerms.optional(), any: CastTerms.optional(),

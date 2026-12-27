@@ -394,6 +394,7 @@ export async function startDesktopAutomation(options: {
   getWindow: () => BrowserWindow | null;
   userData: string;
   libraryDirectoryIndex?: ReturnType<typeof createDesktopLibraryDirectoryIndex>;
+  libraryVisualSearch?: ReturnType<typeof createLibraryVisualSearch>;
   appVersion: string;
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
@@ -677,7 +678,7 @@ export async function startDesktopAutomation(options: {
   const museReading = createMuseReadingArchive(options.userData);
   const feedbackPublication = createFeedbackPublication(options.controlledFeedbackBoard);
   const libraryDirectoryIndex = options.libraryDirectoryIndex ?? createDesktopLibraryDirectoryIndex(options.userData);
-  const visualSearch = createLibraryVisualSearch(options.userData, libraryDirectoryIndex);
+  const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(options.userData, libraryDirectoryIndex);
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();

@@ -10,7 +10,9 @@ import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { createFlaSymbolBrowser, explainSymbolFailure } from '../../src/main/ipc/fla-symbol-browser';
-import { FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
+import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
+import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
+import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createDesktopFlaInspectionJobs } from '../../src/main/ipc/desktop-automation-fla';
 import { FlaPartPreviewService } from '../../src/main/services/FlaPartPreviewService';
@@ -46,6 +48,52 @@ async function twoActors() {
   zip.file('LIBRARY/道具/空闲.xml', tile.replaceAll('MotionTile', '道具/空闲').replace('00000123', '00000125'));
   return zip.generateAsync({ type: 'nodebuffer' });
 }
+
+it('connects real covers to a single source, keeps unrelated pictures separate and verifies thumbnail versions', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-cover-'));
+  const index = createDesktopLibraryDirectoryIndex();
+  const visual = createLibraryVisualSearch(dir, index, async (_, side) => Buffer.alloc(side * side * 4, 255));
+  const png = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const thumbnail = { generate: vi.fn(async (_: string, output: string) => { await writeFile(output, png); }) };
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, index, { visual, thumbnail });
+  try {
+    await writeFile(path.join(dir, '甲.fla'), await twoActors());
+    await writeFile(path.join(dir, '乙.fla'), await twoActors());
+    await writeFile(path.join(dir, '甲.PNG'), png);
+    await writeFile(path.join(dir, '甲-副本.png'), png);
+    expect(FlaLibraryOperationSchema.safeParse({ kind: 'visual', root: dir }).success).toBe(false);
+    const read = async (operation: unknown) => FlaLibraryResultSchema.parse(
+      await browser.read(dir, FlaLibraryOperationSchema.parse(operation)));
+    const gallery = await read({ kind: 'visual' });
+    if (gallery.kind !== 'pictures') throw Error('Expected pictures.');
+    expect(gallery.items).toHaveLength(2);
+    const cover = gallery.items.find(row => row.relativePath === '甲.PNG')!;
+    expect(cover.related).toEqual(['甲.fla']);
+    expect(gallery.items.find(row => row !== cover)!.related).toEqual([]);
+    expect(JSON.stringify(gallery)).not.toContain(JSON.stringify(dir).slice(1, -1));
+    const { relativePath, sourceVersion } = cover;
+    const result = await read({ kind: 'visual', reference: { relativePath, sourceVersion,
+      region: { x: 0, y: 0, width: 0.5, height: 1 } } });
+    expect(result).toMatchObject({ kind: 'pictures', method: 'color-layout', scanned: 2 });
+    expect(await read({ kind: 'visual', text: '甲' })).toMatchObject({ method: 'filename',
+      items: expect.arrayContaining([expect.objectContaining({ related: ['甲.fla'] })]) });
+    const page = await read({ kind: 'search', search: '', file: cover.related[0] });
+    if (page.kind !== 'page') throw Error('Expected a page.');
+    expect(page.items.map(x => x.relativePath)).toEqual(['甲.fla', '甲.fla']);
+    expect(thumbnail.generate).not.toHaveBeenCalled();
+    const thumb = { kind: 'thumbnail', relativePath, sourceVersion };
+    expect(await read(thumb)).toEqual({ kind: 'thumbnail', pngBase64: Buffer.from(png).toString('base64') });
+    await writeFile(path.join(dir, '甲.PNG'), 'changed');
+    await expect(read(thumb)).rejects.toThrow();
+    await expect(read({ ...thumb, relativePath: '../甲.PNG' })).rejects.toThrow();
+    expect(thumbnail.generate).toHaveBeenCalledTimes(1);
+  } finally {
+    browser.close();
+    await visual.close();
+    index.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 function inspector() {
   return new FlaImportService({
@@ -202,7 +250,10 @@ it('carries the full library path from stage search through inspection to an ind
       items: [{ selectedFrameIndex: 0, nextCommand: { params: { libraryItemName: '乙/背面', frameIndex: 0 } } }] });
     expect(await readFile(still.items[0].imagePath)).toEqual(Buffer.from(pngBytes));
     const generate = vi.fn(async (_input: string, output: string) => { await writeFile(output, pngBytes); });
-    const browser = createFlaSymbolBrowser(() => jobs, () => ({ generate }));
+    const coverIndex = createDesktopLibraryDirectoryIndex();
+    const visualSearch = createLibraryVisualSearch(dir, coverIndex);
+    const browser = createFlaSymbolBrowser(() => jobs, () => ({ generate }), coverIndex,
+      { thumbnail: { generate }, visual: visualSearch });
     const found = FlaLibraryResultSchema.parse(await browser.read(dir, { kind: 'search', search: '#' + preview.code }));
     if (found.kind !== 'page') throw Error('Expected search results.');
     expect(found.items).toMatchObject([{ code: preview.code, libraryItemName: '乙/背面' }]);
@@ -213,6 +264,9 @@ it('carries the full library path from stage search through inspection to an ind
     const companion = found.items[0]!.companions![0]!;
     expect(companion).toEqual({ relativePath: 'batch-id.PNG', sourceVersion: expect.any(String) });
     expect(generate).not.toHaveBeenCalled();
+    expect(await browser.read(dir, { kind: 'visual' })).toMatchObject({ kind: 'pictures' });
+    await visualSearch.close();
+    coverIndex.close();
     const compare = { kind: 'companion', jobId: item.jobId, previewId: item.previewId, ...companion } as const;
     await expect(browser.read(dir, { ...compare, relativePath: 'batch-id-1.png' })).rejects.toThrow();
     const pairedResult = FlaLibraryResultSchema.parse(await browser.read(dir, compare));
@@ -220,6 +274,7 @@ it('carries the full library path from stage search through inspection to an ind
     await writeFile(paired, 'updated');
     await expect(browser.read(dir, compare)).rejects.toThrow();
     expect(generate).toHaveBeenCalledTimes(1);
+    await expect(browser.read(dir, { kind: 'thumbnail', ...companion })).rejects.toThrow();
     const choose = { kind: 'prepare', jobId: item.jobId, previewId: item.previewId, mode: 'snapshot' } as const;
     await expect(browser.read(dir, { ...choose, previewId: randomUUID() })).rejects.toThrow();
     const preparedImage = FlaLibraryResultSchema.parse(await browser.read(dir, choose));
