@@ -45,6 +45,8 @@ function pack(json: string, size: number) {
 export function createLibrarySymbolIndex(userData?: string) {
   let database: DatabaseSync | undefined;
   let unavailable = false;
+  let readCodes: StatementSync | undefined;
+  let storeCodes: StatementSync | undefined;
   let readNames: StatementSync | undefined;
   let readDetails: StatementSync | undefined;
 
@@ -70,8 +72,11 @@ export function createLibrarySymbolIndex(userData?: string) {
         CREATE TABLE IF NOT EXISTS legacy_labels AS SELECT source, version FROM symbols;
         CREATE UNIQUE INDEX IF NOT EXISTS legacy_by_source ON legacy_labels(source);
       `);
-      if (!database.prepare('PRAGMA table_info(symbols)').all().some(row => row.name === 'names'))
-        database.exec('ALTER TABLE symbols ADD COLUMN names TEXT');
+      const columns = database.prepare('PRAGMA table_info(symbols)').all().map(row => row.name);
+      if (!columns.includes('names')) database.exec('ALTER TABLE symbols ADD COLUMN names TEXT');
+      if (!columns.includes('codes')) database.exec('ALTER TABLE symbols ADD COLUMN codes TEXT');
+      readCodes = database.prepare('SELECT codes FROM symbols WHERE source=? AND version=?');
+      storeCodes = database.prepare('UPDATE symbols SET codes=? WHERE source=? AND version=?');
       readNames = database.prepare('SELECT names FROM symbols WHERE source=? AND version=?');
       readDetails = database.prepare('SELECT payload FROM symbols WHERE source=? AND version=? AND length(CAST(payload AS BLOB))<=?');
       return database;
@@ -85,7 +90,7 @@ export function createLibrarySymbolIndex(userData?: string) {
     unavailable = true;
     try { database?.close(); } catch { /* Cache failures cannot block a live search. */ }
     database = undefined;
-    readNames = readDetails = undefined;
+    readCodes = storeCodes = readNames = readDetails = undefined;
   }
 
   function entry(source: string, version: string, deep: boolean, member?: string) {
@@ -99,6 +104,21 @@ export function createLibrarySymbolIndex(userData?: string) {
           const value = db?.prepare('SELECT version FROM legacy_labels WHERE source=?').get(key)?.version;
           return typeof value === 'string' ? value : undefined;
         } catch { return; }
+      },
+      // Hints only. A code hit must still match an individual row in the
+      // selected file. Preserve the pre-upgrade code family if present.
+      codes(previous?: string) {
+        try {
+          const prefix = (previous ?? '') + '\n';
+          const stored = readCodes?.get(key, version)?.codes;
+          if (typeof stored === 'string' && stored.startsWith(prefix)) return stored.slice(prefix.length);
+        } catch { /* Try the regular symbol list. */ }
+      },
+      saveCodes(value: string, previous?: string) {
+        try {
+          if (value.length <= MAX_BYTES_PER_FILE)
+            storeCodes?.run((previous ?? '') + '\n' + value, key, version);
+        } catch { /* A full cache must not hide live matches. */ }
       },
       read(maybeIn?: (names: string) => boolean): Rows | undefined {
         if (!db) return;

@@ -1,6 +1,6 @@
 import { lstat, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { createHash } from 'node:crypto';
+import { hash } from 'node:crypto';
 import path from 'node:path';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMetadataService';
@@ -83,7 +83,7 @@ function prepareSearchEntries(rows: DirectoryRows, prefix: string): readonly Sea
 }
 // A short label for people, never a substitute for file version + full symbol name.
 const shortLabel = (source: string, version: string, name: string) =>
-  createHash('sha256').update(JSON.stringify([source, version, name])).digest('hex').slice(0, 8).toUpperCase();
+  hash('sha256', JSON.stringify([source, version, name])).slice(0, 8).toUpperCase();
 
 // File IDs survive a move within a volume. Some drives report zero for all
 // files, in which case keep the path. Never use this hint for adoption.
@@ -98,6 +98,18 @@ export function librarySymbolCode(source: string, version: string, name: string)
   const identity = labelIdentity(source, version);
   return shortLabel(identity.source, identity.version, name);
 }
+function listedCodes(source: string, version: string, rows: SymbolRow[], previous?: string) {
+  const stable = labelIdentity(source, version);
+  const alsoRaw = stable.source !== source || stable.version !== version;
+  const values: string[] = [];
+  for (const { libraryItemName: name } of rows) {
+    values.push(shortLabel(stable.source, stable.version, name));
+    if (alsoRaw) values.push(shortLabel(source, version, name));
+    if (previous) values.push(shortLabel(source, previous, name));
+  }
+  return values.join('');
+}
+
 const MAX_AUDIO_PREVIEW_BYTES = 1024 * 1024;
 
 const formalNext = (kind: 'image' | 'audio' | 'fla', source: string, expectedSourceVersion: string) => kind === 'fla'
@@ -214,9 +226,15 @@ export async function searchDesktopLibrary(
           const entry = directoryIndex.symbols.entry(sourcePath, sourceVersion, deep, member?.archiveEntry);
           if (eligible.some(group => group.code)) {
             const previous = entry.legacyVersion();
-            if (previous && labelIdentity(sourcePath, previous).version === labelIdentity(sourcePath, sourceVersion).version) {
+            if (previous && previous !== sourceVersion && labelIdentity(sourcePath, previous).version === labelIdentity(sourcePath, sourceVersion).version) {
               legacyVersion = previous;
             }
+          }
+          const onlyCodes = !visitSymbols && eligible.every(group => group.code);
+          const codes = onlyCodes ? entry.codes(legacyVersion) : undefined;
+          if (codes !== undefined && !eligible.some(group => codes.includes(group.code!))) {
+            scan.reusedFiles++;
+            continue;
           }
           const filter = !visitSymbols && eligible.every(group => group.query && !group.code);
           symbols = entry.read(filter ? names => eligible.some(group => group.symbolMatches.maybeIn(names)) : undefined);
@@ -226,6 +244,13 @@ export async function searchDesktopLibrary(
             if (result.incomplete) report({ root, relativePath, ...archive, code: 'FLA_LIBRARY_INCOMPLETE' });
             else entry.write(result.rows);
             symbols = result.rows;
+          }
+          if (onlyCodes && codes === undefined) {
+            // Build once on the first short-label lookup. Regular name
+            // searches and casting do not compute a hash per symbol.
+            const list = listedCodes(sourcePath, sourceVersion, symbols, legacyVersion);
+            entry.saveCodes(list, legacyVersion);
+            if (!eligible.some(group => list.includes(group.code!))) continue;
           }
         } catch (error) {
           signal.throwIfAborted();

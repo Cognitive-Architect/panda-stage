@@ -172,3 +172,38 @@ it('keeps metadata batches in file order across media, nested folders, diagnosti
     expect(await run(3, 1)).toMatchObject({ scan: { filesScanned: 1, reusedFiles: 1 }, candidates: [{ relativePath: '03.fla' }] });
   } finally { index.close(); await rm(profile, { recursive: true, force: true }); }
 });
+
+it('reuses short-label hints across restarts without reading unrelated detail or treating a hint as a placement', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-label-hint-'));
+  const root = path.join(profile, '人物');
+  let index = createDesktopLibraryDirectoryIndex(profile);
+  async function find(search?: string) {
+    const r = await searchDesktopLibrary({ name: 'library.search', scope: 'fla-stage', search, roots: [root] },
+      new AbortController().signal, index);
+    if (!r.ok) throw Error(r.message);
+    return r.data.candidates as Array<{ code: string; relativePath: string; sourceVersion: string }>;
+  }
+  try {
+    await mkdir(root);
+    await writeFile(path.join(root, 'a.fla'), await actor('甲'));
+    await writeFile(path.join(root, 'b.fla'), await actor('乙'));
+    const initial = await find();
+    const code = '#' + initial[1]!.code;
+    expect(await find(code)).toEqual([initial[1]]);
+    index.close();
+    index = createDesktopLibraryDirectoryIndex(profile);
+    const opened: string[] = [];
+    const original = index.symbols.entry;
+    vi.spyOn(index.symbols, 'entry').mockImplementation((source, ...args) => {
+      const entry = original(source, ...args);
+      const read = entry.read.bind(entry);
+      entry.read = (...params) => { opened.push(path.basename(source)); return read(...params); };
+      return entry;
+    });
+    expect(await find(code)).toEqual([initial[1]]);
+    expect(opened).toEqual(['b.fla']);
+    await writeFile(path.join(root, 'b.fla'), await actor('替换过的乙'));
+    expect(await find(code)).toEqual([]);
+    expect(await find('替换过的乙')).toHaveLength(1);
+  } finally { index.close(); await rm(profile, { recursive: true, force: true }); }
+});
