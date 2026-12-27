@@ -109,7 +109,7 @@ export function registerProjectResourceImportIpcHandlers(
           const { relativePath, sourceVersion, referenceRange, scope } = request;
           const selected = await resolveLibrarySource({ root: current.directory, relativePath, expectedSource: sourceVersion,
             referenceRange }, true, new HashService(), new AbortController().signal);
-          if (chosen !== current || selected.reason || selected.kind === 'fla') throw Error('来源已变化，请重新选择素材。');
+          if (chosen !== current || selected.reason || selected.kind === 'fla' || selected.kind === 'psd') throw Error('来源已变化，请重新选择素材。');
           const result = await dependencies.importAssets(scope.projectRoot, {
             name: 'asset.import', session: { projectId: scope.projectId, instanceId: scope.openInstanceId },
             expectedRevision: scope.baseRevision, paths: [selected.source], expectedSourceVersion: selected.selectedVersion, referenceRange,

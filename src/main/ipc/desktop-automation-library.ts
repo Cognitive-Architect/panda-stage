@@ -120,7 +120,8 @@ const MAX_AUDIO_PREVIEW_BYTES = 1024 * 1024;
 
 const formalNext = (kind: LibraryKind, source: string, expectedSourceVersion: string, referenceRange?: ReferenceMediaRange) => kind === 'fla'
   ? { name: 'fla.inspect.start', params: { sourcePath: source, expectedSourceVersion } }
-  : { name: 'asset.import', params: { paths: [source], expectedSourceVersion, ...(referenceRange ? { referenceRange } : {}) } };
+  : kind === 'psd' ? { name: 'character.autorig.import.psd', params: { sourcePath: source, expectedSourceVersion } }
+    : { name: 'asset.import', params: { paths: [source], expectedSourceVersion, ...(referenceRange ? { referenceRange } : {}) } };
 
 export async function openLibraryRoot(input: string): Promise<string> {
   if (!path.isAbsolute(input)) throw new Error('Expected a local absolute directory.');
@@ -222,7 +223,7 @@ export async function searchDesktopLibrary(
       const candidate = { root, name, relativePath, ...archive, sourcePath, kind, extension,
         bytes: member?.bytes ?? Number(stats.size), modifiedAtMs: Number(stats.mtimeNs) / 1e6,
         sourceVersion,
-        preview: kind === 'image' || kind === 'video' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview',
+        preview: kind === 'image' || kind === 'video' || kind === 'psd' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview',
         inspection: kind === 'fla' ? { status: 'unverified', next: 'fla.inspect.start' } :
           { status: 'unverified', next: 'library.preview' } };
       let symbols: (StageSymbol | LibrarySymbol)[] | undefined;
@@ -385,6 +386,7 @@ export async function resolveLibrarySource(candidate: Preview['candidates'][numb
   // A moved source has no trustworthy metadata version at its new location.
   // Resolve only an exact FLA path/member. The shelf still checks the content digest.
   const relocate = select === 'relocate';
+  if (candidate.layerImages && kind !== 'psd') return { reason: 'EXPECTED_LAYERED_PSD' } as const;
   if (candidate.auditionRange && kind !== 'audio') return { reason: 'EXPECTED_AUDIO' } as const;
   if ((candidate.referenceRange || candidate.motion) && kind !== 'video') return { reason: 'EXPECTED_VIDEO_REFERENCE' } as const;
   if (relocate && kind !== 'fla') return { reason: 'UNSUPPORTED_SOURCE_KIND' } as const;
@@ -528,6 +530,21 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             ...(inspectedSummary ? { flaSummary: inspectedSummary } : { reason: 'FLA_INSPECTION_REQUIRED' }),
             capability, nextCommand,
           });
+          continue;
+        }
+        if (kind === 'psd') {
+          if (command.mode === 'select') {
+            await assertSameSource();
+            results.push({ ...candidate, sourceVersion, status: 'selected', nextCommand });
+            continue;
+          }
+          const { previewPsd } = await import('../services/autorig/PsdLibraryPreview');
+          const preview = await previewPsd(source, sourceVersion, candidate.layerImages === true, signal)
+            .catch(() => { signal.throwIfAborted(); return undefined; });
+          await assertSameSource();
+          results.push({ ...candidate, sourceVersion,
+            ...(preview ? { ...preview, status: 'ready', nextCommand } : { status: 'metadata-only', reason: 'PSD_PREVIEW_UNAVAILABLE' }),
+            capability: { editableParts: preview ? 'supported' : 'unverified', independentRig: 'unverified' } });
           continue;
         }
         if (!mime) throw new Error('Missing media kind.');

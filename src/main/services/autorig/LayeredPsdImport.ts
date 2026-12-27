@@ -27,7 +27,8 @@ initializeCanvas(() => { throw new Error('PSD adapter only decodes raw raster da
     }
     return { width, height, colorSpace: 'srgb', data: new Uint8ClampedArray(width * height * 4) };
   });
-type Cut = { name: string; layerPath: number[]; left: number; top: number; width: number; height: number; bytes: Buffer };
+type Cut = { name: string; groups: string[]; layerPath: number[]; left: number; top: number;
+  width: number; height: number; data: Uint8ClampedArray };
 type Omission = { name: string; reason: string };
 
 function inspectRasterLayer(layer: PsdLayer) {
@@ -39,7 +40,7 @@ function inspectRasterLayer(layer: PsdLayer) {
 
 /** Thin read-only adapter. ag-psd owns structure and RGB/RLE decoding; reject
  * unknown authoring effects instead of calling unsupported content editable. */
-export function readLayeredPsd(bytes: Buffer) {
+export function decodePsdLayers(bytes: Buffer) {
   if (bytes.length < 26 || bytes.length > maxFileBytes || bytes.toString('ascii', 0, 4) !== '8BPS' ||
     bytes.readUInt16BE(4) !== 1 || bytes.readUInt16BE(22) !== 8 || bytes.readUInt16BE(24) !== 3 ||
     bytes.readUInt16BE(12) < 3 || bytes.readUInt16BE(12) > 4) {
@@ -53,7 +54,7 @@ export function readLayeredPsd(bytes: Buffer) {
     skipThumbnail: true, skipLinkedFilesData: true, imageResourcesWhitelist: [], totalMemoryLimit: maxPixels * 4 });
   const skipped: Omission[] = [], cuts: Cut[] = [];
   let totalPixels = 0, count = 0;
-  function visit(layer: PsdLayer, layerPath: number[]) {
+  function visit(layer: PsdLayer, layerPath: number[], groups: string[] = []) {
     if (++count > 160 || layerPath.length > 13) throw new Error('PSD 图层或组深度过多，请在原稿副本精简。');
     const name = (layer.name?.trim() || '未命名图层').slice(0, 64);
     if (layer.hidden || layer.opacity === 0) { skipped.push({ name, reason: '隐藏图层/组未导入' }); return; }
@@ -61,7 +62,7 @@ export function readLayeredPsd(bytes: Buffer) {
       skipped.push({ name, reason: '含蒙版、文字、智能对象、混合或效果；先在副本栅格化此层，未用合成图冒充拆件' });
       return;
     }
-    if (layer.children) { layer.children.map((child, i) => ({ child, i })).reverse().forEach(({ child, i }) => visit(child, [...layerPath, i])); return; }
+    if (layer.children) { layer.children.map((child, i) => ({ child, i })).reverse().forEach(({ child, i }) => visit(child, [...layerPath, i], [...groups, name])); return; }
     const left = layer.left ?? 0, top = layer.top ?? 0;
     const w = (layer.right ?? 0) - left, h = (layer.bottom ?? 0) - top;
     if (left < 0 || top < 0 || left + w > width || top + h > height || w <= 0 || h <= 0 ||
@@ -82,12 +83,25 @@ export function readLayeredPsd(bytes: Buffer) {
       opaque ||= rgba[i]! > 0;
     }
     if (!opaque) { skipped.push({ name, reason: '全透明图层没有可绑定部件' }); return; }
-    cuts.push({ name, layerPath, left, top, width: w, height: h, bytes: encodeRgbaToPngBuffer({ width: w, height: h, data: rgba }) });
+    cuts.push({ name, groups, layerPath, left, top, width: w, height: h, data: rgba });
   }
   // Photoshop and ag-psd list siblings top-first. Painter draws bottom-first.
   (document.children ?? []).map((layer, i) => ({ layer, i })).reverse().forEach(({ layer, i }) => visit(layer, [i]));
   if (!cuts.length) throw new Error('没有可安全导入的可见栅格拆件；没有导入合成图，也没有改动原稿。');
   return { cuts, skipped, width, height };
+}
+
+export function readLayeredPsd(bytes: Buffer, layerPaths?: number[][]) {
+  const decoded = decodePsdLayers(bytes);
+  if (layerPaths) {
+    const wanted = new Set(layerPaths.map(indices => indices.join('/')));
+    const selected = decoded.cuts.filter(cut => wanted.has(cut.layerPath.join('/')));
+    if (!selected.length || selected.length !== wanted.size) throw Error('选中的 PSD 图层已变化或无法拆出，请重新选择。');
+    decoded.cuts = selected;
+  }
+  return { ...decoded, cuts: decoded.cuts.map(({ data, ...cut }) => ({
+    ...cut, bytes: encodeRgbaToPngBuffer({ width: cut.width, height: cut.height, data }),
+  })) };
 }
 
 export interface LayeredPsdImportInput {
@@ -155,13 +169,7 @@ export async function importLayeredPsd(input: LayeredPsdImportInput, assets: Ass
   const sourceSha256 = createHash('sha256').update(bytes).digest('hex');
   const digest = input.expectedSourceVersion && splitSelectedSourceVersion(input.expectedSourceVersion).digest;
   if (digest && digest !== sourceSha256) throw Error('PSD 原稿已变化，请重新选择。');
-  const decoded = readLayeredPsd(bytes);
-  if (input.layerPaths) {
-    const wanted = new Set(input.layerPaths.map(indices => indices.join('/')));
-    const selected = decoded.cuts.filter(cut => wanted.has(cut.layerPath.join('/')));
-    if (!selected.length || selected.length !== wanted.size) throw Error('选中的 PSD 图层已变化或无法拆出，请重新选择。');
-    decoded.cuts = selected;
-  }
+  const decoded = readLayeredPsd(bytes, input.layerPaths);
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-psd-'));
   let receipt: PsdImportReceipt | undefined;
   try {
