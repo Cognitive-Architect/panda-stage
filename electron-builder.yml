@@ -45,6 +45,7 @@ extraResources:
   - from: resources/skills/panda-stage-director-study
     to: skills/panda-stage-director-study
 win:
+  icon: build/icon.ico
   target:
     - target: nsis
       arch:
