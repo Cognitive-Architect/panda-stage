@@ -304,6 +304,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('assets'), ...QueryPage, assetKind: z.enum(['image', 'audio', 'video']).optional(),
     usage: z.union([ImageAssetUsageSchema, AudioAssetUsageSchema]).optional() }),
   z.strictObject({ kind: z.literal('shot'), shotId: z.uuid() }),
+  z.strictObject({ kind: z.literal('arsenal-handoff'), shotId: z.uuid(), timeMs: TimeMsSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('manual-camera-group'), shotId: z.uuid(), keyTimes: z.array(TimeMsSchema).min(1).max(128),
     sequenceId: z.uuid().optional(), occurrenceId: z.uuid().optional() })
     .refine(target => !!target.sequenceId === !!target.occurrenceId),

@@ -4,6 +4,7 @@ import { previewMuseRuleUpgrade, readMuseAdaptation } from '../../domain/scene/m
 import { gaitRhythmOptions } from '../../domain/services/CharacterGaitRhythm';
 import { previewCharacterDefinitionReplacement, previewCharacterReplacementMotion } from '../../domain/services/CharacterSkinAndMigrationService';
 import { shotApproval } from '../../domain/services/ShotFinalService';
+import { arsenalShotHandoff } from '../../domain/services/ArsenalHandoff';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
@@ -637,6 +638,13 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     if (target.timeMs >= shot.durationMs) return { ok: false, code: 'INVALID_REQUEST', message: 'Choose a playable Shot time.' };
     const capability = inspectInstanceCapabilities(project, shot, target.timeMs, target.subject);
     return capability ? ok(capability) : { ok: false, code: 'NOT_FOUND', message: 'Exact instance not found in the specified Shot.' };
+  }
+  if (target.kind === 'arsenal-handoff') {
+    const timeMs = target.timeMs ?? 0;
+    if (timeMs >= shot.durationMs) return { ok: false, code: 'INVALID_REQUEST', message: '请选择镜头内的时间。' };
+    const { rows, ...summary } = arsenalShotHandoff(project, shot, timeMs);
+    return ok({ ...summary, ...projectPage(rows, target, item => [item.name, item.kind === 'review' ? item.text :
+      item.kind === 'layer' ? item.actor : item.resourceKind].join(' '), item => item) });
   }
   if (target.kind === 'manual-camera-group') {
     const group = readManualCameraGroup(project, shot.id, target.keyTimes, target);
