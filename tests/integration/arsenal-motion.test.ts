@@ -18,13 +18,21 @@ it('samples a real symbol at reduced size without preempting a formal render, ac
     '<fills><FillStyle index="1"><SolidColor color="' + color + '"/></FillStyle></fills>' +
     '<edges><Edge fillStyle0="1" edges="!0 0|24000 0|24000 12000|0 12000|0 0"/></edges></DOMShape></elements></DOMFrame>';
   zip.file('LIBRARY/飞鸟.xml', '<DOMSymbolItem name="飞鸟" symbolType="graphic"><timeline><DOMTimeline name="飞鸟">' +
-    '<layers><DOMLayer><frames>' + frame(0, '#123456') + frame(15, '#567890') + '</frames></DOMLayer></layers>' +
+    '<layers><DOMLayer><frames>' + frame(0, '#123456') + frame(15, '#567890').replace('</elements>', '<DOMBitmapInstance libraryItemName="羽毛"/></elements>') + '</frames></DOMLayer></layers>' +
     '</DOMTimeline></timeline></DOMSymbolItem>');
   let busy = true;
   const rasterize = vi.fn(async (input: FlaStaticSnapshotRasterizeInput) => ({
     width: input.width, height: input.height, pixelCount: input.pixelCount, pngBytes: new Uint8Array([1, 2, 3]),
   }));
-  const motion = createArsenalMotion({ rasterize, isBusy: () => busy, cancel: vi.fn() });
+  const loadMedia = vi.fn(async () => [{
+    id: 'fla-media-sticker', name: '羽毛', sourceReference: 'LIBRARY/feather.png', bitmapDataReference: null,
+    sourceFormat: 'png' as const, width: 1, height: 1, payload: {
+      width: 1, height: 1, mimeType: 'image/png' as const,
+      bytes: new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')),
+      alpha: { kind: 'opaque' as const, zeroAlphaPixels: 0, partialAlphaPixels: 0 },
+    },
+  }]);
+  const motion = createArsenalMotion({ rasterize, isBusy: () => busy, cancel: vi.fn() }, loadMedia);
   try {
     await writeFile(source, await zip.generateAsync({ type: 'nodebuffer' }));
     const result = await searchDesktopLibrary({ name: 'library.search', roots: [root], scope: 'fla-stage' }, new AbortController().signal);
@@ -35,6 +43,7 @@ it('samples a real symbol at reduced size without preempting a formal render, ac
     expect(rasterize).not.toHaveBeenCalled();
     busy = false;
     expect(await motion.sample(root, target)).toMatchObject({ kind: 'motion', frameCount: 30, frameIndex: 0, pngBase64: 'AQID' });
+    expect(loadMedia).not.toHaveBeenCalled();
     expect(await motion.sample(root, { ...target, position: 1 })).toMatchObject({ frameIndex: 29 });
     const [first, last] = rasterize.mock.calls.map(([input]) => input);
     expect(first!.width).toBe(320);
@@ -42,6 +51,8 @@ it('samples a real symbol at reduced size without preempting a formal render, ac
     expect(first!.svg).toContain('width="320"');
     expect(first!.svg).toContain('#123456');
     expect(last!.svg).toContain('#567890');
+    expect(last!.svg).toContain('data:image/png;base64');
+    expect(loadMedia).toHaveBeenCalledOnce();
     expect(await motion.sample(root, { ...target, libraryItemName: '鸟' })).toBeNull();
     await writeFile(source, 'updated');
     expect(await motion.sample(root, target)).toBeNull();

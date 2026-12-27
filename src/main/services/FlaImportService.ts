@@ -512,23 +512,38 @@ export class FlaImportService {
     }
   }
 
+  private async decodeCompatibility(source: InspectionSession['workerSource'], sessionId: string) {
+    const decoded = await this.parserWindowManager.inspect({ sessionId, mode: 'raster-compatibility', source });
+    if (decoded.source.sha256 !== source.sha256 || decoded.source.byteLength !== source.byteLength ||
+        decoded.source.basename !== source.basename) {
+      throw new FlaParserOperationError('PARSER_CRASH', 'FLA parser returned a source identity mismatch');
+    }
+    return decoded.media;
+  }
+
+  /** A hover may use the isolated decoder, but must never evict an inspection session. */
+  async readPreviewMedia(input: Uint8Array, name: string, signal: AbortSignal): Promise<FlaInspectionIR['media']> {
+    return this.runParser(async () => {
+      signal.throwIfAborted();
+      if (this.active) return [];
+      const { bytes, byteLength, basename, sha256, containsActionScript } = preflightFlaBytes(input, name);
+      const id = randomUUID();
+      const cancel = () => this.parserWindowManager.cancel(id);
+      signal.addEventListener('abort', cancel, { once: true });
+      try {
+        return await this.decodeCompatibility({ bytes, byteLength, basename, sha256, containsActionScript }, id);
+      } finally { signal.removeEventListener('abort', cancel); }
+    });
+  }
+
   /** Compatibility for explicit Graphic, Snapshot and Sequence requests. */
   private async loadMedia(session: InspectionSession): Promise<AnimationImportIR['media']> {
     this.assertSessionCurrent(session);
     const { ir: catalog, workerSource } = session;
     if (catalog.media.length === 0) return [];
     const load = session.mediaLoad ??= this.runSessionParser(session, async (operationId) => {
-      const decoded = await this.parserWindowManager.inspect({
-        sessionId: operationId,
-        mode: 'raster-compatibility',
-        source: workerSource,
-      });
-      if (decoded.source.sha256 !== workerSource.sha256 ||
-          decoded.source.byteLength !== workerSource.byteLength ||
-          decoded.source.basename !== workerSource.basename) {
-        throw new FlaParserOperationError('PARSER_CRASH', 'FLA parser returned a source identity mismatch');
-      }
-      const byReference = new Map(decoded.media.map((media) => [bitmapSourceKey(media), media]));
+      const decoded = await this.decodeCompatibility(workerSource, operationId);
+      const byReference = new Map(decoded.map((media) => [bitmapSourceKey(media), media]));
       return catalog.media.flatMap((entry) => {
         const item = byReference.get(bitmapSourceKey(entry));
         return item?.payload ? [FlaBitmapMediaIRSchema.parse({ ...item, id: entry.id })] : [];

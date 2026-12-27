@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FlaLibraryOperation, FlaLibraryResult } from '../../shared/fla-library-api';
+import type { FlaImportService } from '../services/FlaImportService';
+import { createFlaStaticSnapshotBitmapMediaLookup } from '../services/fla-static-snapshot-media-resolver';
 import { HashService } from '../services/HashService';
 import { readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import type { FlaStaticSnapshotRasterizer } from '../services/fla-static-snapshot-render-session';
@@ -13,19 +15,20 @@ type Sample = Extract<FlaLibraryResult, { kind: 'motion' }>;
 type Painter = Pick<FlaStaticSnapshotRasterizer, 'rasterize' | 'cancel'> & { isBusy(): boolean };
 
 async function prepare(path: string, version: string, signal: AbortSignal) {
-  const { bytes } = await readFlaSourceBytes(path, signal, version);
+  const { bytes, basename } = await readFlaSourceBytes(path, signal, version);
   const execution = { shouldContinue: () => !signal.aborted,
     yieldToEventLoop: () => new Promise<void>(resolve => setImmediate(resolve)) };
   const source = await prepareFlaStaticSnapshotDisplaySource(bytes, 'preview', execution);
   if (!source.ok || signal.aborted) return;
   const directory = await buildRenderableTargetDirectory(bytes, source.source, false, execution);
   if (!directory || signal.aborted) return;
-  return { path, version, bytes, source: source.source, directory };
+  return { path, version, bytes, basename, source: source.source, directory,
+    media: undefined as ReturnType<typeof createFlaStaticSnapshotBitmapMediaLookup> | undefined };
 }
 
 // Keep one prepared display source for the current hover. It has no inspection
 // lease and cannot create a commit receipt, replace a chosen frame or retain a project.
-export function createArsenalMotion(painter: Painter) {
+export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportService['readPreviewMedia']) {
   const hashes = new HashService();
   let cached: Awaited<ReturnType<typeof prepare>>;
   let current: AbortController | undefined;
@@ -53,13 +56,25 @@ export function createArsenalMotion(painter: Painter) {
         if (!prepared || signal.aborted) return null;
         cached = prepared;
       }
-      const { directory, source, bytes } = cached;
+      const prepared = cached;
+      const { directory, source, bytes } = prepared;
       const matches = directory.filter(({ descriptor: { target } }) =>
         target.kind === 'graphic-symbol' && target.sourceLibraryItemName === libraryItemName);
       if (matches.length !== 1 || painter.isBusy()) return null;
       const { target } = matches[0]!.descriptor;
       const frameIndex = Math.round((target.frameCount - 1) * position);
-      const result = await buildSvgForRenderTarget(bytes, { ...target, selectedFrameIndex: frameIndex }, undefined, source);
+      const frame = { ...target, selectedFrameIndex: frameIndex };
+      let needsBitmap = false;
+      let result = await buildSvgForRenderTarget(bytes, frame, prepared.media ?? (() => {
+        needsBitmap = true;
+        return { ok: false, reason: 'missing' };
+      }), source);
+      if (needsBitmap && loadMedia && !signal.aborted) {
+        const media = await loadMedia(bytes, prepared.basename, signal);
+        if (signal.aborted || !media.length) return null;
+        prepared.media = createFlaStaticSnapshotBitmapMediaLookup(media);
+        result = await buildSvgForRenderTarget(bytes, frame, prepared.media, source);
+      }
       if (!result.ok || signal.aborted || painter.isBusy() || result.staticTexts?.length) return null;
       // Only change the outer viewport of the trusted, Main-generated SVG.
       // Its viewBox and nested transforms still describe the authored drawing.

@@ -881,7 +881,7 @@ async function initialize(): Promise<void> {
     registerProjectResourceImportIpcHandlers({
       flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex,
         { visual: libraryVisualSearch, thumbnail: thumbnailGenerator, shelf: libraryShelf,
-          motion: createArsenalMotion(flaSnapshotWindowManager) }),
+          motion: createArsenalMotion(flaSnapshotWindowManager, flaImportService.readPreviewMedia.bind(flaImportService)) }),
       getMainWindow: () => mainWindow,
       projectResourceImportService,
       resourceLibrary: { ...resourceLibrary, chooseDirectory: async window => {

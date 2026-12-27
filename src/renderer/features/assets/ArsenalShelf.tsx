@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Ban, CheckCheck, Columns2, Lock, NotebookPen, RefreshCw, Star, Undo2, X } from 'lucide-react';
+import { Ban, CheckCheck, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
 import type { ArsenalCard, ArsenalShelfAction } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
 import type { Invoke } from './FlaPictureGrid';
+import { useArsenalMotion } from './useArsenalMotion';
 import './arsenal-shelf.css';
 
 type Edit = Extract<ArsenalShelfAction, { type: 'edit' }>;
@@ -22,6 +23,8 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
   const [error, setError] = useState('');
   const [undo, setUndo] = useState<Edit>();
   const ticket = useRef(0);
+  const motion = useArsenalMotion(invoke, busy || locked);
+  useEffect(() => motion.stop, [motion.stop, pair, query, items]);
 
   async function read(offset = 0) {
     const id = ++ticket.current;
@@ -74,6 +77,8 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
       </select>
       <IconButton aria-label="刷新选集" title="刷新选集" variant="secondary" disabled={busy}
         icon={<RefreshCw size={16} />} onClick={() => void read()} />
+      <IconButton aria-label="悬停试播" aria-pressed={motion.enabled} title={motion.enabled ? '关闭悬停试播' : '开启悬停试播'}
+        icon={<Play size={16} />} variant={motion.enabled ? 'primary' : 'secondary'} onClick={motion.toggle} />
       {undo && <IconButton aria-label="撤销选集修改" title="撤销选集修改" variant="secondary"
         disabled={busy} icon={<Undo2 size={16} />} onClick={() => void change(undo)} />}
       {!!compared.length && <Button variant={pair ? 'primary' : 'secondary'}
@@ -83,7 +88,8 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
     </div>
     {error && <span role="alert">{error}</span>}
     <div className="arsenal-shelf-list" data-compare={pair}>
-      {matches.map(card => <ShelfItem key={card.id} card={card} invoke={invoke}
+      {matches.map((card, index) => <ShelfItem key={card.id} card={card} invoke={invoke}
+        motion={motion} hover={() => motion.start(pair ? matches.slice(index - index % 2, index - index % 2 + 2) : [card])}
         press={() => onPick(card)} selected={isSelected(card)} locked={busy || locked}
         checked={compared.includes(card.id)} compare={() => {
           setPair(false);
@@ -95,7 +101,8 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
   </div>;
 }
 
-function ShelfItem({ card, invoke, selected, press, checked, compare, edit, locked }: {
+function ShelfItem({ card, invoke, selected, press, checked, compare, edit, locked, motion, hover }: {
+  motion: ReturnType<typeof useArsenalMotion>; hover(): void;
   card: ArsenalCard; invoke: Invoke; selected: boolean; press(): void;
   checked: boolean; compare(): void; edit(patch: Edit['change']): void; locked: boolean;
 }) {
@@ -119,16 +126,20 @@ function ShelfItem({ card, invoke, selected, press, checked, compare, edit, lock
     return () => { disposed = true; observer?.disconnect(); };
   }, [card.id, invoke]);
   const { libraryItemName: name, relativePath } = card.candidate;
+  const sample = motion.samples?.get(card.id);
+  const picture = sample?.pngBase64 ?? cover;
   const frame = '第 ' + (card.frameIndex + 1) + ' 帧';
   return <article ref={element} data-active={selected || checked || note}>
     <button className="arsenal-shelf-item" title={[name, frame, relativePath, card.note].filter(Boolean).join('\n')}
-      aria-label={'选集 ' + name + ' ' + frame} aria-pressed={selected} disabled={locked} onClick={press}>
+      aria-label={'选集 ' + name + ' ' + frame} aria-pressed={selected} disabled={locked}
+      onPointerEnter={hover} onPointerMove={motion.move} onPointerLeave={motion.stop} onPointerCancel={motion.stop}
+      onClick={() => { motion.stop(); press(); }}>
       <span className="arsenal-shelf-art">
-        {cover && <img src={'data:image/png;base64,' + cover} alt="" draggable={false} />}
+        {picture && <img src={'data:image/png;base64,' + picture} alt="" draggable={false} />}
         {card.decision === 'locked' && <Lock size={16} />}
       </span>
       <span className="arsenal-caption">{name}</span>
-      <small>{frame}{card.source === 'agent' ? ' · Agent' : ''}</small>
+      <small>{sample ? '试播 · 第 ' + (sample.frameIndex + 1) + ' 帧' : frame + (card.source === 'agent' ? ' · Agent' : '')}</small>
     </button>
     <div className="arsenal-card-tools">
       {([

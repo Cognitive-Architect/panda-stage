@@ -24,6 +24,9 @@ it('looks up a symbol by board code, previews another frame and places only on e
     const op = request.operation;
     if (op.kind === 'cancel') return { status: 'cancelled' };
     if (op.kind === 'search') return { status: 'fla-symbols', result: { kind: 'page', items: [item], scanned: 1, skipped: 0, next: null } };
+    if (op.kind === 'motion-stop') return { status: 'cancelled' };
+    if (op.kind === 'motion') return { status: 'fla-symbols', result: { kind: 'motion',
+      frameIndex: Math.round(op.position * 59), frameCount: 60, pngBase64: 'EEEE' } };
     if (op.kind === 'shelf') {
       if (op.action.type === 'cover') return { status: 'fla-symbols', result: { kind: 'thumbnail', pngBase64: 'DDDD' } };
       const card = { id: version, source: 'agent', candidate: item, decision: 'keep', frameIndex: 1, frameCount: 60,
@@ -124,7 +127,24 @@ it('looks up a symbol by board code, previews another frame and places only on e
     });
     await act(async () => button('选集').click());
     expect(document.querySelector('.arsenal-shelf img')?.getAttribute('src')).toBe('data:image/png;base64,DDDD');
-    await act(async () => button('选集 乙/背面 第 2 帧').click());
+    const pick = button('选集 乙/背面 第 2 帧');
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        pick.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(document.querySelector('.arsenal-shelf img')?.getAttribute('src')).toBe('data:image/png;base64,EEEE');
+      await act(async () => pick.dispatchEvent(new PointerEvent('pointerout', { bubbles: true })));
+      expect(document.querySelector('.arsenal-shelf img')?.getAttribute('src')).toBe('data:image/png;base64,DDDD');
+      await act(async () => button('悬停试播').click());
+      await act(async () => {
+        pick.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(document.querySelector('.arsenal-shelf img')?.getAttribute('src')).toBe('data:image/png;base64,DDDD');
+    } finally { vi.useRealTimers(); }
+    await act(async () => pick.click());
     expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token, operation: {
       kind: 'inspect', relativePath: 'folder/item.fla', sourceVersion: 'v1', libraryItemName: '乙/背面', frameIndex: 1 } });
     await act(async () => button('锁定候选').click());
