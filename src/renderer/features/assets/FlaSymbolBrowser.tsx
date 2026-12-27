@@ -10,6 +10,7 @@ import { ResourceBrowserDivider } from './ResourceBrowserDivider';
 import { ArsenalShelf } from './ArsenalShelf';
 import { framePixels, referenceTypes, stageReference, type ReferenceFrame } from './arsenalReference';
 import { ArsenalActor } from './ArsenalActor';
+import { beginTrialDrag } from './arsenalDrag';
 import { ArsenalStage, type ShotTrial } from './ArsenalStage';
 import { trialPlacement, type TrialBox } from './arsenalStaging';
 import { timelineUiStore } from '../timeline/timelineUiStore';
@@ -338,6 +339,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     nextButton.scrollIntoView({ block: 'nearest' });
     nextButton.click();
   };
+  const draggable = !!(docked && onPlace && !activity && !quick && !trial);
+  const stopDrag = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => stopDrag.current?.(), [libraryToken, docked]);
   const chooseMode = <div className="arsenal-modes">
     <Button variant={viewingSymbols ? 'primary' : 'secondary'} aria-label="查找元件列表" disabled={!!activity}
       aria-pressed={viewingSymbols} onClick={() => switchTo(false)}><FileStack size={16} />元件</Button>
@@ -347,7 +351,22 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       aria-pressed={viewingShelf} onClick={() => { setActor(undefined); setPictures(false); setShelf(true); setKept(undefined); setError(''); }}>
       <ListChecks size={16} />选集</Button>
   </div>;
-  return <div className="fla-symbol-browser" data-wide={wide} onPaste={event => {
+  return <div className="fla-symbol-browser" data-wide={wide}
+    onDragStart={event => {
+      const source = (event.target as HTMLElement).closest<HTMLButtonElement>('.arsenal-shelf-item, .fla-symbol-list > button[aria-pressed]');
+      if (!source || !draggable || !source.draggable) return;
+      const current = shotStore.getCurrentShotId();
+      const instance = editorProjectStore.getProjectInstanceId();
+      if (!current || instance === null) { event.preventDefault(); return; }
+      stopDrag.current = beginTrialDrag(event.dataTransfer, { projectId: snapshot.project.id,
+        projectInstanceId: instance, projectRevision: snapshot.revision, shotId: current }, point => {
+        if (!source.isConnected || snapshot !== editorProjectStore.getSnapshot() || current !== shotStore.getCurrentShotId()) return;
+        if (!preview || source.getAttribute('aria-pressed') !== 'true') source.click();
+        openTrial(point);
+      });
+    }}
+    onDragEnd={() => stopDrag.current?.()}
+    onPaste={event => {
     if (activity || trial || quick || (event.target as HTMLElement).closest('textarea, [contenteditable=true]')) return;
     const file = Array.from(event.clipboardData.files).find(f => f.type.startsWith('image/'));
     if (!file) return;
@@ -443,10 +462,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       <div className="arsenal-center" onDoubleClick={event => {
         if (!locked && (event.target as HTMLElement).closest('button[aria-pressed]')) openQuick();
       }}>
-        {actor && <ArsenalActor query={actorQuery} anchor={actor.anchor} selected={selected} preview={preview} busy={!!activity}
+        {actor && <ArsenalActor draggable={draggable} query={actorQuery} anchor={actor.anchor} selected={selected} preview={preview} busy={!!activity}
           invoke={invoke} onClose={closeActor}
           onPick={item => void show(item, undefined, item.code === actor.anchor.code ? actor.frame : undefined)} />}
-        {viewingShelf && <ArsenalShelf invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery}
+        {viewingShelf && <ArsenalShelf draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery}
           isSelected={card => selectedSymbol(card.candidate, selected) && frame === card.frameIndex}
           onPick={(card, resolve) => void show(card.candidate, undefined, card.frameIndex, resolve)} />}
         {viewingSymbols && source && <div className="arsenal-scope">
@@ -460,7 +479,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           select={item => void pick(item)} locked={locked} busy={!!activity} show={viewingPictures}
           more={() => void look({ ...pictureRequest.current, fileOffset: gallery.next! })} />}
         <div className="fla-symbol-list" ref={results} hidden={!viewingSymbols}>
-        {items.map(item => <button type="button" key={JSON.stringify([item.relativePath, item.sourceVersion, item.libraryItemName])}
+        {items.map(item => <button type="button" draggable={draggable} key={JSON.stringify([item.relativePath, item.sourceVersion, item.libraryItemName])}
           title={[item.relativePath, item.archiveEntry, item.libraryItemName, '#' + item.code, ...(item.parents ?? [])].filter(Boolean).join('\n')} aria-label={item.libraryItemName} aria-pressed={selectedSymbol(item, selected)} disabled={locked}
           onClick={() => void show(item)}>
           <span>{item.displayName || item.libraryItemName}</span>

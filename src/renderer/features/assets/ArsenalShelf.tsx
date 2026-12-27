@@ -10,9 +10,9 @@ type Edit = Extract<ArsenalShelfAction, { type: 'edit' }>;
 type Group = NonNullable<Extract<ArsenalShelfAction, { type: 'list' }>['group']>;
 const groups = { active: '本轮保留', favorites: '收藏', approved: '已认可', excluded: '本轮排除' };
 
-export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revision }: {
+export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revision, draggable }: {
   invoke: Invoke; onPick(card: ArsenalCard, resolve: () => Promise<ArsenalCard['candidate']>): void; isSelected(card: ArsenalCard): boolean;
-  locked: boolean; query: string; revision: number;
+  locked: boolean; query: string; revision: number; draggable?: boolean;
 }) {
   const [group, setGroup] = useState<Group>('active');
   const [items, setItems] = useState<ArsenalCard[]>([]);
@@ -97,7 +97,7 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
     </div>
     {error && <span role="alert">{error}</span>}
     <div className="arsenal-shelf-list" data-compare={pair}>
-      {matches.map((card, index) => <ShelfItem key={card.id} card={card} invoke={invoke}
+      {matches.map((card, index) => <ShelfItem key={card.id} draggable={draggable} card={card} invoke={invoke}
         motion={motion} hover={() => motion.start(pair ? matches.slice(index - index % 2, index - index % 2 + 2) : [card])}
         press={() => onPick(card, () => reconnect(card))} selected={isSelected(card)} locked={busy || locked}
         checked={compared.includes(card.id)} compare={() => {
@@ -110,8 +110,8 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
   </div>;
 }
 
-function ShelfItem({ card, invoke, selected, press, checked, compare, edit, locked, motion, hover }: {
-  motion: ReturnType<typeof useArsenalMotion>; hover(): void;
+function ShelfItem({ card, invoke, selected, press, checked, compare, edit, locked, motion, hover, draggable }: {
+  draggable?: boolean; motion: ReturnType<typeof useArsenalMotion>; hover(): void;
   card: ArsenalCard; invoke: Invoke; selected: boolean; press(): void;
   checked: boolean; compare(): void; edit(patch: Edit['change']): void; locked: boolean;
 }) {
@@ -139,7 +139,7 @@ function ShelfItem({ card, invoke, selected, press, checked, compare, edit, lock
   const picture = sample?.pngBase64 ?? cover;
   const frame = '第 ' + (card.frameIndex + 1) + ' 帧';
   return <article ref={element} data-active={selected || checked || note}>
-    <button className="arsenal-shelf-item" title={[name, frame, relativePath, card.note].filter(Boolean).join('\n')}
+    <button draggable={draggable && !locked} className="arsenal-shelf-item" title={[name, frame, relativePath, card.note].filter(Boolean).join('\n')}
       aria-label={'选集 ' + name + ' ' + frame} aria-pressed={selected} disabled={locked}
       onPointerEnter={hover} onPointerMove={motion.move} onPointerLeave={motion.stop} onPointerCancel={motion.stop}
       onClick={() => { motion.stop(); press(); }}>

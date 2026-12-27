@@ -8,8 +8,8 @@ import './arsenal-actor.css';
 
 type Cover = Extract<FlaLibraryResult, { kind: 'motion' }>;
 type Preview = Extract<FlaLibraryResult, { kind: 'preview' }>;
-export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, onPick, onClose }: {
-  anchor: FlaLibraryCandidate; selected?: FlaLibraryCandidate; preview?: Preview; busy: boolean;
+export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, onPick, onClose, draggable }: {
+  draggable?: boolean; anchor: FlaLibraryCandidate; selected?: FlaLibraryCandidate; preview?: Preview; busy: boolean;
   invoke: Invoke; query: string; onPick(item: FlaLibraryCandidate): void; onClose(): void;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -114,7 +114,7 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
         const frames = current?.target.frameCount ?? cover?.frameCount;
         const image = sample?.pngBase64 ?? current?.pngBase64 ?? cover?.pngBase64;
         const caption = variant || '原造型';
-        return <button type="button" className="arsenal-shelf-item" key={code} data-profile-code={code}
+        return <button type="button" draggable={draggable && !busy} className="arsenal-shelf-item" key={code} data-profile-code={code}
           aria-label={'切换造型 ' + caption} aria-pressed={selected?.code === code} title={item.libraryItemName}
           onPointerEnter={() => {
             if (!motion.enabled || busy || !frames || frames <= 1) return;
