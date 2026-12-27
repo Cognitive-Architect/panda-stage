@@ -629,7 +629,8 @@ export async function startDesktopAutomation(options: {
       throw new Error('当前工程快照已变。');
     await verifyFaceRepairMedia(root, snapshot.project, focus);
     const latest = options.readLiveProjectSnapshot?.(root);
-    if (!latest || latest.project !== snapshot.project || latest.openInstanceId !== session.instanceId || latest.revision !== revision)
+    if (!latest || latest.openInstanceId !== session.instanceId || latest.revision !== revision ||
+        !isDeepStrictEqual(latest.project, snapshot.project))
       throw new Error('工程在素材核验期间变化。');
   }
   const trackedRepairs = new Map<string, { shotId: string; markerId: string; directory: string; faceOccurrence?: string; faceScope?: FaceRepairScope;
