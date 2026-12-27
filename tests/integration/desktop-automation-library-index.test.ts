@@ -147,3 +147,28 @@ it('skips nonmatching cached payloads after restart, retaining normalized aliase
     expect(changed.read(stageSymbolMatcher('新下雪').maybeIn)).toHaveLength(1);
   } finally { index.close(); await rm(profile, { recursive: true, force: true }); }
 });
+
+it('keeps metadata batches in file order across media, nested folders, diagnostics and resume boundaries', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-batch-'));
+  const root = path.join(profile, '景'), sub = path.join(root, '08');
+  const index = createDesktopLibraryDirectoryIndex(profile);
+  try {
+    await mkdir(sub, { recursive: true });
+    const payload = await actor('夜市');
+    const paths = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0') + '.fla');
+    paths.splice(8, 0, '08/巷口.fla');
+    for (const relative of paths) await writeFile(path.join(root, relative), relative === '17.fla' ? 'partial' : payload);
+    await writeFile(path.join(root, '03.png'), 'cover');
+    const query = { name: 'library.search', scope: 'fla-stage', roots: [root], search: '夜市' } as const;
+    const run = async (fileOffset: number, fileLimit: number) => {
+      const r = await searchDesktopLibrary({ ...query, roots: [root], fileOffset, fileLimit }, new AbortController().signal, index);
+      if (!r.ok) throw Error(r.message);
+      return r.data;
+    };
+    expect(await run(2, 16)).toMatchObject({ scan: { filesScanned: 16, nextFileOffset: 18 }, diagnosticCount: 0,
+      candidates: paths.slice(2, 18).map(relativePath => ({ relativePath })) });
+    expect(await run(18, 10)).toMatchObject({ scan: { filesScanned: 7, nextFileOffset: null },
+      diagnostics: [{ relativePath: '17.fla' }], candidates: paths.slice(19).map(relativePath => ({ relativePath })) });
+    expect(await run(3, 1)).toMatchObject({ scan: { filesScanned: 1, reusedFiles: 1 }, candidates: [{ relativePath: '03.fla' }] });
+  } finally { index.close(); await rm(profile, { recursive: true, force: true }); }
+});

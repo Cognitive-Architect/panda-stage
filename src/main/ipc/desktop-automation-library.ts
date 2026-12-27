@@ -111,6 +111,15 @@ export async function openLibraryRoot(input: string): Promise<string> {
   return root;
 }
 
+// Metadata only. Keep failures as ordered entries, even if a caller has
+// enough results and stops consuming a directory part-way through.
+async function checkedFile(root: string, source: string) {
+  try {
+    const [stat, actual] = await Promise.all([lstat(source, { bigint: true }), realpath(source)]);
+    return stat.isFile() && actual === source && isLibraryDescendant(root, source) ? stat : null;
+  } catch { return null; }
+}
+
 export type SymbolSource = { root: string; relativePath: string; sourcePath: string; sourceVersion: string; archiveEntry?: string };
 export type SymbolRow = StageSymbol | LibrarySymbol;
 export async function searchDesktopLibrary(
@@ -162,7 +171,7 @@ export async function searchDesktopLibrary(
     }
     if (seenRoots.has(root)) continue;
     seenRoots.add(root);
-    for await (const { directory, relativePath, searchable, name, extension, kind, pngs, member } of entries(root, root, '')) {
+    for await (const { directory, relativePath, searchable, name, extension, kind, pngs, member, metadata } of entries(root, root, '')) {
       const matchesFormat = (group: typeof groups[number]) => !group.extensions.size || group.extensions.has(extension) ||
         (!!member && group.extensions.has('fla'));
       if (stage) {
@@ -180,8 +189,8 @@ export async function searchDesktopLibrary(
       const sourcePath = path.join(directory, name);
       let stats, sourceVersion;
       try {
-        stats = await lstat(sourcePath, { bigint: true });
-        if (!stats.isFile() || await realpath(sourcePath) !== sourcePath || !isLibraryDescendant(root, sourcePath)) throw new Error('Not a contained file.');
+        stats = await (metadata ?? checkedFile(root, sourcePath));
+        if (!stats) throw new Error('Not a contained file.');
         if (member && outerZipVersion(member.sourceVersion) !== selectedSourceVersion(stats)) throw Error('Changed ZIP.');
         sourceVersion = member?.sourceVersion ??
           (extension === 'xfl' ? await expandedXflVersion(sourcePath, signal) : selectedSourceVersion(stats));
@@ -262,6 +271,7 @@ export async function searchDesktopLibrary(
 
   async function* entries(root: string, directory: string, prefix: string): AsyncGenerator<{
     directory: string; relativePath: string; searchable: string; name: string; extension: string; kind: 'fla' | 'image' | 'audio'; pngs?: string[]; member?: ZipFlaMember;
+    metadata?: ReturnType<typeof checkedFile>;
   }> {
     let listing;
     try {
@@ -270,7 +280,11 @@ export async function searchDesktopLibrary(
       report({ root, relativePath: prefix, code: 'ENTRY_UNAVAILABLE' });
       return;
     }
-    for (const entry of prepareSearchEntries(listing, prefix)) {
+    const rows = prepareSearchEntries(listing, prefix);
+    const ahead = new Map<string, ReturnType<typeof checkedFile>>();
+    const batch = stage && !command.file && !profileFiles &&
+      groups.some(group => !group.extensions.size || group.extensions.has('fla'));
+    for (const [i, entry] of rows.entries()) {
       signal.throwIfAborted();
       if (profileFiles && (entry.directory
         ? !Array.from(profileFiles).some(name => name.startsWith(entry.relativePath + '/'))
@@ -299,7 +313,19 @@ export async function searchDesktopLibrary(
           report({ root, relativePath, code: 'ZIP_UNAVAILABLE' });
         }
       } else {
-        yield { directory, relativePath: entry.relativePath, name: entry.name,
+        // Read only regular FLA metadata ahead, inside this directory and
+        // file window. XML, archives, and result order stay demand-driven.
+        if (batch && entry.extension === 'fla' && !ahead.size && fileIndex >= fileOffset) {
+          const count = Math.min(16, (command.fileLimit ?? Infinity) - scan.filesScanned);
+          for (let k = i; k < rows.length && ahead.size < count; k++) {
+            const next = rows[k]!;
+            if (next.directory || next.extension === 'zip' || next.extension === 'xfl') break;
+            if (next.extension === 'fla') ahead.set(next.name, checkedFile(root, path.join(directory, next.name)));
+          }
+        }
+        const metadata = ahead.get(entry.name);
+        ahead.delete(entry.name);
+        yield { directory, relativePath: entry.relativePath, name: entry.name, metadata,
           searchable: entry.searchable, extension: entry.extension, kind: entry.kind, pngs: entry.pngs };
       }
     }
