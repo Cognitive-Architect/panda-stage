@@ -5,6 +5,7 @@ import type { Shot } from '../models/shot';
 import { prepareShotCamera } from '../shot-camera';
 import { frameIndexForTimeMs } from '../timeline/frame-grid';
 import { shotApproval } from './ShotFinalService';
+import { readArsenalNotes } from './ArsenalNotes';
 import { stagePickSelectionLocation } from './StagePickService';
 
 /** Shot-local evidence. Keep authored layers even when hidden at this instant. */
@@ -49,6 +50,7 @@ export function arsenalShotHandoff(project: Project, shot: Shot, timeMs: number)
     kind: 'review' as const, id: mark.id, layerId: mark.target?.layerId, name: mark.target?.name ?? '',
     text: mark.text, timeMs: mark.timeMs, occurrence: mark.occurrence,
   }));
+  const notes = readArsenalNotes(project, shot);
   const location = stagePickSelectionLocation(project, shot.id, timeMs);
   return {
     shotId: shot.id, name: shot.name, durationMs: shot.durationMs, timeDomain: 'shot-local',
@@ -61,7 +63,7 @@ export function arsenalShotHandoff(project: Project, shot: Shot, timeMs: number)
       view: prepareShotCamera(project, shot, 'static')(timeMs) ?? null },
     counts: { actors: layers.filter(row => row.sourceKind === 'character').length, pending: pending.length,
       lockedLayers: layers.filter(row => row.locked).length, placeholders: layers.filter(row => row.placeholder).length,
-      reviews: reviews.length, audioClips: shot.audioClips.length, dialogues: shot.dialogues.length },
-    rows: [...pending, ...reviews, ...layers],
+      notes: notes.length, reviews: reviews.length, audioClips: shot.audioClips.length, dialogues: shot.dialogues.length },
+    rows: [...notes, ...pending, ...reviews, ...layers],
   };
 }

@@ -24,6 +24,7 @@ import { AssetSchema } from './asset';
 import { CharacterSchema, VoiceProfileSchema } from './character';
 import { IdSchema, IsoDateTimeSchema, NameSchema } from './common';
 import { ShotFinalSchema } from './shotFinal';
+import { ArsenalNoteSchema } from './arsenalNote';
 import { ShotSchema } from './shot';
 import { SubtitleStyleSchema } from './subtitle';
 import { ShotTemplateSchema } from './shotTemplate';
@@ -64,6 +65,7 @@ const ProjectDataSchema = z
       requestSha256: z.string().regex(/^[0-9a-f]{64}$/),
       projectSha256: z.string().regex(/^[0-9a-f]{64}$/),
     }).optional(),
+    arsenalNotes: z.array(ArsenalNoteSchema).refine(uniqueIds, 'Production note IDs must be unique.').optional(),
     shotFinals: z.array(ShotFinalSchema).refine(items => new Set(items.map(s => s.shotId)).size === items.length,
       'Each Shot has at most one approval.').optional(),
     shotTakes: z.array(ShotTakeSetSchema).refine(sets => new Set(sets.map(s => s.shotId)).size === sets.length,

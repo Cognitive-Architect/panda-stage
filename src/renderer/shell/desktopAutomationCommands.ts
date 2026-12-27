@@ -64,6 +64,7 @@ import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { rebindEditorialOccurrence, replaceEditorialOccurrences, saveEditorialSequence,
   sequencesReferencingShot, switchEditorialSequence, planEditorialTakeAudition } from '../../domain/services/EditorialSequenceService';
 import { editStoryboard, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
+import { editArsenalNote } from '../../domain/services/ArsenalNotes';
 import { withdrawScriptRework } from '../../domain/scene/scriptReworkWithdrawal';
 import { saveDirectorPreferences } from '../../domain/scene/director-preferences';
 import { BUILTIN_DIRECTOR_STYLES, saveDirectorStyle } from '../../domain/scene/director-style-pass';
@@ -2252,6 +2253,11 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
         startTimeMs: Math.max(0, Math.min(receipt.fromFrame, receipt.toFrame) * 1000 / receipt.fps - 600) });
       return outcome(current.revision, { command: command.name, ...receipt, wouldChange,
         ...(view && { previewed }), ...(command.name === 'editorial.cue-retime.apply' && { takeId: plan.takeId }) });
+    }
+    if (command.name === 'arsenal.note') {
+      const { value: noteId } = editorProjectStore.editProjectWithResult(
+        project => editArsenalNote(project, command.shotId, command.edit, 'agent'), '编辑百宝阁场记');
+      return outcome(current.revision, { shotId: command.shotId, noteId });
     }
     if (command.name === 'review.mark.create') {
       const { shotId, session, expectedPick, text } = command;

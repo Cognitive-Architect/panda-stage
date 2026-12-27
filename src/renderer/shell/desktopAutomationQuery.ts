@@ -643,8 +643,9 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     const timeMs = target.timeMs ?? 0;
     if (timeMs >= shot.durationMs) return { ok: false, code: 'INVALID_REQUEST', message: '请选择镜头内的时间。' };
     const { rows, ...summary } = arsenalShotHandoff(project, shot, timeMs);
-    return ok({ ...summary, ...projectPage(rows, target, item => [item.name, item.kind === 'review' ? item.text :
-      item.kind === 'layer' ? item.actor : item.resourceKind].join(' '), item => item) });
+    return ok({ ...summary, ...projectPage(rows, target, item => item.kind === 'note' ? item.text :
+      [item.name, item.kind === 'review' ? item.text : item.kind === 'layer' ? item.actor :
+        item.resourceKind].join(' '), item => item) });
   }
   if (target.kind === 'manual-camera-group') {
     const group = readManualCameraGroup(project, shot.id, target.keyTimes, target);
