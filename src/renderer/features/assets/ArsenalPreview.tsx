@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, Crop, Maximize, Minus, Moon, Palette, Plus, Sun, X, Grid2X2 } from 'lucide-react';
 import { Button, IconButton } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
@@ -35,7 +36,8 @@ export function zoomAround(current: Camera, factor: number, center: Point): Came
 }
 
 const backgrounds = [['checker', '棋盘背景', Grid2X2], ['dark', '深色背景', Moon], ['light', '浅色背景', Sun]] as const;
-export function ArsenalPreview({ label, png, onClose, onStep, onFind, cropping, message }: {
+export function ArsenalPreview({ label, png, onClose, onStep, onFind, cropping, message, fullscreen }: {
+  fullscreen?: boolean;
   label: string; png?: string; onClose(): void; onStep(direction: number): void;
   onFind?(region: Region): void; cropping: boolean; message?: string;
 }) {
@@ -78,7 +80,7 @@ export function ArsenalPreview({ label, png, onClose, onStep, onFind, cropping, 
   }
   const fit = () => setCamera(home);
   const zoom = (factor: number) => setCamera(old => zoomAround(old, factor, { x: 0, y: 0 }));
-  return <div className="arsenal-preview" ref={dialog} role="dialog" aria-modal="true" tabIndex={-1}
+  const content = <div className="arsenal-preview" ref={dialog} role="dialog" aria-modal="true" tabIndex={-1}
     aria-label="大图预览" onKeyDown={event => {
       event.stopPropagation();
       if (event.key === 'Tab') return trapDialogTabKey(dialog.current, event);
@@ -138,4 +140,5 @@ export function ArsenalPreview({ label, png, onClose, onStep, onFind, cropping, 
       </div> : <span role="status">{message}</span>}
     </div>
   </div>;
+  return fullscreen ? createPortal(<div className="arsenal-screen">{content}</div>, document.body) : content;
 }

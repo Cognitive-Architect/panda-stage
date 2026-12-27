@@ -49,10 +49,11 @@ it('looks up a symbol by board code, previews another frame and places only on e
   const root = createRoot(host);
   const onClose = vi.fn();
   const onPlaceFlaSymbol = vi.fn().mockResolvedValue(undefined);
+  const dock = document.body.appendChild(document.createElement('section'));
   const button = (label: string) => Array.from(document.querySelectorAll('button')).find(item =>
     item.getAttribute('aria-label') === label || item.textContent?.trim() === label)!;
   try {
-    await act(async () => root.render(createElement(LocalResourceLibraryDialog, { snapshot, onClose, onSelect: vi.fn(), onPlaceFlaSymbol })));
+    await act(async () => root.render(createElement(LocalResourceLibraryDialog, { snapshot, onClose, onSelect: vi.fn(), onPlaceFlaSymbol, dockTarget: { current: dock } })));
     await act(async () => button('查找元件').click());
     const input = document.querySelector<HTMLInputElement>('input[aria-label="搜索元件"]')!;
     await act(async () => {
@@ -168,6 +169,17 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(button('锁定候选').getAttribute('aria-pressed')).toBe('true');
     await act(async () => button('撤销选集修改').click());
     expect(button('锁定候选').getAttribute('aria-pressed')).toBe('false');
+    const requests = submitted.mock.calls.length;
+    const savedShelf = document.querySelector('.arsenal-shelf')!;
+    await act(async () => button('停靠到资源栏').click());
+    expect(dock.querySelector('[role="region"] .arsenal-shelf')).toBe(savedShelf);
+    expect(dock.querySelector('[aria-modal="true"]')).toBeNull();
+    expect(dock.querySelector('[aria-label="筛选选集"]')).toBe(document.activeElement);
+    await act(async () => button('展开百宝阁').click());
+    expect(dock.childElementCount).toBe(0);
+    expect(document.querySelector('[aria-modal="true"] .arsenal-shelf')).toBe(savedShelf);
+    expect(document.querySelector('output')?.textContent).toContain('2 / 60');
+    expect(submitted.mock.calls).toHaveLength(requests);
     await act(async () => button('收起百宝阁').click());
     expect(document.querySelector('output')?.textContent).toContain('2 / 60');
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
@@ -177,6 +189,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(onClose).toHaveBeenCalledTimes(1);
   } finally {
     await act(async () => root.unmount());
+    dock.remove();
     host.remove();
     editorProjectStore.clear();
     vi.unstubAllGlobals();

@@ -1,10 +1,11 @@
 import { adoptApprovedArtwork } from './adoptApprovedArtwork';
 import { prepareApprovedArtworkShotPreview, type ApprovedArtworkBitmap, type ApprovedArtworkShotPreview } from './approvedArtworkShotPreview';
 import { ApprovedArtworkComparison, type ApprovedArtworkComparisonScope } from './ApprovedArtworkComparison';
+import './arsenal-dock.css';
 import { FlaSymbolBrowser } from './FlaSymbolBrowser';
 import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
 import { MuseSearchPanel } from './MuseSearchPanel';
-import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { defaultLibraryVersion, usableLibraryVersion, type ResourceLibraryEntry, type ResourceLibraryNativeRequest, type ResourceLibraryNativeResponse, type ResourceLibraryResourceKind, type TrialPublicationPreview, type TrialPartSelection } from '../../../shared/resource-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -12,7 +13,8 @@ import { editNativeLibraryMode, nativeLibraryDefinitions } from '../../../domain
 import { nativeActorResources } from '../../../domain/services/ProjectActorResourceTransfer';
 import { setResourceLibraryCharacterMode } from '../../../domain/services/ResourceLibraryCharacterSync';
 import { DEFAULT_RESOURCE_LIBRARY_MODE, type ResourceLibraryMode } from '../../../domain/models/importProvenance';
-import { Button, useConfirmDialog } from '../../ui';
+import { PanelLeftClose } from 'lucide-react';
+import { Button, IconButton, useConfirmDialog } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import type { ProjectResourceImportSessionState } from './ProjectResourceImportDialog';
 
@@ -33,7 +35,8 @@ const resourceNames: Record<ResourceLibraryResourceKind, string> = {
 };
 type NamedResource = { id: string; name: string; kind: ResourceLibraryResourceKind };
 
-export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPreviewApprovedArtwork, onPlaceFlaSymbol }: {
+export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPreviewApprovedArtwork, onPlaceFlaSymbol, dockTarget }: {
+  dockTarget?: RefObject<HTMLElement | null>;
   onPlaceFlaSymbol?: PlaceLibrarySymbol;
   snapshot: EditorProjectSnapshot;
   onClose(): void;
@@ -42,6 +45,16 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
 }) {
   const [catalog, setCatalog] = useState<Catalog>();
   const [showSymbols, setShowSymbols] = useState(false);
+  const [docked, setDocked] = useState(false);
+  const [portal] = useState(() => document.createElement('div'));
+  // Move one host between the two layouts. Switching the React portal target
+  // itself would tear down the active preview, focus and scroll position.
+  useLayoutEffect(() => {
+    const target = docked && dockTarget?.current;
+    portal.className = target ? 'arsenal-dock-host' : '';
+    (target || document.body).appendChild(portal);
+    return () => { portal.remove(); };
+  }, [docked, dockTarget, portal]);
   const lastSymbolSearch = useRef({ phrase: '', deep: false });
   const liveCatalog = useRef<Catalog | undefined>(undefined);
   useLayoutEffect(() => { liveCatalog.current = catalog; }, [catalog]);
@@ -422,25 +435,28 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
     }
   };
 
-  return createPortal(<div className="project-resource-import-backdrop" role="presentation">
+  return createPortal(<div className={docked ? 'arsenal-dock' : 'project-resource-import-backdrop'} role="presentation">
     <div ref={dialog} className="project-resource-import-dialog" data-testid="local-resource-library-dialog"
-      role="dialog" aria-modal="true" aria-labelledby={titleId} onKeyDown={event => {
+      role={docked ? 'region' : 'dialog'} aria-modal={docked ? undefined : true} aria-labelledby={titleId} onKeyDown={event => {
         if (event.key === 'Escape') {
           event.stopPropagation();
           if (dismissMuseStill.current) { event.preventDefault(); dismissMuseStill.current(); }
           else if (!busy) onClose();
         }
-        else trapDialogTabKey(dialog.current, event);
+        else if (!docked) trapDialogTabKey(dialog.current, event);
       }}>
       <header className="project-resource-import-header">
         <h2 id={titleId} className={showSymbols ? 'project-resource-import-title' : undefined}>{showSymbols ? '百宝阁' : catalog ? `本地资源库 · ${catalog.directoryName}` : '本地资源库'}</h2>
         <div className="project-import-tools">
+          {showSymbols && dockTarget && <IconButton aria-label="停靠到资源栏" title="停靠到资源栏" disabled={busy}
+            icon={<PanelLeftClose size={16} />} variant="secondary" onClick={() => setDocked(true)} />}
           {catalog && <Button disabled={busy} variant="secondary" aria-pressed={showSymbols}
             onClick={() => setShowSymbols(!showSymbols)}>{showSymbols ? '返回资源库' : '查找元件'}</Button>}
           <Button disabled={busy} variant="secondary" onClick={onClose}>关闭</Button>
         </div>
       </header>
       {showSymbols && catalog ? <FlaSymbolBrowser key={catalog.libraryToken} libraryToken={catalog.libraryToken} directory={catalog.directoryName}
+        docked={docked} onExpand={() => setDocked(false)}
         snapshot={snapshot} lastSearch={lastSymbolSearch} onPlace={onPlaceFlaSymbol} onClose={onClose} setBusy={setBusy} /> :
       <div className="project-resource-import-body">
         <div className="animation-curve-fields">
@@ -728,5 +744,5 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
       </div>}
     </div>
     {confirmDialog}
-  </div>, document.body);
+  </div>, portal);
 }
