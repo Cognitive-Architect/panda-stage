@@ -196,6 +196,7 @@ export function ProjectResourceImportDialog({
   const [actionBindings, setActionBindings] = useState<Record<string, NonNullable<ProjectResourceImportSelection['actionTarget']>>>(
     () => initialSession.recommendedResource?.actionTarget ? { [initialSession.recommendedResource.id]: initialSession.recommendedResource.actionTarget } : {},
   );
+  const [motionOnly, setMotionOnly] = useState<Record<string, boolean>>({});
   const [choosing, setChoosing] = useState(false);
   const [cannotContinue, setCannotContinue] = useState(false);
   const [recovery, setRecovery] = useState<Extract<CrossProjectResourceImportCommitResult, { ok: false }>['recovery']>();
@@ -280,11 +281,12 @@ export function ProjectResourceImportDialog({
         const actionTarget = actionBindings[item.id];
         if (!actionTarget?.characterId || !(item.requiredPartIds ?? []).every(id => actionTarget.partMap[id]) ||
             !(item.requiredBoneIds ?? []).every(id => actionTarget.boneMap?.[id])) return [];
-        out.push({ kind: item.kind, id: item.id, actionTarget });
+        out.push({ kind: item.kind, id: item.id, actionTarget,
+          ...(item.kind === 'character-action' && motionOnly[item.id] ? { motionOnly: true } : {}) });
       } else out.push({ kind: item.kind, id: item.id });
     }
     return out;
-  }, [actionBindings, selectedOptions]);
+  }, [actionBindings, motionOnly, selectedOptions]);
 
   const activeReuseDefinitions = useMemo<ProjectResourceImportReuseChoice[]>(
     () => Object.values(reuseChoiceByKey),
@@ -446,6 +448,7 @@ export function ProjectResourceImportDialog({
       setSelectedOnly(false);
       setSelectedKeys(new Set());
       setActionBindings({});
+      setMotionOnly({});
       setReuseChoiceByKey({});
       setProcessed(new Set());
       setVisual(null);
@@ -650,6 +653,15 @@ export function ProjectResourceImportDialog({
                     <option value="">选择角色</option>
                     {options.map(actor => <option key={actor.id} value={actor.id}>{actor.name}</option>)}
                   </select></label>
+                  {focus.kind === 'character-action' && !focus.dependencyAnimationCount && !focus.dependencyAssetCount && (
+                    <label title="新增动作和步点用通用名，保留来源编号。已借入的动作沿用本地名称。">
+                      <input type="checkbox" checked={!!motionOnly[focus.id]} onChange={event => {
+                        const checked = event.target.checked;
+                        setMotionOnly(previous => ({ ...previous, [focus.id]: checked }));
+                      }} />
+                      只借动作，去掉原名
+                    </label>
+                  )}
                   {binding?.characterId && (focus.requiredPartIds ?? []).map((id, index) => <label key={id}>
                     {focus.sourcePartNames?.[id] ?? `来源部件 ${index + 1}`}<select value={binding.partMap[id] ?? ''}
                       onChange={event => {
