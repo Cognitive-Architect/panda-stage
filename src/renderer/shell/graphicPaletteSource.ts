@@ -1,5 +1,5 @@
 import { LayerService } from '../../domain/services/LayerService';
-import type { GraphicPaletteInput } from '../../domain/services/GraphicPaletteService';
+import type { GraphicPaletteInput, PaletteDrawingCache } from '../../domain/services/GraphicPaletteService';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import { editorProjectStore as editor, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
@@ -8,7 +8,8 @@ type ImageApi = Pick<PandaStageBridge['assets'], 'readCanvasImage'>;
 type PaletteCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'graphic.palette.plan' | 'graphic.palette.apply' }>;
 
 export function createGraphicPaletteSession(snapshot: EditorProjectSnapshot, api: ImageApi) {
-  const service = new LayerService();
+  const service = new LayerService({ ownsValidatedSnapshot: project => editor.getSnapshot()?.project === project });
+  const cache: PaletteDrawingCache = new Map();
   const assets = new Map(snapshot.project.assets.map(asset => [asset.id, asset]));
   const sources = new Map<string, string>();
   const read = async (assetId: string) => {
@@ -22,7 +23,7 @@ export function createGraphicPaletteSession(snapshot: EditorProjectSnapshot, api
     sources.set(assetId, svg);
     return svg;
   };
-  const plan = (input: GraphicPaletteInput) => service.planGraphicPalette(snapshot.project, input, read);
+  const plan = (input: GraphicPaletteInput) => service.planGraphicPalette(snapshot.project, input, read, cache);
   function apply(preview: Awaited<ReturnType<typeof plan>>) {
     for (const id of sources.keys()) editor.assertAssetNotDeleting(id);
     return editor.editProjectWithResult(() => preview, {

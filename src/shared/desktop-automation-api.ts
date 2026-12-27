@@ -386,7 +386,7 @@ const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(
 const GraphicPaletteSelection = { ...GuardedScene, layerId: z.uuid(), animationId: z.uuid(),
   layerNames: z.array(z.string()).min(1).optional() };
 const PaletteHex = z.string().regex(/^#[0-9A-Fa-f]{6}$/u);
-const GraphicPaletteColors = z.array(z.strictObject({ from: PaletteHex, to: PaletteHex })).min(1);
+const GraphicPaletteColors = z.array(z.strictObject({ from: PaletteHex, to: PaletteHex, tolerance: z.number().min(0).max(45).optional() })).min(1);
 const ReviewReworkShape = { ...GuardedScene, markId: z.uuid(),
   textOverride: z.string().trim().max(500).optional(), deltaFrames: z.int().min(-240).max(240).optional(),
   cueId: z.uuid().optional(), audioPolicy: EffectRetimeAudioPolicySchema.optional(),

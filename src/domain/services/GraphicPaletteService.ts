@@ -1,3 +1,4 @@
+import { paletteReplacement, type PalettePair } from '../graphic-palette';
 import type { FlaGraphicDefinition, Layer } from '../models';
 import { isFlaGraphicEditableSubtreeShapeNode, resolveFlaGraphicSymbolChildren,
   type FlaGraphicStructureNode } from '../models/flaGraphicStructure';
@@ -8,10 +9,11 @@ import { resolveInstanceDrawings, setFlaShapeRegionSolidFillColor, type FlaGraph
 export type GraphicPaletteInput = {
   shotId: string; layerId: string; animationId: string;
   layerNames?: readonly string[];
-  colors?: readonly { from: string; to: string }[];
+  colors?: readonly PalettePair[];
 };
 type Shape = Extract<FlaGraphicStructureNode, { type: 'opaque' }>;
 type Geometry = FlaGraphicShapeNodeOverride;
+export type PaletteDrawingCache = Map<string, Geometry | undefined>;
 export type ReadDrawing = (assetId: string) => Promise<string | undefined>;
 
 // A held frame shares its owner's drawing. Walk the authored cells once,
@@ -27,17 +29,11 @@ function* shapes(nodes: readonly FlaGraphicStructureNode[], definition: FlaGraph
 }
 
 export async function planInstanceColors(definition: FlaGraphicDefinition, layer: Layer, input: GraphicPaletteInput,
-  read: ReadDrawing, seed: (node: Shape, svg: string) => Geometry | undefined) {
+  read: ReadDrawing, seed: (node: Shape, svg: string) => Geometry | undefined,
+  drawings: PaletteDrawingCache = new Map()) {
   const structure = definition.structure!;
-  const palette = new Map<string, string>();
-  for (const pair of input.colors ?? []) {
-    const from = pair.from.toUpperCase(), to = pair.to.toUpperCase();
-    if (!/^#[\dA-F]{6}$/u.test(from) || !/^#[\dA-F]{6}$/u.test(to)) throw Error('请选择有效的原色和新色。');
-    if (palette.has(from)) throw Error('同一种原色只能指定一个新色。');
-    palette.set(from, to);
-  }
+  const replace = paletteReplacement(input.colors ?? []);
   const sources = new Map<string, string | undefined>();
-  const drawings = new Map<string, Geometry | undefined>();
   const names = new Set<string>(), counts = new Map<string, number>();
   const existing = resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides);
   const changes: FlaGraphicShapeOverrides = {};
@@ -82,8 +78,8 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
               current.excludedRegionRefs.includes(region.regionRef)) return region;
           const from = region.fill.color.toUpperCase();
           counts.set(from, (counts.get(from) ?? 0) + 1);
-          const to = palette.get(from);
-          if (!to || to === from) return region;
+          const to = replace(from);
+          if (to === from) return region;
           changed = true;
           changedRegions++;
           return setFlaShapeRegionSolidFillColor(region, to);
@@ -95,7 +91,10 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
       }
     }
   }
-  const colors = [...counts].map(([color, occurrences]) => ({ color, occurrences }))
+  const colors = [...counts].map(([color, occurrences]) => {
+    const replacement = replace(color);
+    return { color, occurrences, ...(replacement !== color ? { replacement } : {}) };
+  })
     .sort((a, b) => b.occurrences - a.occurrences || a.color.localeCompare(b.color));
   return { changes, report: { layerNames: [...names], colors, changedRegions,
     changedFrames: Object.keys(changes).length, skippedShapes } };

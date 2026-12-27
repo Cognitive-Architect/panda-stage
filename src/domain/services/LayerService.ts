@@ -42,7 +42,7 @@ import {
   type ShapeMorphFailureCode,
   type StaticArrayOrientationMode,
 } from '../geometry';
-import { planInstanceColors, type GraphicPaletteInput, type ReadDrawing } from './GraphicPaletteService';
+import { planInstanceColors, type GraphicPaletteInput, type PaletteDrawingCache, type ReadDrawing } from './GraphicPaletteService';
 import { evaluateAnimationEase } from '../evaluate-animation-core';
 import {
   FLA_GRAPHIC_IDENTITY_ALIAS_ID_PATTERN,
@@ -96,6 +96,7 @@ import {
   cloneFlaGraphicShapeNodeOverride,
   cloneFlaGraphicShapeOverrides,
   compactInstanceDrawings,
+  storeEditedInstanceDrawings,
   resolveInstanceDrawings,
   decomposeSvgToEditableShapeRegions,
   findFlaExtractedShapeRegionByPath,
@@ -1657,7 +1658,7 @@ export class LayerService {
     }
   }
 
-  async planGraphicPalette(project: Project, input: GraphicPaletteInput, read: ReadDrawing) {
+  async planGraphicPalette(project: Project, input: GraphicPaletteInput, read: ReadDrawing, cache?: PaletteDrawingCache) {
     const { shot, layerIndex, layer, definition } = this.resolveEditableFlaGraphicContext(project, input.shotId, input.layerId);
     if (input.animationId !== definition.id) throw Error('元件已更换，请重新取色。');
     const { changes, report } = await planInstanceColors(definition, layer, input, read, (node, svgText) => {
@@ -1668,7 +1669,7 @@ export class LayerService {
         if (error instanceof LayerServiceError) return;
         throw error;
       }
-    });
+    }, cache);
     if (!report.changedFrames) return { project, value: report };
     const layers = [...shot.layers];
     layers[layerIndex] = { ...layer,
@@ -1709,7 +1710,7 @@ export class LayerService {
     const layers = [...context.shot.layers];
     layers[context.layerIndex] = {
       ...context.layer,
-      flaGraphicInstanceShapeOverrides: compactInstanceDrawings(nextInstance),
+      flaGraphicInstanceShapeOverrides: storeEditedInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides, nextInstance),
     };
     return this.replaceShot(project, { ...context.shot, layers });
   }

@@ -210,6 +210,12 @@ export function resolveInstanceDrawings(stored: InstanceDrawings | undefined): F
   return result;
 }
 
+// Preserve the original frame-addressed format for ordinary manual edits.
+// A palette already stored with repeats needs its owner slots reassigned.
+export function storeEditedInstanceDrawings(previous: InstanceDrawings | undefined, next: FlaGraphicShapeOverrides) {
+  return resolveInstanceDrawings(previous) === previous ? next : compactInstanceDrawings(next);
+}
+
 export interface FlaShapeVertexTarget {
   readonly contourIndex: number;
   readonly commandIndex: number;

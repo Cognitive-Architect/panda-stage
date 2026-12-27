@@ -1,0 +1,69 @@
+export type PalettePair = { from: string; to: string; tolerance?: number };
+
+export function hueOf(r: number, g: number, b: number) {
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), delta = max - min;
+  if (!delta) return undefined;
+  const sector = max === r ? (g - b) / delta : max === g ? (b - r) / delta + 2 : (r - g) / delta + 4;
+  return (sector * 60 + 360) % 360;
+}
+
+export function shiftedHue(hue: number, min: number, chroma: number) {
+  const h = ((hue + 360) % 360) / 60;
+  const second = chroma * (1 - Math.abs(h % 2 - 1));
+  const channels = h < 1 ? [chroma, second, 0] : h < 2 ? [second, chroma, 0] : h < 3 ? [0, chroma, second] :
+    h < 4 ? [0, second, chroma] : h < 5 ? [second, 0, chroma] : [chroma, 0, second];
+  return channels.map(channel => Math.round(channel + min));
+}
+
+function tone(hex: string) {
+  const rgb = [1, 3, 5].map(pos => parseInt(hex.slice(pos, pos + 2), 16)) as [number, number, number];
+  const high = Math.max(...rgb), low = Math.min(...rgb);
+  const light = (high + low) / 510;
+  const chroma = (high - low) / 255;
+  return { hue: hueOf(...rgb), light, chroma, saturation: chroma ? chroma / (1 - Math.abs(2 * light - 1)) : 0 };
+}
+
+// Map the picked shade to the destination while retaining relative distance
+// to black in the folds and to white on the highlights.
+function remap(value: number, from: number, to: number) {
+  if (value === from) return to;
+  return value < from ? value / from * to : 1 - (1 - value) / (1 - from) * (1 - to);
+}
+
+export function paletteReplacement(rows: readonly PalettePair[]) {
+  const exact = new Map<string, string>();
+  const ranges: { source: ReturnType<typeof tone>; target: ReturnType<typeof tone>; tolerance: number }[] = [];
+  for (const pair of rows) {
+    const from = pair.from.toUpperCase(), to = pair.to.toUpperCase();
+    if (!/^#[\dA-F]{6}$/u.test(from) || !/^#[\dA-F]{6}$/u.test(to)) throw Error('请选择有效的原色和新色。');
+    if (exact.has(from)) throw Error('同一种原色只能指定一个新色。');
+    exact.set(from, to);
+    if (pair.tolerance && from !== to) {
+      const source = tone(from), target = tone(to);
+      if (source.hue !== undefined) ranges.push({ source, target, tolerance: pair.tolerance });
+    }
+  }
+  return (color: string) => {
+    const direct = exact.get(color);
+    if (direct || !ranges.length) return direct ?? color;
+    const sample = tone(color);
+    if (sample.hue === undefined || sample.chroma < .04) return color;
+    let best = Infinity, result = color;
+    for (const { source, target, tolerance } of ranges) {
+      // A washed-out brown trim can share red cloth's hue. Include saturation
+      // in the radius but keep lightness free so deep folds still follow.
+      const angle = (sample.hue - source.hue! + 540) % 360 - 180;
+      const distance = Math.hypot(angle, 30 * (sample.saturation - source.saturation));
+      const score = distance + Math.abs(sample.light - source.light);
+      if (distance > tolerance || score >= best) continue;
+      best = score;
+      const light = remap(sample.light, source.light, target.light);
+      const saturation = target.saturation ? Math.min(1, sample.saturation * target.saturation / source.saturation) : 0;
+      const chroma = (1 - Math.abs(2 * light - 1)) * saturation;
+      const channels = shiftedHue(sample.hue + (target.hue ?? 0) - source.hue!, (light - chroma / 2) * 255, chroma * 255);
+      result = '#' + channels.map(n => n.toString(16).padStart(2, '0')).join('').toUpperCase();
+    }
+    exact.set(color, result);
+    return result;
+  };
+}
