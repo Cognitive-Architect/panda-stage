@@ -91,15 +91,26 @@ export function decodePsdLayers(bytes: Buffer) {
   return { cuts, skipped, width, height };
 }
 
+function cutCenter(cuts: Cut[]) {
+  return {
+    x: (Math.min(...cuts.map(cut => cut.left)) + Math.max(...cuts.map(cut => cut.left + cut.width))) / 2,
+    y: (Math.min(...cuts.map(cut => cut.top)) + Math.max(...cuts.map(cut => cut.top + cut.height))) / 2,
+  };
+}
+
 export function readLayeredPsd(bytes: Buffer, layerPaths?: number[][]) {
   const decoded = decodePsdLayers(bytes);
+  const full = cutCenter(decoded.cuts);
   if (layerPaths) {
     const wanted = new Set(layerPaths.map(indices => indices.join('/')));
     const selected = decoded.cuts.filter(cut => wanted.has(cut.layerPath.join('/')));
     if (!selected.length || selected.length !== wanted.size) throw Error('选中的 PSD 图层已变化或无法拆出，请重新选择。');
     decoded.cuts = selected;
   }
-  return { ...decoded, cuts: decoded.cuts.map(({ data, ...cut }) => ({
+  // Center-anchored layers use their own source bounds. Offset just the new layer
+  // so a subset occupies the same pixels as it would in a full PSD import.
+  const center = cutCenter(decoded.cuts);
+  return { ...decoded, offset: { x: center.x - full.x, y: center.y - full.y }, cuts: decoded.cuts.map(({ data, ...cut }) => ({
     ...cut, bytes: encodeRgbaToPngBuffer({ width: cut.width, height: cut.height, data }),
   })) };
 }
@@ -238,7 +249,7 @@ export async function importLayeredPsd(input: LayeredPsdImportInput, assets: Ass
           }
         }
         const placed = new LayerService().createFromAdaptiveCharacter(rigged, input.shotId, characterId,
-          { x: imported.width / 2, y: imported.height / 2 });
+          { x: imported.width / 2 + decoded.offset.x, y: imported.height / 2 + decoded.offset.y });
         receipt = { characterId, layerId: placed.layer.id, matchedSlots, warnings, skinPartIds, omitted: decoded.skipped };
         lifecycle.capture?.(receipt);
         return placed.project;

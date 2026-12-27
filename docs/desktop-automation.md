@@ -203,7 +203,7 @@ Agent 用 `prop.handoff.plan` / `prop.handoff.apply`，传 `session / expectedRe
 
 沿用 `recipe.ensemble.preview/apply`，`run.exchange:{kind:"full",first:{handId,markId},second:{handId,markId},table:{layerId,markId},plate:{layerId,markId},soundId,reactionLayerId,delayFirstFrames,depthMode}`；把现有场景的两位演员与替换物绑定到 `first / second / prop` 三槽。实际解算手锁和脱手后再按原落盘节拍计算中间接触，只给这个接触写入一次声音及显隐反应。用 `run.exchange:{kind:"timing",pause:true,cut:true}` 只借停顿/切镜：用正式插入空档、拆镜能力，不导入源演员或道具；不支持全轨安全移动的目标保留原样。锁盘不足、缺图层、兼容动作无法匹配或已有重复声画时不采纳。原演法不改，目标一次采纳可以整体撤销。
 
-PSD 按层取件支持在导入时传入图层路径数组，如 `layerPaths: [[1, 0], [1, 1]]`。编号从 0 开始，按原稿中从上到下的图层及子图层位置标识。同名层按路径区分，绘制顺序仍按原稿。省略选层时沿用全部可用拆件。
+PSD 按层取件支持在导入时传入图层路径数组，如 `layerPaths: [[1, 0], [1, 1]]`。编号从 0 开始，按原稿中从上到下的图层及子图层位置标识。同名层按路径区分，同批图层的绘制顺序仍按原稿。分批导入时位置与整组可见拆件对齐，不计入隐藏层和不可拆层。每批生成独立角色层。省略选层时沿用全部可用拆件。
 
 分层 PSD 屈膝试演（M26）：素材导入面板的「导入分层 PSD 角色」或 Agent `character.autorig.import.psd`（`session / expectedRevision / shotId / sourcePath / operationId`，可选 `characterName`、`expectedSourceVersion` 和 `layerPaths`）只读取本机原稿，转入当前镜头的独立原图部件、保持像素偏移与前后绘制顺序；即便像素相同也为各图层单独建素材身份，并记原稿校验码与层路径。交给正式拆件 AutoRig。支持 8 位 RGB、画布内的原始或 RLE 栅格图层。隐藏、蒙版、智能对象、文字、ZIP 像素或混合效果等不作为普通部件，逐项说明，不退化成合成截图。可明确识别的上下腿才自动绑定，并尝试正式小腿蒙皮；失配保留位图，不宣称已绑定。不能用限定格式导入时，在原稿副本另存拆件，不要覆盖原件。
 

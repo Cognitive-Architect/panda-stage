@@ -67,6 +67,9 @@ it('selects original PSD layer paths in paint order and rejects stale sources or
     const result = await pick([[1, 0], [1, 1]]);
     const disk = (await service.openReadOnly(projectRoot)).project;
     expect(disk.assets).toHaveLength(2);
+    // The visible drawing spans x=10..51. The two rear layers only span x=10..35.
+    // Using their own center would shift both eight pixels to the right.
+    expect(disk.shots[0]!.layers[0]).toMatchObject({ x: disk.width / 2 - 8, y: disk.height / 2 });
     const actor = disk.characters.find(c => c.id === result.characterId);
     if (actor?.mode !== 'adaptive-parts') throw Error('expected native parts');
     expect(actor.parts).toMatchObject([
