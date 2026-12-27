@@ -1,20 +1,25 @@
-import { useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronLeft, ChevronRight, RotateCcw, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Pause, Play, RotateCcw, Square, X } from 'lucide-react';
 import type { CameraView } from '../../../domain/camera-projection';
 import type { Point } from '../../../domain/geometry/viewportTransform';
 import { Button, IconButton } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
-import { fittedTrial, stagePoint, type StageSize, type TrialBox } from './arsenalStaging';
+import type { Invoke } from './FlaPictureGrid';
+import { useArsenalRehearsal, type StagePreview } from './useArsenalRehearsal';
+import { fittedTrial, trialFrameBox, stagePoint, type StageSize, type TrialBox } from './arsenalStaging';
 import './arsenal-stage.css';
 
 export type ShotTrial = {
   png: string; shotId: string; name: string; camera?: CameraView; start?: Point;
 };
 
-export function ArsenalStage({ shot, size, label, png, fullscreen, busy, locked, message, controls, onPlace, onClose, onStep }: {
-  shot: ShotTrial; size: StageSize; label: string; png?: string; fullscreen?: boolean;
-  busy: boolean; locked: boolean; message?: string; controls: ReactNode;
+type Mode = StagePreview['modes'][number];
+export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, message, modeOptions, onPlace, onClose, onStep,
+  invoke, preview, onSeek, mode, onMode }: {
+  shot: ShotTrial; size: StageSize; label: string; invoke: Invoke; preview?: StagePreview; fullscreen?: boolean;
+  busy: boolean; locked: boolean; message?: string; modeOptions: ReactNode;
+  onSeek(index: number): void; mode: Mode; onMode(mode: Mode): void;
   onPlace(box: TrialBox): void; onClose?(): void; onStep(delta: number): void;
 }) {
   const dialog = useRef<HTMLDivElement>(null);
@@ -26,7 +31,18 @@ export function ArsenalStage({ shot, size, label, png, fullscreen, busy, locked,
   const [percent, setPercent] = useState(65);
   const fit = { width: size.width * percent / 100, height: size.height * percent / 100 };
   const [extent, setExtent] = useState<StageSize>();
-  const subject = extent ? fittedTrial(extent, fit) : fit;
+  const background = useMemo(() => 'data:image/png;base64,' + shot.png, [shot.png]);
+  const sequence = mode === 'sequence' && preview?.modes.includes('sequence');
+  const playback = useArsenalRehearsal(invoke, sequence ? preview : undefined);
+  const { clip, frame: sample, pending, playing } = playback;
+  const png = sample?.pngBase64 ?? preview?.pngBase64;
+  const subject = clip && sample ? trialFrameBox(clip.canvas, sample, { position, fit }, shot.camera?.rotationDeg) :
+    { ...extent ? fittedTrial(extent, fit) : fit, position };
+  const count = clip?.frames.length ?? preview?.target.frameCount ?? 0;
+  const index = clip ? playback.position : preview?.target.selectedFrameIndex ?? 0;
+  const seek = clip ? playback.seek : onSeek;
+  const playLabel = pending ? '取消试播' : playing ? '暂停试播' : '试播逐帧动画';
+  const status = message || playback.message;
   useLayoutEffect(() => {
     dialog.current?.focus({ preventScroll: true });
     const el = viewport.current;
@@ -87,11 +103,13 @@ export function ArsenalStage({ shot, size, label, png, fullscreen, busy, locked,
           event.stopPropagation();
           if (!locked) setPercent(value => Math.min(200, Math.max(5, value - 5 * Math.sign(event.deltaY))));
         }}>
-        <img alt="试摆背景" draggable={false} src={'data:image/png;base64,' + shot.png} />
+        <img alt="试摆背景" draggable={false} src={background} />
         {png && <img alt="试摆候选" draggable={false} src={'data:image/png;base64,' + png}
-          onLoad={event => setExtent({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
+          onLoad={event => {
+            if (!sample) setExtent({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight });
+          }}
           style={{ width: subject.width / size.width * 100 + '%', height: subject.height / size.height * 100 + '%',
-            left: position.x / size.width * 100 + '%', top: position.y / size.height * 100 + '%',
+            left: subject.position.x / size.width * 100 + '%', top: subject.position.y / size.height * 100 + '%',
             transform: 'translate(-50%, -50%) rotate(' + -(shot.camera?.rotationDeg ?? 0) + 'deg)' }} />}
       </div>
     </div>
@@ -101,9 +119,23 @@ export function ArsenalStage({ shot, size, label, png, fullscreen, busy, locked,
       <output>{percent}%</output>
       <IconButton aria-label="重置试摆" title="重置试摆" variant="secondary" disabled={locked}
         icon={<RotateCcw size={16} />} onClick={() => { setPosition(center); setPercent(65); }} />
-      {message && <span role={busy ? 'status' : 'alert'}>{message}</span>}
-      {controls}
-      <Button aria-label="采用试摆" disabled={busy || !png} onClick={() => onPlace({ position, fit })}>放入镜头</Button>
+      {status && <span role={busy || pending ? 'status' : 'alert'}>{status}</span>}
+      {sequence && <IconButton aria-label={playLabel} title={playLabel} variant="secondary" disabled={busy}
+        icon={pending ? <Square size={16} /> : playing ? <Pause size={16} /> : <Play size={16} />}
+        onClick={() => void playback.toggle()} />}
+      {count > 1 && <>
+        <IconButton aria-label="试摆上一帧" variant="secondary" icon={<ChevronLeft size={16} />}
+          disabled={pending || busy || index === 0} onClick={() => seek(index - 1)} />
+        <output>{(sample?.frameIndex ?? index) + 1} / {preview?.target.frameCount}</output>
+        <IconButton aria-label="试摆下一帧" variant="secondary" icon={<ChevronRight size={16} />}
+          disabled={pending || busy || index + 1 >= count} onClick={() => seek(index + 1)} />
+      </>}
+      {preview && <select aria-label="试摆采用方式" value={mode} disabled={busy || pending} onChange={event => {
+        const next = event.target.value as Mode;
+        onMode(next);
+        if (sample && next === 'snapshot') onSeek(sample.frameIndex);
+      }}>{modeOptions}</select>}
+      <Button aria-label="采用试摆" disabled={busy || pending || !preview} onClick={() => onPlace({ position, fit })}>放入镜头</Button>
     </div>
   </div>;
   return fullscreen ? createPortal(<div className="arsenal-screen">{content}</div>, document.body) : content;

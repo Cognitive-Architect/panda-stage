@@ -24,3 +24,18 @@ export function trialPlacement(size: StageSize, box: TrialBox, camera?: CameraVi
   return { position: projectAffinePoint(inverse, box.position),
     fit: { width: box.fit.width / projection.scaleX, height: box.fit.height / projection.scaleY } };
 }
+
+export function playbackIndex(start: number, fps: number, count: number, elapsedMs: number) {
+  return (start + Math.floor(elapsedMs * fps / 1000)) % count;
+}
+
+/** Keep an animated subject's travel relative to the same canvas used at commit. */
+export function trialFrameBox(canvas: StageSize, frame: StageSize & Point, trial: TrialBox, cameraDegrees = 0) {
+  const scale = fittedTrial(canvas, trial.fit).width / canvas.width;
+  const dx = (frame.x + (frame.width - canvas.width) / 2) * scale;
+  const dy = (frame.y + (frame.height - canvas.height) / 2) * scale;
+  const angle = -cameraDegrees * Math.PI / 180;
+  return { width: frame.width * scale, height: frame.height * scale,
+    position: { x: trial.position.x + Math.cos(angle) * dx - Math.sin(angle) * dy,
+      y: trial.position.y + Math.sin(angle) * dx + Math.cos(angle) * dy } };
+}

@@ -576,21 +576,12 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     </div>
     {error && <div role="alert">{error}</div>}
     {trial && <ArsenalStage shot={trial} size={snapshot.project} fullscreen={docked}
-      label={selected?.displayName ?? selected?.libraryItemName ?? ''} png={preview?.pngBase64}
+      label={selected?.displayName ?? selected?.libraryItemName ?? ''} invoke={invoke}
+      mode={mode} onMode={setMode} preview={preview} onSeek={seek}
       locked={locked} busy={!!activity} message={activity ? activities[activity] : error}
       onStep={move} onClose={activity === 'commit' ? undefined : closeTrial} onPlace={box => void place(box)}
-      controls={preview && <>
-        {preview.target.frameCount > 1 && <>
-          <IconButton aria-label="试摆上一帧" variant="secondary" icon={<ChevronLeft size={16} />}
-            disabled={!!activity || frame === 0} onClick={() => seek(frame - 1)} />
-          <output>{frame + 1} / {preview.target.frameCount}</output>
-          <IconButton aria-label="试摆下一帧" variant="secondary" icon={<ChevronRight size={16} />}
-            disabled={!!activity || frame + 1 >= preview.target.frameCount} onClick={() => seek(frame + 1)} />
-        </>}
-        <select aria-label="试摆采用方式" value={mode} disabled={!!activity} onChange={e => setMode(e.target.value as Mode)}>
-          {order.filter(key => preview.modes.includes(key)).map(key => <option key={key} value={key}>{names[key]}</option>)}
-        </select>
-      </>} />}
+      modeOptions={order.filter(key => preview?.modes.includes(key)).map(key =>
+        <option key={key} value={key}>{names[key]}</option>)} />}
     {quick && <ArsenalPreview fullscreen={docked} file={reference?.file}
       label={reference?.label ?? (viewingPictures ? fileCaption(chosen?.relativePath ?? '') : selected?.displayName ?? selected?.libraryItemName ?? '')}
       png={reference ? reference.png : viewingPictures ? cover : preview?.pngBase64} message={activity ? activities[activity] : error}

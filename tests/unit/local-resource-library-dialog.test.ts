@@ -40,6 +40,10 @@ it('looks up a symbol by board code, previews another frame and places only on e
       skipped: 0, next: null, items: [{ ...item.companions[0], related: [item.relativePath] }] } };
     if (op.kind === 'thumbnail') return { status: 'fla-symbols', result: { kind: 'thumbnail', pngBase64: 'CCCC' } };
     if (op.kind === 'companion') return { status: 'fla-symbols', result: { kind: 'companion', pngBase64: 'BBBB' } };
+    if (op.kind === 'rehearse') return { status: 'fla-symbols', result: { kind: 'rehearsal', sequenceId: version,
+      fps: 30, canvas: { width: 120, height: 60 }, frames: Array.from({ length: 60 }, (_, frameIndex) => ({
+        frameIndex, x: frameIndex, y: 0, width: 60, height: 60, pngBase64: frameIndex === 0 ? 'EEEE' : 'FFFF',
+      })) } };
     if (op.kind === 'prepare') return { status: 'fla-symbols', result: { kind: 'ready', prepared: { mode: op.mode } } };
     const name = op.kind === 'inspect' ? op.libraryItemName : item.libraryItemName;
     return { status: 'fla-symbols', result: { kind: 'preview', jobId: entryId, previewId: version,
@@ -248,6 +252,21 @@ it('looks up a symbol by board code, previews another frame and places only on e
     });
     const figure = board.querySelector<HTMLImageElement>('img[alt="试摆候选"]')!;
     expect([figure.style.left, figure.style.top]).toEqual(['75%', '25%']);
+    const mode = trial.querySelector<HTMLSelectElement>('[aria-label="试摆采用方式"]')!;
+    await act(async () => { mode.value = 'sequence'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      await act(async () => button('试播逐帧动画').click());
+      expect(button('暂停试播')).toBeTruthy();
+      await act(async () => vi.advanceTimersByTimeAsync(1001));
+      expect(trial.querySelector('output:last-of-type')?.textContent).toBe('31 / 60');
+      await act(async () => button('暂停试播').click());
+    } finally { vi.useRealTimers(); }
+    await act(async () => button('试摆下一帧').click());
+    expect(figure.getAttribute('src')).toBe('data:image/png;base64,FFFF');
+    expect(onPlaceFlaSymbol).not.toHaveBeenCalled();
+    await act(async () => { mode.value = 'snapshot'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(figure.getAttribute('src')).toBe('data:image/png;base64,AAAA');
     submitted.mockRejectedValueOnce(Error('来源已变化，请重新精查。'));
     await act(async () => pick.click());
     expect(trial.querySelector('[role=alert]')?.textContent).toContain('来源已变化');
