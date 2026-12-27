@@ -3,6 +3,8 @@ import { ProjectSchema } from '../domain';
 import {
   ExportEncodeAacRequestSchema,
   ExportEncodeAacResultSchema,
+  ExportEncodeVideoBatchRequestSchema,
+  ExportEncodeVideoBatchResultSchema,
   ExportFrameFailedSchema,
   ExportFrameCaptureBytesSchema,
   ExportRgbPartSchema,
@@ -14,6 +16,8 @@ import {
   ExportRenderFrameRequestSchema,
   type ExportEncodeAacRequest,
   type ExportEncodeAacResult,
+  type ExportEncodeVideoBatchRequest,
+  type ExportEncodeVideoBatchResult,
   type ExportFormalLoaded,
   type ExportFrameFailed,
   MAX_RAW_EXPORT_FRAME_BYTES,
@@ -164,6 +168,25 @@ const hiddenApi = Object.freeze({
     ),
   aacEncoded: (rawPayload: ExportEncodeAacResult) => {
     sendValidated(IPC_CHANNELS.EXPORT_ENCODE_AAC_RESULT, ExportEncodeAacResultSchema, rawPayload);
+  },
+  onEncodeVideoBatch: (callback: (request: ExportEncodeVideoBatchRequest) => void) =>
+    subscribeStrict(
+      IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH,
+      (payload) => {
+        const parsed = ExportEncodeVideoBatchRequestSchema.parse(payload);
+        return {
+          ...parsed,
+          project: ProjectSchema.parse(parsed.project),
+        } as ExportEncodeVideoBatchRequest;
+      },
+      callback,
+    ),
+  videoBatchEncoded: (rawPayload: ExportEncodeVideoBatchResult) => {
+    sendValidated(
+      IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH_RESULT,
+      ExportEncodeVideoBatchResultSchema,
+      rawPayload,
+    );
   },
 });
 

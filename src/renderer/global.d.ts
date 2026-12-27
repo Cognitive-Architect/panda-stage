@@ -5,6 +5,8 @@ import type {
   ExportCancelRenderRequest,
   ExportEncodeAacRequest,
   ExportEncodeAacResult,
+  ExportEncodeVideoBatchRequest,
+  ExportEncodeVideoBatchResult,
   ExportFormalLoaded,
   ExportFrameFailed,
   ExportFrameCapture,
@@ -75,6 +77,8 @@ declare global {
       frameFailed: (payload: ExportFrameFailed) => void;
       onEncodeAac?: (callback: (request: ExportEncodeAacRequest) => void) => () => void;
       aacEncoded?: (payload: ExportEncodeAacResult) => void;
+      onEncodeVideoBatch?: (callback: (request: ExportEncodeVideoBatchRequest) => void) => () => void;
+      videoBatchEncoded?: (payload: ExportEncodeVideoBatchResult) => void;
     };
   }
 }

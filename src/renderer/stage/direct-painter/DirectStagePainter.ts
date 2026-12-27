@@ -1,9 +1,6 @@
-import {
-  resolveLayerCameraTransform,
-  visualHeadGroupRenderTransform,
-  type CameraView,
-  type EvaluatedPinWarpMesh,
-} from '../../../domain';
+import type { CameraView, EvaluatedPinWarpMesh } from '../../../domain';
+import { resolveLayerCameraTransform } from '../../../domain/shot-camera';
+import { visualHeadGroupRenderTransform } from '../../../domain/selectors/visualParts';
 import type { ActiveSubtitleCaption } from '../../../shared/preview/dialogue-subtitle';
 import type { CaptionArea } from '../../../shared/preview/subtitle-layout';
 import type { DirectExportViewport } from '../../../shared/stage/direct-export-viewport';
@@ -339,7 +336,7 @@ export class DirectStagePainter {
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingQuality = 'low';
     ctx.clearRect(0, 0, outWidth, outHeight);
 
     if (directOutput?.fill) {

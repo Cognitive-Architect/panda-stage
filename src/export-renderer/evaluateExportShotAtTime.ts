@@ -1,4 +1,5 @@
-import { normalizeShotTimeMs, type EvaluatedShot, type Project, type Shot } from '../domain';
+import type { EvaluatedShot, Project, Shot } from '../domain';
+import { normalizeShotTimeMs } from '../domain/evaluate-shot-at-time';
 import { evaluateExportShotAtTime } from '../domain/selectors/formalShotFrame';
 import type { DialogueSilence } from '../shared/dialogue-silence';
 import { evaluateSubtitleAtTime, type SubtitleCue } from '../shared/preview/subtitle-engine';

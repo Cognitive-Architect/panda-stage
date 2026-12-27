@@ -20,6 +20,7 @@ import {
   IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planEditorialMp4Segments, planIndependentWebmSegments, planMixedMp4Segments, planShotSegments,
   runIndependentMp4, segmentSchedule, supportsIndependentMp4, type SegmentDecoderProof, type RetainedIdleSegment, type VerifiedSegmentSlot,
 } from './export-independent-mp4';
+import { planDirectBatchSegments, runDirectWebCodecsBatch } from './export-direct-batch';
 import { planEditorialSegmentQualification } from './export-editorial-segment-plan';
 import { independentWebmAdapter, sameWebmFrames } from './export-independent-webm';
 import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
@@ -60,6 +61,9 @@ import {
   iterateScopedExportFrames,
   resolveExportScope,
   planSpriteSheetPages,
+  resolveDirectBatchBitrateKbps,
+  type ExportEncodeVideoBatchRequest,
+  type ExportEncodeVideoBatchResult,
   type ExportFrameReady,
   type ExportJobPhase,
   type ExportJobStatus,
@@ -123,6 +127,10 @@ export interface FrameRenderer {
     sampleSizes: number[];
     payload: Uint8Array;
   } | null>;
+  encodeDirectVideoBatch?(
+    request: Omit<ExportEncodeVideoBatchRequest, 'requestId'>,
+    signal?: AbortSignal,
+  ): Promise<ExportEncodeVideoBatchResult>;
 }
 
 export type { ExportReuseEstimate } from '../../shared/export-production-check';
@@ -1825,6 +1833,30 @@ export class ExportService {
         'videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined && adapter.probeRawH264Encoder);
       const wantsEdition = !idle && !('audio' in settings && !settings.audio);
       const segmentPreference = process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4;
+      const directBatchPreference = process.env.PANDA_STAGE_EXPORT_DIRECT_BATCH;
+      const directQuality = 'quality' in settings ? settings.quality : undefined;
+      const directBitrateOverride = 'videoBitrateKbps' in settings ? settings.videoBitrateKbps : undefined;
+      const mayUseDirectBatch = Boolean(
+        directBatchPreference !== '0' &&
+        segmentPreference !== '0' &&
+        process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
+        !idle &&
+        !hasVideoMedia &&
+        !mayProbeHardware &&
+        !input.candidate.stageSize &&
+        !input.candidate.actorDelivery &&
+        !project.activeEditorialSequenceId &&
+        !this.renderer.directTargetOutput &&
+        typeof this.renderer.encodeDirectVideoBatch === 'function' &&
+        'format' in settings &&
+        settings.format === 'mp4' &&
+        !(settings.width % 2 || settings.height % 2) &&
+        (directQuality !== 'high' || directBitrateOverride !== undefined || directBatchPreference === 'force'),
+      );
+      const directBitrateKbps = mayUseDirectBatch ? resolveDirectBatchBitrateKbps(settings) : 0;
+      const directEncoderIdentity = mayUseDirectBatch
+        ? `direct-webcodecs-h264-v1:${directBitrateKbps}`
+        : undefined;
       const editorialScope = exportScope?.kind === 'sequence' ||
         (Boolean(project.activeEditorialSequenceId) && (!exportScope || exportScope.kind === 'project' ||
           exportScope.kind === 'range' && exportScope.sampleDurationMs === undefined));
@@ -1851,7 +1883,9 @@ export class ExportService {
         priorSoundtrack = !!editionMarker && !!adapter.attachVerifiedSoundtrack;
         if (frameMarker || editionMarker) {
           const visual = frozenVisualInputs(input, range?.shots ?? project.shots, this.visualIntermediate.subtitleEnvironment);
-          const encoder = !visual.reason ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined) : undefined;
+          const encoder = !visual.reason
+            ? (directEncoderIdentity ?? await adapter.getResumeEncoderIdentity?.().catch(() => undefined))
+            : undefined;
           if (!visual.reason && encoder) {
             const attemptId = frameCheckpointIdentity(
               input.candidate, visual,
@@ -1975,8 +2009,8 @@ export class ExportService {
       const publishesPicture = silentVideoPath === finalOutputStagingPath;
       // The independently verified MP4 track is picture-only. Removing
       // the last sound or adding the first one must not evict that picture.
-      const encoderIdentity = checkpoint && !h264Encoder && 'format' in settings && settings.format === 'mp4'
-        ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
+      let encoderIdentity = checkpoint && !h264Encoder && 'format' in settings && settings.format === 'mp4'
+        ? (directEncoderIdentity ?? await adapter.getResumeEncoderIdentity?.().catch(() => undefined))
         : undefined;
       const getEncodedCheckpoint = () => encoderIdentity && renderPathStable && this.visualIntermediate?.active &&
         checkpointPath === this.renderer.visualCacheIdentity
@@ -2144,7 +2178,7 @@ export class ExportService {
           ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
           media: ExportService.formalImageMedia(input.media),
         });
-      if (!lazySegments && !restoredVideo && !idle && !videoSupply && !h264Encoder && checkpoint?.trackOnly &&
+      if (!mayUseDirectBatch && !lazySegments && !restoredVideo && !idle && !videoSupply && !h264Encoder && checkpoint?.trackOnly &&
           this.drawingHelper && rgbaAttemptId && rgbaFrameBytes <= MAX_RAW_EXPORT_FRAME_BYTES &&
           segmentPreference !== '0' && adapter.encodeIndependentMp4Segment) {
         startingHelpers = startFrameHelpers({
@@ -2298,6 +2332,93 @@ export class ExportService {
         videoSupply,
       );
       let segmented: FrameExportMetrics | undefined;
+      if (mayUseDirectBatch && !restoredVideo && !videoSupply && !h264Encoder && this.renderer.encodeDirectVideoBatch) {
+        const directRoute = JSON.stringify([
+          this.visualIntermediate?.rendererIdentity ?? 'direct-batch',
+          this.renderer.visualCacheIdentity,
+        ]);
+        const directPlan = planDirectBatchSegments(
+          input,
+          shots,
+          frameSchedule(),
+          record.totalFrames,
+          directRoute,
+          directEncoderIdentity!,
+          this.visualIntermediate?.subtitleEnvironment,
+        );
+        if (directPlan) {
+          if (!rendererPrepared) await prepareDrawing();
+          const batchStartedAt = performance.now();
+          const memStart = process.memoryUsage();
+          try {
+            const directResult = await runDirectWebCodecsBatch({
+              jobId: active.jobId,
+              input,
+              layout: directPlan,
+              directory: jobDirectory,
+              outputPath: silentVideoPath,
+              cacheRoot: this.visualIntermediate?.active
+                ? path.dirname(this.visualIntermediate.checkpointDirectory)
+                : undefined,
+              cacheOwner: owner,
+              cachePlan,
+              bitrateKbps: directBitrateKbps,
+              solidClear,
+              media: ExportService.formalImageMedia(input.media),
+              renderSettings: settings,
+              encodeDirectVideoBatch: this.renderer.encodeDirectVideoBatch.bind(this.renderer),
+              fs: this.fileSystem,
+              signal,
+              verifyRoute: () =>
+                !this.visualIntermediate?.active || checkpointPath === this.renderer.visualCacheIdentity,
+              onProgress: (completed) => {
+                record.completedFrames = Math.min(record.totalFrames, completed);
+                this.emit(record);
+              },
+            });
+            if (directResult.status === 'completed') {
+              closedStarts = directResult.closedStarts;
+              renderedFrames = directResult.paintedFrames;
+              encoderInputFrames = directResult.uniqueFrames;
+              record.completedFrames = record.totalFrames;
+              const memEnd = process.memoryUsage();
+              segmented = {
+                peakPendingWrites: 0,
+                totalBytes: 0,
+                elapsedMs: Math.round(performance.now() - batchStartedAt),
+                encodedSegmentsReused: directResult.encodedSegmentsReused,
+                encodedFramesReused: directResult.encodedFramesReused,
+                repeatedSegmentFrames: directResult.pskipFrames,
+                memory: {
+                  heapUsedStart: memStart.heapUsed,
+                  heapUsedPeak: Math.max(memStart.heapUsed, memEnd.heapUsed),
+                  heapUsedEnd: memEnd.heapUsed,
+                  rssStart: memStart.rss,
+                  rssPeak: Math.max(memStart.rss, memEnd.rss),
+                  rssEnd: memEnd.rss,
+                },
+              };
+              record.diagnostics = [
+                ...(record.diagnostics ?? []),
+                `已启用零拷贝多 Worker 直绘编码（${directResult.codec}，${directResult.hardwareAccelerated ? '硬件加速' : `${directResult.workerCount} Worker`}，P-Skip 折叠 ${directResult.pskipFrames} 帧）。`,
+              ];
+              mark('independentSegmentsMs');
+            } else {
+              fallbacks.push('direct-batch:' + directResult.reason);
+              encoderIdentity = checkpoint && !h264Encoder
+                ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
+                : undefined;
+            }
+          } catch {
+            this.throwIfCancelled(active);
+            await this.fileSystem.cleanupFinalOutputStaging(silentVideoPath);
+            fallbacks.push('direct-batch-error');
+            encoderIdentity = checkpoint && !h264Encoder
+              ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
+              : undefined;
+          }
+        }
+      }
       let verifiedWebmPicture: { frames: string[]; keyFrames: number[] } | undefined;
       let attemptedWebmSegments = false;
       const webmSegments = Boolean(webmAlpha && !idle && !videoSupply && record.totalFrames > settings.fps * 2 &&
@@ -2311,7 +2432,7 @@ export class ExportService {
       const shotPayload = editorialSegments ? undefined : webmSegments ? 'png' : checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
-      if (!idleFrameResume && !input.candidate.stageSize && !restoredVideo && (!videoSupply || mixedSegments) && !h264Encoder && !this.renderer.directTargetOutput &&
+      if (!segmented && !idleFrameResume && !input.candidate.stageSize && !restoredVideo && (!videoSupply || mixedSegments) && !h264Encoder && !this.renderer.directTargetOutput &&
           this.visualIntermediate?.active && (shotPayload || mixedSegments || editorialSegments || segmentPreference === '1') &&
           process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
           adapter.getResumeEncoderIdentity && (webmSegments || (adapter.encodeIndependentMp4Segment &&

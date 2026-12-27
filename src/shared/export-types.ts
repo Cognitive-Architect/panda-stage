@@ -341,6 +341,113 @@ export const ExportEncodeAacResultSchema = z.discriminatedUnion('ok', [
 export type ExportEncodeAacRequest = z.infer<typeof ExportEncodeAacRequestSchema>;
 export type ExportEncodeAacResult = z.infer<typeof ExportEncodeAacResultSchema>;
 
+export const ExportVideoBatchFrameSchema = z
+  .object({
+    frameIndex: FrameIndexSchema,
+    timeMs: FrameTimeSchema,
+    shotId: z.uuid(),
+    shotLocalTimeMs: FrameTimeSchema,
+  })
+  .strict();
+
+export const ExportVideoBatchSegmentSpecSchema = z
+  .object({
+    segmentIndex: z.number().int().nonnegative(),
+    frames: z.array(ExportVideoBatchFrameSchema).min(1).max(300),
+  })
+  .strict();
+
+export const ExportEncodeVideoBatchRequestSchema = z
+  .object({
+    requestId: JobIdSchema,
+    jobId: JobIdSchema,
+    project: z.unknown(),
+    cameraMode: ExportPreparationCameraModeSchema,
+    renderSettings: ExportRenderSettingsSchema,
+    dialogueSilence: DialogueSilenceSchema.optional(),
+    solidClear: z.literal(true).optional(),
+    bitrateKbps: z.number().int().min(200).max(120_000),
+    media: z.array(ExportLoadFormalMediaSchema).max(2_048),
+    segments: z.array(ExportVideoBatchSegmentSpecSchema).min(1).max(2_048),
+  })
+  .strict();
+
+export const ExportEncodedVideoBatchSegmentSchema = z
+  .object({
+    segmentIndex: z.number().int().nonnegative(),
+    avcC: z.instanceof(Uint8Array).refine((b) => b.byteLength >= 11 && b.byteLength <= 4_096),
+    hardwareAccelerated: z.boolean(),
+    codec: z.string().min(1).max(64),
+    totalFrames: z.number().int().positive(),
+    uniqueFrames: z.number().int().positive(),
+    paintedFrames: z.number().int().positive(),
+    chunks: z.instanceof(Uint8Array),
+    chunkSizes: z.array(z.number().int().positive()),
+    chunkFlags: z.array(z.number().int().min(0).max(255)),
+    chunkRepeatCounts: z.array(z.number().int().positive()),
+  })
+  .strict();
+
+export const ExportEncodeVideoBatchResultSchema = z.discriminatedUnion('ok', [
+  z
+    .object({
+      requestId: JobIdSchema,
+      jobId: JobIdSchema,
+      ok: z.literal(true),
+      workerCount: z.number().int().positive(),
+      hardwareAccelerated: z.boolean(),
+      codec: z.string().min(1).max(64),
+      paintMs: z.number().nonnegative(),
+      encodeMs: z.number().nonnegative(),
+      segments: z.array(ExportEncodedVideoBatchSegmentSchema).min(1),
+    })
+    .strict(),
+  z
+    .object({
+      requestId: JobIdSchema,
+      jobId: JobIdSchema,
+      ok: z.literal(false),
+      fallbackReason: z.string().min(1).max(128).optional(),
+      error: z.string().min(1).max(2_000),
+    })
+    .strict(),
+]);
+
+export type ExportVideoBatchSegmentSpec = z.infer<typeof ExportVideoBatchSegmentSpecSchema>;
+export type ExportEncodeVideoBatchRequest = Omit<
+  z.infer<typeof ExportEncodeVideoBatchRequestSchema>,
+  'project'
+> & {
+  project: Project;
+};
+export type ExportEncodedVideoBatchSegment = z.infer<typeof ExportEncodedVideoBatchSegmentSchema>;
+export type ExportEncodeVideoBatchResult = z.infer<typeof ExportEncodeVideoBatchResultSchema>;
+
+export function resolveDirectBatchBitrateKbps(settings: {
+  readonly width: number;
+  readonly height: number;
+  readonly fps: number;
+  readonly quality?: 'standard' | 'high' | 'compact';
+  readonly videoBitrateKbps?: number;
+}): number {
+  if (settings.videoBitrateKbps !== undefined) {
+    return Math.max(200, Math.min(120_000, Math.round(settings.videoBitrateKbps)));
+  }
+  const pixelRateScale = (settings.width * settings.height * settings.fps) / (1920 * 1080 * 24);
+  const baseKbps = settings.quality === 'compact' ? 3_200 : settings.quality === 'high' ? 12_000 : 6_000;
+  return Math.max(800, Math.min(48_000, Math.round(baseKbps * Math.max(0.25, pixelRateScale))));
+}
+
+export function selectH264LevelHex(width: number, height: number, fps: number): string {
+  const mbFrame = Math.ceil(width / 16) * Math.ceil(height / 16);
+  const mbPerSec = mbFrame * fps;
+  if (mbFrame <= 3_600 && mbPerSec <= 108_000) return '1F'; // Level 3.1 (720p30)
+  if (mbFrame <= 8_192 && mbPerSec <= 245_760) return '28'; // Level 4.0 (1080p30)
+  if (mbFrame <= 8_704 && mbPerSec <= 522_240) return '2A'; // Level 4.2 (1080p60)
+  if (mbFrame <= 36_864 && mbPerSec <= 983_040) return '33'; // Level 5.1 (4K30)
+  return '34'; // Level 5.2 (4K60)
+}
+
 export const ExportCancelRenderRequestSchema = z
   .object({
     jobId: JobIdSchema,

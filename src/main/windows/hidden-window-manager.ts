@@ -7,6 +7,8 @@ import path from 'node:path';
 import {
   ExportEncodeAacRequestSchema,
   ExportEncodeAacResultSchema,
+  ExportEncodeVideoBatchRequestSchema,
+  ExportEncodeVideoBatchResultSchema,
   ExportFrameFailedSchema,
   ExportFrameTransportReadySchema,
   ExportLoadProbeRequestSchema,
@@ -15,6 +17,8 @@ import {
   ExportProbeLoadedSchema,
   ExportRenderFrameRequestSchema,
   type ExportEncodeAacResult,
+  type ExportEncodeVideoBatchRequest,
+  type ExportEncodeVideoBatchResult,
   type ExportFrameFailed,
   type ExportFrameReady,
   type ExportFrameTransportReady,
@@ -110,6 +114,12 @@ export class HiddenWindowManager {
     reject: (error: Error) => void;
     timeout: ReturnType<typeof setTimeout>;
   }>();
+  private readonly pendingVideoBatches = new Map<string, {
+    resolve: (value: ExportEncodeVideoBatchResult) => void;
+    reject: (error: Error) => void;
+    timeout: ReturnType<typeof setTimeout>;
+  }>();
+  private closeAfterPendingAac = false;
 
   constructor(
     options: {
@@ -201,6 +211,7 @@ export class HiddenWindowManager {
     // Do not change the legacy probe's window/handshake lifecycle.
     if ((kind === 'probe' && this.formalReuseIdle) || this.getWindow()?.webContents.isCrashed?.()) this.close();
     this.clearFormalReuseIdle();
+    this.closeAfterPendingAac = false;
     const jobModeLock = { drawMode, pngMode, kind };
     this.jobModeLock = jobModeLock;
     try {
@@ -222,6 +233,10 @@ export class HiddenWindowManager {
       !window.webContents.isCrashed?.() && this.canRetainLoadedWindow && this.loadedJobId &&
       !this.pendingLoad && !this.pendingFormalLoad && !this.pendingFrame;
     if (!retain) {
+      if (this.pendingAacEncodes.size > 0) {
+        this.closeAfterPendingAac = true;
+        return;
+      }
       this.close();
       return;
     }
@@ -895,6 +910,78 @@ export class HiddenWindowManager {
     clearTimeout(pending.timeout);
     this.pendingAacEncodes.delete(payload.requestId);
     pending.resolve(payload);
+    if (this.closeAfterPendingAac && this.pendingAacEncodes.size === 0 && !this.jobModeLock) {
+      this.closeAfterPendingAac = false;
+      this.close();
+    }
+  }
+
+  async encodeDirectVideoBatch(
+    rawRequest: Omit<ExportEncodeVideoBatchRequest, 'requestId'>,
+    signal?: AbortSignal,
+  ): Promise<ExportEncodeVideoBatchResult> {
+    signal?.throwIfAborted();
+    let window = this.creatingWindow ? await this.creatingWindow.catch(() => null) : this.getWindow();
+    if (!window) {
+      window = await this.create(this.nextFormalDrawMode, this.nextFormalPngMode);
+    }
+    if (signal?.aborted || window.isDestroyed()) {
+      return {
+        requestId: randomUUID(),
+        jobId: rawRequest.jobId,
+        ok: false,
+        error: 'Hidden window unavailable for direct video batch.',
+      };
+    }
+    const requestId = randomUUID();
+    const request = ExportEncodeVideoBatchRequestSchema.parse({
+      ...rawRequest,
+      requestId,
+    });
+    const timeoutMs = Math.max(60_000, rawRequest.segments.length * 15_000);
+    return new Promise<ExportEncodeVideoBatchResult>((resolve, reject) => {
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        const entry = this.pendingVideoBatches.get(requestId);
+        if (entry) {
+          clearTimeout(entry.timeout);
+          this.pendingVideoBatches.delete(requestId);
+        }
+        try {
+          if (!window.isDestroyed()) {
+            window.webContents.send(IPC_CHANNELS.EXPORT_CANCEL_RENDER, { jobId: rawRequest.jobId });
+          }
+        } catch {
+          /* ignore */
+        }
+        reject(signal?.reason instanceof Error ? signal.reason : new Error('Direct video batch aborted.'));
+      };
+      const timeout = setTimeout(() => {
+        cleanup();
+        this.pendingVideoBatches.delete(requestId);
+        reject(new Error('Hidden direct video batch timed out.'));
+      }, timeoutMs);
+      timeout.unref();
+      this.pendingVideoBatches.set(requestId, {
+        resolve: (value) => { cleanup(); resolve(value); },
+        reject: (err) => { cleanup(); reject(err); },
+        timeout,
+      });
+      signal?.addEventListener('abort', onAbort, { once: true });
+      window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH, request);
+    });
+  }
+
+  markVideoBatchEncoded(senderId: number, rawPayload: ExportEncodeVideoBatchResult): void {
+    this.assertSender(senderId);
+    const payload = ExportEncodeVideoBatchResultSchema.parse(rawPayload);
+    const pending = this.pendingVideoBatches.get(payload.requestId);
+    if (!pending) return;
+    clearTimeout(pending.timeout);
+    this.pendingVideoBatches.delete(payload.requestId);
+    pending.resolve(payload);
   }
 
   private rejectPendingRequests(error: Error): void {
@@ -902,6 +989,11 @@ export class HiddenWindowManager {
       clearTimeout(pending.timeout);
       pending.reject(error);
       this.pendingAacEncodes.delete(requestId);
+    }
+    for (const [requestId, pending] of this.pendingVideoBatches) {
+      clearTimeout(pending.timeout);
+      pending.reject(error);
+      this.pendingVideoBatches.delete(requestId);
     }
     if (this.pendingLoad) {
       clearTimeout(this.pendingLoad.timeout);

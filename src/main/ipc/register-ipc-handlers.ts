@@ -6,6 +6,7 @@ import {
 import type {
   ExportCancelResponse,
   ExportEncodeAacResult,
+  ExportEncodeVideoBatchResult,
   ExportFrameFailed,
   ExportFrameTransportReady,
   ExportStartResponse,
@@ -29,6 +30,7 @@ interface IpcHandlerDependencies {
   markFrameReady: (senderId: number, payload: ExportFrameTransportReady) => void;
   markFrameFailed: (senderId: number, payload: ExportFrameFailed) => void;
   markAacEncoded?: (senderId: number, payload: ExportEncodeAacResult) => void;
+  markVideoBatchEncoded?: (senderId: number, payload: ExportEncodeVideoBatchResult) => void;
   startFormalExport?: (
     request: ExportStartFormalRequest,
   ) => Promise<ExportStartResponse>;
@@ -79,6 +81,10 @@ export function registerIpcHandlers(
   const onAacEncoded = (event: IpcMainEvent, payload: ExportEncodeAacResult) => {
     if (!acceptHiddenNotification(event, IPC_CHANNELS.EXPORT_ENCODE_AAC_RESULT)) return;
     dependencies.markAacEncoded?.(event.sender.id, payload);
+  };
+  const onVideoBatchEncoded = (event: IpcMainEvent, payload: ExportEncodeVideoBatchResult) => {
+    if (!acceptHiddenNotification(event, IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH_RESULT)) return;
+    dependencies.markVideoBatchEncoded?.(event.sender.id, payload);
   };
 
   ipc.handle(appInvoke.ping, (event, rawRequest: unknown) => {
@@ -140,6 +146,7 @@ export function registerIpcHandlers(
   ipc.on(IPC_CHANNELS.EXPORT_FRAME_READY, onFrameReady);
   ipc.on(IPC_CHANNELS.EXPORT_FRAME_FAILED, onFrameFailed);
   ipc.on(IPC_CHANNELS.EXPORT_ENCODE_AAC_RESULT, onAacEncoded);
+  ipc.on(IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH_RESULT, onVideoBatchEncoded);
 
   return () => {
     ipc.dispose();

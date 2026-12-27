@@ -53,6 +53,7 @@ import { WorkerPngEncoder } from './worker-png-encoder';
 import { canEncodePngSnapshot } from './png-encode-core';
 import { encodeAacWithWebCodecs } from './webcodecs-aac-encoder';
 import { DirectFormalSession } from './direct-formal-session';
+import { DirectBatchCoordinator } from './direct-batch-coordinator';
 import { storeExportVideoFrame, touchExportVideoFrame } from '../shared/export-video-frame-cache';
 
 const exportStageDrawMode = parseExportDrawMode(
@@ -195,6 +196,7 @@ export function ExportRendererApp(): React.JSX.Element {
   const cancelledJobIdsRef = useRef(new Set<string>());
   const workerPngEncoderRef = useRef<WorkerPngEncoder | null>(null);
   const directSessionRef = useRef<DirectFormalSession | null>(null);
+  const directBatchRef = useRef<DirectBatchCoordinator | null>(null);
   const directPainterDisabled = useMemo(
     () => new URLSearchParams(window.location.search).get('directPainter') === '0',
     [],
@@ -571,9 +573,22 @@ export function ExportRendererApp(): React.JSX.Element {
         }),
       );
     });
+    const removeEncodeVideoBatchListener = window.pandaStageHidden.onEncodeVideoBatch?.((request) => {
+      const coordinator = directBatchRef.current ?? (directBatchRef.current = new DirectBatchCoordinator());
+      void coordinator.encodeBatch(request).then(
+        (result) => window.pandaStageHidden.videoBatchEncoded?.(result),
+        (err) => window.pandaStageHidden.videoBatchEncoded?.({
+          requestId: request.requestId,
+          jobId: request.jobId,
+          ok: false,
+          error: err instanceof Error ? err.message : 'Direct video batch encode failed.',
+        }),
+      );
+    });
     const removeCancelListener = window.pandaStageHidden.onCancelExport(
       ({ jobId }) => {
         cancelledJobIdsRef.current.add(jobId);
+        directBatchRef.current?.cancel(jobId);
         const cancellingLoadedJob = loadedJobIdRef.current === jobId;
         if (cancellingLoadedJob) {
           clearVideoFrameUrls();
@@ -607,6 +622,8 @@ export function ExportRendererApp(): React.JSX.Element {
       clearFormalAssetUrls();
       directSessionRef.current?.dispose();
       directSessionRef.current = null;
+      directBatchRef.current?.dispose();
+      directBatchRef.current = null;
       workerPngEncoderRef.current?.close('Hidden export page is closing.');
       workerPngEncoderRef.current = null;
     };
@@ -618,12 +635,15 @@ export function ExportRendererApp(): React.JSX.Element {
       window.removeEventListener('pagehide', closeEncoderOnPageHide);
       directSessionRef.current?.dispose();
       directSessionRef.current = null;
+      directBatchRef.current?.dispose();
+      directBatchRef.current = null;
       workerPngEncoderRef.current?.close('Hidden export renderer unmounted.');
       workerPngEncoderRef.current = null;
       removeLoadListener();
       removeFormalLoadListener();
       removeFrameListener();
       removeEncodeAacListener?.();
+      removeEncodeVideoBatchListener?.();
       removeCancelListener();
     };
   }, [acknowledgeFormalLoad, acknowledgeLoad, clearFormalAssetUrls, clearVideoFrameUrls, failFrame]);

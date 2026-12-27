@@ -1,8 +1,5 @@
-import {
-  DEFAULT_SUBTITLE_STROKE_COLOR,
-  PROJECT_HEIGHT,
-  type SubtitleStyle,
-} from '../../../domain';
+import { PROJECT_HEIGHT } from '../../../domain/constants';
+import { DEFAULT_SUBTITLE_STROKE_COLOR, type SubtitleStyle } from '../../../domain/models/subtitle';
 import type { ActiveSubtitleCaption } from '../../../shared/preview/dialogue-subtitle';
 import {
   DEFAULT_SUBTITLE_STYLE,
