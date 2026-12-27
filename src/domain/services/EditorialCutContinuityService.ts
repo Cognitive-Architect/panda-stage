@@ -16,9 +16,8 @@ import { resolveDirectCutOutputSamples } from '../selectors/projectTime';
 import { prepareShotCamera } from '../shot-camera';
 import { frameIndexForTimeMs, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { saveEditorialSequence, sequencesReferencingShot } from './EditorialSequenceService';
-import { describeStageLayerTarget } from './StagePickService';
+import { prepareStageLayerTargets } from './StagePickService';
 
-const MAX_CUT_CONTINUITY_APPROVALS = 64;
 const digest = (value: unknown) => bytesToHex(sha256(stableReceiptJson(value)));
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
 const angularDeltaDeg = (a: number, b: number) => round3(Math.abs(((((b - a) % 360) + 540) % 360) - 180));
@@ -88,6 +87,7 @@ export interface EditorialCutLayerState {
   readonly activeSkinId?: string | null;
   readonly poseDigest?: string;
   readonly assetSha256?: string;
+  readonly artworkTransformDigest?: string;
 }
 
 export interface EditorialCutSubjectMetrics {
@@ -101,6 +101,7 @@ export interface EditorialCutSubjectMetrics {
   readonly expressionChanged?: boolean;
   readonly skinChanged?: boolean;
   readonly assetChanged?: boolean;
+  readonly artworkTransformChanged?: boolean;
   readonly poseChanged?: boolean;
   readonly centerDeltaPx?: number;
   readonly zoomDelta?: number;
@@ -108,7 +109,7 @@ export interface EditorialCutSubjectMetrics {
 
 export interface EditorialCutSubjectEvidence {
   readonly key: string;
-  readonly kind: 'camera' | 'asset' | 'character' | 'unmatched';
+  readonly kind: 'camera' | 'member' | 'asset' | 'character' | 'unmatched';
   readonly label: string;
   readonly status: 'within-tolerance' | 'difference' | 'unknown';
   readonly reason?: string;
@@ -158,8 +159,10 @@ function buildJumpTarget(
   side: EditorialCutSideEndpoint,
   layer?: { readonly id: string; readonly name: string; readonly locked: boolean; readonly editable?: boolean; readonly blockReason?: string },
 ): EditorialCutJumpTarget {
-  let editable = !side.shotFinalized;
-  let editBlockReason = side.shotFinalized ? '该镜头已定稿' : undefined;
+  let editable = !side.shotFinalized && !side.pinnedNonActiveTake;
+  let editBlockReason = side.pinnedNonActiveTake
+    ? `请先切换至演法「${side.takeName}」再定位`
+    : side.shotFinalized ? '该镜头已定稿' : undefined;
   if (editable && layer) {
     if (layer.locked) {
       editable = false;
@@ -190,23 +193,13 @@ function buildJumpTarget(
 
 function readLayerState(
   project: Project,
-  view: Project,
+  describe: ReturnType<typeof prepareStageLayerTargets>,
   sequenceId: string,
   side: EditorialCutSideEndpoint,
-  shot: Shot,
   layer: Layer,
-  explicitAssetSha256?: string,
 ): { state?: EditorialCutLayerState; target: EditorialCutJumpTarget; unavailableReason?: string } {
   try {
-    const described = describeStageLayerTarget({
-      project: view,
-      shotId: shot.id,
-      layerId: layer.id,
-      timeMs: side.sourceTimeMs,
-      throughCamera: true,
-      location: { sequenceId, occurrenceId: side.occurrenceId },
-    });
-    const { evaluated, description } = described;
+    const { evaluated, description, projected, visual } = describe(layer.id);
     const blockReason = description.missingAssetIds.length
       ? '缺少所需素材'
       : description.parentSpaceUnavailable
@@ -222,7 +215,7 @@ function readLayerState(
     if (description.missingAssetIds.length || description.parentSpaceUnavailable) {
       return { target, unavailableReason: blockReason };
     }
-    const visible = evaluated.visible && evaluated.opacity > 0.01 && !evaluated.control;
+    const visible = projected && evaluated.visible && evaluated.opacity > 0 && !evaluated.control;
     const worldTransform = decomposeWorldTransform(description.worldMatrix);
     const charId = layer.source.kind === 'character' ? layer.source.characterId : undefined;
     const character = charId ? project.characters.find(row => row.id === charId) : undefined;
@@ -231,8 +224,16 @@ function readLayerState(
       ? (character?.expressions?.find(row => row.id === expressionId)?.name ?? null)
       : charId ? null : undefined;
     const activeSkinId = charId ? (evaluated.activeSkinId ?? null) : undefined;
-    const resolvedAsset = evaluated.assetId ? project.assets.find(row => row.id === evaluated.assetId) : undefined;
-    const assetSha256 = explicitAssetSha256 ?? resolvedAsset?.sha256;
+    const artwork = visual.resources.required.map(ref => project.assets.find(asset => asset.id === ref.assetId)?.sha256);
+    if ((charId || layer.source.kind === 'asset') && (!artwork.length || artwork.some(sha => !sha))) {
+      return { target, unavailableReason: '当前画稿缺少内容摘要。' };
+    }
+    const assetSha256 = artwork.length > 1 ? digest(artwork) : artwork[0];
+    const artworkTransformDigest = digest({
+      parts: visual.parts.map(({ localRect, imageTransform, rotationDeg, flipX, visible, opacity }) =>
+        ({ localRect, imageTransform, rotationDeg, flipX, visible, opacity })),
+      head: visual.headGroup && { pivot: visual.headGroup.pivot, transform: visual.headGroup.transform },
+    });
     const poseDigest = charId && evaluated.characterBonePose?.length
       ? digest(evaluated.characterBonePose)
       : undefined;
@@ -250,6 +251,7 @@ function readLayerState(
       ...(charId ? { expressionId, expressionName, activeSkinId } : {}),
       ...(poseDigest ? { poseDigest } : {}),
       ...(assetSha256 ? { assetSha256 } : {}),
+      artworkTransformDigest,
     };
     return { state, target };
   } catch (error) {
@@ -264,6 +266,11 @@ function readLayerState(
       unavailableReason: error instanceof Error ? error.message : '图层求值失败',
     };
   }
+}
+
+// A rename changes the UI label, not the picture the director reviewed.
+function approvalState(state: EditorialCutLayerState) {
+  return { ...state, layerName: undefined, expressionName: undefined };
 }
 
 function matchApproval(
@@ -311,10 +318,11 @@ function compareStates(leftState: EditorialCutLayerState, rightState: EditorialC
   const expressionChanged = leftState.expressionId !== undefined && leftState.expressionId !== rightState.expressionId;
   const skinChanged = leftState.activeSkinId !== undefined && leftState.activeSkinId !== rightState.activeSkinId;
   const assetChanged = Boolean(leftState.assetSha256 && rightState.assetSha256 && leftState.assetSha256 !== rightState.assetSha256);
+  const artworkTransformChanged = leftState.artworkTransformDigest !== rightState.artworkTransformDigest;
   const poseChanged = (leftState.poseDigest ?? '') !== (rightState.poseDigest ?? '');
   const changed = worldDeltaPx > 2 || (displayDeltaPx !== undefined && displayDeltaPx > 2) ||
     rotationDeltaDeg > 0.5 || scaleDelta > 0.01 || opacityDelta > 0.05 ||
-    flipChanged || visibilityChanged || expressionChanged || skinChanged || assetChanged || poseChanged;
+    flipChanged || visibilityChanged || expressionChanged || skinChanged || assetChanged || artworkTransformChanged || poseChanged;
   return {
     status: changed ? 'difference' : 'within-tolerance',
     metrics: {
@@ -328,6 +336,7 @@ function compareStates(leftState: EditorialCutLayerState, rightState: EditorialC
       ...(leftState.expressionId !== undefined ? { expressionChanged } : {}),
       ...(leftState.activeSkinId !== undefined ? { skinChanged } : {}),
       ...(assetChanged ? { assetChanged } : {}),
+      ...(artworkTransformChanged ? { artworkTransformChanged } : {}),
       ...(poseChanged ? { poseChanged } : {}),
     },
   };
@@ -351,7 +360,7 @@ function groupLayersBy(layers: readonly Layer[], selectId: (layer: Layer) => str
 
 /** Inspect a single adjacent hard cut in an editorial sequence.
  * Uses formal camera/stage evaluation and matches only unique stable identities
- * (camera, shared image assetId+sha256, shared characterId). Ambiguous or
+ * (camera, shared scene member, shared image assetId+sha256, shared characterId). Ambiguous or
  * single-sided objects remain explicitly `unknown`. */
 export function inspectEditorialCutContinuity(
   project: Project,
@@ -372,7 +381,7 @@ export function inspectEditorialCutContinuity(
     if (!leftSpan?.occurrence || !rightSpan?.occurrence || rightSpan.index !== leftSpan.index + 1)
       return unavailable('请选择同一序列中相邻的前后两次出场。');
     if (rightSpan.transitionMs > 0)
-      return unavailable('该切点包含重叠转场，暂只核对普通硬切；不重算转场算法。');
+      return unavailable('此处有重叠转场，仅支持普通硬切。');
     if (leftSpan.reverse || rightSpan.reverse || leftSpan.occurrence.exchange?.gap || rightSpan.occurrence.exchange?.gap)
       return unavailable('倒放或占位片段暂不适用跨切连续性核对。');
 
@@ -426,6 +435,18 @@ export function inspectEditorialCutContinuity(
       leftTakeId: left.takeId, rightTakeId: right.takeId,
       leftSourceTimeMs: left.sourceTimeMs, rightSourceTimeMs: right.sourceTimeMs,
     };
+    const prepareSide = (side: EditorialCutSideEndpoint, graphicFrameTimeMs: number) => {
+      let describe: ReturnType<typeof prepareStageLayerTargets> | undefined;
+      return (layerId: string) => {
+        describe ??= prepareStageLayerTargets({
+          project: view, shotId: side.shotId, timeMs: side.sourceTimeMs,
+          location: { sequenceId, occurrenceId: side.occurrenceId },
+        }, graphicFrameTimeMs);
+        return describe(layerId);
+      };
+    };
+    const describeLeft = prepareSide(left, leftEvalTimeMs);
+    const describeRight = prepareSide(right, rightEvalTimeMs);
     const approvals = sequence.cutContinuityApprovals ?? [];
     const subjects: EditorialCutSubjectEvidence[] = [];
     const seenApprovalKeys = new Set<string>();
@@ -452,15 +473,14 @@ export function inspectEditorialCutContinuity(
     const matchedRightIds = new Set<string>();
 
     const inspectMatchedPair = (params: {
-      kind: 'asset' | 'character';
+      kind: 'asset' | 'character' | 'member';
       id: string;
       label: string;
       lGroup: readonly Layer[];
       rGroup: readonly Layer[];
       unavailableReason?: string;
-      explicitAssetSha256?: string;
     }) => {
-      const { kind, id, label, lGroup, rGroup, unavailableReason, explicitAssetSha256 } = params;
+      const { kind, id, label, lGroup, rGroup, unavailableReason } = params;
       for (const layer of lGroup) matchedLeftIds.add(layer.id);
       for (const layer of rGroup) matchedRightIds.add(layer.id);
       const key = `${kind}:${id}`;
@@ -468,7 +488,7 @@ export function inspectEditorialCutContinuity(
       if (lGroup.length !== 1 || rGroup.length !== 1) {
         subjects.push({
           key, kind, label, status: 'unknown',
-          reason: `同镜存在多个同一${kind === 'asset' ? '素材' : '角色'}实例，缺稳定配对身份；保留未知。`,
+          reason: `同镜存在多个同一${kind === 'asset' ? '素材' : '角色'}实例，缺稳定配对身份。`,
           ...matchApproval(project, sequenceId, left, right, key, 'unknown', undefined, approvals),
         });
         return;
@@ -482,19 +502,19 @@ export function inspectEditorialCutContinuity(
         });
         return;
       }
-      const lRead = readLayerState(project, view, sequenceId, left, leftSpan.shot, lGroup[0]!, explicitAssetSha256);
-      const rRead = readLayerState(project, view, sequenceId, right, rightSpan.shot, rGroup[0]!, explicitAssetSha256);
+      const lRead = readLayerState(project, describeLeft, sequenceId, left, lGroup[0]!);
+      const rRead = readLayerState(project, describeRight, sequenceId, right, rGroup[0]!);
       if (!lRead.state || !rRead.state) {
         subjects.push({
           key, kind, label, status: 'unknown',
-          reason: lRead.unavailableReason ?? rRead.unavailableReason ?? '素材或坐标不可核对；保留未知。',
+          reason: lRead.unavailableReason ?? rRead.unavailableReason ?? '素材或坐标不可核对。',
           ...matchApproval(project, sequenceId, left, right, key, 'unknown', undefined, approvals),
           leftTarget: lRead.target, rightTarget: rRead.target,
         });
         return;
       }
       const { status, metrics } = compareStates(lRead.state, rRead.state);
-      const scopeDigest = digest({ ...cutTimingBasis, kind, id, leftState: lRead.state, rightState: rRead.state });
+      const scopeDigest = digest({ ...cutTimingBasis, kind, id, leftState: approvalState(lRead.state), rightState: approvalState(rRead.state) });
       subjects.push({
         key, kind, label, status, scopeDigest,
         ...matchApproval(project, sequenceId, left, right, key, status, scopeDigest, approvals),
@@ -503,9 +523,38 @@ export function inspectEditorialCutContinuity(
       });
     };
 
+    // Shared scene membership disambiguates multiple copies of the same artwork.
+    // A missing counterpart must not fall back to a different member with the same image.
+    const leftLink = leftSpan.shot.sharedSceneLink;
+    const rightLink = rightSpan.shot.sharedSceneLink;
+    const scene = leftLink && leftLink.sharedSceneId === rightLink?.sharedSceneId
+      ? project.sharedScenes?.find(s => s.id === leftLink.sharedSceneId)
+      : undefined;
+    const freeLayers = (layers: readonly Layer[], link: Shot['sharedSceneLink']) => {
+      if (!scene || !link) return layers;
+      const bound = new Set(Object.values(link.memberLayerIds));
+      return layers.filter(layer => !bound.has(layer.id));
+    };
+    if (scene && leftLink && rightLink) {
+      const leftById = new Map(leftLayers.map(layer => [layer.id, layer]));
+      const rightById = new Map(rightLayers.map(layer => [layer.id, layer]));
+      for (const member of scene.members) {
+        const a = leftById.get(leftLink.memberLayerIds[member.memberId]!);
+        const b = rightById.get(rightLink.memberLayerIds[member.memberId]!);
+        if (!a || !b) continue;
+        const supported = [a, b].every(l => l.source.kind === 'asset' || l.source.kind === 'character');
+        inspectMatchedPair({
+          kind: 'member', id: `${scene.id}:${member.memberId}`, label: member.name, lGroup: [a], rGroup: [b],
+          unavailableReason: supported ? undefined : '当前布景成员的画稿类型无法核对。',
+        });
+      }
+    }
+    const freeLeft = freeLayers(leftLayers, leftLink);
+    const freeRight = freeLayers(rightLayers, rightLink);
+
     // 2. Shared image assets (stable identity = assetId + sha256, unique 1-to-1 on both sides)
-    const leftAssets = groupLayersBy(leftLayers, l => (l.source.kind === 'asset' ? l.source.assetId : undefined));
-    const rightAssets = groupLayersBy(rightLayers, l => (l.source.kind === 'asset' ? l.source.assetId : undefined));
+    const leftAssets = groupLayersBy(freeLeft, l => (l.source.kind === 'asset' ? l.source.assetId : undefined));
+    const rightAssets = groupLayersBy(freeRight, l => (l.source.kind === 'asset' ? l.source.assetId : undefined));
     for (const [assetId, lGroup] of leftAssets) {
       const rGroup = rightAssets.get(assetId);
       if (!rGroup) continue;
@@ -513,55 +562,54 @@ export function inspectEditorialCutContinuity(
       inspectMatchedPair({
         kind: 'asset', id: assetId, label: asset?.name ?? lGroup[0]!.name, lGroup, rGroup,
         unavailableReason: !asset || asset.kind !== 'image' || !asset.sha256
-          ? '素材缺少内容摘要或非普通图像，无法核对跨镜身份；保留未知。' : undefined,
-        explicitAssetSha256: asset?.sha256,
+          ? '素材缺少内容摘要或非普通图像，无法核对跨镜身份。' : undefined,
       });
     }
 
     // 3. Shared characters (stable identity = characterId, unique 1-to-1 on both sides)
-    const leftChars = groupLayersBy(leftLayers, l => (l.source.kind === 'character' ? l.source.characterId : undefined));
-    const rightChars = groupLayersBy(rightLayers, l => (l.source.kind === 'character' ? l.source.characterId : undefined));
+    const leftChars = groupLayersBy(freeLeft, l => (l.source.kind === 'character' ? l.source.characterId : undefined));
+    const rightChars = groupLayersBy(freeRight, l => (l.source.kind === 'character' ? l.source.characterId : undefined));
     for (const [characterId, lGroup] of leftChars) {
       const rGroup = rightChars.get(characterId);
       if (!rGroup) continue;
       const character = project.characters.find(row => row.id === characterId);
       inspectMatchedPair({
         kind: 'character', id: characterId, label: character?.name ?? lGroup[0]!.name, lGroup, rGroup,
-        unavailableReason: !character ? '角色定义缺失；保留未知。' : undefined,
+        unavailableReason: !character ? '角色定义缺失。' : undefined,
       });
     }
 
     // 4. Single-sided / unmatched layers remain explicitly `unknown` with jump targets (never guess by name)
-    const pushUnmatched = (sideKey: 'left' | 'right', side: EditorialCutSideEndpoint, shot: Shot, layers: readonly Layer[], matched: ReadonlySet<string>) => {
+    const pushUnmatched = (sideKey: 'left' | 'right', side: EditorialCutSideEndpoint, layers: readonly Layer[], matched: ReadonlySet<string>) => {
       for (const layer of layers) {
         if (matched.has(layer.id)) continue;
-        const read = readLayerState(project, view, sequenceId, side, shot, layer);
+        const read = readLayerState(project, sideKey === 'left' ? describeLeft : describeRight, sequenceId, side, layer);
         subjects.push({
           key: `unmatched:${sideKey}:${layer.id}`, kind: 'unmatched', label: layer.name, status: 'unknown',
-          reason: sideKey === 'left' ? '仅切前出现，切后无同源配对；保留未知。' : '仅切后出现，切前无同源配对；保留未知。',
+          reason: sideKey === 'left' ? '仅切前出现，切后无同源配对。' : '仅切后出现，切前无同源配对。',
           approvalStatus: 'none',
           ...(read.state ? (sideKey === 'left' ? { leftState: read.state } : { rightState: read.state }) : {}),
           ...(sideKey === 'left' ? { leftTarget: read.target } : { rightTarget: read.target }),
         });
       }
     };
-    pushUnmatched('left', left, leftSpan.shot, leftLayers, matchedLeftIds);
-    pushUnmatched('right', right, rightSpan.shot, rightLayers, matchedRightIds);
+    pushUnmatched('left', left, leftLayers, matchedLeftIds);
+    pushUnmatched('right', right, rightLayers, matchedRightIds);
 
     // 5. Surface any orphaned saved approvals on this cut seam as explicitly `stale` so they stay visible and revocable.
     for (const saved of approvals) {
       if (saved.leftOccurrenceId !== leftOccurrenceId || saved.rightOccurrenceId !== rightOccurrenceId) continue;
       if (seenApprovalKeys.has(saved.subjectKey)) continue;
+      const [kind, id, memberId] = saved.subjectKey.split(':');
+      const member = project.sharedScenes?.find(s => s.id === id)?.members.find(m => m.memberId === memberId);
       subjects.push({
         key: saved.subjectKey,
-        kind: saved.subjectKey.startsWith('asset:') ? 'asset' : saved.subjectKey.startsWith('character:') ? 'character' : 'camera',
-        label: saved.subjectKey.startsWith('asset:')
-          ? (project.assets.find(a => a.id === saved.subjectKey.slice(6))?.name ?? '已移除素材')
-          : saved.subjectKey.startsWith('character:')
-            ? (project.characters.find(c => c.id === saved.subjectKey.slice(10))?.name ?? '已移除角色')
-            : '机位',
+        kind: kind === 'asset' || kind === 'character' || kind === 'member' ? kind : 'camera',
+        label: kind === 'asset' ? (project.assets.find(a => a.id === id)?.name ?? '已移除素材')
+          : kind === 'character' ? (project.characters.find(c => c.id === id)?.name ?? '已移除角色')
+          : kind === 'member' ? (member?.name ?? '已移除布景成员') : '机位',
         status: 'unknown',
-        reason: '原认可对象在切点两侧已不再配对，旧认可已过期。',
+        reason: '原认可对象不再成对出现。',
         approvalStatus: 'stale',
         approvalReason: saved.reason,
       });
@@ -625,9 +673,6 @@ export function approveEditorialCutContinuity(
   const existing = prior.find(sameSlot);
   if (existing && stableReceiptJson(existing) === stableReceiptJson(approval)) return project;
   const nextApprovals = [...prior.filter(row => !sameSlot(row)), approval];
-  if (nextApprovals.length > MAX_CUT_CONTINUITY_APPROVALS) {
-    throw new Error(`同一序列最多保留 ${MAX_CUT_CONTINUITY_APPROVALS} 条跨切跳切认可，请先撤回旧认可。`);
-  }
   return saveEditorialSequence(project, {
     ...sequence,
     cutContinuityApprovals: nextApprovals,

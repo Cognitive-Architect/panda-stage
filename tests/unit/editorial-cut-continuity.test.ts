@@ -7,6 +7,9 @@ import {
   inspectEditorialCutContinuity,
   revokeEditorialCutContinuityApproval,
 } from '../../src/domain/services/EditorialCutContinuityService';
+import { LayerMotionService } from '../../src/domain/services/LayerMotionService';
+import { createShotFromSharedScene, extractSharedSceneFromShot } from '../../src/domain/services/SharedSceneService';
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { replaceEditorialOccurrences } from '../../src/domain/services/EditorialSequenceService';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -296,6 +299,124 @@ it('inspects hard-cut continuity across Shots 15-17, approves one intentional ju
   expect(afterRevoke.subjects.find(s => s.key === 'camera')).toMatchObject({ approvalStatus: 'none' });
 });
 
+it('reads authored frame switches at an outgoing 541ms sample without moving it past the trim (#2250)', () => {
+  const f = buildShots15to17Fixture();
+  const project = ProjectSchema.parse({
+    ...f.project,
+    shots: f.project.shots.map(shot => shot.id !== f.shot16Id ? shot : {
+      ...shot,
+      timelineEvents: [
+        { id: randomUUID(), type: 'expression', layerId: shot.layers[3]!.id, startMs: 542, endMs: 542,
+          expressionId: IDS.expressionAngry, switchClock: 'frame' },
+        { id: randomUUID(), type: 'visibility', layerId: f.shot16DoorId, startMs: 542, endMs: 542,
+          visible: false, switchClock: 'frame' },
+      ],
+    }),
+    editorialSequences: f.project.editorialSequences!.map(seq => ({
+      ...seq, occurrences: seq.occurrences.map(occ => occ.id !== f.occ16 ? occ : { ...occ, sourceOutMs: 542 }),
+    })),
+  });
+  const report = inspectEditorialCutContinuity(project, f.seqId, f.occ16, f.occ17);
+  if (report.status !== 'ready') throw Error(report.reason);
+  expect(report.left.sourceTimeMs).toBe(541);
+  expect(report.subjects.find(s => s.key === `character:${IDS.character}`)).toMatchObject({
+    leftState: { expressionId: IDS.expressionAngry }, metrics: { expressionChanged: false },
+  });
+  expect(report.subjects.find(s => s.key === `asset:${f.doorAssetId}`)).toMatchObject({
+    leftState: { visible: false }, metrics: { visibilityChanged: true },
+  });
+});
+
+it('keeps approval on a label-only edit and treats unverifiable character artwork as unknown (#2250)', () => {
+  const f = buildShots15to17Fixture();
+  const approved = approveEditorialCutContinuity(f.project, {
+    sequenceId: f.seqId, leftOccurrenceId: f.occ16, rightOccurrenceId: f.occ17,
+    subjectKey: `asset:${f.doorAssetId}`, reason: '故意换构图',
+  });
+  const changed = ProjectSchema.parse({
+    ...approved,
+    assets: approved.assets.map(a => a.id === IDS.assetChar2 ? { ...a, sha256: undefined } : a),
+    shots: approved.shots.map(shot => shot.id !== f.shot16Id ? shot : {
+      ...shot, layers: shot.layers.map(l => l.id === f.shot16DoorId ? { ...l, name: '左门板' } : l),
+    }),
+  });
+  const report = inspectEditorialCutContinuity(changed, f.seqId, f.occ16, f.occ17);
+  if (report.status !== 'ready') throw Error(report.reason);
+  expect.soft(report.subjects.find(s => s.key === `asset:${f.doorAssetId}`)).toMatchObject({ approvalStatus: 'approved' });
+  expect(report.subjects.find(s => s.key === `character:${IDS.character}`)).toMatchObject({ status: 'unknown' });
+});
+
+it('pairs two props using the same image by their shared scene members, even after a local adjustment (#2250)', () => {
+  const f = buildShots15to17Fixture();
+  const source = f.project.shots[0]!;
+  const sack = source.layers.find(l => l.source.kind === 'asset' && l.source.assetId === f.sackAssetId)!;
+  const second = { ...sack, id: randomUUID(), x: sack.x + 65, name: '第二袋', zIndex: 4 };
+  const extracted = extractSharedSceneFromShot(ProjectSchema.parse({
+    ...f.project, shots: [{ ...source, layers: [...source.layers, second] }, ...f.project.shots.slice(1)],
+  }), source.id, { name: '两袋', layerIds: [sack.id, second.id], linkSourceShot: true });
+  const next = createShotFromSharedScene(extracted.project, extracted.sharedScene.id, { name: '反打' });
+  const project = ProjectSchema.parse({
+    ...next.project, editorialSequences: f.project.editorialSequences!.map(seq => ({
+      ...seq, occurrences: [seq.occurrences[0], { ...seq.occurrences[1], shotId: next.shot.id }],
+    })),
+  });
+  const report = inspectEditorialCutContinuity(project, f.seqId, f.occ15, f.occ16);
+  if (report.status !== 'ready') throw Error(report.reason);
+  const members = report.subjects.filter(s => s.kind === 'member');
+  expect(members).toHaveLength(2);
+  for (const member of extracted.sharedScene.members) {
+    const row = members.find(s => s.key === `member:${extracted.sharedScene.id}:${member.memberId}`)!;
+    expect(row).toMatchObject({
+      leftTarget: { layerId: project.shots[0]!.sharedSceneLink!.memberLayerIds[member.memberId] },
+      rightTarget: { layerId: next.shot.sharedSceneLink!.memberLayerIds[member.memberId] },
+    });
+  }
+  expect(report.subjects.some(s => s.key === `asset:${f.sackAssetId}`)).toBe(false);
+  const moved = new LayerMotionService().applyTransform(project, {
+    shotId: next.shot.id, layerId: members[1]!.rightTarget!.layerId!, timeMs: 0, autoKey: false,
+  }, { x: 1300 });
+  const saved = approveEditorialCutContinuity(moved, {
+    sequenceId: f.seqId, leftOccurrenceId: f.occ15, rightOccurrenceId: f.occ16,
+    subjectKey: members[1]!.key, reason: '只移第二袋',
+  });
+  const reopened = inspectEditorialCutContinuity(ProjectSchema.parse(saved), f.seqId, f.occ15, f.occ16);
+  if (reopened.status !== 'ready') throw Error(reopened.reason);
+  expect(reopened.subjects.find(s => s.key === members[1]!.key)?.approvalStatus).toBe('approved');
+  expect(reopened.subjects.find(s => s.key === members[0]!.key)?.approvalStatus).toBe('none');
+});
+
+it('keeps faint layers, reports near-plane clipping, and expires only a re-registered image (#2250)', () => {
+  const f = buildShots15to17Fixture();
+  const camera = { mode: 'manual', keys: [{ timeMs: 0, centerX: 960, centerY: 540, zoom: 2, rotationDeg: 0, interpolationToNext: 'linear' }] };
+  const project = ProjectSchema.parse({
+    ...f.project, shots: f.project.shots.map(shot => ({
+      ...shot, ...(shot.id === f.shot17Id ? { camera } : {}),
+      layers: shot.layers.map(l => l.id === f.shot16SackId || l.id === f.shot17SackId ? { ...l, depth: -500, opacity: 0.01 } : l),
+    })),
+  });
+  const report = inspectEditorialCutContinuity(project, f.seqId, f.occ16, f.occ17);
+  if (report.status !== 'ready') throw Error(report.reason);
+  expect.soft(report.subjects.find(s => s.key === `asset:${f.sackAssetId}`)).toMatchObject({
+    leftState: { visible: true }, rightState: { visible: false, display: null }, metrics: { visibilityChanged: true },
+  });
+  const approved = approveEditorialCutContinuity(project, {
+    sequenceId: f.seqId, leftOccurrenceId: f.occ16, rightOccurrenceId: f.occ17,
+    subjectKey: `asset:${f.doorAssetId}`, reason: '平移门板',
+  });
+  const changed = ProjectSchema.parse({
+    ...approved, shots: approved.shots.map(shot => shot.id !== f.shot16Id ? shot : {
+      ...shot, layers: shot.layers.map(l => l.id !== f.shot16DoorId ? l : {
+        ...l, source: { ...l.source, artworkRegistration: { scale: 1, x: -180, y: -430, rotationDeg: 0 } },
+      }),
+    }),
+  });
+  const after = inspectEditorialCutContinuity(changed, f.seqId, f.occ16, f.occ17);
+  if (after.status !== 'ready') throw Error(after.reason);
+  expect(after.subjects.find(s => s.key === `asset:${f.doorAssetId}`)).toMatchObject({
+    approvalStatus: 'stale', metrics: { artworkTransformChanged: true },
+  });
+});
+
 it('handles Shot 15->16 within-tolerance cut, unavailable transitions, finalized/locked/shared targets, foreign project copy, and orphaned approvals (#2250)', () => {
   const f = buildShots15to17Fixture();
 
@@ -562,6 +683,30 @@ it('executes editorial.cut-continuity inspect, jump, approve (1-undo/redo), stal
     const afterRevoke = inspectEditorialCutContinuity(editorProjectStore.getSnapshot()!.project, f.seqId, f.occ16, f.occ17);
     if (afterRevoke.status !== 'ready') throw Error(afterRevoke.reason);
     expect(afterRevoke.subjects.find(s => s.key === doorSubject.key)).toMatchObject({ approvalStatus: 'none' });
+
+    // A pinned preview is still available, but the active take must not be selected for editing.
+    editorProjectStore.editProject(project => {
+      const next = editShotTake(project, f.shot16Id, { kind: 'fork', name: '另一个版本' });
+      const takeId = next.shotTakes!.find(set => set.shotId === f.shot16Id)!.takes[0]!.id;
+      return {
+        ...next,
+        editorialSequences: next.editorialSequences!.map(seq => ({
+          ...seq, occurrences: seq.occurrences.map(occ => occ.id === f.occ16 ? { ...occ, takeId } : occ),
+        })),
+      };
+    }, '固定原演法');
+    shotStore.select(f.shot17Id);
+    selectionStore.clear();
+    const beforePinJump = editorProjectStore.getSnapshot();
+    const pinned = run({
+      kind: 'jump', sequenceId: f.seqId, leftOccurrenceId: f.occ16, rightOccurrenceId: f.occ17,
+      side: 'left', subjectKey: doorSubject.key,
+    });
+    expect(pinned).toMatchObject({ ok: true, data: {
+      jumped: false, requiresTakeSwitch: true, target: { editable: false, layerId: f.shot16DoorId },
+    } });
+    expect(shotStore.getCurrentShotId()).toBe(f.shot17Id);
+    expect(editorProjectStore.getSnapshot()).toBe(beforePinJump);
   } finally {
     editorProjectStore.clear();
   }

@@ -86,7 +86,7 @@ export const EditorialSequenceSchema = z.strictObject({
   range: EditorialRangeSchema.optional(),
   audioMix: EditorialAudioMixSchema.optional(),
   transitionChoices: z.array(EditorialTransitionReceiptSchema).max(64).optional(),
-  cutContinuityApprovals: z.array(EditorialCutContinuityApprovalSchema).max(64)
+  cutContinuityApprovals: z.array(EditorialCutContinuityApprovalSchema)
     .refine(rows => new Set(rows.map(row => `${row.leftOccurrenceId}/${row.rightOccurrenceId}/${row.subjectKey}`)).size === rows.length,
       '同一切口与对象只保留一条跳切认可。').optional(),
   subtitleCues: z.array(EditorialSubtitleSchema).max(4096).optional(),

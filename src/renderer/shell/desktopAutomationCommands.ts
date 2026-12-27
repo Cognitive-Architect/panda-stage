@@ -1193,9 +1193,10 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
         if (!subject) return fail('INVALID_REQUEST', '未在当前切点找到对应的核对对象。');
         const target = action.side === 'left' ? subject.leftTarget : subject.rightTarget;
         if (!target) return fail('INVALID_REQUEST', '该对象仅存在于切点另一侧。');
-        if (!jumpToEditorialCutTarget(current.project, target)) return fail('INVALID_REQUEST', '找不到对应源镜头。');
+        const jumped = jumpToEditorialCutTarget(current.project, target);
+        if (!jumped && !target.pinnedNonActiveTake) return fail('INVALID_REQUEST', '找不到对应源镜头或图层。');
         return outcome(current.revision, {
-          jumped: true,
+          jumped,
           target,
           requiresTakeSwitch: target.pinnedNonActiveTake,
           sharedOccurrenceWarning: target.sharedOccurrenceCount > 1,

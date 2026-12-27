@@ -901,11 +901,11 @@ Agent 用 `editorial.vertical-cut`（`session/expectedRevision/action`）。`for
 
 ### 跨切点连续性核对与有意跳切认可（#2250）
 
-在「作品序列 → 跨切连续性」中，针对同一序列相邻普通硬切的前一输出帧（`F-1`）与后一输出帧（`F`），并排以正式渲染管线展示切前／切后画面，并核对机位（`camera`）、同源图像素材（唯一 `assetId` + `sha256`）与同角色（唯一 `characterId`）在切点两侧的世界坐标、画幅坐标、缩放、旋转、朝向、可见性与表情差异；仅单侧出现、同镜重名多实例或缺少摘要的对象明确保留 `unknown`，不靠图层名猜测。
+在「作品序列 → 跨切连续性」中，针对同一序列相邻普通硬切的前一输出帧（`F-1`）与后一输出帧（`F`），并排以正式渲染管线展示切前／切后画面，并核对机位（`camera`）、同一共享布景成员（`member:<sharedSceneId>:<memberId>`，优先于素材匹配）、同源图像素材（唯一 `assetId` + `sha256`）与同角色（唯一 `characterId`）在切点两侧的世界坐标、画幅坐标、缩放、旋转、朝向、可见性、画稿对位与表情差异；仅单侧出现、同镜多实例且缺少逐一绑定或缺少摘要的对象明确保留 `unknown`，不靠图层名猜测。
 
 Agent 与工作台共用 `editorial.cut-continuity`（`session/action`）：
 - `inspect { sequenceId, leftOccurrenceId, rightOccurrenceId, preview?: "left" | "right" }`：只读核对单处硬切；可选 `preview` 在切前／切后精确作品时钟打开正式预览。含重叠转场、倒放或占位片段时显式返回 `unavailable`。
-- `jump { sequenceId, leftOccurrenceId, rightOccurrenceId, side: "left" | "right", subjectKey? }`：只读定位到对应源镜头、源画格及目标图层，不改工程、不增撤销；若该出镜绑定非当前演法、复用多次或已定稿／锁定，显式回传提示而不静默改写。
+- `jump { sequenceId, leftOccurrenceId, rightOccurrenceId, side: "left" | "right", subjectKey? }`：只读定位到对应源镜头、源画格及目标图层，不改工程、不增撤销；绑定非当前演法时返回 `jumped: false, requiresTakeSwitch: true`，保留原选择，可用 `inspect` 预览绑定画格。源镜复用或定稿／锁定时返回相应提示。
 - `approve { expectedRevision, sequenceId, leftOccurrenceId, rightOccurrenceId, subjectKey, reason, expectedScopeDigest }`：仅对 `difference` 且身份明确的对象记录有意跳切认可，按 `(projectId, sequenceId, leftOccurrenceId, rightOccurrenceId, leftShotId, rightShotId, leftTakeId, rightTakeId, leftSourceTimeMs, rightSourceTimeMs, subjectKey, scopeDigest)` 作用域保存，一次撤销，不改任何源镜头、演法或共享场景；改动无关对象时保持有效，改动相关对象或切点时钟／演法时自动标为过期（`stale`）。
 - `revoke { expectedRevision, sequenceId, leftOccurrenceId, rightOccurrenceId, subjectKey }`：撤回单条认可，一次撤销。
 

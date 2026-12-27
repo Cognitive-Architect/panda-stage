@@ -3,11 +3,13 @@ import { IdSchema } from './common';
 
 const Time = z.number().int().nonnegative().safe();
 
-/** Stable cross-cut subject identity: camera, unique shared image asset, or unique shared character. */
-export const EditorialCutContinuitySubjectKeySchema = z.string().regex(
-  /^(camera|(?:asset|character):[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/u,
-  '请选择明确的机位、同源素材或同角色跨切对象。',
-);
+/** Member IDs are scoped to the shared scene, even if two members use the same image. */
+export const EditorialCutContinuitySubjectKeySchema = z.union([
+  z.literal('camera'),
+  z.templateLiteral(['asset:', IdSchema]),
+  z.templateLiteral(['character:', IdSchema]),
+  z.templateLiteral(['member:', IdSchema, ':', IdSchema]),
+], { error: '请选择明确的机位、布景成员、同源素材或同角色跨切对象。' });
 
 export const EditorialCutContinuityApprovalSchema = z.strictObject({
   projectId: IdSchema,

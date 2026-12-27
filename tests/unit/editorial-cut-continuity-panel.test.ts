@@ -271,6 +271,16 @@ it('renders pinned non-active take overrides on CutFrameCanvas and isolates draf
     expect(leftStage.layers.find(l => l.id === f.shot16DoorId)?.x).toBe(1440);
     expect(details.textContent).toContain('非当前演法');
 
+    // A matching ID in another take must not silently become the editing target.
+    shotStore.select(f.shot17Id);
+    selectionStore.clear();
+    const doorRow = details.querySelector(`[data-subject-key="asset:${f.doorAssetId}"]`)!;
+    const jump = [...doorRow.querySelectorAll('button')].find(b => b.textContent === '定位切前')!;
+    await act(async () => { jump.click(); });
+    expect.soft(shotStore.getCurrentShotId()).toBe(f.shot17Id);
+    expect.soft(selectionStore.getSelectedLayerId()).not.toBe(f.shot16DoorId);
+    expect.soft(details.textContent).toContain('请先切换');
+
     // Typing draft reason for camera on Cut 1->2 does NOT leak when switching to Cut 2->3.
     const camRow1 = details.querySelector('[data-subject-key="camera"]') as HTMLElement;
     const input1 = camRow1.querySelector('input[type="text"]') as HTMLInputElement;
@@ -281,6 +291,18 @@ it('renders pinned non-active take overrides on CutFrameCanvas and isolates draf
       input1.dispatchEvent(new Event('input', { bubbles: true }));
     });
     expect(input1.value).toBe('仅属于第一处切点的理由');
+
+    // A different take changes the comparison even when both occurrence IDs survive.
+    await act(async () => {
+      editorProjectStore.editProject(project => ({
+        ...project,
+        editorialSequences: project.editorialSequences!.map(seq => ({
+          ...seq, occurrences: seq.occurrences.map(occ => occ.id === f.occ16 ? { ...occ, takeId: undefined } : occ),
+        })),
+      }), '改用当前演法');
+      root.render(createElement(EditorialSequencePanel, { snapshot: editorProjectStore.getSnapshot()!, disabled: false }));
+    });
+    expect((details.querySelector('[data-subject-key="camera"] input') as HTMLInputElement).value).toBe('');
 
     const cutSelect = details.querySelector('select') as HTMLSelectElement;
     await act(async () => {

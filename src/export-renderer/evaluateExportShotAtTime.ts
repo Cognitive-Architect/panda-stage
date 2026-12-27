@@ -1,15 +1,5 @@
-import { editorialSpeechShot } from '../domain/selectors/editorialSpeech';
-import {
-  evaluatePreparedShotAtTime,
-  prepareShotCached,
-  normalizeShotTimeMs,
-  projectShotDialogueVisual,
-  resolveExportFrameAuthoringTime,
-  type EvaluatedShot,
-  type Project,
-  type Shot,
-} from '../domain';
-
+import { normalizeShotTimeMs, type EvaluatedShot, type Project, type Shot } from '../domain';
+import { evaluateExportShotAtTime } from '../domain/selectors/formalShotFrame';
 import type { DialogueSilence } from '../shared/dialogue-silence';
 import { evaluateSubtitleAtTime, type SubtitleCue } from '../shared/preview/subtitle-engine';
 
@@ -18,34 +8,7 @@ export interface ExportFrameEvaluation {
   readonly evaluatedShot: EvaluatedShot;
 }
 
-/** The hidden Export renderer's requested-time Dialogue projection. */
-export function evaluateExportShotAtTime(
-  project: Project,
-  shot: Shot,
-  requestedTimeMs: number,
-  activeDialogueId?: string | null,
-  dialogueSilence?: DialogueSilence,
-  outputLayerId?: string,
-  compositionSampleTimeMs?: number,
-  occurrenceId?: string,
-): EvaluatedShot {
-  const visual = projectShotDialogueVisual(
-    project,
-    shot,
-    evaluatePreparedShotAtTime(prepareShotCached(project, shot), requestedTimeMs, {
-      graphicFrameTimeMs: resolveExportFrameAuthoringTime(requestedTimeMs, shot.durationMs),
-      compositionSampleTimeMs,
-    }),
-    activeDialogueId,
-    dialogueSilence,
-    editorialSpeechShot(project, shot, normalizeShotTimeMs(requestedTimeMs, shot.durationMs), occurrenceId),
-  );
-  return outputLayerId ? {
-    ...visual,
-    backgroundLayerId: null,
-    layers: visual.layers.filter(({ id }) => id === outputLayerId),
-  } : visual;
-}
+export { evaluateExportShotAtTime };
 
 /**
  * Evaluates a formal export frame in a single Shot evaluation pass:

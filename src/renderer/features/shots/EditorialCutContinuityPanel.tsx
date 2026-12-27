@@ -19,7 +19,7 @@ import { jumpToEditorialCutTarget } from './editorialCutJump';
 import { GenesisScriptContext } from './GenesisScriptContext';
 
 function formatDeltaSummary(subject: EditorialCutSubjectEvidence): string {
-  if (subject.status === 'unknown') return subject.reason ?? '缺少稳定跨镜身份，保留未知。';
+  if (subject.status === 'unknown') return subject.reason ?? '无法确认跨镜身份。';
   const m = subject.metrics;
   if (!m) return subject.status === 'within-tolerance' ? '两侧状态在容差内一致。' : '存在跨切差异。';
   if (subject.kind === 'camera') {
@@ -42,6 +42,7 @@ function formatDeltaSummary(subject: EditorialCutSubjectEvidence): string {
   }
   if (m.skinChanged) parts.push('外观皮肤变化');
   if (m.assetChanged) parts.push('画稿素材变化');
+  if (m.artworkTransformChanged) parts.push('画稿对位变化');
   if (m.poseChanged) parts.push('骨架姿态变化');
   return parts.join(' · ') || '两侧状态一致';
 }
@@ -208,7 +209,8 @@ export function EditorialCutContinuityPanel({
     };
   }, [view, report]);
 
-  const draftKey = (subjectKey: string) => `${activeCut?.key ?? ''}:${subjectKey}`;
+  const draftKey = (subject: EditorialCutSubjectEvidence) =>
+    `${project.id}:${sequence.id}:${subject.key}:${subject.scopeDigest}`;
 
   const guard = () => {
     if (disabled || editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重试。');
@@ -217,9 +219,11 @@ export function EditorialCutContinuityPanel({
   const jumpTo = (target: EditorialCutJumpTarget) => {
     try {
       guard();
-      if (!jumpToEditorialCutTarget(project, target)) { setNotice('找不到对应源镜头。'); return; }
+      if (!jumpToEditorialCutTarget(project, target)) {
+        setNotice(target.editBlockReason ?? '找不到对应源镜头或图层。');
+        return;
+      }
       const warnings: string[] = [];
-      if (target.pinnedNonActiveTake) warnings.push(`绑定非当前演法（${target.takeName}）`);
       if (target.sharedOccurrenceCount > 1) warnings.push(`源镜头被复用 ${target.sharedOccurrenceCount} 处`);
       if (!target.editable && target.editBlockReason) warnings.push(target.editBlockReason);
       setNotice(warnings.length ? `已定位至「${target.shotName}」${target.sourceTimeMs}ms（${warnings.join('；')}）。` : '');
@@ -230,7 +234,7 @@ export function EditorialCutContinuityPanel({
 
   const approveSubject = (subject: EditorialCutSubjectEvidence) => {
     if (!activeCut || !subject.scopeDigest) return;
-    const key = draftKey(subject.key);
+    const key = draftKey(subject);
     const reason = (reasons[key] ?? '').trim();
     if (!reason) { setNotice('请先填写跳切认可理由。'); return; }
     try {
@@ -336,7 +340,7 @@ export function EditorialCutContinuityPanel({
                   {report.subjects.map(subject => {
                     const canApprove = subject.status === 'difference' && Boolean(subject.scopeDigest) && subject.approvalStatus !== 'approved';
                     const canRevoke = subject.approvalStatus === 'approved' || subject.approvalStatus === 'stale';
-                    const inputKey = draftKey(subject.key);
+                    const inputKey = draftKey(subject);
                     return (
                       <li
                         key={subject.key}
