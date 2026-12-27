@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -220,7 +220,7 @@ it('finds motion references, previews only the chosen interval, and keeps that r
   const generator = new FFmpegThumbnailGenerator(ffmpegPath);
   const file = path.join(dir, '变色.GIF');
   try {
-    await exec(ffmpegPath, ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=80x48:rate=4:duration=1', file]);
+    await exec(ffmpegPath, ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=80x48:rate=10:duration=2', file]);
     for (const name of ['片段.mp4', '片段.mov', '片段.webm', '未完成.mp4.part']) await writeFile(path.join(dir, name), 'partial');
     const find = DesktopLibraryCommandSchema.parse({ name: 'library.search', roots: [dir], extensions: ['mp4', 'mov', 'webm', 'gif'] });
     if (find.name !== 'library.search') throw Error('search required');
@@ -238,16 +238,37 @@ it('finds motion references, previews only the chosen interval, and keeps that r
       if (command.name !== 'library.preview') throw Error('preview required');
       const result = await previewDesktopLibrary(command, generator, signal, undefined, undefined, media);
       if (!result.ok) throw Error(result.message);
-      return result.data.results as { pngBase64?: string }[];
+      return result.data.results as { pngBase64?: string; motionBase64?: string }[];
     };
     const pictures = await preview([one, cut, { root, relativePath: '片段.mp4' }]);
     expect(pictures).toMatchObject([
-      { status: 'ready', frameCount: 4, durationMs: 1000, width: 80, height: 48, pngBase64: expect.any(String) },
-      { status: 'ready', frameCount: 2, durationMs: 500, referenceRange, pngBase64: expect.any(String),
+      { status: 'ready', frameCount: 20, durationMs: 2000, width: 80, height: 48, pngBase64: expect.any(String) },
+      { status: 'ready', frameCount: 5, durationMs: 500, referenceRange, pngBase64: expect.any(String),
         nextCommand: { name: 'asset.import', params: { referenceRange, expectedSourceVersion: expectedSource } } },
       { status: 'unavailable' },
     ]);
     expect(pictures[0]!.pngBase64).not.toBe(pictures[1]!.pngBase64);
+    expect(pictures[1]).not.toHaveProperty('motionBase64');
+    const [moving] = await preview([{ ...cut, motion: true }]);
+    expect(moving).toMatchObject({ status: 'ready', motionMimeType: 'video/webm', motionDurationMs: 500,
+      pngBase64: pictures[1]!.pngBase64, motionBase64: expect.any(String), frameCount: 5,
+      nextCommand: { name: 'asset.import', params: { referenceRange, expectedSourceVersion: expectedSource } } });
+    const movie = path.join(dir, '试听.webm');
+    await writeFile(movie, Buffer.from(moving!.motionBase64!, 'base64'));
+    const clip = await media.probeReferenceVideo(movie);
+    expect(clip.hasAudio).toBe(false);
+    expect(clip.frameCount).toBeGreaterThan(1);
+    expect(clip.durationSeconds).toBeCloseTo(0.5, 1);
+    // A longer alpha-encoded GIF must flush all frames, including the tail.
+    const [whole] = await preview([{ ...one, motion: true }]);
+    await writeFile(movie, Buffer.from(whole!.motionBase64!, 'base64'));
+    const entire = await media.probeReferenceVideo(movie);
+    expect(entire.durationSeconds).toBeCloseTo(2, 1);
+    expect(entire.frameCount).toBe(24);
+    const held = { ...one, motion: true, referenceRange: { startMs: 520, endMs: 1000 } };
+    const [partial] = await preview([held]);
+    expect(partial).toMatchObject({ frameCount: 5, motionDurationMs: 480, pngBase64: pictures[1]!.pngBase64 });
+    expect((await preview([held], true))[0]).not.toHaveProperty('motionBase64');
     expect((await preview([cut], true))[0]).toMatchObject({ status: 'selected',
       nextCommand: { name: 'asset.import', params: { referenceRange, expectedSourceVersion: expect.stringContaining(':sha256:') } } });
     await writeFile(file, 'changed');
@@ -287,7 +308,7 @@ it('auditions a window of a large local sound without substituting preview audio
     expect(tail.length).toBeGreaterThanOrEqual(48000);
     const picked = await previewDesktopLibrary({ ...command, mode: 'select', candidates: [audition] }, undefined, signal, media);
     expect(picked).toMatchObject({ ok: true, data: { results: [{ status: 'selected',
-      nextCommand: { name: 'asset.import', params: { paths: [file], expectedSourceVersion: expect.stringContaining(':sha256:') } } }] } });
+      nextCommand: { name: 'asset.import', params: { paths: [await realpath(file)], expectedSourceVersion: expect.stringContaining(':sha256:') } } }] } });
     expect((await readFile(file)).equals(original)).toBe(true);
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 20_000);

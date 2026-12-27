@@ -18,7 +18,8 @@ import type { LibrarySymbol } from '../services/fla-library-symbols';
 import { readFlaStageSymbols, StageDocumentTooLarge, stageSymbolMatcher, type StageSymbol } from '../services/fla-stage-symbols';
 import type { FlaCastingEvidence } from './desktop-automation-fla';
 
-export type LibraryVideoReader = Pick<FFmpegAdapter, 'probeReferenceVideo' | 'decodeFlaVideoFramesSequential'>;
+export type LibraryVideoReader = Pick<FFmpegAdapter, 'probeReferenceVideo' | 'decodeFlaVideoFramesSequential'> &
+  Partial<Pick<FFmpegAdapter, 'writeMotionPreview'>>;
 type LibraryKind = NonNullable<ReturnType<typeof identifyLibrarySource>['kind']>;
 type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }> & { pathFilter?: string };
 type LibraryPreview = Extract<DesktopLibraryCommand, { name: 'library.preview' }>;
@@ -385,7 +386,7 @@ export async function resolveLibrarySource(candidate: Preview['candidates'][numb
   // Resolve only an exact FLA path/member. The shelf still checks the content digest.
   const relocate = select === 'relocate';
   if (candidate.auditionRange && kind !== 'audio') return { reason: 'EXPECTED_AUDIO' } as const;
-  if (candidate.referenceRange && kind !== 'video') return { reason: 'EXPECTED_VIDEO_REFERENCE' } as const;
+  if ((candidate.referenceRange || candidate.motion) && kind !== 'video') return { reason: 'EXPECTED_VIDEO_REFERENCE' } as const;
   if (relocate && kind !== 'fla') return { reason: 'UNSUPPORTED_SOURCE_KIND' } as const;
   let sourceVersion = extension === 'xfl' ? await expandedXflVersion(source, signal) : selectedSourceVersion(before);
   if (extension === 'zip') {
@@ -443,7 +444,7 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
 // Use the same display timestamps and local-only decoder as formal import.
 // Decode a single visible frame, including the frame held across a cut.
 async function previewVideo(source: string, range: ReferenceMediaRange | undefined,
-  video: LibraryVideoReader, generator: ThumbnailGenerator, signal: AbortSignal) {
+  video: LibraryVideoReader, generator: ThumbnailGenerator, signal: AbortSignal, motion = false) {
   const clip = await video.probeReferenceVideo(source, range, signal);
   const outputDirectory = await mkdtemp(path.join(tmpdir(), 'panda-library-motion-'));
   try {
@@ -455,7 +456,18 @@ async function previewVideo(source: string, range: ReferenceMediaRange | undefin
     }, signal);
     const cover = path.join(outputDirectory, 'cover.png');
     await generator.generate(framePaths[0]!, cover, clip.width, clip.height, signal);
-    return { width: clip.width, height: clip.height, frameCount: clip.frameCount, codec: clip.codec,
+    let sample;
+    if (motion && video.writeMotionPreview && clip.frameCount > 1) {
+      try {
+        const file = path.join(outputDirectory, 'motion.webm');
+        const motionDurationMs = await video.writeMotionPreview(source, file, clip, signal);
+        const info = await lstat(file);
+        if (info.isFile() && info.size > 0 && info.size <= 1024 * 1024) {
+          sample = { motionBase64: (await readFile(file)).toString('base64'), motionMimeType: 'video/webm', motionDurationMs };
+        }
+      } catch { signal.throwIfAborted(); }
+    }
+    return { ...sample, width: clip.width, height: clip.height, frameCount: clip.frameCount, codec: clip.codec,
       durationMs: Math.ceil(clip.durationSeconds * 1000 - 1e-8), hasAudio: clip.hasAudio,
       mimeType: 'image/png', pngBase64: (await readFile(cover)).toString('base64') };
   } finally { await rm(outputDirectory, { force: true, recursive: true }); }
@@ -530,7 +542,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         }
         if (kind === 'video') {
           const frame = generator && video
-            ? await previewVideo(source, candidate.referenceRange, video, generator, signal).catch(() => undefined)
+            ? await previewVideo(source, candidate.referenceRange, video, generator, signal, candidate.motion).catch(() => undefined)
             : undefined;
           await assertSameSource();
           results.push({ ...candidate, sourceVersion, sourceMimeType: mime, nextCommand,

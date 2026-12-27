@@ -1631,6 +1631,36 @@ export class FFmpegAdapter {
 
   // A twenty-second mono PCM16 audition at 24 kHz fits the library's
   // existing 1 MiB response budget. The import path keeps the source file.
+  /** Small, silent preview. The original and its exact range remain the only import source. */
+  async writeMotionPreview(input: string, output: string, clip: FlaNativeVideoProbe, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const file = path.resolve(input);
+    const first = clip.presentationTicks[0]!;
+    const begin = clip.referenceRange ? clip.startTick : first;
+    const duration = Math.min(10, clip.durationSeconds);
+    const factor = Math.min(1, 480 / Math.max(clip.width, clip.height));
+    const scale = (size: number) => Math.max(2, 2 * Math.round(size * factor / 2));
+    const seek = clip.referenceRange?.seekSeconds ?? 0;
+    const filters = [
+      'trim=start_pts=' + first + ':end_pts=' + clip.endTick,
+      // A frame held across the left edge belongs at time zero, without its preroll.
+      'setpts=max(PTS-(' + begin + ')\\,0)', 'fps=fps=12:round=up',
+      'scale=' + scale(clip.width) + ':' + scale(clip.height), 'setsar=1',
+    ];
+    const args = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-n', ...referenceVideoDemuxer(file, true),
+      '-max_pixels', String(FLA_NATIVE_VIDEO_MAX_PIXELS), '-copyts',
+      ...(seek > 0 && clip.codec !== 'gif' ? ['-seek_timestamp', '1', '-ss', String(seek), '-noaccurate_seek'] : []),
+      '-i', file, '-map', '0:' + clip.streamIndex, '-an', '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
+      '-vf', filters.join(','), '-t', String(duration), '-frames:v', '120', '-c:v', 'libvpx-vp9',
+      // The bundled encoder can drop the delayed tail of the second (alpha) stream.
+      '-deadline', 'realtime', '-lag-in-frames', '0', '-cpu-used', '6', '-threads', '2', '-b:v', '420k', '-pix_fmt',
+      clip.codec === 'gif' ? 'yuva420p' : 'yuv420p', '-auto-alt-ref', '0', '-f', 'webm', output];
+    const result = await this.runProcess(this.ffmpegPath, args, { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
+    signal.throwIfAborted();
+    if (result.code !== 0) throw Error('Motion preview failed.');
+    return Math.ceil(duration * 1000 - 1e-8);
+  }
+
   async writeAudioAudition(input: string, output: string, startMs: number, durationMs: number, signal: AbortSignal) {
     if (!Number.isSafeInteger(startMs) || startMs < 0 || !Number.isSafeInteger(durationMs) ||
         durationMs <= 0 || durationMs > 20_000) throw Error('Invalid audition interval.');
