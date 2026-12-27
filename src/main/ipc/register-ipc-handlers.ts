@@ -5,6 +5,7 @@ import {
 } from 'electron';
 import type {
   ExportCancelResponse,
+  ExportEncodeAacResult,
   ExportFrameFailed,
   ExportFrameTransportReady,
   ExportStartResponse,
@@ -27,6 +28,7 @@ interface IpcHandlerDependencies {
   markFormalLoaded?: (senderId: number, payload: ExportFormalLoaded) => void;
   markFrameReady: (senderId: number, payload: ExportFrameTransportReady) => void;
   markFrameFailed: (senderId: number, payload: ExportFrameFailed) => void;
+  markAacEncoded?: (senderId: number, payload: ExportEncodeAacResult) => void;
   startFormalExport?: (
     request: ExportStartFormalRequest,
   ) => Promise<ExportStartResponse>;
@@ -73,6 +75,10 @@ export function registerIpcHandlers(
   const onFrameFailed = (event: IpcMainEvent, payload: ExportFrameFailed) => {
     if (!acceptHiddenNotification(event, IPC_CHANNELS.EXPORT_FRAME_FAILED)) return;
     dependencies.markFrameFailed(event.sender.id, payload);
+  };
+  const onAacEncoded = (event: IpcMainEvent, payload: ExportEncodeAacResult) => {
+    if (!acceptHiddenNotification(event, IPC_CHANNELS.EXPORT_ENCODE_AAC_RESULT)) return;
+    dependencies.markAacEncoded?.(event.sender.id, payload);
   };
 
   ipc.handle(appInvoke.ping, (event, rawRequest: unknown) => {
@@ -133,6 +139,7 @@ export function registerIpcHandlers(
   ipc.on(IPC_CHANNELS.EXPORT_FORMAL_LOADED, onFormalLoaded);
   ipc.on(IPC_CHANNELS.EXPORT_FRAME_READY, onFrameReady);
   ipc.on(IPC_CHANNELS.EXPORT_FRAME_FAILED, onFrameFailed);
+  ipc.on(IPC_CHANNELS.EXPORT_ENCODE_AAC_RESULT, onAacEncoded);
 
   return () => {
     ipc.dispose();

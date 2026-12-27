@@ -15,9 +15,9 @@
 | 阶段 / 切片 | 状态 | Commit SHA | 核心产出与实测收益 |
 | --- | --- | --- | --- |
 | **Slice 0**：调研报告落库与专用 PR | 已完成 | `ae68f1dc` | 固化基线数据、架构设计与接手契约，已创建 Draft PR #2391 |
-| **Phase 0**：止血与消除性能悬崖 | 已完成 | 本次提交 | 持久化 Win32 卷/字体助手（`prepareMs` 404→5ms、`cleanupAndPublishMs` 425→6ms、`W2-Warm` 897→62ms **14.5×**）；1080p `rgbParts` 修复 + 4K 原始帧上限（`renderRoundTripMs` 降 2s、Peak RSS 降 55%）；解锁 `speaker-focus` 分段（`W2b` 28.3→12.5s **2.26×**）；WebM VP9 多线程（`W7` 21.6→15.1s **+43%**）；Packed Sprite Sheet 零 PNG 往返。单测/集成测试/typecheck/lint 全绿 |
-| **Phase 1**：进程内封装、校验与音频 | 进行中（下一刀） | — | 进程内 0.013 ms MP4/IDR 校验、进程内单遍 `+faststart` MP4 封装、进程内 Float32 混音 + WebCodecs `AudioEncoder` (MFT AAC 109×) |
-| **Phase 2**：统一 `StageRenderModel` 直绘引擎 | 待开始 | — | 无头 `DirectStagePainter`（WebGL2 Shader 覆盖 PinWarp/Blur/Glow/Outline + 8-Worker `OffscreenCanvas` 降级）、字幕/FLA 纹理缓存、收口为单隐藏窗口、FLA 嵌入视频 `VideoDecoder` |
+| **Phase 0**：止血与消除性能悬崖 | 已完成 | `2689dbe7` | 持久化 Win32 卷/字体助手（`prepareMs` 404→5ms、`cleanupAndPublishMs` 425→6ms、`W2-Warm` 897→62ms **14.5×**）；1080p `rgbParts` 修复 + 4K 原始帧上限（`renderRoundTripMs` 降 2s、Peak RSS 降 55%）；解锁 `speaker-focus` 分段（`W2b` 28.3→12.5s **2.26×**）；WebM VP9 多线程（`W7` 21.6→15.1s **+43%**）；Packed Sprite Sheet 零 PNG 往返。单测/集成测试/typecheck/lint 全绿 |
+| **Phase 1**：进程内封装、校验与音频 | 已完成 | 本次提交 | 纯 TS 进程内 ISO BMFF/H.264 IDR 校验（`mp4-inspector.ts` 0.02 ms 替代 `ffprobe+trace_headers`）；单遍 `+faststart` MP4 拼接/封装（`mp4-muxer.ts` 含 B 帧 `ctts`/`elst` 与 AAC priming `elst` 完整保留，`muxMs` 103→4ms **25×**）；进程内 Float32 混音（`audio-inprocess-mixer.ts` 实测相对 FFmpeg SNR ≥ 55 dB）+ WebCodecs MediaFoundation AAC MFT（`webcodecs-aac-encoder.ts` 热编码 12s 仅 **106 ms = 113× 实时**）。12s 导出进程数 **26→9**，`W1` 4.59→3.11s（**+48%**），`W2b` 28.3→11.9s（**2.37×**），`W2-Warm-Audio` 1.95→1.35s；17/17 MP4 集成测试全绿 |
+| **Phase 2**：统一 `StageRenderModel` 直绘引擎 | 进行中（下一刀） | — | 无头 `DirectStagePainter`（WebGL2 Shader 覆盖 PinWarp/Blur/Glow/Outline + 8-Worker `OffscreenCanvas` 降级）、字幕/FLA 纹理缓存、收口为单隐藏窗口、FLA 嵌入视频 `VideoDecoder` |
 | **Phase 3**：零拷贝双轨编码 + 7B P-Skip | 待开始 | — | WebCodecs `VideoEncoder` 零拷贝硬/软编（IPC 体积降 250×）、并行 GOP YUV420P `libx264` CRF 轨、严格 ITU-T `poc_type=0` 7 字节 H.264 P-Skip、并行 WebM/GIF/PNG |
 | **Phase 4**：升级 FFmpeg + 推测 GOP + 复审 | 待开始 | — | 升级内置 FFmpeg 4.1 → 7.x/8.x、接入后台推测 GOP 编译、双轴独立 Code Review 与全量回归验收 |
 

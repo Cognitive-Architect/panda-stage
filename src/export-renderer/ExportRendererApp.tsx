@@ -51,6 +51,7 @@ import { resolveDirectExportViewport } from '../shared/stage/direct-export-viewp
 import { FormalImageUrls } from './formal-image-urls';
 import { WorkerPngEncoder } from './worker-png-encoder';
 import { canEncodePngSnapshot } from './png-encode-core';
+import { encodeAacWithWebCodecs } from './webcodecs-aac-encoder';
 import { storeExportVideoFrame, touchExportVideoFrame } from '../shared/export-video-frame-cache';
 
 const exportStageDrawMode = parseExportDrawMode(
@@ -451,6 +452,16 @@ export function ExportRendererApp(): React.JSX.Element {
         setFrameRequest(request);
       },
     );
+    const removeEncodeAacListener = window.pandaStageHidden.onEncodeAac?.((request) => {
+      void encodeAacWithWebCodecs(request).then(
+        (result) => window.pandaStageHidden.aacEncoded?.(result),
+        (err) => window.pandaStageHidden.aacEncoded?.({
+          requestId: request.requestId,
+          ok: false,
+          error: err instanceof Error ? err.message : 'AAC encode failed.',
+        }),
+      );
+    });
     const removeCancelListener = window.pandaStageHidden.onCancelExport(
       ({ jobId }) => {
         cancelledJobIdsRef.current.add(jobId);
@@ -499,6 +510,7 @@ export function ExportRendererApp(): React.JSX.Element {
       removeLoadListener();
       removeFormalLoadListener();
       removeFrameListener();
+      removeEncodeAacListener?.();
       removeCancelListener();
     };
   }, [acknowledgeFormalLoad, acknowledgeLoad, clearFormalAssetUrls, clearVideoFrameUrls, failFrame]);

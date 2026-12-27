@@ -1,0 +1,163 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { describe, expect, it } from 'vitest';
+import {
+  encodeStereoPcm16Wav,
+  mixWavAudioPlanToStereoFloat32,
+  probeWavBytes,
+} from '../../src/main/services/audio-inprocess-mixer';
+import { buildFaststartAudioM4a, parseMp4AudioFile } from '../../src/main/services/mp4-muxer';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+
+const execFileAsync = promisify(execFile);
+const FFMPEG = process.platform === 'win32'
+  ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe')
+  : 'ffmpeg';
+const FFPROBE = process.platform === 'win32'
+  ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe')
+  : 'ffprobe';
+
+describe('Phase 1C: In-process WAV probe, Float32 audio mixer, and M4A container builder', () => {
+  it('probes PCM16 WAV metadata in microseconds and rejects non-WAV bytes', () => {
+    const pcm = new Float32Array(48_000 * 2); // 1.0s stereo 48kHz
+    for (let i = 0; i < 48_000; i++) {
+      const s = Math.sin((2 * Math.PI * 440 * i) / 48_000) * 0.5;
+      pcm[i * 2] = s;
+      pcm[i * 2 + 1] = -s;
+    }
+    const wav = encodeStereoPcm16Wav(pcm, 48_000);
+    const info = probeWavBytes(wav);
+    expect(info).toMatchObject({
+      codecName: 'pcm_s16le',
+      sampleRate: 48_000,
+      channels: 2,
+      bitsPerSample: 16,
+    });
+    expect(info.durationSeconds).toBeCloseTo(1.0, 5);
+    expect(() => probeWavBytes(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]))).toThrow();
+  });
+
+  it('matches FFmpeg renderAlignedSoundtrack sample count and waveform accuracy (SNR >= 55 dB)', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'panda-audio-mix-parity-'));
+    try {
+      const clip1Path = path.join(root, 'clip1.wav');
+      const clip2Path = path.join(root, 'clip2.wav');
+      await execFileAsync(FFMPEG, [
+        '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.0',
+        '-ac', '1', '-c:a', 'pcm_s16le', clip1Path,
+      ], { timeout: 10_000 });
+      await execFileAsync(FFMPEG, [
+        '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=48000:duration=0.8',
+        '-ac', '2', '-c:a', 'pcm_s16le', clip2Path,
+      ], { timeout: 10_000 });
+
+      const plan = {
+        durationMs: 1500,
+        preserveSilentTail: true,
+        clips: [
+          {
+            clipId: '10000000-0000-4000-8000-000000000001',
+            assetId: '20000000-0000-4000-8000-000000000001',
+            role: 'dialogue' as const,
+            sourcePath: clip1Path,
+            startMs: 100,
+            endMs: 900,
+            sourceOffsetMs: 50,
+            volume: 0.75,
+          },
+          {
+            clipId: '10000000-0000-4000-8000-000000000002',
+            assetId: '20000000-0000-4000-8000-000000000002',
+            role: 'bgm' as const,
+            sourcePath: clip2Path,
+            startMs: 400,
+            endMs: 1100,
+            sourceOffsetMs: 0,
+            volume: 0.4,
+            gainEnvelope: [
+              { timeMs: 0, gain: 0 },
+              { timeMs: 350, gain: 1 },
+              { timeMs: 700, gain: 0.2 },
+            ],
+          },
+        ],
+      };
+
+      const started = performance.now();
+      const mixed = await mixWavAudioPlanToStereoFloat32(plan);
+      const mixMs = performance.now() - started;
+      expect(mixed).not.toBeNull();
+      expect(mixed!.sampleRate).toBe(48_000);
+      expect(mixed!.channels).toBe(2);
+      expect(mixed!.interleaved.length).toBe(1500 * 48 * 2);
+      expect(mixMs).toBeLessThan(200);
+
+      // Compare against real FFmpeg renderAlignedSoundtrack!
+      const ffOut = path.join(root, 'ffmpeg-ref.wav');
+      const adapter = new FFmpegAdapter({ ffmpegPath: FFMPEG, ffprobePath: FFPROBE });
+      await adapter.renderAlignedSoundtrack(plan, ffOut, new AbortController().signal);
+      const ffBytes = Uint8Array.from(await readFile(ffOut));
+      const ffWav = probeWavBytes(ffBytes);
+      expect(ffWav.sampleRate).toBe(48_000);
+      expect(ffWav.channels).toBe(2);
+      const ffSamples = new Int16Array(ffBytes.buffer, ffBytes.byteOffset + ffWav.dataOffset, ffWav.dataBytes / 2);
+      expect(ffSamples.length).toBe(mixed!.interleaved.length);
+
+      let signalPower = 0;
+      let noisePower = 0;
+      for (let i = 0; i < ffSamples.length; i++) {
+        const ref = ffSamples[i]! / 32768;
+        const got = Math.max(-1, Math.min(1, mixed!.interleaved[i]!));
+        signalPower += ref * ref;
+        const diff = got - ref;
+        noisePower += diff * diff;
+      }
+      const snrDb = noisePower === 0 ? 120 : 10 * Math.log10(signalPower / noisePower);
+      expect(snrDb).toBeGreaterThanOrEqual(55);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('builds a valid standalone +faststart M4A from raw AAC frames', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'panda-m4a-build-'));
+    try {
+      const refM4a = path.join(root, 'ref.m4a');
+      await execFileAsync(FFMPEG, [
+        '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=520:sample_rate=48000:duration=0.5',
+        '-c:a', 'aac', '-b:a', '192k', '-ac', '2', refM4a,
+      ], { timeout: 10_000 });
+      const refBytes = Uint8Array.from(await readFile(refM4a));
+      const parsed = parseMp4AudioFile(refBytes);
+      const built = buildFaststartAudioM4a({
+        sampleRate: parsed.sampleRate,
+        channels: parsed.channels,
+        audioSpecificConfig: parsed.audioSpecificConfig,
+        samples: parsed.samples.map((s) => ({
+          data: refBytes.subarray(s.offset, s.offset + s.size),
+          duration: s.duration,
+        })),
+      });
+      const builtPath = path.join(root, 'built.m4a');
+      await writeFile(builtPath, built);
+
+      const { stderr } = await execFileAsync(FFMPEG, [
+        '-v', 'error', '-xerror', '-err_detect', 'explode',
+        '-i', builtPath, '-f', 'null', '-',
+      ], { timeout: 10_000 });
+      expect(stderr.trim()).toBe('');
+
+      const { stdout } = await execFileAsync(FFPROBE, [
+        '-v', 'error', '-show_streams', '-of', 'json', builtPath,
+      ], { timeout: 10_000 });
+      const streams = (JSON.parse(stdout) as { streams: Array<Record<string, unknown>> }).streams;
+      expect(streams).toHaveLength(1);
+      expect(streams[0]).toMatchObject({ codec_name: 'aac', sample_rate: '48000', channels: 2 });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

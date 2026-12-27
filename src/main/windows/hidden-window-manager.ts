@@ -5,6 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { endianness } from 'node:os';
 import path from 'node:path';
 import {
+  ExportEncodeAacRequestSchema,
+  ExportEncodeAacResultSchema,
   ExportFrameFailedSchema,
   ExportFrameTransportReadySchema,
   ExportLoadProbeRequestSchema,
@@ -12,6 +14,7 @@ import {
   ExportFormalLoadedSchema,
   ExportProbeLoadedSchema,
   ExportRenderFrameRequestSchema,
+  type ExportEncodeAacResult,
   type ExportFrameFailed,
   type ExportFrameReady,
   type ExportFrameTransportReady,
@@ -101,6 +104,12 @@ export class HiddenWindowManager {
   private formalLoadVisualGeneration = '0';
   private retiredWindowJobId: string | null = null;
   private readonly cancelledJobIds = new Set<string>();
+  private creatingWindow: Promise<BrowserWindow> | null = null;
+  private readonly pendingAacEncodes = new Map<string, {
+    resolve: (value: ExportEncodeAacResult) => void;
+    reject: (error: Error) => void;
+    timeout: ReturnType<typeof setTimeout>;
+  }>();
 
   constructor(
     options: {
@@ -236,7 +245,7 @@ export class HiddenWindowManager {
     pngMode: ExportPngMode = 'legacy-blob',
   ): Promise<BrowserWindow> {
     const existingWindow = this.getWindow();
-    if (existingWindow) {
+    if (existingWindow && !this.creatingWindow) {
       if (this.windowDrawMode !== drawMode || this.windowPngMode !== pngMode) {
         if (
           this.jobModeLock &&
@@ -252,6 +261,18 @@ export class HiddenWindowManager {
         return existingWindow;
       }
     }
+    if (this.creatingWindow && this.windowDrawMode === drawMode && this.windowPngMode === pngMode) {
+      return this.creatingWindow;
+    }
+
+    let resolveCreating!: (win: BrowserWindow) => void;
+    let rejectCreating!: (err: unknown) => void;
+    const creating = new Promise<BrowserWindow>((resolve, reject) => {
+      resolveCreating = resolve;
+      rejectCreating = reject;
+    });
+    void creating.catch(() => undefined);
+    this.creatingWindow = creating;
 
     const readyPromise = new Promise<void>((resolve, reject) => {
       this.readyResolve = resolve;
@@ -328,9 +349,13 @@ export class HiddenWindowManager {
       console.info(
         `Hidden window ready (webContents=${window.webContents.id}).`,
       );
+      if (this.creatingWindow === creating) this.creatingWindow = null;
+      resolveCreating(window);
       return window;
     } catch (error) {
       void readyPromise.catch(() => undefined);
+      if (this.creatingWindow === creating) this.creatingWindow = null;
+      rejectCreating(error);
       if (this.window === window) this.close();
       throw error;
     }
@@ -801,7 +826,77 @@ export class HiddenWindowManager {
     }
   }
 
+  async encodeAacAudio(
+    pcmBytes: Uint8Array,
+    sampleRate: 48_000,
+    channels: 2,
+    bitrate: number,
+    signal?: AbortSignal,
+  ): Promise<Extract<ExportEncodeAacResult, { ok: true }> | null> {
+    signal?.throwIfAborted();
+    let window = this.creatingWindow ? await this.creatingWindow.catch(() => null) : this.getWindow();
+    if (!window) {
+      try {
+        window = await this.create(this.nextFormalDrawMode, this.nextFormalPngMode);
+      } catch {
+        return null;
+      }
+    }
+    if (signal?.aborted || window.isDestroyed()) return null;
+    const requestId = randomUUID();
+    const request = ExportEncodeAacRequestSchema.parse({
+      requestId,
+      sampleRate,
+      channels,
+      bitrate,
+      pcmBytes,
+    });
+    const response = await new Promise<ExportEncodeAacResult>((resolve, reject) => {
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        const entry = this.pendingAacEncodes.get(requestId);
+        if (entry) {
+          clearTimeout(entry.timeout);
+          this.pendingAacEncodes.delete(requestId);
+        }
+        reject(signal?.reason instanceof Error ? signal.reason : new Error('AAC encode aborted.'));
+      };
+      const timeout = setTimeout(() => {
+        cleanup();
+        this.pendingAacEncodes.delete(requestId);
+        reject(new Error('Hidden AAC encode timed out.'));
+      }, 20_000);
+      timeout.unref();
+      this.pendingAacEncodes.set(requestId, {
+        resolve: (value) => { cleanup(); resolve(value); },
+        reject: (err) => { cleanup(); reject(err); },
+        timeout,
+      });
+      signal?.addEventListener('abort', onAbort, { once: true });
+      window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_AAC, request);
+    }).catch(() => null);
+    if (!response || !response.ok) return null;
+    return response;
+  }
+
+  markAacEncoded(senderId: number, rawPayload: ExportEncodeAacResult): void {
+    this.assertSender(senderId);
+    const payload = ExportEncodeAacResultSchema.parse(rawPayload);
+    const pending = this.pendingAacEncodes.get(payload.requestId);
+    if (!pending) return;
+    clearTimeout(pending.timeout);
+    this.pendingAacEncodes.delete(payload.requestId);
+    pending.resolve(payload);
+  }
+
   private rejectPendingRequests(error: Error): void {
+    for (const [requestId, pending] of this.pendingAacEncodes) {
+      clearTimeout(pending.timeout);
+      pending.reject(error);
+      this.pendingAacEncodes.delete(requestId);
+    }
     if (this.pendingLoad) {
       clearTimeout(this.pendingLoad.timeout);
       this.pendingLoad.reject(error);

@@ -3,6 +3,8 @@
 import type { ExportPreparationResponse } from '../shared/export-preparation-types';
 import type {
   ExportCancelRenderRequest,
+  ExportEncodeAacRequest,
+  ExportEncodeAacResult,
   ExportFormalLoaded,
   ExportFrameFailed,
   ExportFrameCapture,
@@ -71,6 +73,8 @@ declare global {
       ) => () => void;
       frameReady: (payload: ExportFrameCapture<HTMLCanvasElement>) => number | Promise<number> | undefined;
       frameFailed: (payload: ExportFrameFailed) => void;
+      onEncodeAac?: (callback: (request: ExportEncodeAacRequest) => void) => () => void;
+      aacEncoded?: (payload: ExportEncodeAacResult) => void;
     };
   }
 }

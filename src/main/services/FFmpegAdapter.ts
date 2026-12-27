@@ -14,7 +14,22 @@ import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdtemp, open, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { inspectIndependentMp4Bytes } from './mp4-inspector';
+import {
+  buildFaststartAudioM4a,
+  concatIndependentMp4Files,
+  muxMp4VideoAndAudioTrack,
+  muxMp4VideoAndM4aFiles,
+  parseMp4AudioFile,
+  type Mp4AudioTrackInput,
+} from './mp4-muxer';
+import {
+  encodeStereoPcm16Wav,
+  mixWavAudioPlanToStereoFloat32,
+  probeWavBytes,
+  type MixedStereoPcm,
+} from './audio-inprocess-mixer';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -348,6 +363,12 @@ export class FFmpegAdapter {
   readonly ffmpegPath: string;
   readonly ffprobePath: string;
   private readonly runner: ProcessRunner;
+  private readonly customRunner: boolean;
+  private aacEncoder?: (
+    pcm: MixedStereoPcm,
+    bitrateBps: number,
+    signal?: AbortSignal,
+  ) => Promise<Mp4AudioTrackInput | null>;
   private validatedMp4Capabilities?: {
     identity: string;
     versionLine: string;
@@ -366,7 +387,14 @@ export class FFmpegAdapter {
       'PANDA_STAGE_FFPROBE_PATH',
       process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe',
     );
+    this.customRunner = Boolean(options.runner);
     this.runner = options.runner ?? new NodeProcessRunner();
+  }
+
+  setAacEncoder(
+    encoder: ((pcm: MixedStereoPcm, bitrateBps: number, signal?: AbortSignal) => Promise<Mp4AudioTrackInput | null>) | undefined,
+  ): void {
+    this.aacEncoder = encoder;
   }
 
   getActiveProcessCount(): number {
@@ -807,6 +835,16 @@ export class FFmpegAdapter {
   async attachVerifiedSoundtrack(video: string, source: string, output: string, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     await this.assertOverwriteAllowed(output, false);
+    if (!this.customRunner) {
+      try {
+        await muxMp4VideoAndM4aFiles({ videoPath: video, audioPath: source, outputPath: output, overwrite: false }, signal);
+        return;
+      } catch (error) {
+        signal.throwIfAborted();
+        if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') throw error;
+        // Fall back cleanly to FFmpeg stream copy if the audio container is non-AAC/non-MP4.
+      }
+    }
     const args = ['-v', 'error', '-xerror', '-n', '-protocol_whitelist', 'file', '-i', video,
       '-protocol_whitelist', 'file', '-i', source, '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy',
       '-movflags', '+faststart', output];
@@ -895,6 +933,59 @@ export class FFmpegAdapter {
         );
       }
       audioInputs.push({ clip, sourcePath, channels: probe.channels });
+    }
+
+    const outputExt = path.extname(outputPath).toLowerCase();
+    if (!this.customRunner && process.env.PANDA_STAGE_EXPORT_INPROCESS_AUDIO !== '0') {
+      const startedInProcess = performance.now();
+      const canMixWav = !videoPath && outputExt === '.wav';
+      const canMixAac = Boolean(this.aacEncoder) && audioInputs.length > 0 &&
+        (outputExt === '.m4a' || (outputExt === '.mp4' && Boolean(videoPath?.toLowerCase().endsWith('.mp4'))));
+      if (canMixWav || canMixAac) {
+        const plan = {
+          ...request.audioMixPlan,
+          preserveSilentTail: request.audioMixPlan.preserveSilentTail === true || exactStereo,
+        };
+        const mixed = await mixWavAudioPlanToStereoFloat32(plan, signal).catch(() => null);
+        signal?.throwIfAborted();
+        if (mixed) {
+          const tempPath = createTemporaryOutputPath(outputPath);
+          const syntheticResult: ProcessResult = { code: 0, signal: null, stdout: '', stderr: '' };
+          try {
+            let handled = false;
+            if (canMixWav) {
+              await writeFile(tempPath, encodeStereoPcm16Wav(mixed.interleaved, mixed.sampleRate));
+              handled = true;
+            } else if (canMixAac && this.aacEncoder) {
+              const encoded = await this.aacEncoder(mixed, 192_000, signal);
+              signal?.throwIfAborted();
+              if (encoded) {
+                if (outputExt === '.m4a') {
+                  await writeFile(tempPath, buildFaststartAudioM4a(encoded));
+                } else if (videoPath) {
+                  await muxMp4VideoAndAudioTrack({ videoPath, audio: encoded, outputPath: tempPath, overwrite: true }, signal);
+                }
+                handled = true;
+              }
+            }
+            if (handled) {
+              await this.commitTemporaryOutput(tempPath, outputPath, request.overwrite, [], syntheticResult);
+              return {
+                outputPath,
+                audioMixPlan: request.audioMixPlan,
+                elapsedMs: Math.round(performance.now() - startedInProcess),
+                args: [],
+                versionLine: 'in-process-audio',
+                stderr: '',
+              };
+            }
+          } catch (error) {
+            await this.cleanupTemporaryOutput(tempPath, error);
+            if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
+            // Non-fatal in-process audio fallback: proceed with FFmpeg below.
+          }
+        }
+      }
     }
 
     let versionLine: string | null = null;
@@ -1480,6 +1571,38 @@ export class FFmpegAdapter {
       if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
       if (pcm) return pcm;
     }
+    if (!this.customRunner) {
+      const ext = path.extname(resolvedAudioPath).toLowerCase();
+      if (ext === '.wav') {
+        try {
+          const info = probeWavBytes(Uint8Array.from(await readFile(resolvedAudioPath)));
+          if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+          return {
+            codecName: info.codecName,
+            sampleRate: info.sampleRate,
+            channels: info.channels,
+            durationSeconds: info.durationSeconds,
+            raw: { inProcessWav: true },
+          };
+        } catch {
+          if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+        }
+      } else if (ext === '.m4a') {
+        try {
+          const info = parseMp4AudioFile(Uint8Array.from(await readFile(resolvedAudioPath)));
+          if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+          return {
+            codecName: 'aac',
+            sampleRate: info.sampleRate,
+            channels: info.channels,
+            durationSeconds: info.timescale > 0 ? info.durationTs / info.timescale : Number.NaN,
+            raw: { inProcessM4a: true },
+          };
+        } catch {
+          if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+        }
+      }
+    }
     const result = await this.runProcess(this.ffprobePath, args, { signal });
     if (signal?.aborted) {
       throw this.cancelledError(
@@ -1945,6 +2068,12 @@ export class FFmpegAdapter {
     reordered?: boolean;
     observeVideoBitrateKbps?: (kbps: number) => void;
   }, signal: AbortSignal): Promise<string> {
+    if (!this.customRunner) {
+      signal.throwIfAborted();
+      const bytes = Uint8Array.from(await readFile(file));
+      signal.throwIfAborted();
+      return inspectIndependentMp4Bytes(bytes, expected);
+    }
     const input = ['-v', 'error', '-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov'];
     const single = expected.keyFrames.length === 1;
     // A short review fits comfortably in the same 256k response as its
@@ -2153,6 +2282,19 @@ export class FFmpegAdapter {
     const outputPath = path.resolve(request.outputPath);
     signal.throwIfAborted();
     await this.assertOverwriteAllowed(outputPath, false);
+    if (format === 'mp4' && !this.customRunner) {
+      await concatIndependentMp4Files(
+        {
+          directory,
+          names: request.names,
+          frameCounts: request.frameCounts,
+          fps: request.fps,
+          outputPath,
+        },
+        signal,
+      );
+      return;
+    }
     const groups = format === 'mp4' ? Math.min(4, Math.floor(request.names.length / 2), request.joinGroups ?? 1) : 1;
     if (Number.isInteger(groups) && groups > 1) {
       // FFmpeg analyses each source serially, even with stream copy. Split only

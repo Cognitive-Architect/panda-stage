@@ -303,6 +303,44 @@ export const ExportFrameFailedSchema = z
     }
   });
 
+export const ExportEncodeAacRequestSchema = z
+  .object({
+    requestId: JobIdSchema,
+    sampleRate: z.literal(48_000),
+    channels: z.literal(2),
+    bitrate: z.number().int().min(32_000).max(512_000),
+    pcmBytes: z.instanceof(Uint8Array).refine(
+      (b) => b.byteLength > 0 && b.byteLength % 8 === 0 && b.byteLength <= 256 * 1024 * 1024,
+      'Invalid stereo Float32 PCM buffer.',
+    ),
+  })
+  .strict();
+
+export const ExportEncodeAacResultSchema = z.discriminatedUnion('ok', [
+  z
+    .object({
+      requestId: JobIdSchema,
+      ok: z.literal(true),
+      sampleRate: z.literal(48_000),
+      channels: z.literal(2),
+      audioSpecificConfig: z.instanceof(Uint8Array).refine((b) => b.byteLength >= 2 && b.byteLength <= 64),
+      sampleDurations: z.array(z.number().int().positive()),
+      sampleSizes: z.array(z.number().int().positive()),
+      payload: z.instanceof(Uint8Array),
+    })
+    .strict(),
+  z
+    .object({
+      requestId: JobIdSchema,
+      ok: z.literal(false),
+      error: z.string().min(1).max(2_000),
+    })
+    .strict(),
+]);
+
+export type ExportEncodeAacRequest = z.infer<typeof ExportEncodeAacRequestSchema>;
+export type ExportEncodeAacResult = z.infer<typeof ExportEncodeAacResultSchema>;
+
 export const ExportCancelRenderRequestSchema = z
   .object({
     jobId: JobIdSchema,

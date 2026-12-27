@@ -486,6 +486,8 @@ async function initialize(): Promise<void> {
       hiddenForSender(senderId).markFrameReady(senderId, payload),
     markFrameFailed: (senderId, payload) =>
       hiddenForSender(senderId).markFrameFailed(senderId, payload),
+    markAacEncoded: (senderId, payload) =>
+      hiddenForSender(senderId).markAacEncoded(senderId, payload),
     startFormalExport,
     cancelExport: (jobId) => {
       const accepted = exportService!.cancelJob(jobId);

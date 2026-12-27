@@ -8,6 +8,8 @@ export const IPC_CHANNELS = Object.freeze({
   EXPORT_RENDER_FRAME: 'export:render-frame',
   EXPORT_FRAME_READY: 'export:frame-ready',
   EXPORT_FRAME_FAILED: 'export:frame-failed',
+  EXPORT_ENCODE_AAC: 'export:encode-aac',
+  EXPORT_ENCODE_AAC_RESULT: 'export:encode-aac-result',
   EXPORT_CANCEL_RENDER: 'export:cancel-render',
   EXPORT_START_FORMAL: 'export:start-formal',
   EXPORT_CANCEL_JOB: 'export:cancel-job',

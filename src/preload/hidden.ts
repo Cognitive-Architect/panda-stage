@@ -1,6 +1,8 @@
 import { contextBridge } from 'electron';
 import { ProjectSchema } from '../domain';
 import {
+  ExportEncodeAacRequestSchema,
+  ExportEncodeAacResultSchema,
   ExportFrameFailedSchema,
   ExportFrameCaptureBytesSchema,
   ExportRgbPartSchema,
@@ -10,6 +12,8 @@ import {
   ExportFormalLoadedSchema,
   ExportProbeLoadedSchema,
   ExportRenderFrameRequestSchema,
+  type ExportEncodeAacRequest,
+  type ExportEncodeAacResult,
   type ExportFormalLoaded,
   type ExportFrameFailed,
   MAX_RAW_EXPORT_FRAME_BYTES,
@@ -151,6 +155,15 @@ const hiddenApi = Object.freeze({
   },
   frameFailed: (rawPayload: ExportFrameFailed) => {
     sendValidated(IPC_CHANNELS.EXPORT_FRAME_FAILED, ExportFrameFailedSchema, rawPayload);
+  },
+  onEncodeAac: (callback: (request: ExportEncodeAacRequest) => void) =>
+    subscribeStrict(
+      IPC_CHANNELS.EXPORT_ENCODE_AAC,
+      (payload) => ExportEncodeAacRequestSchema.parse(payload),
+      callback,
+    ),
+  aacEncoded: (rawPayload: ExportEncodeAacResult) => {
+    sendValidated(IPC_CHANNELS.EXPORT_ENCODE_AAC_RESULT, ExportEncodeAacResultSchema, rawPayload);
   },
 });
 

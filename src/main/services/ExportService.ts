@@ -109,6 +109,20 @@ export interface FrameRenderer {
   prepareJob?(kind?: 'probe' | 'formal'): Promise<void>;
   releaseJob?(jobId: string): void;
   beginBoundedFormalReuse?(): () => void;
+  encodeAacAudio?(
+    pcmBytes: Uint8Array,
+    sampleRate: 48_000,
+    channels: 2,
+    bitrate: number,
+    signal?: AbortSignal,
+  ): Promise<{
+    sampleRate: 48_000;
+    channels: 2;
+    audioSpecificConfig: Uint8Array;
+    sampleDurations: number[];
+    sampleSizes: number[];
+    payload: Uint8Array;
+  } | null>;
 }
 
 export type { ExportReuseEstimate } from '../../shared/export-production-check';
@@ -164,6 +178,7 @@ export interface FullProbeMediaAdapter {
     signal?: AbortSignal,
   ): Promise<unknown>;
   probeVideo: FFmpegAdapter['probeVideo'];
+  setAacEncoder?: FFmpegAdapter['setAacEncoder'];
   getActiveProcessCount?(): number;
 }
 
@@ -380,6 +395,32 @@ export class ExportService {
     private readonly onIdlePrediction?: (event: IdlePredictionEvent) => void,
   ) {
     if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
+    if (renderer.encodeAacAudio && mediaAdapter?.setAacEncoder) {
+      const encodeAac = renderer.encodeAacAudio.bind(renderer);
+      mediaAdapter.setAacEncoder(async (mixed, bitrateBps, signal) => {
+        const pcmBytes = new Uint8Array(
+          mixed.interleaved.buffer,
+          mixed.interleaved.byteOffset,
+          mixed.interleaved.byteLength,
+        );
+        const result = await encodeAac(pcmBytes, mixed.sampleRate, mixed.channels, bitrateBps, signal);
+        if (!result) return null;
+        const samples: Array<{ data: Uint8Array; duration: number }> = [];
+        let cursor = 0;
+        for (let i = 0; i < result.sampleSizes.length; i++) {
+          const size = result.sampleSizes[i]!;
+          const duration = result.sampleDurations[i] ?? 1024;
+          samples.push({ data: result.payload.subarray(cursor, cursor + size), duration });
+          cursor += size;
+        }
+        return {
+          sampleRate: result.sampleRate,
+          channels: result.channels,
+          audioSpecificConfig: result.audioSpecificConfig,
+          samples,
+        };
+      });
+    }
   }
 
   // Only the next nearby cut may borrow the job's existing raster budget.
