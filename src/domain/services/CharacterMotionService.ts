@@ -69,6 +69,8 @@ export type CharacterMotionValues = TransformAnimationMotionValues;
 export interface CharacterPartAppearance { opacity?: number; visible?: boolean }
 export interface CharacterMotionInput {
   shotId: string; layerId: string; partId: string; timeMs: number; autoKey: boolean;
+  /** Preserve an explicitly authored hold even when its value already matches the evaluated pose. */
+  forceShotKey?: boolean;
   /** Explicit Stage instance authoring; old definition consumers stay on their existing route. */
   editScope?: 'instance' | 'definition';
   /**
@@ -342,7 +344,8 @@ export class CharacterMotionService {
     }
     const current = motionValuesForPart(layer, character, input, actionEdit);
     const properties = (Object.keys(changes) as (keyof TransformAnimationMotionValues)[]).filter(property => changes[property] !== current[property]);
-    if (!properties.length) return project;
+    const forceWrite = input.forceShotKey === true && input.autoKey && input.actionEdit === null;
+    if (!properties.length && !forceWrite) return project;
     if (editsInstanceBase) {
       const values = { ...current, ...changes };
       return new CharacterPartInstanceService().setAdjustment(project, input, {
@@ -383,7 +386,7 @@ export class CharacterMotionService {
     const clip = createCharacterPartAnimationClip(project, shot.id, layer.id);
     const basis = clip.adaptiveBasis.parts.find(b => b.target.partId === input.partId);
     if (!basis || !basis.visible) throw new Error('无法编辑此动画部件。');
-    const nextTracks = upsertTargetKeyValues(clip.tracks, basis.target, input.timeMs, changes);
+    const nextTracks = upsertTargetKeyValues(clip.tracks, basis.target, input.timeMs, changes, { forceWrite });
     if (nextTracks === clip.tracks) return project;
     clip.tracks = nextTracks;
     return replaceLayerAnimation(project, shot.id, layer.id, clip);

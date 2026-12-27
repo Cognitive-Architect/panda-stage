@@ -719,6 +719,22 @@ it.each(['range', 'keys'])('shifts synchronized limbs together by %s, keeping re
   expect(snapshot().project).toEqual(before.project);
 });
 
+it('keeps an explicitly held half-second pose still until the next part movement begins', () => {
+  const { project, shotId, layerId, partIds } = buildBoneFixture(2);
+  const session = open(project);
+  const target = { shotId, layerId, partId: partIds[0]! };
+  const key = (timeMs: number, x: number) => ({ timeMs, values: { 'transform.offsetX': x } });
+  const write = () => run({ name: 'character.part.keyframe', session, ...target,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    edit: { kind: 'upsert-many', keys: [key(125, 8), key(625, 8), key(750, -8)] } });
+  expect(write()).toMatchObject({ ok: true, data: { changed: true } });
+  const read = (timeMs: number) => run({ name: 'query', target: { kind: 'part-motion', ...target, timeMs } });
+  expect(read(500)).toMatchObject({ ok: true, data: {
+    timesMs: [0, 125, 625, 750], values: { 'transform.offsetX': 8 },
+  } });
+  expect(write()).toMatchObject({ ok: true, data: { changed: false } });
+});
+
 it('authors a shot-local part transform and copies a pose without addressing an action source', () => {
   const fixture = buildBoneFixture(2);
   const { shotId, layerId } = fixture;
