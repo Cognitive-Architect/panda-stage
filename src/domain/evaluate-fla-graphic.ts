@@ -44,6 +44,7 @@ import {
 } from './models/flaGraphicInstanceOverrides';
 import {
   cloneFlaGraphicShapeNodeOverride,
+  resolveInstanceDrawings,
   type FlaEditableShapeRegion,
   type FlaEditableStroke,
   type FlaGraphicShapeNodeOverride,
@@ -655,7 +656,7 @@ export function evaluateFlaGraphicVisual(input: {
   const cacheTimeMs = timeDependent ? effectiveInternalTimeMs : 0;
   const cacheKey = `${frameOrdinal}:${cacheTimeMs}:${instanceColor ? JSON.stringify(instanceColor) : ''}`;
   const textOverrides = mode === 'instance' ? input.instanceTextOverrides : undefined;
-  let cache = visualCacheFor(input);
+  let cache = visualCacheFor({ ...input, instanceShapeOverrides: resolveInstanceDrawings(input.instanceShapeOverrides) });
   if (textOverrides) {
     let byGeometry = instanceTextVisualCache.get(textOverrides);
     if (!byGeometry) {
@@ -714,7 +715,7 @@ export function evaluateFlaGraphicVisual(input: {
     ? input.instanceTransformOverrides
     : undefined;
   const instanceShapeOverrides = mode === 'instance'
-    ? input.instanceShapeOverrides
+    ? resolveInstanceDrawings(input.instanceShapeOverrides)
     : undefined;
   const structure = definition.structure!;
   const shapeTweenIndex = indexFlaShapeTweenTracks(structure.shapeTweenTracks);

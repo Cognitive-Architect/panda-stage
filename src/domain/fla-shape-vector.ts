@@ -158,6 +158,58 @@ export type FlaGraphicShapeOverrides = z.infer<
   typeof FlaGraphicShapeOverridesSchema
 >;
 
+// Instance edits can span many exposures of the same drawing. Keep the first
+// occurrence in its normal slot and store only the other addresses alongside it.
+// This is a flat value, never a chain of references to other frames.
+const InstanceDrawingSchema = FlaGraphicShapeNodeOverrideSchema.extend({
+  repeatAt: z.array(z.tuple([z.int().nonnegative(), z.string().startsWith('[').max(65_536)])).optional(),
+});
+export const FlaGraphicInstanceShapeOverridesSchema = z.record(
+  FlaGraphicShapeOverridesSchema.keyType,
+  z.record(FlaGraphicShapeOverridesSchema.valueType.keyType, InstanceDrawingSchema),
+);
+type InstanceDrawings = z.infer<typeof FlaGraphicInstanceShapeOverridesSchema>;
+
+export function compactInstanceDrawings(drawings: FlaGraphicShapeOverrides): InstanceDrawings {
+  const packed: InstanceDrawings = {};
+  const first = new Map<string, z.infer<typeof InstanceDrawingSchema>>();
+  for (const [frame, entries] of Object.entries(drawings)) {
+    for (const [path, node] of Object.entries(entries)) {
+      const key = JSON.stringify(node);
+      const owner = first.get(key);
+      if (owner) (owner.repeatAt ??= []).push([Number(frame), path]);
+      else {
+        const copy = { ...node };
+        first.set(key, copy);
+        (packed[frame] ??= {})[path] = copy;
+      }
+    }
+  }
+  return packed;
+}
+
+// The editor works with immutable snapshots. Reuse the resolved view across
+// playback, the inspector and export, and split a single slot on the next edit.
+const resolvedDrawings = new WeakMap<InstanceDrawings, FlaGraphicShapeOverrides>();
+export function resolveInstanceDrawings(stored: InstanceDrawings | undefined): FlaGraphicShapeOverrides | undefined {
+  if (!stored) return;
+  const cached = resolvedDrawings.get(stored);
+  if (cached) return cached;
+  let expanded: FlaGraphicShapeOverrides | undefined;
+  for (const [frame, entries] of Object.entries(stored)) {
+    for (const [path, owner] of Object.entries(entries)) {
+      if (!owner.repeatAt) continue;
+      expanded ??= Object.fromEntries(Object.entries(stored).map(([f, nodes]) => [f, { ...nodes }]));
+      const { repeatAt, ...drawing } = owner;
+      expanded[frame]![path] = drawing;
+      for (const [ordinal, key] of repeatAt) (expanded[ordinal] ??= {})[key] = drawing;
+    }
+  }
+  const result = expanded ?? stored;
+  resolvedDrawings.set(stored, result);
+  return result;
+}
+
 export interface FlaShapeVertexTarget {
   readonly contourIndex: number;
   readonly commandIndex: number;
@@ -1365,7 +1417,7 @@ export function collectFlaExtractedRegionTransformPaths(
     }
   };
   addFrom(sharedShapeOverrides);
-  addFrom(instanceShapeOverrides);
+  addFrom(resolveInstanceDrawings(instanceShapeOverrides));
   return result;
 }
 

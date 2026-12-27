@@ -26,7 +26,7 @@ import { LAYER_DEPTH_MAX, LAYER_DEPTH_MIN } from '../constants';
 import { AnimationKeySchema } from './animationKeys';
 import { PinWarpSchema } from './pinWarp';
 import { FiniteNumberSchema, IdSchema, MillisecondsSchema, NameSchema } from './common';
-import { FlaGraphicShapeOverridesSchema } from '../fla-shape-vector';
+import { FlaGraphicInstanceShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicInstanceTextOverridesSchema } from './flaGraphicInstanceText';
 import { FlaGraphicInstanceTransformOverridesSchema } from './flaGraphicInstanceOverrides';
 import { CharacterPartInstanceVisualSchema, CharacterPartImageMappingSchema, SingleImageFramingSchema, RiglessCharacterAppearanceSchema, BorrowedRigSchema } from './character';
@@ -480,7 +480,7 @@ export const LayerSchema = z
     /** Sparse transforms authored on this Layer instance, never on its Definition. */
     flaGraphicInstanceTransformOverrides:
       FlaGraphicInstanceTransformOverridesSchema.optional(),
-    flaGraphicInstanceShapeOverrides: FlaGraphicShapeOverridesSchema.optional(),
+    flaGraphicInstanceShapeOverrides: FlaGraphicInstanceShapeOverridesSchema.optional(),
     flaGraphicInstanceTextOverrides: FlaGraphicInstanceTextOverridesSchema.optional(),
     animationSourceRange: AnimationSourceRangeSchema.optional(),
     shotMotion: ShotMotionSchema.optional(),

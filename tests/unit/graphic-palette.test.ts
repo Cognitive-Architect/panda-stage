@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { LayerService, ProjectSchema, type Project } from '../../src/domain';
+import { resolveInstanceDrawings } from '../../src/domain/fla-shape-vector';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { runDesktopGraphicPalette } from '../../src/renderer/shell/graphicPaletteSource';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
@@ -133,4 +134,28 @@ it('reads only verified project art, previews without history, and commits the w
     editor.open(root, project);
     expect(await run('graphic.palette.apply')).toMatchObject({ ok: false, code: 'STALE_SESSION' });
   } finally { editor.clear(); }
+});
+
+it('stores identical drawings once, and detaches only the frame edited after reopening', async () => {
+  const { project, target, layer } = fixture();
+  const animation = project.animations[0]!;
+  if (!('kind' in animation) || !animation.structure) throw Error('No graphic');
+  const frames = animation.structure.frames;
+  const rect = frames[0]!.layers[0]!.nodes.find(n => n.id === SOURCE_RECT_PATH[0])!;
+  frames[1]!.layers[0]!.nodes = [{ ...rect, drawOrder: 0, id: 'frame-1-shape' }];
+  const service = new LayerService();
+  const result = await service.planGraphicPalette(project, { ...target, colors }, async () => svg);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(result.project)));
+  const saved = layer(reopened).flaGraphicInstanceShapeOverrides!;
+  expect(Object.values(saved).flatMap(f => Object.values(f))).toHaveLength(1);
+  const resolved = resolveInstanceDrawings(saved)!;
+  const key = JSON.stringify(SOURCE_RECT_PATH), otherKey = '["frame-1-shape"]';
+  expect(resolved['1']![otherKey]).toEqual(resolved['0']![key]);
+  const updated = service.updateFlaGraphicShapeRegionFillColor(reopened, { ...target,
+    nodePath: SOURCE_RECT_PATH, frameOrdinal: 0, mode: 'instance',
+    regionRef: resolved['0']![key]!.regions[0]!.regionRef, color: '#FFDDAA' });
+  const next = resolveInstanceDrawings(layer(updated).flaGraphicInstanceShapeOverrides)!;
+  expect(next['0']![key]!.regions[0]!.fill.color).toBe('#FFDDAA');
+  expect(next['1']![otherKey]!.regions[0]!.fill.color).toBe('#83152A');
+  expect(resolveInstanceDrawings(saved)!['0']![key]!.regions[0]!.fill.color).toBe('#83152A');
 });

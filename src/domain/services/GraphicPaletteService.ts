@@ -3,7 +3,7 @@ import { isFlaGraphicEditableSubtreeShapeNode, resolveFlaGraphicSymbolChildren,
   type FlaGraphicStructureNode } from '../models/flaGraphicStructure';
 import { resolveFlaGraphicTimelineTarget } from '../models/flaGraphicTimeline';
 import { flaGraphicInstanceNodePathKey } from '../models/flaGraphicInstanceOverrides';
-import { setFlaShapeRegionSolidFillColor, type FlaGraphicShapeNodeOverride, type FlaGraphicShapeOverrides } from '../fla-shape-vector';
+import { resolveInstanceDrawings, setFlaShapeRegionSolidFillColor, type FlaGraphicShapeNodeOverride, type FlaGraphicShapeOverrides } from '../fla-shape-vector';
 
 export type GraphicPaletteInput = {
   shotId: string; layerId: string; animationId: string;
@@ -39,6 +39,7 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
   const sources = new Map<string, string | undefined>();
   const drawings = new Map<string, Geometry | undefined>();
   const names = new Set<string>(), counts = new Map<string, number>();
+  const existing = resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides);
   const changes: FlaGraphicShapeOverrides = {};
   let changedRegions = 0, skippedShapes = 0;
   const resolve = async (node: Shape) => {
@@ -71,7 +72,7 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
           }
         }
         const key = flaGraphicInstanceNodePathKey(path);
-        const current = layer.flaGraphicInstanceShapeOverrides?.[frameKey]?.[key] ??
+        const current = existing?.[frameKey]?.[key] ??
           definition.flaGraphicSharedShapeOverrides?.[frameKey]?.[key] ?? await resolve(node);
         if (!current || current.hasUnrenderableResidue || current.bitmapFillRegionRefs?.length ||
             current.regions.some(r => r.fill.kind === 'preserved')) { skippedShapes++; continue; }
@@ -88,7 +89,7 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
           return setFlaShapeRegionSolidFillColor(region, to);
         });
         if (changed) {
-          const overrides = changes[frameKey] ??= { ...layer.flaGraphicInstanceShapeOverrides?.[frameKey] };
+          const overrides = changes[frameKey] ??= { ...existing?.[frameKey] };
           overrides[key] = { ...current, regions };
         }
       }

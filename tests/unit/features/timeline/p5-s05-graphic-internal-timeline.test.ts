@@ -3,6 +3,8 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  compactInstanceDrawings,
+  resolveInstanceDrawings,
   copyNativeGraphicFrame,
   createNativeGraphicDefinitionFromNodes,
   duplicateNativeGraphicDefinitionForInstance,
@@ -167,6 +169,27 @@ function openGraphicTimeline(fixture: ReturnType<typeof buildNativeGraphicTwoIns
 }
 
 describe('P5-S05 Non-tail native Graphic exposure & keyframe editing (#1601)', () => {
+  it('retains the other instance drawing when the original slot moves and its first exposure is deleted', () => {
+    const fixture = buildNativeGraphicTwoInstanceFixture();
+    const { animationId, layerAId, layerBId, project } = fixture;
+    const definition = definitionOf(project, animationId);
+    const [path, drawing] = Object.entries(definition.flaGraphicSharedShapeOverrides!['0']!)[0]!;
+    const second = Object.keys(definition.flaGraphicSharedShapeOverrides!['1']!)[0]!;
+    const layer = (p: Project, id = layerAId) => p.shots[0]!.layers.find(l => l.id === id)!;
+    layer(project).flaGraphicInstanceShapeOverrides = compactInstanceDrawings({
+      '0': { [path]: drawing }, '1': { [second]: drawing },
+    });
+    const inserted = insertNativeGraphicExposureFrames(project, { animationId, atOrdinal: 0, count: 2 }).project;
+    const read = (p: Project) => resolveInstanceDrawings(layer(p).flaGraphicInstanceShapeOverrides);
+    expect(Object.keys(read(inserted)!)).toEqual(['0', '3']);
+    const removed = removeNativeGraphicExposureFrames(inserted, {
+      animationId, startOrdinal: 0, count: 3, allowDeleteAuthoredKeyframes: true,
+    }).project;
+    expect(read(removed)).toEqual({ '0': { [second]: drawing } });
+    expect(layer(removed, layerBId).flaGraphicInstanceShapeOverrides).toBeUndefined();
+    expect(Object.keys(read(project)!)).toEqual(['0', '1']);
+  });
+
   it('inserts and removes held exposure frames in a NON-TAIL span without duplicating authored content', () => {
     const fixture = buildNativeGraphicTwoInstanceFixture();
     const beforeDef = definitionOf(fixture.project, fixture.animationId);

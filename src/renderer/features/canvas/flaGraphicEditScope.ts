@@ -1,5 +1,6 @@
 import {
   decomposeSvgToEditableShapeRegions,
+  resolveInstanceDrawings,
   findFlaExtractedShapeRegionByPath,
   isFlaGraphicEditableSubtreeShapeNode,
   isFlaGraphicNodeTransformable,
@@ -703,7 +704,7 @@ export function getFlaGraphicNodeAtPath(
   const frameKey = String(frame.ordinal);
   const extracted =
     findFlaExtractedShapeRegionByPath(
-      shapeOverrides.instance?.[frameKey],
+      resolveInstanceDrawings(shapeOverrides.instance)?.[frameKey],
       path,
     ) ??
     findFlaExtractedShapeRegionByPath(
@@ -819,7 +820,7 @@ export function resolveEffectiveFlaShapeFrameOverrides(
   const frameKey = String(frameOrdinal);
   const shared = definition.flaGraphicSharedShapeOverrides?.[frameKey];
   if (editMode === 'definition') return shared;
-  const instance = layer.flaGraphicInstanceShapeOverrides?.[frameKey];
+  const instance = resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides)?.[frameKey];
   if (!shared) return instance;
   if (!instance) return shared;
   return { ...shared, ...instance };

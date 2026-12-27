@@ -95,6 +95,8 @@ import {
   cloneFlaEditableShapeRegion,
   cloneFlaGraphicShapeNodeOverride,
   cloneFlaGraphicShapeOverrides,
+  compactInstanceDrawings,
+  resolveInstanceDrawings,
   decomposeSvgToEditableShapeRegions,
   findFlaExtractedShapeRegionByPath,
   moveFlaShapeRegionVertex as moveShapeRegionVertexPure,
@@ -1156,7 +1158,7 @@ export class LayerService {
     const extractedMatch =
       !node
         ? findFlaExtractedShapeRegionByPath(
-            layer.flaGraphicInstanceShapeOverrides?.[frameKey],
+            resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides)?.[frameKey],
             nodePath,
           ) ??
           findFlaExtractedShapeRegionByPath(
@@ -1670,7 +1672,7 @@ export class LayerService {
     if (!report.changedFrames) return { project, value: report };
     const layers = [...shot.layers];
     layers[layerIndex] = { ...layer,
-      flaGraphicInstanceShapeOverrides: { ...layer.flaGraphicInstanceShapeOverrides, ...changes } };
+      flaGraphicInstanceShapeOverrides: compactInstanceDrawings({ ...resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides), ...changes }) };
     return { project: this.replaceShot(project, { ...shot, layers }), value: report };
   }
 
@@ -1699,7 +1701,7 @@ export class LayerService {
       return { ...project, animations: nextAnimations };
     }
     const nextInstance: FlaGraphicShapeOverrides =
-      cloneFlaGraphicShapeOverrides(context.layer.flaGraphicInstanceShapeOverrides) ?? {};
+      { ...resolveInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides) };
     nextInstance[frameKey] = {
       ...nextInstance[frameKey],
       [ownerPathKey]: nextNodeOverride,
@@ -1707,7 +1709,7 @@ export class LayerService {
     const layers = [...context.shot.layers];
     layers[context.layerIndex] = {
       ...context.layer,
-      flaGraphicInstanceShapeOverrides: nextInstance,
+      flaGraphicInstanceShapeOverrides: compactInstanceDrawings(nextInstance),
     };
     return this.replaceShot(project, { ...context.shot, layers });
   }
@@ -1749,7 +1751,7 @@ export class LayerService {
     const ownerPathKey = flaGraphicInstanceNodePathKey(input.nodePath);
     const existingOverride =
       input.mode === 'instance'
-        ? context.layer.flaGraphicInstanceShapeOverrides?.[frameKey]?.[ownerPathKey] ??
+        ? resolveInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides)?.[frameKey]?.[ownerPathKey] ??
           context.definition.flaGraphicSharedShapeOverrides?.[frameKey]?.[ownerPathKey]
         : context.definition.flaGraphicSharedShapeOverrides?.[frameKey]?.[ownerPathKey];
     const nodeOverride = this.resolveOrSeedShapeNodeOverride({
@@ -1867,7 +1869,7 @@ export class LayerService {
     const extractedMatch =
       (input.mode === 'instance'
         ? findFlaExtractedShapeRegionByPath(
-            context.layer.flaGraphicInstanceShapeOverrides?.[frameKey],
+            resolveInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides)?.[frameKey],
             input.nodePath,
           ) ??
           findFlaExtractedShapeRegionByPath(
@@ -1882,7 +1884,7 @@ export class LayerService {
     if (extractedMatch) {
       const existingOwner =
         input.mode === 'instance'
-          ? context.layer.flaGraphicInstanceShapeOverrides?.[frameKey]?.[
+          ? resolveInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides)?.[frameKey]?.[
               extractedMatch.ownerPathKey
             ] ??
             context.definition.flaGraphicSharedShapeOverrides?.[frameKey]?.[
@@ -1927,7 +1929,7 @@ export class LayerService {
     const ownerPathKey = flaGraphicInstanceNodePathKey(input.nodePath);
     const existingOverride =
       input.mode === 'instance'
-        ? context.layer.flaGraphicInstanceShapeOverrides?.[frameKey]?.[ownerPathKey] ??
+        ? resolveInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides)?.[frameKey]?.[ownerPathKey] ??
           context.definition.flaGraphicSharedShapeOverrides?.[frameKey]?.[ownerPathKey]
         : context.definition.flaGraphicSharedShapeOverrides?.[frameKey]?.[ownerPathKey];
     const nodeOverride = this.resolveOrSeedShapeNodeOverride({
@@ -5230,7 +5232,7 @@ export class LayerService {
           : {}),
         ...(layer.flaGraphicInstanceShapeOverrides
           ? {
-              flaGraphicInstanceShapeOverrides: cloneFlaGraphicShapeOverrides(
+              flaGraphicInstanceShapeOverrides: structuredClone(
                 layer.flaGraphicInstanceShapeOverrides,
               ),
             }
@@ -5669,7 +5671,7 @@ export class LayerService {
           : {}),
         ...(layer.flaGraphicInstanceShapeOverrides
           ? {
-              flaGraphicInstanceShapeOverrides: cloneFlaGraphicShapeOverrides(
+              flaGraphicInstanceShapeOverrides: structuredClone(
                 layer.flaGraphicInstanceShapeOverrides,
               ),
             }
@@ -5846,7 +5848,7 @@ export class LayerService {
         : {}),
       ...(layer.flaGraphicInstanceShapeOverrides
         ? {
-            flaGraphicInstanceShapeOverrides: cloneFlaGraphicShapeOverrides(
+            flaGraphicInstanceShapeOverrides: structuredClone(
               layer.flaGraphicInstanceShapeOverrides,
             ),
           }

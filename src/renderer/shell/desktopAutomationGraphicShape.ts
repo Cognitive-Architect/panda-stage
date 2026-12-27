@@ -1,5 +1,5 @@
 import { evaluateFlaShapeTweenTrack, listFlaShapeTweenHintAnchors, resolveFlaShapeTweenTrajectoryGuide } from '../../domain/models/flaShapeTween';
-import { commandsToSvgPathD, decomposeSvgToEditableShapeRegions } from '../../domain/fla-shape-vector';
+import { commandsToSvgPathD, decomposeSvgToEditableShapeRegions, resolveInstanceDrawings } from '../../domain/fla-shape-vector';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { LayerService, type Project } from '../../domain';
@@ -19,7 +19,7 @@ function shapeAt(project: Project, input: Pick<Read, 'shotId' | 'layerId' | 'ani
   const frame = String(resolveFlaGraphicStructureFrame(structure, input.frameOrdinal)?.authoredOrdinal ?? input.frameOrdinal);
   const key = flaGraphicInstanceNodePathKey(input.nodePath);
   const shared = definition.flaGraphicSharedShapeOverrides?.[frame]?.[key];
-  const geometry = input.scope === 'instance' ? layer.flaGraphicInstanceShapeOverrides?.[frame]?.[key] ?? shared : shared;
+  const geometry = input.scope === 'instance' ? resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides)?.[frame]?.[key] ?? shared : shared;
   const target = resolveFlaGraphicTimelineTarget(structure, input.frameOrdinal, input.nodePath);
   const tweens = target?.trackId ? (structure.shapeTweenTracks ?? []).filter(track => track.target.nodeTrackId === target.trackId &&
     track.target.ownerKind === target.ownerKind && (track.target.ownerSymbolDefId ?? null) === target.ownerSymbolDefId) : [];
