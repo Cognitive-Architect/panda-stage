@@ -80,6 +80,9 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(submitted).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: token,
       operation: { kind: 'frame', jobId: entryId, previewId: version, frameIndex: 1 } });
     expect(input.value).toBe('#0000ABCD');
+    await act(async () => button('放大查看').click());
+    expect(button('圈选找图')).toBeTruthy();
+    await act(async () => button('退出大图').click());
     await act(async () => button('展开百宝阁').click());
     const divider = (name: string) => document.querySelector<HTMLElement>('[role="separator"][aria-label="' + name + '"]')!;
     const left = divider('调整来源栏宽度'), right = divider('调整预览栏宽度');
@@ -98,6 +101,21 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(Number(right.getAttribute('aria-valuenow'))).toBe(orig[1]!);
     expect(document.querySelector('.fla-symbol-list [aria-label="乙/背面"]')?.getAttribute('aria-pressed')).toBe('true');
     await act(async () => button('浏览图片').click());
+    expect(button('从画布找图')).toBeTruthy();
+    expect(button('从图片或视频找图')).toBeTruthy();
+    const box = document.querySelector<HTMLElement>('[aria-label="搜索图片"]')!;
+    const paste = (files: File[]) => Object.assign(new Event('paste', { bubbles: true, cancelable: true }),
+      { clipboardData: { files } });
+    const text = paste([]);
+    await act(async () => { box.focus(); box.dispatchEvent(text); });
+    expect(text.defaultPrevented).toBe(false);
+    const sample = paste([new File(['picture'], 'paste.png', { type: 'image/png' })]);
+    await act(async () => { box.dispatchEvent(sample); });
+    expect(sample.defaultPrevented).toBe(true);
+    expect(button('搜全图')).toBeTruthy();
+    expect(button('下一件')).toBeUndefined();
+    await act(async () => button('退出大图').click());
+    expect(document.activeElement).toBe(box);
     await act(async () => button('纯图模式').click());
     expect(document.querySelector('.arsenal-caption')).toBeNull();
     await act(async () => button('item.png').click());

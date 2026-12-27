@@ -4,6 +4,7 @@ import { ChevronLeft, ChevronRight, Crop, Maximize, Minus, Moon, Palette, Plus, 
 import { Button, IconButton } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import type { PictureRequest } from './FlaPictureGrid';
+import { freezeVideo } from './arsenalReference';
 import './arsenal-preview.css';
 
 export type Region = NonNullable<NonNullable<PictureRequest['reference']>['region']>;
@@ -36,11 +37,25 @@ export function zoomAround(current: Camera, factor: number, center: Point): Came
 }
 
 const backgrounds = [['checker', '棋盘背景', Grid2X2], ['dark', '深色背景', Moon], ['light', '浅色背景', Sun]] as const;
-export function ArsenalPreview({ label, png, onClose, onStep, onFind, cropping, message, fullscreen }: {
+export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, cropping, message, fullscreen }: {
   fullscreen?: boolean;
-  label: string; png?: string; onClose(): void; onStep(direction: number): void;
-  onFind?(region: Region): void; cropping: boolean; message?: string;
+  label: string; png?: string; file?: File; onClose(): void; onStep?(direction: number): void;
+  onFind?(region: Region, image: HTMLImageElement): void; cropping: boolean; message?: string;
 }) {
+  const [url, setUrl] = useState<string>();
+  const [still, setStill] = useState<string>();
+  const [mediaError, setMediaError] = useState('');
+  const [ready, setReady] = useState(false);
+  const video = useRef<HTMLVideoElement>(null);
+  const movie = file?.type.startsWith('video/');
+  const picking = movie && !still;
+  const src = png ? 'data:image/png;base64,' + png : movie ? still : url;
+  useEffect(() => {
+    if (!file) return;
+    const preview = URL.createObjectURL(file);
+    setUrl(preview);
+    return () => URL.revokeObjectURL(preview);
+  }, [file]);
   const [crop, setCrop] = useState(cropping);
   const [area, setArea] = useState<Region>();
   const [background, setBackground] = useState('checker');
@@ -65,11 +80,12 @@ export function ArsenalPreview({ label, png, onClose, onStep, onFind, cropping, 
   }, []);
   useEffect(() => {
     setCamera(home);
+    setMediaError('');
     setArea(undefined);
     setSize(undefined);
     drag.current = null;
     measure();
-  }, [png]);
+  }, [src]);
   function move(event: PointerEvent) {
     const gesture = drag.current;
     if (!gesture || event.pointerId !== gesture.id || !image.current) return;
@@ -85,8 +101,9 @@ export function ArsenalPreview({ label, png, onClose, onStep, onFind, cropping, 
       event.stopPropagation();
       if (event.key === 'Tab') return trapDialogTabKey(dialog.current, event);
       if (event.key === 'Escape' || (event.key === ' ' && event.target === dialog.current)) onClose();
-      else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') onStep(-1);
-      else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') onStep(1);
+      else if (picking) return;
+      else if (onStep && (event.key === 'ArrowLeft' || event.key === 'ArrowUp')) onStep(-1);
+      else if (onStep && (event.key === 'ArrowRight' || event.key === 'ArrowDown')) onStep(1);
       else if (event.key === '+' || event.key === '=') zoom(1.25);
       else if (event.key === '-') zoom(0.8);
       else if (event.key === '0') fit();
@@ -94,27 +111,43 @@ export function ArsenalPreview({ label, png, onClose, onStep, onFind, cropping, 
       event.preventDefault();
     }}>
     <div className="arsenal-preview-tools">
-      <IconButton aria-label="上一件" title="上一件" variant="secondary" icon={<ChevronLeft size={16} />} onClick={() => onStep(-1)} />
+      {onStep && <IconButton aria-label="上一件" title="上一件" variant="secondary" icon={<ChevronLeft size={16} />} onClick={() => onStep(-1)} />}
       <span className="arsenal-caption" title={label}>{label}</span>
-      <IconButton aria-label="下一件" title="下一件" variant="secondary" icon={<ChevronRight size={16} />} onClick={() => onStep(1)} />
-      <IconButton aria-label="缩小" title="缩小" variant="secondary" icon={<Minus size={16} />} onClick={() => zoom(0.8)} />
-      <IconButton aria-label="适合窗口" title="适合窗口" variant="secondary" icon={<Maximize size={16} />} onClick={fit} />
-      <IconButton aria-label="放大" title="放大" variant="secondary" icon={<Plus size={16} />} onClick={() => zoom(1.25)} />
-      {backgrounds.map(([id, name, Icon]) =>
-        <IconButton key={id} aria-label={name} title={name} variant="secondary" icon={<Icon size={16} />}
-          aria-pressed={background === id} onClick={() => setBackground(id)} />)}
-      <label className="arsenal-custom" title="自选背景色">
-        <Palette size={16} />
-        <input type="color" aria-label="自选背景色" onChange={event => setBackground(event.target.value)} />
-      </label>
-      {onFind && <>
-        <IconButton aria-label="圈选找图" title="圈选找图" aria-pressed={crop} variant={crop ? 'primary' : 'secondary'}
-          icon={<Crop size={16} />} onClick={() => { setCrop(!crop); setArea(undefined); }} />
-        {crop && <Button disabled={!area || !png} onClick={() => { if (area) onFind(area); }}>搜选区</Button>}
+      {onStep && <IconButton aria-label="下一件" title="下一件" variant="secondary" icon={<ChevronRight size={16} />} onClick={() => onStep(1)} />}
+      {movie && <Button variant="secondary" disabled={!!picking && !ready} onClick={() => {
+        if (still) { setStill(undefined); setMediaError(''); return; }
+        if (!video.current) return;
+        try { setStill(freezeVideo(video.current)); setCrop(true); }
+        catch { setMediaError('无法截取这一帧，请换一帧。'); }
+      }}>{picking ? '截取当前帧' : '另选一帧'}</Button>}
+      {!picking && <>
+        <IconButton aria-label="缩小" title="缩小" variant="secondary" icon={<Minus size={16} />} onClick={() => zoom(0.8)} />
+        <IconButton aria-label="适合窗口" title="适合窗口" variant="secondary" icon={<Maximize size={16} />} onClick={fit} />
+        <IconButton aria-label="放大" title="放大" variant="secondary" icon={<Plus size={16} />} onClick={() => zoom(1.25)} />
+        {backgrounds.map(([id, name, Icon]) =>
+          <IconButton key={id} aria-label={name} title={name} variant="secondary" icon={<Icon size={16} />}
+            aria-pressed={background === id} onClick={() => setBackground(id)} />)}
+        <label className="arsenal-custom" title="自选背景色">
+          <Palette size={16} />
+          <input type="color" aria-label="自选背景色" onChange={event => setBackground(event.target.value)} />
+        </label>
+        {onFind && <>
+          <IconButton aria-label="圈选找图" title="圈选找图" aria-pressed={crop} variant={crop ? 'primary' : 'secondary'}
+            icon={<Crop size={16} />} onClick={() => { setCrop(!crop); setArea(undefined); }} />
+          {crop && <Button disabled={!size || !src || !!mediaError} onClick={() => {
+            if (!image.current?.naturalWidth) return;
+            try { onFind(area ?? { x: 0, y: 0, width: 1, height: 1 }, image.current); }
+            catch { setMediaError('无法读取选区，请换一张图。'); }
+          }}>{area ? '搜选区' : '搜全图'}</Button>}
+        </>}
       </>}
       <IconButton aria-label="退出大图" title="退出大图" icon={<X size={16} />} variant="secondary" onClick={onClose} />
     </div>
-    <div className="arsenal-viewport" ref={stage} data-crop={crop} data-bg={background}
+    {mediaError && <span role="alert">{mediaError}</span>}
+    {movie && url && <video className="arsenal-video" controls muted preload="auto" ref={video}
+      hidden={!picking} src={url} onLoadedData={() => setReady(true)} onSeeking={() => setReady(false)}
+      onSeeked={() => setReady(true)} onError={() => { setReady(false); setMediaError('打不开视频，请试试 MP4 或 WebM。'); }} />}
+    <div className="arsenal-viewport" ref={stage} hidden={!!picking} data-crop={crop} data-bg={background}
       style={background.startsWith('#') ? { background } : undefined}
       onWheel={event => {
         event.stopPropagation();
@@ -124,16 +157,17 @@ export function ArsenalPreview({ label, png, onClose, onStep, onFind, cropping, 
         setCamera(old => zoomAround(old, factor, center));
       }}
       onDoubleClick={fit} onPointerDown={event => {
-        if (event.button !== 0 || !png || drag.current) return;
+        if (event.button !== 0 || !src || drag.current) return;
         event.currentTarget.setPointerCapture(event.pointerId);
         drag.current = { id: event.pointerId, start: point(event), original: camera };
         if (crop) setArea(undefined);
       }}
       onPointerMove={move} onPointerUp={event => { move(event); drag.current = null; }}
       onLostPointerCapture={() => { drag.current = null; }}>
-      {png ? <div className="arsenal-view-frame" style={{ ...size,
+      {src ? <div className="arsenal-view-frame" style={{ ...size,
         transform: 'translate(' + camera.x + 'px,' + camera.y + 'px) scale(' + camera.zoom + ')' }}>
-        <img ref={image} src={'data:image/png;base64,' + png} alt={label} onLoad={measure} draggable={false} />
+        <img ref={image} src={src} alt={label} onLoad={measure} draggable={false}
+          onError={() => setMediaError('无法读取图片。')} />
         {crop && area && <div className="arsenal-region" style={{
           left: area.x * 100 + '%', top: area.y * 100 + '%', width: area.width * 100 + '%', height: area.height * 100 + '%',
         }} />}

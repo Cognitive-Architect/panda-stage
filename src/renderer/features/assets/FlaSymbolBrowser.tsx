@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
-import { ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Image, Images, Layers, ListChecks, Maximize2, Minimize2, ScanSearch, Search, X, ZoomIn } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Image, Images, Layers, ListChecks, Maximize2, Minimize2, Monitor, FileImage, ScanSearch, Search, X, ZoomIn } from 'lucide-react';
 import type { FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -8,6 +8,7 @@ import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
 import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFile, pictureKey, type Pictures, type PictureRequest } from './FlaPictureGrid';
 import { ResourceBrowserDivider } from './ResourceBrowserDivider';
 import { ArsenalShelf } from './ArsenalShelf';
+import { framePixels, referenceTypes, stageReference, type ReferenceFrame } from './arsenalReference';
 import { ArsenalPreview } from './ArsenalPreview';
 import './fla-symbol-browser.css';
 
@@ -32,6 +33,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   lastSearch: { current: { phrase: string; deep: boolean } };
 }) {
   const [quick, setQuick] = useState<'view' | 'crop'>();
+  const [reference, setReference] = useState<ReferenceFrame>();
+  const referenceInput = useRef<HTMLInputElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [view, setView] = useState(initialView);
@@ -262,12 +265,14 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const viewingPictures = pictures && !viewingShelf;
   useEffect(() => { input.current?.focus({ preventScroll: true }); }, [docked]);
   const viewingSymbols = !viewingPictures && !viewingShelf;
-  const openQuick = (kind: 'view' | 'crop' = 'view') => {
+  const openQuick = (kind: 'view' | 'crop' = 'view', frame?: ReferenceFrame) => {
+    setReference(frame);
     previousFocus.current = document.activeElement as HTMLElement | null;
     setQuick(kind);
   };
   const closeQuick = () => {
     setQuick(undefined);
+    setReference(undefined);
     if (previousFocus.current?.isConnected) previousFocus.current.focus({ preventScroll: true });
     else input.current?.focus();
   };
@@ -294,7 +299,14 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       aria-pressed={viewingShelf} onClick={() => { setPictures(false); setShelf(true); setKept(undefined); setError(''); }}>
       <ListChecks size={16} />选集</Button>
   </div>;
-  return <div className="fla-symbol-browser" data-wide={wide} onKeyDown={event => {
+  return <div className="fla-symbol-browser" data-wide={wide} onPaste={event => {
+    if (activity || quick || (event.target as HTMLElement).closest('textarea, [contenteditable=true]')) return;
+    const file = Array.from(event.clipboardData.files).find(f => f.type.startsWith('image/'));
+    if (!file) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openQuick('crop', { label: '粘贴的图片', file });
+  }} onKeyDown={event => {
     if (event.key === 'Escape' && activity && activity !== 'commit') { event.stopPropagation(); cancel(); return; }
     if (locked || quick || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
     const target = event.target as HTMLElement;
@@ -330,7 +342,20 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         <option value="symbols">元件</option><option value="pictures">图片</option><option value="shelf">选集</option>
       </select> : wide || !viewingSymbols ? chooseMode : <IconButton variant="secondary" aria-label="浏览图片" title="浏览图片"
         icon={<Images size={16} />} disabled={!!activity} onClick={() => switchTo(true)} />}
-      {!docked && <Search size={16} aria-hidden="true" />}
+      {!docked && (viewingPictures ? <>
+        <IconButton aria-label="从画布找图" title="从画布找图" disabled={!!activity} variant="secondary"
+          icon={<Monitor size={16} />} onClick={() => {
+            try { openQuick('crop', { label: '当前画布', png: stageReference() }); }
+            catch { setError('请先打开可见的镜头。'); }
+          }} />
+        <IconButton aria-label="从图片或视频找图" title="从图片或视频找图 · 也可以粘贴图片" disabled={!!activity}
+          variant="secondary" icon={<FileImage size={16} />} onClick={() => referenceInput.current?.click()} />
+        <input hidden ref={referenceInput} type="file" accept={referenceTypes} onChange={event => {
+          const file = event.currentTarget.files?.[0];
+          if (file) openQuick('crop', { label: file.name, file });
+          event.currentTarget.value = '';
+        }} />
+      </> : <Search size={16} aria-hidden="true" />)}
       {viewingShelf ? <input type="search" ref={input} disabled={locked} maxLength={260}
         aria-label="筛选选集" placeholder="名称、标签、批注" value={shelfQuery} onChange={event => setShelfQuery(event.target.value)} />
         : viewingPictures ? <input type="search" ref={input} disabled={locked} maxLength={260}
@@ -469,14 +494,21 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       </section>)}
     </div>
     {error && <div role="alert">{error}</div>}
-    {quick && <ArsenalPreview fullscreen={docked}
-      label={viewingPictures ? fileCaption(chosen?.relativePath ?? '') : selected?.displayName ?? selected?.libraryItemName ?? ''}
-      png={viewingPictures ? cover : preview?.pngBase64} message={activity ? activities[activity] : error}
-      onClose={closeQuick} onStep={move} cropping={quick === 'crop'}
-      onFind={viewingPictures && chosen ? region => {
+    {quick && <ArsenalPreview fullscreen={docked} file={reference?.file}
+      label={reference?.label ?? (viewingPictures ? fileCaption(chosen?.relativePath ?? '') : selected?.displayName ?? selected?.libraryItemName ?? '')}
+      png={reference ? reference.png : viewingPictures ? cover : preview?.pngBase64} message={activity ? activities[activity] : error}
+      onClose={closeQuick} onStep={reference ? undefined : move} cropping={quick === 'crop'}
+      onFind={(region, image) => {
+        const request: PictureRequest = viewingPictures && chosen && !reference
+          ? { kind: 'visual', reference: { ...pictureFile(chosen), region } }
+          : { kind: 'visual', pixels: framePixels(image, region) };
         closeQuick();
         setDescription('');
-        void look({ kind: 'visual', reference: { ...pictureFile(chosen), region } });
-      } : undefined} />}
+        setExpanded(true);
+        setShelf(false);
+        setPictures(true);
+        void look(request);
+        requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+      }} />}
   </div>;
 }

@@ -481,6 +481,8 @@ export function CanvasStage({
   const configureEditorLayer = useCallback((layer: Konva.Layer | null) => {
     if (layer) {
       configureKonvaScenePixelRatio(layer, editorCanvasPixelRatio);
+      // Keep reference captures independent of the transform and camera overlays.
+      if (layer.hasName('project-artwork')) layer.getNativeCanvasElement().dataset.stageContent = 'true';
     }
   }, []);
   const snapshot = useSyncExternalStore(
@@ -3275,7 +3277,7 @@ export function CanvasStage({
                 ref={konvaStageRef}
                 width={stageWidth}
               >
-                <KonvaLayer listening ref={configureEditorLayer}>
+                <KonvaLayer listening name="project-artwork" ref={configureEditorLayer}>
                   <Rect
                     fill={displayCamera ? 'black' : '#111914'}
                     height={stageHeight}
