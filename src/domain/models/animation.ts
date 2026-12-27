@@ -39,6 +39,8 @@ const AnimationSourceSchema = z
     sha256: Sha256Schema,
     renderTargetId: z.string().trim().min(1).max(180),
     targetKind: z.enum(['scene', 'timeline', 'graphic-symbol', 'unknown', 'image-sequence', 'video-frames']),
+    /** Authored playback count of an animated picture. Zero means unlimited. */
+    playCount: z.int().nonnegative().optional(),
     mediaRange: z.strictObject({
       startMs: z.number().finite().nonnegative(),
       endMs: z.number().finite().positive(),

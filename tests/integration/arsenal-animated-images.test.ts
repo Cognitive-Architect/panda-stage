@@ -5,7 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { crc32 } from 'node:zlib';
 import { expect, it } from 'vitest';
-import { searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import { previewDesktopLibrary, searchDesktopLibrary, type LibraryVideoReader } from '../../src/main/ipc/desktop-automation-library';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
 
 const ffmpeg = process.env.PANDA_TEST_FFMPEG ??
@@ -41,13 +41,42 @@ it('finds animated PNG and WebP as motion without mixing in static pictures or t
       if (command.name !== 'library.search') throw Error('search required');
       const result = await searchDesktopLibrary(command, new AbortController().signal);
       if (!result.ok) throw Error(result.message);
-      return result.data.candidates as { relativePath: string; kind: string; animatedImage: string }[];
+      return result.data.candidates as { relativePath: string; kind: string; animatedImage: string; sourceVersion: string }[];
     };
     const all = await find();
     expect(all.map(row => [row.relativePath, row.kind, row.animatedImage])).toEqual([
       ['光点.apng', 'video', 'apng'], ['光球.webp', 'video', 'webp'], ['透明动图.png', 'video', 'apng'],
     ]);
     expect([...(await find(0, 2)), ...(await find(2, 2))]).toEqual(all);
+    const [file] = all;
+    const range = { startMs: 350, endMs: 910 };
+    const preview = async (mode: 'preview' | 'select') => {
+      const command = DesktopLibraryCommandSchema.parse({ name: 'library.preview', mode, candidates: [{
+        root, relativePath: file!.relativePath, expectedSource: file!.sourceVersion, referenceRange: range, motion: true,
+      }] });
+      if (command.name !== 'library.preview') throw Error('preview required');
+      const video: LibraryVideoReader = {
+        async probeReferenceVideo() { throw Error('Unexpected movie probe'); },
+        async decodeFlaVideoFramesSequential() { throw Error('Unexpected movie decode'); },
+        async readAnimatedImage(request, emit) {
+          expect(request).toMatchObject({ format: 'apng', mode: 'motion', range });
+          await emit({ index: 1, startMs: 0, durationMs: 50, png: Uint8Array.of(1) });
+          await emit({ index: 2, startMs: 50, durationMs: 200, png: Uint8Array.of(2) });
+          await emit({ index: 3, startMs: 250, durationMs: 310, png: Uint8Array.of(3) });
+          return { width: 80, height: 48, frameCount: 3, durationMs: 560, playCount: 3, ...range };
+        },
+      };
+      const result = await previewDesktopLibrary(command, undefined, new AbortController().signal, undefined, undefined, video);
+      if (!result.ok) throw Error(result.message);
+      return result.data.results;
+    };
+    expect(await preview('preview')).toMatchObject([{ status: 'ready', animatedImage: 'apng', playCount: 3,
+      frameCount: 3, durationMs: 560, pngBase64: 'AQ==', motionFrames: [
+        { durationMs: 50 }, { durationMs: 200 }, { durationMs: 310 },
+      ] }]);
+    expect(await preview('select')).toMatchObject([{ status: 'selected', nextCommand: { name: 'asset.import',
+      params: { videoFrames: {}, referenceRange: range, expectedSourceVersion: expect.stringContaining(':sha256:') } },
+      videoStillCommand: { params: { videoFrames: { mode: 'still' } } } }]);
     await copyFile(path.join(root, '单张.png'), path.join(root, '透明动图.png'));
     expect((await find()).map(row => row.relativePath)).toEqual(['光点.apng', '光球.webp']);
   } finally {

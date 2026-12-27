@@ -39,6 +39,7 @@ import { startVisualReuse } from './services/visual-reuse-startup';
 import { FileSystemService } from './services/FileSystemService';
 import { FormalOutputNameSeriesService } from './services/FormalOutputNameSeriesService';
 import { FFmpegAdapter } from './services/FFmpegAdapter';
+import { createAnimatedImageReader } from './services/animated-image-reader';
 import { HiddenWindowManager } from './windows/hidden-window-manager';
 import { createMainWindow } from './windows/main-window';
 import { openRehearsalPlayer } from './windows/rehearsal-player';
@@ -874,8 +875,17 @@ async function initialize(): Promise<void> {
     },
     readSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
   };
+  const libraryMedia = {
+    probeReferenceVideo: ffmpegAdapter.probeReferenceVideo.bind(ffmpegAdapter),
+    decodeFlaVideoFramesSequential: ffmpegAdapter.decodeFlaVideoFramesSequential.bind(ffmpegAdapter),
+    writeMotionPreview: ffmpegAdapter.writeMotionPreview.bind(ffmpegAdapter),
+    extractFlaVideoAudioTrack: ffmpegAdapter.extractFlaVideoAudioTrack.bind(ffmpegAdapter),
+    probeAudioFile: ffmpegAdapter.probeAudioFile.bind(ffmpegAdapter),
+    writeAudioAudition: ffmpegAdapter.writeAudioAudition.bind(ffmpegAdapter),
+    readAnimatedImage: createAnimatedImageReader(() => mainWindow?.webContents),
+  };
   const importAssets = createDesktopAutomationAssetImporter(assetImportService,
-    projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, ffmpegAdapter);
+    projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, libraryMedia);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(app.getPath('userData'));
   const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
   const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
@@ -900,7 +910,7 @@ async function initialize(): Promise<void> {
         },
       },
       flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex,
-        { visual: libraryVisualSearch, thumbnail: thumbnailGenerator, shelf: libraryShelf, media: ffmpegAdapter,
+        { visual: libraryVisualSearch, thumbnail: thumbnailGenerator, shelf: libraryShelf, media: libraryMedia,
           shrink(bytes, edge) {
             const image = nativeImage.createFromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
             const { width, height } = image.getSize();
@@ -1362,7 +1372,7 @@ async function initialize(): Promise<void> {
       importAssets,
       thumbnailGenerator,
       libraryAudioProbe: ffmpegAdapter,
-      libraryVideo: ffmpegAdapter,
+      libraryVideo: libraryMedia,
       localDialogueRecognition: app.isPackaged ? new LocalDialogueRecognition(path.join(process.resourcesPath, 'local-asr'), mediaTools.ffmpegPath) : undefined,
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,

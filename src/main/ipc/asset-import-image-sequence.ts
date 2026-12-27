@@ -50,7 +50,7 @@ export async function prepareImageSequence(root: string, request: ImageSequenceI
 }
 
 type Sequence = (ImageSequenceImport & { kind: 'images'; prefix: string }) | (Exclude<VideoFramesImport, { mode: 'still' }> & {
-  kind: 'video'; prefix: string; basename: string; sha256: string;
+  kind: 'video'; prefix: string; basename: string; sha256: string; playCount?: number;
   mediaRange: { startMs: number; endMs: number };
   frames: { startMs: number; durationMs: number }[];
 });
@@ -82,8 +82,9 @@ function applySequence(id: string, project: Project, results: readonly AssetImpo
     : frames.length * 1000 / sequence.fps;
   const source = (() => {
     if (sequence.kind === 'video') {
-      const { mediaRange, basename, sha256 } = sequence;
-      return { targetKind: 'video-frames', basename, sha256, mediaRange, sourceFps: frames.length * 1000 / durationMs,
+      const { mediaRange, basename, sha256, playCount } = sequence;
+      return { targetKind: 'video-frames', basename, sha256, mediaRange, ...(playCount != null && { playCount }),
+        sourceFps: frames.length * 1000 / durationMs,
         renderTargetId: ['video-frames', sha256, mediaRange.startMs, mediaRange.endMs].join(':') };
     }
     const frameNames = sequence.frames.map(frame => path.posix.basename(frame.relativePath));

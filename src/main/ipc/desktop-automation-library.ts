@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMetadataService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
+import type { AnimatedImageReader } from '../services/animated-image-reader';
 import { animatedImageKind } from '../services/animated-image-header';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
@@ -22,7 +23,9 @@ import { readFlaStageSymbols, StageDocumentTooLarge, stageSymbolMatcher, type St
 import type { FlaCastingEvidence } from './desktop-automation-fla';
 
 export type LibraryVideoReader = Pick<FFmpegAdapter, 'probeReferenceVideo' | 'decodeFlaVideoFramesSequential'> &
-  Partial<Pick<FFmpegAdapter, 'writeMotionPreview' | 'extractFlaVideoAudioTrack'>>;
+  Partial<Pick<FFmpegAdapter, 'writeMotionPreview' | 'extractFlaVideoAudioTrack'>> & {
+    readAnimatedImage?: AnimatedImageReader;
+  };
 type LibraryKind = NonNullable<ReturnType<typeof identifyLibrarySource>['kind']>;
 type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }> & { pathFilter?: string };
 type LibraryPreview = Extract<DesktopLibraryCommand, { name: 'library.preview' }>;
@@ -450,7 +453,10 @@ export async function resolveLibrarySource(candidate: Preview['candidates'][numb
   source = await realpath(source);
   const before = await lstat(source, { bigint: true });
   if (!isLibraryDescendant(root, source) || !before.isFile()) throw new Error('Source is not a contained file.');
-  const { kind, mime, extension } = identifyLibrarySource(source);
+  const { kind: fileKind, mime, extension } = identifyLibrarySource(source);
+  const animatedImage = !candidate.sequence && (fileKind === 'image' || extension === 'apng')
+    ? await animatedImageKind(source, extension, selectedSourceVersion(before)) : null;
+  const kind = animatedImage ? 'video' as const : fileKind;
   // A moved source has no trustworthy metadata version at its new location.
   // Resolve only an exact FLA path/member. The shelf still checks the content digest.
   const relocate = select === 'relocate';
@@ -483,7 +489,7 @@ export async function resolveLibrarySource(candidate: Preview['candidates'][numb
       ? (await readFlaSourceBytes(source, signal, sourceVersion)).sha256
       : (await hashes.hashFile(source, signal, sourceVersion)).hex)
     : sourceVersion;
-  return { source, sourceVersion, selectedVersion, kind, mime, before };
+  return { source, sourceVersion, selectedVersion, kind, mime, before, animatedImage };
 }
 
 async function matchesLibraryVersion(source: string, version: string, signal: AbortSignal) {
@@ -566,7 +572,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           results.push({ ...candidate, status: 'unavailable', reason: resolved.reason });
           continue;
         }
-        const { source, sourceVersion, selectedVersion, kind, mime, before } = resolved;
+        const { source, sourceVersion, selectedVersion, kind, mime, before, animatedImage } = resolved;
         const nextCommand = formalNext(kind, source, selectedVersion, candidate.referenceRange);
         const assertSameSource = async () => {
           signal.throwIfAborted();
@@ -636,9 +642,6 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           continue;
         }
         if (!mime) throw new Error('Missing media kind.');
-        const { width, height, mimeType } = command.mode === 'select'
-          ? await inspection.inspect(source, mime)
-          : await inspection.inspectForPreview(source, mime);
         const extract = (action: { videoFrames: { mode?: 'still' } } | { videoAudio: object }) => ({
           name: 'asset.import', params: {
             paths: [source], expectedSourceVersion: selectedVersion, referenceRange: candidate.referenceRange, ...action,
@@ -648,6 +651,34 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           videoFramesCommand: extract({ videoFrames: {} }), videoStillCommand: extract({ videoFrames: { mode: 'still' } }),
           ...(hasAudio && video.extractFlaVideoAudioTrack ? { videoAudioCommand: extract({ videoAudio: {} }) } : {}),
         } : {};
+        if (animatedImage) {
+          const actions = { videoFramesCommand: extract({ videoFrames: {} }), videoStillCommand: extract({ videoFrames: { mode: 'still' } }) };
+          const result = { ...candidate, sourceVersion, animatedImage, ...actions, nextCommand: actions.videoFramesCommand };
+          if (!video?.readAnimatedImage) {
+            results.push({ ...candidate, sourceVersion, status: 'metadata-only', reason: 'IMAGE_DECODER_UNAVAILABLE' });
+            continue;
+          }
+          if (command.mode === 'select') {
+            await assertSameSource();
+            results.push({ ...result, status: 'selected' });
+            continue;
+          }
+          const frames: { pngBase64: string; durationMs: number }[] = [];
+          const info = await video.readAnimatedImage({ file: source, version: sourceVersion, format: animatedImage,
+            mode: candidate.motion ? 'motion' : 'cover', range: candidate.referenceRange }, async frame => {
+            frames.push({ pngBase64: Buffer.from(frame.png).toString('base64'), durationMs: frame.durationMs });
+          }, signal);
+          await assertSameSource();
+          if (!frames.length) throw Error('动图选段中没有画面。');
+          results.push({ ...result, ...info, status: 'ready', mimeType: 'image/png', sourceMimeType: mime, hasAudio: false,
+            durationMs: Math.ceil(info.durationMs), pngBase64: frames[0]!.pngBase64,
+            ...(candidate.motion && frames.length > 1 ? { motionFrames: frames,
+              motionDurationMs: Math.ceil(frames.reduce((total, frame) => total + frame.durationMs, 0)) } : {}) });
+          continue;
+        }
+        const { width, height, mimeType } = command.mode === 'select'
+          ? await inspection.inspect(source, mime)
+          : await inspection.inspectForPreview(source, mime);
         if (command.mode === 'select') {
           const clip = kind === 'video' && video?.extractFlaVideoAudioTrack && mime !== 'image/gif'
             ? await video.probeReferenceVideo(source, candidate.referenceRange, signal).catch(() => undefined) : undefined;

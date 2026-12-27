@@ -1,0 +1,37 @@
+import { expect, it } from 'vitest';
+import { decodeAnimatedImage } from '../../src/preload/animated-image';
+
+const frames = [200, 200, 200, 500];
+const times = [0, 200, 400, 600];
+const opened: number[] = [];
+const closed: number[] = [];
+class Fixture {
+  tracks = { ready: Promise.resolve(), selectedTrack: { animated: true, frameCount: 4, repetitionCount: 2 } };
+  async decode({ frameIndex }: { frameIndex: number }) {
+    opened.push(frameIndex);
+    return { image: { timestamp: times[frameIndex]! * 1000, duration: frames[frameIndex]! * 1000,
+      displayWidth: 160, displayHeight: 100, close: () => closed.push(frameIndex) } };
+  }
+  close() {}
+}
+
+it('clips the frame already visible at the left edge, preserves the final hold and closes decoded pictures', async () => {
+  const emitted: number[][] = [];
+  const sample = await decodeAnimatedImage({ format: 'apng', bytes: Uint8Array.of(1), mode: 'frames',
+    range: { startMs: 350, endMs: 910 } },
+    async frame => { emitted.push([frame.index, frame.startMs, frame.durationMs]); },
+    Fixture as unknown as typeof ImageDecoder, async () => Uint8Array.of(1));
+  expect(sample).toMatchObject({ width: 160, height: 100, frameCount: 3, playCount: 3,
+    startMs: 350, endMs: 910, durationMs: 560 });
+  expect(emitted).toEqual([[1, 0, 50], [2, 50, 200], [3, 250, 310]]);
+  expect(closed).toEqual(opened);
+  const still: number[] = [];
+  await decodeAnimatedImage({ format: 'webp', bytes: Uint8Array.of(1), mode: 'still',
+    range: { startMs: 200, endMs: 600 } }, async frame => { still.push(frame.index); },
+    Fixture as unknown as typeof ImageDecoder, async () => Uint8Array.of(1));
+  expect(still).toEqual([1]);
+  await expect(decodeAnimatedImage({ format: 'webp', bytes: Uint8Array.of(1), mode: 'cover',
+    range: { startMs: 1200, endMs: 1800 } }, async () => undefined,
+    Fixture as unknown as typeof ImageDecoder, async () => Uint8Array.of(1))).rejects.toThrow('选段');
+  expect(closed).toEqual(opened);
+});

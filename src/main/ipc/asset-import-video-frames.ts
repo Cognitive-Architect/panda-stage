@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdtemp, realpath, rename, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { VideoExtractSource } from '../../domain/models/asset';
@@ -11,10 +11,11 @@ import type { AssetImportCompletion } from '../services/AssetImportService';
 import { declaredMimeTypeForAssetPath, type AssetImportCandidate, type ReferenceMediaRange } from '../../shared/asset-import-api';
 import { FLA_FRAME_SEQUENCE_LIMITS } from '../../shared/fla-frame-sequence-api';
 import type { VideoAudioImport, VideoFramesImport } from '../../shared/library-image-sequence-api';
+import { animatedImageKind, type AnimatedImageKind } from '../services/animated-image-header';
 import type { FlaNativeVideoProbe } from '../services/fla-native-video-probe';
 import { HashService } from '../services/HashService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
-import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
+import { matchesSelectedSource, selectedSourceVersion, splitSelectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import { prepareFrameSequence } from './asset-import-image-sequence';
 import type { LibraryVideoReader } from './desktop-automation-library';
 
@@ -84,24 +85,27 @@ export async function withVideoFrames<T>(
   const changed = () => Error('选中的视频已变化，请重新预览后再导入。');
   if (!await matchesSelectedSource(source, version)) throw changed();
   const mime = declaredMimeTypeForAssetPath(source);
-  if (!mime || (await new MediaInspectionService().inspect(source, mime)).kind !== 'video') {
+  const format = await animatedImageKind(source, path.extname(source).slice(1).toLowerCase(), splitSelectedSourceVersion(version).metadata);
+  if (!format && (!mime || (await new MediaInspectionService().inspect(source, mime)).kind !== 'video')) {
     throw Error('请选择视频或动图。');
   }
   const hashes = new HashService();
-  const clip = await video.probeReferenceVideo(source, input.referenceRange);
-  const { frames: allFrames, mediaRange } = videoFrameIntervals(clip);
   const basename = path.basename(source);
   const stem = safeUtf16Slice(path.parse(basename).name, 85);
-  const prefix = input.referenceRange ? stem + ' · ' + Math.round(mediaRange.startMs) + '–' + Math.round(mediaRange.endMs) + ' ms' : stem;
+  const title = ({ startMs, endMs }: { startMs: number; endMs: number }) => input.referenceRange
+    ? stem + ' · ' + Math.round(startMs) + '–' + Math.round(endMs) + ' ms' : stem;
   // Windows may give us an 8.3 spelling for TEMP. The formal importer
   // expects the actual path, including for our own selected temporary files.
   const tempRoot = await realpath(tmpdir());
   const verify = () => hashes.hashFile(source, undefined, version).catch(() => { throw changed(); });
   if (input.extract.mode === 'audio') {
+    if (format) throw Error('这张动图没有声音。');
+    const clip = await video.probeReferenceVideo(source, input.referenceRange);
+    const { mediaRange } = videoFrameIntervals(clip);
     if (!clip.hasAudio || !video.extractFlaVideoAudioTrack) throw Error('这段视频没有可提取的声音。');
     const output = await mkdtemp(path.join(tempRoot, 'panda-video-audio-'));
     try {
-      const sourcePath = path.join(output, prefix + ' · 原声.wav');
+      const sourcePath = path.join(output, title(mediaRange) + ' · 原声.wav');
       const origin = clip.streamStartTick * clip.timeBase.numerator / clip.timeBase.denominator;
       await video.extractFlaVideoAudioTrack({
         videoPath: source, audioStreamIndex: clip.audioStreamIndex, outputWavPath: sourcePath,
@@ -120,24 +124,11 @@ export async function withVideoFrames<T>(
     }
   }
   const still = input.extract.mode === 'still';
-  const frames = still ? allFrames.slice(0, 1) : allFrames;
-  const limits = FLA_FRAME_SEQUENCE_LIMITS;
-  if (!frames.length) throw Error('选段里没有可见画面。');
-  const decodeCount = still ? frames[0]!.index + 1 : clip.frameCount;
-  if (frames.length > limits.MAX_SEQUENCE_FRAMES || clip.width * clip.height * decodeCount > limits.MAX_SEQUENCE_TOTAL_PIXELS) {
-    const max = Math.min(limits.MAX_SEQUENCE_FRAMES, Math.floor(limits.MAX_SEQUENCE_TOTAL_PIXELS / (clip.width * clip.height)));
-    throw Error('这一段有 ' + frames.length + ' 帧，请缩短到 ' + max + ' 帧以内，或保留为视频参考。');
-  }
   const outputDirectory = await mkdtemp(path.join(tempRoot, 'panda-video-frames-'));
   try {
-    const { framePaths } = await video.decodeFlaVideoFramesSequential({
-      videoPath: source, outputDirectory, streamIndex: clip.streamIndex,
-      maxFrames: decodeCount, expectedFrameCount: decodeCount,
-      ...(clip.referenceRange ? { referenceWindow: {
-        seekSeconds: clip.referenceRange.seekSeconds, firstTick: clip.presentationTicks[0]!, endTick: clip.endTick,
-      } } : {}),
+    const { mediaRange, frames, framePaths, playCount } = await decodePictures(video, {
+      source, format, version, range: input.referenceRange, still, outputDirectory,
     });
-    if (framePaths.length !== decodeCount) throw Error('视频解码不完整，请重新选择片段。');
     const { hex: sha256 } = await verify();
     const candidates: AssetImportCandidate[] = [];
     const imageHashes = new Set<string>();
@@ -158,11 +149,52 @@ export async function withVideoFrames<T>(
         completion: extractCompletion(input.openInstanceId, source, input.extract, imageHashes) });
     }
     return await commit(prepareFrameSequence(candidates, imageHashes, input.openInstanceId, {
-      ...input.extract, kind: 'video', prefix, basename, sha256, mediaRange,
+      ...input.extract, kind: 'video', prefix: title(mediaRange), basename, sha256, mediaRange, playCount,
       frames: frames.map(({ startMs, durationMs }) => ({ startMs, durationMs })),
     }));
   } finally {
     // A delayed temporary-file lock must not report a committed Project as failed.
     await rm(outputDirectory, { recursive: true, force: true, maxRetries: 2 }).catch(() => undefined);
   }
+}
+
+async function decodePictures(video: LibraryVideoReader, options: {
+  source: string; format: AnimatedImageKind | null; version: string; range?: ReferenceMediaRange;
+  still: boolean; outputDirectory: string;
+}) {
+  const { source, format, version, range, still, outputDirectory } = options;
+  if (format) {
+    if (!video.readAnimatedImage) throw Error('动图解码暂时不可用。');
+    const framePaths: string[] = [];
+    const frames: { index: number; startMs: number; durationMs: number }[] = [];
+    const info = await video.readAnimatedImage({ file: source, format, version, range, mode: still ? 'still' : 'frames' },
+      async ({ index, startMs, durationMs, png }) => {
+        const file = path.join(outputDirectory, 'frame-' + index + '.png');
+        await writeFile(file, png, { flag: 'wx' });
+        framePaths[index] = file;
+        frames.push({ index, startMs, durationMs });
+      });
+    if (!frames.length || frames.length !== info.frameCount) throw Error('动图解码不完整，请重新选择片段。');
+    const { startMs, endMs, playCount } = info;
+    return { frames, framePaths, mediaRange: { startMs, endMs }, playCount };
+  }
+  const clip = await video.probeReferenceVideo(source, range);
+  const { frames: allFrames, mediaRange } = videoFrameIntervals(clip);
+  const frames = still ? allFrames.slice(0, 1) : allFrames;
+  const limits = FLA_FRAME_SEQUENCE_LIMITS;
+  if (!frames.length) throw Error('选段里没有可见画面。');
+  const decodeCount = still ? frames[0]!.index + 1 : clip.frameCount;
+  if (frames.length > limits.MAX_SEQUENCE_FRAMES || clip.width * clip.height * decodeCount > limits.MAX_SEQUENCE_TOTAL_PIXELS) {
+    const max = Math.min(limits.MAX_SEQUENCE_FRAMES, Math.floor(limits.MAX_SEQUENCE_TOTAL_PIXELS / (clip.width * clip.height)));
+    throw Error('这一段有 ' + frames.length + ' 帧，请缩短到 ' + max + ' 帧以内，或保留为视频参考。');
+  }
+  const { framePaths } = await video.decodeFlaVideoFramesSequential({
+    videoPath: source, outputDirectory, streamIndex: clip.streamIndex,
+    maxFrames: decodeCount, expectedFrameCount: decodeCount,
+    ...(clip.referenceRange ? { referenceWindow: {
+      seekSeconds: clip.referenceRange.seekSeconds, firstTick: clip.presentationTicks[0]!, endTick: clip.endTick,
+    } } : {}),
+  });
+  if (framePaths.length !== decodeCount) throw Error('视频解码不完整，请重新选择片段。');
+  return { frames, framePaths, mediaRange, playCount: undefined };
 }
