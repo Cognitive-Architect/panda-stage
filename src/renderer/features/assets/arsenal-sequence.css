@@ -1,0 +1,40 @@
+.arsenal-sequence {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  gap: var(--ui-space-2);
+  font-variant-numeric: tabular-nums;
+}
+.arsenal-sequence > .fla-symbol-image { flex: 1; min-height: 100px; }
+.arsenal-sequence-head, .arsenal-sequence-bar, .arsenal-sequence-edit, .arsenal-sequence label {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-2);
+}
+.arsenal-sequence strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  margin-right: auto;
+}
+.arsenal-sequence-head span { cursor: help; color: var(--ui-color-text-secondary); }
+.arsenal-sequence-bar input { flex: 1; min-width: 0; accent-color: var(--ui-color-action-primary); }
+.arsenal-sequence-bar > span { min-width: 4.8em; text-align: center; }
+.arsenal-sequence-edit { flex-wrap: wrap; }
+.arsenal-sequence input[type=number] { width: 5.6em; }
+.arsenal-sequence label + span { margin-right: auto; color: var(--ui-color-text-secondary); }
+.arsenal-sequence [role=alert] { overflow-wrap: anywhere; }
+.arsenal-dock .arsenal-sequence, .arsenal-dock .arsenal-sequence > div { gap: var(--ui-space-1); }
+.arsenal-dock .arsenal-sequence .fla-symbol-image { min-height: 50px; padding: 0; }
+.arsenal-dock .arsenal-sequence button { min-height: 26px; height: 26px; padding-block: 0; }
+.arsenal-dock .arsenal-sequence .fla-symbol-adopt input[type=number] { width: 4.2em; height: 26px; }
+.arsenal-dock .arsenal-sequence label { gap: var(--ui-space-1); margin-right: auto; }
+.arsenal-dock .arsenal-sequence label + span, .arsenal-dock .arsenal-sequence-head[data-compact=true],
+.arsenal-dock .arsenal-sequence-edit button:not([data-ui-size=icon]) span { display: none; }
+.arsenal-dock .arsenal-sequence-edit button { width: 27px; min-width: 27px; padding: 0; }
+.arsenal-dock .arsenal-sequence-edit { justify-content: space-between; }
+.arsenal-sequence-edit > button { display: inline-flex; align-items: center; gap: var(--ui-space-1); }
+.arsenal-dock .arsenal-sequence .fla-symbol-adopt { flex-wrap: wrap; }
+.arsenal-dock .arsenal-sequence .fla-symbol-adopt > button { padding-inline: var(--ui-space-1); }

@@ -14,7 +14,8 @@ export function fileCaption(name: string) {
   return base.replace(/[-_ ]?[0-9a-f]{24,64}$/iu, '').trim();
 }
 export const pictureKey = (item: FlaLibraryPicture) => JSON.stringify([item.relativePath, item.sourceVersion]);
-export const pictureFile = ({ relativePath, sourceVersion }: FlaLibraryPicture) => ({ relativePath, sourceVersion });
+type PictureFile = Pick<FlaLibraryPicture, 'relativePath' | 'sourceVersion'>;
+export const pictureFile = ({ relativePath, sourceVersion }: PictureFile) => ({ relativePath, sourceVersion });
 const focusNames = { color: '按颜色', style: '按画风', pose: '按姿势轮廓', outfit: '按服装', composition: '按构图' };
 const methods = { browse: '', filename: '按文件名', 'color-layout': '按色彩和构图', 'chinese-clip-vit-b-16': '按画面' };
 const layouts = [
@@ -43,7 +44,7 @@ export function PictureTools({ view, change, pictures }: {
   </div>;
 }
 
-async function loadCover(file: FlaLibraryPicture, invoke: Invoke) {
+export async function loadCover(file: PictureFile, invoke: Invoke) {
   const request = { kind: 'thumbnail' as const, ...pictureFile(file) };
   let result = await invoke(typeof createImageBitmap === 'function' ? { ...request, preferBitmap: true } : request);
   if (result?.kind === 'cover') {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { AudioLines, Film, Layers, Play, Scissors } from 'lucide-react';
+import { AudioLines, Film, Images, Layers, Play, Scissors } from 'lucide-react';
 import { ReferenceMediaRangeSchema, type ReferenceMediaRange } from '../../../shared/asset-import-api';
 import type { FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { audioClipStore } from '../../stores/audioClipStore';
@@ -9,6 +9,7 @@ import { timelineUiStore } from '../timeline/timelineUiStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui';
 import { buildWaveformPeaks } from '../timeline/audioWaveformGeometry';
+import { ArsenalSequence, sequenceTitle } from './ArsenalSequence';
 import { ArsenalPsd } from './ArsenalPsd';
 import { AssetAudioPreview } from './AssetAudioPreview';
 import { applyAssetImportResponse } from './applyAssetImportResponse';
@@ -21,7 +22,7 @@ type Item = MediaItem;
 type Sample = Extract<FlaLibraryResult, { kind: 'media-preview' }>;
 type Selection = Pick<Item, 'relativePath' | 'sourceVersion'> & { referenceRange?: ReferenceMediaRange };
 type ImportScope = { libraryToken: string; locked: boolean; onBusy(value: boolean): void };
-type Controls = ImportScope & { invoke(operation: FlaLibraryOperation): Promise<FlaLibraryResult | null> };
+export type MediaControls = ImportScope & { invoke(operation: FlaLibraryOperation): Promise<FlaLibraryResult | null> };
 
 export function AdoptMedia({ libraryToken, selection, audioRange, locked, onBusy }: ImportScope & {
   selection: Selection; audioRange?: ReferenceMediaRange;
@@ -131,7 +132,7 @@ function Sound({ item, data, mimeType }: { item: Item; data: string; mimeType: s
   </div>;
 }
 
-function MotionPreview({ item, preview, range, invoke, locked }: Pick<Controls, 'invoke' | 'locked'> & {
+function MotionPreview({ item, preview, range, invoke, locked }: Pick<MediaControls, 'invoke' | 'locked'> & {
   item: Item; preview: Sample; range?: ReferenceMediaRange;
 }) {
   const [playing, play] = useState(false);
@@ -168,7 +169,7 @@ function MotionPreview({ item, preview, range, invoke, locked }: Pick<Controls, 
   </>;
 }
 
-function Clip({ item, invoke, ...scope }: Controls & { item: Item }) {
+function Clip({ item, invoke, ...scope }: MediaControls & { item: Item }) {
   const { relativePath, sourceVersion, kind } = item;
   const [preview, setPreview] = useState<Sample>();
   const [error, setError] = useState('');
@@ -239,7 +240,7 @@ function Clip({ item, invoke, ...scope }: Controls & { item: Item }) {
 }
 
 export type MediaSearch = { search: string; filter?: Item['kind'] };
-export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, ...scope }: Controls & {
+export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, ...scope }: MediaControls & {
   query: MediaSearch; docked?: boolean; chosen?: Item; setChosen(item?: Item): void;
 }) {
   const [items, setItems] = useState<Item[]>([]);
@@ -267,8 +268,9 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, ...scop
     return () => { sequence.current++; };
   }, [query, invoke]);
   const layered = query.filter === 'psd';
+  const numbered = query.filter === 'sequence';
   return <div className="arsenal-media">
-    <div className="fla-symbol-list" hidden={!!(docked && chosen)} aria-label={layered ? '分层列表' : '影音列表'} onKeyDown={event => {
+    <div className="fla-symbol-list" hidden={!!(docked && chosen)} aria-label={layered ? '分层列表' : numbered ? '序列列表' : '影音列表'} onKeyDown={event => {
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
       event.preventDefault();
       const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
@@ -277,15 +279,17 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, ...scop
       {items.map(item => <button key={item.relativePath + item.sourceVersion} type="button" disabled={scope.locked}
         title={item.relativePath} aria-label={leaf(item.relativePath)} aria-pressed={chosen === item}
         onClick={() => setChosen(item)}>
-        <span>{item.kind === 'psd' ? <Layers size={15} /> : item.kind === 'video' ? <Film size={15} /> : <AudioLines size={15} />}{leaf(item.relativePath)}</span>
+        {item.sequence ? <span><Images size={15} />{sequenceTitle(item)} · {item.sequence.count} 帧</span>
+          : <span>{item.kind === 'psd' ? <Layers size={15} /> : item.kind === 'video' ? <Film size={15} /> : <AudioLines size={15} />}{leaf(item.relativePath)}</span>}
         {item.relativePath.includes('/') && <small>{item.relativePath.slice(0, item.relativePath.lastIndexOf('/'))}</small>}
       </button>)}
       {issue && <small>{issue}</small>}
       {loading ? <span role="status">查找中</span> : next != null
         ? <Button disabled={scope.locked} variant="secondary" onClick={() => void load(next)}>更多</Button>
-        : !items.length && !issue && <span>{layered ? '未找到 PSD 画稿' : '未找到影音素材'}</span>}
+        : !items.length && !issue && <span>{layered ? '未找到 PSD 画稿' : numbered ? '未找到图片序列' : '未找到影音素材'}</span>}
     </div>
-    {chosen ? <Clip key={chosen.relativePath + chosen.sourceVersion} item={chosen} invoke={invoke} {...scope} />
-      : !docked && <div className="fla-symbol-image">{layered ? <Layers size={36} /> : <Film size={36} />}</div>}
+    {chosen?.kind === 'sequence' ? <ArsenalSequence key={chosen.relativePath + chosen.sourceVersion} item={chosen} invoke={invoke} {...scope} />
+      : chosen ? <Clip key={chosen.relativePath + chosen.sourceVersion} item={chosen} invoke={invoke} {...scope} />
+      : !docked && <div className="fla-symbol-image">{layered ? <Layers size={36} /> : numbered ? <Images size={36} /> : <Film size={36} />}</div>}
   </div>;
 }

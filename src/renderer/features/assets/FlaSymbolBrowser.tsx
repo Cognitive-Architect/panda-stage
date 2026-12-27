@@ -477,7 +477,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       {dockMedia ? null : media ? <>
         {!layered && <select aria-label="影音类型" value={media.filter ?? ''} disabled={locked} onChange={e =>
           setMedia({ search: mediaText.trim(), filter: e.target.value as MediaSearch['filter'] || undefined })}>
-          <option value="">全部</option><option value="video">视频与动图</option><option value="audio">声音</option>
+          <option value="">视频与声音</option><option value="video">视频与动图</option><option value="audio">声音</option>
+            <option value="sequence">图片序列</option>
         </select>}
         <input ref={input} type="search" disabled={locked} maxLength={260} aria-label={layered ? '搜索分层画稿' : '搜索影音'}
           placeholder="文件名或路径" value={mediaText} onChange={e => setMediaText(e.target.value)} />
