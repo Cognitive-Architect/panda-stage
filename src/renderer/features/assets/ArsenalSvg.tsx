@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
-import { planEditableSvg } from '../../../domain/native-graphic-svg';
+import { EditableGeometryPreview } from './EditableGeometryPreview';
+import { planEditableSvg, type NativeSvgPlan } from '../../../domain/native-graphic-svg';
 import type { FlaLibraryPicture } from '../../../shared/fla-library-api';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
@@ -10,7 +11,7 @@ import { fileCaption, type Invoke } from './FlaPictureGrid';
 import { importEditableSvg } from './importEditableSvg';
 
 type File = Pick<FlaLibraryPicture, 'relativePath' | 'sourceVersion'>;
-type PartialArt = { version: string; count: number; warning: string };
+type PartialArt = { version: string; plan: NativeSvgPlan; warning: string };
 
 export function PlaceEditableSvg({ file, invoke, locked, onBusy }: {
   file: File; invoke: Invoke; locked: boolean; onBusy(value: boolean): void;
@@ -36,7 +37,7 @@ export function PlaceEditableSvg({ file, invoke, locked, onBusy }: {
       const plan = planEditableSvg(data.svg);
       if (!plan.shapes.length) throw Error('没有可编辑的图形，可导入整图。');
       if (plan.warnings.length && partial?.version !== data.sourceVersion) {
-        setPartial({ version: data.sourceVersion, count: plan.shapes.length,
+        setPartial({ version: data.sourceVersion, plan,
           warning: plan.warnings.slice(0, 5).map(row => row.element + ' · ' + row.reason).join('\n') });
         return;
       }
@@ -53,9 +54,12 @@ export function PlaceEditableSvg({ file, invoke, locked, onBusy }: {
     } finally { pending.current = false; onBusy(false); }
   }
   return <>
-    {partial && <span role="status" title={partial.warning}>部分效果不支持</span>}
+    {partial && <span className="arsenal-svg-sample" role="status" title={partial.warning}>
+      <EditableGeometryPreview plan={partial.plan} label="可编辑部分" />
+      {partial.plan.warnings.every(row => /^text[ #]/u.test(row.element)) ? '不含文字' : '部分效果未保留'}
+    </span>}
     <Button disabled={locked} onClick={() => void place()} title={partial?.warning ?? '从播放头放入可编辑图形'}>
-      {partial ? '仅放入 ' + partial.count + ' 个图形' : '矢量入镜'}
+      {partial ? '仅放入 ' + partial.plan.shapes.length + ' 个图形' : '矢量入镜'}
     </Button>
     {placed && <span role="status">已入镜</span>}
     {error && <span role="alert">{error}</span>}

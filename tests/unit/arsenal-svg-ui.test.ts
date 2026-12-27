@@ -35,10 +35,15 @@ it('does not silently drop content and rechecks the exact file before accepting 
     expect(ui.invoke).not.toHaveBeenCalled();
     await ui.click();
     expect(ui.host.textContent).toContain('仅放入 1 个图形');
+    expect(ui.host.textContent).toContain('不含文字');
+    const sample = ui.host.querySelector('[aria-label="可编辑部分"]');
+    expect(sample?.querySelectorAll('path')).toHaveLength(1);
+    expect(sample?.querySelector('text')).toBeNull();
     expect(store.getSnapshot()!.revision).toBe(original.revision);
     await ui.click();
     expect(ui.invoke).toHaveBeenLastCalledWith({ ...file, kind: 'editable-svg', sourceVersion: 'v1:sha256:chosen' });
     expect(ui.host.textContent).toContain('已入镜');
+    expect(ui.host.querySelector('[aria-label="可编辑部分"]')).toBeNull();
     expect(store.getSnapshot()!.project.shots[0]!.layers.at(-1)).toMatchObject({ name: '纸鸢', source: { kind: 'animation' } });
     expect(store.undo()).toBe(true);
     expect(store.getSnapshot()!.project).toEqual(original.project);

@@ -72,6 +72,8 @@
   padding: var(--ui-space-3);
   border-radius: var(--ui-radius-small);
 }
+.arsenal-svg-sample { display: inline-flex; align-items: center; gap: var(--ui-space-2); }
+.arsenal-svg-sample svg { flex: none; max-width: 56px; height: 56px; }
 .fla-symbol-image img { height: 100%; width: 100%; min-height: 0; object-fit: contain; }
 .fla-symbol-playhead input { flex: 1; min-width: 32px; accent-color: var(--ui-color-action-primary); }
 .fla-symbol-playhead output { white-space: nowrap; font-variant-numeric: tabular-nums; }
