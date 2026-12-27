@@ -1163,7 +1163,8 @@ async function initialize(): Promise<void> {
         const catalog = await buildRenderableTargetCatalog(
           bytes,
           createFlaStaticSnapshotBitmapMediaLookup(session.ir.media),
-          { metadataOnlyBitmaps: Boolean(session.loadMedia), includeAuthoredStates },
+          { metadataOnlyBitmaps: Boolean(session.loadMedia), includeAuthoredStates,
+            sequenceTargetId: includeAuthoredStates ? undefined : renderTargetId },
         );
         return catalog.ok ? catalog.entries.find(entry => entry.target.renderTargetId === renderTargetId)?.target : undefined;
       };

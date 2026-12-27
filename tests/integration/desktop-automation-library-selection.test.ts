@@ -185,15 +185,17 @@ it('previews the second of two identically named scenes, follows the first visib
     await writeFile(file, await archive.generateAsync({ type: 'nodebuffer' }));
     const service = inspector();
     const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
-    const snapshots = new FlaStaticSnapshotRenderSession({
-      sourceLookup: { getSource: id => {
-        const session = service.getSession(id);
-        return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
-      } },
-      rasterizer: { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
-        cancel: () => false, close: () => undefined },
+    const sourceLookup = { getSource: (id: string) => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    } };
+    const rasterizer = { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
+      cancel: () => false, close: () => undefined };
+    const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup, rasterizer });
+    const sequenceService = new FlaFrameSequenceService({ rasterizer });
+    const jobs = createDesktopFlaInspectionJobs(service, snapshots, undefined, {
+      store: sequenceService, render: request => renderFlaFrameSequence({ sequenceService, sourceLookup }, request),
     });
-    const jobs = createDesktopFlaInspectionJobs(service, snapshots);
     const started = jobs.start(file, undefined, { sourceTimelineIndex: 1, code: '12345678', libraryItemName: '第 2 场' });
     if (!started.ok) throw Error(started.message);
     const jobId = String(started.data.jobId);
@@ -212,6 +214,16 @@ it('previews the second of two identically named scenes, follows the first visib
     } });
     expect(jobs.changeSymbolFrame(jobId, previewId, 5)).toMatchObject({ ok: true });
     expect(await completed(5)).not.toBe(previewId);
+    const fresh = jobs.symbolStatus(jobId);
+    if (!fresh.ok) throw Error(fresh.message);
+    const { target } = fresh.data.snapshot as { target: { renderTargetId: string } };
+    const rendering = jobs.startSequence(jobId, { renderTargetId: target.renderTargetId, startFrameIndex: 0, endFrameIndex: 5 });
+    if (!rendering.ok) throw Error(rendering.message);
+    const sequenceId = String(rendering.data.sequenceId);
+    await vi.waitFor(() => expect(jobs.sequenceStatus(jobId, sequenceId)).toMatchObject({
+      ok: true, data: { status: 'completed', completedFrameCount: 6 },
+    }));
+    expect(jobs.sequenceManifest(jobId, sequenceId)?.range.renderTargetId).toBe(target.renderTargetId);
     expect(await jobs.symbolFrames(jobId, previewId)).toMatchObject({ ok: false });
   } finally { await rm(root, { recursive: true, force: true }); }
 });

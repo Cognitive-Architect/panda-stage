@@ -2815,7 +2815,7 @@ export async function buildRenderableTargetDirectory(
   bytes: Uint8Array,
   source: FlaStaticSnapshotDisplaySource,
   includeAuthoredStates: boolean,
-  execution: FlaStaticSnapshotDisplaySourceExecution,
+  execution: FlaStaticSnapshotDisplaySourceExecution | undefined,
   listed?: readonly BuildCatalogSuccess['entries'][number][],
 ): Promise<FlaRenderableTargetDirectory | null> {
   const entries: DirectoryEntry[] = [];
@@ -2860,7 +2860,7 @@ export async function buildRenderableTargetDirectory(
     Number(referencedFrames.has(b.sourceLibraryItemName)) - Number(referencedFrames.has(a.sourceLibraryItemName)) ||
     Number(b.hasNestedSymbol) - Number(a.hasNestedSymbol));
   for (let index = 0; index < symbols.length; index += 1) {
-    if (index % 32 === 0) {
+    if (execution && index % 32 === 0) {
       await execution.yieldToEventLoop();
       if (!execution.shouldContinue()) return null;
     }
@@ -2906,7 +2906,7 @@ export async function buildRenderableTargetDirectory(
       ].join(' ').toLocaleLowerCase('en-US') });
     }
   }
-  return execution.shouldContinue() ? entries : null;
+  return execution && !execution.shouldContinue() ? null : entries;
 }
 
 // ---- Public catalog builder ----
@@ -2918,6 +2918,7 @@ export async function buildRenderableTargetCatalog(
     readonly deferChecks?: true;
     readonly metadataOnlyBitmaps?: boolean;
     readonly frameSuggestionsFor?: FlaSourceFrameSuggestionQuery;
+    readonly sequenceTargetId?: string;
   } = {},
   preparedDisplaySource?: FlaStaticSnapshotDisplaySource,
   execution?: FlaStaticSnapshotDisplaySourceExecution,
@@ -2939,6 +2940,20 @@ export async function buildRenderableTargetCatalog(
       ok: true, entries: [], omittedCandidateCount: 0,
       summary: '源关键帧',
       frameSuggestions: listSourceFrameSuggestions(source, options.frameSuggestionsFor),
+    };
+  }
+  // An accepted directory pick may be a later scene or beyond the bounded
+  // contact sheet. Rebuild its identity from these bytes for render and commit.
+  if (options.sequenceTargetId) {
+    const directory = await buildRenderableTargetDirectory(bytes, source, false, execution);
+    if (!directory) return { ok: false, code: 'RENDER_FAILED', message: 'Catalog operation was cancelled' };
+    const match = directory.find(row => row.descriptor.target.renderTargetId === options.sequenceTargetId);
+    if (match) return {
+      // As in the sequence catalog below, an empty frame is a timed hold
+      // of transparency. Only single-frame directory previews reject blanks.
+      ok: true, entries: [{ ...match.descriptor, target: { ...match.descriptor.target, compatibility: ['degraded'] },
+        previewSupported: false, isBlank: false, unchecked: true }],
+      omittedCandidateCount: 0, summary: '选定的时间轴',
     };
   }
   const targetId = renderTargetIdsForSource(bytes);

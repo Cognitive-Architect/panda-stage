@@ -30,7 +30,9 @@ export const FlaLibrarySymbolSchema = z.object({
   scene: z.string().optional(), layer: z.string().optional(),
   frame: z.int().positive().optional(), occurrences: z.int().positive().optional(),
 });
+const SceneIndex = z.int().min(0).max(10_000);
 const Candidate = z.strictObject({
+  sourceTimelineIndex: SceneIndex.optional(),
   companions: z.array(z.strictObject(FileIdentity)).optional(),
   ...CandidateIdentity, ...FlaLibrarySymbolSchema.shape, code: z.string().regex(/^[A-F0-9]{8}$/u),
 });
@@ -125,8 +127,11 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
     pixels: z.instanceof(Uint8Array).refine(bytes => bytes.length === LIBRARY_FRAME_SIDE ** 2 * 4).optional(),
     fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && op.reference)),
   z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional(), preferBitmap: z.boolean().optional() }),
-  z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), includeLibrary: z.boolean().optional(), cursor: Cursor.optional() }),
-  z.strictObject({ kind: z.literal('inspect'), ...CandidateIdentity, frameIndex: z.int().nonnegative().optional() }),
+  z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), includeLibrary: z.boolean().optional(),
+    scenes: z.boolean().optional(), cursor: Cursor.optional() }).refine(op => !(op.scenes && op.includeLibrary)),
+  z.strictObject({ kind: z.literal('inspect'), ...CandidateIdentity, libraryItemName: CandidateIdentity.libraryItemName.optional(),
+    sourceTimelineIndex: SceneIndex.optional(), frameIndex: z.int().nonnegative().optional() })
+    .refine(op => (op.sourceTimelineIndex !== undefined) !== (op.libraryItemName !== undefined)),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
   z.strictObject({ kind: z.literal('rehearse'), ...Selection }),

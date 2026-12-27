@@ -109,7 +109,7 @@ const defaultBuildFrameSource = async function* buildFrameSource(
   let catalog = await buildRenderableTargetCatalog(
     source.bytes,
     resolveBitmapMedia,
-    {},
+    { sequenceTargetId: range.renderTargetId },
     prepared.source,
     execution,
   );

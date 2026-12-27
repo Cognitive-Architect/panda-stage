@@ -24,7 +24,8 @@ const companionLabel = (file: string) => '同名 ' + file.split('.').pop()!.toUp
 type Mode = Preview['modes'][number];
 const selectedSymbol = (item: FlaLibraryCandidate, selected?: FlaLibraryCandidate) =>
   !!selected && selected.relativePath === item.relativePath && selected.sourceVersion === item.sourceVersion &&
-  selected.archiveEntry === item.archiveEntry && selected.libraryItemName === item.libraryItemName;
+  selected.archiveEntry === item.archiveEntry && selected.libraryItemName === item.libraryItemName &&
+  selected.sourceTimelineIndex === item.sourceTimelineIndex;
 const names: Record<Mode, string> = { graphic: '原生元件', sequence: '逐帧动画', snapshot: '当前静帧' };
 const order: Mode[] = ['graphic', 'sequence', 'snapshot'];
 const activities = { search: '查找中', preview: '预览中', prepare: '准备中', commit: '正在放入镜头' } as const;
@@ -40,7 +41,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   onPlace?: PlaceLibrarySymbol;
   onClose(): void;
   setBusy(value: boolean): void;
-  lastSearch: { current: { phrase: string; deep: boolean } };
+  lastSearch: { current: { phrase: string; deep: boolean; scenes?: boolean } };
 }) {
   const [actorQuery, setActorQuery] = useState('');
   const [actor, setActor] = useState<{ anchor: FlaLibraryCandidate; frame: number }>();
@@ -79,6 +80,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const pictureRequest = useRef<PictureRequest>({ kind: 'visual' });
   const [search, setSearch] = useState(lastSearch.current.phrase);
   const [deep, setDeep] = useState(lastSearch.current.deep);
+  const [scenes, setScenes] = useState(!!lastSearch.current.scenes);
   const [items, setItems] = useState<FlaLibraryCandidate[]>([]);
   const [next, setNext] = useState<FlaLibraryCursor | null>(null);
   const [skipped, setSkipped] = useState(0);
@@ -169,16 +171,23 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     setShelf(false);
     setSource(file);
     setSearch('');
-    void find(undefined, deep, file ?? '', '');
+    void find(undefined, deep, file ?? '', '', file ? 'auto' : scenes);
   }
 
-  async function find(cursor?: FlaLibraryCursor, includeLibrary = deep, file = source, query = search.trim()) {
+  function browseTimelines(whole: boolean) {
+    switchTo(false);
+    if (scenes !== whole) void find(undefined, false, source, search.trim(), whole);
+  }
+
+  async function find(cursor?: FlaLibraryCursor, includeLibrary = deep, file = source, query = search.trim(), whole: boolean | 'auto' = scenes) {
     setActor(undefined);
     const id = restart('search');
     const phrase = cursor ? lastSearch.current.phrase : query;
+    let sceneSearch = whole === true;
     if (!cursor) {
+      setScenes(sceneSearch);
       setDeep(includeLibrary);
-      lastSearch.current = { phrase, deep: includeLibrary };
+      lastSearch.current = { phrase, deep: includeLibrary, scenes: sceneSearch };
       setItems([]);
       setSkipped(0);
       if (results.current) results.current.scrollTop = 0;
@@ -189,8 +198,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     setNext(null);
     try {
       let current = cursor;
-      do {
-        const page = await invoke({ kind: 'search', search: phrase, ...(file ? { file } : {}), ...(includeLibrary ? { includeLibrary } : {}),
+      for (;;) {
+        const page = await invoke({ kind: 'search', search: phrase, ...(file ? { file } : {}),
+          ...(sceneSearch ? { scenes: true } : includeLibrary ? { includeLibrary } : {}),
           ...(current ? { cursor: current } : {}) });
         if (id !== generation.current || page?.kind !== 'page') return;
         setSkipped(n => n + page.skipped);
@@ -200,7 +210,15 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           break;
         }
         current = page.next ?? undefined;
-      } while (current);
+        if (current) continue;
+        if (whole !== 'auto' || sceneSearch || !file || phrase) break;
+        // A drawing without symbol instances can still contain stage artwork.
+        sceneSearch = true;
+        setScenes(true);
+        setDeep(false);
+        setSkipped(0);
+        lastSearch.current = { phrase, deep: false, scenes: true };
+      }
     } catch (e) { failed(e, id); }
     finally { finish(id); }
   }
@@ -240,16 +258,19 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         if (generation.current !== id) return;
         setSelected(item);
       }
-      const { relativePath, sourceVersion, libraryItemName, archiveEntry } = item;
+      const { relativePath, sourceVersion, libraryItemName, archiveEntry, sourceTimelineIndex } = item;
       const result = await invoke(index !== undefined && preview
         ? { kind: 'frame', jobId: preview.jobId, previewId: preview.previewId, frameIndex: index }
-        : { kind: 'inspect', relativePath, sourceVersion, libraryItemName,
+        : { kind: 'inspect', relativePath, sourceVersion,
+          ...(sourceTimelineIndex === undefined ? { libraryItemName } : { sourceTimelineIndex }),
           ...(archiveEntry ? { archiveEntry } : {}), ...(savedFrame !== undefined ? { frameIndex: savedFrame } : {}) });
       if (generation.current !== id || result?.kind !== 'preview') return;
-      if (result.code !== item.code || result.target.sourceLibraryItemName !== libraryItemName ||
+      const sameTarget = sourceTimelineIndex === undefined ? result.target.sourceLibraryItemName === libraryItemName
+        : result.target.kind === 'scene' && result.target.sourceTimelineIndex === sourceTimelineIndex;
+      if (result.code !== item.code || !sameTarget ||
           (savedFrame !== undefined && result.target.selectedFrameIndex !== savedFrame)) throw Error('来源已变化，请重新搜索。');
       setFrame(result.target.selectedFrameIndex ?? 0);
-      const insideLibrary = (item.location && item.location !== 'stage') || (item.frame ?? 1) > 1;
+      const insideLibrary = sourceTimelineIndex !== undefined || (item.location && item.location !== 'stage') || (item.frame ?? 1) > 1;
       const preferred: Mode[] = index !== undefined || savedFrame !== undefined || (insideLibrary && result.target.frameCount === 1)
         ? ['snapshot', 'graphic', 'sequence'] : insideLibrary ? ['sequence', 'snapshot', 'graphic'] : order;
       setMode(current => trial && result.modes.includes(current) ? current :
@@ -257,7 +278,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       setPreview(result);
       if (index === undefined) setRecent(rows => [item, ...rows.filter(row =>
         row.relativePath !== item.relativePath || row.libraryItemName !== item.libraryItemName ||
-        row.archiveEntry !== item.archiveEntry)].slice(0, 16));
+        row.archiveEntry !== item.archiveEntry || row.sourceTimelineIndex !== item.sourceTimelineIndex)].slice(0, 16));
     } catch (e) {
       if (id === generation.current) setPreview(undefined);
       failed(e, id);
@@ -384,8 +405,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const stopDrag = useRef<(() => void) | undefined>(undefined);
   useEffect(() => () => stopDrag.current?.(), [libraryToken, docked]);
   const chooseMode = <div className="arsenal-modes">
-    <Button variant={viewingSymbols ? 'primary' : 'secondary'} aria-label="查找元件列表" disabled={!!activity || mediaBusy}
-      aria-pressed={viewingSymbols} onClick={() => switchTo(false)}><FileStack size={16} />元件</Button>
+    <Button variant={viewingSymbols && !scenes ? 'primary' : 'secondary'} aria-label="查找元件列表" disabled={!!activity || mediaBusy}
+      aria-pressed={viewingSymbols && !scenes} onClick={() => browseTimelines(false)}><FileStack size={16} />元件</Button>
+    <Button variant={viewingSymbols && scenes ? 'primary' : 'secondary'} aria-label="整场" disabled={!!activity || mediaBusy}
+      aria-pressed={viewingSymbols && scenes} onClick={() => browseTimelines(true)}><Clapperboard size={16} />整场</Button>
     <Button variant={viewingPictures ? 'primary' : 'secondary'} aria-label="浏览图片" disabled={!!activity || mediaBusy}
       aria-pressed={viewingPictures} onClick={() => switchTo(true)}><Images size={16} />图片</Button>
     <Button variant={layered ? 'primary' : 'secondary'} aria-label="分层" title="分层 PSD" disabled={!!activity || mediaBusy}
@@ -454,14 +477,15 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         <IconButton aria-label={layered ? '返回分层列表' : '返回影音列表'} title="返回列表" variant="secondary" icon={<ArrowLeft size={16} />}
           disabled={locked} onClick={() => setMediaChoice(undefined)} />
         <strong className="arsenal-media-title" title={dockMedia.relativePath}>{leaf(dockMedia.relativePath)}</strong>
-      </> : docked ? <select aria-label="浏览范围" value={layered ? 'psd' : media ? 'media' : viewingShelf ? 'shelf' : viewingPictures ? 'pictures' : 'symbols'}
+      </> : docked ? <select aria-label="浏览范围" value={layered ? 'psd' : media ? 'media' : viewingShelf ? 'shelf' : viewingPictures ? 'pictures' : scenes ? 'scenes' : 'symbols'}
         disabled={!!activity || mediaBusy} onChange={event => {
           setActor(undefined);
           if (event.target.value === 'media' || event.target.value === 'psd') openMedia(event.target.value === 'psd');
           else if (event.target.value === 'shelf') { setMedia(undefined); setPictures(false); setShelf(true); setError(''); }
-          else switchTo(event.target.value === 'pictures');
+          else if (event.target.value === 'pictures') switchTo(true);
+          else browseTimelines(event.target.value === 'scenes');
         }}>
-        <option value="symbols">元件</option><option value="pictures">图片</option><option value="psd">分层</option><option value="media">影音</option><option value="shelf">选集</option>
+        <option value="symbols">元件</option><option value="scenes">整场</option><option value="pictures">图片</option><option value="psd">分层</option><option value="media">影音</option><option value="shelf">选集</option>
       </select> : wide || !viewingSymbols ? chooseMode : <IconButton variant="secondary" aria-label="浏览图片" title="浏览图片"
         icon={<Images size={16} />} disabled={!!activity || mediaBusy} onClick={() => switchTo(true)} />}
       {!docked && (viewingPictures ? <>
@@ -492,9 +516,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         aria-label="筛选选集" placeholder="名称、标签、批注" value={shelfQuery} onChange={event => setShelfQuery(event.target.value)} />
         : viewingPictures ? <input type="search" ref={input} disabled={locked} maxLength={260}
         aria-label="搜索图片" placeholder="描述画面" value={description} onChange={event => setDescription(event.target.value)} />
-        : <input type="search" ref={input} disabled={locked} aria-label="搜索元件" placeholder="元件名或 #短号"
+        : <input type="search" ref={input} disabled={locked} aria-label={scenes ? '搜索整场' : '搜索元件'}
+          placeholder={scenes ? '文件名、场景名或 #短号' : '元件名或 #短号'}
           maxLength={260} value={search} onChange={event => setSearch(event.target.value)} />}
-      {viewingSymbols && !actor && <IconButton aria-label="深入元件库" title="含嵌套部件和未上台元件" aria-pressed={deep} disabled={locked}
+      {viewingSymbols && !actor && !scenes && <IconButton aria-label="深入元件库" title="含嵌套部件和未上台元件" aria-pressed={deep} disabled={locked}
         variant={deep ? 'primary' : 'secondary'} icon={<Layers size={16} />} onClick={() => void find(undefined, !deep)} />}
       {!viewingShelf && !actor && !dockMedia && (docked
         ? <IconButton aria-label="搜索" title="搜索" type="submit" variant="secondary" icon={<Search size={16} />} disabled={locked} />
@@ -541,8 +566,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           select={item => void pick(item)} locked={locked} busy={!!activity} show={viewingPictures}
           more={() => void look({ ...pictureRequest.current, fileOffset: gallery.next! })} />}
         <div className="fla-symbol-list" ref={results} hidden={!viewingSymbols}>
-        {items.map(item => <button type="button" draggable={draggable} key={JSON.stringify([item.relativePath, item.sourceVersion, item.libraryItemName])}
-          title={[item.relativePath, item.archiveEntry, item.libraryItemName, '#' + item.code, ...(item.parents ?? [])].filter(Boolean).join('\n')} aria-label={item.libraryItemName} aria-pressed={selectedSymbol(item, selected)} disabled={locked}
+        {items.map(item => <button type="button" draggable={draggable} key={JSON.stringify([item.relativePath, item.archiveEntry, item.code])}
+          title={[item.relativePath, item.archiveEntry, item.libraryItemName, '#' + item.code, ...(item.parents ?? [])].filter(Boolean).join('\n')} aria-label={item.sourceTimelineIndex === undefined ? item.libraryItemName : item.displayName} aria-pressed={selectedSymbol(item, selected)} disabled={locked}
           onClick={() => void show(item)}>
           <span>{item.displayName || item.libraryItemName}</span>
           {(!expanded || (item.location && item.location !== 'stage')) && <small title={item.relativePath}>
@@ -550,7 +575,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
               : item.location === 'unplaced' ? '未上台' : item.location === 'unknown' ? '归属待核对' : ''].filter(Boolean).join(' · ')}
           </small>}
         </button>)}
-        {!activity && !items.length && !error && <span>没有匹配的元件</span>}
+        {!activity && !items.length && !error && <span>{scenes ? '没有匹配的场景' : '没有匹配的元件'}</span>}
         {next && !activity && <Button variant="secondary" onClick={() => void find(next)}>继续查找</Button>}
         {skipped > 0 && <small>有 {skipped} 项未能读取</small>}
       </div>
@@ -586,7 +611,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             {preview && selected ? <img src={'data:image/png;base64,' + preview.pngBase64} alt={selected.libraryItemName} />
               : viewingShelf && savedStill && selected ? <img src={'data:image/png;base64,' + savedStill} alt={selected.libraryItemName} />
               : <Image size={36} aria-hidden="true" />}
-            {preview && paired && <small>元件</small>}
+            {preview && paired && <small>{preview.target.kind === 'scene' ? '整场' : '元件'}</small>}
           </div>
           {preview && paired && <div className="fla-symbol-image" title={paired.relativePath}>
             {paired.frameCount ? <div className="arsenal-film fla-symbol-companion">
@@ -624,12 +649,12 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             {onPlace && <IconButton aria-label="镜头试摆" title="在当前镜头试摆" variant="secondary"
               disabled={!!activity || frame !== preview.target.selectedFrameIndex || !snapshot.project.shots.length}
               icon={<Clapperboard size={16} />} onClick={() => openTrial()} />}
-            <IconButton aria-label="演员档案" title="演员档案" variant={actor ? 'primary' : 'secondary'}
+            {selected.sourceTimelineIndex === undefined && <><IconButton aria-label="演员档案" title="演员档案" variant={actor ? 'primary' : 'secondary'}
               aria-pressed={!!actor} disabled={!!activity} icon={<UserRoundSearch size={16} />}
               onClick={() => { if (actor) closeActor(); else { setActorQuery(''); setActor({ anchor: selected, frame }); } }} />
             <IconButton aria-label="加入选集" title={kept === preview.previewId ? '已保留' : '加入选集'}
               variant="secondary" aria-pressed={kept === preview.previewId} disabled={!!activity}
-              icon={kept === preview.previewId ? <Check size={16} /> : <BookmarkPlus size={16} />} onClick={() => void keep()} />
+              icon={kept === preview.previewId ? <Check size={16} /> : <BookmarkPlus size={16} />} onClick={() => void keep()} /></>}
             <select aria-label="目标镜头" value={shotId} disabled={!!activity} onChange={e => setShotId(e.target.value)}>
               {!snapshot.project.shots.length && <option value="">请先创建镜头</option>}
               {snapshot.project.shots.map(shot => <option key={shot.id} value={shot.id}>{shot.name}</option>)}

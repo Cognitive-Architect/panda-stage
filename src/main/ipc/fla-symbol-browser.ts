@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
@@ -28,7 +29,8 @@ const Page = z.object({
   candidates: z.array(z.object({
     relativePath: z.string(), archiveEntry: z.string().optional(), sourceVersion: z.string(), code: z.string(),
     companions: z.array(z.object({ relativePath: z.string(), sourceVersion: z.string() })).optional(),
-    symbol: FlaLibrarySymbolSchema,
+    symbol: FlaLibrarySymbolSchema.optional(),
+    scene: z.object({ name: z.string(), sourceTimelineIndex: z.int().nonnegative() }).optional(),
   })),
   nextOffset: z.int().nullable(), diagnosticCount: z.int(),
   scan: z.object({ fileOffset: z.int(), filesScanned: z.int(), nextFileOffset: z.int().nullable() }),
@@ -279,11 +281,22 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (operation.kind === 'visual') return await findPictures(pictures.visual, directory, operation, signal);
       if (operation.kind === 'search') {
         const page = Page.parse(data(await searchDesktopLibrary({ name: 'library.search', roots: [directory],
-          scope: operation.includeLibrary ? 'fla-library' : 'fla-stage', search: operation.search, file: operation.file, limit: 24, ...operation.cursor }, signal, index)));
+          scope: operation.scenes ? 'fla-scenes' : operation.includeLibrary ? 'fla-library' : 'fla-stage',
+          search: operation.search, file: operation.file, limit: 24, ...operation.cursor }, signal, index)));
         const { fileOffset, filesScanned, nextFileOffset } = page.scan;
         const repeated = operation.cursor?.offset !== undefined;
         return { kind: 'page', scanned: repeated ? 0 : filesScanned, skipped: repeated ? 0 : page.diagnosticCount,
-          items: page.candidates.map(({ symbol, ...file }) => ({ ...file, ...symbol })),
+          items: page.candidates.map(({ symbol, scene, ...file }) => {
+            if (symbol) return { ...file, ...symbol };
+            if (!scene) throw Error('找不到场景。');
+            const { sourceTimelineIndex, name } = scene;
+            const source = file.archiveEntry ?? file.relativePath;
+            const stem = path.basename(source).toLowerCase() === 'domdocument.xml'
+              ? path.basename(path.dirname(source)) : path.parse(source).name;
+            const label = '第 ' + (sourceTimelineIndex + 1) + ' 场';
+            const title = name && !/^(场景|scene)\s*\d+$/iu.test(name) ? name + ' · ' + label : label;
+            return { ...file, sourceTimelineIndex, scene: name, libraryItemName: label, displayName: [stem, title].filter(Boolean).join(' · ') };
+          }),
           next: page.nextOffset !== null ? { fileOffset, fileLimit: filesScanned, offset: page.nextOffset }
             : nextFileOffset !== null ? { fileOffset: nextFileOffset } : null };
       }
@@ -292,7 +305,8 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (operation.kind === 'inspect') {
         const { relativePath, sourceVersion, libraryItemName, archiveEntry } = operation;
         const started = data(await inspectDesktopLibrary({ name: 'library.inspect', root: directory, relativePath,
-          archiveEntry, expectedSource: sourceVersion, libraryItemName, frameIndex: operation.frameIndex }, signal, jobs.start));
+          archiveEntry, expectedSource: sourceVersion, libraryItemName, sourceTimelineIndex: operation.sourceTimelineIndex,
+          frameIndex: operation.frameIndex }, signal, jobs.start));
         const id = z.uuid().parse(started.jobId);
         if (signal.aborted) { jobs.cancelSymbol(id); return null; }
         active = { id, directory, relativePath, jobs };

@@ -28,6 +28,12 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     if (request.kind === 'media-import') return { status: 'media-import', result: { ok: true, status: 'cancelled' } };
     if (request.kind !== 'fla-symbols') throw Error('Unexpected operation.');
     const op = request.operation;
+    if (op.kind === 'search' && op.scenes) return { status: 'fla-symbols', result: { kind: 'page',
+      items: [{ relativePath: '夜市/风车.fla', libraryItemName: '第 1 场', displayName: '风车 · 夜景',
+        sourceTimelineIndex: 0, sourceVersion: 'v3', code: '0123ABCD' }], next: null, scanned: 1, skipped: 0 } };
+    if (op.kind === 'inspect' && op.sourceTimelineIndex === 0) return { status: 'fla-symbols', result: {
+      kind: 'preview', jobId: 'test', previewId: 'test-still', code: '0123ABCD', pngBase64: 'AAAA', modes: ['sequence', 'snapshot'],
+      target: { kind: 'scene', sourceTimelineIndex: 0, frameCount: 1, selectedFrameIndex: 0 } } };
     if (op.kind === 'media') return { status: 'fla-symbols', result: { kind: 'media', skipped: 0, next: null,
       items: [{ ...video, kind: 'video', related: ['夜市/风车.fla'] }, { ...sound, kind: 'audio' }] } };
     if (op.kind === 'media-preview') return { status: 'fla-symbols', result: { kind: 'media-preview',
@@ -126,5 +132,24 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     expect(library).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: 'token',
       operation: { kind: 'search', search: '', file: '夜市/风车.fla' } });
     expect(host.querySelector('.arsenal-clip')).toBeNull();
+    expect(host.querySelector<HTMLSelectElement>('[aria-label="浏览范围"]')?.value).toBe('scenes');
+    await act(async () => button('风车 · 夜景').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token', operation: {
+      kind: 'inspect', relativePath: '夜市/风车.fla', sourceVersion: 'v3', sourceTimelineIndex: 0,
+    } });
+    await act(async () => root.render(createElement(FlaSymbolBrowser, {
+      libraryToken: 'token', snapshot, directory: '原画', lastSearch: { current: { phrase: '', deep: false } },
+      onClose: vi.fn(), setBusy: vi.fn(),
+    })));
+    expect(host.querySelector<HTMLSelectElement>('[aria-label="采用方式"]')?.value).toBe('snapshot');
+    expect(button('演员档案')).toBeUndefined();
+    expect(host.querySelector('.fla-symbol-image img')?.getAttribute('src')).toContain('AAAA');
+    expect(button('整场').getAttribute('aria-pressed')).toBe('true');
+    await act(async () => button('查找元件列表').click());
+    expect(button('深入元件库')).toBeTruthy();
+    expect(host.textContent).toContain('没有匹配的元件');
+    await act(async () => button('整场').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token',
+      operation: { kind: 'search', search: '', file: '夜市/风车.fla', scenes: true } });
   } finally { await act(async () => root.unmount()); host.remove(); timelineUiStore.seek(0, 3000); editorProjectStore.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
 });

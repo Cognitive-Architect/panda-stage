@@ -3,8 +3,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
+import { createFlaSymbolBrowser } from '../../src/main/ipc/fla-symbol-browser';
+import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
 import { inspectDesktopLibrary, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
+
+vi.mock('electron', () => ({ BrowserWindow: class {} }));
 
 it('distinguishes same-name scenes in an archived drawing without claiming a named symbol exists', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'arsenal-scenes-'));
@@ -39,6 +43,19 @@ it('distinguishes same-name scenes in an archived drawing without claiming a nam
     expect((await search({ search: '海上', limit: 1 })).nextOffset).toBe(1);
     expect((await search({ search: '#' + matches[1]!.code })).candidates).toEqual([matches[1]]);
     expect((await search({ search: '别的文件' })).candidates).toEqual([]);
+    const browser = createFlaSymbolBrowser(() => undefined);
+    const page = FlaLibraryResultSchema.parse(await browser.read(root, FlaLibraryOperationSchema.parse({
+      kind: 'search', file, scenes: true, search: '落日',
+    })));
+    expect(page).toMatchObject({ kind: 'page', next: null, items: matches.map(({ code }, i) => ({
+      code, relativePath: file, archiveEntry: '稿/海面.fla', sourceTimelineIndex: i,
+      displayName: '海面 · 落日 · 第 ' + (i + 1) + ' 场', companions: [{ relativePath: '海上.JPEG' }],
+    })) });
+    expect(JSON.stringify(page)).not.toContain(JSON.stringify(root).slice(1, -1));
+    const choice = { kind: 'inspect', relativePath: file, sourceVersion: 'v', sourceTimelineIndex: 0 };
+    expect(FlaLibraryOperationSchema.safeParse(choice).success).toBe(true);
+    expect(FlaLibraryOperationSchema.safeParse({ ...choice, libraryItemName: '第 1 场' }).success).toBe(false);
+    browser.close();
     const params = matches[1]!.nextCommand.params;
     expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.inspect', ...params, libraryItemName: '落日' }).success).toBe(false);
     const inspect = DesktopLibraryCommandSchema.parse({ name: 'library.inspect', ...params, frameIndex: 2 });
