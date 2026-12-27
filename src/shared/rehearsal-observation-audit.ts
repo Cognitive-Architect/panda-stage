@@ -277,7 +277,7 @@ export const RehearsalAuditReportSchema = z.strictObject({
   soundReview: z.enum(['available-not-listened', 'not-captured']),
   soundClock: z.enum(['not-requested', 'checked', 'unavailable', 'out-of-range']),
   contactClockEvidence: z.strictObject({ cueId: z.uuid(), clipId: z.uuid(), driver: EffectDriverSchema,
-    driverTimeMs: Frame, clipStartMs: Frame, actualOffsetMs: z.int(), expectedOffsetMs: z.int(),
+    driverTimeMs: Frame, clipStartMs: Frame, syncPointMs: Frame.optional(), actualOffsetMs: z.int(), expectedOffsetMs: z.int(),
     toleranceMs: Frame, evidence: z.literal('authored-clock-not-clip-audibility'),
     lanePcm: z.enum(['retained-not-listened', 'unavailable']),
   }).optional(),

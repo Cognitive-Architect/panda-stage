@@ -107,7 +107,7 @@ function audit(row: Row) {
     ...nested(row, 'loopSeamEvidence', value => ({ ...pick(value, ['layerId', 'boneId', 'basis', 'startFrame', 'endFrame', 'tolerance']),
       ...nested(value, 'result', result => pick(result, ['status', 'distance', 'missingFrames'])) })),
     ...nested(row, 'contactClockEvidence', value => ({
-      ...pick(value, ['cueId', 'clipId', 'driverTimeMs', 'clipStartMs', 'actualOffsetMs', 'expectedOffsetMs', 'toleranceMs', 'evidence', 'lanePcm']),
+      ...pick(value, ['cueId', 'clipId', 'driverTimeMs', 'clipStartMs', 'syncPointMs', 'actualOffsetMs', 'expectedOffsetMs', 'toleranceMs', 'evidence', 'lanePcm']),
       ...nested(value, 'driver', driver => pick(driver, ['kind', 'id', 'edge'])),
     })),
     ...each(row, 'jointContinuityEvidence', value => ({

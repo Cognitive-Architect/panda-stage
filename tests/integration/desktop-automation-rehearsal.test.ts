@@ -981,7 +981,7 @@ it('keeps exact measured native duplicate evidence when a new label becomes pref
   } finally { observed.mockRestore(); run({ kind: 'release', setId }); editorProjectStore.clear(); }
 });
 
-it('reranks only the requested prepared batch candidates by a real cue-to-clip offset without rendering or listening', () => {
+function batchClockFixture(syncPointSourceMs?: number) {
   const base = buildProject();
   const assetId = randomUUID(), clipId = randomUUID(), markerId = randomUUID(), cueId = randomUUID();
   const asset = { id: assetId, name: '接住声', kind: 'audio', relativePath: 'assets/catch.wav', mimeType: 'audio/wav',
@@ -990,8 +990,56 @@ it('reranks only the requested prepared batch candidates by a real cue-to-clip o
     ...shot, timelineMarkers: [{ id: markerId, name: '接住', timeMs: 500 }],
     effectCues: [{ id: cueId, name: '接住', driver: { kind: 'marker', id: markerId }, lastDriverMs: 500,
       layerIds: [], eventIds: [], audioClipIds: [clipId] }],
-    audioClips: [{ id: clipId, assetId, name: '接住声', role: 'sfx', startMs: 525, endMs: 625, offsetMs: 0, volume: 1 }],
+    audioClips: [{ id: clipId, assetId, name: '接住声', role: 'sfx', startMs: 525, endMs: 625, offsetMs: 0, volume: 1,
+      ...(syncPointSourceMs !== undefined && { syncPointSourceMs }) }],
   })) });
+  return { project, clipId, cueId };
+}
+
+it('preserves old rankings as history when the marked sound disagrees with a retained clip-start measurement', () => {
+  const { project, cueId, clipId } = batchClockFixture(30);
+  editorProjectStore.open('marked-batch.pandastage', project);
+  const sessionId = randomUUID(), receiptId = randomUUID(), setId = randomUUID(), shotId = IDS.shot;
+  const expectedRevision = editorProjectStore.getSnapshot()!.revision;
+  const run = (action: unknown, retainedScreening?: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test', retainedScreening,
+    command: { name: 'rehearsal', session: { sessionId, projectId: project.id,
+      instanceId: editorProjectStore.getProjectInstanceId()! }, action },
+  }), () => false);
+  const grid = { version: 1, labelPrefix: '机位', axes: [
+    { kind: 'camera-zoom', label: '大小', shotId, timeMs: 500, values: [1.1, 1.2] },
+  ] };
+  const ranking = { allPrepared: true, maxNewMeasurements: 1,
+    geometry: { shotId, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 500, y: 600 }, scalePx: 100, weight: 1 },
+    sound: { shotId, cueId, clipId, expectedOffsetMs: 40, scaleMs: 10, weight: 1 } };
+  try {
+    expect(run({ kind: 'start-batch', planId: setId, goal: '旧响点', shotIds: [shotId], grid, expectedRevision }).ok).toBe(true);
+    const page = run({ kind: 'batch-status', setId });
+    if (!page.ok) throw Error(page.message);
+    const candidateIds = (page.data.rows as { id: string }[]).map(row => row.id);
+    expect(run({ kind: 'batch-advance', setId, candidateIds, expectedRevision }).ok).toBe(true);
+    const measured = run({ kind: 'batch-shortlist', setId, ranking, retainScreening: { receiptId, expectedRevision } });
+    if (!measured.ok) throw Error(measured.message);
+    const scores = measured.data.ranking as { rows: { sound?: { actualOffsetMs: number } }[]; measurement: unknown;
+      observationProposal: { stages: { preparation: unknown } } };
+    const saved = { setId, receiptId, projectId: project.id, sourceRevision: expectedRevision, ranking, shotIds: [shotId],
+      requestDigest: '0'.repeat(64), baseline: measured.data.baselineDigest, grid, checkpoint: measured.data.checkpoint,
+      rows: scores.rows, measurement: scores.measurement, preparation: scores.observationProposal.stages.preparation,
+      recommendedIds: [candidateIds[0]] };
+    expect(saved.rows[0]!.sound?.actualOffsetMs).toBe(55);
+    run({ kind: 'release', setId });
+    editorProjectStore.open('marked-batch.pandastage', project);
+    const restore = { kind: 'batch-shortlist', setId, ranking: { ...ranking, maxNewMeasurements: 0 }, verifyCachedBasis: true };
+    // The errors are both 15 ms. A comparison of ranking score alone would miss this.
+    const old = structuredClone(saved);
+    old.rows[0]!.sound!.actualOffsetMs = 25;
+    expect(run(restore, old).ok).toBe(false);
+    expect(run(restore, saved).ok).toBe(true);
+  } finally { editorProjectStore.clear(); }
+});
+
+it('reranks only the requested prepared batch candidates by a real cue-to-clip offset without rendering or listening', () => {
+  const { project, clipId, cueId } = batchClockFixture();
   editorProjectStore.open('flash-batch-clock.pandastage', project);
   const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
   const initial = editorProjectStore.getSnapshot()!, expectedRevision = initial.revision, setId = randomUUID();
