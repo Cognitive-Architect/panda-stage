@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Image, Images, Layers, ListChecks, Maximize2, Minimize2, ScanSearch, Search, X, ZoomIn } from 'lucide-react';
 import type { FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -6,6 +6,7 @@ import { shotStore } from '../../stores/shotStore';
 import { Button, IconButton } from '../../ui';
 import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
 import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFile, pictureKey, type Pictures, type PictureRequest } from './FlaPictureGrid';
+import { ResourceBrowserDivider } from './ResourceBrowserDivider';
 import { ArsenalShelf } from './ArsenalShelf';
 import { ArsenalPreview } from './ArsenalPreview';
 import './fla-symbol-browser.css';
@@ -32,6 +33,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const previousFocus = useRef<HTMLElement | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [view, setView] = useState(initialView);
+  const [leftWidth, setLeftWidth] = useState(14);
+  const [rightWidth, setRightWidth] = useState(29);
   const [shelf, setShelf] = useState(false);
   const [shelfQuery, setShelfQuery] = useState('');
   const [shelfRevision, setShelfRevision] = useState(0);
@@ -331,7 +334,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       {activity && activity !== 'commit' && <Button variant="secondary" onClick={cancel}>取消</Button>}
       {expanded && <PictureTools view={view} change={setView} pictures={viewingPictures} />}
     </form>
-    <div className="fla-symbol-content" data-left={expanded && view.left} data-right={!expanded || view.right}>
+    <div className="fla-symbol-content" data-left={expanded && view.left} data-right={!expanded || view.right}
+      style={{ '--arsenal-left': leftWidth + '%', '--arsenal-right': rightWidth + '%' } as CSSProperties}>
       {expanded && view.left && <aside className="arsenal-sources">
         <Button variant="secondary" disabled={!!activity} title={directory}
           onClick={() => { if (viewingPictures) { setDescription(''); void look({ kind: 'visual' }); } else scopeTo(); }}>
@@ -342,6 +346,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           aria-label={'最近查看 ' + item.libraryItemName} aria-pressed={!viewingPictures && selectedSymbol(item, selected)} variant="secondary" disabled={locked}
           onClick={() => { setPictures(false); setShelf(false); void show(item); }}><span>{item.displayName || item.libraryItemName}</span></Button>)}
       </aside>}
+      {expanded && view.left && <ResourceBrowserDivider label="调整来源栏宽度" value={leftWidth} initial={14}
+        min={10} max={25} onChange={setLeftWidth} />}
       <div className="arsenal-center" onDoubleClick={event => {
         if (!locked && (event.target as HTMLElement).closest('button[aria-pressed]')) openQuick();
       }}>
@@ -373,6 +379,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         {skipped > 0 && <small>有 {skipped} 项未能读取</small>}
       </div>
       </div>
+      {expanded && view.right && <ResourceBrowserDivider label="调整预览栏宽度" value={rightWidth} initial={29}
+        min={20} max={48} side="right" onChange={setRightWidth} />}
       {(!expanded || view.right) && (viewingPictures ?
         <section className="fla-symbol-detail" aria-label="图片预览">
           <div className="fla-symbol-image" onClick={() => { if (cover) openQuick(); }}>
