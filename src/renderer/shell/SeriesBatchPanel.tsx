@@ -9,6 +9,14 @@ import type { ProjectTemplateSummary } from '../../shared/project-api';
 import type { SeriesEpisodeOptions } from '../../domain/models/seriesTemplate';
 import type { SeriesBatchAction, SeriesBatchReceipt, SeriesEpisodeEditing, SeriesEpisodeTakeover, SeriesCutGap, SeriesContinuePreview, SeriesProductionPlan } from '../../shared/series-production-api';
 
+function sceneSelection(preview: NonNullable<SeriesBatchReceipt['templateUpgrade']>, templateRoot: string,
+  row: NonNullable<SeriesBatchReceipt['templateUpgrade']>['rows'][number],
+  target: NonNullable<SeriesBatchReceipt['templateSceneCopy']>['target']) {
+  const { shotId, layerId, dialogueId, slotId, oldAssetId, newAssetId } = target;
+  return { episodeId: row.episodeId, templateRoot, expectedVersionId: preview.targetVersionId, shotId, layerId,
+    dialogueId, slotId, oldAssetId, newAssetId, expectedSavedDigest: row.savedDigest!, expectedTargetSignature: preview.targetSignature };
+}
+
 type EpisodeDraft = {
   receiptAt?: string; editing: SeriesEpisodeEditing;
   script: string; shotId: string; dialogueId: string; recording: string;
@@ -123,7 +131,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           if (response.value.templateSceneAdoption) {
             setUpgradePreview(undefined);
             setTemplateSceneCopy(undefined);
-            setIssue('选定图层已保存为新镜头方案，可切回原方案；原批次版本及其他镜头未改写。');
+            setIssue('已存为新演法，可切回原版。');
           }
           if (response.value.templateSceneImportCheck) setIssue(response.value.templateSceneImportCheck.message);
         } else if (action.kind === 'plan-existing') setSavedPlan(response.value.planning);
@@ -312,14 +320,24 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
         })}>恢复原制作顺序</button>}
       </fieldset>
       {receipt && <fieldset disabled={busy}>
-        <legend>选择新版已保存系列模板（不重新选角）</legend>
-        <p>不改变已开始分集；升级只绑定新版模板，直接批准库版本升级不在此操作内。</p>
+        <legend>系列模板升级与试用</legend>
+        {!upgradePreview && receipt.sceneComparisons?.map(proof => <button type="button" key={proof.candidateProjectId}
+          onClick={() => {
+            setUpgradeRoot(proof.templateRoot);
+            setUpgradeVersion(proof.targetVersionId);
+            setUpgradeSelection(proof.episodeId);
+            setTemplateSceneCopy(proof);
+            void invoke({ kind: 'preview-template-upgrade', batchId: receipt.batchId, templateRoot: proof.templateRoot,
+              expectedVersionId: proof.targetVersionId, scope: { kind: 'selected', episodeIds: [proof.episodeId] } });
+          }}>
+          {proof.target.resourceKind === 'actor' ? '继续试角' : '继续试声'} · {receipt.episodes.find(e => e.episodeId === proof.episodeId)?.name} · {proof.target.shotName} · {proof.target.layerName}
+        </button>)}
         {receipt.pendingTemplateSceneImports?.map(operation => <div key={operation.operationId} role="status">
           <p>素材导入待核对：{operation.destination}；原操作 {operation.operationId}。未重新执行。</p>
           <button type="button" disabled={busy} onClick={() => void invoke({ kind: 'check-template-scene-import',
             batchId: receipt.batchId, operationId: operation.operationId })}>核对原素材导入操作</button>
         </div>)}
-        {!upgradePreview && templateSceneCopy && receipt.episodes.some(episode => episode.episodeId === templateSceneCopy.episodeId && episode.projectId === templateSceneCopy.originalProjectId) &&
+        {!upgradePreview && templateSceneCopy && !templateSceneCopy.target.resourceKind && receipt.episodes.some(episode => episode.episodeId === templateSceneCopy.episodeId && episode.projectId === templateSceneCopy.originalProjectId) &&
           <button type="button" onClick={() => onOpen(templateSceneCopy.candidateProjectRoot,
             { projectId: templateSceneCopy.candidateProjectId, shotId: templateSceneCopy.target.shotId, layerId: templateSceneCopy.target.layerId })}>打开已核对的比较副本</button>}
         <label>新版模板目录<input value={upgradeRoot} onChange={event => { setUpgradeRoot(event.target.value); setUpgradePreview(undefined); }} /></label>
@@ -330,6 +348,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
         </select></label>
         <button type="button" disabled={!upgradeRoot.trim() || !upgradeVersion.trim()} onClick={() => {
           setUpgradePreview(undefined);
+          setTemplateSceneCopy(undefined);
           void invoke({ kind: 'preview-template-upgrade', batchId: receipt.batchId, templateRoot: upgradeRoot.trim(),
             expectedVersionId: upgradeVersion.trim(), scope: upgradeSelection ? { kind: 'selected', episodeIds: [upgradeSelection] } : { kind: 'all-unstarted' } });
         }}>预览模板差异</button>
@@ -338,7 +357,10 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           <ul>{upgradePreview.value.rows.map(row => <li key={row.episodeId}>
             {receipt.episodes.find(item => item.episodeId === row.episodeId)?.name} · {row.fromVersionId} · {row.disposition === 'eligible' ? '可升级' : row.disposition === 'read-only' ? '只比较' : '缺项或版本相同'}
             <ul>{row.slotComparisons.map(slot => <li key={slot.slotId}>
-              {slot.label} · {slot.status === 'changed' ? '资源或定义变化' : slot.status === 'unchanged' ? '已核对一致' : '证据不足'}
+              {slot.label} · {slot.original?.mediaDigest && slot.proposed?.mediaDigest &&
+                slot.original.resourceId === slot.proposed.resourceId && slot.original.mediaDigest !== slot.proposed.mediaDigest
+                ? '编号相同，素材不同'
+                : slot.status === 'changed' ? '资源或定义变化' : slot.status === 'unchanged' ? '已核对一致' : '证据不足'}
               <p>原版：{slot.original?.name ?? '未核对'}；新版：{slot.proposed?.name ?? '未核对'}</p>
               <details><summary>查看版本与哈希证据</summary>
                 {([slot.original, slot.proposed] as const).map((evidence, index) => <p key={index}>
@@ -351,21 +373,23 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
             </li>)}</ul>
             {row.notices.join('；')}
             {!!row.comparisonTargets?.length && row.savedDigest && <details>
-              <summary>选定一个镜头图层建立独立可编辑比较副本</summary>
+              <summary>建立比较副本</summary>
               <label>副本名称<input value={candidateName} onChange={event => setCandidateName(event.target.value)} /></label>
-              {row.comparisonTargets.map(target => <button key={target.slotId + target.layerId} type="button"
+              {row.comparisonTargets.map(target => <button key={target.slotId + target.shotId + (target.dialogueId ?? target.layerId)} type="button"
                 disabled={busy || !candidateName.trim() || receipt.pendingTemplateSceneImports?.some(operation => operation.episodeId === row.episodeId)} onClick={() => {
                   setTemplateSceneCopy(undefined);
-                  void invoke({ kind: 'copy-template-scene', batchId: upgradePreview.action.batchId, episodeId: row.episodeId,
-                    templateRoot: upgradePreview.action.templateRoot, expectedVersionId: upgradePreview.action.expectedVersionId,
-                    shotId: target.shotId, layerId: target.layerId, slotId: target.slotId, oldAssetId: target.oldAssetId, newAssetId: target.newAssetId,
-                    expectedSavedDigest: row.savedDigest!, expectedTargetSignature: upgradePreview.value.targetSignature,
+                  void invoke({ kind: 'copy-template-scene', batchId: receipt.batchId,
+                    ...sceneSelection(upgradePreview.value, upgradePreview.action.templateRoot, row, target),
                     candidateName: candidateName.trim() });
-                }}>{target.shotName} · {target.layerName}</button>)}
-              <p>仅替换选定布景/道具图层；若新版实际素材尚未登记，则只为独立候选正式导入已核对的图片，不改原版和原批次。</p>
+                }}>
+                  {target.resourceKind === 'actor' ? '试角' : target.resourceKind === 'voice' ? '试声' : '试换图片'} · {target.shotName} · {target.layerName}
+                  {target.voiceClock && `（${target.voiceClock.startMs}–${target.voiceClock.endMs} ms）`}
+                </button>)}
             </details>}
             {templateSceneCopy?.episodeId === row.episodeId && templateSceneCopy.originalSavedDigest === row.savedDigest &&
-              templateSceneCopy.targetSignature === upgradePreview.value.targetSignature && <div>
+              templateSceneCopy.targetSignature === upgradePreview.value.targetSignature &&
+              row.comparisonTargets?.some(t => t.shotId === templateSceneCopy.target.shotId && t.slotId === templateSceneCopy.target.slotId &&
+                t.layerId === templateSceneCopy.target.layerId && t.dialogueId === templateSceneCopy.target.dialogueId) && <div>
               <button type="button" onClick={() => {
                 const original = receipt.episodes.find(item => item.episodeId === row.episodeId);
                 if (original?.projectRoot && original.projectId === templateSceneCopy.originalProjectId)
@@ -373,17 +397,13 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
               }}>原版镜头</button>
               <button type="button" onClick={() => onOpen(templateSceneCopy.candidateProjectRoot,
                 { projectId: templateSceneCopy.candidateProjectId, shotId: templateSceneCopy.target.shotId, layerId: templateSceneCopy.target.layerId })}>打开比较副本</button>
-              <p>独立候选尚未实播验收。</p>
-              <p>采用将选定素材保存为新镜头方案，保留此前活动方案及其他既有方案，可切回原方案。不修改其他镜头或批次，不允许修改已定稿镜头。</p>
+              <strong>{templateSceneCopy.target.shotName} · {templateSceneCopy.target.layerName}</strong>
               <button type="button" disabled={busy || receipt.pendingTemplateSceneImports?.some(operation => operation.episodeId === row.episodeId)} onClick={() => {
-                const target = templateSceneCopy.target;
-                void invoke({ kind: 'adopt-template-scene', batchId: upgradePreview.action.batchId,
-                  episodeId: row.episodeId, templateRoot: upgradePreview.action.templateRoot,
-                  expectedVersionId: upgradePreview.action.expectedVersionId, shotId: target.shotId,
-                  layerId: target.layerId, slotId: target.slotId, oldAssetId: target.oldAssetId,
-                  newAssetId: target.newAssetId, expectedSavedDigest: row.savedDigest!,
-                  expectedTargetSignature: upgradePreview.value.targetSignature });
-              }}>确认仅采用选定素材（原位保存）</button>
+                void invoke({ kind: 'adopt-template-scene', batchId: receipt.batchId,
+                  ...sceneSelection(upgradePreview.value, upgradePreview.action.templateRoot, row, templateSceneCopy.target),
+                  ...(templateSceneCopy.target.resourceKind && { candidateProjectId: templateSceneCopy.candidateProjectId }) });
+              }}>{templateSceneCopy.target.resourceKind === 'voice' ? '仅采用这句配音' :
+                templateSceneCopy.target.resourceKind === 'actor' ? '仅采用此角色出场' : '仅采用此图层素材'}（存为新演法）</button>
 
             </div>}
           </li>)}</ul>

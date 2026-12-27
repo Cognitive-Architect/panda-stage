@@ -27,6 +27,7 @@ import {
   type Project,
   type Shot,
 } from '../models';
+import { matchingNames } from './ProjectActorResourceTransfer';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
 import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import type { ScopedLayerAddress } from './SemanticSelectionService';
@@ -821,7 +822,13 @@ export function retargetCharacterMotion(
   };
 }
 
+export interface ImportedFaceIds {
+  expressions?: ReadonlyMap<string, string>;
+  poses?: ReadonlyMap<string, string>;
+}
+
 export interface ReplaceCharacterDefinitionInput {
+  readonly importedFaceIds?: ImportedFaceIds;
   readonly shotId: string;
   readonly layerId: string;
   readonly targetCharacterId: string;
@@ -848,6 +855,25 @@ export function previewCharacterReplacementMotion(project: Project, input: Repla
   return replaceCharacterDefinitionInPlace(project, {
     ...input, targetOverrides: { ...input.targetOverrides, bakeMixedAxes: false },
   }).mixedAxisSegments;
+}
+
+/** Imported definitions can have new IDs for the same facial artwork. Refuse ambiguous name matches. */
+export function characterFaceBindings(source: Character, target: Character, shot: Shot, layer: Layer, imported?: ImportedFaceIds) {
+  const expressionImages = Object.keys(layer.characterAppearance?.expressionImages ?? {});
+  const poseImages = Object.keys(layer.characterAppearance?.poseImages ?? {});
+  const expressions = matchingNames(source.expressions ?? [], target.expressions ?? [], expressionImages, imported?.expressions);
+  const poses = matchingNames(source.mouthPoseSet?.poses ?? [], target.mouthPoseSet?.poses ?? [],
+    [...new Set([...poseImages, ...shot.timelineEvents.flatMap(e =>
+      e.layerId === layer.id && e.type === 'mouth-pose' ? [e.poseId] : [])])], imported?.poses);
+  if (!expressions || !poses) return undefined;
+  // A matching name alone does not make a hand-painted override visible (projectCharacterAppearance).
+  if (target.mode === 'composite') {
+    if (expressionImages.length || poseImages.length || layer.characterAppearance?.mouthOpenAssetId) return undefined;
+  } else if (expressionImages.some(id => target.expressions?.find(e => e.id === expressions[id])?.visualSource) ||
+      poseImages.some(id => !target.mouthPoseSet?.poses.some(p => p.id === poses[id] &&
+        p.target.kind === 'face' && p.source.kind === 'image')) ||
+      (layer.characterAppearance?.mouthOpenAssetId && target.mouthOpenVisualSource)) return undefined;
+  return { expressions, poses };
 }
 
 /**
@@ -1042,6 +1068,7 @@ export function replaceCharacterDefinitionInPlace(
     else parkedBonePose[srcBoneId] = structuredClone(poseVal);
   }
 
+  const face = characterFaceBindings(sourceChar, targetChar, shot, layer, input.importedFaceIds);
   let migratedAppearance = layer.characterAppearance ? structuredClone(layer.characterAppearance) : undefined;
   const parkedAppearancePartImages: NonNullable<NonNullable<Layer['parkedRigPerformance']>['appearancePartImages']> = {};
   if (migratedAppearance?.partImages) {
@@ -1062,7 +1089,11 @@ export function replaceCharacterDefinitionInPlace(
       ? layer.characterAppearance.skinId
       : undefined;
   if (migratedAppearance) {
-    delete migratedAppearance.skinId;
+    if (migratedAppearance.skinId !== null) delete migratedAppearance.skinId;
+    if (face && migratedAppearance.expressionImages) migratedAppearance.expressionImages = Object.fromEntries(
+      Object.entries(migratedAppearance.expressionImages).map(([id, image]) => [face.expressions[id]!, image]));
+    if (face && migratedAppearance.poseImages) migratedAppearance.poseImages = Object.fromEntries(
+      Object.entries(migratedAppearance.poseImages).map(([id, image]) => [face.poses[id]!, image]));
     if (Object.keys(migratedAppearance).length === 0) migratedAppearance = undefined;
   }
 
@@ -1094,7 +1125,7 @@ export function replaceCharacterDefinitionInPlace(
   const srcExprById = new Map((sourceChar.expressions ?? []).map((e) => [e.id, e]));
   const dstExprs = targetChar.expressions ?? [];
   const resolveExprId = (srcExprId: string): string | null => {
-    const byId = dstExprs.find((e) => e.id === srcExprId);
+    const byId = dstExprs.find((e) => e.id === (input.importedFaceIds?.expressions?.get(srcExprId) ?? srcExprId));
     if (byId) return byId.id;
     const srcName = srcExprById.get(srcExprId)?.name.trim().toLowerCase();
     if (!srcName) return null;
@@ -1314,6 +1345,8 @@ export function replaceCharacterDefinitionInPlace(
       if (mapped && (!ev.localControllerBakeId || bakeOwner))
         nextEvents.push({ ...ev, expressionId: mapped, ...(bakeOwner ? { localControllerBakeId: bakeOwner } : {}) });
       else parkedExpressionEvents.push(ev);
+    } else if (ev.type === 'mouth-pose' && face?.poses[ev.poseId]) {
+      nextEvents.push({ ...ev, poseId: face.poses[ev.poseId]! });
     } else if (ev.type === 'character-action') {
       const placementKey = actionPlacementKey(ev);
       const mapped = resolveActionId(ev);

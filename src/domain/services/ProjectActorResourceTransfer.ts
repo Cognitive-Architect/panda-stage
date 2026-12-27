@@ -43,12 +43,12 @@ function verifyIds(picked: Record<string, string>, expected: readonly string[], 
     ids.every(id => !!id && allowed.has(id));
 }
 
-function matchingNames(source: readonly { id: string; name: string }[], target: readonly { id: string; name: string }[],
-  required: string[]) {
+export function matchingNames(source: readonly { id: string; name: string }[], target: readonly { id: string; name: string }[],
+  required: string[], importedIds?: ReadonlyMap<string, string>) {
   const mapped: Record<string, string> = {};
   for (const id of required) {
     const src = source.find(row => row.id === id);
-    const identity = target.find(row => row.id === id);
+    const identity = target.find(row => row.id === (importedIds?.get(id) ?? id));
     const names = src ? target.filter(row => row.name.trim().normalize('NFKC').toLowerCase() === src.name.trim().normalize('NFKC').toLowerCase()) : [];
     const match = identity ?? (names.length === 1 ? names[0] : undefined);
     if (!match || Object.values(mapped).includes(match.id)) return null;

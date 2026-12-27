@@ -144,10 +144,15 @@ const SlotVersionEvidence = z.strictObject({
   definitionDigest: ManifestDigest, mediaDigest: ManifestDigest.optional(),
   media: z.enum(['verified', 'unknown', 'not-required']),
 });
+// The legacy asset fields identify the two slot resources (character IDs for actor slots).
+const SceneAddress = { shotId: z.uuid(), layerId: z.uuid().optional(), dialogueId: z.uuid().optional(),
+  slotId: z.uuid(), oldAssetId: z.uuid(), newAssetId: z.uuid() };
 const TemplateSceneSelection = z.strictObject({ batchId: z.uuid(), episodeId: z.uuid(), templateRoot: Location,
-  expectedVersionId: z.uuid(), shotId: z.uuid(), layerId: z.uuid(), slotId: z.uuid(), oldAssetId: z.uuid(), newAssetId: z.uuid(), expectedSavedDigest: ManifestDigest, expectedTargetSignature: ManifestDigest });
-export const TemplateSceneTargetSchema = z.strictObject({ shotId: z.uuid(), shotName: z.string(), layerId: z.uuid(),
-  layerName: z.string(), slotId: z.uuid(), oldAssetId: z.uuid(), newAssetId: z.uuid() });
+  expectedVersionId: z.uuid(), ...SceneAddress, expectedSavedDigest: ManifestDigest, expectedTargetSignature: ManifestDigest });
+export const TemplateSceneTargetSchema = z.strictObject({ ...SceneAddress, shotName: z.string(), layerName: z.string(),
+  resourceKind: z.enum(['actor', 'voice']).optional(),
+  voiceClock: z.strictObject({ startMs: z.int().nonnegative(), endMs: z.int().positive(),
+    sourceStartMs: z.int().nonnegative(), sourceEndMs: z.int().positive() }).optional() });
 const SeriesTemplateUpgradePreview = z.strictObject({
   token: ManifestDigest, targetSignature: ManifestDigest, targetVersionId: z.uuid(),
   rows: z.array(z.strictObject({ episodeId: z.uuid(), fromVersionId: z.uuid(), disposition: z.enum(['eligible', 'read-only', 'blocked']),
@@ -171,7 +176,7 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('preview-template-upgrade'), ...SeriesTemplateUpgrade.shape }),
   z.strictObject({ kind: z.literal('apply-template-upgrade'), ...SeriesTemplateUpgrade.shape, token: ManifestDigest }),
   z.strictObject({ kind: z.literal('copy-template-scene'), ...TemplateSceneSelection.shape, candidateName: ProjectNameSchema }),
-  z.strictObject({ kind: z.literal('adopt-template-scene'), ...TemplateSceneSelection.shape }),
+  z.strictObject({ kind: z.literal('adopt-template-scene'), ...TemplateSceneSelection.shape, candidateProjectId: z.uuid().optional() }),
   z.strictObject({ kind: z.literal('check-template-scene-import'), batchId: z.uuid(), operationId: z.uuid() }),
   z.strictObject({ kind: z.literal('urgent-episode'), batchId: z.uuid(), episodeId: z.uuid().nullable() }),
   z.strictObject({ kind: z.literal('recover'), batchId: z.uuid() }),
@@ -292,6 +297,11 @@ const EpisodeTakeover = z.strictObject({
     totals: SeriesQuotaReceiptSchema.shape.episodes.element.shape.totals, operations: SeriesQuotaReceiptSchema.shape.operations }).optional(),
 });
 export type SeriesEpisodeTakeover = z.infer<typeof EpisodeTakeover>;
+const TemplateSceneCopy = z.strictObject({ episodeId: z.uuid(), originalProjectId: z.uuid(), originalSavedDigest: ManifestDigest,
+    targetVersionId: z.uuid(), targetSignature: ManifestDigest, target: TemplateSceneTargetSchema, candidateProjectRoot: Location, candidateProjectId: z.uuid(),
+    originalWritten: z.literal(false), qualification: z.literal('isolated-editable-scene-not-rendered') });
+export const SceneComparisonSchema = TemplateSceneCopy.extend({ templateRoot: Location, candidateSavedDigest: ManifestDigest });
+
 export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(), urgentEpisodeId: z.uuid().optional(), quota: SeriesQuotaReceiptSchema.optional(),
   episodes: z.array(EpisodeResult), preset: SeriesProductionPresetSchema.optional(), planning: SeriesProductionPlanSchema.optional(), review: SeriesCutReview.optional(), propFill: SeriesPropFillReceiptSchema.optional(), continuation: SeriesContinuePreview.optional(), editing: SeriesEpisodeEditingSchema.optional(), takeover: EpisodeTakeover.optional(),
   templateUpgrade: SeriesTemplateUpgradePreview.optional(),
@@ -299,9 +309,8 @@ export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), temp
     destination: Location, kind: z.enum(['copy-template-scene', 'adopt-template-scene']) })).max(12).optional(),
   templateSceneImportCheck: z.strictObject({ operationId: z.uuid(), status: z.enum(['unknown', 'not-committed', 'committed']),
     message: z.string() }).optional(),
-  templateSceneCopy: z.strictObject({ episodeId: z.uuid(), originalProjectId: z.uuid(), originalSavedDigest: ManifestDigest,
-    targetVersionId: z.uuid(), targetSignature: ManifestDigest, target: TemplateSceneTargetSchema, candidateProjectRoot: Location, candidateProjectId: z.uuid(),
-    originalWritten: z.literal(false), qualification: z.literal('isolated-editable-scene-not-rendered') }).optional(),
+  templateSceneCopy: TemplateSceneCopy.optional(),
+  sceneComparisons: z.array(SceneComparisonSchema).optional(),
   templateSceneAdoption: z.strictObject({ episodeId: z.uuid(), projectId: z.uuid(), target: TemplateSceneTargetSchema,
     originalSavedDigest: ManifestDigest, savedDigest: ManifestDigest, originalTakeId: z.uuid(), adoptedTakeId: z.uuid(), originalWritten: z.literal(true) }).optional(),
   portablePacket: PortableEpisodeCheckPacketSchema.optional(), portableCheck: PortableEpisodeCheckSchema.optional(),
