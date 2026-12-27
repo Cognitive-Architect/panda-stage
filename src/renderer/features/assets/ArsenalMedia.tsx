@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { AudioLines, Film, Play, Scissors } from 'lucide-react';
+import { AudioLines, Film, Layers, Play, Scissors } from 'lucide-react';
 import { ReferenceMediaRangeSchema, type ReferenceMediaRange } from '../../../shared/asset-import-api';
 import type { FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { audioClipStore } from '../../stores/audioClipStore';
@@ -9,6 +9,7 @@ import { timelineUiStore } from '../timeline/timelineUiStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui';
 import { buildWaveformPeaks } from '../timeline/audioWaveformGeometry';
+import { ArsenalPsd } from './ArsenalPsd';
 import { AssetAudioPreview } from './AssetAudioPreview';
 import { applyAssetImportResponse } from './applyAssetImportResponse';
 import { leaf } from './FlaPictureGrid';
@@ -191,6 +192,13 @@ function Clip({ item, invoke, ...scope }: Controls & { item: Item }) {
       }).catch(e => { if (!gone) setError(e instanceof Error ? e.message : '读取失败'); });
     return () => { gone = true; };
   }, [invoke, relativePath, sourceVersion, kind, range]);
+  if (kind === 'psd') {
+    if (preview?.psd && preview.width && preview.height) {
+      return <ArsenalPsd {...scope} item={item} psd={preview.psd} width={preview.width} height={preview.height} />;
+    }
+    return <div className="fla-symbol-image"><span role={error ? 'alert' : 'status'}>
+      {error || (preview ? '未能读取可见栅格图层' : '正在读取图层')}</span></div>;
+  }
   return <section className="arsenal-clip" aria-label="影音预览">
     {preview?.audioBase64 && preview.mimeType
       ? <Sound item={item} data={preview.audioBase64} mimeType={preview.mimeType} />
@@ -258,8 +266,9 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, ...scop
     void load();
     return () => { sequence.current++; };
   }, [query, invoke]);
+  const layered = query.filter === 'psd';
   return <div className="arsenal-media">
-    <div className="fla-symbol-list" hidden={!!(docked && chosen)} aria-label="影音列表" onKeyDown={event => {
+    <div className="fla-symbol-list" hidden={!!(docked && chosen)} aria-label={layered ? '分层列表' : '影音列表'} onKeyDown={event => {
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
       event.preventDefault();
       const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
@@ -268,15 +277,15 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, ...scop
       {items.map(item => <button key={item.relativePath + item.sourceVersion} type="button" disabled={scope.locked}
         title={item.relativePath} aria-label={leaf(item.relativePath)} aria-pressed={chosen === item}
         onClick={() => setChosen(item)}>
-        <span>{item.kind === 'video' ? <Film size={15} /> : <AudioLines size={15} />}{leaf(item.relativePath)}</span>
+        <span>{item.kind === 'psd' ? <Layers size={15} /> : item.kind === 'video' ? <Film size={15} /> : <AudioLines size={15} />}{leaf(item.relativePath)}</span>
         {item.relativePath.includes('/') && <small>{item.relativePath.slice(0, item.relativePath.lastIndexOf('/'))}</small>}
       </button>)}
       {issue && <small>{issue}</small>}
       {loading ? <span role="status">查找中</span> : next != null
         ? <Button disabled={scope.locked} variant="secondary" onClick={() => void load(next)}>更多</Button>
-        : !items.length && !issue && <span>未找到影音素材</span>}
+        : !items.length && !issue && <span>{layered ? '未找到 PSD 画稿' : '未找到影音素材'}</span>}
     </div>
     {chosen ? <Clip key={chosen.relativePath + chosen.sourceVersion} item={chosen} invoke={invoke} {...scope} />
-      : !docked && <div className="fla-symbol-image"><Film size={36} /></div>}
+      : !docked && <div className="fla-symbol-image">{layered ? <Layers size={36} /> : <Film size={36} />}</div>}
   </div>;
 }

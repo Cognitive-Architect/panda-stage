@@ -62,6 +62,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [kept, setKept] = useState<string>();
   const [media, setMedia] = useState<MediaSearch>();
   const [mediaChoice, setMediaChoice] = useState<MediaItem>();
+  const layered = media?.filter === 'psd';
   const dockMedia = docked && media && mediaChoice;
   const [mediaText, setMediaText] = useState('');
   const [mediaBusy, setMediaBusy] = useState(false);
@@ -127,14 +128,15 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     finally { finish(id); }
   }
 
-  function openMedia() {
+  function openMedia(psd = false) {
     setMediaChoice(undefined);
     setActor(undefined);
     setShelf(false);
     setPictures(false);
     setExpanded(true);
     setError('');
-    setMedia({ search: mediaText.trim() });
+    if (psd !== layered) setMediaText('');
+    setMedia({ search: psd === layered ? mediaText.trim() : '', ...(psd ? { filter: 'psd' } : {}) });
   }
 
   function switchTo(nextPictures: boolean) {
@@ -382,8 +384,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       aria-pressed={viewingSymbols} onClick={() => switchTo(false)}><FileStack size={16} />元件</Button>
     <Button variant={viewingPictures ? 'primary' : 'secondary'} aria-label="浏览图片" disabled={!!activity || mediaBusy}
       aria-pressed={viewingPictures} onClick={() => switchTo(true)}><Images size={16} />图片</Button>
-    <Button variant={media ? 'primary' : 'secondary'} aria-label="影音" disabled={!!activity || mediaBusy}
-      aria-pressed={!!media} onClick={openMedia}><Film size={16} />影音</Button>
+    <Button variant={layered ? 'primary' : 'secondary'} aria-label="分层" title="分层 PSD" disabled={!!activity || mediaBusy}
+      aria-pressed={layered} onClick={() => openMedia(true)}><Layers size={16} />分层</Button>
+    <Button variant={media && !layered ? 'primary' : 'secondary'} aria-label="影音" disabled={!!activity || mediaBusy}
+      aria-pressed={!!media && !layered} onClick={() => openMedia()}><Film size={16} />影音</Button>
     <Button variant={viewingShelf ? 'primary' : 'secondary'} aria-label="选集" disabled={!!activity || mediaBusy}
       aria-pressed={viewingShelf} onClick={() => { setMedia(undefined); setActor(undefined); setPictures(false); setShelf(true); setKept(undefined); setError(''); }}>
       <ListChecks size={16} />选集</Button>
@@ -443,17 +447,17 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         disabled={locked} variant="secondary" icon={wide ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
         onClick={() => { setExpanded(!wide); if (docked) onExpand?.(); }} />
       {dockMedia ? <>
-        <IconButton aria-label="返回影音列表" title="返回影音列表" variant="secondary" icon={<ArrowLeft size={16} />}
+        <IconButton aria-label={layered ? '返回分层列表' : '返回影音列表'} title="返回列表" variant="secondary" icon={<ArrowLeft size={16} />}
           disabled={locked} onClick={() => setMediaChoice(undefined)} />
         <strong className="arsenal-media-title" title={dockMedia.relativePath}>{leaf(dockMedia.relativePath)}</strong>
-      </> : docked ? <select aria-label="浏览范围" value={media ? 'media' : viewingShelf ? 'shelf' : viewingPictures ? 'pictures' : 'symbols'}
+      </> : docked ? <select aria-label="浏览范围" value={layered ? 'psd' : media ? 'media' : viewingShelf ? 'shelf' : viewingPictures ? 'pictures' : 'symbols'}
         disabled={!!activity || mediaBusy} onChange={event => {
           setActor(undefined);
-          if (event.target.value === 'media') openMedia();
+          if (event.target.value === 'media' || event.target.value === 'psd') openMedia(event.target.value === 'psd');
           else if (event.target.value === 'shelf') { setMedia(undefined); setPictures(false); setShelf(true); setError(''); }
           else switchTo(event.target.value === 'pictures');
         }}>
-        <option value="symbols">元件</option><option value="pictures">图片</option><option value="media">影音</option><option value="shelf">选集</option>
+        <option value="symbols">元件</option><option value="pictures">图片</option><option value="psd">分层</option><option value="media">影音</option><option value="shelf">选集</option>
       </select> : wide || !viewingSymbols ? chooseMode : <IconButton variant="secondary" aria-label="浏览图片" title="浏览图片"
         icon={<Images size={16} />} disabled={!!activity || mediaBusy} onClick={() => switchTo(true)} />}
       {!docked && (viewingPictures ? <>
@@ -471,11 +475,11 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         }} />
       </> : <Search size={16} aria-hidden="true" />)}
       {dockMedia ? null : media ? <>
-        <select aria-label="影音类型" value={media.filter ?? ''} disabled={locked} onChange={e =>
+        {!layered && <select aria-label="影音类型" value={media.filter ?? ''} disabled={locked} onChange={e =>
           setMedia({ search: mediaText.trim(), filter: e.target.value as MediaSearch['filter'] || undefined })}>
           <option value="">全部</option><option value="video">视频与动图</option><option value="audio">声音</option>
-        </select>
-        <input ref={input} type="search" disabled={locked} maxLength={260} aria-label="搜索影音"
+        </select>}
+        <input ref={input} type="search" disabled={locked} maxLength={260} aria-label={layered ? '搜索分层画稿' : '搜索影音'}
           placeholder="文件名或路径" value={mediaText} onChange={e => setMediaText(e.target.value)} />
       </> : actor ? <input type="search" ref={input} disabled={locked} maxLength={260}
         aria-label="筛选造型" placeholder="动作、表情、部件" value={actorQuery} onChange={event => setActorQuery(event.target.value)} />
