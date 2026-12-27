@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { NativeImage } from 'electron';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
+import { LIBRARY_FRAME_SIDE } from '../../shared/fla-library-api';
 import { MAX_IMAGE_PIXELS } from '../services/AssetMetadataService';
 import { HashService } from '../services/HashService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
@@ -51,6 +52,29 @@ async function readBitmap(source: string, side: number, framing: Framing, region
   return bitmap;
 }
 
+// Match nativeImage's premultiplied BGRA. The optional 16x16 encoder needs box-filtered pixels.
+function frameBitmap(rgba: Uint8Array, side: number) {
+  const step = LIBRARY_FRAME_SIDE / side;
+  const result = new Uint8ClampedArray(side * side * 4);
+  for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) {
+    let r = 0, g = 0, b = 0, a = 0;
+    for (let dy = 0; dy < step; dy++) for (let dx = 0; dx < step; dx++) {
+      const i = ((y * step + dy) * LIBRARY_FRAME_SIDE + x * step + dx) * 4;
+      const alpha = rgba[i + 3]!;
+      r += rgba[i]! * alpha;
+      g += rgba[i + 1]! * alpha;
+      b += rgba[i + 2]! * alpha;
+      a += alpha;
+    }
+    const j = (y * side + x) * 4, divisor = step * step * 255;
+    result[j] = b / divisor;
+    result[j + 1] = g / divisor;
+    result[j + 2] = r / divisor;
+    result[j + 3] = a / (step * step);
+  }
+  return new Uint8Array(result.buffer);
+}
+
 export function createLibraryVisualSearch(userData: string, index: Index, decode = readBitmap) {
   const model = createLibraryEncoder(path.join(userData, 'models', 'chinese-clip-vit-b-16'));
   const basic = createLibraryEncoder();
@@ -92,13 +116,13 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     }).slice(0, 8);
   }
 
-  async function search(command: Visual, signal: AbortSignal): Promise<DesktopAutomationResult> {
+  async function search(command: Visual, signal: AbortSignal, pixels?: Uint8Array): Promise<DesktopAutomationResult> {
     const started = performance.now(), deadline = started + 8_000;
     signal.throwIfAborted();
     const encoder = await (command.method === 'color-layout' ? basic : model).acquire(!!command.text);
     const text = command.text, references = command.references ?? [];
     const terms: VisualTerm[] = [];
-    const framing = command.framing ?? (text && !references.length ? 'subject' : 'full');
+    const framing = command.framing ?? (text && !pixels && !references.length ? 'subject' : 'full');
     const evidence: object[] = [], limitations: string[] = [];
     if (text && encoder.text) {
       try {
@@ -106,6 +130,11 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
         evidence.push({ kind: 'text' });
       } catch { limitations.push('TEXT_MODEL_FAILED'); }
     } else if (text) limitations.push('TEXT_MODEL_UNAVAILABLE');
+    if (pixels) {
+      signal.throwIfAborted();
+      terms.push({ feature: await encoder.image(frameBitmap(pixels, encoder.side)), weight: 1 });
+      evidence.push({ kind: 'frame' });
+    }
     if (!terms.length && !references.some(ref => !ref.avoid)) {
       if (!text) return { ok: false, code: 'INVALID_REQUEST', message: 'A positive query is required.' };
       const result = await searchDesktopLibrary({ name: 'library.search', roots: command.roots,

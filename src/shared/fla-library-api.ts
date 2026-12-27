@@ -6,6 +6,7 @@ import { FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api'
 const FileIdentity = {
   relativePath: z.string().min(1).max(32_767), sourceVersion: z.string().min(1).max(256),
 };
+export const LIBRARY_FRAME_SIDE = 224;
 export const LibraryFrameRegion = z.strictObject({
   x: z.number().min(0).lt(1), y: z.number().min(0).lt(1),
   width: z.number().positive().max(1), height: z.number().positive().max(1),
@@ -56,7 +57,8 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('motion-stop') }),
   z.strictObject({ kind: z.literal('visual'), text: z.string().trim().min(1).max(260).optional(),
     reference: z.strictObject({ ...FileIdentity, region: LibraryFrameRegion.optional() }).optional(),
-    fileOffset: z.int().nonnegative().optional() }),
+    pixels: z.instanceof(Uint8Array).refine(bytes => bytes.length === LIBRARY_FRAME_SIDE ** 2 * 4).optional(),
+    fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && op.reference)),
   z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional() }),
   z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), includeLibrary: z.boolean().optional(), cursor: Cursor.optional() }),
   z.strictObject({ kind: z.literal('inspect'), ...CandidateIdentity, frameIndex: z.int().nonnegative().optional() }),
