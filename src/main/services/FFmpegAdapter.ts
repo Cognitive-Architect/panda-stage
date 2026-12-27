@@ -1147,6 +1147,8 @@ export class FFmpegAdapter {
       readonly videoPath: string;
       readonly outputWavPath: string;
       readonly audioStreamIndex?: number;
+      /** Absolute video presentation time. Preserve any leading gap on the audio stream. */
+      readonly window?: { startSeconds: number; durationMs: number };
     },
     signal?: AbortSignal,
   ): Promise<{ readonly outputPath: string; readonly bytes: number }> {
@@ -1158,7 +1160,17 @@ export class FFmpegAdapter {
       throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
     }
     const temporaryOutputPath = createTemporaryOutputPath(outputPath);
-    const format = path.extname(inputPath).toLowerCase() === '.webm' ? 'matroska' : 'mov';
+    const cut = rawInput.window;
+    const seek = cut && cut.startSeconds > 1
+      ? ['-seek_timestamp', '1', '-ss', String(cut.startSeconds - 1), '-noaccurate_seek'] : [];
+    // Prime the resampler with 100 ms of pre-roll. Anchor it to the picture,
+    // then discard those 4800 samples. A completely empty interval stays empty.
+    const warmStart = cut ? cut.startSeconds - 0.1 : 0;
+    const filters = cut ? [
+      'atrim=start=' + warmStart + ':end=' + (cut.startSeconds + cut.durationMs / 1000),
+      'asetpts=PTS-(' + warmStart + ')/TB', 'aresample=48000:first_pts=0',
+      'atrim=start_sample=4800:end_sample=' + (4800 + Math.round(cut.durationMs * 48)), 'asetpts=PTS-STARTPTS',
+    ] : [];
     const audioMapSpec =
       rawInput.audioStreamIndex !== undefined &&
       Number.isInteger(rawInput.audioStreamIndex) &&
@@ -1170,17 +1182,14 @@ export class FFmpegAdapter {
       '-hide_banner',
       '-loglevel',
       'error',
-      '-protocol_whitelist',
-      'file',
-      '-enable_drefs',
-      '0',
-      '-f',
-      format,
+      ...referenceVideoDemuxer(inputPath, false),
+      ...(cut ? ['-copyts', ...seek] : []),
       '-i',
       inputPath,
       '-vn',
       '-map',
       audioMapSpec,
+      ...(cut ? ['-af', filters.join(','), '-map_metadata', '-1', '-bitexact'] : []),
       '-c:a',
       'pcm_s16le',
       '-ar',
@@ -1204,8 +1213,8 @@ export class FFmpegAdapter {
         });
       }
       const stats = await stat(temporaryOutputPath).catch(() => null);
-      if (!stats?.isFile() || stats.size === 0) {
-        throw new FFmpegAdapterError('PROCESS_FAILED', '提取的内嵌视频音轨为空。', {
+      if (!stats?.isFile() || stats.size <= (cut ? 44 : 0)) {
+        throw new FFmpegAdapterError('PROCESS_FAILED', cut ? '这段画面内没有声音。' : '提取的内嵌视频音轨为空。', {
           executable: this.ffmpegPath,
           args,
           exitCode: result.code,

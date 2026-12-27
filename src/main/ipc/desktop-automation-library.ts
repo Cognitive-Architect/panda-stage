@@ -21,7 +21,7 @@ import { readFlaStageSymbols, StageDocumentTooLarge, stageSymbolMatcher, type St
 import type { FlaCastingEvidence } from './desktop-automation-fla';
 
 export type LibraryVideoReader = Pick<FFmpegAdapter, 'probeReferenceVideo' | 'decodeFlaVideoFramesSequential'> &
-  Partial<Pick<FFmpegAdapter, 'writeMotionPreview'>>;
+  Partial<Pick<FFmpegAdapter, 'writeMotionPreview' | 'extractFlaVideoAudioTrack'>>;
 type LibraryKind = NonNullable<ReturnType<typeof identifyLibrarySource>['kind']>;
 type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }> & { pathFilter?: string };
 type LibraryPreview = Extract<DesktopLibraryCommand, { name: 'library.preview' }>;
@@ -628,15 +628,20 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         const { width, height, mimeType } = command.mode === 'select'
           ? await inspection.inspect(source, mime)
           : await inspection.inspectForPreview(source, mime);
-        const extract = (videoFrames: { mode?: 'still' }) => ({ name: 'asset.import', params: {
-          paths: [source], expectedSourceVersion: selectedVersion, referenceRange: candidate.referenceRange, videoFrames,
-        } });
-        const videoAction = kind === 'video' && video ? {
-          videoFramesCommand: extract({}), videoStillCommand: extract({ mode: 'still' }),
+        const extract = (action: { videoFrames: { mode?: 'still' } } | { videoAudio: object }) => ({
+          name: 'asset.import', params: {
+            paths: [source], expectedSourceVersion: selectedVersion, referenceRange: candidate.referenceRange, ...action,
+          },
+        });
+        const videoActions = (hasAudio = false) => kind === 'video' && video ? {
+          videoFramesCommand: extract({ videoFrames: {} }), videoStillCommand: extract({ videoFrames: { mode: 'still' } }),
+          ...(hasAudio && video.extractFlaVideoAudioTrack ? { videoAudioCommand: extract({ videoAudio: {} }) } : {}),
         } : {};
         if (command.mode === 'select') {
+          const clip = kind === 'video' && video?.extractFlaVideoAudioTrack && mime !== 'image/gif'
+            ? await video.probeReferenceVideo(source, candidate.referenceRange, signal).catch(() => undefined) : undefined;
           await assertSameSource();
-          results.push({ ...candidate, sourceVersion, status: 'selected', nextCommand, ...videoAction,
+          results.push({ ...candidate, sourceVersion, status: 'selected', nextCommand, ...videoActions(clip?.hasAudio),
             capability: { mediaSignature: 'verified', projectCompatibility: 'unverified' } });
           continue;
         }
@@ -646,7 +651,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             : undefined;
           await assertSameSource();
           results.push({ ...candidate, sourceVersion, sourceMimeType: mime, nextCommand,
-            ...(frame ? { ...frame, status: 'ready', ...videoAction } : { status: 'metadata-only',
+            ...(frame ? { ...frame, status: 'ready', ...videoActions(frame.hasAudio) } : { status: 'metadata-only',
               reason: generator && video ? 'VIDEO_PREVIEW_UNAVAILABLE' : 'VIDEO_PROCESSOR_UNAVAILABLE' }),
             capability: { mediaSignature: 'verified', projectCompatibility: 'unverified',
               video: frame ? 'supported' : 'unverified', audio: frame ? frame.hasAudio ? 'supported' : 'unsupported' : 'unverified',

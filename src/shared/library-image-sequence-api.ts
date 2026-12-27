@@ -24,6 +24,10 @@ export const ImageSequenceImport = z.strictObject({
   fps: z.number().positive().max(1000), name: z.string().trim().min(1).max(120).optional(),
   placement: FlaFrameSequenceCommitRequestSchema.shape.placement,
 });
+export const VideoAudioImport = z.strictObject({
+  placement: z.strictObject({ shotId: z.uuid(), startTimeMs: z.int().nonnegative().optional() }).optional(),
+});
+export type VideoAudioImport = z.infer<typeof VideoAudioImport>;
 export const VideoFramesImport = z.union([
   ImageSequenceImport.pick({ name: true, placement: true }).extend({ mode: z.literal('animation').optional() }),
   z.strictObject({ mode: z.literal('still'), placement: FlaShotPlacementSchema.optional() }),

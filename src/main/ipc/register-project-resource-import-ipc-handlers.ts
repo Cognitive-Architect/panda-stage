@@ -124,6 +124,7 @@ export function registerProjectResourceImportIpcHandlers(
             name: 'asset.import', session: { projectId: scope.projectId, instanceId: scope.openInstanceId },
             expectedRevision: scope.baseRevision, paths: [selected.source], expectedSourceVersion: selected.selectedVersion, referenceRange,
             ...(request.videoFrames ? { videoFrames: request.videoFrames } : {}),
+            ...(request.videoAudio ? { videoAudio: request.videoAudio } : {}),
           });
           return contract.response.parse({ status: 'media-import', result });
         }

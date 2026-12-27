@@ -30,11 +30,13 @@ export function createDesktopAutomationAssetImporter(
         }, completion, command.session.instanceId);
         return { ok: true, status: 'completed', ...operation } as const;
       };
-      if (command.videoFrames) {
+      if (command.videoFrames || command.videoAudio) {
+        if (command.videoFrames && command.videoAudio) throw Error('请分别导入画面和声音。');
         if (command.imageSequence || command.paths.length !== 1) throw Error('请指定一个视频或动图。');
         if (!video) throw Error('暂时无法解码视频，请先导入为参考。');
         return await withVideoFrames(video, {
-          file: command.paths[0]!, videoFrames: command.videoFrames, expectedSourceVersion: command.expectedSourceVersion,
+          file: command.paths[0]!, expectedSourceVersion: command.expectedSourceVersion,
+          extract: command.videoFrames ?? { mode: 'audio', ...command.videoAudio },
           referenceRange: command.referenceRange, openInstanceId: command.session.instanceId,
         }, commitSequence);
       }

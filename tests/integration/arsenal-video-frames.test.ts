@@ -46,6 +46,7 @@ it('commits a timed cut with a held first frame through the formal importer, and
         expect(input).toMatchObject({ videoPath: file, expectedFrameCount: count, maxFrames: count,
           referenceWindow: { firstTick: 70, endTick: 185, seekSeconds: 0.7 } });
         scratch = input.outputDirectory;
+        expect(scratch).toBe(await realpath(scratch));
         const framePaths = await Promise.all(['熊猫 图片', '另一张 图片', '熊猫 图片'].slice(0, count).map(async (name, index) => {
           const frame = path.join(scratch, 'frame_' + index + '.png');
           if (broken && index === 1) await writeFile(frame, 'broken');
@@ -81,7 +82,9 @@ it('commits a timed cut with a held first frame through the formal importer, and
     expect(await readdir(path.join(doc.projectRoot, 'assets'))).toEqual([]);
     expect(store.getSnapshot()!.project).toEqual(project);
     broken = false;
-    expect(await submit()).toMatchObject({ ok: true, data: {
+    const animationResult = await submit();
+    if (!animationResult.ok) throw Error(animationResult.message);
+    expect(animationResult).toMatchObject({ ok: true, data: {
       editorSynced: true, allSucceeded: true, animationId: expect.any(String), layerId: expect.any(String),
       durationMs: 1000, frameCount: 3, results: [{ status: 'imported' }, { status: 'imported' }, { status: 'duplicate' }],
     } });

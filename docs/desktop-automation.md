@@ -410,6 +410,7 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 - 需要可放入镜头的逐帧动画时，改用同一选段返回的 `videoFramesCommand`。给 `asset.import` 补上当前工程会话与修订号。`videoFrames: {}` 将动画存进工程，`videoFrames: { "name": "雨夜", "placement": { "shotId": "当前镜头 UUID", "startTimeMs": 250 } }` 同时入镜。一次只处理一个源文件，沿用所选的 `expectedSourceVersion` 和 `referenceRange`。
   动画保留原片名、来源摘要、实际选段与各张画面停留时间，按视频时间戳处理切入时已显示的画面。相同图片可以共用素材。工程只保存所需图片和动画，不带声音。每次最多 256 帧，累计像素沿用帧序列上限。过长时缩短选段或用 `nextCommand` 导入视频参考。
 - 用 `videoStillCommand` 或 `videoFrames: { "mode": "still" }` 保存选段起点正在显示的原尺寸 PNG。可附 `placement: { "shotId": "当前镜头 UUID" }` 直接作为图片入镜。取图记录原文件名、内容摘要和可见时间区间。
+- 有音轨的选段会返回 `videoAudioCommand`。用 `videoAudio: {}` 单存原声，或用 `videoAudio: { "placement": { "shotId": "当前镜头 UUID", "startTimeMs": 375 } }` 同时放入音效轨。回执中的 `audioClipId` 和 `durationMs` 对应实际放入的音效。音轨与画面按同一个选段起点对齐，保留开头的停顿，音轨先结束时以实际声音时长为准。保存为独立的 48 kHz 双声道 PCM WAV，保留原片名、内容摘要和选段范围。取声和取画面分两次操作，可分别撤销。
 - [视觉选材](arsenal-vision.md) 使用 `library.visual`。可直接传中文 `text` 或获准的 `references`，分窗排序且只在本机运行。图片候选的 `related` 提供回查命令。单根目录按元件查名时可传相对路径 `file` 将范围精确缩小到一个文件。
 - 查 FLA 和展开 XFL 的舞台元件时给 `library.search` 传 `scope: "fla-stage"`。检索读取获准目录内的文件记录和工程 XML，不提取库文件、不执行脚本、不启动 Animate。展开工程以 `DOMDocument.xml` 为唯一入口，按 `extensions: ["xfl"]` 筛选，保留所在文件夹。`.xfl` 启动文件不重复计数。精查选中工程时读取其库与媒体，采用前再次核对，部件有变化就重新搜索。可以省略搜索词列出引用，也可让多组词共用一次扫描。
 

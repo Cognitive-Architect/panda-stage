@@ -107,7 +107,7 @@ import { FlaFrameSequenceCommitRequestSchema, FlaFrameSequenceRangeSchema } from
 import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema, FlaSymbolVisibilitySchema } from './fla-static-snapshot-api';
 import { FlaPartPickSchema, FlaPartRefetchRequestSchema } from './fla-part-preview-api';
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
-import { ImageSequenceImport, ImageSequenceWindow, VideoFramesImport } from './library-image-sequence-api';
+import { ImageSequenceImport, ImageSequenceWindow, VideoAudioImport, VideoFramesImport } from './library-image-sequence-api';
 import { AssetImportErrorSchema, PsdLayerPathsSchema, ReferenceMediaRangeSchema, SelectedSourceVersionSchema } from './asset-import-api';
 import { ProjectNameSchema } from './project-api';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE, SHOT_MIN_DURATION_MS } from '../domain/constants';
@@ -1211,7 +1211,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     imageSequence: z.strictObject({ assetIds: z.array(z.uuid()).min(2).max(1200), fps: z.number().int().min(1).max(120) }).optional() })
     .refine(command => command.sampleIndex === undefined || command.sourceTimeMs === undefined, 'Choose frame index or elapsed source time.'),
   z.strictObject({ name: z.literal('asset.import'), ...Scene, expectedRevision: TimeMsSchema,
-    imageSequence: ImageSequenceImport.optional(), videoFrames: VideoFramesImport.optional(),
+    imageSequence: ImageSequenceImport.optional(), videoFrames: VideoFramesImport.optional(), videoAudio: VideoAudioImport.optional(),
     paths: z.array(ProjectPathSchema).min(1).max(100), expectedSourceVersion: SelectedSourceVersionSchema.optional(), referenceRange: ReferenceMediaRangeSchema.optional() }),
   z.strictObject({ name: z.literal('asset.replacement.plan'), ...AssetReplacementShape }),
   z.strictObject({ name: z.literal('asset.replacement.apply'), ...AssetReplacementShape }),

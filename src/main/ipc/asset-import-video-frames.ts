@@ -4,12 +4,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { VideoExtractSource } from '../../domain/models/asset';
 import type { Project } from '../../domain/models/project';
+import { AudioClipService } from '../../domain/services/AudioClipService';
 import { fitImportedLayer, placeLayerWithOptions } from '../../domain/services/LayerPlacementService';
 import { safeUtf16Slice } from '../../shared/asset-name';
 import type { AssetImportCompletion } from '../services/AssetImportService';
 import { declaredMimeTypeForAssetPath, type AssetImportCandidate, type ReferenceMediaRange } from '../../shared/asset-import-api';
 import { FLA_FRAME_SEQUENCE_LIMITS } from '../../shared/fla-frame-sequence-api';
-import type { VideoFramesImport } from '../../shared/library-image-sequence-api';
+import type { VideoAudioImport, VideoFramesImport } from '../../shared/library-image-sequence-api';
 import type { FlaNativeVideoProbe } from '../services/fla-native-video-probe';
 import { HashService } from '../services/HashService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
@@ -32,24 +33,41 @@ export function videoFrameIntervals(clip: FlaNativeVideoProbe) {
   return { frames, mediaRange: { startMs, endMs } };
 }
 
-function stillCompletion(openInstanceId: number, source: VideoExtractSource,
-  placement: VideoFramesImport['placement'], imageHashes: Set<string>): AssetImportCompletion {
+type Extract = VideoFramesImport | (VideoAudioImport & { mode: 'audio' });
+type SingleExtract = Exclude<Extract, { mode?: 'animation' }>;
+
+function extractCompletion(openInstanceId: number, source: VideoExtractSource,
+  extract: SingleExtract, hashes: Set<string>): AssetImportCompletion {
   const operationId = randomUUID();
-  let imageId: string | undefined;
-  const hasCommitted = (project: Project) => placement
-    ? project.shots.some(shot => shot.id === placement.shotId && shot.layers.some(layer => layer.id === operationId))
-    : project.assets.some(asset => asset.id === imageId);
+  const { placement } = extract;
+  let assetId: string | undefined;
+  const hasCommitted = (project: Project) => {
+    if (!placement) return project.assets.some(asset => asset.id === assetId);
+    const shot = project.shots.find(row => row.id === placement.shotId);
+    return (extract.mode === 'audio' ? shot?.audioClips : shot?.layers)?.some(item => item.id === operationId) ?? false;
+  };
   return {
-    openInstanceId, operationId, imageHashes, hasCommitted, settleRecoveredSave: hasCommitted,
+    openInstanceId, operationId, imageHashes: hashes, hasCommitted, settleRecoveredSave: hasCommitted,
     videoExtract: { source, assetOnly: !placement },
     apply(project, results) {
-      const image = results[0]?.asset;
-      if (image?.kind !== 'image' || !image.sha256 || !imageHashes.has(image.sha256)) throw Error('无法导入选中画面。');
-      imageId = image.id;
-      if (!placement) return project;
-      return placeLayerWithOptions(project, placement.shotId, { kind: 'image', assetId: image.id },
-        fitImportedLayer(project, image, placement), id => {
-          if (id !== image.id) throw Error('画面引用已变化，请重新取图。');
+      const asset = results[0]?.asset;
+      if (!asset?.sha256 || !hashes.has(asset.sha256)) throw Error('无法保存选段素材。');
+      assetId = asset.id;
+      if (extract.mode === 'audio') {
+        if (asset.kind !== 'audio' || !asset.durationMs) throw Error('这段画面内没有可用的声音。');
+        if (!extract.placement) return project;
+        const { shotId, startTimeMs = 0 } = extract.placement;
+        const shot = project.shots.find(row => row.id === shotId);
+        if (shot && startTimeMs >= shot.durationMs) throw Error('播放头已在镜头末尾，请往前移。');
+        return new AudioClipService({ createId: () => operationId }).create(project, {
+          shotId, assetId: asset.id, role: 'sfx', startMs: startTimeMs,
+        });
+      }
+      if (asset.kind !== 'image') throw Error('无法导入选中画面。');
+      if (!extract.placement) return project;
+      return placeLayerWithOptions(project, extract.placement.shotId, { kind: 'image', assetId: asset.id },
+        fitImportedLayer(project, asset, extract.placement), id => {
+          if (id !== asset.id) throw Error('画面引用已变化，请重新取图。');
         }, undefined, operationId).project;
     },
   };
@@ -58,7 +76,7 @@ function stillCompletion(openInstanceId: number, source: VideoExtractSource,
 export async function withVideoFrames<T>(
   video: LibraryVideoReader,
   input: { file: string; expectedSourceVersion?: string; referenceRange?: ReferenceMediaRange;
-    videoFrames: VideoFramesImport; openInstanceId: number },
+    extract: Extract; openInstanceId: number },
   commit: (sequence: ReturnType<typeof prepareFrameSequence>) => Promise<T>,
 ) {
   const source = await realpath(input.file);
@@ -72,7 +90,36 @@ export async function withVideoFrames<T>(
   const hashes = new HashService();
   const clip = await video.probeReferenceVideo(source, input.referenceRange);
   const { frames: allFrames, mediaRange } = videoFrameIntervals(clip);
-  const still = input.videoFrames.mode === 'still';
+  const basename = path.basename(source);
+  const stem = safeUtf16Slice(path.parse(basename).name, 85);
+  const prefix = input.referenceRange ? stem + ' · ' + Math.round(mediaRange.startMs) + '–' + Math.round(mediaRange.endMs) + ' ms' : stem;
+  // Windows may give us an 8.3 spelling for TEMP. The formal importer
+  // expects the actual path, including for our own selected temporary files.
+  const tempRoot = await realpath(tmpdir());
+  const verify = () => hashes.hashFile(source, undefined, version).catch(() => { throw changed(); });
+  if (input.extract.mode === 'audio') {
+    if (!clip.hasAudio || !video.extractFlaVideoAudioTrack) throw Error('这段视频没有可提取的声音。');
+    const output = await mkdtemp(path.join(tempRoot, 'panda-video-audio-'));
+    try {
+      const sourcePath = path.join(output, prefix + ' · 原声.wav');
+      const origin = clip.streamStartTick * clip.timeBase.numerator / clip.timeBase.denominator;
+      await video.extractFlaVideoAudioTrack({
+        videoPath: source, audioStreamIndex: clip.audioStreamIndex, outputWavPath: sourcePath,
+        window: { startSeconds: origin + mediaRange.startMs / 1000, durationMs: mediaRange.endMs - mediaRange.startMs },
+      }, AbortSignal.timeout(30_000));
+      const { hex: sourceSha256 } = await verify();
+      const { hex } = await hashes.hashFile(sourcePath);
+      const metadata = selectedSourceVersion(await lstat(sourcePath, { bigint: true }));
+      return await commit({
+        candidates: [{ sourcePath, declaredMimeType: 'audio/wav', expectedSourceVersion: withSelectedSourceDigest(metadata, hex) }],
+        completion: extractCompletion(input.openInstanceId, { sourceBasename: basename, sourceSha256, ...mediaRange },
+          input.extract, new Set([hex])),
+      });
+    } finally {
+      await rm(output, { recursive: true, force: true, maxRetries: 2 }).catch(() => undefined);
+    }
+  }
+  const still = input.extract.mode === 'still';
   const frames = still ? allFrames.slice(0, 1) : allFrames;
   const limits = FLA_FRAME_SEQUENCE_LIMITS;
   if (!frames.length) throw Error('选段里没有可见画面。');
@@ -81,7 +128,7 @@ export async function withVideoFrames<T>(
     const max = Math.min(limits.MAX_SEQUENCE_FRAMES, Math.floor(limits.MAX_SEQUENCE_TOTAL_PIXELS / (clip.width * clip.height)));
     throw Error('这一段有 ' + frames.length + ' 帧，请缩短到 ' + max + ' 帧以内，或保留为视频参考。');
   }
-  const outputDirectory = await mkdtemp(path.join(tmpdir(), 'panda-video-frames-'));
+  const outputDirectory = await mkdtemp(path.join(tempRoot, 'panda-video-frames-'));
   try {
     const { framePaths } = await video.decodeFlaVideoFramesSequential({
       videoPath: source, outputDirectory, streamIndex: clip.streamIndex,
@@ -91,10 +138,7 @@ export async function withVideoFrames<T>(
       } } : {}),
     });
     if (framePaths.length !== decodeCount) throw Error('视频解码不完整，请重新选择片段。');
-    const { hex: sha256 } = await hashes.hashFile(source, undefined, version).catch(() => { throw changed(); });
-    const basename = path.basename(source);
-    const stem = safeUtf16Slice(path.parse(basename).name, 85);
-    const prefix = input.referenceRange ? stem + ' · ' + Math.round(mediaRange.startMs) + '–' + Math.round(mediaRange.endMs) + ' ms' : stem;
+    const { hex: sha256 } = await verify();
     const candidates: AssetImportCandidate[] = [];
     const imageHashes = new Set<string>();
     for (const { index, startMs } of frames) {
@@ -107,14 +151,14 @@ export async function withVideoFrames<T>(
       imageHashes.add(hex);
       candidates.push({ sourcePath, declaredMimeType: 'image/png', expectedSourceVersion: withSelectedSourceDigest(metadata, hex) });
     }
-    if (input.videoFrames.mode === 'still') {
+    if (input.extract.mode === 'still') {
       const source = { sourceBasename: basename, sourceSha256: sha256,
         startMs: mediaRange.startMs, endMs: mediaRange.startMs + frames[0]!.durationMs };
       return await commit({ candidates,
-        completion: stillCompletion(input.openInstanceId, source, input.videoFrames.placement, imageHashes) });
+        completion: extractCompletion(input.openInstanceId, source, input.extract, imageHashes) });
     }
     return await commit(prepareFrameSequence(candidates, imageHashes, input.openInstanceId, {
-      ...input.videoFrames, kind: 'video', prefix, basename, sha256, mediaRange,
+      ...input.extract, kind: 'video', prefix, basename, sha256, mediaRange,
       frames: frames.map(({ startMs, durationMs }) => ({ startMs, durationMs })),
     }));
   } finally {

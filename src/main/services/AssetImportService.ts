@@ -302,7 +302,7 @@ export class AssetImportService {
             const extract = completion?.videoExtract;
             const duplicates = completion?.freshImageIds ? new Map<string, Asset>() : await this.indexExistingDuplicates(
               transaction.projectRoot,
-              extract ? baseProject.assets.filter(asset => asset.kind === 'image' &&
+              extract ? baseProject.assets.filter(asset => asset.kind !== 'video' &&
                 asset.videoExtract?.sourceSha256 === extract.source.sourceSha256 &&
                 asset.videoExtract.sourceBasename === extract.source.sourceBasename &&
                 asset.videoExtract.startMs === extract.source.startMs && asset.videoExtract.endMs === extract.source.endMs)
@@ -577,7 +577,7 @@ export class AssetImportService {
                 derivedOriginFormat,
                 video,
               );
-              const asset: Asset = extract && created.kind === 'image' ? { ...created, videoExtract: extract.source }
+              const asset: Asset = extract && created.kind !== 'video' ? { ...created, videoExtract: extract.source }
                 : origin && created.kind === 'image' ? { ...created, importedImageOrigin: origin } : created;
               const resultIndex = results.length;
               results.push({

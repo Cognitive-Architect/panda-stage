@@ -167,6 +167,7 @@ const AudioAssetCurrentSchema = z
     kind: z.literal('audio'),
     durationMs: PositiveMillisecondsSchema.optional(),
     usage: AudioAssetUsageSchema.optional(),
+    videoExtract: VideoExtractSourceSchema.optional(),
     keywords: AssetKeywordsV22Schema.optional(),
   })
   .strict();
