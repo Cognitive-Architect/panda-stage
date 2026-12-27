@@ -241,6 +241,16 @@ describe('R2-G frame sequence commit: happy path', () => {
     expect(response).toMatchObject({ ok: true, project: { shots: [{ layers: [{ scaleX: 0.5, scaleY: 0.5 }] }] } });
   });
 
+  it('applies the audition box to the union, even when individual frames are tiny', async () => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Pan', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const frames = [makeFrame(0), makeFrame(1, 0, 8, 8, { x: 3832, y: 0, width: 8, height: 8 })];
+    const service = h.createService({ sequenceStore: fakeSequenceStore(frames) });
+    const response = await service.commit({ ...request(h, frames, { importAsAnimation: true }), placement: { shotId, position: { x: 275, y: 413 }, fit: { width: 768, height: 400 } } });
+    expect(response).toMatchObject({ ok: true, project: { shots: [{ layers: [{ x: 275, y: 413, scaleX: 0.2, scaleY: 0.2 }] }] } });
+  });
+
   it('saves the verified animation directly to a shot and leaves no frames on rejected placement', async () => {
     const h = await harness();
     h.setCurrent(new ShotService().create(h.current.project, { name: 'Arrival', durationMs: 3000 }), 0);

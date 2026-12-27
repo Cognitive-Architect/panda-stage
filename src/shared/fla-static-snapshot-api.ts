@@ -351,6 +351,7 @@ export const FlaShotPlacementSchema = z.strictObject({
   shotId: z.uuid(),
   position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
   initialScale: z.number().positive().finite().optional(),
+  fit: z.strictObject({ width: z.number().positive().finite(), height: z.number().positive().finite() }).optional(),
 });
 export const FlaPlacedLayerSchema = z.strictObject({ shotId: z.uuid(), layerId: z.uuid() });
 
