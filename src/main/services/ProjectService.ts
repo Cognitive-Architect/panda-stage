@@ -371,7 +371,8 @@ export class ProjectService {
     project: Project;
     revision: number;
     openInstanceId: number;
-  }, assertOpenInstance: () => void, verifyCopiedAssets?: (root: string, project: Project) => Promise<void>): Promise<ProjectDocument> {
+  }, assertOpenInstance: () => void, verifyCopiedAssets?: (root: string, project: Project) => Promise<void>,
+  allowMissingAsset?: (relativePath: string) => boolean): Promise<ProjectDocument> {
     const source = this.resolveProjectRoot(request.projectRoot);
     const [realSource, realParent] = await Promise.all([realpath(source), realpath(request.parentDirectory)]);
     const destination = this.resolveNewProjectRoot(realParent, request.projectName);
@@ -395,7 +396,7 @@ export class ProjectService {
         };
         check();
         return await this.writeNewProject(destination, () => this.createCopySnapshot(project, request.projectName),
-          source, { requireAllAssets: true, commitGuard: check,
+          source, { requireAllAssets: true, commitGuard: check, allowMissingAsset,
             ...(verifyCopiedAssets && { verifyCopy: (snapshot: Project) => verifyCopiedAssets(destination, snapshot) }) });
       } catch (error) {
         if (error instanceof AtomicWriteCommitRejectedError && error.cause instanceof ProjectServiceError) {

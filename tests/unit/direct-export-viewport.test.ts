@@ -105,6 +105,9 @@ describe('formal direct output viewport', () => {
       resolveDirectExportViewport({ ...request, project: { ...request.project, editorialSequences: [timeline] } },
         shot, 'explicit-sync', null);
     expect(projectCut(sequence)).toMatchObject({ width: 1280, height: 720, scale: 2 / 3 });
+    // Segment transport can change without switching to direct bitmap projection.
+    expect(resolveDirectExportViewport({ ...request, preserveAuthorRaster: true,
+      project: { ...request.project, editorialSequences: [sequence] } }, shot, 'explicit-sync', null)).toBeUndefined();
     expect(projectCut({ ...sequence, id: IDS.layerBg })).toBeUndefined();
     expect(projectCut({ ...sequence, occurrences: [sequence.occurrences[0]!, { ...sequence.occurrences[1]!,
       transitionIn: { kind: 'dissolve', durationMs: 100 } }] })).toBeUndefined();

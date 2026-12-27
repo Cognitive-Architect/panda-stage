@@ -181,6 +181,24 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
       expect(ending.result.probe).toMatchObject({ frameCount: 108, hasAudio: true });
       return;
     }
+    if (target === 6500) {
+      // Reuse the freshly encoded GOPs, including the short tail. Make the
+      // very same cut with a single concat and four contiguous groups.
+      const assemble = async (joinGroups: number) => {
+        const directory = await mkdtemp(path.join(root, 'join-'));
+        const slots = [0, 1, 2, 0, 2, 1, 1, 2, 0];
+        const names = slots.map((_, i) => 'segment-00' + i + '.mp4');
+        for (const [i, slot] of slots.entries()) {
+          await cp(path.join(mediaRoot, 'segments', String(slot), 'silent.track'), path.join(directory, names[i]!));
+        }
+        const outputPath = path.join(directory, 'result.mp4');
+        await join({ directory, names, outputPath, frameCounts: slots.map(i => i === 2 ? 12 : 48), fps: 24,
+          joinGroups }, new AbortController().signal);
+        if (joinGroups > 1) await expect(readFile(path.join(directory, 'segments.ffconcat'))).rejects.toMatchObject({ code: 'ENOENT' });
+        return readFile(outputPath);
+      };
+      expect(await assemble(4)).toEqual(await assemble(1));
+    }
     probeVideo.mockClear();
     // The current copy still needs its actual byte digest. The previous
     // session result is never owned by the caller or by the disk marker.
@@ -194,7 +212,6 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
       expect(writeAudio).not.toHaveBeenCalled();
     }
     stage.mockRestore();
-    writeAudio.mockRestore();
     expect(duplicate.result.probe).toMatchObject({ width, height, hasAudio: true, frameCount: 108 });
     expect(probeVideo).not.toHaveBeenCalled();
     const changedTool = vi.spyOn(adapter, 'getProbeIdentity').mockResolvedValue('other-binary');
@@ -207,6 +224,11 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
     probeVideo.mockClear();
     const sameSession = videoBitrateKbps !== undefined;
     const revised = await deliver('revised', edited, false, videoBitrateKbps, sameSession ? firstSession : startSession());
+    if (target === 6500) {
+      expect(revised.result.exportStats?.soundtrack).toBe('reused');
+      expect(writeAudio).not.toHaveBeenCalled();
+    }
+    writeAudio.mockRestore();
     // A complete packet walk plus the changed closed interval replaces only
     // the second full decode. The decoded pixels are still checked below.
     expect(probeVideo.mock.calls.at(-1)?.[2]).toBe(sameSession ? 108 : undefined);
@@ -221,6 +243,9 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
     const revisedPixels = await decoded(revised.outputPath);
     const firstPixels = await decoded(initial.outputPath);
     expect(revisedPixels).not.toEqual(firstPixels);
+    const audioRows = (pixels: string) => pixels.split(/\r?\n/u).filter(row => /^1\s*,/u.test(row));
+    expect(audioRows(firstPixels).length).toBeGreaterThan(0);
+    expect(audioRows(revisedPixels)).toEqual(audioRows(firstPixels));
     if (sameSession) {
       // Switching A → B → A must preserve the checked bytes without a
       // second mix, segment join, or a read from the user's old output.
@@ -273,7 +298,22 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
 
     // The middle Shot's exclusive frozen image changes without editing the
     // original Project snapshot. Outer plain bitmap scopes remain provably valid.
+    // Replacing one picture keeps the previous mix eligible. If its attach
+    // fails, stage the original PCM exactly once and render the same sound.
+    const retryWrites = vi.spyOn(fs, 'writeFrozenAudio');
+    let writesAtAttach: number | undefined;
+    const attach = target === 6500 ? vi.spyOn(adapter, 'attachVerifiedSoundtrack').mockImplementationOnce(async () => {
+      writesAtAttach = retryWrites.mock.calls.length;
+      throw new Error('Cannot attach restored soundtrack');
+    }) : undefined;
     const relinked = await deliver('relinked-mid-shot', edited, true);
+    if (attach) {
+      expect(relinked.result.exportStats?.fallbacks).toContain('soundtrack');
+      expect(writesAtAttach).toBe(0);
+      expect(retryWrites).toHaveBeenCalledTimes(1);
+      attach.mockRestore();
+    }
+    retryWrites.mockRestore();
     expect(relinked.result.render).toMatchObject({ encodedSegmentsReused: 2, encodedFramesReused: 60 });
     expect(relinked.captures).toEqual(Array.from({ length: 48 }, (_, index) => index + 48));
     expect(await decoded(relinked.outputPath)).toEqual(firstPixels);
@@ -437,7 +477,8 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
       const secondary = { ...renderer, releaseJob: vi.fn(), renderFrame: vi.fn(renderer.renderFrame) };
       const third = { ...renderer, releaseJob: vi.fn(), renderFrame: vi.fn(renderer.renderFrame) };
       const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, cache), 'gpu'),
-        undefined, undefined, held ? (_, slot) => slot === 1 ? secondary : third : mode === 'value-only' ? () => secondary : undefined, options?.prediction);
+        undefined, undefined, held ? (_, slot) => slot === 1 ? secondary : third
+          : mode === 'value-only' || (mode === 'moved-cut' && name !== 'fresh') ? () => secondary : undefined, options?.prediction);
       const targetPath = path.join(root, name + '.mp4');
       const input = { media: frozen, candidate: {
         project, projectId: project.id, openInstanceId: options?.instance ?? 1, projectRoot: root, revision: 0, dirtyAtCapture: false,
@@ -445,7 +486,7 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps,
           audio: retime, quality: 'high', videoBitrateKbps: 6500 }, 'mp4'),
       } } as unknown as FrozenExportInput;
-      return { captures, input, project, service, targetPath, secondary, third };
+      return { captures, input, project, service, targetPath, renderer, secondary, third };
     };
     const warmUp = async (prepared: ReturnType<typeof fixture>, reused: number, signal = new AbortController().signal) => {
       const { input, service, targetPath } = prepared;
@@ -508,7 +549,19 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
         return { stats: result.exportStats!, bytes: await readFile(targetPath) };
       };
       await cut('first-cut', 0);
+      const startup: string[] = [];
+      initial.renderer.prepareJob = async () => {
+        startup.push('primary');
+        await Promise.resolve();
+        startup.push('ready');
+      };
+      initial.secondary.prepareJob = async () => { startup.push('helper'); };
       const shifted = await cut('moved', 42);
+      expect(startup).toEqual(['primary', 'helper', 'ready']);
+      startup.length = 0;
+      const unchanged = await cut('same', 42);
+      expect(unchanged.bytes.equals(shifted.bytes)).toBe(true);
+      expect(startup).toEqual([]);
       const fresh = await cut('reference', 42, fixture('fresh', 0, 'empty').service);
       expect(shifted.bytes.equals(fresh.bytes)).toBe(true);
       expect(shifted.stats.visualReuseFrames).toBeGreaterThan(0);

@@ -53,7 +53,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
-  DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, SequenceMediaIdentitySchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
+  DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, SequenceAdoptionMediaSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
   DesktopProjectHandoffWorkbenchSchema, type DesktopProjectHandoffWorkbenchRequest, type PortableProjectHandoffAction, DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
@@ -5318,7 +5318,7 @@ export async function startDesktopAutomation(options: {
             };
             if (!await currentComparisons())
               return failure('REVISION_CONFLICT', '对照的原戏许可或保存来源已变化，未采纳新戏。');
-            const sequenceMedia = z.array(SequenceMediaIdentitySchema).min(1).max(16).optional().safeParse(prepared.data.sequenceMedia);
+            const sequenceMedia = SequenceAdoptionMediaSchema.optional().safeParse(prepared.data.sequenceMedia);
             if (!sequenceMedia.success) return failure('COMMAND_FAILED', '无法验证混合续排素材。');
             const changedArtwork = draft.data.artworkVersions?.flatMap(version => [version.before, version.after]);
             // Live source eligibility is independent of optional history metadata.

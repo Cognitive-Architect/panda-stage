@@ -9,6 +9,7 @@ import type { Project } from '../models/project';
 import { effectDriverTime, type EffectDriver } from '../models/effectCue';
 import type { Shot } from '../models/shot';
 import { frameIndexForTimeMs } from '../timeline/frame-grid';
+import { resolveClipSyncPoint } from './EffectCueService';
 import type { ObservationAnomaly } from './observationAnomalies';
 
 type Points = { x: number; y: number };
@@ -17,7 +18,7 @@ export type AuditSample = { frameIndex: number; shotTimeMs: number; anomalies: r
   layerIds: readonly string[]; truncated: boolean; support?: Points; loopPoint?: Points; jointPoints?: Readonly<Record<string, Points | undefined>> };
 export type AuditAudioClock = { kind: 'unavailable' } | { kind: 'checked'; frame: number; timeMs: number; clipId: string;
   layerIds: string[]; actualOffsetMs: number; expectedOffsetMs: number; toleranceMs: number;
-  cueId?: string; driver?: EffectDriver; clipStartMs?: number };
+  cueId?: string; driver?: EffectDriver; clipStartMs?: number; syncPointMs?: number };
 
 export function readAuditSupportPoint(project: Project, shot: Shot, layers: readonly EvaluatedLayer[],
   input: NonNullable<RehearsalObservationAudit['fixedSupport']>, local: Points = {x:0,y:0}): Points | undefined {
@@ -66,13 +67,18 @@ export function readAuditAudioClock(shot: Shot, fps: number, input: NonNullable<
   const clip = shot.audioClips.find(row => row.id === input.clipId);
   if (!cue || !clip || !cue.audioClipIds.includes(clip.id) || clip.muted || clip.volume <= 0 || clip.startMs >= shot.durationMs)
     return { kind: 'unavailable' };
+  // The clip can start before contact to preserve its lead-in. A trimmed-out
+  // marker is missing evidence, not a new contact at the cut.
+  const sync = resolveClipSyncPoint(clip);
+  if (sync && (sync.outOfTrimRange || sync.shotTimeMs >= shot.durationMs)) return { kind: 'unavailable' };
   const timeMs = effectDriverTime(shot, cue.driver);
   if (timeMs === undefined || timeMs >= shot.durationMs) return { kind: 'unavailable' };
   const markerId = cue.driver.kind === 'marker' ? cue.driver.id : undefined;
   const layerId = shot.timelineMarkers?.find(marker => marker.id === markerId)?.footContact?.layerId ?? cue.sourceLayerId;
   return { kind: 'checked', frame: frameIndexForTimeMs(timeMs, fps), timeMs, cueId: cue.id, driver: cue.driver,
     clipStartMs: clip.startMs, clipId: clip.id, layerIds: layerId ? [layerId] : [],
-    actualOffsetMs: clip.startMs - timeMs, expectedOffsetMs: input.expectedOffsetMs,
+    ...(sync && { syncPointMs: sync.shotTimeMs }),
+    actualOffsetMs: (sync?.shotTimeMs ?? clip.startMs) - timeMs, expectedOffsetMs: input.expectedOffsetMs,
     toleranceMs: input.toleranceMs ?? Math.floor(500 / fps) };
 }
 
@@ -214,7 +220,7 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
     : clock.frame < startFrame || clock.frame > endFrame ? 'out-of-range' : 'checked';
   if (clock && soundClock === 'checked' && Math.abs(clock.actualOffsetMs - clock.expectedOffsetMs) > clock.toleranceMs) {
     note('clock:' + clock.clipId, { code: 'contact-sound-clock', evidence: 'authored-clock', frame: clock.frame, timeMs: clock.timeMs,
-      clipId: clock.clipId, layerIds: clock.layerIds, message: 'Authored sound start differs from the requested contact offset; not a listening result.',
+      clipId: clock.clipId, layerIds: clock.layerIds, message: 'Scheduled sound differs from the requested contact offset. Listening is unverified.',
       firstCertainInRange: true, actualOffsetMs: clock.actualOffsetMs, expectedOffsetMs: clock.expectedOffsetMs });
   }
   const all = [...found.values()].sort((a, b) => a.frame - b.frame);
@@ -237,6 +243,7 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
     ...(soundClock === 'checked' && clock?.driver && clock.cueId && clock.clipStartMs !== undefined && {
       contactClockEvidence: { cueId: clock.cueId, clipId: clock.clipId, driver: clock.driver,
         driverTimeMs: clock.timeMs, clipStartMs: clock.clipStartMs, actualOffsetMs: clock.actualOffsetMs,
+        ...(clock.syncPointMs !== undefined && { syncPointMs: clock.syncPointMs }),
         expectedOffsetMs: clock.expectedOffsetMs, toleranceMs: clock.toleranceMs,
         evidence: 'authored-clock-not-clip-audibility' as const,
         lanePcm: soundtrack ? 'retained-not-listened' as const : 'unavailable' as const },

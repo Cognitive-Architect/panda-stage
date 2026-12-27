@@ -1003,6 +1003,7 @@ export class ExportService {
         renderSettings: input.candidate.renderSettings,
         ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
         ...(observationRegion ? { observationRegion } : {}),
+        ...(input.followObservation && { followObservation: true as const }),
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
         ...(solidClear ? { solidClear: true } : {}),
         ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
@@ -1772,6 +1773,7 @@ export class ExportService {
           (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'format' in settings && settings.format === 'mp4';
       const lazySegments = canDefer && mayReuseSegments;
       let deferRenderer = lazySegments;
+      let priorSoundtrack = false;
       // Without prior segment checks, a matching track or edition marker
       // can still avoid starting Chromium. The mix key is not available yet.
       if (canDefer && !lazySegments && this.visualIntermediate) {
@@ -1780,6 +1782,9 @@ export class ExportService {
           EncodedExportCheckpoint.inspect(checkpointDir),
           wantsEdition ? inspectEditionPictureMarker(path.dirname(checkpointDir)) : Promise.resolve(undefined),
         ]);
+        // After restart the picture may have changed while its soundtrack
+        // remains reusable. This hint can delay staging, never prove a hit.
+        priorSoundtrack = !!editionMarker && !!adapter.attachVerifiedSoundtrack;
         if (frameMarker || editionMarker) {
           const visual = frozenVisualInputs(input, range?.shots ?? project.shots, this.visualIntermediate.subtitleEnvironment);
           const encoder = !visual.reason ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined) : undefined;
@@ -1804,7 +1809,8 @@ export class ExportService {
         if (planned && record.outputDirectory !== planned) throw new Error('Export staging directory changed.');
         return record.outputDirectory;
       };
-      const deferred = planned ? { ensureDirectory, sources: new Map<string, FrozenExportInput['media'][number]>() } : undefined;
+      const deferred = planned || priorSoundtrack
+        ? { ensureDirectory, sources: new Map<string, FrozenExportInput['media'][number]>() } : undefined;
       // Drain both startup operations before cleanup on failure or cancellation.
       const [hidden, staging] = await Promise.allSettled([
         (async () => { if (!deferRenderer) await this.renderer.prepareJob?.('formal'); })(),
@@ -1879,6 +1885,8 @@ export class ExportService {
         () => this.renderer.visualCacheIdentity, cachePlan,
       );
       let visualReuse: ReturnType<typeof createVisualReuse>;
+      // Once selected, use the same author-space raster on every retry.
+      let preserveAuthorRaster = false;
       let checkpointPath = this.renderer.visualCacheIdentity;
       let checkpointStatus = 'inactive';
       // Keep the existing short-shot policy. For longer explicit shots, let
@@ -1888,6 +1896,11 @@ export class ExportService {
       let idleFrameResume = record.totalFrames <= idleShotPrefix ? record.totalFrames : 0;
       const openCheckpoint = () => {
         checkpointPath = this.renderer.visualCacheIdentity;
+        // A retry must not borrow ordinary direct-projection frames.
+        if (preserveAuthorRaster) {
+          checkpointStatus = 'editorial-segment-retry';
+          return undefined;
+        }
         if (input.candidate.stageSize || !this.visualIntermediate?.active || videoSupply || this.renderer.directTargetOutput ||
             process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1') {
           checkpointStatus = input.candidate.stageSize ? 'native-composition-stage' : !this.visualIntermediate?.active ? 'inactive' : videoSupply ? 'video-supply' :
@@ -1995,18 +2008,24 @@ export class ExportService {
           fallbacks.push('edition-verification');
         }
       }
-      if (deferred && !restoredEdition) {
-        await ensureDirectory();
+      if (deferred && !restoredEdition) await ensureDirectory();
+      // Keep verified PCM readers until we actually need to mix. A picture
+      // edit may use the existing soundtrack without staging the sources.
+      const stageDeferredAudio = async () => {
+        if (!deferred) return;
         for (const [name, media] of deferred.sources) {
           this.throwIfCancelled(active);
-          await this.fileSystem.writeFrozenAudio(jobDirectory, name, await readFrozenMediaBytes(media));
+          const bytes = await readFrozenMediaBytes(media);
+          this.throwIfCancelled(active);
+          await this.fileSystem.writeFrozenAudio(jobDirectory, name, bytes);
         }
-      }
+      };
       // The mix reads only frozen audio, independent of picture restore,
       // rendering and fallback. Do not overwrite a reusable edition here.
       const soundtrackSource = path.join(mediaDirectory, 'verified-soundtrack.mp4');
       const hasSoundtrack = !!(audioMixPlan && !restoredEdition && adapter.attachVerifiedSoundtrack &&
         await currentEdition()?.restoreSoundtrack(soundtrackSource, signal));
+      if (!restoredEdition && !hasSoundtrack) await stageDeferredAudio();
       if (!restoredEdition && !hasSoundtrack && audioMixPlan && currentEdition() && cachePlan?.writable &&
           adapter.renderFormalMp4Soundtrack && adapter.attachVerifiedSoundtrack) {
         const mixed = path.join(mediaDirectory, 'independent-soundtrack.m4a');
@@ -2060,6 +2079,7 @@ export class ExportService {
           jobId: active.jobId, project,
           ...(range ? { initialSourceTimeMs: range.startMs } : {}),
           ...(rgbaAttemptId ? { rgbaAttemptId } : {}),
+          ...(preserveAuthorRaster && { preserveAuthorRaster: true as const }),
           cameraMode: input.candidate.cameraMode,
           renderSettings: input.candidate.renderSettings,
           ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
@@ -2068,7 +2088,7 @@ export class ExportService {
           ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
           media: ExportService.formalImageMedia(input.media),
         });
-      if (!lazySegments && !restoredVideo && !idle && !videoSupply && !h264Encoder && checkpoint?.trackOnly &&
+      if (!lazySegments && !restoredVideo && !editorialScope && !idle && !videoSupply && !h264Encoder && checkpoint?.trackOnly &&
           this.drawingHelper && rgbaAttemptId && rgbaFrameBytes <= MAX_RAW_EXPORT_FRAME_BYTES &&
           segmentPreference !== '0' && adapter.encodeIndependentMp4Segment) {
         startingHelpers = startFrameHelpers({
@@ -2194,7 +2214,7 @@ export class ExportService {
           maxPendingWrites: segments ? 1 : pipe ? (rgbaAttemptId && rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? 2 : 1) : MAX_PENDING_FRAMES,
           rgbaAttemptId,
           coalesceFrameUpdates: true,
-          // Stagger three-window startup to limit peak commit on Windows.
+          overlapRangeStartup: shortRange && lazySegments && !!segments,
           beforeCapture: () => rendererPrepared ? yieldToObservation() : prepareDrawing(),
           captureCompleted: shotId => {
             framesInTurn++;
@@ -2232,6 +2252,10 @@ export class ExportService {
         'format' in settings && settings.format === 'mp4' && segmentPreference !== '0');
       const editorialSegments = !idle && segmentPreference !== '0' && editorialScope &&
         !videoSupply && 'format' in settings && settings.format === 'mp4';
+      // Straight editorial cuts can pass the same resolved canvas as ordinary
+      // MP4 shots. Blends and editorial text retain the composed PNG path.
+      const editorialRaw = editorialSegments && !!rgbaAttemptId && hasSimpleEditorialCuts(project) &&
+        (exportScope?.kind !== 'sequence' || exportScope.sequenceId === project.activeEditorialSequenceId);
       const shotPayload = editorialSegments ? undefined : webmSegments ? 'png' : checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
@@ -2242,9 +2266,12 @@ export class ExportService {
           adapter.inspectIndependentMp4 && adapter.joinIndependentMp4Segments))) {
         const encoder = encoderIdentity ?? await adapter.getResumeEncoderIdentity().catch(() => undefined);
         const rendererPath = this.renderer.visualCacheIdentity;
-        const packed = !idle && shotPayload === 'rgba' && !!this.renderer.supportsRgb24;
+        // An editorial frame can use raw transport without granting the source
+        // shot's whole-track cache authority over the resolved occurrence.
+        const raw = editorialRaw || shotPayload === 'rgba';
+        const packed = !idle && raw && !!this.renderer.supportsRgb24;
         const reuse = createVisualReuse(packed);
-        const route = JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]);
+        const route = JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath, ...(editorialRaw ? [packed ? 'rgb24' : 'rgba'] : [])]);
         const plan = encoder ? editorialSegments
           ? await planEditorialMp4Segments(input, record.totalFrames, route, encoder, signal,
             this.visualIntermediate.subtitleEnvironment, audioMixPlan)
@@ -2260,8 +2287,9 @@ export class ExportService {
           : undefined;
         if (plan) {
           attemptedWebmSegments = webmSegments;
+          preserveAuthorRaster = editorialRaw;
           const ordinaryAttempt = rgbaAttemptId;
-          if (shotPayload !== 'rgba') rgbaAttemptId = undefined;
+          if (!raw) rgbaAttemptId = undefined;
           rgb24 = packed;
           visualReuse = reuse;
           try {
@@ -2297,7 +2325,7 @@ export class ExportService {
               ...(this.previousSegmentReceipt?.owner === owner && { previousEvidence: this.previousSegmentReceipt.evidence }),
               layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath, idle,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
-              profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, raw: shotPayload === 'rgba', rgb24 },
+              profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, raw, rgb24 },
               adapter: webm?.adapter ?? {
                 encodeIndependentMp4Segment: adapter.encodeIndependentMp4Segment!.bind(adapter),
                 inspectIndependentMp4: adapter.inspectIndependentMp4!.bind(adapter),
@@ -2509,6 +2537,7 @@ export class ExportService {
           }
         }
         if (!reusedSoundtrack) {
+          if (hasSoundtrack) await stageDeferredAudio();
           let preparedSoundtrack = await mixing;
           this.throwIfCancelled(active);
           if (mixing && !preparedSoundtrack) fallbacks.push('independent-soundtrack');
@@ -2970,6 +2999,7 @@ export class ExportService {
       skipFrame?: (frameIndex: number) => Promise<boolean>;
       needsFrame?: (frameIndex: number) => boolean;
       startingHelpers?: ExportFrameLookahead;
+      overlapRangeStartup?: boolean;
       readCanvas?: ExportRenderFrameRequest['readCanvas'];
       startBalanced?: boolean;
       writeParts?: (index: number, bytes: RgbParts) => Promise<void>;
@@ -3049,6 +3079,20 @@ export class ExportService {
     let checkExtra = mode === 'full' ? helperFor(2) : undefined;
     if (checkHelper && totalFrames >= 2 * config.fps) record.drawing = { mode, workers: 1, drawn: 0 };
     let lookahead = schedule?.startingHelpers;
+    const prepareHelpers = () => {
+      const remaining = record.totalFrames - record.completedFrames;
+      if (!lookahead && checkHelper) {
+        const helper = checkHelper(remaining);
+        if (helper) lookahead = new ExportFrameLookahead(helper, active.jobId, active.controller.signal, loadProject);
+      }
+      if (lookahead && checkExtra && mode === record.drawing?.mode) {
+        const extra = checkExtra(remaining);
+        if (extra) {
+          lookahead.addHelper(extra);
+          checkExtra = undefined;
+        }
+      }
+    };
     let rendererLoaded = schedule?.skipLoad === true;
     const ensureRendererLoaded = async () => {
       record.phase = 'preparing';
@@ -3190,18 +3234,13 @@ export class ExportService {
             checkExtra = mode === 'full' ? helperFor(2) : undefined;
           }
           const turn = activeVideoSupply || active.idleProgress || lookahead?.holdsPrimary ? undefined : schedule?.beforeCapture?.();
-          if (turn) { await turn; rendererLoaded = false; }
-          if (!lookahead && checkHelper) {
-            const remaining = record.totalFrames - record.completedFrames;
-            const helper = checkHelper(remaining);
-            if (helper) lookahead = new ExportFrameLookahead(helper, active.jobId, active.controller.signal, loadProject);
-          }
-          if (lookahead && checkExtra && mode === record.drawing?.mode) {
-            const extra = checkExtra(record.totalFrames - record.completedFrames);
-            if (extra) {
-              lookahead.addHelper(extra);
-              checkExtra = undefined;
-            }
+          // Only a real miss starts the windows. Keep foreground handoffs and
+          // longer exports staggered, and drain primary startup even on failure.
+          if (turn && !rendererLoaded && schedule?.overlapRangeStartup) {
+            try { prepareHelpers(); } finally { await turn; }
+          } else {
+            if (turn) { await turn; rendererLoaded = false; }
+            prepareHelpers();
           }
           const workers = lookahead?.workers ?? 1;
           if (record.drawing && record.drawing.workers !== workers) record.drawing = { ...record.drawing, workers };

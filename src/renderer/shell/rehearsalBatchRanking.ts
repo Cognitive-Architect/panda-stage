@@ -29,14 +29,18 @@ export function rehearsalBatchMeasurementBasis(ranking: RehearsalBatchRanking) {
   return JSON.stringify([shotId, layerId, boneId ?? null, frameIndex, sound ? [sound.shotId, sound.cueId, sound.clipId] : null]);
 }
 
+export function readRehearsalBatchSound(project: Project, sound: RehearsalBatchRanking['sound']) {
+  const shot = sound && project.shots.find(row => row.id === sound.shotId);
+  const clock = shot && sound && readAuditAudioClock(shot, project.fps, sound);
+  return clock?.kind === 'checked'
+    ? { frame: clock.frame, cueTimeMs: clock.timeMs, actualOffsetMs: clock.actualOffsetMs } : undefined;
+}
+
 /** Use one authored stage frame and optional authored cue clock; this never renders or listens.
  * Store native measurements, not current target, scale, tolerance or weight. */
 export function measureRehearsalBatchCandidate(project: Project, ranking: RehearsalBatchRanking) {
   const point = stagePoint(project, ranking.geometry);
-  const soundShot = ranking.sound && project.shots.find(shot => shot.id === ranking.sound!.shotId);
-  const clock = ranking.sound && soundShot && readAuditAudioClock(soundShot, project.fps, ranking.sound);
-  const sound = clock?.kind === 'checked' ? { frame: clock.frame, cueTimeMs: clock.timeMs, actualOffsetMs: clock.actualOffsetMs } : undefined;
-  return { point, sound };
+  return { point, sound: readRehearsalBatchSound(project, ranking.sound) };
 }
 
 export type { RehearsalBatchMeasurement } from '../../shared/rehearsal-batch-measurement';

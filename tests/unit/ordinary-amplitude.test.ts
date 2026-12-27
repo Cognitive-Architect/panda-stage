@@ -24,6 +24,25 @@ function fixture() {
     keys: [0, 4, 8, 12, 16].map((f, i) => ({ timeMs: frameTimeMs(f), value: [0, 10, 30, 20, 40][i]!, interpolationToNext: 'linear' })) }] };
   return ProjectSchema.parse(project);
 }
+// #2277 / #2278
+it('keeps built-in easing, outside poses and timing when shrinking a gesture, and protects holds and custom curves', () => {
+  const source = fixture(), keys = trackKeys(source);
+  keys[1]!.interpolationToNext = 'ease-in';
+  keys[2]!.interpolationToNext = 'ease-out';
+  const shrink = () => planOrdinaryTransformAmplitude(source, IDS.shot, IDS.layerAsset, {
+    property, expectedKeys: keys.slice(1, 4), factor: 0.5,
+  }).project;
+  const result = shrink();
+  expect(trackKeys(result)).toEqual(keys.map((key, i) => i === 2 ? { ...key, value: 22.5 } : key));
+  for (const frame of [3, 4, 12, 13]) expect(evaluateShotAtTime(result.shots[0]!, frameTimeMs(frame), result).layers)
+    .toEqual(evaluateShotAtTime(source.shots[0]!, frameTimeMs(frame), source).layers);
+  keys[1]!.interpolationToNext = 'step';
+  expect(shrink).toThrow();
+  keys[1]!.interpolationToNext = 'ease-in';
+  keys[2]!.curveToNext = { window: [0, 0.5] };
+  expect(shrink).toThrow();
+});
+
 it('changes only the selected interior deviation from the same endpoint baseline, never timing or external pose', () => {
   const source = fixture();
   const expectedKeys = trackKeys(source).slice(1, 4);

@@ -655,7 +655,7 @@ export class CharacterBoneService {
   /** Writes the five Bone pose properties at the playhead through Clip Property Tracks. */
   applyBonePose(
     project: Project,
-    input: CharacterBonePoseInput,
+    input: CharacterBonePoseInput & { readonly forceWrite?: boolean },
     changes: Partial<AnimationMotionValues>,
   ): Project {
     const { shot, layer, character } = requireEditableBonePoseContext(project, input);
@@ -673,7 +673,9 @@ export class CharacterBoneService {
     const properties = (Object.keys(boundedChanges) as AnimationProperty[])
       .filter((property) =>
         boundedChanges[property] !== undefined && boundedChanges[property] !== current[property]);
-    if (properties.length === 0) return project;
+    // Explicit keys can hold a pose before a later key is authored. A drag with no change stays a no-op.
+    const forceWrite = input.autoKey !== false && input.forceWrite === true;
+    if (!forceWrite && properties.length === 0) return project;
     if (input.autoKey === false) {
       const values = { ...current, ...boundedChanges };
       const pose = CharacterBonePoseValuesSchema.parse({
@@ -685,7 +687,7 @@ export class CharacterBoneService {
     }
     const clip = createCharacterPartAnimationClip(project, shot.id, layer.id);
     const target = characterBoneTargetRef(layer.id, input.boneId);
-    const nextTracks = upsertTargetKeyValues(clip.tracks, target, input.timeMs, boundedChanges);
+    const nextTracks = upsertTargetKeyValues(clip.tracks, target, input.timeMs, boundedChanges, { forceWrite });
     if (nextTracks === clip.tracks) return project;
     return replaceLayerAnimation(project, shot.id, layer.id, { ...clip, tracks: nextTracks });
   }

@@ -18,7 +18,7 @@ export function applyDesktopBoneKey(project: Project, command: Command<'characte
   const target = { shotId, layerId, boneId };
   let next: Project;
   const timeMs = 'toTimeMs' in edit ? edit.toTimeMs : edit.timeMs;
-  if (edit.kind === 'upsert') next = bones.applyBonePose(project, { ...target, timeMs, autoKey: true }, edit.values);
+  if (edit.kind === 'upsert') next = bones.applyBonePose(project, { ...target, timeMs, autoKey: true, forceWrite: true }, edit.values);
   else if (edit.kind === 'copy') {
     const layer = project.shots.find(item => item.id === shotId)?.layers.find(item => item.id === layerId);
     if (!layer || !characterBoneCompositeKeyTimes(layer, boneId).includes(edit.fromTimeMs)) throw new Error('No authored bone key.');

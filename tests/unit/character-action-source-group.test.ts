@@ -25,11 +25,12 @@ import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { buildBoneFixture, buildLegPairFixture, LEG_PAIR_BONE_IDS, withBones } from '../helpers/boneTreeFixtures';
 
-function fixture() {
+function fixture(otherBoneId?: string) {
   const fixture = buildBoneFixture(3), boneId = randomUUID(), originalId = randomUUID();
   const [part, unaffectedPart] = [fixture.partIds[1]!, fixture.partIds[2]!];
   const rig = withBones(fixture.project, fixture.characterId, [{ id: boneId, name: '骨盆', parentBoneId: null,
-    partId: fixture.partIds[0], restLocal: { x: 0, y: 0, rotationDeg: 0 } }]);
+    partId: fixture.partIds[0], restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+    ...(otherBoneId ? [{ id: otherBoneId, name: '右臂', parentBoneId: boneId, restLocal: { x: 1, y: 1, rotationDeg: 0 } }] : [])]);
   const keys = [{ timeMs: 0, value: 0, interpolationToNext: 'linear' as const },
     { timeMs: 500, value: 25, interpolationToNext: 'ease-in' as const },
     { timeMs: 1000, value: 60, interpolationToNext: 'linear' as const }];
@@ -357,12 +358,15 @@ it('maps exact Shot-clock source and independent node keys in one edit and rejec
   } finally { editor.clear(); }
 });
 
-it('private actual part and bone source amplitude Agent preview and adoption preserve endpoints, shared definition and one Undo', () => {
-  const f = fixture();
-  const keys = [0,250,500,750,1000].map((timeMs,i) => ({timeMs,value:[0,10,30,20,40][i]!,interpolationToNext:'linear' as const}));
+// #2278
+it.each(['linear', 'ease-in-out'] as const)('private part and bone %s amplitude preserves endpoints, shared definition and one Undo', interpolationToNext => {
+  const otherBoneId = randomUUID(), f = fixture(otherBoneId);
+  const untouched = { boneId: otherBoneId, property: 'transform.rotationDeg' as const, keys: f.original.boneTracks[0]!.keys };
+  const keys = [0,250,500,750,1000].map((timeMs,i) => ({timeMs,value:[0,10,30,20,40][i]!,interpolationToNext}));
   const project = ProjectSchema.parse({...f.project,characters:f.project.characters.map(character => character.id !== f.characterId ? character : {
     ...character,actions:character.actions?.map(action => action.id !== f.privateId || !('kind' in action) || action.kind !== 'layered' ? action : {
-      ...action,tracks:action.tracks.map(track=>track.partId === f.part ? {...track,keys}:track),boneTracks:action.boneTracks?.map(track=>({...track,keys})),
+      ...action,tracks:action.tracks.map(track=>track.partId === f.part ? {...track,keys}:track),
+      boneTracks: [...action.boneTracks!.map(track => ({ ...track, keys })), untouched],
     }),
   })});
   editor.open('private-source.pandastage',project);
@@ -387,7 +391,7 @@ it('private actual part and bone source amplitude Agent preview and adoption pre
     expect(actions.find(row=>row.id===f.original.id)).toEqual(f.original);
     expect(actions.find(row=>row.id===f.privateId)).toMatchObject({
       tracks:[{partId:f.part,property:'transform.offsetX',keys:keys.map((key,i)=>i===2?{...key,value:45}:key)},f.original.tracks[1]],
-      boneTracks:[{boneId:f.boneId,property:'transform.rotationDeg',keys:keys.map((key,i)=>i===2?{...key,value:22.5}:key)}],
+      boneTracks:[{boneId:f.boneId,property:'transform.rotationDeg',keys:keys.map((key,i)=>i===2?{...key,value:22.5}:key)},untouched],
     });
     expect(editor.history.getSnapshot().undoCount).toBe(1); expect(editor.undo()).toBe(true);
     expect(editor.getSnapshot()!.project).toEqual(project);

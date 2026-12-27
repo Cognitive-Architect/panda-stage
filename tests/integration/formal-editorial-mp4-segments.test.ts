@@ -260,10 +260,15 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
       getCurrentProjectSnapshot: () => tracked,
     });
     let renderingProject = project;
+    let rawFrames = 0;
     const captures: number[] = [];
     const renderer: FrameRenderer = {
       loadProbe: async () => { throw Error('formal only'); },
-      loadFormal: async request => { renderingProject = request.project; return { jobId: request.jobId, acknowledged: true }; },
+      loadFormal: async request => {
+        if (request.rgbaAttemptId) expect(request.preserveAuthorRaster).toBe(true);
+        renderingProject = request.project;
+        return { jobId: request.jobId, acknowledged: true };
+      },
       renderFrame: async request => {
         captures.push(request.frameIndex);
         // Representative formal evaluation driving a controlled PNG payload;
@@ -278,14 +283,18 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
         });
         const offset = Math.round(evaluated.layers[1]!.x) + particles.reduce((n, sprite) => n + 17 + Math.round(sprite.x + sprite.y), 0);
         const data = Uint8Array.from({ length: 1024 }, (_, i) => i % 4 === 3 ? 255 : (i + request.timeMs * 7 + offset) % 255);
+        if (request.rgbaAttemptId) {
+          rawFrames++;
+          return { ...request, rgbaAttemptId: request.rgbaAttemptId, width: 16, height: 16, rgbaBytes: data };
+        }
         return { ...request, width: 16, height: 16, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 16, height: 16, data })) };
       },
       cancelJob: () => true,
     };
-    const serviceFor = (name: string) => new ExportService(renderer, fs, adapter,
+    const serviceFor = (name: string, supportsRawRgba = false) => new ExportService({ ...renderer, supportsRawRgba }, fs, adapter,
       new ExportVisualIntermediate(path.join(root, name), 'editorial-cue-test'));
     const warm = serviceFor('warm');
-    const deliver = async (name: string, frozenProject: typeof project, service = warm, scope: ExportScope | null = { kind: 'sequence', sequenceId }, expectedFrames = 120, expectedRoute = 'segments') => {
+    const deliver = async (name: string, frozenProject: typeof project, service = warm, scope: ExportScope | null = { kind: 'sequence', sequenceId }, expectedFrames = 120, expectedRoute = 'segments', expectedWarnings: string[] = []) => {
       captures.length = 0;
       const outputPath = path.join(root, name + '.mp4');
       await disk.writeProjectFileAtomically(projectRoot, JSON.stringify(frozenProject));
@@ -302,7 +311,7 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
       try {
         const frozen = await preparation.acquireCandidateForExport(snapshotId);
         const result = await service.startFormalExport(frozen, () => preparation.assertOutputTargetUnchanged(snapshotId)).completion;
-        expect(result.deliveryWarnings ?? [], result.diagnostics?.join('；')).toEqual([]);
+        expect(result.deliveryWarnings ?? [], result.diagnostics?.join('；')).toEqual(expectedWarnings);
         expect(result.totalFrames).toBe(expectedFrames);
         expect(result.exportStats?.route).toBe(expectedRoute);
         return { result, outputPath, captures: [...captures] };
@@ -370,7 +379,16 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
     expect(await decoded(omitted.outputPath, 'a')).toBe(await decoded(defaultProject.outputPath, 'a'));
     expect(await decoded(omitted.outputPath, 'v')).toBe(await decoded(omittedCold.outputPath, 'v'));
     expect(await decoded(omitted.outputPath, 'a')).toBe(await decoded(omittedCold.outputPath, 'a'));
-    const selected = await deliver('selected-5s', earlier, warm, { kind: 'range', startMs: 0, endMs: 5000 });
+    const fullRange = { kind: 'range', startMs: 0, endMs: 5000 } as const;
+    const rawService = serviceFor('raw', true);
+    const firstRange = await deliver('first-raw', project, rawService, fullRange);
+    expect(rawFrames).toBe(120);
+    expect(await decoded(firstRange.outputPath, 'v')).toBe(video);
+    const remixed = await deliver('remixed-raw', earlier, rawService, fullRange);
+    expectEncodedPictureReuse(remixed);
+    expect(await decoded(remixed.outputPath, 'v')).toBe(video);
+    expect(await decoded(remixed.outputPath, 'a')).toBe(await decoded(early.outputPath, 'a'));
+    const selected = await deliver('selected-5s', earlier, warm, fullRange);
     expectEncodedPictureReuse(selected);
     expect(await decoded(selected.outputPath, 'v')).toBe(video);
     expect(await decoded(selected.outputPath, 'a')).toBe(await decoded(early.outputPath, 'a'));
@@ -452,6 +470,19 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
     expect(visualEdit.captures).toHaveLength(48);
     expect(visualEdit.result.exportStats).toMatchObject({ renderedFrames: 48, encoderInputFrames: 48, encodedReuseFrames: 72, encodedSegmentsReused: 2 });
     const visualCold = await deliver('visual-edit-cold', moved.project, serviceFor('visual-cold'));
+    // The legacy omitted scope must still qualify the selected Take per cut.
+    // Its source-shot checkpoint cannot stand in for this private visual edit.
+    await deliver('raw-omitted', earlier, rawService, null);
+    const changedTake = await deliver('raw-omitted-moved', moved.project, rawService, null);
+    expect(changedTake.result.exportStats).toMatchObject({ renderedFrames: 48, encodedReuseFrames: 72 });
+    expect(await decoded(changedTake.outputPath, 'v')).toBe(await decoded(visualCold.outputPath, 'v'));
+
+    // Failure of the segment reader must not change the projection on retry.
+    const read = vi.spyOn(renderer, 'renderFrame').mockRejectedValueOnce(new Error('Lost segment readback'));
+    const retried = await deliver('retry-raw', project, serviceFor('retry', true), fullRange, 120, 'pipe',
+      ['独立片段输出不可用，已用同一冻结工程按原方式导出。']);
+    read.mockRestore();
+    expect(retried.result.exportStats?.fallbacks).toEqual(['segments']);
     expect(await decoded(visualEdit.outputPath, 'v')).toBe(await decoded(visualCold.outputPath, 'v'));
     expect(await decoded(visualEdit.outputPath, 'a')).toBe(await decoded(visualCold.outputPath, 'a'));
     expect(await decoded(visualEdit.outputPath, 'v')).not.toBe(video);

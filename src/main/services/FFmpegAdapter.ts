@@ -9,6 +9,7 @@ import { configureFormalOutput, type ExportOutputConfiguration, type ExportVideo
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { SegmentInput } from './export-encoder-write';
+import { stageTrack } from './export-encoded-checkpoint';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
@@ -44,6 +45,15 @@ import {
 import { MAX_MOUTH_POSE_ANALYSIS_MS, MOUTH_POSE_SAMPLE_RATE } from '../../shared/mouth-pose-analysis-api';
 import { MAX_EXPORT_SEGMENTS } from './export-cache-budget';
 import { MAX_VERIFIED_WEBM_SEGMENT_FRAMES } from '../../shared/export-production-check';
+
+interface SegmentJoin {
+  directory: string;
+  outputPath: string;
+  names: readonly string[];
+  frameCounts: readonly number[];
+  fps: number;
+  joinGroups?: number;
+}
 
 const FRAME_FILE_PATTERN = /^frame_(\d{6,})\.png$/;
 const MAX_CAPTURED_OUTPUT_CHARS = 256_000;
@@ -2124,21 +2134,15 @@ export class FFmpegAdapter {
     return { signature: JSON.stringify(Object.entries({ ...row, tags: { alpha_mode: '1' } }).sort(([a], [b]) => a.localeCompare(b))), frames };
   }
 
-  async joinIndependentWebmSegments(request: {
-    directory: string; outputPath: string; names: readonly string[]; frameCounts: readonly number[]; fps: number;
-  }, signal: AbortSignal): Promise<void> {
+  async joinIndependentWebmSegments(request: SegmentJoin, signal: AbortSignal): Promise<void> {
     return this.joinIndependentVideoSegments(request, signal, 'webm');
   }
 
-  async joinIndependentMp4Segments(request: {
-    directory: string; outputPath: string; names: readonly string[]; frameCounts: readonly number[]; fps: number;
-  }, signal: AbortSignal): Promise<void> {
+  async joinIndependentMp4Segments(request: SegmentJoin, signal: AbortSignal): Promise<void> {
     return this.joinIndependentVideoSegments(request, signal, 'mp4');
   }
 
-  private async joinIndependentVideoSegments(request: {
-    directory: string; outputPath: string; names: readonly string[]; frameCounts: readonly number[]; fps: number;
-  }, signal: AbortSignal, format: 'mp4' | 'webm'): Promise<void> {
+  private async joinIndependentVideoSegments(request: SegmentJoin, signal: AbortSignal, format: 'mp4' | 'webm'): Promise<void> {
     if (request.names.length < 2 || request.names.length > MAX_EXPORT_SEGMENTS ||
         request.frameCounts.length !== request.names.length ||
         request.frameCounts.some(n => !Number.isSafeInteger(n) || n <= 0 || n > request.fps * 2) ||
@@ -2147,7 +2151,52 @@ export class FFmpegAdapter {
     }
     const directory = path.resolve(request.directory);
     const outputPath = path.resolve(request.outputPath);
-    const listName = 'segments.ffconcat';
+    signal.throwIfAborted();
+    await this.assertOverwriteAllowed(outputPath, false);
+    const groups = format === 'mp4' ? Math.min(4, Math.floor(request.names.length / 2), request.joinGroups ?? 1) : 1;
+    if (Number.isInteger(groups) && groups > 1) {
+      // FFmpeg analyses each source serially, even with stream copy. Split only
+      // contiguous ranges and keep the final, verified track on the same clock.
+      const staging = await mkdtemp(path.join(directory, 'join-')).catch(() => undefined);
+      if (staging) {
+        try {
+          const parts = Array.from({ length: groups }, (_, i) => {
+            const from = Math.floor(i * request.names.length / groups);
+            const to = Math.floor((i + 1) * request.names.length / groups);
+            const counts = request.frameCounts.slice(from, to);
+            return { name: 'part-' + i + '.mp4', names: request.names.slice(from, to),
+              counts, frames: counts.reduce((sum, n) => sum + n, 0) };
+          });
+          const results = await Promise.allSettled(parts.map(part => this.concatVideo({
+            directory, outputPath: path.join(staging, part.name), fps: request.fps, names: part.names, frameCounts: part.counts,
+          }, signal, 'mp4', path.basename(staging) + '-' + part.name + '.ffconcat')));
+          signal.throwIfAborted();
+          if (results.every(result => result.status === 'fulfilled')) {
+            // A partial final pass stays private. The ordinary join can retry
+            // without ever removing or overwriting an occupied destination.
+            const joined = path.join(staging, 'joined.mp4');
+            const complete = await this.concatVideo({ directory: staging, outputPath: joined, fps: request.fps,
+              names: parts.map(part => part.name), frameCounts: parts.map(part => part.frames) }, signal, 'mp4')
+              .then(() => true, () => false);
+            signal.throwIfAborted();
+            if (complete) {
+              await stageTrack(joined, outputPath, false);
+              return;
+            }
+          }
+          // Drain every child and free the extra space before trying the original list.
+        } finally {
+          await rm(staging, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    }
+    await this.concatVideo({ ...request, directory, outputPath }, signal, format);
+  }
+
+  private async concatVideo(request: SegmentJoin, signal: AbortSignal, format: 'mp4' | 'webm', temporaryList?: string) {
+    signal.throwIfAborted();
+    const { directory, outputPath } = request;
+    const listName = temporaryList ?? 'segments.ffconcat';
     const list = path.join(directory, listName);
     // Round the cumulative CFR clock, not each shot independently. The
     // concat demuxer uses microseconds, including at fractional shot cuts.
@@ -2165,16 +2214,20 @@ export class FFmpegAdapter {
       previousUs = endUs;
     });
     await writeFile(list, lines.join('\n') + '\n', { flag: 'wx' });
-    signal.throwIfAborted();
-    await this.assertOverwriteAllowed(outputPath, false);
     // The bundled legacy concat demuxer resolves entries using only '/', so
     // a backslash-form absolute list silently resolves them in the app's cwd.
     const args = ['-v', 'error', '-xerror', '-n', '-protocol_whitelist', 'file', '-f', 'concat', '-safe', '1',
       '-auto_convert', '0', '-i', listName, '-map', '0:v:0', '-an', '-c:v', 'copy',
-      ...(format === 'mp4' ? ['-video_track_timescale', String(request.fps * 1000), '-movflags', '+faststart'] : []), outputPath];
-    const result = await this.runProcess(this.ffmpegPath, args, { signal, cwd: directory });
-    signal.throwIfAborted();
-    if (result.code !== 0 || result.stderr.trim()) throw new Error('Could not join independent ' + format.toUpperCase() + ' segments.');
+      ...(format === 'mp4' ? ['-video_track_timescale', String(request.fps * 1000)] : []),
+      ...(format === 'mp4' && !temporaryList ? ['-movflags', '+faststart'] : []), outputPath];
+    try {
+      signal.throwIfAborted();
+      const result = await this.runProcess(this.ffmpegPath, args, { signal, cwd: directory });
+      signal.throwIfAborted();
+      if (result.code !== 0 || result.stderr.trim()) throw new Error('Could not join independent ' + format.toUpperCase() + ' segments.');
+    } finally {
+      if (temporaryList) await rm(list, { force: true }).catch(() => {});
+    }
   }
 
   private async encodeVideoStream(request: {

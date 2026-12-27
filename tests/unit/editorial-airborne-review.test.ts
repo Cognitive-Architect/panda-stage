@@ -328,6 +328,51 @@ it('retains measured joint steps and limits the intentional exception to one exa
   expect(read(declared,{...clue,frame:15})?.deformation?.status).toBe('difference');
   expect(read(declared,{...clue,frame:62,occurrenceId:repeated})?.deformation?.status).toBe('difference');
   expect(read(declared,EditorialReviewClueSchema.parse({...clue,technique:{...clue.technique,rule:{kind:'joint-step',boneId:otherBone,maxStepPx:1}}}))?.deformation?.status).toBe('difference');
+  // Moving the intact event ten frames keeps the same relative intent. The old
+  // window, a speed change and another occurrence of the shot receive no exception.
+  const retime = (endMs: number, source = declared) => ProjectSchema.parse({ ...source, shots: source.shots.map(shot => ({
+    ...shot, timelineEvents: shot.timelineEvents.map(event => event.id === eventId
+      ? { ...event, startMs: 917, endMs } : event),
+  })) });
+  const shifted = retime(1417);
+  const later = { ...clue, frame: 24 };
+  expect(read(shifted, later)).toMatchObject({ recorded: true, status: 'declared-in-window',
+    sourceStartMs: 917, sourceEndMs: 1042, deformation: { status: 'intentional', distancePx: expect.any(Number) } });
+  expect(read(shifted)?.status).toBe('outside-window');
+  expect(read(shifted, { ...later, frame: 26 })?.deformation?.status).toBe('difference');
+  expect(read(shifted, { ...later, frame: 72, occurrenceId: repeated })?.deformation?.status).toBe('difference');
+  expect(read(retime(1717), later)?.deformation?.status).toBe('difference');
+  // The flip stays at a fixed shot time. Moving only the event across it must
+  // not carry an exception into a different combined pose.
+  const layered = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => ({ ...shot,
+    timelineEvents: [...shot.timelineEvents, { id: randomUUID(), layerId: fixture.layerId,
+      type: 'flip', axis: 'horizontal', flipped: true, startMs: 800, endMs: 800 }],
+  })) });
+  const pinned = saveIntentionalDeformation(layered, sequenceId, fixture.shotId, clue, null);
+  expect(read(pinned)?.deformation?.status).toBe('intentional');
+  expect(read(retime(1417, pinned), later)?.deformation?.status).toBe('difference');
+  // Legacy single-event declarations used the same absolute event proof as
+  // the layered case above. Keep the original actor identity isolated.
+  const legacy = structuredClone(declared);
+  legacy.editorialSequences![0]!.occurrences[0]!.intentionalDeformations![0]!.eventIdentity =
+    pinned.editorialSequences![0]!.occurrences[0]!.intentionalDeformations![0]!.eventIdentity;
+  expect(read(legacy)?.deformation?.status).toBe('intentional');
+  expect(read(retime(1417, legacy), later)?.deformation?.status).toBe('difference');
+  // A constant controller also has an independent clock if its binding stops.
+  const controllerId = randomUUID();
+  const controlled = ProjectSchema.parse({ ...project,
+    characters: project.characters.map(row => row.id !== fixture.characterId ? row : { ...row,
+      controllers: [{ id: controllerId, name: 'Raise', dimension: '1d', xRange: { min: 0, max: 1, defaultValue: 0 },
+        samples: [0, 1].map(x => ({ id: randomUUID(), x, bones: { [boneId]: { offsetY: x * 100 } } })) }] }),
+    shots: project.shots.map(shot => ({ ...shot, layers: shot.layers.map(row => row.id !== fixture.layerId ? row : {
+      ...row, controllerValues: { [controllerId]: { x: 1 } }, controllerUnboundRanges: [{ controllerId, startMs: 1000, endMs: 1200 }],
+    }) })),
+  });
+  const bound = saveIntentionalDeformation(controlled, sequenceId, fixture.shotId, clue, null);
+  expect(read(bound)?.deformation?.status).toBe('intentional');
+  const released = read(retime(1417, bound), later)?.deformation;
+  expect(released?.distancePx).toBeGreaterThan(100);
+  expect(released?.status).toBe('difference');
   const changed=ProjectSchema.parse({...declared,shots:declared.shots.map(shot=>({...shot,timelineEvents:shot.timelineEvents.map(event=>event.type==='move'?{...event,to:{x:1000,y:450}}:event)}))});
   expect(read(changed)?.deformation?.status).toBe('difference');
   const report=(p:typeof project)=>{

@@ -413,9 +413,11 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
             ' · ' + (row.status === 'intentional' ? (report.intentionalSlide && !slideApplied ? '历史有意滑行记录，需重新核对' : '有意滑行') : '固定支撑测量') + ' (' + row.x.toFixed(1) + ',' + row.y.toFixed(1) + ')'}</li>)}</ul></details>
       </section>;
     })()}
-    {report.contactClockEvidence && <p>接触排程：源事件 {report.contactClockEvidence.driverTimeMs} ms → 音效起点 {report.contactClockEvidence.clipStartMs} ms。
+    {report.contactClockEvidence && <p>源事件 {report.contactClockEvidence.driverTimeMs} ms → {report.contactClockEvidence.syncPointMs === undefined
+      ? `音效起点 ${report.contactClockEvidence.clipStartMs} ms`
+      : `标记响点 ${report.contactClockEvidence.syncPointMs} ms（音效起点 ${report.contactClockEvidence.clipStartMs} ms）`}。
       {report.contactClockEvidence.lanePcm === 'retained-not-listened' ? '本版实际混音留档，未核对单独音效贡献或听感。' : '无已核验本版混音。'}</p>}
-    {report.soundClock === 'unavailable' && <p>本版没有可核对的接触声链接。</p>}
+    {report.soundClock === 'unavailable' && <p>请检查接触声关联和响点是否在片段内。</p>}
     {report.soundReview === 'available-not-listened' && <p>已取同期声音，可播放对照；自动结果只核排程。</p>}
     <ul>{report.findings.map(finding => <li key={[finding.code, ...finding.layerIds, finding.boneId, finding.ruleId, finding.clipId].join(':')}>
       {finding.firstCertainInRange ? '窗口首见 ' : '留档首见 '}F{finding.frame} · {AUDIT_LABEL[finding.code]}

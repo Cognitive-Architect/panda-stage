@@ -56,7 +56,7 @@ import { captureStyleOccurrence, directorMotionKeyLocator, directorRootKeyLocato
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
-import { measureRehearsalBatchCandidate, rehearsalBatchMeasurementBasis, scoreRehearsalBatchCandidate, weightRehearsalBatchMeasurement, type RehearsalBatchMeasurement } from './rehearsalBatchRanking';
+import { measureRehearsalBatchCandidate, readRehearsalBatchSound, rehearsalBatchMeasurementBasis, scoreRehearsalBatchCandidate, weightRehearsalBatchMeasurement, type RehearsalBatchMeasurement } from './rehearsalBatchRanking';
 import type { Project } from '../../domain/models/project';
 import type { ComicListenerTrialAuthorization, ComicListenerTrialReceipt, ComicListenerEnsemble, ComicListenerLocalReceipt } from '../../domain/models/comicPerfCue';
 import { insertedListenerExpressionPair } from '../../domain/services/ComicPerfCueService';
@@ -81,7 +81,7 @@ import {
   type RehearsalScopeOptions,
   type RehearsalSelector,
 } from '../../domain/services/RehearsalChanges';
-import { DesktopRehearsalOperationSchema } from '../../shared/desktop-automation-api';
+import { DesktopRehearsalOperationSchema, SequenceAdoptionMediaSchema } from '../../shared/desktop-automation-api';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult, RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
@@ -2584,7 +2584,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           phase = 'finalize';
           if (mixed || graph) {
             const assets = [...new Map(journal!.flatMap(step => step.assets).map(asset => [asset.id, asset])).values()];
-            if (assets.length > 16) throw new Error('混合续排素材超出精确采纳核验范围，请分段。');
+            if (!SequenceAdoptionMediaSchema.safeParse(assets).success) throw new Error('混合续排素材超出精确采纳核验范围，请分段。');
             sequence.media = assets;
           }
           // Follow linked events only after the complete edit, exactly as the
@@ -2962,8 +2962,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           if (observed.version !== version) throw Error('留存测量不属于同一候选版本。');
           measurement.candidates.set(native, { version, signature: screeningSignature(native), value: {
             point: observed.geometry?.status === 'checked' ? observed.geometry.point : undefined,
-            sound: observed.sound?.status === 'checked' ? { frame: observed.sound.frame, cueTimeMs: observed.sound.cueTimeMs,
-              actualOffsetMs: observed.sound.actualOffsetMs } : undefined,
+            // Compare the restored candidate's authored clock with the saved row below.
+            // A pre-roll receipt measured from the clip start stays readable as history.
+            sound: readRehearsalBatchSound(project, saved.ranking.sound),
           } });
         }
       }

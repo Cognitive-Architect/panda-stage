@@ -53,6 +53,32 @@ it('reports the first exact retained hint across chunks without converting camer
   });
 });
 
+it('judges the marked contact inside trimmed audio, preserving the clip start as separate evidence', () => {
+  const cueId = randomUUID(), markerId = randomUUID(), clipId = randomUUID();
+  const contactSound = { cueId, clipId, expectedOffsetMs: 0, toleranceMs: 12 };
+  const check = (startMs: number, syncPointSourceMs: number, trim = 0) => {
+    const shot = { ...buildProject().shots[0]!,
+      timelineMarkers: [{ id: markerId, name: '落点', timeMs: 958 }],
+      audioClips: [{ id: clipId, assetId: IDS.assetBg, name: '落地', role: 'sfx' as const,
+        startMs, endMs: startMs + 420, offsetMs: trim, syncPointSourceMs, volume: 1 }],
+      effectCues: [{ id: cueId, name: '接触', driver: { kind: 'marker' as const, id: markerId },
+        lastDriverMs: 958, layerIds: [], eventIds: [], audioClipIds: [clipId] }],
+    };
+    return RehearsalAuditReportSchema.parse(rehearsalAuditReport({
+      shotId: shot.id, requestedFrames: [22, 23, 24], finalShotFrame: 76, samples: [], rules: { contactSound },
+      audioClock: readAuditAudioClock(shot, 24, contactSound), soundtrack: false,
+    }));
+  };
+  expect(check(838, 120)).toMatchObject({ soundClock: 'checked', findings: [],
+    contactClockEvidence: { driverTimeMs: 958, clipStartMs: 838, syncPointMs: 958, actualOffsetMs: 0 } });
+  expect(check(838, 220, 100)).toMatchObject({ findings: [], contactClockEvidence: { syncPointMs: 958 } });
+  expect(check(958, 120)).toMatchObject({ contactClockEvidence: { syncPointMs: 1078 },
+    findings: [{ code: 'contact-sound-clock', frame: 23, timeMs: 958, actualOffsetMs: 120, clipId }] });
+  for (const point of [99, 520]) {
+    expect(check(838, point, 100)).toMatchObject({ soundClock: 'unavailable', findings: [] });
+  }
+});
+
 it('checks a selected clip’s real authored offset without treating it as heard audio', () => {
   const cueId = randomUUID(), markerId = randomUUID(), clipId = randomUUID();
   const base = buildProject().shots[0]!;

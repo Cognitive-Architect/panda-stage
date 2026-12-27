@@ -289,6 +289,36 @@ it('routes temporary priority and restoration through the same batch command and
   expect(host.textContent).not.toContain('恢复原制作顺序');
 });
 
+// #2340 — Return to the same saved comparison after viewing a candidate in the editor.
+it('resumes an actor comparison from batch status and adopts only the reviewed copy', async () => {
+  const batchId = crypto.randomUUID(), episodeId = crypto.randomUUID(), projectId = crypto.randomUUID();
+  const target = { resourceKind: 'actor' as const, layerId: 'hero', shotId: 'shot16', slotId: 'actor',
+    oldAssetId: 'old', newAssetId: 'new', shotName: '第16镜', layerName: '李狗蛋' };
+  const proof = { episodeId, originalProjectId: projectId, originalSavedDigest: 'saved', targetVersionId: 'v2',
+    targetSignature: 'template', templateRoot: 'D:/v2', target, candidateProjectRoot: 'D:/trial', candidateProjectId: 'trial',
+    originalWritten: false as const, qualification: 'isolated-editable-scene-not-rendered' as const, candidateSavedDigest: 'copy' };
+  const receipt: SeriesBatchReceipt = { batchId, templateVersionId: 'v1', sceneComparisons: [proof],
+    episodes: [{ episodeId, projectId, name: '第一集', projectRoot: 'D:/original', operationId: crypto.randomUUID(),
+      productionOrder: 1, storyStart: 0, storyEnd: 1, state: 'completed' }] };
+  const call = vi.fn(async (action: SeriesBatchAction) => {
+    if (action.kind === 'preview-template-upgrade') return { ok: true, value: { ...receipt, templateUpgrade: {
+      token: 'token', targetSignature: 'template', targetVersionId: 'v2', rows: [{ episodeId,
+        fromVersionId: 'v1', disposition: 'read-only', slotComparisons: [], comparisonTargets: [target],
+        savedDigest: 'saved', notices: [] }] } } };
+    return { ok: true, value: receipt };
+  });
+  const { enter, click } = await openPanel(call);
+  await enter(batchId);
+  await click('查询批次');
+  await click('继续试角 · 第一集 · 第16镜 · 李狗蛋');
+  expect(call.mock.calls.at(-1)?.[0]).toEqual({ kind: 'preview-template-upgrade', batchId, templateRoot: 'D:/v2',
+    expectedVersionId: 'v2', scope: { kind: 'selected', episodeIds: [episodeId] } });
+  await click('仅采用此角色出场（存为新演法）');
+  expect(call.mock.calls.at(-1)?.[0]).toMatchObject({ kind: 'adopt-template-scene', batchId, episodeId,
+    candidateProjectId: 'trial', layerId: 'hero', expectedSavedDigest: 'saved', expectedTargetSignature: 'template' });
+  expect(call.mock.calls.some(([action]) => action.kind === 'copy-template-scene')).toBe(false);
+});
+
 it('keeps template upgrade on an explicit preview/confirm route and cancel only clears the draft', async () => {
   const batchId = crypto.randomUUID(), oldVersion = crypto.randomUUID(), newVersion = crypto.randomUUID(), episodeId = crypto.randomUUID();
   const receipt: SeriesBatchReceipt = { batchId, templateVersionId: oldVersion, episodes: [{

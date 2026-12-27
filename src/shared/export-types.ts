@@ -84,6 +84,8 @@ export const ExportLoadFormalRequestSchema = z
     renderSettings: ExportRenderSettingsSchema.optional(),
     stageSize: CompositionExportStageSizeSchema.optional(),
     observationRegion: ExportObservationRegionSchema.optional(),
+    followObservation: z.literal(true).optional(),
+    preserveAuthorRaster: z.literal(true).optional(),
     actorCrop: ExportObservationRegionSchema.optional(),
     solidClear: z.literal(true).optional(),
     rgbaAttemptId: JobIdSchema.optional(),
