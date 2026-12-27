@@ -153,7 +153,7 @@ export function evaluateFlaGraphicNodeCompositePlan(
   // and must never be multiplied a second time via canvas globalAlpha.
   const opacity = rgbaTransform
     ? 1
-    : node.source.type === 'symbol'
+    : node.source.type === 'symbol' || node.source.type === 'group'
       ? (node.source.opacity ?? 1)
       : 1;
   const rawRgb = !rgbaTransform && node.source.type === 'symbol' ? node.source.rgbTransform : undefined;

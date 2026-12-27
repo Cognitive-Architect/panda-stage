@@ -1516,7 +1516,7 @@ export function FlaGraphicStructureProjection({
         onTransformStart={transformable ? handleTransformStart : undefined}
         onTransform={transformable ? handleTransformPreview : undefined}
         onTransformEnd={transformable ? handleTransformEnd : undefined}
-        opacity={node.type === 'symbol' ? node.opacity ?? 1 : 1}
+        opacity={node.type === 'symbol' || node.type === 'group' ? node.opacity ?? 1 : 1}
         ref={wrapperRef}
       >
         {leafHitElement}

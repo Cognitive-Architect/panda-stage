@@ -134,6 +134,7 @@ export type FlaDisplayListElement =
   | {
       readonly kind: 'group';
       readonly groupId: string;
+      readonly alphaMultiplier?: number;
       readonly sourceAddress?: string;
       readonly sourceParentFrameIndex?: number;
       readonly sourceParentFrameSpanStart?: number;
@@ -811,6 +812,14 @@ function resolveElements(
       continue;
     }
 
+    if ((element.kind === 'symbol' || element.kind === 'group') && element.alphaMultiplier !== undefined &&
+        (!Number.isFinite(element.alphaMultiplier) || element.alphaMultiplier < 0 || element.alphaMultiplier > 1)) {
+      if (!context.limits.tolerant) {
+        return failure('INVALID_INPUT', 'Graphic alpha multiplier must be within 0..1', elementPath);
+      }
+      nodes.push(opaqueStandIn(element, parentTransform, 'Graphic alpha multiplier must be within 0..1'));
+      continue;
+    }
     if (element.kind === 'group') {
       const nextDepth = nestingDepth + 1;
       if (nextDepth > context.limits.maxRecursionDepth) {
@@ -846,6 +855,7 @@ function resolveElements(
       nodes.push({
         kind: 'group',
         groupId: element.groupId,
+        ...(element.alphaMultiplier !== undefined ? { opacity: element.alphaMultiplier } : {}),
         ...(element.sourceAddress ? { sourceAddress: element.sourceAddress } : {}),
         localTransform,
         worldTransform,
@@ -863,14 +873,6 @@ function resolveElements(
         );
       }
       nodes.push(opaqueStandIn(element, parentTransform, `Unsupported symbol type: ${element.symbolType}`));
-      continue;
-    }
-    if (element.alphaMultiplier !== undefined &&
-        (!Number.isFinite(element.alphaMultiplier) || element.alphaMultiplier < 0 || element.alphaMultiplier > 1)) {
-      if (!context.limits.tolerant) {
-        return failure('INVALID_INPUT', 'Graphic alpha multiplier must be within 0..1', elementPath);
-      }
-      nodes.push(opaqueStandIn(element, parentTransform, 'Graphic alpha multiplier must be within 0..1'));
       continue;
     }
     if (element.rgbTransform !== undefined && !isValidFlaDisplayListRgbTransform(element.rgbTransform)) {

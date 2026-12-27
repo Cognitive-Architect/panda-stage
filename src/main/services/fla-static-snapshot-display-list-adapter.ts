@@ -3561,10 +3561,14 @@ function buildGraphicFrameContext(
     }
     if (opacity !== 1 && elements.length) {
       const item = elements[0];
-      if (elements.length !== 1 || item?.kind !== 'symbol' || item.symbolType !== 'graphic') {
-        layerReasons.push('Frame opacity requires a single Graphic instance');
-      } else {
+      // Animate fades the composed layer once. Fading each stroke separately
+      // darkens overlapping ink. Reuse an existing isolated group when possible.
+      if (elements.length === 1 && item?.kind === 'symbol' && item.symbolType === 'graphic' && !item.rgbaTransform) {
         elements = [{ ...item, alphaMultiplier: (item.alphaMultiplier ?? 1) * opacity }];
+      } else if (elements.length === 1 && item?.kind === 'group') {
+        elements = [{ ...item, alphaMultiplier: opacity }];
+      } else {
+        elements = [{ kind: 'group', groupId: `frame-opacity-${selection.layerIndex}`, alphaMultiplier: opacity, elements }];
       }
     }
     return { ok: true, value: { elements, ...(frameFilter ? { frameFilter } : {}) } };
@@ -3792,6 +3796,7 @@ function needsIndexedSceneFrames(xml: string, state: SourceBuildState, hasMovieC
       // Use authored span timing for scenes containing hidden Folder content.
       if (type === 'mask' || (type === 'folder' && sourceLayerIsHidden(token.attributes))) return true;
     }
+    if (token.name === 'frameColor') return true;
     if (token.name === 'DOMFrame' && ['motion object', 'ik pose'].includes(token.attributes.tweenType?.trim().toLowerCase() ?? '')) return true;
     if (token.name !== 'DOMSymbolInstance') continue;
     const name = token.attributes.libraryItemName?.trim();

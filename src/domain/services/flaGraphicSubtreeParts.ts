@@ -424,7 +424,7 @@ function resolveFrameCropIsolationRejection(input: {
   let externalHasUnknownBounds = false;
 
   const visit = (node: EvaluatedFlaGraphicNode): void => {
-    if (node.source.type === 'symbol' && (node.source.opacity ?? 1) <= 0) {
+    if ((node.source.type === 'symbol' || node.source.type === 'group') && (node.source.opacity ?? 1) <= 0) {
       return;
     }
     const insideTarget = isPrefixNodePath(input.targetPath, node.path);
