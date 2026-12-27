@@ -266,3 +266,19 @@ describe('cross-project template Animation Core mapping (#1484 P2-01)', () => {
     expect(candidate.createdShotIds).toEqual([shot.id]);
   });
 });
+
+it('keeps calibrated part pivots as staging, without copying any animated channels', () => {
+  const { project, layerId, imagePartId } = characterPartAnimationFixture();
+  const source = addTestAnimation(project, layerId, imagePartId, 'transform.rotationDeg', 9);
+  const basis = source.shots[0]!.layers.find(l => l.id === layerId)!.shotMotion!.adaptiveBasis!;
+  const part = basis.parts.find(b => b.target.partId === imagePartId)!;
+  part.pivot = { space: 'target-local', x: 23, y: 119 };
+  const service = new ShotService();
+  const staging = service.saveStagingTemplate(source, IDS.shot, '站位', { timeMs: 0, layerIds: [layerId] });
+  const next = service.createShotFromTemplate(staging.project, staging.project.shotTemplates![0]!.id);
+  const actor = next.shots.at(-1)!.layers[0]!;
+  expect(actor.id).not.toBe(layerId);
+  expect(actor.shotMotion?.tracks).toEqual([]);
+  expect(actor.shotMotion?.adaptiveBasis?.parts.find(b => b.target.partId === imagePartId))
+    .toMatchObject({ target: { layerId: actor.id }, pivot: part.pivot });
+});

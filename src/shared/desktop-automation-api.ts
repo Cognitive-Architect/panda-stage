@@ -1697,7 +1697,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('recipe.rename'), ...Scene, expectedRevision: TimeMsSchema, recipeId: z.uuid(), title: NameSchema }),
   z.strictObject({ name: z.literal('recipe.delete'), ...Scene, expectedRevision: TimeMsSchema, recipeId: z.uuid() }),
   z.strictObject({ name: z.literal('shot-template.save'), ...GuardedScene, title: NameSchema,
-    includeNonDialogueAudio: z.boolean().optional() }),
+    includeNonDialogueAudio: z.boolean().optional(),
+    staging: z.strictObject({ timeMs: TimeMsSchema, layerIds: z.array(z.uuid()) }).optional(),
+  }).refine(input => !input.staging || !input.includeNonDialogueAudio, '布景只保留机位与选定图层，不含声音。'),
   z.strictObject({ name: z.literal('shot-template.save-many'), ...Scene, expectedRevision: TimeMsSchema,
     shots: z.array(z.strictObject({ shotId: z.uuid(), title: NameSchema, includeNonDialogueAudio: z.boolean().optional() }))
       .min(2).max(12).refine(items => new Set(items.map(item => item.shotId)).size === items.length, 'Select each Shot only once.') }),

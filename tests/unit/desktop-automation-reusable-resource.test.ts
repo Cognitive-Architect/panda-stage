@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
-import { DialogueService, LayerMotionService, LayerService, ShotService, type Project } from '../../src/domain';
+import { evaluatedLayerWorldMatrix } from '../../src/domain/layer-parent-space';
+import { DialogueService, evaluateShotAtTime, LayerMotionService, LayerService, ShotService, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -180,4 +181,73 @@ it('captures an authored motion into a recipe in one Undo and applies it to an i
   expect(after.shots.at(-1)!.layers.find(item => item.id === target.layer.id)?.shotMotion?.tracks)
     .toContainEqual(expect.objectContaining({ property: 'transform.offsetX',
       keys: expect.arrayContaining([expect.objectContaining({ timeMs: 1000, value: 75 })]) }));
+});
+
+it('takes only selected staging and one interpolated camera, leaving the old episode and its performance behind', () => {
+  const p = new DialogueService().create(graphicFaceProject(), {
+    shotId: IDS.shot, characterId: IDS.character, text: '第一集的秘密', pointTimeMs: 500,
+  });
+  const shot = p.shots[0]!;
+  shot.camera = { mode: 'manual', keys: [0, 1000].map(timeMs => ({
+    timeMs, centerX: 800 + timeMs / 5, centerY: 500, zoom: 1.2, rotationDeg: 0, interpolationToNext: 'linear',
+  })) };
+  const actor = shot.layers.find(l => l.id === IDS.layerChar)!;
+  const prop = shot.layers.find(l => l.id === IDS.layerAsset)!;
+  prop.source = { kind: 'animation', animationId: FACE_GRAPHIC_ID };
+  prop.startTimeMs = 0;
+  prop.animationFirstFrame = 1;
+  prop.animationPlayback = { mode: 'once', endBehavior: 'hold' };
+  prop.parentLayerId = actor.id;
+  shot.timelineEvents.push({ type: 'visibility', id: crypto.randomUUID(), layerId: prop.id, visible: false, startMs: 500, endMs: 500 });
+  const run = open(p);
+  const request = { name: 'shot-template.save', title: '夜景站位', shotId: shot.id };
+  const staging = { layerIds: [actor.id, prop.id], timeMs: 500 };
+  const first = run({ ...request, staging: { ...staging, timeMs: shot.durationMs } });
+  expect(first.ok).toBe(false);
+  expect(editorProjectStore.getSnapshot()!.project.shotTemplates).toBeUndefined();
+  const saved = run({ ...request, staging });
+  if (!saved.ok) throw Error(saved.message);
+  expect(saved.data).toMatchObject({ staging: { layerCount: 2, skippedLayerIds: [], timeMs: 500 } });
+  expect(run({ name: 'shot.from-template', templateId: saved.data.templateId, title: '夜景' }).ok).toBe(true);
+  const result = editorProjectStore.getSnapshot()!.project;
+  const fresh = result.shots[1]!;
+  expect(result.shots[0]).toEqual(shot);
+  expect(fresh).toMatchObject({ backgroundLayerId: null, timelineEvents: [], dialogues: [], audioClips: [],
+    camera: { mode: 'manual', keys: [{ timeMs: 0, centerX: 900, zoom: 1.2 }] } });
+  expect(fresh.layers).toHaveLength(2);
+  const child = fresh.layers.find(row => row.source.kind === 'animation')!;
+  expect(child).toMatchObject({ parentLayerId: fresh.layers.find(row => row.source.kind === 'character')!.id,
+    visible: false, animationFirstFrame: 3, animationPlayback: { mode: 'single-frame' } });
+  expect(child.parentLayerId).not.toBe(actor.id);
+  expect(JSON.stringify(fresh)).not.toContain('第一集的秘密');
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(p);
+});
+
+it('keeps detached props in place and only remaps masks included in the selected set', () => {
+  const project = graphicFaceProject();
+  const shot = project.shots[0]!;
+  const maskId = crypto.randomUUID();
+  const prop = shot.layers.find(l => l.id === IDS.layerAsset)!;
+  prop.parentLayerId = IDS.layerChar;
+  shot.layers.push({ ...prop, parentLayerId: undefined, name: '窗框', id: maskId, zIndex: 3, maskTargets: [prop.id] });
+  const origin = evaluatedLayerWorldMatrix(evaluateShotAtTime(shot, 500, project).layers.find(l => l.id === prop.id)!);
+  const run = open(project);
+  const save = (title: string, layerIds: string[]) => {
+    const result = run({ name: 'shot-template.save', shotId: shot.id, title, staging: { layerIds, timeMs: 500 } });
+    if (!result.ok) throw Error(result.message);
+    return result.data;
+  };
+  expect(save('单件', [prop.id])).toMatchObject({ staging: { unmaskedLayerIds: [prop.id] } });
+  const both = save('原窗框', [prop.id, maskId]);
+  expect(both).toMatchObject({ staging: { unmaskedLayerIds: [] } });
+  expect(run({ name: 'shot.from-template', templateId: both.templateId, title: '晨景' }).ok).toBe(true);
+  const next = editorProjectStore.getSnapshot()!.project;
+  const imported = next.shots[1]!;
+  const item = imported.layers.find(l => !l.maskTargets)!;
+  expect(item.parentLayerId).toBeUndefined();
+  expect(imported.layers.find(l => l.maskTargets)!.maskTargets).toEqual([item.id]);
+  const pose = evaluateShotAtTime(imported, 0, next).layers.find(l => l.id === item.id)!;
+  expect(evaluatedLayerWorldMatrix(pose)).toEqual(origin);
 });
