@@ -159,9 +159,6 @@ interface EffectiveGroup {
 const POSITION_EPSILON = 1e-4;
 const SCALE_EPSILON = 1e-5;
 
-const motionService = new LayerMotionService();
-const positionProjectService = new PositionProjectService();
-
 export function layoutActionMinimumSelection(action: LayerLayoutAction): number {
   switch (action) {
     case 'distribute-horizontal':
@@ -519,7 +516,9 @@ function applySingleLayerTransform(
     findLayerMotionGraphic(project, layer) || canAuthorLayerRootMotion(layer),
   );
   if (useMotionService) {
-    return motionService.applyTransform(
+    // Camera framing imports the read-only measurements while motion modules
+    // are still loading. Construct editing services only when writing a patch.
+    return new LayerMotionService().applyTransform(
       project,
       { shotId, layerId, timeMs, autoKey },
       patch,
@@ -572,7 +571,7 @@ function applySingleLayerTransform(
     );
   }
 
-  return positionProjectService.applyBaseBoundLayerChange(project, shotId, layerId, {
+  return new PositionProjectService().applyBaseBoundLayerChange(project, shotId, layerId, {
     x: nextX,
     y: nextY,
     scaleX: nextScaleX,
