@@ -107,6 +107,7 @@ import { FlaFrameSequenceCommitRequestSchema, FlaFrameSequenceRangeSchema } from
 import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema, FlaSymbolVisibilitySchema } from './fla-static-snapshot-api';
 import { FlaPartPickSchema, FlaPartRefetchRequestSchema } from './fla-part-preview-api';
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
+import { ImageSequenceWindow } from './library-image-sequence-api';
 import { AssetImportErrorSchema, PsdLayerPathsSchema, ReferenceMediaRangeSchema, SelectedSourceVersionSchema } from './asset-import-api';
 import { ProjectNameSchema } from './project-api';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE, SHOT_MIN_DURATION_MS } from '../domain/constants';
@@ -2110,7 +2111,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     limit: z.int().positive().max(50).optional(),
   }).refine(c => !!c.text || c.references?.some(r => !r.avoid), 'Provide a description or a positive reference.'),
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),
-    scope: z.enum(['fla-stage', 'fla-library']).optional(), file: z.string().min(1).max(32_767).optional(),
+    scope: z.enum(['fla-stage', 'fla-library', 'image-sequences']).optional(), file: z.string().min(1).max(32_767).optional(),
     fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().optional(),
     search: LibrarySearchPhrase.optional(), extensions: LibraryExtensions.optional(),
     offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional(),
@@ -2132,7 +2133,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.inspect.cancel'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select']).optional(), candidates: z.array(z.strictObject({
     flaJobId: z.uuid().optional(), referenceRange: ReferenceMediaRangeSchema.optional(),
-    auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.boolean().optional(), layerImages: z.boolean().optional(),
+    auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.boolean().optional(), layerImages: z.boolean().optional(), sequence: ImageSequenceWindow.optional(),
     root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), archiveEntry: z.string().min(1).max(32_767).optional(),
     expectedSource: z.string().min(1).max(256).optional(),
   })).min(1).max(6) }),

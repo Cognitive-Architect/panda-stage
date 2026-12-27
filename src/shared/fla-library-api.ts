@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ImageSequencePage, ImageSequenceSummary, ImageSequenceWindow } from './library-image-sequence-api';
 import { PsdLayerPathSchema, ReferenceMediaRangeSchema } from './asset-import-api';
 import { FlaFrameSequenceCommitRequestSchema } from './fla-frame-sequence-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
@@ -88,8 +89,8 @@ export const ArsenalProfileSchema = z.strictObject({
 });
 export type ArsenalProfile = z.infer<typeof ArsenalProfileSchema>;
 export const LibraryMediaSelection = z.strictObject({ ...FileIdentity, referenceRange: ReferenceMediaRangeSchema.optional() });
-const LibraryMediaKind = z.enum(['video', 'audio', 'psd']);
-export const LibraryMediaItem = z.object({ ...FileIdentity, kind: LibraryMediaKind });
+const LibraryMediaKind = z.enum(['video', 'audio', 'psd', 'sequence']);
+export const LibraryMediaItem = z.object({ ...FileIdentity, kind: LibraryMediaKind, sequence: ImageSequenceSummary.optional() });
 const PsdPreview = z.object({
   layers: z.array(z.object({
     layerPath: PsdLayerPathSchema, name: z.string(), groups: z.array(z.string()),
@@ -99,6 +100,7 @@ const PsdPreview = z.object({
   omitted: z.array(z.object({ name: z.string(), reason: z.string() })),
 });
 export const LibraryMediaPreview = z.object({
+  sequence: ImageSequencePage.optional(),
   psd: PsdPreview.optional(),
   previewRange: ReferenceMediaRangeSchema.optional(),
   motionBase64: z.base64().optional(), motionDurationMs: z.int().positive().optional(), motionMimeType: z.literal('video/webm').optional(),
@@ -110,7 +112,7 @@ export const LibraryMediaPreview = z.object({
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
     filter: LibraryMediaKind.optional(), offset: z.int().nonnegative().optional() }),
-  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.boolean().optional() }),
+  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.boolean().optional() }),
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
   z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
     includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional() }),

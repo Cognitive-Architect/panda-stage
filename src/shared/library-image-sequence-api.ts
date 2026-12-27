@@ -1,0 +1,23 @@
+import { z } from 'zod';
+import { ANIMATION_MAX_FRAMES } from '../domain/models/animation';
+
+export const ImageSequenceWindow = z.strictObject({
+  offset: z.int().nonnegative().optional(), limit: z.int().positive().max(ANIMATION_MAX_FRAMES).optional(),
+});
+export const ImageSequenceSummary = z.strictObject({
+  prefix: z.string(), count: z.int().positive(), first: z.int().nonnegative(), last: z.int().nonnegative(),
+  missing: z.int().nonnegative(), duplicates: z.int().nonnegative(),
+  issues: z.array(z.strictObject({
+    kind: z.enum(['gap', 'duplicate']), start: z.int().nonnegative(), end: z.int().nonnegative(),
+  })).max(12),
+});
+export const ImageSequenceFrame = z.strictObject({
+  number: z.int().nonnegative(), relativePath: z.string().min(1).max(32_767), sourceVersion: z.string().min(1).max(256),
+});
+export const ImageSequencePage = ImageSequenceSummary.extend({
+  frames: z.array(ImageSequenceFrame).max(ANIMATION_MAX_FRAMES), next: z.int().nonnegative().nullable(),
+});
+export type ImageSequencePage = z.infer<typeof ImageSequencePage>;
+export type ImageSequenceSummary = z.infer<typeof ImageSequenceSummary>;
+export type ImageSequenceFrame = z.infer<typeof ImageSequenceFrame>;
+export type ImageSequenceWindow = z.infer<typeof ImageSequenceWindow>;

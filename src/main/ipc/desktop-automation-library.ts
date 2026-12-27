@@ -13,6 +13,8 @@ import type { FFmpegAdapter } from '../services/FFmpegAdapter';
 import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { createDesktopLibraryDirectoryIndex, identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
+import { readSequencePage, siblingSequences } from './library-image-sequences';
+import type { ImageSequenceSummary } from '../../shared/library-image-sequence-api';
 import { listZipFlas, outerZipVersion, type ZipFlaMember } from '../services/fla-library-zip';
 import type { LibrarySymbol } from '../services/fla-library-symbols';
 import { readFlaStageSymbols, StageDocumentTooLarge, stageSymbolMatcher, type StageSymbol } from '../services/fla-stage-symbols';
@@ -191,7 +193,7 @@ export async function searchDesktopLibrary(
     }
     if (seenRoots.has(root)) continue;
     seenRoots.add(root);
-    for await (const { directory, relativePath, searchable, name, extension, kind, pngs, member, metadata } of entries(root, root, '')) {
+    for await (const { directory, relativePath, searchable, name, extension, kind, pngs, member, metadata, sequence } of entries(root, root, '')) {
       if (pathFilter && !searchable.includes(pathFilter)) continue;
       const matchesFormat = (group: typeof groups[number]) => !group.extensions.size || group.extensions.has(extension) ||
         (!!member && group.extensions.has('fla'));
@@ -281,6 +283,11 @@ export async function searchDesktopLibrary(
           else if (group.candidates.length === group.limit) {
             group.nextOffset = group.offset + group.candidates.length;
             break;
+          } else if (sequence) {
+            group.candidates.push({ root, name, relativePath, kind: 'sequence', extension, sourceVersion, sequence,
+              preview: 'on-demand', nextCommand: { name: 'library.preview', params: { candidates: [
+                { root, relativePath, expectedSource: sourceVersion, sequence: {} },
+              ] } } });
           } else if (!symbol) group.candidates.push(candidate);
           else {
             if (pngs) companions ??= await listCompanions(root, pngs, signal);
@@ -305,7 +312,7 @@ export async function searchDesktopLibrary(
 
   async function* entries(root: string, directory: string, prefix: string): AsyncGenerator<{
     directory: string; relativePath: string; searchable: string; name: string; extension: string; kind: LibraryKind; pngs?: string[]; member?: ZipFlaMember;
-    metadata?: ReturnType<typeof checkedFile>;
+    metadata?: ReturnType<typeof checkedFile>; sequence?: ImageSequenceSummary;
   }> {
     let listing;
     try {
@@ -315,6 +322,7 @@ export async function searchDesktopLibrary(
       return;
     }
     const rows = prepareSearchEntries(listing, prefix);
+    const sequences = command.scope === 'image-sequences' ? siblingSequences(rows) : undefined;
     const ahead = new Map<string, ReturnType<typeof checkedFile>>();
     const batch = stage && !pathFilter && !command.file && !profileFiles &&
       groups.some(group => !group.extensions.size || group.extensions.has('fla'));
@@ -327,6 +335,12 @@ export async function searchDesktopLibrary(
         entry.relativePath !== command.file)) continue;
       if (entry.directory) {
         yield* entries(root, path.join(directory, entry.name), entry.relativePath);
+      } else if (sequences) {
+        const sequence = sequences.get(entry.name);
+        if (!sequence) continue;
+        const searchable = sequence.frames.map(frame => fold(prefix ? prefix + '/' + frame.name : frame.name)).join('\0');
+        yield { directory, relativePath: entry.relativePath, name: entry.name, searchable, extension: entry.extension,
+          kind: entry.kind, sequence: sequence.summary };
       } else if (entry.extension === 'zip') {
         if (!groups.some(group => group.extensions.has('zip') ||
           (stage && (!group.extensions.size || group.extensions.has('fla'))))) continue;
@@ -500,6 +514,18 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             throw new Error('Source changed while it was inspected.');
           }
         };
+        if (candidate.sequence) {
+          if (kind !== 'image' || command.mode === 'select') throw Error('Use an image sequence preview.');
+          const root = await openLibraryRoot(candidate.root);
+          const sequence = await readSequencePage(source, candidate.relativePath, candidate.sequence, async file => {
+            const stat = await checkedFile(root, file);
+            if (!stat) throw Error('Frame changed.');
+            return selectedSourceVersion(stat);
+          }, signal);
+          await assertSameSource();
+          results.push({ ...candidate, sourceVersion, status: 'ready', sequence });
+          continue;
+        }
         if (kind === 'fla') {
           await assertSameSource();
           const inspected = candidate.flaJobId ? flaInspection?.castingEvidence(candidate.flaJobId, source, selectedVersion) : null;
