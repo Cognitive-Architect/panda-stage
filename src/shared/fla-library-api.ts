@@ -90,6 +90,7 @@ export type ArsenalProfile = z.infer<typeof ArsenalProfileSchema>;
 export const LibraryMediaSelection = z.strictObject({ ...FileIdentity, referenceRange: ReferenceMediaRangeSchema.optional() });
 export const LibraryMediaItem = z.object({ ...FileIdentity, kind: z.enum(['video', 'audio']) });
 export const LibraryMediaPreview = z.object({
+  previewRange: ReferenceMediaRangeSchema.optional(),
   pngBase64: z.base64().optional(), audioBase64: z.base64().optional(), mimeType: z.string().optional(),
   durationMs: z.int().positive().optional(), frameCount: z.int().positive().optional(),
   width: z.int().positive().optional(), height: z.int().positive().optional(), hasAudio: z.boolean().optional(),
@@ -98,7 +99,7 @@ export const LibraryMediaPreview = z.object({
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
     filter: z.enum(['video', 'audio']).optional(), offset: z.int().nonnegative().optional() }),
-  LibraryMediaSelection.extend({ kind: z.literal('media-preview') }),
+  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), auditionRange: ReferenceMediaRangeSchema.optional() }),
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
   z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
     includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional() }),

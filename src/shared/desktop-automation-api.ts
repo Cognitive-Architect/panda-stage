@@ -2131,6 +2131,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.inspect.cancel'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select']).optional(), candidates: z.array(z.strictObject({
     flaJobId: z.uuid().optional(), referenceRange: ReferenceMediaRangeSchema.optional(),
+    auditionRange: ReferenceMediaRangeSchema.optional(),
     root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), archiveEntry: z.string().min(1).max(32_767).optional(),
     expectedSource: z.string().min(1).max(256).optional(),
   })).min(1).max(6) }),

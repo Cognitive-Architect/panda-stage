@@ -254,3 +254,40 @@ it('finds motion references, previews only the chosen interval, and keeps that r
     expect(await preview([cut], true)).toMatchObject([{ status: 'unavailable', reason: 'SOURCE_CHANGED' }]);
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 20_000);
+
+it('auditions a window of a large local sound without substituting preview audio during adoption', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-window-sound-'));
+  const signal = new AbortController().signal;
+  const media = new FFmpegAdapter({ ffmpegPath, ffprobePath: process.platform === 'win32'
+    ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe' });
+  const relativePath = '长风.wav';
+  const file = path.join(root, relativePath);
+  try {
+    await exec(ffmpegPath, ['-loglevel', 'error', '-f', 'lavfi', '-i', 'anoisesrc=color=pink:duration=23:sample_rate=44100:seed=18',
+      '-af', 'afade=t=in:d=1', '-c:a', 'pcm_s16le', file]);
+    const original = await readFile(file);
+    const result = await searchDesktopLibrary({ name: 'library.search', roots: [root], extensions: ['wav'] }, signal);
+    if (!result.ok) throw Error(result.message);
+    const expectedSource = (result.data.candidates as { sourceVersion: string }[])[0]!.sourceVersion;
+    const source = { root, relativePath, expectedSource };
+    const audition = { ...source, auditionRange: { startMs: 22000, endMs: 24000 } };
+    const command = DesktopLibraryCommandSchema.parse({ name: 'library.preview', candidates: [source, audition] });
+    if (command.name !== 'library.preview') throw Error('preview required');
+    const clips = await previewDesktopLibrary(command, undefined, signal, media);
+    if (!clips.ok) throw Error(clips.message);
+    const results = clips.data.results as { audioBase64: string }[];
+    expect(results).toMatchObject([
+      { status: 'ready', durationMs: 23000, previewRange: { startMs: 0, endMs: 20000 }, mimeType: 'audio/wav' },
+      { status: 'ready', durationMs: 23000, previewRange: { startMs: 22000, endMs: 23000 }, mimeType: 'audio/wav' },
+    ]);
+    expect(Buffer.from(results[0]!.audioBase64, 'base64').length).toBeLessThanOrEqual(1024 * 1024);
+    const tail = Buffer.from(results[1]!.audioBase64, 'base64');
+    expect(tail.subarray(0, 4).toString('ascii')).toBe('RIFF');
+    expect(tail.length).toBeLessThan(49000);
+    expect(tail.length).toBeGreaterThanOrEqual(48000);
+    const picked = await previewDesktopLibrary({ ...command, mode: 'select', candidates: [audition] }, undefined, signal, media);
+    expect(picked).toMatchObject({ ok: true, data: { results: [{ status: 'selected',
+      nextCommand: { name: 'asset.import', params: { paths: [file], expectedSourceVersion: expect.stringContaining(':sha256:') } } }] } });
+    expect((await readFile(file)).equals(original)).toBe(true);
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 20_000);

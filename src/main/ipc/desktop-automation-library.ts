@@ -8,6 +8,7 @@ import { MediaInspectionService } from '../services/MediaInspectionService';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import { expandedXflVersion, readFlaSourceBytes } from '../services/fla-import-preflight-service';
+import { readWaveMetadata } from '../../shared/wave-audio-metadata';
 import type { FFmpegAdapter } from '../services/FFmpegAdapter';
 import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
@@ -383,6 +384,7 @@ export async function resolveLibrarySource(candidate: Preview['candidates'][numb
   // A moved source has no trustworthy metadata version at its new location.
   // Resolve only an exact FLA path/member. The shelf still checks the content digest.
   const relocate = select === 'relocate';
+  if (candidate.auditionRange && kind !== 'audio') return { reason: 'EXPECTED_AUDIO' } as const;
   if (candidate.referenceRange && kind !== 'video') return { reason: 'EXPECTED_VIDEO_REFERENCE' } as const;
   if (relocate && kind !== 'fla') return { reason: 'UNSUPPORTED_SOURCE_KIND' } as const;
   let sourceVersion = extension === 'xfl' ? await expandedXflVersion(source, signal) : selectedSourceVersion(before);
@@ -460,7 +462,8 @@ async function previewVideo(source: string, range: ReferenceMediaRange | undefin
 }
 
 export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,
-  signal: AbortSignal, audioProbe?: AudioMetadataProbe, flaInspection?: FlaInspectionLookup,
+  signal: AbortSignal, audioProbe?: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'writeAudioAudition'>>,
+  flaInspection?: FlaInspectionLookup,
   video?: LibraryVideoReader): Promise<DesktopAutomationResult> {
   const inspection = new MediaInspectionService();
   const hashes = new HashService();
@@ -549,7 +552,9 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           }
           const size = Number(before.size);
           let audioBase64: string | undefined;
-          if (size > 0 && size <= MAX_AUDIO_PREVIEW_BYTES) {
+          let previewRange: ReferenceMediaRange | undefined;
+          const window = candidate.auditionRange;
+          if (!window && size > 0 && size <= MAX_AUDIO_PREVIEW_BYTES) {
             const file = await open(source, 'r');
             try {
               if (selectedSourceVersion(await file.stat({ bigint: true })) !== sourceVersion) {
@@ -562,10 +567,32 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
               }
               audioBase64 = bytes.toString('base64');
             } finally { await file.close(); }
+          } else if (audioProbe?.writeAudioAudition) {
+            const startMs = window?.startMs ?? 0;
+            const endMs = Math.min(startMs + 20_000, window?.endMs ?? Infinity, durationMs ?? Infinity);
+            if (endMs > startMs) {
+              try {
+                scratch ??= await mkdtemp(path.join(tmpdir(), 'panda-library-preview-'));
+                const file = path.join(scratch, results.length + '.wav');
+                await audioProbe.writeAudioAudition(source, file, startMs, endMs - startMs, signal);
+                const info = await lstat(file);
+                if (info.isFile() && info.size <= MAX_AUDIO_PREVIEW_BYTES) {
+                  const bytes = await readFile(file);
+                  const wave = readWaveMetadata(bytes);
+                  const length = wave && Math.round(wave.durationSeconds * 1000);
+                  if (length && length > 0) {
+                    previewRange = { startMs, endMs: Math.min(endMs, startMs + length) };
+                    audioBase64 = bytes.toString('base64');
+                  }
+                }
+              } catch { signal.throwIfAborted(); }
+            }
           }
           await assertSameSource();
-          results.push({ ...candidate, sourceVersion, status: audioBase64 ? 'ready' : 'metadata-only', mimeType: mime,
-            durationMs, audioBase64, ...(audioBase64 ? {} : { reason: 'AUDIO_PREVIEW_SIZE_LIMIT' }),
+          results.push({ ...candidate, sourceVersion, status: audioBase64 ? 'ready' : 'metadata-only',
+            mimeType: previewRange ? 'audio/wav' : mime, ...(previewRange ? { previewRange, sourceMimeType: mime } : {}),
+            durationMs, audioBase64, ...(audioBase64 ? {} : {
+              reason: window || audioProbe?.writeAudioAudition ? 'AUDIO_PREVIEW_UNAVAILABLE' : 'AUDIO_PREVIEW_SIZE_LIMIT' }),
             capability: { image: 'unsupported', audio: 'supported', flaContents: 'unsupported',
               independentRig: 'unsupported', motionAndAssembly: 'unsupported', directImport: 'supported',
               mediaSignature: 'verified', projectCompatibility: 'unverified' }, nextCommand });

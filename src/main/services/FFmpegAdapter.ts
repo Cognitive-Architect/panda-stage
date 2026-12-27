@@ -1629,6 +1629,22 @@ export class FFmpegAdapter {
     return inspectDeliveryAudioWindow(args => this.runProcess(this.ffmpegPath, args, { signal }), input, window);
   }
 
+  // A twenty-second mono PCM16 audition at 24 kHz fits the library's
+  // existing 1 MiB response budget. The import path keeps the source file.
+  async writeAudioAudition(input: string, output: string, startMs: number, durationMs: number, signal: AbortSignal) {
+    if (!Number.isSafeInteger(startMs) || startMs < 0 || !Number.isSafeInteger(durationMs) ||
+        durationMs <= 0 || durationMs > 20_000) throw Error('Invalid audition interval.');
+    signal.throwIfAborted();
+    const format = path.extname(input).toLowerCase() === '.mp3' ? 'mp3' : 'wav';
+    const args = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-n',
+      '-ss', String(startMs / 1000), '-protocol_whitelist', 'file', '-f', format, '-i', path.resolve(input),
+      '-t', String(durationMs / 1000), '-map', '0:a:0', '-map_metadata', '-1', '-vn',
+      '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', '-f', 'wav', output];
+    const result = await this.runProcess(this.ffmpegPath, args, { signal });
+    signal.throwIfAborted();
+    if (result.code !== 0) throw Error('Audio audition failed.');
+  }
+
   async decodeMouthPosePcm(input: string, output: string, startMs: number, durationMs: number, signal: AbortSignal): Promise<void> {
     if (!Number.isSafeInteger(startMs) || startMs < 0 || !Number.isSafeInteger(durationMs) ||
         durationMs <= 0 || durationMs > MAX_MOUTH_POSE_ANALYSIS_MS) throw new Error('Invalid mouth-pose audio range.');

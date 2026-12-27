@@ -247,9 +247,9 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           skipped: z.int().parse(page.diagnosticCount), next: z.int().nullable().parse(page.nextOffset) };
       }
       if (operation.kind === 'media-preview') {
-        const { relativePath, sourceVersion, referenceRange } = operation;
+        const { relativePath, sourceVersion, referenceRange, auditionRange } = operation;
         const reply = data(await previewDesktopLibrary({ name: 'library.preview',
-          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion, referenceRange }] },
+          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion, referenceRange, auditionRange }] },
         getGenerator?.() ?? pictures.thumbnail, signal, pictures.media, undefined, pictures.media));
         const [preview] = z.array(LibraryMediaPreview.extend({ status: z.string() })).parse(reply.results);
         if (!preview || preview.status === 'unavailable') throw Error('素材已变化或暂时无法读取，请重新搜索。');
