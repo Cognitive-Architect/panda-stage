@@ -130,6 +130,14 @@ const ImageDerivedSourceSchema = z
     ? !!source.psd && source.originalFormat === 'psd'
     : source.psd === undefined && source.originalFormat !== 'psd', 'PSD layer provenance must describe the original PSD and layer index.');
 
+export const VideoExtractSourceSchema = z.strictObject({
+  sourceBasename: z.string().trim().min(1).max(260),
+  sourceSha256: z.hash('sha256'),
+  startMs: z.number().finite().nonnegative(),
+  endMs: z.number().finite().positive(),
+}).refine(range => range.endMs > range.startMs, 'Video extract must have a positive duration.');
+export type VideoExtractSource = z.infer<typeof VideoExtractSourceSchema>;
+
 const ImageAssetV22Schema = z
   .object({
     ...ImageAssetV16Shape,
@@ -138,6 +146,7 @@ const ImageAssetV22Schema = z
     /** Non-destructive provenance for converted (WebP/SVG) or AutoRig split/inpainted PNGs. */
     derivedSource: ImageDerivedSourceSchema.optional(),
     importedImageOrigin: ImportedImageOriginSchema.optional(),
+    videoExtract: VideoExtractSourceSchema.optional(),
   })
   .strict()
   .superRefine((asset, context) => {

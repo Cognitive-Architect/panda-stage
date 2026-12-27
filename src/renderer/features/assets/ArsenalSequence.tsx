@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, ArrowRightLeft, ChevronFirst, ChevronLast, ChevronLeft, ChevronRight, Pause, Play, RotateCcw, Scissors, Trash2 } from 'lucide-react';
 import { ANIMATION_MAX_FRAMES } from '../../../domain/models/animation';
 import type { ImageSequenceFrame, ImageSequencePage } from '../../../shared/library-image-sequence-api';
-import { importLibraryAnimation } from './importLibraryAnimation';
+import { importLibraryClip } from './importLibraryClip';
 import { Button, IconButton } from '../../ui';
 import { leaf, loadCover } from './FlaPictureGrid';
 import type { MediaControls, MediaItem } from './ArsenalMedia';
@@ -95,7 +95,7 @@ function SequenceCut({ page, offset, setOffset, invoke, libraryToken, locked, on
     setError('');
     setStatus('正在导入');
     try {
-      setStatus(await importLibraryAnimation(libraryToken, { frames, fps }, place));
+      setStatus(await importLibraryClip(libraryToken, { frames, fps }, place));
     } catch (e) {
       setStatus('');
       setError(e instanceof Error ? e.message : '请核对导入结果。');

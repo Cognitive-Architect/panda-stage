@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { VideoExtractSource } from '../../domain/models/asset';
 import { ANIMATION_MAX_FRAMES } from '../../domain/models/animation';
 import { inspectGenesisAsset } from './genesis-asset-health';
 import { randomUUID } from 'node:crypto';
@@ -86,6 +87,7 @@ export interface AssetImportCompletion {
   operationId: string;
   hasCommitted?: (project: Project) => boolean;
   imageHashes: ReadonlySet<string>;
+  videoExtract?: { source: VideoExtractSource; assetOnly: boolean };
   restoreAssetId?: string;
   /** Internal derived media must establish its own identity, even for identical bytes. */
   freshImageIds?: true;
@@ -297,9 +299,14 @@ export class AssetImportService {
             }
             const scopedImageIdentity = !!completion?.imageSourceOrigins;
             const installed = scopedImageIdentity ? new Set(baseProject.libraryInstallations?.map(row => row.targetId)) : undefined;
+            const extract = completion?.videoExtract;
             const duplicates = completion?.freshImageIds ? new Map<string, Asset>() : await this.indexExistingDuplicates(
               transaction.projectRoot,
-              completion
+              extract ? baseProject.assets.filter(asset => asset.kind === 'image' &&
+                asset.videoExtract?.sourceSha256 === extract.source.sourceSha256 &&
+                asset.videoExtract.sourceBasename === extract.source.sourceBasename &&
+                asset.videoExtract.startMs === extract.source.startMs && asset.videoExtract.endMs === extract.source.endMs)
+              : completion
                 ? baseProject.assets.filter(asset => asset.kind === 'image' &&
                     (!asset.sha256 || completion.imageHashes.has(asset.sha256)) && !installed?.has(asset.id))
                 : baseProject.assets,
@@ -570,7 +577,8 @@ export class AssetImportService {
                 derivedOriginFormat,
                 video,
               );
-              const asset: Asset = origin && created.kind === 'image' ? { ...created, importedImageOrigin: origin } : created;
+              const asset: Asset = extract && created.kind === 'image' ? { ...created, videoExtract: extract.source }
+                : origin && created.kind === 'image' ? { ...created, importedImageOrigin: origin } : created;
               const resultIndex = results.length;
               results.push({
                 sourceName,
@@ -588,7 +596,8 @@ export class AssetImportService {
             }
 
             assertActive();
-            if (pendingFiles.length === 0 && !completion && !repaired.size) {
+            if (pendingFiles.length === 0 && !repaired.size &&
+                (!completion || (extract?.assetOnly && results.length === 1 && results[0]?.status === 'duplicate'))) {
               return {
                 project: baseProject,
                 baseRevision: request.baseRevision,

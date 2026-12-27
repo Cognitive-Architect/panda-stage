@@ -628,9 +628,12 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         const { width, height, mimeType } = command.mode === 'select'
           ? await inspection.inspect(source, mime)
           : await inspection.inspectForPreview(source, mime);
-        const videoAction = kind === 'video' && video ? { videoFramesCommand: { name: 'asset.import', params: {
-          paths: [source], expectedSourceVersion: selectedVersion, referenceRange: candidate.referenceRange, videoFrames: {},
-        } } } : {};
+        const extract = (videoFrames: { mode?: 'still' }) => ({ name: 'asset.import', params: {
+          paths: [source], expectedSourceVersion: selectedVersion, referenceRange: candidate.referenceRange, videoFrames,
+        } });
+        const videoAction = kind === 'video' && video ? {
+          videoFramesCommand: extract({}), videoStillCommand: extract({ mode: 'still' }),
+        } : {};
         if (command.mode === 'select') {
           await assertSameSource();
           results.push({ ...candidate, sourceVersion, status: 'selected', nextCommand, ...videoAction,

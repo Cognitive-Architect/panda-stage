@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { AudioLines, Film, Images, Layers, Play, Scissors } from 'lucide-react';
+import { AudioLines, Camera, Film, Images, Layers, Play, Scissors } from 'lucide-react';
 import { ReferenceMediaRangeSchema, type ReferenceMediaRange } from '../../../shared/asset-import-api';
 import type { FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { audioClipStore } from '../../stores/audioClipStore';
@@ -7,9 +7,9 @@ import { layerStore } from '../../stores/layerStore';
 import { shotStore } from '../../stores/shotStore';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
-import { Button } from '../../ui';
+import { Button, IconButton } from '../../ui';
 import { buildWaveformPeaks } from '../timeline/audioWaveformGeometry';
-import { importLibraryAnimation } from './importLibraryAnimation';
+import { importLibraryClip } from './importLibraryClip';
 import { ArsenalSequence, sequenceTitle } from './ArsenalSequence';
 import { ArsenalPsd } from './ArsenalPsd';
 import { AssetAudioPreview } from './AssetAudioPreview';
@@ -62,7 +62,7 @@ export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, lo
       }
     } catch (e) { setError(e instanceof Error ? e.message : '无法放入镜头。'); }
   }
-  async function adopt(asFrames = false) {
+  async function adopt(mode: 'reference' | 'animation' | 'still' = 'reference') {
     if (pending.current || locked) return;
     const current = editorProjectStore.getSnapshot();
     const openInstanceId = editorProjectStore.getProjectInstanceId();
@@ -72,8 +72,8 @@ export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, lo
     setError('');
     setMessage('正在导入');
     try {
-      if (asFrames) {
-        setMessage(await importLibraryAnimation(libraryToken, selection, true));
+      if (mode !== 'reference') {
+        setMessage(await importLibraryClip(libraryToken, selection, true, mode));
         return;
       }
       const response = await window.pandaStage.projectResourceImport.library!({ kind: 'media-import', libraryToken, ...selection,
@@ -102,7 +102,11 @@ export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, lo
       {adopted.kind === 'audio' ? '放入音效' : '放入镜头'}</Button>
       : <Button disabled={locked} variant={timedVideo ? 'secondary' : undefined} title={timedVideo ? '作为视频参考导入' : undefined}
           onClick={() => void adopt()}>{selection.referenceRange ? '导入选段' : audioRange ? '导入原声' : '导入素材'}</Button>}
-    {timedVideo && <Button disabled={locked} title="从播放头放入逐帧画面，不含声音" onClick={() => void adopt(true)}>逐帧入镜</Button>}
+    {timedVideo && <>
+      <IconButton aria-label="取图入镜" title="取选段起点的原图，放入当前镜头" variant="secondary"
+        icon={<Camera size={16} />} disabled={locked} onClick={() => void adopt('still')} />
+      <Button disabled={locked} title="从播放头放入逐帧画面，不含声音" onClick={() => void adopt('animation')}>逐帧入镜</Button>
+    </>}
     {message && <span role="status">{message}</span>}
     {error && <span role="alert">{error}</span>}
   </>;

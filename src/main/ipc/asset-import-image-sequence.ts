@@ -49,7 +49,7 @@ export async function prepareImageSequence(root: string, request: ImageSequenceI
     { ...request, kind: 'images', prefix: family.prefix.replace(/[\s._-]+$/u, '') });
 }
 
-type Sequence = (ImageSequenceImport & { kind: 'images'; prefix: string }) | (VideoFramesImport & {
+type Sequence = (ImageSequenceImport & { kind: 'images'; prefix: string }) | (Exclude<VideoFramesImport, { mode: 'still' }> & {
   kind: 'video'; prefix: string; basename: string; sha256: string;
   mediaRange: { startMs: number; endMs: number };
   frames: { startMs: number; durationMs: number }[];

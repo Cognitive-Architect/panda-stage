@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { FlaShotPlacementSchema } from './fla-static-snapshot-api';
 import { FlaFrameSequenceCommitRequestSchema } from './fla-frame-sequence-api';
 import { ANIMATION_MAX_FRAMES } from '../domain/models/animation';
 
@@ -23,7 +24,10 @@ export const ImageSequenceImport = z.strictObject({
   fps: z.number().positive().max(1000), name: z.string().trim().min(1).max(120).optional(),
   placement: FlaFrameSequenceCommitRequestSchema.shape.placement,
 });
-export const VideoFramesImport = ImageSequenceImport.pick({ name: true, placement: true });
+export const VideoFramesImport = z.union([
+  ImageSequenceImport.pick({ name: true, placement: true }).extend({ mode: z.literal('animation').optional() }),
+  z.strictObject({ mode: z.literal('still'), placement: FlaShotPlacementSchema.optional() }),
+]);
 export type VideoFramesImport = z.infer<typeof VideoFramesImport>;
 export type ImageSequenceImport = z.infer<typeof ImageSequenceImport>;
 export type ImageSequencePage = z.infer<typeof ImageSequencePage>;

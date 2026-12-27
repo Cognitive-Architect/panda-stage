@@ -94,9 +94,15 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
       projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
       openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 500, endMs: 1000 },
       videoFrames: { placement: { shotId: IDS.shot, startTimeMs: 375 } } });
+    await act(async () => button('取图入镜').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...video, scope: {
+      projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
+      openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 500, endMs: 1000 },
+      videoFrames: { mode: 'still', placement: { shotId: IDS.shot } } });
     timelineUiStore.seek(0, 3000);
     await act(async () => button('叫卖.wav').click());
     expect(button('逐帧入镜')).toBeUndefined();
+    expect(button('取图入镜')).toBeUndefined();
     expect(release).toHaveBeenCalledWith('blob:motion-sample');
     expect(host.querySelector('video')).toBeNull();
     expect(button('试听')).toBeTruthy();

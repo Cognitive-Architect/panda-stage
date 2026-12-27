@@ -8,7 +8,8 @@ type LibraryClip = Pick<ImageSequenceImport, 'frames' | 'fps'> | {
   relativePath: string; sourceVersion: string; referenceRange?: ReferenceMediaRange;
 };
 
-export async function importLibraryAnimation(libraryToken: string, selection: LibraryClip, place: boolean) {
+export async function importLibraryClip(libraryToken: string, selection: LibraryClip,
+  place: boolean, mode: 'animation' | 'still' = 'animation') {
   const snapshot = editorProjectStore.getSnapshot();
   const openInstanceId = editorProjectStore.getProjectInstanceId();
   const shotId = shotStore.getCurrentShotId();
@@ -21,15 +22,18 @@ export async function importLibraryAnimation(libraryToken: string, selection: Li
   try {
     const reply = await window.pandaStage.projectResourceImport.library!('frames' in selection
       ? { kind: 'sequence-import', libraryToken, scope, imageSequence: { ...selection, ...(placement && { placement }) } }
-      : { kind: 'media-import', libraryToken, scope, ...selection, videoFrames: { placement } });
+      : { kind: 'media-import', libraryToken, scope, ...selection, videoFrames: mode === 'still'
+        ? { mode, placement: placement && { shotId: placement.shotId } }
+        : { placement } });
     if (reply.status === 'error') throw Error(reply.message);
     if (reply.status !== 'media-import') throw Error('请核对导入结果。');
     const result = reply.result;
     if (!result.ok) throw Error(result.error.message);
     if (result.status === 'cancelled') return '';
-    if (!result.projectChanged) throw Error('动画未保存，请检查素材和工程。');
+    if (!result.projectChanged) throw Error('素材未保存，请检查素材和工程。');
     editorProjectStore.acceptSavedProjectCommand(lease, result.project, result.savedRevision,
-      'frames' in selection ? '导入图片序列' : '导入逐帧动画');
+      'frames' in selection ? '导入图片序列' : mode === 'still' ? '导入选段画面' : '导入逐帧动画');
+    if (mode === 'still') return place ? '图片已入镜' : '已存为图片';
     return place ? '已入镜' : '已存为动画';
   } finally {
     editorProjectStore.releaseProjectOperationLease(lease);

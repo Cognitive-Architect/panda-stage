@@ -42,10 +42,11 @@ it('commits a timed cut with a held first frame through the formal importer, and
           ({ best_effort_timestamp, pkt_duration: 60 })) }, stream);
       },
       async decodeFlaVideoFramesSequential(input) {
-        expect(input).toMatchObject({ videoPath: file, expectedFrameCount: 3, maxFrames: 3,
+        const count = input.maxFrames === 1 ? 1 : 3;
+        expect(input).toMatchObject({ videoPath: file, expectedFrameCount: count, maxFrames: count,
           referenceWindow: { firstTick: 70, endTick: 185, seekSeconds: 0.7 } });
         scratch = input.outputDirectory;
-        const framePaths = await Promise.all(['熊猫 图片', '另一张 图片', '熊猫 图片'].map(async (name, index) => {
+        const framePaths = await Promise.all(['熊猫 图片', '另一张 图片', '熊猫 图片'].slice(0, count).map(async (name, index) => {
           const frame = path.join(scratch, 'frame_' + index + '.png');
           if (broken && index === 1) await writeFile(frame, 'broken');
           else await copyFile('tests/fixtures/assets/' + name + '.png', frame);
@@ -58,11 +59,13 @@ it('commits a timed cut with a held first frame through the formal importer, and
       projectService, getCurrentProjectSnapshot: readSnapshot,
     }), readSnapshot, video);
     const session = { sessionId: randomUUID(), projectId: project.id, instanceId: store.getProjectInstanceId() };
-    const submit = (expectedSourceVersion = selected) => {
+    const submit = (expectedSourceVersion = selected, still?: 'place' | 'save') => {
       const request = DesktopAutomationRendererRequestSchema.parse({
         requestId: randomUUID(), appVersion: '0.1.0', sessionId: session.sessionId, deadlineMs: Date.now() + 15000,
         command: { name: 'asset.import', session, expectedRevision: store.getSnapshot()!.revision, paths: [file],
-          expectedSourceVersion, referenceRange: range, videoFrames: { placement: { shotId: project.shots[0]!.id, startTimeMs: 250 } } },
+          expectedSourceVersion, referenceRange: range, videoFrames: still ? {
+            mode: 'still', ...(still === 'place' ? { placement: { shotId: project.shots[0]!.id } } : {}),
+          } : { placement: { shotId: project.shots[0]!.id, startTimeMs: 250 } } },
       });
       const command = request.command;
       if (command.name !== 'asset.import') throw Error('expected asset.import');
@@ -93,8 +96,26 @@ it('commits a timed cut with a held first frame through the formal importer, and
     expect(store.getSnapshot()!.project).toEqual(project);
     expect(store.redo()).toBe(true);
     expect(store.getSnapshot()!.project).toEqual(saved);
+    const placed = await submit(selected, 'place');
+    expect(placed).toMatchObject({ ok: true, data: { editorSynced: true, layerId: expect.any(String),
+      results: [{ assetKind: 'image', status: 'imported' }] } });
+    if (placed.ok) expect(placed.data).not.toHaveProperty('animationId');
+    const withStill = store.getSnapshot()!;
+    expect(withStill.project.animations).toEqual(saved.animations);
+    const still = withStill.project.assets.at(-1)!;
+    expect(still).toMatchObject({ kind: 'image', videoExtract: {
+      sourceBasename: '灯.gif', sourceSha256: digest, startMs: 750, endMs: 830,
+    } });
+    expect(withStill.project.shots[0]!.layers.at(-1)?.source).toEqual({ kind: 'asset', assetId: still.id });
+    expect(await submit(selected, 'save')).toMatchObject({ ok: true, data: {
+      changed: false, results: [{ assetId: still.id, status: 'duplicate' }],
+    } });
+    expect(store.getSnapshot()!.revision).toBe(withStill.revision);
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()!.project).toEqual(saved);
+    expect(store.redo()).toBe(true);
     await rm(file);
-    expect((await projectService.openReadOnly(doc.projectRoot)).project).toEqual(saved);
+    expect((await projectService.openReadOnly(doc.projectRoot)).project).toEqual(withStill.project);
     expect(JSON.stringify(saved)).not.toContain(root);
     for (const asset of saved.assets) expect((await lstat(path.join(doc.projectRoot, asset.relativePath))).isFile()).toBe(true);
   } finally {

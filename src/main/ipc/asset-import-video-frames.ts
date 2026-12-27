@@ -1,6 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import { lstat, mkdtemp, realpath, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import type { VideoExtractSource } from '../../domain/models/asset';
+import type { Project } from '../../domain/models/project';
+import { fitImportedLayer, placeLayerWithOptions } from '../../domain/services/LayerPlacementService';
+import { safeUtf16Slice } from '../../shared/asset-name';
+import type { AssetImportCompletion } from '../services/AssetImportService';
 import { declaredMimeTypeForAssetPath, type AssetImportCandidate, type ReferenceMediaRange } from '../../shared/asset-import-api';
 import { FLA_FRAME_SEQUENCE_LIMITS } from '../../shared/fla-frame-sequence-api';
 import type { VideoFramesImport } from '../../shared/library-image-sequence-api';
@@ -26,6 +32,29 @@ export function videoFrameIntervals(clip: FlaNativeVideoProbe) {
   return { frames, mediaRange: { startMs, endMs } };
 }
 
+function stillCompletion(openInstanceId: number, source: VideoExtractSource,
+  placement: VideoFramesImport['placement'], imageHashes: Set<string>): AssetImportCompletion {
+  const operationId = randomUUID();
+  let imageId: string | undefined;
+  const hasCommitted = (project: Project) => placement
+    ? project.shots.some(shot => shot.id === placement.shotId && shot.layers.some(layer => layer.id === operationId))
+    : project.assets.some(asset => asset.id === imageId);
+  return {
+    openInstanceId, operationId, imageHashes, hasCommitted, settleRecoveredSave: hasCommitted,
+    videoExtract: { source, assetOnly: !placement },
+    apply(project, results) {
+      const image = results[0]?.asset;
+      if (image?.kind !== 'image' || !image.sha256 || !imageHashes.has(image.sha256)) throw Error('无法导入选中画面。');
+      imageId = image.id;
+      if (!placement) return project;
+      return placeLayerWithOptions(project, placement.shotId, { kind: 'image', assetId: image.id },
+        fitImportedLayer(project, image, placement), id => {
+          if (id !== image.id) throw Error('画面引用已变化，请重新取图。');
+        }, undefined, operationId).project;
+    },
+  };
+}
+
 export async function withVideoFrames<T>(
   video: LibraryVideoReader,
   input: { file: string; expectedSourceVersion?: string; referenceRange?: ReferenceMediaRange;
@@ -42,10 +71,13 @@ export async function withVideoFrames<T>(
   }
   const hashes = new HashService();
   const clip = await video.probeReferenceVideo(source, input.referenceRange);
-  const { frames, mediaRange } = videoFrameIntervals(clip);
+  const { frames: allFrames, mediaRange } = videoFrameIntervals(clip);
+  const still = input.videoFrames.mode === 'still';
+  const frames = still ? allFrames.slice(0, 1) : allFrames;
   const limits = FLA_FRAME_SEQUENCE_LIMITS;
   if (!frames.length) throw Error('选段里没有可见画面。');
-  if (frames.length > limits.MAX_SEQUENCE_FRAMES || clip.width * clip.height * clip.frameCount > limits.MAX_SEQUENCE_TOTAL_PIXELS) {
+  const decodeCount = still ? frames[0]!.index + 1 : clip.frameCount;
+  if (frames.length > limits.MAX_SEQUENCE_FRAMES || clip.width * clip.height * decodeCount > limits.MAX_SEQUENCE_TOTAL_PIXELS) {
     const max = Math.min(limits.MAX_SEQUENCE_FRAMES, Math.floor(limits.MAX_SEQUENCE_TOTAL_PIXELS / (clip.width * clip.height)));
     throw Error('这一段有 ' + frames.length + ' 帧，请缩短到 ' + max + ' 帧以内，或保留为视频参考。');
   }
@@ -53,25 +85,33 @@ export async function withVideoFrames<T>(
   try {
     const { framePaths } = await video.decodeFlaVideoFramesSequential({
       videoPath: source, outputDirectory, streamIndex: clip.streamIndex,
-      maxFrames: clip.frameCount, expectedFrameCount: clip.frameCount,
+      maxFrames: decodeCount, expectedFrameCount: decodeCount,
       ...(clip.referenceRange ? { referenceWindow: {
         seekSeconds: clip.referenceRange.seekSeconds, firstTick: clip.presentationTicks[0]!, endTick: clip.endTick,
       } } : {}),
     });
-    if (framePaths.length !== clip.frameCount) throw Error('视频解码不完整，请重新选择片段。');
+    if (framePaths.length !== decodeCount) throw Error('视频解码不完整，请重新选择片段。');
     const { hex: sha256 } = await hashes.hashFile(source, undefined, version).catch(() => { throw changed(); });
     const basename = path.basename(source);
-    const stem = path.parse(basename).name.slice(0, 85);
+    const stem = safeUtf16Slice(path.parse(basename).name, 85);
     const prefix = input.referenceRange ? stem + ' · ' + Math.round(mediaRange.startMs) + '–' + Math.round(mediaRange.endMs) + ' ms' : stem;
     const candidates: AssetImportCandidate[] = [];
     const imageHashes = new Set<string>();
     for (const { index, startMs } of frames) {
-      const sourcePath = path.join(outputDirectory, stem + ' · ' + Math.round(mediaRange.startMs + startMs) + ' ms · ' + (index + 1) + '.png');
+      const time = Math.round(mediaRange.startMs + startMs);
+      const label = still ? time / 1000 + ' 秒' : time + ' ms · ' + (index + 1);
+      const sourcePath = path.join(outputDirectory, stem + ' · ' + label + '.png');
       await rename(framePaths[index]!, sourcePath);
       const metadata = selectedSourceVersion(await lstat(sourcePath, { bigint: true }));
       const { hex } = await hashes.hashFile(sourcePath);
       imageHashes.add(hex);
       candidates.push({ sourcePath, declaredMimeType: 'image/png', expectedSourceVersion: withSelectedSourceDigest(metadata, hex) });
+    }
+    if (input.videoFrames.mode === 'still') {
+      const source = { sourceBasename: basename, sourceSha256: sha256,
+        startMs: mediaRange.startMs, endMs: mediaRange.startMs + frames[0]!.durationMs };
+      return await commit({ candidates,
+        completion: stillCompletion(input.openInstanceId, source, input.videoFrames.placement, imageHashes) });
     }
     return await commit(prepareFrameSequence(candidates, imageHashes, input.openInstanceId, {
       ...input.videoFrames, kind: 'video', prefix, basename, sha256, mediaRange,
