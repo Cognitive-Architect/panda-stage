@@ -281,6 +281,8 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 
 **出场横移源键与邻帧查看（#2323）**：单键返工 `occurrence-key-review` 回执的 `neighborhood` 列出已核对的原版／候选 Take、实际前后源键、授权源区间 `window`（半开）以及相同作品取样的 `outputWindow`（帧号半开）与前／所选／后邻帧 `frames`。键的 `output.sourceTimeMs` 是实际取样源毫秒，可能不同于作者源键时间；没有独立有效输出画格时不伪造位置。用同一 `setId`、`expectedRevision`、`comparison:{candidateTakeId,frame}` 及 `preview:"original"` 或 `"candidate"` 在现角色演法的正式暂停预览间切换；只允许本次实际邻帧并拒绝过期候选、其他出场及混合转场。外侧邻帧不单独满足采纳前的候选查看；高速出场无独立输出样本落进实际影响窗口，或原／候选在最接近源键两侧合法样本上的正式横移轨及对象横坐标求值没有可核对的实际差异时，返回 `comparisonUnavailable:true`；允许只读定位源时间但不算已看作品候选。`resume` 的 `occurrencePreview.frame` 也支持核验后的历史比较邻帧，仍走原素材留档与失效检查。回执的 `comparisonSample` 为预览请求的真实输出时间定位，不是已捕获 PNG 或导演观感通过；缺图由正式预览反馈，不以几何或旧图补证。
 
+**退回候选留档与按当前对象改时续改（#2247）**：单个普通横移键的已试看候选可通过 `retain` 附 `returnReview:{candidateTakeId,reason}` 退回并留档，退回不修改正式工程并使旧采纳凭证失效。`occurrence-key-start` 的单键输入支持可选 `targetTimeMs`（不得与 `gripProof` 同时使用），仅移动该源键时刻并保留其横移值、缓动曲线、相邻键与其他出场。通过 `resume` 附 `occurrenceContinue:{sequenceId,occurrenceId,deltaFrames}`（与 `occurrencePreview` 互斥，默认 `resume` 仍只读）可基于主进程核验的已退回留档与当前演法新建独立候选（新 `setId` / `candidateTakeId`，不重播旧操作，不沿用旧退回的试改值，也不自动采纳），保留其他对象的独立编辑，并在原键改值/删除、相邻插值或归档素材变化、跨相邻键、触碰保护区间或原出场替换时拒绝并给出对象及源区间。`resume` 读档时允许对已退回留档按真实 `baselineShots` 与素材摘要复原历史比较，无法复原时说明原因并保留理由与续改入口。
+
 `notes[]` 可附人工 `possibleCause` 和已绑定 `source:{kind:"dialogue"|"timeline-event"|"audio-clip"|"marker",id}`。仅在候选中核到确切帧时钟与对象才可跳转；否则保留人工记录但不猜近邻。原版回跳只在同工程、同修订选中已核对象，候选差异在原速对照播放器跳至留档帧。
 
 

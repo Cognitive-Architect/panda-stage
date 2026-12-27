@@ -12,7 +12,7 @@ import type { RehearsalDraftSchema } from '../../../shared/desktop-automation-re
 import type { DesktopAutomationRendererRequest } from '../../../shared/desktop-automation-api';
 import { locateRetainedReviewPicture, verifyVisibleHandMark } from '../../../domain/services/ReviewMarkService';
 import { inspectGripSlip } from '../../../domain/services/GripSlipCheckService';
-import { frameTimeMs } from '../../../domain/timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs } from '../../../domain/timeline/frame-grid';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 
@@ -26,6 +26,20 @@ function takeLabel({ takeId, takeName }: { takeId?: string; takeName?: string })
   if (takeId && (takeName === '局部返工 ' + takeId || takeName === '选段返工 ' + takeId))
     return takeName.split(' ')[0];
   return takeName ?? '原镜';
+}
+
+function formatOccurrenceScope(input: Input, mode: 'recovery' | 'summary' | 'badge') {
+  if (input.property === 'selection') {
+    return mode === 'summary' ? `${input.items.length} 项独立选择`
+      : mode === 'recovery' ? `${input.items.length} 项选段` : `${input.keyTimeMs}ms`;
+  }
+  if (input.targetTimeMs !== undefined) {
+    return mode === 'summary'
+      ? `${input.keyTimeMs}ms → ${input.targetTimeMs}ms（横移 ${input.value}）`
+      : `${input.keyTimeMs}ms → ${input.targetTimeMs}ms`;
+  }
+  return mode === 'summary' ? `${input.keyTimeMs}ms 横移至 ${input.value}`
+    : mode === 'recovery' ? `${input.keyTimeMs}ms → ${input.value}` : `${input.keyTimeMs}ms`;
 }
 
 function KeyNeighborhood({ keys, outputWindow }: Pick<OccurrenceKeyNeighborhood, 'keys' | 'outputWindow'>) {
@@ -100,7 +114,7 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId, reviewP
   const [archives, setArchives] = useState<Array<{ id: string; archive: Archive }>>([]);
   const [archivePage, setArchivePage] = useState<{ offset: number; total: number }>();
   const archivesRef = useRef<HTMLDetailsElement>(null);
-  const [archiveDetails, setArchiveDetails] = useState<{ revision: number; text: string }>();
+  const [archiveDetails, setArchiveDetails] = useState<{ draftId: string; revision: number; text: string; canRetime: boolean }>();
   const [archivePlayback, setArchivePlayback] = useState<{ draftId: string; revision: number; neighborhood?: OccurrenceKeyComparison }>();
   const [archiveFrame, setArchiveFrame] = useState<number>();
   const owner = useRef<Scope | undefined>(undefined);
@@ -128,12 +142,17 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId, reviewP
   const validProtection = protectionChoice === 'none' || protectionChoice === 'range' && protectStart.trim() && protectEnd.trim() &&
     Number.isSafeInteger(Number(protectStart)) && Number.isSafeInteger(Number(protectEnd)) &&
     Number(protectStart) >= 0 && Number(protectEnd) > Number(protectStart);
-  const reconnect = async () => {
+  const queryLiveSession = async (staleMessage: string) => {
+    if (editorProjectStore.getSnapshot() !== snapshot) throw Error(staleMessage);
     const queried = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
     if (!queried.ok) throw Error(queried.message);
     const session = queried.data.session as Command['session'] | undefined;
     if (!session || session.projectId !== snapshot.project.id || session.instanceId !== editorProjectStore.getProjectInstanceId() ||
-        editorProjectStore.getSnapshot() !== snapshot || !alive.current) throw Error('工程已变化，请重新查询。');
+      editorProjectStore.getSnapshot() !== snapshot || !alive.current) throw Error(staleMessage);
+    return session;
+  };
+  const reconnect = async () => {
+    const session = await queryLiveSession('工程已变化，请重新查询。');
     const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session,
       action: { kind: 'occurrence-key-find', sequenceId, occurrenceId, expectedRevision: snapshot.revision } });
     if (!reply.ok || reply.data.status !== 'occurrence-key-proposals') throw Error(reply.ok ? '无法查找候选。' : reply.message);
@@ -182,12 +201,7 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId, reviewP
     catch { throw Error('已留档，暂时无法显示详情。请点查看留档。'); }
   };
   const startProposal = async (input: Input) => {
-    if (editorProjectStore.getSnapshot() !== snapshot) throw Error('工程已修改，请重新选择。');
-    const queried = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
-    if (!queried.ok) throw Error(queried.message);
-    const session = queried.data.session as Command['session'] | undefined;
-    if (!session || session.projectId !== snapshot.project.id || session.instanceId !== editorProjectStore.getProjectInstanceId() ||
-      editorProjectStore.getSnapshot() !== snapshot || !alive.current) throw Error('工程已变化，请重新选择。');
+    const session = await queryLiveSession('工程已变化，请重新选择。');
     const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: {
       kind: 'occurrence-key-start', expectedRevision: snapshot.revision, input,
     } });
@@ -201,11 +215,7 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId, reviewP
     owner.current = next; setScope(next); setLiveScope(reply.data.scope as Input);
   };
   const inspectArchives = async (offset: number) => {
-    const queried = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
-    if (!queried.ok) throw Error(queried.message);
-    const session = queried.data.session as Command['session'] | undefined;
-    if (!session || session.projectId !== snapshot.project.id || session.instanceId !== editorProjectStore.getProjectInstanceId() ||
-        editorProjectStore.getSnapshot() !== snapshot || !alive.current) throw Error('工程已变化，请重新查询。');
+    const session = await queryLiveSession('工程已变化，请重新查询。');
     const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: {
       kind: 'list-drafts', expectedRevision: snapshot.revision, offset, limit: 24,
     } });
@@ -218,11 +228,7 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId, reviewP
   };
   const inspectArchive = async (draftId: string, occurrencePreview?: 'original' | 'candidate') => {
     if (!occurrencePreview) { setArchiveDetails(undefined); setArchivePlayback(undefined); setArchiveFrame(undefined); }
-    const queried = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
-    if (!queried.ok) throw Error(queried.message);
-    const session = queried.data.session as Command['session'] | undefined;
-    if (!session || session.projectId !== snapshot.project.id || session.instanceId !== editorProjectStore.getProjectInstanceId() ||
-        editorProjectStore.getSnapshot() !== snapshot || !alive.current) throw Error('工程已变化，请重新查询。');
+    const session = await queryLiveSession('工程已变化，请重新查询。');
     const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: {
       kind: 'resume', draftId, expectedRevision: snapshot.revision, ...(occurrencePreview && { occurrencePreview: { variant: occurrencePreview, sequenceId, occurrenceId, ...(archiveFrame !== undefined && { frame: archiveFrame }) } }),
     } });
@@ -238,12 +244,22 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId, reviewP
       else if (occurrencePreview && result.data.comparisonUnavailable === true) setMessage('未找到可核对的实际变更画格；此次只定位源时间，不是同帧比较。');
       const returned = archive.returnReview;
       const current = result.data.currentTarget as { layerName: string; takeId?: string; takeName?: string; sourceTimeMs: number; value: number } | undefined;
+      const retimed = archive.input.property === 'transform.offsetX' && archive.input.targetTimeMs !== undefined ? archive.input : undefined;
+      const returnedValueNote = returned && retimed && retimed.value !== returned.originalValue
+        ? `${returned.originalValue} → ${retimed.value}` : retimed ? String(retimed.value) : '';
       const description = returned
-        ? `退回 · ${returned.reason} · 退回时「${takeLabel(returned)}」${returned.layerName} ${returned.originalValue} → ${archive.input.value}` +
-          ` · 源键 ${archive.input.keyTimeMs}ms · 作品 F${returned.sample.frame}（取样源 ${returned.sample.sourceTimeMs}ms）` +
+        ? (retimed
+          ? `退回 · ${returned.reason} · 退回时「${takeLabel(returned)}」${returned.layerName} ${retimed.keyTimeMs}ms → ${retimed.targetTimeMs}ms（横移 ${returnedValueNote}）`
+          : `退回 · ${returned.reason} · 退回时「${takeLabel(returned)}」${returned.layerName} ${returned.originalValue} → ${archive.input.value} · 源键 ${archive.input.keyTimeMs}ms`) +
+          ` · 作品 F${returned.sample.frame}（取样源 ${returned.sample.sourceTimeMs}ms）` +
           ` · 当前${current ? '「' + takeLabel(current) + '」' + current.layerName + ' ' + current.sourceTimeMs + 'ms 横移 ' + current.value : '原键不可定位'}`
-        : '原作值：' + changes.map(change => String(change.before) + ' → ' + String(change.after)).join('、');
-      setArchiveDetails({ revision: snapshot.revision, text: description +
+        : retimed
+          ? `源键改时：${retimed.keyTimeMs}ms → ${retimed.targetTimeMs}ms（横移 ${retimed.value}）`
+          : '原作值：' + changes.map(change => String(change.before) + ' → ' + String(change.after)).join('、');
+      const plusTwoMs = frameTimeMs(frameIndexForTimeMs(archive.input.keyTimeMs, snapshot.project.fps) + 2, snapshot.project.fps);
+      const canRetime = archive.decision === 'returned' && archive.input.property === 'transform.offsetX' &&
+        Boolean(returned) && !archive.input.gripProof && archive.input.targetTimeMs !== plusTwoMs;
+      setArchiveDetails({ draftId, revision: snapshot.revision, canRetime, text: description +
       (archive.input.protectedRanges?.map(range => ` · 保护 ${range.startMs}–${range.endMs}ms`).join('') ?? '') +
       ' · 授权 ' + archive.input.startMs + '–' + archive.input.endMs + 'ms' +
       (archive.conflict ? ' · ' + archive.conflict : '') +
@@ -251,9 +267,26 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId, reviewP
         const layerName = span?.shot.layers.find(layer => layer.id === item.layerId)?.name ?? '原对象';
         return layerName + ' ' + item.startMs + '–' + item.endMs + 'ms ' +
           (item.status === 'conflict' ? '保留冲突：' + item.reason : item.status === 'ready' ? '可用项' : '未变更');
-      }).join('、') : '') + ' · 旧记录仅供查看，不重放。' +
+      }).join('、') : '') + (canRetime ? ' · 旧记录不重放；可按当前版本新建晚 2 帧候选。' : ' · 旧记录仅供查看，不重放。') +
       (result.data.previewAvailable === false ? ' ' + String(result.data.reason ?? '比较不可用。') : '') });
     }
+  };
+  const continueArchiveRetime = async (draftId: string, deltaFrames: number) => {
+    const session = await queryLiveSession('工程已变化，请重新选择。');
+    const reply = await window.pandaStage.desktopAutomation.rehearsal({
+      name: 'rehearsal', session,
+      action: { kind: 'resume', draftId, expectedRevision: snapshot.revision, occurrenceContinue: { sequenceId, occurrenceId, deltaFrames } },
+    });
+    if (!reply.ok) throw Error(reply.message);
+    if (reply.data.status !== 'occurrence-key-proposed' || typeof reply.data.setId !== 'string')
+      throw Error(String(reply.data.reason ?? '无法按当前版本续改。'));
+    if (!alive.current || editorProjectStore.getSnapshot() !== snapshot) {
+      void window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId: reply.data.setId } }).catch(() => undefined);
+      throw Error('工程已变化，请重新选择。');
+    }
+    const next = { session, setId: reply.data.setId };
+    owner.current = next; setScope(next); setLiveScope(reply.data.scope as Input);
+    setReview(undefined); setComparisonFrame(undefined); setItemReceipts([]); setUnsettled(false);
   };
   if (!span) return null;
   return <details ref={reviewDetails}>
@@ -351,9 +384,9 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId, reviewP
       <button type="button" disabled={pending} onClick={() => void run(reconnect)}>查找未释放候选</button>
       {found.map(row => <button type="button" key={row.owner.setId} disabled={pending} onClick={() => {
         owner.current = row.owner; setScope(row.owner); setLiveScope(row.scope); setReview(undefined); setItemReceipts([]); setUnsettled(true);
-      }}>恢复 · {row.scope.property === 'selection' ? row.scope.items.length + ' 项选段' : row.scope.keyTimeMs + 'ms → ' + row.scope.value}</button>)}
+      }}>恢复 · {formatOccurrenceScope(row.scope, 'recovery')}</button>)}
     </> : <>
-      {liveScope && <p>授权：{liveScope.property === 'selection' ? liveScope.items.length + ' 项独立选择' : liveScope.keyTimeMs + 'ms 横移至 ' + liveScope.value}；{liveScope.startMs}–{liveScope.endMs}ms（不含终点）；
+      {liveScope && <p>授权：{formatOccurrenceScope(liveScope, 'summary')}；{liveScope.startMs}–{liveScope.endMs}ms（不含终点）；
         {liveScope.protectedRanges?.length ? liveScope.protectedRanges.map(range => '保护 ' + range.startMs + '–' + range.endMs).join('、') : '无额外保护区间'}</p>}
       {unsettled && <button type="button" disabled={pending} onClick={() => void run(async () => {
         const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: scope.session,
@@ -365,6 +398,8 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId, reviewP
         setReview(undefined); setUnsettled(false);
       })}>核对原候选状态</button>}
       {activeComparison && <><KeyNeighborhood keys={activeComparison.originalKeys} outputWindow={activeComparison.outputWindow} />
+        {liveScope?.property === 'transform.offsetX' && liveScope.targetTimeMs !== undefined && activeComparison.candidateKeys[1] &&
+          <p>候选源键：{activeComparison.candidateKeys[1].sourceTimeMs}ms（横移 {activeComparison.candidateKeys[1].value}）{activeComparison.candidateKeys[1].output ? ` · 作品 F${activeComparison.candidateKeys[1].output.frame}` : ''}</p>}
         {activeComparison.frames[1]?.sample ? <>
           <NeighborFrameSelect comparison={activeComparison} frame={comparisonFrame} onChange={setComparisonFrame} disabled={pending || unsettled} />
           <p>原版与候选使用同一作品画格。实际图像以预览为准。</p>
@@ -432,15 +467,22 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId, reviewP
       <button type="button" disabled={pending} onClick={() => void run(() => inspectArchives(0))}>查看留档</button>
       {archives.map(row => <button type="button" key={row.id} disabled={pending} onClick={() => void run(() => inspectArchive(row.id))}>
         {row.archive.returnReview ? '已退回 · ' + row.archive.returnReview.layerName :
-          row.archive.decision === 'accepted' ? '已采纳' : row.archive.decision === 'conflict' ? '冲突' : '未采纳'} · {row.archive.input.keyTimeMs}ms
+          row.archive.decision === 'accepted' ? '已采纳' : row.archive.decision === 'conflict' ? '冲突' : '未采纳'} · {formatOccurrenceScope(row.archive.input, 'badge')}
       </button>)}
       {archivePage && <><button type="button" disabled={pending || archivePage.offset === 0}
         onClick={() => void run(() => inspectArchives(Math.max(0, archivePage.offset - 24)))}>上一页</button>
         <button type="button" disabled={pending || archivePage.offset + 24 >= archivePage.total}
           onClick={() => void run(() => inspectArchives(archivePage.offset + 24))}>下一页</button></>}
       {archiveDetails?.revision === snapshot.revision && <p>{archiveDetails.text}</p>}
+      {archiveDetails?.revision === snapshot.revision && archiveDetails.canRetime &&
+        <button type="button" disabled={pending || Boolean(scope)} onClick={() => void run(() => continueArchiveRetime(archiveDetails.draftId, 2))}>
+          按当前版本晚 2 帧
+        </button>}
       {archivePlayback?.revision === snapshot.revision && archivePlayback.neighborhood && <>
         <KeyNeighborhood keys={archivePlayback.neighborhood.originalKeys} outputWindow={archivePlayback.neighborhood.outputWindow} />
+        {archivePlayback.neighborhood.candidateKeys[1] &&
+          archivePlayback.neighborhood.candidateKeys[1].sourceTimeMs !== archivePlayback.neighborhood.originalKeys[1]?.sourceTimeMs &&
+          <p>候选源键：{archivePlayback.neighborhood.candidateKeys[1].sourceTimeMs}ms（横移 {archivePlayback.neighborhood.candidateKeys[1].value}）{archivePlayback.neighborhood.candidateKeys[1].output ? ` · 作品 F${archivePlayback.neighborhood.candidateKeys[1].output.frame}` : ''}</p>}
         {archivePlayback.neighborhood.frames[1]?.sample
           ? <NeighborFrameSelect comparison={archivePlayback.neighborhood} frame={archiveFrame} onChange={setArchiveFrame} disabled={pending} />
           : <p>未找到可核对的实际变更画格，只能定位源时间。</p>}

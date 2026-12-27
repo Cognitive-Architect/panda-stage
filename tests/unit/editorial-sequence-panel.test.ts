@@ -4,7 +4,8 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { EditorialOccurrenceKeyRework } from '../../src/renderer/features/shots/EditorialOccurrenceKeyRework';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
-import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { DesktopAutomationRendererRequestSchema, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
+import { RehearsalDraftSchema, type RehearsalDraft } from '../../src/shared/desktop-automation-rehearsal-api';
 import { ProjectSchema } from '../../src/domain';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { EditorialSequencePanel } from '../../src/renderer/features/shots/EditorialSequencePanel';
@@ -218,5 +219,144 @@ it('switches the exact frozen original and candidate neighboring output frame th
     await click('采纳此出场');
     expect(editor.history.getSnapshot().undoCount).toBe(1);
     expect(editor.undo()).toBe(true); expect(editor.getSnapshot()!.project).toEqual(before.project);
+  } finally { await act(async () => root.unmount()); editor.clear(); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('GUI continues a returned archive by +2 frames, preserves independent expressions, accepts with single undo, and reports same-property conflicts (#2247)', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const base = buildProject(), sequenceId = crypto.randomUUID(), first = crypto.randomUUID(), second = crypto.randomUUID();
+  const exprEventId = crypto.randomUUID();
+  const angryExpr = base.characters[0]!.expressions![1]!;
+  const project = switchEditorialSequence(saveEditorialSequence(ProjectSchema.parse({
+    ...base,
+    shots: base.shots.map(shot => ({
+      ...shot,
+      durationMs: 2500,
+      layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? {
+        ...layer,
+        name: '麻袋',
+        shotMotion: {
+          tracks: [{
+            target: { kind: 'layer' as const, layerId: layer.id },
+            property: 'transform.offsetX' as const,
+            keys: [
+              { timeMs: 0, value: 240, interpolationToNext: 'linear' as const },
+              { timeMs: 375, value: 280, interpolationToNext: 'linear' as const },
+              { timeMs: 708, value: 341, interpolationToNext: 'linear' as const },
+              { timeMs: 958, value: 372, interpolationToNext: 'linear' as const },
+            ],
+          }],
+        },
+      } : layer),
+      timelineEvents: [{ id: exprEventId, type: 'expression' as const, layerId: IDS.layerChar, startMs: 542, endMs: 542, expressionId: angryExpr.id }],
+    })),
+  }), { id: sequenceId, name: '两次出场', occurrences: [first, second].map(id => ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000 })) }), sequenceId);
+
+  try {
+    editor.open('gui-return-retime.pandastage', project);
+    const session = { projectId: project.id, sessionId: crypto.randomUUID(), instanceId: editor.getProjectInstanceId()! };
+    const storedDrafts = new Map<string, RehearsalDraft>();
+    const send = vi.fn(async (command: { name: string; session?: typeof session; action?: Record<string, unknown> }): Promise<DesktopAutomationResult> => {
+      if (command.name === 'query') return { ok: true, data: { session } };
+      const action = command.action;
+      if (action?.kind === 'list-drafts') {
+        const summaries = [...storedDrafts.values()].map(draft => ({ id: draft.id, occurrenceKeyArchive: draft.occurrenceKeyArchive }));
+        return { ok: true, data: { status: 'retained-drafts', summaries, total: summaries.length } };
+      }
+      const rehearsalDraft = action?.kind === 'resume' && typeof action.draftId === 'string' ? storedDrafts.get(action.draftId) : undefined;
+      const reply = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        sessionId: session.sessionId, requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+        rehearsalDraft, command,
+      }), () => true);
+      if (reply.ok && action?.kind === 'retain' && reply.data.status === 'draft-ready') {
+        const parsed = RehearsalDraftSchema.parse(reply.data.retainedDraft);
+        storedDrafts.set(parsed.id, parsed);
+        return { ok: true, data: { status: 'retained', draftId: parsed.id, revision: reply.data.revision, reused: false } };
+      }
+      if (reply.ok && action?.kind === 'occurrence-key-accept' && reply.data.status === 'occurrence-key-accepted' && reply.data.retainedDraft) {
+        const parsed = RehearsalDraftSchema.parse(reply.data.retainedDraft);
+        storedDrafts.set(parsed.id, parsed);
+        return { ok: true, data: { ...reply.data, archiveStatus: 'retained', draftId: parsed.id } };
+      }
+      return reply;
+    });
+    vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: send } });
+
+    // Seed a returned archive through the real command path.
+    const startRes = await send({ name: 'rehearsal', session, action: {
+      kind: 'occurrence-key-start', expectedRevision: editor.getSnapshot()!.revision,
+      input: { projectId: project.id, sequenceId, occurrenceId: second, shotId: IDS.shot, layerId: IDS.layerAsset,
+        property: 'transform.offsetX', keyTimeMs: 708, startMs: 375, endMs: 959, value: 460,
+        protectedRanges: [{ startMs: 0, endMs: 330 }] },
+    } });
+    if (!startRes.ok) throw Error(startRes.message);
+    const setId = startRes.data.setId as string;
+    const revRes = await send({ name: 'rehearsal', session, action: {
+      kind: 'occurrence-key-review', setId, expectedRevision: editor.getSnapshot()!.revision, preview: 'candidate',
+    } });
+    if (!revRes.ok) throw Error(revRes.message);
+    const retRes = await send({ name: 'rehearsal', session, action: {
+      kind: 'retain', setId, candidateId: setId, expectedRevision: editor.getSnapshot()!.revision,
+      returnReview: { candidateTakeId: revRes.data.candidateTakeId as string, reason: '保留落点，只试晚两帧' },
+    } });
+    if (!retRes.ok) throw Error(retRes.message);
+    await send({ name: 'rehearsal', session, action: { kind: 'release', setId } });
+
+    // Move independent expression 542 -> 458ms.
+    editor.editProject(current => ProjectSchema.parse({
+      ...current,
+      shots: current.shots.map(shot => shot.id !== IDS.shot ? shot : {
+        ...shot,
+        timelineEvents: shot.timelineEvents.map(event => event.id === exprEventId ? { ...event, startMs: 458, endMs: 458 } : event),
+      }),
+    }), '怒吼提前两帧');
+    const liveBefore = editor.getSnapshot()!;
+
+    const Harness = () => createElement(EditorialOccurrenceKeyRework, {
+      snapshot: useSyncExternalStore(editor.subscribe, editor.getSnapshot)!, sequenceId, occurrenceId: second,
+    });
+    await act(async () => root.render(createElement(Harness)));
+    const button = (label: string) => [...host.querySelectorAll('button')].find(btn => btn.textContent === label);
+    const click = (label: string) => act(async () => button(label)!.click());
+
+    await click('查看留档');
+    const returnedButton = [...host.querySelectorAll('button')].find(btn => btn.textContent?.startsWith('已退回 · 麻袋'));
+    expect(returnedButton).toBeDefined();
+    await act(async () => returnedButton!.click());
+    expect(host.textContent).toContain('保留落点，只试晚两帧');
+    expect(button('按当前版本晚 2 帧')).toBeDefined();
+
+    await click('按当前版本晚 2 帧');
+    expect(host.textContent).toContain('708ms → 792ms');
+    expect(editor.getSnapshot()).toBe(liveBefore);
+
+    await click('按最新版本试看候选');
+    await click('采纳此出场');
+    const adopted = editor.getSnapshot()!.project;
+    expect(editorialClock(adopted).spans[0]!.shot.layers.find(l => l.id === IDS.layerAsset)!.shotMotion!.tracks[0]!.keys.map(k => k.timeMs))
+      .toEqual([0, 375, 708, 958]);
+    expect(editorialClock(adopted).spans[1]!.shot.layers.find(l => l.id === IDS.layerAsset)!.shotMotion!.tracks[0]!.keys.map(k => [k.timeMs, k.value]))
+      .toEqual([[0, 240], [375, 280], [792, 341], [958, 372]]);
+    expect(editorialClock(adopted).spans[1]!.shot.timelineEvents.find(e => e.id === exprEventId)).toMatchObject({ startMs: 458 });
+
+    // Single undo restores pre-accept project; re-opening returned archive after same-property edit shows conflict.
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(liveBefore.project);
+    await click('取消／释放');
+    await act(async () => {
+      editor.editProject(current => {
+        const next = structuredClone(current);
+        next.shots[0]!.layers.find(l => l.id === IDS.layerAsset)!.shotMotion!.tracks[0]!.keys[2]!.value = 400;
+        return next;
+      }, '导演手调同属性');
+    });
+    const afterConflictEdit = editor.getSnapshot()!;
+    await click('查看留档');
+    const returnedAgain = [...host.querySelectorAll('button')].find(btn => btn.textContent?.startsWith('已退回 · 麻袋'));
+    await act(async () => returnedAgain!.click());
+    await click('按当前版本晚 2 帧');
+    expect(host.textContent).toContain('保留当前手调');
+    expect(editor.getSnapshot()).toBe(afterConflictEdit);
   } finally { await act(async () => root.unmount()); editor.clear(); host.remove(); vi.unstubAllGlobals(); }
 });

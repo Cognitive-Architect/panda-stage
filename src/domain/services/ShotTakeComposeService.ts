@@ -2,7 +2,7 @@ import { OccurrenceKeyReworkInputSchema, OccurrenceSingleKeyReworkInputSchema, t
 export type { OccurrenceKeyReworkInput } from '../models/occurrenceKeyRework';
 import { verifyVisibleHandMark } from './ReviewMarkService';
 import { inspectGripSlip, inspectGripSlipVersions, resolveGripSlipVersions } from './GripSlipCheckService';
-import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from '../timeline/frame-grid';
 import { evaluateAnimationTrackAtTime } from '../evaluate-animation-core';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { assertShotEditable } from '../models/shotFinal';
@@ -486,6 +486,24 @@ function sameOrdinaryReworkBasis(original: Shot['layers'][number] | undefined, c
   return !!originalKeys && stableReceiptJson(originalKeys) === stableReceiptJson(neighborhood(liveTracks));
 }
 
+function layerMarkerSoundBasis(project: Project, shot: Shot, layerId: string, forbidAll: boolean) {
+  return (shot.effectCues ?? [])
+    .filter(cue => cue.layerIds.includes(layerId) || cue.sourceLayerId === layerId || cue.anchorLayerId === layerId)
+    .map(cue => {
+      const marker = shot.timelineMarkers?.find(row => row.id === cue.driver.id);
+      if (forbidAll || cue.driver.kind !== 'marker' || !marker || marker.footContact ||
+          !cue.audioClipIds.length || cue.parentKeys?.length || cue.eventIds.length)
+        throw Error(`「${cue.name}」涉及动作依赖，仅支持标记驱动的音效。`);
+      const audio = cue.audioClipIds.map(id => {
+        const clip = shot.audioClips.find(row => row.id === id);
+        const asset = project.assets.find(row => row.id === clip?.assetId);
+        if (!clip || asset?.kind !== 'audio') throw Error(`「${cue.name}」缺少音效片段或素材。`);
+        return { clip, asset };
+      });
+      return { cue, marker, audio };
+    });
+}
+
 /** Source-local half-open permission, interpreted using the pinned output occurrence clock.
  * Read-only, explicitly authorized adjustment of an existing ordinary
  * horizontal motion key in one occurrence. The frozen project is the
@@ -520,22 +538,8 @@ function planOccurrenceSingleKeyRework(frozen: Project, current: Project, raw: O
     const originalLayer = getLayer(old.span.shot), layer = getLayer(live.span.shot);
     // A marker clocks its sound independently of a root X value. Compare the
     // resolved take, including the actual recording and its per-take offset.
-    const soundBasis = (project: Project, shot: Shot) => (shot.effectCues ?? [])
-      .filter(cue => cue.layerIds.includes(input.layerId) || cue.sourceLayerId === input.layerId || cue.anchorLayerId === input.layerId)
-      .map(cue => {
-        const marker = shot.timelineMarkers?.find(row => row.id === cue.driver.id);
-        if (input.gripProof || cue.driver.kind !== 'marker' || !marker || marker.footContact ||
-            !cue.audioClipIds.length || cue.parentKeys?.length || cue.eventIds.length)
-          throw Error(`「${cue.name}」涉及动作依赖，仅支持标记驱动的音效。`);
-        const audio = cue.audioClipIds.map(id => {
-          const clip = shot.audioClips.find(row => row.id === id);
-          const asset = project.assets.find(row => row.id === clip?.assetId);
-          if (!clip || asset?.kind !== 'audio') throw Error(`「${cue.name}」缺少音效片段或素材。`);
-          return { clip, asset };
-        });
-        return { cue, marker, audio };
-      });
-    if (stableReceiptJson(soundBasis(frozen, old.span.shot)) !== stableReceiptJson(soundBasis(current, live.span.shot)))
+    if (stableReceiptJson(layerMarkerSoundBasis(frozen, old.span.shot, input.layerId, Boolean(input.gripProof))) !==
+        stableReceiptJson(layerMarkerSoundBasis(current, live.span.shot, input.layerId, Boolean(input.gripProof))))
       return conflict(`「${layer?.name}」的联动标记、音效绑定或录音已变化。`);
     if (!layer || layer.locked || layer.source.kind !== 'asset' || layer.parentLayerId || layer.parentKeys?.length ||
       layer.animationTimeLink || layer.maskTargets !== undefined || layer.pinWarp || layer.particleEmitter ||
@@ -560,6 +564,12 @@ function planOccurrenceSingleKeyRework(frozen: Project, current: Project, raw: O
     const keyLabel = `「${layer.name}」横移 ${input.keyTimeMs} ms`;
     if (!key || !before || !after || key.dialogueAnchorId || before.timeMs < input.startMs || after.timeMs >= input.endMs)
       return conflict(keyLabel + ' 的相邻插值范围超出授权，或者缺少稳定原键。');
+    if (input.targetTimeMs !== undefined) {
+      if (!isValidFrameTime(input.targetTimeMs, current.fps))
+        return conflict(`${keyLabel} 的目标时刻 ${input.targetTimeMs} ms 不在有效帧网格上（授权源区间 ${input.startMs}–${input.endMs} ms）。`);
+      if (input.targetTimeMs <= before.timeMs || input.targetTimeMs >= after.timeMs)
+        return conflict(`${keyLabel} 移至 ${input.targetTimeMs} ms 会跨越相邻键（合法源区间 ${before.timeMs}–${after.timeMs} ms）。`);
+    }
     const protection = input.protectedRanges?.find(range => range.endMs > live.span.shot.durationMs ||
       range.startMs <= after.timeMs && range.endMs > before.timeMs);
     if (protection) {
@@ -624,7 +634,10 @@ function planOccurrenceSingleKeyRework(frozen: Project, current: Project, raw: O
     }
     const materialize = (project: Project, shot: Shot): Project => ({ ...project, shots: project.shots.map(row => row.id === shot.id ? shot : row) });
     const base = materialize(frozen, old.span.shot), latest = materialize(current, live.span.shot);
-    const proposed = editAnimationPropertyKey(base, { shotId: input.shotId, target, property: input.property, keyTimeMs: input.keyTimeMs }, { value: input.value });
+    const keyChange = input.targetTimeMs !== undefined && input.targetTimeMs !== input.keyTimeMs
+      ? { timeMs: input.targetTimeMs, value: input.value }
+      : { value: input.value };
+    const proposed = editAnimationPropertyKey(base, { shotId: input.shotId, target, property: input.property, keyTimeMs: input.keyTimeMs }, keyChange);
     const changes = rehearsalChanges(base, proposed, [input.shotId]);
     if (!changes.length) return conflict('没有实际动作差异。');
     const rebased = applyRehearsalChanges(latest, changes, { requireSemanticBaseline: true });
@@ -894,22 +907,35 @@ export function inspectOccurrenceKeyNeighborhood(project: Project, input: Occurr
 }
 export type OccurrenceKeyNeighborhood = NonNullable<ReturnType<typeof inspectOccurrenceKeyNeighborhood>>;
 
-/** Require the same exact source object/key clock on both independently resolved Takes. */
+/** Require the same exact source object/key clock on both independently resolved Takes.
+ * When retiming, locate the moved key at targetTimeMs on the candidate while verifying
+ * identical neighboring keys and output windows, then pick an actually changed shared frame. */
 export function compareOccurrenceKeyNeighborhood(original: Project, candidate: Project, input: OccurrenceKeyReworkInput) {
   if (input.property !== 'transform.offsetX') return;
-  const left = readOccurrenceKeyNeighborhood(original, input), right = readOccurrenceKeyNeighborhood(candidate, input);
+  const candidateKeyTimeMs = input.targetTimeMs ?? input.keyTimeMs;
+  const retimed = candidateKeyTimeMs !== input.keyTimeMs;
+  const left = readOccurrenceKeyNeighborhood(original, input);
+  const right = readOccurrenceKeyNeighborhood(candidate, { ...input, keyTimeMs: candidateKeyTimeMs });
   if (!left || !right) return;
   const a = left.neighborhood, b = right.neighborhood;
   const timing = (row: OccurrenceKeyNeighborhood) => ({ window: row.sourceWindow, outputWindow: row.outputWindow,
     keys: row.keys.map(({ sourceTimeMs, output }) => ({ sourceTimeMs, output })), frames: row.frames });
-  if (stableReceiptJson(timing(a)) !== stableReceiptJson(timing(b))) return;
+  if (!retimed) {
+    if (stableReceiptJson(timing(a)) !== stableReceiptJson(timing(b))) return;
+  } else {
+    const boundary = (row: OccurrenceKeyNeighborhood) => ({
+      window: row.sourceWindow,
+      outputWindow: row.outputWindow,
+      before: { sourceTimeMs: row.keys[0]!.sourceTimeMs, output: row.keys[0]!.output },
+      after: { sourceTimeMs: row.keys[2]!.sourceTimeMs, output: row.keys[2]!.output },
+    });
+    if (stableReceiptJson(boundary(a)) !== stableReceiptJson(boundary(b))) return;
+  }
   // A mapped authored key is not proof that a delivered sample changed. Test
-  // the closest eligible samples on BOTH sides using the native track evaluator;
-  // a single value edit with unchanged easing has its largest influence near
-  // that key. Adjacent unchanged endpoints, skipped keys and net-zero are not
-  // confirmation evidence. No source/neighbor position is fabricated if neither
-  // candidate sample has a proven value difference.
-  const center = left.nearest(input.keyTimeMs, row => {
+  // the closest eligible samples on BOTH sides using the native track evaluator.
+  // Adjacent unchanged endpoints, skipped keys and net-zero are not confirmation
+  // evidence. No source/neighbor position is fabricated if no sample changed.
+  const changedAt = (row: NonNullable<ReturnType<typeof left.sample>>) => {
     const paired = right.sample(row.frame);
     if (!paired || paired.timeMs !== row.timeMs || paired.sourceTimeMs !== row.sourceTimeMs) return false;
     const before = evaluateAnimationTrackAtTime(left.track, row.sourceTimeMs), after = evaluateAnimationTrackAtTime(right.track, paired.sourceTimeMs);
@@ -919,14 +945,138 @@ export function compareOccurrenceKeyNeighborhood(original: Project, candidate: P
       const rightX = evaluateShotAtTime(right.shot, paired.sourceTimeMs, candidate).layers.find(layer => layer.id === input.layerId)?.x;
       return leftX !== undefined && rightX !== undefined && Number.isFinite(leftX) && Number.isFinite(rightX) && leftX !== rightX;
     } catch { return false; }
-  });
+  };
+  let center = left.nearest(candidateKeyTimeMs, changedAt);
+  if (!center && retimed) {
+    center = left.nearest(input.keyTimeMs, changedAt);
+    if (!center && a.outputWindow) {
+      let best: { row: NonNullable<ReturnType<typeof left.sample>>; distance: number } | undefined;
+      for (let frame = a.outputWindow.startFrame; frame < a.outputWindow.endFrame; frame++) {
+        const row = left.sample(frame);
+        if (!row || row.sourceTimeMs < a.sourceWindow.startMs || row.sourceTimeMs >= a.sourceWindow.endMs || !changedAt(row)) continue;
+        const distance = Math.abs(row.sourceTimeMs - candidateKeyTimeMs);
+        if (!best || distance < best.distance) best = { row, distance };
+      }
+      center = best?.row;
+    }
+  }
   const frames = [-1, 0, 1].map(offset => {
     const sample = center && left.sample(center.frame + offset), paired = center && right.sample(center.frame + offset);
     return { offset, sample: sample && paired && sample.timeMs === paired.timeMs && sample.sourceTimeMs === paired.sourceTimeMs ? sample : undefined };
   });
-  return { originalTakeId: a.takeId, candidateTakeId: b.takeId, ...timing(a), frames, originalKeys: a.keys, candidateKeys: b.keys };
+  return { originalTakeId: a.takeId, candidateTakeId: b.takeId, window: a.sourceWindow, outputWindow: a.outputWindow,
+    keys: b.keys.map(({ sourceTimeMs, output }) => ({ sourceTimeMs, output })), frames, originalKeys: a.keys, candidateKeys: b.keys };
 }
 export type OccurrenceKeyComparison = NonNullable<ReturnType<typeof compareOccurrenceKeyNeighborhood>>;
+
+export interface ReturnedOccurrenceRetimeBasis {
+  input: OccurrenceSingleKeyReworkInput;
+  archivedShot: Shot;
+  originalValue: number;
+  archivedLayerName: string;
+  /** Effective take resolved at return time (`occurrence.takeId ?? shotTakeSet.activeId`). */
+  archivedEffectiveTakeId?: string;
+  /** Explicit occurrence pin (`occurrence.takeId`) recorded in the comparison baseline, if any. */
+  archivedPinnedTakeId?: string;
+  /** Frozen image/audio asset records from the retained archive, when present. */
+  archivedAssets?: readonly Project['assets'][number][];
+  deltaFrames: number;
+}
+
+/** Continue a returned ordinary horizontal-key archive by shifting the live key
+ * in source frames while preserving its current value and unrelated edits.
+ * Rejects same-property mutations, deleted/moved keys, replaced occurrences,
+ * archived media changes, adjacent-key collisions, and protected-range overlaps with exact scope. */
+export function planReturnedOccurrenceRetime(
+  current: Project,
+  basis: ReturnedOccurrenceRetimeBasis,
+  createId = () => crypto.randomUUID(),
+) {
+  const { input } = basis;
+  const scopeLabel = `授权源区间 ${input.startMs}–${input.endMs} ms`;
+  const conflict = (reason: string) => ({
+    status: 'conflict' as const, reason,
+    occurrenceId: input.occurrenceId, layerId: input.layerId, property: input.property,
+    startMs: input.startMs, endMs: input.endMs,
+  });
+  try {
+    const parsed = OccurrenceSingleKeyReworkInputSchema.parse(input);
+    if (current.id !== parsed.projectId || parsed.gripProof ||
+        !Number.isSafeInteger(basis.deltaFrames) || basis.deltaFrames === 0) {
+      return conflict(`「${basis.archivedLayerName}」原退回留档不适用于改时续改（${scopeLabel}）。`);
+    }
+    const live = resolveOccurrenceExclusiveBounds(current, parsed.sequenceId, parsed.occurrenceId);
+    if (live.span.shot.id !== parsed.shotId) {
+      return conflict(`「${basis.archivedLayerName}」原出场已替换为其他镜头（${scopeLabel}）。`);
+    }
+    const liveEffectiveTakeId = live.picked.takeId ?? live.existing?.activeId;
+    if ((basis.archivedEffectiveTakeId !== undefined && liveEffectiveTakeId !== basis.archivedEffectiveTakeId) ||
+        (basis.archivedPinnedTakeId !== undefined && live.picked.takeId !== basis.archivedPinnedTakeId) ||
+        (basis.archivedEffectiveTakeId === undefined && live.picked.takeId !== undefined)) {
+      return conflict(`「${basis.archivedLayerName}」原出场已替换为其他演法，拒绝续改（${scopeLabel}）。`);
+    }
+    if (parsed.startMs < live.sourceMin || parsed.endMs > live.sourceMax ||
+        parsed.startMs < live.span.sourceInMs || parsed.endMs > live.span.sourceOutMs) {
+      return conflict(`「${basis.archivedLayerName}」原出场的剪辑范围已变化（${scopeLabel}）。`);
+    }
+    const archivedLayer = basis.archivedShot.layers.find(row => row.id === parsed.layerId);
+    const liveLayer = live.span.shot.layers.find(row => row.id === parsed.layerId);
+    if (!archivedLayer || !liveLayer) {
+      return conflict(`「${basis.archivedLayerName}」在当前出场已不存在（${scopeLabel}）。`);
+    }
+    const liveTrack = liveLayer.shotMotion?.tracks.find(row =>
+      row.target.kind === 'layer' && row.target.layerId === liveLayer.id && row.property === parsed.property);
+    const liveKey = liveTrack?.keys.find(row => row.timeMs === parsed.keyTimeMs);
+    if (!liveKey) {
+      return conflict(`「${liveLayer.name}」横移 ${parsed.keyTimeMs} ms 的原键已删除或移位（${scopeLabel}）。`);
+    }
+    if (liveKey.value !== basis.originalValue) {
+      return conflict(`「${liveLayer.name}」横移 ${parsed.keyTimeMs} ms 已由其他编辑改为 ${liveKey.value}（原 ${basis.originalValue}），保留当前手调（${scopeLabel}）。`);
+    }
+    if (!sameOrdinaryReworkBasis(archivedLayer, liveLayer, parsed.keyTimeMs, false)) {
+      return conflict(`「${liveLayer.name}」横移 ${parsed.keyTimeMs} ms 的原键、相邻插值或对象依赖已变更（${scopeLabel}）。`);
+    }
+    if (liveLayer.source.kind === 'asset' && basis.archivedAssets?.length) {
+      const liveAssetId = liveLayer.source.assetId;
+      const archivedAsset = basis.archivedAssets.find(row => row.id === liveAssetId);
+      const liveAsset = current.assets.find(row => row.id === liveAssetId);
+      if (archivedAsset && stableReceiptJson(archivedAsset) !== stableReceiptJson(liveAsset)) {
+        return conflict(`「${liveLayer.name}」的素材身份已变更（${scopeLabel}）。`);
+      }
+    }
+    const archivedProject = basis.archivedAssets?.length
+      ? { ...current, assets: [...basis.archivedAssets, ...current.assets.filter(row => !basis.archivedAssets!.some(saved => saved.id === row.id))] }
+      : current;
+    if (stableReceiptJson(layerMarkerSoundBasis(archivedProject, basis.archivedShot, parsed.layerId, false)) !==
+        stableReceiptJson(layerMarkerSoundBasis(current, live.span.shot, parsed.layerId, false))) {
+      return conflict(`「${liveLayer.name}」的联动标记、音效绑定或录音已变化（${scopeLabel}）。`);
+    }
+    const targetFrame = frameIndexForTimeMs(parsed.keyTimeMs, current.fps) + basis.deltaFrames;
+    if (targetFrame < 0) {
+      return conflict(`「${liveLayer.name}」横移 ${parsed.keyTimeMs} ms 移时超出零帧（${scopeLabel}）。`);
+    }
+    const targetTimeMs = frameTimeMs(targetFrame, current.fps);
+    const nextInput: OccurrenceSingleKeyReworkInput = {
+      projectId: current.id,
+      sequenceId: parsed.sequenceId,
+      occurrenceId: parsed.occurrenceId,
+      shotId: parsed.shotId,
+      layerId: parsed.layerId,
+      property: 'transform.offsetX',
+      keyTimeMs: parsed.keyTimeMs,
+      targetTimeMs,
+      startMs: parsed.startMs,
+      endMs: parsed.endMs,
+      value: liveKey.value,
+      ...(parsed.protectedRanges?.length ? { protectedRanges: parsed.protectedRanges } : {}),
+    };
+    const planned = planOccurrenceSingleKeyRework(current, current, nextInput, createId);
+    if (planned.status !== 'ready') return planned;
+    return { ...planned, input: nextInput };
+  } catch (error) {
+    return conflict(`「${basis.archivedLayerName}」${error instanceof Error ? error.message : '候选无法重建。'}（${scopeLabel}）`);
+  }
+}
 
 export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: OccurrenceKeyReworkInput,
   createId = () => crypto.randomUUID()) {

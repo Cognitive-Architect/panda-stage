@@ -17,6 +17,7 @@ import { readRigidOcclusionContour } from '../../src/main/ipc/desktop-automation
 import { inspectGripSlip } from '../../src/domain/services/GripSlipCheckService';
 import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { LayerMotionService, ShotService } from '../../src/domain';
 import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
@@ -4807,4 +4808,151 @@ it.each(['initially-missing', 'fully-ready', 'preserved'] as const)(
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)?.source)
       .toMatchObject({ kind: 'character', characterId: actorIds[1] });
   } finally { client.stop(); wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('continues a returned occurrence-key archive by +2 frames across the Main draft store and IPC stream (#2247)', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-occurrence-retime-stream-'));
+  const root = path.join(dir, 'episode.pandastage');
+  const projects = new ProjectService();
+  const created = await projects.create(root, { name: '出场续改流' });
+  const fixture = buildProject();
+  const plate = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  const imageHash = createHash('sha256').update(plate).digest('hex');
+  const sequenceId = randomUUID(), first = randomUUID(), second = randomUUID(), exprEventId = randomUUID();
+  const angryExpr = fixture.characters[0]!.expressions![1]!;
+  const project = ProjectSchema.parse({
+    ...fixture,
+    id: created.project.id,
+    assets: fixture.assets.map(asset => ({
+      ...asset,
+      ...(asset.kind === 'image' && { width: 16, height: 12 }),
+      sha256: imageHash,
+      relativePath: 'assets/' + asset.relativePath,
+    })),
+    shots: fixture.shots.map(shot => ({
+      ...shot,
+      durationMs: 2500,
+      layers: shot.layers.map(layer => layer.id !== IDS.layerAsset ? layer : {
+        ...layer,
+        name: '麻袋',
+        shotMotion: {
+          tracks: [{
+            target: { kind: 'layer' as const, layerId: layer.id },
+            property: 'transform.offsetX' as const,
+            keys: [
+              { timeMs: 0, value: 240, interpolationToNext: 'linear' as const },
+              { timeMs: 375, value: 280, interpolationToNext: 'linear' as const },
+              { timeMs: 708, value: 341, interpolationToNext: 'linear' as const },
+              { timeMs: 958, value: 372, interpolationToNext: 'linear' as const },
+            ],
+          }],
+        },
+      }),
+      timelineEvents: [{ id: exprEventId, type: 'expression' as const, layerId: IDS.layerChar, startMs: 542, endMs: 542, expressionId: angryExpr.id }],
+    })),
+    activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{
+      id: sequenceId, name: '两次出场',
+      occurrences: [first, second].map(id => ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000 })),
+    }],
+  });
+  for (const asset of project.assets) await writeFile(path.join(root, asset.relativePath), plate);
+  await projects.save(root, project);
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, () => true);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+      lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  });
+  const client = startClient(wire.file);
+  let session = { sessionId: wire.sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const send = async (action: object) => (await client.send({
+    name: 'rehearsal', session, action: { expectedRevision: editorProjectStore.getSnapshot()!.revision, ...action },
+  })).result as DesktopAutomationResult;
+
+  try {
+    const started = await send({
+      kind: 'occurrence-key-start',
+      input: {
+        projectId: project.id, sequenceId, occurrenceId: second, shotId: IDS.shot, layerId: IDS.layerAsset,
+        property: 'transform.offsetX', keyTimeMs: 708, startMs: 375, endMs: 959, value: 460,
+        protectedRanges: [{ startMs: 0, endMs: 330 }],
+      },
+    });
+    expect(started).toMatchObject({ ok: true, data: { status: 'occurrence-key-proposed' } });
+    if (!started.ok) throw Error(started.message);
+    const oldSetId = started.data.setId as string;
+    const reviewedOld = await send({ kind: 'occurrence-key-review', setId: oldSetId, preview: 'candidate' });
+    if (!reviewedOld.ok) throw Error(reviewedOld.message);
+    const oldTakeId = reviewedOld.data.candidateTakeId as string;
+    const returned = await send({
+      kind: 'retain', setId: oldSetId, candidateId: oldSetId,
+      returnReview: { candidateTakeId: oldTakeId, reason: '袋口留空，只试晚两帧' },
+    });
+    expect(returned).toMatchObject({ ok: true, data: { status: 'retained', draftId: oldTakeId } });
+    await send({ kind: 'release', setId: oldSetId });
+
+    // Reopen project and independently shift expression 542 -> 458ms.
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    session = { ...session, instanceId: editorProjectStore.getProjectInstanceId()! };
+    editorProjectStore.editProject(current => ProjectSchema.parse({
+      ...current,
+      shots: current.shots.map(shot => shot.id !== IDS.shot ? shot : {
+        ...shot,
+        timelineEvents: shot.timelineEvents.map(event => event.id === exprEventId ? { ...event, startMs: 458, endMs: 458 } : event),
+      }),
+    }), '怒吼提前两帧');
+    const liveBefore = editorProjectStore.getSnapshot()!.project;
+
+    // Unknown draft ID is rejected by Main before reaching Renderer.
+    expect(await send({
+      kind: 'resume', draftId: randomUUID(),
+      occurrenceContinue: { sequenceId, occurrenceId: second, deltaFrames: 2 },
+    })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+    // Historical comparison remains readable after independent expression edit.
+    expect(await send({
+      kind: 'resume', draftId: oldTakeId,
+      occurrencePreview: { variant: 'candidate', sequenceId, occurrenceId: second },
+    })).toMatchObject({ ok: true, data: { status: 'occurrence-key-archive', previewAvailable: true, previewed: true } });
+
+    // Continue by +2 frames through Main's verified draft store.
+    const continued = await send({
+      kind: 'resume', draftId: oldTakeId,
+      occurrenceContinue: { sequenceId, occurrenceId: second, deltaFrames: 2 },
+    });
+    expect(continued).toMatchObject({
+      ok: true,
+      data: {
+        status: 'occurrence-key-proposed',
+        continuedFromDraftId: oldTakeId,
+        scope: { keyTimeMs: 708, targetTimeMs: 792, value: 341, startMs: 375, endMs: 959, protectedRanges: [{ startMs: 0, endMs: 330 }] },
+      },
+    });
+    if (!continued.ok) throw Error(continued.message);
+    const nextSetId = continued.data.setId as string;
+    const reviewedNext = await send({ kind: 'occurrence-key-review', setId: nextSetId, preview: 'candidate' });
+    expect(reviewedNext).toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed', previewed: true, candidatePreviewRequested: true } });
+    if (!reviewedNext.ok) throw Error(reviewedNext.message);
+    const accepted = await send({
+      kind: 'occurrence-key-accept', setId: nextSetId,
+      candidateTakeId: reviewedNext.data.candidateTakeId, confirm: true,
+    });
+    expect(accepted).toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', archiveStatus: 'retained' } });
+    const spans = editorialClock(editorProjectStore.getSnapshot()!.project).spans;
+    expect(spans[0]!.shot.layers.find(row => row.id === IDS.layerAsset)!.shotMotion!.tracks[0]!.keys.map(k => k.timeMs))
+      .toEqual([0, 375, 708, 958]);
+    expect(spans[1]!.shot.layers.find(row => row.id === IDS.layerAsset)!.shotMotion!.tracks[0]!.keys.map(k => [k.timeMs, k.value]))
+      .toEqual([[0, 240], [375, 280], [792, 341], [958, 372]]);
+    expect(spans[1]!.shot.timelineEvents.find(event => event.id === exprEventId)).toMatchObject({ startMs: 458 });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(liveBefore);
+  } finally {
+    client.stop(); wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true });
+  }
 });
