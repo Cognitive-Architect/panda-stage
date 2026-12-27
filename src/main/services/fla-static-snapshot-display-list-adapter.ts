@@ -2000,10 +2000,13 @@ function interpolateClassicMotionFrameFilter(
     return { ok: false, message: 'motion filter progress must be finite and within 0..1' };
   }
   if (startFilter.filter?.kind === 'glow' || endFilter.filter?.kind === 'glow') {
-    // Both values have been normalized by the instance-filter reader. Retain
-    // an authored static glow; never invent values for an animated effect.
-    if (JSON.stringify(startFilter.filter) === JSON.stringify(endFilter.filter)) return startFilter;
-    return { ok: false, message: 'unsupported frame filter interpolation: changing GlowFilter' };
+    // The two radii follow the same eased tween as Blur. Preserve the
+    // authored colour, opacity and composition only if both ends agree.
+    const a = startFilter.filter, b = endFilter.filter;
+    if (a?.kind !== 'glow' || b?.kind !== 'glow' ||
+        !classicMotionStaticFiltersMatch([{ ...a, blurX: b.blurX, blurY: b.blurY }], [b])) {
+      return { ok: false, message: 'unsupported frame filter interpolation: changing GlowFilter' };
+    }
   }
   const from = startFilter.filter ?? { blurX: 0, blurY: 0, quality: 'low' as const, enabled: true as const, kind: 'blur' as const };
   const to = endFilter.filter ?? { blurX: 0, blurY: 0, quality: 'low' as const, enabled: true as const, kind: 'blur' as const };
@@ -2047,7 +2050,8 @@ function classicMotionStaticFiltersMatch(
     const end = endFilters[index]!;
     if (start.kind !== end.kind || start.enabled !== end.enabled) return false;
     if (!start.enabled) return true;
-    return start.blurX === end.blurX &&
+    return !!start.inner === !!end.inner && !!start.knockout === !!end.knockout &&
+      start.blurX === end.blurX &&
       start.blurY === end.blurY &&
       start.color.toLowerCase() === end.color.toLowerCase() &&
       start.alpha === end.alpha &&
