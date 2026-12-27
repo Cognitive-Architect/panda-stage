@@ -26,7 +26,8 @@ const names: Record<Mode, string> = { graphic: '原生元件', sequence: '逐帧
 const order: Mode[] = ['graphic', 'sequence', 'snapshot'];
 const activities = { search: '查找中', preview: '预览中', prepare: '准备中', commit: '正在放入镜头' } as const;
 
-export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, onClose, setBusy, lastSearch, docked, onExpand }: {
+export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, onClose, setBusy, lastSearch, docked, onExpand, initialShelf }: {
+  initialShelf?: boolean;
   docked?: boolean;
   onExpand?(): void;
   directory: string;
@@ -52,7 +53,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [view, setView] = useState(initialView);
   const [leftWidth, setLeftWidth] = useState(14);
   const [rightWidth, setRightWidth] = useState(29);
-  const [shelf, setShelf] = useState(false);
+  const [shelf, setShelf] = useState(!!initialShelf);
+  const [savedStill, setSavedStill] = useState<string>();
   const [shelfQuery, setShelfQuery] = useState('');
   const [shelfRevision, setShelfRevision] = useState(0);
   const [kept, setKept] = useState<string>();
@@ -180,7 +182,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
 
   useEffect(() => {
     input.current?.focus();
-    void find();
+    if (!initialShelf) void find();
     return () => {
       generation.current++;
       void invoke({ kind: 'cancel' }).catch(() => undefined);
@@ -188,10 +190,24 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     // Remounting for a different library token starts a fresh, bounded search.
   }, [libraryToken]);
 
+  async function showStored(item: FlaLibraryCandidate, cardId: string, savedFrame: number) {
+    const id = restart('preview');
+    setSelected(item);
+    setPreview(undefined);
+    setPaired(undefined);
+    setSavedStill(undefined);
+    setFrame(savedFrame);
+    try {
+      const cover = await invoke({ kind: 'shelf', action: { type: 'cover', id: cardId } });
+      if (id === generation.current && cover?.kind === 'thumbnail') setSavedStill(cover.pngBase64);
+    } catch (error) { failed(error, id); }
+    finally { finish(id); }
+  }
+
   async function show(item: FlaLibraryCandidate, index?: number, savedFrame?: number,
     reconnect?: () => Promise<FlaLibraryCandidate>) {
     const id = restart('preview');
-    if (index === undefined) { setSelected(item); setPreview(undefined); setPaired(undefined); }
+    if (index === undefined) { setSelected(item); setSavedStill(undefined); setPreview(undefined); setPaired(undefined); }
     try {
       if (reconnect) {
         setFrame(savedFrame ?? 0);
@@ -467,7 +483,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           onPick={item => void show(item, undefined, item.code === actor.anchor.code ? actor.frame : undefined)} />}
         {viewingShelf && <ArsenalShelf draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
           isSelected={card => selectedSymbol(card.candidate, selected) && frame === card.frameIndex}
-          onPick={(card, resolve) => void show(card.candidate, undefined, card.frameIndex, resolve)} />}
+          onPick={(card, resolve) => resolve ? void show(card.candidate, undefined, card.frameIndex, resolve)
+            : void showStored(card.candidate, card.id, card.frameIndex)} />}
         {viewingSymbols && source && <div className="arsenal-scope">
           <IconButton aria-label="返回图片" title="返回图片" icon={<ArrowLeft size={16} />} disabled={!!activity}
             variant="secondary" onClick={() => switchTo(true)} />
@@ -521,6 +538,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         <div className="fla-symbol-view" data-paired={!!(paired && preview)}>
           <div className="fla-symbol-image" onClick={() => { if (preview && !locked) openQuick(); }}>
             {preview && selected ? <img src={'data:image/png;base64,' + preview.pngBase64} alt={selected.libraryItemName} />
+              : viewingShelf && savedStill && selected ? <img src={'data:image/png;base64,' + savedStill} alt={selected.libraryItemName} />
               : <Image size={36} aria-hidden="true" />}
             {preview && paired && <small>元件</small>}
           </div>

@@ -13,7 +13,7 @@ type Group = NonNullable<Extract<ArsenalShelfAction, { type: 'list' }>['group']>
 const groups = { active: '本轮保留', favorites: '收藏', approved: '已认可', locked: '已锁定', excluded: '本轮排除', all: '全部记录' };
 
 export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revision, draggable, onQuery }: {
-  invoke: Invoke; onPick(card: ArsenalCard, resolve: () => Promise<ArsenalCard['candidate']>): void; isSelected(card: ArsenalCard): boolean;
+  invoke: Invoke; onPick(card: ArsenalCard, resolve?: () => Promise<ArsenalCard['candidate']>): void; isSelected(card: ArsenalCard): boolean;
   locked: boolean; query: string; revision: number; draggable?: boolean; onQuery?(value: string): void;
 }) {
   const [group, setGroup] = useState<Group>('active');
@@ -30,7 +30,8 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
   const [batch, setBatch] = useState(false);
   const saved = filters.find(filter => filter.group === group && filter.query === query.trim());
   const ticket = useRef(0);
-  const motion = useArsenalMotion(invoke, busy || locked);
+  const [offline, setOffline] = useState(false);
+  const motion = useArsenalMotion(invoke, busy || locked || offline);
   useEffect(() => motion.stop, [motion.stop, pair, query, items]);
 
   async function read(offset = 0) {
@@ -40,6 +41,7 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
     try {
       const response = await invoke({ kind: 'shelf', action: { type: 'list', group, offset, ...(query.trim() ? { query: query.trim() } : {}) } });
       if (ticket.current !== id || response?.kind !== 'shelf') return;
+      setOffline(!!response.offline);
       if (response.filters) setFilters(response.filters);
       if (response.actors) setActors(response.actors);
       setItems(old => offset ? [...old, ...response.items] : response.items);
@@ -150,8 +152,9 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
         icon={saved ? <BookmarkMinus size={16} /> : <BookmarkPlus size={16} />} onClick={() => void saveFilter()} />}
       <IconButton aria-label="刷新选集" title="刷新选集" variant="secondary" disabled={busy}
         icon={<RefreshCw size={16} />} onClick={() => void read()} />
+      {offline ? <span role="status" title="接回素材目录后刷新选集">离线</span> :
       <IconButton aria-label="悬停试播" aria-pressed={motion.enabled} title={motion.enabled ? '关闭悬停试播' : '开启悬停试播'}
-        icon={<Play size={16} />} variant={motion.enabled ? 'primary' : 'secondary'} onClick={motion.toggle} />
+        icon={<Play size={16} />} variant={motion.enabled ? 'primary' : 'secondary'} onClick={motion.toggle} />}
       {pair && comparison.tools(selection.some((item, index) => index % 2 === 0 && !!item.originalSize && !!selection[index + 1]?.originalSize))}
       {undo && <IconButton aria-label="撤销选集修改" title="撤销选集修改" variant="secondary"
         disabled={busy} icon={<Undo2 size={16} />} onClick={() => void (Array.isArray(undo) ? applyBatch(undo, true) : change(undo))} />}
@@ -167,10 +170,10 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
       onApply={edits => void applyBatch(edits)} onClose={() => setBatch(false)} />}
     {error && <span role="alert">{error}</span>}
     <div className="arsenal-shelf-list" data-compare={pair}>
-      {matches.map((card, index) => <ShelfItem key={card.id} draggable={draggable} card={card} invoke={invoke}
+      {matches.map((card, index) => <ShelfItem key={card.id} draggable={draggable && !offline} card={card} invoke={invoke}
         comparison={pair ? comparison : undefined} peer={pair ? matches[index % 2 ? index - 1 : index + 1] : undefined}
         motion={motion} hover={() => motion.start(pair ? matches.slice(index - index % 2, index - index % 2 + 2) : [card])}
-        press={() => onPick(card, () => reconnect(card))} selected={isSelected(card)} locked={busy || locked}
+        press={() => onPick(card, offline ? undefined : () => reconnect(card))} selected={isSelected(card)} locked={busy || locked}
         checked={compared.includes(card.id)} compare={() => {
           setPair(false);
           setCompared(previous => previous.includes(card.id) ? previous.filter(id => id !== card.id) : [...previous, card.id]);

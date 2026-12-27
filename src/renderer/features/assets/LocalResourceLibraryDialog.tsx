@@ -27,7 +27,7 @@ type PurgeTarget = { libraryToken: string; entryId: string; versionId: string; n
 const samePurgeTarget = (a: PurgeTarget | undefined, b: PurgeTarget | undefined) =>
   !!a && !!b && a.libraryToken === b.libraryToken && a.entryId === b.entryId && a.versionId === b.versionId;
 
-type Catalog = { libraryToken: string; directoryName: string; entries: ResourceLibraryEntry[] };
+type Catalog = { offline?: true; libraryToken: string; directoryName: string; entries: ResourceLibraryEntry[] };
 
 const resourceNames: Record<ResourceLibraryResourceKind, string> = {
   character: '角色', image: '图片', audio: '声音', animation: 'Graphic / 动画', 'whole-shot': '完整镜头', composition: '可编辑合成',
@@ -182,7 +182,10 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
     let cancelled = false;
     const api = window.pandaStage.projectResourceImport.library;
     void api?.({ kind: 'resume' }).then(result => {
-      if (!cancelled && isCurrent() && result.status === 'catalog') setCatalog(previous => previous ?? result);
+      if (!cancelled && isCurrent() && result.status === 'catalog') {
+        if (!liveCatalog.current && result.offline) setShowSymbols(true);
+        setCatalog(previous => previous ?? result);
+      }
     }).catch(() => undefined);
     return () => {
       cancelled = true;
@@ -459,7 +462,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
           <Button disabled={busy} variant="secondary" onClick={onClose}>关闭</Button>
         </div>
       </header>
-      {showSymbols && catalog ? <FlaSymbolBrowser key={catalog.libraryToken} libraryToken={catalog.libraryToken} directory={catalog.directoryName}
+      {showSymbols && catalog ? <FlaSymbolBrowser key={catalog.libraryToken} libraryToken={catalog.libraryToken} directory={catalog.directoryName} initialShelf={catalog.offline}
         docked={docked} onExpand={() => setDocked(false)}
         snapshot={snapshot} lastSearch={lastSymbolSearch} onPlace={onPlaceFlaSymbol} onClose={onClose} setBusy={setBusy} /> :
       <div className="project-resource-import-body">

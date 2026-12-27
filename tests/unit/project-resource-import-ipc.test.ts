@@ -26,6 +26,31 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
     handlers.clear();
   });
 
+  it('resumes only an existing local shelf if the remembered drive is offline', async () => {
+    const sender = { id: 42 };
+    const service = {} as ProjectResourceImportService;
+    const read = vi.fn().mockResolvedValueOnce({ kind: 'shelf', items: [], next: null, offline: true })
+      .mockRejectedValueOnce(Error('Unknown root'));
+    const dispose = registerProjectResourceImportIpcHandlers({
+      getMainWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+      projectResourceImportService: service, selectSourceProjectDirectory: vi.fn(),
+      resourceLibrary: { library: {
+        list: vi.fn().mockRejectedValue(Object.assign(Error('No drive'), { code: 'ENOENT' })),
+        knownDirectory: vi.fn().mockResolvedValue('/last/snow'),
+      } as never, resources: service, readSnapshot: vi.fn(), chooseDirectory: vi.fn() },
+      flaSymbols: { read, close: vi.fn() },
+    });
+    try {
+      const event = { sender } as unknown as IpcMainInvokeEvent;
+      const handle = handlers.get(IPC_CHANNELS.RESOURCE_LIBRARY_NATIVE)!;
+      await expect(handle(event, { kind: 'resume' })).resolves.toMatchObject({
+        status: 'catalog', directoryName: 'snow', entries: [], offline: true,
+      });
+      expect(read).toHaveBeenCalledWith('/last/snow', { kind: 'shelf', action: { type: 'list' } });
+      await expect(handle(event, { kind: 'resume' })).resolves.toMatchObject({ status: 'error' });
+    } finally { dispose(); }
+  });
+
   it('binds symbol discovery to the granted catalog and discards replies from the prior directory', async () => {
     const sender = { id: 42 };
     const trustedWindow = { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow;

@@ -157,3 +157,41 @@ it('filters before pagination and keeps later edits intact when an earlier batch
     expect(await readdir(root)).toEqual(['star.fla']);
   } finally { db.close(); await rm(profile, { recursive: true, force: true }); }
 });
+
+
+it('keeps saved choices and covers usable during an offline restart without inventing a replacement root', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'arsenal-offline-'));
+  const mount = path.join(profile, 'library'), away = path.join(profile, 'away');
+  await mkdir(mount);
+  const root = await realpath(mount);
+  const image = 'AQID', thumbnail = async (value: string) => Buffer.from(value, 'base64');
+  let shelf = createArsenalShelf(profile, thumbnail);
+  const keep = { type: 'keep', jobId: randomUUID(), previewId: randomUUID() } as const;
+  try {
+    const picked = await shelf.run(root, keep, 'director', () => ({ sourcePath: path.join(root, '雪.fla'),
+      archiveEntry: undefined, sourceVersion: 'old', code: '1234ABCD', libraryItemName: '松林', originalSize: { width: 1, height: 1 },
+      frameIndex: 0, frameCount: 1, pngBase64: image }));
+    if (picked.kind !== 'shelf') throw Error('Expected a saved card');
+    const id = picked.items[0]!.id;
+    await shelf.run(root, { type: 'save-filter', group: 'active', query: '松林' }, 'director');
+    shelf.close();
+    await rename(mount, away);
+    shelf = createArsenalShelf(profile, thumbnail);
+    await expect(shelf.run(root, { type: 'list', query: '松林' }, 'agent')).resolves.toMatchObject({
+      offline: true, items: [{ id }], filters: [{ query: '松林' }],
+    });
+    await expect(shelf.run(root, { type: 'cover', id }, 'director')).resolves.toMatchObject({ pngBase64: image });
+    await shelf.run(root, { type: 'edit', id, change: { favorite: true, note: '离线留给下场' } }, 'director');
+    await expect(shelf.run(root, { type: 'reconnect', id }, 'agent')).rejects.toThrow(/离线/u);
+    await expect(shelf.run(root, keep, 'agent')).rejects.toThrow(/离线/u);
+    await expect(shelf.run(path.join(profile, 'unknown'), { type: 'list' }, 'agent')).rejects.toThrow();
+    expect(await readdir(profile)).not.toContain('library');
+    await rename(away, mount);
+    const result = await shelf.run(root, { type: 'list', group: 'favorites' }, 'agent');
+    expect(result).toMatchObject({ items: [{ id, note: '离线留给下场' }] });
+    expect(result).not.toHaveProperty('offline', true);
+  } finally {
+    shelf.close();
+    await rm(profile, { recursive: true, force: true });
+  }
+});

@@ -69,15 +69,26 @@ export function registerProjectResourceImportIpcHandlers(
       const request = contract.request.parse(raw);
       try {
         if (request.kind === 'choose' || request.kind === 'resume') {
+          const prior = chosen;
           const directory = request.kind === 'choose' ? await libraryAccess.chooseDirectory(window) : await libraryAccess.library.knownDirectory();
           if (!directory) return contract.response.parse({ status: 'cancelled' });
-          const entries = await libraryAccess.library.list(directory, { includeRetired: true });
+          let offline = false;
+          const entries = await libraryAccess.library.list(directory, { includeRetired: true }).catch(async error => {
+            if (request.kind !== 'resume' || !dependencies.flaSymbols) throw error;
+            const shelf = await dependencies.flaSymbols.read(directory, { kind: 'shelf', action: { type: 'list' } }).catch(() => null);
+            if (shelf?.kind !== 'shelf' || !shelf.offline) throw error;
+            offline = true;
+            return [];
+          });
+          if (request.kind === 'resume' && prior !== chosen && directory !== chosen?.directory)
+            return contract.response.parse({ status: 'cancelled' });
           if (request.kind === 'choose') await libraryAccess.library.rememberDirectory(directory).catch(() => undefined);
           if (chosen?.senderId !== event.sender.id || chosen.directory !== directory) {
             if (chosen) dependencies.flaSymbols?.close();
             chosen = { senderId: event.sender.id, directory, token: randomUUID() };
           }
-          return contract.response.parse({ status: 'catalog', libraryToken: chosen.token, directoryName: path.basename(directory), entries });
+          return contract.response.parse({ status: 'catalog', libraryToken: chosen.token, directoryName: path.basename(directory), entries,
+            ...(offline ? { offline: true } : {}) });
         }
         if (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)
           throw new Error('资源库窗口已变化，请重新选取目录。');

@@ -706,3 +706,35 @@ it('selects trial parts, requires an exact preview, and publishes only pending',
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
   } finally { await act(async () => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });
+
+it('opens the remembered offline shelf and shows the saved cover without a source inspection', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const card = { id: version, source: 'agent', candidate: { libraryItemName: '雾松', sourceVersion: 'v1',
+    relativePath: 'folder/tree.fla', code: '1234ABCD' }, decision: 'keep', frameIndex: 1, frameCount: 60,
+    favorite: false, approved: false, note: '雪山', tags: [] };
+  const api = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind === 'resume') return { status: 'catalog', directoryName: '雪林', libraryToken: token, offline: true, entries: [] };
+    if (request.kind !== 'fla-symbols' || request.operation.kind !== 'shelf') return { status: 'cancelled' };
+    if (request.operation.action.type === 'cover') return { status: 'fla-symbols', result: { kind: 'thumbnail', pngBase64: 'AQID' } };
+    return { status: 'fla-symbols', result: { kind: 'shelf', items: [card], next: null, offline: true } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  editorProjectStore.open('D:/offline.pandastage', buildProject());
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(LocalResourceLibraryDialog, {
+      snapshot: editorProjectStore.getSnapshot()!, onClose: vi.fn(), onSelect: vi.fn(), onPlaceFlaSymbol: vi.fn(),
+    })));
+    expect(document.body.textContent).toContain('离线');
+    await act(async () => document.querySelector<HTMLButtonElement>('.arsenal-shelf-item')!.click());
+    expect(document.querySelector<HTMLImageElement>('.fla-symbol-detail img')?.src).toBe('data:image/png;base64,AQID');
+    expect(api.mock.calls.some(([r]) => r.kind === 'fla-symbols' && ['inspect', 'prepare', 'search'].includes(r.operation.kind))).toBe(false);
+    expect(document.querySelector<HTMLButtonElement>('button[aria-label="收藏候选"]')?.disabled).toBe(false);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
+  }
+});

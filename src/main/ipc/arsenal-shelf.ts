@@ -86,8 +86,26 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
 
   async function run(directory: string, action: ArsenalShelfAction, source: ArsenalCard['source'],
     select?: Selector): Promise<Response> {
-    const root = await openLibraryRoot(directory);
+    if (!path.isAbsolute(directory)) throw new ShelfNotice('请选择完整的素材目录。');
     const db = database();
+    const remembered = path.resolve(directory);
+    const saved = () => db.prepare('SELECT 1 FROM choices WHERE root=? UNION ALL SELECT 1 FROM saved_filters WHERE root=? LIMIT 1')
+      .get(remembered, remembered);
+    // A shelf cover and feedback belong to the local database. Avoid touching
+    // a disconnected drive for every visible card when the canonical key matches.
+    const local = action.type !== 'list' && action.type !== 'keep' && action.type !== 'reconnect';
+    let root: string;
+    let offline = false;
+    if (local && saved()) root = remembered;
+    else {
+      try { root = await openLibraryRoot(directory); }
+      catch (error) {
+        if (!saved()) throw error;
+        if (!local && action.type !== 'list') throw new ShelfNotice('素材目录离线，请接回原目录后再试。');
+        root = remembered;
+        offline = true;
+      }
+    }
     const filters = () => db.prepare('SELECT id,category,query FROM saved_filters WHERE root=? ORDER BY rowid DESC')
       .all(root).map(row => ({ id: String(row.id), group: row.category as ArsenalFilter['group'], query: String(row.query) }));
     if (action.type === 'save-filter' || action.type === 'remove-filter') {
@@ -112,7 +130,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
         .all(root, ...(terms.length ? [JSON.stringify(terms)] : []), offset);
       const names = new Map<string, number>();
       if (!offset) for (const { label } of actors(root).values()) names.set(label, (names.get(label) ?? 0) + 1);
-      return { kind: 'shelf', items: rows.slice(0, 48).map(r => ArsenalCardSchema.parse(JSON.parse(String(r.card)))),
+      return { kind: 'shelf', ...(offline ? { offline: true } : {}), items: rows.slice(0, 48).map(r => ArsenalCardSchema.parse(JSON.parse(String(r.card)))),
         ...(offset ? {} : { filters: filters(), actors: Array.from(names, ([label, count]) => ({ label, count })) }), next: rows.length > 48 ? offset + 48 : null };
     }
     if (action.type === 'reconnect') {

@@ -143,7 +143,7 @@ export type ResourceLibraryOperation = z.infer<typeof ResourceLibraryOperationSc
 export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('cancelled') }),
   z.strictObject({ status: z.literal('error'), message: z.string().max(1000) }),
-  z.strictObject({ status: z.literal('catalog'), libraryToken: z.uuid(), directoryName: z.string(),
+  z.strictObject({ status: z.literal('catalog'), libraryToken: z.uuid(), directoryName: z.string(), offline: z.literal(true).optional(),
     entries: z.array(ResourceLibraryEntrySchema) }),
   z.strictObject({ status: z.literal('muse-opened') }),
   z.strictObject({ status: z.literal('fla-symbols'), result: FlaLibraryResultSchema }),
