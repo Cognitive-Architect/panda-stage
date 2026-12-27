@@ -4,7 +4,7 @@ import { resolveInstanceDrawings } from '../../src/domain/fla-shape-vector';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { runDesktopGraphicPalette } from '../../src/renderer/shell/graphicPaletteSource';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
-import { buildSourceGraphicMultiFrameFixture } from '../helpers/nativeGraphicExposureFixtures';
+import { buildSourceGraphicMultiFrameFixture, SECOND_FRAME_ASSET_ID } from '../helpers/nativeGraphicExposureFixtures';
 import { placeGraphicLayer, SOURCE_RECT_PATH } from '../helpers/nativeGraphicProject';
 
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">' +
@@ -158,4 +158,46 @@ it('stores identical drawings once, and detaches only the frame edited after reo
   expect(next['0']![key]!.regions[0]!.fill.color).toBe('#FFDDAA');
   expect(next['1']![otherKey]!.regions[0]!.fill.color).toBe('#83152A');
   expect(resolveInstanceDrawings(saved)!['0']![key]!.regions[0]!.fill.color).toBe('#83152A');
+});
+
+it('overlaps independent SVG reads without reading an already edited shape or a protected part', async () => {
+  const { project, target } = fixture();
+  const anim = project.animations[0]!;
+  if (!('kind' in anim) || !anim.structure) throw Error('No graphic');
+  const frame = anim.structure.frames[0]!;
+  const rect = frame.layers[0]!.nodes[1]!;
+  if (rect.type !== 'opaque') throw Error('No shape');
+  frame.layers[0]!.nodes.push({ ...rect, drawOrder: frame.layers[0]!.nodes.length, id: 'hat',
+    sourceAddress: 'graphic:source/hat', fallbackAssetId: SECOND_FRAME_ASSET_ID });
+  let active = 0, peak = 0;
+  const read = vi.fn(async () => {
+    peak = Math.max(++active, peak);
+    await Promise.resolve();
+    active--;
+    return svg;
+  });
+  const service = new LayerService(), cache = new Map();
+  const result = await service.planGraphicPalette(project, { ...target, colors }, read, cache);
+  expect(peak).toBe(2);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(result.value.changedRegions).toBe(3);
+  await service.planGraphicPalette(project, target, read, cache);
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it('decomposes one SVG just once across separate source addresses while preserving each region’s provenance', async () => {
+  const { project, target, layer } = fixture();
+  const animation = project.animations[0]!;
+  if (!('kind' in animation) || !animation.structure) throw Error('No graphic');
+  const second = animation.structure.frames[1]!.layers[0]!.nodes[0]!;
+  if (second.type !== 'opaque') throw Error('No shape');
+  second.fallbackViewBox = { x: 0, y: 0, width: 80, height: 60 };
+  const cache = new Map();
+  const saved = await new LayerService().planGraphicPalette(project, { ...target, colors }, async () => svg, cache);
+  expect(cache.size).toBe(1);
+  const resolved = resolveInstanceDrawings(layer(saved.project).flaGraphicInstanceShapeOverrides)!;
+  expect(resolved['0']![JSON.stringify(SOURCE_RECT_PATH)]!.regions.map(r => r.sourceShapeRef))
+    .toEqual(['fla-shape-rect', 'fla-shape-rect']);
+  expect(resolved['1']!['["frame-1-shape"]']!.regions.map(r => r.sourceShapeRef))
+    .toEqual(['fla-shape-frame-1', 'fla-shape-frame-1']);
 });

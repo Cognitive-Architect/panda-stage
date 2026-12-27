@@ -614,6 +614,10 @@ function minDistancePointToPoly(pt: Pt, poly: readonly Pt[]): number {
   for (let i = 0; i + 1 < poly.length; i += 1) {
     const a = poly[i]!;
     const b = poly[i + 1]!;
+    // Once a nearby edge is known, a segment entirely beyond that distance
+    // along either axis cannot improve the minimum.
+    if ((a.x < pt.x - min && b.x < pt.x - min) || (a.x > pt.x + min && b.x > pt.x + min) ||
+        (a.y < pt.y - min && b.y < pt.y - min) || (a.y > pt.y + min && b.y > pt.y + min)) continue;
     const d = distToSegment(pt.x, pt.y, a.x, a.y, b.x, b.y);
     if (d < min) min = d;
   }
@@ -924,6 +928,7 @@ export function decomposeSvgToEditableShapeRegions(
     return {
       regionRef,
       grp,
+      bounds: rawStrokes.length ? grp.polys.map(polylineBounds) : [],
       strokes: [] as FlaEditableStroke[],
     };
   });
@@ -949,7 +954,12 @@ export function decomposeSvgToEditableShapeRegions(
     ];
     const samples = [...new Set(sampleIndices)].map((i) => strokePts[i]!);
     const tol = Math.max(2.5, stroke.lineWidth * 0.75 + 1.5);
-    const scored = preliminaryRegions.map((item) => {
+    // Only a region within tolerance of some sample can own or share
+    // this stroke. Keep exact distance and tie handling for those candidates.
+    const scored = preliminaryRegions.filter(item => item.bounds.some(box =>
+      samples.some(pt => pt.x >= box.x - tol && pt.x <= box.x + box.width + tol &&
+        pt.y >= box.y - tol && pt.y <= box.y + box.height + tol),
+    )).map((item) => {
       let maxSampleDist = 0;
       let minSampleDist = Infinity;
       for (const sPt of samples) {

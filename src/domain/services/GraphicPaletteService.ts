@@ -38,21 +38,24 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
   const existing = resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides);
   const changes: FlaGraphicShapeOverrides = {};
   let changedRegions = 0, skippedShapes = 0;
-  const resolve = async (node: Shape) => {
-    const id = node.fallbackAssetId;
-    if (!id) return;
-    const key = JSON.stringify([id, node.sourceRef, node.fallbackViewBox]);
-    if (!drawings.has(key)) {
-      if (!sources.has(id)) sources.set(id, await read(id));
-      const svg = sources.get(id);
-      drawings.set(key, svg ? seed(node, svg) : undefined);
+  const cacheKey = (node: Shape) => JSON.stringify([node.fallbackAssetId, node.fallbackViewBox]);
+  function resolve(node: Shape) {
+    if (!node.fallbackAssetId) return;
+    const id = cacheKey(node);
+    if (!drawings.has(id)) {
+      const svg = sources.get(node.fallbackAssetId);
+      // Source addresses vary between exposures of identical art. Bind the
+      // address at the edited cell, never to the cached geometry.
+      drawings.set(id, svg ? seed({ ...node, sourceRef: undefined }, svg) : undefined);
     }
-    return drawings.get(key);
-  };
+    return drawings.get(id);
+  }
 
   for (const frame of structure.frames) {
     if (frame.holdFromOrdinal !== undefined) continue;
     const frameKey = String(frame.ordinal);
+    const cells: { key: string; node: Shape; authored?: Geometry }[] = [];
+    const needed = new Set<string>();
     for (const part of frame.layers) {
       names.add(part.name);
       if (input.layerNames && !input.layerNames.includes(part.name)) continue;
@@ -68,26 +71,38 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
           }
         }
         const key = flaGraphicInstanceNodePathKey(path);
-        const current = existing?.[frameKey]?.[key] ??
-          definition.flaGraphicSharedShapeOverrides?.[frameKey]?.[key] ?? await resolve(node);
-        if (!current || current.hasUnrenderableResidue || current.bitmapFillRegionRefs?.length ||
-            current.regions.some(r => r.fill.kind === 'preserved')) { skippedShapes++; continue; }
-        let changed = false;
-        const regions = current.regions.map(region => {
-          if (region.fill.kind !== 'solid' || !region.fill.color || !region.fill.opacity ||
-              current.excludedRegionRefs.includes(region.regionRef)) return region;
-          const from = region.fill.color.toUpperCase();
-          counts.set(from, (counts.get(from) ?? 0) + 1);
-          const to = replace(from);
-          if (to === from) return region;
-          changed = true;
-          changedRegions++;
-          return setFlaShapeRegionSolidFillColor(region, to);
-        });
-        if (changed) {
-          const overrides = changes[frameKey] ??= { ...existing?.[frameKey] };
-          overrides[key] = { ...current, regions };
+        const authored = existing?.[frameKey]?.[key] ?? definition.flaGraphicSharedShapeOverrides?.[frameKey]?.[key];
+        cells.push({ key, node, authored });
+        if (!authored && node.fallbackAssetId && !sources.has(node.fallbackAssetId) && !drawings.has(cacheKey(node))) {
+          needed.add(node.fallbackAssetId);
         }
+      }
+    }
+    // Overlap independent image reads, then apply them in original drawing order.
+    const ids = [...needed];
+    for (let i = 0; i < ids.length; i += 8) {
+      await Promise.all(ids.slice(i, i + 8).map(async id => sources.set(id, await read(id))));
+    }
+    for (const { key, node, authored } of cells) {
+      const current = authored ?? resolve(node);
+      if (!current || current.hasUnrenderableResidue || current.bitmapFillRegionRefs?.length ||
+          current.regions.some(r => r.fill.kind === 'preserved')) { skippedShapes++; continue; }
+      let changed = false;
+      const regions = current.regions.map(region => {
+        if (region.fill.kind !== 'solid' || !region.fill.color || !region.fill.opacity ||
+            current.excludedRegionRefs.includes(region.regionRef)) return region;
+        const from = region.fill.color.toUpperCase();
+        counts.set(from, (counts.get(from) ?? 0) + 1);
+        const to = replace(from);
+        if (to === from) return region;
+        changed = true;
+        changedRegions++;
+        return setFlaShapeRegionSolidFillColor(region, to);
+      });
+      if (changed) {
+        const overrides = changes[frameKey] ??= { ...existing?.[frameKey] };
+        overrides[key] = { ...current, regions: !authored && node.sourceRef
+          ? regions.map(region => ({ ...region, sourceShapeRef: node.sourceRef })) : regions };
       }
     }
   }
