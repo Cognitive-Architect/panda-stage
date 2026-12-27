@@ -22,6 +22,19 @@ export function cacheOwner(root: string, projectId: string) {
   return createHash('sha256').update(JSON.stringify([root, projectId])).digest('hex');
 }
 
+// On the bundled FFmpeg a new process plus the final pass costs about
+// 16 single-file opens. Keep short joins serial and bound temporary space.
+export function segmentJoinGroups(sizes: readonly (number | undefined)[], concurrency: number, freeBytes?: number) {
+  const groups = Math.min(4, concurrency, Math.floor(sizes.length / 16));
+  if (groups < 2 || freeBytes === undefined) return 1;
+  let bytes = 0;
+  for (const size of sizes) {
+    if (!size) return 1;
+    bytes += size;
+  }
+  return freeBytes >= reserve + 2 * bytes ? groups : 1;
+}
+
 export function planCacheWrites(policy: ExportCachePolicy, freeBytes: number) {
   const { segmentMiB, memoryMiB } = exportCacheLimits(policy);
   // Let the two single-file slots grow together only when space permits.

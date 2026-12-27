@@ -181,6 +181,24 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
       expect(ending.result.probe).toMatchObject({ frameCount: 108, hasAudio: true });
       return;
     }
+    if (target === 6500) {
+      // Reuse the freshly encoded GOPs, including the short tail. Make the
+      // very same cut with a single concat and four contiguous groups.
+      const assemble = async (joinGroups: number) => {
+        const directory = await mkdtemp(path.join(root, 'join-'));
+        const slots = [0, 1, 2, 0, 2, 1, 1, 2, 0];
+        const names = slots.map((_, i) => 'segment-00' + i + '.mp4');
+        for (const [i, slot] of slots.entries()) {
+          await cp(path.join(mediaRoot, 'segments', String(slot), 'silent.track'), path.join(directory, names[i]!));
+        }
+        const outputPath = path.join(directory, 'result.mp4');
+        await join({ directory, names, outputPath, frameCounts: slots.map(i => i === 2 ? 12 : 48), fps: 24,
+          joinGroups }, new AbortController().signal);
+        if (joinGroups > 1) await expect(readFile(path.join(directory, 'segments.ffconcat'))).rejects.toMatchObject({ code: 'ENOENT' });
+        return readFile(outputPath);
+      };
+      expect(await assemble(4)).toEqual(await assemble(1));
+    }
     probeVideo.mockClear();
     // The current copy still needs its actual byte digest. The previous
     // session result is never owned by the caller or by the disk marker.

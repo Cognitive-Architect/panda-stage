@@ -22,9 +22,10 @@ import type { FrozenExportInput } from './ExportPreparationService';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
 import { soundtrackKey } from './export-edition-checkpoint';
 import {
-  existingCacheFolder, MAX_EXPORT_SEGMENTS as maximumSegments, readSegmentSlots, SEGMENT_CACHE_BYTES as segmentCacheBytes,
+  existingCacheFolder, segmentJoinGroups, MAX_EXPORT_SEGMENTS as maximumSegments, readSegmentSlots, SEGMENT_CACHE_BYTES as segmentCacheBytes,
 } from './export-cache-budget';
 import { isFrozenStill } from './export-still-shot';
+import { outputSpace } from './export-production-check';
 import { frameIndexForTimeMs, resolveExportFrameAuthoringTime } from '../../domain/timeline/frame-grid';
 import { frozenVisualInputs, pictureSettings, resolvedEditorialPictureInputs, shotVisualCommon, stableFrozenMediaManifest, visualManifest } from './export-visual-inputs';
 import { prepareRepeatFrame } from './export-repeat-frame';
@@ -899,8 +900,11 @@ export async function runIndependentMp4<T>(options: {
     assertRoute();
     stage = '片段拼接';
     const timeline = [...layout].sort((a, b) => a.from - b.from);
+    const joinGroups = encodedSegmentsReused && !options.idle && options.container !== 'webm'
+      ? segmentJoinGroups(timeline.map(chunk => evidenceRows.get(chunk.from)?.bytes), batchSize,
+        await outputSpace(path.join(directory, timeline[0]!.name))) : 1;
     await adapter.joinIndependentMp4Segments({ directory, outputPath, names: timeline.map(chunk => chunk.name),
-      frameCounts: timeline.map(chunk => chunk.count), fps: profile.fps }, signal);
+      frameCounts: timeline.map(chunk => chunk.count), fps: profile.fps, ...(joinGroups > 1 && { joinGroups }) }, signal);
     stage = '成轨校验';
     const assembled = await adapter.inspectIndependentMp4(outputPath, { ...profile, reordered,
       frameCount: layout.reduce((n, chunk) => n + chunk.count, 0), keyFrames: timeline.map(chunk => chunk.from),

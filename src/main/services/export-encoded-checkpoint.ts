@@ -19,7 +19,7 @@ async function digestFile(file: string, signal: AbortSignal) {
 
 // Both paths are private staging files. Only a volume boundary justifies a
 // bounded copy. In particular, never retry EEXIST by replacing a destination.
-async function stageTrack(source: string, destination: string, independent: boolean) {
+export async function stageTrack(source: string, destination: string, independent: boolean) {
   // A file that may become a user's editable deliverable must not share its
   // filesystem identity with a private checkpoint, even on the same volume.
   if (independent) {
