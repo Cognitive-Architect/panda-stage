@@ -18,7 +18,10 @@ import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../helpers/boneTreeFixtures';
 
-it('reports native per-bone consecutive motion on the existing observation socket and retains each peak endpoint', async () => {
+it.each([
+  { hold: false, from: 2, to: 3, distance: 18 },
+  { hold: true, from: 1, to: 2, distance: 20 },
+])('reports consecutive bone motion and retains the peak endpoints with an explicit first-frame hold: $hold', async ({ hold, from, to, distance }) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-joint-audit-'));
   const root = path.join(dir, 'joint.pandastage');
   const fixture = buildLegPairFixture();
@@ -67,8 +70,10 @@ it('reports native per-bone consecutive motion on the existing observation socke
     const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
     const move = (frame: number, offsetX: number) => ({ name: 'character.bone.keyframe', shotId, layerId, boneId: LEG_PAIR_BONE_IDS.pelvis,
       edit: { kind: 'upsert', timeMs: frameTimeMs(frame, project.fps), values: { 'transform.offsetX': offsetX } } });
+    // Without an explicit hold, frame 1 is interpolated between zero and 20.
+    const operations = [...(hold ? [move(1, 0)] : []), move(2, 20), move(3, 2)];
     const started = (await run('rehearsal', { session, action: { kind: 'start', goal: 'Compare the actual authored adjacent bone motion',
-      expectedRevision: revision, shotIds: [shotId], variants: [{ label: 'Candidate', operations: [move(1, 0), move(2, 20), move(3, 2)] }] } })).data;
+      expectedRevision: revision, shotIds: [shotId], variants: [{ label: 'Candidate', operations }] } })).data;
     const candidateId = started.candidates[0].id;
     const jointContinuity = [LEG_PAIR_BONE_IDS.leftFoot, LEG_PAIR_BONE_IDS.rightFoot].map(boneId => ({
       layerId, boneId, startFrame: 0, endFrame: 5, maxStepPx: 8,
@@ -87,14 +92,14 @@ it('reports native per-bone consecutive motion on the existing observation socke
     const findings = candidate.audit.findings.filter((row: { code: string }) => row.code === 'joint-step');
     expect(findings.map((row: { boneId: string }) => row.boneId)).toEqual(jointContinuity.map(row => row.boneId));
     for (const row of candidate.audit.jointContinuityEvidence) {
-      expect(row.peak).toMatchObject({ before: { frame: 2 }, after: { frame: 3 }, distance: expect.closeTo(18, 4) });
+      expect(row.peak).toMatchObject({ before: { frame: from }, after: { frame: to }, distance: expect.closeTo(distance, 4) });
       expect(row.unchecked).toEqual([]);
     }
     const summary = (await run('rehearsal.frame.summary', { session, expectedRevision: revision, shotId, jobId,
       budget: { level: 'custom', maxImages: 16 } })).data;
     expect(summary.auditEvidence.candidates.find((row: { candidateId: string }) => row.candidateId === candidateId).jointContinuityEvidence)
       .toEqual(candidate.audit.jointContinuityEvidence);
-    expect(summary.groups).toEqual(expect.arrayContaining([2, 3].map(frameIndex =>
+    expect(summary.groups).toEqual(expect.arrayContaining([from, to].map(frameIndex =>
       expect.objectContaining({ frameIndex, reason: 'audit-evidence', references: expect.arrayContaining([
         expect.objectContaining({ candidateId, candidateVersion: candidate.version }),
       ]) }))));

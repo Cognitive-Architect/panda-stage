@@ -417,6 +417,38 @@ it('edits only the named Bone’s native pose keys with revision protection and 
   expect(editorProjectStore.getSnapshot()?.project).toEqual(beforeMove.project);
 });
 
+it('keeps an explicit Bone hold when a later pose is added without filling other channels or duplicating history', () => {
+  const fixture = buildBoneFixture();
+  const boneId = '13900000-0000-4000-8000-000000000031';
+  const project = withBones(fixture.project, fixture.characterId, [
+    { id: boneId, parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 }, minDeg: -35, maxDeg: 30 },
+  ]);
+  const session = open(project);
+  const key = (timeMs: number, rotation: number) => run({ name: 'character.bone.keyframe', session,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, shotId: fixture.shotId, layerId: fixture.layerId, boneId,
+    edit: { kind: 'upsert', timeMs, values: { 'transform.rotationDeg': rotation } } });
+  expect(key(125, 30)).toMatchObject({ ok: true });
+  expect(key(500, 50)).toMatchObject({ ok: true, data: { changed: true, keyValues: { 'transform.rotationDeg': 30 } } });
+  const held = editorProjectStore.getSnapshot()!;
+  const undoCount = editorProjectStore.history.getSnapshot().undoCount;
+  expect(key(500, 30)).toMatchObject({ ok: true, data: { changed: false } });
+  expect(editorProjectStore.getSnapshot()!.revision).toBe(held.revision);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount);
+  expect(key(750, 0)).toMatchObject({ ok: true });
+  const result = editorProjectStore.getSnapshot()!.project;
+  const shot = result.shots.find(row => row.id === fixture.shotId)!;
+  const tracks = shot.layers.find(row => row.id === fixture.layerId)!.shotMotion!.tracks
+    .filter(track => track.target.kind === 'character-bone' && track.target.boneId === boneId);
+  expect(tracks.map(track => track.property)).toEqual(['transform.rotationDeg']);
+  expect(tracks[0]!.keys.map(row => row.timeMs)).toEqual([0, 125, 500, 750]);
+  const rotation = (timeMs: number) => evaluateShotAtTime(shot, timeMs, result).layers
+    .find(layer => layer.id === fixture.layerId)?.characterBonePose?.find(bone => bone.boneId === boneId)?.values.rotationDeg;
+  expect(rotation(375)).toBeCloseTo(30);
+  expect(rotation(625)).toBeCloseTo(15);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(held.project);
+});
+
 it('edits shared expression and mouth sources, protects references, and deletes only unused definitions', () => {
   const project = buildProject();
   const session = open(project);
