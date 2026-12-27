@@ -3,6 +3,7 @@ import { FlaFrameSequenceCommitRequestSchema } from './fla-frame-sequence-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
 import { FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
 
+export const MAX_LIBRARY_COVER_BYTES = 2 * 1024 * 1024;
 const FileIdentity = {
   relativePath: z.string().min(1).max(32_767), sourceVersion: z.string().min(1).max(256),
 };
@@ -82,7 +83,7 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
     aspect: LibraryAspectSchema.optional(),
     pixels: z.instanceof(Uint8Array).refine(bytes => bytes.length === LIBRARY_FRAME_SIDE ** 2 * 4).optional(),
     fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && op.reference)),
-  z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional() }),
+  z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional(), preferBitmap: z.boolean().optional() }),
   z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), includeLibrary: z.boolean().optional(), cursor: Cursor.optional() }),
   z.strictObject({ kind: z.literal('inspect'), ...CandidateIdentity, frameIndex: z.int().nonnegative().optional() }),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
@@ -122,6 +123,8 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),
     items: z.array(Picture).max(48), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
+  z.strictObject({ kind: z.literal('cover'), mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
+    bytes: z.instanceof(Uint8Array).refine(bytes => bytes.length > 0 && bytes.length <= MAX_LIBRARY_COVER_BYTES) }),
   z.strictObject({ kind: z.literal('thumbnail'), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), scanned: z.int().nonnegative(),
     skipped: z.int().nonnegative(), next: Cursor.nullable() }),

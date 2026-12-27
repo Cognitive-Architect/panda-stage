@@ -1,7 +1,8 @@
+import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { ArsenalProfileSchema, FlaLibrarySymbolSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api';
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
@@ -12,7 +13,10 @@ import { actorKey, type ArsenalShelf } from './arsenal-shelf';
 import type { createLibraryVisualSearch } from './desktop-library-visual';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { castDesktopLibrary } from './desktop-library-casting';
-import { openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPng, previewDesktopLibrary } from './desktop-automation-library';
+import { HashService } from '../services/HashService';
+import { matchesSelectedSource, selectedSourceVersion } from '../services/selected-source-version';
+import { MediaInspectionService } from '../services/MediaInspectionService';
+import { resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPng, previewDesktopLibrary } from './desktop-automation-library';
 
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
 export type FlaSymbolBrowser = {
@@ -66,6 +70,31 @@ async function findPictures(visual: PictureServices['visual'], directory: string
   return { kind: 'pictures', method: method ?? 'browse', items, scanned: scan?.filesScanned ?? items.length,
     skipped: scan ? scan.unreadable + scan.unavailableDirectories : diagnosticCount ?? 0,
     next: scan?.nextFileOffset ?? nextOffset ?? null };
+}
+
+// Keep ordinary grid images on the browser's bitmap decoder. Larger files
+// and large decoded surfaces still use the downscaled media-tool preview.
+async function coverSource(root: string, operation: Extract<FlaLibraryOperation, { kind: 'thumbnail' }>,
+  signal: AbortSignal): Promise<FlaLibraryResult | null> {
+  const { relativePath, sourceVersion } = operation;
+  if (!/\.(png|jpe?g|webp)$/iu.test(relativePath)) throw Error('请选择图片。');
+  const current = await resolveLibrarySource({ root, relativePath, expectedSource: sourceVersion }, false, new HashService(), signal);
+  if (current.reason || current.kind !== 'image' || !current.mime) throw Error('图片已变化或无法读取。');
+  if (current.before.size > BigInt(MAX_LIBRARY_COVER_BYTES)) return null;
+  const { source } = current;
+  const { width, height, mimeType } = await new MediaInspectionService().inspectForPreview(source, current.mime);
+  if (!width || !height || width * height > 8_000_000 ||
+      (mimeType !== 'image/png' && mimeType !== 'image/jpeg' && mimeType !== 'image/webp')) return null;
+  signal.throwIfAborted();
+  const file = await open(source, 'r');
+  try {
+    const bytes = new Uint8Array(Number(current.before.size));
+    if (selectedSourceVersion(await file.stat({ bigint: true })) !== sourceVersion ||
+        (await file.read(bytes, 0, bytes.length, 0)).bytesRead !== bytes.length ||
+        !await matchesSelectedSource(source, sourceVersion)) throw Error('图片已变化或无法读取。');
+    signal.throwIfAborted();
+    return { kind: 'cover', mimeType, bytes };
+  } finally { await file.close(); }
 }
 
 async function picture(directory: string, operation: Extract<FlaLibraryOperation, { kind: 'thumbnail' | 'companion' }>,
@@ -187,6 +216,10 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       const request = new AbortController();
       thumbnails.add(request);
       try {
+        if (operation.preferBitmap && !operation.large) {
+          const cover = await coverSource(directory, operation, request.signal);
+          if (cover) return cover;
+        }
         const generator = operation.large ? getGenerator?.() : pictures.thumbnail;
         return { kind: 'thumbnail', pngBase64: await picture(directory, operation, generator, request.signal) };
       } catch (error) {

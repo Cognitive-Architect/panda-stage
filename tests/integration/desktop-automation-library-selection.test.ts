@@ -85,9 +85,15 @@ it('connects real covers to a single source, keeps unrelated pictures separate a
     expect(page.items.map(x => x.relativePath)).toEqual(['甲.fla', '甲.fla']);
     expect(thumbnail.generate).not.toHaveBeenCalled();
     const thumb = { kind: 'thumbnail', relativePath, sourceVersion };
+    const request = { ...thumb, preferBitmap: true };
+    const source = await read(request);
+    expect(source).toMatchObject({ kind: 'cover', mimeType: 'image/png', bytes: new Uint8Array(png) });
+    expect(thumbnail.generate).not.toHaveBeenCalled();
     expect(await read(thumb)).toEqual({ kind: 'thumbnail', pngBase64: Buffer.from(png).toString('base64') });
     await writeFile(path.join(dir, '甲.PNG'), 'changed');
     await expect(read(thumb)).rejects.toThrow();
+    await expect(read(request)).rejects.toThrow();
+    await expect(read({ ...request, relativePath: '../甲.PNG' })).rejects.toThrow();
     await expect(read({ ...thumb, relativePath: '../甲.PNG' })).rejects.toThrow();
     expect(thumbnail.generate).toHaveBeenCalledTimes(1);
   } finally {

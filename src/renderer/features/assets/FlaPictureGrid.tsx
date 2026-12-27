@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties, type RefObject } from 
 import { FileStack, GalleryVerticalEnd, Image, LayoutGrid, List, PanelLeft, PanelRight, TextCursorInput } from 'lucide-react';
 import type { FlaLibraryOperation, FlaLibraryPicture, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
+import { thumbnailCanvas } from './useProjectResourceThumbnails';
 import './fla-picture-grid.css';
 
 export type PictureRequest = Extract<FlaLibraryOperation, { kind: 'visual' }>;
@@ -42,6 +43,25 @@ export function PictureTools({ view, change, pictures }: {
   </div>;
 }
 
+async function loadCover(file: FlaLibraryPicture, invoke: Invoke) {
+  const request = { kind: 'thumbnail' as const, ...pictureFile(file) };
+  let result = await invoke(typeof createImageBitmap === 'function' ? { ...request, preferBitmap: true } : request);
+  if (result?.kind === 'cover') {
+    // Encoding via toBlob can wait an entire idle cycle on a busy stage.
+    // Only encode the small canvas synchronously, never the source image.
+    const source = new Blob([new Uint8Array(result.bytes)], { type: result.mimeType });
+    const bitmap = await createImageBitmap(source).catch(() => null);
+    if (bitmap) {
+      try {
+        const url = thumbnailCanvas(bitmap, 256)?.toDataURL();
+        if (url?.startsWith('data:image/')) return url;
+      } finally { bitmap.close(); }
+    }
+    result = await invoke(request);
+  }
+  return result?.kind === 'thumbnail' ? 'data:image/png;base64,' + result.pngBase64 : null;
+}
+
 // Use the same visibility-first strategy as the project library. Discard work
 // that has scrolled out before dispatch, and share a thumbnail for a file version.
 function useCovers(root: RefObject<HTMLDivElement | null>, items: FlaLibraryPicture[], invoke: Invoke) {
@@ -57,11 +77,11 @@ function useCovers(root: RefObject<HTMLDivElement | null>, items: FlaLibraryPict
         if (cache.has(key) || pending.has(key)) continue;
         active++;
         pending.add(key);
-        void invoke({ kind: 'thumbnail', ...pictureFile(file) }).catch(() => null).then(result => {
+        void loadCover(file, invoke).catch(() => null).then(url => {
           if (disposed) return;
           active--;
           pending.delete(key);
-          cache.set(key, result?.kind === 'thumbnail' ? 'data:image/png;base64,' + result.pngBase64 : null);
+          cache.set(key, url);
           if (cache.size > 128) {
             const evict = [...cache.keys()].find(old => !visible.has(old));
             if (evict) cache.delete(evict);
@@ -80,7 +100,17 @@ function useCovers(root: RefObject<HTMLDivElement | null>, items: FlaLibraryPict
       }
       pump();
     }, { root: root.current, rootMargin: '72px 0px' });
-    root.current.querySelectorAll('[data-cover-index]').forEach(node => observer.observe(node));
+    // Start the new page immediately. A background window may wait a second
+    // for the first observer delivery. Subsequent scrolling stays observer-driven.
+    const viewport = root.current.getBoundingClientRect();
+    root.current.querySelectorAll('[data-cover-index]').forEach((node, i) => {
+      observer.observe(node);
+      const file = items[i];
+      if (!viewport.height || !file || cache.has(pictureKey(file))) return;
+      const rect = node.getBoundingClientRect();
+      if (rect.top < viewport.bottom && rect.bottom > viewport.top) visible.set(pictureKey(file), file);
+    });
+    pump();
     return () => { disposed = true; observer.disconnect(); };
   }, [root, cache, items, invoke]);
   return cache;
@@ -106,7 +136,7 @@ export function FlaPictureGrid({ page, invoke, view, selected, select, more, loc
           title={item.relativePath} aria-pressed={!!selected && pictureKey(selected) === key}
           onClick={() => select(item)} disabled={locked}>
           <span className="arsenal-cover">
-            {url ? <img src={url} alt="" loading="lazy" draggable={false} /> :
+            {url ? <img src={url} alt="" draggable={false} /> :
               <Image size={20} aria-label={url === null ? '无法读取' : '载入中'} />}
             {!!item.related.length && <span title="有同名源文件"><FileStack size={14} /></span>}
           </span>

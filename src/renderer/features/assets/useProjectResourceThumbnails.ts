@@ -4,19 +4,25 @@ import type { ProjectResourceImportOption } from '../../../shared/project-resour
 const CACHE_LIMIT = 48;
 type SourceThumbnail = { url: string; dependency: boolean };
 
+export function thumbnailCanvas(bitmap: ImageBitmap, maxEdge: number) {
+  const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  const context = canvas.getContext('2d');
+  if (!context) return null;
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
 async function shrinkPreview(bytes: Uint8Array, mimeType: string): Promise<Blob | null> {
   const source = new Blob([new Uint8Array(bytes)], { type: mimeType });
   try {
     const bitmap = await createImageBitmap(source);
     try {
-      const scale = Math.min(1, 160 / Math.max(bitmap.width, bitmap.height));
-      if (scale === 1 && source.size <= 160 * 160 * 4) return source;
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-      const context = canvas.getContext('2d');
-      if (!context) return null;
-      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      if (Math.max(bitmap.width, bitmap.height) <= 160 && source.size <= 160 * 160 * 4) return source;
+      const canvas = thumbnailCanvas(bitmap, 160);
+      if (!canvas) return null;
       return await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'));
     } finally {
       bitmap.close();
