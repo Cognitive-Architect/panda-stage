@@ -1536,11 +1536,12 @@ export function replaceCharacterDefinitionInPlace(
     delete replacedLayerBase.controllerUnboundRanges;
   }
 
-  // Rebuild adaptiveBasis for the new target character if migrated part/bone tracks exist
+  // A static actor also needs its calibrated basis before the first key is authored.
+  const targetPivots = Object.entries(input.targetOverrides?.targetPartPivots ?? {});
   const hasPartOrBoneTracks = migratedTracks.some(
     (t) => t.target.kind === 'character-part' || t.target.kind === 'character-bone',
   );
-  if (hasPartOrBoneTracks && targetChar.mode === 'adaptive-parts') {
+  if (targetChar.mode === 'adaptive-parts' && (hasPartOrBoneTracks || targetPivots.length > 0)) {
     const tempProject: Project = {
       ...project,
       shots: project.shots.map((s) =>
@@ -1555,7 +1556,7 @@ export function replaceCharacterDefinitionInPlace(
     let newBasis = createCharacterPartAnimationClip(tempProject, shot.id, layer.id);
     // A different silhouette can put the joint far from the common PNG canvas center.
     // Calibrate before animation is installed, without editing the donor or its other appearances.
-    for (const [partId, point] of Object.entries(input.targetOverrides?.targetPartPivots ?? {})) {
+    for (const [partId, point] of targetPivots) {
       newBasis = recalibrateCharacterPartAnimationPivot(newBasis,
         { kind: 'character-part', layerId: layer.id, partId }, { space: 'target-local', ...point });
     }

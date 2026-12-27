@@ -46,6 +46,32 @@ it('opens the saved shot, exact frame and layer without changing any project con
   } finally { await dispose(); }
 });
 
+it.each([
+  { category: 'repair', text: '修复衣摆抖动' },
+  { category: 'protect', text: '保留停顿' },
+] as const)('shows a changed note before allowing deletion of the new $category version', async update => {
+  const { project, value: id } = editArsenalNote(buildProject(), IDS.shot, {
+    kind: 'add', timeMs: 500, category: 'repair', text: '保留停顿',
+  }, 'director');
+  editorProjectStore.open('D:/inn', project);
+  const { click, dispose } = await mount();
+  try {
+    await click('编辑场记');
+    await act(async () => {
+      editorProjectStore.editProject(p => editArsenalNote(p, IDS.shot, { kind: 'revise', id, ...update }, 'agent').project);
+    });
+    const revised = editorProjectStore.getSnapshot();
+    await click('保存场记');
+    await click('删除场记');
+    expect(editorProjectStore.getSnapshot()).toBe(revised);
+    expect(document.querySelector<HTMLTextAreaElement>('[aria-label=场记内容]')!.value).toBe(update.text);
+    expect(document.querySelector<HTMLSelectElement>('[aria-label=场记类型]')!.value).toBe(update.category);
+    expect(document.querySelector('[role=alert]')!.textContent).toContain('已变');
+    await click('删除场记');
+    expect(editorProjectStore.getSnapshot()!.project.arsenalNotes).toBeUndefined();
+  } finally { await dispose(); }
+});
+
 it('captures the current frame on add, keeps the draft local and does not write it into a reopened instance', async () => {
   const p = buildProject();
   editorProjectStore.open('D:/inn', p);

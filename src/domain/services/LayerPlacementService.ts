@@ -1,6 +1,6 @@
 import { LAYER_MAX_SCALE, LAYER_MIN_SCALE } from '../constants';
 import type { Project } from '../models/project';
-import type { Point } from '../geometry/viewportTransform';
+import type { Point, Size } from '../geometry/viewportTransform';
 import { assertShotEditable } from '../models/shotFinal';
 import { LayerService, type CreateLayerResult } from './LayerService';
 import { PositionProjectService } from './PositionProjectService';
@@ -15,14 +15,19 @@ export interface LayerPlacementOptions {
   cameraSpace?: 'world' | 'screen';
 }
 
+/** A trial box requests a fit within the layer's supported scale range. */
+export function fitLayerScale(canvas: Size, box: Size) {
+  return Math.max(LAYER_MIN_SCALE, Math.min(LAYER_MAX_SCALE, box.width / canvas.width, box.height / canvas.height));
+}
+
 /** Fit a new import as a whole. Keep small artwork at its natural size and respect authored scales. */
 export function fitImportedLayer(project: Pick<Project, 'width' | 'height'>,
-  canvas: { width: number; height: number }, options: LayerPlacementOptions & { fit?: { width: number; height: number } }): LayerPlacementOptions {
+  canvas: Size, options: LayerPlacementOptions & { fit?: Size }): LayerPlacementOptions {
   if (options.initialScale !== undefined) return options;
   const scale = options.fit
-    ? Math.min(options.fit.width / canvas.width, options.fit.height / canvas.height)
-    : Math.min(1, project.width / canvas.width, project.height / canvas.height);
-  return { ...options, initialScale: Math.max(LAYER_MIN_SCALE, scale) };
+    ? fitLayerScale(canvas, options.fit)
+    : Math.min(1, fitLayerScale(canvas, project));
+  return { ...options, initialScale: scale };
 }
 
 /** Compose creation and precise initial staging without committing any intermediate Project. */

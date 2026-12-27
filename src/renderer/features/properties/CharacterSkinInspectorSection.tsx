@@ -1,5 +1,5 @@
 import { CharacterSkinRecolorControls } from './CharacterSkinRecolorControls';
-import { useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 import { previewCharacterReplacementMotion } from '../../../domain/services/CharacterSkinAndMigrationService';
 import {
   assignCharacterSkinToTargets,
@@ -41,6 +41,10 @@ export function CharacterSkinInspectorSection({
   disabled = false,
 }: CharacterSkinInspectorSectionProps): React.JSX.Element | null {
   const [selectedSwapTargetId, setSelectedSwapTargetId] = useState('');
+  const [migrateDialogues, setMigrateDialogues] = useState(false);
+  useLayoutEffect(() => {
+    setMigrateDialogues(false);
+  }, [project, shot.id, layerId, selectedSwapTargetId]);
   const [skinName, setSkinName] = useState('');
   const [swapDraft, setSwapDraft] = useState<{ scope: string; overrides: CharacterReplacementMappingOverrides }>();
   const [status, setStatus] = useState('');
@@ -61,6 +65,7 @@ export function CharacterSkinInspectorSection({
     ? selectedSwapTargetId
     : (otherCharacters[0]?.id ?? '');
   const swapTarget = otherCharacters.find((c) => c.id === effectiveSwapTargetId);
+  const dialogueCount = shot.dialogues.filter(dialogue => dialogue.speakerLayerId === layer.id).length;
   const scope = JSON.stringify([project.id, shot.id, layer.id, character.id, swapTarget?.id,
     character.mode === 'adaptive-parts' ? computeCharacterStructureSignature(character) : character.mode,
     swapTarget?.mode === 'adaptive-parts' ? computeCharacterStructureSignature(swapTarget) : swapTarget?.mode]);
@@ -281,10 +286,17 @@ export function CharacterSkinInspectorSection({
               仅对预览中可烘焙的混合位移轴逐帧烘焙
             </label>
           </>}
+          {dialogueCount > 0 && (
+            <label>
+              <input type="checkbox" checked={migrateDialogues} disabled={locked}
+                onChange={event => setMigrateDialogues(event.currentTarget.checked)} />
+              保留原录音并转交 {dialogueCount} 句台词
+            </label>
+          )}
           <Button
             type="button"
             variant="secondary"
-            disabled={locked || !effectiveSwapTargetId}
+            disabled={locked || !effectiveSwapTargetId || (dialogueCount > 0 && !migrateDialogues)}
             data-testid="character-swap-apply"
             onClick={() =>
               commit('原地替换角色定义', () => {
@@ -292,6 +304,7 @@ export function CharacterSkinInspectorSection({
                   shotId: shot.id,
                   layerId: layer.id,
                   targetCharacterId: effectiveSwapTargetId,
+                  migrateDialogues,
                   targetOverrides: targetOverrides && { ...targetOverrides, bakeMixedAxes: !!previewRows?.some(row => row.canBake) && !!targetOverrides?.bakeMixedAxes },
                 });
                 return {

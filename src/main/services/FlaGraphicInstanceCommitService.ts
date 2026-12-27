@@ -2,6 +2,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   FLA_GRAPHIC_MAX_FRAMES,
+  LAYER_MAX_SCALE,
+  LAYER_MIN_SCALE,
   PROJECT_HEIGHT,
   PROJECT_WIDTH,
   FlaGraphicDefinitionSchema,
@@ -18,6 +20,7 @@ import {
   type ImageAsset,
   type Project,
 } from '../../domain';
+import { fitLayerScale } from '../../domain/services/LayerPlacementService';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import {
   FlaGraphicInstanceCommitRequestSchema,
@@ -328,8 +331,7 @@ function placementTransform(
   const flipX = determinant < 0;
   const rotationDeg = Math.atan2(flipX ? -matrix.b : matrix.b, flipX ? -matrix.a : matrix.a) * 180 / Math.PI;
   const fit = placement?.fit;
-  const scale = fit ? Math.min(fit.width / definition.source.canvas.width, fit.height / definition.source.canvas.height)
-    : placement?.initialScale;
+  const scale = fit ? fitLayerScale(definition.source.canvas, fit) : placement?.initialScale;
   const transform = {
     scaleX: scale ?? scaleXSource * containScale,
     scaleY: scale ?? scaleYSource * containScale,
@@ -338,8 +340,8 @@ function placementTransform(
   };
   if (
     ![position.x, position.y, transform.scaleX, transform.scaleY, transform.rotationDeg].every(Number.isFinite) ||
-    transform.scaleX < 0.05 || transform.scaleX > 20 ||
-    transform.scaleY < 0.05 || transform.scaleY > 20
+    transform.scaleX < LAYER_MIN_SCALE || transform.scaleX > LAYER_MAX_SCALE ||
+    transform.scaleY < LAYER_MIN_SCALE || transform.scaleY > LAYER_MAX_SCALE
   ) return null;
   return { position, transform };
 }

@@ -453,6 +453,16 @@ describe('FLA Graphic instance commit', () => {
     expect(reopened.project.shots[0]!.layers.at(-1)).toMatchObject(expected);
   });
 
+  it('places a tiny Graphic at the layer limit when the default trial box would scale it too far', async () => {
+    const h = await harness();
+    const placed = await h.service.commit({ ...commitRequest(h, 0), placement: {
+      position: { x: 960, y: 540 }, fit: { width: 1248, height: 702 },
+    } });
+    if (!placed.ok) throw new Error(placed.error.message);
+    const reopened = await h.projectService.open(h.projectRoot);
+    expect(reopened.project.shots[0]!.layers.at(-1)).toMatchObject({ x: 960, y: 540, scaleX: 20, scaleY: 20 });
+  });
+
   it('fits a trial box to the actual Graphic canvas before saving', async () => {
     const h = await harness();
     const first = await h.service.commit({ ...commitRequest(h, 0), placement: {

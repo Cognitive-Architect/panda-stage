@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -7,6 +7,27 @@ import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { previewDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
+
+it('filters filename fallback by both text and relative path before paging', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-visual-'));
+  const index = createDesktopLibraryDirectoryIndex(root);
+  const engine = createLibraryVisualSearch(root, index);
+  const signal = new AbortController().signal;
+  try {
+    for (const folder of ['epA', 'epB']) {
+      await mkdir(path.join(root, folder));
+      await writeFile(path.join(root, folder, 'actor.png'), 'fixture');
+    }
+    await writeFile(path.join(root, 'epB', 'actor2.png'), 'fixture');
+    await writeFile(path.join(root, 'epB', 'prop.png'), 'fixture');
+    const command = { name: 'library.visual' as const, method: 'color-layout' as const, roots: [root],
+      text: 'actor', search: 'EPB', limit: 1 };
+    expect(await engine.search(command, signal)).toMatchObject({ ok: true, data: {
+      method: 'filename', candidates: [{ relativePath: 'epB/actor.png' }], nextOffset: 1 } });
+    expect(await engine.search({ ...command, fileOffset: 1 }, signal)).toMatchObject({ ok: true, data: {
+      candidates: [{ relativePath: 'epB/actor2.png' }], nextOffset: null } });
+  } finally { await engine.close(); index.close(); await rm(root, { recursive: true, force: true }); }
+});
 
 it('previews and ranks mislabeled WebP covers without promising direct import of the original', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-webp-'));

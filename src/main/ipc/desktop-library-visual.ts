@@ -157,7 +157,8 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     if (!terms.length && !references.some(ref => !ref.avoid)) {
       if (!text) return { ok: false, code: 'INVALID_REQUEST', message: 'A positive query is required.' };
       const result = await searchDesktopLibrary({ name: 'library.search', roots: command.roots,
-        extensions: [...extensions], search: text, limit: command.limit, offset: command.fileOffset }, signal, index);
+        extensions: [...extensions], search: text, pathFilter: command.search,
+        limit: command.limit, offset: command.fileOffset }, signal, index);
       if (!result.ok) return result;
       return { ok: true, data: { ...result.data, method: 'filename', limitations, visualCoverage: 0,
         nextCommand: { name: 'library.search', params: { roots: command.roots, scope: 'fla-stage', search: text } } } };

@@ -75,6 +75,17 @@ export function ArsenalNotesDialog({ onBack, onJump }: { onBack(): void; onJump(
   }
   function edit(change: ArsenalNoteEdit) {
     if (!shot || !snapshot || editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) return;
+    const original = draft?.original;
+    if (original) {
+      const current = entries.find(n => n.id === original.id);
+      if (!current || current.text !== original.text || current.category !== original.category) {
+        if (change.kind === 'remove' && current) {
+          begin(current);
+          setError('场记已变，请核对新版后再删除。');
+        } else setError('原场记已变，请复制新内容后重新打开。');
+        return;
+      }
+    }
     try {
       editorProjectStore.editProject(p => editArsenalNote(p, shot.id, change, 'director').project, '编辑百宝阁场记');
       setError('');
@@ -84,10 +95,6 @@ export function ArsenalNotesDialog({ onBack, onJump }: { onBack(): void; onJump(
   function save() {
     if (!draft?.text.trim()) return;
     const { original, category, text, timeMs, layerId } = draft;
-    if (original && !entries.some(n => n.id === original.id && n.text === original.text && n.category === original.category)) {
-      setError('原场记已变，请复制新内容后重新打开。');
-      return;
-    }
     edit(original ? { kind: 'revise', id: original.id, category, text } :
       { kind: 'add', category, text, timeMs, ...(layerId && { layerId }) });
   }
