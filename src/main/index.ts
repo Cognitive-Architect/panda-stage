@@ -79,6 +79,7 @@ import { registerProjectResourceImportIpcHandlers } from './ipc/register-project
 import { CacheService } from './services/CacheService';
 import {
   FFmpegThumbnailGenerator,
+  NativeImageThumbnailGenerator,
   ThumbnailService,
 } from './services/ThumbnailService';
 import { AssetMetadataService } from './services/AssetMetadataService';
@@ -119,7 +120,9 @@ import { buildRenderableTargetCatalog } from './services/fla-static-snapshot-svg
 import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-snapshot-media-resolver';
 
 let mainWindow: BrowserWindow | null = null;
-const hiddenWindowManager = new HiddenWindowManager();
+const hiddenWindowManager = new HiddenWindowManager({
+  formalReuseIdleMs: 10 * 60_000,
+});
 const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
 // These managers stay windowless until a fresh movie segment needs them.
 // IPC still checks the exact live window and its main frame.
@@ -626,7 +629,7 @@ async function initialize(): Promise<void> {
       return unsavedCloseController.requestSwitch(snapshot, choice);
     },
     onProjectAccessed: (document) =>
-      recentProjectsService.record(document).then(() => undefined),
+      recentProjectsService.recordEntry(document),
     onRecentProjectError: (error) => {
       console.error('Recent project update failed.', error);
     },
@@ -952,7 +955,10 @@ async function initialize(): Promise<void> {
       autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
   });
   const thumbnailCache = new CacheService();
-  const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
+  const thumbnailGenerator = new NativeImageThumbnailGenerator(
+    new FFmpegThumbnailGenerator(mediaTools.ffmpegPath),
+    nativeImage,
+  );
   const thumbnailService = new ThumbnailService(
     thumbnailCache,
     thumbnailGenerator,
@@ -977,8 +983,8 @@ async function initialize(): Promise<void> {
         autosaveService?.getProjectSnapshot(projectRoot) ?? null,
     }),
     assetThumbnailService: new AssetThumbnailService({
-      getCurrentProjectSnapshot: (projectRoot) =>
-        autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      borrowValidatedProject: (projectRoot) =>
+        autosaveService?.borrowProjectForCanvas(projectRoot) ?? null,
       cache: thumbnailCache,
       thumbnailService,
     }),
@@ -995,8 +1001,8 @@ async function initialize(): Promise<void> {
       })),
     })),
     assetPreviewAudioService: new AssetPreviewAudioService({
-      getCurrentProjectSnapshot: (projectRoot) =>
-        autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      borrowValidatedProject: (projectRoot) =>
+        autosaveService?.borrowProjectForCanvas(projectRoot) ?? null,
       enableValidatedHashIndex: true,
       audioTiming: ffmpegAdapter,
     }),

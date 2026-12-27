@@ -107,8 +107,10 @@ export class HiddenWindowManager {
     rgbParts?: { buffer: Uint8Array<ArrayBuffer> | Uint8Array<ArrayBuffer>[]; width: number; size: number; next: number };
   } | null = null;
   private formalReuseScopes = 0;
+  private readonly formalReuseIdleMs: number;
   private formalReuseIdle: NodeJS.Timeout | null = null;
   private canRetainLoadedWindow = false;
+  private canRetainDirectBatchWindow = false;
   private formalLoadVisualGeneration = '0';
   private retiredWindowJobId: string | null = null;
   private readonly cancelledJobIds = new Set<string>();
@@ -137,9 +139,11 @@ export class HiddenWindowManager {
       formalDrawMode?: ExportDrawMode;
       formalPngMode?: ExportPngMode;
       frameTiming?: boolean;
+      formalReuseIdleMs?: number;
     } = {},
   ) {
     this.frameTiming = options.frameTiming ?? (process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1');
+    this.formalReuseIdleMs = Math.max(0, Math.floor(options.formalReuseIdleMs ?? FORMAL_REUSE_IDLE_MS));
     this.nextFormalDrawMode =
       options.formalDrawMode ??
       resolveFormalExportDrawMode(process.env.PANDA_STAGE_EXPORT_DRAW_MODE);
@@ -179,6 +183,7 @@ export class HiddenWindowManager {
     // Different processes must not collide after the same number of events.
     this.visualCacheGeneration = randomUUID();
     this.canRetainLoadedWindow = false;
+    this.canRetainDirectBatchWindow = false;
     this.previousFormalMedia = undefined;
     if (!this.jobModeLock && this.formalReuseIdle) this.close();
   }
@@ -223,6 +228,7 @@ export class HiddenWindowManager {
     if ((kind === 'probe' && this.formalReuseIdle) || this.getWindow()?.webContents.isCrashed?.()) this.close();
     this.clearFormalReuseIdle();
     this.closeAfterPendingWork = false;
+    this.canRetainDirectBatchWindow = false;
     const jobModeLock = { drawMode, pngMode, kind };
     this.jobModeLock = jobModeLock;
     try {
@@ -241,8 +247,10 @@ export class HiddenWindowManager {
     this.jobModeLock = null;
     const window = this.getWindow();
     const retain = this.formalReuseScopes > 0 && lock?.kind === 'formal' && window &&
-      !window.webContents.isCrashed?.() && this.canRetainLoadedWindow && this.loadedJobId &&
-      !this.pendingLoad && !this.pendingFormalLoad && !this.pendingFrame;
+      !window.webContents.isCrashed?.() &&
+      ((this.canRetainLoadedWindow && Boolean(this.loadedJobId)) || this.canRetainDirectBatchWindow) &&
+      !this.pendingLoad && !this.pendingFormalLoad && !this.pendingFrame && !this.hasPendingAsyncWork();
+    this.canRetainDirectBatchWindow = false;
     if (!retain) {
       if (this.hasPendingAsyncWork()) {
         this.closeAfterPendingWork = true;
@@ -258,7 +266,7 @@ export class HiddenWindowManager {
     this.clearFormalReuseIdle();
     this.formalReuseIdle = setTimeout(() => {
       if (!this.jobModeLock && this.getWindow() === window) this.close();
-    }, FORMAL_REUSE_IDLE_MS);
+    }, this.formalReuseIdleMs);
     this.formalReuseIdle.unref();
   }
 
@@ -335,6 +343,7 @@ export class HiddenWindowManager {
       this.loadedJobId = null;
       this.retiredWindowJobId = null;
       this.canRetainLoadedWindow = false;
+      this.canRetainDirectBatchWindow = false;
       this.previousFormalMedia = undefined;
       this.clearFormalReuseIdle();
       this.rejectReady(new Error('Hidden window closed before ready.'));
@@ -787,6 +796,7 @@ export class HiddenWindowManager {
       hasPendingBatch;
     if (ownsJob) {
       this.canRetainLoadedWindow = false;
+      this.canRetainDirectBatchWindow = false;
       this.previousFormalMedia = undefined;
     }
     this.cancelledJobIds.add(jobId);
@@ -1054,6 +1064,9 @@ export class HiddenWindowManager {
     }
     clearTimeout(pending.timeout);
     this.pendingVideoBatches.delete(payload.requestId);
+    if (payload.ok && this.jobModeLock?.kind === 'formal') {
+      this.canRetainDirectBatchWindow = true;
+    }
     pending.resolve(payload);
     this.maybeCloseAfterPendingWork();
   }
@@ -1150,6 +1163,9 @@ export class HiddenWindowManager {
     }
     clearTimeout(pending.timeout);
     this.pendingPngBatches.delete(payload.requestId);
+    if (payload.ok && this.jobModeLock?.kind === 'formal') {
+      this.canRetainDirectBatchWindow = true;
+    }
     pending.resolve(payload);
     this.maybeCloseAfterPendingWork();
   }

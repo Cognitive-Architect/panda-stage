@@ -51,7 +51,7 @@ export function prepareRepeatFrame(candidate: Pick<FrozenExportInput['candidate'
     const { timeMs } = evaluatedShot;
     const camera = cameraAt(authoringClock ? resolveExportFrameAuthoringTime(timeMs, shot.durationMs) : timeMs);
     const captions = resolveActiveSubtitleCaptions(project.subtitleStyles, cues, timeMs, captionShot, project.characters);
-    const model = buildStageRenderModel(project, evaluatedShot, images, undefined, { camera });
+    const model = buildStageRenderModel(project, evaluatedShot, images, undefined, { camera, collectCandidates: false });
     if (model.layers.some(layer => layer.visual?.flaGraphic || layer.parts.some(part => part.flaGraphic))) return;
     // The adaptive observation path must bind the exact native owner and
     // ordered bitmap drawing instructions. Never approximate a mesh or

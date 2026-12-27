@@ -8,8 +8,11 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { CacheService } from '../../src/main/services/CacheService';
 import {
+  CacheService,
+} from '../../src/main/services/CacheService';
+import {
+  NativeImageThumbnailGenerator,
   ThumbnailService,
   type ThumbnailGenerator,
 } from '../../src/main/services/ThumbnailService';
@@ -114,5 +117,68 @@ describe('thumbnail cache services', () => {
       path.join(root, 'cache', 'asset-thumbnails'),
     );
     expect(entries).toEqual([]);
+  });
+
+  it('bounds concurrent thumbnail generation and uses NativeImageThumbnailGenerator with fallback', async () => {
+    const root = await projectRoot();
+    const cache = new CacheService();
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const boundedGenerator: ThumbnailGenerator = {
+      async generate(_sourcePath, outputPath) {
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        await copyFile(fixture, outputPath);
+        inFlight -= 1;
+      },
+    };
+    const service = new ThumbnailService(cache, boundedGenerator, undefined, {
+      maxConcurrency: 2,
+    });
+    await Promise.all(
+      Array.from({ length: 6 }, (_, index) =>
+        service.ensureThumbnail({
+          projectRoot: root,
+          sourcePath: fixture,
+          sha256: String(index + 1).repeat(64),
+          width: 16,
+          height: 12,
+        }),
+      ),
+    );
+    expect(peakInFlight).toBeLessThanOrEqual(2);
+
+    const fixtureBytes = await import('node:fs/promises').then((fs) => fs.readFile(fixture));
+    const fallbackCalls = { count: 0 };
+    const fallback: ThumbnailGenerator = {
+      async generate(_sourcePath, outputPath) {
+        fallbackCalls.count += 1;
+        await copyFile(fixture, outputPath);
+      },
+    };
+    const fastOutput = path.join(root, 'native-fast.png');
+    const fastGen = new NativeImageThumbnailGenerator(fallback, {
+      createFromBuffer: () => ({
+        isEmpty: () => false,
+        getSize: () => ({ width: 512, height: 256 }),
+        resize: () => ({ toPNG: () => fixtureBytes }),
+        toPNG: () => fixtureBytes,
+      }),
+    });
+    await fastGen.generate(fixture, fastOutput, 512, 256);
+    expect(fallbackCalls.count).toBe(0);
+
+    const fallbackOutput = path.join(root, 'native-fallback.png');
+    const emptyGen = new NativeImageThumbnailGenerator(fallback, {
+      createFromBuffer: () => ({
+        isEmpty: () => true,
+        getSize: () => ({ width: 0, height: 0 }),
+        resize: () => ({ toPNG: () => Buffer.alloc(0) }),
+        toPNG: () => Buffer.alloc(0),
+      }),
+    });
+    await emptyGen.generate(fixture, fallbackOutput, 512, 256);
+    expect(fallbackCalls.count).toBe(1);
   });
 });

@@ -1,7 +1,11 @@
 import { resolveDialogueSpeakerLayer, selectActiveDialogue } from './selectors/dialogue-speaker';
 import { solveCameraCenterForWorldPoint, type CameraView } from './camera-projection';
 import { evaluateLayerMotionAtTime } from './evaluate-layer-motion';
-import { evaluateShotAtTime } from './evaluate-shot-at-time';
+import {
+  evaluatePreparedShotAtTime,
+  evaluatePreparedShotObjectAtTime,
+} from './evaluate-shot-at-time';
+import { prepareShotCached, type PreparedShot } from './prepared-shot';
 import { evaluatedLayerWorldMatrix } from './layer-parent-space';
 import type { Layer, Project, Shot, TimelineEvent } from './models';
 
@@ -90,6 +94,7 @@ interface CameraTransition {
 export interface SpeakerFocusCameraPlan {
   readonly project: Project;
   readonly shot: Shot;
+  readonly preparedShot: PreparedShot;
   readonly width: number;
   readonly height: number;
   readonly full: CameraView;
@@ -101,7 +106,7 @@ export interface SpeakerFocusCameraPlan {
 function targetAt(
   layer: Layer | null,
   atMs: number,
-  { project, shot, width, height, full, autoFraming, eventsByLayer }: Omit<SpeakerFocusCameraPlan, 'transitions'>,
+  { preparedShot, width, height, full, autoFraming, eventsByLayer }: Omit<SpeakerFocusCameraPlan, 'transitions'>,
 ): CameraView {
   if (!layer) return full;
   if (
@@ -113,8 +118,7 @@ function targetAt(
     layer.cameraSpace
   ) {
     // Follow the inherited pose and effective depth while leaving actor and ancestor Shake on screen.
-    const evaluated = evaluateShotAtTime(shot, atMs, project, { includeShake: false })
-      .layers.find(({ id }) => id === layer.id);
+    const evaluated = evaluatePreparedShotObjectAtTime(preparedShot, layer.id, atMs, { includeShake: false })?.layer;
     if (evaluated) {
       const anchor = evaluated.parentSpace
         ? evaluatedLayerWorldMatrix(evaluated)
@@ -174,12 +178,13 @@ export function prepareSpeakerFocusCamera(
     events.push(event);
     eventsByLayer.set(event.layerId, events);
   }
-  const context = { project, shot, width: project.width, height: project.height, full, autoFraming, eventsByLayer };
+  const preparedShot = prepareShotCached(project, shot);
+  const context = { project, shot, preparedShot, width: project.width, height: project.height, full, autoFraming, eventsByLayer };
 
   const intentAt = (atMs: number): Layer | null => {
     const dialogue = selectActiveDialogue(shot.dialogues, atMs);
     if (!dialogue) return null;
-    const evaluated = evaluateShotAtTime(shot, atMs, project);
+    const evaluated = evaluatePreparedShotAtTime(preparedShot, atMs);
     return resolveDialogueSpeakerLayer(
       shot, dialogue, (id) => evaluated.layers.some((layer) => layer.id === id && layer.visible),
     ) ?? null;

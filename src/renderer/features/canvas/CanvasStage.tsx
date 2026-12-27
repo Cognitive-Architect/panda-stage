@@ -2095,13 +2095,16 @@ export function CanvasStage({
         !shot?.timelineEvents.some((event) => event.layerId === stageLayer.layer.id &&
           (event.type === 'move' || event.type === 'scale' || event.type === 'shake'));
     }
-    const evaluated = shot && snapshot
-      ? evaluateShotAtTime(
-          shot,
-          timelineUi.currentTimeMs,
-          snapshot.project,
-        ).layers.find((candidate) => candidate.id === stageLayer.layer.id)
-      : undefined;
+    const evaluated =
+      temporalCanvasModel?.evaluatedShot.timeMs === timelineUi.currentTimeMs
+        ? stageLayer.evaluated
+        : shot && snapshot
+          ? evaluateShotAtTime(
+              shot,
+              timelineUi.currentTimeMs,
+              snapshot.project,
+            ).layers.find((candidate) => candidate.id === stageLayer.layer.id)
+          : undefined;
     return Boolean(
       snapshot &&
         shot &&
@@ -2856,6 +2859,86 @@ export function CanvasStage({
   const selectionLocationLabel = !selectionLocation ? undefined : selectionLocation.occurrenceStatus === 'ambiguous'
     ? '重复出场 · 仅源图层' : selectionSequence && selectionOccurrenceIndex >= 0
       ? `${selectionSequence.name} · 出场 ${selectionOccurrenceIndex + 1}` : '仅源图层';
+  const layerJson = useMemo(() => JSON.stringify(shot?.layers ?? []), [shot?.layers]);
+  const renderedAssetDebug = useMemo(() => ({
+    intrinsicSizes: JSON.stringify(
+      [...currentReadyImages.entries()].map(([assetId, image]) => ({
+        assetId,
+        width: image.naturalWidth,
+        height: image.naturalHeight,
+      })),
+    ),
+    assetIds: JSON.stringify([...currentReadyImages.keys()]),
+  }), [currentReadyImages]);
+  const lastLiveStageDebugRef = useRef({
+    coverageMaskLayerIds: '[]',
+    coverageMaskTargetJson: '[]',
+    pinWarpLayerIds: '[]',
+    pinWarpInvalidLayerIds: '[]',
+    coverageMaskUnresolvedLayerIds: '[]',
+    evaluatedLayerJson: '[]',
+    compositeLayerIds: '[]',
+    incompleteVisualLayerIds: '[]',
+    visualStatusJson: '[]',
+    targetReadyLayerIds: '[]',
+    cameraView: '',
+  });
+  const liveStageDebug = useMemo(() => {
+    if (playbackActive) return lastLiveStageDebugRef.current;
+    const next = {
+      coverageMaskLayerIds: JSON.stringify(
+        (stageModel?.layers ?? [])
+          .filter((stageLayer) => stageLayer.evaluated.coverageMask?.role === 'mask-layer')
+          .map((stageLayer) => stageLayer.layer.id),
+      ),
+      coverageMaskTargetJson: JSON.stringify(
+        [...coverageMaskClips.clips].map(([targetLayerId, clip]) => ({
+          targetLayerId,
+          maskLayerId: clip.maskLayerId,
+        })),
+      ),
+      pinWarpLayerIds: JSON.stringify(
+        (stageModel?.layers ?? [])
+          .filter((stageLayer) => stageLayer.evaluated.pinWarp?.status === 'valid')
+          .map((stageLayer) => stageLayer.layer.id),
+      ),
+      pinWarpInvalidLayerIds: JSON.stringify(
+        (stageModel?.layers ?? [])
+          .filter((stageLayer) => stageLayer.evaluated.pinWarp?.status === 'invalid')
+          .map((stageLayer) => stageLayer.layer.id),
+      ),
+      coverageMaskUnresolvedLayerIds: JSON.stringify([
+        ...coverageMaskClips.unresolvedMaskLayerIds,
+      ]),
+      evaluatedLayerJson: JSON.stringify(
+        temporalCanvasModel?.evaluatedShot.layers ?? [],
+      ),
+      compositeLayerIds: JSON.stringify(
+        stageModel?.layers
+          .filter(({ visual }) => visual.kind === 'composite-character')
+          .map(({ layer }) => layer.id) ?? [],
+      ),
+      incompleteVisualLayerIds: JSON.stringify(
+        incompleteVisualLayers.map(({ layer }) => layer.id),
+      ),
+      visualStatusJson: JSON.stringify(
+        [...(temporalCanvasModel?.visualStatusByLayer.entries() ?? [])],
+      ),
+      targetReadyLayerIds: JSON.stringify([
+        ...(temporalCanvasModel?.targetReadyLayerIds ?? []),
+      ]),
+      cameraView: displayCamera ? JSON.stringify(displayCamera) : '',
+    };
+    lastLiveStageDebugRef.current = next;
+    return next;
+  }, [
+    coverageMaskClips,
+    displayCamera,
+    incompleteVisualLayers,
+    playbackActive,
+    stageModel,
+    temporalCanvasModel,
+  ]);
   return (
     <section
       aria-label={showHeading ? undefined : '画布'}
@@ -3120,60 +3203,21 @@ export function CanvasStage({
               data-direct-canvas-editing={String(directEditingEnabled && !activeScenePreview)}
               data-scene-preview-active={String(Boolean(activeScenePreview))}
               data-scene-preview-shot-id={activeScenePreview?.previewShotId ?? ''}
-              data-layer-json={JSON.stringify(shot?.layers ?? [])}
-              data-coverage-mask-layer-ids={JSON.stringify(
-                (stageModel?.layers ?? [])
-                  .filter((stageLayer) => stageLayer.evaluated.coverageMask?.role === 'mask-layer')
-                  .map((stageLayer) => stageLayer.layer.id),
-              )}
-              data-coverage-mask-target-json={JSON.stringify(
-                [...coverageMaskClips.clips].map(([targetLayerId, clip]) => ({
-                  targetLayerId,
-                  maskLayerId: clip.maskLayerId,
-                })),
-              )}
-              data-pin-warp-layer-ids={JSON.stringify(
-                (stageModel?.layers ?? [])
-                  .filter((stageLayer) => stageLayer.evaluated.pinWarp?.status === 'valid')
-                  .map((stageLayer) => stageLayer.layer.id),
-              )}
-              data-pin-warp-invalid-layer-ids={JSON.stringify(
-                (stageModel?.layers ?? [])
-                  .filter((stageLayer) => stageLayer.evaluated.pinWarp?.status === 'invalid')
-                  .map((stageLayer) => stageLayer.layer.id),
-              )}
-              data-coverage-mask-unresolved-layer-ids={JSON.stringify([
-                ...coverageMaskClips.unresolvedMaskLayerIds,
-              ])}
-              data-evaluated-layer-json={JSON.stringify(
-                temporalCanvasModel?.evaluatedShot.layers ?? [],
-              )}
+              data-layer-json={layerJson}
+              data-coverage-mask-layer-ids={liveStageDebug.coverageMaskLayerIds}
+              data-coverage-mask-target-json={liveStageDebug.coverageMaskTargetJson}
+              data-pin-warp-layer-ids={liveStageDebug.pinWarpLayerIds}
+              data-pin-warp-invalid-layer-ids={liveStageDebug.pinWarpInvalidLayerIds}
+              data-coverage-mask-unresolved-layer-ids={liveStageDebug.coverageMaskUnresolvedLayerIds}
+              data-evaluated-layer-json={liveStageDebug.evaluatedLayerJson}
               data-project-revision={snapshot?.revision ?? -1}
               data-render-source="project-assets-original"
-              data-rendered-asset-intrinsic-sizes={JSON.stringify(
-                [...currentReadyImages.entries()].map(([assetId, image]) => ({
-                  assetId,
-                  width: image.naturalWidth,
-                  height: image.naturalHeight,
-                })),
-              )}
-              data-rendered-asset-ids={JSON.stringify([
-                ...currentReadyImages.keys(),
-              ])}
-              data-composite-layer-ids={JSON.stringify(
-                stageModel?.layers
-                  .filter(({ visual }) => visual.kind === 'composite-character')
-                  .map(({ layer }) => layer.id) ?? [],
-              )}
-              data-incomplete-visual-layer-ids={JSON.stringify(
-                incompleteVisualLayers.map(({ layer }) => layer.id),
-              )}
-              data-visual-status-json={JSON.stringify(
-                [...(temporalCanvasModel?.visualStatusByLayer.entries() ?? [])],
-              )}
-              data-target-ready-layer-ids={JSON.stringify([
-                ...(temporalCanvasModel?.targetReadyLayerIds ?? []),
-              ])}
+              data-rendered-asset-intrinsic-sizes={renderedAssetDebug.intrinsicSizes}
+              data-rendered-asset-ids={renderedAssetDebug.assetIds}
+              data-composite-layer-ids={liveStageDebug.compositeLayerIds}
+              data-incomplete-visual-layer-ids={liveStageDebug.incompleteVisualLayerIds}
+              data-visual-status-json={liveStageDebug.visualStatusJson}
+              data-target-ready-layer-ids={liveStageDebug.targetReadyLayerIds}
               data-render-contract="shared-stage-layer-v1"
               data-selected-layer-id={selectedLayerId ?? ''}
               data-stage-center="960,540"
@@ -3182,7 +3226,7 @@ export function CanvasStage({
                 transformerVisible,
               )}
               data-testid="project-canvas-stage"
-              data-camera-view={displayCamera ? JSON.stringify(displayCamera) : ''}
+              data-camera-view={liveStageDebug.cameraView}
               data-camera-tool={cameraTool ? 'active' : undefined}
               id="project-canvas-stage"
               ref={canvasStageElementRef}

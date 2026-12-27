@@ -500,4 +500,34 @@ describe('AssetPreviewAudioService', () => {
     await expect(retry).resolves.toMatchObject({ ok: true, status: 'ready' });
     await expect(readFile(input.sourcePath)).resolves.toEqual(input.bytes);
   });
+
+  it('retains validated hash hits via borrowValidatedProject across unrelated project.updatedAt edits', async () => {
+    const input = await createAudioProject();
+    let currentProject = input.project;
+    const borrowValidatedProject = vi.fn(() => currentProject);
+    const service = new AssetPreviewAudioService({
+      borrowValidatedProject,
+      enableValidatedHashIndex: true,
+    });
+
+    await expect(service.read(request(input))).resolves.toMatchObject({ ok: true, status: 'ready' });
+    expect(service.getHashValidationIndexSnapshot()).toMatchObject({
+      hits: 0,
+      misses: 1,
+      sha256Computations: 1,
+    });
+
+    // Simulate an unrelated timeline edit updating project.updatedAt.
+    currentProject = {
+      ...currentProject,
+      updatedAt: '2026-12-28T00:00:01.000Z',
+    };
+    await expect(service.read(request(input))).resolves.toMatchObject({ ok: true, status: 'ready' });
+    expect(service.getHashValidationIndexSnapshot()).toMatchObject({
+      hits: 1,
+      misses: 1,
+      sha256Computations: 1,
+    });
+    expect(borrowValidatedProject).toHaveBeenCalledTimes(2);
+  });
 });

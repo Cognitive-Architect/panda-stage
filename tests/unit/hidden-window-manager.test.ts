@@ -824,3 +824,85 @@ it.each([false, true])('assembles only ordered RGB parts and forgets cancelled o
     manager.close();
   }
 });
+
+it('retains the warm formal window for a configured formalReuseIdleMs duration', async () => {
+  vi.useFakeTimers();
+  const manager = new HiddenWindowManager({ formalReuseIdleMs: 60_000 });
+  try {
+    const finish = manager.beginBoundedFormalReuse();
+    const ready = manager.prepareJob('formal');
+    manager.markReady(42);
+    await ready;
+    const jobId = randomUUID();
+    const load = manager.loadFormal({ jobId, cameraMode: 'static', project: {} as Project, media: [] });
+    manager.markFormalLoaded(42, { jobId, acknowledged: true });
+    await load;
+    manager.releaseJob(jobId);
+    finish();
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(manager.getDiagnostics().windowOpen).toBe(true);
+    await vi.advanceTimersByTimeAsync(50_001);
+    expect(manager.getDiagnostics().windowOpen).toBe(false);
+  } finally {
+    manager.close();
+  }
+});
+
+it('retains the warm formal window after a successful direct PNG batch without loadFormal', async () => {
+  vi.useFakeTimers();
+  const initialWindowCount = FakeBrowserWindow.instances.length;
+  const manager = new HiddenWindowManager({ formalReuseIdleMs: 60_000 });
+  try {
+    const finish = manager.beginBoundedFormalReuse();
+    const ready = manager.prepareJob('formal');
+    manager.markReady(42);
+    await ready;
+    const jobId = randomUUID();
+    const batch = manager.encodeDirectPngBatch({
+      jobId,
+      project: {} as Project,
+      cameraMode: 'static',
+      renderSettings: {
+        width: 640,
+        height: 360,
+        fps: 24,
+        fit: 'fit',
+        quality: 'standard',
+        audio: false,
+        transparent: false,
+        format: 'mp4',
+        videoCodec: 'h264',
+        audioCodec: 'aac',
+      },
+      media: [],
+      frames: [{ frameIndex: 0, shotId: randomUUID(), timeMs: 0, shotLocalTimeMs: 0 }],
+    });
+    await Promise.resolve();
+    const sent = FakeBrowserWindow.instances.at(-1)!.webContents.send.mock.calls.at(-1)?.[1] as { requestId: string };
+    manager.markPngBatchEncoded(42, {
+      requestId: sent.requestId,
+      jobId,
+      ok: true,
+      workerCount: 1,
+      paintedFrames: 1,
+      paintMs: 1,
+      encodeMs: 1,
+      frameIndices: [0],
+      frameUniqueMap: [0],
+      uniquePngs: new Uint8Array([137, 80, 78, 71]),
+      uniquePngSizes: [4],
+    });
+    await expect(batch).resolves.toMatchObject({ ok: true });
+    manager.releaseJob(jobId);
+    finish();
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(manager.getDiagnostics().windowOpen).toBe(true);
+    expect(FakeBrowserWindow.instances.length - initialWindowCount).toBe(1);
+    await vi.advanceTimersByTimeAsync(50_001);
+    expect(manager.getDiagnostics().windowOpen).toBe(false);
+  } finally {
+    manager.close();
+  }
+});

@@ -158,7 +158,7 @@ export class DirectFormalSession {
       ? resolveExportFrameAuthoringTime(evaluatedShot.timeMs, shot.durationMs)
       : evaluatedShot.timeMs;
     const camera = shotInfo.cameraAt(cameraTimeMs);
-    const model = buildStageRenderModel(project, evaluatedShot, this.assetUrls, undefined, { camera });
+    const model = buildStageRenderModel(project, evaluatedShot, this.assetUrls, undefined, { camera, collectCandidates: false });
 
     // Check for character-prop occlusion splits (fallback to Konva when active).
     const occlusionSplit = resolveCharacterPropOcclusionSplits({

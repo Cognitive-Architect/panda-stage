@@ -27,7 +27,6 @@ import {
 import {
   encodeStereoPcm16Wav,
   mixWavAudioPlanToStereoFloat32,
-  probeWavBytes,
   type MixedStereoPcm,
 } from './audio-inprocess-mixer';
 import { constants } from 'node:fs';
@@ -1579,6 +1578,69 @@ export class FFmpegAdapter {
     } finally { await handle.close(); }
   }
 
+  private async readWavHeaderProbe(file: string): Promise<AudioProbeResult | undefined> {
+    const handle = await open(file, 'r');
+    try {
+      const fileStat = await handle.stat();
+      if (!fileStat.isFile() || fileStat.size < 44) return;
+      const riff = Buffer.alloc(12);
+      if ((await handle.read(riff, 0, 12, 0)).bytesRead !== 12) return;
+      if (riff.toString('ascii', 0, 4) !== 'RIFF' || riff.toString('ascii', 8, 12) !== 'WAVE') return;
+      let offset = 12;
+      let formatCode = 0;
+      let channels = 0;
+      let sampleRate = 0;
+      let blockAlign = 0;
+      let bitsPerSample = 0;
+      let dataBytes = 0;
+      const chunkHeader = Buffer.alloc(8);
+      let chunkSteps = 0;
+      while (offset + 8 <= fileStat.size && chunkSteps < 64) {
+        chunkSteps += 1;
+        if ((await handle.read(chunkHeader, 0, 8, offset)).bytesRead !== 8) break;
+        const id = chunkHeader.toString('ascii', 0, 4);
+        const chunkSize = chunkHeader.readUInt32LE(4);
+        const contentOffset = offset + 8;
+        if (id === 'fmt ' && chunkSize >= 16 && contentOffset + 16 <= fileStat.size) {
+          const fmt = Buffer.alloc(16);
+          if ((await handle.read(fmt, 0, 16, contentOffset)).bytesRead === 16) {
+            formatCode = fmt.readUInt16LE(0);
+            channels = fmt.readUInt16LE(2);
+            sampleRate = fmt.readUInt32LE(4);
+            blockAlign = fmt.readUInt16LE(12);
+            bitsPerSample = fmt.readUInt16LE(14);
+          }
+        } else if (id === 'data') {
+          dataBytes += Math.min(chunkSize, Math.max(0, fileStat.size - contentOffset));
+        }
+        const next = contentOffset + chunkSize + (chunkSize % 2);
+        if (next <= offset || next > fileStat.size) break;
+        offset = next;
+      }
+      if (channels <= 0 || sampleRate <= 0 || blockAlign <= 0 || dataBytes <= 0) return;
+      let codecName: string | undefined;
+      if (formatCode === 1) {
+        if (bitsPerSample === 8) codecName = 'pcm_u8';
+        else if (bitsPerSample === 16) codecName = 'pcm_s16le';
+        else if (bitsPerSample === 24) codecName = 'pcm_s24le';
+        else if (bitsPerSample === 32) codecName = 'pcm_s32le';
+      } else if (formatCode === 3) {
+        if (bitsPerSample === 32) codecName = 'pcm_f32le';
+        else if (bitsPerSample === 64) codecName = 'pcm_f64le';
+      }
+      if (!codecName) return;
+      return {
+        codecName,
+        sampleRate,
+        channels,
+        durationSeconds: dataBytes / blockAlign / sampleRate,
+        raw: { inProcessWavHeader: true },
+      };
+    } finally {
+      await handle.close();
+    }
+  }
+
   async probeAudioFile(
     audioPath: string,
     signal?: AbortSignal,
@@ -1598,24 +1660,21 @@ export class FFmpegAdapter {
     if (signal?.aborted) {
       throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
     }
-    if (purpose === 'mix' && path.extname(resolvedAudioPath).toLowerCase() === '.wav') {
+    const ext = path.extname(resolvedAudioPath).toLowerCase();
+    if (purpose === 'mix' && ext === '.wav') {
       const pcm = await this.readPcmMixSource(resolvedAudioPath).catch(() => undefined);
       if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
       if (pcm) return pcm;
     }
     if (!this.customRunner) {
-      const ext = path.extname(resolvedAudioPath).toLowerCase();
       if (ext === '.wav') {
         try {
-          const info = probeWavBytes(Uint8Array.from(await readFile(resolvedAudioPath)));
+          const fastPcm = await this.readPcmMixSource(resolvedAudioPath);
           if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
-          return {
-            codecName: info.codecName,
-            sampleRate: info.sampleRate,
-            channels: info.channels,
-            durationSeconds: info.durationSeconds,
-            raw: { inProcessWav: true },
-          };
+          if (fastPcm) return fastPcm;
+          const headerInfo = await this.readWavHeaderProbe(resolvedAudioPath);
+          if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+          if (headerInfo) return headerInfo;
         } catch {
           if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
         }

@@ -1844,9 +1844,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           throw new Error('The Project identity changed while waiting for the renderer.');
         }
         if (!canLeaseRenderer()) throw new Error('The formal renderer is busy.');
-        // Candidate batches already hold their own reuse scope. Standalone
-        // frame requests commonly follow one another as the director edits.
-        if (!job.rehearsal) finishReview = beginBoundedRendererReuse?.();
+        // Keep the formal hidden renderer warm across consecutive observation
+        // and rehearsal turns rather than cold-booting Chromium each turn.
+        finishReview = beginBoundedRendererReuse?.();
         // ExportService owns hidden render exclusivity, PNG capture, and output publication.
         const epoch = job.allowPartialFrames || job.stillKey ? readVisualEpoch?.() : undefined;
         // The private full-contour lane uses the existing formal Stage size
