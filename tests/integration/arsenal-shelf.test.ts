@@ -17,7 +17,7 @@ it('passes the inspected frame between agent and director, preserves separate fe
   await writeFile(file, 'first');
   // An inspection returns a canonical source even when Windows TEMP was a short path.
   const current = { sourcePath: await realpath(file), archiveEntry: undefined, sourceVersion: 'v1', code: '0000ABCD', libraryItemName: '侠客/背面',
-    frameIndex: 23, frameCount: 60, pngBase64: 'AAAA' };
+    frameIndex: 23, frameCount: 60, originalSize: { width: 1600, height: 2110 }, pngBase64: 'AAAA' };
   const keep = { type: 'keep', jobId: randomUUID(), previewId: randomUUID() } as const;
   const selection = vi.fn((jobId: string, previewId: string) =>
     jobId === keep.jobId && previewId === keep.previewId ? current : undefined);
@@ -32,7 +32,7 @@ it('passes the inspected frame between agent and director, preserves separate fe
     await expect(db.run(root, { ...keep, previewId: randomUUID() }, 'agent', selection)).rejects.toThrow();
     const saved = await db.run(root, keep, 'agent', selection);
     if (saved.kind !== 'shelf') throw Error('Missing selection');
-    expect(saved.items).toMatchObject([{ source: 'agent', frameIndex: 23, frameCount: 60, decision: 'keep',
+    expect(saved.items).toMatchObject([{ source: 'agent', frameIndex: 23, frameCount: 60, decision: 'keep', originalSize: current.originalSize,
       candidate: { relativePath: 'one.fla', libraryItemName: current.libraryItemName, sourceVersion: 'v1' } }]);
     const id = saved.items[0]!.id;
     expect(JSON.stringify(saved)).not.toContain('pngBase64');
@@ -78,7 +78,7 @@ it('reconnects only the same inspected contents after a change of timestamp or f
   };
   const current = { sourcePath: file, archiveEntry: undefined, sourceVersion: 'prior-metadata',
     sourceDigest: createHash('sha256').update('sample').digest('hex'), code: '0123ABCD',
-    libraryItemName: '演员/站立', frameIndex: 1, frameCount: 30, pngBase64: 'AAAA' };
+    libraryItemName: '演员/站立', frameIndex: 1, frameCount: 30, originalSize: { width: 124, height: 240 }, pngBase64: 'AAAA' };
   const keep = { type: 'keep', jobId: randomUUID(), previewId: randomUUID() } as const;
   try {
     const saved = await db.run(root, keep, 'agent', () => current);
@@ -123,7 +123,7 @@ it('filters before pagination and keeps later edits intact when an earlier batch
     for (let frameIndex = 0; frameIndex < 50; frameIndex++) {
       const kept = await db.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'agent',
         () => ({ sourcePath, sourceVersion: 'v1', code: '0000CAFE', libraryItemName: '侠客/打坐', frameIndex,
-          frameCount: 60, pngBase64: 'AAAA', archiveEntry: undefined }));
+          frameCount: 60, originalSize: { width: 118, height: 154 }, pngBase64: 'AAAA', archiveEntry: undefined }));
       if (kept.kind !== 'shelf') throw Error('Missing card');
       ids.push(kept.items[0]!.id);
     }

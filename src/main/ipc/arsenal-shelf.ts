@@ -183,7 +183,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     const item = select?.(action.jobId, action.previewId);
     if (!item || !isLibraryDescendant(root, item.sourcePath)) throw Error('请先预览当前目录中的元件。');
     const relativePath = path.relative(root, item.sourcePath).split(path.sep).join('/');
-    const { sourceVersion, archiveEntry, libraryItemName, code, frameIndex, frameCount } = item;
+    const { sourceVersion, archiveEntry, libraryItemName, code, frameIndex, frameCount, originalSize } = item;
     const candidate = { relativePath, sourceVersion, archiveEntry, libraryItemName, code };
     const identity = keyFor(candidate, frameIndex, item.sourceDigest);
     const lookup = db.prepare('SELECT card FROM choices WHERE root=? AND identity=?');
@@ -191,7 +191,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     if (!row) {
       const existing = db.prepare(`SELECT json_extract(card,'$.actor') AS actor FROM choices WHERE ` + sameSymbol +
         ` AND json_type(card,'$.actor')='text' LIMIT 1`).get(root, actorKey(candidate, libraryItemName));
-      const card = ArsenalCardSchema.parse({ id: randomUUID(), source, frameIndex, frameCount, actor: existing?.actor, decision: 'keep',
+      const card = ArsenalCardSchema.parse({ id: randomUUID(), source, frameIndex, frameCount, originalSize, actor: existing?.actor, decision: 'keep',
         favorite: false, approved: false, note: '', tags: [],
         candidate });
       const image = await thumbnail(item.pngBase64);
@@ -202,7 +202,8 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     const card = ArsenalCardSchema.parse(JSON.parse(String(row?.card)));
     // A repeated recommendation must not reverse the director's decision.
     const restore = source === 'director' && card.decision === 'none';
-    if (restore || card.candidate.sourceVersion !== sourceVersion) {
+    if (restore || !card.originalSize || card.candidate.sourceVersion !== sourceVersion) {
+      card.originalSize = originalSize;
       if (restore) card.decision = 'keep';
       card.candidate = candidate;
       db.prepare('UPDATE choices SET card=? WHERE root=? AND id=?').run(JSON.stringify(card), root, card.id);

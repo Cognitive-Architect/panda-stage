@@ -111,7 +111,7 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
         const image = await painter.rasterize({ requestId, svg, width, height, pixelCount: width * height });
         if (signal.aborted || width !== image.width || height !== image.height) return null;
         return remember(key, { kind: 'motion', frameIndex, frameCount: target.frameCount,
-          pngBase64: Buffer.from(image.pngBytes).toString('base64') });
+          originalSize: { width: result.width, height: result.height }, pngBase64: Buffer.from(image.pngBytes).toString('base64') });
       } finally { signal.removeEventListener('abort', cancel); }
     } catch {
       // A damaged or unavailable sample leaves the still and exact inspection usable.

@@ -113,7 +113,7 @@ it('keeps manual identity local to the selected versions and gives agent and dir
     for (const row of [back, run]) {
       const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director',
         () => ({ ...row, sourcePath: path.join(root, row.relativePath), archiveEntry: undefined,
-          frameCount: 30, frameIndex: 0, pngBase64: 'AAAA' }));
+          frameCount: 30, frameIndex: 0, originalSize: { width: 400, height: 650 }, pngBase64: 'AAAA' }));
       if (kept.kind !== 'shelf') throw Error('Missing card');
       ids.push(kept.items[0]!.id);
     }

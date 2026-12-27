@@ -364,7 +364,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const { metadata, digest } = splitSelectedSourceVersion(job.expectedSourceVersion);
       return { sourcePath: job.sourcePath, sourceVersion: metadata, ...(digest ? { sourceDigest: digest } : {}),
         libraryItemName: symbol.libraryItemName, code: symbol.code, archiveEntry: symbol.archiveEntry,
-        frameIndex: shown.target.selectedFrameIndex ?? 0, frameCount: shown.target.frameCount, pngBase64: result.data.pngBase64 };
+        frameIndex: shown.target.selectedFrameIndex ?? 0, frameCount: shown.target.frameCount,
+        originalSize: { width: shown.preview.width, height: shown.preview.height }, pngBase64: result.data.pngBase64 };
     },
     async symbolFrames(id: string, previewId: string, search = '', offset = 0, sampleLimit = 5): Promise<DesktopAutomationResult> {
       const current = live(id);

@@ -42,9 +42,10 @@ const Feedback = z.strictObject({
   decision: z.enum(['keep', 'locked', 'exclude', 'none']), favorite: z.boolean(), approved: z.boolean(),
   tags: z.array(z.string().trim().min(1).max(80)).max(32), note: z.string().trim().max(1000),
 });
+const OriginalSize = z.strictObject({ width: z.int().positive(), height: z.int().positive() });
 export const ArsenalCardSchema = z.strictObject({
   id: z.uuid(), source: z.enum(['agent', 'director']), candidate: Candidate,
-  frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), ...Feedback.shape,
+  frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), ...Feedback.shape,
 });
 const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'locked', 'all']);
 const FilterText = z.string().trim().max(1000);
@@ -120,7 +121,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('shelf'), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable(),
     actors: z.array(z.strictObject({ label: ActorName, count: z.int().positive() })).optional(),
     filters: z.array(SavedFilter).optional(), skipped: z.array(z.uuid()).max(48).optional() }),
-  z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), pngBase64: z.base64() }),
+  z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),
     items: z.array(Picture).max(48), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('cover'), mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),

@@ -42,7 +42,9 @@ it('samples a real symbol at reduced size without preempting a formal render, ac
     expect(await motion.sample(root, target)).toBeNull();
     expect(rasterize).not.toHaveBeenCalled();
     busy = false;
-    expect(await motion.sample(root, target)).toMatchObject({ kind: 'motion', frameCount: 30, frameIndex: 0, pngBase64: 'AQID' });
+    const sample = await motion.sample(root, target);
+    expect(sample).toMatchObject({ kind: 'motion', frameCount: 30, frameIndex: 0, pngBase64: 'AQID' });
+    expect(sample?.originalSize?.width).toBeGreaterThan(1000);
     expect(loadMedia).not.toHaveBeenCalled();
     expect(await motion.sample(root, { ...target, position: 1 })).toMatchObject({ frameIndex: 29 });
     const [first, last] = rasterize.mock.calls.map(([input]) => input);
