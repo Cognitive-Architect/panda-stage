@@ -847,7 +847,8 @@ export interface ReplaceCharacterDefinitionResult {
 /** Same analysis as apply, without opting in to a bake or returning any mutation. */
 export function previewCharacterReplacementMotion(project: Project, input: ReplaceCharacterDefinitionInput) {
   return replaceCharacterDefinitionInPlace(project, {
-    ...input, targetOverrides: { ...input.targetOverrides, bakeMixedAxes: false },
+    // Evaluate on a coherent temporary cast. Applying a speaker change still requires explicit opt-in.
+    ...input, migrateDialogues: true, targetOverrides: { ...input.targetOverrides, bakeMixedAxes: false },
   }).mixedAxisSegments;
 }
 
@@ -874,6 +875,11 @@ export function replaceCharacterDefinitionInPlace(
   const sourceChar = project.characters.find((c) => c.id === (layer.source as { characterId: string }).characterId);
   const targetChar = project.characters.find((c) => c.id === input.targetCharacterId);
   if (!sourceChar || !targetChar) throw new Error('源角色或目标角色定义不存在。');
+
+  if (!input.migrateDialogues && sourceChar.id !== targetChar.id &&
+      shot.dialogues.some(dialogue => dialogue.speakerLayerId === layer.id)) {
+    throw new Error('这个角色有绑定的台词。保留原录音并转交给新演员时，请指定 migrateDialogues: true。');
+  }
 
   const replacement = previewCharacterDefinitionReplacement(sourceChar, targetChar, input.targetOverrides);
   const compatibility = replacement;

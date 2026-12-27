@@ -787,6 +787,7 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - 矢量蒙皮定义查 character 的 vector-skins，镜头实例查 `vector-skin-status`，传 shotId、layerId 和帧格上的 timeMs，核对 requiresAnimationClip、status.deformed 和 fallback。
 - 私有动作源键可指定一个 partId 或 boneId，按需带 loopIndex（从 0 起算）；key.copy 的 fromSourceTimeMs 和目标 sourceTimeMs 都是动作源时间，已有键默认保留。action.edit 的 blend 可独立设置 fadeInMs / fadeOutMs 及对应 fadeInCurve / fadeOutCurve（interpolation，可选 curve）。淡入淡出共同限制设定的 weight；移动动作段保留这些设置。
 - 将旋转动作换给身材不同的演员时，可在 `targetOverrides.targetPartPivots` 按新演员的部件 ID 指定 `{x,y}`。坐标使用该部件自己的像素空间，在写入动作前生效，仅用于本次换角。已配对部件上的跟随图层和分时绑定同步改用新部件 ID。换角后检查落脚、表情和握持位置。
+- 带台词的演员可先用 `query character-swap` 核对绑定这次出场的 `dialogueIds`。试算不改工程。换成其他演员时，在 `replace-character` 操作中明确指定 `migrateDialogues: true` 转交这些台词，保留原录音和时间，回执的 `migratedDialogueIds` 列出实际转交的台词。
 - 整镜换演员先用 `query character-swap` 读取已匹配、缺失及歧义的骨骼和部件；`c02.skin` 的 replace-character 可带 `targetOverrides.partMap` 和 `targetOverrides.boneMap`（源 ID → 目标 ID，null 先保留不迁移）。两类手工配对独立保存。可安全重定位的通用动作保持可编辑；未能原样迁移的内容留在该图层的待恢复记录中。
 - 身体姿势先用 `character.body-pose.plan` 预览目标，再 apply。可限制源 partIds / boneIds，指定对应目标、左右镜像，或用 private-source 和当前 eventId / expectedActionId 写入私有动作。desktop 的 `character.body-pose.action` 可把已保存姿势或原生选区另存为动作；只有显式 bake 才逐帧采样混合结果，原镜头不改。另存区间记录源工程/镜头/实例和原帧范围。逐帧方式可选 `compact` 压缩共线键，用 `retainedSourceTimesMs` 保留阶段或人工定位的镜内时刻；省略 `compact` 保持原先逐帧行为。已获准导入的参考可随动作关联：`reference` 接受 `{kind:"video",assetId,startMs}`，或 `{kind:"stills",assetIds,fps,startMs}`；动作保留可编辑键和当次素材指纹。参考只提供原帧对应，不自动推断身体动作。
 

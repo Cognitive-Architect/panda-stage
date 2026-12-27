@@ -278,6 +278,34 @@ describe('C02 Cut G: Skins, Timeline Skin Switch, In-Place Character Swap & Moti
     } finally { editorProjectStore.clear(); }
   });
 
+  it('previews a speaking actor without touching the original line and reports invalid casts immediately', () => {
+    const { project, shotId, charAId, charBId, layerAId } = buildCutGProject();
+    const line = {
+      id: '00000000-0000-4000-8000-000000000a29', speakerLayerId: layerAId, characterId: charAId,
+      voiceProfileId: project.characters.find(c => c.id === charAId)!.defaultVoiceProfileId,
+      subtitleStyleId: project.subtitleStyles[0]!.id, text: '轻点啊。', startMs: 0, endMs: 500,
+    };
+    const speaking = ProjectSchema.parse({ ...project, shots: [{ ...project.shots[0], dialogues: [line] }] });
+    const input = { shotId, layerId: layerAId, targetCharacterId: charBId };
+    const query = (layerId: string) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: '00000000-0000-4000-8000-000000000a27', sessionId: '00000000-0000-4000-8000-000000000a26',
+      appVersion: '0.1.0', deadlineMs: Date.now() + 5000,
+      command: { name: 'query', target: { kind: 'character-swap', ...input, layerId } },
+    }), () => false);
+    editorProjectStore.open('D:/speaking-actor', speaking);
+    try {
+      const before = editorProjectStore.getSnapshot();
+      expect(query(layerAId)).toMatchObject({ ok: true, data: { dialogueIds: [line.id], mixedAxisSegments: [] } });
+      expect(query(line.id)).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+      expect(() => replaceCharacterDefinitionInPlace(speaking, input)).toThrow(/migrateDialogues/);
+      const adopted = replaceCharacterDefinitionInPlace(speaking, { ...input, migrateDialogues: true });
+      expect(adopted.migratedDialogueIds).toEqual([line.id]);
+      expect(adopted.project.shots[0]!.dialogues[0]).toEqual({ ...line, characterId: charBId,
+        voiceProfileId: speaking.characters.find(c => c.id === charBId)!.defaultVoiceProfileId });
+    } finally { editorProjectStore.clear(); }
+  });
+
   it('uses the replacement actor’s calibrated joint before transferring rotation and reattaches its follower', () => {
     const { project, shotId, layerAId, layerBId, partA0, charBId } = buildCutGProject();
     const part = { kind: 'character-part' as const, partId: partA0.partId };
