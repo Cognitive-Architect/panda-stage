@@ -1,3 +1,4 @@
+import { EditorialCutContinuitySubjectKeySchema } from '../domain/models/editorialCutContinuity';
 import { StoryLocationSchema } from '../domain/models/editorialStoryLocation';
 import { ComicInstanceEditSchema } from '../domain/models/comicInstance';
 import { OcclusionPictureReferenceSchema } from '../domain/models/reviewMark';
@@ -1577,6 +1578,17 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('list') }),
   ]) }),
   z.strictObject({ name: z.literal('editorial.otio'), ...Scene, action: OtioActionSchema }),
+  z.strictObject({ name: z.literal('editorial.cut-continuity'), ...Scene, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid(), leftOccurrenceId: z.uuid(), rightOccurrenceId: z.uuid(),
+      preview: z.enum(['left', 'right']).optional() }),
+    z.strictObject({ kind: z.literal('approve'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(),
+      leftOccurrenceId: z.uuid(), rightOccurrenceId: z.uuid(), subjectKey: EditorialCutContinuitySubjectKeySchema,
+      reason: z.string().trim().min(1).max(240), expectedScopeDigest: z.hash('sha256') }),
+    z.strictObject({ kind: z.literal('revoke'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(),
+      leftOccurrenceId: z.uuid(), rightOccurrenceId: z.uuid(), subjectKey: EditorialCutContinuitySubjectKeySchema }),
+    z.strictObject({ kind: z.literal('jump'), sequenceId: z.uuid(), leftOccurrenceId: z.uuid(), rightOccurrenceId: z.uuid(),
+      side: z.enum(['left', 'right']), subjectKey: z.string().min(1).max(120).optional() }),
+  ]) }),
   z.strictObject({ name: z.literal('editorial.vertical-cut'), ...Scene, expectedRevision: TimeMsSchema,
     action: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('fork.plan'), request: VerticalCutRequestSchema, preview: z.literal(true).optional() }),

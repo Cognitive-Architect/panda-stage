@@ -10,6 +10,7 @@ import { canInsertLayerRootMotion, findLayerMotionGraphic, layerRootMotionClip, 
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import { composeAffineMatrix } from '../models/flaGraphicTimeline';
 import type { Layer, Project, Shot } from '../models';
+import { evaluateExportShotAtTime } from '../selectors/formalShotFrame';
 import { editorialClock, editorialView } from '../selectors/editorialClock';
 import {
   resolveLayerVisualParts,
@@ -493,9 +494,14 @@ function hitTestEvaluatedLayer(
   return false;
 }
 
-function collectShotEvaluations(project: Project, shot: Shot, timeMs: number, throughCamera: boolean) {
-  const camera = throughCamera ? prepareShotCamera(project, shot, 'static')(timeMs) : undefined;
-  const evaluatedShot = evaluateShotAtTime(shot, timeMs, project);
+function collectShotEvaluations(
+  project: Project, shot: Shot, timeMs: number, throughCamera: boolean,
+  exportFrame?: { graphicFrameTimeMs: number; occurrenceId?: string },
+) {
+  const camera = throughCamera ? prepareShotCamera(project, shot, 'static')(exportFrame?.graphicFrameTimeMs ?? timeMs) : undefined;
+  const evaluatedShot = exportFrame
+    ? evaluateExportShotAtTime(project, shot, timeMs, undefined, undefined, undefined, undefined, exportFrame.occurrenceId)
+    : evaluateShotAtTime(shot, timeMs, project);
   const layerById = new Map(shot.layers.map((row) => [row.id, row]));
   const nameCounts = new Map<string, number>();
   for (const row of shot.layers) {
@@ -587,51 +593,57 @@ function buildDescription(input: {
   };
 }
 
-/** Describe one explicitly identified Layer at `timeMs` using the same transform/editability contract as stage picking. */
-export function describeStageLayerTarget(input: {
+interface StageLayerFrame {
   readonly project: Project;
   readonly shotId: string;
-  readonly layerId: string;
   readonly timeMs: number;
   readonly throughCamera?: boolean;
   readonly location?: Partial<StagePickOccurrenceLocation>;
-}): {
-  readonly shot: Shot;
-  readonly layer: Layer;
-  readonly evaluated: EvaluatedLayer;
-  readonly camera: ReturnType<ReturnType<typeof prepareShotCamera>>;
-  readonly description: StageLayerTargetDescription;
-} {
-  const { project, shotId, layerId, timeMs, throughCamera = true, location } = input;
+}
+
+/** Evaluate the frame once for all requested layers. Keep trim validation on the
+ * source clock even when export switches use the rounded authoring clock. */
+export function prepareStageLayerTargets(input: StageLayerFrame, graphicFrameTimeMs?: number) {
+  const { project, shotId, timeMs, throughCamera = true, location } = input;
   const { shot, occurrence } = resolveStagePickOccurrence(project, shotId, location);
   validatePickTime(shot, occurrence, timeMs);
-  const layer = shot.layers.find((row) => row.id === layerId);
-  if (!layer) {
-    throw new Error('在指定镜头或出镜中找不到目标图层。');
-  }
-  const { camera, evaluatedShot, nameCounts, editableById, missingById, blockedById } =
-    collectShotEvaluations(project, shot, timeMs, throughCamera);
-  const evaluated = evaluatedShot.layers.find((row) => row.id === layerId);
-  if (!evaluated) {
-    throw new Error('目标图层在当前帧没有可用姿态。');
-  }
-  const projection = throughCamera
-    ? resolveLayerCameraTransform(evaluated, camera, project.width, project.height)
-    : null;
-  const description = buildDescription({
-    project,
-    shot,
-    layer,
-    evaluated,
-    timeMs,
-    projection,
-    occurrence,
-    duplicateNameCount: nameCounts.get(layer.name) ?? 1,
-    sameSpotEditableIds: [],
-    editableById,
-    missingAssetIds: missingById.get(layerId) ?? [],
-    blockedReasons: blockedById.get(layerId) ?? [],
-  });
+  const { camera, evaluatedShot, layerById, visualsById, nameCounts, editableById, missingById, blockedById } =
+    collectShotEvaluations(project, shot, timeMs, throughCamera, graphicFrameTimeMs === undefined
+      ? undefined : { graphicFrameTimeMs, occurrenceId: occurrence?.occurrenceId });
+  const evaluatedById = new Map(evaluatedShot.layers.map(row => [row.id, row]));
+  return (layerId: string) => {
+    const layer = layerById.get(layerId);
+    if (!layer) {
+      throw new Error('在指定镜头或出镜中找不到目标图层。');
+    }
+    const evaluated = evaluatedById.get(layerId);
+    if (!evaluated) {
+      throw new Error('目标图层在当前帧没有可用姿态。');
+    }
+    const projection = throughCamera
+      ? resolveLayerCameraTransform(evaluated, camera, project.width, project.height)
+      : null;
+    const description = buildDescription({
+      project,
+      shot,
+      layer,
+      evaluated,
+      timeMs,
+      projection,
+      occurrence,
+      duplicateNameCount: nameCounts.get(layer.name) ?? 1,
+      sameSpotEditableIds: [],
+      editableById,
+      missingAssetIds: missingById.get(layerId) ?? [],
+      blockedReasons: blockedById.get(layerId) ?? [],
+    });
+    return { shot, layer, evaluated, camera, description, projected: !throughCamera || projection !== null, visual: visualsById.get(layerId)! };
+  };
+}
+
+/** Describe one explicitly identified Layer using the same contract as stage picking. */
+export function describeStageLayerTarget(input: StageLayerFrame & { readonly layerId: string }) {
+  const { shot, layer, evaluated, camera, description } = prepareStageLayerTargets(input)(input.layerId);
   return { shot, layer, evaluated, camera, description };
 }
 

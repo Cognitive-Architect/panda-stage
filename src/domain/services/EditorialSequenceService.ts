@@ -53,9 +53,20 @@ export function replaceEditorialOccurrences(project: Project, sequenceId: string
     const sourceTime = editorialSourceTime(before, marker.timeMs);
     return [{ ...marker, timeMs: Math.max(after.startMs, Math.min(after.endMs - 1, editorialTimeForSource(after, sourceTime))) }];
   });
+  const adjacentPairs = new Set(
+    occurrences.slice(1).map((right, index) => `${occurrences[index]!.id}/${right.id}`),
+  );
+  const cutContinuityApprovals = sequence.cutContinuityApprovals?.filter(
+    row => adjacentPairs.has(`${row.leftOccurrenceId}/${row.rightOccurrenceId}`),
+  );
   const range = sequence.range && sequence.range.startMs < next.durationMs ? { ...sequence.range,
     endMs: Math.min(sequence.range.endMs, next.durationMs) } : undefined;
-  return saveEditorialSequence(project, { ...nextSequence, markers, range });
+  return saveEditorialSequence(project, {
+    ...nextSequence,
+    markers,
+    range,
+    cutContinuityApprovals: cutContinuityApprovals?.length ? cutContinuityApprovals : undefined,
+  });
 }
 
 export function rebindEditorialOccurrence(project: Project, sequenceId: string, occurrenceId: string, shotId: string) {

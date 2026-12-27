@@ -1,5 +1,6 @@
 import type { OcclusionPictureReference } from '../../../domain/models/reviewMark';
 import { locateRetainedReviewPicture } from '../../../domain/services/ReviewMarkService';
+import { EditorialCutContinuityPanel } from './EditorialCutContinuityPanel';
 import { EditorialOccurrenceKeyRework } from './EditorialOccurrenceKeyRework';
 import { EditorialTakeAuditionPanel } from './EditorialTakeAuditionPanel';
 import { EditorialTransitionChoicePanel } from './EditorialTransitionChoicePanel';
@@ -192,6 +193,7 @@ export function EditorialSequencePanel({ snapshot, disabled, reviewRequest }: { 
               active.occurrences.filter(item => item.id !== row.id)), '移除引用')}>移除引用</button>
           </li>;
         })}</ol>
+        <EditorialCutContinuityPanel key={'cut-continuity:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialVoiceTrimControl key={'voice-trim:' + active.id} snapshot={snapshot} sequence={active} clock={clock} disabled={disabled} />
         <VerticalCutPanel key={'vertical:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialCueRetimePanel key={'cue-retime:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
