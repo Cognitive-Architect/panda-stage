@@ -33,7 +33,10 @@ it('keeps editorial subtitles on the same centred portrait crop as the shot', as
   expect(options?.directOutput?.x).toBeCloseTo(-1166.667, 2);
   expect(options?.directOutput?.y).toBe(0);
   expect(options?.captions).toMatchObject([{ text: 'Hello!' }]);
-  expect(options?.overlayCaptions).toBeUndefined();
+  session.loadFormal({ project, jobId, cameraMode: 'static', renderSettings: settings,
+    media: [], preserveAuthorRaster: true }, urls);
+  expect(await session.tryPaintFrame({ jobId, frameIndex: 0, timeMs: 0 }, false)).toBeNull();
+  expect(draw).toHaveBeenCalledTimes(1);
   session.dispose();
 });
 

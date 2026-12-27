@@ -73,6 +73,7 @@ export class DirectFormalSession {
 
     // Exclude special observation / crop / single-layer isolation modes from headless bypass for now.
     this.eligibleForJob =
+      !request.preserveAuthorRaster &&
       !request.observationRegion &&
       !request.actorCrop &&
       !request.outputLayerId &&

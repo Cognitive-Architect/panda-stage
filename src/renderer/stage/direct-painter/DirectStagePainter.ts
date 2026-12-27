@@ -24,7 +24,6 @@ export interface DirectPaintFrameOptions {
   readonly solidClear?: boolean;
   readonly directOutput?: DirectExportViewport | null;
   readonly captions?: readonly ActiveSubtitleCaption[];
-  readonly overlayCaptions?: readonly ActiveSubtitleCaption[];
   readonly captionArea?: CaptionArea;
   readonly defaultAnchorY?: number;
 }
@@ -407,13 +406,6 @@ export class DirectStagePainter {
       ctx.save();
       applyOutputSpace();
       this.subtitles.paint(ctx, model.width, model.height, options.captions, options.captionArea, options.defaultAnchorY);
-      ctx.restore();
-    }
-
-    // 3. Overlay sequence subtitles pass
-    if (options.overlayCaptions && options.overlayCaptions.length > 0) {
-      ctx.save();
-      this.subtitles.paint(ctx, outWidth, outHeight, options.overlayCaptions, options.captionArea, options.defaultAnchorY);
       ctx.restore();
     }
   }

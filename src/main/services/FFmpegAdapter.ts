@@ -15,7 +15,7 @@ import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { inspectIndependentMp4Bytes } from './mp4-inspector';
+import { inspectIndependentMp4Bytes, NeedsAvcStreamProbe } from './mp4-inspector';
 import {
   buildFaststartAudioM4a,
   concatIndependentMp4Files,
@@ -2072,7 +2072,11 @@ export class FFmpegAdapter {
       signal.throwIfAborted();
       const bytes = Uint8Array.from(await readFile(file));
       signal.throwIfAborted();
-      return inspectIndependentMp4Bytes(bytes, expected);
+      try {
+        return inspectIndependentMp4Bytes(bytes, expected);
+      } catch (error) {
+        if (!(error instanceof NeedsAvcStreamProbe)) throw error;
+      }
     }
     const input = ['-v', 'error', '-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov'];
     const single = expected.keyFrames.length === 1;

@@ -29,7 +29,6 @@ export function buildDirectFrameSignature(
   model: StageRenderModel,
   camera: CameraView | null,
   captions: readonly ActiveSubtitleCaption[],
-  overlayCaptions?: readonly ActiveSubtitleCaption[],
 ): string {
   const cam = camera
     ? [r3(camera.centerX), r3(camera.centerY), r3(camera.zoom), r3(camera.rotationDeg ?? 0)]
@@ -106,9 +105,5 @@ export function buildDirectFrameSignature(
   }
 
   const capList = captions.map((c) => [c.text, c.anchorY ?? null, c.style ?? null]);
-  const overlayList = overlayCaptions?.length
-    ? overlayCaptions.map((c) => [c.text, c.anchorY ?? null, c.style ?? null])
-    : null;
-
-  return JSON.stringify([model.width, model.height, cam, layers, capList, overlayList]);
+  return JSON.stringify([model.width, model.height, cam, layers, capList]);
 }

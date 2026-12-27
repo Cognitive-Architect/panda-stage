@@ -125,6 +125,9 @@ export function findBox(boxes: readonly Mp4Box[], type: string): Mp4Box | undefi
   return boxes.find((b) => b.type === type);
 }
 
+/** Slice activation is left to the existing stream probe for non-canonical parameter sets. */
+export class NeedsAvcStreamProbe extends Error {}
+
 function parseAvcC(avcC: Uint8Array, width: number, height: number): {
   nalLengthSize: 1 | 2 | 3 | 4;
   spsProfileIdc: number;
@@ -139,6 +142,7 @@ function parseAvcC(avcC: Uint8Array, width: number, height: number): {
   const nalLengthSize = ((avcC[4]! & 0x03) + 1) as 1 | 2 | 3 | 4;
   const numSps = avcC[5]! & 0x1f;
   if (numSps < 1) throw new Error('avcC contains no SPS NAL units.');
+  if (numSps > 1) throw new NeedsAvcStreamProbe('Cannot infer active dimensions from multiple SPS units.');
   let cursor = 6;
   if (cursor + 2 > avcC.length) throw new Error('Truncated avcC SPS length.');
   const spsLen = readU16(avcC, cursor);
@@ -475,6 +479,7 @@ export function assertAvccSampleIsIdr(
       throw new Error('Independent video segment contains malformed AVCC NAL length.');
     }
     const nalType = bytes[cursor]! & 0x1f;
+    if (nalType === 7) throw new NeedsAvcStreamProbe('In-band SPS requires stream inspection.');
     if (nalType >= 1 && nalType <= 5) {
       vclCount++;
       if (nalType !== 5) {
