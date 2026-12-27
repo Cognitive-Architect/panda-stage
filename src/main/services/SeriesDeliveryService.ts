@@ -3,7 +3,7 @@ import { SERIES_AUDIO_BUS_LABELS } from '../../shared/series-audio-delivery';
 import type { Project } from '../../domain/models/project';
 import { availableTemporaryTakes, prepareTemporaryTake, preventsTemporaryTake } from '../../domain/services/EditorialSequenceService';
 import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
-import { savedSeriesCutView, savedSeriesSceneModel, resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
+import { savedReviewTargets, savedSeriesCutView, savedSeriesSceneModel, resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
@@ -88,6 +88,7 @@ function listTemporaryTakes(project: Project, sequence: NonNullable<Project['edi
 type DeliveryReceipt = ReturnType<typeof QueueReceiptSchema.parse>;
 type DeliveryTag = NonNullable<DeliveryReceipt['series']>;
 type EditableSourceCheck = { savedProject: SeriesArtifactHandback['savedProject'];
+  reviewTargets?: SeriesArtifactHandback['reviewTargets'];
   temporaryDecision?: NonNullable<SeriesArtifactHandback['temporaryDecision']> };
 
 /** A temporary output pins an alternate only in its frozen private movie.
@@ -247,7 +248,8 @@ export class SeriesDeliveryService {
       : updated('historical-version', 'unknown', 'verify-first', true);
   }
 
-  private async checkEditableSource(receipt: DeliveryReceipt, series: DeliveryTag): Promise<EditableSourceCheck> {
+  private async checkEditableSource(receipt: DeliveryReceipt, series: DeliveryTag,
+    frozenCoverage?: SeriesArtifactHandback['frozenCoverage']): Promise<EditableSourceCheck> {
     const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' as const : 'unreadable' as const;
     try {
       const root = await realpath(series.projectRoot);
@@ -263,8 +265,11 @@ export class SeriesDeliveryService {
       const frozen = before === series.sourceSignature;
       const dirty = this.hasUnsavedChanges?.(root);
       const temporaryDecision = frozen && dirty === false ? locateTemporaryDecision(project, root, series) : undefined;
+      const reviewTargets = frozen && dirty === false && frozenCoverage?.status === 'frozen' && series.sequenceId &&
+        project.updatedAt === series.sourceUpdatedAt && !series.bake
+        ? savedReviewTargets(project, root, series.sequenceId, frozenCoverage.coverage, series.profileId) : undefined;
       return { savedProject: { status: frozen ? 'frozen-version' : 'different-version',
-        savedAt: project.updatedAt, ...(dirty !== undefined && { editorHasUnsavedChanges: dirty }) }, temporaryDecision };
+        savedAt: project.updatedAt, ...(dirty !== undefined && { editorHasUnsavedChanges: dirty }) }, temporaryDecision, reviewTargets };
     } catch (error) {
       return { savedProject: { status: absent(error) } };
     }
@@ -296,14 +301,14 @@ export class SeriesDeliveryService {
     const same = (tag: typeof series | undefined) => tag?.batchId === series.batchId &&
       tag.projectRoot === series.projectRoot && tag.requestFingerprint === series.requestFingerprint &&
       tag.sourceSignature === series.sourceSignature && tag.approval?.kind === series.approval?.kind &&
-      tag.sequenceId === series.sequenceId && tag.presetId === series.presetId &&
+      tag.sequenceId === series.sequenceId && tag.presetId === series.presetId && tag.profileId === series.profileId &&
       tag.selectedRange === series.selectedRange && stableReceiptJson(tag.temporaryTake ?? null) === stableReceiptJson(series.temporaryTake ?? null);
     if (after.jobId !== jobId || after.projectId !== row.projectId || after.outputPath !== row.outputPath ||
       artifact.state !== row.state || after.state !== row.state || after.attempts !== row.attempts ||
       (window && artifact.attempts !== row.attempts) ||
       !same(artifact.series) || !same(after.series)) throw new Error('交付任务已变化，请重新核对这一份。');
     if (frozenCoverage.status === 'frozen') {
-      checked = await this.checkEditableSource(row, series);
+      checked = await this.checkEditableSource(row, series, frozenCoverage);
       savedProject = checked.savedProject;
       const rechecked = await this.queue.inspectSeriesArtifact(jobId);
       if (rechecked.verification !== 'verified' || rechecked.jobId !== jobId || rechecked.outputPath !== artifact.outputPath ||
@@ -322,8 +327,8 @@ export class SeriesDeliveryService {
     }
     const retargeted = after.retargets?.some(change => change.state === 'applied');
     let temporaryDecision = artifact.verification === 'verified' ? checked.temporaryDecision : undefined;
-    if (temporaryDecision) {
-      if (!window) {
+    if (temporaryDecision || checked.reviewTargets?.length) {
+      if (!window && frozenCoverage.status !== 'frozen') {
         // The file may disappear while the editable source is being opened.
         // The actionable anchor cannot be issued from that stale artifact.
         const rechecked = await this.queue.inspectSeriesArtifact(jobId);
@@ -336,7 +341,7 @@ export class SeriesDeliveryService {
           current.state !== row.state || current.attempts !== row.attempts || !same(current.series) ||
           stableReceiptJson(current.retargets ?? []) !== stableReceiptJson(after.retargets ?? []))
         throw Error('定位核对期间交付回执已变化，请重新核对这一集。');
-      const root = temporaryDecision.originalAppearance.projectRoot;
+      const root = series.projectRoot;
       try {
         const file = path.join(root, PROJECT_FILE_NAME);
         const linked = async () => pathService.comparisonKey(await realpath(root)) === pathService.comparisonKey(root) &&
@@ -363,6 +368,8 @@ export class SeriesDeliveryService {
       audioTrack: artifact.verification !== 'verified' ? 'unknown'
         : artifact.stemMedia || artifact.media?.audio ? 'recorded-present' : artifact.media ? 'recorded-absent' : 'unknown',
       listening: 'unverified', unresolvedAnchors: 'not-certified', frozenCoverage, ...(temporaryDecision && { temporaryDecision }),
+      ...(savedProject.status === 'frozen-version' && savedProject.editorHasUnsavedChanges === false &&
+        checked.reviewTargets?.length && { reviewTargets: checked.reviewTargets }),
     };
     return { ...artifact, handback };
   }
