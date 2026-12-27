@@ -1149,6 +1149,21 @@ function matchesEvidenceBoundLinearStroke(
   });
 }
 
+// Compact XFL uses the same round fixed-width stroke as solid ink and
+// ordinary pad/sRGB paint. Validate color stops and matrix values below in
+// parseLinearGradientPaint, including the held color after the second stop.
+function isSimpleTwoStopStroke(solidStrokeXml: string, gradientBlock: string): boolean {
+  const ink = xmlAttributes(solidStrokeXml.match(/<SolidStroke\b[^>]*>/u)?.[0]);
+  if (!ink || !hasExactAttributeNames(ink, ['scaleMode', 'weight']) ||
+      ink.scaleMode !== 'normal' || !Number.isFinite(Number(ink.weight)) || Number(ink.weight) <= 0) return false;
+  if (!hasExactAttributeNames(xmlAttributes(gradientBlock.match(/<LinearGradient\b[^>]*>/u)?.[0]), [])) return false;
+  const matrix = xmlAttributes(gradientBlock.match(/<Matrix\b[^>]*>/u)?.[0]);
+  if (!hasExactAttributeNames(matrix, ['a', 'd', 'tx', 'ty']) &&
+      !hasExactAttributeNames(matrix, ['a', 'b', 'c', 'd', 'tx', 'ty'])) return false;
+  const stops = extractSelfClosingTags(gradientBlock, 'GradientEntry');
+  return stops.length === 2 && stops.every(tag => hasExactAttributeNames(xmlAttributes(tag), ['color', 'ratio']));
+}
+
 function hasExplicitSafeLinearStrokeSemantics(
   solidStrokeXml: string,
   gradientBlock: string,
@@ -1898,7 +1913,8 @@ function parseSolidStrokeStyle(
     const gradientBlock = extractBalancedBlocks(style.sourceXml, 'LinearGradient')[0];
     if (!gradientBlock) return unsupported('linear-gradient stroke paint structure');
     const matchesEvidence = matchesEvidenceBoundLinearStroke(style, solidStrokeXml);
-    const hasExplicitSemantics = hasExplicitSafeLinearStrokeSemantics(solidStrokeXml, gradientBlock);
+    const supportedPaint = hasExplicitSafeLinearStrokeSemantics(solidStrokeXml, gradientBlock) ||
+      (!variableWidth.block && isSimpleTwoStopStroke(solidStrokeXml, gradientBlock));
     const closedStructure = hasClosedLinearStrokeStructure(
       style,
       solidStrokeXml,
@@ -1906,7 +1922,7 @@ function parseSolidStrokeStyle(
       gradientBlock,
       variableWidth.block,
     );
-    if (!closedStructure || (!matchesEvidence && !hasExplicitSemantics)) {
+    if (!closedStructure || (!matchesEvidence && !supportedPaint)) {
       const matrixBlocks = extractBalancedBlocks(gradientBlock, 'matrix');
       const matrixTags = matrixBlocks.length === 1
         ? (matrixBlocks[0] as string).match(/<Matrix\b[^>]*\/?\s*>/gu) ?? []
