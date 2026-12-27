@@ -346,6 +346,8 @@ function commandExamples(name: string, schema: z.ZodType) {
       note: 'List saved local candidates and feedback. Keep from a completed preview with action {type:"keep",jobId,previewId}. Use {type:"reconnect",id,relativePath} after a rename. Reinspect the saved source version and frame before use.' },
     { parameters: { root: 'C:/旧库', action: { type: 'relocate', destination: 'D:/新库' } },
       note: 'Preview shelf relocation. Use apply:true to copy verified choices and saved filters, preserving existing edits.' },
+    { parameters: { root: 'C:/素材库', action: { type: 'backup', file: 'D:/剧组.arsenal' } },
+      note: 'Preview local shelf choices, covers and size. Set apply:true to create a new file. Use type:restore to preview it in another library.' },
   ] : name === 'library.cast' ? [
     { parameters: { roots: ['C:/素材库'], roles: [
       { id: '过客', any: ['乞丐', '老人'], beats: ['走路', '坐'], exclude: ['男孩'] },
@@ -1916,7 +1918,7 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'library.shelf') {
         const jobs = options.flaInspection;
         const { action } = command;
-        const transfer = action.type === 'relocate';
+        const transfer = action.type === 'relocate' || action.type === 'backup' || action.type === 'restore';
         const control = new AbortController();
         const stop = () => control.abort();
         if (transfer) {

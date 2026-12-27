@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ArsenalTransfer } from '../../shared/desktop-automation-api';
-import type { ArsenalCard } from '../../shared/fla-library-api';
+import type { ArsenalCard, ArsenalTransferReport } from '../../shared/fla-library-api';
+import { backupShelf, restoreShelf, sample } from './arsenal-shelf-backup';
 import { HashService } from '../services/HashService';
 import { splitSelectedSourceVersion } from '../services/selected-source-version';
-import { actorKey, keyFor, sameSymbol, savedShelf, type ShelfRecords } from './arsenal-shelf-records';
+import { actorKey, keyFor, sameSymbol, savedShelf, type ShelfRecords, type ShelfRecord } from './arsenal-shelf-records';
 import { librarySymbolCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
 
 type Reason = 'missing' | 'changed' | 'conflicts' | 'unverified';
-type Issue = { id: string; relativePath: string; name: string; archiveEntry?: string; reason: Reason };
 
 async function locate(root: string, candidate: ArsenalCard['candidate'], hashes: HashService, signal: AbortSignal) {
   try {
@@ -27,15 +27,22 @@ async function locate(root: string, candidate: ArsenalCard['candidate'], hashes:
 // Each inserted row is independent and idempotent. A stopped copy can be
 // retried without deleting either shelf or overriding destination decisions.
 export async function transferShelf(db: DatabaseSync, directory: string, action: ArsenalTransfer, signal = new AbortController().signal) {
+  const report: ArsenalTransferReport = { total: 0, matched: 0, added: 0, existing: 0, missing: 0, changed: 0,
+    conflicts: 0, unverified: 0, filters: 0, issues: [], next: null, bytes: 0, samples: [], detached: 0, damaged: 0 };
+  if (action.type === 'restore') {
+    const dest = await openLibraryRoot(directory);
+    return restoreShelf(action, report, signal, (items, filters) => copyShelf(db, dest, items, filters, action, signal, report));
+  }
   const records = await savedShelf(db, directory, action.ids);
-  return copyVerified(db, records, action, signal);
+  if (action.type === 'backup') return backupShelf(records, action, report, signal);
+  const dest = await openLibraryRoot(action.destination);
+  await copyShelf(db, dest, records.items, records.filters, action, signal, report);
+  return report;
 }
 
-async function copyVerified(db: DatabaseSync, records: ShelfRecords, action: ArsenalTransfer, signal: AbortSignal) {
-  const dest = await openLibraryRoot(action.destination);
+async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<ShelfRecord> | ShelfRecord[],
+  filters: ShelfRecords['filters'], action: ArsenalTransfer, signal: AbortSignal, report: ArsenalTransferReport) {
   const offset = action.issueOffset ?? 0;
-  const report = { total: records.items.length, matched: 0, added: 0, existing: 0, missing: 0, changed: 0,
-    conflicts: 0, unverified: 0, filters: 0, issues: [] as Issue[], next: null as number | null };
   let problems = 0;
   const issue = (card: ArsenalCard, reason: Reason) => {
     report[reason]++;
@@ -49,20 +56,28 @@ async function copyVerified(db: DatabaseSync, records: ShelfRecords, action: Ars
   const existing = db.prepare('SELECT 1 FROM choices WHERE root=? AND identity=?');
   const otherActor = db.prepare("SELECT 1 FROM choices WHERE " + sameSymbol + " AND json_extract(card,'$.actor') IS NOT ? LIMIT 1");
   const insert = db.prepare('INSERT OR IGNORE INTO choices(id,root,identity,card,image) VALUES(?,?,?,?,?)');
-  for (const item of records.items) {
+  for await (const item of items) {
     signal.throwIfAborted();
     const { card, digest } = item;
-    if (!digest) { issue(card, 'unverified'); continue; }
+    sample(report, card, report.total++, action.sampleOffset);
     const { relativePath, archiveEntry, libraryItemName } = card.candidate;
     const key = JSON.stringify([relativePath, archiveEntry]);
-    const file = files.get(key) ?? await locate(dest, card.candidate, hashes, signal);
+    const file = digest ? files.get(key) ?? await locate(dest, card.candidate, hashes, signal) : 'unverified';
     signal.throwIfAborted();
-    files.set(key, file);
-    if (typeof file === 'string') { issue(card, file); continue; }
-    if (file.digest !== digest) { issue(card, 'changed'); continue; }
-    const { sourceVersion } = file;
-    const candidate = { relativePath, archiveEntry, libraryItemName, sourceVersion,
-      code: librarySymbolCode(file.source, sourceVersion, libraryItemName) };
+    if (digest) files.set(key, file);
+    const detached = typeof file === 'string' || file.digest !== digest;
+    let candidate: ArsenalCard['candidate'];
+    if (detached) {
+      // A backup may be the only copy of the artwork notes. Keep these
+      // browsable without treating its metadata or cover as a live source.
+      issue(card, typeof file === 'string' ? file : 'changed');
+      if (action.type !== 'restore') continue;
+      candidate = { relativePath, archiveEntry, libraryItemName,
+        sourceVersion: 'shelf:' + card.candidate.code, code: card.candidate.code };
+    } else {
+      candidate = { relativePath, archiveEntry, libraryItemName, sourceVersion: file.sourceVersion,
+        code: librarySymbolCode(file.source, file.sourceVersion, libraryItemName) };
+    }
     const identity = keyFor(candidate, card.frameIndex, digest);
     if (existing.get(dest, identity)) { report.existing++; continue; }
     if (existing.get(dest, keyFor(candidate, card.frameIndex)) ||
@@ -77,15 +92,15 @@ async function copyVerified(db: DatabaseSync, records: ShelfRecords, action: Ars
       if (!insert.run(moved.id, dest, identity, JSON.stringify(moved), image).changes) { issue(card, 'conflicts'); continue; }
       report.added++;
     }
-    report.matched++;
+    if (detached) report.detached++;
+    else report.matched++;
   }
   signal.throwIfAborted();
   const addFilter = db.prepare('INSERT OR IGNORE INTO saved_filters(id,root,category,query) VALUES(?,?,?,?)');
   const hasFilter = db.prepare('SELECT 1 FROM saved_filters WHERE root=? AND category=? AND query=?');
-  for (const filter of records.filters) {
+  for (const filter of filters) {
     if (hasFilter.get(dest, filter.group, filter.query)) continue;
     if (action.apply) addFilter.run(randomUUID(), dest, filter.group, filter.query);
     report.filters++;
   }
-  return report;
 }

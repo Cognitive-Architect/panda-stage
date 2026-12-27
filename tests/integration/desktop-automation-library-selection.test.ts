@@ -278,6 +278,14 @@ it('carries the full library path from stage search through inspection to an ind
     expect((await run('library.shelf', { root: dir, action: { ...move, apply: true } })).data).toMatchObject({ added: 1 });
     const moved = await run('library.shelf', { root: destination, action: { type: 'list' } });
     expect(moved.data.items).toMatchObject([{ candidate: { libraryItemName: '乙/背面' } }]);
+    const file = path.join(destination, '选集.arsenal');
+    const backup = { type: 'backup', file, apply: true };
+    const packed = await run('library.shelf', { root: dir, action: backup });
+    expect(packed.data).toMatchObject({ added: 2, bytes: expect.any(Number) });
+    const restore = { type: 'restore', file };
+    expect((await run('library.shelf', { root: destination, action: restore })).data).toMatchObject({ added: 0, existing: 1, matched: 1 });
+    expect((await run('library.shelf', { root: destination, action: { ...restore, apply: true } })).data)
+      .toMatchObject({ existing: 1, added: 1 });
     await rm(destination, { recursive: true, force: true });
     expect(await readFile(boardResult.items[0].imagePath)).toEqual(Buffer.from(pngBytes));
     const html = await readFile(boardResult.boardPath, 'utf8');

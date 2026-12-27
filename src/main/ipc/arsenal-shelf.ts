@@ -126,17 +126,18 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
       const card = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
       const old = card.candidate;
       const relativePath = action.relativePath ?? old.relativePath;
+      const detached = old.sourceVersion.startsWith('shelf:');
       const source = { root, relativePath, archiveEntry: old.archiveEntry,
-        expectedSource: action.sourceVersion ?? (old.archiveEntry ? old.sourceVersion : undefined) };
+        expectedSource: action.sourceVersion ?? (!detached && old.archiveEntry ? old.sourceVersion : undefined) };
       const hashes = new HashService(), signal = new AbortController().signal;
-      const current = await resolveLibrarySource(source, false, hashes, signal).catch(() => null);
+      const current = await resolveLibrarySource(source, detached ? 'relocate' : false, hashes, signal).catch(() => null);
       if (!current || current.reason || current.kind !== 'fla') throw new ShelfNotice('找不到原版本，请重新精查。');
       if (relativePath === old.relativePath && current.sourceVersion === old.sourceVersion) {
         return { kind: 'shelf', items: [card], next: null };
       }
       const digest = savedDigest(card, String(row.identity));
       if (!digest) throw new ShelfNotice('旧选集缺少核对信息，请重新精查。');
-      const selected = await resolveLibrarySource({ ...source, expectedSource: current.sourceVersion }, true, hashes, signal);
+      const selected = detached ? current : await resolveLibrarySource({ ...source, expectedSource: current.sourceVersion }, true, hashes, signal);
       if (selected.reason || !selected.selectedVersion || splitSelectedSourceVersion(selected.selectedVersion).digest !== digest) {
         throw new ShelfNotice('文件内容已变化，原选集已保留。请重新精查。');
       }

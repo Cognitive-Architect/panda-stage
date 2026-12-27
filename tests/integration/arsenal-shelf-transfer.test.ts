@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
@@ -112,4 +112,68 @@ it('stops at interruption and can resume without duplicating an earlier frame', 
     expect((await list()).items.map(item => item.candidate.relativePath)).toEqual(['first.fla']);
     expect(await shelf.transfer(root, action)).toMatchObject({ existing: 1, added: 1 });
   } finally { probe.mockRestore(); await close(); }
+});
+
+it('previews a portable knowledge backup offline, then restores selected frames into an independent profile', async () => {
+  const source = await fixture(), next = await fixture();
+  try {
+    const id = await source.keep('客.fla', 'secret-test-source-bytes', 1);
+    await source.keep('另.fla', 'other');
+    await source.shelf.run(source.root, { type: 'save-filter', group: 'favorites', query: '雪山' }, 'agent');
+    await rename(source.root, source.root + '-offline');
+    const file = path.join(source.profile, '剧组.arsenal');
+    const backup = { type: 'backup', file } as const;
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root: source.root, action: backup }).success).toBe(true);
+    expect(FlaLibraryOperationSchema.safeParse({ kind: 'shelf', action: backup }).success).toBe(false);
+    const preview = await source.shelf.transfer(source.root, backup);
+    expect(preview).toMatchObject({ total: 2, filters: 1, added: 0, bytes: expect.any(Number) });
+    expect(await readdir(source.profile)).not.toContain('剧组.arsenal');
+    const done = await source.shelf.transfer(source.root, { ...backup, apply: true });
+    expect(done).toMatchObject({ total: 2, filters: 1, added: 2 });
+    const body = await readFile(file, 'utf8');
+    expect(Buffer.byteLength(body)).toBe(preview.bytes);
+    expect(body).not.toContain(source.profile);
+    expect(body).not.toContain('secret-test-source-bytes');
+    await expect(source.shelf.transfer(source.root, { ...backup, apply: true })).rejects.toThrow(/已存在/u);
+    expect(await readFile(file, 'utf8')).toBe(body);
+    const restore = { type: 'restore', file } as const;
+    const root = next.destination;
+    expect((await next.shelf.transfer(root, restore)).samples).toMatchObject([{ id, relativePath: '客.fla' }, { relativePath: '另.fla' }]);
+    expect((await next.list()).items).toHaveLength(0);
+    const subset = { ...restore, ids: [id], apply: true };
+    expect(await next.shelf.transfer(root, subset)).toMatchObject({ total: 1, added: 1, missing: 1, detached: 1, filters: 0 });
+    const candidate = (await next.list()).items[0]!;
+    expect(candidate).toMatchObject({ actor: '问路人', frameIndex: 1, decision: 'locked', note: '第1帧',
+      candidate: { sourceVersion: expect.stringMatching(/^shelf:/u) } });
+    expect(candidate.candidate.sourceVersion).toHaveLength('shelf:11112222'.length);
+    const item = { id: candidate.id };
+    expect(await next.shelf.run(root, { type: 'cover', ...item }, 'agent')).toMatchObject({ pngBase64: png });
+    await writeFile(path.join(root, '客.fla'), 'wrong');
+    await expect(next.shelf.run(root, { type: 'reconnect', ...item }, 'agent')).rejects.toThrow(/内容/u);
+    await writeFile(path.join(root, '客.fla'), 'secret-test-source-bytes');
+    await expect(next.shelf.run(root, { type: 'reconnect', ...item }, 'agent')).resolves.toMatchObject({
+      items: [{ ...item, candidate: { sourceVersion: expect.not.stringMatching(/^shelf:/u) } }] });
+    await writeFile(path.join(root, '另.fla'), 'other');
+    expect(await next.shelf.transfer(root, { ...restore, apply: true })).toMatchObject({ existing: 1, added: 1, filters: 1 });
+    expect((await next.list()).filters).toMatchObject([{ group: 'favorites', query: '雪山' }]);
+  } finally { await next.close(); await source.close(); }
+});
+
+it('isolates damaged or interrupted rows and never follows a path from a changed backup', async () => {
+  const { shelf, keep, list, root, profile, destination, close } = await fixture();
+  try {
+    const file = path.join(profile, '版本.arsenal');
+    for (const name of ['a.fla', 'b.fla', 'c.fla']) await keep(name, name);
+    await shelf.transfer(root, { type: 'backup', file, apply: true });
+    const [header, a, b] = (await readFile(file, 'utf8')).trimEnd().split('\n');
+    await writeFile(file, [header, a!.replace('a.fla', '../a.fla'), b].join('\n') + '\n');
+    await writeFile(path.join(destination, 'b.fla'), 'b.fla');
+    const restore = { type: 'restore', file, apply: true } as const;
+    expect(await shelf.transfer(destination, restore)).toMatchObject({ total: 3, damaged: 2, added: 1, matched: 1 });
+    expect((await list()).items).toMatchObject([{ candidate: { relativePath: 'b.fla' } }]);
+    expect(await readdir(destination)).toEqual(['b.fla']);
+    await writeFile(file, 'invalid\n' + 'z'.repeat(100000));
+    await expect(shelf.transfer(destination, restore)).rejects.toThrow(/文件头/u);
+    expect((await list()).items).toHaveLength(1);
+  } finally { await close(); }
 });

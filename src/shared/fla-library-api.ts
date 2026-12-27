@@ -49,8 +49,21 @@ export const ArsenalCardSchema = z.strictObject({
 });
 const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'locked', 'all']);
 const FilterText = z.string().trim().max(1000);
-const SavedFilter = z.strictObject({ id: z.uuid(), group: ShelfGroup, query: FilterText });
-export type ArsenalFilter = z.infer<typeof SavedFilter>;
+export const ArsenalFilterSchema = z.strictObject({ id: z.uuid(), group: ShelfGroup, query: FilterText });
+export type ArsenalFilter = z.infer<typeof ArsenalFilterSchema>;
+export const ArsenalTransferReportSchema = z.strictObject({
+  total: z.int().nonnegative(), matched: z.int().nonnegative(), added: z.int().nonnegative(), existing: z.int().nonnegative(),
+  missing: z.int().nonnegative(), changed: z.int().nonnegative(), conflicts: z.int().nonnegative(), unverified: z.int().nonnegative(),
+  detached: z.int().nonnegative(), damaged: z.int().nonnegative(), filters: z.int().nonnegative(), bytes: z.int().nonnegative(),
+  issues: z.array(z.strictObject({
+    id: z.uuid(), relativePath: FileIdentity.relativePath, name: CandidateIdentity.libraryItemName,
+    archiveEntry: CandidateIdentity.archiveEntry, reason: z.enum(['missing', 'changed', 'conflicts', 'unverified']),
+  })).max(48),
+  samples: z.array(z.strictObject({ id: z.uuid(), relativePath: FileIdentity.relativePath,
+    name: CandidateIdentity.libraryItemName, frameIndex: z.int().nonnegative() })).max(48),
+  next: z.int().nonnegative().nullable(),
+});
+export type ArsenalTransferReport = z.infer<typeof ArsenalTransferReportSchema>;
 const Patch = z.strictObject({ id: z.uuid(), change: Feedback.partial(), expected: Feedback.partial().optional() });
 export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('list'), group: ShelfGroup.optional(), query: FilterText.optional(),
@@ -120,7 +133,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('rehearsal-progress'), done: z.int().nonnegative(), total: z.int().positive() }),
   z.strictObject({ kind: z.literal('shelf'), offline: z.literal(true).optional(), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable(),
     actors: z.array(z.strictObject({ label: ActorName, count: z.int().positive() })).optional(),
-    filters: z.array(SavedFilter).optional(), skipped: z.array(z.uuid()).max(48).optional() }),
+    filters: z.array(ArsenalFilterSchema).optional(), skipped: z.array(z.uuid()).max(48).optional() }),
   z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),
     items: z.array(Picture).max(48), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
