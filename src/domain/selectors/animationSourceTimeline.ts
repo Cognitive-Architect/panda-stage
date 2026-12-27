@@ -1,5 +1,6 @@
 import { evaluateFlaGraphicFrame } from '../../shared/fla-graphic-playback';
 import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from '../models/animation';
+import type { AnimationPlayback } from '../models/layer';
 import type { TalkingAnimationPlayback } from '../models/character';
 import { collectFlaGraphicTimelineDurationMs } from '../models/flaGraphicTimeline';
 
@@ -93,7 +94,7 @@ export function isTalkingAnimationPlaybackInRange(
 /** Sample the original display intervals, including the held frames at each cut. */
 export function sampleTimedFrames(
   frames: readonly { readonly startMs?: number; readonly durationMs?: number }[],
-  elapsedMs: number, mode: 'once' | 'loop' | 'single-frame',
+  elapsedMs: number, playback: AnimationPlayback['mode'] | Pick<AnimationPlayback, 'mode' | 'playCount'>,
   first = 0, last = frames.length - 1, from = first,
 ) {
   const start = frames[first]?.startMs;
@@ -103,17 +104,20 @@ export function sampleTimedFrames(
   const span = terminal.startMs + terminal.durationMs - start;
   if (span <= 0) return null;
   const position = initial - start + Math.max(0, elapsedMs);
+  const { mode, playCount } = typeof playback === 'string' ? { mode: playback, playCount: undefined } : playback;
   const completedOnce = position + 1e-8 >= span;
+  const finished = mode === 'once' ? completedOnce : mode === 'loop' && !!playCount && position + 1e-8 >= span * playCount;
   const internalTimeMs = mode === 'single-frame' ? initial
+    : finished ? terminal.startMs
     : mode === 'loop' ? start + Math.max(0, position - Math.floor((position + 1e-8) / span) * span)
-    : completedOnce ? terminal.startMs : start + position;
+    : start + position;
   let low = first, high = last + 1;
   while (low + 1 < high) {
     const middle = Math.floor((low + high) / 2);
     if (frames[middle]!.startMs! <= internalTimeMs + 1e-8) low = middle;
     else high = middle;
   }
-  return { sourceFrameIndex: low, internalTimeMs, completedOnce };
+  return { sourceFrameIndex: low, internalTimeMs, completedOnce, finished };
 }
 
 export function timedPlaybackFrames(animation: ProjectAnimationDefinition, playback?: TalkingAnimationPlayback) {

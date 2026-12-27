@@ -490,9 +490,16 @@ export interface LayerTransformInput {
   flipX: boolean;
 }
 
+function originalPlayback(animation: Project['animations'][number]): AnimationPlayback {
+  const source = animation.source;
+  const count = source.targetKind === 'video-frames' && 'playCount' in source ? source.playCount : undefined;
+  if (count === undefined || count === 1) return { mode: 'once', endBehavior: 'hold' };
+  return { mode: 'loop', endBehavior: 'hold', ...(count > 1 && { playCount: count }) };
+}
+
 export interface AnimationPlaybackInput {
   startTimeMs?: number;
-  mode?: AnimationPlayback['mode'];
+  mode?: AnimationPlayback['mode'] | 'source';
   endBehavior?: AnimationPlayback['endBehavior'];
 }
 
@@ -802,7 +809,7 @@ export class LayerService {
       },
       startTimeMs: input.startTimeMs,
       animationFirstFrame: firstFrameIndex,
-      animationPlayback: input.playback ?? { mode: 'once', endBehavior: 'hold' },
+      animationPlayback: input.playback ?? originalPlayback(animation),
       ...(range ? { animationSourceRange: range } : {}),
       anchor: 'center',
       x: position.x,
@@ -3077,9 +3084,17 @@ export class LayerService {
         '动画开始时间必须位于当前镜头时长内。',
       );
     }
-    const mode = input.mode ?? layer.animationPlayback.mode;
-    const endBehavior =
-      input.endBehavior ?? layer.animationPlayback.endBehavior;
+    const { animationId } = layer.source;
+    let playback = layer.animationPlayback;
+    if (input.mode === 'source') {
+      const definition = project.animations.find(item => item.id === animationId);
+      if (!definition) throw new LayerServiceError('ANIMATION_NOT_FOUND', '找不到源动画。');
+      playback = originalPlayback(definition);
+    } else if (input.mode) {
+      playback = { mode: input.mode, endBehavior: playback.endBehavior };
+    }
+    const { mode, playCount } = playback;
+    const endBehavior = input.endBehavior ?? playback.endBehavior;
     if (
       (mode !== 'once' && mode !== 'loop') ||
       (endBehavior !== 'hold' && endBehavior !== 'hide')
@@ -3092,6 +3107,7 @@ export class LayerService {
     if (
       startTimeMs === layer.startTimeMs &&
       mode === layer.animationPlayback.mode &&
+      playCount === layer.animationPlayback.playCount &&
       endBehavior === layer.animationPlayback.endBehavior
     ) {
       return project;
@@ -3100,7 +3116,7 @@ export class LayerService {
     layers[layerIndex] = {
       ...layer,
       startTimeMs,
-      animationPlayback: { mode, endBehavior },
+      animationPlayback: { mode, endBehavior, ...(playCount !== undefined && { playCount }) },
     };
     return this.replaceShot(project, { ...shot, layers });
   }

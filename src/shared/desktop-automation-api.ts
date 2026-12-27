@@ -878,7 +878,7 @@ const layerTemporalEditStep = z.strictObject({ name: z.literal('layer.temporal.e
     z.strictObject({ kind: z.literal('graphic-playback.sync'), timeMs: TimeMsSchema, endMs: TimeMsSchema, animationId: z.uuid(),
       settings: z.strictObject({ firstFrame: TimeMsSchema, range: AnimationSourceRangeSchema, playback: AnimationPlaybackSchema }) }),
     z.strictObject({ kind: z.literal('animation.playback'), startTimeMs: TimeMsSchema.optional(),
-      mode: z.enum(['once', 'loop']).optional(), endBehavior: z.enum(['hold', 'hide']).optional() })
+      mode: z.enum(['once', 'loop', 'source']).optional(), endBehavior: z.enum(['hold', 'hide']).optional() })
       .refine(edit => edit.startTimeMs !== undefined || edit.mode !== undefined || edit.endBehavior !== undefined,
         'Provide an animation playback setting.'),
     z.strictObject({ kind: z.literal('animation.source-loop'), firstFrame: TimeMsSchema, lastFrame: TimeMsSchema,

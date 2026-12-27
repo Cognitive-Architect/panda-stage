@@ -13,12 +13,11 @@ export function AnimatedPicturePlayer({ name, frames, playCount }: {
   const cursor = useRef(0);
   const timing = useMemo(() => {
     let length = 0;
-    const entries = frames.map(({ durationMs }) => {
+    return frames.map(({ durationMs }) => {
       const startMs = length;
       length += durationMs;
       return { startMs, durationMs };
     });
-    return { entries, length };
   }, [frames]);
   useEffect(() => {
     if (status !== 'playing') return;
@@ -26,19 +25,18 @@ export function AnimatedPicturePlayer({ name, frames, playCount }: {
     let timer: ReturnType<typeof setTimeout>;
     const tick = () => {
       const elapsed = performance.now() - start;
-      if (playCount > 0 && elapsed >= timing.length * playCount) {
-        setIndex(frames.length - 1);
+      const sample = sampleTimedFrames(timing, elapsed, { mode: 'loop', playCount })!;
+      setIndex(sample.sourceFrameIndex);
+      if (sample.finished) {
         setStatus('ended');
         return;
       }
-      const sample = sampleTimedFrames(timing.entries, elapsed, 'loop')!;
-      const frame = timing.entries[sample.sourceFrameIndex]!;
-      setIndex(sample.sourceFrameIndex);
+      const frame = timing[sample.sourceFrameIndex]!;
       timer = setTimeout(tick, Math.max(1, Math.ceil(frame.startMs + frame.durationMs - sample.internalTimeMs)));
     };
     tick();
     return () => { clearTimeout(timer); cursor.current = performance.now() - start; };
-  }, [frames, playCount, status, timing]);
+  }, [playCount, status, timing]);
   return <>
     <img alt={name} src={'data:image/png;base64,' + frames[index]!.pngBase64} />
     <Button className="arsenal-motion" onClick={() => {

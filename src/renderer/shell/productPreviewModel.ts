@@ -197,8 +197,8 @@ function upcomingAnimationFrameAssetIds(
     if (timed) {
       const first = layer.animationSourceRange?.firstFrame ?? layer.animationFirstFrame ?? 0;
       const last = layer.animationSourceRange?.lastFrame ?? animation.frames.length - 1;
-      const state = sampleTimedFrames(animation.frames, elapsedMs, playback.mode, first, last);
-      if (!state || playback.mode === 'single-frame' || (playback.mode === 'once' && state.completedOnce)) return;
+      const state = sampleTimedFrames(animation.frames, elapsedMs, playback, first, last);
+      if (!state || playback.mode === 'single-frame' || state.finished) return;
       const current = animation.frames[state.sourceFrameIndex]!;
       let aheadMs = elapsedMs < 0 ? -elapsedMs : current.startMs + current.durationMs - state.internalTimeMs;
       let next = elapsedMs < 0 ? first : state.sourceFrameIndex + 1;
@@ -306,7 +306,8 @@ function retainedLoopAnimationAssetIds(
     const timed = animation.source.targetKind === 'video-frames';
     const first = layer.animationSourceRange?.firstFrame ?? layer.animationFirstFrame ?? 0;
     const last = layer.animationSourceRange?.lastFrame ?? animation.frames.length - 1;
-    const state = timed && sampleTimedFrames(animation.frames, timeMs - startTimeMs, 'loop', first, last);
+    const state = timed && sampleTimedFrames(animation.frames, timeMs - startTimeMs, layer.animationPlayback, first, last);
+    if (state && state.finished) continue;
     const frames = state ? animation.frames.slice(first, last + 1) : animation.frames;
     const firstFrameIndex = state ? state.sourceFrameIndex - first :
       Math.floor(

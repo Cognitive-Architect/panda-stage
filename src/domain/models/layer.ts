@@ -102,6 +102,8 @@ export const LayerSourceSchema = z.discriminatedUnion('kind', [
 export const AnimationPlaybackSchema = z
   .object({
     mode: z.enum(['once', 'loop', 'single-frame']),
+    /** Total plays on a bounded loop. A loop without a count repeats indefinitely. */
+    playCount: z.int().min(2).optional(),
     endBehavior: z.enum(['hold', 'hide']),
   })
   .strict();

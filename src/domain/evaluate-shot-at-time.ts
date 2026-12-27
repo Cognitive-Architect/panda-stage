@@ -318,6 +318,7 @@ export interface AnimationPlaybackFrameState<TFrame> {
   readonly internalTimeMs: number;
   readonly elapsedMs: number;
   readonly completedOnce: boolean;
+  readonly finished?: boolean;
 }
 
 function resolveCharacterActionHoldTimeMs(animation: ProjectAnimationDefinition): number {
@@ -367,7 +368,7 @@ export function resolveAnimationPlaybackFrameState<
   const elapsedMs = timeMs - startTimeMs;
   if (animation.source.targetKind === 'video-frames') {
     const state = sampleTimedFrames(animation.frames, elapsedAnimationSourcePosition(timeMs, startTimeMs, 1_000),
-      playback.mode, Math.min(firstFrameIndex, animation.frames.length - 1));
+      playback, Math.min(firstFrameIndex, animation.frames.length - 1));
     return state && { ...state, frame: animation.frames[state.sourceFrameIndex]!, elapsedMs };
   }
   const elapsedSourcePosition = elapsedAnimationSourcePosition(timeMs, startTimeMs, animation.source.sourceFps);
@@ -494,7 +495,7 @@ function resolveAnimationFrame(
       animationVisible: false,
     };
   }
-  const { elapsedMs, completedOnce } = state;
+  const { elapsedMs, completedOnce, finished } = state;
   const frame = selectedSample ? animation.frames[selectedSample.frameOrdinal] ?? state.frame : state.frame;
   const internalTimeMs = selectedSample?.internalTimeMs ?? state.internalTimeMs;
   return {
@@ -504,7 +505,7 @@ function resolveAnimationFrame(
     currentExpressionId: null,
     animationVisible:
       elapsedMs >= 0 &&
-      !(playback.mode === 'once' && playback.endBehavior === 'hide' && completedOnce),
+      !(playback.endBehavior === 'hide' && (finished ?? (playback.mode === 'once' && completedOnce))),
     animationFrame: {
       animationId: animation.id,
       frameOrdinal: frame.ordinal,
@@ -532,7 +533,7 @@ function resolveAnimationSegmentFrame(
   const elapsedMs = timeMs - startTimeMs;
   if (animation.source.targetKind === 'video-frames') {
     const state = sampleTimedFrames(animation.frames, elapsedAnimationSourcePosition(timeMs, startTimeMs, 1_000),
-      playback.mode, range.firstFrame, range.lastFrame, firstFrame);
+      playback, range.firstFrame, range.lastFrame, firstFrame);
     return state && { ...state, frame: animation.frames[state.sourceFrameIndex]!, elapsedMs };
   }
   const elapsedFrames = Math.max(0, elapsedAnimationSourcePosition(timeMs, startTimeMs, timeline.fps));

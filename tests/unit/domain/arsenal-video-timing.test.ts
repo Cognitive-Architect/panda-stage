@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { AnimationDefinitionSchema, type Layer, type Project } from '../../../src/domain';
 import { evaluateLayerPreTrackState, resolveAnimationPlaybackFrameState } from '../../../src/domain/evaluate-shot-at-time';
+import { LayerService } from '../../../src/domain/services/LayerService';
 import { buildProjectWithAnimation, IDS } from './testProject';
 
 function clip() {
@@ -39,6 +40,38 @@ describe('imported timed frames', () => {
     expect(at(710, 'loop', 1)?.frame.ordinal).toBe(2);
     expect(at(920, 'loop', 1)?.frame.ordinal).toBe(1);
     expect(at(1000, 'single-frame', 1)?.frame.ordinal).toBe(1);
+  });
+
+  it.each([undefined, 0, 1, 2])('applies the original play count of %s only on new placements', playCount => {
+    const timed = clip();
+    const source = { ...timed.source, ...(playCount !== undefined && { playCount }) };
+    const project: Project = { ...buildProjectWithAnimation(), animations: [AnimationDefinitionSchema.parse({ ...timed, source })] };
+    const shot = project.shots[0]!;
+    const service = new LayerService();
+    const created = service.createFromAnimation(project, shot.id, {
+      animationId: timed.id, startTimeMs: 100, position: { x: 20, y: 20 },
+    });
+    const frames = (layer: Layer) => [1000, 1300, 2000, 2300].map(ms =>
+      evaluateLayerPreTrackState(shot, layer, layer.startTimeMs! + ms, project).animationFrame?.frameOrdinal);
+    const expected = playCount === 0 ? [0, 1, 0, 1] : playCount === 2 ? [0, 1, 2, 2] : [2, 2, 2, 2];
+    expect(frames(created.layer)).toEqual(expected);
+    if (playCount !== 2) return;
+    let current = created.project;
+    const change = (edit: Parameters<LayerService['updateAnimationPlayback']>[3]) => {
+      current = service.updateAnimationPlayback(current, shot.id, created.layer.id, edit);
+      return current.shots[0]!.layers.find(item => item.id === created.layer.id)!;
+    };
+    const delayed = change({ startTimeMs: 250 });
+    expect(frames(delayed)).toEqual(expected);
+    const segment = { ...delayed, animationSourceRange: { firstFrame: 1, lastFrame: 2 } };
+    expect([920, 1840].map(ms => evaluateLayerPreTrackState(shot, segment, 250 + ms, project)
+      .animationFrame?.frameOrdinal)).toEqual([1, 2]);
+    expect(frames(change({ mode: 'loop' }))).toEqual([0, 1, 0, 1]);
+    expect(frames(change({ mode: 'once' }))).toEqual([2, 2, 2, 2]);
+    expect(frames(change({ mode: 'source' }))).toEqual(expected);
+    const hidden = change({ endBehavior: 'hide' });
+    expect([249, 250, 1250, 2249, 2250].map(ms => evaluateLayerPreTrackState(shot, hidden, ms, project)
+      .animationVisible)).toEqual([false, true, true, true, false]);
   });
 
   it('also respects a shot segment and its hide boundary', () => {
