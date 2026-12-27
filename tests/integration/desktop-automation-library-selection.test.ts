@@ -546,11 +546,11 @@ it('carries the full library path from stage search through inspection to an ind
   }
 });
 
-it('plays every confirmed frame, keeps a cancelled still and reuses the sequence on adoption', async () => {
+async function rehearsalFixture(duration: number) {
   const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-play-'));
   const zip = await JSZip.loadAsync(await twoActors());
   const tile = 'LIBRARY/甲/背面.xml';
-  zip.file(tile, (await zip.file(tile)!.async('string')).replaceAll('<DOMFrame index="0"', '<DOMFrame duration="3" index="0"'));
+  zip.file(tile, (await zip.file(tile)!.async('string')).replaceAll('<DOMFrame index="0"', '<DOMFrame duration="' + duration + '" index="0"'));
   await writeFile(path.join(dir, 'trial.fla'), await zip.generateAsync({ type: 'nodebuffer' }));
   const service = inspector();
   const sourceLookup = { getSource: (id: string) => {
@@ -571,6 +571,56 @@ it('plays every confirmed frame, keeps a cancelled still and reuses the sequence
   });
   const start = vi.spyOn(jobs, 'startSequence');
   const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shrink: bytes => Buffer.from(bytes).toString('base64') });
+  return { dir, jobs, browser, start, pngBytes,
+    pause: (value: boolean) => { hold = value; }, pending: () => !!complete,
+    async close() {
+      complete?.();
+      browser.close();
+      jobs.close();
+      await rm(dir, { recursive: true, force: true });
+    } };
+}
+
+it('rehearses and adopts an explicit late range on a 300-frame source without silently shortening the whole animation', async () => {
+  const { dir: root, jobs, browser, start, close } = await rehearsalFixture(300);
+  try {
+    const page = await browser.read(root, { kind: 'search', search: '甲' });
+    if (page?.kind !== 'page' || !page.items[0]) throw Error('Missing candidate');
+    const { relativePath, sourceVersion, libraryItemName } = page.items[0];
+    const item = await browser.read(root, { kind: 'inspect', relativePath, sourceVersion, libraryItemName, frameIndex: 280 });
+    if (item?.kind !== 'preview') throw Error('Missing still');
+    expect(item.target.frameCount).toBe(300);
+    expect(item.modes).toContain('sequence');
+    const { jobId, previewId } = item;
+    expect(jobs.symbolStatus(jobId)).toMatchObject({ ok: true, data: { actions: {
+      sequenceSample: { name: 'fla.inspect.sequence', params: { jobId, range: {
+        renderTargetId: item.target.renderTargetId, startFrameIndex: 280, endFrameIndex: 299,
+      } } },
+    } } });
+    const pick = { jobId, previewId };
+    const whole = { kind: 'prepare', mode: 'sequence', ...pick } as const;
+    await expect(browser.read(root, whole)).rejects.toThrow(/选段|起止/u);
+    const clip = { startFrameIndex: 295, endFrameIndex: 299 };
+    expect(FlaLibraryOperationSchema.safeParse({ ...whole, clip: { ...clip, startFrameIndex: 0 } }).success).toBe(false);
+    expect(FlaLibraryOperationSchema.safeParse({ ...whole, clip, mode: 'snapshot' }).success).toBe(false);
+    await expect(browser.read(root, { ...whole, clip: { ...clip, endFrameIndex: 300 } })).rejects.toThrow();
+    expect(start).not.toHaveBeenCalled();
+    const trial = await browser.read(root, { kind: 'rehearse', ...pick, clip });
+    if (trial?.kind !== 'rehearsal') throw Error('Missing rehearsal');
+    expect(trial.frames.map(frame => frame.frameIndex)).toEqual([295, 296, 297, 298, 299]);
+    expect(await browser.read(root, { ...whole, clip })).toMatchObject({ kind: 'ready', prepared: {
+      manifest: { range: clip, sequence: { requestId: trial.sequenceId } },
+    } });
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(await browser.read(root, { ...whole, clip: { ...clip, startFrameIndex: 298 } })).toMatchObject({
+      prepared: { manifest: { range: { startFrameIndex: 298 }, sequence: { requestId: expect.not.stringMatching(trial.sequenceId) } } },
+    });
+    expect(start).toHaveBeenCalledTimes(2);
+  } finally { await close(); }
+});
+
+it('plays every confirmed frame, keeps a cancelled still and reuses the sequence on adoption', async () => {
+  const { dir, browser, start, pngBytes, pause, pending: waiting, close } = await rehearsalFixture(3);
   try {
     const search = await browser.read(dir, { kind: 'search', search: '甲' });
     if (search?.kind !== 'page' || !search.items[0]) throw Error('Missing candidate');
@@ -581,11 +631,11 @@ it('plays every confirmed frame, keeps a cancelled still and reuses the sequence
     expect(item.modes).toContain('sequence');
     const selection = { jobId: item.jobId, previewId: item.previewId };
     const play = { kind: 'rehearse', ...selection } as const;
-    hold = true;
+    pause(true);
     const pending = browser.read(dir, play);
-    await vi.waitFor(() => expect(complete).toBeDefined());
+    await vi.waitFor(() => expect(waiting()).toBe(true));
     expect(await browser.read(dir, { kind: 'rehearsal-progress', ...selection })).toMatchObject({ total: 3, done: 0 });
-    hold = false;
+    pause(false);
     await browser.read(dir, { kind: 'rehearsal-stop', ...selection });
     await expect(pending).resolves.toBeNull();
     expect(await browser.read(dir, { kind: 'prepare', ...selection, mode: 'snapshot' })).toMatchObject({ kind: 'ready' });
@@ -598,11 +648,7 @@ it('plays every confirmed frame, keeps a cancelled still and reuses the sequence
     const adoption = await browser.read(dir, { kind: 'prepare', ...selection, mode: 'sequence' });
     expect(adoption).toMatchObject({ kind: 'ready', prepared: { manifest: { sequence: { requestId: run.sequenceId } } } });
     expect(start).toHaveBeenCalledTimes(2);
-  } finally {
-    complete?.();
-    browser.close();
-    await rm(dir, { recursive: true, force: true });
-  }
+  } finally { await close(); }
 });
 
 it('lists and auditions loose media in the chosen folder without returning a root or desktop commands', async () => {

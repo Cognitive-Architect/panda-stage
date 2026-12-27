@@ -70,10 +70,8 @@ export const FLA_FRAME_SEQUENCE_LIMITS = {
 const MAX_SOURCE_FRAME_INDEX = 99_999;
 
 // ---- R2-A range contract ----
-export const FlaFrameSequenceRangeSchema = z
+export const FlaFrameIntervalSchema = z
   .object({
-    // Stable Panda-owned identifier of the R1 render target.
-    renderTargetId: FlaRenderTargetIdSchema,
     // Inclusive frame indices. 0-based. Must satisfy
     // 0 <= startFrameIndex <= endFrameIndex < target.frameCount.
     // The schema refines the structural relationship; the Main-side
@@ -95,6 +93,12 @@ export const FlaFrameSequenceRangeSchema = z
     (range) => (range.endFrameIndex - range.startFrameIndex + 1) <= FLA_FRAME_SEQUENCE_LIMITS.MAX_SEQUENCE_FRAMES,
     `frame count (endFrameIndex - startFrameIndex + 1) exceeds MAX_SEQUENCE_FRAMES=${FLA_FRAME_SEQUENCE_LIMITS.MAX_SEQUENCE_FRAMES}`,
   );
+
+// Library picks already bind the target to a retained preview. Direct sequence
+// requests additionally carry its stable Panda-owned identifier.
+export const FlaFrameSequenceRangeSchema = FlaFrameIntervalSchema.safeExtend({
+  renderTargetId: FlaRenderTargetIdSchema,
+});
 
 // ---- R2-A sequence render request ----
 export const FlaFrameSequenceRequestSchema = z

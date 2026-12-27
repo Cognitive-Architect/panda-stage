@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ArsenalRehearsal, FlaLibraryResult } from '../../../shared/fla-library-api';
+import type { ArsenalRehearsal, FlaLibraryClip, FlaLibraryResult } from '../../../shared/fla-library-api';
 import type { Invoke } from './FlaPictureGrid';
 import { playbackIndex } from './arsenalStaging';
 
 export type StagePreview = Extract<FlaLibraryResult, { kind: 'preview' }>;
 
-export function useArsenalRehearsal(invoke: Invoke, selection?: StagePreview) {
+export function useArsenalRehearsal(invoke: Invoke, selection?: StagePreview, range?: FlaLibraryClip) {
   const jobId = selection?.jobId;
   const previewId = selection?.previewId;
   const [clip, setClip] = useState<ArsenalRehearsal>();
@@ -21,7 +21,7 @@ export function useArsenalRehearsal(invoke: Invoke, selection?: StagePreview) {
     setClip(undefined);
     setMessage('');
     return () => cancel.current?.();
-  }, [jobId, previewId, invoke]);
+  }, [jobId, previewId, invoke, range?.startFrameIndex, range?.endFrameIndex]);
 
   useEffect(() => {
     if (!clip || !playing) return;
@@ -74,7 +74,7 @@ export function useArsenalRehearsal(invoke: Invoke, selection?: StagePreview) {
       void invoke({ kind: 'rehearsal-stop', jobId, previewId }).catch(() => undefined);
     };
     try {
-      const result = await invoke({ kind: 'rehearse', jobId, previewId });
+      const result = await invoke({ kind: 'rehearse', jobId, previewId, ...(range ? { clip: range } : {}) });
       if (disposed) return;
       if (result?.kind !== 'rehearsal') throw Error('暂时无法连续试播。');
       setClip(result);

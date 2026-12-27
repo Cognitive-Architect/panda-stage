@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { ImageSequencePage, ImageSequenceSummary, ImageSequenceWindow } from './library-image-sequence-api';
 import { PsdLayerPathSchema, ReferenceMediaRangeSchema } from './asset-import-api';
-import { FlaFrameSequenceCommitRequestSchema } from './fla-frame-sequence-api';
+import { FlaFrameIntervalSchema, FlaFrameSequenceCommitRequestSchema } from './fla-frame-sequence-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
 import { FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
 
@@ -44,6 +44,7 @@ const Cursor = z.strictObject({
   fileOffset: z.int().nonnegative(), fileLimit: z.int().positive().optional(), offset: z.int().nonnegative().optional(),
 });
 const Selection = { jobId: z.uuid(), previewId: z.uuid() };
+export type FlaLibraryClip = z.infer<typeof FlaFrameIntervalSchema>;
 const ActorName = z.string().trim().min(1).max(100);
 const Feedback = z.strictObject({
   actor: ActorName.nullable().optional(),
@@ -136,10 +137,11 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('inspect'), ...TimelineIdentity, frameIndex: z.int().nonnegative().optional() }).refine(oneTimeline),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
-  z.strictObject({ kind: z.literal('rehearse'), ...Selection }),
+  z.strictObject({ kind: z.literal('rehearse'), ...Selection, clip: FlaFrameIntervalSchema.optional() }),
   z.strictObject({ kind: z.literal('rehearsal-progress'), ...Selection }),
   z.strictObject({ kind: z.literal('rehearsal-stop'), ...Selection }),
-  z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode }),
+  z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode, clip: FlaFrameIntervalSchema.optional() })
+    .refine(op => !op.clip || op.mode === 'sequence'),
   z.strictObject({ kind: z.literal('cancel'), jobId: z.uuid().optional() }),
 ]);
 
@@ -179,7 +181,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), scanned: z.int().nonnegative(),
     skipped: z.int().nonnegative(), next: Cursor.nullable() }),
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
-    pngBase64: z.base64(), modes: z.array(Mode).max(3) }),
+    pngBase64: z.base64(), modes: z.array(Mode).max(3), suggestedClip: FlaFrameIntervalSchema.optional() }),
   z.strictObject({ kind: z.literal('companion'), pngBase64: z.base64(),
     frameCount: LibraryMediaPreview.shape.frameCount, durationMs: LibraryMediaPreview.shape.durationMs }),
   z.strictObject({ kind: z.literal('ready'), prepared: Prepared }),

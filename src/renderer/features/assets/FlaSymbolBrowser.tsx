@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Film, Clapperboard, ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Image, Images, Layers, ListChecks, Maximize2, Minimize2, Monitor, FileImage, ScanSearch, Search, UserRoundSearch, X, ZoomIn } from 'lucide-react';
-import type { FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
+import { ArsenalFrameClip, clipIssue } from './ArsenalFrameClip';
+import type { FlaLibraryClip, FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button, IconButton } from '../../ui';
@@ -89,6 +90,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [paired, setPaired] = useState<Companion>();
   const [frame, setFrame] = useState(0);
   const [mode, setMode] = useState<Mode>('graphic');
+  const [clip, setClip] = useState<FlaLibraryClip>();
+  const invalidClip = mode === 'sequence' && !!clipIssue(clip, preview);
   const [shotId, setShotId] = useState(() => shotStore.getCurrentShotId() ?? snapshot.project.shots[0]?.id ?? '');
   const [activity, setActivity] = useState<keyof typeof activities>();
   const [error, setError] = useState('');
@@ -273,7 +276,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       const insideLibrary = sourceTimelineIndex !== undefined || (item.location && item.location !== 'stage') || (item.frame ?? 1) > 1;
       const preferred: Mode[] = index !== undefined || savedFrame !== undefined || (insideLibrary && result.target.frameCount === 1)
         ? ['snapshot', 'graphic', 'sequence'] : insideLibrary ? ['sequence', 'snapshot', 'graphic'] : order;
-      setMode(current => trial && result.modes.includes(current) ? current :
+      if (index === undefined || (preview?.suggestedClip && clip === preview.suggestedClip)) setClip(result.suggestedClip);
+      setMode(current => (trial || (index !== undefined && clip && current === 'sequence')) && result.modes.includes(current) ? current :
         preferred.find(option => result.modes.includes(option)) ?? 'snapshot');
       setPreview(result);
       if (index === undefined) setRecent(rows => [item, ...rows.filter(row =>
@@ -330,7 +334,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   }
   async function place(box?: TrialBox) {
     const target = trial?.shotId ?? shotId;
-    if (!preview || !target || !onPlace || activity) return;
+    if (!preview || !target || !onPlace || activity || invalidClip) return;
     const id = restart('prepare');
     const before = editorProjectStore.getSnapshot();
     try {
@@ -341,7 +345,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       if (!before || before !== snapshot) throw Error('工程已变化，请重新确认。');
       verifyShot();
       const placement = box && trialPlacement(snapshot.project, box, trial?.camera);
-      const result = await invoke({ kind: 'prepare', mode, jobId: preview.jobId, previewId: preview.previewId });
+      const result = await invoke({ kind: 'prepare', mode, jobId: preview.jobId, previewId: preview.previewId,
+        ...(mode === 'sequence' && clip ? { clip } : {}) });
       if (generation.current !== id || result?.kind !== 'ready') return;
       if (result.prepared.mode !== mode || before !== editorProjectStore.getSnapshot()) throw Error('工程或预览已变化。');
       verifyShot();
@@ -646,6 +651,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             </select>}
           </div>
           <div className="fla-symbol-adopt">
+            {!trial && mode === 'sequence' && preview.target.frameCount > 1 &&
+              <ArsenalFrameClip preview={preview} value={clip} onChange={setClip} disabled={!!activity} />}
             {onPlace && <IconButton aria-label="镜头试摆" title="在当前镜头试摆" variant="secondary"
               disabled={!!activity || frame !== preview.target.selectedFrameIndex || !snapshot.project.shots.length}
               icon={<Clapperboard size={16} />} onClick={() => openTrial()} />}
@@ -662,7 +669,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             <select aria-label="采用方式" value={mode} disabled={!!activity} onChange={e => setMode(e.target.value as Mode)}>
               {order.filter(key => preview.modes.includes(key)).map(key => <option key={key} value={key}>{names[key]}</option>)}
             </select>
-            <Button disabled={!shotId || !!activity || !onPlace || frame !== preview.target.selectedFrameIndex}
+            <Button disabled={!shotId || !!activity || !onPlace || invalidClip || frame !== preview.target.selectedFrameIndex}
               onClick={() => void place()}>放入镜头</Button>
           </div>
         </>}
@@ -671,7 +678,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     {error && <div role="alert">{error}</div>}
     {trial && <ArsenalStage shot={trial} size={snapshot.project} fullscreen={docked}
       label={selected?.displayName ?? selected?.libraryItemName ?? ''} invoke={invoke}
-      mode={mode} onMode={setMode} preview={preview} onSeek={seek}
+      mode={mode} onMode={setMode} preview={preview} onSeek={seek} range={clip} onRange={setClip}
       locked={locked} busy={!!activity} message={activity ? activities[activity] : error}
       onStep={move} onClose={activity === 'commit' ? undefined : closeTrial} onPlace={box => void place(box)}
       modeOptions={order.filter(key => preview?.modes.includes(key)).map(key =>

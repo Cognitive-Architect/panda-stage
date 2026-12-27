@@ -43,7 +43,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
     if (op.kind === 'rehearse') return { status: 'fla-symbols', result: { kind: 'rehearsal', sequenceId: version,
       fps: 30, canvas: { width: 120, height: 60 }, frames: Array.from({ length: 60 }, (_, frameIndex) => ({
         frameIndex, x: frameIndex, y: 0, width: 60, height: 60, pngBase64: frameIndex === 0 ? 'EEEE' : 'FFFF',
-      })) } };
+      })).slice(op.clip?.startFrameIndex ?? 0, op.clip ? op.clip.endFrameIndex + 1 : 60) } };
     if (op.kind === 'prepare') return { status: 'fla-symbols', result: { kind: 'ready', prepared: { mode: op.mode } } };
     const name = op.kind === 'inspect' ? op.libraryItemName : item.libraryItemName;
     return { status: 'fla-symbols', result: { kind: 'preview', jobId: entryId, previewId: version,
@@ -273,6 +273,27 @@ it('looks up a symbol by board code, previews another frame and places only on e
     } finally { vi.useRealTimers(); }
     await act(async () => button('试摆下一帧').click());
     expect(figure.getAttribute('src')).toBe('data:image/png;base64,FFFF');
+    const editFrame = async (label: string, number: number) => {
+      const field = trial.querySelector<HTMLInputElement>('[aria-label="' + label + '"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, String(number));
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+    await act(async () => trial.querySelector<HTMLButtonElement>('[aria-label="动画选段"]')!.click());
+    await editFrame('选段起始帧', 55);
+    await editFrame('选段结束帧', 51);
+    expect(button('采用试摆').disabled).toBe(true);
+    expect(button('试播逐帧动画').disabled).toBe(true);
+    await editFrame('选段结束帧', 60);
+    expect(button('采用试摆').disabled).toBe(false);
+    await act(async () => button('试播逐帧动画').click());
+    expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token,
+      operation: { kind: 'rehearse', jobId: entryId, previewId: version, clip: { startFrameIndex: 54, endFrameIndex: 59 } } });
+    await act(async () => button('暂停试播').click());
+    await editFrame('选段起始帧', 57);
+    expect(button('试播逐帧动画')).toBeTruthy();
+    expect(figure.getAttribute('src')).toBe('data:image/png;base64,AAAA');
     expect(onPlaceFlaSymbol).not.toHaveBeenCalled();
     await act(async () => { mode.value = 'snapshot'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(figure.getAttribute('src')).toBe('data:image/png;base64,AAAA');

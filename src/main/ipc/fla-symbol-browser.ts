@@ -114,11 +114,12 @@ async function picture(directory: string, operation: Extract<FlaLibraryOperation
 }
 
 const Snapshot = FlaStaticSnapshotCommitRequestSchema.shape;
+const SequenceAction = z.object({ params: z.object({ range: FlaFrameSequenceRangeSchema }) });
 const Selection = z.object({
   jobId: z.uuid(), previewId: z.uuid(), code: z.string(), pngBase64: z.string(),
   actions: z.object({
     snapshot: z.object({ params: z.object({ inspectionSessionId: z.uuid() }) }),
-    sequence: z.object({ params: z.object({ range: FlaFrameSequenceRangeSchema }) }).optional(),
+    sequence: SequenceAction.optional(), sequenceSample: SequenceAction.optional(),
     graphic: z.object({ params: z.object({ candidateId: z.string() }) }).optional(),
   }),
   snapshot: z.object({ source: Snapshot.source, target: Snapshot.target, preview: Snapshot.preview }),
@@ -332,10 +333,13 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       }
       if (operation.kind !== 'prepare' && operation.kind !== 'rehearse') {
         const modes: Extract<FlaLibraryResult, { kind: 'preview' }>['modes'] = ['snapshot'];
-        if (actions.sequence) modes.push('sequence');
+        const sample = actions.sequenceSample?.params.range;
+        if (actions.sequence || sample) modes.push('sequence');
         if (actions.graphic) modes.push('graphic');
         return { kind: 'preview', jobId: id, previewId, code: selection.code, target: snapshot.target,
-          pngBase64: selection.pngBase64, modes };
+          pngBase64: selection.pngBase64, modes, ...(sample ? { suggestedClip: {
+            startFrameIndex: sample.startFrameIndex, endFrameIndex: sample.endFrameIndex,
+          } } : {}) };
       }
       if (operation.previewId !== previewId) throw Error('预览已变化，请重新选择。');
       const mode = operation.kind === 'rehearse' ? 'sequence' : operation.mode;
@@ -343,8 +347,12 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (mode === 'snapshot') {
         prepared = { mode, sessionId: actions.snapshot.params.inspectionSessionId,
           confirmedPreviewRequestId: previewId, ...snapshot };
-      } else if (mode === 'sequence' && actions.sequence) {
-        const { range } = actions.sequence.params;
+      } else if (mode === 'sequence' && (actions.sequence || actions.sequenceSample)) {
+        const chosen = operation.clip ?? actions.sequence?.params.range;
+        if (!chosen) throw Error('请先设置选段的起止帧。');
+        const parsed = FlaFrameSequenceRangeSchema.safeParse({ ...chosen, renderTargetId: snapshot.target.renderTargetId });
+        if (!parsed.success || parsed.data.endFrameIndex >= snapshot.target.frameCount) throw Error('请检查选段的起止帧。');
+        const range = parsed.data;
         const session = active!;
         const cached = session.sequenceId && jobs.sequenceManifest(id, session.sequenceId);
         const reuse = cached && cached.range.renderTargetId === range.renderTargetId &&

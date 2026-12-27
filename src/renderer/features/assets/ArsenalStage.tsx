@@ -1,6 +1,8 @@
 import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, Pause, Play, RotateCcw, Square, X } from 'lucide-react';
+import type { FlaLibraryClip } from '../../../shared/fla-library-api';
+import { ArsenalFrameClip, clipIssue } from './ArsenalFrameClip';
 import type { CameraView } from '../../../domain/camera-projection';
 import { calculateViewportTransform, type Point } from '../../../domain/geometry/viewportTransform';
 import { Button, IconButton } from '../../ui';
@@ -16,7 +18,8 @@ export type ShotTrial = {
 
 type Mode = StagePreview['modes'][number];
 export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, message, modeOptions, onPlace, onClose, onStep,
-  invoke, preview, onSeek, mode, onMode }: {
+  invoke, preview, onSeek, mode, onMode, range, onRange }: {
+  range?: FlaLibraryClip; onRange(value?: FlaLibraryClip): void;
   shot: ShotTrial; size: StageSize; label: string; invoke: Invoke; preview?: StagePreview; fullscreen?: boolean;
   busy: boolean; locked: boolean; message?: string; modeOptions: ReactNode;
   onSeek(index: number): void; mode: Mode; onMode(mode: Mode): void;
@@ -33,7 +36,8 @@ export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, mess
   const [extent, setExtent] = useState<StageSize>();
   const background = useMemo(() => 'data:image/png;base64,' + shot.png, [shot.png]);
   const sequence = mode === 'sequence' && preview?.modes.includes('sequence');
-  const playback = useArsenalRehearsal(invoke, sequence ? preview : undefined);
+  const invalid = !!sequence && !!clipIssue(range, preview);
+  const playback = useArsenalRehearsal(invoke, sequence ? preview : undefined, sequence ? range : undefined);
   const { clip, frame: sample, pending, playing } = playback;
   const png = sample?.pngBase64 ?? preview?.pngBase64;
   const subject = clip && sample ? trialFrameBox(clip.canvas, sample, { position, fit }, shot.camera?.rotationDeg, shot.camera?.zoom) :
@@ -123,7 +127,9 @@ export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, mess
       <IconButton aria-label="重置试摆" title="重置试摆" variant="secondary" disabled={locked}
         icon={<RotateCcw size={16} />} onClick={() => { setPosition(center); setPercent(65); }} />
       {status && <span role={busy || pending ? 'status' : 'alert'}>{status}</span>}
-      {sequence && <IconButton aria-label={playLabel} title={playLabel} variant="secondary" disabled={busy}
+      {sequence && preview && preview.target.frameCount > 1 &&
+        <ArsenalFrameClip preview={preview} value={range} onChange={onRange} disabled={busy || pending} />}
+      {sequence && <IconButton aria-label={playLabel} title={playLabel} variant="secondary" disabled={busy || invalid}
         icon={pending ? <Square size={16} /> : playing ? <Pause size={16} /> : <Play size={16} />}
         onClick={() => void playback.toggle()} />}
       {count > 1 && <>
@@ -138,7 +144,7 @@ export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, mess
         onMode(next);
         if (sample && next === 'snapshot') onSeek(sample.frameIndex);
       }}>{modeOptions}</select>}
-      <Button aria-label="采用试摆" disabled={busy || pending || !preview} onClick={() => onPlace({ position, fit })}>放入镜头</Button>
+      <Button aria-label="采用试摆" disabled={busy || pending || !preview || invalid} onClick={() => onPlace({ position, fit })}>放入镜头</Button>
     </div>
   </div>;
   return fullscreen ? createPortal(<div className="arsenal-screen">{content}</div>, document.body) : content;

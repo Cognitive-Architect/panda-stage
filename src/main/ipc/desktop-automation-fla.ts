@@ -378,9 +378,14 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const { snapshot } = shown;
       const range = FlaFrameSequenceRangeSchema.safeParse({ renderTargetId: snapshot.target.renderTargetId,
         startFrameIndex: 0, endFrameIndex: snapshot.target.frameCount - 1 });
+      const startFrameIndex = snapshot.target.selectedFrameIndex ?? 0;
       const actions = {
         snapshot: { name: 'fla.snapshot.import', params: { jobId: id, previewId, inspectionSessionId: job.result.sessionId, snapshot } },
         ...(sequences && range.success ? { sequence: { name: 'fla.inspect.sequence', params: { jobId: id, range: range.data } } } : {}),
+        ...(sequences && !range.success ? { sequenceSample: { name: 'fla.inspect.sequence', params: { jobId: id, range: {
+          renderTargetId: snapshot.target.renderTargetId, startFrameIndex,
+          endFrameIndex: Math.min(startFrameIndex + 59, snapshot.target.frameCount - 1),
+        } } } } : {}),
         // Character parts come from the selected pose. The scene instead
         // contains separate poses, and sometimes other actors on the same sheet.
         ...(parts && job.targets?.has(snapshot.target.renderTargetId) ? { parts: { name: 'fla.inspect.parts',
