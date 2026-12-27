@@ -42,6 +42,7 @@ import {
   type ShapeMorphFailureCode,
   type StaticArrayOrientationMode,
 } from '../geometry';
+import { planInstanceColors, type GraphicPaletteInput, type ReadDrawing } from './GraphicPaletteService';
 import { evaluateAnimationEase } from '../evaluate-animation-core';
 import {
   FLA_GRAPHIC_IDENTITY_ALIAS_ID_PATTERN,
@@ -1652,6 +1653,25 @@ export class LayerService {
         '当前形状包含位图填充或受保护的复杂绘制残留，暂不支持拆区或内部矢量编辑；请选择更外层组合。',
       );
     }
+  }
+
+  async planGraphicPalette(project: Project, input: GraphicPaletteInput, read: ReadDrawing) {
+    const { shot, layerIndex, layer, definition } = this.resolveEditableFlaGraphicContext(project, input.shotId, input.layerId);
+    if (input.animationId !== definition.id) throw Error('元件已更换，请重新取色。');
+    const { changes, report } = await planInstanceColors(definition, layer, input, read, (node, svgText) => {
+      try {
+        return this.resolveOrSeedShapeNodeOverride({ existingOverride: undefined,
+          sourceShapeRef: node.sourceRef, fallbackViewBox: node.fallbackViewBox, svgText });
+      } catch (error) {
+        if (error instanceof LayerServiceError) return;
+        throw error;
+      }
+    });
+    if (!report.changedFrames) return { project, value: report };
+    const layers = [...shot.layers];
+    layers[layerIndex] = { ...layer,
+      flaGraphicInstanceShapeOverrides: { ...layer.flaGraphicInstanceShapeOverrides, ...changes } };
+    return { project: this.replaceShot(project, { ...shot, layers }), value: report };
   }
 
   private commitShapeOverrides(
