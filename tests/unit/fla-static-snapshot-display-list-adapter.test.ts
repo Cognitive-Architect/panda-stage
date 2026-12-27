@@ -1112,6 +1112,18 @@ describe('XFL display-list adapter painter-order normalization (#700)', () => {
     if (!missingTerminalResult.ok) expect(missingTerminalResult.message).toContain('keyMode=(missing)');
   });
 
+  it('applies frame opacity to a single Graphic at the endpoints and throughout Classic Motion', () => {
+    const source = buildMotionAdapterFixture('<frameColor><Color alphaMultiplier="0.75"/></frameColor>',
+      '<frameColor><Color alphaMultiplier="0.25"/></frameColor>', 'moving-target', 4, false, {}, '22017',
+      {}, false, 'loop', '0.5');
+    const target = descriptor(source, 'motion-root');
+    for (const [frame, alpha] of [[0, 0.75], [2, 0.375], [4, 0.125]] as const) {
+      const result = source.buildGraphicFrameContext(target.timelineXml, target.frameSpanIndex, frame, 'frame-opacity');
+      if (!result.ok) throw Error(result.message);
+      expect(result.value.layers[0]?.elements[0]).toMatchObject({ kind: 'symbol', alphaMultiplier: alpha });
+    }
+  });
+
   it('accepts Classic Motion source metadata while preserving authored Graphic frame boundaries', () => {
     const source = buildMotionAdapterFixture(
       '',

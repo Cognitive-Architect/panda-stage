@@ -1949,6 +1949,22 @@ function classicMotionFrameFilter(
   };
 }
 
+// A single Graphic can carry both an instance transform and the opacity
+// of its enclosing frame. These are independent tracks, each sampled first.
+function frameOpacity(frame: FlaXflElementBlock): number | null {
+  if (!frame.xml.includes('<frameColor')) return 1;
+  const wrappers = getFlaXflDirectChildren(frame.xml, 'DOMFrame').filter(child => child.name === 'frameColor');
+  if (!wrappers.length) return 1;
+  if (wrappers.length !== 1) return null;
+  const values = getFlaXflDirectChildren(wrappers[0]!.xml, 'frameColor');
+  const color = values[0];
+  if (values.length !== 1 || color?.name !== 'Color' ||
+      Object.keys(color.attributes).some(key => key !== 'alphaMultiplier')) return null;
+  const raw = color.attributes.alphaMultiplier;
+  const opacity = raw === undefined ? 1 : raw.trim() ? Number(raw) : Number.NaN;
+  return Number.isFinite(opacity) && opacity >= 0 && opacity <= 1 ? opacity : null;
+}
+
 function classicMotionFrameStructureRejectionReason(
   frame: FlaXflElementBlock,
   endpoint: 'start' | 'end',
@@ -1959,7 +1975,8 @@ function classicMotionFrameStructureRejectionReason(
     return `${endpoint} frame must contain exactly one elements container`;
   }
   const unsupportedFrameChildren = frameChildren.filter((child) =>
-    child.name !== 'elements' && child.name !== 'frameFilters' && child.name !== 'tweens');
+    child.name !== 'elements' && child.name !== 'frameFilters' && child.name !== 'tweens' &&
+      !(child.name === 'frameColor' && frameOpacity(frame) !== null));
   if (unsupportedFrameChildren.length > 0) {
     return `${endpoint} frame contains unsupported direct child: ${unsupportedFrameChildren
       .map((child) => child.name).join(', ')}`;
@@ -3206,6 +3223,7 @@ function buildGraphicFrameContext(
     const sampleVisible = selection.visible || isMask;
     let elements: readonly FlaDisplayListElement[] = [];
     let frameFilter: FlaDisplayListFrameFilter | undefined;
+    let opacity = 1;
     if (selection.kind === 'ik-pose' && sampleVisible) {
       const sampled = buildIkPoseFrameElements(selection.sourceFrame, selection.span, frameIndex,
         scope, selection.layerIndex, state, layerReasons);
@@ -3269,6 +3287,9 @@ function buildGraphicFrameContext(
       elements = rigged.value;
     } else if (selection.kind === 'authored-frame') {
       const frame = selection.sourceFrame;
+      const authoredOpacity = frameOpacity(frame);
+      if (authoredOpacity !== null) opacity = authoredOpacity;
+      else layerReasons.push('Unsupported frame color transform');
       const elementContainer = directChild(frame.xml, 'DOMFrame', 'elements') ?? frame;
       const indexedLayer = frameSpanIndex.layers[selection.layerIndex];
       const selectedLayerSpan = indexedLayer?.spans.find((span) => span.index === selection.span.index);
@@ -3424,6 +3445,9 @@ function buildGraphicFrameContext(
       );
       if (!evaluatedProgress.ok) return rejectTween(evaluatedProgress.message);
       const progress = evaluatedProgress.progress;
+      const startOpacity = frameOpacity(startFrame), endOpacity = frameOpacity(endFrame);
+      if (startOpacity === null || endOpacity === null) return rejectTween('Unsupported frame color transform');
+      opacity = startOpacity + (endOpacity - startOpacity) * progress;
       const rawSync = startFrame.attributes.motionTweenSync;
       const sourceMotionSync = rawSync === undefined ? undefined : rawSync === 'true';
       const rigStartInverse = rigParentPoses.value ? inverse(rigParentPoses.value.start.matrix) : null;
@@ -3520,6 +3544,14 @@ function buildGraphicFrameContext(
         });
       }
       elements = interpolatedElements;
+    }
+    if (opacity !== 1 && elements.length) {
+      const item = elements[0];
+      if (elements.length !== 1 || item?.kind !== 'symbol' || item.symbolType !== 'graphic') {
+        layerReasons.push('Frame opacity requires a single Graphic instance');
+      } else {
+        elements = [{ ...item, alphaMultiplier: (item.alphaMultiplier ?? 1) * opacity }];
+      }
     }
     return { ok: true, value: { elements, ...(frameFilter ? { frameFilter } : {}) } };
   };
