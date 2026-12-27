@@ -51,6 +51,9 @@ import { resolveDirectExportViewport } from '../shared/stage/direct-export-viewp
 import { FormalImageUrls } from './formal-image-urls';
 import { WorkerPngEncoder } from './worker-png-encoder';
 import { canEncodePngSnapshot } from './png-encode-core';
+import { encodeAacWithWebCodecs } from './webcodecs-aac-encoder';
+import { DirectFormalSession } from './direct-formal-session';
+import { DirectBatchCoordinator } from './direct-batch-coordinator';
 import { storeExportVideoFrame, touchExportVideoFrame } from '../shared/export-video-frame-cache';
 
 const exportStageDrawMode = parseExportDrawMode(
@@ -192,6 +195,12 @@ export function ExportRendererApp(): React.JSX.Element {
   const loadedRgbaAttemptRef = useRef<string | undefined>(undefined);
   const cancelledJobIdsRef = useRef(new Set<string>());
   const workerPngEncoderRef = useRef<WorkerPngEncoder | null>(null);
+  const directSessionRef = useRef<DirectFormalSession | null>(null);
+  const directBatchRef = useRef<DirectBatchCoordinator | null>(null);
+  const directPainterDisabled = useMemo(
+    () => new URLSearchParams(window.location.search).get('directPainter') === '0',
+    [],
+  );
 
   const shot = useMemo(
     () => formalRequest
@@ -322,6 +331,7 @@ export function ExportRendererApp(): React.JSX.Element {
   useEffect(() => {
     const removeLoadListener = window.pandaStageHidden.onLoadProbe((request) => {
       clearVideoFrameUrls();
+      directSessionRef.current?.reset();
       surfacesRef.current = null;
       loadedRgbaAttemptRef.current = undefined;
       workerPngEncoderRef.current?.close('PNG encoder released for probe export.');
@@ -379,6 +389,10 @@ export function ExportRendererApp(): React.JSX.Element {
         // CanvasStage resolves assets during its first commit. Publish this
         // frozen project and its URLs together, not in a later React effect.
         const assetUrls = formalImages.replace(request.project.id, request.media, request.jobId, releaseSources && !retainedMedia);
+        if (!directPainterDisabled) {
+          const direct = directSessionRef.current ?? (directSessionRef.current = new DirectFormalSession());
+          direct.loadFormal(request, assetUrls);
+        }
         setFormalLoad({ request, assetUrls });
       },
     );
@@ -448,12 +462,147 @@ export function ExportRendererApp(): React.JSX.Element {
         activeFrameRef.current = request;
         activeFrameStartedAtRef.current = performance.now();
         stageReadyRef.current = false;
+
+        // Phase 2 headless DirectStagePainter fast path: bypasses React 19 + Konva completely!
+        const direct = !directPainterDisabled ? directSessionRef.current : null;
+        if (direct && formalProject && !request.videoFrames?.length && videoFrameUrlsRef.current.size === 0) {
+          captureInFlightRef.current = true;
+          void direct
+            .tryPaintFrame(request, false)
+            .then(async (painted) => {
+              if (cancelledJobIdsRef.current.has(request.jobId) || activeFrameRef.current !== request) {
+                captureInFlightRef.current = false;
+                return;
+              }
+              if (!painted) {
+                // Transparent fallback to React + Konva for unsupported advanced features.
+                captureInFlightRef.current = false;
+                setFrameRequest(request);
+                return;
+              }
+              const { canvas: outputCanvas, evaluationMs, primaryDrawMs } = painted;
+              const rgbaAttemptId = request.rgbaAttemptId;
+              const pngEncoder = !rgbaAttemptId && canEncodePngSnapshot(outputCanvas.width, outputCanvas.height)
+                ? workerPngEncoderRef.current
+                : null;
+              const encodeStartedAt = performance.now();
+              let payload: Record<string, unknown>;
+              let readbackMs: number | null = null;
+              if (rgbaAttemptId) {
+                if (!request.readCanvas) {
+                  const ctx = outputCanvas.getContext('2d');
+                  if (!ctx) throw new Error('Cannot read the composed video frame.');
+                  const rbStart = performance.now();
+                  const pixels = ctx.getImageData(0, 0, outputCanvas.width, outputCanvas.height).data;
+                  readbackMs = performance.now() - rbStart;
+                  payload = {
+                    rgbaAttemptId,
+                    rgbaBytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength),
+                  };
+                } else {
+                  payload = {
+                    rgbaAttemptId,
+                    rgbaCanvas: outputCanvas,
+                    ...(request.readCanvas === 'rgb24' && { rgb24: true as const }),
+                  };
+                }
+              } else if (pngEncoder) {
+                const encoded = await pngEncoder.encode(outputCanvas, request);
+                payload = { pngBytes: encoded.pngBytes };
+              } else {
+                const pngBytes = await canvasToPngBytes(outputCanvas);
+                payload = { pngBytes };
+              }
+              if (cancelledJobIdsRef.current.has(request.jobId) || activeFrameRef.current !== request) {
+                captureInFlightRef.current = false;
+                return;
+              }
+              const readyAt = performance.now();
+              const captureTiming = {
+                evaluationMs,
+                primaryDrawMs,
+                stageCaptureMs: 0,
+                outputCompositionMs: 0,
+                ...(readbackMs !== null && { pixelReadbackMs: readbackMs }),
+                ...(!rgbaAttemptId && { pngCaptureEncodeMs: readyAt - encodeStartedAt }),
+              };
+              const rasterCapture = {
+                paint: 'full' as const,
+                composition: 'full-output' as const,
+                readback: rgbaAttemptId ? ('full-raw' as const) : ('png' as const),
+              };
+              const sent = window.pandaStageHidden.frameReady({
+                jobId: request.jobId,
+                frameIndex: request.frameIndex,
+                timeMs: request.timeMs,
+                ...(request.shotId === undefined
+                  ? {}
+                  : { shotId: request.shotId, shotLocalTimeMs: request.shotLocalTimeMs }),
+                width: outputCanvas.width,
+                height: outputCanvas.height,
+                captureTiming,
+                rasterCapture,
+                ...payload,
+              } as Parameters<typeof window.pandaStageHidden.frameReady>[0]);
+              if (sent && typeof (sent as Promise<unknown>).then === 'function') {
+                await sent;
+              }
+              if (activeFrameRef.current === request) {
+                activeFrameRef.current = null;
+                activeFrameStartedAtRef.current = null;
+              }
+              captureInFlightRef.current = false;
+            })
+            .catch((error: unknown) => {
+              if (activeFrameRef.current === request) {
+                failFrame(request, error instanceof Error ? error : new Error(String(error)));
+              } else {
+                captureInFlightRef.current = false;
+              }
+            });
+          return;
+        }
         setFrameRequest(request);
       },
     );
+    const removeEncodeAacListener = window.pandaStageHidden.onEncodeAac?.((request) => {
+      void encodeAacWithWebCodecs(request).then(
+        (result) => window.pandaStageHidden.aacEncoded?.(result),
+        (err) => window.pandaStageHidden.aacEncoded?.({
+          requestId: request.requestId,
+          ok: false,
+          error: err instanceof Error ? err.message : 'AAC encode failed.',
+        }),
+      );
+    });
+    const removeEncodeVideoBatchListener = window.pandaStageHidden.onEncodeVideoBatch?.((request) => {
+      const coordinator = directBatchRef.current ?? (directBatchRef.current = new DirectBatchCoordinator());
+      void coordinator.encodeBatch(request).then(
+        (result) => window.pandaStageHidden.videoBatchEncoded?.(result),
+        (err) => window.pandaStageHidden.videoBatchEncoded?.({
+          requestId: request.requestId,
+          jobId: request.jobId,
+          ok: false,
+          error: err instanceof Error ? err.message : 'Direct video batch encode failed.',
+        }),
+      );
+    });
+    const removeEncodePngBatchListener = window.pandaStageHidden.onEncodePngBatch?.((request) => {
+      const coordinator = directBatchRef.current ?? (directBatchRef.current = new DirectBatchCoordinator());
+      void coordinator.encodePngBatch(request).then(
+        (result) => window.pandaStageHidden.pngBatchEncoded?.(result),
+        (err) => window.pandaStageHidden.pngBatchEncoded?.({
+          requestId: request.requestId,
+          jobId: request.jobId,
+          ok: false,
+          error: err instanceof Error ? err.message : 'Direct PNG batch encode failed.',
+        }),
+      );
+    });
     const removeCancelListener = window.pandaStageHidden.onCancelExport(
       ({ jobId }) => {
         cancelledJobIdsRef.current.add(jobId);
+        directBatchRef.current?.cancel(jobId);
         const cancellingLoadedJob = loadedJobIdRef.current === jobId;
         if (cancellingLoadedJob) {
           clearVideoFrameUrls();
@@ -485,6 +634,10 @@ export function ExportRendererApp(): React.JSX.Element {
     );
     const closeEncoderOnPageHide = () => {
       clearFormalAssetUrls();
+      directSessionRef.current?.dispose();
+      directSessionRef.current = null;
+      directBatchRef.current?.dispose();
+      directBatchRef.current = null;
       workerPngEncoderRef.current?.close('Hidden export page is closing.');
       workerPngEncoderRef.current = null;
     };
@@ -494,11 +647,18 @@ export function ExportRendererApp(): React.JSX.Element {
       clearVideoFrameUrls();
       clearFormalAssetUrls();
       window.removeEventListener('pagehide', closeEncoderOnPageHide);
+      directSessionRef.current?.dispose();
+      directSessionRef.current = null;
+      directBatchRef.current?.dispose();
+      directBatchRef.current = null;
       workerPngEncoderRef.current?.close('Hidden export renderer unmounted.');
       workerPngEncoderRef.current = null;
       removeLoadListener();
       removeFormalLoadListener();
       removeFrameListener();
+      removeEncodeAacListener?.();
+      removeEncodeVideoBatchListener?.();
+      removeEncodePngBatchListener?.();
       removeCancelListener();
     };
   }, [acknowledgeFormalLoad, acknowledgeLoad, clearFormalAssetUrls, clearVideoFrameUrls, failFrame]);

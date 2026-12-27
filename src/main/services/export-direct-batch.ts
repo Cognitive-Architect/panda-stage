@@ -1,0 +1,1067 @@
+import { createHash } from 'node:crypto';
+import { link, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { availableParallelism } from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import { evaluateAnimationTrackAtTime } from '../../domain/evaluate-animation-core';
+import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
+import type { Shot } from '../../domain/models';
+import { approvedShotIds } from '../../domain/services/ShotFinalService';
+import { frameIndexForTimeMs, resolveExportFrameAuthoringTime } from '../../domain/timeline/frame-grid';
+import type { ExportRenderSettings } from '../../shared/export-output-profile';
+import type {
+  ExportEncodePngBatchRequest,
+  ExportEncodePngBatchResult,
+  ExportEncodeVideoBatchRequest,
+  ExportEncodeVideoBatchResult,
+  ExportEncodedVideoBatchSegment,
+  ExportVideoBatchSegmentSpec,
+  ProjectFrameScheduleEntry,
+} from '../../shared/export-types';
+import { expandAvccGopWithPSkip, type AvccUniqueFrameRun } from '../../shared/h264-pskip';
+import type { FrozenExportInput } from './ExportPreparationService';
+import type { FrameFileSystem } from './FileSystemService';
+import {
+  existingCacheFolder,
+  MAX_EXPORT_SEGMENTS,
+  readSegmentSlots,
+  SEGMENT_CACHE_BYTES,
+} from './export-cache-budget';
+import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
+import { frozenVisualInputs, pictureSettings, shotVisualCommon } from './export-visual-inputs';
+import { inspectIndependentMp4Bytes } from './mp4-inspector';
+import { buildFaststartMp4, concatIndependentMp4Files } from './mp4-muxer';
+
+const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+async function ownedFolder(folder: string): Promise<boolean> {
+  try {
+    await mkdir(folder, { recursive: true });
+    const info = await lstat(folder);
+    return info.isDirectory() && !info.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+export interface DirectBatchSegmentPlan {
+  readonly segmentIndex: number;
+  readonly from: number;
+  readonly count: number;
+  readonly shotId: string;
+  readonly name: string;
+  readonly cacheKey: string;
+  readonly cacheable: boolean;
+  readonly priority: boolean;
+  readonly spec: ExportVideoBatchSegmentSpec;
+}
+
+export interface DirectBatchRunResult {
+  readonly status: 'completed';
+  readonly totalFrames: number;
+  readonly paintedFrames: number;
+  readonly uniqueFrames: number;
+  readonly pskipFrames: number;
+  readonly encodedSegmentsReused: number;
+  readonly encodedFramesReused: number;
+  readonly workerCount: number;
+  readonly hardwareAccelerated: boolean;
+  readonly codec: string;
+  readonly closedStarts: number[];
+  readonly paintMs: number;
+  readonly encodeMs: number;
+}
+
+export interface DirectBatchFallbackResult {
+  readonly status: 'fallback';
+  readonly reason: string;
+}
+
+function resolveAdaptiveDirectGopSize(totalFrames: number, fps: number): number {
+  const maxGop = fps * 2;
+  if (totalFrames <= fps * 8) {
+    // Short clips (<= 8s): split finely (min 12 frames) so up to 8 workers stay saturated.
+    return Math.max(12, Math.min(fps, Math.ceil(totalFrames / 8)));
+  }
+  if (totalFrames <= fps * 180) {
+    // Medium clips (<= 3 min): 1-second closed GOPs for 8-worker work stealing + crisp seeking.
+    return fps;
+  }
+  return maxGop;
+}
+
+function shotSegmentInputs(shot: Shot, cameraMode: FrozenExportInput['candidate']['cameraMode']) {
+  const canSample =
+    cameraMode === 'static' &&
+    (!shot.camera || shot.camera.mode === 'static' || shot.camera.mode === 'manual') &&
+    !shot.retainedBeyondDuration &&
+    !shot.layers.some(
+      (layer) => layer.endEffectorLocks?.length || layer.parentKeys?.length || layer.parentAttachment,
+    );
+  const samples: Array<{ track: Parameters<typeof evaluateAnimationTrackAtTime>[0]; image: boolean }> = [];
+  const layers = shot.layers.map((layer) => {
+    const motion = layer.shotMotion;
+    if (!canSample || !motion || motion.graphicBasis || motion.adaptiveBasis || motion.nodeBases) return layer;
+    const tracks = motion.tracks.map((track) => {
+      if (track.target.kind !== 'layer' || !track.property.startsWith('transform.')) return track;
+      samples.push({ track, image: layer.source.kind === 'asset' });
+      return { ...track, keys: [] };
+    });
+    return { ...layer, shotMotion: { ...motion, tracks } };
+  });
+  const fixed = hash({ ...shot, layers });
+  return (times: number[]) =>
+    hash([
+      fixed,
+      times,
+      samples.map(({ track, image }) => {
+        const values = times.map((t) =>
+          evaluateAnimationTrackAtTime(
+            track,
+            image
+              ? resolveExportFrameAuthoringTime(t, shot.durationMs)
+              : normalizeShotTimeMs(t, shot.durationMs),
+          ),
+        );
+        return image ? ['image-frame', values] : values;
+      }),
+    ]);
+}
+
+/**
+ * Partition the frozen export schedule into adaptive shot-aligned closed GOP segments
+ * with deterministic per-segment cache identities for Track A (Direct WebCodecs).
+ */
+export function planDirectBatchSegments(
+  input: FrozenExportInput,
+  shots: readonly Shot[],
+  frames: Iterable<ProjectFrameScheduleEntry>,
+  totalFrames: number,
+  route: string,
+  encoderIdentity: string,
+  fontEnvironment?: string,
+): DirectBatchSegmentPlan[] | undefined {
+  const { candidate } = input;
+  const settings = pictureSettings(candidate.renderSettings);
+  const fps = settings.fps;
+  const gopSize = resolveAdaptiveDirectGopSize(totalFrames, fps);
+  const maxGop = fps * 2;
+  const visual = frozenVisualInputs(input, [...shots], fontEnvironment);
+  const cacheableAll = !visual.reason;
+  const sources = new Map((visual.visualShots ?? []).map((s) => [s.id, s]));
+  const originals = new Map(candidate.project.shots.map((s) => [s.id, s]));
+  const approved = approvedShotIds(candidate.project);
+
+  const layout: DirectBatchSegmentPlan[] = [];
+  let index = 0;
+  let currentShotId: string | undefined;
+  let currentCommon = '';
+  let keyFor: ((times: number[]) => string) | undefined;
+  let shotGroups: ProjectFrameScheduleEntry[][] = [];
+
+  const flushShot = () => {
+    if (!shotGroups.length || !currentShotId) return true;
+    // Avoid 1-2 frame trailing stubs if they fit inside the 2s cap of their neighbor.
+    if (shotGroups.length > 1 && shotGroups[shotGroups.length - 1]!.length < 3) {
+      const tail = shotGroups[shotGroups.length - 1]!;
+      const prev = shotGroups[shotGroups.length - 2]!;
+      if (prev.length + tail.length <= maxGop) {
+        prev.push(...shotGroups.pop()!);
+      }
+    }
+    for (const group of shotGroups) {
+      if (layout.length >= MAX_EXPORT_SEGMENTS) return false;
+      const segmentIndex = layout.length;
+      const times = group.map((f) => f.shotLocalTimeMs);
+      const compositionTimes = group.some(f => f.compositionSampleTimeMs !== undefined)
+        ? group.map(f => f.compositionSampleTimeMs ?? f.shotLocalTimeMs) : undefined;
+      const cacheKey = cacheableAll && keyFor
+        ? hash(['direct-webcodecs-seg-v2', currentCommon, keyFor(times), compositionTimes])
+        : hash(['direct-webcodecs-ephemeral', currentShotId, segmentIndex, times]);
+      layout.push({
+        segmentIndex,
+        from: group[0]!.frameIndex,
+        count: group.length,
+        shotId: currentShotId,
+        name: `segment-${String(segmentIndex).padStart(3, '0')}.mp4`,
+        cacheKey,
+        cacheable: cacheableAll,
+        priority: cacheableAll && approved.has(currentShotId),
+        spec: {
+          segmentIndex,
+          frames: group.map((f) => ({
+            frameIndex: f.frameIndex,
+            timeMs: f.sourceTimeMs ?? f.timeMs,
+            shotId: f.shotId,
+            shotLocalTimeMs: f.shotLocalTimeMs,
+            ...(f.compositionSampleTimeMs !== undefined && { compositionSampleTimeMs: f.compositionSampleTimeMs }),
+          })),
+        },
+      });
+    }
+    shotGroups = [];
+    return true;
+  };
+
+  for (const frame of frames) {
+    if (frame.frameIndex !== index) return undefined;
+    if (frame.shotId !== currentShotId) {
+      if (!flushShot()) return undefined;
+      currentShotId = frame.shotId;
+      const sourceShot = sources.get(frame.shotId) ?? originals.get(frame.shotId);
+      const originalShot = originals.get(frame.shotId);
+      if (!sourceShot || !originalShot) return undefined;
+      let scopedCommon: string | undefined;
+      if (cacheableAll) {
+        try {
+          scopedCommon = shotVisualCommon(candidate, visual, originalShot);
+        } catch {
+          scopedCommon = undefined;
+        }
+      }
+      currentCommon = hash([
+        'direct-webcodecs-common-v1',
+        scopedCommon ?? visual.common,
+        route,
+        encoderIdentity,
+        settings,
+      ]);
+      keyFor = shotSegmentInputs(sourceShot, candidate.cameraMode);
+    }
+    const bucket = Math.floor(frameIndexForTimeMs(frame.shotLocalTimeMs, fps) / gopSize);
+    const active = shotGroups[shotGroups.length - 1];
+    const prevBucket = active
+      ? Math.floor(frameIndexForTimeMs(active[0]!.shotLocalTimeMs, fps) / gopSize)
+      : -1;
+    if (!active || prevBucket !== bucket || active.length >= gopSize) {
+      shotGroups.push([frame]);
+    } else {
+      active.push(frame);
+    }
+    index++;
+  }
+  if (!flushShot()) return undefined;
+  return index === totalFrames && layout.length >= 1 ? layout : undefined;
+}
+
+function unpackEncodedSegmentRuns(seg: ExportEncodedVideoBatchSegment): AvccUniqueFrameRun[] | null {
+  const count = seg.chunkSizes.length;
+  if (
+    count === 0 ||
+    seg.chunkFlags.length !== count ||
+    seg.chunkRepeatCounts.length !== count
+  ) {
+    return null;
+  }
+  const runs: AvccUniqueFrameRun[] = [];
+  let offset = 0;
+  let totalExpanded = 0;
+  for (let i = 0; i < count; i++) {
+    const size = seg.chunkSizes[i]!;
+    if (offset + size > seg.chunks.byteLength) return null;
+    const repeatCount = seg.chunkRepeatCounts[i]!;
+    totalExpanded += repeatCount;
+    runs.push({
+      data: seg.chunks.subarray(offset, offset + size),
+      isSync: (seg.chunkFlags[i]! & 1) === 1,
+      repeatCount,
+    });
+    offset += size;
+  }
+  if (offset !== seg.chunks.byteLength || totalExpanded !== seg.totalFrames) return null;
+  return runs;
+}
+
+/**
+ * Track A end-to-end execution in Main:
+ * 1. Restores & verifies any matching cached segments from disk (`0.02 ms` each).
+ * 2. Dispatches ONLY missing closed GOP segments in ONE zero-copy batch to the single
+ *    hidden Chromium window's multi-worker WebCodecs pool.
+ * 3. Expands held frames via spec-compliant 8-byte H.264 P-Skip slices, muxes each
+ *    segment into `+faststart` MP4 in-process, verifies IDR/clock/avcC parity, retains
+ *    durable cache slots, and joins into `outputPath` with 0 FFmpeg video processes.
+ */
+export async function runDirectWebCodecsBatch(options: {
+  readonly jobId: string;
+  readonly idle?: boolean;
+  readonly maxWorkers?: number;
+  readonly beforeBatch?: () => Promise<void> | undefined;
+  readonly onRetainedIdleSegment?: (range: {
+    readonly shotId: string;
+    readonly fromFrame: number;
+    readonly endFrameExclusive: number;
+    readonly source: 'retained' | 'restored';
+  }) => void;
+  readonly input: FrozenExportInput;
+  readonly layout: readonly DirectBatchSegmentPlan[];
+  readonly directory: string;
+  readonly outputPath: string;
+  readonly cacheRoot?: string;
+  readonly cacheOwner?: string;
+  readonly cachePlan?: { slotLimit: number; writes: number };
+  readonly bitrateKbps: number;
+  readonly solidClear: boolean;
+  readonly media: ExportEncodeVideoBatchRequest['media'];
+  readonly renderSettings: ExportRenderSettings;
+  readonly encodeDirectVideoBatch: (
+    request: Omit<ExportEncodeVideoBatchRequest, 'requestId'>,
+    signal?: AbortSignal,
+  ) => Promise<ExportEncodeVideoBatchResult>;
+  readonly fs: Pick<FrameFileSystem, 'cleanupFinalOutputStaging'>;
+  readonly signal: AbortSignal;
+  readonly verifyRoute: () => boolean;
+  readonly onProgress?: (completedFrames: number) => void;
+}): Promise<DirectBatchRunResult | DirectBatchFallbackResult> {
+  const {
+    jobId,
+    idle = false,
+    maxWorkers,
+    beforeBatch,
+    onRetainedIdleSegment,
+    input,
+    layout,
+    directory,
+    outputPath,
+    cacheRoot,
+    cacheOwner,
+    cachePlan,
+    bitrateKbps,
+    solidClear,
+    media,
+    renderSettings,
+    encodeDirectVideoBatch,
+    fs,
+    signal,
+    verifyRoute,
+    onProgress,
+  } = options;
+
+  const { width, height, fps } = renderSettings;
+  const totalFrames = layout.reduce((sum, s) => sum + s.count, 0);
+  const slotLimit = cachePlan?.slotLimit ?? MAX_EXPORT_SEGMENTS;
+  let remainingWrites = cachePlan?.writes ?? MAX_EXPORT_SEGMENTS;
+  const privateCache =
+    cacheRoot && slotLimit > 0 && (await ownedFolder(cacheRoot)) && (await ownedFolder(path.join(cacheRoot, 'segments')))
+      ? path.join(cacheRoot, 'segments')
+      : undefined;
+
+  // Match existing segment cache slots + detect same-job identical segments.
+  const records = privateCache ? await readSegmentSlots(cacheRoot!) : [];
+  const compareSlots = (a: number, b: number) => {
+    const left = records[a];
+    const right = records[b];
+    if (!left || !right) return Number(Boolean(left)) - Number(Boolean(right));
+    if (left.priority !== right.priority) return Number(left.priority) - Number(right.priority);
+    return left.modified - right.modified;
+  };
+  const free = new Set(
+    Array.from({ length: MAX_EXPORT_SEGMENTS }, (_, i) => i)
+      .sort((a, b) => compareSlots(b, a))
+      .slice(0, slotLimit),
+  );
+  const seenKeys = new Map<string, number>();
+  const slotAssignments: Array<{
+    readonly plan: DirectBatchSegmentPlan;
+    hit: boolean;
+    slot: number;
+    repeatOf?: number;
+  }> = [];
+
+  for (const plan of layout) {
+    if (!plan.cacheable) {
+      slotAssignments.push({ plan, hit: false, slot: -1 });
+      continue;
+    }
+    const repeatOf = seenKeys.get(plan.cacheKey);
+    if (repeatOf !== undefined) {
+      slotAssignments.push({ plan, hit: true, slot: -1, repeatOf });
+      continue;
+    }
+    seenKeys.set(plan.cacheKey, plan.segmentIndex);
+    const slot = records.findIndex((rec, idx) => free.has(idx) && rec && rec.key === plan.cacheKey);
+    if (slot >= 0) {
+      free.delete(slot);
+      slotAssignments.push({ plan, hit: true, slot });
+    } else {
+      slotAssignments.push({ plan, hit: false, slot: -1 });
+    }
+  }
+  const unused = [...free].sort(compareSlots);
+  for (const item of slotAssignments) {
+    if (!item.hit && item.plan.cacheable) {
+      item.slot = unused.shift() ?? -1;
+    }
+  }
+
+  let signature: string | undefined;
+  let encodedSegmentsReused = 0;
+  let encodedFramesReused = 0;
+  let completedFrames = 0;
+  const restoredSet = new Set<number>();
+  const writtenSegmentPaths = new Set<string>();
+  const cleanupWrittenSegments = async () => {
+    await Promise.all(
+      Array.from(writtenSegmentPaths, (segPath) => unlink(segPath).catch(() => undefined)),
+    );
+    writtenSegmentPaths.clear();
+    await fs.cleanupFinalOutputStaging(outputPath);
+  };
+
+  // 1. Restore & verify durable cached segments in parallel (~0.05 ms each!).
+  const candidateRestores = slotAssignments.filter((item) => item.hit && item.slot >= 0 && privateCache);
+  await Promise.all(
+    candidateRestores.map(async (item) => {
+      signal.throwIfAborted();
+      const folder = path.join(privateCache!, String(item.slot));
+      if (!(await existingCacheFolder(folder))) return;
+      const segPath = path.join(directory, item.plan.name);
+      const checkpoint = new EncodedExportCheckpoint(
+        folder,
+        item.plan.cacheKey,
+        SEGMENT_CACHE_BYTES,
+        cacheOwner,
+        item.plan.priority,
+      );
+      if (!(await checkpoint.restore(segPath, signal))) return;
+      try {
+        const bytes = Uint8Array.from(await readFile(segPath));
+        const sig = inspectIndependentMp4Bytes(bytes, {
+          fps,
+          width,
+          height,
+          frameCount: item.plan.count,
+          keyFrames: [0],
+        });
+        if (!signature) signature = sig;
+        if (sig !== signature) {
+          await unlink(segPath).catch(() => undefined);
+          return;
+        }
+        restoredSet.add(item.plan.segmentIndex);
+        writtenSegmentPaths.add(segPath);
+        encodedSegmentsReused++;
+        encodedFramesReused += item.plan.count;
+        completedFrames += item.plan.count;
+        if (idle && !signal.aborted && verifyRoute()) {
+          onRetainedIdleSegment?.({
+            shotId: item.plan.shotId,
+            fromFrame: item.plan.from,
+            endFrameExclusive: item.plan.from + item.plan.count,
+            source: 'restored',
+          });
+        }
+      } catch {
+        await unlink(segPath).catch(() => undefined);
+      }
+    }),
+  );
+
+  // Also link any same-job repeated segments whose master was restored from cache.
+  const missingSpecs: ExportVideoBatchSegmentSpec[] = [];
+  const sameJobPendingLinks: Array<{ plan: DirectBatchSegmentPlan; repeatOf: number }> = [];
+  for (const item of slotAssignments) {
+    if (restoredSet.has(item.plan.segmentIndex)) continue;
+    if (item.repeatOf !== undefined) {
+      if (restoredSet.has(item.repeatOf)) {
+        try {
+          const linkedPath = path.join(directory, item.plan.name);
+          await link(
+            path.join(directory, layout[item.repeatOf]!.name),
+            linkedPath,
+          );
+          writtenSegmentPaths.add(linkedPath);
+          restoredSet.add(item.plan.segmentIndex);
+          encodedSegmentsReused++;
+          encodedFramesReused += item.plan.count;
+          completedFrames += item.plan.count;
+          continue;
+        } catch {
+          /* fall through to encode */
+        }
+      } else {
+        sameJobPendingLinks.push({ plan: item.plan, repeatOf: item.repeatOf });
+        continue;
+      }
+    }
+    missingSpecs.push(item.plan.spec);
+  }
+  if (completedFrames > 0) onProgress?.(completedFrames);
+
+  let paintedFrames = 0;
+  let uniqueFrames = 0;
+  let pskipFrames = 0;
+  let workerCount = 0;
+  let hardwareAccelerated = false;
+  let codec = 'avc1';
+  let paintMs = 0;
+  let encodeMs = 0;
+
+  // 2. Encode all missing segments via zero-copy multi-worker WebCodecs!
+  // During background idle pre-compilation, dispatch in small 2-segment batches
+  // so foreground observations or edits preempt cleanly while preserving sealed slots.
+  if (missingSpecs.length > 0) {
+    const batchStride = idle ? 2 : missingSpecs.length;
+    for (let batchStart = 0; batchStart < missingSpecs.length; batchStart += batchStride) {
+      signal.throwIfAborted();
+      const yieldPromise = beforeBatch?.();
+      if (yieldPromise) await yieldPromise;
+      signal.throwIfAborted();
+      const sliceSpecs = missingSpecs.slice(batchStart, batchStart + batchStride);
+      const batchResult = await encodeDirectVideoBatch(
+        {
+          jobId,
+          project: input.candidate.project,
+          cameraMode: input.candidate.cameraMode,
+          renderSettings,
+          ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
+          ...(solidClear ? { solidClear: true } : {}),
+          bitrateKbps,
+          ...(maxWorkers !== undefined ? { maxWorkers } : {}),
+          media,
+          segments: sliceSpecs,
+        },
+        signal,
+      );
+      signal.throwIfAborted();
+      if (!verifyRoute()) {
+        await cleanupWrittenSegments();
+        return { status: 'fallback', reason: 'route-changed' };
+      }
+      if (!batchResult.ok) {
+        await cleanupWrittenSegments();
+        return {
+          status: 'fallback',
+          reason: batchResult.fallbackReason ?? batchResult.error,
+        };
+      }
+
+      workerCount = Math.max(workerCount, batchResult.workerCount);
+      hardwareAccelerated = batchResult.hardwareAccelerated;
+      codec = batchResult.codec;
+      paintMs += batchResult.paintMs;
+      encodeMs += batchResult.encodeMs;
+
+      const byIndex = new Map(batchResult.segments.map((s) => [s.segmentIndex, s]));
+      for (const spec of sliceSpecs) {
+        signal.throwIfAborted();
+        const seg = byIndex.get(spec.segmentIndex);
+        const item = slotAssignments[spec.segmentIndex];
+        if (!seg || !item) {
+          await cleanupWrittenSegments();
+          return { status: 'fallback', reason: 'missing-batch-segment' };
+        }
+        const runs = unpackEncodedSegmentRuns(seg);
+        if (!runs) {
+          await cleanupWrittenSegments();
+          return { status: 'fallback', reason: 'invalid-batch-chunks' };
+        }
+        const expandedSamples = expandAvccGopWithPSkip(seg.avcC, runs, 1000);
+        if (!expandedSamples || expandedSamples.length !== item.plan.count) {
+          await cleanupWrittenSegments();
+          return { status: 'fallback', reason: 'pskip-expansion-rejected' };
+        }
+        const segMp4 = buildFaststartMp4({
+          video: {
+            width,
+            height,
+            fps,
+            timescale: fps * 1000,
+            avcC: seg.avcC,
+            samples: expandedSamples,
+          },
+        });
+        const segSig = inspectIndependentMp4Bytes(segMp4, {
+          fps,
+          width,
+          height,
+          frameCount: item.plan.count,
+          keyFrames: [0],
+        });
+        if (signature && signature !== segSig) {
+          await cleanupWrittenSegments();
+          return { status: 'fallback', reason: 'segment-avcc-mismatch' };
+        }
+        signature ??= segSig;
+
+        const segPath = path.join(directory, item.plan.name);
+        await writeFile(segPath, segMp4);
+        writtenSegmentPaths.add(segPath);
+        paintedFrames += seg.paintedFrames;
+        uniqueFrames += seg.uniqueFrames;
+        pskipFrames += seg.totalFrames - seg.chunkSizes.length;
+        completedFrames += item.plan.count;
+        onProgress?.(completedFrames);
+
+        // Retain into durable segment cache slot if eligible.
+        if (privateCache && item.plan.cacheable && item.slot >= 0 && remainingWrites > 0 && segMp4.byteLength <= SEGMENT_CACHE_BYTES) {
+          const slotDir = path.join(privateCache, String(item.slot));
+          if (await ownedFolder(slotDir)) {
+            remainingWrites--;
+            const checkpoint = new EncodedExportCheckpoint(
+              slotDir,
+              item.plan.cacheKey,
+              SEGMENT_CACHE_BYTES,
+              cacheOwner,
+              item.plan.priority,
+            );
+            const retained = await checkpoint.retain(segPath, signal).catch(() => false);
+            if (retained && idle && !signal.aborted && verifyRoute()) {
+              onRetainedIdleSegment?.({
+                shotId: item.plan.shotId,
+                fromFrame: item.plan.from,
+                endFrameExclusive: item.plan.from + item.plan.count,
+                source: 'retained',
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // Materialize same-job repeated segments via zero-copy hard link.
+    for (const pending of sameJobPendingLinks) {
+      const srcPath = path.join(directory, layout[pending.repeatOf]!.name);
+      const dstPath = path.join(directory, pending.plan.name);
+      await link(srcPath, dstPath);
+      writtenSegmentPaths.add(dstPath);
+      encodedSegmentsReused++;
+      encodedFramesReused += pending.plan.count;
+      completedFrames += pending.plan.count;
+      onProgress?.(completedFrames);
+    }
+  }
+
+  signal.throwIfAborted();
+  if (!verifyRoute()) {
+    await cleanupWrittenSegments();
+    return { status: 'fallback', reason: 'route-changed' };
+  }
+
+  // 3. Single-pass in-process +faststart concat (or direct move for 1 segment) + strict verify.
+  const closedStarts = layout.map((s) => s.from);
+  if (layout.length === 1) {
+    const singlePath = path.join(directory, layout[0]!.name);
+    await rename(singlePath, outputPath);
+    writtenSegmentPaths.delete(singlePath);
+  } else {
+    await concatIndependentMp4Files({
+      directory,
+      names: layout.map((s) => s.name),
+      frameCounts: layout.map((s) => s.count),
+      fps,
+      outputPath,
+    });
+    const assembledBytes = Uint8Array.from(await readFile(outputPath));
+    const assembledSig = inspectIndependentMp4Bytes(assembledBytes, {
+      fps,
+      width,
+      height,
+      frameCount: totalFrames,
+      keyFrames: closedStarts,
+    });
+    if (signature && assembledSig !== signature) {
+      await cleanupWrittenSegments();
+      return { status: 'fallback', reason: 'joined-track-signature-mismatch' };
+    }
+  }
+
+  return {
+    status: 'completed',
+    totalFrames,
+    paintedFrames,
+    uniqueFrames,
+    pskipFrames,
+    encodedSegmentsReused,
+    encodedFramesReused,
+    workerCount,
+    hardwareAccelerated,
+    codec,
+    closedStarts,
+    paintMs,
+    encodeMs,
+  };
+}
+
+function gcd(a: number, b: number): number {
+  let x = Math.abs(a);
+  let y = Math.abs(b);
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+
+/**
+ * Partition `totalFrames` into closed WebM GOP ranges whose cut points fall on
+ * EXACT integer milliseconds (required by Matroska 1/1000 millisecond timebase
+ * and `joinIndependentWebmSegments`), with every GOP strictly capped at `fps * 2`
+ * frames so `joinIndependentWebmSegments` accepts videos of any length.
+ */
+export function planMillisecondAlignedWebmGops(
+  totalFrames: number,
+  fps: number,
+  targetParallelism = 4,
+): Array<{ readonly from: number; readonly count: number }> {
+  if (totalFrames <= 0) return [];
+  const msStep = fps / gcd(fps, 1_000);
+  const maxGop = Math.max(msStep, Math.floor((fps * 2) / msStep) * msStep);
+  const minGop = Math.min(maxGop, Math.max(12, Math.ceil(12 / msStep) * msStep));
+  if (totalFrames <= maxGop && (totalFrames < minGop * 2 || targetParallelism <= 1)) {
+    return [{ from: 0, count: totalFrames }];
+  }
+  const desiredGops = Math.max(
+    Math.ceil(totalFrames / maxGop),
+    Math.min(targetParallelism, Math.floor(totalFrames / minGop)),
+  );
+  let step = Math.floor(totalFrames / desiredGops / msStep) * msStep;
+  step = Math.max(minGop, Math.min(maxGop, step));
+  // Ensure the final GOP never exceeds maxGop either.
+  while (step < maxGop && totalFrames - step * (desiredGops - 1) > maxGop) {
+    step += msStep;
+  }
+  const ranges: Array<{ from: number; count: number }> = [];
+  let cursor = 0;
+  while (cursor < totalFrames) {
+    const remaining = totalFrames - cursor;
+    if (remaining <= maxGop && (ranges.length + 1 >= desiredGops || remaining < minGop * 2)) {
+      ranges.push({ from: cursor, count: remaining });
+      break;
+    }
+    const count = Math.min(step, remaining);
+    ranges.push({ from: cursor, count });
+    cursor += count;
+  }
+  return ranges;
+}
+
+function unpackPngBatchResult(
+  result: Extract<ExportEncodePngBatchResult, { ok: true }>,
+): { readonly frameToPng: Map<number, Uint8Array>; readonly uniqueCount: number } | null {
+  if (result.frameIndices.length !== result.frameUniqueMap.length) return null;
+  const uniqueBuffers: Uint8Array[] = [];
+  let offset = 0;
+  for (const size of result.uniquePngSizes) {
+    if (offset + size > result.uniquePngs.byteLength) return null;
+    uniqueBuffers.push(result.uniquePngs.subarray(offset, offset + size));
+    offset += size;
+  }
+  if (offset !== result.uniquePngs.byteLength) return null;
+  const frameToPng = new Map<number, Uint8Array>();
+  for (let i = 0; i < result.frameIndices.length; i++) {
+    const png = uniqueBuffers[result.frameUniqueMap[i]!];
+    if (!png) return null;
+    frameToPng.set(result.frameIndices[i]!, png);
+  }
+  return { frameToPng, uniqueCount: uniqueBuffers.length };
+}
+
+/**
+ * Multi-worker parallel deduplicated PNG sequence renderer (W6).
+ * Evaluates, deduplicates, paints, and PNG-encodes frames in bounded chunks across
+ * up to 8 Web Workers, then writes files concurrently reusing bytes for held frames.
+ */
+export async function runDirectPngSequenceBatch(options: {
+  readonly jobId: string;
+  readonly project: ExportEncodePngBatchRequest['project'];
+  readonly cameraMode: ExportEncodePngBatchRequest['cameraMode'];
+  readonly renderSettings: ExportRenderSettings;
+  readonly dialogueSilence?: ExportEncodePngBatchRequest['dialogueSilence'];
+  readonly solidClear: boolean;
+  readonly media: ExportEncodePngBatchRequest['media'];
+  readonly frames: readonly ProjectFrameScheduleEntry[];
+  readonly encodeDirectPngBatch: (
+    request: Omit<ExportEncodePngBatchRequest, 'requestId'>,
+    signal?: AbortSignal,
+  ) => Promise<ExportEncodePngBatchResult>;
+  readonly writeFrame: (fileName: string, bytes: Uint8Array) => Promise<void>;
+  readonly cleanupFrame?: (fileName: string) => Promise<void>;
+  readonly signal: AbortSignal;
+  readonly onProgress?: (completedFrames: number) => void;
+}): Promise<
+  | {
+      readonly status: 'completed';
+      readonly totalFrames: number;
+      readonly paintedFrames: number;
+      readonly workerCount: number;
+      readonly elapsedMs: number;
+    }
+  | DirectBatchFallbackResult
+> {
+  const startedAt = performance.now();
+  const { frames, signal, encodeDirectPngBatch, writeFrame, cleanupFrame, onProgress } = options;
+  const CHUNK_SIZE = 128;
+  const WRITE_CONCURRENCY = 16;
+  let completed = 0;
+  let paintedFrames = 0;
+  let workerCount = 1;
+  const writtenFiles: string[] = [];
+  const rollbackWritten = async () => {
+    if (!cleanupFrame || writtenFiles.length === 0) return;
+    await Promise.all(writtenFiles.map((fileName) => cleanupFrame(fileName).catch(() => undefined)));
+    writtenFiles.length = 0;
+  };
+
+  try {
+    for (let start = 0; start < frames.length; start += CHUNK_SIZE) {
+      signal.throwIfAborted();
+      const slice = frames.slice(start, start + CHUNK_SIZE);
+      const res = await encodeDirectPngBatch(
+        {
+          jobId: options.jobId,
+          project: options.project,
+          cameraMode: options.cameraMode,
+          renderSettings: options.renderSettings,
+          ...(options.dialogueSilence ? { dialogueSilence: options.dialogueSilence } : {}),
+          ...(options.solidClear ? { solidClear: true } : {}),
+          media: options.media,
+          frames: slice.map((f) => ({
+            frameIndex: f.frameIndex,
+            timeMs: f.sourceTimeMs ?? f.timeMs,
+            shotId: f.shotId,
+            shotLocalTimeMs: f.shotLocalTimeMs,
+            ...(f.compositionSampleTimeMs !== undefined && { compositionSampleTimeMs: f.compositionSampleTimeMs }),
+          })),
+        },
+        signal,
+      );
+      signal.throwIfAborted();
+      if (!res.ok) {
+        await rollbackWritten();
+        return { status: 'fallback', reason: res.fallbackReason ?? res.error };
+      }
+      const unpacked = unpackPngBatchResult(res);
+      if (!unpacked) {
+        await rollbackWritten();
+        return { status: 'fallback', reason: 'invalid-png-batch-payload' };
+      }
+      workerCount = Math.max(workerCount, res.workerCount);
+      paintedFrames += res.paintedFrames;
+
+      // Concurrent bounded file writes reusing deduplicated PNG buffers.
+      let cursor = 0;
+      const writers = Array.from({ length: Math.min(WRITE_CONCURRENCY, slice.length) }, async () => {
+        while (true) {
+          signal.throwIfAborted();
+          const idx = cursor++;
+          if (idx >= slice.length) break;
+          const entry = slice[idx]!;
+          const bytes = unpacked.frameToPng.get(entry.frameIndex);
+          if (!bytes) throw new Error(`Missing PNG bytes for frame ${entry.frameIndex}.`);
+          await writeFrame(entry.fileName, bytes);
+          writtenFiles.push(entry.fileName);
+          completed++;
+        }
+      });
+      await Promise.all(writers);
+      onProgress?.(completed);
+    }
+  } catch (error) {
+    await rollbackWritten();
+    throw error;
+  }
+
+  return {
+    status: 'completed',
+    totalFrames: frames.length,
+    paintedFrames,
+    workerCount,
+    elapsedMs: Math.round(performance.now() - startedAt),
+  };
+}
+
+/**
+ * Parallel multi-GOP Transparent WebM VP9 Alpha exporter (W7).
+ * Renders & encodes millisecond-aligned <=2s GOPs in bounded waves of up to 4
+ * concurrent `libvpx-vp9` encoders (releasing PNG buffers after each wave so RAM
+ * stays bounded for arbitrarily long timelines) and joins with `joinIndependentWebmSegments`.
+ */
+export async function runParallelWebmAlphaBatch(options: {
+  readonly jobId: string;
+  readonly input: FrozenExportInput;
+  readonly frames: readonly ProjectFrameScheduleEntry[];
+  readonly directory: string;
+  readonly outputPath: string;
+  readonly renderSettings: ExportRenderSettings;
+  readonly quality?: 'standard' | 'high' | 'compact';
+  readonly videoBitrateKbps?: number;
+  readonly media: ExportEncodePngBatchRequest['media'];
+  readonly encodeDirectPngBatch: (
+    request: Omit<ExportEncodePngBatchRequest, 'requestId'>,
+    signal?: AbortSignal,
+  ) => Promise<ExportEncodePngBatchResult>;
+  readonly encodePngStream: (
+    request: {
+      outputPath: string;
+      fps: number;
+      frameCount: number;
+      quality?: 'standard' | 'high' | 'compact';
+      webmAlpha?: true;
+      videoBitrateKbps?: number;
+      threads?: number;
+    },
+    input: Readable,
+    signal?: AbortSignal,
+  ) => Promise<void>;
+  readonly joinIndependentWebmSegments: (
+    request: {
+      directory: string;
+      outputPath: string;
+      names: readonly string[];
+      frameCounts: readonly number[];
+      fps: number;
+    },
+    signal: AbortSignal,
+  ) => Promise<void>;
+  readonly fs: Pick<FrameFileSystem, 'cleanupFinalOutputStaging'>;
+  readonly signal: AbortSignal;
+  readonly onProgress?: (completedFrames: number) => void;
+}): Promise<
+  | {
+      readonly status: 'completed';
+      readonly totalFrames: number;
+      readonly paintedFrames: number;
+      readonly gopCount: number;
+      readonly keyFrames: number[];
+      readonly elapsedMs: number;
+    }
+  | DirectBatchFallbackResult
+> {
+  const startedAt = performance.now();
+  const { frames, renderSettings, directory, outputPath, signal } = options;
+  const fps = renderSettings.fps;
+  const maxConcurrentGops = Math.min(4, Math.max(1, Math.floor(availableParallelism() / 4) || 2));
+  const gops = planMillisecondAlignedWebmGops(frames.length, fps, maxConcurrentGops);
+  if (gops.length === 0 || gops.length > MAX_EXPORT_SEGMENTS) {
+    return { status: 'fallback', reason: 'webm-gop-budget-exceeded' };
+  }
+  const activeParallel = Math.min(maxConcurrentGops, gops.length);
+  const threadsPerGop = Math.max(2, Math.min(4, Math.floor(availableParallelism() / Math.max(1, activeParallel))));
+
+  const gopNames: string[] = [];
+  const writtenGopPaths: string[] = [];
+  let paintedFrames = 0;
+  let encodedFrames = 0;
+  const cleanupWrittenGops = async () => {
+    await Promise.all(writtenGopPaths.map((p) => unlink(p).catch(() => undefined)));
+    writtenGopPaths.length = 0;
+    await options.fs.cleanupFinalOutputStaging(outputPath);
+  };
+
+  try {
+    // Process GOPs in bounded waves of at most `activeParallel` GOPs so PNG buffers
+    // are garbage-collected after each wave instead of accumulating across long timelines.
+    const PNG_CHUNK_SIZE = 128;
+    for (let waveStart = 0; waveStart < gops.length; waveStart += activeParallel) {
+      signal.throwIfAborted();
+      const waveGops = gops.slice(waveStart, waveStart + activeParallel);
+      const waveFrom = waveGops[0]!.from;
+      const lastWaveGop = waveGops[waveGops.length - 1]!;
+      const waveEnd = lastWaveGop.from + lastWaveGop.count;
+      const waveFrames = frames.slice(waveFrom, waveEnd);
+
+      const wavePngs = new Map<number, Uint8Array>();
+      for (let start = 0; start < waveFrames.length; start += PNG_CHUNK_SIZE) {
+        signal.throwIfAborted();
+        const slice = waveFrames.slice(start, start + PNG_CHUNK_SIZE);
+        const res = await options.encodeDirectPngBatch(
+          {
+            jobId: options.jobId,
+            project: options.input.candidate.project,
+            cameraMode: options.input.candidate.cameraMode,
+            renderSettings,
+            ...(options.input.candidate.dialogueSilence
+              ? { dialogueSilence: options.input.candidate.dialogueSilence }
+              : {}),
+            media: options.media,
+            frames: slice.map((f) => ({
+              frameIndex: f.frameIndex,
+              timeMs: f.sourceTimeMs ?? f.timeMs,
+              shotId: f.shotId,
+              shotLocalTimeMs: f.shotLocalTimeMs,
+              ...(f.compositionSampleTimeMs !== undefined && { compositionSampleTimeMs: f.compositionSampleTimeMs }),
+            })),
+          },
+          signal,
+        );
+        signal.throwIfAborted();
+        if (!res.ok) {
+          await cleanupWrittenGops();
+          return { status: 'fallback', reason: res.fallbackReason ?? res.error };
+        }
+        const unpacked = unpackPngBatchResult(res);
+        if (!unpacked) {
+          await cleanupWrittenGops();
+          return { status: 'fallback', reason: 'invalid-webm-png-batch' };
+        }
+        paintedFrames += res.paintedFrames;
+        for (const [k, v] of unpacked.frameToPng) wavePngs.set(k, v);
+      }
+
+      await Promise.all(
+        waveGops.map(async (gop, localIdx) => {
+          signal.throwIfAborted();
+          const idx = waveStart + localIdx;
+          const segName = `segment-${String(idx).padStart(3, '0')}.webm`;
+          gopNames[idx] = segName;
+          const target = gops.length === 1 ? outputPath : path.join(directory, segName);
+          const pngSequence: Uint8Array[] = [];
+          for (let k = 0; k < gop.count; k++) {
+            const entry = frames[gop.from + k]!;
+            const bytes = wavePngs.get(entry.frameIndex);
+            if (!bytes) throw new Error(`Missing transparent PNG for WebM frame ${entry.frameIndex}.`);
+            pngSequence.push(bytes);
+          }
+          const stream = Readable.from(pngSequence);
+          await options.encodePngStream(
+            {
+              outputPath: target,
+              fps,
+              frameCount: gop.count,
+              quality: options.quality,
+              videoBitrateKbps: options.videoBitrateKbps,
+              webmAlpha: true,
+              threads: threadsPerGop,
+            },
+            stream,
+            signal,
+          );
+          if (gops.length > 1) writtenGopPaths.push(target);
+          encodedFrames += gop.count;
+          options.onProgress?.(encodedFrames);
+        }),
+      );
+    }
+
+    // Join millisecond-aligned GOPs via lossless concat copy (~20 ms).
+    if (gops.length > 1) {
+      await options.joinIndependentWebmSegments(
+        {
+          directory,
+          outputPath,
+          names: gopNames,
+          frameCounts: gops.map((g) => g.count),
+          fps,
+        },
+        signal,
+      );
+    }
+  } catch (error) {
+    await cleanupWrittenGops();
+    if (signal.aborted) throw error;
+    return {
+      status: 'fallback',
+      reason: error instanceof Error ? error.message : 'parallel-webm-failed',
+    };
+  }
+
+  return {
+    status: 'completed',
+    totalFrames: frames.length,
+    paintedFrames,
+    gopCount: gops.length,
+    keyFrames: gops.map((g) => g.from),
+    elapsedMs: Math.round(performance.now() - startedAt),
+  };
+}

@@ -1,6 +1,12 @@
 import { contextBridge } from 'electron';
 import { ProjectSchema } from '../domain';
 import {
+  ExportEncodeAacRequestSchema,
+  ExportEncodeAacResultSchema,
+  ExportEncodeVideoBatchRequestSchema,
+  ExportEncodeVideoBatchResultSchema,
+  ExportEncodePngBatchRequestSchema,
+  ExportEncodePngBatchResultSchema,
   ExportFrameFailedSchema,
   ExportFrameCaptureBytesSchema,
   ExportRgbPartSchema,
@@ -10,6 +16,12 @@ import {
   ExportFormalLoadedSchema,
   ExportProbeLoadedSchema,
   ExportRenderFrameRequestSchema,
+  type ExportEncodeAacRequest,
+  type ExportEncodeAacResult,
+  type ExportEncodeVideoBatchRequest,
+  type ExportEncodeVideoBatchResult,
+  type ExportEncodePngBatchRequest,
+  type ExportEncodePngBatchResult,
   type ExportFormalLoaded,
   type ExportFrameFailed,
   MAX_RAW_EXPORT_FRAME_BYTES,
@@ -20,6 +32,7 @@ import {
   type ExportRenderFrameRequest,
   type ExportCancelRenderRequest,
 } from '../shared/export-types';
+import { planRgbStripPartitions } from '../shared/export-rgb-strips';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import { hiddenInvoke } from '../shared/ipc/invoke/hidden';
 import { invokeContract, sendValidated, subscribeStrict } from './invoke';
@@ -98,22 +111,26 @@ const hiddenApi = Object.freeze({
           readingNative = false;
           // Each buffer travels on its own. Validate all alpha values while packing
           // before sending the first strip, even when only the last pixel needs fallback.
-          const part = 300 * 1024 * 4; // 900 KiB RGB, three strips at 720p
-          const canSplit = native && native.pixels.length >= 2 * part && native.pixels.length % part === 0;
+          const partition = native ? planRgbStripPartitions(frame.width, frame.height) : [];
+          const canSplit = partition.length >= 2;
           // After transparency, keep using the whole buffer until an opaque frame
           // succeeds, instead of switching allocations twice on every fallback.
           if (native && canSplit && packedRgb[0]?.byteLength !== frame.width * frame.height * 3) {
             const strips: Uint8Array[] = [];
-            for (let offset = 0; offset < native.pixels.length; offset += part) {
-              const bytes = packCanvasRgb(native.pixels.subarray(offset, offset + part), native.format, strips.length);
+            for (const part of partition) {
+              const bytes = packCanvasRgb(
+                native.pixels.subarray(part.rgbaOffset, part.rgbaOffset + part.rgbaByteLength),
+                native.format,
+                strips.length,
+              );
               if (!bytes) break;
               strips.push(bytes);
             }
-            if (strips.length * part === native.pixels.length) {
+            if (strips.length === partition.length) {
               const readbackMs = performance.now() - started;
               for (const [index, rgbBytes] of strips.entries()) {
                 sendValidated(IPC_CHANNELS.EXPORT_FRAME_READY, ExportRgbPartSchema, {
-                  ...frame, rgbOffset: index * rgbBytes.length, rgbBytes,
+                  ...frame, rgbOffset: partition[index]!.rgbOffset, rgbBytes,
                   ...(frame.captureTiming && { captureTiming: { ...frame.captureTiming, rgbReadbackAndPackMs: readbackMs } }),
                 });
               }
@@ -146,6 +163,53 @@ const hiddenApi = Object.freeze({
   },
   frameFailed: (rawPayload: ExportFrameFailed) => {
     sendValidated(IPC_CHANNELS.EXPORT_FRAME_FAILED, ExportFrameFailedSchema, rawPayload);
+  },
+  onEncodeAac: (callback: (request: ExportEncodeAacRequest) => void) =>
+    subscribeStrict(
+      IPC_CHANNELS.EXPORT_ENCODE_AAC,
+      (payload) => ExportEncodeAacRequestSchema.parse(payload),
+      callback,
+    ),
+  aacEncoded: (rawPayload: ExportEncodeAacResult) => {
+    sendValidated(IPC_CHANNELS.EXPORT_ENCODE_AAC_RESULT, ExportEncodeAacResultSchema, rawPayload);
+  },
+  onEncodeVideoBatch: (callback: (request: ExportEncodeVideoBatchRequest) => void) =>
+    subscribeStrict(
+      IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH,
+      (payload) => {
+        const parsed = ExportEncodeVideoBatchRequestSchema.parse(payload);
+        return {
+          ...parsed,
+          project: ProjectSchema.parse(parsed.project),
+        } as ExportEncodeVideoBatchRequest;
+      },
+      callback,
+    ),
+  videoBatchEncoded: (rawPayload: ExportEncodeVideoBatchResult) => {
+    sendValidated(
+      IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH_RESULT,
+      ExportEncodeVideoBatchResultSchema,
+      rawPayload,
+    );
+  },
+  onEncodePngBatch: (callback: (request: ExportEncodePngBatchRequest) => void) =>
+    subscribeStrict(
+      IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH,
+      (payload) => {
+        const parsed = ExportEncodePngBatchRequestSchema.parse(payload);
+        return {
+          ...parsed,
+          project: ProjectSchema.parse(parsed.project),
+        } as ExportEncodePngBatchRequest;
+      },
+      callback,
+    ),
+  pngBatchEncoded: (rawPayload: ExportEncodePngBatchResult) => {
+    sendValidated(
+      IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH_RESULT,
+      ExportEncodePngBatchResultSchema,
+      rawPayload,
+    );
   },
 });
 
@@ -183,8 +247,9 @@ let packedRgb: Uint32Array[] = [];
 function packCanvasRgb(pixels: Uint8ClampedArray | Uint8Array, nativeFormat?: 'BGRA' | 'RGBA', index = 0) {
   const words = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength / 4);
   const length = words.length / 4 * 3;
-  if (packedRgb[0]?.length !== length) packedRgb = [];
-  const rgb = packedRgb[index] ??= new Uint32Array(length);
+  if (index === 0 && packedRgb[0]?.length !== length) packedRgb = [];
+  const existing = packedRgb[index];
+  const rgb = existing && existing.length === length ? existing : (packedRgb[index] = new Uint32Array(length));
   if (nativeFormat === 'BGRA') {
     // Little-endian BGRA pixels a..d become three RGB24 words in memory:
     // Ra Ga Ba Rb | Gb Bb Rc Gc | Bc Rd Gd Bd. Pack directly without four intermediate swaps.
