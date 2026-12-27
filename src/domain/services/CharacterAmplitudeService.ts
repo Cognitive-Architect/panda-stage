@@ -1,3 +1,8 @@
+import { prepareLayerAdjustmentPasses } from '../adjustment-layer-effects';
+import { isTemporalLayerEffect } from '../layer-effect-stack';
+import type { Layer } from '../models/layer';
+import type { Shot } from '../models/shot';
+import { resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import { sameAnimationTarget } from '../models/animationCore';
 import { NativeCharacterAmplitudeSchema, type NativeCharacterAmplitude } from '../models/characterAmplitude';
 import { ProjectSchema, type Project } from '../models/project';
@@ -9,6 +14,51 @@ import { canInsertLayerRootMotion } from '../layer-animation';
 import { resolveOccurrenceExclusiveBounds } from './EditorialCueRetimeService';
 import { shotTakeOverrides } from './RehearsalChanges';
 import { refineAnimationPropertyAmplitude } from './AnimationPropertyCurveService';
+
+// Attachments already follow the part in local space. Do not rewrite their
+// keys or change a release that comes after the selected interval.
+function amplitudeFollowers(shot: Shot, actor: Layer, entries: NativeCharacterAmplitude['entries']): string[] {
+  const attached = shot.layers.filter(row => row.parentLayerId === actor.id ||
+    row.parentKeys?.some(key => key.parentLayerId === actor.id));
+  if (!actor.parentLayerId && !attached.length) return [];
+  const target = entries[0]!.target;
+  const group = shot.layers.find(row => row.id === actor.parentLayerId);
+  const hasTrail = (row: Layer) => row.effectStack?.some(effect => effect.enabled && isTemporalLayerEffect(effect.settings));
+  if (hasTrail(actor)) throw Error('角色启用了残影、拖尾或运动模糊，请关闭对应效果后重试。');
+  if (target.kind !== 'character-part' || entries.some(row => !sameAnimationTarget(row.target, target)) ||
+      (actor.parentLayerId && (group?.source.kind !== 'control' || group.locked)) ||
+      !actor.shotMotion?.adaptiveBasis?.parts.some(part => sameAnimationTarget(part.target, target)))
+    throw Error('请单独选择已绑定的角色分件。');
+  const start = Math.min(...entries.map(row => row.expectedKeys[0]!.timeMs));
+  const end = Math.max(...entries.map(row => row.expectedKeys.at(-1)!.timeMs));
+  const followers = attached.flatMap(row => {
+    const binding = resolveLayerParentBindingAtTime(row, start);
+    const switches = row.parentKeys?.filter(key => key.timeMs > start && key.timeMs < end);
+    if (binding.parentLayerId !== actor.id && !switches?.some(key => key.parentLayerId === actor.id)) return [];
+    const part = binding.parentAttachment?.target;
+    if (hasTrail(row)) throw Error('挂件启用了残影、拖尾或运动模糊，请关闭对应效果后重试。');
+    if (row.locked || row.source.kind !== 'asset' || row.contactPasses?.length || row.doorGrip ||
+        row.controllerTracks?.length || row.maskTargets || row.animationTimeLink || row.particleEmitter ||
+        binding.parentLayerId !== actor.id || part?.kind !== 'character-part' || part.partId !== target.partId || switches?.length)
+      throw Error('挂件受保护或在选段中换手，请缩小调整范围。');
+    return [row.id];
+  });
+  // A mask moves the grade on other artwork, even when no other layer is parented.
+  for (const row of shot.layers) {
+    const scope = row.adjustment?.scope;
+    if (!row.visible || !row.adjustment?.enabled || scope?.kind !== 'mask' ||
+        (scope.maskLayerId !== actor.id && !followers.includes(scope.maskLayerId))) continue;
+    const times = [start, ...(row.effectStack ?? []).flatMap(effect => (effect.keys ?? [])
+      .filter(key => key.property === 'enabled' && key.value === true && key.timeMs > start && key.timeMs < end)
+      .map(key => key.timeMs))];
+    for (const time of times) {
+      const passes = prepareLayerAdjustmentPasses(shot, time);
+      if (passes && shot.layers.some(layer => passes(layer).some(pass => pass.id === row.id)))
+        throw Error('角色或挂件还用作调色遮罩，请保留原演法。');
+    }
+  }
+  return followers;
+}
 
 /** Extends the I1 native curve calculation to explicit Character instance
  * channels, not to shared character definitions or arbitrary deformers. */
@@ -29,15 +79,21 @@ export function planCharacterTransformAmplitude(project: Project, shotId: string
   const shot = bounds?.span.shot ?? source;
   const layer = shot.layers.find(row => row.id === layerId);
   if (!layer || layer.locked || layer.source.kind !== 'character' || !layer.shotMotion ||
-      shot.sharedSceneLink || shot.projectedCompositionId || shot.recurringRules?.length || layer.parentLayerId ||
-      layer.parentKeys?.length || layer.parentAttachment || layer.parentSpaceOffset || layer.maskTargets ||
+      shot.sharedSceneLink || shot.projectedCompositionId || shot.recurringRules?.length ||
+      layer.parentKeys?.length || layer.parentAttachment || (layer.parentSpaceOffset && !layer.parentLayerId) || layer.maskTargets ||
       layer.contactPasses?.length || layer.doorGrip || layer.pinWarp || layer.proceduralMotion ||
-      layer.controllerTracks?.length || layer.animationTimeLink || layer.depthKeys?.length ||
-      shot.layers.some(row => row.parentLayerId === layerId || row.parentKeys?.some(key => key.parentLayerId === layerId) ||
-        row.maskTargets?.includes(layerId) || row.animationTimeLink?.sourceLayerId === layerId ||
-        row.particleEmitter?.anchor?.layerId === layerId || row.contactPasses?.some(pass =>
-          pass.handoffLink?.rightPropId === layerId || pass.handoffSource?.propId === layerId)) ||
-      shot.effectCues?.some(cue => cue.layerIds.includes(layerId) || cue.sourceLayerId === layerId || cue.anchorLayerId === layerId))
+      layer.controllerTracks?.length || layer.animationTimeLink || layer.depthKeys?.length)
+    throw Error('角色存在共享、接触或控制依赖，请保留原演法。');
+  const followLayerIds = amplitudeFollowers(shot, layer, input.entries);
+  const linked = new Set([layerId, ...followLayerIds]);
+  const affects = (id?: string | null) => !!id && linked.has(id);
+  if (shot.layers.some(row =>
+        (row.parentLayerId !== layerId && affects(row.parentLayerId)) ||
+        row.parentKeys?.some(key => key.parentLayerId !== layerId && affects(key.parentLayerId)) ||
+        row.maskTargets?.some(affects) || affects(row.animationTimeLink?.sourceLayerId) ||
+        affects(row.particleEmitter?.anchor?.layerId) || row.contactPasses?.some(pass =>
+          affects(pass.handoffLink?.rightPropId) || affects(pass.handoffSource?.propId))) ||
+      shot.effectCues?.some(cue => cue.layerIds.some(affects) || affects(cue.sourceLayerId) || affects(cue.anchorLayerId)))
     throw Error('角色存在共享、接触或控制依赖，请保留原演法。');
   const character = resolveLayerCharacter(project, layer);
   if (!character) throw Error('角色定义不可用。');
@@ -89,8 +145,8 @@ export function planCharacterTransformAmplitude(project: Project, shotId: string
   const entries = input.entries.map(({ target, property }) => ({ target, property,
     keys: alternate.layers.find(row => row.id === layerId)!.shotMotion!.tracks.find(row =>
       sameAnimationTarget(row.target, target) && row.property === property)!.keys }));
-  if (edited === base) return { project, previewProject: base, entries };
-  if (!bounds) return { project: edited, previewProject: edited, entries };
+  if (edited === base) return { project, previewProject: base, entries, followLayerIds };
+  if (!bounds) return { project: edited, previewProject: edited, entries, followLayerIds };
   const existing = set ?? { shotId, activeId: createId(), takes: [] };
   const prior = existing.takes.length ? existing.takes : [{ id: existing.activeId, name: '原版', overrides: [] }];
   const takeId = createId();
@@ -100,5 +156,5 @@ export function planCharacterTransformAmplitude(project: Project, shotId: string
     editorialSequences: project.editorialSequences!.map(row => row.id !== bounds.sequence.id ? row : {
       ...row, occurrences: row.occurrences.map(item => item.id !== bounds.picked.id ? item : { ...item, takeId }),
     }),
-  }), previewProject: edited, entries, takeId };
+  }), previewProject: edited, entries, followLayerIds, takeId };
 }

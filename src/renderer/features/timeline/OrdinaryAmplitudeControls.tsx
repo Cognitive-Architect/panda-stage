@@ -23,7 +23,7 @@ export function OrdinaryAmplitudeControls({ snapshot, shot, layerId, track, star
   const [location, setLocation] = useState('');
   const [localStart, setLocalStart] = useState<number>();
   const [localEnd, setLocalEnd] = useState<number>();
-  const [preview, setPreview] = useState<{ project: Project; key: string }>();
+  const [preview, setPreview] = useState<{ project: Project; key: string; followers: number }>();
   const [error, setError] = useState('');
   const instance = editorProjectStore.getProjectInstanceId();
   const locations = (snapshot.project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences
@@ -71,7 +71,7 @@ export function OrdinaryAmplitudeControls({ snapshot, shot, layerId, track, star
       })) : planOrdinaryTransformAmplitude(snapshot.project, shot.id, layerId, OrdinaryTransformAmplitudeSchema.parse({
         property: track.property, expectedKeys, factor, sequenceId: target?.sequenceId, occurrenceId: target?.occurrenceId,
       }));
-      setPreview({ project: plan.project, key: binding });
+      setPreview({ project: plan.project, key: binding, followers: 'followLayerIds' in plan ? plan.followLayerIds.length : 0 });
       onDraft({ project: plan.previewProject, projectInstanceId: instance, revision: snapshot.revision, shotId: shot.id, layerId,
         timeMs: entries.some(row => currentTimeMs > row.expectedKeys[0]!.timeMs && currentTimeMs < row.expectedKeys.at(-1)!.timeMs) ? currentTimeMs : entries[0]!.expectedKeys[1]!.timeMs });
       setError('');
@@ -106,7 +106,7 @@ export function OrdinaryAmplitudeControls({ snapshot, shot, layerId, track, star
     <NumericField label="中拍力度倍数" scrubLabel="调整中拍力度" value={String(factor)} step={0.1} min={0}
       scope={String(instance) + shot.id + layerId + track.property} disabled={disabled} onCommit={setFactor} />
     <Button disabled={!eligible} onClick={prepare}>预览幅度</Button>
-    {preview?.key === binding && ownsDraft && <><Button onClick={adopt}>采纳幅度</Button>
+    {preview?.key === binding && ownsDraft && <><Button onClick={adopt}>{preview.followers ? `连同 ${preview.followers} 个挂件采纳` : '采纳幅度'}</Button>
       <Button variant="secondary" onClick={() => { setPreview(undefined); onDraft(null); }}>取消预览</Button></>}
     {error && <p role="alert">{error}</p>}
   </details>;
