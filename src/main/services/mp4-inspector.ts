@@ -156,7 +156,7 @@ function parseAvcC(avcC: Uint8Array, width: number, height: number): {
   return { nalLengthSize, spsProfileIdc, spsLevelIdc, chromaFormatIdc, bitDepthLuma, bitDepthChroma };
 }
 
-function assertSelfContainedDref(buf: Uint8Array, minfChildren: readonly Mp4Box[]): void {
+export function assertSelfContainedDref(buf: Uint8Array, minfChildren: readonly Mp4Box[]): void {
   const dinf = findBox(minfChildren, 'dinf');
   if (!dinf) return;
   const dref = findBox(iterateMp4Boxes(buf, dinf.dataStart, dinf.dataEnd), 'dref');
@@ -329,21 +329,18 @@ export function parseEditListMediaTime(buf: Uint8Array, trakChildren: readonly M
   if (!elst || elst.dataStart + 8 > elst.dataEnd) return 0;
   const version = buf[elst.dataStart]!;
   const entryCount = readU32(buf, elst.dataStart + 4);
-  let cursor = elst.dataStart + 8;
-  for (let i = 0; i < entryCount; i++) {
-    if (version === 1) {
-      if (cursor + 20 > elst.dataEnd) throw new Error('Truncated elst v1 entry.');
-      const mediaTime = readI64(buf, cursor + 8);
-      cursor += 20;
-      if (mediaTime >= 0) return mediaTime;
-    } else {
-      if (cursor + 12 > elst.dataEnd) throw new Error('Truncated elst v0 entry.');
-      const mediaTime = readI32(buf, cursor + 4);
-      cursor += 12;
-      if (mediaTime >= 0) return mediaTime;
-    }
+  if (entryCount === 0) return 0;
+  const cursor = elst.dataStart + 8;
+  if (version === 1) {
+    if (cursor + 20 > elst.dataEnd) throw new Error('Truncated elst v1 entry.');
+    const mediaTime = readI64(buf, cursor + 8);
+    if (mediaTime < 0) throw new Error('Unsupported empty edit list entry (media_time < 0).');
+    return mediaTime;
   }
-  return 0;
+  if (cursor + 12 > elst.dataEnd) throw new Error('Truncated elst v0 entry.');
+  const mediaTime = readI32(buf, cursor + 4);
+  if (mediaTime < 0) throw new Error('Unsupported empty edit list entry (media_time < 0).');
+  return mediaTime;
 }
 
 export function parseMp4VideoFile(bytes: Uint8Array): ParsedMp4VideoTrack {
@@ -487,6 +484,9 @@ export function assertAvccSampleIsIdr(
       }
     }
     cursor += nalLen;
+  }
+  if (cursor !== end) {
+    throw new Error('Independent video segment contains trailing AVCC bytes.');
   }
   if (vclCount === 0) {
     throw new Error('Independent video segment did not begin with a verified H.264 IDR.');

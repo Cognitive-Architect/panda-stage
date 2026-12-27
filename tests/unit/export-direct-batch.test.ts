@@ -216,7 +216,73 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
     expect(gops30.reduce((sum, g) => sum + g.count, 0)).toBe(90);
     for (const g of gops30) {
       expect(((g.from + g.count) * 1000) % 30).toBe(0);
+      expect(g.count).toBeLessThanOrEqual(60);
     }
+    // Long (>8s) timeline must strictly cap every WebM GOP at <= fps * 2 frames!
+    const gopsLong24 = planMillisecondAlignedWebmGops(600, 24, 4);
+    expect(gopsLong24.reduce((sum, g) => sum + g.count, 0)).toBe(600);
+    for (const g of gopsLong24) {
+      expect(g.count).toBeLessThanOrEqual(48);
+      expect(((g.from + g.count) * 1000) % 24).toBe(0);
+    }
+  });
+
+  it('cleans up partially written PNG frames when a later chunk triggers fallback', async () => {
+    const written = new Set<string>();
+    const pngA = new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4, 5]);
+    const shotId = '11111111-1111-4111-8111-111111111111';
+    const frames = Array.from({ length: 132 }, (_, idx) => ({
+      frameIndex: idx,
+      timeMs: idx * 42,
+      sourceTimeMs: 500 + idx * 42,
+      shotId,
+      shotIndex: 0,
+      shotStartMs: 0,
+      shotLocalTimeMs: idx * 42,
+      fileName: `frame_${String(idx).padStart(6, '0')}.png`,
+    }));
+    let calls = 0;
+    const res = await runDirectPngSequenceBatch({
+      jobId: '00000000-0000-4000-8000-000000000025',
+      project: { id: '00000000-0000-4000-8000-000000000099', shots: [] } as unknown as Project,
+      cameraMode: 'static',
+      renderSettings: { width: 128, height: 128, fps: 24, fit: 'fit', format: 'mp4', quality: 'standard', audio: false, transparent: false },
+      solidClear: true,
+      media: [],
+      frames,
+      encodeDirectPngBatch: async (req) => {
+        calls++;
+        // Verify sourceTimeMs is propagated for scoped exports!
+        expect(req.frames[0]!.timeMs).toBe(500 + req.frames[0]!.frameIndex * 42);
+        if (calls === 1) {
+          return {
+            requestId: '00000000-0000-4000-8000-000000000026',
+            jobId: req.jobId,
+            ok: true,
+            workerCount: 2,
+            paintedFrames: 1,
+            paintMs: 1,
+            encodeMs: 1,
+            frameIndices: req.frames.map((f) => f.frameIndex),
+            frameUniqueMap: req.frames.map(() => 0),
+            uniquePngs: pngA,
+            uniquePngSizes: [pngA.length],
+          };
+        }
+        return {
+          requestId: '00000000-0000-4000-8000-000000000027',
+          jobId: req.jobId,
+          ok: false,
+          fallbackReason: 'effect-stack',
+          error: 'Unsupported effect stack on chunk 2',
+        };
+      },
+      writeFrame: async (fileName) => { written.add(fileName); },
+      cleanupFrame: async (fileName) => { written.delete(fileName); },
+      signal: new AbortController().signal,
+    });
+    expect(res).toEqual({ status: 'fallback', reason: 'effect-stack' });
+    expect(written.size).toBe(0);
   });
 
   it('runs deduplicated parallel PNG sequence batch and reuses bytes across identical frames', async () => {

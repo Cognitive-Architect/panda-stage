@@ -186,10 +186,12 @@ export class DirectFormalSession {
       (occlusionSplit.hiddenPartIdsByCharacterId.size > 0 || occlusionSplit.frontOverlaysAfterPropId.size > 0),
     );
 
+    const directOutput = request.renderSettings && computeDirectViewport(model.width, model.height, request.renderSettings);
     const check = canDirectPaintModel(model, {
       hasTransition: Boolean(position.transition),
       hasCoverageMasks: shotInfo.hasMaskTargets,
       hasOcclusionSplits,
+      hasExplicitBackground: Boolean(directOutput?.fill),
     });
     if (!check.supported) return null;
 
@@ -234,7 +236,6 @@ export class DirectFormalSession {
     await this.ensureFontsReady(captions, captionArea);
     if (request !== this.request) return null;
 
-    const directOutput = request.renderSettings && computeDirectViewport(model.width, model.height, request.renderSettings);
     const outWidth = directOutput?.width ?? model.width;
     const outHeight = directOutput?.height ?? model.height;
     if (!this.canvas) {

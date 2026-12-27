@@ -531,9 +531,6 @@ export function ExportRendererApp(): React.JSX.Element {
                 composition: 'full-output' as const,
                 readback: rgbaAttemptId ? ('full-raw' as const) : ('png' as const),
               };
-              activeFrameRef.current = null;
-              activeFrameStartedAtRef.current = null;
-              captureInFlightRef.current = false;
               const sent = window.pandaStageHidden.frameReady({
                 jobId: request.jobId,
                 frameIndex: request.frameIndex,
@@ -550,6 +547,11 @@ export function ExportRendererApp(): React.JSX.Element {
               if (sent && typeof (sent as Promise<unknown>).then === 'function') {
                 await sent;
               }
+              if (activeFrameRef.current === request) {
+                activeFrameRef.current = null;
+                activeFrameStartedAtRef.current = null;
+              }
+              captureInFlightRef.current = false;
             })
             .catch((error: unknown) => {
               if (activeFrameRef.current === request) {

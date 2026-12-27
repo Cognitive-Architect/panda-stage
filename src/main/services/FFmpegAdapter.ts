@@ -545,28 +545,34 @@ export class FFmpegAdapter {
 
   private async validateWebmExecutable(encoder: 'libvpx-vp9' | 'libopus', signal?: AbortSignal) {
     if (!this.customRunner) {
-      const cached = this.verifiedWebmEncoders.get(encoder);
-      if (cached) {
-        signal?.throwIfAborted();
-        return cached;
+      if (signal?.aborted) {
+        throw this.cancelledError(this.ffmpegPath, ['-hide_banner', '-encoders'], null, 'SIGTERM');
       }
-      const pending = (async () => {
-        const versionLine = await this.getVersion(signal);
-        for (const [flag, capability] of [['-encoders', encoder], ['-muxers', 'webm']] as const) {
-          const args = ['-hide_banner', flag];
-          const result = await this.runProcess(this.ffmpegPath, args, { signal });
-          if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, args, result.code, result.signal, result.stderr);
-          if (result.code !== 0 || !`${result.stdout}\n${result.stderr}`.split(/\s+/u).includes(capability)) {
-            throw new FFmpegAdapterError('ENCODER_UNAVAILABLE', `FFmpeg 缺少 WebM 所需的 ${capability}。`, {
-              executable: this.ffmpegPath, args, exitCode: result.code, signal: result.signal, stderr: technicalTail(result.stderr),
-            });
+      let pending = this.verifiedWebmEncoders.get(encoder);
+      if (!pending) {
+        // Keep the shared capability probe unbound from any single caller's AbortSignal
+        // so cancelling one job never fails concurrent WebM workers sharing the cache.
+        pending = (async () => {
+          const versionLine = await this.getVersion();
+          for (const [flag, capability] of [['-encoders', encoder], ['-muxers', 'webm']] as const) {
+            const args = ['-hide_banner', flag];
+            const result = await this.runProcess(this.ffmpegPath, args);
+            if (result.code !== 0 || !`${result.stdout}\n${result.stderr}`.split(/\s+/u).includes(capability)) {
+              throw new FFmpegAdapterError('ENCODER_UNAVAILABLE', `FFmpeg 缺少 WebM 所需的 ${capability}。`, {
+                executable: this.ffmpegPath, args, exitCode: result.code, signal: result.signal, stderr: technicalTail(result.stderr),
+              });
+            }
           }
-        }
-        return { versionLine };
-      })();
-      this.verifiedWebmEncoders.set(encoder, pending);
-      void pending.catch(() => { this.verifiedWebmEncoders.delete(encoder); });
-      return pending;
+          return { versionLine };
+        })();
+        this.verifiedWebmEncoders.set(encoder, pending);
+        void pending.catch(() => { this.verifiedWebmEncoders.delete(encoder); });
+      }
+      const verified = await pending;
+      if (signal?.aborted) {
+        throw this.cancelledError(this.ffmpegPath, ['-hide_banner', '-encoders'], null, 'SIGTERM');
+      }
+      return verified;
     }
     const versionLine = await this.getVersion(signal);
     for (const [flag, capability] of [['-encoders', encoder], ['-muxers', 'webm']] as const) {
@@ -1617,11 +1623,12 @@ export class FFmpegAdapter {
         try {
           const info = parseMp4AudioFile(Uint8Array.from(await readFile(resolvedAudioPath)));
           if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+          const effectiveTs = Math.max(0, info.durationTs - info.editMediaTime);
           return {
             codecName: 'aac',
             sampleRate: info.sampleRate,
             channels: info.channels,
-            durationSeconds: info.timescale > 0 ? info.durationTs / info.timescale : Number.NaN,
+            durationSeconds: info.timescale > 0 ? effectiveTs / info.timescale : Number.NaN,
             raw: { inProcessM4a: true },
           };
         } catch {

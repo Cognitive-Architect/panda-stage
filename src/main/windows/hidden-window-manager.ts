@@ -119,16 +119,18 @@ export class HiddenWindowManager {
     timeout: ReturnType<typeof setTimeout>;
   }>();
   private readonly pendingVideoBatches = new Map<string, {
+    jobId: string;
     resolve: (value: ExportEncodeVideoBatchResult) => void;
     reject: (error: Error) => void;
     timeout: ReturnType<typeof setTimeout>;
   }>();
   private readonly pendingPngBatches = new Map<string, {
+    jobId: string;
     resolve: (value: ExportEncodePngBatchResult) => void;
     reject: (error: Error) => void;
     timeout: ReturnType<typeof setTimeout>;
   }>();
-  private closeAfterPendingAac = false;
+  private closeAfterPendingWork = false;
 
   constructor(
     options: {
@@ -220,7 +222,7 @@ export class HiddenWindowManager {
     // Do not change the legacy probe's window/handshake lifecycle.
     if ((kind === 'probe' && this.formalReuseIdle) || this.getWindow()?.webContents.isCrashed?.()) this.close();
     this.clearFormalReuseIdle();
-    this.closeAfterPendingAac = false;
+    this.closeAfterPendingWork = false;
     const jobModeLock = { drawMode, pngMode, kind };
     this.jobModeLock = jobModeLock;
     try {
@@ -242,8 +244,8 @@ export class HiddenWindowManager {
       !window.webContents.isCrashed?.() && this.canRetainLoadedWindow && this.loadedJobId &&
       !this.pendingLoad && !this.pendingFormalLoad && !this.pendingFrame;
     if (!retain) {
-      if (this.pendingAacEncodes.size > 0) {
-        this.closeAfterPendingAac = true;
+      if (this.hasPendingAsyncWork()) {
+        this.closeAfterPendingWork = true;
         return;
       }
       this.close();
@@ -768,11 +770,21 @@ export class HiddenWindowManager {
   }
 
   cancelJob(jobId: string): boolean {
+    let hasPendingBatch = false;
+    for (const pending of this.pendingVideoBatches.values()) {
+      if (pending.jobId === jobId) { hasPendingBatch = true; break; }
+    }
+    if (!hasPendingBatch) {
+      for (const pending of this.pendingPngBatches.values()) {
+        if (pending.jobId === jobId) { hasPendingBatch = true; break; }
+      }
+    }
     const ownsJob =
       this.loadedJobId === jobId ||
       this.pendingLoad?.request.jobId === jobId ||
       this.pendingFormalLoad?.request.jobId === jobId ||
-      this.pendingFrame?.request.jobId === jobId;
+      this.pendingFrame?.request.jobId === jobId ||
+      hasPendingBatch;
     if (ownsJob) {
       this.canRetainLoadedWindow = false;
       this.previousFormalMedia = undefined;
@@ -781,7 +793,11 @@ export class HiddenWindowManager {
 
     const window = this.getWindow();
     if (window) {
-      window.webContents.send(IPC_CHANNELS.EXPORT_CANCEL_RENDER, { jobId });
+      try {
+        window.webContents.send(IPC_CHANNELS.EXPORT_CANCEL_RENDER, { jobId });
+      } catch {
+        /* ignore */
+      }
     }
 
     const cancellation = new Error(
@@ -802,9 +818,24 @@ export class HiddenWindowManager {
       this.pendingFrame.reject(cancellation);
       this.pendingFrame = null;
     }
+    for (const [requestId, pending] of this.pendingVideoBatches) {
+      if (pending.jobId === jobId) {
+        clearTimeout(pending.timeout);
+        this.pendingVideoBatches.delete(requestId);
+        pending.reject(cancellation);
+      }
+    }
+    for (const [requestId, pending] of this.pendingPngBatches) {
+      if (pending.jobId === jobId) {
+        clearTimeout(pending.timeout);
+        this.pendingPngBatches.delete(requestId);
+        pending.reject(cancellation);
+      }
+    }
     if (this.loadedJobId === jobId) {
       this.loadedJobId = null;
     }
+    this.maybeCloseAfterPendingWork();
     return ownsJob;
   }
 
@@ -905,7 +936,16 @@ export class HiddenWindowManager {
         timeout,
       });
       signal?.addEventListener('abort', onAbort, { once: true });
-      window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_AAC, request);
+      try {
+        window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_AAC, request);
+      } catch (error) {
+        const entry = this.pendingAacEncodes.get(requestId);
+        if (entry) {
+          clearTimeout(entry.timeout);
+          this.pendingAacEncodes.delete(requestId);
+          entry.reject(error instanceof Error ? error : new Error('Failed to send AAC encode request.'));
+        }
+      }
     }).catch(() => null);
     if (!response || !response.ok) return null;
     return response;
@@ -919,10 +959,7 @@ export class HiddenWindowManager {
     clearTimeout(pending.timeout);
     this.pendingAacEncodes.delete(payload.requestId);
     pending.resolve(payload);
-    if (this.closeAfterPendingAac && this.pendingAacEncodes.size === 0 && !this.jobModeLock) {
-      this.closeAfterPendingAac = false;
-      this.close();
-    }
+    this.maybeCloseAfterPendingWork();
   }
 
   async encodeDirectVideoBatch(
@@ -930,11 +967,14 @@ export class HiddenWindowManager {
     signal?: AbortSignal,
   ): Promise<ExportEncodeVideoBatchResult> {
     signal?.throwIfAborted();
+    if (this.cancelledJobIds.has(rawRequest.jobId)) {
+      throw new Error(`Export Job ${rawRequest.jobId}: hidden rendering cancelled.`);
+    }
     let window = this.creatingWindow ? await this.creatingWindow.catch(() => null) : this.getWindow();
     if (!window) {
       window = await this.create(this.nextFormalDrawMode, this.nextFormalPngMode);
     }
-    if (signal?.aborted || window.isDestroyed()) {
+    if (signal?.aborted || this.cancelledJobIds.has(rawRequest.jobId) || window.isDestroyed()) {
       return {
         requestId: randomUUID(),
         jobId: rawRequest.jobId,
@@ -952,12 +992,7 @@ export class HiddenWindowManager {
       const cleanup = () => {
         signal?.removeEventListener('abort', onAbort);
       };
-      const onAbort = () => {
-        const entry = this.pendingVideoBatches.get(requestId);
-        if (entry) {
-          clearTimeout(entry.timeout);
-          this.pendingVideoBatches.delete(requestId);
-        }
+      const sendCancel = () => {
         try {
           if (!window.isDestroyed()) {
             window.webContents.send(IPC_CHANNELS.EXPORT_CANCEL_RENDER, { jobId: rawRequest.jobId });
@@ -965,32 +1000,62 @@ export class HiddenWindowManager {
         } catch {
           /* ignore */
         }
+      };
+      const onAbort = () => {
+        const entry = this.pendingVideoBatches.get(requestId);
+        if (entry) {
+          clearTimeout(entry.timeout);
+          this.pendingVideoBatches.delete(requestId);
+        }
+        sendCancel();
+        this.maybeCloseAfterPendingWork();
         reject(signal?.reason instanceof Error ? signal.reason : new Error('Direct video batch aborted.'));
       };
       const timeout = setTimeout(() => {
         cleanup();
         this.pendingVideoBatches.delete(requestId);
+        sendCancel();
+        this.maybeCloseAfterPendingWork();
         reject(new Error('Hidden direct video batch timed out.'));
       }, timeoutMs);
       timeout.unref();
       this.pendingVideoBatches.set(requestId, {
+        jobId: rawRequest.jobId,
         resolve: (value) => { cleanup(); resolve(value); },
         reject: (err) => { cleanup(); reject(err); },
         timeout,
       });
       signal?.addEventListener('abort', onAbort, { once: true });
-      window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH, request);
+      try {
+        window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH, request);
+      } catch (error) {
+        const entry = this.pendingVideoBatches.get(requestId);
+        if (entry) {
+          clearTimeout(entry.timeout);
+          this.pendingVideoBatches.delete(requestId);
+          this.maybeCloseAfterPendingWork();
+          entry.reject(error instanceof Error ? error : new Error('Failed to send direct video batch request.'));
+        }
+      }
     });
   }
 
   markVideoBatchEncoded(senderId: number, rawPayload: ExportEncodeVideoBatchResult): void {
     this.assertSender(senderId);
     const payload = ExportEncodeVideoBatchResultSchema.parse(rawPayload);
+    if (this.cancelledJobIds.has(payload.jobId)) {
+      this.maybeCloseAfterPendingWork();
+      return;
+    }
     const pending = this.pendingVideoBatches.get(payload.requestId);
     if (!pending) return;
+    if (pending.jobId !== payload.jobId) {
+      throw new Error(`Unexpected video-batch response jobId ${payload.jobId} for request ${payload.requestId}.`);
+    }
     clearTimeout(pending.timeout);
     this.pendingVideoBatches.delete(payload.requestId);
     pending.resolve(payload);
+    this.maybeCloseAfterPendingWork();
   }
 
   async encodeDirectPngBatch(
@@ -998,11 +1063,14 @@ export class HiddenWindowManager {
     signal?: AbortSignal,
   ): Promise<ExportEncodePngBatchResult> {
     signal?.throwIfAborted();
+    if (this.cancelledJobIds.has(rawRequest.jobId)) {
+      throw new Error(`Export Job ${rawRequest.jobId}: hidden rendering cancelled.`);
+    }
     let window = this.creatingWindow ? await this.creatingWindow.catch(() => null) : this.getWindow();
     if (!window) {
       window = await this.create(this.nextFormalDrawMode, this.nextFormalPngMode);
     }
-    if (signal?.aborted || window.isDestroyed()) {
+    if (signal?.aborted || this.cancelledJobIds.has(rawRequest.jobId) || window.isDestroyed()) {
       return {
         requestId: randomUUID(),
         jobId: rawRequest.jobId,
@@ -1020,12 +1088,7 @@ export class HiddenWindowManager {
       const cleanup = () => {
         signal?.removeEventListener('abort', onAbort);
       };
-      const onAbort = () => {
-        const entry = this.pendingPngBatches.get(requestId);
-        if (entry) {
-          clearTimeout(entry.timeout);
-          this.pendingPngBatches.delete(requestId);
-        }
+      const sendCancel = () => {
         try {
           if (!window.isDestroyed()) {
             window.webContents.send(IPC_CHANNELS.EXPORT_CANCEL_RENDER, { jobId: rawRequest.jobId });
@@ -1033,32 +1096,77 @@ export class HiddenWindowManager {
         } catch {
           /* ignore */
         }
+      };
+      const onAbort = () => {
+        const entry = this.pendingPngBatches.get(requestId);
+        if (entry) {
+          clearTimeout(entry.timeout);
+          this.pendingPngBatches.delete(requestId);
+        }
+        sendCancel();
+        this.maybeCloseAfterPendingWork();
         reject(signal?.reason instanceof Error ? signal.reason : new Error('Direct PNG batch aborted.'));
       };
       const timeout = setTimeout(() => {
         cleanup();
         this.pendingPngBatches.delete(requestId);
+        sendCancel();
+        this.maybeCloseAfterPendingWork();
         reject(new Error('Hidden direct PNG batch timed out.'));
       }, timeoutMs);
       timeout.unref();
       this.pendingPngBatches.set(requestId, {
+        jobId: rawRequest.jobId,
         resolve: (value) => { cleanup(); resolve(value); },
         reject: (err) => { cleanup(); reject(err); },
         timeout,
       });
       signal?.addEventListener('abort', onAbort, { once: true });
-      window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH, request);
+      try {
+        window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH, request);
+      } catch (error) {
+        const entry = this.pendingPngBatches.get(requestId);
+        if (entry) {
+          clearTimeout(entry.timeout);
+          this.pendingPngBatches.delete(requestId);
+          this.maybeCloseAfterPendingWork();
+          entry.reject(error instanceof Error ? error : new Error('Failed to send direct PNG batch request.'));
+        }
+      }
     });
   }
 
   markPngBatchEncoded(senderId: number, rawPayload: ExportEncodePngBatchResult): void {
     this.assertSender(senderId);
     const payload = ExportEncodePngBatchResultSchema.parse(rawPayload);
+    if (this.cancelledJobIds.has(payload.jobId)) {
+      this.maybeCloseAfterPendingWork();
+      return;
+    }
     const pending = this.pendingPngBatches.get(payload.requestId);
     if (!pending) return;
+    if (pending.jobId !== payload.jobId) {
+      throw new Error(`Unexpected png-batch response jobId ${payload.jobId} for request ${payload.requestId}.`);
+    }
     clearTimeout(pending.timeout);
     this.pendingPngBatches.delete(payload.requestId);
     pending.resolve(payload);
+    this.maybeCloseAfterPendingWork();
+  }
+
+  private hasPendingAsyncWork(): boolean {
+    return (
+      this.pendingAacEncodes.size > 0 ||
+      this.pendingVideoBatches.size > 0 ||
+      this.pendingPngBatches.size > 0
+    );
+  }
+
+  private maybeCloseAfterPendingWork(): void {
+    if (this.closeAfterPendingWork && !this.hasPendingAsyncWork() && !this.jobModeLock) {
+      this.closeAfterPendingWork = false;
+      this.close();
+    }
   }
 
   private rejectPendingRequests(error: Error): void {

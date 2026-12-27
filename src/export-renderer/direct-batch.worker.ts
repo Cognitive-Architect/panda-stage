@@ -185,8 +185,9 @@ async function ensureFontsLoaded(captions: readonly ActiveSubtitleCaption[]): Pr
     const layout = layoutSubtitleText(caption.text, style, STAGE_CAPTION_SAFE_AREA);
     const fontFamily = style.fontFamily ?? DEFAULT_SUBTITLE_STYLE.fontFamily;
     const spec = `normal normal ${layout.fontSize}px ${fontFamily}`;
-    if (!loadedFontKeys.has(spec)) {
-      loadedFontKeys.add(spec);
+    const cacheKey = `${spec}\0${caption.text}`;
+    if (!loadedFontKeys.has(cacheKey)) {
+      loadedFontKeys.add(cacheKey);
       pending.push(fontSet.load(spec, caption.text).catch(() => undefined));
     }
   }
@@ -243,6 +244,8 @@ async function runVideoEncoderPass(
   const chunkRepeatCounts: number[] = [];
   let avcC: Uint8Array<ArrayBuffer> | null = null;
   let encodeError: Error | null = null;
+  let lastChunkTimestampUs = Number.NEGATIVE_INFINITY;
+  let hasTimestampReordering = false;
 
   const encoder = new VideoEncoder({
     output: (chunk, metadata) => {
@@ -253,6 +256,11 @@ async function runVideoEncoderPass(
             ? new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength)
             : new Uint8Array(desc);
         avcC = new Uint8Array(src); // owned copy safe for transfer
+      }
+      if (chunk.timestamp <= lastChunkTimestampUs) {
+        hasTimestampReordering = true;
+      } else {
+        lastChunkTimestampUs = chunk.timestamp;
       }
       const bytes = new Uint8Array(chunk.byteLength);
       chunk.copyTo(bytes);
@@ -272,7 +280,9 @@ async function runVideoEncoderPass(
     framerate: cfg.fps,
     bitrate: cfg.bitrateKbps * 1_000,
     hardwareAcceleration: cfg.hardwareAcceleration,
-    latencyMode: 'quality',
+    // 'realtime' guarantees bf=0 (strict display-order timestamps) across hardware
+    // NVENC/QSV/AMF and OpenH264 encoders so P-Skip & monotonic CFR muxing stay sound.
+    latencyMode: 'realtime',
     avc: { format: 'avc' },
   };
   encoder.configure(encoderConfig);
@@ -327,6 +337,12 @@ async function runVideoEncoderPass(
     await encoder.flush();
     encodeMs += performance.now() - flushT0;
     if (encodeError) throw encodeError;
+    if (hasTimestampReordering) {
+      throw Object.assign(
+        new Error('WebCodecs VideoEncoder emitted out-of-order B-frame timestamps.'),
+        { fallbackReason: 'b-frame-reordering' },
+      );
+    }
     if (!avcC) throw new Error('WebCodecs VideoEncoder did not emit avcC decoderConfig.');
     if (encodedChunks.length !== chunkRepeatCounts.length) {
       throw new Error(
@@ -447,6 +463,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
       const check = canDirectPaintModel(model, {
         hasCoverageMasks: derived.hasMaskTargets,
         hasOcclusionSplits,
+        hasExplicitBackground: Boolean(currentViewport?.fill),
       });
       if (!check.supported) {
         post({
@@ -511,10 +528,15 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
     };
     post(outMsg, [packedChunks.buffer, pass.avcC.buffer]);
   } catch (error) {
+    const fallbackReason =
+      error && typeof error === 'object' && 'fallbackReason' in error && typeof error.fallbackReason === 'string'
+        ? error.fallbackReason
+        : undefined;
     post({
       type: 'segment-failed',
       jobId,
       segmentIndex: segment.segmentIndex,
+      ...(fallbackReason ? { fallbackReason } : {}),
       error: error instanceof Error ? error.message : String(error),
     });
   }
@@ -619,6 +641,7 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
       const check = canDirectPaintModel(model, {
         hasCoverageMasks: derived.hasMaskTargets,
         hasOcclusionSplits,
+        hasExplicitBackground: Boolean(currentViewport?.fill),
       });
       if (!check.supported) {
         post({
@@ -692,14 +715,9 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
   }
 }
 
-workerScope.onmessage = async (
-  event: MessageEvent<DirectBatchWorkerInMessage>,
-) => {
-  const msg = event.data;
-  if (msg.type === 'cancel') {
-    cancelledJobId = msg.jobId;
-    return;
-  }
+let messageChain: Promise<void> = Promise.resolve();
+
+async function processWorkerMessage(msg: DirectBatchWorkerInMessage): Promise<void> {
   if (msg.type === 'init') {
     try {
       activeJobId = msg.jobId;
@@ -737,4 +755,18 @@ workerScope.onmessage = async (
   } else if (msg.type === 'encode-png-chunk') {
     await handleEncodePngChunk(msg);
   }
+}
+
+workerScope.onmessage = (
+  event: MessageEvent<DirectBatchWorkerInMessage>,
+) => {
+  const msg = event.data;
+  if (msg.type === 'cancel') {
+    cancelledJobId = msg.jobId;
+    return;
+  }
+  messageChain = messageChain.then(
+    () => processWorkerMessage(msg),
+    () => processWorkerMessage(msg),
+  );
 };

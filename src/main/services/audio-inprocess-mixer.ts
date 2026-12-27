@@ -81,6 +81,10 @@ export function probeWavBytes(bytes: Uint8Array): ParsedWavInfo {
   else if (audioFormat === 3 && bitsPerSample === 32) codecName = 'pcm_f32le';
   else throw new Error(`Unsupported WAV format (${audioFormat}/${bitsPerSample}-bit).`);
 
+  if (blockAlign !== channels * (bitsPerSample / 8)) {
+    throw new Error('Invalid WAV blockAlign for sample format.');
+  }
+
   const frameCount = Math.floor(dataBytes / blockAlign);
   return {
     codecName,
@@ -180,16 +184,18 @@ export async function mixWavAudioPlanToStereoFloat32(
     return { sampleRate: TARGET_SAMPLE_RATE, channels: 2, frameCount: totalFrames, interleaved: out };
   }
 
-  // Load and decode each unique source WAV at most once.
+  // Load and decode each unique 48 kHz mono/stereo WAV at most once.
+  // Non-48 kHz or rate-shifted clips return null so FFmpeg's libswresample sinc filter handles them.
   const decodedCache = new Map<string, { sampleRate: number; frameCount: number; stereo: Float32Array }>();
   for (const clip of plan.clips) {
+    if ((clip.playbackRate ?? 1) !== 1) return null;
     if (decodedCache.has(clip.sourcePath)) continue;
     signal?.throwIfAborted();
     try {
       const raw = Uint8Array.from(await readFile(clip.sourcePath));
       const info = probeWavBytes(raw);
-      // FFmpeg understands the channel layout and downmixes centre dialogue and surrounds.
-      if (info.channels > 2) return null;
+      // FFmpeg understands surround channel layouts and performs polyphase resampling for non-48 kHz audio.
+      if (info.channels > 2 || info.sampleRate !== TARGET_SAMPLE_RATE) return null;
       decodedCache.set(clip.sourcePath, {
         sampleRate: info.sampleRate,
         frameCount: info.frameCount,
@@ -209,13 +215,11 @@ export async function mixWavAudioPlanToStereoFloat32(
 
     const dstStartFrame = Math.round(clip.startMs * (TARGET_SAMPLE_RATE / 1000));
     const dstFrameCount = Math.round(clipDurationMs * (TARGET_SAMPLE_RATE / 1000));
-    const rate = clip.playbackRate ?? 1;
-    const srcOffsetFrames = clip.sourceOffsetMs * (src.sampleRate / 1000);
+    const srcOffsetFrames = Math.round(clip.sourceOffsetMs * (TARGET_SAMPLE_RATE / 1000));
     const srcSpanMs = clip.sourceEndMs !== undefined
       ? clip.sourceEndMs - clip.sourceOffsetMs
-      : clipDurationMs * rate;
-    const srcSpanFrames = Math.max(0, srcSpanMs * (src.sampleRate / 1000));
-    const srcStep = (src.sampleRate / TARGET_SAMPLE_RATE) * rate;
+      : clipDurationMs;
+    const srcSpanFrames = Math.max(0, Math.round(srcSpanMs * (TARGET_SAMPLE_RATE / 1000)));
     const points = clip.gainEnvelope;
     const hasEnvelope = Boolean(points && points.length > 1);
     const staticGain = clip.volume * (points?.[0]?.gain ?? 1);
@@ -226,20 +230,15 @@ export async function mixWavAudioPlanToStereoFloat32(
     for (let i = 0; i < dstFrameCount; i++) {
       const dstFrame = dstStartFrame + i;
       if (dstFrame < 0 || dstFrame >= totalFrames) continue;
-      const localSrcOffset = i * srcStep;
-      if (localSrcOffset >= srcSpanFrames) break;
-      const pos = reverse
-        ? srcOffsetFrames + Math.max(0, srcSpanFrames - 1 - localSrcOffset)
-        : srcOffsetFrames + localSrcOffset;
-      if (pos < 0 || pos > maxSrcFrame) continue;
+      if (i >= srcSpanFrames) break;
+      const srcIdx = reverse
+        ? srcOffsetFrames + srcSpanFrames - 1 - i
+        : srcOffsetFrames + i;
+      if (srcIdx < 0 || srcIdx > maxSrcFrame) continue;
 
-      const idx0 = Math.floor(pos);
-      const idx1 = Math.min(maxSrcFrame, idx0 + 1);
-      const frac = pos - idx0;
-      const s0 = idx0 * 2;
-      const s1 = idx1 * 2;
-      const l = srcStereo[s0]! + (srcStereo[s1]! - srcStereo[s0]!) * frac;
-      const r = srcStereo[s0 + 1]! + (srcStereo[s1 + 1]! - srcStereo[s0 + 1]!) * frac;
+      const s0 = srcIdx * 2;
+      const l = srcStereo[s0]!;
+      const r = srcStereo[s0 + 1]!;
 
       const gain = hasEnvelope
         ? clip.volume * evaluateEnvelopeGain(points, (i * 1000) / TARGET_SAMPLE_RATE)

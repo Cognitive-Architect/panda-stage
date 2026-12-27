@@ -191,7 +191,7 @@ export function planDirectBatchSegments(
           segmentIndex,
           frames: group.map((f) => ({
             frameIndex: f.frameIndex,
-            timeMs: f.timeMs,
+            timeMs: f.sourceTimeMs ?? f.timeMs,
             shotId: f.shotId,
             shotLocalTimeMs: f.shotLocalTimeMs,
             ...(f.compositionSampleTimeMs !== undefined && { compositionSampleTimeMs: f.compositionSampleTimeMs }),
@@ -398,6 +398,14 @@ export async function runDirectWebCodecsBatch(options: {
   let encodedFramesReused = 0;
   let completedFrames = 0;
   const restoredSet = new Set<number>();
+  const writtenSegmentPaths = new Set<string>();
+  const cleanupWrittenSegments = async () => {
+    await Promise.all(
+      Array.from(writtenSegmentPaths, (segPath) => unlink(segPath).catch(() => undefined)),
+    );
+    writtenSegmentPaths.clear();
+    await fs.cleanupFinalOutputStaging(outputPath);
+  };
 
   // 1. Restore & verify durable cached segments in parallel (~0.05 ms each!).
   const candidateRestores = slotAssignments.filter((item) => item.hit && item.slot >= 0 && privateCache);
@@ -430,6 +438,7 @@ export async function runDirectWebCodecsBatch(options: {
           return;
         }
         restoredSet.add(item.plan.segmentIndex);
+        writtenSegmentPaths.add(segPath);
         encodedSegmentsReused++;
         encodedFramesReused += item.plan.count;
         completedFrames += item.plan.count;
@@ -455,10 +464,12 @@ export async function runDirectWebCodecsBatch(options: {
     if (item.repeatOf !== undefined) {
       if (restoredSet.has(item.repeatOf)) {
         try {
+          const linkedPath = path.join(directory, item.plan.name);
           await link(
             path.join(directory, layout[item.repeatOf]!.name),
-            path.join(directory, item.plan.name),
+            linkedPath,
           );
+          writtenSegmentPaths.add(linkedPath);
           restoredSet.add(item.plan.segmentIndex);
           encodedSegmentsReused++;
           encodedFramesReused += item.plan.count;
@@ -513,10 +524,11 @@ export async function runDirectWebCodecsBatch(options: {
       );
       signal.throwIfAborted();
       if (!verifyRoute()) {
-        await fs.cleanupFinalOutputStaging(outputPath);
+        await cleanupWrittenSegments();
         return { status: 'fallback', reason: 'route-changed' };
       }
       if (!batchResult.ok) {
+        await cleanupWrittenSegments();
         return {
           status: 'fallback',
           reason: batchResult.fallbackReason ?? batchResult.error,
@@ -535,17 +547,17 @@ export async function runDirectWebCodecsBatch(options: {
         const seg = byIndex.get(spec.segmentIndex);
         const item = slotAssignments[spec.segmentIndex];
         if (!seg || !item) {
-          await fs.cleanupFinalOutputStaging(outputPath);
+          await cleanupWrittenSegments();
           return { status: 'fallback', reason: 'missing-batch-segment' };
         }
         const runs = unpackEncodedSegmentRuns(seg);
         if (!runs) {
-          await fs.cleanupFinalOutputStaging(outputPath);
+          await cleanupWrittenSegments();
           return { status: 'fallback', reason: 'invalid-batch-chunks' };
         }
         const expandedSamples = expandAvccGopWithPSkip(seg.avcC, runs, 1000);
         if (!expandedSamples || expandedSamples.length !== item.plan.count) {
-          await fs.cleanupFinalOutputStaging(outputPath);
+          await cleanupWrittenSegments();
           return { status: 'fallback', reason: 'pskip-expansion-rejected' };
         }
         const segMp4 = buildFaststartMp4({
@@ -566,13 +578,14 @@ export async function runDirectWebCodecsBatch(options: {
           keyFrames: [0],
         });
         if (signature && signature !== segSig) {
-          await fs.cleanupFinalOutputStaging(outputPath);
+          await cleanupWrittenSegments();
           return { status: 'fallback', reason: 'segment-avcc-mismatch' };
         }
         signature ??= segSig;
 
         const segPath = path.join(directory, item.plan.name);
         await writeFile(segPath, segMp4);
+        writtenSegmentPaths.add(segPath);
         paintedFrames += seg.paintedFrames;
         uniqueFrames += seg.uniqueFrames;
         pskipFrames += seg.totalFrames - seg.chunkSizes.length;
@@ -610,6 +623,7 @@ export async function runDirectWebCodecsBatch(options: {
       const srcPath = path.join(directory, layout[pending.repeatOf]!.name);
       const dstPath = path.join(directory, pending.plan.name);
       await link(srcPath, dstPath);
+      writtenSegmentPaths.add(dstPath);
       encodedSegmentsReused++;
       encodedFramesReused += pending.plan.count;
       completedFrames += pending.plan.count;
@@ -619,7 +633,7 @@ export async function runDirectWebCodecsBatch(options: {
 
   signal.throwIfAborted();
   if (!verifyRoute()) {
-    await fs.cleanupFinalOutputStaging(outputPath);
+    await cleanupWrittenSegments();
     return { status: 'fallback', reason: 'route-changed' };
   }
 
@@ -628,6 +642,7 @@ export async function runDirectWebCodecsBatch(options: {
   if (layout.length === 1) {
     const singlePath = path.join(directory, layout[0]!.name);
     await rename(singlePath, outputPath);
+    writtenSegmentPaths.delete(singlePath);
   } else {
     await concatIndependentMp4Files({
       directory,
@@ -645,7 +660,7 @@ export async function runDirectWebCodecsBatch(options: {
       keyFrames: closedStarts,
     });
     if (signature && assembledSig !== signature) {
-      await fs.cleanupFinalOutputStaging(outputPath);
+      await cleanupWrittenSegments();
       return { status: 'fallback', reason: 'joined-track-signature-mismatch' };
     }
   }
@@ -679,32 +694,44 @@ function gcd(a: number, b: number): number {
 }
 
 /**
- * Partition `totalFrames` into up to `maxGops` closed WebM GOP ranges whose
- * cut points fall on EXACT integer milliseconds (required by Matroska 1/1000
- * millisecond timebase and `joinIndependentWebmSegments`).
+ * Partition `totalFrames` into closed WebM GOP ranges whose cut points fall on
+ * EXACT integer milliseconds (required by Matroska 1/1000 millisecond timebase
+ * and `joinIndependentWebmSegments`), with every GOP strictly capped at `fps * 2`
+ * frames so `joinIndependentWebmSegments` accepts videos of any length.
  */
 export function planMillisecondAlignedWebmGops(
   totalFrames: number,
   fps: number,
-  maxGops = 4,
+  targetParallelism = 4,
 ): Array<{ readonly from: number; readonly count: number }> {
   if (totalFrames <= 0) return [];
   const msStep = fps / gcd(fps, 1_000);
-  const minGop = Math.max(12, Math.ceil(12 / msStep) * msStep);
-  if (totalFrames < minGop * 2 || maxGops <= 1) {
+  const maxGop = Math.max(msStep, Math.floor((fps * 2) / msStep) * msStep);
+  const minGop = Math.min(maxGop, Math.max(12, Math.ceil(12 / msStep) * msStep));
+  if (totalFrames <= maxGop && (totalFrames < minGop * 2 || targetParallelism <= 1)) {
     return [{ from: 0, count: totalFrames }];
   }
-  const desiredGops = Math.min(maxGops, Math.floor(totalFrames / minGop));
-  const baseCount = Math.max(minGop, Math.floor(totalFrames / desiredGops / msStep) * msStep);
+  const desiredGops = Math.max(
+    Math.ceil(totalFrames / maxGop),
+    Math.min(targetParallelism, Math.floor(totalFrames / minGop)),
+  );
+  let step = Math.floor(totalFrames / desiredGops / msStep) * msStep;
+  step = Math.max(minGop, Math.min(maxGop, step));
+  // Ensure the final GOP never exceeds maxGop either.
+  while (step < maxGop && totalFrames - step * (desiredGops - 1) > maxGop) {
+    step += msStep;
+  }
   const ranges: Array<{ from: number; count: number }> = [];
   let cursor = 0;
-  for (let i = 0; i < desiredGops; i++) {
-    const isLast = i === desiredGops - 1;
-    const count = isLast ? totalFrames - cursor : baseCount;
-    if (count > 0) {
-      ranges.push({ from: cursor, count });
-      cursor += count;
+  while (cursor < totalFrames) {
+    const remaining = totalFrames - cursor;
+    if (remaining <= maxGop && (ranges.length + 1 >= desiredGops || remaining < minGop * 2)) {
+      ranges.push({ from: cursor, count: remaining });
+      break;
     }
+    const count = Math.min(step, remaining);
+    ranges.push({ from: cursor, count });
+    cursor += count;
   }
   return ranges;
 }
@@ -749,6 +776,7 @@ export async function runDirectPngSequenceBatch(options: {
     signal?: AbortSignal,
   ) => Promise<ExportEncodePngBatchResult>;
   readonly writeFrame: (fileName: string, bytes: Uint8Array) => Promise<void>;
+  readonly cleanupFrame?: (fileName: string) => Promise<void>;
   readonly signal: AbortSignal;
   readonly onProgress?: (completedFrames: number) => void;
 }): Promise<
@@ -762,62 +790,76 @@ export async function runDirectPngSequenceBatch(options: {
   | DirectBatchFallbackResult
 > {
   const startedAt = performance.now();
-  const { frames, signal, encodeDirectPngBatch, writeFrame, onProgress } = options;
+  const { frames, signal, encodeDirectPngBatch, writeFrame, cleanupFrame, onProgress } = options;
   const CHUNK_SIZE = 128;
   const WRITE_CONCURRENCY = 16;
   let completed = 0;
   let paintedFrames = 0;
   let workerCount = 1;
+  const writtenFiles: string[] = [];
+  const rollbackWritten = async () => {
+    if (!cleanupFrame || writtenFiles.length === 0) return;
+    await Promise.all(writtenFiles.map((fileName) => cleanupFrame(fileName).catch(() => undefined)));
+    writtenFiles.length = 0;
+  };
 
-  for (let start = 0; start < frames.length; start += CHUNK_SIZE) {
-    signal.throwIfAborted();
-    const slice = frames.slice(start, start + CHUNK_SIZE);
-    const res = await encodeDirectPngBatch(
-      {
-        jobId: options.jobId,
-        project: options.project,
-        cameraMode: options.cameraMode,
-        renderSettings: options.renderSettings,
-        ...(options.dialogueSilence ? { dialogueSilence: options.dialogueSilence } : {}),
-        ...(options.solidClear ? { solidClear: true } : {}),
-        media: options.media,
-        frames: slice.map((f) => ({
-          frameIndex: f.frameIndex,
-          timeMs: f.timeMs,
-          shotId: f.shotId,
-          shotLocalTimeMs: f.shotLocalTimeMs,
-          ...(f.compositionSampleTimeMs !== undefined && { compositionSampleTimeMs: f.compositionSampleTimeMs }),
-        })),
-      },
-      signal,
-    );
-    signal.throwIfAborted();
-    if (!res.ok) {
-      return { status: 'fallback', reason: res.fallbackReason ?? res.error };
-    }
-    const unpacked = unpackPngBatchResult(res);
-    if (!unpacked) {
-      return { status: 'fallback', reason: 'invalid-png-batch-payload' };
-    }
-    workerCount = Math.max(workerCount, res.workerCount);
-    paintedFrames += res.paintedFrames;
-
-    // Concurrent bounded file writes reusing deduplicated PNG buffers.
-    let cursor = 0;
-    const writers = Array.from({ length: Math.min(WRITE_CONCURRENCY, slice.length) }, async () => {
-      while (true) {
-        signal.throwIfAborted();
-        const idx = cursor++;
-        if (idx >= slice.length) break;
-        const entry = slice[idx]!;
-        const bytes = unpacked.frameToPng.get(entry.frameIndex);
-        if (!bytes) throw new Error(`Missing PNG bytes for frame ${entry.frameIndex}.`);
-        await writeFrame(entry.fileName, bytes);
-        completed++;
+  try {
+    for (let start = 0; start < frames.length; start += CHUNK_SIZE) {
+      signal.throwIfAborted();
+      const slice = frames.slice(start, start + CHUNK_SIZE);
+      const res = await encodeDirectPngBatch(
+        {
+          jobId: options.jobId,
+          project: options.project,
+          cameraMode: options.cameraMode,
+          renderSettings: options.renderSettings,
+          ...(options.dialogueSilence ? { dialogueSilence: options.dialogueSilence } : {}),
+          ...(options.solidClear ? { solidClear: true } : {}),
+          media: options.media,
+          frames: slice.map((f) => ({
+            frameIndex: f.frameIndex,
+            timeMs: f.sourceTimeMs ?? f.timeMs,
+            shotId: f.shotId,
+            shotLocalTimeMs: f.shotLocalTimeMs,
+            ...(f.compositionSampleTimeMs !== undefined && { compositionSampleTimeMs: f.compositionSampleTimeMs }),
+          })),
+        },
+        signal,
+      );
+      signal.throwIfAborted();
+      if (!res.ok) {
+        await rollbackWritten();
+        return { status: 'fallback', reason: res.fallbackReason ?? res.error };
       }
-    });
-    await Promise.all(writers);
-    onProgress?.(completed);
+      const unpacked = unpackPngBatchResult(res);
+      if (!unpacked) {
+        await rollbackWritten();
+        return { status: 'fallback', reason: 'invalid-png-batch-payload' };
+      }
+      workerCount = Math.max(workerCount, res.workerCount);
+      paintedFrames += res.paintedFrames;
+
+      // Concurrent bounded file writes reusing deduplicated PNG buffers.
+      let cursor = 0;
+      const writers = Array.from({ length: Math.min(WRITE_CONCURRENCY, slice.length) }, async () => {
+        while (true) {
+          signal.throwIfAborted();
+          const idx = cursor++;
+          if (idx >= slice.length) break;
+          const entry = slice[idx]!;
+          const bytes = unpacked.frameToPng.get(entry.frameIndex);
+          if (!bytes) throw new Error(`Missing PNG bytes for frame ${entry.frameIndex}.`);
+          await writeFrame(entry.fileName, bytes);
+          writtenFiles.push(entry.fileName);
+          completed++;
+        }
+      });
+      await Promise.all(writers);
+      onProgress?.(completed);
+    }
+  } catch (error) {
+    await rollbackWritten();
+    throw error;
   }
 
   return {
@@ -831,10 +873,9 @@ export async function runDirectPngSequenceBatch(options: {
 
 /**
  * Parallel multi-GOP Transparent WebM VP9 Alpha exporter (W7).
- * Renders all unique transparent RGBA PNG frames in parallel via the 8-Worker
- * DirectStagePainter pool (zero disk PNG round-trip), pipes millisecond-aligned
- * GOPs concurrently into up to 4 parallel `libvpx-vp9` encoders, and joins with
- * `joinIndependentWebmSegments`.
+ * Renders & encodes millisecond-aligned <=2s GOPs in bounded waves of up to 4
+ * concurrent `libvpx-vp9` encoders (releasing PNG buffers after each wave so RAM
+ * stays bounded for arbitrarily long timelines) and joins with `joinIndependentWebmSegments`.
  */
 export async function runParallelWebmAlphaBatch(options: {
   readonly jobId: string;
@@ -882,6 +923,7 @@ export async function runParallelWebmAlphaBatch(options: {
       readonly totalFrames: number;
       readonly paintedFrames: number;
       readonly gopCount: number;
+      readonly keyFrames: number[];
       readonly elapsedMs: number;
     }
   | DirectBatchFallbackResult
@@ -889,86 +931,110 @@ export async function runParallelWebmAlphaBatch(options: {
   const startedAt = performance.now();
   const { frames, renderSettings, directory, outputPath, signal } = options;
   const fps = renderSettings.fps;
-  const maxGops = Math.min(4, Math.max(1, Math.floor(availableParallelism() / 4) || 2));
-  const gops = planMillisecondAlignedWebmGops(frames.length, fps, maxGops);
-  const threadsPerGop = Math.max(2, Math.min(4, Math.floor(availableParallelism() / Math.max(1, gops.length))));
-
-  // 1. Render all unique transparent PNG frames via 8-Worker DirectStagePainter in bounded chunks.
-  const allFramePngs = new Map<number, Uint8Array>();
-  let paintedFrames = 0;
-  const CHUNK_SIZE = 128;
-  for (let start = 0; start < frames.length; start += CHUNK_SIZE) {
-    signal.throwIfAborted();
-    const slice = frames.slice(start, start + CHUNK_SIZE);
-    const res = await options.encodeDirectPngBatch(
-      {
-        jobId: options.jobId,
-        project: options.input.candidate.project,
-        cameraMode: options.input.candidate.cameraMode,
-        renderSettings,
-        ...(options.input.candidate.dialogueSilence
-          ? { dialogueSilence: options.input.candidate.dialogueSilence }
-          : {}),
-        media: options.media,
-        frames: slice.map((f) => ({
-          frameIndex: f.frameIndex,
-          timeMs: f.timeMs,
-          shotId: f.shotId,
-          shotLocalTimeMs: f.shotLocalTimeMs,
-          ...(f.compositionSampleTimeMs !== undefined && { compositionSampleTimeMs: f.compositionSampleTimeMs }),
-        })),
-      },
-      signal,
-    );
-    signal.throwIfAborted();
-    if (!res.ok) {
-      return { status: 'fallback', reason: res.fallbackReason ?? res.error };
-    }
-    const unpacked = unpackPngBatchResult(res);
-    if (!unpacked) {
-      return { status: 'fallback', reason: 'invalid-webm-png-batch' };
-    }
-    paintedFrames += res.paintedFrames;
-    for (const [k, v] of unpacked.frameToPng) allFramePngs.set(k, v);
+  const maxConcurrentGops = Math.min(4, Math.max(1, Math.floor(availableParallelism() / 4) || 2));
+  const gops = planMillisecondAlignedWebmGops(frames.length, fps, maxConcurrentGops);
+  if (gops.length === 0 || gops.length > MAX_EXPORT_SEGMENTS) {
+    return { status: 'fallback', reason: 'webm-gop-budget-exceeded' };
   }
+  const activeParallel = Math.min(maxConcurrentGops, gops.length);
+  const threadsPerGop = Math.max(2, Math.min(4, Math.floor(availableParallelism() / Math.max(1, activeParallel))));
 
-  // 2. Encode all millisecond-aligned WebM GOPs concurrently from memory!
   const gopNames: string[] = [];
+  const writtenGopPaths: string[] = [];
+  let paintedFrames = 0;
   let encodedFrames = 0;
+  const cleanupWrittenGops = async () => {
+    await Promise.all(writtenGopPaths.map((p) => unlink(p).catch(() => undefined)));
+    writtenGopPaths.length = 0;
+    await options.fs.cleanupFinalOutputStaging(outputPath);
+  };
+
   try {
-    await Promise.all(
-      gops.map(async (gop, idx) => {
+    // Process GOPs in bounded waves of at most `activeParallel` GOPs so PNG buffers
+    // are garbage-collected after each wave instead of accumulating across long timelines.
+    const PNG_CHUNK_SIZE = 128;
+    for (let waveStart = 0; waveStart < gops.length; waveStart += activeParallel) {
+      signal.throwIfAborted();
+      const waveGops = gops.slice(waveStart, waveStart + activeParallel);
+      const waveFrom = waveGops[0]!.from;
+      const lastWaveGop = waveGops[waveGops.length - 1]!;
+      const waveEnd = lastWaveGop.from + lastWaveGop.count;
+      const waveFrames = frames.slice(waveFrom, waveEnd);
+
+      const wavePngs = new Map<number, Uint8Array>();
+      for (let start = 0; start < waveFrames.length; start += PNG_CHUNK_SIZE) {
         signal.throwIfAborted();
-        const segName = `segment-${String(idx).padStart(3, '0')}.webm`;
-        gopNames[idx] = segName;
-        const target = gops.length === 1 ? outputPath : path.join(directory, segName);
-        const pngSequence: Uint8Array[] = [];
-        for (let k = 0; k < gop.count; k++) {
-          const entry = frames[gop.from + k]!;
-          const bytes = allFramePngs.get(entry.frameIndex);
-          if (!bytes) throw new Error(`Missing transparent PNG for WebM frame ${entry.frameIndex}.`);
-          pngSequence.push(bytes);
-        }
-        const stream = Readable.from(pngSequence);
-        await options.encodePngStream(
+        const slice = waveFrames.slice(start, start + PNG_CHUNK_SIZE);
+        const res = await options.encodeDirectPngBatch(
           {
-            outputPath: target,
-            fps,
-            frameCount: gop.count,
-            quality: options.quality,
-            videoBitrateKbps: options.videoBitrateKbps,
-            webmAlpha: true,
-            threads: threadsPerGop,
+            jobId: options.jobId,
+            project: options.input.candidate.project,
+            cameraMode: options.input.candidate.cameraMode,
+            renderSettings,
+            ...(options.input.candidate.dialogueSilence
+              ? { dialogueSilence: options.input.candidate.dialogueSilence }
+              : {}),
+            media: options.media,
+            frames: slice.map((f) => ({
+              frameIndex: f.frameIndex,
+              timeMs: f.sourceTimeMs ?? f.timeMs,
+              shotId: f.shotId,
+              shotLocalTimeMs: f.shotLocalTimeMs,
+              ...(f.compositionSampleTimeMs !== undefined && { compositionSampleTimeMs: f.compositionSampleTimeMs }),
+            })),
           },
-          stream,
           signal,
         );
-        encodedFrames += gop.count;
-        options.onProgress?.(encodedFrames);
-      }),
-    );
+        signal.throwIfAborted();
+        if (!res.ok) {
+          await cleanupWrittenGops();
+          return { status: 'fallback', reason: res.fallbackReason ?? res.error };
+        }
+        const unpacked = unpackPngBatchResult(res);
+        if (!unpacked) {
+          await cleanupWrittenGops();
+          return { status: 'fallback', reason: 'invalid-webm-png-batch' };
+        }
+        paintedFrames += res.paintedFrames;
+        for (const [k, v] of unpacked.frameToPng) wavePngs.set(k, v);
+      }
 
-    // 3. Join millisecond-aligned GOPs via lossless concat copy (~20 ms).
+      await Promise.all(
+        waveGops.map(async (gop, localIdx) => {
+          signal.throwIfAborted();
+          const idx = waveStart + localIdx;
+          const segName = `segment-${String(idx).padStart(3, '0')}.webm`;
+          gopNames[idx] = segName;
+          const target = gops.length === 1 ? outputPath : path.join(directory, segName);
+          const pngSequence: Uint8Array[] = [];
+          for (let k = 0; k < gop.count; k++) {
+            const entry = frames[gop.from + k]!;
+            const bytes = wavePngs.get(entry.frameIndex);
+            if (!bytes) throw new Error(`Missing transparent PNG for WebM frame ${entry.frameIndex}.`);
+            pngSequence.push(bytes);
+          }
+          const stream = Readable.from(pngSequence);
+          await options.encodePngStream(
+            {
+              outputPath: target,
+              fps,
+              frameCount: gop.count,
+              quality: options.quality,
+              videoBitrateKbps: options.videoBitrateKbps,
+              webmAlpha: true,
+              threads: threadsPerGop,
+            },
+            stream,
+            signal,
+          );
+          if (gops.length > 1) writtenGopPaths.push(target);
+          encodedFrames += gop.count;
+          options.onProgress?.(encodedFrames);
+        }),
+      );
+    }
+
+    // Join millisecond-aligned GOPs via lossless concat copy (~20 ms).
     if (gops.length > 1) {
       await options.joinIndependentWebmSegments(
         {
@@ -982,7 +1048,7 @@ export async function runParallelWebmAlphaBatch(options: {
       );
     }
   } catch (error) {
-    await options.fs.cleanupFinalOutputStaging(outputPath);
+    await cleanupWrittenGops();
     if (signal.aborted) throw error;
     return {
       status: 'fallback',
@@ -995,6 +1061,7 @@ export async function runParallelWebmAlphaBatch(options: {
     totalFrames: frames.length,
     paintedFrames,
     gopCount: gops.length,
+    keyFrames: gops.map((g) => g.from),
     elapsedMs: Math.round(performance.now() - startedAt),
   };
 }

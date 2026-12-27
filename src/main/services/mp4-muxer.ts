@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
+  assertSelfContainedDref,
   findBox,
   iterateMp4Boxes,
   parseEditListMediaTime,
@@ -315,9 +316,7 @@ function buildVideoTrak(
   }
 
   const stblChildren: Uint8Array[] = [stsd, encodeStts(durations)];
-  if (syncs.length > 0 && syncs.length < video.samples.length) {
-    stblChildren.push(encodeStss(syncs));
-  } else if (syncs.length > 0) {
+  if (syncs.length > 0) {
     stblChildren.push(encodeStss(syncs));
   }
   const ctts = encodeCtts(ctsOffsets);
@@ -403,7 +402,9 @@ export function buildFaststartMp4(input: {
   const videoTotalTs = video.samples.reduce((sum, s) => sum + s.duration, 0);
   const videoMs = Math.round((videoTotalTs * mvhdTimescale) / video.timescale);
   const audioTotalTs = audio ? audio.samples.reduce((sum, s) => sum + s.duration, 0) : 0;
-  const audioMs = audio ? Math.round((audioTotalTs * mvhdTimescale) / audio.sampleRate) : 0;
+  const audioEditTs = audio && audio.editMediaTime && audio.editMediaTime > 0 ? audio.editMediaTime : 0;
+  const audioEffectiveTs = Math.max(0, audioTotalTs - audioEditTs);
+  const audioMs = audio ? Math.round((audioEffectiveTs * mvhdTimescale) / audio.sampleRate) : 0;
   const movieDuration = Math.max(videoMs, audioMs);
 
   let videoPayloadBytes = 0;
@@ -483,7 +484,9 @@ export function buildFaststartAudioM4a(audio: Mp4AudioTrackInput): Uint8Array {
   const ftyp = box('ftyp', ascii('M4A '), u32(0x200), ascii('M4A isomiso2'));
   const mvhdTimescale = 1000;
   const audioTotalTs = audio.samples.reduce((sum, s) => sum + s.duration, 0);
-  const movieDuration = Math.round((audioTotalTs * mvhdTimescale) / audio.sampleRate);
+  const audioEditTs = audio.editMediaTime && audio.editMediaTime > 0 ? audio.editMediaTime : 0;
+  const audioEffectiveTs = Math.max(0, audioTotalTs - audioEditTs);
+  const movieDuration = Math.round((audioEffectiveTs * mvhdTimescale) / audio.sampleRate);
   let payloadBytes = 0;
   for (const s of audio.samples) payloadBytes += s.data.byteLength;
   const mdatHeaderBytes = payloadBytes + 8 > 0xffffffff ? 16 : 8;
@@ -540,6 +543,7 @@ function readDescriptorLen(buf: Uint8Array, start: number, end: number): { lengt
 }
 
 function extractAudioSpecificConfigFromEsds(buf: Uint8Array, start: number, end: number): Uint8Array {
+  if (start + 4 > end) throw new Error('Truncated esds box.');
   // Skip version(1) + flags(3)
   let pos = start + 4;
   while (pos < end) {
@@ -549,16 +553,22 @@ function extractAudioSpecificConfigFromEsds(buf: Uint8Array, start: number, end:
     if (bodyEnd > end) throw new Error('Truncated esds descriptor.');
     if (tag === 0x03) {
       // ES_Descriptor: ES_ID(2) + flags(1) + optional fields
+      if (next + 3 > bodyEnd) throw new Error('Truncated ES_Descriptor.');
       let inner = next + 2;
       const flags = buf[inner++]!;
       if (flags & 0x80) inner += 2; // streamDependenceFlag
-      if (flags & 0x40) inner += 1 + buf[inner]!; // URL_Flag
+      if (flags & 0x40) {
+        if (inner >= bodyEnd) throw new Error('Truncated ES_Descriptor URL length.');
+        inner += 1 + buf[inner]!; // URL_Flag
+      }
       if (flags & 0x20) inner += 2; // OCRstreamFlag
+      if (inner > bodyEnd) throw new Error('Truncated ES_Descriptor optional fields.');
       pos = inner;
       continue;
     }
     if (tag === 0x04) {
       // DecoderConfigDescriptor: 13 bytes fixed header then sub-descriptors
+      if (next + 13 > bodyEnd) throw new Error('Truncated DecoderConfigDescriptor.');
       pos = next + 13;
       continue;
     }
@@ -582,7 +592,7 @@ export function parseMp4AudioFile(bytes: Uint8Array): ParsedMp4AudioTrack {
     if (!mdia) continue;
     const mdiaChildren = iterateMp4Boxes(bytes, mdia.dataStart, mdia.dataEnd);
     const hdlr = findBox(mdiaChildren, 'hdlr');
-    if (!hdlr) continue;
+    if (!hdlr || hdlr.dataStart + 12 > hdlr.dataEnd) continue;
     const handler = String.fromCharCode(
       bytes[hdlr.dataStart + 8]!, bytes[hdlr.dataStart + 9]!,
       bytes[hdlr.dataStart + 10]!, bytes[hdlr.dataStart + 11]!,
@@ -590,22 +600,27 @@ export function parseMp4AudioFile(bytes: Uint8Array): ParsedMp4AudioTrack {
     if (handler !== 'soun') continue;
     const mdhd = findBox(mdiaChildren, 'mdhd');
     const minf = findBox(mdiaChildren, 'minf');
-    if (!mdhd || !minf) continue;
+    if (!mdhd || !minf || mdhd.dataStart + 1 > mdhd.dataEnd) continue;
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const mdhdVer = bytes[mdhd.dataStart]!;
+    if (mdhd.dataStart + (mdhdVer === 1 ? 32 : 20) > mdhd.dataEnd) {
+      throw new Error('Truncated audio mdhd box.');
+    }
     const timescale = mdhdVer === 1
       ? dv.getUint32(mdhd.dataStart + 20, false)
       : dv.getUint32(mdhd.dataStart + 12, false);
     const durationTs = mdhdVer === 1
       ? Number(dv.getBigUint64(mdhd.dataStart + 24, false))
       : dv.getUint32(mdhd.dataStart + 16, false);
-    const stbl = findBox(iterateMp4Boxes(bytes, minf.dataStart, minf.dataEnd), 'stbl');
+    const minfChildren = iterateMp4Boxes(bytes, minf.dataStart, minf.dataEnd);
+    assertSelfContainedDref(bytes, minfChildren);
+    const stbl = findBox(minfChildren, 'stbl');
     if (!stbl) continue;
     const stblChildren = iterateMp4Boxes(bytes, stbl.dataStart, stbl.dataEnd);
     const stsd = findBox(stblChildren, 'stsd');
-    if (!stsd) continue;
+    if (!stsd || stsd.dataStart + 8 > stsd.dataEnd) continue;
     const entry = iterateMp4Boxes(bytes, stsd.dataStart + 8, stsd.dataEnd)[0];
-    if (!entry || entry.type !== 'mp4a') continue;
+    if (!entry || entry.type !== 'mp4a' || entry.dataStart + 28 > entry.dataEnd) continue;
     const channels = dv.getUint16(entry.dataStart + 16, false);
     const sampleRate = dv.getUint32(entry.dataStart + 24, false) >>> 16;
     const esds = findBox(iterateMp4Boxes(bytes, entry.dataStart + 28, entry.dataEnd), 'esds');

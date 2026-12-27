@@ -7,6 +7,10 @@ function r3(value: number): number {
   return Math.round(value * 1_000);
 }
 
+function r5(value: number): number {
+  return Math.round(value * 100_000);
+}
+
 function serializeMesh(mesh: EvaluatedPinWarpMesh | null | undefined) {
   if (!mesh) return null;
   return [
@@ -31,12 +35,13 @@ export function buildDirectFrameSignature(
   captions: readonly ActiveSubtitleCaption[],
 ): string {
   const cam = camera
-    ? [r3(camera.centerX), r3(camera.centerY), r3(camera.zoom), r3(camera.rotationDeg ?? 0)]
+    ? [r3(camera.centerX), r3(camera.centerY), r5(camera.zoom), r5(camera.rotationDeg ?? 0)]
     : null;
 
   const layers = [];
   for (const layer of model.layers) {
     if (!layer.render.visible || layer.render.opacity <= 0) continue;
+    if (layer.coverageMask?.role === 'mask-layer') continue;
     const pinWarpPlan = resolvePinWarpDrawPlan(layer, layer.visual, {
       isBackground: layer.render.isBackground,
     });
@@ -49,6 +54,7 @@ export function buildDirectFrameSignature(
         part.id,
         part.asset.id,
         part.asset.sha256 ?? part.sourceUrl,
+        part.render.zIndex,
         part.drawOrder,
         r3(part.render.x),
         r3(part.render.y),
@@ -56,12 +62,12 @@ export function buildDirectFrameSignature(
         r3(part.render.height),
         r3(part.render.offsetX),
         r3(part.render.offsetY),
-        r3(part.render.scaleX),
-        r3(part.render.scaleY),
-        r3(part.render.rotationDeg),
-        r3(part.render.skewX ?? 0),
-        r3(part.render.skewY ?? 0),
-        r3(part.render.opacity),
+        r5(part.render.scaleX),
+        r5(part.render.scaleY),
+        r5(part.render.rotationDeg),
+        r5(part.render.skewX ?? 0),
+        r5(part.render.skewY ?? 0),
+        r5(part.render.opacity),
         serializeMesh(part.bitmapSkin),
       ]);
     }
@@ -78,13 +84,13 @@ export function buildDirectFrameSignature(
       r3(r.height),
       r3(r.offsetX),
       r3(r.offsetY),
-      r3(r.scaleX),
-      r3(r.scaleY),
-      r3(r.rotationDeg),
-      r3(r.skewX ?? 0),
-      r3(r.skewY ?? 0),
-      r3(r.opacity),
-      ps ? [r3(ps.a), r3(ps.b), r3(ps.c), r3(ps.d), r3(ps.tx), r3(ps.ty)] : null,
+      r5(r.scaleX),
+      r5(r.scaleY),
+      r5(r.rotationDeg),
+      r5(r.skewX ?? 0),
+      r5(r.skewY ?? 0),
+      r5(r.opacity),
+      ps ? [r5(ps.a), r5(ps.b), r5(ps.c), r5(ps.d), r3(ps.tx), r3(ps.ty)] : null,
       fx
         ? [
             fx.blend,
@@ -99,7 +105,9 @@ export function buildDirectFrameSignature(
         : null,
       serializeMesh(pinWarp),
       head ? [head.partIds, head.pivot, head.transform] : null,
-      layer.visual?.explicitCompositionCrop ? layer.visual.compositionCrop : null,
+      layer.visual?.compositionCrop
+        ? [Boolean(layer.visual.explicitCompositionCrop), layer.visual.compositionCrop]
+        : null,
       parts,
     ]);
   }

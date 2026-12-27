@@ -418,6 +418,7 @@ export class DirectStagePainter {
   ): void {
     const render = layer.render;
     if (!render.visible || render.opacity <= 0) return;
+    if (layer.coverageMask?.role === 'mask-layer') return;
     const primaryPart = layer.parts[0];
     if (!primaryPart) return;
     const projection = resolveLayerCameraTransform(layer, camera ?? undefined, model.width, model.height);
@@ -463,7 +464,7 @@ export class DirectStagePainter {
 
     const visibleParts = layer.parts
       .filter((p) => p.render.visible && p.render.opacity > 0)
-      .sort((a, b) => a.drawOrder - b.drawOrder);
+      .sort((a, b) => (a.render.zIndex - b.render.zIndex) || (a.drawOrder - b.drawOrder));
     if (visibleParts.length === 0) {
       ctx.restore();
       return;
@@ -500,23 +501,38 @@ export class DirectStagePainter {
     orderedParts: readonly StageRenderPart[],
     pinWarp: EvaluatedPinWarpMesh | null,
   ): void {
-    const headGroup = layer.visual?.headGroup ?? null;
-    if (headGroup && headGroup.partIds.length > 0 && !pinWarp) {
-      const headSet = new Set(headGroup.partIds);
-      for (const part of orderedParts) {
-        if (!headSet.has(part.id)) this.paintSinglePart(ctx, part, null);
-      }
+    // Non-explicit compositionCrop clips source pixels before spatial effects (matching StageRenderer sourceClip).
+    const sourceClip =
+      layer.visual?.compositionCrop && !layer.visual.explicitCompositionCrop
+        ? layer.visual.compositionCrop
+        : null;
+    if (sourceClip) {
       ctx.save();
-      applyKonvaTransform(ctx, visualHeadGroupRenderTransform(headGroup));
-      for (const part of orderedParts) {
-        if (headSet.has(part.id)) this.paintSinglePart(ctx, part, null);
-      }
-      ctx.restore();
-      return;
+      ctx.beginPath();
+      ctx.rect(sourceClip.x, sourceClip.y, sourceClip.width, sourceClip.height);
+      ctx.clip();
     }
+    try {
+      const headGroup = layer.visual?.headGroup ?? null;
+      if (headGroup && headGroup.partIds.length > 0 && !pinWarp) {
+        const headSet = new Set(headGroup.partIds);
+        for (const part of orderedParts) {
+          if (!headSet.has(part.id)) this.paintSinglePart(ctx, part, part.bitmapSkin ?? null);
+        }
+        ctx.save();
+        applyKonvaTransform(ctx, visualHeadGroupRenderTransform(headGroup));
+        for (const part of orderedParts) {
+          if (headSet.has(part.id)) this.paintSinglePart(ctx, part, part.bitmapSkin ?? null);
+        }
+        ctx.restore();
+        return;
+      }
 
-    for (const part of orderedParts) {
-      this.paintSinglePart(ctx, part, pinWarp ?? part.bitmapSkin ?? null);
+      for (const part of orderedParts) {
+        this.paintSinglePart(ctx, part, pinWarp ?? part.bitmapSkin ?? null);
+      }
+    } finally {
+      if (sourceClip) ctx.restore();
     }
   }
 

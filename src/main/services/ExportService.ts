@@ -937,6 +937,9 @@ export class ExportService {
       const hasVideoMedia = input.media.some((entry) => entry.kind === 'video');
       const solidClear = !(input.candidate.pngSequence?.transparent ||
         ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
+      const pngEditorialScope =
+        input.candidate.scope?.kind === 'sequence' ||
+        Boolean(input.candidate.project.activeEditorialSequenceId);
       const canUseDirectPngBatch = Boolean(
         process.env.PANDA_STAGE_EXPORT_DIRECT_BATCH !== '0' &&
         typeof this.renderer.encodeDirectPngBatch === 'function' &&
@@ -944,7 +947,7 @@ export class ExportService {
         !observationRegion &&
         !schedule.selectedLayer &&
         !input.candidate.stageSize &&
-        !input.candidate.project.activeEditorialSequenceId &&
+        !pngEditorialScope &&
         !this.renderer.directTargetOutput,
       );
 
@@ -952,6 +955,8 @@ export class ExportService {
       if (canUseDirectPngBatch && this.renderer.encodeDirectPngBatch) {
         const localProject = { ...input.candidate.project, shots: schedule.shots };
         const sourceProject = this.pngSourceProject(input, localProject);
+        const cleanupPng = (fileName: string) =>
+          rm(path.join(directory, prefix + fileName.slice('frame'.length)), { force: true });
         directPngResult = await runDirectPngSequenceBatch({
           jobId: active.jobId,
           project: sourceProject,
@@ -963,6 +968,7 @@ export class ExportService {
           frames: [...schedule.frames()],
           encodeDirectPngBatch: this.renderer.encodeDirectPngBatch.bind(this.renderer),
           writeFrame: writePng,
+          cleanupFrame: cleanupPng,
           signal: active.controller.signal,
           onProgress: (completed) => {
             record.completedFrames = Math.min(record.totalFrames, completed);
@@ -979,6 +985,7 @@ export class ExportService {
       if (directPngResult?.status === 'completed') {
         record.completedFrames = record.totalFrames;
       } else {
+        record.completedFrames = 0;
         const fallbackResult = await this.renderPngExportFrames(
           active,
           record,
@@ -1918,6 +1925,9 @@ export class ExportService {
         'videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined && adapter.probeRawH264Encoder);
       const wantsEdition = !idle && !('audio' in settings && !settings.audio);
       const segmentPreference = process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4;
+      const editorialScope = exportScope?.kind === 'sequence' ||
+        (Boolean(project.activeEditorialSequenceId) && (!exportScope || exportScope.kind === 'project' ||
+          exportScope.kind === 'range' && exportScope.sampleDurationMs === undefined));
       const directBatchPreference = process.env.PANDA_STAGE_EXPORT_DIRECT_BATCH;
       const directQuality = 'quality' in settings ? settings.quality : undefined;
       const directBitrateOverride = 'videoBitrateKbps' in settings ? settings.videoBitrateKbps : undefined;
@@ -1929,7 +1939,7 @@ export class ExportService {
         !mayProbeHardware &&
         !input.candidate.stageSize &&
         !input.candidate.actorDelivery &&
-        !project.activeEditorialSequenceId &&
+        !editorialScope &&
         !this.renderer.directTargetOutput &&
         typeof this.renderer.encodeDirectVideoBatch === 'function' &&
         'format' in settings &&
@@ -1941,9 +1951,6 @@ export class ExportService {
       const directEncoderIdentity = mayUseDirectBatch
         ? `direct-webcodecs-h264-v1:${directBitrateKbps}`
         : undefined;
-      const editorialScope = exportScope?.kind === 'sequence' ||
-        (Boolean(project.activeEditorialSequenceId) && (!exportScope || exportScope.kind === 'project' ||
-          exportScope.kind === 'range' && exportScope.sampleDurationMs === undefined));
       // Session evidence is only a scheduling hint. Each staged segment must
       // still pass the usual byte, timing and renderer checks before reuse.
       const mayReuseSegments = !idle && !!this.lastDecodedSegments && segmentPreference !== '0' &&
@@ -2425,6 +2432,7 @@ export class ExportService {
         videoSupply,
       );
       let segmented: FrameExportMetrics | undefined;
+      let usedDirectBatch = false;
       let firstSegment: IdleRenderResult['firstSegment'];
       if (mayUseDirectBatch && !restoredVideo && !videoSupply && !h264Encoder && this.renderer.encodeDirectVideoBatch) {
         const directRoute = JSON.stringify([
@@ -2445,6 +2453,7 @@ export class ExportService {
           const batchStartedAt = performance.now();
           const memStart = process.memoryUsage();
           const sealedIdleSegments: RetainedIdleSegment[] = [];
+          let lastDirectCompleted = 0;
           if (idle) active.idleProgress?.(record.completedFrames, record.totalFrames, undefined, undefined, []);
           try {
             const directResult = await runDirectWebCodecsBatch({
@@ -2484,11 +2493,15 @@ export class ExportService {
               verifyRoute: () =>
                 !this.visualIntermediate?.active || checkpointPath === this.renderer.visualCacheIdentity,
               onProgress: (completed) => {
+                const delta = Math.max(0, completed - lastDirectCompleted);
+                lastDirectCompleted = completed;
+                framesInTurn += delta;
                 record.completedFrames = Math.min(record.totalFrames, completed);
                 this.emit(record);
               },
             });
             if (directResult.status === 'completed') {
+              usedDirectBatch = true;
               closedStarts = directResult.closedStarts;
               renderedFrames = directResult.paintedFrames;
               encoderInputFrames = directResult.uniqueFrames;
@@ -2518,10 +2531,11 @@ export class ExportService {
               };
               record.diagnostics = [
                 ...(record.diagnostics ?? []),
-                `已启用零拷贝多 Worker 直绘编码（${directResult.codec}，${directResult.hardwareAccelerated ? '硬件加速' : `${directResult.workerCount} Worker`}，P-Skip 折叠 ${directResult.pskipFrames} 帧）。`,
+                `已启用零拷贝多 Worker 直绘编码（${directResult.codec}，${directResult.hardwareAccelerated ? '硬件优先' : `${directResult.workerCount} Worker`}，P-Skip 折叠 ${directResult.pskipFrames} 帧）。`,
               ];
               mark('independentSegmentsMs');
             } else {
+              record.completedFrames = 0;
               fallbacks.push('direct-batch:' + directResult.reason);
               encoderIdentity = checkpoint && !h264Encoder
                 ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
@@ -2530,6 +2544,7 @@ export class ExportService {
           } catch {
             this.throwIfCancelled(active);
             await this.fileSystem.cleanupFinalOutputStaging(silentVideoPath);
+            record.completedFrames = 0;
             fallbacks.push('direct-batch-error');
             encoderIdentity = checkpoint && !h264Encoder
               ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
@@ -2538,6 +2553,7 @@ export class ExportService {
         }
       }
       let verifiedWebmPicture: { frames: string[]; keyFrames: number[] } | undefined;
+      let attemptedWebmSegments = false;
       if (
         !segmented &&
         !restoredVideo &&
@@ -2546,7 +2562,7 @@ export class ExportService {
         !videoSupply &&
         !input.candidate.stageSize &&
         !input.candidate.actorDelivery &&
-        !project.activeEditorialSequenceId &&
+        !editorialScope &&
         !this.renderer.directTargetOutput &&
         directBatchPreference !== '0' &&
         typeof this.renderer.encodeDirectPngBatch === 'function' &&
@@ -2579,9 +2595,20 @@ export class ExportService {
           return { status: 'fallback' as const, reason: 'parallel-webm-error' };
         });
         if (webmRes.status === 'completed') {
+          attemptedWebmSegments = true;
           renderedFrames = webmRes.paintedFrames;
           encoderInputFrames = webmRes.totalFrames;
           record.completedFrames = record.totalFrames;
+          if (audioMixPlan && adapter.inspectIndependentWebm) {
+            const inspected = await adapter.inspectIndependentWebm(silentVideoPath, {
+              width: settings.width,
+              height: settings.height,
+              frameCount: record.totalFrames,
+              fps: settings.fps,
+              keyFrames: webmRes.keyFrames,
+            }, signal);
+            verifiedWebmPicture = { frames: inspected.frames, keyFrames: webmRes.keyFrames };
+          }
           const memEnd = process.memoryUsage();
           segmented = {
             peakPendingWrites: 0,
@@ -2602,10 +2629,10 @@ export class ExportService {
           ];
           mark('independentSegmentsMs');
         } else {
+          record.completedFrames = 0;
           fallbacks.push('parallel-webm:' + webmRes.reason);
         }
       }
-      let attemptedWebmSegments = false;
       const webmSegments = Boolean(webmAlpha && !idle && !videoSupply && record.totalFrames > settings.fps * 2 &&
         adapter.encodePngStream && adapter.inspectIndependentWebm && adapter.joinIndependentWebmSegments && cachePlan?.slotLimit !== 0);
       const foregroundPredictionReads: IdlePredictionEvent[] = [];
@@ -2837,7 +2864,7 @@ export class ExportService {
       }
       // No remaining branch can restart capture. A short observation can
       // now lease the same renderer while the independent media work settles.
-      const encodedToRetain = segmented && !shotPayload ? undefined : getEncodedCheckpoint();
+      const encodedToRetain = segmented && !shotPayload && !usedDirectBatch ? undefined : getEncodedCheckpoint();
       if (rendererPrepared) this.renderer.releaseJob?.(active.jobId);
       rendererPrepared = false;
       active.frameRendererReleased = true;

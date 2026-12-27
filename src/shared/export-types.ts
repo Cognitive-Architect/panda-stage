@@ -325,11 +325,33 @@ export const ExportEncodeAacResultSchema = z.discriminatedUnion('ok', [
       sampleRate: z.literal(48_000),
       channels: z.literal(2),
       audioSpecificConfig: z.instanceof(Uint8Array).refine((b) => b.byteLength >= 2 && b.byteLength <= 64),
-      sampleDurations: z.array(z.number().int().positive()),
-      sampleSizes: z.array(z.number().int().positive()),
-      payload: z.instanceof(Uint8Array),
+      sampleDurations: z.array(z.number().int().positive()).min(1),
+      sampleSizes: z.array(z.number().int().positive()).min(1),
+      payload: z.instanceof(Uint8Array).refine(
+        (b) => b.byteLength > 0 && b.byteLength <= 128 * 1024 * 1024,
+        'AAC payload exceeds byte budget.',
+      ),
     })
-    .strict(),
+    .strict()
+    .superRefine((res, context) => {
+      if (res.sampleDurations.length !== res.sampleSizes.length) {
+        context.addIssue({
+          code: 'custom',
+          message: 'AAC sampleDurations and sampleSizes lengths must match.',
+          path: ['sampleSizes'],
+        });
+        return;
+      }
+      let totalSize = 0;
+      for (let i = 0; i < res.sampleSizes.length; i++) totalSize += res.sampleSizes[i]!;
+      if (totalSize !== res.payload.byteLength) {
+        context.addIssue({
+          code: 'custom',
+          message: 'AAC sampleSizes sum must equal payload byteLength.',
+          path: ['payload'],
+        });
+      }
+    }),
   z
     .object({
       requestId: JobIdSchema,
@@ -375,7 +397,17 @@ export const ExportEncodeVideoBatchRequestSchema = z
     media: z.array(ExportLoadFormalMediaSchema).max(2_048),
     segments: z.array(ExportVideoBatchSegmentSpecSchema).min(1).max(2_048),
   })
-  .strict();
+  .strict()
+  .superRefine((request, context) => {
+    const totalBytes = request.media.reduce((total, entry) => total + entry.bytes.byteLength, 0);
+    if (totalBytes > 256 * 1024 * 1024) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Formal export media exceeds its total byte budget.',
+        path: ['media'],
+      });
+    }
+  });
 
 export const ExportEncodedVideoBatchSegmentSchema = z
   .object({
@@ -386,12 +418,48 @@ export const ExportEncodedVideoBatchSegmentSchema = z
     totalFrames: z.number().int().positive(),
     uniqueFrames: z.number().int().positive(),
     paintedFrames: z.number().int().positive(),
-    chunks: z.instanceof(Uint8Array),
-    chunkSizes: z.array(z.number().int().positive()),
-    chunkFlags: z.array(z.number().int().min(0).max(255)),
-    chunkRepeatCounts: z.array(z.number().int().positive()),
+    chunks: z.instanceof(Uint8Array).refine(
+      (b) => b.byteLength > 0 && b.byteLength <= 128 * 1024 * 1024,
+      'Encoded video batch segment exceeds byte budget.',
+    ),
+    chunkSizes: z.array(z.number().int().positive()).min(1),
+    chunkFlags: z.array(z.number().int().min(0).max(255)).min(1),
+    chunkRepeatCounts: z.array(z.number().int().positive()).min(1),
   })
-  .strict();
+  .strict()
+  .superRefine((seg, context) => {
+    if (
+      seg.chunkSizes.length !== seg.chunkFlags.length ||
+      seg.chunkSizes.length !== seg.chunkRepeatCounts.length
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Encoded video batch chunk metadata array lengths must match.',
+        path: ['chunkSizes'],
+      });
+      return;
+    }
+    let totalBytes = 0;
+    let totalRepeats = 0;
+    for (let i = 0; i < seg.chunkSizes.length; i++) {
+      totalBytes += seg.chunkSizes[i]!;
+      totalRepeats += seg.chunkRepeatCounts[i]!;
+    }
+    if (totalBytes !== seg.chunks.byteLength) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Encoded video batch chunkSizes sum must equal chunks byteLength.',
+        path: ['chunks'],
+      });
+    }
+    if (totalRepeats !== seg.totalFrames) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Encoded video batch chunkRepeatCounts sum must equal totalFrames.',
+        path: ['totalFrames'],
+      });
+    }
+  });
 
 export const ExportEncodeVideoBatchResultSchema = z.discriminatedUnion('ok', [
   z
@@ -440,7 +508,17 @@ export const ExportEncodePngBatchRequestSchema = z
     media: z.array(ExportLoadFormalMediaSchema).max(2_048),
     frames: z.array(ExportVideoBatchFrameSchema).min(1).max(256),
   })
-  .strict();
+  .strict()
+  .superRefine((request, context) => {
+    const totalBytes = request.media.reduce((total, entry) => total + entry.bytes.byteLength, 0);
+    if (totalBytes > 256 * 1024 * 1024) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Formal export media exceeds its total byte budget.',
+        path: ['media'],
+      });
+    }
+  });
 
 export const ExportEncodePngBatchResultSchema = z.discriminatedUnion('ok', [
   z
@@ -452,12 +530,44 @@ export const ExportEncodePngBatchResultSchema = z.discriminatedUnion('ok', [
       paintedFrames: z.number().int().positive(),
       paintMs: z.number().nonnegative(),
       encodeMs: z.number().nonnegative(),
-      frameIndices: z.array(FrameIndexSchema),
-      frameUniqueMap: z.array(z.number().int().nonnegative()),
-      uniquePngs: z.instanceof(Uint8Array),
-      uniquePngSizes: z.array(z.number().int().positive()),
+      frameIndices: z.array(FrameIndexSchema).min(1),
+      frameUniqueMap: z.array(z.number().int().nonnegative()).min(1),
+      uniquePngs: z.instanceof(Uint8Array).refine(
+        (b) => b.byteLength > 0 && b.byteLength <= 256 * 1024 * 1024,
+        'PNG batch payload exceeds byte budget.',
+      ),
+      uniquePngSizes: z.array(z.number().int().positive()).min(1),
     })
-    .strict(),
+    .strict()
+    .superRefine((res, context) => {
+      if (res.frameIndices.length !== res.frameUniqueMap.length) {
+        context.addIssue({
+          code: 'custom',
+          message: 'PNG batch frameIndices and frameUniqueMap lengths must match.',
+          path: ['frameUniqueMap'],
+        });
+        return;
+      }
+      let totalBytes = 0;
+      for (let i = 0; i < res.uniquePngSizes.length; i++) totalBytes += res.uniquePngSizes[i]!;
+      if (totalBytes !== res.uniquePngs.byteLength) {
+        context.addIssue({
+          code: 'custom',
+          message: 'PNG batch uniquePngSizes sum must equal uniquePngs byteLength.',
+          path: ['uniquePngs'],
+        });
+      }
+      for (let i = 0; i < res.frameUniqueMap.length; i++) {
+        if (res.frameUniqueMap[i]! >= res.uniquePngSizes.length) {
+          context.addIssue({
+            code: 'custom',
+            message: 'PNG batch frameUniqueMap index out of range.',
+            path: ['frameUniqueMap', i],
+          });
+          break;
+        }
+      }
+    }),
   z
     .object({
       requestId: JobIdSchema,

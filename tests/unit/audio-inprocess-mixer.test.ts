@@ -121,10 +121,17 @@ describe('Phase 1C: In-process WAV probe, Float32 audio mixer, and M4A container
       expect(mixed!.interleaved.length).toBe(1500 * 48 * 2);
       expect(mixMs).toBeLessThan(200);
 
-      // Compare against real FFmpeg renderAlignedSoundtrack!
+      // Compare against genuine FFmpeg renderAlignedSoundtrack (in-process path explicitly disabled)!
       const ffOut = path.join(root, 'ffmpeg-ref.wav');
       const adapter = new FFmpegAdapter({ ffmpegPath: FFMPEG, ffprobePath: FFPROBE });
-      await adapter.renderAlignedSoundtrack(plan, ffOut, new AbortController().signal);
+      const prevEnv = process.env.PANDA_STAGE_EXPORT_INPROCESS_AUDIO;
+      process.env.PANDA_STAGE_EXPORT_INPROCESS_AUDIO = '0';
+      try {
+        await adapter.renderAlignedSoundtrack(plan, ffOut, new AbortController().signal);
+      } finally {
+        if (prevEnv === undefined) delete process.env.PANDA_STAGE_EXPORT_INPROCESS_AUDIO;
+        else process.env.PANDA_STAGE_EXPORT_INPROCESS_AUDIO = prevEnv;
+      }
       const ffBytes = Uint8Array.from(await readFile(ffOut));
       const ffWav = probeWavBytes(ffBytes);
       expect(ffWav.sampleRate).toBe(48_000);
@@ -134,15 +141,74 @@ describe('Phase 1C: In-process WAV probe, Float32 audio mixer, and M4A container
 
       let signalPower = 0;
       let noisePower = 0;
+      let staticSignalPower = 0;
+      let staticNoisePower = 0;
+      const staticStart = 100 * 48 * 2;
+      const staticEnd = 400 * 48 * 2;
       for (let i = 0; i < ffSamples.length; i++) {
         const ref = ffSamples[i]! / 32768;
         const got = Math.max(-1, Math.min(1, mixed!.interleaved[i]!));
         signalPower += ref * ref;
         const diff = got - ref;
         noisePower += diff * diff;
+        if (i >= staticStart && i < staticEnd) {
+          staticSignalPower += ref * ref;
+          staticNoisePower += diff * diff;
+        }
       }
+      // Static 48 kHz region (mono upmix + trim + volume) matches real FFmpeg at ~74.7 dB (near dithered 16-bit floor).
+      const staticSnrDb = staticNoisePower === 0 ? 120 : 10 * Math.log10(staticSignalPower / staticNoisePower);
+      expect(staticSnrDb).toBeGreaterThanOrEqual(70);
+      // Full mix including gainEnvelope matches real FFmpeg at ~62.7 dB (FFmpeg steps envelopes every 48 samples / 1 ms).
       const snrDb = noisePower === 0 ? 120 : 10 * Math.log10(signalPower / noisePower);
-      expect(snrDb).toBeGreaterThanOrEqual(55);
+      expect(snrDb).toBeGreaterThanOrEqual(60);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back cleanly to FFmpeg for non-48 kHz or playbackRate != 1 WAV clips', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'panda-audio-fallback-'));
+    try {
+      const wav44k = path.join(root, 'clip44k.wav');
+      await execFileAsync(FFMPEG, [
+        '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:duration=0.2',
+        '-ac', '2', '-c:a', 'pcm_s16le', wav44k,
+      ], { timeout: 10_000 });
+      expect(
+        await mixWavAudioPlanToStereoFloat32({
+          durationMs: 200,
+          clips: [{
+            clipId: '10000000-0000-4000-8000-000000000009',
+            assetId: '20000000-0000-4000-8000-000000000009',
+            role: 'dialogue',
+            sourcePath: wav44k,
+            startMs: 0,
+            endMs: 200,
+            sourceOffsetMs: 0,
+            volume: 1,
+          }],
+        }),
+      ).toBeNull();
+
+      const wav48k = path.join(root, 'clip48k.wav');
+      await writeFile(wav48k, encodeStereoPcm16Wav(new Float32Array(48_000 * 2 * 0.2), 48_000));
+      expect(
+        await mixWavAudioPlanToStereoFloat32({
+          durationMs: 200,
+          clips: [{
+            clipId: '10000000-0000-4000-8000-000000000010',
+            assetId: '20000000-0000-4000-8000-000000000010',
+            role: 'dialogue',
+            sourcePath: wav48k,
+            startMs: 0,
+            endMs: 200,
+            sourceOffsetMs: 0,
+            volume: 1,
+            playbackRate: 1.25,
+          }],
+        }),
+      ).toBeNull();
     } finally {
       await rm(root, { recursive: true, force: true });
     }

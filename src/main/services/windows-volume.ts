@@ -34,8 +34,9 @@ interface PendingCommand {
 }
 
 class PersistentWindowsNativeHelper {
-  private exePromise: Promise<string | undefined> | null = null;
+  private readonly exeCache = new Map<string, Promise<string | undefined>>();
   private child: HelperChildProcess | null = null;
+  private childExe: string | null = null;
   private buffer = '';
   private pending: PendingCommand | null = null;
   private queue: Promise<unknown> = Promise.resolve();
@@ -66,6 +67,7 @@ class PersistentWindowsNativeHelper {
     }
     const child = this.child;
     this.child = null;
+    this.childExe = null;
     this.buffer = '';
     if (this.pending) {
       clearTimeout(this.pending.timer);
@@ -129,14 +131,22 @@ class PersistentWindowsNativeHelper {
   }
 
   private async ensureChild(resources?: string): Promise<HelperChildProcess> {
-    if (this.child && !this.child.killed && this.child.exitCode === null) {
-      return this.child;
+    const cacheKey = resources ?? '';
+    let exePromise = this.exeCache.get(cacheKey);
+    if (!exePromise) {
+      exePromise = this.resolveHelperExecutable(resources);
+      this.exeCache.set(cacheKey, exePromise);
     }
-    this.exePromise ??= this.resolveHelperExecutable(resources);
-    const exe = await this.exePromise;
+    const exe = await exePromise;
     if (!exe) {
-      this.exePromise = null;
+      this.exeCache.delete(cacheKey);
       throw new Error('Windows native helper executable unavailable.');
+    }
+    if (this.child && !this.child.killed && this.child.exitCode === null) {
+      if (this.childExe === exe) {
+        return this.child;
+      }
+      this.dispose();
     }
     const child = spawn(exe, ['--serve'], {
       windowsHide: true,
@@ -177,6 +187,7 @@ class PersistentWindowsNativeHelper {
     child.once('error', onExit);
     child.once('exit', onExit);
     this.child = child;
+    this.childExe = exe;
     this.buffer = '';
     return child;
   }
@@ -196,26 +207,29 @@ class PersistentWindowsNativeHelper {
       this.idleTimer = null;
     }
     return await new Promise<string>((resolve, reject) => {
-      const onAbort = () => {
-        if (this.pending?.resolve === resolve) {
-          clearTimeout(this.pending.timer);
-          this.pending = null;
-        }
-        reject(signal?.reason instanceof Error ? signal.reason : new Error('Aborted'));
-      };
       const cleanup = () => {
         signal?.removeEventListener('abort', onAbort);
       };
+      const onAbort = () => {
+        if (this.pending === entry) {
+          clearTimeout(entry.timer);
+          this.pending = null;
+        }
+        // Always terminate the persistent child on abort so any late unread
+        // response line from this request cannot desynchronize subsequent calls.
+        this.dispose();
+        reject(signal?.reason instanceof Error ? signal.reason : new Error('Aborted'));
+      };
       const timer = setTimeout(() => {
         cleanup();
-        if (this.pending?.resolve === resolve) {
+        if (this.pending === entry) {
           this.pending = null;
         }
         this.dispose();
         reject(new Error('Windows native helper timed out.'));
       }, HELPER_REQUEST_TIMEOUT_MS);
       timer.unref();
-      this.pending = {
+      const entry: PendingCommand = {
         resolve: (value) => {
           cleanup();
           resolve(value);
@@ -226,13 +240,13 @@ class PersistentWindowsNativeHelper {
         },
         timer,
       };
+      this.pending = entry;
       signal?.addEventListener('abort', onAbort, { once: true });
       child.stdin.write(`${command}\n`, (err) => {
-        if (err && this.pending) {
-          const active = this.pending;
+        if (err && this.pending === entry) {
           this.pending = null;
-          clearTimeout(active.timer);
-          active.reject(err);
+          clearTimeout(entry.timer);
+          entry.reject(err);
         }
       });
     });

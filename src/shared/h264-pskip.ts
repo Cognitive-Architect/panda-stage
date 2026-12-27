@@ -7,8 +7,14 @@ export interface Mp4ExpandedVideoSample {
 
 export interface ParsedAvccPSkipParams {
   readonly nalLengthSize: 1 | 2 | 3 | 4;
+  readonly numSps: number;
+  readonly numPps: number;
   readonly profileIdc: number;
   readonly levelIdc: number;
+  readonly chromaFormatIdc: number;
+  readonly separateColourPlaneFlag: boolean;
+  readonly bitDepthLuma: number;
+  readonly bitDepthChroma: number;
   readonly ppsId: number;
   readonly log2MaxFrameNum: number;
   readonly picOrderCntType: number;
@@ -190,11 +196,11 @@ export function readH264Sequence(spsNalu: Uint8Array) {
   sps.readBits(8); // constraint flags
   const levelIdc = sps.readBits(8);
   sps.readUE(); // seq_parameter_set_id
-  let chromaFormatIdc = 1, bitDepthLuma = 8, bitDepthChroma = 8;
+  let chromaFormatIdc = 1, separateColourPlaneFlag = false, bitDepthLuma = 8, bitDepthChroma = 8;
   if (HIGH_PROFILES.has(profileIdc)) {
     chromaFormatIdc = sps.readUE();
     if (chromaFormatIdc > 3) throw new Error('Invalid AVC chroma format.');
-    if (chromaFormatIdc === 3) sps.readBits(1);
+    if (chromaFormatIdc === 3) separateColourPlaneFlag = sps.readBits(1) === 1;
     bitDepthLuma += sps.readUE();
     bitDepthChroma += sps.readUE();
     sps.readBits(1); // qpprime_y_zero_transform_bypass_flag
@@ -236,7 +242,7 @@ export function readH264Sequence(spsNalu: Uint8Array) {
     width -= (sps.readUE() + sps.readUE()) * unitX;
     height -= (sps.readUE() + sps.readUE()) * unitY;
   }
-  return { profileIdc, levelIdc, chromaFormatIdc, bitDepthLuma, bitDepthChroma, width, height,
+  return { profileIdc, levelIdc, chromaFormatIdc, separateColourPlaneFlag, bitDepthLuma, bitDepthChroma, width, height,
     log2MaxFrameNum, picOrderCntType, log2MaxPocLsb, maxNumRefFrames, picWidthInMbs, picHeightInMapUnits, frameMbsOnlyFlag };
 }
 
@@ -270,7 +276,8 @@ export function parseAvccPSkipParams(avcC: Uint8Array): ParsedAvccPSkipParams | 
     const ppsNalu = avcC.subarray(cursor, cursor + ppsLen);
     if (ppsNalu.length < 2 || (ppsNalu[0]! & 0x1f) !== 8) return null;
 
-    const { profileIdc, levelIdc, log2MaxFrameNum, picOrderCntType, log2MaxPocLsb,
+    const { profileIdc, levelIdc, chromaFormatIdc, separateColourPlaneFlag, bitDepthLuma, bitDepthChroma,
+      log2MaxFrameNum, picOrderCntType, log2MaxPocLsb,
       maxNumRefFrames, picWidthInMbs, picHeightInMapUnits, frameMbsOnlyFlag } = readH264Sequence(spsNalu);
 
     // Parse PPS RBSP
@@ -295,8 +302,14 @@ export function parseAvccPSkipParams(avcC: Uint8Array): ParsedAvccPSkipParams | 
 
     return {
       nalLengthSize,
+      numSps,
+      numPps,
       profileIdc,
       levelIdc,
+      chromaFormatIdc,
+      separateColourPlaneFlag,
+      bitDepthLuma,
+      bitDepthChroma,
       ppsId,
       log2MaxFrameNum,
       picOrderCntType,
@@ -335,6 +348,12 @@ export function resolveAvccPSkipMode(avcC: Uint8Array): {
   const params = parseAvccPSkipParams(avcC);
   if (!params) return null;
   if (
+    params.numSps !== 1 ||
+    params.numPps !== 1 ||
+    params.chromaFormatIdc !== 1 ||
+    params.separateColourPlaneFlag ||
+    params.bitDepthLuma !== 8 ||
+    params.bitDepthChroma !== 8 ||
     !params.frameMbsOnlyFlag ||
     params.entropyCodingModeFlag !== 0 ||
     params.bottomFieldPicOrderInFramePresentFlag ||
@@ -416,11 +435,12 @@ function patchAvccAccessUnitSliceHeaders(
   au: Uint8Array,
   params: ParsedAvccPSkipParams,
   patch: { readonly frameNum?: number; readonly pocLsb?: number },
-): { data: Uint8Array; isReference: boolean; hasVcl: boolean } {
+): { data: Uint8Array; isReference: boolean; hasVcl: boolean; hasBSlice: boolean } {
   const nals: Uint8Array[] = [];
   let cursor = 0;
   let isReference = false;
   let hasVcl = false;
+  let hasBSlice = false;
   let modified = false;
 
   while (cursor + params.nalLengthSize <= au.length) {
@@ -441,15 +461,17 @@ function patchAvccAccessUnitSliceHeaders(
     hasVcl = true;
     if (nalRefIdc > 0) isReference = true;
 
+    const rbsp = stripEmulationPrevention(nalu.subarray(1));
+    const reader = new BitReader(rbsp);
+    reader.readUE(); // first_mb_in_slice
+    const sliceType = reader.readUE(); // slice_type
+    if (sliceType % 5 === 1) {
+      hasBSlice = true;
+    }
     if (patch.frameNum === undefined && patch.pocLsb === undefined) {
       nals.push(nalu);
       continue;
     }
-
-    const rbsp = stripEmulationPrevention(nalu.subarray(1));
-    const reader = new BitReader(rbsp);
-    reader.readUE(); // first_mb_in_slice
-    reader.readUE(); // slice_type
     reader.readUE(); // pic_parameter_set_id
     const frameNumBitPos = reader.bitPos;
     const existingFrameNum = reader.readBits(params.log2MaxFrameNum);
@@ -479,8 +501,11 @@ function patchAvccAccessUnitSliceHeaders(
       nals.push(nalu);
     }
   }
+  if (cursor !== au.length) {
+    throw new Error('Malformed AVCC access unit trailing bytes.');
+  }
 
-  if (!modified) return { data: au, isReference, hasVcl };
+  if (!modified) return { data: au, isReference, hasVcl, hasBSlice };
   let totalBytes = 0;
   for (const nalu of nals) totalBytes += params.nalLengthSize + nalu.length;
   const out = new Uint8Array(totalBytes);
@@ -491,7 +516,7 @@ function patchAvccAccessUnitSliceHeaders(
     out.set(nalu, off);
     off += nalu.length;
   }
-  return { data: out, isReference, hasVcl };
+  return { data: out, isReference, hasVcl, hasBSlice };
 }
 
 /**
@@ -534,12 +559,18 @@ export function expandAvccGopWithPSkip(
     }
 
     if (mode === 'poc0-nonref') {
+      // ITU-T H.264 §8.2.1.1: non-reference P-Skips do not update prevPicOrderCntLsb,
+      // so the POC delta 2*(repeatCount - 1) must stay strictly below MaxPicOrderCntLsb / 2.
+      const maxNonRefSkips = (1 << (params.log2MaxPocLsb - 2)) - 1;
+      if (run.repeatCount - 1 > maxNonRefSkips) {
+        return null;
+      }
       const pocLsb = (outputFrameIndex * 2) & pocLsbMask;
       const patched = patchAvccAccessUnitSliceHeaders(run.data, params, { pocLsb });
-      if (!patched.hasVcl) return null;
+      if (!patched.hasVcl || patched.hasBSlice || !patched.isReference) return null;
       if (run.isSync) {
         refFrameNum = 1;
-      } else if (patched.isReference) {
+      } else {
         refFrameNum = (refFrameNum + 1) & frameNumMask;
       }
       samples.push({
@@ -567,7 +598,7 @@ export function expandAvccGopWithPSkip(
     } else {
       const frameNum = run.isSync ? 0 : refFrameNum;
       const patched = patchAvccAccessUnitSliceHeaders(run.data, params, { frameNum });
-      if (!patched.hasVcl || !patched.isReference) return null;
+      if (!patched.hasVcl || patched.hasBSlice || !patched.isReference) return null;
       refFrameNum = (frameNum + 1) & frameNumMask;
       samples.push({
         data: patched.data,

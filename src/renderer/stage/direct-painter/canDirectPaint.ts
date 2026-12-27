@@ -5,6 +5,7 @@ export interface DirectPaintModelOptions {
   readonly hasTransition?: boolean;
   readonly hasCoverageMasks?: boolean;
   readonly hasOcclusionSplits?: boolean;
+  readonly hasExplicitBackground?: boolean;
   readonly outputLayerId?: string;
 }
 
@@ -29,6 +30,10 @@ export function canDirectPaintModel(
 
   for (const layer of model.layers) {
     if (!layer.render.visible) continue;
+    if (layer.coverageMask?.role === 'mask-layer') continue;
+    if (options.hasExplicitBackground && layer.visualEffects?.blend && layer.visualEffects.blend !== 'normal') {
+      return { supported: false, reason: 'explicit-background-blend' };
+    }
     if (layer.effectStack && layer.effectStack.length > 0) {
       return { supported: false, reason: 'effect-stack' };
     }
@@ -121,6 +126,8 @@ export function buildLocalEffectsCacheKey(
   const headKey = head
     ? [head.partIds, head.pivot, head.transform]
     : null;
-  const cropKey = layer.visual?.explicitCompositionCrop ? layer.visual.compositionCrop : null;
+  const cropKey = layer.visual?.compositionCrop
+    ? [Boolean(layer.visual.explicitCompositionCrop), layer.visual.compositionCrop]
+    : null;
   return JSON.stringify([layer.id, parts, fx, warpKey, headKey, cropKey]);
 }

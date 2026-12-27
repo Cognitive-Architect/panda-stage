@@ -49,7 +49,7 @@ async function selectWebCodecsH264Config(
       framerate: fps,
       bitrate: bitrateKbps * 1_000,
       hardwareAcceleration: c.hardwareAcceleration,
-      latencyMode: 'quality',
+      latencyMode: 'realtime',
       avc: { format: 'avc' },
     };
     try {
@@ -113,6 +113,31 @@ export class DirectBatchCoordinator {
   private readonly configCache = new Map<string, DirectBatchWorkerEncoderConfig | null>();
   private activeJobId: string | null = null;
   private cancelledJobs = new Set<string>();
+  private serialChain: Promise<void> = Promise.resolve();
+
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.serialChain.then(fn, fn);
+    this.serialChain = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private terminateWorkers(targets: readonly Worker[]): void {
+    const targetSet = new Set(targets);
+    for (const worker of targets) {
+      worker.onmessage = null;
+      worker.onerror = null;
+      try {
+        worker.terminate();
+      } catch {
+        /* ignore */
+      }
+    }
+    for (let i = this.workers.length - 1; i >= 0; i--) {
+      if (targetSet.has(this.workers[i]!)) {
+        this.workers.splice(i, 1);
+      }
+    }
+  }
 
   private ensureWorkers(count: number): Worker[] {
     while (this.workers.length < count) {
@@ -138,8 +163,13 @@ export class DirectBatchCoordinator {
   }
 
   async encodeBatch(request: ExportEncodeVideoBatchRequest): Promise<ExportEncodeVideoBatchResult> {
+    return this.runSerialized(() => this.encodeBatchInternal(request));
+  }
+
+  private async encodeBatchInternal(request: ExportEncodeVideoBatchRequest): Promise<ExportEncodeVideoBatchResult> {
     const { requestId, jobId, renderSettings, bitrateKbps, segments } = request;
     if (this.cancelledJobs.has(jobId)) {
+      this.cancelledJobs.delete(jobId);
       return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
     }
 
@@ -154,6 +184,10 @@ export class DirectBatchCoordinator {
       );
       this.configCache.set(cacheKey, encoderConfig);
     }
+    if (this.cancelledJobs.has(jobId)) {
+      this.cancelledJobs.delete(jobId);
+      return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
+    }
     if (!encoderConfig) {
       return {
         requestId,
@@ -167,6 +201,10 @@ export class DirectBatchCoordinator {
     // Prepare worker-safe media (rasterize SVG once on main thread if present).
     const workerMedia: Array<{ assetId: string; mimeType: string; bytes: Uint8Array }> = [];
     for (const entry of request.media) {
+      if (this.cancelledJobs.has(jobId)) {
+        this.cancelledJobs.delete(jobId);
+        return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
+      }
       if (entry.mimeType === 'image/svg+xml') {
         const pngBytes = await rasterizeSvgToPngBytes(entry.bytes);
         if (!pngBytes) {
@@ -182,6 +220,10 @@ export class DirectBatchCoordinator {
       } else {
         workerMedia.push({ assetId: entry.assetId, mimeType: entry.mimeType, bytes: entry.bytes });
       }
+    }
+    if (this.cancelledJobs.has(jobId)) {
+      this.cancelledJobs.delete(jobId);
+      return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
     }
 
     const hwCores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
@@ -223,13 +265,9 @@ export class DirectBatchCoordinator {
 
         const abortPool = (err: { fallbackReason?: string; error: string }) => {
           if (!failure) failure = err;
-          for (const w of pool) {
-            try {
-              w.postMessage({ type: 'cancel', jobId } satisfies DirectBatchWorkerInMessage);
-            } catch {
-              /* ignore */
-            }
-          }
+          // Terminate active pool workers immediately on error/abort so no crashed worker
+          // or in-flight WebCodecs encoder leaks stale work into a subsequent batch.
+          this.terminateWorkers(pool);
           finishAll();
         };
 
@@ -348,8 +386,13 @@ export class DirectBatchCoordinator {
   }
 
   async encodePngBatch(request: ExportEncodePngBatchRequest): Promise<ExportEncodePngBatchResult> {
+    return this.runSerialized(() => this.encodePngBatchInternal(request));
+  }
+
+  private async encodePngBatchInternal(request: ExportEncodePngBatchRequest): Promise<ExportEncodePngBatchResult> {
     const { requestId, jobId, renderSettings, frames } = request;
     if (this.cancelledJobs.has(jobId)) {
+      this.cancelledJobs.delete(jobId);
       return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
     }
     if (typeof OffscreenCanvas === 'undefined') {
@@ -364,6 +407,10 @@ export class DirectBatchCoordinator {
 
     const workerMedia: Array<{ assetId: string; mimeType: string; bytes: Uint8Array }> = [];
     for (const entry of request.media) {
+      if (this.cancelledJobs.has(jobId)) {
+        this.cancelledJobs.delete(jobId);
+        return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
+      }
       if (entry.mimeType === 'image/svg+xml') {
         const pngBytes = await rasterizeSvgToPngBytes(entry.bytes);
         if (!pngBytes) {
@@ -379,6 +426,10 @@ export class DirectBatchCoordinator {
       } else {
         workerMedia.push({ assetId: entry.assetId, mimeType: entry.mimeType, bytes: entry.bytes });
       }
+    }
+    if (this.cancelledJobs.has(jobId)) {
+      this.cancelledJobs.delete(jobId);
+      return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
     }
 
     const hwCores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
@@ -426,13 +477,9 @@ export class DirectBatchCoordinator {
 
         const abortPool = (err: { fallbackReason?: string; error: string }) => {
           if (!failure) failure = err;
-          for (const w of pool) {
-            try {
-              w.postMessage({ type: 'cancel', jobId } satisfies DirectBatchWorkerInMessage);
-            } catch {
-              /* ignore */
-            }
-          }
+          // Terminate active pool workers immediately on error/abort so no crashed worker
+          // or in-flight WebCodecs encoder leaks stale work into a subsequent batch.
+          this.terminateWorkers(pool);
           finishAll();
         };
 

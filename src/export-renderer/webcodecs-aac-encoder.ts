@@ -6,6 +6,11 @@ const CHUNK_FRAMES = 4096;
 /**
  * Encode interleaved 48 kHz stereo Float32 PCM to raw AAC-LC access units via
  * Chromium WebCodecs AudioEncoder (backed by Windows MediaFoundation MFT on win32).
+ *
+ * Priming-delay note: Empirically verified with a 48 kHz impulse at sample 12,000
+ * decoded via FFmpeg that Chromium/MediaFoundation strips its priming samples
+ * internally — muxing with `editMediaTime: 0` lands at sample 12,003 (+0.06 ms),
+ * whereas adding a synthetic 1024-sample edit list would skew A/V sync by -21.3 ms.
  */
 export async function encodeAacWithWebCodecs(
   request: ExportEncodeAacRequest,

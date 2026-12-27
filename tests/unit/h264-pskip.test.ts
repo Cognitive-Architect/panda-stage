@@ -227,4 +227,53 @@ describe('Phase 3A: ITU-T H.264 P-Skip slice expander', () => {
     expect(resolved!.params.totalMacroblocks).toBe(120 * 68);
     expect(resolved!.params.log2MaxFrameNum).toBe(15);
   });
+
+  it('declines multi-SPS/PPS avcC, B-slice access units, and poc_type=0 runs that exceed MaxPicOrderCntLsb/4', () => {
+    const validOpenH264 = Uint8Array.from([
+      1, 100, 12, 40, 255, 225, 0, 20,
+      103, 100, 12, 40, 172, 24, 208, 15, 0, 68, 252, 179, 80, 96, 96, 96, 120, 68, 35, 80,
+      1, 0, 4, 104, 206, 60, 128, 253, 248, 248, 0,
+    ]);
+    // Multi-PPS: bump numPps byte (offset 28) from 1 to 2 with a second PPS copy
+    const multiPps = Uint8Array.from([
+      ...validOpenH264.slice(0, 28),
+      2, 0, 4, 104, 206, 60, 128, 0, 4, 104, 206, 60, 128,
+    ]);
+    expect(resolveAvccPSkipMode(multiPps)).toBeNull();
+
+    // Synthetic B-slice (first_mb=0 -> 1, slice_type=1 (B) -> 010, pps_id=0 -> 1 => 0b10101000 = 0xa8)
+    const bSliceAu = Uint8Array.from([0, 0, 0, 4, 0x41, 0xa8, 0x00, 0x80]);
+    expect(
+      expandAvccGopWithPSkip(validOpenH264, [
+        { data: bSliceAu, isSync: false, repeatCount: 2 },
+      ]),
+    ).toBeNull();
+
+    // Minimal baseline poc_type=0 SPS (log2_max_pic_order_cnt_lsb_minus4=0 => maxPocLsb=16 => maxNonRefSkips=3)
+    // SPS RBSP bits:
+    // profile=66 (8), flags=0 (8), level=30 (8), sps_id=0 (1),
+    // log2_max_frame_num_minus4=0 (1), poc_type=0 (1), log2_max_poc_lsb_minus4=0 (1),
+    // max_num_ref_frames=1 (010), gaps=0 (0), pic_width_in_mbs_minus1=1 (010),
+    // pic_height_in_map_units_minus1=1 (010), frame_mbs_only=1 (1), direct_8x8=0 (0), crop=0 (0), vui=0 (0), rbsp_stop=1
+    // Bits after 3 bytes: 1 1 1 1 010 0 010 010 1 0 0 0 1 00000 => 11110100 01001010 00100000 = 0xF4, 0x4A, 0x20
+    const poc0Sps = Uint8Array.from([0x67, 66, 0, 30, 0xf4, 0x4a, 0x20]);
+    const poc0Pps = Uint8Array.from([0x68, 0xce, 0x3c, 0x80]);
+    const poc0AvcC = Uint8Array.from([
+      1, 66, 0, 30, 0xff, 0xe1,
+      0, poc0Sps.length, ...poc0Sps,
+      1, 0, poc0Pps.length, ...poc0Pps,
+    ]);
+    const resolvedPoc0 = resolveAvccPSkipMode(poc0AvcC);
+    expect(resolvedPoc0?.mode).toBe('poc0-nonref');
+    expect(resolvedPoc0?.params.log2MaxPocLsb).toBe(4);
+    // Fake reference IDR slice (first_mb=0 -> 1, slice_type=7 -> 0001000, pps=0 -> 1, fn=0 (4 bits), idr_pic_id=0 -> 1, poc_lsb=0 (4 bits))
+    const fakeIdr = Uint8Array.from([0, 0, 0, 4, 0x65, 0x88, 0x84, 0x00]);
+    // repeatCount = 5 => 4 non-ref skips > maxNonRefSkips (3) => must safely return null!
+    expect(
+      expandAvccGopWithPSkip(poc0AvcC, [{ data: fakeIdr, isSync: true, repeatCount: 5 }]),
+    ).toBeNull();
+    // repeatCount = 4 => 3 non-ref skips <= maxNonRefSkips (3) => allowed!
+    const okExpanded = expandAvccGopWithPSkip(poc0AvcC, [{ data: fakeIdr, isSync: true, repeatCount: 4 }]);
+    expect(okExpanded).toHaveLength(4);
+  });
 });
