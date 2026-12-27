@@ -270,6 +270,15 @@ it('carries the full library path from stage search through inspection to an ind
     expect(JSON.stringify(replacement)).not.toContain(dir);
     const byCode = await run('library.search', { roots: [dir], scope: 'fla-stage', search: '#' + boardResult.items[0].code });
     expect(byCode.data.candidates).toMatchObject([{ nextCommand: next }]);
+    const destination = path.join(dir, 'relocated');
+    await mkdir(destination);
+    await writeFile(path.join(destination, 'batch-id.fla'), await readFile(source));
+    const move = { type: 'relocate', destination, ids: [boardResult.items[0].shelfId] };
+    expect((await run('library.shelf', { root: dir, action: move })).data).toMatchObject({ matched: 1, added: 0 });
+    expect((await run('library.shelf', { root: dir, action: { ...move, apply: true } })).data).toMatchObject({ added: 1 });
+    const moved = await run('library.shelf', { root: destination, action: { type: 'list' } });
+    expect(moved.data.items).toMatchObject([{ candidate: { libraryItemName: '乙/背面' } }]);
+    await rm(destination, { recursive: true, force: true });
     expect(await readFile(boardResult.items[0].imagePath)).toEqual(Buffer.from(pngBytes));
     const html = await readFile(boardResult.boardPath, 'utf8');
     expect(html).toContain('乙/背面');

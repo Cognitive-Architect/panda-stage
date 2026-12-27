@@ -9,8 +9,9 @@ import { HashService } from '../services/HashService';
 import { splitSelectedSourceVersion } from '../services/selected-source-version';
 import { isLibraryDescendant } from './desktop-automation-library-index';
 
-// Only fixed user-facing diagnostics may cross the command boundary.
-export class ShelfNotice extends Error {}
+import { actorKey, keyFor, sameSymbol, savedDigest, ShelfNotice } from './arsenal-shelf-records';
+import { transferShelf } from './arsenal-shelf-transfer';
+export { actorKey, ShelfNotice };
 
 type Selector = ReturnType<typeof createDesktopFlaInspectionJobs>['shelfSelection'];
 type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' }>;
@@ -23,21 +24,6 @@ const groups = {
   approved: " AND json_extract(card, '$.approved')=1",
   favorites: " AND json_extract(card, '$.favorite')=1",
 };
-
-// Actor membership is shared by frames, never by similar-looking names or by a replacement file.
-export function actorKey(source: Pick<ArsenalCard['candidate'], 'relativePath' | 'sourceVersion' | 'archiveEntry'>, name: string) {
-  return JSON.stringify([source.relativePath, source.archiveEntry ?? null, source.sourceVersion, name]);
-}
-const sameSymbol = `root=? AND json_array(json_extract(card,'$.candidate.relativePath'),
-  json_extract(card,'$.candidate.archiveEntry'),json_extract(card,'$.candidate.sourceVersion'),
-  json_extract(card,'$.candidate.libraryItemName'))=?`;
-
-// Old cards used metadata alone. New cards keep the inspection digest inside
-// the private database key, never in a renderer-provided field or thumbnail.
-function keyFor(candidate: ArsenalCard['candidate'], index: number, digest?: string) {
-  const { relativePath, sourceVersion, archiveEntry, libraryItemName } = candidate;
-  return JSON.stringify([relativePath, digest ? 'sha256:' + digest : sourceVersion, archiveEntry, libraryItemName, index]);
-}
 
 async function reduce(pngBase64: string) {
   const { nativeImage } = await import('electron');
@@ -148,14 +134,14 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
       if (relativePath === old.relativePath && current.sourceVersion === old.sourceVersion) {
         return { kind: 'shelf', items: [card], next: null };
       }
-      const digest = /^sha256:([0-9a-f]{64})$/u.exec(String(JSON.parse(String(row.identity))[1]))?.[1];
-      if (!digest || keyFor(old, card.frameIndex, digest) !== row.identity) throw new ShelfNotice('旧选集缺少核对信息，请重新精查。');
+      const digest = savedDigest(card, String(row.identity));
+      if (!digest) throw new ShelfNotice('旧选集缺少核对信息，请重新精查。');
       const selected = await resolveLibrarySource({ ...source, expectedSource: current.sourceVersion }, true, hashes, signal);
       if (selected.reason || !selected.selectedVersion || splitSelectedSourceVersion(selected.selectedVersion).digest !== digest) {
         throw new ShelfNotice('文件内容已变化，原选集已保留。请重新精查。');
       }
       const latest = lookup.get(root, action.id);
-      if (latest?.identity !== row.identity) throw new ShelfNotice('选集已变化，请刷新。');
+      if (!latest || latest.identity !== row.identity) throw new ShelfNotice('选集已变化，请刷新。');
       // A director may have edited the note or decision while the file was read.
       const updated = ArsenalCardSchema.parse(JSON.parse(String(latest.card)));
       const code = librarySymbolCode(current.source, current.sourceVersion, old.libraryItemName);
@@ -235,5 +221,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     }
     return { kind: 'shelf', items: [card], next: null };
   }
-  return { run, actors, close() { handle?.close(); handle = undefined; } };
+  const transfer = (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal) =>
+    transferShelf(database(), root, action, signal);
+  return { run, actors, transfer, close() { handle?.close(); handle = undefined; } };
 }

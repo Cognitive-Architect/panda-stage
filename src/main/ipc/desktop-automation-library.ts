@@ -305,7 +305,7 @@ export async function searchDesktopLibrary(
   }
 }
 
-export async function resolveLibrarySource(candidate: Preview['candidates'][number], select: boolean, hashes: HashService, signal: AbortSignal) {
+export async function resolveLibrarySource(candidate: Preview['candidates'][number], select: boolean | 'relocate', hashes: HashService, signal: AbortSignal) {
   const parts = candidate.relativePath.split('/');
   if (parts.some(part => !part || part === '.' || part === '..' || /[\\:]/u.test(part) || part.includes('\0'))) {
     return { reason: 'INVALID_RELATIVE_PATH' } as const;
@@ -322,17 +322,23 @@ export async function resolveLibrarySource(candidate: Preview['candidates'][numb
   const before = await lstat(source, { bigint: true });
   if (!isLibraryDescendant(root, source) || !before.isFile()) throw new Error('Source is not a contained file.');
   const { kind, mime, extension } = identifyLibrarySource(source);
+  // A moved source has no trustworthy metadata version at its new location.
+  // Resolve only an exact FLA path/member. The shelf still checks the content digest.
+  const relocate = select === 'relocate';
+  if (relocate && kind !== 'fla') return { reason: 'UNSUPPORTED_SOURCE_KIND' } as const;
   let sourceVersion = extension === 'xfl' ? await expandedXflVersion(source, signal) : selectedSourceVersion(before);
   if (extension === 'zip') {
-    if (!candidate.archiveEntry || !candidate.expectedSource || outerZipVersion(candidate.expectedSource) !== sourceVersion) {
+    if (!candidate.archiveEntry || (!relocate && (!candidate.expectedSource || outerZipVersion(candidate.expectedSource) !== sourceVersion))) {
       return { reason: 'SOURCE_CHANGED' } as const;
     }
     const { members } = await listZipFlas(source, sourceVersion, signal);
-    const member = members.find(row => row.sourceVersion === candidate.expectedSource && row.archiveEntry === candidate.archiveEntry);
+    const matches = members.filter(row => row.archiveEntry === candidate.archiveEntry && (relocate || row.sourceVersion === candidate.expectedSource));
+    if (relocate && matches.length !== 1) return { reason: matches.length ? 'AMBIGUOUS_MEMBER' : 'MISSING_MEMBER' } as const;
+    const member = matches[0];
     if (!member) return { reason: 'SOURCE_CHANGED' } as const;
     sourceVersion = member.sourceVersion;
   } else if (candidate.archiveEntry) return { reason: 'INVALID_RELATIVE_PATH' } as const;
-  if (!kind || (select && !candidate.expectedSource)) {
+  if (!kind || (select === true && !candidate.expectedSource)) {
     return { reason: kind ? 'EXPECTED_SOURCE_REQUIRED' : 'UNSUPPORTED_SOURCE_KIND' } as const;
   }
   if (candidate.expectedSource && candidate.expectedSource !== sourceVersion) {

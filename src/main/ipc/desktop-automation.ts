@@ -344,6 +344,8 @@ function commandExamples(name: string, schema: z.ZodType) {
   ] : name === 'library.shelf' ? [
     { parameters: { root: 'C:/素材库', action: { type: 'list', group: 'active' } },
       note: 'List saved local candidates and feedback. Keep from a completed preview with action {type:"keep",jobId,previewId}. Use {type:"reconnect",id,relativePath} after a rename. Reinspect the saved source version and frame before use.' },
+    { parameters: { root: 'C:/旧库', action: { type: 'relocate', destination: 'D:/新库' } },
+      note: 'Preview shelf relocation. Use apply:true to copy verified choices and saved filters, preserving existing edits.' },
   ] : name === 'library.cast' ? [
     { parameters: { roots: ['C:/素材库'], roles: [
       { id: '过客', any: ['乞丐', '老人'], beats: ['走路', '坐'], exclude: ['男孩'] },
@@ -1913,10 +1915,26 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'library.shelf') {
         const jobs = options.flaInspection;
-        void libraryShelf.run(command.root, command.action, 'agent', jobs?.shelfSelection.bind(jobs))
+        const { action } = command;
+        const transfer = action.type === 'relocate';
+        const control = new AbortController();
+        const stop = () => control.abort();
+        if (transfer) {
+          socket.setTimeout(PROJECT_IO_TIMEOUT_MS + 1_000);
+          socket.once('close', stop);
+        }
+        const operation = transfer ? libraryShelf.transfer(command.root, action, control.signal)
+          : libraryShelf.run(command.root, action, 'agent', jobs?.shelfSelection.bind(jobs));
+        void operation
           .then(result => reply({ ok: true, data: result }), error =>
             reply(failure('COMMAND_FAILED', error instanceof ShelfNotice ? error.message
-              : 'The selected library or preview is unavailable. Refresh before continuing.')));
+              : 'The selected library or preview is unavailable. Refresh before continuing.')))
+          .finally(() => {
+            if (transfer) {
+              socket.removeListener('close', stop);
+              if (!socket.destroyed) socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
+            }
+          });
         return;
       }
       if (command.name === 'library.inspect.frames' || command.name === 'library.inspect.frame') {

@@ -2076,8 +2076,14 @@ const CastRole = z.strictObject({
 }).refine(role => !!(role.must || role.any || role.beats || role.lock),
   'Provide positive name conditions, beats, or a selected code.');
 
+// A renderer can only request a native picker. Absolute destinations stay
+// on the trusted desktop command boundary.
+export const ArsenalTransferSchema = z.strictObject({ type: z.literal('relocate'), destination: ProjectPathSchema,
+  apply: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(), issueOffset: z.int().nonnegative().optional() });
+export type ArsenalTransfer = z.infer<typeof ArsenalTransferSchema>;
+
 export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
-  z.strictObject({ name: z.literal('library.shelf'), root: ProjectPathSchema, action: ArsenalShelfActionSchema }),
+  z.strictObject({ name: z.literal('library.shelf'), root: ProjectPathSchema, action: z.union([ArsenalShelfActionSchema, ArsenalTransferSchema]) }),
   z.strictObject({ name: z.literal('library.cast'), roots: z.array(ProjectPathSchema).min(1).max(16),
     scope: z.enum(['fla-stage', 'fla-library']).optional(), file: z.string().trim().min(1).max(32_767).optional(),
     roles: z.array(CastRole).min(1).max(16), limit: z.int().min(1).max(12).optional(),
