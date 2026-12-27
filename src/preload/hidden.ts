@@ -5,6 +5,8 @@ import {
   ExportEncodeAacResultSchema,
   ExportEncodeVideoBatchRequestSchema,
   ExportEncodeVideoBatchResultSchema,
+  ExportEncodePngBatchRequestSchema,
+  ExportEncodePngBatchResultSchema,
   ExportFrameFailedSchema,
   ExportFrameCaptureBytesSchema,
   ExportRgbPartSchema,
@@ -18,6 +20,8 @@ import {
   type ExportEncodeAacResult,
   type ExportEncodeVideoBatchRequest,
   type ExportEncodeVideoBatchResult,
+  type ExportEncodePngBatchRequest,
+  type ExportEncodePngBatchResult,
   type ExportFormalLoaded,
   type ExportFrameFailed,
   MAX_RAW_EXPORT_FRAME_BYTES,
@@ -185,6 +189,25 @@ const hiddenApi = Object.freeze({
     sendValidated(
       IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH_RESULT,
       ExportEncodeVideoBatchResultSchema,
+      rawPayload,
+    );
+  },
+  onEncodePngBatch: (callback: (request: ExportEncodePngBatchRequest) => void) =>
+    subscribeStrict(
+      IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH,
+      (payload) => {
+        const parsed = ExportEncodePngBatchRequestSchema.parse(payload);
+        return {
+          ...parsed,
+          project: ProjectSchema.parse(parsed.project),
+        } as ExportEncodePngBatchRequest;
+      },
+      callback,
+    ),
+  pngBatchEncoded: (rawPayload: ExportEncodePngBatchResult) => {
+    sendValidated(
+      IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH_RESULT,
+      ExportEncodePngBatchResultSchema,
       rawPayload,
     );
   },

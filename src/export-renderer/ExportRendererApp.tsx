@@ -585,6 +585,18 @@ export function ExportRendererApp(): React.JSX.Element {
         }),
       );
     });
+    const removeEncodePngBatchListener = window.pandaStageHidden.onEncodePngBatch?.((request) => {
+      const coordinator = directBatchRef.current ?? (directBatchRef.current = new DirectBatchCoordinator());
+      void coordinator.encodePngBatch(request).then(
+        (result) => window.pandaStageHidden.pngBatchEncoded?.(result),
+        (err) => window.pandaStageHidden.pngBatchEncoded?.({
+          requestId: request.requestId,
+          jobId: request.jobId,
+          ok: false,
+          error: err instanceof Error ? err.message : 'Direct PNG batch encode failed.',
+        }),
+      );
+    });
     const removeCancelListener = window.pandaStageHidden.onCancelExport(
       ({ jobId }) => {
         cancelledJobIdsRef.current.add(jobId);
@@ -644,6 +656,7 @@ export function ExportRendererApp(): React.JSX.Element {
       removeFrameListener();
       removeEncodeAacListener?.();
       removeEncodeVideoBatchListener?.();
+      removeEncodePngBatchListener?.();
       removeCancelListener();
     };
   }, [acknowledgeFormalLoad, acknowledgeLoad, clearFormalAssetUrls, clearVideoFrameUrls, failFrame]);

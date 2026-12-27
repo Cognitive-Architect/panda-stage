@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { link, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { availableParallelism } from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { evaluateAnimationTrackAtTime } from '../../domain/evaluate-animation-core';
 import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
 import type { Shot } from '../../domain/models';
@@ -8,6 +10,8 @@ import { approvedShotIds } from '../../domain/services/ShotFinalService';
 import { frameIndexForTimeMs, resolveExportFrameAuthoringTime } from '../../domain/timeline/frame-grid';
 import type { ExportRenderSettings } from '../../shared/export-output-profile';
 import type {
+  ExportEncodePngBatchRequest,
+  ExportEncodePngBatchResult,
   ExportEncodeVideoBatchRequest,
   ExportEncodeVideoBatchResult,
   ExportEncodedVideoBatchSegment,
@@ -618,5 +622,335 @@ export async function runDirectWebCodecsBatch(options: {
     closedStarts,
     paintMs,
     encodeMs,
+  };
+}
+
+function gcd(a: number, b: number): number {
+  let x = Math.abs(a);
+  let y = Math.abs(b);
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+
+/**
+ * Partition `totalFrames` into up to `maxGops` closed WebM GOP ranges whose
+ * cut points fall on EXACT integer milliseconds (required by Matroska 1/1000
+ * millisecond timebase and `joinIndependentWebmSegments`).
+ */
+export function planMillisecondAlignedWebmGops(
+  totalFrames: number,
+  fps: number,
+  maxGops = 4,
+): Array<{ readonly from: number; readonly count: number }> {
+  if (totalFrames <= 0) return [];
+  const msStep = fps / gcd(fps, 1_000);
+  const minGop = Math.max(12, Math.ceil(12 / msStep) * msStep);
+  if (totalFrames < minGop * 2 || maxGops <= 1) {
+    return [{ from: 0, count: totalFrames }];
+  }
+  const desiredGops = Math.min(maxGops, Math.floor(totalFrames / minGop));
+  const baseCount = Math.max(minGop, Math.floor(totalFrames / desiredGops / msStep) * msStep);
+  const ranges: Array<{ from: number; count: number }> = [];
+  let cursor = 0;
+  for (let i = 0; i < desiredGops; i++) {
+    const isLast = i === desiredGops - 1;
+    const count = isLast ? totalFrames - cursor : baseCount;
+    if (count > 0) {
+      ranges.push({ from: cursor, count });
+      cursor += count;
+    }
+  }
+  return ranges;
+}
+
+function unpackPngBatchResult(
+  result: Extract<ExportEncodePngBatchResult, { ok: true }>,
+): { readonly frameToPng: Map<number, Uint8Array>; readonly uniqueCount: number } | null {
+  if (result.frameIndices.length !== result.frameUniqueMap.length) return null;
+  const uniqueBuffers: Uint8Array[] = [];
+  let offset = 0;
+  for (const size of result.uniquePngSizes) {
+    if (offset + size > result.uniquePngs.byteLength) return null;
+    uniqueBuffers.push(result.uniquePngs.subarray(offset, offset + size));
+    offset += size;
+  }
+  if (offset !== result.uniquePngs.byteLength) return null;
+  const frameToPng = new Map<number, Uint8Array>();
+  for (let i = 0; i < result.frameIndices.length; i++) {
+    const png = uniqueBuffers[result.frameUniqueMap[i]!];
+    if (!png) return null;
+    frameToPng.set(result.frameIndices[i]!, png);
+  }
+  return { frameToPng, uniqueCount: uniqueBuffers.length };
+}
+
+/**
+ * Multi-worker parallel deduplicated PNG sequence renderer (W6).
+ * Evaluates, deduplicates, paints, and PNG-encodes frames in bounded chunks across
+ * up to 8 Web Workers, then writes files concurrently reusing bytes for held frames.
+ */
+export async function runDirectPngSequenceBatch(options: {
+  readonly jobId: string;
+  readonly project: ExportEncodePngBatchRequest['project'];
+  readonly cameraMode: ExportEncodePngBatchRequest['cameraMode'];
+  readonly renderSettings: ExportRenderSettings;
+  readonly dialogueSilence?: ExportEncodePngBatchRequest['dialogueSilence'];
+  readonly solidClear: boolean;
+  readonly media: ExportEncodePngBatchRequest['media'];
+  readonly frames: readonly ProjectFrameScheduleEntry[];
+  readonly encodeDirectPngBatch: (
+    request: Omit<ExportEncodePngBatchRequest, 'requestId'>,
+    signal?: AbortSignal,
+  ) => Promise<ExportEncodePngBatchResult>;
+  readonly writeFrame: (fileName: string, bytes: Uint8Array) => Promise<void>;
+  readonly signal: AbortSignal;
+  readonly onProgress?: (completedFrames: number) => void;
+}): Promise<
+  | {
+      readonly status: 'completed';
+      readonly totalFrames: number;
+      readonly paintedFrames: number;
+      readonly workerCount: number;
+      readonly elapsedMs: number;
+    }
+  | DirectBatchFallbackResult
+> {
+  const startedAt = performance.now();
+  const { frames, signal, encodeDirectPngBatch, writeFrame, onProgress } = options;
+  const CHUNK_SIZE = 128;
+  const WRITE_CONCURRENCY = 16;
+  let completed = 0;
+  let paintedFrames = 0;
+  let workerCount = 1;
+
+  for (let start = 0; start < frames.length; start += CHUNK_SIZE) {
+    signal.throwIfAborted();
+    const slice = frames.slice(start, start + CHUNK_SIZE);
+    const res = await encodeDirectPngBatch(
+      {
+        jobId: options.jobId,
+        project: options.project,
+        cameraMode: options.cameraMode,
+        renderSettings: options.renderSettings,
+        ...(options.dialogueSilence ? { dialogueSilence: options.dialogueSilence } : {}),
+        ...(options.solidClear ? { solidClear: true } : {}),
+        media: options.media,
+        frames: slice.map((f) => ({
+          frameIndex: f.frameIndex,
+          timeMs: f.timeMs,
+          shotId: f.shotId,
+          shotLocalTimeMs: f.shotLocalTimeMs,
+        })),
+      },
+      signal,
+    );
+    signal.throwIfAborted();
+    if (!res.ok) {
+      return { status: 'fallback', reason: res.fallbackReason ?? res.error };
+    }
+    const unpacked = unpackPngBatchResult(res);
+    if (!unpacked) {
+      return { status: 'fallback', reason: 'invalid-png-batch-payload' };
+    }
+    workerCount = Math.max(workerCount, res.workerCount);
+    paintedFrames += res.paintedFrames;
+
+    // Concurrent bounded file writes reusing deduplicated PNG buffers.
+    let cursor = 0;
+    const writers = Array.from({ length: Math.min(WRITE_CONCURRENCY, slice.length) }, async () => {
+      while (true) {
+        signal.throwIfAborted();
+        const idx = cursor++;
+        if (idx >= slice.length) break;
+        const entry = slice[idx]!;
+        const bytes = unpacked.frameToPng.get(entry.frameIndex);
+        if (!bytes) throw new Error(`Missing PNG bytes for frame ${entry.frameIndex}.`);
+        await writeFrame(entry.fileName, bytes);
+        completed++;
+      }
+    });
+    await Promise.all(writers);
+    onProgress?.(completed);
+  }
+
+  return {
+    status: 'completed',
+    totalFrames: frames.length,
+    paintedFrames,
+    workerCount,
+    elapsedMs: Math.round(performance.now() - startedAt),
+  };
+}
+
+/**
+ * Parallel multi-GOP Transparent WebM VP9 Alpha exporter (W7).
+ * Renders all unique transparent RGBA PNG frames in parallel via the 8-Worker
+ * DirectStagePainter pool (zero disk PNG round-trip), pipes millisecond-aligned
+ * GOPs concurrently into up to 4 parallel `libvpx-vp9` encoders, and joins with
+ * `joinIndependentWebmSegments`.
+ */
+export async function runParallelWebmAlphaBatch(options: {
+  readonly jobId: string;
+  readonly input: FrozenExportInput;
+  readonly frames: readonly ProjectFrameScheduleEntry[];
+  readonly directory: string;
+  readonly outputPath: string;
+  readonly renderSettings: ExportRenderSettings;
+  readonly quality?: 'standard' | 'high' | 'compact';
+  readonly videoBitrateKbps?: number;
+  readonly media: ExportEncodePngBatchRequest['media'];
+  readonly encodeDirectPngBatch: (
+    request: Omit<ExportEncodePngBatchRequest, 'requestId'>,
+    signal?: AbortSignal,
+  ) => Promise<ExportEncodePngBatchResult>;
+  readonly encodePngStream: (
+    request: {
+      outputPath: string;
+      fps: number;
+      frameCount: number;
+      quality?: 'standard' | 'high' | 'compact';
+      webmAlpha?: true;
+      videoBitrateKbps?: number;
+      threads?: number;
+    },
+    input: Readable,
+    signal?: AbortSignal,
+  ) => Promise<void>;
+  readonly joinIndependentWebmSegments: (
+    request: {
+      directory: string;
+      outputPath: string;
+      names: readonly string[];
+      frameCounts: readonly number[];
+      fps: number;
+    },
+    signal: AbortSignal,
+  ) => Promise<void>;
+  readonly fs: Pick<FrameFileSystem, 'cleanupFinalOutputStaging'>;
+  readonly signal: AbortSignal;
+  readonly onProgress?: (completedFrames: number) => void;
+}): Promise<
+  | {
+      readonly status: 'completed';
+      readonly totalFrames: number;
+      readonly paintedFrames: number;
+      readonly gopCount: number;
+      readonly elapsedMs: number;
+    }
+  | DirectBatchFallbackResult
+> {
+  const startedAt = performance.now();
+  const { frames, renderSettings, directory, outputPath, signal } = options;
+  const fps = renderSettings.fps;
+  const maxGops = Math.min(4, Math.max(1, Math.floor(availableParallelism() / 4) || 2));
+  const gops = planMillisecondAlignedWebmGops(frames.length, fps, maxGops);
+  const threadsPerGop = Math.max(2, Math.min(4, Math.floor(availableParallelism() / Math.max(1, gops.length))));
+
+  // 1. Render all unique transparent PNG frames via 8-Worker DirectStagePainter in bounded chunks.
+  const allFramePngs = new Map<number, Uint8Array>();
+  let paintedFrames = 0;
+  const CHUNK_SIZE = 128;
+  for (let start = 0; start < frames.length; start += CHUNK_SIZE) {
+    signal.throwIfAborted();
+    const slice = frames.slice(start, start + CHUNK_SIZE);
+    const res = await options.encodeDirectPngBatch(
+      {
+        jobId: options.jobId,
+        project: options.input.candidate.project,
+        cameraMode: options.input.candidate.cameraMode,
+        renderSettings,
+        ...(options.input.candidate.dialogueSilence
+          ? { dialogueSilence: options.input.candidate.dialogueSilence }
+          : {}),
+        media: options.media,
+        frames: slice.map((f) => ({
+          frameIndex: f.frameIndex,
+          timeMs: f.timeMs,
+          shotId: f.shotId,
+          shotLocalTimeMs: f.shotLocalTimeMs,
+        })),
+      },
+      signal,
+    );
+    signal.throwIfAborted();
+    if (!res.ok) {
+      return { status: 'fallback', reason: res.fallbackReason ?? res.error };
+    }
+    const unpacked = unpackPngBatchResult(res);
+    if (!unpacked) {
+      return { status: 'fallback', reason: 'invalid-webm-png-batch' };
+    }
+    paintedFrames += res.paintedFrames;
+    for (const [k, v] of unpacked.frameToPng) allFramePngs.set(k, v);
+  }
+
+  // 2. Encode all millisecond-aligned WebM GOPs concurrently from memory!
+  const gopNames: string[] = [];
+  let encodedFrames = 0;
+  try {
+    await Promise.all(
+      gops.map(async (gop, idx) => {
+        signal.throwIfAborted();
+        const segName = `segment-${String(idx).padStart(3, '0')}.webm`;
+        gopNames[idx] = segName;
+        const target = gops.length === 1 ? outputPath : path.join(directory, segName);
+        const pngSequence: Uint8Array[] = [];
+        for (let k = 0; k < gop.count; k++) {
+          const entry = frames[gop.from + k]!;
+          const bytes = allFramePngs.get(entry.frameIndex);
+          if (!bytes) throw new Error(`Missing transparent PNG for WebM frame ${entry.frameIndex}.`);
+          pngSequence.push(bytes);
+        }
+        const stream = Readable.from(pngSequence);
+        await options.encodePngStream(
+          {
+            outputPath: target,
+            fps,
+            frameCount: gop.count,
+            quality: options.quality,
+            videoBitrateKbps: options.videoBitrateKbps,
+            webmAlpha: true,
+            threads: threadsPerGop,
+          },
+          stream,
+          signal,
+        );
+        encodedFrames += gop.count;
+        options.onProgress?.(encodedFrames);
+      }),
+    );
+
+    // 3. Join millisecond-aligned GOPs via lossless concat copy (~20 ms).
+    if (gops.length > 1) {
+      await options.joinIndependentWebmSegments(
+        {
+          directory,
+          outputPath,
+          names: gopNames,
+          frameCounts: gops.map((g) => g.count),
+          fps,
+        },
+        signal,
+      );
+    }
+  } catch (error) {
+    await options.fs.cleanupFinalOutputStaging(outputPath);
+    if (signal.aborted) throw error;
+    return {
+      status: 'fallback',
+      reason: error instanceof Error ? error.message : 'parallel-webm-failed',
+    };
+  }
+
+  return {
+    status: 'completed',
+    totalFrames: frames.length,
+    paintedFrames,
+    gopCount: gops.length,
+    elapsedMs: Math.round(performance.now() - startedAt),
   };
 }

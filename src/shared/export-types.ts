@@ -423,6 +423,55 @@ export type ExportEncodeVideoBatchRequest = Omit<
 export type ExportEncodedVideoBatchSegment = z.infer<typeof ExportEncodedVideoBatchSegmentSchema>;
 export type ExportEncodeVideoBatchResult = z.infer<typeof ExportEncodeVideoBatchResultSchema>;
 
+export const ExportEncodePngBatchRequestSchema = z
+  .object({
+    requestId: JobIdSchema,
+    jobId: JobIdSchema,
+    project: z.unknown(),
+    cameraMode: ExportPreparationCameraModeSchema,
+    renderSettings: ExportRenderSettingsSchema,
+    dialogueSilence: DialogueSilenceSchema.optional(),
+    solidClear: z.literal(true).optional(),
+    media: z.array(ExportLoadFormalMediaSchema).max(2_048),
+    frames: z.array(ExportVideoBatchFrameSchema).min(1).max(256),
+  })
+  .strict();
+
+export const ExportEncodePngBatchResultSchema = z.discriminatedUnion('ok', [
+  z
+    .object({
+      requestId: JobIdSchema,
+      jobId: JobIdSchema,
+      ok: z.literal(true),
+      workerCount: z.number().int().positive(),
+      paintedFrames: z.number().int().positive(),
+      paintMs: z.number().nonnegative(),
+      encodeMs: z.number().nonnegative(),
+      frameIndices: z.array(FrameIndexSchema),
+      frameUniqueMap: z.array(z.number().int().nonnegative()),
+      uniquePngs: z.instanceof(Uint8Array),
+      uniquePngSizes: z.array(z.number().int().positive()),
+    })
+    .strict(),
+  z
+    .object({
+      requestId: JobIdSchema,
+      jobId: JobIdSchema,
+      ok: z.literal(false),
+      fallbackReason: z.string().min(1).max(128).optional(),
+      error: z.string().min(1).max(2_000),
+    })
+    .strict(),
+]);
+
+export type ExportEncodePngBatchRequest = Omit<
+  z.infer<typeof ExportEncodePngBatchRequestSchema>,
+  'project'
+> & {
+  project: Project;
+};
+export type ExportEncodePngBatchResult = z.infer<typeof ExportEncodePngBatchResultSchema>;
+
 export function resolveDirectBatchBitrateKbps(settings: {
   readonly width: number;
   readonly height: number;

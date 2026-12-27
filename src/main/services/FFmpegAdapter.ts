@@ -541,7 +541,33 @@ export class FFmpegAdapter {
     return { executable: this.ffmpegPath, versionLine: capabilities.versionLine, hasLibx264: true };
   }
 
+  private readonly verifiedWebmEncoders = new Map<string, Promise<{ versionLine: string }>>();
+
   private async validateWebmExecutable(encoder: 'libvpx-vp9' | 'libopus', signal?: AbortSignal) {
+    if (!this.customRunner) {
+      const cached = this.verifiedWebmEncoders.get(encoder);
+      if (cached) {
+        signal?.throwIfAborted();
+        return cached;
+      }
+      const pending = (async () => {
+        const versionLine = await this.getVersion(signal);
+        for (const [flag, capability] of [['-encoders', encoder], ['-muxers', 'webm']] as const) {
+          const args = ['-hide_banner', flag];
+          const result = await this.runProcess(this.ffmpegPath, args, { signal });
+          if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, args, result.code, result.signal, result.stderr);
+          if (result.code !== 0 || !`${result.stdout}\n${result.stderr}`.split(/\s+/u).includes(capability)) {
+            throw new FFmpegAdapterError('ENCODER_UNAVAILABLE', `FFmpeg 缺少 WebM 所需的 ${capability}。`, {
+              executable: this.ffmpegPath, args, exitCode: result.code, signal: result.signal, stderr: technicalTail(result.stderr),
+            });
+          }
+        }
+        return { versionLine };
+      })();
+      this.verifiedWebmEncoders.set(encoder, pending);
+      void pending.catch(() => { this.verifiedWebmEncoders.delete(encoder); });
+      return pending;
+    }
     const versionLine = await this.getVersion(signal);
     for (const [flag, capability] of [['-encoders', encoder], ['-muxers', 'webm']] as const) {
       const args = ['-hide_banner', flag];
@@ -2041,7 +2067,7 @@ export class FFmpegAdapter {
 
   /** Encode an already ordered, backpressured PNG stream into a task-owned staging file. */
   async encodePngStream(request: {
-    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number; threads?: number;
   }, input: Readable, signal?: AbortSignal): Promise<void> {
     return this.encodeVideoStream(request, input, signal);
   }
@@ -2373,7 +2399,7 @@ export class FFmpegAdapter {
   }
 
   private async encodeVideoStream(request: {
-    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; h264Encoder?: HardwareH264Encoder; videoBitrateKbps?: number; independent?: true;
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; h264Encoder?: HardwareH264Encoder; videoBitrateKbps?: number; independent?: true; threads?: number;
   }, input: Readable, signal?: AbortSignal, rawVideo?: { width: number; height: number; rgb24?: boolean }): Promise<void> {
     const outputPath = path.resolve(request.outputPath);
     const extension = path.extname(outputPath).toLowerCase();
@@ -2412,6 +2438,7 @@ export class FFmpegAdapter {
     quality?: 'standard' | 'high' | 'compact';
     independent?: true;
     reordered?: boolean;
+    threads?: number;
   }, palettePath?: string): readonly string[] {
     const webm = path.extname(request.outputPath).toLowerCase() === '.webm';
     const input = [
@@ -2455,11 +2482,11 @@ export class FFmpegAdapter {
       '-c:v',
       webm ? 'libvpx-vp9' : request.h264Encoder ?? 'libx264',
       ...(webm ? [
-        '-deadline', 'good',
-        '-cpu-used', request.quality === 'high' ? '2' : request.quality === 'compact' ? '5' : '4',
+        '-deadline', request.quality === 'high' ? 'good' : 'realtime',
+        '-cpu-used', request.quality === 'high' ? '3' : '8',
         '-row-mt', '1',
         '-tile-columns', '2',
-        '-threads', String(Math.min(8, Math.max(2, availableParallelism()))),
+        '-threads', String(request.threads ?? Math.min(8, Math.max(2, availableParallelism()))),
       ] : []),
       ...(fixedPreset ? ['-preset', 'faster'] : []),
       ...(request.videoBitrateKbps !== undefined ? ['-b:v', String(request.videoBitrateKbps) + 'k'] : request.quality ? ['-crf', String(webm

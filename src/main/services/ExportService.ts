@@ -20,7 +20,12 @@ import {
   IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planEditorialMp4Segments, planIndependentWebmSegments, planMixedMp4Segments, planShotSegments,
   runIndependentMp4, segmentSchedule, supportsIndependentMp4, type SegmentDecoderProof, type RetainedIdleSegment, type VerifiedSegmentSlot,
 } from './export-independent-mp4';
-import { planDirectBatchSegments, runDirectWebCodecsBatch } from './export-direct-batch';
+import {
+  planDirectBatchSegments,
+  runDirectPngSequenceBatch,
+  runDirectWebCodecsBatch,
+  runParallelWebmAlphaBatch,
+} from './export-direct-batch';
 import { planEditorialSegmentQualification } from './export-editorial-segment-plan';
 import { independentWebmAdapter, sameWebmFrames } from './export-independent-webm';
 import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
@@ -62,6 +67,8 @@ import {
   resolveExportScope,
   planSpriteSheetPages,
   resolveDirectBatchBitrateKbps,
+  type ExportEncodePngBatchRequest,
+  type ExportEncodePngBatchResult,
   type ExportEncodeVideoBatchRequest,
   type ExportEncodeVideoBatchResult,
   type ExportFrameReady,
@@ -131,6 +138,10 @@ export interface FrameRenderer {
     request: Omit<ExportEncodeVideoBatchRequest, 'requestId'>,
     signal?: AbortSignal,
   ): Promise<ExportEncodeVideoBatchResult>;
+  encodeDirectPngBatch?(
+    request: Omit<ExportEncodePngBatchRequest, 'requestId'>,
+    signal?: AbortSignal,
+  ): Promise<ExportEncodePngBatchResult>;
 }
 
 export type { ExportReuseEstimate } from '../../shared/export-production-check';
@@ -151,7 +162,7 @@ export interface FullProbeMediaAdapter {
   renderObservationSoundtrack?: FFmpegAdapter['renderObservationSoundtrack'];
   renderAlignedSoundtrack?: FFmpegAdapter['renderAlignedSoundtrack'];
   encodePngStream?(request: {
-    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number; threads?: number;
   }, input: Readable, signal?: AbortSignal): Promise<void>;
   encodeRawVideoStream?: FFmpegAdapter['encodeRawVideoStream'];
   getResumeEncoderIdentity?: FFmpegAdapter['getResumeEncoderIdentity'];
@@ -921,8 +932,65 @@ export class ExportService {
       rendererPrepared = true;
       const prefix = input.candidate.pngSequence?.filePrefix ?? 'frame';
       const directory = staging;
-      const { visualReuse, render } = await this.renderPngExportFrames(active, record, input, schedule, directory,
-        (fileName, bytes) => writeNewPngFrame(path.join(directory, prefix + fileName.slice('frame'.length)), bytes), observationRegion);
+      const writePng = (fileName: string, bytes: Uint8Array) =>
+        writeNewPngFrame(path.join(directory, prefix + fileName.slice('frame'.length)), bytes);
+      const hasVideoMedia = input.media.some((entry) => entry.kind === 'video');
+      const solidClear = !(input.candidate.pngSequence?.transparent ||
+        ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
+      const canUseDirectPngBatch = Boolean(
+        process.env.PANDA_STAGE_EXPORT_DIRECT_BATCH !== '0' &&
+        typeof this.renderer.encodeDirectPngBatch === 'function' &&
+        !hasVideoMedia &&
+        !observationRegion &&
+        !schedule.selectedLayer &&
+        !input.candidate.stageSize &&
+        !input.candidate.project.activeEditorialSequenceId &&
+        !this.renderer.directTargetOutput,
+      );
+
+      let directPngResult: Awaited<ReturnType<typeof runDirectPngSequenceBatch>> | undefined;
+      if (canUseDirectPngBatch && this.renderer.encodeDirectPngBatch) {
+        const localProject = { ...input.candidate.project, shots: schedule.shots };
+        const sourceProject = this.pngSourceProject(input, localProject);
+        directPngResult = await runDirectPngSequenceBatch({
+          jobId: active.jobId,
+          project: sourceProject,
+          cameraMode: input.candidate.cameraMode,
+          renderSettings: input.candidate.renderSettings,
+          ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
+          solidClear,
+          media: ExportService.formalImageMedia(input.media),
+          frames: [...schedule.frames()],
+          encodeDirectPngBatch: this.renderer.encodeDirectPngBatch.bind(this.renderer),
+          writeFrame: writePng,
+          signal: active.controller.signal,
+          onProgress: (completed) => {
+            record.completedFrames = Math.min(record.totalFrames, completed);
+            this.emit(record);
+          },
+        }).catch((err) => {
+          if (active.controller.signal.aborted) throw err;
+          return { status: 'fallback' as const, reason: 'direct-png-batch-error' };
+        });
+      }
+
+      let visualReuse: Awaited<ReturnType<typeof this.renderPngExportFrames>>['visualReuse'];
+      let render: Awaited<ReturnType<typeof this.renderPngExportFrames>>['render'] | undefined;
+      if (directPngResult?.status === 'completed') {
+        record.completedFrames = record.totalFrames;
+      } else {
+        const fallbackResult = await this.renderPngExportFrames(
+          active,
+          record,
+          input,
+          schedule,
+          directory,
+          writePng,
+          observationRegion,
+        );
+        visualReuse = fallbackResult.visualReuse;
+        render = fallbackResult.render;
+      }
       await assertOutputTargetUnchanged();
       this.throwIfCancelled(active);
       active.acceptsCancellation = false;
@@ -934,13 +1002,30 @@ export class ExportService {
         record.deliveryWarnings = [...(record.deliveryWarnings ?? []), `导出已完成；可清理暂存目录 ${directory}：${this.errorMessage(error)}`];
       });
       staging = null;
-      record.exportStats = {
-        elapsedMs: render.elapsedMs, intervals: {}, route: 'sequence', checkpoint: 'inactive', fallbacks: [],
-        renderedFrames: record.totalFrames - (render.reusedVisualFrames ?? 0) - (render.resumedFrames ?? 0),
-        discardedCaptures: 0, visualReuseFrames: render.reusedVisualFrames ?? 0, checkpointFrames: render.resumedFrames ?? 0,
-        encodedReuseFrames: 0, repeatedSegmentFrames: 0, encoderInputFrames: 0, encoderInputBytes: 0, avMux: 'not-needed',
-        rasterDecisions: render.rasterDecisions, captureWork: render.captureWork,
-      };
+      record.exportStats = directPngResult?.status === 'completed'
+        ? {
+            elapsedMs: directPngResult.elapsedMs,
+            intervals: {},
+            route: 'sequence',
+            checkpoint: 'inactive',
+            fallbacks: [],
+            renderedFrames: directPngResult.paintedFrames,
+            discardedCaptures: 0,
+            visualReuseFrames: directPngResult.totalFrames - directPngResult.paintedFrames,
+            checkpointFrames: 0,
+            encodedReuseFrames: 0,
+            repeatedSegmentFrames: 0,
+            encoderInputFrames: 0,
+            encoderInputBytes: 0,
+            avMux: 'not-needed',
+          }
+        : {
+            elapsedMs: render!.elapsedMs, intervals: {}, route: 'sequence', checkpoint: 'inactive', fallbacks: [],
+            renderedFrames: record.totalFrames - (render!.reusedVisualFrames ?? 0) - (render!.resumedFrames ?? 0),
+            discardedCaptures: 0, visualReuseFrames: render!.reusedVisualFrames ?? 0, checkpointFrames: render!.resumedFrames ?? 0,
+            encodedReuseFrames: 0, repeatedSegmentFrames: 0, encoderInputFrames: 0, encoderInputBytes: 0, avMux: 'not-needed',
+            rasterDecisions: render!.rasterDecisions, captureWork: render!.captureWork,
+          };
       record.outputPath = outputPath;
       record.incomplete = false;
       record.status = 'completed';
@@ -2420,6 +2505,73 @@ export class ExportService {
         }
       }
       let verifiedWebmPicture: { frames: string[]; keyFrames: number[] } | undefined;
+      if (
+        !segmented &&
+        !restoredVideo &&
+        webmAlpha &&
+        !idle &&
+        !videoSupply &&
+        !input.candidate.stageSize &&
+        !input.candidate.actorDelivery &&
+        !project.activeEditorialSequenceId &&
+        !this.renderer.directTargetOutput &&
+        directBatchPreference !== '0' &&
+        typeof this.renderer.encodeDirectPngBatch === 'function' &&
+        adapter.encodePngStream &&
+        adapter.joinIndependentWebmSegments
+      ) {
+        if (!rendererPrepared) await prepareDrawing();
+        const memStart = process.memoryUsage();
+        const webmRes = await runParallelWebmAlphaBatch({
+          jobId: active.jobId,
+          input,
+          frames: [...frameSchedule()],
+          directory: jobDirectory,
+          outputPath: silentVideoPath,
+          renderSettings: settings,
+          quality,
+          videoBitrateKbps,
+          media: ExportService.formalImageMedia(input.media),
+          encodeDirectPngBatch: this.renderer.encodeDirectPngBatch.bind(this.renderer),
+          encodePngStream: adapter.encodePngStream.bind(adapter),
+          joinIndependentWebmSegments: adapter.joinIndependentWebmSegments.bind(adapter),
+          fs: this.fileSystem,
+          signal,
+          onProgress: (completed) => {
+            record.completedFrames = Math.min(record.totalFrames, completed);
+            this.emit(record);
+          },
+        }).catch((err) => {
+          if (signal.aborted) throw err;
+          return { status: 'fallback' as const, reason: 'parallel-webm-error' };
+        });
+        if (webmRes.status === 'completed') {
+          renderedFrames = webmRes.paintedFrames;
+          encoderInputFrames = webmRes.totalFrames;
+          record.completedFrames = record.totalFrames;
+          const memEnd = process.memoryUsage();
+          segmented = {
+            peakPendingWrites: 0,
+            totalBytes: 0,
+            elapsedMs: webmRes.elapsedMs,
+            memory: {
+              heapUsedStart: memStart.heapUsed,
+              heapUsedPeak: Math.max(memStart.heapUsed, memEnd.heapUsed),
+              heapUsedEnd: memEnd.heapUsed,
+              rssStart: memStart.rss,
+              rssPeak: Math.max(memStart.rss, memEnd.rss),
+              rssEnd: memEnd.rss,
+            },
+          };
+          record.diagnostics = [
+            ...(record.diagnostics ?? []),
+            `已启用多 Worker 透明 WebM 并行 GOP 编码（${webmRes.gopCount} 路并行 GOP，绘制 ${webmRes.paintedFrames}/${webmRes.totalFrames} 帧）。`,
+          ];
+          mark('independentSegmentsMs');
+        } else {
+          fallbacks.push('parallel-webm:' + webmRes.reason);
+        }
+      }
       let attemptedWebmSegments = false;
       const webmSegments = Boolean(webmAlpha && !idle && !videoSupply && record.totalFrames > settings.fps * 2 &&
         adapter.encodePngStream && adapter.inspectIndependentWebm && adapter.joinIndependentWebmSegments && cachePlan?.slotLimit !== 0);

@@ -9,6 +9,8 @@ import {
   ExportEncodeAacResultSchema,
   ExportEncodeVideoBatchRequestSchema,
   ExportEncodeVideoBatchResultSchema,
+  ExportEncodePngBatchRequestSchema,
+  ExportEncodePngBatchResultSchema,
   ExportFrameFailedSchema,
   ExportFrameTransportReadySchema,
   ExportLoadProbeRequestSchema,
@@ -19,6 +21,8 @@ import {
   type ExportEncodeAacResult,
   type ExportEncodeVideoBatchRequest,
   type ExportEncodeVideoBatchResult,
+  type ExportEncodePngBatchRequest,
+  type ExportEncodePngBatchResult,
   type ExportFrameFailed,
   type ExportFrameReady,
   type ExportFrameTransportReady,
@@ -116,6 +120,11 @@ export class HiddenWindowManager {
   }>();
   private readonly pendingVideoBatches = new Map<string, {
     resolve: (value: ExportEncodeVideoBatchResult) => void;
+    reject: (error: Error) => void;
+    timeout: ReturnType<typeof setTimeout>;
+  }>();
+  private readonly pendingPngBatches = new Map<string, {
+    resolve: (value: ExportEncodePngBatchResult) => void;
     reject: (error: Error) => void;
     timeout: ReturnType<typeof setTimeout>;
   }>();
@@ -984,6 +993,74 @@ export class HiddenWindowManager {
     pending.resolve(payload);
   }
 
+  async encodeDirectPngBatch(
+    rawRequest: Omit<ExportEncodePngBatchRequest, 'requestId'>,
+    signal?: AbortSignal,
+  ): Promise<ExportEncodePngBatchResult> {
+    signal?.throwIfAborted();
+    let window = this.creatingWindow ? await this.creatingWindow.catch(() => null) : this.getWindow();
+    if (!window) {
+      window = await this.create(this.nextFormalDrawMode, this.nextFormalPngMode);
+    }
+    if (signal?.aborted || window.isDestroyed()) {
+      return {
+        requestId: randomUUID(),
+        jobId: rawRequest.jobId,
+        ok: false,
+        error: 'Hidden window unavailable for direct PNG batch.',
+      };
+    }
+    const requestId = randomUUID();
+    const request = ExportEncodePngBatchRequestSchema.parse({
+      ...rawRequest,
+      requestId,
+    });
+    const timeoutMs = Math.max(60_000, rawRequest.frames.length * 1_000);
+    return new Promise<ExportEncodePngBatchResult>((resolve, reject) => {
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        const entry = this.pendingPngBatches.get(requestId);
+        if (entry) {
+          clearTimeout(entry.timeout);
+          this.pendingPngBatches.delete(requestId);
+        }
+        try {
+          if (!window.isDestroyed()) {
+            window.webContents.send(IPC_CHANNELS.EXPORT_CANCEL_RENDER, { jobId: rawRequest.jobId });
+          }
+        } catch {
+          /* ignore */
+        }
+        reject(signal?.reason instanceof Error ? signal.reason : new Error('Direct PNG batch aborted.'));
+      };
+      const timeout = setTimeout(() => {
+        cleanup();
+        this.pendingPngBatches.delete(requestId);
+        reject(new Error('Hidden direct PNG batch timed out.'));
+      }, timeoutMs);
+      timeout.unref();
+      this.pendingPngBatches.set(requestId, {
+        resolve: (value) => { cleanup(); resolve(value); },
+        reject: (err) => { cleanup(); reject(err); },
+        timeout,
+      });
+      signal?.addEventListener('abort', onAbort, { once: true });
+      window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH, request);
+    });
+  }
+
+  markPngBatchEncoded(senderId: number, rawPayload: ExportEncodePngBatchResult): void {
+    this.assertSender(senderId);
+    const payload = ExportEncodePngBatchResultSchema.parse(rawPayload);
+    const pending = this.pendingPngBatches.get(payload.requestId);
+    if (!pending) return;
+    clearTimeout(pending.timeout);
+    this.pendingPngBatches.delete(payload.requestId);
+    pending.resolve(payload);
+  }
+
   private rejectPendingRequests(error: Error): void {
     for (const [requestId, pending] of this.pendingAacEncodes) {
       clearTimeout(pending.timeout);
@@ -994,6 +1071,11 @@ export class HiddenWindowManager {
       clearTimeout(pending.timeout);
       pending.reject(error);
       this.pendingVideoBatches.delete(requestId);
+    }
+    for (const [requestId, pending] of this.pendingPngBatches) {
+      clearTimeout(pending.timeout);
+      pending.reject(error);
+      this.pendingPngBatches.delete(requestId);
     }
     if (this.pendingLoad) {
       clearTimeout(this.pendingLoad.timeout);

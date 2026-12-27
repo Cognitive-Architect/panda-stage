@@ -490,6 +490,8 @@ async function initialize(): Promise<void> {
       hiddenForSender(senderId).markAacEncoded(senderId, payload),
     markVideoBatchEncoded: (senderId, payload) =>
       hiddenForSender(senderId).markVideoBatchEncoded(senderId, payload),
+    markPngBatchEncoded: (senderId, payload) =>
+      hiddenForSender(senderId).markPngBatchEncoded(senderId, payload),
     startFormalExport,
     cancelExport: (jobId) => {
       const accepted = exportService!.cancelJob(jobId);

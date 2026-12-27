@@ -5,7 +5,12 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import type { Project } from '../../src/domain';
-import { runDirectWebCodecsBatch, type DirectBatchSegmentPlan } from '../../src/main/services/export-direct-batch';
+import {
+  planMillisecondAlignedWebmGops,
+  runDirectPngSequenceBatch,
+  runDirectWebCodecsBatch,
+  type DirectBatchSegmentPlan,
+} from '../../src/main/services/export-direct-batch';
 import { inspectIndependentMp4Bytes, parseMp4VideoFile } from '../../src/main/services/mp4-inspector';
 import { resolveDirectBatchBitrateKbps, selectH264LevelHex } from '../../src/shared/export-types';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
@@ -194,5 +199,76 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it('plans exact millisecond-aligned WebM GOP cuts across standard framerates', () => {
+    const gops24 = planMillisecondAlignedWebmGops(48, 24, 4);
+    expect(gops24).toEqual([
+      { from: 0, count: 12 },
+      { from: 12, count: 12 },
+      { from: 24, count: 12 },
+      { from: 36, count: 12 },
+    ]);
+    for (const g of gops24) {
+      expect(((g.from + g.count) * 1000) % 24).toBe(0);
+    }
+    const gops30 = planMillisecondAlignedWebmGops(90, 30, 4);
+    expect(gops30.reduce((sum, g) => sum + g.count, 0)).toBe(90);
+    for (const g of gops30) {
+      expect(((g.from + g.count) * 1000) % 30).toBe(0);
+    }
+  });
+
+  it('runs deduplicated parallel PNG sequence batch and reuses bytes across identical frames', async () => {
+    const written = new Map<string, Uint8Array>();
+    const pngA = new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4, 5]);
+    const pngB = new Uint8Array([137, 80, 78, 71, 9, 8, 7, 6, 5, 4]);
+    const packed = new Uint8Array(pngA.length + pngB.length);
+    packed.set(pngA, 0);
+    packed.set(pngB, pngA.length);
+    const shotId = '11111111-1111-4111-8111-111111111111';
+    const frames = [0, 1, 2, 3].map((idx) => ({
+      frameIndex: idx,
+      timeMs: idx * 42,
+      sourceTimeMs: idx * 42,
+      shotId,
+      shotIndex: 0,
+      shotStartMs: 0,
+      shotLocalTimeMs: idx * 42,
+      fileName: `frame_${String(idx).padStart(6, '0')}.png`,
+    }));
+
+    const res = await runDirectPngSequenceBatch({
+      jobId: '00000000-0000-4000-8000-000000000020',
+      project: { id: '00000000-0000-4000-8000-000000000099', shots: [] } as unknown as Project,
+      cameraMode: 'static',
+      renderSettings: { width: 128, height: 128, fps: 24, fit: 'fit', format: 'mp4', quality: 'standard', audio: false, transparent: false },
+      solidClear: true,
+      media: [],
+      frames,
+      encodeDirectPngBatch: async (req) => ({
+        requestId: '00000000-0000-4000-8000-000000000021',
+        jobId: req.jobId,
+        ok: true,
+        workerCount: 2,
+        paintedFrames: 2,
+        paintMs: 1,
+        encodeMs: 2,
+        frameIndices: [0, 1, 2, 3],
+        frameUniqueMap: [0, 0, 1, 0],
+        uniquePngs: packed,
+        uniquePngSizes: [pngA.length, pngB.length],
+      }),
+      writeFrame: async (fileName, bytes) => { written.set(fileName, bytes); },
+      signal: new AbortController().signal,
+    });
+    expect(res.status).toBe('completed');
+    if (res.status !== 'completed') return;
+    expect(res.paintedFrames).toBe(2);
+    expect(written.size).toBe(4);
+    expect(written.get('frame_000000.png')).toEqual(pngA);
+    expect(written.get('frame_000001.png')).toEqual(pngA);
+    expect(written.get('frame_000002.png')).toEqual(pngB);
+    expect(written.get('frame_000003.png')).toEqual(pngA);
   });
 });

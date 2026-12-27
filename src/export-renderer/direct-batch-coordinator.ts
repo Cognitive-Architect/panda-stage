@@ -1,5 +1,7 @@
 import {
   selectH264LevelHex,
+  type ExportEncodePngBatchRequest,
+  type ExportEncodePngBatchResult,
   type ExportEncodeVideoBatchRequest,
   type ExportEncodeVideoBatchResult,
   type ExportEncodedVideoBatchSegment,
@@ -333,6 +335,233 @@ export class DirectBatchCoordinator {
         paintMs: totalPaintMs,
         encodeMs: totalEncodeMs,
         segments: results,
+      };
+    } finally {
+      if (this.activeJobId === jobId) this.activeJobId = null;
+      this.cancelledJobs.delete(jobId);
+    }
+  }
+
+  async encodePngBatch(request: ExportEncodePngBatchRequest): Promise<ExportEncodePngBatchResult> {
+    const { requestId, jobId, renderSettings, frames } = request;
+    if (this.cancelledJobs.has(jobId)) {
+      return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
+    }
+    if (typeof OffscreenCanvas === 'undefined') {
+      return {
+        requestId,
+        jobId,
+        ok: false,
+        fallbackReason: 'offscreen-canvas-unavailable',
+        error: 'OffscreenCanvas unavailable for direct PNG batch.',
+      };
+    }
+
+    const workerMedia: Array<{ assetId: string; mimeType: string; bytes: Uint8Array }> = [];
+    for (const entry of request.media) {
+      if (entry.mimeType === 'image/svg+xml') {
+        const pngBytes = await rasterizeSvgToPngBytes(entry.bytes);
+        if (!pngBytes) {
+          return {
+            requestId,
+            jobId,
+            ok: false,
+            fallbackReason: 'svg-raster-failed',
+            error: `Cannot rasterize SVG asset ${entry.assetId} for worker PNG batch.`,
+          };
+        }
+        workerMedia.push({ assetId: entry.assetId, mimeType: 'image/png', bytes: pngBytes });
+      } else {
+        workerMedia.push({ assetId: entry.assetId, mimeType: entry.mimeType, bytes: entry.bytes });
+      }
+    }
+
+    const hwCores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+      ? navigator.hardwareConcurrency
+      : 4;
+    const maxWorkers = Math.min(MAX_BATCH_WORKERS, Math.max(2, Math.floor(hwCores / 2) || hwCores));
+    // Partition into balanced chunks (at least 4 frames per chunk so work-stealing stays tight).
+    const chunkCount = Math.max(1, Math.min(maxWorkers * 2, Math.ceil(frames.length / 4)));
+    const chunkSize = Math.ceil(frames.length / chunkCount);
+    const chunks: Array<{ chunkId: number; frames: ExportEncodePngBatchRequest['frames'] }> = [];
+    for (let i = 0; i < frames.length; i += chunkSize) {
+      chunks.push({ chunkId: chunks.length, frames: frames.slice(i, i + chunkSize) });
+    }
+    const workerCount = Math.max(1, Math.min(maxWorkers, chunks.length));
+    const pool = this.ensureWorkers(workerCount);
+    this.activeJobId = jobId;
+
+    const doneChunks: Array<{
+      chunkId: number;
+      paintedFrames: number;
+      frameIndices: number[];
+      frameUniqueMap: number[];
+      uniquePngs: Uint8Array;
+      uniquePngSizes: number[];
+    }> = [];
+    let totalPaintMs = 0;
+    let totalEncodeMs = 0;
+    let failure: { fallbackReason?: string; error: string } | null = null;
+    let nextQueueIndex = 0;
+
+    try {
+      await new Promise<void>((resolve) => {
+        let activeCount = pool.length;
+        let settled = false;
+
+        const finishAll = () => {
+          if (settled) return;
+          settled = true;
+          for (const w of pool) {
+            w.onmessage = null;
+            w.onerror = null;
+          }
+          resolve();
+        };
+
+        const abortPool = (err: { fallbackReason?: string; error: string }) => {
+          if (!failure) failure = err;
+          for (const w of pool) {
+            try {
+              w.postMessage({ type: 'cancel', jobId } satisfies DirectBatchWorkerInMessage);
+            } catch {
+              /* ignore */
+            }
+          }
+          finishAll();
+        };
+
+        const dispatchNext = (worker: Worker) => {
+          if (failure || this.cancelledJobs.has(jobId)) {
+            if (this.cancelledJobs.has(jobId) && !failure) {
+              failure = { error: 'Batch PNG encoding cancelled.' };
+            }
+            activeCount--;
+            if (activeCount <= 0) finishAll();
+            return;
+          }
+          const idx = nextQueueIndex++;
+          if (idx >= chunks.length) {
+            activeCount--;
+            if (activeCount <= 0) finishAll();
+            return;
+          }
+          const task = chunks[idx]!;
+          worker.postMessage({
+            type: 'encode-png-chunk',
+            jobId,
+            chunkId: task.chunkId,
+            width: renderSettings.width,
+            height: renderSettings.height,
+            frames: task.frames,
+          } satisfies DirectBatchWorkerInMessage);
+        };
+
+        for (const worker of pool) {
+          worker.onerror = (ev) => {
+            abortPool({
+              fallbackReason: 'worker-error',
+              error: ev.message || 'Direct PNG batch worker crashed.',
+            });
+          };
+          worker.onmessage = (ev: MessageEvent<DirectBatchWorkerOutMessage>) => {
+            const msg = ev.data;
+            if (msg.jobId !== jobId) return;
+            if (msg.type === 'ready') {
+              dispatchNext(worker);
+              return;
+            }
+            if (msg.type === 'segment-failed') {
+              abortPool({
+                ...(msg.fallbackReason ? { fallbackReason: msg.fallbackReason } : {}),
+                error: msg.error,
+              });
+              return;
+            }
+            if (msg.type === 'png-chunk-done') {
+              totalPaintMs += msg.paintMs;
+              totalEncodeMs += msg.encodeMs;
+              doneChunks.push({
+                chunkId: msg.chunkId,
+                paintedFrames: msg.paintedFrames,
+                frameIndices: msg.frameIndices,
+                frameUniqueMap: msg.frameUniqueMap,
+                uniquePngs: msg.uniquePngs,
+                uniquePngSizes: msg.uniquePngSizes,
+              });
+              dispatchNext(worker);
+            }
+          };
+
+          worker.postMessage({
+            type: 'init',
+            jobId,
+            project: request.project,
+            cameraMode: request.cameraMode,
+            renderSettings: request.renderSettings,
+            dialogueSilence: request.dialogueSilence,
+            solidClear: request.solidClear,
+            media: workerMedia,
+            encoderConfig: null,
+          } satisfies DirectBatchWorkerInMessage);
+        }
+      });
+
+      if (failure) {
+        const fail = failure as { fallbackReason?: string; error: string };
+        return {
+          requestId,
+          jobId,
+          ok: false,
+          ...(fail.fallbackReason ? { fallbackReason: fail.fallbackReason } : {}),
+          error: fail.error,
+        };
+      }
+      if (doneChunks.length !== chunks.length) {
+        return {
+          requestId,
+          jobId,
+          ok: false,
+          error: `Direct PNG batch returned ${doneChunks.length}/${chunks.length} chunks.`,
+        };
+      }
+
+      doneChunks.sort((a, b) => a.chunkId - b.chunkId);
+      const frameIndices: number[] = [];
+      const frameUniqueMap: number[] = [];
+      const uniquePngSizes: number[] = [];
+      let totalPngBytes = 0;
+      let paintedFrames = 0;
+      for (const c of doneChunks) {
+        totalPngBytes += c.uniquePngs.byteLength;
+        paintedFrames += c.paintedFrames;
+      }
+      const uniquePngs = new Uint8Array(totalPngBytes);
+      let byteOffset = 0;
+      let uniqueBase = 0;
+      for (const c of doneChunks) {
+        uniquePngs.set(c.uniquePngs, byteOffset);
+        byteOffset += c.uniquePngs.byteLength;
+        for (const sz of c.uniquePngSizes) uniquePngSizes.push(sz);
+        for (let i = 0; i < c.frameIndices.length; i++) {
+          frameIndices.push(c.frameIndices[i]!);
+          frameUniqueMap.push(uniqueBase + c.frameUniqueMap[i]!);
+        }
+        uniqueBase += c.uniquePngSizes.length;
+      }
+
+      return {
+        requestId,
+        jobId,
+        ok: true,
+        workerCount,
+        paintedFrames,
+        paintMs: totalPaintMs,
+        encodeMs: totalEncodeMs,
+        frameIndices,
+        frameUniqueMap,
+        uniquePngs,
+        uniquePngSizes,
       };
     } finally {
       if (this.activeJobId === jobId) this.activeJobId = null;

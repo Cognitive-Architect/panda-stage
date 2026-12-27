@@ -6,7 +6,10 @@ import { resolveCompositionDialogues } from '../domain/composition-playback';
 import { resolveCharacterPropOcclusionSplits } from '../domain/selectors/propOcclusionSplit';
 import { fitExportRectangle, type ExportRenderSettings } from '../shared/export-output-profile';
 import type { ExportCameraMode } from '../shared/export-preparation-types';
-import type { ExportVideoBatchSegmentSpec } from '../shared/export-types';
+import type {
+  ExportEncodePngBatchRequest,
+  ExportVideoBatchSegmentSpec,
+} from '../shared/export-types';
 import { canExpandAvccWithPSkip } from '../shared/h264-pskip';
 import {
   buildDialogueSubtitleCues,
@@ -57,13 +60,22 @@ export interface DirectBatchWorkerInitMessage {
     readonly mimeType: string;
     readonly bytes: Uint8Array;
   }>;
-  readonly encoderConfig: DirectBatchWorkerEncoderConfig;
+  readonly encoderConfig: DirectBatchWorkerEncoderConfig | null;
 }
 
 export interface DirectBatchWorkerEncodeSegmentMessage {
   readonly type: 'encode-segment';
   readonly jobId: string;
   readonly segment: ExportVideoBatchSegmentSpec;
+}
+
+export interface DirectBatchWorkerEncodePngChunkMessage {
+  readonly type: 'encode-png-chunk';
+  readonly jobId: string;
+  readonly chunkId: number;
+  readonly width: number;
+  readonly height: number;
+  readonly frames: ExportEncodePngBatchRequest['frames'];
 }
 
 export interface DirectBatchWorkerCancelMessage {
@@ -74,6 +86,7 @@ export interface DirectBatchWorkerCancelMessage {
 export type DirectBatchWorkerInMessage =
   | DirectBatchWorkerInitMessage
   | DirectBatchWorkerEncodeSegmentMessage
+  | DirectBatchWorkerEncodePngChunkMessage
   | DirectBatchWorkerCancelMessage;
 
 export type DirectBatchWorkerOutMessage =
@@ -94,6 +107,18 @@ export type DirectBatchWorkerOutMessage =
       readonly chunkSizes: number[];
       readonly chunkFlags: number[];
       readonly chunkRepeatCounts: number[];
+    }
+  | {
+      readonly type: 'png-chunk-done';
+      readonly jobId: string;
+      readonly chunkId: number;
+      readonly paintedFrames: number;
+      readonly paintMs: number;
+      readonly encodeMs: number;
+      readonly frameIndices: number[];
+      readonly frameUniqueMap: number[];
+      readonly uniquePngs: Uint8Array;
+      readonly uniquePngSizes: number[];
     }
   | {
       readonly type: 'segment-failed';
@@ -516,6 +541,175 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
   }
 }
 
+async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage): Promise<void> {
+  const { jobId, chunkId, width, height, frames } = msg;
+  const post = (out: DirectBatchWorkerOutMessage, transfer?: Transferable[]) => {
+    if (transfer) {
+      (self as unknown as DedicatedWorkerGlobalScope).postMessage(out, transfer);
+    } else {
+      (self as unknown as DedicatedWorkerGlobalScope).postMessage(out);
+    }
+  };
+
+  try {
+    if (cancelledJobId === jobId || activeJobId !== jobId || !currentProject) {
+      post({
+        type: 'segment-failed',
+        jobId,
+        segmentIndex: chunkId,
+        error: 'Worker job state mismatch or cancelled.',
+      });
+      return;
+    }
+
+    const project = currentProject;
+    const canvas = ensureSurface(width, height);
+    const sigToUnique = new Map<string, number>();
+    const uniquePngBuffers: Uint8Array[] = [];
+    const uniquePngSizes: number[] = [];
+    const frameIndices: number[] = [];
+    const frameUniqueMap: number[] = [];
+    let paintMs = 0;
+    let encodeMs = 0;
+
+    for (const frame of frames) {
+      if (cancelledJobId === jobId) {
+        post({
+          type: 'segment-failed',
+          jobId,
+          segmentIndex: chunkId,
+          error: 'Batch PNG encoding cancelled.',
+        });
+        return;
+      }
+      const position = mapProjectTime(project, frame.timeMs);
+      const shot = position.shot;
+      if (!shot || shot.id !== frame.shotId) {
+        post({
+          type: 'segment-failed',
+          jobId,
+          segmentIndex: chunkId,
+          fallbackReason: 'shot-map-mismatch',
+          error: 'Frame shot map mismatch.',
+        });
+        return;
+      }
+      const derived = getShotCache(shot);
+      const evaluated = evaluateFormalExportFrame(
+        project,
+        shot,
+        frame.shotLocalTimeMs,
+        derived.cues,
+        currentDialogueSilence,
+      );
+      const camera = derived.cameraAt(
+        derived.authoringClock
+          ? resolveExportFrameAuthoringTime(evaluated.evaluatedShot.timeMs, shot.durationMs)
+          : evaluated.evaluatedShot.timeMs,
+      );
+      const model = buildStageRenderModel(project, evaluated.evaluatedShot, currentAssetUrls, undefined, {
+        camera,
+      });
+      const occlusionSplit = resolveCharacterPropOcclusionSplits({
+        project,
+        shot,
+        timeMs: model.timeMs,
+        layers: model.layers.flatMap((stageLayer) => {
+          const sourceLayer = shot.layers.find((row) => row.id === stageLayer.id);
+          if (!sourceLayer) return [];
+          return [{
+            id: stageLayer.id,
+            layer: sourceLayer,
+            effectiveDepth: stageLayer.effectiveDepth,
+            visible: stageLayer.render.visible,
+            opacity: stageLayer.render.opacity,
+            parts: stageLayer.parts.map((part) => ({
+              characterPartId: part.characterPartId,
+              drawOrder: part.drawOrder,
+            })),
+          }];
+        }),
+      });
+      const hasOcclusionSplits = Boolean(
+        occlusionSplit &&
+        (occlusionSplit.hiddenPartIdsByCharacterId.size > 0 || occlusionSplit.frontOverlaysAfterPropId.size > 0),
+      );
+      const check = canDirectPaintModel(model, {
+        hasCoverageMasks: derived.hasMaskTargets,
+        hasOcclusionSplits,
+      });
+      if (!check.supported) {
+        post({
+          type: 'segment-failed',
+          jobId,
+          segmentIndex: chunkId,
+          fallbackReason: check.reason ?? 'unsupported-stage-feature',
+          error: `Unsupported direct-paint feature: ${check.reason ?? 'unknown'}`,
+        });
+        return;
+      }
+      const captions = resolveActiveSubtitleCaptions(
+        project.subtitleStyles,
+        derived.cues,
+        evaluated.evaluatedShot.timeMs,
+        derived.captionShot,
+        project.characters,
+      );
+      const sig = buildDirectFrameSignature(model, camera, captions);
+      let uniqueIdx = sigToUnique.get(sig);
+      if (uniqueIdx === undefined) {
+        await ensureFontsLoaded(captions);
+        const paintT0 = performance.now();
+        painter.paintFrame(canvas, model, {
+          camera,
+          directOutput: currentViewport,
+          solidClear: currentSolidClear,
+          captions,
+          captionArea: STAGE_CAPTION_SAFE_AREA,
+        });
+        paintMs += performance.now() - paintT0;
+
+        const encT0 = performance.now();
+        const blob = await canvas.convertToBlob({ type: 'image/png' });
+        if (blob.type !== 'image/png' || blob.size <= 8) {
+          throw new Error('Worker OffscreenCanvas returned invalid PNG Blob.');
+        }
+        const pngBytes = new Uint8Array(await blob.arrayBuffer());
+        encodeMs += performance.now() - encT0;
+
+        uniqueIdx = uniquePngBuffers.length;
+        sigToUnique.set(sig, uniqueIdx);
+        uniquePngBuffers.push(pngBytes);
+        uniquePngSizes.push(pngBytes.byteLength);
+      }
+      frameIndices.push(frame.frameIndex);
+      frameUniqueMap.push(uniqueIdx);
+    }
+
+    const packedPngs = packChunks(uniquePngBuffers);
+    const outMsg: DirectBatchWorkerOutMessage = {
+      type: 'png-chunk-done',
+      jobId,
+      chunkId,
+      paintedFrames: uniquePngBuffers.length,
+      paintMs,
+      encodeMs,
+      frameIndices,
+      frameUniqueMap,
+      uniquePngs: packedPngs,
+      uniquePngSizes,
+    };
+    post(outMsg, [packedPngs.buffer]);
+  } catch (error) {
+    post({
+      type: 'segment-failed',
+      jobId,
+      segmentIndex: chunkId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 (self as unknown as DedicatedWorkerGlobalScope).onmessage = async (
   event: MessageEvent<DirectBatchWorkerInMessage>,
 ) => {
@@ -558,5 +752,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
   }
   if (msg.type === 'encode-segment') {
     await handleEncodeSegment(msg);
+  } else if (msg.type === 'encode-png-chunk') {
+    await handleEncodePngChunk(msg);
   }
 };
