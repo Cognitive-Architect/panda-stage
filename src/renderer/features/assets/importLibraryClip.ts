@@ -4,7 +4,7 @@ import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 
-type LibraryClip = Pick<ImageSequenceImport, 'frames' | 'fps'> | {
+type LibraryClip = Pick<ImageSequenceImport, 'frames' | 'fps' | 'sheet'> | {
   relativePath: string; sourceVersion: string; referenceRange?: ReferenceMediaRange;
 };
 

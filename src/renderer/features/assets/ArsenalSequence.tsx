@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, ArrowRightLeft, ChevronFirst, ChevronLast, ChevronLeft, ChevronRight, Pause, Play, RotateCcw, Scissors, Trash2 } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ArrowRightLeft, ChevronFirst, ChevronLast, ChevronLeft, ChevronRight, Grid2X2, Image, Pause, Play, RotateCcw, Scissors, Trash2 } from 'lucide-react';
 import { ANIMATION_MAX_FRAMES } from '../../../domain/models/animation';
 import type { ImageSequenceFrame, ImageSequencePage } from '../../../shared/library-image-sequence-api';
 import { importLibraryClip } from './importLibraryClip';
@@ -32,12 +32,30 @@ export function ArsenalSequence({ item, invoke, ...scope }: MediaControls & { it
   return <SequenceCut key={offset} page={page} invoke={invoke} offset={offset} setOffset={setOffset} {...scope} />;
 }
 
-function SequenceCut({ page, offset, setOffset, invoke, libraryToken, locked, onBusy }: MediaControls & {
-  page: ImageSequencePage; offset: number; setOffset(value: number): void;
+function SheetImage({ page, url, index, overview, onPick }: {
+  page: ImageSequencePage; url: string; index: number; overview: boolean; onPick(number: number): void;
+}) {
+  const { width, height, cells } = page.sheet!;
+  const cell = cells[index]!;
+  const sheet = <image href={url} width={width} height={height} preserveAspectRatio="none" />;
+  if (overview) return <svg className="arsenal-sheet-art" aria-label="图集网格" viewBox={`0 0 ${width} ${height}`}>
+    {sheet}
+    {cells.map((rect, i) => <rect key={i} {...rect} data-current={i === index} vectorEffect="non-scaling-stroke"
+      onClick={() => onPick(page.frames[i]!.number)} />)}
+  </svg>;
+  return <svg className="arsenal-sheet-art" aria-label="图集单帧" viewBox={`0 0 ${cell.width} ${cell.height}`}>
+    <svg width={cell.width} height={cell.height} overflow="hidden"
+      viewBox={`${cell.x} ${cell.y} ${cell.width} ${cell.height}`}>{sheet}</svg>
+  </svg>;
+}
+
+export function SequenceCut({ page, offset, setOffset, invoke, libraryToken, locked, onBusy, sheetUrl }: MediaControls & {
+  page: ImageSequencePage; offset: number; setOffset(value: number): void; sheetUrl?: string;
 }) {
   const [frames, setFrames] = useState(page.frames);
   const [index, setIndex] = useState(0);
   const [playing, play] = useState(false);
+  const [overview, setOverview] = useState(!!sheetUrl);
   const [editing, edit] = useState(false);
   const [rate, setRate] = useState('12');
   const [status, setStatus] = useState('');
@@ -48,11 +66,13 @@ function SequenceCut({ page, offset, setOffset, invoke, libraryToken, locked, on
   const current = frames[index]!;
   const fps = Number(rate);
   const valid = fps > 0 && fps <= 1000;
+  const duration = valid ? Number((frames.length / fps).toFixed(3)) + ' 秒' : '帧率无效';
   const due = useRef(0);
   useEffect(() => {
     let gone = false;
     let timer: number | undefined;
     function cover(file: ImageSequenceFrame) {
+      if (sheetUrl) return Promise.resolve(sheetUrl);
       let entry = cache.current.get(file);
       if (!entry) {
         entry = loadCover(file, invoke).catch(() => null);
@@ -72,7 +92,7 @@ function SequenceCut({ page, offset, setOffset, invoke, libraryToken, locked, on
       timer = window.setTimeout(() => setIndex(next), due.current - now);
     });
     return () => { gone = true; window.clearTimeout(timer); };
-  }, [current, fps, frames, index, invoke, playing, valid]);
+  }, [current, fps, frames, index, invoke, playing, valid, sheetUrl]);
 
   function change(next: ImageSequenceFrame[], at: number) {
     play(false);
@@ -95,7 +115,7 @@ function SequenceCut({ page, offset, setOffset, invoke, libraryToken, locked, on
     setError('');
     setStatus('正在导入');
     try {
-      setStatus(await importLibraryClip(libraryToken, { frames, fps }, place));
+      setStatus(await importLibraryClip(libraryToken, { frames, fps, ...(page.sheet && { sheet: page.sheet.layout }) }, place));
     } catch (e) {
       setStatus('');
       setError(e instanceof Error ? e.message : '请核对导入结果。');
@@ -104,7 +124,7 @@ function SequenceCut({ page, offset, setOffset, invoke, libraryToken, locked, on
       onBusy(false);
     }
   }
-  const name = leaf(current.relativePath);
+  const name = page.sheet ? page.prefix + ' · ' + current.number : leaf(current.relativePath);
   const atStart = !index;
   const atEnd = index === frames.length - 1;
   const issue = [page.missing && '缺 ' + page.missing, page.duplicates && '重号 ' + page.duplicates].filter(Boolean).join(' · ');
@@ -114,11 +134,16 @@ function SequenceCut({ page, offset, setOffset, invoke, libraryToken, locked, on
     <IconButton variant="secondary" aria-label={label} title={label} disabled={locked || disabled} onClick={click} icon={icon} />;
   return <section className="arsenal-sequence" aria-label="图片序列">
     <div className="fla-symbol-image" title={current.relativePath}>
-      {image?.file === current && !image.url ? <span role="alert">无法读取 {name}</span>
+      {sheetUrl && page.sheet ? <SheetImage url={sheetUrl} page={page} index={page.frames.indexOf(current)} overview={overview}
+        onPick={number => {
+          const at = frames.findIndex(row => row.number === number);
+          if (!locked && at >= 0) { play(false); setIndex(at); }
+        }} /> : image?.file === current && !image.url ? <span role="alert">无法读取 {name}</span>
         : image?.url ? <img src={image.url} alt={leaf(image.file.relativePath)} /> : <span role="status">读取图片</span>}
     </div>
     <div className="arsenal-sequence-head" data-compact={editing && offset === 0 && page.next === null}>
       <strong title={current.relativePath}>{name}</strong>
+      {page.sheet && <span>{duration}</span>}
       {issue && <span title={numbers}>{issue}</span>}
       {(offset > 0 || page.next != null) && <>
         {action('上一段', <ChevronLeft size={15} />, () => setOffset(Math.max(0, offset - ANIMATION_MAX_FRAMES)), !offset)}
@@ -128,13 +153,16 @@ function SequenceCut({ page, offset, setOffset, invoke, libraryToken, locked, on
     </div>
     <div className="arsenal-sequence-bar" title={name}>
       {action(playing ? '暂停序列' : '播放序列', playing ? <Pause size={15} /> : <Play size={15} />,
-        () => { due.current = 0; play(!playing); }, !valid || frames.length < 2)}
+        () => { due.current = 0; setOverview(false); play(!playing); }, !valid || frames.length < 2)}
+      {page.sheet && action(overview ? '查看单帧' : '查看图集', overview ? <Image size={16} /> : <Grid2X2 size={16} />,
+        () => { play(false); setOverview(!overview); })}
       <input type="range" aria-label="序列进度" min={1} max={frames.length} value={index + 1}
         disabled={locked || frames.length < 2} onChange={event => { play(false); setIndex(event.currentTarget.valueAsNumber - 1); }} />
       <span>{index + 1} / {frames.length}</span>
       <IconButton icon={<Scissors size={16} />} variant="secondary" disabled={locked} title="剪辑序列" aria-label="剪辑序列"
         aria-pressed={editing} onClick={() => { play(false); edit(!editing); }} />
-    </div>    {editing && <div className="arsenal-sequence-edit">
+    </div>
+    {editing && <div className="arsenal-sequence-edit">
       <Button variant="secondary" aria-label="设为首帧" title="设为首帧" disabled={locked || atStart}
         onClick={() => change(frames.slice(index), 0)}><ChevronFirst size={15} /><span>设为首帧</span></Button>
       <Button variant="secondary" aria-label="设为尾帧" title="设为尾帧" disabled={locked || atEnd}
@@ -148,7 +176,7 @@ function SequenceCut({ page, offset, setOffset, invoke, libraryToken, locked, on
     <div className="fla-symbol-adopt">
       <label><input type="number" aria-label="序列帧率" min="0.01" max="1000" step="any" disabled={locked}
         value={rate} onChange={event => { play(false); setRate(event.target.value); setStatus(''); }} /> 帧/秒</label>
-      <span>{valid ? Number((frames.length / fps).toFixed(3)) + ' 秒' : '帧率无效'}</span>
+      {!page.sheet && <span>{duration}</span>}
       <Button variant="secondary" disabled={locked || !valid} onClick={() => void adopt(false)}>存为动画</Button>
       <Button disabled={locked || !valid} onClick={() => void adopt(true)}>动画入镜</Button>
       {status && <span role="status">{status}</span>}

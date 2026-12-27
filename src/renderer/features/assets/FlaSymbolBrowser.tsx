@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
-import { Film, Clapperboard, ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Image, Images, Layers, ListChecks, Maximize2, Minimize2, Monitor, FileImage, ScanSearch, Search, UserRoundSearch, X, ZoomIn } from 'lucide-react';
+import { Film, Clapperboard, ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Grid2X2, Image, Images, Layers, ListChecks, Maximize2, Minimize2, Monitor, FileImage, ScanSearch, Search, UserRoundSearch, X, ZoomIn } from 'lucide-react';
 import { ArsenalFrameClip, clipIssue } from './ArsenalFrameClip';
 import type { FlaLibraryClip, FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button, IconButton } from '../../ui';
 import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
+import { ArsenalSpriteSheet } from './ArsenalSpriteSheet';
 import { PlaceEditableSvg } from './ArsenalSvg';
 import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFile, pictureKey, type Pictures, type PictureRequest } from './FlaPictureGrid';
 import { ResourceBrowserDivider } from './ResourceBrowserDivider';
@@ -75,6 +76,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [pictures, setPictures] = useState(false);
   const [gallery, setGallery] = useState<Pictures>();
   const [chosen, setChosen] = useState<FlaLibraryPicture>();
+  const [sheet, setSheet] = useState(false);
   const [picturePreview, setCover] = useState<Extract<FlaLibraryResult, { kind: 'thumbnail' }>>();
   const cover = picturePreview?.pngBase64;
   const editableSvg = !!chosen && /\.svg$/iu.test(chosen.relativePath);
@@ -170,6 +172,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   async function pick(item: FlaLibraryPicture) {
     const id = restart('preview');
     setChosen(item);
+    setSheet(false);
     setCover(undefined);
     try {
       const result = await invoke({ kind: 'thumbnail', ...pictureFile(item), large: true });
@@ -607,7 +610,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       </div>
       {wide && view.right && <ResourceBrowserDivider label="调整预览栏宽度" value={rightWidth} initial={29}
         min={20} max={48} side="right" onChange={setRightWidth} />}
-      {!docked && (!expanded || view.right) && (viewingPictures ?
+      {!docked && (!expanded || view.right) && (viewingPictures && sheet && chosen && cover ?
+        <ArsenalSpriteSheet file={pictureFile(chosen)} src={'data:image/png;base64,' + cover} onBack={() => setSheet(false)}
+          invoke={invoke} {...mediaScope} locked={locked || !!activity} /> : viewingPictures ?
         <section className="fla-symbol-detail" aria-label="图片预览">
           <div className={picturePreview?.frameCount ? 'fla-symbol-image arsenal-film' : 'fla-symbol-image'}
             onClick={() => { if (cover && !picturePreview?.frameCount) openQuick(); }}>
@@ -628,6 +633,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
                 setDescription('');
                 void look({ kind: 'visual', reference: pictureFile(chosen) });
               }}><ScanSearch size={16} />找相似</Button>
+              {cover && !picturePreview?.frameCount && /\.png$/iu.test(chosen.relativePath) &&
+                <IconButton variant="secondary" aria-label="切分图集" title="切分图集" icon={<Grid2X2 size={16} />}
+                  disabled={locked || !!activity} onClick={() => setSheet(true)} />}
               {cover && <AdoptMedia {...mediaScope} key={pictureKey(chosen)} selection={pictureFile(chosen)}
                 wholeSvg={editableSvg}
                 timedVideo={!!picturePreview?.frameCount} animatedImage={!!picturePreview?.animatedImage} locked={locked || !!activity} />}
