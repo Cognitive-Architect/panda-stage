@@ -55,8 +55,16 @@ export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
 export type ArsenalCard = z.infer<typeof ArsenalCardSchema>;
 export type ArsenalShelfAction = z.infer<typeof ArsenalShelfActionSchema>;
 const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
+export const ArsenalProfileSchema = z.strictObject({
+  kind: z.literal('profile'), label: z.string(), total: z.int().positive(),
+  items: z.array(Candidate.extend({ variant: z.string(), parts: z.array(z.string()).optional() })).max(24),
+  next: z.int().nonnegative().nullable(),
+});
+export type ArsenalProfile = z.infer<typeof ArsenalProfileSchema>;
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
+  z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
+    includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional() }),
   z.strictObject({ kind: z.literal('motion'), ...CandidateIdentity, position: z.number().min(0).max(1) }),
   z.strictObject({ kind: z.literal('motion-stop') }),
   z.strictObject({ kind: z.literal('visual'), text: z.string().trim().min(1).max(260).optional(),
@@ -85,6 +93,7 @@ const Prepared = z.discriminatedUnion('mode', [
   z.strictObject({ mode: z.literal('graphic'), plan: FlaGraphicInstanceCommitRequestSchema.shape.plan }),
 ]);
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
+  ArsenalProfileSchema,
   z.strictObject({ kind: z.literal('shelf'), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),

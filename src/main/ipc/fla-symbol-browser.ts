@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { FlaLibrarySymbolSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { ArsenalProfileSchema, FlaLibrarySymbolSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api';
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
@@ -10,6 +10,7 @@ import type { createArsenalMotion } from './arsenal-motion';
 import type { ArsenalShelf } from './arsenal-shelf';
 import type { createLibraryVisualSearch } from './desktop-library-visual';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
+import { castDesktopLibrary } from './desktop-library-casting';
 import { inspectDesktopLibrary, searchDesktopLibrary, isPairedPng, previewDesktopLibrary } from './desktop-automation-library';
 
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
@@ -27,6 +28,10 @@ const Page = z.object({
   nextOffset: z.int().nullable(), diagnosticCount: z.int(),
   scan: z.object({ fileOffset: z.int(), filesScanned: z.int(), nextFileOffset: z.int().nullable() }),
 });
+const ActorGroups = z.object({ roles: z.array(z.object({ groups: z.array(z.object({
+  profile: ArsenalProfileSchema, choices: z.array(z.object({ libraryItemName: z.string() })),
+})) })) });
+
 type PictureServices = { motion?: ReturnType<typeof createArsenalMotion>; shelf?: ArsenalShelf; visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
 const Pictures = z.object({
   candidates: z.array(z.object({
@@ -171,13 +176,25 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       } finally { thumbnails.delete(request); }
     }
     if (operation.kind === 'search' || operation.kind === 'inspect') resetSelection();
-    else if (operation.kind !== 'visual' && (active?.id !== operation.jobId || active.directory !== directory)) {
+    else if (operation.kind !== 'visual' && operation.kind !== 'profile' && (active?.id !== operation.jobId || active.directory !== directory)) {
       throw Error('请选择当前目录中的元件。');
     }
     pictures.motion?.clear();
     controller?.abort();
     const { signal } = controller = new AbortController();
     try {
+      if (operation.kind === 'profile') {
+        const result = await castDesktopLibrary({ name: 'library.cast', roots: [directory], file: operation.relativePath,
+          scope: operation.includeLibrary ? 'fla-library' : 'fla-stage', detail: 'full',
+          roles: [{ id: 'selected', lock: operation.code, profileOffset: operation.offset }] }, signal, index);
+        const matches = ActorGroups.parse(data(result)).roles[0]?.groups.filter(({ choices, profile }) => {
+          const item = profile.items[0];
+          return choices[0]?.libraryItemName === operation.libraryItemName && item?.sourceVersion === operation.sourceVersion &&
+            item.archiveEntry === operation.archiveEntry && item.relativePath === operation.relativePath;
+        });
+        if (matches?.length !== 1) throw Error('来源已变化或未找到对应造型，请重新搜索。');
+        return matches[0]!.profile;
+      }
       if (operation.kind === 'visual') return await findPictures(pictures.visual, directory, operation, signal);
       if (operation.kind === 'search') {
         const page = Page.parse(data(await searchDesktopLibrary({ name: 'library.search', roots: [directory],

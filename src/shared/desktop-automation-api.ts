@@ -2056,6 +2056,7 @@ const CastRole = z.strictObject({
   id: z.string().trim().min(1).max(64), must: CastTerms.optional(), any: CastTerms.optional(),
   prefer: CastTerms.optional(), exclude: CastTerms.optional(), beats: CastTerms.optional(),
   lock: z.string().regex(/^#?[a-f0-9]{8}$/iu).optional(),
+  profileOffset: z.int().nonnegative().optional(),
 }).refine(role => !!(role.must || role.any || role.beats || role.lock),
   'Provide positive name conditions, beats, or a selected code.');
 

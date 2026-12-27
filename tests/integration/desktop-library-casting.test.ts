@@ -4,6 +4,7 @@ import path from 'node:path';
 import JSZip from 'jszip';
 import { expect, it } from 'vitest';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
+import { createFlaSymbolBrowser } from '../../src/main/ipc/fla-symbol-browser';
 import { castDesktopLibrary } from '../../src/main/ipc/desktop-library-casting';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 
@@ -58,6 +59,33 @@ it('reads one stage per source for a scene and separates missing combinations, p
       roles: [{ groups: [{ choices: [{ code: lock, libraryItemName: '老祖 背面' }] }] }],
     } });
   } finally { index.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('opens the same actor profile from a locked choice and from the editor without crossing source, outfit or namespace', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-actor-'));
+  const index = createDesktopLibraryDirectoryIndex(root);
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, index);
+  try {
+    await writeFile(path.join(root, 'a.fla'), await stage([
+      '甲/剑客 背面', '甲/剑客', '甲/剑客 打坐 受伤', '甲/剑客 红衣 背面', '乙/剑客 背面', '甲/剑客 皱眉',
+    ]));
+    await writeFile(path.join(root, 'b.fla'), await stage(['甲/剑客 走路']));
+    const page = await browser.read(root, { kind: 'search', search: '剑客', file: 'a.fla' });
+    if (page?.kind !== 'page') throw Error('Missing page.');
+    const pick = page.items.find(item => item.libraryItemName === '甲/剑客 背面')!;
+    const { sourceVersion, relativePath, code, libraryItemName } = pick;
+    const result = await castDesktopLibrary({ name: 'library.cast', roots: [root], detail: 'full',
+      roles: [{ id: 'guest', lock: code }] }, new AbortController().signal, index);
+    const expected = { label: '甲/剑客', total: 4, next: null, items: [
+      { libraryItemName, code, variant: '背面' }, { libraryItemName: '甲/剑客', variant: '' },
+      { variant: '打坐 受伤' }, { variant: '皱眉' },
+    ] };
+    expect(result).toMatchObject({ data: { roles: [{ groups: [{ profile: expected, choices: [{ code }] }] }] } });
+    const request = { kind: 'profile' as const, code, libraryItemName, relativePath, sourceVersion };
+    expect(await browser.read(root, request)).toMatchObject({ kind: 'profile', ...expected });
+    await expect(browser.read(root, { ...request, sourceVersion: 'stale' })).rejects.toThrow(/来源/);
+    await expect(browser.read(root, { ...request, relativePath: 'b.fla' })).rejects.toThrow(/来源/);
+  } finally { browser.close(); index.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 it('prevents accidental unconstrained scans and ambiguous role labels', () => {

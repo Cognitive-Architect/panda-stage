@@ -1,4 +1,5 @@
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
+import { FlaLibrarySymbolSchema, type ArsenalProfile } from '../../shared/fla-library-api';
 import { stageSymbolMatcher } from '../services/fla-stage-symbols';
 import { librarySymbolCode, searchDesktopLibrary, type SymbolRow, type SymbolSource } from './desktop-automation-library';
 import type { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
@@ -10,13 +11,26 @@ type Hit = Named & { matched: string[]; missing: string[]; preferred: string[]; 
 
 // Strip only recognized pose suffixes. An outfit, number, namespace or different
 // source keeps a separate group. Even an exact name is a hint about identity.
-const pose = /(?:[\s_\-·]*(?:站立|正面|背面|侧面|后背|侧身|抬手|走路|走动|奔跑|跑步|坐下|打坐|受伤|重伤|握拳|拔剑|挥剑|躺下|坐|躺))$/u;
+const pose = /(?:[\s_\-·]*(?:站立|正面|背面|侧面|后背|侧身|抬手|走路|走动|奔跑|跑步|坐下|打坐|受伤|重伤|握拳|拔剑|挥剑|躺下|皱眉|微笑|大笑|闭眼|眨眼|张嘴|惊讶|生气|哭泣|坐|躺))$/u;
 function groupName(item: string) {
   const normalized = item.normalize('NFKC').trim();
   let label = normalized;
   while (pose.test(label)) label = label.replace(pose, '');
   const name = label.split('/').at(-1)?.trim() ?? '';
   return name.length >= 2 && !/^(?:元件|图形|symbol|graphic)\s*\d*$/iu.test(name) ? label : normalized;
+}
+
+function actorProfile(source: SymbolSource, peers: Named[], selected: Named, offset = 0): ArsenalProfile {
+  const { relativePath, sourceVersion, archiveEntry } = source;
+  const { label } = selected;
+  const group = [selected, ...peers.filter(peer => peer.code !== selected.code && peer.label === label)];
+  const items = group.slice(offset, offset + 24).map(({ code, row }) => ({
+    relativePath, sourceVersion, archiveEntry, code, ...FlaLibrarySymbolSchema.parse(row),
+    variant: row.libraryItemName.normalize('NFKC').trim().slice(label.length).replace(/^[\s_\-·]+/u, ''),
+    ...('dependencies' in row ? { parts: row.dependencies } : {}),
+  }));
+  return { kind: 'profile', label, total: group.length, items,
+    next: offset + items.length < group.length ? offset + items.length : null };
 }
 
 function roleMatcher(role: Role) {
@@ -35,7 +49,7 @@ function roleMatcher(role: Role) {
   };
 }
 
-function rankGroup(source: SymbolSource, hits: Hit[], role: Role, detail: Casting['detail']) {
+function rankGroup(source: SymbolSource, peers: Named[], hits: Hit[], role: Role, detail: Casting['detail']) {
   const lock = role.lock?.replace(/^#/u, '').toUpperCase();
   const locked = lock && hits.find(hit => hit.code === lock);
   if (lock && !locked) return;
@@ -80,6 +94,7 @@ function rankGroup(source: SymbolSource, hits: Hit[], role: Role, detail: Castin
   });
   return {
     label: hits[0]!.label, status, basis: 'source-and-name', continuity: 'unverified',
+    ...(locked && detail === 'full' ? { profile: actorProfile(source, peers, locked, role.profileOffset) } : {}),
     root, relativePath, archiveEntry, choices, beats, missingBeats, matchingItems: sameItem.length,
     score: (status === 'name-match' ? 100 : status === 'split' ? 10 : 40) +
       2 * (beats.length - missingBeats.length) + (ranked[0]?.preferred.length ?? 0),
@@ -87,7 +102,7 @@ function rankGroup(source: SymbolSource, hits: Hit[], role: Role, detail: Castin
 }
 
 export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
-  directoryIndex: ReturnType<typeof createDesktopLibraryDirectoryIndex>): Promise<DesktopAutomationResult> {
+  directoryIndex?: ReturnType<typeof createDesktopLibraryDirectoryIndex>): Promise<DesktopAutomationResult> {
   const limit = command.limit ?? 4;
   const roles = command.roles.map(role => ({ role, match: roleMatcher(role), groupCount: 0,
     groups: [] as NonNullable<ReturnType<typeof rankGroup>>[] }));
@@ -108,7 +123,7 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
         matches.set(hit.label, peers);
       }
       for (const hits of matches.values()) {
-        const group = rankGroup(source, hits, request.role, command.detail);
+        const group = rankGroup(source, candidates, hits, request.role, command.detail);
         if (!group) continue;
         request.groupCount++;
         request.groups.push(group);
