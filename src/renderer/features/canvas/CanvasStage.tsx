@@ -481,14 +481,10 @@ export function CanvasStage({
   const configureEditorLayer = useCallback((layer: Konva.Layer | null) => {
     if (layer) {
       configureKonvaScenePixelRatio(layer, editorCanvasPixelRatio);
+      // Only native artwork can serve as a reference. Keep both layers on the editor's pixel ratio.
+      if (layer.hasName?.('project-artwork')) layer.getNativeCanvasElement().dataset.stageContent = 'true';
     }
   }, []);
-  const configureArtworkLayer = useCallback((layer: Konva.Layer | null) => {
-    configureEditorLayer(layer);
-    // Only the scene, never the transformer or camera overlays, is a search reference.
-    const canvas = layer?.getNativeCanvasElement?.();
-    if (canvas) canvas.dataset.stageContent = 'true';
-  }, [configureEditorLayer]);
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
     editorProjectStore.getEditingSnapshot,
@@ -3281,7 +3277,7 @@ export function CanvasStage({
                 ref={konvaStageRef}
                 width={stageWidth}
               >
-                <KonvaLayer listening ref={configureArtworkLayer}>
+                <KonvaLayer listening name="project-artwork" ref={configureEditorLayer}>
                   <Rect
                     fill={displayCamera ? 'black' : '#111914'}
                     height={stageHeight}
