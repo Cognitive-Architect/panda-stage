@@ -213,8 +213,6 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
       formalFrameCount(resolved.durationMs, config.fps);
       let sequence: PngSequenceOptions | undefined;
       if (png) {
-        if (spriteSheet && !chosen && scope.kind !== 'shot')
-          throw new Error('图集请选择单个源镜头。');
         const selectedLayer = layerId ? exportableLayers.find(layer => layer.id === layerId) : undefined;
         sequence = {
           shotId: (selectedLayer ? shot : resolved.shots[0])!.id,

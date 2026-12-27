@@ -970,6 +970,15 @@ export class ExportService {
     return first?.sourceTimeMs ?? first?.timeMs ?? 0;
   }
 
+  private pngVisualReuse(input: FrozenExportInput, schedule: ReturnType<typeof planPngSequenceFrames>, solidClear: boolean) {
+    // Editorial dissolves and repeated takes depend on both appearances and
+    // sequence time. A Shot/local-frame key cannot certify the output pixels.
+    if (input.candidate.project.activeEditorialSequenceId || input.candidate.stageSize ||
+        this.renderer.directTargetOutput || schedule.selectedLayer) return;
+    return prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals,
+      this.visualIntermediate, () => this.renderer.visualCacheIdentity);
+  }
+
   private async renderPngExportFrames(
     active: ActiveJob,
     record: ExportJobRecord,
@@ -990,11 +999,7 @@ export class ExportService {
     );
     const solidClear = !(input.candidate.pngSequence?.transparent ||
       ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
-    // Editorial dissolves and repeated takes depend on both appearances and
-    // sequence time. A Shot/local-frame key cannot certify the output pixels.
-    const visualReuse = !input.candidate.project.activeEditorialSequenceId && !input.candidate.stageSize &&
-      !this.renderer.directTargetOutput && !observationRegion && !schedule.selectedLayer
-      ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity) : undefined;
+    const visualReuse = observationRegion ? undefined : this.pngVisualReuse(input, schedule, solidClear);
     const sourceProject = this.pngSourceProject(input, project);
     const render = await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
       ...(observationRegion ? { width: observationRegion.width, height: observationRegion.height } : {}) },
@@ -1041,8 +1046,7 @@ export class ExportService {
       const scopedProject = { ...input.candidate.project, shots: schedule.shots };
       const solidClear = !(input.candidate.pngSequence?.transparent ||
         ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
-      const visualReuse = input.candidate.stageSize || this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
-        prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity);
+      const visualReuse = this.pngVisualReuse(input, schedule, solidClear);
       const sourceProject = this.pngSourceProject(input, scopedProject);
       record.phase = 'preparing';
       this.emit(record);
@@ -1242,8 +1246,7 @@ export class ExportService {
       const scopedProject = { ...input.candidate.project, shots: schedule.shots };
       // Packed atlas composition has no explicit solidClear (unlike the
       // legacy grid). Share the decoded-frame input only for matching pixels.
-      const visualReuse = input.candidate.stageSize || this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
-        prepareFrozenVisualReuse(input, schedule.shots, 'png', false, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity);
+      const visualReuse = this.pngVisualReuse(input, schedule, false);
       const sourceProject = this.pngSourceProject(input, scopedProject);
       const anchor =
         atlasOptions.anchor ??
@@ -1357,7 +1360,7 @@ export class ExportService {
       const animationName =
         atlasOptions.animationName?.trim() ||
         schedule.selectedLayer?.name.trim() ||
-        schedule.shot.name.trim() ||
+        (schedule.shots.length > 1 ? input.candidate.project.name : schedule.shot.name).trim() ||
         'clip';
       const targetMeta = schedule.selectedLayer
         ? {

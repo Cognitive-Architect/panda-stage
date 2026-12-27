@@ -729,8 +729,8 @@ export class ExportPreparationService {
       const project = actor?.project ?? presentation?.project ?? projection?.project ?? (requestedScope?.kind === 'sequence'
         ? editorialView(sourceProject, requestedScope.sequenceId)
         : requestedScope?.kind === 'shot' || (selection.pngSequence && !requestedScope) ? editorialView(sourceProject) : sourceProject);
-      if (selection.pngSequence && (requestedScope?.kind === 'sequence' || project.activeEditorialSequenceId) &&
-          (selection.pngSequence.spriteSheet || selection.pngSequence.layerId)) throw new Error('图集和对象序列请选择单个源镜头。');
+      if (selection.pngSequence?.layerId && (requestedScope?.kind === 'sequence' || project.activeEditorialSequenceId))
+        throw new Error('对象序列请选择单个源镜头。');
       const pngSequence = selection.pngSequence && projection
         ? { ...selection.pngSequence, shotId: projection.shotId, layerId: undefined, range: undefined }
         : selection.pngSequence;
@@ -753,10 +753,7 @@ export class ExportPreparationService {
         this.throwIfCancelled(active);
       }
       if (pngSequence && request.scope && !projection && !this.options.preserveEditorialRangeForObservation) {
-        // Explicit scope is authoritative; do not silently ignore a conflicting
-        // legacy shot/range or let a multi-shot scope become a sprite atlas.
-        if (pngSequence.spriteSheet && request.scope.kind !== 'shot')
-          throw new Error('图集请选择单个源镜头。');
+        // Both frames and atlases use the explicit clock. The legacy anchor must agree.
         if (pngSequence.range || pngSequence.shotId !== scope?.shots[0]?.id)
           throw new Error('图片序列的镜头或旧时间段与指定导出范围冲突。');
       }
