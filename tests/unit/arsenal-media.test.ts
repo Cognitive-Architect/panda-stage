@@ -5,25 +5,40 @@ import { expect, it, vi } from 'vitest';
 import { FlaSymbolBrowser } from '../../src/renderer/features/assets/FlaSymbolBrowser';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import type { ResourceLibraryNativeRequest } from '../../src/shared/resource-library-api';
-import { buildProject } from './domain/testProject';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { ProjectSchema } from '../../src/domain';
+import { buildProject, IDS } from './domain/testProject';
 
 it('keeps the exact video and interval when adopting a preview, with a separate audition for audio', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const video = { relativePath: '夜市/风车.gif', sourceVersion: 'v1' };
   const sound = { relativePath: '街道/叫卖.wav', sourceVersion: 'v2' };
+  const audioId = '14100000-0000-4000-8000-000000000003';
+  const initial = buildProject();
+  const project = ProjectSchema.parse({ ...initial, assets: [...initial.assets, {
+    id: audioId, name: '叫卖', kind: 'audio', relativePath: 'assets/voice.wav',
+    mimeType: 'audio/wav', durationMs: 23000, metadata: { status: 'ready', warnings: [] },
+  }] });
   const library = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind === 'media-import' && request.sourceVersion === 'v2') return {
+      status: 'media-import', result: { ok: true, status: 'completed', project, projectChanged: false, baseRevision: 0, savedRevision: 0,
+        results: [{ status: 'duplicate', duplicateOfAssetId: audioId, sourceName: '叫卖.wav' }] },
+    };
     if (request.kind === 'media-import') return { status: 'media-import', result: { ok: true, status: 'cancelled' } };
     if (request.kind !== 'fla-symbols') throw Error('Unexpected operation.');
     const op = request.operation;
     if (op.kind === 'media') return { status: 'fla-symbols', result: { kind: 'media', skipped: 0, next: null,
       items: [{ ...video, kind: 'video' }, { ...sound, kind: 'audio' }] } };
     if (op.kind === 'media-preview') return { status: 'fla-symbols', result: { kind: 'media-preview',
-      ...(op.sourceVersion === 'v2' ? { audioBase64: 'AAAA', mimeType: 'audio/wav' }
+      ...(op.sourceVersion === 'v2' ? { audioBase64: 'AAAA', mimeType: 'audio/wav', durationMs: 23000,
+          previewRange: op.auditionRange ? { startMs: 22000, endMs: 23000 } : { startMs: 0, endMs: 20000 } }
         : { pngBase64: op.referenceRange ? 'BBBB' : 'AAAA', durationMs: op.referenceRange ? 500 : 2000, frameCount: 10 }) } };
     return { status: 'fla-symbols', result: { kind: 'page', items: [], next: null, scanned: 0, skipped: 0 } };
   });
   vi.stubGlobal('pandaStage', { projectResourceImport: { library } });
-  editorProjectStore.open('D:/test.pandastage', buildProject());
+  editorProjectStore.open('D:/test.pandastage', project);
+  shotStore.select(IDS.shot);
   const snapshot = editorProjectStore.getSnapshot()!;
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
@@ -62,10 +77,34 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     })));
     expect(host.querySelector<HTMLElement>('[aria-label="影音列表"]')?.hidden).toBe(true);
     expect(button('返回影音列表')).toBeTruthy();
-    await act(async () => button('导入素材').click());
+    await act(async () => button('选段').click());
+    await change('开始秒数', '22');
+    await change('结束秒数', '24');
+    await act(async () => button('预览选段').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token', operation: {
+      kind: 'media-preview', ...sound, auditionRange: { startMs: 22000, endMs: 24000 },
+    } });
+    expect(host.textContent).toContain('22–23 秒');
+    await act(async () => button('导入原声').click());
     expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...sound, scope: expect.any(Object) });
+    const clips = () => editorProjectStore.getSnapshot()!.project.shots[0]!.audioClips;
+    expect(clips()).toHaveLength(0);
+    await act(async () => button('放入音效').click());
+    expect(clips()).toMatchObject([{ role: 'sfx', assetId: audioId, startMs: 0, endMs: 1000, offsetMs: 22000 }]);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(clips()).toHaveLength(0);
+    expect(editorProjectStore.getSnapshot()!.project.assets.some(a => a.id === audioId)).toBe(true);
+    timelineUiStore.seek(2500, 3000);
+    await act(async () => button('放入音效').click());
+    expect(clips()).toMatchObject([{ startMs: 2500, endMs: 3000, offsetMs: 22000 }]);
+    expect(host.textContent).toContain('已放入 0.5 秒');
+    expect(editorProjectStore.undo()).toBe(true);
+    timelineUiStore.seek(3000, 3000);
+    await act(async () => button('放入音效').click());
+    expect(host.textContent).toContain('播放头已在镜头末尾');
+    expect(clips()).toHaveLength(0);
     await act(async () => button('返回影音列表').click());
     expect(host.querySelector<HTMLElement>('[aria-label="影音列表"]')?.hidden).toBe(false);
     expect(button('叫卖.wav')).toBeTruthy();
-  } finally { await act(async () => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
+  } finally { await act(async () => root.unmount()); host.remove(); timelineUiStore.seek(0, 3000); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });

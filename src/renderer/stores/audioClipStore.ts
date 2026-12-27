@@ -12,12 +12,12 @@ export class AudioClipStore {
     private readonly selection: { select: (id: string) => void },
   ) {}
 
-  create(assetId: string, role: StandaloneAudioRole, startMs: number): string {
+  create(assetId: string, role: StandaloneAudioRole, startMs: number, trim?: { offsetMs: number; endMs: number }): string {
     this.editor.assertAssetNotDeleting(assetId);
     const { value: id } = this.editor.editProjectWithResult(
       (project) => {
         const shotId = this.requireShotId();
-        const next = this.service.create(project, { shotId, assetId, role, startMs });
+        const next = this.service.create(project, { shotId, assetId, role, startMs, ...trim });
         return { project: next, value: next.shots.find((shot) => shot.id === shotId)!.audioClips.at(-1)!.id };
       },
       { label: 'Add standalone audio', noProjectMessage: 'Open a Project and select a Shot before authoring audio.' },

@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { AudioLines, Film, Play, Scissors } from 'lucide-react';
 import { ReferenceMediaRangeSchema, type ReferenceMediaRange } from '../../../shared/asset-import-api';
 import type { FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
+import { audioClipStore } from '../../stores/audioClipStore';
+import { layerStore } from '../../stores/layerStore';
+import { shotStore } from '../../stores/shotStore';
+import { timelineUiStore } from '../timeline/timelineUiStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui';
 import { buildWaveformPeaks } from '../timeline/audioWaveformGeometry';
@@ -18,10 +22,43 @@ type Selection = Pick<Item, 'relativePath' | 'sourceVersion'> & { referenceRange
 type ImportScope = { libraryToken: string; locked: boolean; onBusy(value: boolean): void };
 type Controls = ImportScope & { invoke(operation: FlaLibraryOperation): Promise<FlaLibraryResult | null> };
 
-export function AdoptMedia({ libraryToken, selection, locked, onBusy }: ImportScope & { selection: Selection }) {
+export function AdoptMedia({ libraryToken, selection, audioRange, locked, onBusy }: ImportScope & {
+  selection: Selection; audioRange?: ReferenceMediaRange;
+}) {
+  const [adopted, setAdopted] = useState<{ id: string; instance: number; kind: 'image' | 'audio' }>();
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const pending = useRef(false);
+  function place() {
+    if (!adopted || locked) return;
+    setError('');
+    setMessage('');
+    const current = editorProjectStore.getSnapshot();
+    if (!current || adopted.instance !== editorProjectStore.getProjectInstanceId() ||
+        !current.project.assets.some(item => item.id === adopted.id && item.kind === adopted.kind)) {
+      setAdopted(undefined);
+      setError('素材已变化，请重新导入。');
+      return;
+    }
+    const shot = current.project.shots.find(row => row.id === shotStore.getCurrentShotId());
+    if (!shot) { setError('请先选择镜头。'); return; }
+    const startMs = timelineUiStore.getSnapshot().currentTimeMs;
+    try {
+      if (adopted.kind === 'audio') {
+        if (startMs >= shot.durationMs) { setError('播放头已在镜头末尾，请往前移。'); return; }
+        const id = audioClipStore.create(adopted.id, 'sfx', startMs, audioRange ? {
+          offsetMs: audioRange.startMs, endMs: startMs + audioRange.endMs - audioRange.startMs,
+        } : undefined);
+        const clip = editorProjectStore.getSnapshot()?.project.shots.find(row => row.id === shot.id)
+          ?.audioClips.find(item => item.id === id);
+        setMessage(clip ? '已放入 ' + (clip.endMs - clip.startMs) / 1000 + ' 秒' : '已放入镜头');
+      } else {
+        layerStore.createFromAsset({ version: 2, type: 'asset-image', assetId: adopted.id,
+          position: { x: current.project.width / 2, y: current.project.height / 2 } });
+        setMessage('已放入镜头');
+      }
+    } catch (e) { setError(e instanceof Error ? e.message : '无法放入镜头。'); }
+  }
   async function adopt() {
     if (pending.current || locked) return;
     const current = editorProjectStore.getSnapshot();
@@ -39,8 +76,14 @@ export function AdoptMedia({ libraryToken, selection, locked, onBusy }: ImportSc
       if (response.status !== 'media-import') { setMessage(''); return; }
       const outcome = applyAssetImportResponse(response.result, editorProjectStore);
       const result = outcome.results?.[0];
-      if (result?.status === 'imported' || result?.status === 'duplicate') setMessage(result.status === 'imported' ? '已导入' : '工程中已有');
-      else if (response.result.ok && response.result.status === 'cancelled') setMessage('');
+      if (result?.status === 'imported' || result?.status === 'duplicate') {
+        const id = result.asset?.id ?? result.duplicateOfAssetId;
+        const asset = editorProjectStore.getSnapshot()?.project.assets.find(row => row.id === id);
+        if (asset?.kind === 'audio' || asset?.kind === 'image') {
+          setAdopted({ id: asset.id, instance: openInstanceId, kind: asset.kind });
+        }
+        setMessage(result.status === 'imported' ? '已导入' : '工程中已有');
+      } else if (response.result.ok && response.result.status === 'cancelled') setMessage('');
       else throw Error(result?.message || outcome.status);
     } catch (e) {
       setMessage('');
@@ -48,7 +91,9 @@ export function AdoptMedia({ libraryToken, selection, locked, onBusy }: ImportSc
     } finally { pending.current = false; onBusy(false); }
   }
   return <>
-    <Button disabled={locked} onClick={() => void adopt()}>{selection.referenceRange ? '导入选段' : '导入素材'}</Button>
+    {adopted ? <Button disabled={locked} onClick={place} title={adopted.kind === 'audio' ? '从播放头放入当前镜头' : '从镜头开头居中显示'}>
+      {adopted.kind === 'audio' ? '放入音效' : '放入镜头'}</Button>
+      : <Button disabled={locked} onClick={() => void adopt()}>{selection.referenceRange ? '导入选段' : audioRange ? '导入原声' : '导入素材'}</Button>}
     {message && <span role="status">{message}</span>}
     {error && <span role="alert">{error}</span>}
   </>;
@@ -67,9 +112,10 @@ function Sound({ item, data, mimeType }: { item: Item; data: string; mimeType: s
       if (gone) return;
       const peaks = buildWaveformPeaks(buffer);
       const step = buffer.duration * 1000 / 240;
-      setWave(Array.from({ length: 240 }, (_, i) => {
-        const [low, high] = peaks(i * step, (i + 1) * step);
-        return 'M' + i + ' ' + (49 - high * 46).toFixed(1) + 'V' + (51 - low * 46).toFixed(1);
+      const values = Array.from({ length: 240 }, (_, i) => peaks(i * step, (i + 1) * step));
+      const scale = 46 / Math.max(0.01, ...values.map(([low, high]) => Math.max(-low, high)));
+      setWave(values.map(([low, high], i) => {
+        return 'M' + i + ' ' + (49 - high * scale).toFixed(1) + 'V' + (51 - low * scale).toFixed(1);
       }).join(' '));
     }).catch(() => undefined);
     return () => { gone = true; };
@@ -99,14 +145,15 @@ function Clip({ item, invoke, ...scope }: Controls & { item: Item }) {
     let gone = false;
     setError('');
     setPreview(undefined);
-    void invoke({ kind: 'media-preview', relativePath, sourceVersion, ...(range ? { referenceRange: range } : {}) })
+    void invoke({ kind: 'media-preview', relativePath, sourceVersion,
+      ...(range ? kind === 'audio' ? { auditionRange: range } : { referenceRange: range } : {}) })
       .then(value => {
         if (gone) return;
         if (value?.kind !== 'media-preview') { setError('请重新选择素材。'); return; }
         setPreview(value);
       }).catch(e => { if (!gone) setError(e instanceof Error ? e.message : '读取失败'); });
     return () => { gone = true; };
-  }, [invoke, relativePath, sourceVersion, range]);
+  }, [invoke, relativePath, sourceVersion, kind, range]);
   return <section className="arsenal-clip" aria-label="影音预览">
     {preview?.audioBase64 && preview.mimeType
       ? <Sound item={item} data={preview.audioBase64} mimeType={preview.mimeType} />
@@ -117,16 +164,20 @@ function Clip({ item, invoke, ...scope }: Controls & { item: Item }) {
       </div>}
     <div className="arsenal-clip-info">
       <strong title={relativePath}>{leaf(relativePath)}</strong>
-      <span>{[preview?.durationMs && (preview.durationMs / 1000) + ' 秒',
+      <span>{[preview?.previewRange && (preview.previewRange.startMs / 1000) + '–' + (preview.previewRange.endMs / 1000) + ' 秒',
+        preview?.durationMs && (preview.previewRange ? '共 ' : '') + (preview.durationMs / 1000) + ' 秒',
         preview?.frameCount && preview.frameCount + ' 帧',
         preview?.width && preview.width + ' × ' + preview.height].filter(Boolean).join(' · ')}</span>
     </div>
     <div className="fla-symbol-adopt">
-      {kind === 'video' && <Button variant="secondary" aria-pressed={trim} disabled={scope.locked} onClick={() => {
+      <Button variant="secondary" aria-pressed={trim} disabled={scope.locked} onClick={() => {
         if (trim) setRange(undefined);
-        else setEnd(String(Math.min(preview?.durationMs ?? 1000, 60000) / 1000));
+        else {
+          setStart('0');
+          setEnd(String(Math.min(preview?.durationMs ?? 1000, kind === 'audio' ? 20000 : 60000) / 1000));
+        }
         setTrim(!trim);
-      }}><Scissors size={15} />选段</Button>}
+      }}><Scissors size={15} />选段</Button>
       {trim && <span className="arsenal-cut">
         <input type="number" aria-label="开始秒数" step="0.001" min="0" value={start} disabled={scope.locked} onChange={e => setStart(e.target.value)} />
         至
@@ -135,7 +186,8 @@ function Clip({ item, invoke, ...scope }: Controls & { item: Item }) {
       </span>}
       {changed ? <Button variant="secondary" disabled={!draft || scope.locked}
         title={draft ? undefined : '结束时间需晚于开始时间，单段最长 60 秒'} onClick={() => setRange(draft)}>预览选段</Button>
-        : preview && <AdoptMedia key={JSON.stringify(range)} {...scope} selection={{ relativePath, sourceVersion, ...(range ? { referenceRange: range } : {}) }} />}
+        : preview && <AdoptMedia key={JSON.stringify(range)} {...scope} audioRange={kind === 'audio' ? range : undefined}
+          selection={{ relativePath, sourceVersion, ...(kind === 'video' && range ? { referenceRange: range } : {}) }} />}
     </div>
   </section>;
 }
