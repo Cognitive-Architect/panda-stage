@@ -352,9 +352,9 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return ok({ jobId: job.id, status: 'running', startedAt: job.startedAt });
     },
     async verifyLibrarySource(id: string): Promise<boolean> {
-      const job = jobs.get(id);
-      if (!job?.symbol) return true;
-      if (!job.expectedSourceVersion || !live(id)) return false;
+      const job = live(id)?.job;
+      if (!job) return false;
+      if (!job.expectedSourceVersion) return !job.symbol;
       // Only on adoption, compare the selected file to the digest pinned at
       // inspection. A same-size replacement can preserve Windows timestamps.
       try {

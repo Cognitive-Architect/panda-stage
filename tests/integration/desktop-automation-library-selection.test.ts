@@ -472,6 +472,33 @@ it('carries the full library path from stage search through inspection to an ind
       });
       await run('library.inspect.cancel', { jobId: id });
     }
+    // File-level actions must work with exactly the member/version selected by the library.
+    const packageFile = '原稿.zip';
+    const bundle = new JSZip().file('画稿/原件.fla', await twoActors());
+    await writeFile(path.join(dir, packageFile), await bundle.generateAsync({ type: 'nodebuffer' }));
+    const archive = (await run('library.search', { roots: [dir], file: packageFile, scope: 'fla-scenes' })).data.candidates[0];
+    expect(await jobs.verifyLibrarySource(randomUUID())).toBe(false);
+    for (const hit of [archive, xfl[0]]) {
+      const { relativePath, archiveEntry, sourceVersion } = hit;
+      const selected = (await run('library.preview', { mode: 'select', candidates: [{
+        root: dir, relativePath, archiveEntry, expectedSource: sourceVersion,
+      }] })).data.results[0];
+      expect(selected.status).toBe('selected');
+      const { name, params } = selected.nextCommand;
+      expect(name).toBe('fla.inspect.start');
+      await expect(run(name, { sourcePath: params.sourcePath })).rejects.toThrow();
+      const opened = await run(name, params);
+      const jobId = opened.data.jobId;
+      await vi.waitFor(async () => expect((await run('fla.inspect.status', { jobId })).data.status).toBe('completed'));
+      expect(await jobs.verifyLibrarySource(jobId)).toBe(true);
+      if (archiveEntry) {
+        await writeFile(path.join(dir, packageFile), 'changed');
+        expect(await jobs.verifyLibrarySource(jobId)).toBe(false);
+      }
+      // Cancelling an already completed inspection leaves the retained result available.
+      expect((await run('fla.inspect.cancel', { jobId })).data).toMatchObject({ accepted: false, status: 'completed' });
+      expect(await jobs.verifyLibrarySource(jobId)).toBe(!archiveEntry);
+    }
     const picked = xfl[0].nextCommand;
     const expandedId = (await run(picked.name, picked.params)).data.jobId;
     await vi.waitFor(async () => {

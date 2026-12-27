@@ -2244,8 +2244,11 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
     unitId: FlaPartRefetchRequestSchema.shape.unitId }),
   z.strictObject({ name: z.literal('fla.inspect.parts.cancel'), jobId: z.uuid(), previewId: z.uuid() }),
   z.strictObject({ name: z.literal('fla.inspect.preview.cancel'), jobId: z.uuid(), previewId: z.uuid() }),
-  z.strictObject({ name: z.literal('fla.inspect.start'), sourcePath: ProjectPathSchema.refine(value => /\.fla$/iu.test(value)),
-    expectedSourceVersion: SelectedSourceVersionSchema.optional() }),
+  z.strictObject({ name: z.literal('fla.inspect.start'), sourcePath: ProjectPathSchema,
+    expectedSourceVersion: SelectedSourceVersionSchema.optional() }).refine(({ sourcePath, expectedSourceVersion }) =>
+    /\.fla$/iu.test(sourcePath) ||
+    (/\.zip$/iu.test(sourcePath) && !!expectedSourceVersion?.startsWith('zip:')) ||
+    (/(?:^|[\\/])DOMDocument\.xml$/iu.test(sourcePath) && !!expectedSourceVersion?.startsWith('xfl:'))),
   z.strictObject({ name: z.literal('fla.inspect.status'), jobId: z.uuid(),
     offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ name: z.literal('fla.inspect.cancel'), jobId: z.uuid() }),

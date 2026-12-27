@@ -30,7 +30,10 @@ it('distinguishes same-name scenes in an archived drawing without claiming a nam
       if (!result.ok) throw Error(result.message);
       return result.data;
     };
-    expect((await search({ scope: 'fla-stage' })).candidates).toEqual([]);
+    expect(await search({ scope: 'fla-stage' })).toMatchObject({ candidates: [], nextCommand: {
+      name: 'library.search', params: { roots: [root], file, scope: 'fla-scenes' },
+    } });
+    expect(await search({ scope: 'fla-stage', search: '不存在' })).not.toHaveProperty('nextCommand');
     const result = await search({ search: '落日' });
     type Result = { code: string; nextCommand: { params: object } };
     const matches = result.candidates as Result[];

@@ -349,7 +349,12 @@ export async function searchDesktopLibrary(
   await directoryIndex.flush();
   signal.throwIfAborted();
   const { candidates, nextOffset } = groups[0]!;
-  return { ok: true, data: { ...(stage ? { scan } : {}), ...(command.queries ? { groups: groups.map(({ id, candidates, nextOffset }) =>
+  const offerScenes = command.file && stage && !sceneScope && !command.queries && !command.search?.trim() &&
+    !fileOffset && !command.offset && !candidates.length && scan.filesScanned && scan.nextFileOffset === null;
+  return { ok: true, data: { ...(stage ? { scan } : {}),
+    ...(offerScenes ? { nextCommand: { name: 'library.search', params: {
+      roots: command.roots, file: command.file, scope: 'fla-scenes',
+    } } } : {}), ...(command.queries ? { groups: groups.map(({ id, candidates, nextOffset }) =>
     ({ id, candidates, nextOffset })) } : { candidates, nextOffset }), diagnostics, diagnosticCount } };
 
   async function* entries(root: string, directory: string, prefix: string): AsyncGenerator<{
