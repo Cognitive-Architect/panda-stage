@@ -1009,7 +1009,7 @@ export function planLayerLayout(
         ? (input.standingOptions.canvasHeight ?? PROJECT_HEIGHT) *
           input.standingOptions.targetHeightRatio
         : null;
-    const standingTargetHeight =
+    const sharedTargetHeight =
       explicitTargetHeight ??
       (matchHeight
         ? referenceBoundsFromExplicit?.height ?? movableGroups[0]!.groupBounds.height
@@ -1018,6 +1018,17 @@ export function planLayerLayout(
     for (let i = 0; i < movableGroups.length; i += 1) {
       const group = movableGroups[i]!;
       const slot = slotTargets[i]!;
+      let standingTargetHeight = sharedTargetHeight;
+      if (input.standingOptions?.fitOversizedCast && explicitTargetHeight === null) {
+        const width = input.standingOptions.canvasWidth ?? PROJECT_WIDTH;
+        const room = 2 * Math.min(slot.centerX, width - slot.centerX);
+        const { width: w, height: h } = group.groupBounds;
+        const limit = Math.min(slot.groundY, w > 0 ? room * h / w : Infinity);
+        if ((sharedTargetHeight ?? h) > limit && limit > 0) {
+          // Keep some headroom for a tighter camera when a large portrait must shrink.
+          standingTargetHeight = Math.min(limit, (input.standingOptions.canvasHeight ?? PROJECT_HEIGHT) * 0.8);
+        }
+      }
       if (
         standingTargetHeight !== null &&
         Number.isFinite(standingTargetHeight) &&

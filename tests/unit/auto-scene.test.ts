@@ -763,6 +763,30 @@ describe('WF-03 Auto Scene parser, resolver, and shared planner', () => {
     });
   });
 
+  it.each([[940, 2336], [940, 1080], [3400, 1300]])('fits %i×%i cast without resizing the other actor or a manually placed copy', (width, height) => {
+    const project = makeRichProject();
+    const portrait = project.assets.find((asset) => asset.id === EXTRA_IDS.thirdCharAsset)!;
+    Object.assign(portrait, { width, height });
+    const plan = parseAndPlanAutoScenes(project, [
+      '镜头：进村',
+      '出场：师父、小师妹',
+      '---',
+      '镜头：手动',
+      '出场：师父[x=485,y=562]',
+    ].join('\n')).plan!;
+    expect(plan.blocks[0]!.standingPlan?.ok).toBe(true);
+    const [auto, manual] = plan.blocks.map((block) =>
+      plan.candidateProject!.shots.find((s) => s.id === block.createdShotId)!);
+    const [big, normal] = auto!.layers.filter((l) => l.source.kind === 'character');
+    expect(big!.scaleX).toBeCloseTo(big!.scaleY);
+    expect(big!.y - big!.scaleY * height / 2).toBeGreaterThanOrEqual(-1e-5);
+    expect(big!.x - big!.scaleX * width / 2).toBeGreaterThanOrEqual(-1e-5);
+    expect(big!.y + big!.scaleY * height / 2).toBeCloseTo(1080 * .92);
+    expect(normal!.scaleY).toBe(1);
+    expect(manual!.layers.find((l) => l.source.kind === 'character'))
+      .toMatchObject({ x: 485, y: 562, scaleX: 1, scaleY: 1 });
+  });
+
   it('reuses WF-02 standing placement so actual committed coordinates match preview and planStandingPlacement', () => {
     const project = makeRichProject();
     const input = [

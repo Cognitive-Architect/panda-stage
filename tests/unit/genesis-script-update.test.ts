@@ -214,6 +214,75 @@ describe('Genesis incremental script generation', () => {
     expect(conflict.rows[0]).toMatchObject({ status: 'conflict', details: ['原背景已手改、结构不兼容或归属不足，保留当前镜头背景。'] });
   });
 
+  it('recomputes a dialogue follow on the current actor while protecting hand-edited camera keys', () => {
+    const follow = one.replace('2｜淡出｜偏移=+200ms｜时长=400ms', '1｜运镜｜预设=跟随｜目标=角色1｜偏移=250ms｜时长=500ms');
+    const { project, source } = seed(follow);
+    const first = source.shots[0]!;
+    const before = project.shots.find(shot => shot.id === first.shotId)!;
+    const target = before.layers.find(layer => layer.source.kind === 'character')!;
+    expect(first.performances[0]?.layerId).toBe(target.id);
+    const desired = fresh(project, follow.replace('时长=500ms', '时长=750ms'), { 1: 600, 2: 700 });
+    const request = { sourceId: source.id, blocks: { 1: first.shotId }, dialogues: { 1: first.dialogues[0]!.dialogueId, 2: first.dialogues[1]!.dialogueId },
+      performances: { [desired.performances[0]!.directiveId]: first.performances[0]!.id } };
+    const plan = planGenesisScriptUpdate(project, desired, request);
+    expect(plan.rows.find(row => row.kind === 'performance')?.status).toBe('update');
+    expect(plan.project.shots.find(shot => shot.id === first.shotId)?.camera?.keys.at(-1)?.timeMs).toBe(1000);
+    const edited = structuredClone(project);
+    const camera = edited.shots.find(shot => shot.id === first.shotId)!.camera!;
+    camera.keys.find(key => key.timeMs === 250)!.centerX += 20;
+    const guarded = planGenesisScriptUpdate(edited, desired, request);
+    expect(guarded.rows.find(row => row.kind === 'performance')?.status).toBe('conflict');
+    expect(guarded.project.shots.find(shot => shot.id === first.shotId)?.camera).toEqual(camera);
+  });
+
+  it('replans a leading follow when only the later actor move changes and remains stable on replay', () => {
+    const input = one.replace('2｜淡出｜偏移=+200ms｜时长=400ms',
+      '1｜跟拍｜目标=角色1｜偏移=250ms｜时长=1500ms\n1｜移动｜目标=角色1｜x=450｜y=540｜偏移=250ms｜时长=1000ms');
+    const { project, source } = seed(input);
+    const original = source.shots[0]!;
+    const next = input.replace('x=450', 'x=1300');
+    const desired = fresh(project, next, { 1: 600, 2: 700 });
+    const request = { sourceId: source.id, blocks: { 1: original.shotId },
+      dialogues: { 1: original.dialogues[0]!.dialogueId, 2: original.dialogues[1]!.dialogueId },
+      performances: Object.fromEntries(desired.performances.map((row, i) => [row.directiveId, original.performances[i]!.id])) };
+    const plan = planGenesisScriptUpdate(project, desired, request);
+    expect(plan.rows.filter(row => row.kind === 'performance').map(row => row.status)).toEqual(['update', 'update']);
+    const updated = plan.project.shots.find(shot => shot.id === original.shotId)!;
+    const expected = desired.candidateProject!.shots.at(-1)!.camera!.keys;
+    expect(updated.camera!.keys.map(key => key.centerX)).toEqual(expected.map(key => key.centerX));
+    const edited = structuredClone(project);
+    const hand = edited.shots.find(shot => shot.id === original.shotId)!.camera!;
+    hand.keys.find(key => key.timeMs === 250)!.centerX += 20;
+    const kept = planGenesisScriptUpdate(edited, desired, request);
+    expect(kept.rows.filter(row => row.kind === 'performance').map(row => row.status)).toEqual(['retained', 'update']);
+    expect(kept.project.shots.find(shot => shot.id === original.shotId)?.camera).toEqual(hand);
+    const replay = planGenesisScriptUpdate(plan.project, fresh(plan.project, next, { 1: 600, 2: 700 }), request);
+    expect(replay.rows.filter(row => row.kind === 'performance').map(row => row.status)).toEqual(['noop', 'noop']);
+  });
+
+  it('moves the held frame with a follow when the director shifts a cut earlier', () => {
+    const script = one.replace('2｜淡出｜偏移=+200ms｜时长=400ms',
+      '1｜推近｜偏移=250ms｜时长=250ms\n1｜跟拍｜目标=角色1｜偏移=1000ms｜时长=500ms');
+    const { project, source } = seed(script);
+    const block = source.shots[0]!;
+    const desired = fresh(project, script.replace('偏移=1000ms', '偏移=750ms'), { 1: 600, 2: 700 });
+    const request = { sourceId: source.id, blocks: { 1: block.shotId },
+      dialogues: { 1: block.dialogues[0]!.dialogueId, 2: block.dialogues[1]!.dialogueId },
+      performances: Object.fromEntries(desired.performances.map((row, i) => [row.directiveId, block.performances[i]!.id])) };
+    const plan = planGenesisScriptUpdate(project, desired, request);
+    expect(plan.rows.filter(row => row.kind === 'performance').map(row => row.status)).toEqual(['noop', 'update']);
+    const keys = plan.project.shots.find(shot => shot.id === block.shotId)!.camera!.keys;
+    expect(keys.map(key => key.timeMs)).toEqual([250, 500, 708, 750, 1250]);
+    expect(keys[2]!.dialogueAnchorId).toBeTruthy();
+    expect(keys[2]!.dialogueAnchorId).toBe(keys[3]!.dialogueAnchorId);
+    const manual = structuredClone(project);
+    const hand = manual.shots.find(shot => shot.id === block.shotId)!.camera!;
+    hand.keys.find(key => key.timeMs === 958)!.centerX += 20;
+    const kept = planGenesisScriptUpdate(manual, desired, request);
+    expect(kept.rows.filter(row => row.kind === 'performance').at(-1)?.status).toBe('conflict');
+    expect(kept.project.shots.find(shot => shot.id === block.shotId)?.camera).toEqual(hand);
+  });
+
   it('changes only an existing generated camera group and preserves its authoritative anchor identity', () => {
     const camera = one.replace('2｜淡出｜偏移=+200ms｜时长=400ms', '1｜运镜｜预设=推近｜偏移=250ms｜时长=500ms');
     const { project, source } = seed(camera);
