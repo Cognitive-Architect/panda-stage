@@ -1,3 +1,7 @@
+import { multiplyAffineMatrices } from '../../shared/affine-matrix';
+import { characterPartInstanceAlignment, characterPartInstanceSourceBounds } from '../character-part-instance';
+import type { Layer } from '../models/layer';
+import type { AdaptivePartsCharacter } from '../models/character';
 import { SHOT_MIN_DURATION_MS } from '../constants';
 import { insertAnimationTrackSample } from '../evaluate-animation-core';
 import { resolveCharacterActionSourceSample, characterActionSourceFrameIndexForTimeMs } from '../character-action-source-time';
@@ -24,6 +28,28 @@ function conflictsWithFlashback(event: TimelineEvent, range: Pick<MuseHistorySel
   }
 }
 
+// The selected skin becomes the base artwork on the copy. An unmodified
+// frozen basis would otherwise render the old bitmap after the skin is removed.
+function stageSelectedWardrobe(layer: Layer, actor: AdaptivePartsCharacter, skinId: string | null, project: Project) {
+  const motion = layer.shotMotion;
+  const basis = motion?.adaptiveBasis;
+  if (!basis || !motion) return motion;
+  const skin = actor.skins?.find(row => row.id === skinId);
+  const parts = basis.parts.map(part => {
+    const id = part.target.partId;
+    const visualSource = layer.characterAppearance?.partImages?.[id] ?? skin?.partImages?.[id];
+    if (!visualSource || part.visualSource.kind !== 'image' || layer.characterPartOverrides?.[id]?.visual) return part;
+    const originalBounds = characterPartInstanceSourceBounds(project, id, part.visualSource);
+    const replacementBounds = characterPartInstanceSourceBounds(project, id, visualSource);
+    if (!originalBounds || !replacementBounds) throw new Error('无法核对所选造型的部件尺寸。');
+    // The renderer uses the original artwork size, so the registration is a translation.
+    const offset = characterPartInstanceAlignment({ originalBounds, replacementBounds, sizeMode: 'original' });
+    return { ...part, visualSource, baseTransform: multiplyAffineMatrices(part.baseTransform, offset),
+      pivot: { ...part.pivot, x: part.pivot.x - offset.tx, y: part.pivot.y - offset.ty } };
+  });
+  return { ...motion, adaptiveBasis: { ...basis, parts } };
+}
+
 /** A read-only projection for the existing native whole-shot importer. Only the
  * authorized actor, selected appearance and selected action window are carried;
  * new recordings, camera and other performers belong to the receiving episode. */
@@ -43,7 +69,11 @@ export function buildHistoricalFlashbackSource(source: Project, range: MuseHisto
   const window=describeCharacterMotionSourceWindow(action,event);
   if(window.blockedReason)throw new Error(window.blockedReason);
   // Do not silently flatten mixed performances or a time-varying costume.
-  if(layer.parentLayerId || layer.parentKeys?.length || layer.parentAttachment || layer.shotMotion ||
+  // A staging template stores the calibrated joints with no animated channels.
+  // The projection below carries this rig with the selected layer.
+  const motion = layer.shotMotion;
+  if(layer.parentLayerId || layer.parentKeys?.length || layer.parentAttachment ||
+    (motion && (!motion.adaptiveBasis || motion.tracks.length)) ||
     layer.parkedRigPerformance || layer.parkedRigBacklog?.length || layer.animationTimeLink || layer.contactPasses?.length || layer.maskTargets?.length ||
     layer.controllerTracks?.length || layer.controllerValues || layer.proceduralMotion || layer.endEffectorLocks?.length ||
     actor.borrowedRig || actor.riglessAppearance || layer.characterAppearance?.rig || layer.characterAppearance?.rigless ||
@@ -91,6 +121,7 @@ export function buildHistoricalFlashbackSource(source: Project, range: MuseHisto
   const importedActor={...appearance,parts:appearance.parts.map(part=>({...part,autoRigBaseline:undefined})),skins:undefined,defaultSkinId:undefined,actions:[clipped],motionMappings:undefined,
     universalMotionMappings:undefined,universalMotionActionSources:undefined,bodyPoses:undefined};
   const copy={...layer,locked:false,characterAppearance:undefined,zIndex:0,
+    shotMotion:stageSelectedWardrobe(layer,actor,skinId,source),
     creativeActionBindings:undefined,contactMarks:undefined,doorGrip:undefined,parkedRigParents:undefined,
     parkedRigActionLink:undefined};
   const label=`回忆 · ${episodeLabel} · ${shot.name}`.slice(0,200);

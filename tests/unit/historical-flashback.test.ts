@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { buildBoneFixture, adaptiveCharacterOf } from '../helpers/boneTreeFixtures';
 import { IDS } from './domain/testProject';
-import { ProjectSchema, upsertCharacterSkin, assignCharacterSkinToTargets, resolveCharacterPartVisualSource, evaluateShotAtTime, resolveLayerVisualParts } from '../../src/domain';
+import { createCharacterPartAnimationClip, ProjectSchema, upsertCharacterSkin, assignCharacterSkinToTargets, resolveCharacterPartVisualSource, evaluateShotAtTime, resolveLayerVisualParts } from '../../src/domain';
 import { buildHistoricalFlashbackSource } from '../../src/domain/services/HistoricalFlashbackService';
 
 it('captures the selected old named appearance and exact action frames, independently of the original and unused current skin',()=>{
@@ -18,6 +18,11 @@ it('captures the selected old named appearance and exact action frames, independ
       {timeMs:0,value:0,interpolationToNext:'linear'},{timeMs:500,value:50,interpolationToNext:'linear'},
       {timeMs:1000,value:100,interpolationToNext:'linear'}]}]}]}:row),
     shots:posed.shots.map(row=>row.id===f.shotId?{...row,timelineEvents:[{id:eventId,type:'character-action',layerId:f.layerId,actionId,startMs:500,endMs:1500}]}:row)});
+  const layer = source.shots.find(row => row.id === f.shotId)!.layers.find(row => row.id === f.layerId)!;
+  const rig = createCharacterPartAnimationClip(source, f.shotId, f.layerId);
+  const joint = rig.adaptiveBasis.parts.find(row => row.target.partId === part.partId)!;
+  joint.pivot = { space: 'target-local', x: 15, y: 6 };
+  layer.shotMotion = rig;
   const before=JSON.stringify(source);
   const range={seriesId:'s',resourceRecordId:'r',shotId:f.shotId,layerId:f.layerId,eventId,startMs:750,endMs:1250};
   const projected=buildHistoricalFlashbackSource(source,range,'第一集',randomUUID);
@@ -35,10 +40,18 @@ it('captures the selected old named appearance and exact action frames, independ
   for(const time of [0,250,458]){
     const oldLayer=evaluateShotAtTime(oldShot,range.startMs+time,source).layers.find(row=>row.id===f.layerId)!;
     const newLayer=evaluateShotAtTime(newShot,time,copy).layers.find(row=>row.id===f.layerId)!;
-    expect(resolveLayerVisualParts(copy,newShot,newLayer,time).parts.map(row=>row.imageTransform))
-      .toEqual(resolveLayerVisualParts(source,oldShot,oldLayer,range.startMs+time).parts.map(row=>row.imageTransform));
+    const visible = (row: { imageTransform?: unknown; assetId?: string | null }) => [row.imageTransform, row.assetId];
+    expect(resolveLayerVisualParts(copy,newShot,newLayer,time).parts.map(visible))
+      .toEqual(resolveLayerVisualParts(source,oldShot,oldLayer,range.startMs+time).parts.map(visible));
   }
   expect(JSON.stringify(source)).toBe(before);
+  const restored = newShot.layers[0]!.shotMotion!.adaptiveBasis!.parts.find(row => row.target.partId === part.partId)!;
+  expect(restored.visualSource).toMatchObject({ kind: 'image', assetId: IDS.assetChar2 });
+  expect(restored.pivot).toEqual(joint.pivot);
+  rig.tracks.push({ target: joint.target, property: 'transform.offsetX', keys: [
+    { timeMs: 500, value: 2, interpolationToNext: 'linear' }, { timeMs: 1000, value: 7, interpolationToNext: 'linear' },
+  ] });
+  expect(() => buildHistoricalFlashbackSource(source, range, '第一集', randomUUID)).toThrow('叠加');
 });
 
 it('rejects a continuous-clock cut that would place a step at a non-grid key instead of snapping 41ms to 42ms',()=>{
