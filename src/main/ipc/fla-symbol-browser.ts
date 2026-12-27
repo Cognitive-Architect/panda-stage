@@ -28,7 +28,7 @@ const Page = z.object({
 type PictureServices = { visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
 const Pictures = z.object({
   candidates: z.array(z.object({
-    relativePath: z.string(), sourceVersion: z.string(), score: z.number().optional(),
+    root: z.string(), relativePath: z.string(), sourceVersion: z.string(), score: z.number().optional(),
     related: z.array(z.object({ nextCommand: z.object({ params: z.object({ file: z.string() }) }) })).optional(),
   })),
   method: z.enum(['filename', 'color-layout', 'chinese-clip-vit-b-16']).optional(),
@@ -47,9 +47,10 @@ async function findPictures(visual: PictureServices['visual'], directory: string
     : await visual.browse(directory, fileOffset, signal);
   const { candidates, method, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));
   const items = [];
-  for (const candidate of candidates) {
+  for (const { root, ...candidate } of candidates) {
     signal.throwIfAborted();
-    const related = candidate.related ?? await visual.related({ root: directory, relativePath: candidate.relativePath });
+    // Directory listings are indexed by the canonical root returned by search.
+    const related = candidate.related ?? await visual.related({ root, relativePath: candidate.relativePath });
     items.push({ ...candidate, related: related.map(x => x.nextCommand.params.file) });
   }
   return { kind: 'pictures', method: method ?? 'browse', items, scanned: scan?.filesScanned ?? items.length,

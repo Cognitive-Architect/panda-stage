@@ -63,7 +63,7 @@ it('connects real covers to a single source, keeps unrelated pictures separate a
     await writeFile(path.join(dir, '甲-副本.png'), png);
     expect(FlaLibraryOperationSchema.safeParse({ kind: 'visual', root: dir }).success).toBe(false);
     const read = async (operation: unknown) => FlaLibraryResultSchema.parse(
-      await browser.read(dir, FlaLibraryOperationSchema.parse(operation)));
+      await browser.read(dir + path.sep + '.', FlaLibraryOperationSchema.parse(operation)));
     const gallery = await read({ kind: 'visual' });
     if (gallery.kind !== 'pictures') throw Error('Expected pictures.');
     expect(gallery.items).toHaveLength(2);
