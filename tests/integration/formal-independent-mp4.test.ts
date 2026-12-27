@@ -368,7 +368,7 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
   }
 }, 70_000);
 
-it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio', 'idle-reopen-damaged', 'idle-reopen-twice', 'idle-retain-route-flip', 'idle-prediction', 'idle-prediction-fallback'] as const)(
+it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio', 'idle-reopen-damaged', 'idle-reopen-twice', 'idle-rgb-fallback', 'idle-retain-route-flip', 'idle-prediction', 'idle-prediction-fallback'] as const)(
   'keeps fractional cuts and reuses unaffected RGBA segments around an interpolated character key (%s)', async mode => {
   const held = mode === 'held-pose';
   const retime = !held && mode !== 'value-only' && mode !== 'moved-cut';
@@ -434,7 +434,7 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
       ...[...base.assets, firstImage].map(asset => ({ assetId: asset.id, kind: 'image' as const, mimeType: 'image/png' as const, bytes: png })),
       ...(audioBytes ? [{ assetId: audioAssetId, kind: 'audio' as const, mimeType: 'audio/wav' as const, bytes: audioBytes }] : []),
     ];
-    const fixture = (name: string, value: number, cache: string, options?: { abort?: AbortController; interrupt?: () => void; route?: () => string; abortBefore?: string; relinkOpening?: true; instance?: number; prediction?: (event: IdlePredictionEvent) => void }) => {
+    const fixture = (name: string, value: number, cache: string, options?: { abort?: AbortController; interrupt?: () => void; route?: () => string; abortBefore?: string; rgb24?: true; relinkOpening?: true; instance?: number; prediction?: (event: IdlePredictionEvent) => void }) => {
       const alternate = options?.relinkOpening ? encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4).fill(180) }) : undefined;
       const frozen = alternate ? media.map(asset => asset.assetId === firstImage.id ? { ...asset, bytes: alternate } : asset) : media;
       const mediaManifest = frozen.map(({ bytes, ...entry }) =>
@@ -448,7 +448,7 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
       const renderer: FrameRenderer = {
         get visualCacheIdentity() { return options?.route?.(); },
         supportsRawRgba: true,
-        supportsRgb24: mode === 'moved-cut' && name !== 'fresh',
+        supportsRgb24: options?.rgb24 ?? (mode === 'moved-cut' && name !== 'fresh'),
         loadProbe: async () => { throw new Error('Expected formal renderer.'); },
         loadFormal: async request => {
           const opening = request.media.find(asset => asset.assetId === firstImage.id);
@@ -582,6 +582,24 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
       for (const helper of [secondary, third]) {
         expect(helper.renderFrame.mock.calls.some(([r]) => r.frameIndex > 60)).toBe(true);
       }
+      return;
+    }
+    if (mode === 'idle-rgb-fallback') {
+      const prepared = fixture('short-rgb', 0, 'fallback-cache', { rgb24: true });
+      const capture = vi.spyOn(prepared.renderer, 'renderFrame').mockImplementationOnce(async request => ({
+        ...request, rgbaAttemptId: request.rgbaAttemptId!, width, height, rgbBytes: new Uint8Array(3),
+      }));
+      await warmUp(prepared, 0);
+      expect(capture.mock.calls[0]![0].readCanvas).toBe('rgb24');
+      const retry = capture.mock.calls[1]![0];
+      expect(retry).toMatchObject({ frameIndex: 0, rgbaAttemptId: expect.any(String) });
+      expect(retry.readCanvas).toBeUndefined();
+      const recovered = await deliver('recovered', 0, 'fallback-cache');
+      expect(recovered.captures).toEqual([]);
+      vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '0');
+      const cold = await deliver('cold', 0, 'cold-cache');
+      expect(recovered.decoded).toEqual(cold.decoded);
+      expect(recovered.audio).toEqual(cold.audio);
       return;
     }
     if (mode === 'idle-retain-route-flip') {
@@ -788,12 +806,14 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
     }
     if (mode === 'idle-reopen-with-audio') {
       const abort = new AbortController();
-      const interrupted = fixture('interrupted-private', 0, 'resume-cache', { abort });
+      const interrupted = fixture('interrupted-private', 0, 'resume-cache', { abort, rgb24: true });
+      const capture = vi.spyOn(interrupted.renderer, 'renderFrame');
       // The runner owns at most one pending segment frame. At the first
       // capture call for shot 2, the opening GOP has already been sealed.
       await expect(warmUp(interrupted, 0, abort.signal)).rejects.toThrow();
       expect(abort.signal.aborted).toBe(true);
       expect(interrupted.captures).toEqual(Array.from({ length: firstFrames }, (_, index) => index));
+      expect(capture.mock.calls[0]![0].readCanvas).toBe('rgb24');
       const cache = path.join(root, 'resume-cache');
       const slots = (await readSegmentSlots(cache)).flatMap((entry, slot) => entry ? [slot] : []);
       expect(slots).toHaveLength(1);

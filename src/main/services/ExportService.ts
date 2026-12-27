@@ -2199,7 +2199,7 @@ export class ExportService {
         {
           frames: frames(),
           startingHelpers: segments ? startingHelpers : undefined,
-          readCanvas: segments && !idle ? rgb24 ? 'rgb24' : true : undefined,
+          readCanvas: segments && rgb24 ? 'rgb24' : segments && !idle ? true : undefined,
           startBalanced: !!segments && startBalanced,
           skipFrame: segments?.skip,
           // Straight cuts have no per-frame reuse. The helper loads the same
@@ -2269,7 +2269,7 @@ export class ExportService {
         // An editorial frame can use raw transport without granting the source
         // shot's whole-track cache authority over the resolved occurrence.
         const raw = editorialRaw || shotPayload === 'rgba';
-        const packed = !idle && raw && !!this.renderer.supportsRgb24;
+        const packed = raw && !!this.renderer.supportsRgb24;
         const reuse = createVisualReuse(packed);
         const route = JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath, ...(editorialRaw ? [packed ? 'rgb24' : 'rgba'] : [])]);
         const plan = encoder ? editorialSegments
