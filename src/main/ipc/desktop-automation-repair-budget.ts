@@ -16,9 +16,10 @@ const Known = Slot.extend({ outcome: z.enum(['candidate', 'no-candidate', 'stopp
   (!row.curveFingerprint || (row.outcome === 'candidate' && !!row.candidateId)) &&
   (!row.admission || row.outcome === 'no-candidate'));
 const Reviewed = Slot.extend({ candidateId: z.uuid(), reason: RepairDirectorStopSchema,
-  source: z.literal('director-judgment') });
+  source: z.enum(['director-judgment', 'native-face-comparison']) });
 export type LocalRepairReservation = { index: number; claim: z.infer<typeof Slot> };
-type BudgetKey = { root: string; projectId: string; shotId: string; markerId: string; faceOccurrence?: string };
+type BudgetKey = { root: string; projectId: string; shotId: string; markerId: string; faceOccurrence?: string;
+  faceSequenceId?: string; singleOwner?: boolean };
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 export function createRepairBudgetStore(userData: string) {
@@ -35,8 +36,26 @@ export function createRepairBudgetStore(userData: string) {
   const locate = async (key: BudgetKey) => {
     const actual = await realpath(key.root);
     const root = process.platform === 'win32' ? actual.toLowerCase() : actual;
-    return path.join(userData, 'rehearsal-drafts', hash([key.projectId.toLowerCase(), root]), 'local-repair',
-      hash([key.shotId.toLowerCase(), key.markerId.toLowerCase(), ...(key.faceOccurrence ? ['face', key.faceOccurrence.toLowerCase()] : [])]));
+    const prefix = path.join(userData, 'rehearsal-drafts', hash([key.projectId.toLowerCase(), root]), 'local-repair');
+    const marker = [key.shotId.toLowerCase(), key.markerId.toLowerCase(), ...(key.faceOccurrence ? ['face', key.faceOccurrence.toLowerCase()] : [])];
+    const legacy = path.join(prefix, hash(marker));
+    if (!key.faceSequenceId) return legacy;
+    const sequence = key.faceSequenceId.toLowerCase();
+    // Historic single-appearance trials have no sequence in their directory.
+    // Bind them once to their unique owner without moving or rewriting receipts.
+    if (await readBoundedJsonFile(slot(legacy, 1), 512, Slot, 'Local repair reservation')) {
+      const ownerPath = path.join(legacy, 'sequence.json');
+      const owner = () => readBoundedJsonFile(ownerPath, 512, z.strictObject({ sequence: z.uuid() }), 'Repair sequence');
+      let saved = await owner();
+      if (!saved && key.singleOwner) {
+        try { await insert({ sequence }, ownerPath); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+        saved = await owner();
+      }
+      if (!saved) throw new Error('旧试修记录对应多个同号出场，未重置次数。');
+      if (saved.sequence === sequence) return legacy;
+    }
+    return path.join(prefix, hash([...marker, sequence]));
   };
   const slot = (directory: string, index: number) => path.join(directory, String(index) + '.claim');
   const done = (directory: string, index: number) => path.join(directory, String(index) + '.result');
@@ -104,7 +123,8 @@ export function createRepairBudgetStore(userData: string) {
         return readCurrent(directory);
       });
     },
-    recordStop(directory: string, reservation: LocalRepairReservation, candidateId: string, reason: RepairDirectorStop) {
+    recordStop(directory: string, reservation: LocalRepairReservation, candidateId: string, reason: RepairDirectorStop,
+      source: z.infer<typeof Reviewed>['source'] = 'director-judgment') {
       return serialized(directory, async () => {
         const status = await readCurrent(directory);
         if (status.stopped) return status;
@@ -112,7 +132,7 @@ export function createRepairBudgetStore(userData: string) {
         if (result?.attemptId !== reservation.claim.attemptId || result?.candidateId !== candidateId || result?.outcome !== 'candidate')
           throw new Error('Repair review does not match its settled candidate.');
         try {
-          await insert(Reviewed.parse({ ...reservation.claim, candidateId, reason, source: 'director-judgment' }), reviewed(directory, reservation.index));
+          await insert(Reviewed.parse({ ...reservation.claim, candidateId, reason, source }), reviewed(directory, reservation.index));
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
         }

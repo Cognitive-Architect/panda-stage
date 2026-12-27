@@ -700,6 +700,19 @@ const ObserveRehearsalActionSchema = z.strictObject({
   .refine(a => a.delivery !== 'geometry' || !(a.includeContactSheet || a.region || a.output), 'Geometry has no image output.');
 export type ObserveRehearsalAction = z.infer<typeof ObserveRehearsalActionSchema>;
 
+/** A local repair may only use the two unfiltered, same-clock stage views. */
+export function faceRepairComparison(setId: string, jobId: string, expectedRevision: number, shotId: string,
+  range: { startFrame: number; endFrame: number }, original: { id: string; version: number }, candidate: { id: string; version: number },
+  occurrence?: { sequenceId: string; occurrenceId: string }) {
+  return ObserveRehearsalActionSchema.parse({ kind: 'observe', setId, shotId, jobId, expectedRevision,
+    candidateIds: [original.id, candidate.id],
+    candidateVersions: [original, candidate].map(({ id, version }) => ({ id, version })),
+    continuous: { startFrame: range.startFrame - 1, endFrame: range.endFrame + 1,
+      ...(occurrence ? { editorialSequenceId: occurrence.sequenceId, editorialOccurrenceId: occurrence.occurrenceId } :
+        { audit: { pictureComparison: { referenceId: original.id, candidateId: candidate.id } } }) },
+    output: { width: 640, height: 360 } });
+}
+
 const observationControlScope = { jobId: z.uuid(), ...scope, expectedRevision: z.int().nonnegative() };
 export const RehearsalObservationControlSchema = z.discriminatedUnion('operation', [
   z.strictObject({ operation: z.enum(['status', 'cancel', 'open', 'open-target-preview', 'invalidate-target-preview']), ...observationControlScope }),
@@ -874,6 +887,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       auditLocation: RehearsalAuditLocatorSchema.extend({ revision: z.int().nonnegative() }).optional() }),
     z.strictObject({ kind: z.literal('confirm'), setId: z.uuid(), candidateId: z.uuid(), expectedRevision: z.number().int().nonnegative(),
       repairApproval: z.literal(true).optional(),
+      faceComparisonJobId: z.uuid().optional(),
       directorNote: z.string().trim().min(1).max(160).optional(),
       reviewOccurrence: EditorialCueLocation.extend({ shotId: z.uuid() }).optional(),
       authorizeSharedImpact: z.boolean().optional(),

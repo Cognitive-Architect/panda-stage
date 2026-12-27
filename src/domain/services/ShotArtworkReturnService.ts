@@ -47,10 +47,14 @@ export function registerArtwork(original: { width: number; height: number }, rep
     y: localY - scale * (c.x * Math.sin(angle) + c.y * Math.cos(angle)) });
 }
 
-export function artworkReturnShotBlock(project: Project, shot: Project['shots'][number]): string | undefined {
+export function sharedOrFinalShotBlock(project: Project, shot: Project['shots'][number]): string | undefined {
   return project.shotFinals?.some(entry => entry.shotId === shot.id) ? '已定稿'
-    : shot.sharedSceneLink ? '共享场景，请在共享场景中检查'
-    : project.shotTakes?.some(set => set.shotId === shot.id && set.takes.length > 1) ? '有独立表演方案，请逐方案检查' : undefined;
+    : shot.sharedSceneLink ? '共享场景，请在共享场景中检查' : undefined;
+}
+
+export function artworkReturnShotBlock(project: Project, shot: Project['shots'][number]): string | undefined {
+  return sharedOrFinalShotBlock(project, shot) ??
+    (project.shotTakes?.some(set => set.shotId === shot.id && set.takes.length > 1) ? '有独立表演方案，请逐方案检查' : undefined);
 }
 
 /** Shared eligibility gate for native swap planning and scoped library reports. */

@@ -30,7 +30,7 @@ import type { AssemblyHandRepairOperationGuardSchema } from '../../shared/series
 import { sequenceCheckpointContentDigest, sequencePrefixProof, mixedStepScope, mixedStepProof, mixedCheckpointDigest, isMixedDirectKey, isMixedSequenceStep, mixedTargetKeys, sequenceKeyOutput } from './rehearsal-sequence-checkpoint';
 import { serializeRehearsalRecord } from '../../shared/rehearsal-record';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
-import { assertEditorialReviewRange, captureDirectorReviewLocations, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
+import { assertEditorialReviewRange, captureDirectorReviewLocations, isolateEditorialOccurrenceShot, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
 import { validRehearsalDeferredBeat, rehearsalRequiredCues } from '../../domain/services/RehearsalAdoption';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
@@ -43,7 +43,8 @@ import { assertShotEditable } from '../../domain/models/shotFinal';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { artworkReturnShotBlock, groupArtworkReturnMatches, planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { repairNativeDelta, repairPermits, repairSource } from '../../domain/services/RehearsalRepairPolicy';
-import { planRehearsalFaceRepair } from '../../domain/services/RehearsalFaceRepairPolicy';
+import { faceRepairCaptureRange, faceRepairNeedsPrivateTake, planRehearsalFaceRepair } from '../../domain/services/RehearsalFaceRepairPolicy';
+import { faceRepairComparison } from '../../shared/desktop-automation-rehearsal-api';
 import type { MainRepairBudget, RehearsalRepairScope } from '../../shared/rehearsal-repair-api';
 import { assessCastingAudition, auditionReferenceContext } from '../../domain/services/CastingAuditionEvidence';
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
@@ -3919,8 +3920,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             repair.stopped = 'oscillation';
             return result({ status: 'repair-stopped', setId: set.id, reason: repair.stopped, curveFingerprint, ...repairReceipt() });
           }
+          const original = [...set.candidates.values()].find(row => !row.changes.length);
+          if (!original) throw new Error('原始演法已释放，请重新打开本处。');
           const candidate = makeCandidate(set, '恢复原脸 · 待正式复看', planned.candidate, []);
+          const range = faceRepairCaptureRange(set.base, repair.scope);
           return result({ status: 'repair-candidate', setId: set.id, candidate: summary(candidate, set.base),
+            ...(range && { faceComparison: faceRepairComparison(set.id, crypto.randomUUID(), set.revision, repair.scope.shotId,
+              range, original, candidate, repair.scope.occurrence) }),
             curveFingerprint, verdict: 'needs-human-review', evidence: { frames: planned.frames, neighborFrames: planned.neighborFrames,
               source: 'verified-native-expression-and-managed-file', pixelImprovementVerified: false, audioListeningVerified: false },
             ...repairReceipt() });
@@ -4645,10 +4651,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return result({ status: 'conflict', revision: editor.current.revision,
             message: '移拍所依据的镜头或声音关系已变，请从当前镜头重新试演。' });
         }
-        if (repair && 'facePartId' in repair.scope)
-          return result({ status: 'repair-authorization-required', ...repairReceipt(),
-            message: '掉脸候选仅供导演正式复看与留存；尚无真实邻帧像素改善及原声核验证据，不自动采纳。' });
-        if (repair && (!repairPermits(repair.scope.tier, 'local') || !action.repairApproval ||
+        if (repair && 'facePartId' in repair.scope) {
+          const checked = editor.mainRepairBudget?.kind === 'checked' && editor.mainRepairBudget.verifiedFace;
+          if (!repair.scope.allowVerifiedRestore || !action.repairApproval || !action.faceComparisonJobId ||
+              !candidate.changes.length || repair.accepted || repair.stopped || set.revision !== editor.current.revision ||
+              Date.now() - repair.started >= repair.scope.maxElapsedMs ||
+              !editor.prepareConfirmation && (!editor.confirmationId || !checked || checked.jobId !== action.faceComparisonJobId ||
+                checked.candidateId !== candidate.id || checked.version !== candidate.version))
+            return result({ status: 'repair-authorization-required', ...repairReceipt(),
+              message: '须先明确授权并核验同一原脸、邻帧和声音，保留候选供复看。' });
+        } else if (repair && (!repairPermits(repair.scope.tier, 'local') || !action.repairApproval ||
             repair.reviewedId !== candidate.id || repair.previewed.get(candidate.id)?.version !== candidate.version ||
             repair.previewed.get(candidate.id)?.revision !== editor.current.revision || repair.accepted || repair.stopped ||
             set.revision !== editor.current.revision || Date.now() - repair.started >= repair.scope.maxElapsedMs)) {
@@ -4809,7 +4821,19 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: editor.current.revision, confirmationId,
             ...(proof && { adoptionProof: proof, adoptionTargets }), ...(set.sequence?.mixed && { sequenceMedia: set.sequence.media }), retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
         }
-        const namedReview = action.directorNote ?? (set.intent?.mode ? '风格采纳 · ' + candidate.label : repair ? '脚步试修 · ' + candidate.label :
+        if (repair && 'facePartId' in repair.scope && repair.scope.occurrence && faceRepairNeedsPrivateTake(current, repair.scope.shotId)) {
+          // Commit the very same occurrence projection used for the comparison.
+          // A source-shot director receipt would point at the unedited siblings.
+          const { shotId, occurrence: { sequenceId, occurrenceId } } = repair.scope;
+          const takeId = crypto.randomUUID();
+          const isolated = isolateEditorialOccurrenceShot(current, rebased.project, sequenceId, occurrenceId,
+            shotId, candidate.changes, set.scopeOptions, { takeId, baseTakeId: crypto.randomUUID() });
+          const revision = editor.commit(ProjectSchema.parse(isolated));
+          repair.accepted = candidate.id;
+          return result({ status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
+            occurrence: { sequenceId, occurrenceId, takeId } });
+        }
+        const namedReview = action.directorNote ?? (set.intent?.mode ? '风格采纳 · ' + candidate.label : repair ? ('facePartId' in repair.scope ? '恢复原脸' : '脚步试修 · ' + candidate.label) :
           candidate.artworkVersions.length ? '画稿换源 · ' + candidate.label.slice(0, 100) :
             adoption?.mode === 'produce' ? '整段采纳 · ' + candidate.label.slice(0, 100) : candidate.combined ? candidate.label : undefined);
         // Comic Cue deliberately has no reusable Director receipt; ordinary,
