@@ -237,7 +237,14 @@ function rejectExternalXmlMarkup(markup: string, entryName: string): void {
   // Namespace identifiers are names, not resource fetches. Keep the existing
   // policy on actual markup attributes and processing instructions.
   const policyMarkup = markup.replace(/\s+xmlns(?::[A-Za-z_][A-Za-z0-9_.-]*)?\s*=\s*(?:"[^"]*"|'[^']*')/gu, '');
-  const lower = policyMarkup.toLocaleLowerCase('en-US');
+  // Animate embeds an SVG as JSON inside brushParam. Treat only these
+  // escaped namespace declarations as names. Keep checking every URL in
+  // actual attributes, including xlink:href, in the same brush.
+  const checked = entryName === 'PaintBrushDefinitions.xml' && markup.startsWith('<paintbrushdefinition ')
+    ? policyMarkup.replaceAll(' xmlns=\\"http://www.w3.org/2000/svg\\"', '')
+      .replaceAll(' xmlns:xlink=\\"http://www.w3.org/1999/xlink\\"', '')
+    : policyMarkup;
+  const lower = checked.toLocaleLowerCase('en-US');
   if (
     lower.includes('<!doctype') ||
     lower.includes('<!entity') ||
