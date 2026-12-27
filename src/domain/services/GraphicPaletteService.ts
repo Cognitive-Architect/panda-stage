@@ -4,7 +4,10 @@ import { isFlaGraphicEditableSubtreeShapeNode, resolveFlaGraphicSymbolChildren,
   type FlaGraphicStructureNode } from '../models/flaGraphicStructure';
 import { resolveFlaGraphicTimelineTarget } from '../models/flaGraphicTimeline';
 import { flaGraphicInstanceNodePathKey } from '../models/flaGraphicInstanceOverrides';
-import { resolveInstanceDrawings, setFlaShapeRegionSolidFillColor, type FlaGraphicShapeNodeOverride, type FlaGraphicShapeOverrides } from '../fla-shape-vector';
+import {
+  FlaEditableShapeRegionSchema, FlaGraphicShapeNodeOverrideSchema, resolveInstanceDrawings,
+  setFlaShapeRegionSolidFillColor, type FlaGraphicShapeNodeOverride, type FlaGraphicShapeOverrides,
+} from '../fla-shape-vector';
 
 export type GraphicPaletteInput = {
   shotId: string; layerId: string; animationId: string;
@@ -58,7 +61,11 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
       const svg = sources.get(node.fallbackAssetId);
       // Source addresses vary between exposures of identical art. Bind the
       // address at the edited cell, never to the cached geometry.
-      drawings.set(id, svg ? seed({ ...node, sourceRef: undefined }, svg) : undefined);
+      const drawing = svg ? seed({ ...node, sourceRef: undefined }, svg) : undefined;
+      // A dense ornament may render fine yet exceed the editable drawing format.
+      // Check once per source so both preview and apply leave only that part alone.
+      drawings.set(id, drawing && FlaGraphicShapeNodeOverrideSchema.safeParse(drawing).success
+        ? drawing : undefined);
     }
     return drawings.get(id);
   }
@@ -98,7 +105,8 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
     }
     for (const { key, node, authored } of cells) {
       const current = authored ?? resolve(node);
-      if (!current || current.hasUnrenderableResidue || current.bitmapFillRegionRefs?.length ||
+      if (!current || (!authored && !FlaEditableShapeRegionSchema.shape.sourceShapeRef.safeParse(node.sourceRef).success) ||
+          current.hasUnrenderableResidue || current.bitmapFillRegionRefs?.length ||
           current.regions.some(r => r.fill.kind === 'preserved')) { skippedShapes++; continue; }
       let changed = false;
       const regions = current.regions.map(region => {

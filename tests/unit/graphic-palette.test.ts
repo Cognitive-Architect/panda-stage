@@ -80,6 +80,24 @@ it('maps the selected palette once across the authored frames of one instance, k
   expect(again.value.changedFrames).toBe(2);
 });
 
+it('keeps complex ornaments intact when their drawing cannot fit a saved palette edit', async () => {
+  const { project, target, layer } = fixture();
+  const paths = Array.from({ length: 513 }, (_, i) =>
+    '<path d="M' + i + ' 0 l.5 0 l0 1 l-.5 0 Z" fill="#33aa66"/>');
+  const read = vi.fn(async () => '<svg viewBox="0 0 513 1">' + paths.join('') + '</svg>');
+  const service = new LayerService();
+  const input = { ...target, colors: [{ from: '#33AA66', to: '#83152A' }] };
+  const result = await service.planGraphicPalette(project, input, read);
+  expect(result.value).toMatchObject({ changedFrames: 1, changedRegions: 1, skippedShapes: 2 });
+  expect(result.value.colors).toContainEqual({ color: '#33AA66', occurrences: 1, replacement: '#83152A' });
+  expect(read).toHaveBeenCalledTimes(1);
+  const saved = ProjectSchema.parse(result.project);
+  const overrides = layer(saved).flaGraphicInstanceShapeOverrides!;
+  expect(overrides['0']![JSON.stringify(SOURCE_RECT_PATH)]).toBeUndefined();
+  expect(overrides['1']).toBeUndefined();
+  expect(saved.animations).toEqual(project.animations);
+});
+
 it('does not touch protected layers, unknown colors or unavailable drawings', async () => {
   const { project, target, layer } = fixture();
   const service = new LayerService();
