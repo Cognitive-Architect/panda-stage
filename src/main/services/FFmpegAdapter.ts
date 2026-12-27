@@ -128,6 +128,17 @@ function referenceVideoDemuxer(inputPath: string, allowGif: boolean): string[] {
   return ['-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov'];
 }
 
+function videoAudioFilters(startSeconds: number, durationMs: number) {
+  // Prime the resampler with 100 ms of pre-roll. Anchor it to the picture,
+  // then discard those 4800 samples. A completely empty interval stays empty.
+  const warmStart = startSeconds - 0.1;
+  return [
+    'atrim=start=' + warmStart + ':end=' + (startSeconds + durationMs / 1000),
+    'asetpts=PTS-(' + warmStart + ')/TB', 'aresample=48000:first_pts=0',
+    'atrim=start_sample=4800:end_sample=' + (4800 + Math.round(durationMs * 48)), 'asetpts=PTS-STARTPTS',
+  ];
+}
+
 export class FFmpegAdapterError extends Error {
   constructor(
     readonly code: FFmpegErrorCode,
@@ -1163,14 +1174,7 @@ export class FFmpegAdapter {
     const cut = rawInput.window;
     const seek = cut && cut.startSeconds > 1
       ? ['-seek_timestamp', '1', '-ss', String(cut.startSeconds - 1), '-noaccurate_seek'] : [];
-    // Prime the resampler with 100 ms of pre-roll. Anchor it to the picture,
-    // then discard those 4800 samples. A completely empty interval stays empty.
-    const warmStart = cut ? cut.startSeconds - 0.1 : 0;
-    const filters = cut ? [
-      'atrim=start=' + warmStart + ':end=' + (cut.startSeconds + cut.durationMs / 1000),
-      'asetpts=PTS-(' + warmStart + ')/TB', 'aresample=48000:first_pts=0',
-      'atrim=start_sample=4800:end_sample=' + (4800 + Math.round(cut.durationMs * 48)), 'asetpts=PTS-STARTPTS',
-    ] : [];
+    const filters = cut ? videoAudioFilters(cut.startSeconds, cut.durationMs) : [];
     const audioMapSpec =
       rawInput.audioStreamIndex !== undefined &&
       Number.isInteger(rawInput.audioStreamIndex) &&
@@ -1640,8 +1644,8 @@ export class FFmpegAdapter {
 
   // A twenty-second mono PCM16 audition at 24 kHz fits the library's
   // existing 1 MiB response budget. The import path keeps the source file.
-  /** Small, silent preview. The original and its exact range remain the only import source. */
-  async writeMotionPreview(input: string, output: string, clip: FlaNativeVideoProbe, signal: AbortSignal) {
+  /** Optional sound is for audition only. Imports always read the original. */
+  async writeMotionPreview(input: string, output: string, clip: FlaNativeVideoProbe, signal: AbortSignal, sound = false) {
     signal.throwIfAborted();
     const file = path.resolve(input);
     const first = clip.presentationTicks[0]!;
@@ -1649,7 +1653,13 @@ export class FFmpegAdapter {
     const duration = Math.min(10, clip.durationSeconds);
     const factor = Math.min(1, 480 / Math.max(clip.width, clip.height));
     const scale = (size: number) => Math.max(2, 2 * Math.round(size * factor / 2));
-    const seek = clip.referenceRange?.seekSeconds ?? 0;
+    const timeBase = clip.timeBase.numerator / clip.timeBase.denominator;
+    const startSeconds = Math.max(first * timeBase, clip.streamStartTick * timeBase + (clip.referenceRange?.startMs ?? 0) / 1000);
+    const audioArgs = sound && clip.hasAudio
+      ? ['-map', clip.audioStreamIndex == null ? '0:a:0' : '0:' + clip.audioStreamIndex,
+        '-af', videoAudioFilters(startSeconds, duration * 1000).join(','), '-ac', '2', '-c:a', 'libopus', '-b:a', '64k']
+      : ['-an'];
+    const seek = (clip.referenceRange?.seekSeconds ?? 0) - (sound ? 1 : 0);
     const filters = [
       'trim=start_pts=' + first + ':end_pts=' + clip.endTick,
       // A frame held across the left edge belongs at time zero, without its preroll.
@@ -1659,7 +1669,7 @@ export class FFmpegAdapter {
     const args = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-n', ...referenceVideoDemuxer(file, true),
       '-max_pixels', String(FLA_NATIVE_VIDEO_MAX_PIXELS), '-copyts',
       ...(seek > 0 && clip.codec !== 'gif' ? ['-seek_timestamp', '1', '-ss', String(seek), '-noaccurate_seek'] : []),
-      '-i', file, '-map', '0:' + clip.streamIndex, '-an', '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
+      '-i', file, '-map', '0:' + clip.streamIndex, ...audioArgs, '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
       '-vf', filters.join(','), '-t', String(duration), '-frames:v', '120', '-c:v', 'libvpx-vp9',
       // The bundled encoder can drop the delayed tail of the second (alpha) stream.
       '-deadline', 'realtime', '-lag-in-frames', '0', '-cpu-used', '6', '-threads', '2', '-b:v', '420k', '-pix_fmt',

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { hash, randomUUID } from 'node:crypto';
-import { lstat, mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -33,17 +33,25 @@ it('keeps late sound aligned, rejects empty cuts, and places the selected origin
       '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'mpeg4', '-c:a', 'pcm_s16le', file]);
     const expectedSource = selectedSourceVersion(await lstat(file, { bigint: true }));
     const referenceRange = { startMs: 150, endMs: 710 };
-    const read = async (mode: 'preview' | 'select') => {
+    const read = async (mode: 'preview' | 'select', motion?: true | 'with-audio') => {
       const command = DesktopLibraryCommandSchema.parse({ name: 'library.preview', mode,
-        candidates: [{ root, relativePath, expectedSource, referenceRange }] });
+        candidates: [{ root, relativePath, expectedSource, referenceRange, motion }] });
       if (command.name !== 'library.preview') throw Error('preview required');
       const result = await previewDesktopLibrary(command, new FFmpegThumbnailGenerator(ffmpegPath),
         new AbortController().signal, undefined, undefined, media);
       if (!result.ok) throw Error(result.message);
-      return (result.data.results as { videoAudioCommand?: { name: string; params: object } }[])[0]!;
+      return (result.data.results as { motionBase64?: string; videoAudioCommand?: { name: string; params: object } }[])[0]!;
     };
     expect(await read('preview')).toMatchObject({ status: 'ready', hasAudio: true,
       videoAudioCommand: { name: 'asset.import', params: { referenceRange, videoAudio: {} } } });
+    const previewFile = path.join(root, 'preview.webm');
+    const audible = await read('preview', 'with-audio');
+    expect(audible).toMatchObject({ motionDurationMs: 560, motionBase64: expect.any(String) });
+    await writeFile(previewFile, Buffer.from(audible.motionBase64!, 'base64'));
+    expect((await media.probeReferenceVideo(previewFile)).hasAudio).toBe(true);
+    const silent = await read('preview', true);
+    await writeFile(previewFile, Buffer.from(silent.motionBase64!, 'base64'));
+    expect((await media.probeReferenceVideo(previewFile)).hasAudio).toBe(false);
     const chosen = await read('select');
     const digest = hash('sha256', await readFile(file));
     expect(chosen).toMatchObject({ status: 'selected', videoAudioCommand: { name: 'asset.import',

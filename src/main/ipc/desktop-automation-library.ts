@@ -509,7 +509,7 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
 // Use the same display timestamps and local-only decoder as formal import.
 // Decode a single visible frame, including the frame held across a cut.
 async function previewVideo(source: string, range: ReferenceMediaRange | undefined,
-  video: LibraryVideoReader, generator: ThumbnailGenerator, signal: AbortSignal, motion = false) {
+  video: LibraryVideoReader, generator: ThumbnailGenerator, signal: AbortSignal, motion: boolean | 'with-audio' = false) {
   const clip = await video.probeReferenceVideo(source, range, signal);
   const outputDirectory = await mkdtemp(path.join(tmpdir(), 'panda-library-motion-'));
   try {
@@ -522,15 +522,19 @@ async function previewVideo(source: string, range: ReferenceMediaRange | undefin
     const cover = path.join(outputDirectory, 'cover.png');
     await generator.generate(framePaths[0]!, cover, clip.width, clip.height, signal);
     let sample;
-    if (motion && video.writeMotionPreview && clip.frameCount > 1) {
-      try {
-        const file = path.join(outputDirectory, 'motion.webm');
-        const motionDurationMs = await video.writeMotionPreview(source, file, clip, signal);
-        const info = await lstat(file);
-        if (info.isFile() && info.size > 0 && info.size <= 1024 * 1024) {
-          sample = { motionBase64: (await readFile(file)).toString('base64'), motionMimeType: 'video/webm', motionDurationMs };
-        }
-      } catch { signal.throwIfAborted(); }
+    const withAudio = motion === 'with-audio' && clip.hasAudio;
+    if (motion && video.writeMotionPreview && (clip.frameCount > 1 || withAudio)) {
+      for (const sound of withAudio ? [true, false] : [false]) {
+        try {
+          const file = path.join(outputDirectory, sound ? 'audition.webm' : 'motion.webm');
+          const motionDurationMs = await video.writeMotionPreview(source, file, clip, signal, sound);
+          const info = await lstat(file);
+          if (info.isFile() && info.size > 0 && info.size <= 1024 * 1024) {
+            sample = { motionBase64: (await readFile(file)).toString('base64'), motionMimeType: 'video/webm', motionDurationMs };
+            break;
+          }
+        } catch { signal.throwIfAborted(); }
+      }
     }
     return { ...sample, width: clip.width, height: clip.height, frameCount: clip.frameCount, codec: clip.codec,
       durationMs: Math.ceil(clip.durationSeconds * 1000 - 1e-8), hasAudio: clip.hasAudio,

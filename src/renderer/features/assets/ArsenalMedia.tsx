@@ -25,8 +25,8 @@ type Selection = Pick<Item, 'relativePath' | 'sourceVersion'> & { referenceRange
 type ImportScope = { libraryToken: string; locked: boolean; onBusy(value: boolean): void };
 export type MediaControls = ImportScope & { invoke(operation: FlaLibraryOperation): Promise<FlaLibraryResult | null> };
 
-export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, locked, onBusy }: ImportScope & {
-  selection: Selection; audioRange?: ReferenceMediaRange; timedVideo?: boolean;
+export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, hasAudio, locked, onBusy }: ImportScope & {
+  selection: Selection; audioRange?: ReferenceMediaRange; timedVideo?: boolean; hasAudio?: boolean;
 }) {
   const [adopted, setAdopted] = useState<{ id: string; instance: number; kind: 'image' | 'audio' }>();
   const [message, setMessage] = useState('');
@@ -62,7 +62,7 @@ export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, lo
       }
     } catch (e) { setError(e instanceof Error ? e.message : '无法放入镜头。'); }
   }
-  async function adopt(mode: 'reference' | 'animation' | 'still' = 'reference') {
+  async function adopt(mode: 'reference' | 'animation' | 'still' | 'audio' = 'reference') {
     if (pending.current || locked) return;
     const current = editorProjectStore.getSnapshot();
     const openInstanceId = editorProjectStore.getProjectInstanceId();
@@ -105,6 +105,8 @@ export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, lo
     {timedVideo && <>
       <IconButton aria-label="取图入镜" title="取选段起点的原图，放入当前镜头" variant="secondary"
         icon={<Camera size={16} />} disabled={locked} onClick={() => void adopt('still')} />
+      {hasAudio && <IconButton aria-label="取声入轨" title="提取原声，从播放头放入音效轨" variant="secondary"
+        icon={<AudioLines size={16} />} disabled={locked} onClick={() => void adopt('audio')} />}
       <Button disabled={locked} title="从播放头放入逐帧画面，不含声音" onClick={() => void adopt('animation')}>逐帧入镜</Button>
     </>}
     {message && <span role="status">{message}</span>}
@@ -159,7 +161,7 @@ export function MotionPreview({ item, preview, range, invoke, locked }: Pick<Med
     if (!playing) return;
     let gone = false;
     let src: string | undefined;
-    void invoke({ kind: 'media-preview', relativePath, sourceVersion, motion: true,
+    void invoke({ kind: 'media-preview', relativePath, sourceVersion, motion: preview.hasAudio ? 'with-audio' : true,
       ...(range ? { referenceRange: range } : {}) }).then(value => {
       if (gone) return;
       if (value?.kind !== 'media-preview' || !value.motionBase64 || !value.motionMimeType) { fallback(); return; }
@@ -167,14 +169,14 @@ export function MotionPreview({ item, preview, range, invoke, locked }: Pick<Med
       setUrl(src);
     }).catch(() => { if (!gone) fallback(); });
     return () => { gone = true; if (src) URL.revokeObjectURL(src); };
-  }, [invoke, playing, relativePath, sourceVersion, range]);
+  }, [invoke, playing, relativePath, sourceVersion, range, preview.hasAudio]);
   const name = leaf(relativePath);
   const short = (preview.durationMs ?? 0) > 10000;
   if (url) return <video aria-label={name} src={url} controls autoPlay muted loop playsInline onError={fallback} />;
   return <>
     <img alt={name} src={'data:image/png;base64,' + preview.pngBase64} />
-    {(preview.frameCount ?? 0) > 1 && <Button className="arsenal-motion" disabled={locked || playing}
-      title={failed ? '无法试播，请重试或缩短选段' : '静音预览'} onClick={() => play(true)}>
+    {((preview.frameCount ?? 0) > 1 || preview.hasAudio) && <Button className="arsenal-motion" disabled={locked || playing}
+      title={failed ? '无法试播，请重试或缩短选段' : preview.hasAudio ? '默认静音，可在播放器中打开声音' : '静音预览'} onClick={() => play(true)}>
       <Play size={15} />{playing ? '准备中' : failed ? '重试' : short ? '试播前 10 秒' : '试播'}
     </Button>}
   </>;
@@ -247,7 +249,7 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
       {changed ? <Button variant="secondary" disabled={!draft || scope.locked}
         title={draft ? undefined : '结束时间需晚于开始时间，单段最长 60 秒'} onClick={() => setRange(draft)}>预览选段</Button>
         : preview && <AdoptMedia key={JSON.stringify(range)} {...scope} audioRange={kind === 'audio' ? range : undefined}
-          timedVideo={kind === 'video' && Boolean(preview.frameCount)}
+          timedVideo={kind === 'video' && Boolean(preview.frameCount)} hasAudio={preview.hasAudio}
           selection={{ relativePath, sourceVersion, ...(kind === 'video' && range ? { referenceRange: range } : {}) }} />}
     </div>
   </section>;

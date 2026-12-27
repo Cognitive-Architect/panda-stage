@@ -13,6 +13,7 @@ import { buildProject, IDS } from './domain/testProject';
 it('keeps the exact video and interval when adopting a preview, with a separate audition for audio', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const video = { relativePath: '夜市/风车.gif', sourceVersion: 'v1' };
+  const movie = { relativePath: '夜市/风声.mp4', sourceVersion: 'v4' };
   const sound = { relativePath: '街道/叫卖.wav', sourceVersion: 'v2' };
   const audioId = '14100000-0000-4000-8000-000000000003';
   const initial = buildProject();
@@ -35,11 +36,11 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
       kind: 'preview', jobId: 'test', previewId: 'test-still', code: '0123ABCD', pngBase64: 'AAAA', modes: ['sequence', 'snapshot'],
       target: { kind: 'scene', sourceTimelineIndex: 0, frameCount: 1, selectedFrameIndex: 0 } } };
     if (op.kind === 'media') return { status: 'fla-symbols', result: { kind: 'media', skipped: 0, next: null,
-      items: [{ ...video, kind: 'video', related: ['夜市/风车.fla'] }, { ...sound, kind: 'audio' }] } };
+      items: [{ ...video, kind: 'video', related: ['夜市/风车.fla'] }, { ...sound, kind: 'audio' }, { ...movie, kind: 'video' }] } };
     if (op.kind === 'media-preview') return { status: 'fla-symbols', result: { kind: 'media-preview',
       ...(op.sourceVersion === 'v2' ? { audioBase64: 'AAAA', mimeType: 'audio/wav', durationMs: 23000,
           previewRange: op.auditionRange ? { startMs: 22000, endMs: 23000 } : { startMs: 0, endMs: 20000 } }
-        : { pngBase64: op.referenceRange ? 'BBBB' : 'AAAA', durationMs: op.referenceRange ? 500 : 2000, frameCount: 10,
+        : { hasAudio: op.sourceVersion === 'v4', pngBase64: op.referenceRange ? 'BBBB' : 'AAAA', durationMs: op.referenceRange ? 500 : 2000, frameCount: 10,
             ...(op.motion ? { motionBase64: 'AQID', motionMimeType: 'video/webm', motionDurationMs: 500 } : {}) }) } };
     return { status: 'fla-symbols', result: { kind: 'page', items: [], next: null, scanned: 0, skipped: 0 } };
   });
@@ -99,10 +100,28 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
       projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
       openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 500, endMs: 1000 },
       videoFrames: { mode: 'still', placement: { shotId: IDS.shot } } });
+    expect(button('取声入轨')).toBeUndefined();
+    await act(async () => button('风声.mp4').click());
+    await act(async () => button('选段').click());
+    await change('开始秒数', '0.15');
+    await change('结束秒数', '0.71');
+    expect(button('取声入轨')).toBeUndefined();
+    await act(async () => button('预览选段').click());
+    await act(async () => button('试播').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token', operation: {
+      kind: 'media-preview', ...movie, referenceRange: { startMs: 150, endMs: 710 }, motion: 'with-audio',
+    } });
+    expect(host.querySelector('video')?.muted).toBe(true);
+    await act(async () => button('取声入轨').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...movie, scope: {
+      projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
+      openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 150, endMs: 710 },
+      videoAudio: { placement: { shotId: IDS.shot, startTimeMs: 375 } } });
     timelineUiStore.seek(0, 3000);
     await act(async () => button('叫卖.wav').click());
     expect(button('逐帧入镜')).toBeUndefined();
     expect(button('取图入镜')).toBeUndefined();
+    expect(button('取声入轨')).toBeUndefined();
     expect(release).toHaveBeenCalledWith('blob:motion-sample');
     expect(host.querySelector('video')).toBeNull();
     expect(button('试听')).toBeTruthy();
