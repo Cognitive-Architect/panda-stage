@@ -5,6 +5,7 @@ import {
   THUMBNAIL_MAX_EDGE,
 } from './CacheService';
 import { MediaInspectionService } from './MediaInspectionService';
+import { renderSvgPng } from './SafeImageConversionService';
 
 const MAX_STDERR_CHARS = 8_000;
 
@@ -42,6 +43,10 @@ export class FFmpegThumbnailGenerator implements ThumbnailGenerator {
     sourceHeight: number,
     signal?: AbortSignal,
   ): Promise<void> {
+    if (path.extname(sourcePath).toLowerCase() === '.svg') {
+      await renderSvgPng(sourcePath, outputPath, this.maxEdge, signal);
+      return;
+    }
     const boxWidth = Math.min(this.maxEdge, sourceWidth);
     const boxHeight = Math.min(this.maxEdge, sourceHeight);
     const args = [

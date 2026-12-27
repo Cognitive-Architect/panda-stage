@@ -1,0 +1,49 @@
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { expect, it } from 'vitest';
+import { previewDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import { convertImageToDerivedPng } from '../../src/main/services/SafeImageConversionService';
+import { FFmpegThumbnailGenerator } from '../../src/main/services/ThumbnailService';
+import { decodePngBufferToRgba } from '../../src/main/services/autorig/RgbaImageCodec';
+
+const svg = `<svg width="200" height="160" viewBox="0 0 100 80">
+  <g transform="translate(50 10)">
+    <path d="M0 0L-40 20L0 60Z" fill="#e75a49" stroke="#27374d" stroke-width="4"/>
+    <path d="M0 0L40 20L0 60Z" fill="#29a99a" stroke="#27374d" stroke-width="4"/>
+  </g>
+</svg>`;
+
+it('keeps SVG path colours, transforms, stroke and alpha in the preview and adopted PNG', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-kite-')));
+  try {
+    const relativePath = '纸鸢.svg', input = path.join(root, relativePath), png = path.join(root, 'picture.png');
+    await writeFile(input, svg);
+    const generator = new FFmpegThumbnailGenerator('unused', 100);
+    const preview = async () => {
+      const r = await previewDesktopLibrary({ name: 'library.preview', candidates: [{ root, relativePath }] },
+        generator, new AbortController().signal);
+      if (!r.ok) throw Error(r.message);
+      return (r.data.results as { status: string; pngBase64: string }[])[0]!;
+    };
+    const result = await preview();
+    expect(result).toMatchObject({ status: 'ready', width: 200, height: 160, nextCommand: { name: 'asset.import' } });
+    await convertImageToDerivedPng(input, 'svg', png);
+    for (const [bytes, scale] of [[Buffer.from(result.pngBase64, 'base64'), 1], [await readFile(png), 2]] as const) {
+      const { width, height, data } = decodePngBufferToRgba(bytes);
+      expect([width, height]).toEqual([100 * scale, 80 * scale]);
+      const pixel = (x: number, y: number) => {
+        const i = (y * width + x) * scale * 4;
+        return Array.from(data.slice(i, i + 4));
+      };
+      expect(pixel(30, 30)).toEqual([231, 90, 73, 255]);
+      expect(pixel(70, 30)).toEqual([41, 169, 154, 255]);
+      expect(pixel(50, 30)).toEqual([39, 55, 77, 255]);
+      expect(pixel(1, 1)[3]).toBe(0);
+    }
+    expect(await readFile(input, 'utf8')).toBe(svg);
+    await writeFile(input, svg.replace('<g ', '<script>unsafe()</script><g '));
+    expect((await preview()).status).toBe('unavailable');
+    await expect(convertImageToDerivedPng(input, 'svg', png)).rejects.toThrow('script');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
