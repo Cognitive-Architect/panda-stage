@@ -11,7 +11,7 @@ import type { AssetImportCompletion } from '../services/AssetImportService';
 import { declaredMimeTypeForAssetPath, type AssetImportCandidate, type ReferenceMediaRange } from '../../shared/asset-import-api';
 import { FLA_FRAME_SEQUENCE_LIMITS } from '../../shared/fla-frame-sequence-api';
 import type { VideoAudioImport, VideoFramesImport } from '../../shared/library-image-sequence-api';
-import { animatedImageKind, type AnimatedImageKind } from '../services/animated-image-header';
+import { animatedImageKind, readGifPlayCount, type AnimatedImageKind } from '../services/animated-image-header';
 import type { FlaNativeVideoProbe } from '../services/fla-native-video-probe';
 import { HashService } from '../services/HashService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
@@ -196,5 +196,6 @@ async function decodePictures(video: LibraryVideoReader, options: {
     } } : {}),
   });
   if (framePaths.length !== decodeCount) throw Error('视频解码不完整，请重新选择片段。');
-  return { frames, framePaths, mediaRange, playCount: undefined };
+  const playCount = clip.codec === 'gif' ? await readGifPlayCount(source).catch(() => undefined) : undefined;
+  return { frames, framePaths, mediaRange, playCount };
 }

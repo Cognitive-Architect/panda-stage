@@ -6,7 +6,7 @@ import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../share
 import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMetadataService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
 import type { AnimatedImageReader } from '../services/animated-image-reader';
-import { animatedImageKind } from '../services/animated-image-header';
+import { animatedImageKind, readGifPlayCount } from '../services/animated-image-header';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import { expandedXflVersion, readFlaSourceBytes } from '../services/fla-import-preflight-service';
@@ -647,7 +647,9 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             paths: [source], expectedSourceVersion: selectedVersion, referenceRange: candidate.referenceRange, ...action,
           },
         });
+        const playCount = mime === 'image/gif' ? await readGifPlayCount(source).catch(() => undefined) : undefined;
         const videoActions = (hasAudio = false) => kind === 'video' && video ? {
+          ...(playCount !== undefined && { playCount }),
           videoFramesCommand: extract({ videoFrames: {} }), videoStillCommand: extract({ videoFrames: { mode: 'still' } }),
           ...(hasAudio && video.extractFlaVideoAudioTrack ? { videoAudioCommand: extract({ videoAudio: {} }) } : {}),
         } : {};

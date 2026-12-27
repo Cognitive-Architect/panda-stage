@@ -220,7 +220,7 @@ it('finds motion references, previews only the chosen interval, and keeps that r
   const generator = new FFmpegThumbnailGenerator(ffmpegPath);
   const file = path.join(dir, '变色.GIF');
   try {
-    await exec(ffmpegPath, ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=80x48:rate=10:duration=2', file]);
+    await exec(ffmpegPath, ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=80x48:rate=10:duration=2', '-loop', '2', file]);
     for (const name of ['片段.mp4', '片段.mov', '片段.webm', '未完成.mp4.part']) await writeFile(path.join(dir, name), 'partial');
     const find = DesktopLibraryCommandSchema.parse({ name: 'library.search', roots: [dir], extensions: ['mp4', 'mov', 'webm', 'gif'] });
     if (find.name !== 'library.search') throw Error('search required');
@@ -242,8 +242,8 @@ it('finds motion references, previews only the chosen interval, and keeps that r
     };
     const pictures = await preview([one, cut, { root, relativePath: '片段.mp4' }]);
     expect(pictures).toMatchObject([
-      { status: 'ready', frameCount: 20, durationMs: 2000, width: 80, height: 48, pngBase64: expect.any(String) },
-      { status: 'ready', frameCount: 5, durationMs: 500, referenceRange, pngBase64: expect.any(String),
+      { status: 'ready', frameCount: 20, playCount: 3, durationMs: 2000, width: 80, height: 48, pngBase64: expect.any(String) },
+      { status: 'ready', frameCount: 5, playCount: 3, durationMs: 500, referenceRange, pngBase64: expect.any(String),
         nextCommand: { name: 'asset.import', params: { referenceRange, expectedSourceVersion: expectedSource } } },
       { status: 'unavailable' },
     ]);
@@ -269,7 +269,7 @@ it('finds motion references, previews only the chosen interval, and keeps that r
     const [partial] = await preview([held]);
     expect(partial).toMatchObject({ frameCount: 5, motionDurationMs: 480, pngBase64: pictures[1]!.pngBase64 });
     expect((await preview([held], true))[0]).not.toHaveProperty('motionBase64');
-    expect((await preview([cut], true))[0]).toMatchObject({ status: 'selected',
+    expect((await preview([cut], true))[0]).toMatchObject({ status: 'selected', playCount: 3,
       nextCommand: { name: 'asset.import', params: { referenceRange, expectedSourceVersion: expect.stringContaining(':sha256:') } } });
     await writeFile(file, 'changed');
     expect(await preview([cut], true)).toMatchObject([{ status: 'unavailable', reason: 'SOURCE_CHANGED' }]);

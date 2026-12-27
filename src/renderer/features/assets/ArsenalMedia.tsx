@@ -152,6 +152,7 @@ export function MotionPreview({ item, preview, range, invoke, locked }: Pick<Med
 }) {
   const [playing, play] = useState(false);
   const [url, setUrl] = useState('');
+  const completed = useRef(0);
   const [pictures, setPictures] = useState<Sample['motionFrames']>();
   const [failed, setFailed] = useState(false);
   const { relativePath, sourceVersion } = item;
@@ -162,6 +163,7 @@ export function MotionPreview({ item, preview, range, invoke, locked }: Pick<Med
   }
   useEffect(() => {
     if (!playing) return;
+    completed.current = 0;
     let gone = false;
     let src: string | undefined;
     void invoke({ kind: 'media-preview', relativePath, sourceVersion, motion: preview.hasAudio ? 'with-audio' : true,
@@ -180,7 +182,16 @@ export function MotionPreview({ item, preview, range, invoke, locked }: Pick<Med
   const name = leaf(relativePath);
   const short = (preview.durationMs ?? 0) > 10000;
   if (pictures) return <AnimatedPicturePlayer name={name} frames={pictures} playCount={preview.playCount ?? 0} />;
-  if (url) return <video aria-label={name} src={url} controls autoPlay muted loop playsInline onError={fallback} />;
+  if (url) return <video aria-label={name} src={url} controls autoPlay muted loop={!preview.playCount}
+    playsInline onError={fallback} onEnded={event => {
+      if (!preview.playCount || ++completed.current >= preview.playCount) {
+        completed.current = 0;
+        return;
+      }
+      const player = event.currentTarget;
+      player.currentTime = 0;
+      void player.play().catch(() => { completed.current = 0; });
+    }} />;
   return <>
     <img alt={name} src={'data:image/png;base64,' + preview.pngBase64} />
     {((preview.frameCount ?? 0) > 1 || preview.hasAudio) && <Button className="arsenal-motion" disabled={locked || playing}

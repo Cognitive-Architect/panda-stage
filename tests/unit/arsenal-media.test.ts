@@ -40,7 +40,7 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     if (op.kind === 'media-preview') return { status: 'fla-symbols', result: { kind: 'media-preview',
       ...(op.sourceVersion === 'v2' ? { audioBase64: 'AAAA', mimeType: 'audio/wav', durationMs: 23000,
           previewRange: op.auditionRange ? { startMs: 22000, endMs: 23000 } : { startMs: 0, endMs: 20000 } }
-        : { hasAudio: op.sourceVersion === 'v4', pngBase64: op.referenceRange ? 'BBBB' : 'AAAA', durationMs: op.referenceRange ? 500 : 2000, frameCount: 10,
+        : { hasAudio: op.sourceVersion === 'v4', ...(op.sourceVersion === 'v1' && { playCount: 3 }), pngBase64: op.referenceRange ? 'BBBB' : 'AAAA', durationMs: op.referenceRange ? 500 : 2000, frameCount: 10,
             ...(op.motion ? { motionBase64: 'AQID', motionMimeType: 'video/webm', motionDurationMs: 500 } : {}) }) } };
     return { status: 'fla-symbols', result: { kind: 'page', items: [], next: null, scanned: 0, skipped: 0 } };
   });
@@ -85,6 +85,11 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     expect(player?.src).toBe('blob:motion-sample');
     expect(player?.muted).toBe(true);
     expect(player?.controls).toBe(true);
+    expect(player?.loop).toBe(false);
+    const repeat = vi.spyOn(player!, 'play').mockResolvedValue(undefined);
+    for (let i = 0; i < 3; i++) await act(async () => { player!.dispatchEvent(new Event('ended')); });
+    expect(repeat).toHaveBeenCalledTimes(2);
+    repeat.mockRestore();
     await act(async () => button('导入选段').click());
     expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...video, scope: {
       projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,

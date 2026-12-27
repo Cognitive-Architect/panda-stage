@@ -23,7 +23,8 @@ it('commits a timed cut with a held first frame through the formal importer, and
     store.open(doc.projectRoot, project);
     const readSnapshot = () => ({ ...store.getSnapshot()!, openInstanceId: store.getProjectInstanceId() });
     const file = path.join(root, '灯.gif');
-    const contents = 'GIF89a-test';
+    const contents = Buffer.concat([Buffer.from('GIF89a'), Buffer.from([8, 0, 8, 0, 0, 0, 0, 0x21, 0xff, 11]),
+      Buffer.from('NETSCAPE2.0'), Buffer.from([3, 1, 2, 0, 0, 0x2c])]);
     await writeFile(file, contents);
     const version = selectedSourceVersion(await lstat(file, { bigint: true }));
     const digest = hash('sha256', contents);
@@ -92,9 +93,10 @@ it('commits a timed cut with a held first frame through the formal importer, and
     const saved = store.getSnapshot()!.project;
     const animation = saved.animations[0]!;
     expect(animation).toMatchObject({ source: { targetKind: 'video-frames', basename: '灯.gif', sha256: digest,
-      sourceFps: 3, mediaRange: range }, durationMs: 1000 });
+      sourceFps: 3, mediaRange: range, playCount: 3 }, durationMs: 1000 });
     expect(animation.frames.map(f => [f.startMs, f.durationMs])).toEqual([[0, 80], [80, 710], [790, 210]]);
-    expect(saved.shots[0]!.layers.at(-1)).toMatchObject({ source: { animationId: animation.id }, startTimeMs: 250 });
+    expect(saved.shots[0]!.layers.at(-1)).toMatchObject({ source: { animationId: animation.id }, startTimeMs: 250,
+      animationPlayback: { mode: 'loop', playCount: 3 } });
     expect(store.undo()).toBe(true);
     expect(store.getSnapshot()!.project).toEqual(project);
     expect(store.redo()).toBe(true);
