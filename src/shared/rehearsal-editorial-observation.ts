@@ -556,22 +556,33 @@ type EditorialReviewPosition = Pick<EditorialReviewEvidence, 'authored' | 'techn
 
 type Deformation = Extract<NonNullable<EditorialReviewClue['technique']>, {kind:'intentional-deformation'}>;
 
-function deformationSource(project: Project, shot: Shot, actor: Layer, event: TimelineEvent, sourceTimeMs: number, rule: Deformation['rule']) {
+function deformationSource(project: Project, shot: Shot, actor: Layer, event: TimelineEvent, sourceTimeMs: number,
+  rule: Deformation['rule'], savedEventIdentity?: string) {
   if (actor.source.kind!=='character') return;
   const characterId=actor.source.characterId;
   const effective = resolveLayerCharacter(project, actor, resolveActiveSkinIdAtTime(project.characters.find(row=>row.id===characterId),actor,shot.timelineEvents,sourceTimeMs));
   const semanticEventIdentity = airborneEventIdentity(project, actor, event);
-  const eventIdentity=semanticEventIdentity&&bytesToHex(sha256(stableReceiptJson({semanticEventIdentity,event})));
+  if (!semanticEventIdentity) return;
   const registration = airborneActorIdentity(project, shot, actor, sourceTimeMs);
   // We have a native bone-origin measurement, not a guarantee about a
   // transformed mesh, occluder or any unselected relation.
-  if (actor.source.kind !== 'character' || !eventIdentity || !registration || effective?.mode !== 'adaptive-parts' ||
+  if (!registration || effective?.mode !== 'adaptive-parts' ||
       activeRiglessAppearance(effective,actor) || !effective.bones?.some(bone=>bone.id===rule.boneId) ||
       resolveLayerParentBindingAtTime(actor,sourceTimeMs).parentLayerId) return;
   const { name, locked, zIndex, ...authored } = actor;
   void name; void locked; void zIndex;
+  const otherEvents = shot.timelineEvents.filter(row => row.layerId === actor.id && row.id !== event.id);
+  // A pure shift preserves an isolated event's relative poses. A second clock
+  // can change the combined step, so retain the original absolute proof there.
+  const otherClock = otherEvents.length || actor.shotMotion?.tracks.length || actor.parentKeys?.length ||
+    actor.endEffectorLocks?.length || actor.animationTimeLink || actor.controllerTracks?.length ||
+    actor.controllerUnboundRanges?.length || actor.proceduralMotion?.length || actor.contactPasses?.length;
+  const absolute = bytesToHex(sha256(stableReceiptJson({ semanticEventIdentity, event })));
+  // Previous versions saved the absolute proof even for an isolated event.
+  const eventIdentity = otherClock || savedEventIdentity === absolute ? absolute :
+    bytesToHex(sha256(stableReceiptJson({ semanticEventIdentity, durationMs: event.endMs - event.startMs })));
   const actorIdentity = bytesToHex(sha256(stableReceiptJson({
-    registration, authored, rule, otherEvents: shot.timelineEvents.filter(row=>row.layerId===actor.id&&row.id!==event.id),
+    registration, authored, rule, otherEvents,
     fps: project.fps,
   })));
   return {eventIdentity,actorIdentity};
@@ -589,7 +600,7 @@ function deformationReview(project:Project, shotId:string, clue:EditorialReviewC
   const saved = occurrence?.intentionalDeformations?.find(row=>row.layerId===clue.layerId&&row.eventId===clue.source?.id&&
     row.rule.boneId===technique.rule.boneId&&row.rule.maxStepPx===technique.rule.maxStepPx&&
     row.startOffsetMs===technique.startOffsetMs&&row.endOffsetMs===technique.endOffsetMs);
-  const source = actor && event && deformationSource(project,sample.shot,actor,event,sample.sourceTimeMs,technique.rule);
+  const source = actor && event && deformationSource(project, sample.shot, actor, event, sample.sourceTimeMs, technique.rule, saved?.eventIdentity);
   const valid = !!(source && saved && occurrence && actor?.source.kind==='character' && !sample.transition &&
     !sample.span?.reverse && sample.span?.rate===1 && saved.projectId===project.id && saved.sequenceId===project.activeEditorialSequenceId &&
     saved.occurrenceId===clue.occurrenceId && saved.shotId===shotId && saved.takeId===takeId &&
