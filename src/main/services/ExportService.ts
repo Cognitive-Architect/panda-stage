@@ -409,7 +409,17 @@ export class ExportService {
         removedBytes: result.removedBytes + (clear ? pixels : 0) };
     };
     if (action.kind === 'inspect') return run();
-    const pending = this.cacheChange = run();
+    return this.changeCache(run());
+  }
+
+  async reclaimIdlePixels(canContinue: () => boolean) {
+    const idle = () => !this.activeJob && !this.foregroundOwnsRenderer && !this.foregroundRequest && canContinue();
+    if (this.cacheChange || !this.visualIntermediate || !idle()) return 0;
+    return this.changeCache(this.visualIntermediate.reclaimPublishedPixels(idle));
+  }
+
+  private async changeCache<T>(pending: Promise<T>) {
+    this.cacheChange = pending;
     try { return await pending; }
     finally {
       this.cacheChange = undefined;

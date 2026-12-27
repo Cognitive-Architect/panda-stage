@@ -114,7 +114,7 @@ import { ExportPreparationService, type ExportPreparationServiceOptions } from '
 import { deliveryProcessor, derivativeExtension } from './services/delivery-processor';
 import { claimQueueProfile, ExportQueue } from './services/ExportQueue';
 import { ExportQueueStore } from './services/ExportQueueStore';
-import { idleRenderer, IdleRenderService } from './services/IdleRenderService';
+import { idleRenderer, IdleRenderService, LOW_IDLE_DISK_BYTES } from './services/IdleRenderService';
 import { buildRenderableTargetCatalog } from './services/fla-static-snapshot-svg-builder';
 import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-snapshot-media-resolver';
 
@@ -660,19 +660,23 @@ async function initialize(): Promise<void> {
   };
   exportPreparationService = new ExportPreparationService({ ...preparationOptions, borrowForComparison });
   if (visualIntermediate) {
+    const cacheVolume = path.dirname(path.dirname(visualIntermediate.checkpointDirectory));
     idleRendering = new IdleRenderService(idleRenderer(preparationOptions, exportService), mode =>
       Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCurrentlyAudible() &&
         !frameObservationJobs?.hasActiveCapture() && !exportService?.getActiveJobId() &&
         (mode !== 'quiet' || !powerMonitor.isOnBatteryPower())), preparationOptions.getCurrentProjectSnapshot, async () => {
-      const volumes = await Promise.all([tmpdir(), path.dirname(path.dirname(visualIntermediate.checkpointDirectory))]
+      const volumes = await Promise.all([tmpdir(), cacheVolume]
         .map(directory => statfs(directory).catch(() => undefined)));
       const diskBytes = volumes.every(volume => volume !== undefined)
         ? Math.min(...volumes.map(volume => volume!.bavail * volume!.bsize)) : null;
       return { diskBytes, memoryBytes: freemem() };
     }, async ({ root, projectId }, canContinue) => {
-      // Reuse only the existing process-owned frozen candidate lifecycle.
-      // Encoded slots have no exclusive cross-process removal proof.
-      return { expiredCandidates: await exportPreparationService?.reclaimExpiredPressureCandidates(root, projectId, canContinue) ?? 0 };
+      const expiredCandidates = await exportPreparationService?.reclaimExpiredPressureCandidates(root, projectId, canContinue) ?? 0;
+      // Only a snapshot written here can be removed. Encoded slots and resume journals stay intact.
+      const volume = canContinue() && await statfs(cacheVolume).catch(() => undefined);
+      const cacheBytes = volume && volume.bavail * volume.bsize < LOW_IDLE_DISK_BYTES
+        ? await exportService?.reclaimIdlePixels(canContinue) ?? 0 : 0;
+      return { expiredCandidates, cacheBytes };
     });
   }
   try {

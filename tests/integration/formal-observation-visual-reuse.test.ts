@@ -150,11 +150,13 @@ it('withholds observation leases during cache clearing, then grants the next non
     cancelJob: () => true,
   };
   const exporter = new ExportService(renderer, new FileSystemService(temp), undefined, storage);
+  const reclaim = vi.spyOn(storage, 'reclaimPublishedPixels').mockResolvedValue(1234);
   const clearing = exporter.manageExportCache({ kind: 'clear', scope: 'all', confirm: true }, temp, randomUUID());
   const first = new AbortController();
   const next = new AbortController();
   try {
     await inspecting;
+    expect(await exporter.reclaimIdlePixels(() => true)).toBe(0);
     const cancelled = exporter.acquireForegroundRenderer(first.signal);
     const rejected = expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
     first.abort();
@@ -171,7 +173,12 @@ it('withholds observation leases during cache clearing, then grants the next non
     await clearing;
     const release = await waiting;
     expect(granted).toBe(true);
+    expect(await exporter.reclaimIdlePixels(() => true)).toBe(0);
     release();
+    expect(await exporter.reclaimIdlePixels(() => false)).toBe(0);
+    expect(reclaim).not.toHaveBeenCalled();
+    expect(await exporter.reclaimIdlePixels(() => true)).toBe(1234);
+    expect(reclaim).toHaveBeenCalledTimes(1);
   } finally {
     first.abort(); next.abort(); allowClear();
     await clearing;
