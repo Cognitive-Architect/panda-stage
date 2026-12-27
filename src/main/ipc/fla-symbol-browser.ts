@@ -6,6 +6,7 @@ import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
+import type { ArsenalShelf } from './arsenal-shelf';
 import type { createLibraryVisualSearch } from './desktop-library-visual';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { inspectDesktopLibrary, searchDesktopLibrary, isPairedPng, previewDesktopLibrary } from './desktop-automation-library';
@@ -25,7 +26,7 @@ const Page = z.object({
   nextOffset: z.int().nullable(), diagnosticCount: z.int(),
   scan: z.object({ fileOffset: z.int(), filesScanned: z.int(), nextFileOffset: z.int().nullable() }),
 });
-type PictureServices = { visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
+type PictureServices = { shelf?: ArsenalShelf; visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
 const Pictures = z.object({
   candidates: z.array(z.object({
     root: z.string(), relativePath: z.string(), sourceVersion: z.string(), score: z.number().optional(),
@@ -142,6 +143,15 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (!operation.jobId || operation.jobId === active?.id) close();
       return null;
     }
+    if (operation.kind === 'shelf') {
+      if (!pictures.shelf) throw Error('选集服务暂不可用。');
+      const { action } = operation;
+      if (action.type === 'keep' && (active?.id !== action.jobId || active.directory !== directory)) {
+        throw Error('请先预览当前目录中的元件。');
+      }
+      const jobs = active?.jobs;
+      return pictures.shelf.run(directory, action, 'director', jobs?.shelfSelection.bind(jobs));
+    }
     if (operation.kind === 'thumbnail') {
       const request = new AbortController();
       thumbnails.add(request);
@@ -176,7 +186,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (operation.kind === 'inspect') {
         const { relativePath, sourceVersion, libraryItemName, archiveEntry } = operation;
         const started = data(await inspectDesktopLibrary({ name: 'library.inspect', root: directory, relativePath,
-          archiveEntry, expectedSource: sourceVersion, libraryItemName }, signal, jobs.start));
+          archiveEntry, expectedSource: sourceVersion, libraryItemName, frameIndex: operation.frameIndex }, signal, jobs.start));
         const id = z.uuid().parse(started.jobId);
         if (signal.aborted) { jobs.cancelSymbol(id); return null; }
         active = { id, directory, relativePath, jobs };

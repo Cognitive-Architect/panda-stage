@@ -27,6 +27,7 @@ import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/ex
 import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
 import { createDesktopExportJobs } from './ipc/desktop-automation-export';
 import { createDesktopAutomationSeries } from './ipc/desktop-automation-series';
+import { createArsenalShelf } from './ipc/arsenal-shelf';
 import { createLibraryVisualSearch } from './ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from './ipc/desktop-automation-library-index';
 import { startDesktopAutomation } from './ipc/desktop-automation';
@@ -871,12 +872,13 @@ async function initialize(): Promise<void> {
   };
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(app.getPath('userData'));
   const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
+  const libraryShelf = createArsenalShelf(app.getPath('userData'));
   const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex);
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
   removeProjectResourceImportIpcHandlers =
     registerProjectResourceImportIpcHandlers({
       flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex,
-        { visual: libraryVisualSearch, thumbnail: thumbnailGenerator }),
+        { visual: libraryVisualSearch, thumbnail: thumbnailGenerator, shelf: libraryShelf }),
       getMainWindow: () => mainWindow,
       projectResourceImportService,
       resourceLibrary: { ...resourceLibrary, chooseDirectory: async window => {
@@ -1316,7 +1318,7 @@ async function initialize(): Promise<void> {
     const footReferenceVideo = flaEmbeddedVideoService;
     const footReferenceModel = new LocalOnnxRuntimeService();
     stopDesktopAutomation = await startDesktopAutomation({
-      libraryDirectoryIndex, libraryVisualSearch,
+      libraryDirectoryIndex, libraryVisualSearch, libraryShelf,
       retainedVideoDecoder: flaEmbeddedVideoService ?? undefined,
       referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
         analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, footReferenceModel) } : undefined,
@@ -1354,6 +1356,7 @@ async function initialize(): Promise<void> {
     console.error('Desktop automation could not start.', error);
     ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, () => null);
     stopDesktopAutomation = () => {
+      libraryShelf.close();
       void libraryVisualSearch.close();
       libraryDirectoryIndex.close();
       ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);

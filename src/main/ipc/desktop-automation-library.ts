@@ -351,7 +351,7 @@ async function matchesLibraryVersion(source: string, version: string, signal: Ab
 
 type Inspect = Extract<DesktopLibraryCommand, { name: 'library.inspect' }>;
 export async function inspectDesktopLibrary(command: Inspect, signal: AbortSignal,
-  start: (source: string, version: string, target: Pick<Inspect, 'libraryItemName' | 'frameIndex'> & { code: string }) => DesktopAutomationResult,
+  start: (source: string, version: string, target: Pick<Inspect, 'libraryItemName' | 'frameIndex' | 'archiveEntry'> & { code: string }) => DesktopAutomationResult,
 ): Promise<DesktopAutomationResult> {
   const resolved = await resolveLibrarySource(command, true, new HashService(), signal);
   signal.throwIfAborted();
@@ -365,6 +365,7 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
   return start(resolved.source, resolved.selectedVersion, {
     code: librarySymbolCode(resolved.source, resolved.sourceVersion, command.libraryItemName),
     libraryItemName: command.libraryItemName, frameIndex: command.frameIndex,
+    ...(command.archiveEntry ? { archiveEntry: command.archiveEntry } : {}),
   });
 }
 

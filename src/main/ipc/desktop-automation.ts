@@ -67,6 +67,7 @@ import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { inspectDesktopLibrary, previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
 import { castDesktopLibrary } from './desktop-library-casting';
+import { createArsenalShelf, type ArsenalShelf } from './arsenal-shelf';
 import { createLibraryVisualSearch } from './desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
 import { createDesktopAutomationSeries } from './desktop-automation-series';
@@ -315,7 +316,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
 }
 
 function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean) {
-  if (name === 'series.continuity') return { name, category: 'interactive', requiresProject: false, requiresEditor: false, registered: true,
+  if (name === 'series.continuity' || name === 'library.shelf') return { name, category: 'interactive', requiresProject: false, requiresEditor: false, registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
   const discovery = discoveryNames.has(name);
   const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'dialogue.alignment.inspect' || name === 'dialogue.recording-review' || name === 'production.status' || name === 'job.result.read' || name === 'asset.image.read' || name === 'resource.part-source' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
@@ -336,6 +337,9 @@ function commandExamples(name: string, schema: z.ZodType) {
   const examples = name === 'query' ? [
     { parameters: { target: { kind: 'project' } }, note: 'Read the desktop session and current Project, even if no Project is open.' },
     { parameters: { target: { kind: 'shots', limit: 10 } }, note: 'With a Project open, list up to ten Shots.' },
+  ] : name === 'library.shelf' ? [
+    { parameters: { root: 'C:/素材库', action: { type: 'list', group: 'active' } },
+      note: 'List saved local candidates and feedback. Keep from a completed preview with action {type:"keep",jobId,previewId}. Reinspect the saved source version and frame before use.' },
   ] : name === 'library.cast' ? [
     { parameters: { roots: ['C:/素材库'], roles: [
       { id: '过客', any: ['乞丐', '老人'], beats: ['走路', '坐'], exclude: ['男孩'] },
@@ -396,6 +400,7 @@ export async function startDesktopAutomation(options: {
   userData: string;
   libraryDirectoryIndex?: ReturnType<typeof createDesktopLibraryDirectoryIndex>;
   libraryVisualSearch?: ReturnType<typeof createLibraryVisualSearch>;
+  libraryShelf?: ArsenalShelf;
   appVersion: string;
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
@@ -679,6 +684,7 @@ export async function startDesktopAutomation(options: {
   const museReading = createMuseReadingArchive(options.userData);
   const feedbackPublication = createFeedbackPublication(options.controlledFeedbackBoard);
   const libraryDirectoryIndex = options.libraryDirectoryIndex ?? createDesktopLibraryDirectoryIndex(options.userData);
+  const libraryShelf = options.libraryShelf ?? createArsenalShelf(options.userData);
   const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(options.userData, libraryDirectoryIndex);
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
@@ -1898,6 +1904,13 @@ export async function startDesktopAutomation(options: {
           return;
         }
         void seriesContinuity(command).then(reply, () => reply(failure('COMMAND_FAILED', 'Could not complete the requested series operation.')));
+        return;
+      }
+      if (command.name === 'library.shelf') {
+        const jobs = options.flaInspection;
+        void libraryShelf.run(command.root, command.action, 'agent', jobs?.shelfSelection.bind(jobs))
+          .then(result => reply({ ok: true, data: result }), () =>
+            reply(failure('COMMAND_FAILED', 'The selected library or preview is unavailable. Refresh before continuing.')));
         return;
       }
       if (command.name === 'library.inspect.frames' || command.name === 'library.inspect.frame') {
@@ -5897,6 +5910,7 @@ export async function startDesktopAutomation(options: {
     production.clear();
     stagedProduction.clear();
     options.flaInspection?.close();
+    libraryShelf.close();
     void visualSearch.close();
     libraryDirectoryIndex.close();
     for (const socket of sockets) socket.destroy();

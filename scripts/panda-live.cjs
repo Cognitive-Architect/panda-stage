@@ -852,7 +852,7 @@ async function runStoryboard(descriptor, input, folder) {
 
 const libraryBoard = {
   name: 'library.board', requiresImageDir: true, limit: 12,
-  parameters: 'Use candidates for 1–12 library.search nextCommand.params, or candidate for one timeline with sampleLimit (2–12) or frameIndexes (1–12 distinct zero-based values). Optional columns: 1–4.',
+  parameters: 'Use candidates for 1–12 library.search nextCommand.params, or candidate for one timeline with sampleLimit (2–12) or frameIndexes (1–12 distinct zero-based values). Optional columns: 1–4. With candidates, keep:true saves successful previews to library.shelf.',
 };
 
 async function buildMotionBoard(descriptor, input, folder) {
@@ -921,8 +921,8 @@ async function buildMotionBoard(descriptor, input, folder) {
 
 async function buildLibraryBoard(descriptor, input, folder) {
   if (input.candidate) return buildMotionBoard(descriptor, input, folder);
-  const { candidates, columns = 3, ...extra } = input;
-  if (!folder || !Array.isArray(candidates) || !candidates.length || candidates.length > libraryBoard.limit ||
+  const { candidates, columns = 3, keep = false, ...extra } = input;
+  if (!folder || typeof keep !== 'boolean' || !Array.isArray(candidates) || !candidates.length || candidates.length > libraryBoard.limit ||
       !Number.isInteger(columns) || columns < 1 || columns > 4 || Object.keys(extra).length ||
       !candidates.every(item => item && typeof item.libraryItemName === 'string' && typeof item.relativePath === 'string')) {
     throw new Error('Provide --image-dir and ' + libraryBoard.parameters);
@@ -957,6 +957,12 @@ async function buildLibraryBoard(descriptor, input, folder) {
       await fs.writeFile(imagePath, Buffer.from(pngBase64, 'base64'), { flag: 'wx', mode: 0o600 });
       Object.assign(item, { status: 'completed', imagePath, code, frameCount, selectedFrameIndex,
         width: snapshot.preview.width, height: snapshot.preview.height });
+      if (keep) {
+        const saved = await command(descriptor, 'library.shelf', { root: params.root,
+          action: { type: 'keep', jobId, previewId: result.data.previewId } }).catch(() => null);
+        if (saved?.ok) item.shelfId = saved.data.items[0].id;
+        else item.shelfError = saved?.message ?? 'Candidate could not be saved to the shelf.';
+      }
     } catch (error) { item.reason = error.message; }
     finally {
       if (jobId) await command(descriptor, 'library.inspect.cancel', { jobId }).catch(() => undefined);

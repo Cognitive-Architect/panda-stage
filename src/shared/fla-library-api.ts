@@ -30,14 +30,32 @@ const Cursor = z.strictObject({
   fileOffset: z.int().nonnegative(), fileLimit: z.int().positive().optional(), offset: z.int().nonnegative().optional(),
 });
 const Selection = { jobId: z.uuid(), previewId: z.uuid() };
+const Feedback = z.strictObject({
+  decision: z.enum(['keep', 'locked', 'exclude', 'none']), favorite: z.boolean(), approved: z.boolean(),
+  tags: z.array(z.string().trim().min(1).max(80)).max(32), note: z.string().trim().max(1000),
+});
+export const ArsenalCardSchema = z.strictObject({
+  id: z.uuid(), source: z.enum(['agent', 'director']), candidate: Candidate,
+  frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), ...Feedback.shape,
+});
+export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('list'), group: z.enum(['active', 'excluded', 'favorites', 'approved']).optional(),
+    offset: z.int().nonnegative().optional() }),
+  z.strictObject({ type: z.literal('cover'), id: z.uuid() }),
+  z.strictObject({ type: z.literal('keep'), ...Selection }),
+  z.strictObject({ type: z.literal('edit'), id: z.uuid(), change: Feedback.partial() }),
+]);
+export type ArsenalCard = z.infer<typeof ArsenalCardSchema>;
+export type ArsenalShelfAction = z.infer<typeof ArsenalShelfActionSchema>;
 const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
   z.strictObject({ kind: z.literal('visual'), text: z.string().trim().min(1).max(260).optional(),
     reference: z.strictObject({ ...FileIdentity, region: LibraryFrameRegion.optional() }).optional(),
     fileOffset: z.int().nonnegative().optional() }),
   z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional() }),
   z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), includeLibrary: z.boolean().optional(), cursor: Cursor.optional() }),
-  z.strictObject({ kind: z.literal('inspect'), ...CandidateIdentity }),
+  z.strictObject({ kind: z.literal('inspect'), ...CandidateIdentity, frameIndex: z.int().nonnegative().optional() }),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
   z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode }),
@@ -56,6 +74,7 @@ const Prepared = z.discriminatedUnion('mode', [
   z.strictObject({ mode: z.literal('graphic'), plan: FlaGraphicInstanceCommitRequestSchema.shape.plan }),
 ]);
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('shelf'), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),
     items: z.array(Picture).max(48), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('thumbnail'), pngBase64: z.base64() }),

@@ -71,7 +71,7 @@ type PartPreview = {
 const partImage = (bytes: Uint8Array) => ({
   mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
 });
-type SymbolSelection = { code: string; libraryItemName: string; frameIndex?: number };
+type SymbolSelection = { code: string; libraryItemName: string; archiveEntry?: string; frameIndex?: number };
 type Job = {
   symbol?: SymbolSelection & { sceneId?: string; previewId?: string; error?: { code: string; message: string } };
   id: string;
@@ -352,6 +352,18 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
           params: { jobId: id, candidateId: job.symbol.sceneId, purpose: 'graphic-instance' } } } : {}),
       };
       return ok({ ...result.data, code: job.symbol.code, actions });
+    },
+    shelfSelection(id: string, previewId: string) {
+      const job = live(id)?.job;
+      const symbol = job?.symbol;
+      if (!job?.expectedSourceVersion || !symbol || symbol.previewId !== previewId) return;
+      const shown = job.shown?.get(previewId)?.snapshot;
+      if (!shown || shown.target.sourceLibraryItemName !== symbol.libraryItemName) return;
+      const result = this.previewStatus(id, previewId);
+      if (!result.ok || result.data.status !== 'completed' || typeof result.data.pngBase64 !== 'string') return;
+      return { sourcePath: job.sourcePath, sourceVersion: splitSelectedSourceVersion(job.expectedSourceVersion).metadata,
+        libraryItemName: symbol.libraryItemName, code: symbol.code, archiveEntry: symbol.archiveEntry,
+        frameIndex: shown.target.selectedFrameIndex ?? 0, frameCount: shown.target.frameCount, pngBase64: result.data.pngBase64 };
     },
     async symbolFrames(id: string, previewId: string, search = '', offset = 0, sampleLimit = 5): Promise<DesktopAutomationResult> {
       const current = live(id);

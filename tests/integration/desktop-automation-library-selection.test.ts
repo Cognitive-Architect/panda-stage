@@ -10,6 +10,7 @@ import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { createFlaSymbolBrowser, explainSymbolFailure } from '../../src/main/ipc/fla-symbol-browser';
+import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
@@ -154,10 +155,11 @@ it('carries the full library path from stage search through inspection to an ind
       pngBytes: encodeRgbaPng({ width, height, data: Buffer.alloc(4 * pixelCount, 255) }), width, height, pixelCount,
     }), cancel: () => false, close: () => undefined } });
   const jobs = createDesktopFlaInspectionJobs(service, snapshots, parts);
+  const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
     cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null,
-    flaInspection: jobs });
+    flaInspection: jobs, libraryShelf: shelf });
   try {
     const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
     const run = await desktopAutomationSocket(path.join(dir, descriptor));
@@ -220,7 +222,7 @@ it('carries the full library path from stage search through inspection to an ind
     await expect(run(next.name, { ...next.params, relativePath: '../batch-id.fla' })).rejects.toThrow('INVALID_RELATIVE_PATH');
     const board = await promisify(execFile)(process.execPath, ['scripts/panda-live.cjs', '--session-file',
       path.join(dir, descriptor), '--image-dir', dir, 'library.board', JSON.stringify({
-        candidates: [next.params, { ...next.params, libraryItemName: '<missing>' }, { ...next.params, libraryItemName: '甲/背面' }],
+        keep: true, candidates: [next.params, { ...next.params, libraryItemName: '<missing>' }, { ...next.params, libraryItemName: '甲/背面' }],
       })]).catch((error: { stdout: string; code: number }) => {
       expect(error.code).toBe(1);
       return error;
@@ -234,6 +236,12 @@ it('carries the full library path from stage search through inspection to an ind
     ]);
     expect(boardResult.items[0].code).toMatch(/^[A-F0-9]{8}$/u);
     expect(boardResult.items[0].code).not.toBe(boardResult.items[2].code);
+    const handoff = await run('library.shelf', { root: dir, action: { type: 'list' } });
+    expect(handoff.data.items).toMatchObject([
+      { id: boardResult.items[2].shelfId, source: 'agent', candidate: { code: boardResult.items[2].code } },
+      { id: boardResult.items[0].shelfId, source: 'agent', candidate: { code: boardResult.items[0].code } },
+    ]);
+    expect(boardResult.items[1].shelfId).toBeUndefined();
     const byCode = await run('library.search', { roots: [dir], scope: 'fla-stage', search: '#' + boardResult.items[0].code });
     expect(byCode.data.candidates).toMatchObject([{ nextCommand: next }]);
     expect(await readFile(boardResult.items[0].imagePath)).toEqual(Buffer.from(pngBytes));
@@ -253,7 +261,12 @@ it('carries the full library path from stage search through inspection to an ind
     const coverIndex = createDesktopLibraryDirectoryIndex();
     const visualSearch = createLibraryVisualSearch(dir, coverIndex);
     const browser = createFlaSymbolBrowser(() => jobs, () => ({ generate }), coverIndex,
-      { thumbnail: { generate }, visual: visualSearch });
+      { thumbnail: { generate }, visual: visualSearch, shelf });
+    const card = handoff.data.items[0];
+    const feedback = { type: 'edit', id: card.id, change: { decision: 'locked', note: '保留这个背面' } } as const;
+    expect(await browser.read(dir, { kind: 'shelf', action: feedback })).toMatchObject({ items: [{ id: card.id, decision: 'locked' }] });
+    expect((await run('library.shelf', { root: dir, action: { type: 'list' } })).data.items[0])
+      .toMatchObject({ id: card.id, note: '保留这个背面' });
     const found = FlaLibraryResultSchema.parse(await browser.read(dir, { kind: 'search', search: '#' + preview.code }));
     if (found.kind !== 'page') throw Error('Expected search results.');
     expect(found.items).toMatchObject([{ code: preview.code, libraryItemName: '乙/背面' }]);
