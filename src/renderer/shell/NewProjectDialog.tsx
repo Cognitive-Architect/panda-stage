@@ -114,7 +114,7 @@ export function NewProjectDialog({
     >
       <div className="new-project-dialog-body">
         <h3 id="new-project-heading">{heading}</h3>
-        {savingCopy && <p>{historical ? '只复制所选历史版本与 SHA 一致的原素材，不改变当前或原历史工程，也不授予额外素材许可。' : '可编辑工程副本：复制当前修订和必要素材，不是审片视频，不改变源工程或授予额外素材许可。'}</p>}
+        {savingCopy && <p>{historical ? '只复制旧稿和核对无误的原素材。当前工程与旧稿保持不变，素材授权范围不变。' : '可编辑工程副本：复制当前修订和必要素材，不是审片视频，不改变源工程或授予额外素材许可。'}</p>}
         {mode === 'from-template' && templateSummary ? (
           <p
             className="new-project-template-summary"

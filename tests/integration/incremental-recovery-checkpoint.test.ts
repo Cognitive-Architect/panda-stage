@@ -385,9 +385,13 @@ it('copies only a pinned historical named version into an independently reopenab
   await expect(recovery.restore(root, snapshot.recoveryFilePath, formal.id)).rejects.toMatchObject({ code: 'RECOVERY_STALE' });
   await expect(copy({ ...request, projectName: 'Bad hash', snapshotSha256: '0'.repeat(64) })).rejects.toThrow('identity');
   await writeFile(path.join(root, assets[0]!.relativePath), 'different current bytes');
-  await expect(copy({ ...request, projectName: 'Mutated', operationId: randomUUID() })).rejects.toThrow('bytes changed');
+  await expect(copy({ ...request, projectName: 'Mutated', operationId: randomUUID() })).rejects.toMatchObject({
+    message: expect.stringContaining('bytes changed'), reason: 'changed', relativePath: assets[0]!.relativePath,
+  });
   await rm(path.join(root, assets[0]!.relativePath));
-  await expect(copy({ ...request, projectName: 'Missing', operationId: randomUUID() })).rejects.toThrow('bytes missing');
+  await expect(copy({ ...request, projectName: 'Missing', operationId: randomUUID() })).rejects.toMatchObject({
+    message: expect.stringContaining('bytes missing'), reason: 'missing', relativePath: assets[0]!.relativePath,
+  });
   await writeFile(path.join(root, assets[0]!.relativePath), bytes);
   const unpinned = { ...historical, assets: historical.assets.map((asset, index) => index ? asset : { ...asset, sha256: undefined }) };
   const other = new RecoveryService({ nowMs: () => mtime - 500 });
@@ -395,7 +399,9 @@ it('copies only a pinned historical named version into an independently reopenab
   const unpinnedHeader = (await other.detectLatest(root, formal))!.protectedVersions!
     .find(item => item.recoveryFilePath === unpinnedSnapshot.recoveryFilePath)!;
   await expect(copy({ ...request, projectName: 'Unpinned', operationId: randomUUID(), recoveryFilePath: unpinnedHeader.recoveryFilePath,
-    savedAtMs: unpinnedHeader.savedAtMs, snapshotSha256: unpinnedHeader.snapshotSha256! })).rejects.toThrow('no recorded SHA');
+    savedAtMs: unpinnedHeader.savedAtMs, snapshotSha256: unpinnedHeader.snapshotSha256! })).rejects.toMatchObject({
+    message: expect.stringContaining('no recorded SHA'), reason: 'unverified', relativePath: assets[0]!.relativePath,
+  });
   expect(await readdir(parent)).toEqual(expect.arrayContaining(['scope.pandastage', 'Recovered.pandastage']));
   expect(await readdir(parent)).not.toEqual(expect.arrayContaining(['Mutated.pandastage']));
   expect(await readdir(parent)).not.toEqual(expect.arrayContaining(['Missing.pandastage']));
