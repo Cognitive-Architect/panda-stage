@@ -1,4 +1,5 @@
-import { LIBRARY_FRAME_SIDE } from '../../../shared/fla-library-api';
+import { findVisibleImageBounds } from '../../../shared/visible-image-bounds';
+import { LIBRARY_FRAME_SIDE, prefersSubject, type LibraryAspect } from '../../../shared/fla-library-api';
 import type { Region } from './ArsenalPreview';
 
 export type ReferenceFrame = { label: string; png?: string; file?: File };
@@ -28,11 +29,18 @@ export function freezeVideo(video: HTMLVideoElement) {
   return context.canvas.toDataURL('image/png');
 }
 
-export function framePixels(source: HTMLImageElement, area: Region) {
+export function framePixels(source: HTMLImageElement, region: Region | undefined, aspect: LibraryAspect) {
   const { naturalWidth: w, naturalHeight: h } = source;
   const context = surface(LIBRARY_FRAME_SIDE, LIBRARY_FRAME_SIDE);
   context.imageSmoothingQuality = 'high';
-  context.drawImage(source, area.x * w, area.y * h, area.width * w, area.height * h,
-    0, 0, LIBRARY_FRAME_SIDE, LIBRARY_FRAME_SIDE);
-  return new Uint8Array(context.getImageData(0, 0, LIBRARY_FRAME_SIDE, LIBRARY_FRAME_SIDE).data.buffer);
+  function sample(area: Region) {
+    context.clearRect(0, 0, LIBRARY_FRAME_SIDE, LIBRARY_FRAME_SIDE);
+    context.drawImage(source, area.x * w, area.y * h, area.width * w, area.height * h,
+      0, 0, LIBRARY_FRAME_SIDE, LIBRARY_FRAME_SIDE);
+    return new Uint8Array(context.getImageData(0, 0, LIBRARY_FRAME_SIDE, LIBRARY_FRAME_SIDE).data.buffer);
+  }
+  const pixels = sample(region ?? { x: 0, y: 0, width: 1, height: 1 });
+  if (region || !prefersSubject(aspect)) return pixels;
+  const visible = findVisibleImageBounds(pixels, LIBRARY_FRAME_SIDE, LIBRARY_FRAME_SIDE, 32);
+  return visible && (visible.width < 1 || visible.height < 1) ? sample(visible) : pixels;
 }

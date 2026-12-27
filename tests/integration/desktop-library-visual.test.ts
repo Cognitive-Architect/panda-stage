@@ -62,9 +62,19 @@ it('ranks local images, pages past unreadable files and reuses unchanged feature
     expect(await engine.search(frame, signal, pixels)).toMatchObject({ data: {
       evidence: [{ kind: 'frame' }], scan: { reusedFiles: 2 },
       candidates: [{ relativePath: 'blue.png', score: 1 }, { relativePath: 'red.png' }] } });
+    expect(await engine.search(frame, signal, pixels, 'color')).toMatchObject({ data: {
+      framing: 'subject', evidence: [{ kind: 'frame', aspect: 'color' }], candidates: [
+        { relativePath: 'blue.png', score: 1 }, { relativePath: 'red.png', score: 0 }] } });
+    expect(await engine.search({ ...frame, references: [{ ...reference, aspect: 'color' }] }, signal)).toMatchObject({
+      data: { evidence: [{ kind: 'reference', aspect: 'color' }], candidates: [
+        { relativePath: 'red.png', score: 1 }, { relativePath: 'blue.png', score: 0 }] } });
     for (let i = 3; i < pixels.length; i += 4) pixels[i] = 0;
     expect(await engine.search(frame, signal, pixels)).toMatchObject({ data: {
       candidates: [{ relativePath: 'red.png', score: 1 }, { relativePath: 'blue.png' }] } });
+    expect(decode.mock.calls.map(call => call[0].split(path.sep).at(-1)).sort()).toEqual(['blue.png', 'red.png']);
+    decode.mockClear();
+    expect(await engine.search(frame, signal, pixels, 'composition')).toMatchObject({ data: { framing: 'full' } });
+    expect(await engine.search({ ...frame, framing: 'full' }, signal, pixels, 'pose')).toMatchObject({ data: { framing: 'full' } });
     expect(decode).not.toHaveBeenCalled();
     const cache = await readFile(path.join(root, 'desktop-library-visual-v1.sqlite'));
     expect(cache.includes(Buffer.from('red.png'))).toBe(false);

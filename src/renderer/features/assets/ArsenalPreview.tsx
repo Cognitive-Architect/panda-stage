@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import type { LibraryAspect } from '../../../shared/fla-library-api';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, Crop, Maximize, Minus, Moon, Palette, Plus, Sun, X, Grid2X2 } from 'lucide-react';
 import { Button, IconButton } from '../../ui';
@@ -36,11 +37,20 @@ export function zoomAround(current: Camera, factor: number, center: Point): Came
   return { zoom, x: center.x + (current.x - center.x) * ratio, y: center.y + (current.y - center.y) * ratio };
 }
 
+const aspects = [
+  ['appearance', '外观', '比较选区的整体画面'],
+  ['style', '画风', '参考配色、线条对比和整体画面'],
+  ['pose', '姿势', '比较选区内的轮廓和方向'],
+  ['outfit', '服装', '圈住衣服，比较配色与外观'],
+  ['color', '颜色', '比较配色，忽略颜色的位置'],
+  ['composition', '构图', '比较颜色在画面中的位置'],
+] as const;
+
 const backgrounds = [['checker', '棋盘背景', Grid2X2], ['dark', '深色背景', Moon], ['light', '浅色背景', Sun]] as const;
 export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, cropping, message, fullscreen }: {
   fullscreen?: boolean;
   label: string; png?: string; file?: File; onClose(): void; onStep?(direction: number): void;
-  onFind?(region: Region, image: HTMLImageElement): void; cropping: boolean; message?: string;
+  onFind?(region: Region | undefined, image: HTMLImageElement, aspect: LibraryAspect): void; cropping: boolean; message?: string;
 }) {
   const [url, setUrl] = useState<string>();
   const [still, setStill] = useState<string>();
@@ -56,6 +66,7 @@ export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, crop
     setUrl(preview);
     return () => URL.revokeObjectURL(preview);
   }, [file]);
+  const [aspect, setAspect] = useState<LibraryAspect>('appearance');
   const [crop, setCrop] = useState(cropping);
   const [area, setArea] = useState<Region>();
   const [background, setBackground] = useState('checker');
@@ -101,7 +112,7 @@ export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, crop
       event.stopPropagation();
       if (event.key === 'Tab') return trapDialogTabKey(dialog.current, event);
       if (event.key === 'Escape' || (event.key === ' ' && event.target === dialog.current)) onClose();
-      else if (picking) return;
+      else if (picking || event.target instanceof HTMLSelectElement) return;
       else if (onStep && (event.key === 'ArrowLeft' || event.key === 'ArrowUp')) onStep(-1);
       else if (onStep && (event.key === 'ArrowRight' || event.key === 'ArrowDown')) onStep(1);
       else if (event.key === '+' || event.key === '=') zoom(1.25);
@@ -134,9 +145,13 @@ export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, crop
         {onFind && <>
           <IconButton aria-label="圈选找图" title="圈选找图" aria-pressed={crop} variant={crop ? 'primary' : 'secondary'}
             icon={<Crop size={16} />} onClick={() => { setCrop(!crop); setArea(undefined); }} />
+          {crop && <select aria-label="找图关注点" value={aspect} title={aspects.find(row => row[0] === aspect)?.[2]}
+            onChange={event => setAspect(event.currentTarget.value as LibraryAspect)}>
+            {aspects.map(([value, name, hint]) => <option key={value} value={value} title={hint}>{name}</option>)}
+          </select>}
           {crop && <Button disabled={!size || !src || !!mediaError} onClick={() => {
             if (!image.current?.naturalWidth) return;
-            try { onFind(area ?? { x: 0, y: 0, width: 1, height: 1 }, image.current); }
+            try { onFind(area, image.current, aspect); }
             catch { setMediaError('无法读取选区，请换一张图。'); }
           }}>{area ? '搜选区' : '搜全图'}</Button>}
         </>}

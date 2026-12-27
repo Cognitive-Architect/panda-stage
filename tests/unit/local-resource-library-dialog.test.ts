@@ -113,6 +113,13 @@ it('looks up a symbol by board code, previews another frame and places only on e
     await act(async () => { box.dispatchEvent(sample); });
     expect(sample.defaultPrevented).toBe(true);
     expect(button('搜全图')).toBeTruthy();
+    const aspect = document.querySelector<HTMLSelectElement>('[aria-label="找图关注点"]')!;
+    expect(Array.from(aspect.options).map(o => o.textContent)).toEqual(['外观', '画风', '姿势', '服装', '颜色', '构图']);
+    await act(async () => {
+      aspect.value = 'pose';
+      aspect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(aspect.title).toContain('轮廓');
     expect(button('下一件')).toBeUndefined();
     await act(async () => button('退出大图').click());
     expect(document.activeElement).toBe(box);

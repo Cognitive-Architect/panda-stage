@@ -1,9 +1,11 @@
 import { lstat, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import type { LibraryAspect } from '../../shared/fla-library-api';
+import { aspectSimilarity } from './library-visual-aspects';
 import type { InferenceSession } from 'onnxruntime-node';
 
 export type VisualMethod = 'chinese-clip-vit-b-16' | 'color-layout';
-export type VisualTerm = { feature: Float32Array; weight: number; avoid?: boolean };
+export type VisualTerm = { feature: Float32Array; weight: number; avoid?: boolean; aspect?: LibraryAspect; layout?: Float32Array };
 export interface VisualEncoder {
   method: VisualMethod;
   side: number;
@@ -59,7 +61,7 @@ export function imageChannels(bitmap: Uint8Array, clip: boolean) {
   return result;
 }
 
-export function rankVisualMatch(method: VisualMethod, vector: Float32Array, terms: readonly VisualTerm[]) {
+export function rankVisualMatch(method: VisualMethod, vector: Float32Array, terms: readonly VisualTerm[], layout?: Float32Array) {
   let score = 0, weight = 0;
   const similarities = terms.map(term => {
     const feature = term.feature;
@@ -70,6 +72,11 @@ export function rankVisualMatch(method: VisualMethod, vector: Float32Array, term
       sum = 1 - Math.sqrt(sum / vector.length);
     } else {
       for (let i = 0; i < vector.length; i++) sum += feature[i]! * vector[i]!;
+    }
+    const source = term.layout ?? (method === 'color-layout' ? feature : undefined);
+    const target = layout ?? (method === 'color-layout' ? vector : undefined);
+    if (term.aspect && term.aspect !== 'appearance' && source && target) {
+      sum = aspectSimilarity(term.aspect, sum, source, target);
     }
     const similarity = Math.max(-1, Math.min(1, sum));
     score += similarity * term.weight * (term.avoid ? -1 : 1);

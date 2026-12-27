@@ -94,7 +94,7 @@ import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisAdaptationUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
 import { DesktopLocalProjectPathSchema, DesktopScriptInputSchema, FormalFlaRasterSelectionSchema, ProductionScriptSchema, ProductionSlotAliasesSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
 import { z } from 'zod';
-import { ArsenalShelfActionSchema, LibraryFrameRegion } from './fla-library-api';
+import { ArsenalShelfActionSchema, LibraryAspectSchema, LibraryFrameRegion } from './fla-library-api';
 import { ShotTakeActionSchema } from '../domain/models/shotTake';
 import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
 import { FlaCharacterCreateRequestSchema } from './fla-character-create-api';
@@ -2073,7 +2073,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
       root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767),
       expectedSource: z.string().min(1).max(256).optional(), region: LibraryFrameRegion.optional(),
       avoid: z.boolean().optional(), weight: z.number().positive().max(10).optional(),
-      aspect: z.enum(['appearance', 'outfit', 'pose', 'style', 'color', 'composition']).optional(),
+      aspect: LibraryAspectSchema.optional(),
     })).min(1).max(8).optional(),
     framing: z.enum(['full', 'subject']).optional(), method: z.enum(['auto', 'color-layout']).optional(),
     fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().max(100_000).optional(),

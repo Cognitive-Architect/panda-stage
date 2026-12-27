@@ -39,3 +39,28 @@ it('works locally without the optional model and needs no network to encode an i
   expect((await basic.image(new Uint8Array(16 * 16 * 4))).length).toBe(768);
   await encoder.close();
 });
+
+it('compares the chosen aspect independently for references with the same colors or pose', () => {
+  const tile = (vertical: boolean, red: boolean, flip = false) => {
+    const vector = new Float32Array(768);
+    for (let i = 0; i < 256; i++) {
+      const right = (vertical ? i % 16 : Math.floor(i / 16)) >= 8;
+      if (right === flip) vector[i + (red ? 0 : 512)] = 1;
+      else vector[i + 256] = 1;
+    }
+    return vector;
+  };
+  const original = tile(true, true), moved = tile(false, true), recolored = tile(true, false);
+  const compare = (candidate: Float32Array) => rankVisualMatch('color-layout', candidate,
+    (['color', 'pose', 'composition', 'outfit', 'style'] as const).map(aspect => ({
+      feature: original, weight: 1, aspect,
+    }))).similarities;
+  const colors = compare(moved), pose = compare(recolored);
+  expect(colors[0]).toBeCloseTo(1);
+  expect(colors[0]).toBeGreaterThan(pose[0]!);
+  expect(pose[1]).toBeGreaterThan(colors[1]!);
+  expect(compare(tile(true, true, true))[2]).toBeLessThan(1);
+  expect(colors[3]).toBeGreaterThan(pose[3]!);
+  expect(colors[4]).toBeGreaterThan(pose[4]!);
+  expect(compare(original).every(n => n > 0.999)).toBe(true);
+});

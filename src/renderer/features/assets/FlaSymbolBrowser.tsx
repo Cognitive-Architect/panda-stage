@@ -96,10 +96,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       const page = await invoke(request);
       if (id !== generation.current || page?.kind !== 'pictures') return;
       setGallery(previous => {
-        if (!previous || !request.fileOffset) return page;
+        if (!previous || !request.fileOffset) return { ...page, aspect: request.aspect };
         const files = new Map([...previous.items, ...page.items].map(row => [pictureKey(row), row]));
         const items = [...files.values()].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-        return { ...page, items, scanned: previous.scanned + page.scanned, skipped: previous.skipped + page.skipped };
+        return { ...page, items, aspect: request.aspect, scanned: previous.scanned + page.scanned, skipped: previous.skipped + page.skipped };
       });
     } catch (e) { failed(e, id); }
     finally { finish(id); }
@@ -498,10 +498,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       label={reference?.label ?? (viewingPictures ? fileCaption(chosen?.relativePath ?? '') : selected?.displayName ?? selected?.libraryItemName ?? '')}
       png={reference ? reference.png : viewingPictures ? cover : preview?.pngBase64} message={activity ? activities[activity] : error}
       onClose={closeQuick} onStep={reference ? undefined : move} cropping={quick === 'crop'}
-      onFind={(region, image) => {
+      onFind={(region, image, aspect) => {
         const request: PictureRequest = viewingPictures && chosen && !reference
-          ? { kind: 'visual', reference: { ...pictureFile(chosen), region } }
-          : { kind: 'visual', pixels: framePixels(image, region) };
+          ? { kind: 'visual', aspect, reference: { ...pictureFile(chosen), region } }
+          : { kind: 'visual', aspect, pixels: framePixels(image, region, aspect) };
         closeQuick();
         setDescription('');
         setExpanded(true);

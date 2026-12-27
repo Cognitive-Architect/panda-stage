@@ -2,7 +2,8 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { NativeImage } from 'electron';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
-import { LIBRARY_FRAME_SIDE } from '../../shared/fla-library-api';
+import { findVisibleImageBounds } from '../../shared/visible-image-bounds';
+import { LIBRARY_FRAME_SIDE, prefersSubject } from '../../shared/fla-library-api';
 import { MAX_IMAGE_PIXELS } from '../services/AssetMetadataService';
 import { HashService } from '../services/HashService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
@@ -25,16 +26,11 @@ function trimSubject(image: NativeImage) {
   const scale = Math.min(1, 512 / Math.max(width, height));
   const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
   const pixels = image.resize({ width: w, height: h }).toBitmap();
-  let x0 = w, x1 = -1, y0 = h, y1 = -1;
-  for (let i = 0; i < w * h; i++) {
-    if (pixels[i * 4 + 3]! < 32) continue;
-    const x = i % w, y = Math.floor(i / w);
-    x0 = Math.min(x, x0); x1 = Math.max(x, x1);
-    y0 = Math.min(y, y0); y1 = Math.max(y, y1);
-  }
-  if (x1 < x0 || y1 < y0 || (x0 === 0 && y0 === 0 && x1 === w - 1 && y1 === h - 1)) return image;
-  const x = Math.floor(x0 * width / w), y = Math.floor(y0 * height / h);
-  return image.crop({ x, y, width: Math.ceil((x1 + 1) * width / w) - x, height: Math.ceil((y1 + 1) * height / h) - y });
+  const area = findVisibleImageBounds(pixels, w, h, 32);
+  if (!area || (area.width === 1 && area.height === 1)) return image;
+  const x = Math.floor(area.x * width), y = Math.floor(area.y * height);
+  return image.crop({ x, y, width: Math.min(width, Math.ceil((area.x + area.width) * width)) - x,
+    height: Math.min(height, Math.ceil((area.y + area.height) * height)) - y });
 }
 
 async function readBitmap(source: string, side: number, framing: Framing, region?: Reference['region']) {
@@ -116,13 +112,23 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     }).slice(0, 8);
   }
 
-  async function search(command: Visual, signal: AbortSignal, pixels?: Uint8Array): Promise<DesktopAutomationResult> {
+  async function search(command: Visual, signal: AbortSignal, pixels?: Uint8Array,
+    frameAspect?: Reference['aspect']): Promise<DesktopAutomationResult> {
     const started = performance.now(), deadline = started + 8_000;
     signal.throwIfAborted();
-    const encoder = await (command.method === 'color-layout' ? basic : model).acquire(!!command.text);
     const text = command.text, references = command.references ?? [];
+    const aspects = references.map(r => r.aspect);
+    if (pixels) aspects.push(frameAspect);
+    const framing = command.framing ?? (aspects.every(prefersSubject) ? 'subject' : 'full');
+    const layoutOnly = !text && aspects.length > 0 && aspects.every(a => a === 'color' || a === 'composition' || a === 'pose');
+    const encoder = await (command.method === 'color-layout' || layoutOnly ? basic : model).acquire(!!text);
+    const needsLayout = (a: Reference['aspect']) => a && a !== 'appearance';
+    const extra = encoder.method !== 'color-layout' && aspects.some(needsLayout) ? await basic.acquire(false) : undefined;
+    const layoutFor = async (ref: Reference, version: string) => {
+      if (!extra) return;
+      return feature({ ...ref, expectedSource: version }, extra, framing, signal);
+    };
     const terms: VisualTerm[] = [];
-    const framing = command.framing ?? (text && !pixels && !references.length ? 'subject' : 'full');
     const evidence: object[] = [], limitations: string[] = [];
     if (text && encoder.text) {
       try {
@@ -132,8 +138,9 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     } else if (text) limitations.push('TEXT_MODEL_UNAVAILABLE');
     if (pixels) {
       signal.throwIfAborted();
-      terms.push({ feature: await encoder.image(frameBitmap(pixels, encoder.side)), weight: 1 });
-      evidence.push({ kind: 'frame' });
+      const layout = extra && needsLayout(frameAspect) ? await extra.image(frameBitmap(pixels, extra.side)) : undefined;
+      terms.push({ feature: await encoder.image(frameBitmap(pixels, encoder.side)), weight: 1, aspect: frameAspect, layout });
+      evidence.push({ kind: 'frame', aspect: frameAspect });
     }
     if (!terms.length && !references.some(ref => !ref.avoid)) {
       if (!text) return { ok: false, code: 'INVALID_REQUEST', message: 'A positive query is required.' };
@@ -146,7 +153,8 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     for (const [i, reference] of references.entries()) {
       try {
         const result = await feature(reference, encoder, framing, signal);
-        terms.push({ feature: result.feature, weight: reference.weight ?? 1, avoid: reference.avoid });
+        const layout = needsLayout(reference.aspect) ? (await layoutFor(reference, result.sourceVersion))?.feature : undefined;
+        terms.push({ feature: result.feature, weight: reference.weight ?? 1, avoid: reference.avoid, aspect: reference.aspect, layout });
         evidence.push({ kind: 'reference', index: i, aspect: reference.aspect,
           avoid: reference.avoid ?? false, weight: reference.weight ?? 1, sourceVersion: result.sourceVersion });
       } catch {
@@ -186,8 +194,9 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
         scan.filesScanned++;
         try {
           const result = await feature({ root, relativePath }, encoder, framing, signal);
-          if (result.reused) scan.reusedFiles++;
-          const rank = rankVisualMatch(encoder.method, result.feature, terms);
+          const layout = extra ? await layoutFor({ root, relativePath }, result.sourceVersion) : undefined;
+          if (result.reused && (!layout || layout.reused)) scan.reusedFiles++;
+          const rank = rankVisualMatch(encoder.method, result.feature, terms, layout?.feature);
           if (best.length === limit && rank.score <= best[best.length - 1]!.score) continue;
           best.push({ root, relativePath, sourceVersion: result.sourceVersion, ...rank });
           best.sort((a, b) => b.score - a.score);

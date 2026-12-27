@@ -5,7 +5,7 @@ import { Button, IconButton } from '../../ui';
 import './fla-picture-grid.css';
 
 export type PictureRequest = Extract<FlaLibraryOperation, { kind: 'visual' }>;
-export type Pictures = Extract<FlaLibraryResult, { kind: 'pictures' }>;
+export type Pictures = Extract<FlaLibraryResult, { kind: 'pictures' }> & Pick<PictureRequest, 'aspect'>;
 export type Invoke = (operation: FlaLibraryOperation) => Promise<FlaLibraryResult | null>;
 export const leaf = (name: string) => name.split('/').pop()!;
 export function fileCaption(name: string) {
@@ -14,6 +14,7 @@ export function fileCaption(name: string) {
 }
 export const pictureKey = (item: FlaLibraryPicture) => JSON.stringify([item.relativePath, item.sourceVersion]);
 export const pictureFile = ({ relativePath, sourceVersion }: FlaLibraryPicture) => ({ relativePath, sourceVersion });
+const focusNames = { color: '按颜色', style: '按画风', pose: '按姿势轮廓', outfit: '按服装', composition: '按构图' };
 const methods = { browse: '', filename: '按文件名', 'color-layout': '按色彩和构图', 'chinese-clip-vit-b-16': '按画面' };
 const layouts = [
   ['grid', '网格', LayoutGrid], ['masonry', '瀑布流', GalleryVerticalEnd], ['list', '紧凑列表', List],
@@ -95,7 +96,7 @@ export function FlaPictureGrid({ page, invoke, view, selected, select, more, loc
   const showNames = view.captions && (view.layout === 'list' || names.length <= 1 || new Set(names).size > 1);
   return <div className="arsenal-pictures" hidden={!show} ref={root} aria-label="图片结果">
     {page.method !== 'browse' && <div className="arsenal-method">
-      {methods[page.method]} · {page.scanned} 张{page.skipped > 0 && ' · 未读取 ' + page.skipped}
+      {page.aspect && page.aspect !== 'appearance' ? focusNames[page.aspect] : methods[page.method]} · {page.scanned} 张{page.skipped > 0 && ' · 未读取 ' + page.skipped}
     </div>}
     <div className="arsenal-tiles" data-layout={view.layout} data-captions={view.captions}
       style={{ '--cover-size': view.size + 'px' } as CSSProperties}>

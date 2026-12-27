@@ -41,11 +41,11 @@ const Pictures = z.object({
 async function findPictures(visual: PictureServices['visual'], directory: string,
   operation: Extract<FlaLibraryOperation, { kind: 'visual' }>, signal: AbortSignal): Promise<FlaLibraryResult> {
   if (!visual) throw Error('图片检索服务未就绪。');
-  const { text, reference, fileOffset, pixels } = operation;
+  const { text, reference, fileOffset, pixels, aspect } = operation;
   const result = text || reference || pixels
     ? await visual.search({ name: 'library.visual', roots: [directory], text, fileOffset, limit: 48,
       references: reference ? [{ root: directory, relativePath: reference.relativePath,
-        expectedSource: reference.sourceVersion, region: reference.region }] : undefined }, signal, pixels)
+        expectedSource: reference.sourceVersion, region: reference.region, aspect }] : undefined }, signal, pixels, aspect)
     : await visual.browse(directory, fileOffset, signal);
   const { candidates, method, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));
   const items = [];
