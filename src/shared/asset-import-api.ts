@@ -5,6 +5,10 @@ const FileSystemPathSchema = z.string().trim().min(1).max(32_767);
 const RevisionSchema = z.number().int().nonnegative();
 export const SelectedSourceVersionSchema = z.string().min(1).max(256);
 
+export const LibraryPsdSourceSchema = z.strictObject({
+  libraryToken: z.uuid(), relativePath: FileSystemPathSchema, sourceVersion: SelectedSourceVersionSchema,
+});
+export type LibraryPsdSource = z.infer<typeof LibraryPsdSourceSchema>;
 export const PsdLayerPathSchema = z.array(z.int().nonnegative()).min(1).max(13);
 export const PsdLayerPathsSchema = z.array(PsdLayerPathSchema).min(1).max(48);
 

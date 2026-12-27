@@ -5,7 +5,7 @@ import {
   CharacterSemanticSlotSchema,
   ProjectSchema,
 } from '../../../domain';
-import { PsdLayerPathsSchema, SelectedSourceVersionSchema } from '../../asset-import-api';
+import { LibraryPsdSourceSchema, PsdLayerPathsSchema, SelectedSourceVersionSchema } from '../../asset-import-api';
 import { IPC_CHANNELS } from '../channels';
 import type { InvokeContract } from '../invoke-contract';
 
@@ -130,6 +130,7 @@ export const autorigInvoke = {
       baseRevision: z.number().int().nonnegative(), openInstanceId: z.number().int().nonnegative(),
       operationId: z.uuid(), checkOnly: z.literal(true).optional(), name: z.string().trim().min(1).max(48).optional(),
       sourcePath: z.string().trim().min(1).max(32_767).optional(),
+      librarySource: LibraryPsdSourceSchema.optional(),
       expectedSourceVersion: SelectedSourceVersionSchema.optional(), layerPaths: PsdLayerPathsSchema.optional(),
     }),
     response: z.discriminatedUnion('ok', [z.strictObject({

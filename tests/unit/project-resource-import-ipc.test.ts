@@ -64,7 +64,19 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
         expectedSourceVersion: expect.stringContaining(sourceVersion + ':sha256:'),
         session: { projectId: scope.projectId, instanceId: 8 },
       }));
+      const psd = path.join(folder, '行人.psd');
+      await writeFile(psd, 'selected psd');
+      const choice = { libraryToken, relativePath: '行人.psd',
+        sourceVersion: selectedSourceVersion(await lstat(psd, { bigint: true })) };
+      await expect(dispose.resolvePsd(sender.id + 1, choice)).rejects.toThrow('目录');
+      await expect(dispose.resolvePsd(sender.id, { ...choice, relativePath: '../行人.psd' })).rejects.toThrow();
+      await expect(dispose.resolvePsd(sender.id, { ...choice, relativePath: request.relativePath, sourceVersion })).rejects.toThrow();
+      await expect(dispose.resolvePsd(sender.id, choice)).resolves.toEqual({
+        sourcePath: await realpath(psd), expectedSourceVersion: expect.stringContaining(choice.sourceVersion + ':sha256:'),
+      });
+      await expect(handle(event, { ...request, ...choice, referenceRange: undefined })).resolves.toMatchObject({ status: 'error' });
       await handle(event, { kind: 'choose' });
+      await expect(dispose.resolvePsd(sender.id, choice)).rejects.toThrow('目录');
       await expect(handle(event, request)).resolves.toMatchObject({ status: 'error' });
       expect(importAssets).toHaveBeenCalledTimes(1);
     } finally { dispose(); await rm(folder, { recursive: true, force: true }); }

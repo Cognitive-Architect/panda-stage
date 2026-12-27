@@ -5,6 +5,8 @@ import { writePsdBuffer } from 'ag-psd';
 import { expect, it } from 'vitest';
 import { previewDesktopLibrary, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { decodePngBufferToRgba } from '../../src/main/services/autorig/RgbaImageCodec';
+import { createFlaSymbolBrowser } from '../../src/main/ipc/fla-symbol-browser';
+import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
 
 function square(red: number, size = 8) {
@@ -58,6 +60,17 @@ it('shows only usable PSD cuts in original groups and paint order, and pins the 
     expect(partial).toMatchObject({ status: 'metadata-only', reason: 'PSD_PREVIEW_UNAVAILABLE' });
     const [images] = await preview([{ ...candidate, layerImages: true }]);
     expect(images!.psd.layers[0]).toMatchObject({ pngBase64: expect.any(String) });
+    const browser = createFlaSymbolBrowser(() => undefined);
+    try {
+      const browse = (op: object) => browser.read(root, FlaLibraryOperationSchema.parse(op)).then(row => FlaLibraryResultSchema.parse(row));
+      expect(await browse({ kind: 'media', filter: 'psd', search: '行人' })).toMatchObject({ items: [{ relativePath, kind: 'psd' }] });
+      const picker = await browse({ kind: 'media-preview', relativePath, sourceVersion: match.sourceVersion });
+      expect(picker).toMatchObject({ psd: { layers: [
+        { layerPath: [1, 0], pngBase64: expect.any(String) }, { layerPath: [0, 0], pngBase64: expect.any(String) },
+      ] } });
+      expect(picker).not.toHaveProperty('nextCommand');
+      expect(JSON.stringify(picker)).not.toContain(root);
+    } finally { browser.close(); }
     const [selected] = await preview([candidate], true);
     expect(selected).toMatchObject({ status: 'selected', nextCommand: { name: 'character.autorig.import.psd',
       params: { expectedSourceVersion: expect.stringContaining(':sha256:') } } });

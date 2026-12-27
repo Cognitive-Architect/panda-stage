@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import type { LibraryPsdSource } from '../../shared/asset-import-api';
 import { HashService } from '../services/HashService';
 import { resolveLibrarySource } from './desktop-automation-library';
 import type { createDesktopAutomationAssetImporter } from './desktop-automation-asset-import';
@@ -63,14 +64,14 @@ function toImportError(
 
 export function registerProjectResourceImportIpcHandlers(
   dependencies: ProjectResourceImportIpcHandlerDependencies,
-): () => void {
+) {
   const ipc = createIpcRegistrar();
 
   const libraryAccess = dependencies.resourceLibrary;
   const picker = dependencies.shelfTools && createShelfPicker(dependencies.shelfTools);
+  let chosen: { senderId: number; directory: string; token: string } | undefined;
   if (libraryAccess) {
     const contract = projectResourceImportInvoke.library;
-    let chosen: { senderId: number; directory: string; token: string } | undefined;
     ipc.handle(contract, async (event, raw: unknown) => {
       const window = assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
       const request = contract.request.parse(raw);
@@ -270,9 +271,22 @@ export function registerProjectResourceImportIpcHandlers(
     return apply.response.parse(await dependencies.projectResourceImportService.applyExternalAppearance(apply.request.parse(raw)));
   });
 
-  return () => {
+  // Resolve inside Main only, using the same sender and directory as the preview.
+  async function resolvePsd(senderId: number, pick: LibraryPsdSource) {
+    const current = chosen;
+    if (!current || current.senderId !== senderId || current.token !== pick.libraryToken) {
+      throw Error('资源库目录已切换，请重新选择画稿。');
+    }
+    const result = await resolveLibrarySource({ root: current.directory, relativePath: pick.relativePath,
+      expectedSource: pick.sourceVersion }, true, new HashService(), new AbortController().signal);
+    if (current !== chosen || result.reason || result.kind !== 'psd') throw Error('PSD 画稿已变化，请重新选择。');
+    return { sourcePath: result.source, expectedSourceVersion: result.selectedVersion };
+  }
+
+  return Object.assign(() => {
+    chosen = undefined;
     picker?.reset();
     dependencies.flaSymbols?.close();
     ipc.dispose();
-  };
+  }, { resolvePsd });
 }

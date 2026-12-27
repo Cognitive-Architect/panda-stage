@@ -882,7 +882,7 @@ async function initialize(): Promise<void> {
   const libraryShelf = createArsenalShelf(app.getPath('userData'));
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
   const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview);
-  removeProjectResourceImportIpcHandlers =
+  const resourceImportHandlers =
     registerProjectResourceImportIpcHandlers({
       importAssets,
       shelfTools: {
@@ -919,6 +919,7 @@ async function initialize(): Promise<void> {
       selectSourceProjectDirectory: (window) =>
         selectProjectDirectory(window, '选择来源 Panda Stage 项目文件夹'),
     });
+  removeProjectResourceImportIpcHandlers = resourceImportHandlers;
   const genesisOptions: ConstructorParameters<typeof GenesisScriptService>[0] = {
     projects: projectService,
     importer: assetImportService,
@@ -974,6 +975,7 @@ async function initialize(): Promise<void> {
   });
   const autoRigJobService = new AutoRigJobService();
   removeAutoRigIpcHandlers = registerAutoRigIpcHandlers({
+    resolveLibraryPsd: resourceImportHandlers.resolvePsd,
     projectService,
     getSavedProject: root => autosaveService?.getSavedProjectForRoot(root) ?? null,
     getMainWindow: () => mainWindow,

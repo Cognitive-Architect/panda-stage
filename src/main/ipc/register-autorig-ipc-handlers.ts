@@ -1,3 +1,4 @@
+import type { LibraryPsdSource } from '../../shared/asset-import-api';
 import { commitTrackedGenesisProject } from '../services/GenesisActorCreation';
 import type { ProjectService } from '../services/ProjectService';
 import path from 'node:path';
@@ -17,6 +18,8 @@ export interface AutoRigIpcDependencies {
   readonly autoRigJobService: AutoRigJobService;
   readonly assetImportService: AssetImportService;
   readonly projectService?: ProjectService;
+  readonly resolveLibraryPsd?: (senderId: number, pick: LibraryPsdSource) =>
+    Promise<{ sourcePath: string; expectedSourceVersion: string }>;
   readonly getSavedProject?: (root: string) => Project | null;
   readonly getCurrentProjectSnapshot?: (root: string) => AssetImportRevisionSnapshot | null;
   readonly settleRecoveredSave?: (
@@ -187,7 +190,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
     let canceled = false;
     const result = await commitTrackedGenesisProject(req, deps.projectService, readScope,
       deps.getSavedProject ?? (() => null), deps.settleRecoveredSave ?? (() => false), {
-        identity: ['layered-psd', req.shotId, req.sourcePath, req.name, req.expectedSourceVersion, req.layerPaths],
+        identity: ['layered-psd', req.shotId, req.sourcePath, req.name, req.expectedSourceVersion, req.layerPaths, req.librarySource],
         hasCommit: project => Boolean(formalReceipt(project)),
         success: project => {
           const receipt = formalReceipt(project);
@@ -198,12 +201,14 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
           assertPsdImportScope(req, readScope);
           const window = deps.getMainWindow();
           if (!window) throw new Error('当前编辑窗口已关闭。');
-          const sourcePath = req.sourcePath ?? (await dialog.showOpenDialog(window, {
+          const picked = req.librarySource && await deps.resolveLibraryPsd?.(event.sender.id, req.librarySource);
+          if (req.librarySource && !picked) throw Error('请重新打开素材目录，再选择画稿。');
+          const sourcePath = picked?.sourcePath ?? req.sourcePath ?? (await dialog.showOpenDialog(window, {
             properties: ['openFile'], title: '导入分层 PSD 试演', filters: [{ name: '分层 Photoshop 画稿', extensions: ['psd'] }],
           })).filePaths[0];
           if (!sourcePath) { canceled = true; return { ok: false, message: '已取消 PSD 导入。' }; }
           const name = req.name ?? path.basename(sourcePath, path.extname(sourcePath)).trim().slice(0, 48);
-          const imported = await importLayeredPsd({ ...req, sourcePath, name: name || 'PSD 拆件' }, deps.assetImportService,
+          const imported = await importLayeredPsd({ ...req, ...picked, sourcePath, name: name || 'PSD 拆件' }, deps.assetImportService,
             settle, readScope, deps.autoRigJobService, { capture: receipt => {
               psdReceipt = { operationId: req.operationId, projectId: req.project.id, receipt };
             } });

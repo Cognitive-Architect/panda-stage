@@ -241,7 +241,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (operation.kind === 'media') {
         const { search, offset, filter } = operation;
         const page = data(await searchDesktopLibrary({ name: 'library.search', roots: [directory], search, offset, limit: 48,
-          extensions: filter === 'video' ? ['gif', 'mov', 'mp4', 'webm'] : filter === 'audio' ? ['mp3', 'wav']
+          extensions: filter === 'psd' ? ['psd'] : filter === 'video' ? ['gif', 'mov', 'mp4', 'webm'] : filter === 'audio' ? ['mp3', 'wav']
             : ['gif', 'mov', 'mp4', 'webm', 'mp3', 'wav'] }, signal, index));
         return { kind: 'media', items: z.array(LibraryMediaItem).parse(page.candidates),
           skipped: z.int().parse(page.diagnosticCount), next: z.int().nullable().parse(page.nextOffset) };
@@ -249,7 +249,8 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (operation.kind === 'media-preview') {
         const { relativePath, sourceVersion, referenceRange, auditionRange, motion } = operation;
         const reply = data(await previewDesktopLibrary({ name: 'library.preview',
-          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion, referenceRange, auditionRange, motion }] },
+          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion, referenceRange, auditionRange, motion,
+            layerImages: /\.psd$/iu.test(relativePath) || undefined }] },
         getGenerator?.() ?? pictures.thumbnail, signal, pictures.media, undefined, pictures.media));
         const [preview] = z.array(LibraryMediaPreview.extend({ status: z.string() })).parse(reply.results);
         if (!preview || preview.status === 'unavailable') throw Error('素材已变化或暂时无法读取，请重新搜索。');
