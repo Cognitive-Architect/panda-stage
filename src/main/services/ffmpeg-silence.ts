@@ -6,4 +6,3 @@ export function detectedSilences(stderr: string) {
     silenceEndsSeconds: seconds(/silence_end:\s*([0-9]+(?:\.[0-9]+)?)/giu),
   };
 }
-
