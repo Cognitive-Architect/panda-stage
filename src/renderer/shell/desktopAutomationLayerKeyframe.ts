@@ -3,6 +3,9 @@ import {
   LayerMotionService, LayerService, readTargetAuthoredKeyValues, resolveStagePickOccurrence, stagePickTakeId, targetTracks, verifyStagePickTarget,
   type LayerMotionValues, type Project,
 } from '../../domain';
+import { bytesToHex } from '@noble/hashes/utils';
+import { sha256 } from '@noble/hashes/sha256';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { planCharacterTransformAmplitude } from '../../domain/services/CharacterAmplitudeService';
 import { recordOrdinaryPopShake, planOrdinaryLayerPopShake, applySecondShakeRevision, planOrdinaryPositionComposition, applyOrdinaryPositionRangeRetime, planOrdinaryPositionGroupRetime, planOrdinaryTransformAmplitude } from '../../domain/ordinary-layer-performance';
 import { saveEditorialSequence } from '../../domain/services/EditorialSequenceService';
@@ -18,7 +21,7 @@ const motion = new LayerMotionService();
 export function applyDesktopLayerKeyframe(
   project: Project,
   command: KeyframeCommand,
-  context?: { projectId?: string; instanceId?: number },
+  context?: { projectId?: string; instanceId?: number; revision?: number },
 ): {
   project: Project; label: string; value: Record<string, unknown>;
 } {
@@ -136,11 +139,30 @@ export function applyDesktopLayerKeyframe(
         takeId: preview ? undefined : candidate.takeId, entries: candidate.entries, members: candidate.members, ...(candidate.soundGroup && { soundGroup: candidate.soundGroup }) } };
   }
   if (edit.kind === 'refine-character-amplitude') {
-    const { kind: action, preview, ...input } = edit;
+    const { kind: action, preview, followKey, ...input } = edit;
     const plan = planCharacterTransformAmplitude(project, shotId, layerId, input);
+    let key: string | undefined;
+    if (plan.followLayerIds.length) {
+      // In a batch, earlier edits change the candidate before the store revision advances.
+      const shot = plan.previewProject.shots.find(row => row.id === shotId)!;
+      const byId = new Map(shot.layers.map(row => [row.id, row]));
+      const linked = new Set([layerId, ...plan.followLayerIds]);
+      for (const id of linked) {
+        const layer = byId.get(id);
+        if (layer?.parentLayerId) linked.add(layer.parentLayerId);
+        for (const parent of layer?.parentKeys ?? []) if (parent.parentLayerId) linked.add(parent.parentLayerId);
+      }
+      key = bytesToHex(sha256(new TextEncoder().encode(stableReceiptJson({
+        context, projectId: project.id, shotId, layerId, input, followLayerIds: plan.followLayerIds,
+        layers: shot.layers.filter(row => linked.has(row.id)),
+        events: shot.timelineEvents.filter(event => event.layerId && linked.has(event.layerId)),
+      }))));
+    }
+    if (!preview && key !== followKey)
+      throw Error('请预览幅度并确认随动挂件。');
     return { project: preview ? project : plan.project, label: '精修角色属性幅度',
       value: { shotId, layerId, action, preview: !!preview, occurrenceId: input.occurrenceId,
-        entries: plan.entries, takeId: preview ? undefined : plan.takeId } };
+        entries: plan.entries, followLayerIds: plan.followLayerIds, followKey: key, takeId: preview ? undefined : plan.takeId } };
   }
   if (edit.kind === 'refine-amplitude') {
     const { kind: action, preview, ...input } = edit;
