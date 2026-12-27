@@ -433,14 +433,14 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
         else trapDialogTabKey(dialog.current, event);
       }}>
       <header className="project-resource-import-header">
-        <h2 id={titleId}>{catalog ? `本地资源库 · ${catalog.directoryName}` : '本地资源库'}</h2>
+        <h2 id={titleId} className={showSymbols ? 'project-resource-import-title' : undefined}>{showSymbols ? '百宝阁' : catalog ? `本地资源库 · ${catalog.directoryName}` : '本地资源库'}</h2>
         <div className="project-import-tools">
           {catalog && <Button disabled={busy} variant="secondary" aria-pressed={showSymbols}
             onClick={() => setShowSymbols(!showSymbols)}>{showSymbols ? '返回资源库' : '查找元件'}</Button>}
           <Button disabled={busy} variant="secondary" onClick={onClose}>关闭</Button>
         </div>
       </header>
-      {showSymbols && catalog ? <FlaSymbolBrowser key={catalog.libraryToken} libraryToken={catalog.libraryToken}
+      {showSymbols && catalog ? <FlaSymbolBrowser key={catalog.libraryToken} libraryToken={catalog.libraryToken} directory={catalog.directoryName}
         snapshot={snapshot} lastSearch={lastSymbolSearch} onPlace={onPlaceFlaSymbol} onClose={onClose} setBusy={setBusy} /> :
       <div className="project-resource-import-body">
         <div className="animation-curve-fields">

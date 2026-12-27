@@ -1,19 +1,24 @@
-import { useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Columns2, Image, Layers, Search } from 'lucide-react';
-import type { FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, ArrowLeft, Columns2, FileStack, Folder, Image, Images, Layers, Maximize2, Minimize2, ScanSearch, Search, X } from 'lucide-react';
+import type { FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button, IconButton } from '../../ui';
 import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
+import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFile, pictureKey, type Pictures, type PictureRequest } from './FlaPictureGrid';
 import './fla-symbol-browser.css';
 
 type Preview = Extract<FlaLibraryResult, { kind: 'preview' }>;
 type Mode = Preview['modes'][number];
+const selectedSymbol = (item: FlaLibraryCandidate, selected?: FlaLibraryCandidate) =>
+  !!selected && selected.relativePath === item.relativePath && selected.sourceVersion === item.sourceVersion &&
+  selected.archiveEntry === item.archiveEntry && selected.libraryItemName === item.libraryItemName;
 const names: Record<Mode, string> = { graphic: '原生元件', sequence: '逐帧动画', snapshot: '当前静帧' };
 const order: Mode[] = ['graphic', 'sequence', 'snapshot'];
 const activities = { search: '查找中', preview: '预览中', prepare: '准备中', commit: '正在放入镜头' } as const;
 
-export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, setBusy, lastSearch }: {
+export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, onClose, setBusy, lastSearch }: {
+  directory: string;
   libraryToken: string;
   snapshot: EditorProjectSnapshot;
   onPlace?: PlaceLibrarySymbol;
@@ -21,6 +26,16 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
   setBusy(value: boolean): void;
   lastSearch: { current: { phrase: string; deep: boolean } };
 }) {
+  const [expanded, setExpanded] = useState(false);
+  const [view, setView] = useState(initialView);
+  const [pictures, setPictures] = useState(false);
+  const [gallery, setGallery] = useState<Pictures>();
+  const [chosen, setChosen] = useState<FlaLibraryPicture>();
+  const [cover, setCover] = useState<string>();
+  const [description, setDescription] = useState('');
+  const [source, setSource] = useState<string>();
+  const [recent, setRecent] = useState<FlaLibraryCandidate[]>([]);
+  const pictureRequest = useRef<PictureRequest>({ kind: 'visual' });
   const [search, setSearch] = useState(lastSearch.current.phrase);
   const [deep, setDeep] = useState(lastSearch.current.deep);
   const [items, setItems] = useState<FlaLibraryCandidate[]>([]);
@@ -38,11 +53,11 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
   const input = useRef<HTMLInputElement>(null);
   const results = useRef<HTMLDivElement>(null);
   const api = window.pandaStage.projectResourceImport.library!;
-  const invoke = async (operation: FlaLibraryOperation) => {
+  const invoke = useCallback(async (operation: FlaLibraryOperation) => {
     const reply = await api({ kind: 'fla-symbols', libraryToken, operation });
     if (reply.status === 'error') throw Error(reply.message);
     return reply.status === 'fla-symbols' ? reply.result : null;
-  };
+  }, [api, libraryToken]);
   const restart = (kind: keyof typeof activities) => {
     setError('');
     setActivity(kind);
@@ -53,9 +68,55 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
   };
   const finish = (id: number) => { if (generation.current === id) setActivity(undefined); };
 
-  async function find(cursor?: FlaLibraryCursor, includeLibrary = deep) {
+  async function look(request: PictureRequest) {
     const id = restart('search');
-    const phrase = cursor ? lastSearch.current.phrase : search.trim();
+    pictureRequest.current = request;
+    if (!request.fileOffset) {
+      setGallery(undefined);
+      setChosen(undefined);
+      setCover(undefined);
+    }
+    try {
+      const page = await invoke(request);
+      if (id !== generation.current || page?.kind !== 'pictures') return;
+      setGallery(previous => {
+        if (!previous || !request.fileOffset) return page;
+        const files = new Map([...previous.items, ...page.items].map(row => [pictureKey(row), row]));
+        const items = [...files.values()].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+        return { ...page, items, scanned: previous.scanned + page.scanned, skipped: previous.skipped + page.skipped };
+      });
+    } catch (e) { failed(e, id); }
+    finally { finish(id); }
+  }
+
+  function switchTo(nextPictures: boolean) {
+    setPictures(nextPictures);
+    setExpanded(true);
+    setError('');
+    if (nextPictures && !gallery) void look({ kind: 'visual' });
+  }
+
+  async function pick(item: FlaLibraryPicture) {
+    const id = restart('preview');
+    setChosen(item);
+    setCover(undefined);
+    try {
+      const result = await invoke({ kind: 'thumbnail', ...pictureFile(item), large: true });
+      if (generation.current === id && result?.kind === 'thumbnail') setCover(result.pngBase64);
+    } catch (e) { failed(e, id); }
+    finally { finish(id); }
+  }
+
+  function scopeTo(file?: string) {
+    setPictures(false);
+    setSource(file);
+    setSearch('');
+    void find(undefined, deep, file ?? '', '');
+  }
+
+  async function find(cursor?: FlaLibraryCursor, includeLibrary = deep, file = source, query = search.trim()) {
+    const id = restart('search');
+    const phrase = cursor ? lastSearch.current.phrase : query;
     if (!cursor) {
       setDeep(includeLibrary);
       lastSearch.current = { phrase, deep: includeLibrary };
@@ -70,7 +131,7 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
     try {
       let current = cursor;
       do {
-        const page = await invoke({ kind: 'search', search: phrase, ...(includeLibrary ? { includeLibrary } : {}),
+        const page = await invoke({ kind: 'search', search: phrase, ...(file ? { file } : {}), ...(includeLibrary ? { includeLibrary } : {}),
           ...(current ? { cursor: current } : {}) });
         if (id !== generation.current || page?.kind !== 'page') return;
         setSkipped(n => n + page.skipped);
@@ -111,6 +172,9 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
         ? ['snapshot', 'graphic', 'sequence'] : insideLibrary ? ['sequence', 'snapshot', 'graphic'] : order;
       setMode(preferred.find(option => result.modes.includes(option)) ?? 'snapshot');
       setPreview(result);
+      if (index === undefined) setRecent(rows => [item, ...rows.filter(row =>
+        row.relativePath !== item.relativePath || row.libraryItemName !== item.libraryItemName ||
+        row.archiveEntry !== item.archiveEntry)].slice(0, 16));
     } catch (e) {
       if (id === generation.current) setPreview(undefined);
       failed(e, id);
@@ -160,32 +224,94 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
   }
   const companions = selected?.companions ?? [];
   const locked = activity === 'commit' || activity === 'prepare';
-  return <div className="fla-symbol-browser" onKeyDown={event => {
+  const viewingPictures = expanded && pictures;
+  const chooseMode = <div className="arsenal-modes">
+    <Button variant={!viewingPictures ? 'primary' : 'secondary'} aria-label="查找元件列表" disabled={!!activity}
+      aria-pressed={!viewingPictures} onClick={() => switchTo(false)}><FileStack size={16} />元件</Button>
+    <Button variant={viewingPictures ? 'primary' : 'secondary'} aria-label="浏览图片" disabled={!!activity}
+      aria-pressed={viewingPictures} onClick={() => switchTo(true)}><Images size={16} />图片</Button>
+  </div>;
+  return <div className="fla-symbol-browser" data-wide={expanded} onKeyDown={event => {
     if (event.key === 'Escape' && activity && activity !== 'commit') { event.stopPropagation(); cancel(); }
   }}>
-    <form className="fla-symbol-search" onSubmit={event => { event.preventDefault(); if (!locked) void find(); }}>
+    <form className="fla-symbol-search" onSubmit={event => {
+      event.preventDefault();
+      if (locked) return;
+      if (!viewingPictures) void find();
+      else void look({ kind: 'visual', ...(description.trim() ? { text: description.trim() } : {}) });
+    }}>
+      <IconButton aria-label={expanded ? '收起百宝阁' : '展开百宝阁'} title={expanded ? '收起百宝阁' : '展开百宝阁'}
+        disabled={!!activity} variant="secondary" icon={expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+        onClick={() => { setExpanded(!expanded); if (expanded) setPictures(false); }} />
+      {expanded ? chooseMode : <IconButton variant="secondary" aria-label="浏览图片" title="浏览图片"
+        icon={<Images size={16} />} disabled={!!activity} onClick={() => switchTo(true)} />}
       <Search size={16} aria-hidden="true" />
-      <input type="search" ref={input} disabled={locked} aria-label="搜索元件" placeholder="元件名或 #短号"
-        value={search} onChange={event => setSearch(event.target.value)} />
-      <IconButton aria-label="深入元件库" title="含嵌套部件和未上台元件" aria-pressed={deep} disabled={locked}
-        variant={deep ? 'primary' : 'secondary'} icon={<Layers size={16} />} onClick={() => void find(undefined, !deep)} />
+      {viewingPictures ? <input type="search" ref={input} disabled={locked} maxLength={260}
+        aria-label="搜索图片" placeholder="描述画面" value={description} onChange={event => setDescription(event.target.value)} />
+        : <input type="search" ref={input} disabled={locked} aria-label="搜索元件" placeholder="元件名或 #短号"
+          maxLength={260} value={search} onChange={event => setSearch(event.target.value)} />}
+      {!viewingPictures && <IconButton aria-label="深入元件库" title="含嵌套部件和未上台元件" aria-pressed={deep} disabled={locked}
+        variant={deep ? 'primary' : 'secondary'} icon={<Layers size={16} />} onClick={() => void find(undefined, !deep)} />}
       <Button type="submit" variant="secondary" disabled={locked}>搜索</Button>
       {activity && <span role="status">{activities[activity]}</span>}
       {activity && activity !== 'commit' && <Button variant="secondary" onClick={cancel}>取消</Button>}
+      {expanded && <PictureTools view={view} change={setView} pictures={viewingPictures} />}
     </form>
-    <div className="fla-symbol-content">
-      <div className="fla-symbol-list" ref={results}>
+    <div className="fla-symbol-content" data-left={expanded && view.left} data-right={!expanded || view.right}>
+      {expanded && view.left && <aside className="arsenal-sources">
+        <Button variant="secondary" disabled={!!activity} title={directory}
+          onClick={() => { if (viewingPictures) { setDescription(''); void look({ kind: 'visual' }); } else scopeTo(); }}>
+          <Folder size={16} /><span>{directory}</span>
+        </Button>
+        {!!recent.length && <small>最近查看</small>}
+        {recent.map(item => <Button key={item.code} title={item.libraryItemName}
+          aria-label={'最近查看 ' + item.libraryItemName} aria-pressed={!viewingPictures && selectedSymbol(item, selected)} variant="secondary" disabled={locked}
+          onClick={() => { setPictures(false); void show(item); }}><span>{item.displayName || item.libraryItemName}</span></Button>)}
+      </aside>}
+      <div className="arsenal-center">
+        {!viewingPictures && source && <div className="arsenal-scope">
+          <IconButton aria-label="返回图片" title="返回图片" icon={<ArrowLeft size={16} />} disabled={!!activity}
+            variant="secondary" onClick={() => switchTo(true)} />
+          <span title={source}>{fileCaption(source) || '当前文件'}</span>
+          <IconButton aria-label="取消文件范围" title="取消文件范围" icon={<X size={16} />} variant="secondary"
+            disabled={!!activity} onClick={() => scopeTo()} />
+        </div>}
+        {gallery && <FlaPictureGrid page={gallery} invoke={invoke} view={view} selected={chosen}
+          select={item => void pick(item)} locked={locked} busy={!!activity} show={viewingPictures}
+          more={() => void look({ ...pictureRequest.current, fileOffset: gallery.next! })} />}
+        <div className="fla-symbol-list" ref={results} hidden={viewingPictures}>
         {items.map(item => <button type="button" key={JSON.stringify([item.relativePath, item.sourceVersion, item.libraryItemName])}
-          title={[item.relativePath, item.archiveEntry, item.libraryItemName, ...(item.parents ?? [])].filter(Boolean).join('\n')} aria-label={item.libraryItemName} aria-pressed={selected === item} disabled={locked}
+          title={[item.relativePath, item.archiveEntry, item.libraryItemName, '#' + item.code, ...(item.parents ?? [])].filter(Boolean).join('\n')} aria-label={item.libraryItemName} aria-pressed={selectedSymbol(item, selected)} disabled={locked}
           onClick={() => void show(item)}>
           <span>{item.displayName || item.libraryItemName}</span>
-          <small>#{item.code}{item.location === 'nested' ? ' · ' + item.stageOwner
-            : item.location === 'unplaced' ? ' · 未上台' : item.location === 'unknown' ? ' · 归属待核对' : ''}</small>
+          {(!expanded || (item.location && item.location !== 'stage')) && <small title={item.relativePath}>
+            {[expanded ? '' : '#' + item.code, item.location === 'nested' ? item.stageOwner
+              : item.location === 'unplaced' ? '未上台' : item.location === 'unknown' ? '归属待核对' : ''].filter(Boolean).join(' · ')}
+          </small>}
         </button>)}
         {!activity && !items.length && !error && <span>没有匹配的元件</span>}
         {next && !activity && <Button variant="secondary" onClick={() => void find(next)}>继续查找</Button>}
         {skipped > 0 && <small>有 {skipped} 项未能读取</small>}
       </div>
+      </div>
+      {(!expanded || view.right) && (viewingPictures ?
+        <section className="fla-symbol-detail" aria-label="图片预览">
+          <div className="fla-symbol-image">
+            {cover && chosen ? <img src={'data:image/png;base64,' + cover} alt={leaf(chosen.relativePath)} />
+              : <Image size={36} aria-hidden="true" />}
+          </div>
+          {chosen && <>
+            <span title={chosen.relativePath} className="arsenal-caption">{fileCaption(chosen.relativePath) || '图片'}</span>
+            <div className="fla-symbol-adopt">
+              <Button variant="secondary" aria-label="找相似" disabled={!!activity} onClick={() => {
+                setDescription('');
+                void look({ kind: 'visual', reference: pictureFile(chosen) });
+              }}><ScanSearch size={16} />找相似</Button>
+              {chosen.related.map(file => <Button key={file} disabled={!!activity} title={file}
+                onClick={() => scopeTo(file)}>{chosen.related.length === 1 ? '查看文件中的元件' : leaf(file)}</Button>)}
+            </div>
+          </>}
+        </section> :
       <section className="fla-symbol-detail" aria-label="元件预览">
         <div className="fla-symbol-view" data-paired={!!(paired && preview)}>
           <div className="fla-symbol-image">
@@ -230,7 +356,7 @@ export function FlaSymbolBrowser({ libraryToken, snapshot, onPlace, onClose, set
               onClick={() => void place()}>放入镜头</Button>
           </div>
         </>}
-      </section>
+      </section>)}
     </div>
     {error && <div role="alert">{error}</div>}
   </div>;

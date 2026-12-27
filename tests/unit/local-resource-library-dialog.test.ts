@@ -24,6 +24,9 @@ it('looks up a symbol by board code, previews another frame and places only on e
     const op = request.operation;
     if (op.kind === 'cancel') return { status: 'cancelled' };
     if (op.kind === 'search') return { status: 'fla-symbols', result: { kind: 'page', items: [item], scanned: 1, skipped: 0, next: null } };
+    if (op.kind === 'visual') return { status: 'fla-symbols', result: { kind: 'pictures', method: 'browse', scanned: 1,
+      skipped: 0, next: null, items: [{ ...item.companions[0], related: [item.relativePath] }] } };
+    if (op.kind === 'thumbnail') return { status: 'fla-symbols', result: { kind: 'thumbnail', pngBase64: 'CCCC' } };
     if (op.kind === 'companion') return { status: 'fla-symbols', result: { kind: 'companion', pngBase64: 'BBBB' } };
     if (op.kind === 'prepare') return { status: 'fla-symbols', result: { kind: 'ready', prepared: { mode: op.mode } } };
     return { status: 'fla-symbols', result: { kind: 'preview', jobId: entryId, previewId: version, code: item.code,
@@ -67,6 +70,34 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(submitted).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: token,
       operation: { kind: 'frame', jobId: entryId, previewId: version, frameIndex: 1 } });
     expect(input.value).toBe('#0000ABCD');
+    await act(async () => button('展开百宝阁').click());
+    expect(document.querySelector('.fla-symbol-list [aria-label="乙/背面"]')?.getAttribute('aria-pressed')).toBe('true');
+    await act(async () => button('浏览图片').click());
+    await act(async () => button('纯图模式').click());
+    expect(document.querySelector('.arsenal-caption')).toBeNull();
+    await act(async () => button('item.png').click());
+    expect(document.querySelector('img[alt="item.png"]')?.getAttribute('src')).toBe('data:image/png;base64,CCCC');
+    expect(button('放入镜头')).toBeUndefined();
+    await act(async () => button('找相似').click());
+    expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token,
+      operation: { kind: 'visual', reference: item.companions[0] } });
+    await act(async () => button('查找元件列表').click());
+    expect(document.querySelector<HTMLInputElement>('input[aria-label="搜索元件"]')?.value).toBe('#0000ABCD');
+    expect(document.querySelector('output')?.textContent).toContain('2 / 60');
+    await act(async () => button('浏览图片').click());
+    await act(async () => button('item.png').click());
+    await act(async () => button('查看文件中的元件').click());
+    expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token,
+      operation: { kind: 'search', search: '', file: item.relativePath, includeLibrary: true } });
+    expect(button('放入镜头')).toBeUndefined();
+    expect(document.querySelector('.fla-symbol-list')?.textContent).not.toContain('item.fla');
+    await act(async () => button('返回图片').click());
+    expect(button('item.png').getAttribute('aria-pressed')).toBe('true');
+    await act(async () => button('查找元件列表').click());
+    await act(async () => button('乙/背面').click());
+    await act(async () => button('下一帧').click());
+    await act(async () => button('收起百宝阁').click());
+    expect(document.querySelector('output')?.textContent).toContain('2 / 60');
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
     expect(onPlaceFlaSymbol).not.toHaveBeenCalled();
     await act(async () => button('放入镜头').click());

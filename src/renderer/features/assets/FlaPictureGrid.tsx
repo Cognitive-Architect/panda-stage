@@ -1,0 +1,119 @@
+import { useEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { FileStack, GalleryVerticalEnd, Image, LayoutGrid, List, PanelLeft, PanelRight, TextCursorInput } from 'lucide-react';
+import type { FlaLibraryOperation, FlaLibraryPicture, FlaLibraryResult } from '../../../shared/fla-library-api';
+import { Button, IconButton } from '../../ui';
+import './fla-picture-grid.css';
+
+export type PictureRequest = Extract<FlaLibraryOperation, { kind: 'visual' }>;
+export type Pictures = Extract<FlaLibraryResult, { kind: 'pictures' }>;
+export type Invoke = (operation: FlaLibraryOperation) => Promise<FlaLibraryResult | null>;
+export const leaf = (name: string) => name.split('/').pop()!;
+export function fileCaption(name: string) {
+  const base = leaf(name).replace(/\.[^.]+$/u, '');
+  return base.replace(/[-_ ]?[0-9a-f]{24,64}$/iu, '').trim();
+}
+export const pictureKey = (item: FlaLibraryPicture) => JSON.stringify([item.relativePath, item.sourceVersion]);
+export const pictureFile = ({ relativePath, sourceVersion }: FlaLibraryPicture) => ({ relativePath, sourceVersion });
+const methods = { browse: '', filename: '按文件名', 'color-layout': '按色彩和构图', 'chinese-clip-vit-b-16': '按画面' };
+const layouts = [
+  ['grid', '网格', LayoutGrid], ['masonry', '瀑布流', GalleryVerticalEnd], ['list', '紧凑列表', List],
+] as const;
+export type Layout = typeof layouts[number][0];
+export const initialView = { layout: 'grid' as Layout, size: 154, captions: true, left: true, right: true };
+
+export function PictureTools({ view, change, pictures }: {
+  view: typeof initialView; change: (view: typeof initialView) => void; pictures: boolean;
+}) {
+  return <div className="arsenal-tools">
+    <IconButton aria-label="来源栏" title="来源栏" aria-pressed={view.left} variant="secondary"
+      icon={<PanelLeft size={16} />} onClick={() => change({ ...view, left: !view.left })} />
+    {pictures && <>
+      {layouts.map(([id, name, Icon]) => <IconButton key={id} aria-label={name} title={name}
+        aria-pressed={id === view.layout} icon={<Icon size={16} />} variant="secondary"
+        onClick={() => change({ ...view, layout: id })} />)}
+      <input type="range" aria-label="缩略图大小" min={86} max={264} value={view.size}
+        onChange={event => change({ ...view, size: event.currentTarget.valueAsNumber })} />
+      <IconButton aria-label="纯图模式" title="纯图模式" aria-pressed={!view.captions} variant="secondary"
+        icon={<TextCursorInput size={16} />} onClick={() => change({ ...view, captions: !view.captions })} />
+    </>}
+    <IconButton aria-label="预览栏" title="预览栏" aria-pressed={view.right} variant="secondary"
+      icon={<PanelRight size={16} />} onClick={() => change({ ...view, right: !view.right })} />
+  </div>;
+}
+
+// Use the same visibility-first strategy as the project library. Discard work
+// that has scrolled out before dispatch, and share a thumbnail for a file version.
+function useCovers(root: RefObject<HTMLDivElement | null>, items: FlaLibraryPicture[], invoke: Invoke) {
+  const [cache] = useState(() => new Map<string, string | null>());
+  const [, refresh] = useState(0);
+  useEffect(() => {
+    if (!root.current || typeof IntersectionObserver === 'undefined') return;
+    let disposed = false, active = 0;
+    const visible = new Map<string, FlaLibraryPicture>(), pending = new Set<string>();
+    function pump() {
+      for (const [key, file] of visible) {
+        if (disposed || active >= 3) break;
+        if (cache.has(key) || pending.has(key)) continue;
+        active++;
+        pending.add(key);
+        void invoke({ kind: 'thumbnail', ...pictureFile(file) }).catch(() => null).then(result => {
+          if (disposed) return;
+          active--;
+          pending.delete(key);
+          cache.set(key, result?.kind === 'thumbnail' ? 'data:image/png;base64,' + result.pngBase64 : null);
+          if (cache.size > 128) {
+            const evict = [...cache.keys()].find(old => !visible.has(old));
+            if (evict) cache.delete(evict);
+          }
+          refresh(n => n + 1);
+          pump();
+        });
+      }
+    }
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const file = items[Number(entry.target.getAttribute('data-cover-index'))];
+        if (!file) continue;
+        if (entry.isIntersecting) visible.set(pictureKey(file), file);
+        else visible.delete(pictureKey(file));
+      }
+      pump();
+    }, { root: root.current, rootMargin: '72px 0px' });
+    root.current.querySelectorAll('[data-cover-index]').forEach(node => observer.observe(node));
+    return () => { disposed = true; observer.disconnect(); };
+  }, [root, cache, items, invoke]);
+  return cache;
+}
+
+export function FlaPictureGrid({ page, invoke, view, selected, select, more, locked, busy, show }: {
+  page: Pictures; invoke: Invoke; view: typeof initialView; selected?: FlaLibraryPicture;
+  select(item: FlaLibraryPicture): void; more(): void; locked: boolean; busy: boolean; show: boolean;
+}) {
+  const root = useRef<HTMLDivElement>(null);
+  const cache = useCovers(root, page.items, invoke);
+  const names = page.items.map(item => fileCaption(item.relativePath));
+  const showNames = view.captions && (view.layout === 'list' || names.length <= 1 || new Set(names).size > 1);
+  return <div className="arsenal-pictures" hidden={!show} ref={root} aria-label="图片结果">
+    {page.method !== 'browse' && <div className="arsenal-method">
+      {methods[page.method]} · {page.scanned} 张{page.skipped > 0 && ' · 未读取 ' + page.skipped}
+    </div>}
+    <div className="arsenal-tiles" data-layout={view.layout} data-captions={view.captions}
+      style={{ '--cover-size': view.size + 'px' } as CSSProperties}>
+      {page.items.map((item, i) => {
+        const key = pictureKey(item), url = cache.get(key);
+        return <button key={key} type="button" data-cover-index={i} aria-label={leaf(item.relativePath)}
+          title={item.relativePath} aria-pressed={!!selected && pictureKey(selected) === key}
+          onClick={() => select(item)} disabled={locked}>
+          <span className="arsenal-cover">
+            {url ? <img src={url} alt="" loading="lazy" draggable={false} /> :
+              <Image size={20} aria-label={url === null ? '无法读取' : '载入中'} />}
+            {!!item.related.length && <span title="有同名源文件"><FileStack size={14} /></span>}
+          </span>
+          {showNames && names[i] && <span className="arsenal-caption">{names[i]}</span>}
+        </button>;
+      })}
+    </div>
+    {!busy && !page.items.length && <span>没有匹配的图片</span>}
+    {!busy && page.next !== null && <Button variant="secondary" onClick={more}>继续查找</Button>}
+  </div>;
+}
