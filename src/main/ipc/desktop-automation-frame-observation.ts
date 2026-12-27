@@ -20,7 +20,7 @@ import { clipObservationPcmPrefix, readWaveMetadata } from '../../shared/wave-au
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
 import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditJointPoints, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
-import type { EditorialReviewClue, RehearsalObservationAudit, RehearsalPerformanceReview } from '../../shared/rehearsal-observation-audit';
+import { performancePictureFrames, type EditorialReviewClue, type RehearsalObservationAudit, type RehearsalPerformanceReview } from '../../shared/rehearsal-observation-audit';
 import { referenceContactPlayback } from '../../domain/services/ReferenceContactPlayback';
 import type { AssetCanvasImageService } from '../services/AssetCanvasImageService';
 import { alignFootContacts, footContactObservation, hasSharedFollowAnchor, type FootContactObservation } from '../../domain/services/FootContactAlignment';
@@ -46,7 +46,7 @@ import { screeningObservationScope } from '../../shared/screening-observation-co
 import type { ScreeningObservationEvidence, ScreeningObservationTerminalProof, ObserveRehearsalAction, RehearsalFollowMethod, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
 import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand, DesktopRehearsalFrameSummaryCommand } from '../../shared/desktop-automation-api';
-import { DEFAULT_OBSERVATION_OUTPUT_SIZE, ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, MAX_SILHOUETTE_WINDOW_FRAMES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe, type ReachFrameWindow } from '../../shared/desktop-frame-observation';
+import { DEFAULT_OBSERVATION_OUTPUT_SIZE, ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, MAX_SILHOUETTE_WINDOW_FRAMES, observationRegionFits, peakFocusForeground, type ExportObservationRegion, type ObservationReachProbe, type ReachFrameWindow } from '../../shared/desktop-frame-observation';
 import { distanceOutsideAuthoredBox, summarizeAuthoredReach } from '../../domain/services/authoredReach';
 import { resolveLayerBoneAttachmentLocalMatrix } from '../../domain/layer-attachment';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle, type ExportOutputConfiguration } from '../../shared/export-output-profile';
@@ -1380,6 +1380,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ...(stale && { invalidation: currentVersion ? 'current-media-not-verified' : 'project-version-changed' }),
       coverage: summarizeSilhouetteCoverage(frameSamples, silhouette.fps),
       ...(probe.includeVisibilityBreakdown && { peakForegroundAmongMeasuredSamples: foreground }),
+      ...(probe.focusRegion && { peakFocusAmongMeasuredSamples: peakFocusForeground(frameSamples) }),
       ...(silhouette.plan.hasTipMask && { tipVisibilityBasis: 'formal-coverage-mask' }),
       ...(silhouette.plan.wholeCharacter && { contourScope: 'composited-character-layer',
         visibilityBasis: 'external-layers-only' }),
@@ -2081,6 +2082,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           cmd.delivery || cmd.output || cmd.region || cmd.compareToJobId || cmd.reachProbe || cmd.cameraMode || cmd.layerIds) {
         return fail('INVALID_REQUEST', '轮廓观察使用当前工程的原生透明画面，最多十二个不同的时刻，或十六个连续原生帧。');
       }
+      const { focusRegion } = cmd.silhouetteProbe;
+      if (focusRegion && (!ExportObservationRegionSchema.safeParse(focusRegion).success ||
+          !observationRegionFits(focusRegion, snapshot.project.width, snapshot.project.height))) {
+        return fail('INVALID_REQUEST', '请把关注框放在画面内。');
+      }
       const plan = planFlatSilhouette(snapshot.project, shot, cmd.silhouetteProbe, times);
       if (plan) {
         const labels = { tip: '指尖', torso: '躯干', front: '前景', 'clipped-tip': '遮罩后的指尖', 'full-tip': '完整指尖轮廓' };
@@ -2384,15 +2390,15 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
     const admittedFlatEpoch = verifiedFlatReuse ? readVisualEpoch?.() : undefined;
     const reusable = new Map<string, { sourceId: string; frames: Map<number, Job> }>();
-    function matchingFrames(source: Batch, sourceId: string, visualEpoch?: string, directOnly = true,
+    function matchingFrames(source: Batch, sourceId: string, visualEpoch?: string,
       indexes?: ReadonlySet<number>) {
       const captured = retainedContinuousFrames(source, sourceId, indexes);
       return new Map((indexes ? [...indexes] : frameIndexes!).flatMap(frame => {
         const retained = captured.get(frame);
-        // Only attach direct frame owners to borrowedFrames; callers scoring
-        // full-window matches pass directOnly = false to include cross-occurrence aliases.
-        const ownsFrame = !directOnly || retained?.job.frames?.some(row => row.frameIndex === frame);
-        return retained && ownsFrame && (visualEpoch === undefined || retained.job.flatRendererEpoch === visualEpoch)
+        // A verified cut can use a repeated occurrence even if the owning PNG
+        // was drawn outside the new window. Other reuse modes need a direct owner.
+        const eligible = verifyCutReuse || retained?.job.frames?.some(row => row.frameIndex === frame);
+        return retained && eligible && (visualEpoch === undefined || retained.job.flatRendererEpoch === visualEpoch)
           ? [[frame, retained.job] as const] : [];
       }));
     }
@@ -2428,19 +2434,28 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       if (verifyCutReuse && !previousId) {
         // Ordinary repeat clicks and the CLI share the same bounded receipts.
-        // Prefer a full-window match across every variant (e.g. undo/return), then
-        // any all-variants match, then a single-variant match.
+        // Prefer donors covering every variant, then the most matching frames.
+        // A quick look at the tail must not displace an intact longer comparison.
         const epoch = readVisualEpoch?.();
         if (epoch) {
           const candidates = [...batches.values()].reverse().filter(source =>
             source.status === 'completed' && source.reusableRenderScope === batch.reusableRenderScope);
           const matchCount = (source: Batch, variantId: string) =>
             source.reusableVariants?.get(variantId) === batch.reusableVariants!.get(variantId)
-              ? matchingFrames(source, variantId, epoch, false).size : 0;
+              ? matchingFrames(source, variantId, epoch).size : 0;
           const fullWindow = frameIndexes?.length ?? 0;
-          previousBatch = (fullWindow > 0 ? candidates.find(source => variants.every(variant => matchCount(source, variant.id) === fullWindow)) : undefined)
-            ?? candidates.find(source => variants.every(variant => matchCount(source, variant.id) > 0))
-            ?? candidates.find(source => variants.some(variant => matchCount(source, variant.id) > 0));
+          let bestCoverage = 0, bestMatchesEveryVariant = false;
+          for (const source of candidates) {
+            const counts = variants.map(variant => matchCount(source, variant.id));
+            const matchesEveryVariant = counts.every(count => count > 0);
+            const coverage = counts.reduce((sum, count) => sum + count, 0);
+            if (matchesEveryVariant !== bestMatchesEveryVariant ? matchesEveryVariant : coverage > bestCoverage) {
+              previousBatch = source;
+              bestCoverage = coverage;
+              bestMatchesEveryVariant = matchesEveryVariant;
+            }
+            if (matchesEveryVariant && coverage === fullWindow * variants.length) break;
+          }
         }
       }
       if (previousBatch) {
@@ -2475,7 +2490,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           const sources = exact ? [variant.id] : evidence ? [...previousBatch.reusableNativeChanges ?? []]
             .flatMap(([id, key]) => key === evidence && !reserved.has(id) ? [id] : []) : [];
           for (const sourceId of sources) {
-            const frames = matchingFrames(previousBatch, sourceId, undefined, !stagedCutProof);
+            const frames = matchingFrames(previousBatch, sourceId);
             if (frames.size) {
               reusable.set(variant.id, { sourceId, frames });
               reserved.add(sourceId);
@@ -2562,16 +2577,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return fail('UNAVAILABLE', 'The observation queue has reached its resource limit.');
     }
     function attachBorrowed(source: Batch, reuseAudio: boolean, matchFrozenSource = true,
-      loans = reusable, includeAliases = false) {
+      loans = reusable) {
       if (matchFrozenSource) batch.frozenMedia.matchFrozenSource(source.frozenMedia);
       batch.borrowedJobs ??= new Set();
       for (const [id, { sourceId, frames }] of loans) {
         const row = batch.continuousRows!.get(id)!;
         row.borrowedFrames ??= new Map();
-        const retained = includeAliases ? retainedContinuousFrames(source, sourceId, new Set(frames.keys())) : undefined;
+        const retained = verifyCutReuse ? retainedContinuousFrames(source, sourceId, new Set(frames.keys())) : undefined;
         for (const [index, job] of frames) {
-          if (includeAliases) {
-            const original = retained?.get(index);
+          if (retained) {
+            const original = retained.get(index);
             if (!original || original.job !== job) continue;
             // Cross-occurrence alias retains the actual frame metadata and
             // its original PNG owner, not an arbitrary frame of the same job.
@@ -2998,14 +3013,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               .filter(id => !reserved.has(id));
             for (const sourceId of sourceIds) {
               const prior = source.cutFrameKeys?.get(sourceId);
-              const matches = new Set([...matchingFrames(source, sourceId, epoch, !stage, indices).keys()].filter(index =>
+              const matches = new Set([...matchingFrames(source, sourceId, epoch, indices).keys()].filter(index =>
                 exact === sourceId || keys?.has(index) && keys.get(index) === prior?.get(index)));
               if (!matches.size) continue;
               const editorial = stage?.editorial ?? prepareVariant(variant).editorial!;
               const valid = await verifiedCutIndices(editorial.audition, matches, source);
               if (readVisualEpoch?.() !== epoch || !batches.has(source.id) || batch.cancelling ||
                   invalidateStaleContinuous(batch) || invalidateFlatReuse(batch)) return;
-              const frames = matchingFrames(source, sourceId, epoch, !stage, valid);
+              const frames = matchingFrames(source, sourceId, epoch, valid);
               if (frames.size) {
                 cutDonors.set(variant.id, sourceId);
                 loans.set(variant.id, { sourceId, frames });
@@ -3020,7 +3035,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         batch.borrowedFlatEpoch = epoch;
         // Sound is prepared for this exact range again, never inherited
         // merely because the picture matches.
-        attachBorrowed(source, false, false, loans, Boolean(stage));
+        attachBorrowed(source, false, false, loans);
       }
 
       async function borrowCurrentCutFrames(variant: RehearsalObservationVariant, editorial: EditorialObservation, desired: number[]) {
@@ -3531,7 +3546,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   silhouette.plan.fullContourOffset && {
                     offset: silhouette.plan.fullContourOffset, png: byRole.get('full-tip'), contributionKnown: !silhouette.plan.verifiedPartTimes,
                     wholeCharacter: silhouette.plan.wholeCharacter,
-                  });
+                  }, silhouette.probe.focusRegion);
                 const visibilityKnown = !silhouette.plan.verifiedPartTimes;
                 samples.set(time, visibilityKnown ? measured : { ...measured, visibleAlphaFraction: null,
                   visibilityBreakdown: measured.visibilityBreakdown?.scope === 'full-contour-alpha' ? measured.visibilityBreakdown : undefined });
@@ -4540,10 +4555,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     async readPriorityFrame(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number,
       frameIndex: number): Promise<DesktopAutomationResult> {
       const batch = accessibleBatch(jobId);
-      const auditedEyeFrame = batch?.continuousFrames?.includes(frameIndex) &&
+      const auditedFrame = batch?.continuousFrames?.includes(frameIndex) &&
         [...batch.continuousRows?.values() ?? []].some(row =>
-          row.performanceReview?.eye?.peakPictureFrames?.some(frame => frame.frame === frameIndex));
-      if (!batch || !(batch.priorityFrames?.includes(frameIndex) || auditedEyeFrame) || !matchesObservationScope(batch, root, session, expectedRevision)) {
+          performancePictureFrames(row.performanceReview).includes(frameIndex));
+      if (!batch || !(batch.priorityFrames?.includes(frameIndex) || auditedFrame) || !matchesObservationScope(batch, root, session, expectedRevision)) {
         return fail('NOT_FOUND', '此观察不包含所选优先画格，或已不属于当前工程。');
       }
       const baseline = getSnapshot(root);
@@ -4855,7 +4870,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return !!job?.unavailableSilhouette && job.revision === revision && job.unavailableSilhouette.root === root &&
         isDeepStrictEqual(job.unavailableSilhouette.session, session);
     },
-    async inspectAuthorized(cmd: JobCommand): Promise<DesktopAutomationResult> {
+    async inspectAuthorized(cmd: JobCommand, verifyEditor?: (scope: {
+      session: ObservationCommand['session']; revision: number; root: string; dirty: boolean;
+    }) => Promise<boolean>): Promise<DesktopAutomationResult> {
       const batch = batches.get(cmd.jobId);
       if (cmd.name === 'job.status' && batch?.silhouette &&
           (batch.silhouette.nativeWindow || batch.silhouette.probe.includeVisibilityBreakdown) &&
@@ -4872,6 +4889,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               batch.frozenMedia.capturedImages(batch.scope.root, snapshot.project), batch.frozenMedia);
           } catch { /* Missing or replaced managed source invalidates current evidence. */ }
           finally { verifier.clear(); }
+          if (current && verifyEditor) current = await verifyEditor({ session: batch.scope.session, revision: batch.revision,
+            root: batch.scope.root, dirty: batch.snapshotDirty });
           current = current && sameSnapshot(getIdentity(batch.scope.root), snapshot) && batches.get(cmd.jobId) === batch;
         }
         if (batches.get(cmd.jobId) !== batch) return fail('NOT_FOUND', 'The silhouette observation is no longer retained.');

@@ -6,12 +6,15 @@ import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { frameTimeMs } from '../timeline/frame-grid';
 import { animatedContactPoints, type AnimatedContactPoint } from './AnimatedContactComparisonService';
+import { resolveLayerContactMarkStagePoint } from './LayerContactMarkService';
 import { readShotTake } from './RehearsalChanges';
+
+type GripCheckPoint = AnimatedContactPoint | { layerId: string; markId: string };
 
 export interface GripSlipCheckInput {
   shotId: string;
-  handPoint: AnimatedContactPoint;
-  propPoint: AnimatedContactPoint;
+  handPoint: GripCheckPoint;
+  propPoint: GripCheckPoint;
   /** First frame (inclusive) where the hand holds the prop. */
   gripStartFrame: number;
   /** Frame (exclusive) where the hand releases the prop; frames >= releaseFrame are never flagged. */
@@ -79,10 +82,27 @@ export function resolveGripSlipVersions(project: Project, shot: Shot, input: Pic
   return { baseline, candidate };
 }
 
-function sampleGripPoint(project: Project, shot: Shot, point: AnimatedContactPoint, timeMs: number) {
+function sampleGripPoint(project: Project, shot: Shot, point: GripCheckPoint, timeMs: number) {
   const layer = evaluateShotAtTime(shot, timeMs, project).layers.find(row => row.id === point.layerId);
   if (!layer) return { reason: '握点所在图层缺失。' } as const;
   if (!layer.visible || layer.opacity <= 0) return { reason: '握点所在图层当前帧不可见。' } as const;
+  if ('markId' in point) {
+    const source = shot.layers.find(row => row.id === point.layerId);
+    const mark = source?.contactMarks?.find(row => row.id === point.markId && row.kind === 'grip');
+    if (!source || !mark) return { reason: '此图层没有指定的握点。' } as const;
+    const target = source.source;
+    const asset = target.kind === 'asset' ? project.assets.find(row => row.id === target.assetId) : undefined;
+    const actor = target.kind === 'character' ? project.characters.find(row => row.id === target.characterId) : undefined;
+    if ((!asset && !actor) || layer.control || layer.coverageMask?.role === 'mask-layer' || layer.parentSpaceUnavailable ||
+      layer.parentAttachmentFallback || layer.effectiveCameraSpace === 'screen' ||
+      (mark.anchorBoneId && !layer.characterBonePose?.some(row => row.boneId === mark.anchorBoneId))) {
+      return { reason: '握点依附的对象、场景位置或骨骼无法核对。' } as const;
+    }
+    const position = resolveLayerContactMarkStagePoint(source, layer, mark);
+    if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) return { reason: '握点坐标无法可靠核对。' } as const;
+    const binding = stableReceiptJson([target.kind, asset?.id ?? actor?.id, mark.anchorBoneId ?? null, mark.start]);
+    return { position, binding, assetIdentity: { binding, sha256: asset?.sha256 ?? null } } as const;
+  }
   const parts = animatedContactPoints(project, shot, point.layerId, timeMs);
   const match = parts.find(row => row.partId === point.partId);
   if (!match) return { reason: '标记握点缺失、部件不可见或当前部件无法可靠核对。' } as const;
@@ -147,7 +167,7 @@ export function inspectGripSlipVersions(
     throw new Error('滑动阈值须为非负数值。');
   }
   for (const pt of [input.handPoint, input.propPoint]) {
-    if (![pt.x, pt.y].every(value => Number.isFinite(value) && value >= 0 && value <= 1)) {
+    if (!('markId' in pt) && ![pt.x, pt.y].every(value => Number.isFinite(value) && value >= 0 && value <= 1)) {
       throw new Error('握点坐标须位于 [0, 1] 范围内。');
     }
   }
@@ -190,6 +210,10 @@ export function inspectGripSlipVersions(
       const reason = [bh, bp, ch, cp].flatMap((sample, i) => sample.reason
         ? [`${['基准手', '基准道具', '候选手', '候选道具'][i]}：${sample.reason}`] : []).join(' ');
       unverifiableEntries.push({ frame, reason });
+      continue;
+    }
+    if (bh.binding !== ch.binding || bp.binding !== cp.binding) {
+      unverifiableEntries.push({ frame, reason: '两版握点的位置或依附对象已变化，请重新确认。' });
       continue;
     }
     const baseHand = bh.position, baseProp = bp.position, candHand = ch.position, candProp = cp.position;

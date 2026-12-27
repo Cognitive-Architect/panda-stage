@@ -125,6 +125,7 @@ import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-
 
 let mainWindow: BrowserWindow | null = null;
 const hiddenWindowManager = new HiddenWindowManager();
+const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
 // These managers stay windowless until a fresh movie segment needs them.
 // IPC still checks the exact live window and its main frame.
 const drawingHelpers = [new HiddenWindowManager(), new HiddenWindowManager()];
@@ -259,6 +260,7 @@ async function createApplicationWindows(): Promise<void> {
       !app.isPackaged && process.env.PANDA_STAGE_ISSUE816_ACCEPTANCE === '1',
   });
   mainWindow = window;
+  flaSnapshotWindowManager.setEditorOpen(true);
   window.webContents.on('before-input-event', () => idleRendering?.activity());
   window.webContents.on('before-mouse-event', (_event, input) => {
     if (input.type !== 'mouseMove' || input.modifiers?.some(modifier =>
@@ -332,6 +334,7 @@ async function createApplicationWindows(): Promise<void> {
   window.once('closed', () => {
     if (mainWindow === window) {
       mainWindow = null;
+      flaSnapshotWindowManager.setEditorOpen(false);
       idleRendering?.stop();
       disposeProjectVideoResources();
     }

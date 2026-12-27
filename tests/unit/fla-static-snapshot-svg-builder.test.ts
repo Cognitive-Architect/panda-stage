@@ -779,6 +779,20 @@ describe('R1-B SVG builder: catalog discovery', () => {
     }
   });
 
+  it('defers checks without changing pose order, frame identity or including hidden annotation-only spans', async () => {
+    const bytes = await buildSyntheticFla({
+      symbolNames: ['Stand', 'Sit'], includeLibrary: true, includeSceneShape: true, secondaryFrameTag: true,
+      graphicFrames: [{ index: 0, duration: 2 }, { index: 2, duration: 2 }],
+    });
+    const checked = await buildRenderableTargetCatalog(bytes, undefined, { includeAuthoredStates: true });
+    const listed = await buildRenderableTargetCatalog(bytes, undefined, { includeAuthoredStates: true, deferChecks: true });
+    if (!checked.ok || !listed.ok) throw new Error('Missing catalog');
+    expect(listed.entries.map(entry => entry.target)).toEqual(checked.entries.map(entry => entry.target));
+    expect(listed.entries.filter(entry => entry.target.kind === 'graphic-symbol')).toHaveLength(4);
+    expect(listed.entries.every(entry => entry.unchecked && !entry.previewSupported)).toBe(true);
+    expect(listed.summary).not.toContain('暂不可预览');
+  });
+
   it('reports the exact number of authored states omitted by the bounded catalog', async () => {
     const symbolNames = Array.from({ length: 134 }, (_, index) => `bounded-symbol-${index}`);
     const bytes = await buildSyntheticFla({

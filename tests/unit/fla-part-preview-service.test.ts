@@ -611,7 +611,7 @@ describe('F1-02 Main part preview service', () => {
       target: { renderTargetId: data.graphicTargetId, selectedFrameIndex: 0 },
     });
     expect(response).toMatchObject({ ok: true, capability: 'WHOLE_IMAGE_ONLY', canCreateWholeImageCharacter: true });
-    if (!response.ok) throw new Error(response.error.message);
+    if (!response.ok || response.capability !== 'WHOLE_IMAGE_ONLY') throw new Error('Expected a whole-image preview');
     const batch = previewService.getPreparedBatch(response.planId, SESSION_ID, 1);
     expect(batch?.parts).toEqual([]);
     expect(batch?.wholeImage?.bytes).toEqual(outputs[0]);
@@ -1190,8 +1190,7 @@ describe('F1-02 Main part preview service', () => {
         target: { renderTargetId: data.targetId, selectedFrameIndex: 0 },
       });
       if (response.ok) {
-        expect(response.capability).toBe('WHOLE_IMAGE_ONLY');
-        expect(response.partPreviews).toHaveLength(0);
+        expect(response).toMatchObject({ capability: 'WHOLE_IMAGE_ONLY', partPreviews: [] });
       } else {
         expect(response.error.code).toBe('UNSUPPORTED_SOURCE');
       }
@@ -1269,7 +1268,7 @@ describe('F1-02 Main part preview service', () => {
     const { previewService } = rasterizerFor(data);
     try {
       const preview = await previewService.preview({ ...request(1), target: { renderTargetId: data.targetId, selectedFrameIndex: 0 } });
-      if (!preview.ok) throw new Error(preview.error.message);
+      if (!preview.ok || preview.status !== 'PREVIEW_READY') throw new Error('Expected a prepared preview');
       const plan = previewService.getPlan(preview.planId, SESSION_ID, 1);
       const unit = plan?.units[0];
       if (!unit) throw new Error('Expected a source-addressed Graphic');
@@ -1602,6 +1601,47 @@ describe('F1-02 Main part preview service', () => {
     expect(response.partPreviews).toHaveLength(2);
     expect(response.partPreviews.every((part) => part.image.width === 32 && part.image.height === 24)).toBe(true);
     expect(response.reassembledPreview).toMatchObject({ width: 32, height: 24 });
+    previewService.close();
+  });
+
+  it('lists multiple Graphic occurrences without pixels or a commit plan until an explicit preview', async () => {
+    const data = await fixture();
+    const { calls, previewService } = rasterizerFor(data);
+    const target = { renderTargetId: data.targetId, selectedFrameIndex: 0 };
+    const listed = await previewService.preview({ ...request(1), purpose: 'graphic-instance', target, deferMultiple: true });
+    expect(listed).toMatchObject({ ok: true, status: 'CHOICES_READY', capability: 'GRAPHIC_CHOICES' });
+    if (!listed.ok || listed.status !== 'CHOICES_READY') throw new Error('Expected source choices');
+    expect(calls).toHaveLength(0);
+    expect(listed).not.toHaveProperty('planId');
+    expect(listed).not.toHaveProperty('nativePreview');
+    expect(listed.choices.map(c => c.sourceSymbolId)).toEqual(['MyGraphic', 'MyGraphic']);
+    expect(new Set(listed.choices.map(c => c.unitId)).size).toBe(2);
+
+    const selected = await previewService.preview({ ...request(2), purpose: 'graphic-instance', target });
+    if (!selected.ok || selected.capability !== 'GRAPHIC_INSTANCES_READY') throw new Error('Expected full preview');
+    expect(selected.partPreviews.map(part => part.unitId)).toEqual(listed.choices.map(c => c.unitId));
+    expect(calls).toHaveLength(3);
+    expect(previewService.getPlan(selected.planId, SESSION_ID, 2)).not.toBeNull();
+    previewService.close();
+  });
+
+  it('returns an empty list without drawing an ineligible scene', async () => {
+    const data = await fixture(true, 'parts', false, []);
+    const { calls, previewService } = rasterizerFor(data);
+    const target = { renderTargetId: data.targetId, selectedFrameIndex: 0 };
+    const listed = await previewService.preview({ ...request(1), purpose: 'graphic-instance', target, deferMultiple: true });
+    expect(listed).toMatchObject({ ok: true, status: 'CHOICES_READY', choices: [] });
+    expect(calls).toHaveLength(0);
+    previewService.close();
+  });
+
+  it('still prepares a single Graphic automatically when the picker allows deferral', async () => {
+    const data = await fixture(true, 'parts', false, [DEFAULT_SCENE_MATRICES[0]!]);
+    const { calls, previewService } = rasterizerFor(data);
+    const target = { renderTargetId: data.targetId, selectedFrameIndex: 0 };
+    const selected = await previewService.preview({ ...request(1), purpose: 'graphic-instance', target, deferMultiple: true });
+    expect(selected).toMatchObject({ ok: true, status: 'PREVIEW_READY', capability: 'GRAPHIC_INSTANCES_READY' });
+    expect(calls).toHaveLength(2);
     previewService.close();
   });
 
@@ -2096,7 +2136,7 @@ describe('F1-02 Main part preview service', () => {
 
     const replacement = await replacementPromise;
     expect(replacement.ok).toBe(true);
-    if (!replacement.ok) throw new Error('Expected replacement preview');
+    if (!replacement.ok || replacement.status !== 'PREVIEW_READY') throw new Error('Expected replacement preview');
     expect(previewService.getPlan(replacement.planId, SESSION_ID, 2)).not.toBeNull();
     expect(previewService.getPreparedBatch(replacement.planId, SESSION_ID, 2)).not.toBeNull();
 

@@ -1502,7 +1502,8 @@ it('keeps a method guess, trial approval and explicit activation distinct in the
   } finally { act(() => root.unmount()); editorProjectStore.clear(); host.remove(); vi.unstubAllGlobals(); }
 });
 
-it('submits explicitly selected eye and grip audit scope and returns exact retained peak version locators', async () => {
+it.each([false, true])('submits eye and grip audit scope and retains exact peak version locators, drawn grips %s', async drawn => {
+  const palm = { id: crypto.randomUUID(), name: '手心' }, rim = { id: crypto.randomUUID(), name: '袋口' };
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const host = document.createElement('div');
   document.body.append(host);
@@ -1538,14 +1539,15 @@ it('submits explicitly selected eye and grip audit scope and returns exact retai
               checkedRanges: [{ firstFrame: 10, lastFrame: 27 }], unverifiedRanges: [{ firstFrame: 28, lastFrame: 28, reason: '复杂素材' }] },
             grip: { input: requested?.gripSlip, referenceVersion: 1, status: 'slip-detected', evidence: 'stage-world-grip-offset',
               checkDigest: 'b'.repeat(64), peak: { frame: 12, timeMs: 500, addedSlipPx: 20 }, peakNeighborFrames: [11, 12],
-              verifiableRanges: [{ firstFrame: 10, lastFrame: 12 }], unverifiableRanges: [], slipFrames: [{ frame: 12, timeMs: 500, addedSlipPx: 20 }] },
+              verifiableRanges: [{ firstFrame: 12, lastFrame: 12 }],
+              unverifiableRanges: [{ firstFrame: 10, lastFrame: 10, reason: '点不可用' }, { firstFrame: 11, lastFrame: 11, reason: '手不可用' }], slipFrames: [{ frame: 12, timeMs: 500, addedSlipPx: 20 }] },
           } } }] } };
   });
   try {
     await act(async () => root.render(createElement(RehearsalObservationControls, { setId, shotId, revision: 4, session,
       candidates: [{ id: candidateId, version: 3, label: '候选' }], currentFrame: 10, frameCount: 60, output: { width: 320, height: 240 }, stageSize: { width: 640, height: 480 },
       adjacentShots: { previous: { id: adjacentId, label: '前镜', frameCount: 60 } },
-      auditLayers: [{ id: hand, label: '手' }, { id: prop, label: '袋' }], submit, jumpToAudit: locate })));
+      auditLayers: [{ id: hand, label: '手', grips: [palm] }, { id: prop, label: '袋', grips: [rim, { ...rim, id: crypto.randomUUID() }] }], submit, jumpToAudit: locate })));
     const labelControl = <T extends HTMLInputElement | HTMLSelectElement>(text: string, selector: string): T =>
       [...host.querySelectorAll('label')].find(label => label.textContent?.startsWith(text))!.querySelector(selector)!;
     const select = async (text: string, value: string) => {
@@ -1560,8 +1562,18 @@ it('submits explicitly selected eye and grip audit scope and returns exact retai
     await select('遮挡物', prop); await select('眼部角色', hand);
     await fill('眼框舞台', '100,200,40,20'); await fill('故意遮眼帧', '10');
     await select('手所在图层', hand); await select('道具图层', prop);
-    await fill('手部件 ID', hand + ':whole-image'); await fill('道具部件 ID', prop + ':whole-image');
-    await fill('手握点', '0.5,0.5'); await fill('道具握点', '0.5,0.5');
+    if (drawn) {
+      await select('手上标记', palm.id); await select('道具标记', rim.id);
+      expect(host.textContent).not.toContain('手部件 ID');
+      const labels = Array.from(labelControl<HTMLSelectElement>('道具标记', 'select').options).map(row => row.textContent);
+      expect(labels).toEqual(['手动标点', '袋口 1', '袋口 2']);
+      await select('道具图层', hand);
+      expect(labelControl<HTMLSelectElement>('道具标记', 'select').value).toBe('');
+      await select('道具图层', prop); await select('道具标记', rim.id);
+    } else {
+      await fill('手部件 ID', hand + ':whole-image'); await fill('道具部件 ID', prop + ':whole-image');
+      await fill('手握点', '0.5,0.5'); await fill('道具握点', '0.5,0.5');
+    }
     await fill('松手帧', '13'); await fill('故意偏移帧', '12');
     const button = [...host.querySelectorAll('button')].find(row => row.textContent === '取帧并查疑点')!;
     expect(button.disabled).toBe(false);
@@ -1570,9 +1582,15 @@ it('submits explicitly selected eye and grip audit scope and returns exact retai
     expect(DesktopAutomationCommandSchema.safeParse({ name: 'rehearsal', session, action }).success).toBe(true);
     expect(action).toMatchObject({ continuous: { audit: { eyeOcclusion: { occluderLayerId: prop, subjectLayerId: hand,
       ignoredFrames: [10], eyeRegion: { x: 100, y: 200, width: 40, height: 20 } },
-      gripSlip: { referenceId: setId, gripStartFrame: 10, releaseFrame: 13, intentionalOffsetFrames: [12] } } } });
+      gripSlip: { referenceId: setId, gripStartFrame: 10, releaseFrame: 13, intentionalOffsetFrames: [12],
+        ...(drawn && { handPoint: { layerId: hand, markId: palm.id }, propPoint: { layerId: prop, markId: rim.id } }) } } } });
     expect(host.textContent).toContain('未查 F28–F28：复杂素材');
     const press = async (text: string) => act(async () => [...host.querySelectorAll('button')].find(row => row.textContent === text)!.click());
+    expect(host.textContent).not.toContain('查看未核握点 F10');
+    await press('查看未核握点 F11');
+    await press('查看 F11 对照');
+    expect(host.querySelector('img[alt="原版 · F11"]')).not.toBeNull();
+    await press('返回优先画格');
     await press('定位遮挡峰帧'); await press('回原版同帧'); await press('定位握持峰帧'); await press('回参考版同帧');
     expect([...host.querySelectorAll('button')].some(row => row.textContent === '选择 F10 留档对照')).toBe(false);
     expect(host.textContent).toContain('无可读取的对照画格');
@@ -1619,6 +1637,85 @@ it('submits explicitly selected eye and grip audit scope and returns exact retai
   }
 });
 
+
+it('checks a director box on the chosen layer and ignores one peak only in the current readout', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const base = buildProject();
+  const sequenceId = crypto.randomUUID(), second = crypto.randomUUID();
+  const project = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '重复出场', occurrences: [crypto.randomUUID(), second].map(id =>
+      ({ id, shotId: base.shots[0]!.id, sourceInMs: 0, sourceOutMs: 1000 })) }] });
+  const mark = { id: crypto.randomUUID(), tool: 'box' as const, timeMs: 0, text: '右眼', camera: true,
+    occurrence: { sequenceId, occurrenceId: second },
+    points: [{ x: 79, y: 59 }, { x: 30, y: 24 }] };
+  const shot = { ...project.shots[0]!, layers: [project.shots[0]!.layers[2]!], reviewMarks: [
+    mark, { ...mark, id: crypto.randomUUID(), tool: 'arrow' as const },
+    { ...mark, id: crypto.randomUUID(), occurrence: { sequenceId: crypto.randomUUID(), occurrenceId: crypto.randomUUID() } },
+  ] };
+  const original = structuredClone(shot);
+  const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: 1 };
+  const focusRegion = { x: 30, y: 24, width: 49, height: 35 };
+  const frameSamples = Array.from({ length: 16 }, (_, i) => {
+    const loss = i === 2 ? 1 : i === 1 ? 0.5 : 0;
+    return { shotTimeMs: frameTimeMs(i), status: 'measured',
+      visibilityBreakdown: { scope: 'in-stage-alpha-only', fullContourVisibleFraction: null,
+        maskLossFraction: 0, foregroundLossFraction: 0.04 },
+      focusVisibility: i === 0 ? { targetAlpha: 0, foregroundLossFraction: null, maskLossFraction: null, visibleFraction: null }
+        : { targetAlpha: 510, foregroundLossFraction: loss, maskLossFraction: 0, visibleFraction: 1 - loss } };
+  });
+  let wrongRegion = false;
+  preload.invoke.mockReset();
+  preload.invoke.mockImplementation(async (_channel, request) => ({ ok: true, data: {
+    jobId: request.jobId, revision: 4, kind: 'silhouette-observation', status: 'completed',
+    mediaFreshness: 'verified-current', tipLayerId: IDS.layerChar, measuredSamples: 16, frameSamples,
+    focusRegion: wrongRegion ? { ...focusRegion, x: 0 } : focusRegion,
+  } }));
+  try {
+    const seek = vi.fn();
+    await act(async () => root.render(createElement(SilhouetteObservationControls, {
+      project, shot, revision: 4, session, currentTimeMs: 0, blocked: false, onSeek: seek,
+    })));
+    const choose = (field: HTMLSelectElement, value: string) => act(() => {
+      field.value = value; field.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const button = (label: string) => [...host.querySelectorAll('button')].find(row => row.textContent === label);
+    const press = (label: string) => act(async () => button(label)!.click());
+    await choose(host.querySelector('select')!, IDS.layerChar);
+    const box = host.querySelector<HTMLSelectElement>('select[aria-label="关注范围"]')!;
+    expect(box.options).toHaveLength(2);
+    expect(box.options[1]?.textContent).toContain('右眼');
+    expect(box.options[1]?.textContent).toContain('出场 2');
+    await choose(box, mark.id);
+    await press('测量图层遮挡');
+    expect(preload.invoke.mock.calls.at(-1)?.[1].silhouetteProbe).toEqual({
+      tipLayerId: IDS.layerChar, includeVisibilityBreakdown: true, focusRegion,
+    });
+    expect(host.textContent).toContain('框内没有目标');
+    expect(host.textContent).toContain('框内前景最多 F2 · 100.0%');
+    await press('对照整层');
+    expect(host.textContent).toContain('前景合计 4.0%');
+    await press('本次忽略 F2');
+    expect(host.textContent).toContain('框内前景最多 F1 · 50.0%');
+    expect(preload.invoke).toHaveBeenCalledTimes(1);
+    await press('恢复 F2');
+    await press('F2');
+    expect(seek).toHaveBeenCalledWith(frameTimeMs(2));
+    await press('本次忽略 F2');
+    await press('测量图层遮挡');
+    expect(button('本次忽略 F2')).toBeDefined();
+    wrongRegion = true;
+    await press('F2');
+    expect(seek).toHaveBeenCalledTimes(1);
+    expect(host.textContent).not.toContain('框内前景最多');
+    expect(shot).toEqual(original);
+  } finally {
+    await act(() => root.unmount());
+    host.remove(); vi.unstubAllGlobals();
+  }
+});
 
 it('measures external foreground for a whole character and seeks only verified native frames', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

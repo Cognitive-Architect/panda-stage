@@ -14,9 +14,9 @@ import type {
 import type {
   FlaInspectionResponse,
 } from '../../../shared/fla-import-api';
-import type {
-  FlaRenderableTargetCatalogEntry,
-  FlaStaticSnapshotPreviewRequest,
+import {
+  type FlaRenderableTargetCatalogEntry,
+  type FlaStaticSnapshotPreviewRequest,
 } from '../../../shared/fla-static-snapshot-api';
 import {
   FLA_PART_PREVIEW_LIMITS,
@@ -30,9 +30,8 @@ import {
 import type {
   FlaInspectionOperation,
 } from '../../fla-import/fla-inspection-lifecycle';
-import {
-  flaStaticSnapshotClient,
-} from '../../fla-import/fla-static-snapshot-render';
+import { flaStaticSnapshotClient } from '../../fla-import/fla-static-snapshot-render';
+import { boundedUnsupportedReason } from '../../fla-import/FlaStageF';
 import {
   flaStaticSnapshotPreviewQueue,
   runFlaStaticSnapshotPreviewTransaction,
@@ -175,6 +174,18 @@ function readPoseIndex(key: string): Map<string, PoseIndexEntry> {
   return new Map();
 }
 
+function unsupportedPoseLabel(reason?: string): string {
+  if (reason === '未找到可见的源姿势。') return reason;
+  if (reason?.startsWith('Shape has no supported path data')) return '图形缺少可用轮廓。';
+  if (reason?.startsWith('Bitmap media is ambiguous')) return '有多张同名位图，无法确定使用哪一张。';
+  if (reason?.startsWith('Bitmap media')) return '找不到对应的位图素材。';
+  return boundedUnsupportedReason(reason);
+}
+
+function canPreviewPose(entry: FlaRenderableTargetCatalogEntry): boolean {
+  return !entry.isBlank && (entry.previewSupported || entry.unchecked === true);
+}
+
 function poseKeyOf(renderTargetId: string, frameIndex: number): string {
   return `${renderTargetId}:${frameIndex}`;
 }
@@ -220,17 +231,18 @@ interface GraphicCharacterTarget {
   readonly unitId: string;
   readonly label: string;
   readonly frameCount: number;
-  readonly sha256: string;
 }
 
-function readableGraphicTargetLabel(
-  sourceSymbolId: string | null,
-  layerName: string,
-  fallbackBasename: string,
-): string {
-  const raw = sourceSymbolId ?? layerName;
-  const tail = raw.split(/[\\/]/u).pop()?.trim();
-  return (tail && tail.length > 0 ? tail : getSuggestedName(fallbackBasename) || '元件').slice(0, 100);
+function graphicTarget(
+  part: { unitId: string; sourceSymbolId: string | null; layerName?: string; sourceDefinitionFrameCount?: number | null },
+  basename: string,
+): GraphicCharacterTarget {
+  const tail = (part.sourceSymbolId ?? part.layerName ?? '').split(/[\\/]/u).pop()?.trim();
+  return {
+    unitId: part.unitId,
+    label: (tail || getSuggestedName(basename) || '元件').slice(0, 100),
+    frameCount: part.sourceDefinitionFrameCount ?? 1,
+  };
 }
 
 function safeCreateErrorMessage(code: FlaCharacterCreateErrorCode | undefined): string {
@@ -433,6 +445,7 @@ export function FlaCharacterImportFlow({
   const thumbnailUrlsRef = useRef(new Map<string, string>());
   const activeThumbnailRequestRef = useRef<ActiveRequest | null>(null);
   const activePartRequestRef = useRef<ActiveRequest | null>(null);
+  const pendingGraphicRef = useRef<Promise<FlaPartPreviewResponse> | null>(null);
   const flowGenerationRef = useRef(0);
   const previewGenerationRef = useRef(0);
   const operationIdRef = useRef<string | null>(null);
@@ -486,29 +499,14 @@ export function FlaCharacterImportFlow({
     }).catch(() => undefined);
   }, []);
 
-  const releaseCurrentPlan = useCallback(async (releaseAllSessionPlans = false): Promise<void> => {
+  const releaseSessionPlans = useCallback(async (): Promise<void> => {
     const ownedSessionId = sessionIdRef.current;
-    const generation = previewGenerationRef.current;
-    if (!ownedSessionId || generation < 1) return;
-    if (releaseAllSessionPlans) {
-      clearPoseCache();
-      await window.pandaStage.fla.partPreviewCancel({
-        format: 'fla-part-preview-cancel',
-        version: 1,
-        sessionId: ownedSessionId,
-      }).catch(() => undefined);
-      return;
-    }
-    for (const [key, cachedGen] of [...posePlanGenerationRef.current.entries()]) {
-      if (cachedGen === generation) {
-        evictPoseCacheKey(key);
-      }
-    }
+    if (!ownedSessionId || previewGenerationRef.current < 1) return;
+    clearPoseCache();
     await window.pandaStage.fla.partPreviewCancel({
       format: 'fla-part-preview-cancel',
       version: 1,
       sessionId: ownedSessionId,
-      generation,
     }).catch(() => undefined);
   }, []);
 
@@ -518,7 +516,7 @@ export function FlaCharacterImportFlow({
     await Promise.all([
       cancelActiveThumbnail(),
       cancelActivePartPreview(),
-      releaseCurrentPlan(true),
+      releaseSessionPlans(),
       inspectionLifecycleRef.current.cancel(),
     ]);
     if (sessionIdRef.current === ownedSessionId) {
@@ -527,7 +525,7 @@ export function FlaCharacterImportFlow({
     if (ownedSessionId) {
       await window.pandaStage.fla.cancel(ownedSessionId).catch(() => undefined);
     }
-  }, [cancelActivePartPreview, cancelActiveThumbnail, releaseCurrentPlan]);
+  }, [cancelActivePartPreview, cancelActiveThumbnail, releaseSessionPlans]);
 
   const prepareTarget = useCallback(async (
     entry: FlaRenderableTargetCatalogEntry,
@@ -558,15 +556,24 @@ export function FlaCharacterImportFlow({
     if (options?.bypassCache || pick) {
       evictPoseCacheKey(poseKey);
     }
+    const flowGeneration = ++flowGenerationRef.current;
+    setPreview(null);
+    setSelectedTargetId(entry.target.renderTargetId);
+    setSelectedFrameIndex(frameIndex);
+    selectedFrameIndexRef.current = frameIndex;
+    operationIdRef.current = null;
+    setOperationOutcome(null);
+    setStatusMessage('正在准备角色…');
+    transition('preparing');
+    if (pendingGraphicRef.current && poseCacheRef.current.has(poseKey)) {
+      // Only a completed scene plan replaces a slot. A successful cancellation leaves
+      // the earlier pose (including its pending part repairs) available for reuse.
+      await Promise.all([pendingGraphicRef.current.catch(() => undefined), cancelActivePartPreview()]);
+      if (!mountedRef.current || flowGenerationRef.current !== flowGeneration || invalidatedRef.current) return null;
+    }
     const cached = !pick && !options?.bypassCache ? poseCacheRef.current.get(poseKey) : undefined;
     if (cached && cached.ok && cached.status === 'PREVIEW_READY') {
       if (isPoseCacheFresh(poseKey)) {
-        const flowGeneration = ++flowGenerationRef.current;
-        setSelectedTargetId(entry.target.renderTargetId);
-        setSelectedFrameIndex(frameIndex);
-        selectedFrameIndexRef.current = frameIndex;
-        operationIdRef.current = null;
-        setOperationOutcome(null);
         setPreview(cached);
         setCompareModeState(compareModeByPoseRef.current.get(poseKey) ?? 'reassembled');
         if (flowGenerationRef.current !== flowGeneration) return null;
@@ -582,15 +589,6 @@ export function FlaCharacterImportFlow({
       evictPoseCacheKey(poseKey);
     }
 
-    const flowGeneration = ++flowGenerationRef.current;
-    setPreview(null);
-    setSelectedTargetId(entry.target.renderTargetId);
-    setSelectedFrameIndex(frameIndex);
-    selectedFrameIndexRef.current = frameIndex;
-    operationIdRef.current = null;
-    setOperationOutcome(null);
-    setStatusMessage('正在准备角色…');
-    transition('preparing');
     // Keep sibling retained pose plans alive while switching preview; only cancel
     // an active thumbnail or in-flight part preview request.
     await Promise.all([cancelActiveThumbnail(), cancelActivePartPreview()]);
@@ -612,6 +610,7 @@ export function FlaCharacterImportFlow({
       sessionId: ownedSessionId,
       generation,
       ...(pick ? { pick } : {}),
+      ...(entry.unchecked ? { checkCandidate: true as const } : {}),
       target: {
         renderTargetId: entry.target.renderTargetId,
         selectedFrameIndex: frameIndex,
@@ -657,7 +656,16 @@ export function FlaCharacterImportFlow({
         return response;
       }
       if (!response.ok && 'capability' in response && response.capability === 'UNSUPPORTED') {
-        setStatusMessage('这个对象暂时无法完整还原。请选择其他对象或文件。');
+        if (entry.unchecked && !pick) {
+          const isBlank = response.error.code === 'TARGET_EMPTY';
+          const unsupportedReason = response.error.code === 'TARGET_NOT_FOUND' ? '未找到可见的源姿势。' : response.error.message;
+          setCandidateEntries(current => current.map(candidate =>
+            poseKeyOf(candidate.target.renderTargetId, candidate.target.selectedFrameIndex ?? 0) === poseKey
+              ? { ...candidate, unchecked: undefined, previewSupported: false, isBlank, unsupportedReason }
+              : candidate));
+        }
+        setStatusMessage(response.error.code === 'TARGET_EMPTY' ? '这个姿势是空白画格，请选择其他姿势。'
+          : '这个对象暂时无法完整还原。请选择其他对象或文件。');
         transition('unsupported');
         return response;
       }
@@ -681,8 +689,7 @@ export function FlaCharacterImportFlow({
     const ownedSessionId = sessionIdRef.current;
     if (
       !ownedSessionId ||
-      !entry.previewSupported ||
-      entry.isBlank ||
+      !canPreviewPose(entry) ||
       thumbnailUrlsRef.current.has(entry.target.renderTargetId) ||
       activeThumbnailRequestRef.current?.requestId
     ) return;
@@ -754,6 +761,7 @@ export function FlaCharacterImportFlow({
     sceneTargetId: string,
     basename: string,
     expectedFlowGeneration: number,
+    deferMultiple = false,
   ): Promise<{
     preview: EditableFlaGraphicInstancePreview | null;
     targets: GraphicCharacterTarget[];
@@ -767,18 +775,35 @@ export function FlaCharacterImportFlow({
       generation,
     };
     try {
-      const response = await window.pandaStage.fla.partPreview({
+      const pending = window.pandaStage.fla.partPreview({
         format: 'fla-part-preview',
         version: 1,
         requestId,
         sessionId: ownedSessionId,
         generation,
         purpose: 'graphic-instance',
+        ...(deferMultiple ? { deferMultiple: true as const } : {}),
         target: {
           renderTargetId: sceneTargetId,
           selectedFrameIndex: 0,
         },
       });
+      pendingGraphicRef.current = pending;
+      let response: FlaPartPreviewResponse;
+      try {
+        response = await pending;
+      } finally {
+        if (pendingGraphicRef.current === pending) pendingGraphicRef.current = null;
+      }
+      const wasCancelled = cancelledRequestIdsRef.current.delete(requestId);
+      const key = poseKeyOf(sceneTargetId, 0);
+      if (mountedRef.current && sessionIdRef.current === ownedSessionId && response.ok &&
+          response.status === 'PREVIEW_READY' && (posePlanGenerationRef.current.get(key) ?? 0) < generation) {
+        // Main may have completed and evicted a pose before the cancel reached it.
+        dropCachedWholePose(key);
+        recordRetainedServerPlanSlot(key, false);
+        if (wasCancelled) evictPoseCacheKey(key);
+      }
       if (
         !mountedRef.current ||
         flowGenerationRef.current !== expectedFlowGeneration ||
@@ -788,6 +813,13 @@ export function FlaCharacterImportFlow({
         return { preview: null, targets: [], urls: {} };
       }
       activePartRequestRef.current = null;
+      if (deferMultiple && response.ok && response.status === 'CHOICES_READY') {
+        return {
+          preview: null,
+          targets: response.choices.map(choice => graphicTarget(choice, basename)),
+          urls: {},
+        };
+      }
       if (
         !response.ok ||
         response.status !== 'PREVIEW_READY' ||
@@ -809,19 +841,11 @@ export function FlaCharacterImportFlow({
       const targets: GraphicCharacterTarget[] = importable.map((part) => {
         const url = pngObjectUrl(part.image.bytes);
         urls[part.unitId] = url;
-        return {
-          unitId: part.unitId,
-          label: readableGraphicTargetLabel(
-            part.sourceSymbolId,
-            part.layerName,
-            basename,
-          ),
-          frameCount: part.sourceDefinitionFrameCount ?? 1,
-          sha256: part.image.sha256,
-        };
+        return graphicTarget(part, basename);
       });
       return { preview: validatedPreview, targets, urls };
     } catch {
+      cancelledRequestIdsRef.current.delete(requestId);
       if (activePartRequestRef.current?.requestId === requestId) {
         activePartRequestRef.current = null;
       }
@@ -936,15 +960,20 @@ export function FlaCharacterImportFlow({
         setSourceBasename(response.ir.source.basename);
         setName(getSuggestedName(response.ir.source.basename));
         void (async () => {
-          const catalog = await flaStaticSnapshotClient.catalog(response.sessionId, {
-            includeAuthoredStates: true,
-          }).catch(() => null);
-          if (!mountedRef.current || flowGenerationRef.current !== generation) return;
-          if (!catalog?.ok) {
+          const stillOpen = () => mountedRef.current && flowGenerationRef.current === generation;
+          const readCatalog = async (deferChecks: boolean) => {
+            const result = await flaStaticSnapshotClient.catalog(response.sessionId, {
+              includeAuthoredStates: true,
+              ...(deferChecks ? { deferChecks: true } : {}),
+            }).catch(() => null);
+            if (!stillOpen()) return null;
+            if (result?.ok) return result;
             setStatusMessage('无法读取这个文件中的角色候选，请重试或选择其他文件。');
             transition('error');
-            return;
-          }
+            return null;
+          };
+          let catalog = await readCatalog(Boolean(onCreateCharacterFromGraphicRef.current));
+          if (!catalog) return;
           const sceneEntry = catalog.entries.find((entry) => entry.target.kind === 'scene');
           sceneRenderTargetIdRef.current = sceneEntry?.target.renderTargetId ?? null;
           let loadedGraphics: GraphicCharacterTarget[] = [];
@@ -954,8 +983,10 @@ export function FlaCharacterImportFlow({
               sceneEntry.target.renderTargetId,
               response.ir.source.basename,
               generation,
+              true,
             );
             if (!mountedRef.current || flowGenerationRef.current !== generation) return;
+            loadedGraphics = graphicResult.targets;
             if (graphicResult.preview && graphicResult.targets.length > 0) {
               graphicPreviewRef.current = graphicResult.preview;
               graphicPlanHeldRef.current = true;
@@ -967,11 +998,14 @@ export function FlaCharacterImportFlow({
                 graphicThumbnailUrlsRef.current.set(unitId, url);
               }
               setGraphicThumbnailUrls(graphicResult.urls);
-              loadedGraphics = graphicResult.targets;
             }
           }
           setGraphicTargets(loadedGraphics);
 
+          if (!loadedGraphics.length && catalog.entries.some(entry => entry.unchecked)) {
+            catalog = await readCatalog(false);
+            if (!catalog) return;
+          }
           const candidates = getMultiPoseImportEntries(catalog.entries);
           setCandidateEntries(candidates);
           setOmittedCandidateCount(catalog.omittedCandidateCount);
@@ -1139,9 +1173,8 @@ export function FlaCharacterImportFlow({
     transition('preparing');
     setStatusMessage('正在准备角色…');
     void (async () => {
-      clearPoseCache();
       batchPrepTokenRef.current += 1;
-      await Promise.all([cancelActiveThumbnail(), cancelActivePartPreview(), releaseCurrentPlan(true)]);
+      await Promise.all([cancelActiveThumbnail(), cancelActivePartPreview()]);
       if (!mountedRef.current || flowGenerationRef.current !== flowGeneration) return;
       const refreshed = await loadGraphicInstanceTargets(
         ownedSessionId,
@@ -1874,7 +1907,7 @@ export function FlaCharacterImportFlow({
 
   const visibleTargets = candidateEntries;
   const multipleTargets = graphicTargets.length + visibleTargets.length > 1 || omittedCandidateCount > 0 ||
-    visibleTargets.some(entry => !entry.previewSupported || entry.isBlank);
+    visibleTargets.some(entry => !canPreviewPose(entry));
   const editablePreview = preview?.ok &&
     preview.status === 'PREVIEW_READY' &&
     preview.capability === 'EDITABLE_PARTS_READY'
@@ -1883,7 +1916,7 @@ export function FlaCharacterImportFlow({
   const partCount = previewImages?.parts.length ?? editablePreview?.partPreviews.length ?? 0;
   const hasPendingOperation = Boolean(pendingCreateOperationRef.current);
   const picked = editablePreview && pickedRequest === editablePreview.requestId;
-  const pickable = !hasPendingOperation && selectedTarget && preview?.ok &&
+  const pickable = !hasPendingOperation && selectedTarget && preview?.ok && preview.status === 'PREVIEW_READY' &&
     ((phase === 'whole-image-only' && preview.capability === 'WHOLE_IMAGE_ONLY' && preview.canPickPart) ||
       (phase === 'preview-ready' && picked));
   const pendingCredential = pendingCreateOperationRef.current?.credential ?? null;
@@ -1998,7 +2031,7 @@ export function FlaCharacterImportFlow({
               <h2>选择角色对象</h2>
               {(() => {
                 const eligibleCheckedTargets = visibleTargets.filter(entry =>
-                  entry.previewSupported && !entry.isBlank &&
+                  canPreviewPose(entry) &&
                   checkedPoseKeys.has(poseKeyOf(entry.target.renderTargetId, entry.target.selectedFrameIndex ?? 0)),
                 );
                 if (eligibleCheckedTargets.length === 0 || !sessionIdRef.current || hasPendingOperation || phase === 'committing') return null;
@@ -2029,7 +2062,8 @@ export function FlaCharacterImportFlow({
                 </div>
               ) : null}
               <div className="fla-character-import-target-list">
-                {graphicTargets.map((target) => {
+                {graphicTargets.map((target, index) => {
+                  const duplicate = graphicTargets.some(other => other.unitId !== target.unitId && other.label === target.label);
                   const selected = activeGraphicTargetId === target.unitId;
                   const image = graphicThumbnailUrls[target.unitId];
                   return (
@@ -2047,7 +2081,7 @@ export function FlaCharacterImportFlow({
                         {image ? <img alt="" loading="lazy" src={image} /> : <span aria-hidden="true">预览</span>}
                       </span>
                       <span className="fla-character-import-target-copy">
-                        <strong>{target.label}</strong>
+                        <strong>{target.label}{duplicate ? ` · ${index + 1}` : ''}</strong>
                         <small>
                           {target.frameCount > 1
                             ? 'Graphic 元件 · 可编辑零件（首帧）'
@@ -2062,7 +2096,7 @@ export function FlaCharacterImportFlow({
                   const entryFrame = entry.target.selectedFrameIndex ?? 0;
                   const entryPoseKey = poseKeyOf(targetId, entryFrame);
                   const selected = !activeGraphicTargetId && targetId === selectedTargetId && entryFrame === selectedFrameIndex;
-                  const enabled = entry.previewSupported && !entry.isBlank;
+                  const enabled = canPreviewPose(entry);
                   const checked = checkedPoseKeys.has(entryPoseKey);
                   const cachedEntry = poseCacheRef.current.get(entryPoseKey);
                   const cachedReady = Boolean(
@@ -2097,7 +2131,7 @@ export function FlaCharacterImportFlow({
                         checked={checked}
                         className="fla-character-import-pose-check"
                         data-testid={`fla-pose-check-${entryPoseKey}`}
-                        disabled={!enabled || phase === 'committing' || hasPendingOperation}
+                        disabled={(!enabled && !checked) || phase === 'committing' || hasPendingOperation}
                         onChange={(event) => {
                           const nextChecked = event.currentTarget.checked;
                           setCheckedPoseKeys((prev) => {
@@ -2138,7 +2172,7 @@ export function FlaCharacterImportFlow({
                                 : cachedReady
                                   ? <span className="fla-character-import-pose-badge">已保留预览</span>
                                   : null}
-                          {!enabled ? <small>{entry.unchecked ? '未检查' : entry.isBlank ? '空白状态' : `不支持：${entry.unsupportedReason ?? '当前无法安全还原。'}`}</small> :
+                          {!enabled ? <small>{entry.unchecked ? '未检查' : entry.isBlank ? '空白状态' : `不支持：${unsupportedPoseLabel(entry.unsupportedReason)}`}</small> :
                             thumbnailFailures[targetId] ? <small>{thumbnailFailures[targetId].label}：{thumbnailFailures[targetId].reason}</small> : null}
                         </span>
                       </button>

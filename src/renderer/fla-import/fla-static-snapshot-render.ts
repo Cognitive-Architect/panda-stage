@@ -36,6 +36,7 @@ export const flaStaticSnapshotClient: FlaStaticSnapshotCatalogClient = {
       version: 1,
       sessionId,
       includeAuthoredStates: options.includeAuthoredStates ?? false,
+      ...(options.deferChecks ? { deferChecks: true } : {}),
       ...(options.directoryFor ? { directoryFor: options.directoryFor } : {}),
       ...(options.frameSuggestionsFor ? { frameSuggestionsFor: options.frameSuggestionsFor } : {}),
     }),

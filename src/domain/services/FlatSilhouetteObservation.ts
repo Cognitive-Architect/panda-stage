@@ -116,8 +116,8 @@ function verifiedLayerIsolation(project: Project, shot: Shot, times: readonly nu
 /** Report a local limitation of the requested probe without restricting editing. */
 export function silhouetteUnavailableReason(shot: Shot, probe: ObservationSilhouetteProbe) {
   if (probe.tipPartId) return '无法单独核对这些部件，请选同一角色中可见的指尖和躯干，缩短观察范围后重试。';
-  if (shot.camera || shot.sharedSceneLink)
-    return '此镜头带摄影机或共享布景，无法核对独立图层。可在成片预览中逐帧查看遮挡。';
+  if (!hasFixedSilhouetteCamera(shot) || shot.sharedSceneLink)
+    return '此镜头有运镜、自动取景或共享布景，无法核对独立图层。可在成片预览中逐帧查看遮挡。';
   if (shot.layers.some(row => row.effectStack?.length || row.visualEffects || row.particleEmitter || row.adjustment || row.pinWarp))
     return '当前效果会影响轮廓，无法分离遮挡量。可在成片预览中逐帧对照。';
   if (resolveShotCoverageMasks(shot).issues.length) return '遮罩关系有冲突，请先核对遮罩目标。';
@@ -145,7 +145,7 @@ export function planFlatSilhouette(project: Project, shot: Shot, probe: Observat
   if (!tip || !eligible(tip) || tip === torso || (torsoLayerId ? !eligible(torso) : !probe.includeVisibilityBreakdown || probe.includeProtrusion) ||
       masks.issues.length ||
       (background && (background.zIndex > tip.zIndex || masks.maskLayerIds.has(background.id))) ||
-      shot.camera || shot.sharedSceneLink || shot.timelineEvents.some(event => !allowedTimelineEvents.has(event.type) &&
+      !hasFixedSilhouetteCamera(shot) || shot.sharedSceneLink || shot.timelineEvents.some(event => !allowedTimelineEvents.has(event.type) &&
         !(mixed && event.type === 'expression' && shot.layers.some(layer => layer.id === event.layerId && layer.source.kind === 'character'))) ||
       new Set(drawable.map(layer => layer.zIndex)).size !== drawable.length ||
       shot.layers.some(layer => {
@@ -201,7 +201,7 @@ export function flatSilhouetteProjection(project: Project, shotId: string, inclu
 // animation and Bone graph; prove evaluated selected visuals identical to the
 // original at each requested time before accepting pixels from a private lane.
 // No front/occlusion inference is made within this single Character.
-function hasFixedPartCamera(shot: Shot): boolean {
+function hasFixedSilhouetteCamera(shot: Shot): boolean {
   // A shortened shot can retain its first future interpolation endpoint.
   // Inspect precisely the same effective keys as the formal camera evaluator.
   const camera = shotWithRetainedInterpolation(shot).camera;
@@ -216,7 +216,7 @@ function hasFixedPartCamera(shot: Shot): boolean {
 function planPartSilhouette(project: Project, shot: Shot, layerId: string, tipId: string, torsoIds: readonly string[], times: readonly number[], includeFull: boolean) {
   const layer = shot.layers.find(row => row.id === layerId);
   if (layer?.source.kind !== 'character' || layerId === shot.backgroundLayerId ||
-      !hasFixedPartCamera(shot) || shot.sharedSceneLink || shot.layers.some(row => row.maskTargets?.length || row.adjustment) ||
+      !hasFixedSilhouetteCamera(shot) || shot.sharedSceneLink || shot.layers.some(row => row.maskTargets?.length || row.adjustment) ||
       layer.visualEffects || layer.effectStack?.length || layer.depth || layer.depthKeys?.length ||
       layer.parentLayerId || layer.parentAttachment || layer.parentKeys?.length || layer.parentSpaceOffset ||
       layer.cameraSpace === 'screen' || layer.pinWarp || layer.particleEmitter) return;

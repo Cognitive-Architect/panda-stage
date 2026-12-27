@@ -89,7 +89,11 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 对于前后景顺序明确的普通 PNG 图层，可另用 `observe.frames` 的 `silhouetteProbe:{tipLayerId,torsoLayerId}`，一次指定 1–12 个不同的采样时刻；也可传 `samples:{kind:"silhouette-window",startFrame:114,endFrame:128}` 一次观察最多 16 个连续原生帧（包含 F120，原画布不超过 1920×1080 像素总数），同一冻结版本内聚合完整窗口、明确缺帧并报告已测峰值。需要补测时重新申请完整窗口，不拼接不同修订或素材的历史回执。沿用正式观察队列，按原画布尺寸抓取指尖、躯干及适用的前景临时透明画格，不修改工程，不返回额外图片。用成像 Alpha 报告两者的覆盖像素数、指尖落在躯干零覆盖处的像素数及前景衰减后的指尖 Alpha 比例：同色正面遮住也能判别，半透明前景按实际 Alpha 计算。正式普通 PNG 覆盖遮罩使用与导出相同的遮罩足迹（不是遮罩图片自身的透明区）：几何仍从未夹切的两个独立图层计算，前景保留其实际遮罩；若指尖自身被夹切，再抓取一套夹切后的透明画格用于可见比例。没有可绘制的前景图层时不请求空画格，前景衰减为零。选择单独的指尖图层，以及不含目标手臂的躯干图层。没有相应轮廓或读不到原画格时不给数值；无法证明的角色部位拆分、无效遮罩关系、效果、摄影机、共享布景及其他无法证明顺序的镜头返回未知。
 
-排练面板「图层遮挡」与 `silhouetteProbe:{tipLayerId,includeVisibilityBreakdown:true}` 共用正式观察。单独选择被观察图层即可，外伸测量仍需参照。前景统计所有位于目标上方的可绘制图层合计，不含字幕。未启用摄影机、特效或共享布景时，可测 PNG 单图或身体加表情的整层角色，允许控制层与表情切换。逐帧核对隔离前后的世界变换、素材与绘制指令。角色以合成后整层为单位（`contourScope:"composited-character-layer"`），内部自裁和自遮挡仍为未知。`peakForegroundAmongMeasuredSamples` 只比较同一任务中核实完整轮廓的已测帧，比例相同时取最早一帧。选连续窗口可查邻帧，点帧号会复核当前素材与画格，再返回正式时间轴。只有画内证据的帧单列画内比例，不参与全轮廓峰值。
+排练面板「图层遮挡」与 `silhouetteProbe:{tipLayerId,includeVisibilityBreakdown:true}` 共用正式观察。单独选择被观察图层即可，外伸测量仍需参照。前景统计所有位于目标上方的可绘制图层合计，不含字幕。无运镜、自动取景、特效或共享布景时，可测 PNG 单图或身体加表情的整层角色，允许控制层与表情切换。逐帧核对隔离前后的世界变换、素材与绘制指令。角色以合成后整层为单位（`contourScope:"composited-character-layer"`），内部自裁和自遮挡仍为未知。`peakForegroundAmongMeasuredSamples` 只比较同一任务中核实完整轮廓的已测帧，比例相同时取最早一帧。选连续窗口可查邻帧，点帧号会复核当前素材与画格，再返回正式时间轴。只有画内证据的帧单列画内比例，不参与全轮廓峰值。
+
+要看袋口有没有遮住眼睛，可先在画布「导演批注」里用「画框」圈住右眼。排练「图层遮挡」里选择人物，在「关注范围」选这个固定框和连续帧段。测量后核对当前结果，点帧号回看。「本次忽略」只将该帧从这次框内排序中移出，原始测量仍可见，可随时恢复。重测后重新排序。可点「对照整层」展开同一次测量的逐帧全层明细。框固定在画面上，不追踪眼睛。固定手动机位请在摄影机视图画框，仅测画内，出画比例未知。建议先查表情前后几帧，角色移出框时另画一个框。
+
+助手在 `silhouetteProbe` 里传入 `tipLayerId`、`includeVisibilityBreakdown: true` 和可选的 `focusRegion: {x: 828, y: 460, width: 60, height: 28}`。以正式画面左上为原点，填写画内整数像素，宽高至少 2。整层和框内沿用同一批画格。逐帧的 `focusVisibility` 按框内目标在外部遮挡前的透明度总量 `targetAlpha` 计算遮罩裁掉的比例 `maskLossFraction`、所有前景挡住的比例 `foregroundLossFraction` 与剩余 `visibleFraction`。目标在框内为空时三项为 null。缺画格时为未知。框内最严重的实测帧看 `peakFocusAmongMeasuredSamples`，同值取较早一帧。原来整层的可见比例、出画比例和前景峰值照常返回。框内的统计也不区分角色内部各部件，不判断导演用意。
 
 同一 Adaptive Parts 角色实例可传 `silhouetteProbe:{tipLayerId,torsoLayerId,tipPartId,torsoPartIds,includeProtrusion:true}`（两个 layerId 必须一致、指尖与指定躯干部位不能重复）。沿用相同冻结观察/透明 PNG 队列；逐帧核对私有部位隔离是否保持原本正式求值的选中部位、源图、骨骼蒙皮与位姿、owner 变换和透明度，且没有额外可绘制部位/图层。不能证明的帧保持 unknown；不把部位名称当解剖依据，由导演显式选定。距离仅指原画布内实际捕获像素中心；不声称画布之外的完整轮廓，不计算角色内部或前景遮挡后的可见比例（visibilityBasis unknown）。摄影机、复杂效果、无法隔离的表情及动态部位等继续保守回退。
 
@@ -144,7 +148,7 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 2. 调用 `review.mark.create`，传当前 `session`、`expectedRevision`、`shotId`、原样的 `expectedPick: pickToken` 和 `text`（例如“麻袋晚三帧落地”）。软件在选中对象的支点画圈并写入文字，返回 `markId` 和 `mark`。这一步可以一次撤销。用 `review-marks` 查询回读，换演法后重新点选。
 3. 将 `markId` 和更新后的修订号交给 `review.rework.plan`，保留同一会话和镜头。可加 `previewInEditor: true` 试演。检查随动项、保留项及冲突，放弃试演无需写入。确认后用 `review.rework.apply` 采纳。创建批注本身不需要绑定音效，自动改时需要目标附近已有对应的动作或声画接点。
 
-握持滑动检查使用 `review.grip-slip.check`：传当前 `session / expectedRevision / shotId`，手和道具的明确部件标点 `handPoint / propPoint:{layerId,partId,x,y}`（部件矩形内归一化坐标），以及零起帧 `gripStartFrame / releaseFrame`。用 `baselineTakeId / candidateTakeId` 标明不同的现存演法；只省略一侧表示当前演法。可提供已知遮挡画格 `occludedFrames` 和新增滑动阈值 `slipThresholdPx`（默认 2）。检查区间不含松手帧，回执列出可核区间、未知区间及峰帧。用同一命令加 `preview:"baseline"|"candidate"` 跳到峰帧的冻结只读预览，选填 `previewFrameOffset:-1|0|1` 查看有效相邻帧；关闭预览后可换另一版。该检查是已标点几何核对，不是自动像素遮挡检测，也不修改演法、工程或 Undo。局部手修后以当前修订号重查。
+握持滑动检查使用 `review.grip-slip.check`：传当前 `session / expectedRevision / shotId`，手和道具的 `handPoint / propPoint`（可分别选用本层已有握点 `{layerId,markId}` 或部件矩形内归一化坐标 `{layerId,partId,x,y}`），以及零起帧 `gripStartFrame / releaseFrame`。用 `baselineTakeId / candidateTakeId` 标明不同的现存演法；只省略一侧表示当前演法。可提供已知遮挡画格 `occludedFrames` 和新增滑动阈值 `slipThresholdPx`（默认 2）。检查区间不含松手帧，回执列出可核区间、未知区间及峰帧。用同一命令加 `preview:"baseline"|"candidate"` 跳到峰帧的冻结只读预览（没有峰帧时可看镜头内首个未核帧），选填 `previewFrameOffset:-1|0|1` 查看有效相邻帧；关闭预览后可换另一版。该检查是已标点几何核对，不是自动像素遮挡检测，也不修改演法、工程或 Undo。局部手修后以当前修订号重查。
 
 
 ## 标定单次落脚
@@ -185,7 +189,11 @@ Agent 用 `prop.handoff.plan` / `prop.handoff.apply`，传 `session / expectedRe
 
 已有拿起、开壳和抛落动作时，在角色上标嘴边、在主道具上标握点。选主道具，从「原动作贴合嘴边」设置到嘴边、停留、接回的帧数。按需勾选另一半壳等随动图层，先预览再采纳。整张角色也可用。它只修位移，沿用原来的开合、旋转和弹出时点，不会生成手势。
 
+想让角色多托几帧再抛，先在起始画面把壳摆到手上，在角色手心标一个「握点」。选择「跟随握点」里的手心，再设「托住帧数」。手心托住的是壳底，碰嘴用的是壳沿。先检查离手和碰嘴的帧号再采纳。选择「沿用原轨迹」时仅做嘴边修正。
+
 自动化入口为 `prop.mouth-action.plan` 和 `prop.mouth-action.apply`，均传 `session / expectedRevision / shotId / input`。局部修正传 `input: {mode: "align-authored", actorId, propId, gripMarkId, mouthMarkId, companionIds, graspFrame: 5, mouthFrame: 12, openEndFrame: 15, releaseFrame: 22}`。这里的帧号从 0 起，第 5 帧和第 22 帧保持原位，第 12 至 15 帧逐帧对齐。可省略 `companionIds`。改完身位或接触点后可重新检查当前动作。`maxEditGapPx` 与 `maxExportGapPx` 分别按编辑帧和单镜导出帧计算舞台间距，`maxMouthGapPx` 取两者的较大值。`unchanged` 为真时本轮没有移动任何图层。如果刚刚采纳后漏选了另一半壳，可撤销该次采纳，补选后再检查。分件角色从手骨生成整段新动作时仍传 `handId` 和 `flightEndFrame`，省略 `mode`。
+
+整图跟手时在 `align-authored` 的输入中增传 `palmHold: {markId, releaseFrame: 4}`，`markId` 指向角色手心的握点。例如从 `graspFrame: 0` 开始，第 0 至 3 帧沿用起始帧手心在道具上的接触位置，第 4 帧起离手。外层 `releaseFrame` 仍表示接回原动作的帧。返回的 `palmHold` 包含计划结束跟手的帧号、原轨迹的最大偏移及编辑和导出时的跟手偏差。该数值衡量相对起始画面是否滑动，起始画面由作者确认。缩短托举时，只在原先还紧贴手心的连续帧内提前起抛，接回第一个已有的离手位置。`departure` 区分已经分离（`separated`）、到碰嘴仍贴手（`still-touching`）、中途看不清手心（`unverified`）和角色反向跟着道具（`actor-follows`）。后两种情况保留未能确认的离手段，请复查显隐和挂接。`attachedAfterRelease` 表示离手后仍有选中图层挂在角色上，之后移动角色仍会带动它。可在离手帧解除挂接再检查。
 
 转身换面（M27）用检查器「转身换面与接续」或 `character.appearance-turn.plan` / `character.appearance-turn.apply`，传 `session / expectedRevision / shotId / input`。`input` 包含 `layerId / skinId / switchFrame / endFrame`，支撑脚使用 `supports:[{boneId,layerId,markId}]` 指定已校准的地线，`grip:{handBoneId,propLayerId,markId}` 指定真实手挂接及道具握点，`look:{headBoneId,targetLayerId,frontAxisDeg,turnedAxisDeg}` 提供两装配的头部局部朝向校准。帧号从 0 起。计划检查实际画面部件已改变，脚未离开该点、握点没有跳变、校准后的头向仍朝目标；头向不是眼球追踪。已有脚锁、手修、动作、相机和其他装配事件不改。多处共用的源镜头或演法先为当前出镜另留独立镜头，避免连带改其他出镜。换向和恢复是同一次出镜的两个原生装配事件，可传 `retime:{switchEventId,restoreEventId,oldSwitchFrame,oldEndFrame}` 原位移时；已连到效果或对白的事件须用其正式联动工具一起调整，不局部挪动。计划可带 `previewInEditor:true`。落脚、持握或头向没接好时先用现有姿态和接触工具校准；缺侧面则返已有角度和手调、另排硬切建议，不替角色生成新侧面或自动合成不同骨架。
 
@@ -269,13 +277,15 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 `rehearsal / observe` 传 `setId`、有序 `candidateIds`（一至五版）、`shotId`、`expectedRevision` 和新的 UUID `jobId`。同一时间比较传 `samples`。独立节拍改传 `perCandidateSamples`，每版一条，例如 `{"candidateId":"<id>","samples":{"kind":"frames","frameIndexes":[18]},"beatLabels":["落地"]}`。标签按名称匹配，两侧都省略标签按顺序配对。可选 `layerIds`、`cameraMode`、`output`、`region`、`includeTrajectory`、`includeContactSheet`。用 `job.status` 查看候选画格、与首版的配对、图层和相机变化、临时 `contactSheetPath` 与 `manifestPath`。只对可核验且单张不超过 8 MiB 的配对 PNG 比较文件字节，计数为 `comparedFiles / differingFiles`。锚点出画、接近等为提示。纯几何 `delivery: "geometry"` 只返回轨迹，省略输出、裁剪和对照页。单版越界仅影响该版。用 `job.cancel` 停止当前和后续取帧，已完成画格保留至现有回执到期或淘汰。
 连续观察可选 `continuous.audit.pictureComparison {referenceId,candidateId,region?,locationLayerId?}`，仅比较指定两个版本已经留存、同原速时间的原景 PNG；区域用输出像素，跟脚裁框不替代该区域。结果 `pictureEvidence` 报已比帧、未查帧、变化像素位置。首个变化之前全部取样可核验才称「窗口首见」。缺帧、坏图、预算或取消均不算已查。像素变化不判定露缝、穿入、遮挡、断接、字幕对错或口型听感；运镜和其他正常变化也会产生像素差。同期声音和排程证据仍与实际听感分开。
 
-同一镜头连续观察的 `continuous.audit.eyeOcclusion {occluderLayerId,subjectLayerId,eyeRegion,eyeRegionSpace?,ignoredFrames?}` 与 `continuous.audit.gripSlip {referenceId,handPoint,propPoint,gripStartFrame,releaseFrame,slipThresholdPx?,occludedFrames?,intentionalOffsetFrames?}` 直接复用上述正式检查。眼框为舞台显示坐标（或指定角色的头部局部坐标），不是缩放后的观察图坐标；握点为明确部件的归一化坐标，握持窗口必须落在本次连续观察区间内，且不含松手帧。参考 ID 必须是本批冻结候选之一且至少有另一版本；相同内容的不同版本可比较。返回每版 `audit.performanceReview`，在同一 `rehearsal.frame.summary` 摘要中保留真实版本、源检查 digest、范围、峰值、未核区间及声明事实。已知遮挡帧不核握点；故意偏移声明不清除实测数据。眼部几何边界使用本批已验证源的普通显式 alpha PNG；不支持的格式、替换源及复杂变形仍是未核证据，不把完整矩形猜作不透明区域。留档 PNG 缺失或取消和几何检查是不同的覆盖维度；原版/候选回跳仅针对对应留档帧及当前有效候选版本。工作台“审片疑点”使用同一请求及回执，不修改工程或 History。
+同一镜头连续观察的 `continuous.audit.eyeOcclusion {occluderLayerId,subjectLayerId,eyeRegion,eyeRegionSpace?,ignoredFrames?}` 与 `continuous.audit.gripSlip {referenceId,handPoint,propPoint,gripStartFrame,releaseFrame,slipThresholdPx?,occludedFrames?,intentionalOffsetFrames?}` 直接复用上述正式检查。眼框为舞台显示坐标（或指定角色的头部局部坐标），不是缩放后的观察图坐标；排练时可按名字指定手和道具已有的握点，也能单独手填任一侧的部件和归一化坐标。握点丢失、骨骼不可用或两版标记位置和依附对象不一致时保留未核区间，可在排练窗口调出每段首帧的留档对照。握持窗口必须落在本次连续观察区间内，且不含松手帧。参考 ID 必须是本批冻结候选之一且至少有另一版本；相同内容的不同版本可比较。返回每版 `audit.performanceReview`，在同一 `rehearsal.frame.summary` 摘要中保留真实版本、源检查 digest、范围、峰值、未核区间及声明事实。已知遮挡帧不核握点；故意偏移声明不清除实测数据。眼部几何边界使用本批已验证源的普通显式 alpha PNG；不支持的格式、替换源及复杂变形仍是未核证据，不把完整矩形猜作不透明区域。留档 PNG 缺失或取消和几何检查是不同的覆盖维度；原版/候选回跳仅针对对应留档帧及当前有效候选版本。工作台“审片疑点”使用同一请求及回执，不修改工程或 History。
 
 在原生尺寸、明确出镜的 `continuous.audit.eyeOcclusion` 观察，`regionKind` 可为 `eye`、`mouth`、`hand`。从实际原版留档画格的眼、嘴或手框进入本次出镜的局部返工，按原 Take、作品帧及源帧核对明确的两层对象；共享源镜不直接改写。`review.mark.occlusion-note` 传当前 `session / expectedRevision / shotId / confirm:true`、`purpose:"problem"` 和原观察 `observation:{jobId,candidateId,candidateVersion,frameIndex}`，可省略 `markId` 以从原框建立返修批注，也可附匹配的既有批注。回执的 `pictureLocation`（`query / review-marks` 同样可查）在正式依赖仍匹配时给出原出镜的精确对象与可用编辑，原版共享/备用演法按出镜局部返工；未知像素仍为未知。此操作写一笔批注历史，不认定遮挡有意。GUI「记下返修框并定位」仅在当前工程完成此笔批注（无其他正式内容变化）时，将原始留档定位衔接到该出镜的当前修订；证据仍保留原修订，迟到或另有编辑的画格不跳转。只有明确认可以既有 `markId` 及实际留档（省略 `purpose`）记录，随后再次取得相同画格或明确登记区间内的新原生轮廓证据、对象与区域和当前依赖仍匹配、像素可核，才在原版的 `intentionalOcclusionFrames` 略过相应帧的该条几何提示；保留原测量、其他异常及未核范围，不让候选继承认可。不以仅几何、复杂未知或缺失画格作为通过证明；批注不进入正式成片。旧观察修订或非原生源帧不能写关联批注。
 
 **出场选段三方返工（#2270）**：既有 `rehearsal.action.kind=occurrence-key-start` 仍支持原单键授权；`input.property:"selection"` 使用同一工程、镜头、序列、出场、`startMs/endMs`（源毫秒半开授权）、`layerId/keyTimeMs`（选中对象和授权内预览位置），`items` 为明确选择的独立项：`{kind:"motion",layerId,keys:[{timeMs,value}]}` 仅支持普通图片原生 X 轨连续中间键（1–24），前后插值整体核对；`{kind:"expression",layerId,eventId,expressionId}` 仅支持独立单图角色的既有毫秒点表情替换（明确逐帧切换暂留原路径），延续至既有下一表情或镜尾，不移动事件或替换素材。可同时选择，不能越过授权、额外 `protectedRanges` 或改动真实依赖。每项返回原版、候选、当前值、真实影响区间、登记声音绑定和 `ready/conflict/unchanged`；某一连续项冲突则整项保持当前，独立安全项仍可显示、试看和一次采纳。复杂角色、口型/对白、绑定动作或缺少明确插值边界按原路径处理，不做自动推断。复用 `occurrence-key-review` 的原版、当前版（`preview:"current"`）和候选，确认同一修订的确切候选后才调用 `occurrence-key-accept`；取消、试看零写，采纳一次 Undo，原源镜、其他出场、未选择对象、录音不变。历史留档保存实际已采纳差异和逐项结果，始终只读不重放。
 
 **出场横移源键与邻帧查看（#2323）**：单键返工 `occurrence-key-review` 回执的 `neighborhood` 列出已核对的原版／候选 Take、实际前后源键、授权源区间 `window`（半开）以及相同作品取样的 `outputWindow`（帧号半开）与前／所选／后邻帧 `frames`。键的 `output.sourceTimeMs` 是实际取样源毫秒，可能不同于作者源键时间；没有独立有效输出画格时不伪造位置。用同一 `setId`、`expectedRevision`、`comparison:{candidateTakeId,frame}` 及 `preview:"original"` 或 `"candidate"` 在现角色演法的正式暂停预览间切换；只允许本次实际邻帧并拒绝过期候选、其他出场及混合转场。外侧邻帧不单独满足采纳前的候选查看；高速出场无独立输出样本落进实际影响窗口，或原／候选在最接近源键两侧合法样本上的正式横移轨及对象横坐标求值没有可核对的实际差异时，返回 `comparisonUnavailable:true`；允许只读定位源时间但不算已看作品候选。`resume` 的 `occurrencePreview.frame` 也支持核验后的历史比较邻帧，仍走原素材留档与失效检查。回执的 `comparisonSample` 为预览请求的真实输出时间定位，不是已捕获 PNG 或导演观感通过；缺图由正式预览反馈，不以几何或旧图补证。
+
+**退回候选留档与按当前对象改时续改（#2247）**：单个普通横移键的已试看候选可通过 `retain` 附 `returnReview:{candidateTakeId,reason}` 退回并留档，退回不修改正式工程并使旧采纳凭证失效。`occurrence-key-start` 的单键输入支持可选 `targetTimeMs`（不得与 `gripProof` 同时使用），仅移动该源键时刻并保留其横移值、缓动曲线、相邻键与其他出场。通过 `resume` 附 `occurrenceContinue:{sequenceId,occurrenceId,deltaFrames}`（与 `occurrencePreview` 互斥，默认 `resume` 仍只读）可基于主进程核验的已退回留档与当前演法新建独立候选（新 `setId` / `candidateTakeId`，不重播旧操作，不沿用旧退回的试改值，也不自动采纳），保留其他对象的独立编辑，并在原键改值/删除、相邻插值或归档素材变化、跨相邻键、触碰保护区间或原出场替换时拒绝并给出对象及源区间。`resume` 读档时允许对已退回留档按真实 `baselineShots` 与素材摘要复原历史比较，无法复原时说明原因并保留理由与续改入口。
 
 `notes[]` 可附人工 `possibleCause` 和已绑定 `source:{kind:"dialogue"|"timeline-event"|"audio-clip"|"marker",id}`。仅在候选中核到确切帧时钟与对象才可跳转；否则保留人工记录但不猜近邻。原版回跳只在同工程、同修订选中已核对象，候选差异在原速对照播放器跳至留档帧。
 
@@ -926,6 +936,16 @@ For a multi-person video reference, both extraction commands accept optional `re
 保存为独立的原生序列及竖屏包装，保留原横屏、它的混音、字幕、镜头和原剪辑。正式包装、画幅预览与导出共用裁切位置。复查时可分别播放原横屏和竖屏；不足处可明确选用至多 8 秒的一段现有镜头、说明要澄清的细节并审批，试播带前后文的竖屏后才采纳。跨切字幕／混音或混音曲线妨碍无损换位时不自动插镜。保存重开后，可单撤未被手改的补镜并还原其后合法的时间偏移；别处已做的合法调整保留。继续延长或换机位仍在独立竖屏中用现有镜头和引用编辑完成。
 
 Agent 用 `editorial.vertical-cut`（`session/expectedRevision/action`）。`fork.plan` 传 `request:{sourceSequenceId,leftId,rightId,name,framing:{fit,cropPosition,subtitleAnchorY},intent,before,after,cues}`；`before/after` 包含方向、视线、出入画和可选文本阶段及道具，`cues` 每条为 `{side,kind,box:{x,y,width,height}}`。可选 `preview:true`。`fork.apply` 用同一项目实例、会话、修订和 request 所绑定的 `expectedPlanDigest`。`insert.plan/apply` 同样检查已选版本，request 含 `sequenceId,shotId,takeId?,sourceInMs,sourceOutMs,clarifies,approved:true`。`review` 可带 `preview:true`，以 `portrait:false` 回看原横屏。`remove-insert` 传 `sequenceId,occurrenceId,confirm:true`，只撤这一项。
+
+### 跨切点连续性核对与有意跳切认可（#2250）
+
+在「作品序列 → 跨切连续性」中，针对同一序列相邻普通硬切的前一输出帧（`F-1`）与后一输出帧（`F`），并排以正式渲染管线展示切前／切后画面，并核对机位（`camera`）、同一共享布景成员（`member:<sharedSceneId>:<memberId>`，优先于素材匹配）、同源图像素材（唯一 `assetId` + `sha256`）与同角色（唯一 `characterId`）在切点两侧的世界坐标、画幅坐标、缩放、旋转、朝向、可见性、画稿对位与表情差异；仅单侧出现、同镜多实例且缺少逐一绑定或缺少摘要的对象明确保留 `unknown`，不靠图层名猜测。
+
+Agent 与工作台共用 `editorial.cut-continuity`（`session/action`）：
+- `inspect { sequenceId, leftOccurrenceId, rightOccurrenceId, preview?: "left" | "right" }`：只读核对单处硬切；可选 `preview` 在切前／切后精确作品时钟打开正式预览。含重叠转场、倒放或占位片段时显式返回 `unavailable`。
+- `jump { sequenceId, leftOccurrenceId, rightOccurrenceId, side: "left" | "right", subjectKey? }`：只读定位到对应源镜头、源画格及目标图层，不改工程、不增撤销；绑定非当前演法时返回 `jumped: false, requiresTakeSwitch: true`，保留原选择，可用 `inspect` 预览绑定画格。源镜复用或定稿／锁定时返回相应提示。
+- `approve { expectedRevision, sequenceId, leftOccurrenceId, rightOccurrenceId, subjectKey, reason, expectedScopeDigest }`：仅对 `difference` 且身份明确的对象记录有意跳切认可，按 `(projectId, sequenceId, leftOccurrenceId, rightOccurrenceId, leftShotId, rightShotId, leftTakeId, rightTakeId, leftSourceTimeMs, rightSourceTimeMs, subjectKey, scopeDigest)` 作用域保存，一次撤销，不改任何源镜头、演法或共享场景；改动无关对象时保持有效，改动相关对象或切点时钟／演法时自动标为过期（`stale`）。
+- `revoke { expectedRevision, sequenceId, leftOccurrenceId, rightOccurrenceId, subjectKey }`：撤回单条认可，一次撤销。
 
 ### 同一表演的三版摄影试剪（M36）
 

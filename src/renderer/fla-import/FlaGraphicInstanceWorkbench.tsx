@@ -268,6 +268,11 @@ export function FlaGraphicInstanceWorkbench({
         setStatusMessage('');
         return;
       }
+      if (response.ok && response.status === 'CHOICES_READY') {
+        setPreviewFailure({ kind: 'preview', details: '请重新准备元件预览。' });
+        setStatusMessage('');
+        return;
+      }
       if (response.ok && response.capability !== 'WHOLE_IMAGE_ONLY') {
         const validatedPreview: EditableFlaGraphicInstancePreview = {
           ...response,

@@ -46,6 +46,7 @@ export function registerFlaStaticSnapshotIpcHandlers(
     }
     const result = await renderSession.catalog(parsed.sessionId, {
       includeAuthoredStates: parsed.includeAuthoredStates,
+      ...(parsed.deferChecks ? { deferChecks: true } : {}),
       ...(parsed.directoryFor ? { directoryFor: parsed.directoryFor } : {}),
       ...(parsed.frameSuggestionsFor ? { frameSuggestionsFor: parsed.frameSuggestionsFor } : {}),
     });

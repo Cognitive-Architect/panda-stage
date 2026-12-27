@@ -634,7 +634,7 @@ describe('FLA Graphic V2-A Author Pose Reuse (#1207)', () => {
     expect(previewResponse.ok).toBe(true);
     if (
       !previewResponse.ok ||
-      previewResponse.capability === 'WHOLE_IMAGE_ONLY' ||
+      previewResponse.capability !== 'GRAPHIC_INSTANCES_READY' ||
       previewResponse.generation === undefined
     ) {
       throw new Error('preview failed');

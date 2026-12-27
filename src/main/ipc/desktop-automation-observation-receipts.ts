@@ -207,7 +207,10 @@ export function batchObservationStatusView(data: Row, mode?: ReceiptMode) {
     ...pick(data, ['basis', 'tipLayerId', 'torsoLayerId', 'tipPartId', 'torsoPartIds', 'includeProtrusion',
       'includeVisibilityBreakdown', 'measuredSamples', 'mediaFreshness', 'contourGrid', 'fullContourOutsideStage',
       'invalidation', 'tipVisibilityBasis', 'foregroundBasis', 'contourScope', 'visibilityBasis', 'distanceScope', 'protrusionBasis']),
+    ...nested(data, 'focusRegion', value => pick(value, ['x', 'y', 'width', 'height'])),
+    ...nested(data, 'peakFocusAmongMeasuredSamples', value => pick(value, ['shotTimeMs', 'foregroundLossFraction'])),
     ...each(data, 'frameSamples', sample => ({
+      ...nested(sample, 'focusVisibility', value => pick(value, ['targetAlpha', 'maskLossFraction', 'foregroundLossFraction', 'visibleFraction'])),
       ...pick(sample, ['shotTimeMs', 'status', 'tipPixels', 'torsoPixels', 'outsideTorsoPixels', 'visibleAlphaFraction', 'protrusionPx']),
       ...nested(sample, 'farthestTipPixel', point),
       ...nested(sample, 'visibilityBreakdown', value => pick(value, ['scope', 'stageClipping', 'fullContourVisibleFraction',

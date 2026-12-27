@@ -1,3 +1,4 @@
+import type { ExportObservationRegion, FocusVisibility } from '../../shared/desktop-frame-observation';
 import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
 import { frameIndexForTimeMs, frameTimeMs } from '../../domain/timeline/frame-grid';
 import type { SilhouetteCaptureGrid } from '../../domain/services/FlatSilhouetteObservation';
@@ -76,7 +77,17 @@ function farthestOutsidePixel(tip: Uint8Array, torso: Uint8Array, stride: number
   return { protrusionPx: Math.sqrt(squared), farthestTipPixel };
 }
 
+function contributions(targetAlpha: number, clippedAlpha: number, transmittedAlpha: number): FocusVisibility {
+  return {
+    targetAlpha,
+    maskLossFraction: targetAlpha ? (targetAlpha - clippedAlpha) / targetAlpha : null,
+    foregroundLossFraction: targetAlpha ? (255 * clippedAlpha - transmittedAlpha) / (255 * targetAlpha) : null,
+    visibleFraction: targetAlpha ? transmittedAlpha / (255 * targetAlpha) : null,
+  };
+}
+
 type SilhouetteMeasurement = {
+  focusVisibility?: FocusVisibility;
   tipPixels: number;
   torsoPixels: number;
   outsideTorsoPixels: number | null;
@@ -93,12 +104,14 @@ type SilhouetteMeasurement = {
 
 export function measureSilhouetteAlpha(width: number, height: number, tipPng: Uint8Array, torsoPng: Uint8Array | undefined, frontPng: Uint8Array | undefined,
   includeProtrusion = false, clippedTipPng?: Uint8Array,
-  complete?: { offset: SilhouetteCaptureGrid; png?: Uint8Array; contributionKnown: boolean; wholeCharacter?: boolean }): SilhouetteMeasurement {
+  complete?: { offset: SilhouetteCaptureGrid; png?: Uint8Array; contributionKnown: boolean; wholeCharacter?: boolean },
+  focus?: ExportObservationRegion): SilhouetteMeasurement {
   const tip = readAlpha(tipPng, width, height), torso = torsoPng && readAlpha(torsoPng, width, height);
   const front = frontPng && readAlpha(frontPng, width, height);
   const clippedTip = clippedTipPng && readAlpha(clippedTipPng, width, height);
   const bounds = includeProtrusion ? { left: width, top: height, right: -1, bottom: -1, outsideRows: new Uint8Array(height) } : undefined;
   let tipPixels = 0, torsoPixels = 0, outsideTorsoPixels = 0, tipAlpha = 0, clippedAlpha = 0, transmittedAlpha = 0;
+  let focusAlpha = 0, focusClipped = 0, focusTransmitted = 0;
   for (let offset = 3; offset < tip.length; offset += 4) {
     const alpha = tip[offset]!, body = torso?.[offset] ?? 0;
     if (bounds && (body || alpha)) {
@@ -114,16 +127,24 @@ export function measureSilhouetteAlpha(width: number, height: number, tipPng: Ui
     // Source-over alpha transmittance is independent of the art colors.
     const visibleTipAlpha = clippedTip ? Math.min(alpha, clippedTip[offset]!) : alpha;
     clippedAlpha += visibleTipAlpha;
-    transmittedAlpha += visibleTipAlpha * (255 - (front?.[offset] ?? 0));
+    const transmitted = visibleTipAlpha * (255 - (front?.[offset] ?? 0));
+    transmittedAlpha += transmitted;
+    if (focus) {
+      const pixel = (offset - 3) / 4, x = pixel % width, y = Math.floor(pixel / width);
+      if (x >= focus.x && x < focus.x + focus.width && y >= focus.y && y < focus.y + focus.height) {
+        focusAlpha += alpha;
+        focusClipped += visibleTipAlpha;
+        focusTransmitted += transmitted;
+      }
+    }
   }
   const protrusion = bounds ? torso && tipPixels && torsoPixels && outsideTorsoPixels
     ? farthestOutsidePixel(tip, torso, width, bounds)
     : { protrusionPx: tipPixels && torsoPixels ? 0 : null, farthestTipPixel: null } : undefined;
+  const { maskLossFraction, foregroundLossFraction, visibleFraction } = contributions(tipAlpha, clippedAlpha, transmittedAlpha);
   let breakdown: SilhouetteMeasurement['visibilityBreakdown'] = {
     scope: 'in-stage-alpha-only', stageClipping: 'unknown', fullContourVisibleFraction: null,
-    maskLossFraction: tipAlpha ? (tipAlpha - clippedAlpha) / tipAlpha : null,
-    foregroundLossFraction: tipAlpha ? (255 * clippedAlpha - transmittedAlpha) / (255 * tipAlpha) : null,
-    visibleFraction: tipAlpha ? transmittedAlpha / (255 * tipAlpha) : null,
+    maskLossFraction, foregroundLossFraction, visibleFraction,
   };
   if (complete) {
     try {
@@ -163,7 +184,8 @@ export function measureSilhouetteAlpha(width: number, height: number, tipPng: Ui
     } catch { /* A failed full-grid proof cannot invalidate the in-stage contour. */ }
   }
   return { tipPixels, torsoPixels, outsideTorsoPixels: tipPixels && torsoPixels ? outsideTorsoPixels : null,
-    visibleAlphaFraction: tipAlpha ? transmittedAlpha / (255 * tipAlpha) : null, visibilityBreakdown: breakdown, ...protrusion };
+    visibleAlphaFraction: visibleFraction, visibilityBreakdown: breakdown, ...protrusion,
+    ...(focus && { focusVisibility: contributions(focusAlpha, focusClipped, focusTransmitted) }) };
 }
 
 type SampleEvidence = { shotTimeMs: number; status: string; outsideTorsoPixels?: number | null; visibleAlphaFraction?: number | null };

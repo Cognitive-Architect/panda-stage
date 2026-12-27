@@ -34,6 +34,9 @@ export const FlaPartPreviewRequestSchema = z.object({
   sessionId: z.uuid(),
   generation: z.number().int().positive().max(2_147_483_647),
   purpose: z.literal('graphic-instance').optional(),
+  // For the role picker, multiple scene Graphics need only identity until one is selected.
+  deferMultiple: z.literal(true).optional(),
+  checkCandidate: z.literal(true).optional(),
   pick: FlaPartPickSchema.optional(),
   target: z.object({
     renderTargetId: FlaRenderTargetIdSchema,
@@ -235,6 +238,7 @@ export const FlaPartPreviewErrorCodeSchema = z.enum([
     'INVALID_REQUEST',
     'SESSION_NOT_FOUND',
     'TARGET_NOT_FOUND',
+    'TARGET_EMPTY',
     'STALE_GENERATION',
     'PLAN_EXPIRED',
     'UNSUPPORTED_SOURCE',
@@ -369,8 +373,20 @@ const FlaPartPreviewFailureSchema = FlaPartPreviewBaseResponseSchema.extend({
   error: FlaPartPreviewErrorSchema,
 }).strict();
 
+const FlaGraphicChoicesSchema = FlaPartPreviewBaseResponseSchema.extend({
+  ok: z.literal(true),
+  status: z.literal('CHOICES_READY'),
+  capability: z.literal('GRAPHIC_CHOICES'),
+  choices: z.array(z.strictObject({
+    unitId: FlaPartPreviewUnitSchema.shape.unitId,
+    sourceSymbolId: FlaPartPreviewUnitSchema.shape.sourceSymbolId.unwrap(),
+    sourceDefinitionFrameCount: FlaPartPreviewUnitSchema.shape.sourceDefinitionFrameCount.unwrap(),
+  })).max(FLA_PART_PREVIEW_LIMITS.maxParts).refine(choices => choices.length !== 1),
+}).strict();
+
 export const FlaPartPreviewResponseSchema = z.union([
   FlaPartPreviewCandidateReadySchema,
+  FlaGraphicChoicesSchema,
   FlaPartPreviewWholeImageReadySchema,
   FlaPartPreviewUnsupportedSchema,
   FlaPartPreviewFailureSchema,

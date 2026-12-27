@@ -32,6 +32,7 @@ import { DesktopAutomationCommandSchema } from '../../src/shared/desktop-automat
 import { applyDesktopCharacterEdit } from '../../src/renderer/shell/desktopAutomationCharacter';
 import { saveAndReopenProject } from '../helpers/saveAndReopenProject';
 import { IDS, buildProject } from './domain/testProject';
+import { evaluatedLayerWorldMatrix } from '../../src/domain/layer-parent-space';
 import { mouthFixture } from '../helpers/propMouthFixture';
 
 function contactReader(shot: Shot, rows: ReturnType<typeof evaluateShotAtTime>['layers']) {
@@ -40,6 +41,130 @@ function contactReader(shot: Shot, rows: ReturnType<typeof evaluateShotAtTime>['
     return resolveLayerContactMarkStagePoint(layer, rows.find(l => l.id === id)!, layer.contactMarks![0]!);
   };
 }
+
+it('carries an authored prop on the marked palm until the first free frame, then follows the bite', async () => {
+  const { project, input, shotId, palm } = mouthFixture();
+  const args = { ...input, palmHold: { markId: palm.id, releaseFrame: 9 } };
+  const before = structuredClone(project);
+  const plan = planPropMouthAction(project, shotId, args);
+  expect(project).toEqual(before);
+  expect(plan).toMatchObject({ palmHold: { releaseFrame: 9, maxEditGapPx: expect.closeTo(0, 6) } });
+  if (!('palmHold' in plan) || !plan.palmHold) throw new Error('Missing palm check');
+  expect(plan.palmHold.maxOriginalGapPx).toBeGreaterThan(8);
+  const reopened = await saveAndReopenProject(plan.project);
+  const sample = (p: typeof project, frame: number) => {
+    const shot = p.shots[0]!, rows = evaluateShotAtTime(shot, frameTimeMs(frame), p).layers;
+    const find = (id: string) => rows.find(row => row.id === id)!;
+    const contact = contactReader(shot, rows);
+    const actor = shot.layers.find(row => row.id === input.actorId)!;
+    const hand = resolveLayerContactMarkStagePoint(actor, find(actor.id), palm);
+    const grip = contact(input.propId), mouth = contact(actor.id);
+    return { offset: [grip.x - hand.x, grip.y - hand.y], mouthGap: Math.hypot(grip.x - mouth.x, grip.y - mouth.y),
+      shellGap: find(input.propId).x - find(input.companionIds[0]!).x };
+  };
+  const start = sample(project, 5);
+  for (let frame = 0; frame <= 28; frame++) {
+    const left = sample(project, frame), right = sample(reopened, frame);
+    if (frame <= 5 || frame >= 22) expect(right).toEqual(left);
+    if (frame >= 5 && frame < 9) right.offset.forEach((value, i) => expect(value).toBeCloseTo(start.offset[i]!, 6));
+    if (frame === 9) expect(right.offset).not.toEqual(start.offset);
+    if (frame >= 12 && frame <= 15) expect(right.mouthGap).toBeCloseTo(0, 6);
+    expect(right.shellGap).toBeCloseTo(left.shellGap, 6);
+  }
+  expect(planPropMouthAction(reopened, shotId, args)).toMatchObject({ unchanged: true });
+  const earlier = { ...args, palmHold: { markId: palm.id, releaseFrame: 7 } };
+  const shortened = planPropMouthAction(reopened, shotId, earlier);
+  expect(shortened).toMatchObject({ unchanged: false, palmHold: { releaseFrame: 7, departure: 'separated' } });
+  for (const frame of [5, 6, 7, 8, 9, 10, 12, 22]) {
+    const prior = sample(reopened, frame), revised = sample(shortened.project, frame);
+    const shift = Math.hypot(...revised.offset.map((v, i) => v - prior.offset[i]!));
+    if (frame === 7 || frame === 8) expect(shift).toBeGreaterThan(0.75);
+    else expect(shift).toBeCloseTo(0, 6);
+  }
+  expect(planPropMouthAction(shortened.project, shotId, earlier)).toMatchObject({ unchanged: true });
+  for (const releaseFrame of [5, 13, 7.5]) {
+    expect(() => planPropMouthAction(project, shotId, { ...args, palmHold: { markId: palm.id, releaseFrame } })).toThrow(/离手/);
+  }
+  expect(() => planPropMouthAction(project, shotId, {
+    ...args, palmHold: { markId: input.mouthMarkId, releaseFrame: 9 },
+  })).toThrow(/握点/);
+});
+
+it('keeps an intentionally still pose when the character holds the shell at the mouth', () => {
+  const { project, input, shotId, palm } = mouthFixture();
+  const shot = project.shots[0]!;
+  shot.timelineEvents = [];
+  const prop = shot.layers.find(row => row.id === input.propId)!;
+  prop.shotMotion = undefined;
+  const start = structuredClone(project);
+  const mark = contactReader(shot, evaluateShotAtTime(start.shots[0]!, 0, start).layers);
+  const mouth = mark(input.actorId), rim = mark(prop.id);
+  prop.x += mouth.x - rim.x;
+  prop.y += mouth.y - rim.y;
+  const plan = planPropMouthAction(project, shotId, { ...input, palmHold: { markId: palm.id, releaseFrame: 7 } });
+  expect(plan).toMatchObject({ unchanged: true, palmHold: { departure: 'still-touching' } });
+});
+
+it.each(['unverified', 'actor-follows'])('preserves uncertain departure keys when %s', departure => {
+  const { project, input, shotId, palm } = mouthFixture();
+  const carry = (releaseFrame: number) => ({ ...input, palmHold: { markId: palm.id, releaseFrame } });
+  const held = planPropMouthAction(project, shotId, carry(9)).project;
+  const shot = held.shots[0]!;
+  const actor = shot.layers.find(row => row.id === input.actorId)!;
+  if (departure === 'unverified') {
+    for (const frame of [8, 9]) shot.timelineEvents.push({ id: randomUUID(), type: 'visibility', layerId: actor.id,
+      startMs: frameTimeMs(frame), endMs: frameTimeMs(frame), visible: frame === 9 });
+  } else {
+    actor.parentKeys = [
+      { timeMs: frameTimeMs(7), parentLayerId: input.propId },
+      { timeMs: frameTimeMs(9), parentLayerId: actor.parentLayerId! },
+    ];
+  }
+  const plan = planPropMouthAction(held, shotId, carry(7));
+  expect(plan).toMatchObject({ unchanged: true, palmHold: { departure } });
+  expect(plan.project).toBe(held);
+});
+
+it('does not drag the actor when it temporarily follows a corrected half in flight', () => {
+  const { project, input, shotId, palm } = mouthFixture();
+  const actor = project.shots[0]!.layers.find(row => row.id === input.actorId)!;
+  const left = input.companionIds[0]!;
+  actor.parentKeys = [
+    { timeMs: frameTimeMs(8), parentLayerId: left },
+    { timeMs: frameTimeMs(10), parentLayerId: actor.parentLayerId! },
+  ];
+  const args = { ...input, palmHold: { markId: palm.id, releaseFrame: 7 } };
+  const plan = planPropMouthAction(project, shotId, args);
+  for (const frame of [8, 9]) {
+    const at = (source: typeof project) => evaluateShotAtTime(source.shots[0]!, frameTimeMs(frame), source)
+      .layers.find(row => row.id === actor.id)!;
+    expect(evaluatedLayerWorldMatrix(at(plan.project))).toEqual(evaluatedLayerWorldMatrix(at(project)));
+  }
+  expect(planPropMouthAction(plan.project, shotId, args)).toMatchObject({ unchanged: true });
+});
+
+it('reports a parent that would still pull a released shell, never silently detaching it', () => {
+  const { project, input, shotId, palm } = mouthFixture();
+  const prop = project.shots[0]!.layers.find(row => row.id === input.propId)!;
+  prop.parentLayerId = input.actorId;
+  const plan = planPropMouthAction(project, shotId, { ...input, palmHold: { markId: palm.id, releaseFrame: 9 } });
+  expect(plan).toMatchObject({ palmHold: { attachedAfterRelease: true } });
+  expect(plan.project.shots[0]!.layers.find(row => row.id === prop.id)?.parentLayerId).toBe(input.actorId);
+});
+
+it('does not accept a hand that moves with the corrected prop instead of staying in place', () => {
+  const { project, input, shotId, palm } = mouthFixture();
+  const actor = project.shots[0]!.layers.find(row => row.id === input.actorId)!;
+  const control = actor.parentLayerId!;
+  actor.parentKeys = [
+    { timeMs: 0, parentLayerId: input.propId },
+    { timeMs: frameTimeMs(9), parentLayerId: control },
+  ];
+  project.shots[0]!.timelineEvents.push({ id: randomUUID(), type: 'move', layerId: actor.id, startMs: frameTimeMs(5),
+    endMs: frameTimeMs(8), from: { x: actor.x, y: actor.y }, to: { x: actor.x + 18, y: actor.y }, easing: 'linear' });
+  expect(() => planPropMouthAction(project, shotId, { ...input, palmHold: { markId: palm.id, releaseFrame: 9 } }))
+    .toThrow(/手心/);
+});
 
 it('fits two authored shell halves under a moving mouth without a hand rig or a new release', async () => {
   const { project, input, shotId } = mouthFixture();

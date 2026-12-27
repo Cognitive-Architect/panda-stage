@@ -19,8 +19,9 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { handoffFixture } from '../helpers/propHandoffFixture';
 import { mouthFixture } from '../helpers/propMouthFixture';
 
-it('aligns an animated pair through the existing mouth-action plan/apply command without changing the actor', () => {
-  const { project, shotId, input } = mouthFixture();
+it.each([false, true])('aligns an animated pair without changing the actor (palm hold %s)', carry => {
+  const { project, shotId, input: baseInput, palm } = mouthFixture();
+  const input = carry ? { ...baseInput, palmHold: { markId: palm.id, releaseFrame: 9 } } : baseInput;
   const sessionId = randomUUID(), preview = vi.fn(() => true);
   editor.open('/mouth-shell.pandastage', project);
   try {
@@ -33,7 +34,8 @@ it('aligns an animated pair through the existing mouth-action plan/apply command
       }), preview);
     const alignedLayerIds = [input.propId, ...input.companionIds];
     expect(run('prop.mouth-action.plan')).toMatchObject({ ok: true, data: { status: 'planned', mode: 'align-authored',
-      previewed: true, alignedLayerIds, maxMouthGapPx: expect.any(Number) } });
+      previewed: true, alignedLayerIds, maxMouthGapPx: expect.any(Number),
+      ...(carry && { palmHold: { releaseFrame: 9, maxEditGapPx: expect.closeTo(0, 6), maxExportGapPx: expect.any(Number) } }) } });
     expect(editor.getSnapshot()).toBe(before);
     expect(run('prop.mouth-action.apply')).toMatchObject({ ok: true, data: { status: 'applied', alignedLayerIds } });
     const actor = (project: typeof before.project) => project.shots[0]!.layers.find(l => l.id === input.actorId);

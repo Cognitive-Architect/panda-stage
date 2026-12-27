@@ -26,12 +26,14 @@ export const OccurrenceSingleKeyReworkInputSchema = z.strictObject({
   layerId: z.uuid(),
   property: z.literal('transform.offsetX'),
   keyTimeMs: MillisecondsSchema,
+  targetTimeMs: MillisecondsSchema.optional(),
   startMs: MillisecondsSchema,
   endMs: MillisecondsSchema,
   value: z.number().finite(),
   gripProof: OccurrenceGripProofSchema.optional(),
   protectedRanges: z.array(ProtectedRange).max(100).optional(),
-}).refine(scope => scope.endMs > scope.startMs, '授权区间需要正时长。');
+}).refine(scope => scope.endMs > scope.startMs, '授权区间需要正时长。')
+  .refine(scope => scope.targetTimeMs === undefined || !scope.gripProof, '持握滑动返工不支持改时。');
 export type OccurrenceSingleKeyReworkInput = z.infer<typeof OccurrenceSingleKeyReworkInputSchema>;
 
 const MotionReworkItem = z.strictObject({

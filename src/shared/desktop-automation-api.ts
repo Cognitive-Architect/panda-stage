@@ -1,8 +1,9 @@
+import { EditorialCutContinuitySubjectKeySchema } from '../domain/models/editorialCutContinuity';
 import { StoryLocationSchema } from '../domain/models/editorialStoryLocation';
 import { ComicInstanceEditSchema } from '../domain/models/comicInstance';
 import { OcclusionPictureReferenceSchema } from '../domain/models/reviewMark';
 import { ReceiptModeSchema } from './receipt-mode';
-import { EditorialReviewClueSchema } from './rehearsal-observation-audit';
+import { EditorialReviewClueSchema, MarkedGripPoint } from './rehearsal-observation-audit';
 import { MuseReadingActionSchema } from './muse-reading-archive';
 import { FollowMethodActionSchema } from '../domain/models/rehearsalFollowMethod';
 import { RecordingReviewRowSchema } from '../domain/models/genesisScriptSource';
@@ -1102,6 +1103,7 @@ const PropMouthActionInputSchema = z.union([z.strictObject({
   ...PropMouthContactShape,
   mode: z.literal('align-authored'),
   companionIds: z.array(z.uuid()).optional(),
+  palmHold: z.strictObject({ markId: z.uuid(), releaseFrame: z.number().int().nonnegative() }).optional(),
 })]);
 
 export const DesktopMusePropRevisionCommandSchema = z.strictObject({ name: z.literal('script.prop-revision'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
@@ -1256,8 +1258,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   effectBindStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   effectAudioTimingStep.extend(GuardedScene),
   z.strictObject({ name: z.literal('review.grip-slip.check'), ...GuardedScene,
-    handPoint: z.strictObject({ layerId: z.uuid(), partId: z.string().min(1).max(200), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
-    propPoint: z.strictObject({ layerId: z.uuid(), partId: z.string().min(1).max(200), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
+    handPoint: MarkedGripPoint,
+    propPoint: MarkedGripPoint,
     gripStartFrame: z.number().int().nonnegative(),
     releaseFrame: z.number().int().positive(),
     baselineTakeId: z.uuid().optional(),
@@ -1581,6 +1583,17 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('list') }),
   ]) }),
   z.strictObject({ name: z.literal('editorial.otio'), ...Scene, action: OtioActionSchema }),
+  z.strictObject({ name: z.literal('editorial.cut-continuity'), ...Scene, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid(), leftOccurrenceId: z.uuid(), rightOccurrenceId: z.uuid(),
+      preview: z.enum(['left', 'right']).optional() }),
+    z.strictObject({ kind: z.literal('approve'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(),
+      leftOccurrenceId: z.uuid(), rightOccurrenceId: z.uuid(), subjectKey: EditorialCutContinuitySubjectKeySchema,
+      reason: z.string().trim().min(1).max(240), expectedScopeDigest: z.hash('sha256') }),
+    z.strictObject({ kind: z.literal('revoke'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(),
+      leftOccurrenceId: z.uuid(), rightOccurrenceId: z.uuid(), subjectKey: EditorialCutContinuitySubjectKeySchema }),
+    z.strictObject({ kind: z.literal('jump'), sequenceId: z.uuid(), leftOccurrenceId: z.uuid(), rightOccurrenceId: z.uuid(),
+      side: z.enum(['left', 'right']), subjectKey: z.string().min(1).max(120).optional() }),
+  ]) }),
   z.strictObject({ name: z.literal('editorial.vertical-cut'), ...Scene, expectedRevision: TimeMsSchema,
     action: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('fork.plan'), request: VerticalCutRequestSchema, preview: z.literal(true).optional() }),

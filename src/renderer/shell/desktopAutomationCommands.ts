@@ -1,3 +1,10 @@
+import {
+  approveEditorialCutContinuity,
+  EditorialCutContinuityConflictError,
+  inspectEditorialCutContinuity,
+  revokeEditorialCutContinuityApproval,
+} from '../../domain/services/EditorialCutContinuityService';
+import { jumpToEditorialCutTarget } from '../features/shots/editorialCutJump';
 import { searchEditorialStory, resolveEditorialStory } from '../../domain/selectors/editorialStoryLocator';
 import { inspectLocalSfxGains, isolateLocalSfxGain, localSfxGainClips, saveLocalSfxGain } from '../../domain/services/LocalSfxGainService';
 import { planComicInstanceEdit } from '../../domain/actions/comic-instance';
@@ -1165,6 +1172,68 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
       if (action.kind === 'import') editorProjectStore.editProject(() => project, '导入可编辑 OTIO 剪辑');
       return outcome(current.revision, report);
     }
+    if (command.name === 'editorial.cut-continuity') {
+      const { action } = command;
+      if (action.kind === 'inspect') {
+        const report = inspectEditorialCutContinuity(current.project, action.sequenceId, action.leftOccurrenceId, action.rightOccurrenceId);
+        const side = report.status === 'ready' && action.preview
+          ? (action.preview === 'left' ? report.left : report.right)
+          : undefined;
+        const previewed = Boolean(side && previewDraft(editorialView(current.project, action.sequenceId), side.shotId, 'project', {
+          width: current.project.width, height: current.project.height, fit: 'contain', startTimeMs: side.timeMs, startPaused: true,
+        }));
+        return outcome(current.revision, { report, ...(action.preview ? { previewed } : {}) });
+      }
+      if (action.kind === 'jump') {
+        const report = inspectEditorialCutContinuity(current.project, action.sequenceId, action.leftOccurrenceId, action.rightOccurrenceId);
+        if (report.status !== 'ready') return fail('INVALID_REQUEST', report.reason);
+        const subject = action.subjectKey
+          ? report.subjects.find(row => row.key === action.subjectKey)
+          : report.subjects.find(row => row.key === 'camera');
+        if (!subject) return fail('INVALID_REQUEST', '未在当前切点找到对应的核对对象。');
+        const target = action.side === 'left' ? subject.leftTarget : subject.rightTarget;
+        if (!target) return fail('INVALID_REQUEST', '该对象仅存在于切点另一侧。');
+        const jumped = jumpToEditorialCutTarget(current.project, target);
+        if (!jumped && !target.pinnedNonActiveTake) return fail('INVALID_REQUEST', '找不到对应源镜头或图层。');
+        return outcome(current.revision, {
+          jumped,
+          target,
+          requiresTakeSwitch: target.pinnedNonActiveTake,
+          sharedOccurrenceWarning: target.sharedOccurrenceCount > 1,
+        });
+      }
+      if (action.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'approve') {
+        let next: Project;
+        try {
+          next = approveEditorialCutContinuity(current.project, {
+            sequenceId: action.sequenceId,
+            leftOccurrenceId: action.leftOccurrenceId,
+            rightOccurrenceId: action.rightOccurrenceId,
+            subjectKey: action.subjectKey,
+            reason: action.reason,
+            expectedScopeDigest: action.expectedScopeDigest,
+          });
+        } catch (error) {
+          if (error instanceof EditorialCutContinuityConflictError) return fail('REVISION_CONFLICT', error.message);
+          throw error;
+        }
+        if (next !== current.project) editorProjectStore.editProject(() => next, '认可跨切跳切');
+        return outcome(current.revision, {
+          report: inspectEditorialCutContinuity(editorProjectStore.getSnapshot()!.project, action.sequenceId, action.leftOccurrenceId, action.rightOccurrenceId),
+        });
+      }
+      const next = revokeEditorialCutContinuityApproval(current.project, {
+        sequenceId: action.sequenceId,
+        leftOccurrenceId: action.leftOccurrenceId,
+        rightOccurrenceId: action.rightOccurrenceId,
+        subjectKey: action.subjectKey,
+      });
+      editorProjectStore.editProject(() => next, '撤回跨切认可');
+      return outcome(current.revision, {
+        report: inspectEditorialCutContinuity(editorProjectStore.getSnapshot()!.project, action.sequenceId, action.leftOccurrenceId, action.rightOccurrenceId),
+      });
+    }
     if (command.name === 'editorial.vertical-cut') {
       const { action } = command;
       if (action.kind === 'review') {
@@ -2278,11 +2347,16 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
     if (command.name === 'review.grip-slip.check') {
       const project = current.project;
       const report = inspectGripSlip(project, command);
-      if (command.preview && report.worstSlipFrame) {
-        const frame = report.worstSlipFrame.frame + (command.previewFrameOffset ?? 0);
-        if (!report.peakNeighborFrames.includes(frame)) return fail('INVALID_REQUEST', '该相邻帧不在本次有效握持区间。');
+      const focus = report.worstSlipFrame?.frame ?? report.unverifiableRanges[0]?.firstFrame;
+      if (command.preview && focus !== undefined) {
         const shot = project.shots.find(row => row.id === command.shotId)!;
-        const selected = resolveGripSlipVersions(project, shot, command)[command.preview];
+        const versions = resolveGripSlipVersions(project, shot, command);
+        const duration = Math.min(versions.baseline.shot.durationMs, versions.candidate.shot.durationMs);
+        if (frameTimeMs(focus, project.fps) >= duration) return outcome(current.revision, { command: command.name, ...report });
+        const frame = focus + (command.previewFrameOffset ?? 0);
+        if (frame < report.gripStartFrame || frame >= report.releaseFrame || frameTimeMs(frame, project.fps) >= duration)
+          return fail('INVALID_REQUEST', '该相邻帧不在本次有效握持区间。');
+        const selected = versions[command.preview];
         // The preview owns a detached view, not a live Take switch or History edit.
         const view = { ...project, shots: project.shots.map(row => row.id === shot.id ? selected.shot : row) };
         const previewed = previewDraft(view, shot.id, 'shot', { width: view.width, height: view.height, fit: 'contain',

@@ -63,12 +63,12 @@ it('does not silently switch actors and can deselect a companion that became loc
   }
 });
 
-it('shows the authored bite without hand bones, previews companion shells and adopts them in one undo', async () => {
+it.each([false, true])('previews and adopts companion shells in one undo (palm hold %s)', async (carry) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
   try {
-    const { project, shotId, input } = mouthFixture();
+    const { project, shotId, input, palm } = mouthFixture();
     editor.open('/authored-mouth.pandastage', project);
     shotStore.select(shotId);
     selectionStore.setSelectedLayerIds([input.propId], input.propId);
@@ -83,8 +83,33 @@ it('shows the authored bite without hand bones, previews companion shells and ad
     const button = (text: string) => [...panel.querySelectorAll('button')].find(row => row.textContent === text)!;
     const follow = [...panel.querySelectorAll('label')].find(row => row.textContent?.includes('左壳'))!.querySelector('input')!;
     await act(() => follow.click());
+    if (carry) {
+      const choice = panel.querySelector<HTMLSelectElement>('select[aria-label="跟随握点"]')!;
+      expect(choice.value).toBe('');
+      await act(() => { choice.value = palm.id; choice.dispatchEvent(new Event('change', { bubbles: true })); });
+    }
     await act(() => button('检查嘴边开壳').click());
     expect(panel.querySelector('output')?.textContent).toContain('0.10 px');
+    expect(panel.querySelector('output')?.textContent?.includes('离手 F8')).toBe(carry);
+    if (carry) {
+      const field = panel.querySelector<HTMLInputElement>('[aria-label="托住帧数"]')!;
+      const change = (value: string) => act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await change('0');
+      expect(button('采纳开壳')).toBeUndefined();
+      expect(button('检查嘴边开壳').disabled).toBe(true);
+      await change('2');
+      await act(() => button('检查嘴边开壳').click());
+      expect(panel.querySelector('output')?.textContent).toContain('离手 F7');
+      await act(() => { field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+      expect(field.value).toBe('2');
+      expect(button('采纳开壳')).toBeUndefined();
+      await change('3');
+      expect(button('检查嘴边开壳').disabled).toBe(false);
+      await act(() => button('检查嘴边开壳').click());
+    }
     await act(() => button('预览开壳').click());
     expect(onPreview.mock.calls[0]?.[1]).toBe(frameTimeMs(5));
     expect(editor.getEditingSnapshot()).toBe(snapshot);
@@ -102,6 +127,7 @@ it('shows the authored bite without hand bones, previews companion shells and ad
       layer: recut.layers.find(l => l.id === input.propId)!, suspended: false, onPreview })));
     await act(() => button('检查嘴边开壳').click());
     expect(panel.querySelector('output')?.textContent).toContain('未移动');
+    expect(panel.querySelector('output')?.textContent).not.toContain('→');
     expect(panel.querySelector('output')?.textContent).toContain('0.10 px');
     expect(button('采纳开壳')).toBeUndefined();
     expect(editor.history.getSnapshot().undoCount).toBe(1);

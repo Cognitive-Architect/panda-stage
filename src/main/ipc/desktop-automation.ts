@@ -2023,7 +2023,14 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'job.status' || command.name === 'job.cancel') {
         if (options.frameObservation?.has(command.jobId)) {
           const jobs = options.frameObservation;
-          reply(jobs.inspectAuthorized ? await jobs.inspectAuthorized(command) : jobs.inspect(command));
+          reply(jobs.inspectAuthorized ? await jobs.inspectAuthorized(command, async ({ session, revision, root, dirty }) => {
+            // A CLI edit can finish just before the autosave snapshot arrives.
+            // Reuse the workbench's live scope check for a completed silhouette.
+            const editor = options.getWindow();
+            if (!editor || editor.isDestroyed() || editor.webContents.isLoadingMainFrame()) return false;
+            return new Promise<boolean>(resolve => readObservationScope(editor, session, revision, scope =>
+              resolve(scope.ok && scope.root === root && scope.dirty === dirty)));
+          }) : jobs.inspect(command));
         } else reply(options.exportJobs?.inspect(command) ?? failure('UNAVAILABLE', 'Formal export is unavailable.'));
         return;
       }
@@ -5096,6 +5103,8 @@ export async function startDesktopAutomation(options: {
               const draft = RehearsalDraftSchema.safeParse(result.data.retainedDraft);
               if (!draft.success || draft.data.projectId !== command.session.projectId ||
                   draft.data.source.candidateId !== action.candidateId || (action.draftId && draft.data.id !== action.draftId) ||
+                  draft.data.occurrenceKeyArchive?.returnReview?.candidateTakeId !== action.returnReview?.candidateTakeId ||
+                  draft.data.occurrenceKeyArchive?.returnReview?.reason !== action.returnReview?.reason ||
                   result.data.revision !== action.expectedRevision) {
                 return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal draft.');
               }

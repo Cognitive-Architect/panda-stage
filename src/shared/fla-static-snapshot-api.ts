@@ -200,6 +200,7 @@ export const FlaRenderableTargetCatalogRequestSchema = z
     // Static asset review asks for authored candidate states. Sequence review
     // keeps the root-target catalog so its range controls remain unchanged.
     includeAuthoredStates: z.boolean().default(false),
+    deferChecks: z.literal(true).optional(),
     frameSuggestionsFor: FlaSourceFrameSuggestionQuerySchema.optional(),
     directoryFor: FlaRenderableTargetDirectoryQuerySchema.optional(),
   })
@@ -207,6 +208,7 @@ export const FlaRenderableTargetCatalogRequestSchema = z
   .refine((request) => !request.frameSuggestionsFor || !request.directoryFor, 'Choose one catalog query.');
 export type FlaRenderableTargetCatalogOptions = {
   readonly includeAuthoredStates?: boolean;
+  readonly deferChecks?: true;
   readonly frameSuggestionsFor?: FlaSourceFrameSuggestionQuery;
   readonly directoryFor?: FlaRenderableTargetDirectoryQuery;
 };
