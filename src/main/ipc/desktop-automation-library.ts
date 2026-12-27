@@ -2,6 +2,7 @@ import { lstat, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { hash } from 'node:crypto';
 import path from 'node:path';
+import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import { LibraryMediaPreview } from '../../shared/fla-library-api';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMetadataService';
@@ -18,7 +19,7 @@ import type { FFmpegAdapter } from '../services/FFmpegAdapter';
 import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { createDesktopLibraryDirectoryIndex, identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
-import { readSequencePage, siblingSequences } from './library-image-sequences';
+import { readSequencePage, siblingSequences, spriteGridPage } from './library-image-sequences';
 import type { ImageSequenceSummary } from '../../shared/library-image-sequence-api';
 import { listZipFlas, outerZipVersion, type ZipFlaMember } from '../services/fla-library-zip';
 import type { LibrarySymbol } from '../services/fla-library-symbols';
@@ -457,7 +458,7 @@ export async function resolveLibrarySource(candidate: Preview['candidates'][numb
   const before = await lstat(source, { bigint: true });
   if (!isLibraryDescendant(root, source) || !before.isFile()) throw new Error('Source is not a contained file.');
   const { kind: fileKind, mime, extension } = identifyLibrarySource(source);
-  const animatedImage = !candidate.sequence && (fileKind === 'image' || extension === 'apng')
+  const animatedImage = (!candidate.sequence || candidate.sequence.sheet) && (fileKind === 'image' || extension === 'apng')
     ? await animatedImageKind(source, extension, selectedSourceVersion(before)) : null;
   const kind = animatedImage ? 'video' as const : fileKind;
   // A moved source has no trustworthy metadata version at its new location.
@@ -597,17 +598,22 @@ async function previewVideo(source: string, range: ReferenceMediaRange | undefin
   } finally { await rm(outputDirectory, { force: true, recursive: true }); }
 }
 
-type SvgFile = { root: string; relativePath: string; expectedSource: string };
+type ArtworkFile = { root: string; relativePath: string; expectedSource: string };
 
 /** Resolve only the chosen artwork, and bind inspection and import to those bytes. */
-export async function readLibrarySvg(ref: SvgFile, signal: AbortSignal) {
+export async function readLibraryArtwork(ref: ArtworkFile, signal: AbortSignal, format: 'svg' | 'png') {
   const { metadata, digest } = splitSelectedSourceVersion(ref.expectedSource);
   const item = await resolveLibrarySource({ ...ref, expectedSource: metadata }, false, new HashService(), signal);
-  const changed = 'SVG 已变化，请重新选择。';
+  const changed = '图片已变化，请重新选择。';
   if (item.reason) throw Error(changed);
-  if (item.mime !== 'image/svg+xml') throw Error('请选择 SVG 文件。');
-  // The native editor accepts one million UTF-16 code units. Limit the UTF-8 read too.
-  if (item.before.size > 3_000_000n) throw Error('SVG 过大，可先作为图片使用。');
+  if (format === 'svg') {
+    if (item.mime !== 'image/svg+xml') throw Error('请选择 SVG 文件。');
+    // The native editor accepts one million UTF-16 code units. Limit the UTF-8 read too.
+    if (item.before.size > 3_000_000n) throw Error('SVG 过大，可先作为图片使用。');
+  } else {
+    if (item.kind !== 'image' || item.mime !== 'image/png') throw Error('请选择静态 PNG 图集。');
+    if (item.before.size > BigInt(FLA_IMPORT_LIMITS.maxSourceBytes)) throw Error('图集过大，请先裁切。');
+  }
   const file = await open(item.source, 'r');
   try {
     signal.throwIfAborted();
@@ -617,11 +623,16 @@ export async function readLibrarySvg(ref: SvgFile, signal: AbortSignal) {
     if (bytesRead !== bytes.length || !await matchesSelectedSource(item.source, metadata)) throw Error(changed);
     const actual = hash('sha256', bytes);
     if (digest && digest !== actual) throw Error(changed);
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    if (text.length > 1_000_000) throw Error('SVG 过大，可先作为图片使用。');
-    const { sanitizedSvg: svg } = sanitizeAndValidateSvg(text);
-    return { svg, expectedSource: withSelectedSourceDigest(metadata, actual) };
+    return { bytes, expectedSource: withSelectedSourceDigest(metadata, actual) };
   } finally { await file.close(); }
+}
+
+export async function readLibrarySvg(ref: ArtworkFile, signal: AbortSignal) {
+  const { bytes, expectedSource } = await readLibraryArtwork(ref, signal, 'svg');
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  if (text.length > 1_000_000) throw Error('SVG 过大，可先作为图片使用。');
+  const { sanitizedSvg: svg } = sanitizeAndValidateSvg(text);
+  return { svg, expectedSource };
 }
 
 export async function libraryPictureCover(ref: { root: string; relativePath: string; expectedSource: string },
@@ -661,16 +672,22 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           }
         };
         if (candidate.sequence) {
-          if (kind !== 'image' || command.mode === 'select') throw Error('Use an image sequence preview.');
+          const { sheet } = candidate.sequence;
+          if (kind !== 'image' || (command.mode === 'select' && !sheet)) throw Error('Use an image sequence preview.');
           const root = await openLibraryRoot(candidate.root);
-          const sequence = await readSequencePage(source, candidate.relativePath, candidate.sequence, async file => {
+          const sequence = sheet ? await (async () => {
+            if (mime !== 'image/png') throw Error('请选择静态 PNG 图集。');
+            const { width, height } = await inspection.inspect(source, mime);
+            if (!width || !height || width * height > MAX_IMAGE_PIXELS) throw Error('请检查图集尺寸。');
+            return spriteGridPage(candidate.relativePath, selectedVersion, width, height, sheet, candidate.sequence!);
+          })() : await readSequencePage(source, candidate.relativePath, candidate.sequence, async file => {
             const stat = await checkedFile(root, file);
             if (!stat) throw Error('Frame changed.');
             return selectedSourceVersion(stat);
           }, signal);
           await assertSameSource();
           results.push({ ...candidate, sourceVersion, status: 'ready', sequence, ...(sequence.frames.length ? {
-            nextCommand: { name: 'asset.import', params: { paths: [root], imageSequence: { frames: sequence.frames, fps: 12 } } },
+            nextCommand: { name: 'asset.import', params: { paths: [root], imageSequence: { frames: sequence.frames, fps: 12, ...(sheet && { sheet }) } } },
           } : {}) });
           continue;
         }

@@ -3,6 +3,7 @@ import type { DesktopAutomationRendererRequest } from '../../shared/desktop-auto
 import { AssetImportServiceError, type AssetImportRevisionSnapshot, type AssetImportService } from '../services/AssetImportService';
 import { withVideoFrames } from './asset-import-video-frames';
 import type { LibraryVideoReader } from './desktop-automation-library';
+import { withSpriteSheet } from './asset-import-sprite-sheet';
 import { prepareImageSequence } from './asset-import-image-sequence';
 import { assetImportFailure } from './asset-import-result';
 
@@ -43,6 +44,9 @@ export function createDesktopAutomationAssetImporter(
       if (command.imageSequence) {
         if (command.paths.length !== 1 || command.referenceRange || command.expectedSourceVersion) {
           throw Error('请指定一个素材库目录和要导入的图片序列。');
+        }
+        if (command.imageSequence.sheet) {
+          return await withSpriteSheet(command.paths[0]!, command.imageSequence, command.session.instanceId, commitSequence);
         }
         return await commitSequence(await prepareImageSequence(command.paths[0]!, command.imageSequence, command.session.instanceId));
       }

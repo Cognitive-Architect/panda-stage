@@ -1,7 +1,7 @@
 import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { ANIMATION_MAX_FRAMES } from '../../domain/models/animation';
-import type { ImageSequencePage, ImageSequenceSummary, ImageSequenceWindow } from '../../shared/library-image-sequence-api';
+import type { ImageSequencePage, ImageSequenceSummary, ImageSequenceWindow, SpriteCell, SpriteGrid } from '../../shared/library-image-sequence-api';
 
 type Numbered = { name: string; number: number };
 type Sequence = { summary: ImageSequenceSummary; frames: Numbered[] };
@@ -46,6 +46,33 @@ export function siblingSequences(rows: readonly { name: string; directory: boole
     byFirst.set(frames[0]!.name, { frames, summary });
   }
   return byFirst;
+}
+
+/** One-based source numbers, reading left to right across each row. */
+export function spriteGridCells(layout: SpriteGrid, width: number, height: number) {
+  const { columns, rows, margin = 0, spacing = 0 } = layout;
+  const w = (width - 2 * margin - (columns - 1) * spacing) / columns;
+  const h = (height - 2 * margin - (rows - 1) * spacing) / rows;
+  if (w <= 0 || h <= 0 || !Number.isSafeInteger(w) || !Number.isSafeInteger(h)) {
+    throw Error('图集无法等分，请调整行列、留边或间距。');
+  }
+  const count = rows * columns;
+  return { count, cell(number: number): SpriteCell {
+    if (!Number.isSafeInteger(number) || number < 1 || number > count) throw Error('所选帧超出图集。');
+    return { x: margin + (number - 1) % columns * (w + spacing),
+      y: margin + Math.floor((number - 1) / columns) * (h + spacing), width: w, height: h };
+  } };
+}
+
+export function spriteGridPage(relativePath: string, sourceVersion: string, width: number, height: number,
+  layout: SpriteGrid, window: ImageSequenceWindow): ImageSequencePage {
+  const grid = spriteGridCells(layout, width, height);
+  const { offset = 0, limit = ANIMATION_MAX_FRAMES } = window;
+  const end = Math.min(grid.count, offset + limit);
+  const frames = Array.from({ length: Math.max(0, end - offset) }, (_, i) => ({ relativePath, sourceVersion, number: offset + i + 1 }));
+  return { prefix: path.posix.parse(relativePath).name, count: grid.count, first: 1, last: grid.count, missing: 0, duplicates: 0, issues: [],
+    sheet: { layout, width, height, cells: frames.map(frame => grid.cell(frame.number)) },
+    frames, next: end < grid.count ? end : null };
 }
 
 export async function readSequencePage(source: string, relativePath: string, window: ImageSequenceWindow,
