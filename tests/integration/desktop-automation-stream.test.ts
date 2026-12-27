@@ -1373,10 +1373,12 @@ it('resumes a watched projection from its verified base after starting a fresh C
 
 
 it.each([
-  { label: 'reuses mixed native key steps after saved takeover, recomputes affected scope and adopts once', damagedImage: false, propGraph: false },
-  { label: 'isolates a corrupt retained graph image and resumes independent steps after repair', damagedImage: true, propGraph: false },
-  { label: 'reuses native placed prop output by exact ID after media repair and protects unrelated native work', damagedImage: false, propGraph: true },
-])('$label', async ({ damagedImage, propGraph }) => {
+  { label: 'reuses mixed native key steps after saved takeover, recomputes affected scope and adopts once', scenario: 'keys' },
+  { label: 'isolates a corrupt retained graph image and resumes independent steps after repair', scenario: 'damaged-image' },
+  { label: 'reuses native placed prop output by exact ID after media repair and protects unrelated native work', scenario: 'prop' },
+  { label: 'resumes and verifies a prop beside a 16-image performer in one edit', scenario: 'prop-with-rig' },
+])('$label', async ({ scenario }) => {
+  const withRig = scenario === 'prop-with-rig';
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-mixed-sequence-'));
   const root = path.join(dir, 'original.pandastage');
   const projects = new ProjectService();
@@ -1384,6 +1386,17 @@ it.each([
   const fixture = buildBoneFixture();
   const boneId = randomUUID();
   const rigged = withBones(fixture.project, fixture.characterId, [{ id: boneId, parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 } }]);
+  if (withRig) {
+    // One legal 16-image performer plus a separate prop exceeds a single step's limit.
+    const actor = rigged.characters.find(row => row.id === fixture.characterId);
+    if (actor?.mode !== 'adaptive-parts') throw Error('fixture performer');
+    const part = actor.parts[0]!, image = rigged.assets.find(row => row.id === part.assetId)!;
+    actor.parts = Array.from({ length: 16 }, (_, drawOrder) => {
+      const assetId = randomUUID();
+      rigged.assets.push({ ...image, id: assetId, relativePath: 'part-' + drawOrder + '.png' });
+      return { ...part, assetId, partId: randomUUID(), drawOrder, source: { kind: 'manual', sourceId: 'piece-' + drawOrder } };
+    });
+  }
   const assets = await Promise.all(rigged.assets.map(async asset => {
     const relativePath = 'assets/' + asset.relativePath;
     if (asset.kind !== 'image') throw Error('fixture media');
@@ -1426,7 +1439,7 @@ it.each([
       edit: { kind: 'upsert', timeMs: 500, values: { 'transform.rotationDeg': 20 } } };
     const face = { name: 'character.face.keyframe', shotId: IDS.shot, layerId: IDS.layerChar,
       edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 15 } } };
-    if (propGraph) {
+    if (scenario === 'prop' || withRig) {
       const assetId = randomUUID(), propId = randomUUID(), producer = randomUUID(), consumer = randomUUID(), independent = randomUUID();
       const media = encodeRgbaPng({ width: 4, height: 4, data: new Uint8Array(64).fill(255) });
       const sha256 = createHash('sha256').update(media).digest('hex');
@@ -1445,7 +1458,7 @@ it.each([
       const startGraph = (planId: string, operations: object[]) => send({ kind: 'start-sequence',
         planId, goal: '补道具文件后续排', shotIds: [IDS.shot], steps, variant: { label: '新道具原生键', operations } });
       const first = randomUUID();
-      expect(await startGraph(first, [place, key, face])).toMatchObject({ ok: true });
+      expect(await startGraph(first, [place, key, withRig ? bone : face])).toMatchObject({ ok: true });
       expect(await readStatus(first, 'failed')).toMatchObject({ completed: 1, failureRetention: 'retained', steps: [
         { id: producer, status: 'failed' }, { id: consumer, status: 'blocked' }, { id: independent, status: 'ready' },
       ] });
@@ -1465,20 +1478,26 @@ it.each([
       expect(ready.steps[0].output.version).toBe(ready.steps[1].consumed.version);
       expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.some(row => row.id === propId)).toBe(false);
       const original = editorProjectStore.getSnapshot()!.project;
-      await writeFile(path.join(root, relativePath), Buffer.from('changed after rehearsal'));
+      const changedFile = path.join(root, withRig ? 'assets/part-15.png' : relativePath);
+      const savedImage = await readFile(changedFile);
+      await writeFile(changedFile, Buffer.from('changed after rehearsal'));
       expect(await send({ kind: 'confirm', setId: next, candidateId: ready.candidate.id })).toMatchObject({ ok: false });
       expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(original.shots);
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
-      await writeFile(path.join(root, relativePath), media);
+      await writeFile(changedFile, savedImage);
       expect(await send({ kind: 'confirm', setId: next, candidateId: ready.candidate.id })).toMatchObject({ ok: true, data: { changed: true } });
       const layers = editorProjectStore.getSnapshot()!.project.shots[0]!.layers;
       expect(layers.find(row => row.id === propId)).toMatchObject({ x: 320, y: 420, source: { kind: 'asset', assetId },
         shotMotion: { tracks: expect.arrayContaining([expect.objectContaining({ property: 'transform.offsetX', keys: expect.arrayContaining([
           expect.objectContaining({ timeMs: 500, value: 60 })]) })]) } });
+      if (withRig) expect(layers.find(row => row.id === fixture.layerId)?.shotMotion?.tracks).toContainEqual(
+        expect.objectContaining({ target: expect.objectContaining({ kind: 'character-bone', boneId }), property: 'transform.rotationDeg',
+          keys: expect.arrayContaining([expect.objectContaining({ timeMs: 500, value: 20 })]) }));
       expect(layers.find(row => row.id === IDS.layerAsset)).toEqual(original.shots[0]!.layers.find(row => row.id === IDS.layerAsset));
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
       expect(editorProjectStore.undo()).toBe(true);
       expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(original.shots);
+      if (withRig) return;
       // A successful native producer can be retained when its consumer fails.
       // A same-name existing prop is not the produced object.
       await reopen(); await bind();
@@ -1528,7 +1547,7 @@ it.each([
       expect(editorProjectStore.undo()).toBe(true);
       return;
     }
-    if (damagedImage) {
+    if (scenario === 'damaged-image') {
       // Retained independent branches survive one corrupt registered image.
       // Continuing does not bypass material verification or expose a candidate.
       await reopen(); await bind();
