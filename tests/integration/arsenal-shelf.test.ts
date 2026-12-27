@@ -81,13 +81,16 @@ it('reconnects only the same inspected contents after a change of timestamp or f
     libraryItemName: '演员/站立', frameIndex: 1, frameCount: 30, originalSize: { width: 124, height: 240 }, pngBase64: 'AAAA' };
   const keep = { type: 'keep', jobId: randomUUID(), previewId: randomUUID() } as const;
   try {
-    const saved = await db.run(root, keep, 'agent', () => current);
+    const saved = await db.run(root, keep, 'agent', () => ({ ...current, sourceDigest: undefined }));
     if (saved.kind !== 'shelf') throw Error('Missing selection');
     const id = saved.items[0]!.id;
     const action = { type: 'reconnect', id } as const;
     expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action }).success).toBe(true);
     expect(JSON.stringify(saved)).not.toContain(current.sourceDigest);
     await db.run(root, { type: 'edit', id, change: { decision: 'locked', note: '不要替换', tags: ['老版'] } }, 'director');
+    // The same frame was kept before the shelf recorded inspected digests.
+    expect(await db.run(root, keep, 'director', () => current)).toMatchObject({ items: [{ id, decision: 'locked', note: '不要替换' }] });
+    expect(await db.run(root, { type: 'list' }, 'agent')).toMatchObject({ items: [{ id }] });
     const old = await version('old.fla');
     expect(await db.run(root, action, 'agent')).toMatchObject({ items: [{ id, candidate: { sourceVersion: old },
       decision: 'locked', frameIndex: 1, note: '不要替换' }] });

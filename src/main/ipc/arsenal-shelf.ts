@@ -188,6 +188,13 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     const identity = keyFor(candidate, frameIndex, item.sourceDigest);
     const lookup = db.prepare('SELECT card FROM choices WHERE root=? AND identity=?');
     let row = lookup.get(root, identity);
+    if (!row && item.sourceDigest) {
+      // Upgrade only the exact pre-digest frame on a fresh explicit keep.
+      // Different versions, source files, symbols and frames stay separate.
+      const upgraded = db.prepare('UPDATE OR IGNORE choices SET identity=? WHERE root=? AND identity=?')
+        .run(identity, root, keyFor(candidate, frameIndex));
+      if (upgraded.changes) row = lookup.get(root, identity);
+    }
     if (!row) {
       const existing = db.prepare(`SELECT json_extract(card,'$.actor') AS actor FROM choices WHERE ` + sameSymbol +
         ` AND json_type(card,'$.actor')='text' LIMIT 1`).get(root, actorKey(candidate, libraryItemName));
