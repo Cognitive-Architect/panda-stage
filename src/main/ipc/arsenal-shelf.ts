@@ -9,7 +9,7 @@ import { HashService } from '../services/HashService';
 import { splitSelectedSourceVersion } from '../services/selected-source-version';
 import { isLibraryDescendant } from './desktop-automation-library-index';
 
-import { actorKey, keyFor, sameSymbol, savedDigest, ShelfNotice } from './arsenal-shelf-records';
+import { actorKey, keyFor, sameSymbol, savedDigest, ShelfNotice, symbolExpression } from './arsenal-shelf-records';
 import { transferShelf } from './arsenal-shelf-transfer';
 export { actorKey, ShelfNotice };
 
@@ -46,8 +46,14 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     if (!sqlite || (stat && !stat.isFile())) throw Error('本机选集暂不可用。');
     const db = new sqlite.DatabaseSync(file);
     try {
-      db.exec(`PRAGMA trusted_schema=OFF;
-        CREATE TABLE IF NOT EXISTS choices (
+      db.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;');
+      // Keep full commit durability for director choices. A local WAL avoids
+      // creating and deleting a rollback journal for each retained frame.
+      if (!file.startsWith('\\\\')) {
+        try { db.exec('PRAGMA journal_mode=WAL;'); }
+        catch { /* A redirected or locked profile can keep its current journal. */ }
+      }
+      db.exec(`CREATE TABLE IF NOT EXISTS choices (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, identity TEXT NOT NULL, card TEXT NOT NULL,
           image BLOB NOT NULL, UNIQUE(root,identity)
         ) STRICT;
@@ -55,6 +61,10 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
           id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL,
           UNIQUE(root,category,query)
         ) STRICT;`);
+      // New frames inherit only this symbol's assigned actor, even on a
+      // shelf with thousands of cards. Browsing still works without the index.
+      try { db.exec(`CREATE INDEX IF NOT EXISTS choices_actor ON choices(root, ${symbolExpression}, json_type(card,'$.actor'));`); }
+      catch { /* Fall back to scanning existing records. */ }
       handle = db;
       return db;
     } catch (e) { db.close(); throw e; }

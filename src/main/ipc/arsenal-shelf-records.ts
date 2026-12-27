@@ -10,9 +10,10 @@ export class ShelfNotice extends Error {}
 export function actorKey(source: Pick<ArsenalCard['candidate'], 'relativePath' | 'sourceVersion' | 'archiveEntry'>, name: string) {
   return JSON.stringify([source.relativePath, source.archiveEntry ?? null, source.sourceVersion, name]);
 }
-export const sameSymbol = `root=? AND json_array(json_extract(card,'$.candidate.relativePath'),
+export const symbolExpression = `json_array(json_extract(card,'$.candidate.relativePath'),
   json_extract(card,'$.candidate.archiveEntry'),json_extract(card,'$.candidate.sourceVersion'),
-  json_extract(card,'$.candidate.libraryItemName'))=?`;
+  json_extract(card,'$.candidate.libraryItemName'))`;
+export const sameSymbol = `root=? AND ${symbolExpression}=?`;
 
 // Old cards used metadata alone. New cards keep the inspection digest inside
 // the private database key, never in a renderer-provided field or thumbnail.
