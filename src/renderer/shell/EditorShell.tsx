@@ -2628,7 +2628,7 @@ export function EditorShell(): React.JSX.Element {
           ...projectTemplateMode.target, parentDirectory, projectName, operationId: crypto.randomUUID(), action: 'copy',
         };
         pendingHistoricalCopies.current.set(command.operationId, command);
-        setNewProjectStatus(pending ? '正在核对原副本…' : '正在核验历史原字节并保存独立副本…');
+        setNewProjectStatus(pending ? '正在核对原副本…' : '正在核对旧稿素材并保存独立副本…');
         try {
           const response = await window.pandaStage.recovery.copyProtected(command);
           if (!response.ok) {
