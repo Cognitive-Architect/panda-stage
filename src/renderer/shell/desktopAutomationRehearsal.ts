@@ -3089,7 +3089,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const retained = basis !== undefined ? set.batch.measurement : undefined;
       const maxNewMeasurements = ranking?.maxNewMeasurements ?? MAX_GRID_CANDIDATES;
       let newMeasurements = 0, reusedMeasurements = 0;
-      let stopReason: 'measurement-count' | 'measurement-time' | 'sufficient-benefit' | undefined;
+      let stopReason: RetainedBatchScreening['measurement']['stopReason'];
+      let bestError = Infinity, withoutImprovement = 0;
       const measurementStarted = performance.now();
       const remainingIds: string[] = [];
       const limit = action.limit ?? 5;
@@ -3157,10 +3158,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               reusedMeasurements++;
               score = weightRehearsalBatchMeasurement(cached.value, ranking);
             } else {
-              const reason = newMeasurements >= maxNewMeasurements ? 'measurement-count' :
+              const reason: typeof stopReason = stopReason ?? (newMeasurements >= maxNewMeasurements ? 'measurement-count' :
                 ranking.maxMeasurementMs !== undefined && performance.now() - measurementStarted >= ranking.maxMeasurementMs ? 'measurement-time' :
                 ranking.stopAtError !== undefined && ranked.filter(item => item.error !== undefined && item.error <= ranking.stopAtError!).length >= limit ?
-                  'sufficient-benefit' : undefined;
+                  'sufficient-benefit' :
+                ranking.stopAfterNoImprovement !== undefined &&
+                  withoutImprovement >= ranking.stopAfterNoImprovement ? 'no-improvement' : undefined);
               if (reason) {
                 stopReason ??= reason;
                 remainingIds.push(row.id);
@@ -3175,7 +3178,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           } else score = scoreRehearsalBatchCandidate(candidate.project, ranking);
           evidence.push({ id: row.id, version: candidate.version, ...score,
             status: score.error === undefined ? 'insufficient-evidence' : 'scored' });
-          if (score.error !== undefined) ranked.push({ row, version: candidate.version, tier: 0, error: score.error, score });
+          if (score.error !== undefined) {
+            // Rebuild from exact versioned measurements in this request's order.
+            // A new target or weights can change which candidate actually improved.
+            withoutImprovement = score.error < bestError ? 0 : withoutImprovement + 1;
+            bestError = Math.min(bestError, score.error);
+            ranked.push({ row, version: candidate.version, tier: 0, error: score.error, score });
+          }
           continue;
         }
         let tier = 0;

@@ -4,7 +4,7 @@ import type { Shot } from '../../domain/models/shot';
 import type { Project } from '../../domain/models/project';
 import { exportFrameIndexAtOrAfter, frameTimeMs } from '../../domain/timeline/frame-grid';
 import { DesktopRehearsalSchema, type DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { RehearsalBatchGridSchema, RehearsalBatchRankingSchema, ScreeningObservationBudgetSchema, ScreeningObservationEvidenceSchema, type ObserveRehearsalAction } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_GRID_CANDIDATES, RehearsalBatchGridSchema, RehearsalBatchRankingSchema, ScreeningObservationBudgetSchema, ScreeningObservationEvidenceSchema, type ObserveRehearsalAction } from '../../shared/desktop-automation-rehearsal-api';
 import { missingScreeningObservation } from '../../shared/screening-observation-coverage';
 import { RehearsalObservationControls } from './RehearsalObservationControls';
 import { Button, useConfirmDialog } from '../ui';
@@ -36,7 +36,8 @@ type Budget = z.infer<typeof BudgetView>;
 type SavedPlan = z.infer<typeof SavedPlans>[number];
 const reasonLabel: Record<string, string> = { 'image-budget': '累计画格已到上限', 'time-budget': '累计耗时已到上限',
   'outcome-unknown': '原任务尚未核验，不允许重放', ready: '可按原候选继续', 'measurement-count': '本轮测量次数已达上限',
-  'measurement-time': '本轮测量时间已达上限', 'sufficient-benefit': '已达到明确收益阈值' };
+  'measurement-time': '本轮测量时间已达上限', 'sufficient-benefit': '已达到明确收益阈值',
+  'no-improvement': '最佳误差未再降低，已暂停。' };
 
 const PAGE = 20;
 const values = (text: string) => text.split(/[,，]/u).map(value => value.trim() ? Number(value) : NaN);
@@ -99,6 +100,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
   const [observationNeighbors, setObservationNeighbors] = useState(false);
   const [imageLimit, setImageLimit] = useState('24'), [timeLimit, setTimeLimit] = useState('60');
   const [benefit, setBenefit] = useState(''), [measurementTime, setMeasurementTime] = useState('');
+  const [patience, setPatience] = useState('');
   const [savedPlans, setSavedPlans] = useState<SavedPlan[]>();
   const [savedReceipt, setSavedReceipt] = useState<{ id: string; generation?: number }>();
   const [budgetView, setBudgetView] = useState<Budget>();
@@ -121,6 +123,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
   const ranking = RehearsalBatchRankingSchema.safeParse({ allPrepared: true, maxNewMeasurements: 12,
     ...(observationNeighbors && { observationNeighbors: true }),
     ...(benefit.trim() && { stopAtError: Number(benefit) }), ...(measurementTime.trim() && { maxMeasurementMs: Number(measurementTime) }),
+    ...(budgetEnabled && patience.trim() && { stopAfterNoImprovement: Number(patience) }),
     geometry: { shotId: shot.id, layerId, frameIndex: Number(frame), target: { x: Number(targetX), y: Number(targetY) }, scalePx: 10, weight: Number(weight) },
     ...(sound && { sound: { shotId: shot.id, cueId: sound.cueId, clipId: sound.clipId, expectedOffsetMs: Number(soundOffset), scaleMs: 10, weight: Number(soundWeight) } }),
   });
@@ -295,6 +298,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
       const result = await run({ kind: 'batch-shortlist', setId: page.setId, limit: 5,
         ranking: { ...ranking.data, maxNewMeasurements }, ...(id && { retainScreening: { receiptId: id, expectedRevision: revision } }) });
       if (!alive.current) return;
+      setResumeNotice(undefined);
       setRank(result as unknown as Ranked); setRankRequest(rankingSignature);
       if (id && result.screeningReceiptId === id && result.restartCheckpoint === 'retained') {
         setSavedReceipt({ id });
@@ -358,7 +362,8 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
       try {
         const historical = await run({ kind: 'batch-screening-recall', receiptId: plan.receiptId, expectedRevision: revision });
         if (!alive.current) return;
-        const saved = z.object({ ranking: RehearsalBatchRankingSchema }).safeParse(historical.receipt);
+        const saved = z.object({ ranking: RehearsalBatchRankingSchema,
+          measurement: z.object({ stopReason: z.string().optional() }).optional() }).safeParse(historical.receipt);
         const authorizedSound = saved.success ? saved.data.ranking.sound : undefined;
         if (!saved.success || saved.data.ranking.geometry.shotId !== shot.id ||
             saved.data.ranking.geometry.scalePx !== 10 || saved.data.ranking.sound && saved.data.ranking.sound.scaleMs !== 10 ||
@@ -388,10 +393,12 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
         setLayerId(r.geometry.layerId); setFrame(String(r.geometry.frameIndex)); setTargetX(String(r.geometry.target.x));
         setTargetY(String(r.geometry.target.y)); setWeight(String(r.geometry.weight));
         setBenefit(r.stopAtError === undefined ? '' : String(r.stopAtError));
+        setPatience(r.stopAfterNoImprovement === undefined ? '' : String(r.stopAfterNoImprovement));
         setMeasurementTime(r.maxMeasurementMs === undefined ? '' : String(r.maxMeasurementMs));
         setSoundChoice(r.sound ? r.sound.cueId + ':' + r.sound.clipId : '');
         if (r.sound) { setSoundOffset(String(r.sound.expectedOffsetMs)); setSoundWeight(String(r.sound.weight)); }
-        setResumeNotice('已核对原计划；原测量不重做。可明确重排已有依据。');
+        const reason = saved.data.measurement?.stopReason;
+        setResumeNotice(reason && reasonLabel[reason] ? reasonLabel[reason] : '已核对原计划，可重排已有结果。');
         await read(run, plan.setId, 0);
       } finally { registering.current = false; }
     });
@@ -518,6 +525,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
             onChange={event => setTimeLimit(event.target.value)} /></label>
           <label>本轮测量毫秒上限（可选）<input type="number" min={0} max={10000} value={measurementTime} onChange={event => setMeasurementTime(event.target.value)} /></label>
           <label>足够收益：误差不高于（可选）<input type="number" min={0} max={100000} value={benefit} onChange={event => setBenefit(event.target.value)} /></label>
+          <label>连续几版无改善时暂停（可选）<input type="number" min={1} max={MAX_GRID_CANDIDATES - 1} value={patience} onChange={event => setPatience(event.target.value)} /></label>
           {savedReceipt && <p>原初选已留存{savedReceipt.generation !== undefined && ' · 第 ' + savedReceipt.generation + ' 轮'}；每次观察仍须明确点击。</p>}
           {budgetView && <p role="status">预约 {budgetView.reservedPictures}/{budgetView.imageLimit} 张，核验 {budgetView.acquiredPictures} 张；已核任务 {Math.round(budgetView.elapsedMs)} 毫秒 / {budgetView.timeLimitMs} 毫秒。{reasonLabel[budgetView.stopReason] ?? budgetView.stopReason}。历史字节摘要不表示当前还能播放或实际听过。</p>}
           {pendingJob && <><p role="status">原观察任务待核验；不会自动再取图。</p><Button disabled={disabled || stale} onClick={reconcile}>核对原观察任务</Button></>}
@@ -568,7 +576,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
         owned.current = undefined;
         try { await group.release(group.id); }
         catch (failure) { if (alive.current) owned.current = group; throw failure; }
-        if (alive.current) { setPage(undefined); setRank(undefined); setSavedReceipt(undefined); setBudgetView(undefined); setPendingJob(undefined); setBudgetEnabled(false); submittedJob.current = undefined; knownRejectedJob.current = undefined; }
+        if (alive.current) { setPage(undefined); setRank(undefined); setResumeNotice(undefined); setSavedReceipt(undefined); setBudgetView(undefined); setPendingJob(undefined); setBudgetEnabled(false); submittedJob.current = undefined; knownRejectedJob.current = undefined; }
       })}>结束整组（不再可重建）</Button>
     </section>}
     {confirmDialog}

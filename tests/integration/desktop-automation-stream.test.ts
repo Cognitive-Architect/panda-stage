@@ -3724,6 +3724,17 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
       .toMatchObject({ ok: true, data: { ranking: { measurement: {
         newMeasurements: 0, reusedMeasurements: 12, stopReason: 'sufficient-benefit', remainingIds: ids.slice(12),
       } } } });
+    // The offsets grow monotonically. Even after restarting, eleven scored
+    // alternatives failed to improve on the first one. Do not buy a new sample.
+    const stalledReceipt = randomUUID();
+    expect(await active.gui({ kind: 'batch-shortlist', setId, ranking: { ...ranking, stopAfterNoImprovement: 11 },
+      retainScreening: { receiptId: stalledReceipt, expectedRevision: active.revision } }))
+      .toMatchObject({ ok: true, data: { ranking: { measurement: {
+        newMeasurements: 0, reusedMeasurements: 12, stopReason: 'no-improvement', remainingIds: ids.slice(12),
+      } } } });
+    expect(await active.gui({ kind: 'batch-screening-recall', receiptId: stalledReceipt, expectedRevision: active.revision }))
+      .toMatchObject({ ok: true, data: { receipt: { ranking: { stopAfterNoImprovement: 11 },
+        measurement: { stopReason: 'no-improvement', remainingIds: ids.slice(12) } } } });
     const nextReceipt = randomUUID();
     expect(await active.gui({ kind: 'batch-shortlist', setId, ranking,
       retainScreening: { receiptId: nextReceipt, expectedRevision: active.revision } })).toMatchObject({ ok: true, data: {

@@ -168,6 +168,7 @@ export const RehearsalBatchRankingSchema = z.strictObject({
   // is atomic; time is checked at the next safe candidate boundary.
   maxMeasurementMs: z.int().min(0).max(10_000).optional(),
   stopAtError: z.number().min(0).max(100_000).optional(),
+  stopAfterNoImprovement: z.int().min(1).max(MAX_GRID_CANDIDATES - 1).optional(),
   observationNeighbors: z.literal(true).optional(),
   // A direction label alone cannot prove an actually different performance.
   diversity: z.strictObject({ minimumDistancePx: z.number().positive().max(100_000),
@@ -183,7 +184,9 @@ export const RehearsalBatchRankingSchema = z.strictObject({
 }).refine(row => Boolean(row.candidateIds) !== Boolean(row.allPrepared) &&
   (!row.diversity?.minimumOffsetMs || !!row.sound) &&
   (row.maxNewMeasurements === undefined && row.maxMeasurementMs === undefined && row.stopAtError === undefined || !!row.allPrepared) &&
-  (row.stopAtError === undefined || !row.diversity), 'Choose a bounded explicit list or all prepared rows; sound separation requires a sound clock, and a measurement budget requires all prepared rows.');
+  (row.stopAfterNoImprovement === undefined || !!row.allPrepared) &&
+  (row.stopAtError === undefined && row.stopAfterNoImprovement === undefined || !row.diversity),
+  'Measurement budgets require all prepared rows. Error-based stops cannot judge directional diversity.');
 export type RehearsalBatchRanking = z.infer<typeof RehearsalBatchRankingSchema>;
 const GridAxisFields = { label: z.string().trim().min(1).max(32), shotId: z.uuid() };
 const gridValues = <T extends z.ZodType<number | string>>(value: T) => z.array(value).min(2).max(MAX_GRID_CANDIDATES)
@@ -303,7 +306,7 @@ export const RetainedBatchScreeningSchema = z.strictObject({
   measurement: z.object({ maxNewMeasurements: z.int().nonnegative(), newMeasurements: z.int().nonnegative(),
     reusedMeasurements: z.int().nonnegative(), remainingIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES),
     status: z.enum(['paused-budget', 'eligible-complete']), provisional: z.boolean(),
-    stopReason: z.enum(['measurement-count', 'measurement-time', 'sufficient-benefit']).optional(),
+    stopReason: z.enum(['measurement-count', 'measurement-time', 'sufficient-benefit', 'no-improvement']).optional(),
     elapsedMeasurementMs: z.number().nonnegative().optional() }),
   preparation: z.object({ readyIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES), failedIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES),
     pendingIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES), releasedIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES) }),

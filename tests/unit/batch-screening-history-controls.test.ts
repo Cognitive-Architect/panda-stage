@@ -4,7 +4,52 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { BatchGridControls } from '../../src/renderer/shell/BatchGridControls';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import { buildProject } from './domain/testProject';
+import { buildProject, IDS } from './domain/testProject';
+
+it('restores the no-improvement pause once and removes that notice when the next ranking succeeds', async () => {
+  const shot = buildProject().shots[0]!, setId = crypto.randomUUID(), receiptId = crypto.randomUUID();
+  const ranking = { allPrepared: true, stopAfterNoImprovement: 1, geometry: { shotId: shot.id, layerId: IDS.layerAsset,
+    frameIndex: 0, target: { x: 510, y: 600 }, scalePx: 10, weight: 1 } };
+  let pending: Promise<void> | undefined;
+  const dispatch: ComponentProps<typeof BatchGridControls>['dispatch'] = task => {
+    pending = task(async action => {
+      if (action.kind === 'batch-screening-list') return { status: 'screening-list', rows: [
+        { receiptId, setId, goal: '上次初选', generation: 1, ready: 7, pending: 0, status: 'checkpoint' }] };
+      if (action.kind === 'batch-screening-recall') return { receipt: { generation: 1, ranking,
+        measurement: { stopReason: 'no-improvement' } }, candidateAvailability: 'verified-current-grid',
+        resumeStatus: 'verified-restored-continuation-candidate' };
+      if (action.kind === 'batch-status') return { setId, revision: 1, total: 7, ready: 7, pending: 0, failed: 0, released: 0, rows: [], nextOffset: null };
+      if (action.kind === 'batch-shortlist') {
+        expect(action.ranking?.stopAfterNoImprovement).toBeUndefined();
+        return { setId, revision: 1, screeningReceiptId: action.retainScreening?.receiptId,
+          restartCheckpoint: 'retained', recommendations: [], ranking: { screening: [], measurement: { reusedMeasurements: 2, newMeasurements: 5 } } };
+      }
+      throw Error('Unexpected command');
+    });
+  };
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const click = (label: string) => act(async () => {
+    const target = [...host.querySelectorAll('button')].find(item => item.textContent === label)!;
+    expect(target.disabled).toBe(false); target.click(); await pending;
+  });
+  try {
+    await act(async () => root.render(createElement(BatchGridControls, { shot, fps: 24, revision: 1, disabled: false, dispatch, release: async () => {} })));
+    await click('查看留存初选'); await click('核对并恢复');
+    expect(host.textContent).toContain('最佳误差未再降低，已暂停');
+    const field = [...host.querySelectorAll('label')].find(label => label.textContent?.includes('连续几版无改善'))!.querySelector('input')!;
+    expect(field.value).toBe('1');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click('按本轮预算初选');
+    expect(host.textContent).toContain('新增测量 5');
+    expect(host.textContent).not.toContain('最佳误差未再降低，已暂停');
+  } finally {
+    await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
+  }
+});
 
 it('offers explicit compaction of listed superseded settled receipts without deleting the current cursor', async () => {
   const project = buildProject();
