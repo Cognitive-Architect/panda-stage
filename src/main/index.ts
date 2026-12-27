@@ -683,7 +683,7 @@ async function initialize(): Promise<void> {
       const cacheBytes = volume && volume.bavail * volume.bsize < LOW_IDLE_DISK_BYTES
         ? await exportService?.reclaimIdlePixels(canContinue) ?? 0 : 0;
       return { expiredCandidates, cacheBytes };
-    });
+    }, visualReuse);
   }
   try {
     const profile = app.getPath('userData');

@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { startVisualReuse } from '../../src/main/services/visual-reuse-startup';
+import { IdleRenderService } from '../../src/main/services/IdleRenderService';
+import { ExportResourceResponseSchema } from '../../src/shared/export-resources';
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -25,6 +27,31 @@ const pendingGpu = {
   gpuDevice: [{ active: false, vendorId: 0, deviceId: 0 }],
   auxAttributes: { inProcessGpu: true, glImplementationParts: '(gl=none,angle=none)', skiaBackendType: 'None' },
 };
+
+it('skips idle preparation and prediction after GPU loss without mistaking an uninitialized GPU for permanent loss', async ({ onTestFinished }) => {
+  vi.stubEnv('VITE_DEV_SERVER_URL', '');
+  const f = await fixture(true);
+  onTestFinished(() => rm(f.root, { recursive: true, force: true }));
+  f.gpu.mockResolvedValueOnce(pendingGpu);
+  const reuse = f.start();
+  await reuse.ready;
+  const prepare = vi.fn(async (): Promise<never> => { throw Error('disabled route'); });
+  const service = new IdleRenderService(prepare, () => true, undefined, undefined, undefined, reuse);
+  const target = { root: f.root, projectId: 'mock', instanceId: 1, revision: 1 };
+  const plan = { kind: 'schedule', scope: { kind: 'project' }, mode: 'full', hints: { followEditor: true } } as const;
+  vi.useFakeTimers();
+  try {
+    expect(service.command(target, plan)).toMatchObject({ phase: 'waiting', prediction: { limit: 2 } });
+    reuse.invalidate();
+    service.rendererInvalidated();
+    const skipped = { phase: 'skipped', result: { reason: 'gpu-lost' }, prediction: { limit: 0, pendingSlots: 0 } };
+    const status = service.command(target, { kind: 'status' });
+    expect(ExportResourceResponseSchema.parse({ kind: 'idle', data: status })).toMatchObject({ data: skipped });
+    expect(service.command(target, plan)).toMatchObject(skipped);
+    await vi.advanceTimersByTimeAsync(18_000);
+    expect(prepare).not.toHaveBeenCalled();
+  } finally { service.stop(); vi.useRealTimers(); }
+});
 
 it('recovers the same packaged identity after Chromium initially reports an uninitialized GPU', async ({ onTestFinished }) => {
   vi.stubEnv('VITE_DEV_SERVER_URL', '');

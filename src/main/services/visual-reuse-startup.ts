@@ -95,7 +95,7 @@ export function startVisualReuse(app: VisualRuntime, window: { readonly visualCa
   let ready = probe();
   let retried = false;
   return {
-    visualIntermediate, readVisualEpoch, get ready() { return ready; },
+    visualIntermediate, readVisualEpoch, get ready() { return ready; }, get invalidated() { return invalidated; },
     async retryAfterWindowLoad() {
       await ready;
       if (invalidated || retried || (reason !== 'gpu-uninitialized' && reason !== 'gpu-info-timeout')) return;

@@ -86,7 +86,7 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
   const total = cache ? cache.encodedBytes + cache.frameBytes + cache.pixelBytes : 0;
   return <div className="export-resource-controls">
     {active && <div>
-      <span>{scope === 'project' ? '全片' : scope === 'range' ? '选段' : '单镜头'} · {modeNames[idle.mode ?? 'balanced']} · {phases[idle.phase]}</span>
+      <span>{scope === 'project' ? '全片' : scope === 'range' ? '选段' : '单镜头'} · {modeNames[idle.mode ?? 'balanced']} · {idle.phase === 'skipped' && idle.result?.reason === 'gpu-lost' ? '显卡进程退出，重启应用后重试' : phases[idle.phase]}</span>
       {working && <IconButton variant="secondary" disabled={pending}
         title={paused ? '继续准备' : '暂停准备'} aria-label={paused ? '继续准备' : '暂停准备'}
         icon={paused ? <Play size={15} /> : <Pause size={15} />} onClick={() => run({ kind: paused ? 'resume' : 'pause' })} />}
