@@ -632,12 +632,16 @@ describe('F1-03 FLA Part Character commit', () => {
     expect(status).toMatchObject({ ok: true, status: 'COMMITTED', result: { project: result.project } });
   });
 
-  it('recovers a saved operation after a process interruption before the journal commit marker', async () => {
-    const h = await harness();
+  it.each([2, 25])('recovers all %i character parts after interruption before the journal commit marker', async count => {
+    const h = await harness({ bytes: Array.from({ length: count }, (_, i) => png(i + 1)) });
     const result = fullResult(await h.createService().commit(h.request()));
     const journalStore = new FlaCharacterCreateJournalService();
     const committedJournal = await journalStore.read(h.projectRoot, OPERATION_ID);
     if (!committedJournal) throw new Error('Expected a durable Character creation journal.');
+    expect(committedJournal.files).toHaveLength(count);
+    const actor = result.project.characters[0];
+    if (actor?.mode !== 'adaptive-parts') throw new Error('Expected editable parts');
+    expect(actor.parts).toHaveLength(count);
     await journalStore.write(h.projectRoot, { ...committedJournal, phase: 'saving' });
 
     const restartedService = h.createService();
