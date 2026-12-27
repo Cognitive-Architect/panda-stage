@@ -4459,12 +4459,12 @@ export function EditorShell(): React.JSX.Element {
                             onCreateCharacterFromGraphic={createFlaCharacterFromGraphic}
                             onCreateGenesisActor={typeof window.pandaStage?.assets?.createGenesisActor === 'function' ? createGenesisActor : undefined}
                             onImportGraphicInstance={importFlaGraphicInstance}
-                            onPlaceFlaSymbol={(input, shotId, before) => placeLibrarySymbol(input, shotId, before, async current => {
+                            onPlaceFlaSymbol={(input, shotId, before, placement) => placeLibrarySymbol(input, shotId, before, async current => {
                               session.assertNoControllerTransition();
                               const synced = await session.syncAutosave(current);
                               if (synced && !synced.ok) throw Error(synced.error.message);
                               session.assertNoControllerTransition();
-                            })}
+                            }, placement)}
                             onQueryFlaCharacterCreateStatus={queryFlaCreateStatus}
                             flaCharacterRecoveryRecord={flaCharacterRecoveryRecord}
                             onQueryPendingFlaCharacterCreateStatus={queryPendingFlaCreateStatus}

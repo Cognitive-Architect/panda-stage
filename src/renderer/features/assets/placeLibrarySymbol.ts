@@ -4,11 +4,12 @@ import { shotStore } from '../../stores/shotStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { commitFlaGraphicInstanceWithLease } from '../fla-import/fla-graphic-instance-import';
+import type { TrialBox } from './arsenalStaging';
 
-export type PlaceLibrarySymbol = (input: FlaLibraryPrepared, shotId: string, snapshot: EditorProjectSnapshot) => Promise<void>;
+export type PlaceLibrarySymbol = (input: FlaLibraryPrepared, shotId: string, snapshot: EditorProjectSnapshot, placement?: TrialBox) => Promise<void>;
 
 export async function placeLibrarySymbol(input: FlaLibraryPrepared, shotId: string, snapshot: EditorProjectSnapshot,
-  synchronize: (snapshot: EditorProjectSnapshot) => Promise<void>) {
+  synchronize: (snapshot: EditorProjectSnapshot) => Promise<void>, placement?: TrialBox) {
   const openInstanceId = store.getProjectInstanceId();
   const shot = snapshot.project.shots.find(item => item.id === shotId);
   const stale = '工程或镜头已变化，请重新确认。';
@@ -23,7 +24,7 @@ export async function placeLibrarySymbol(input: FlaLibraryPrepared, shotId: stri
   };
   if (input.mode === 'graphic') {
     const response = await commitFlaGraphicInstanceWithLease({ store, snapshot, openInstanceId, shotId,
-      preview: input.plan, unitId: input.plan.unitId, startTimeMs, commandLabel: '放入原生元件',
+      placement, preview: input.plan, unitId: input.plan.unitId, startTimeMs, commandLabel: '放入原生元件',
       staleSnapshotMessage: stale, mismatchedSessionMessage: stale, beforeCommit: synchronize,
       commitGraphicInstance: request => api.commitGraphicInstance(request) });
     select(response.layerId);
@@ -38,10 +39,10 @@ export async function placeLibrarySymbol(input: FlaLibraryPrepared, shotId: stri
     const result = input.mode === 'snapshot'
       ? await api.staticSnapshotCommit({ ...common, format: 'fla-static-snapshot-commit', sessionId: input.sessionId,
         confirmedPreviewRequestId: input.confirmedPreviewRequestId, target: input.target, source: input.source,
-        preview: input.preview, placement: { shotId } })
+        preview: input.preview, placement: { shotId, ...placement } })
       : await api.frameSequenceCommit({ ...common, format: 'fla-frame-sequence-commit', ...input.manifest,
         confirmedSequenceRequestId: input.manifest.sequence.requestId, importAsAnimation: true,
-        placement: { shotId, startTimeMs } });
+        placement: { shotId, startTimeMs, ...placement } });
     if (!result.ok) throw Error(result.error.message);
     if (result.placement?.shotId !== shotId || result.baseRevision !== baseRevision) {
       throw Error('未能核对入镜结果，请先查看已保存的镜头。');

@@ -11,7 +11,7 @@ type Group = NonNullable<Extract<ArsenalShelfAction, { type: 'list' }>['group']>
 const groups = { active: '本轮保留', favorites: '收藏', approved: '已认可', excluded: '本轮排除' };
 
 export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revision }: {
-  invoke: Invoke; onPick(card: ArsenalCard): void; isSelected(card: ArsenalCard): boolean;
+  invoke: Invoke; onPick(card: ArsenalCard, resolve: () => Promise<ArsenalCard['candidate']>): void; isSelected(card: ArsenalCard): boolean;
   locked: boolean; query: string; revision: number;
 }) {
   const [group, setGroup] = useState<Group>('active');
@@ -47,20 +47,13 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
     return () => { ticket.current++; };
   }, [group, revision, invoke]);
 
-  async function choose(card: ArsenalCard) {
-    const id = ++ticket.current;
-    setBusy(true);
-    setError('');
-    try {
-      const result = await invoke({ kind: 'shelf', action: { type: 'reconnect', id: card.id } });
-      if (ticket.current !== id) return;
-      const next = result?.kind === 'shelf' && result.items[0];
-      if (!next || next.id !== card.id) throw Error('请刷新选集。');
-      setItems(rows => rows.map(row => row.id === card.id ? next : row));
-      onPick(next);
-    } catch (e) {
-      if (ticket.current === id) setError(e instanceof Error ? e.message : '来源已变化，请重新精查。');
-    } finally { if (ticket.current === id) setBusy(false); }
+  async function reconnect(card: ArsenalCard) {
+    const id = ticket.current;
+    const result = await invoke({ kind: 'shelf', action: { type: 'reconnect', id: card.id } });
+    const next = result?.kind === 'shelf' && result.items[0];
+    if (!next || next.id !== card.id || ticket.current !== id) throw Error('请刷新选集。');
+    setItems(rows => rows.map(row => row.id === card.id ? next : row));
+    return next.candidate;
   }
 
   async function change(action: Edit, before?: ArsenalCard) {
@@ -106,7 +99,7 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
     <div className="arsenal-shelf-list" data-compare={pair}>
       {matches.map((card, index) => <ShelfItem key={card.id} card={card} invoke={invoke}
         motion={motion} hover={() => motion.start(pair ? matches.slice(index - index % 2, index - index % 2 + 2) : [card])}
-        press={() => void choose(card)} selected={isSelected(card)} locked={busy || locked}
+        press={() => onPick(card, () => reconnect(card))} selected={isSelected(card)} locked={busy || locked}
         checked={compared.includes(card.id)} compare={() => {
           setPair(false);
           setCompared(previous => previous.includes(card.id) ? previous.filter(id => id !== card.id) : [...previous, card.id]);
