@@ -328,6 +328,9 @@ export class HiddenWindowManager {
         if (this.frameTiming) {
           hiddenUrl.searchParams.set(EXPORT_FRAME_TIMING_QUERY_PARAM, 'true');
         }
+        if (process.env.PANDA_STAGE_EXPORT_DIRECT_PAINTER === '0') {
+          hiddenUrl.searchParams.set('directPainter', '0');
+        }
         await window.loadURL(hiddenUrl.toString());
       } else {
         const query = {
@@ -337,6 +340,9 @@ export class HiddenWindowManager {
           ...(this.dirtyRects ? { [EXPORT_DIRTY_RECTS_QUERY_PARAM]: 'true' } : {}),
           ...(this.frameTiming
             ? { [EXPORT_FRAME_TIMING_QUERY_PARAM]: 'true' }
+            : {}),
+          ...(process.env.PANDA_STAGE_EXPORT_DIRECT_PAINTER === '0'
+            ? { directPainter: '0' }
             : {}),
         };
         await window.loadFile(
