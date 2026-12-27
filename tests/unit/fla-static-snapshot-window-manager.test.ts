@@ -175,7 +175,7 @@ describe('FlaStaticSnapshotWindowManager — physical cancellation (Corrective C
       const window = latestWindow();
       makeReady(window, mgr);
       await flush();
-      mgr.markResult(window.webContents.id, { requestId, png: [1, 2, 3], width: 8, height: 8 });
+      mgr.markResult(window.webContents.id, { requestId, png: new Uint8Array([1, 2, 3]), width: 8, height: 8 });
       expect((await output).width).toBe(8);
       return window;
     };
