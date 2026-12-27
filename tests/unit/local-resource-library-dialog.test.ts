@@ -213,6 +213,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
       expect(document.querySelector('.arsenal-shelf img')?.getAttribute('src')).toBe('data:image/png;base64,DDDD');
     } finally { vi.useRealTimers(); }
     await act(async () => pick.click());
+    expect(button('加入选集')).toBeDefined();
     expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token, operation: {
       kind: 'shelf', action: { type: 'reconnect', id: version } } });
     expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token, operation: {

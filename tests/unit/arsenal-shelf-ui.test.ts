@@ -2,16 +2,31 @@
 import { act, createElement, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { comparisonBox } from '../../src/renderer/features/assets/ArsenalCompare';
 import { ArsenalShelf } from '../../src/renderer/features/assets/ArsenalShelf';
 import type { Invoke } from '../../src/renderer/features/assets/FlaPictureGrid';
 import type { ArsenalCard, ArsenalFilter } from '../../src/shared/fla-library-api';
+
+it('aligns visible feet despite transparent margins and preserves ratios in original-size mode', () => {
+  const actor = { width: 1000, height: 2000, area: { x: .2, y: .25, width: .6, height: .5 } };
+  const prop = { width: 1800, height: 500, area: { x: 0, y: 0, width: 1, height: 1 } };
+  const a = comparisonBox(actor, prop, false), b = comparisonBox(prop, actor, false);
+  expect(a.height * .5).toBeCloseTo(b.height);
+  expect(a.top + a.height * .75).toBeCloseTo(b.top + b.height);
+  expect(b.left).toBeGreaterThanOrEqual(0);
+  expect(b.left + b.width).toBeLessThanOrEqual(100);
+  const x = comparisonBox(actor, prop, true), y = comparisonBox(prop, actor, true);
+  expect(x.height * .5 / y.height).toBeCloseTo(2);
+  expect(x.left + x.width / 2).toBeCloseTo(50);
+  expect(x.top + x.height * .75).toBeCloseTo(y.top + y.height);
+});
 
 it('saves a live search, adds tags without replacing earlier labels, and undoes the batch', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   let filters: ArsenalFilter[] = [];
   const cards: ArsenalCard[] = ['侠客', '女侠'].map((libraryItemName, index) => ({
     id: crypto.randomUUID(), source: 'agent', candidate: { libraryItemName, code: 'AAAA000' + index, relativePath: 'a.fla', sourceVersion: '1' },
-    frameIndex: 0, frameCount: 1, decision: 'keep', favorite: false, approved: false, note: '', tags: [libraryItemName],
+    frameIndex: 0, frameCount: 1, originalSize: { width: 150, height: 250 }, decision: 'keep', favorite: false, approved: false, note: '', tags: [libraryItemName],
   }));
   const invoke: Invoke = vi.fn(async op => {
     if (op.kind !== 'shelf') return null;
@@ -39,6 +54,14 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
     await click('保存智能集合');
     expect(filters).toMatchObject([{ query: '侠', group: 'active' }]);
     await click('加入对比'); await click('加入对比', 1);
+    const toggleCompare = async (label: string) => act(async () => [...el.querySelectorAll('button')].find(b => b.textContent === label)!.click());
+    await toggleCompare('对比 2');
+    await click('原图比例');
+    expect(el.querySelector('[aria-label=原图比例]')?.getAttribute('aria-pressed')).toBe('true');
+    await click('同步放大');
+    expect(el.querySelector('[aria-label=同步放大]')?.getAttribute('aria-pressed')).toBe('true');
+    await toggleCompare('返回选集');
+    expect(el.querySelector('[aria-label=同步放大]')).toBeNull();
     await click('批量编辑');
     const tags = el.querySelector<HTMLInputElement>('[aria-label=批量标签]')!;
     tags.value = '夜景、侠客、夜景';

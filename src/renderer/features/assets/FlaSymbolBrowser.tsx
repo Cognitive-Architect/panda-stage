@@ -558,9 +558,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             <IconButton aria-label="演员档案" title="演员档案" variant={actor ? 'primary' : 'secondary'}
               aria-pressed={!!actor} disabled={!!activity} icon={<UserRoundSearch size={16} />}
               onClick={() => { if (actor) closeActor(); else { setActorQuery(''); setActor({ anchor: selected, frame }); } }} />
-            {(!viewingShelf || actor) && <IconButton aria-label="加入选集" title={kept === preview.previewId ? '已保留' : '加入选集'}
+            <IconButton aria-label="加入选集" title={kept === preview.previewId ? '已保留' : '加入选集'}
               variant="secondary" aria-pressed={kept === preview.previewId} disabled={!!activity}
-              icon={kept === preview.previewId ? <Check size={16} /> : <BookmarkPlus size={16} />} onClick={() => void keep()} />}
+              icon={kept === preview.previewId ? <Check size={16} /> : <BookmarkPlus size={16} />} onClick={() => void keep()} />
             <select aria-label="目标镜头" value={shotId} disabled={!!activity} onChange={e => setShotId(e.target.value)}>
               {!snapshot.project.shots.length && <option value="">请先创建镜头</option>}
               {snapshot.project.shots.map(shot => <option key={shot.id} value={shot.id}>{shot.name}</option>)}

@@ -4,6 +4,7 @@ import type { ArsenalCard, ArsenalFilter, ArsenalShelfAction } from '../../../sh
 import { Button, IconButton } from '../../ui';
 import type { Invoke } from './FlaPictureGrid';
 import { ArsenalBatch, editCard, parseTags, type BatchEdit } from './ArsenalBatch';
+import { panComparison, useComparison } from './ArsenalCompare';
 import { useArsenalMotion } from './useArsenalMotion';
 import './arsenal-shelf.css';
 
@@ -20,6 +21,7 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
   const [next, setNext] = useState<number | null>(null);
   const [compared, setCompared] = useState<string[]>([]);
   const [pair, setPair] = useState(false);
+  const comparison = useComparison();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [undo, setUndo] = useState<Edit | BatchEdit[]>();
@@ -150,6 +152,7 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
         icon={<RefreshCw size={16} />} onClick={() => void read()} />
       <IconButton aria-label="悬停试播" aria-pressed={motion.enabled} title={motion.enabled ? '关闭悬停试播' : '开启悬停试播'}
         icon={<Play size={16} />} variant={motion.enabled ? 'primary' : 'secondary'} onClick={motion.toggle} />
+      {pair && comparison.tools(selection.some((item, index) => index % 2 === 0 && !!item.originalSize && !!selection[index + 1]?.originalSize))}
       {undo && <IconButton aria-label="撤销选集修改" title="撤销选集修改" variant="secondary"
         disabled={busy} icon={<Undo2 size={16} />} onClick={() => void (Array.isArray(undo) ? applyBatch(undo, true) : change(undo))} />}
       {!!compared.length && <IconButton aria-label="批量编辑" title="批量编辑" aria-pressed={batch}
@@ -165,6 +168,7 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
     {error && <span role="alert">{error}</span>}
     <div className="arsenal-shelf-list" data-compare={pair}>
       {matches.map((card, index) => <ShelfItem key={card.id} draggable={draggable} card={card} invoke={invoke}
+        comparison={pair ? comparison : undefined} peer={pair ? matches[index % 2 ? index - 1 : index + 1] : undefined}
         motion={motion} hover={() => motion.start(pair ? matches.slice(index - index % 2, index - index % 2 + 2) : [card])}
         press={() => onPick(card, () => reconnect(card))} selected={isSelected(card)} locked={busy || locked}
         checked={compared.includes(card.id)} compare={() => {
@@ -177,7 +181,8 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
   </div>;
 }
 
-function ShelfItem({ card, invoke, selected, press, checked, compare, edit, locked, motion, hover, draggable }: {
+function ShelfItem({ card, invoke, selected, press, checked, compare, edit, locked, motion, hover, draggable, comparison, peer }: {
+  comparison?: ReturnType<typeof useComparison>; peer?: ArsenalCard;
   draggable?: boolean; motion: ReturnType<typeof useArsenalMotion>; hover(): void;
   card: ArsenalCard; invoke: Invoke; selected: boolean; press(): void;
   checked: boolean; compare(): void; edit(patch: Edit['change']): void; locked: boolean;
@@ -208,10 +213,14 @@ function ShelfItem({ card, invoke, selected, press, checked, compare, edit, lock
   return <article ref={element} data-active={selected || checked || note}>
     <button draggable={draggable && !locked} className="arsenal-shelf-item" title={[name, frame, card.actor, relativePath, card.note].filter(Boolean).join('\n')}
       aria-label={'选集 ' + name + ' ' + frame} aria-pressed={selected} disabled={locked}
-      onPointerEnter={hover} onPointerMove={motion.move} onPointerLeave={motion.stop} onPointerCancel={motion.stop}
+      onPointerEnter={comparison?.zoom ? undefined : hover} onPointerMove={comparison?.zoom ? panComparison : motion.move} onPointerLeave={motion.stop} onPointerCancel={motion.stop}
       onClick={() => { motion.stop(); press(); }}>
-      <span className="arsenal-shelf-art">
-        {picture && <img src={'data:image/png;base64,' + picture} alt="" draggable={false} />}
+      <span className="arsenal-shelf-art" data-bg={comparison?.background}>
+        <span className="arsenal-shelf-view" data-zoom={comparison?.zoom}>
+          {picture && <img key={comparison ? 'compare' : 'cover'} src={'data:image/png;base64,' + picture}
+            style={comparison?.style(card, peer)} alt="" draggable={false}
+            onLoad={event => comparison?.measure(card.id, event.currentTarget, sample?.originalSize ?? card.originalSize)} />}
+        </span>
         {card.decision === 'locked' && <Lock size={16} />}
       </span>
       <span className="arsenal-caption">{name}</span>

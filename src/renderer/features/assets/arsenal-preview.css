@@ -29,12 +29,14 @@
   touch-action: none;
   cursor: grab;
   user-select: none;
+}
+.arsenal-viewport, .arsenal-shelf-art[data-bg=checker] {
   background: repeating-conic-gradient(var(--ui-color-surface-app) 0 25%, var(--ui-color-surface-work) 0 50%) 0 / 32px 32px;
 }
 .arsenal-viewport:active { cursor: grabbing; }
 .arsenal-viewport[data-crop=true] { cursor: crosshair; }
 .arsenal-viewport[data-bg=dark] { background: var(--ui-color-surface-app); }
-.arsenal-viewport[data-bg=light] { background: var(--ui-color-text-primary); color: var(--ui-color-surface-app); }
+.arsenal-viewport[data-bg=light], .arsenal-shelf-art[data-bg=light] { background: var(--ui-color-text-primary); color: var(--ui-color-surface-app); }
 .arsenal-view-frame { position: relative; flex: none; overflow: hidden; pointer-events: none; }
 .arsenal-view-frame img { display: block; width: 100%; height: 100%; }
 .arsenal-region {

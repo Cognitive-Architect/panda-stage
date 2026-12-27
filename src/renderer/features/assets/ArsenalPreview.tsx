@@ -46,7 +46,7 @@ const aspects = [
   ['composition', '构图', '比较颜色在画面中的位置'],
 ] as const;
 
-const backgrounds = [['checker', '棋盘背景', Grid2X2], ['dark', '深色背景', Moon], ['light', '浅色背景', Sun]] as const;
+export const backgrounds = [['checker', '棋盘背景', Grid2X2], ['dark', '深色背景', Moon], ['light', '浅色背景', Sun]] as const;
 export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, cropping, message, fullscreen }: {
   fullscreen?: boolean;
   label: string; png?: string; file?: File; onClose(): void; onStep?(direction: number): void;
