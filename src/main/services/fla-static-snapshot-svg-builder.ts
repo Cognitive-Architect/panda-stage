@@ -103,6 +103,7 @@ import {
   adaptFlaXflDisplaySource,
   adaptFlaXflDisplaySourceCooperatively,
   getFlaXflDirectChildren,
+  currentFlaFrameBatch,
   type FlaStaticSnapshotDisplaySourceExecution,
   type FlaStaticSnapshotDisplaySource,
 } from './fla-static-snapshot-display-list-adapter';
@@ -526,7 +527,40 @@ interface ParsedShape {
   readonly issue: ShapeParseIssue | null;
 }
 
+// Cache source geometry only. Frame-specific transforms, masks, gradient ids
+// and every composition budget are evaluated on each visit as before.
+type ShapeBatch = {
+  shapes: Map<string, ParsedShape>;
+  chars: number;
+  commands: number;
+  paths: WeakMap<ParsedShape, StyleAwareShapeRepresentation>;
+  fills: WeakMap<StyleAwareShapeRepresentation, ReconstructedFills>;
+};
+const batches = new WeakMap<object, ShapeBatch>();
+function currentShapes() {
+  const key = currentFlaFrameBatch();
+  if (!key) return;
+  let batch = batches.get(key);
+  if (!batch) {
+    batch = { shapes: new Map(), chars: 0, commands: 0, paths: new WeakMap(), fills: new WeakMap() };
+    batches.set(key, batch);
+  }
+  return batch;
+}
+
 function parseShapeAt(block: string): ParsedShape {
+  const batch = currentShapes();
+  const existing = batch?.shapes.get(block);
+  if (existing) return existing;
+  const shape = parseShapeBlock(block);
+  if (batch && !shape.issue && batch.chars + block.length <= 6 * 1024 * 1024 && batch.shapes.size < 8192) {
+    batch.shapes.set(block, shape);
+    batch.chars += block.length;
+  }
+  return shape;
+}
+
+function parseShapeBlock(block: string): ParsedShape {
   const fillStyles: ParsedShapeStyle[] = [];
   const strokeStyles: ParsedShapeStyle[] = [];
   const edgeStrings: ParsedShapeEdge[] = [];
@@ -643,6 +677,9 @@ function buildStyleAwareShapeRepresentation(
   shape: ParsedShape,
   shapeId: string,
 ): { readonly ok: true; readonly representation: StyleAwareShapeRepresentation } | BuildSvgFailure {
+  const batch = currentShapes();
+  const ready = batch?.paths.get(shape);
+  if (ready) return { ok: true, representation: ready };
   if (shape.issue) {
     return { ok: false, code: shape.issue.code, message: `Shape ${shapeId}: ${shape.issue.message}` };
   }
@@ -725,18 +762,13 @@ function buildStyleAwareShapeRepresentation(
     }
   }
 
-  return {
-    ok: true,
-    representation: {
-      fillStyles: shape.fillStyles,
-      strokeStyles: shape.strokeStyles,
-      edgeReferences,
-      commands,
-      styleRuns,
-      styleChanges,
-      styleSourceChars,
-    },
-  };
+  const representation = { fillStyles: shape.fillStyles, strokeStyles: shape.strokeStyles, edgeReferences,
+    commands, styleRuns, styleChanges, styleSourceChars };
+  if (batch && batch.commands + commands.length <= 200_000) {
+    batch.paths.set(shape, representation);
+    batch.commands += commands.length;
+  }
+  return { ok: true, representation };
 }
 
 type FillDrawCommand = Extract<DecodedEdges['commands'][number], { type: 'L' | 'Q' | 'C' }>;
@@ -1407,6 +1439,9 @@ function reconstructFills(
   renderTargetId: string,
   frameIndex: number,
 ): { readonly ok: true; readonly result: ReconstructedFills } | BuildSvgFailure {
+  const cache = currentShapes()?.fills;
+  const ready = cache?.get(representation);
+  if (ready) return { ok: true, result: ready };
   const stylesByIndex = new Map(representation.fillStyles.map((style) => [style.index, style]));
   const boundaryByStyle = new Map<number, FillBoundarySegment[]>();
   const resolvedStyles = new Map<number, ReconstructedFillPaint | BitmapFillPaint>();
@@ -1598,10 +1633,9 @@ function reconstructFills(
     });
     contourCount += stitched.contourCount;
   }
-  return {
-    ok: true,
-    result: { fills, contourCount, boundarySegmentCount: segmentCount },
-  };
+  const result = { fills, contourCount, boundarySegmentCount: segmentCount };
+  if (cache && representation.fillStyles.every(style => style.type === 'solid')) cache.set(representation, result);
+  return { ok: true, result };
 }
 
 /**

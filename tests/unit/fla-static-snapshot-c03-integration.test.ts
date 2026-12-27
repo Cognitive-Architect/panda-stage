@@ -1,3 +1,4 @@
+import { createFlaFrameCache } from '../../src/main/services/fla-static-snapshot-display-list-adapter';
 import { deflateSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
@@ -105,6 +106,27 @@ function mediaItem(width = 1, height = 1): AnimationImportIR['media'][number] {
 }
 
 describe('P0-C03 production target integration', () => {
+  it('retains geometry across frames without reusing transforms, style changes or prior budget decisions', async () => {
+    const bytes = await makeFla(shape(2, 3, 3, 4));
+    const catalog = await buildRenderableTargetCatalog(bytes);
+    if (!catalog.ok) throw Error(catalog.message);
+    const target = catalog.entries.find(entry => entry.target.kind === 'scene')!.target;
+    const frame = createFlaFrameCache();
+    const draw = (source: Uint8Array, maxPathCommandsPerShape?: number) =>
+      buildSvgForRenderTarget(source, target, undefined, undefined, { maxPathCommandsPerShape });
+    const first = await frame(() => draw(bytes));
+    expect(first.ok).toBe(true);
+    expect(await frame(() => draw(bytes, 1))).toMatchObject({ ok: false, code: 'BUDGET_EXCEEDED' });
+    for (const xml of [shape(12, 9, 3, 4), shape(2, 3, 3, 4).replace('#336699', '#119944')]) {
+      const changed = await makeFla(xml);
+      const plain = await draw(changed);
+      expect(plain.ok).toBe(true);
+      expect(plain).not.toEqual(first);
+      expect(await frame(() => draw(changed))).toEqual(plain);
+    }
+    expect(await frame(() => draw(bytes))).toEqual(first);
+  });
+
   it('catalogs and composes a bitmap-only scene with multiple placements', async () => {
     const bytes = await makeFla(
       `<DOMBitmapInstance libraryItemName="LIBRARY/sticker.png">${matrix(1, 1, 3, 4)}</DOMBitmapInstance><DOMBitmapInstance libraryItemName="LIBRARY/sticker.png">${matrix(1, 1, 12, 8)}</DOMBitmapInstance>`,

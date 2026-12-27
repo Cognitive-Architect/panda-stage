@@ -379,6 +379,16 @@ type XflFrameCache = {
 };
 const frameCache = new AsyncLocalStorage<XflFrameCache>();
 
+// Separate IPC calls for the same hover may share a bounded, short-lived batch.
+export function createFlaFrameCache() {
+  const cache: XflFrameCache = { rows: new Map(), chars: 0, nodes: 0 };
+  return <T>(work: () => T): T => frameCache.run(cache, work);
+}
+
+export function currentFlaFrameBatch(): object | undefined {
+  return frameCache.getStore();
+}
+
 export async function withFlaFrameCache<T>(work: () => Promise<T>): Promise<T> {
   const cache: XflFrameCache = { rows: new Map(), chars: 0, nodes: 0 };
   try { return await frameCache.run(cache, work); }

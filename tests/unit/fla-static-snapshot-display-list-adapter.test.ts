@@ -6,6 +6,7 @@ import {
   adaptFlaXflDisplaySourceCooperatively,
   getFlaXflDirectChildren,
   withFlaFrameCache,
+  createFlaFrameCache,
   type FlaXflGraphicSymbolDescriptor,
 } from '../../src/main/services/fla-static-snapshot-display-list-adapter';
 
@@ -40,6 +41,16 @@ it('reuses only exact XML reads inside one frame batch, preserving bounded reads
   })));
   expect(one).not.toBe(two);
   expect(read()).not.toBe(one);
+});
+
+it('shares immutable reads across separate hover requests only while using the same source cache', async () => {
+  const read = () => getFlaXflDirectChildren('<root><item/></root>', 'root');
+  const frame = createFlaFrameCache();
+  const first = frame(read);
+  expect(read()).not.toBe(first);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(frame(read)).toBe(first);
+  expect(createFlaFrameCache()(read)).not.toBe(first);
 });
 
 function matrix(tx = 0, ty = 0): string {

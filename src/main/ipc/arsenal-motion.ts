@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FlaLibraryOperation, FlaLibraryResult } from '../../shared/fla-library-api';
 import type { FlaImportService } from '../services/FlaImportService';
+import { createFlaFrameCache } from '../services/fla-static-snapshot-display-list-adapter';
 import { createFlaStaticSnapshotBitmapMediaLookup } from '../services/fla-static-snapshot-media-resolver';
 import { HashService } from '../services/HashService';
 import { readFlaSourceBytes } from '../services/fla-import-preflight-service';
@@ -22,7 +23,7 @@ async function prepare(path: string, version: string, signal: AbortSignal) {
   if (!source.ok || signal.aborted) return;
   const directory = await buildRenderableTargetDirectory(bytes, source.source, false, execution);
   if (!directory || signal.aborted) return;
-  return { path, version, bytes, basename, source: source.source, directory,
+  return { path, version, bytes, basename, run: createFlaFrameCache(), source: source.source, directory,
     media: undefined as ReturnType<typeof createFlaStaticSnapshotBitmapMediaLookup> | undefined };
 }
 
@@ -65,15 +66,15 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
       const frameIndex = Math.round((target.frameCount - 1) * position);
       const frame = { ...target, selectedFrameIndex: frameIndex };
       let needsBitmap = false;
-      let result = await buildSvgForRenderTarget(bytes, frame, prepared.media ?? (() => {
+      let result = await prepared.run(() => buildSvgForRenderTarget(bytes, frame, prepared.media ?? (() => {
         needsBitmap = true;
         return { ok: false, reason: 'missing' };
-      }), source);
+      }), source));
       if (needsBitmap && loadMedia && !signal.aborted) {
         const media = await loadMedia(bytes, prepared.basename, signal);
         if (signal.aborted || !media.length) return null;
         prepared.media = createFlaStaticSnapshotBitmapMediaLookup(media);
-        result = await buildSvgForRenderTarget(bytes, frame, prepared.media, source);
+        result = await prepared.run(() => buildSvgForRenderTarget(bytes, frame, prepared.media, source));
       }
       if (!result.ok || signal.aborted || painter.isBusy() || result.staticTexts?.length) return null;
       // Only change the outer viewport of the trusted, Main-generated SVG.
