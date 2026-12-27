@@ -2042,7 +2042,21 @@ const LibraryFrameRegion = z.strictObject({
   width: z.number().positive().max(1), height: z.number().positive().max(1),
 }).refine(r => r.x + r.width <= 1 && r.y + r.height <= 1, 'Keep the crop within the reference image.');
 
+const CastTerms = z.array(z.string().trim().min(1).max(120)).min(1).max(12);
+const CastRole = z.strictObject({
+  id: z.string().trim().min(1).max(64), must: CastTerms.optional(), any: CastTerms.optional(),
+  prefer: CastTerms.optional(), exclude: CastTerms.optional(), beats: CastTerms.optional(),
+  lock: z.string().regex(/^#?[a-f0-9]{8}$/iu).optional(),
+}).refine(role => !!(role.must || role.any || role.beats || role.lock),
+  'Provide positive name conditions, beats, or a selected code.');
+
 export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
+  z.strictObject({ name: z.literal('library.cast'), roots: z.array(ProjectPathSchema).min(1).max(16),
+    scope: z.enum(['fla-stage', 'fla-library']).optional(), file: z.string().trim().min(1).max(32_767).optional(),
+    roles: z.array(CastRole).min(1).max(16), limit: z.int().min(1).max(12).optional(),
+    detail: z.enum(['summary', 'standard', 'full']).optional(),
+    fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().optional(),
+  }).refine(c => new Set(c.roles.map(r => r.id)).size === c.roles.length, 'Use unique role labels.'),
   z.strictObject({ name: z.literal('library.visual'), roots: z.array(ProjectPathSchema).min(1).max(16),
     text: LibrarySearchPhrase.min(1).optional(), search: LibrarySearchPhrase.optional(),
     references: z.array(z.strictObject({

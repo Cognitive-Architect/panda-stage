@@ -111,10 +111,13 @@ export async function openLibraryRoot(input: string): Promise<string> {
   return root;
 }
 
+export type SymbolSource = { root: string; relativePath: string; sourcePath: string; sourceVersion: string; archiveEntry?: string };
+export type SymbolRow = StageSymbol | LibrarySymbol;
 export async function searchDesktopLibrary(
   command: Search,
   signal: AbortSignal,
   directoryIndex = inMemoryDirectoryIndex,
+  visitSymbols?: (source: SymbolSource, rows: readonly SymbolRow[]) => void,
 ): Promise<DesktopAutomationResult> {
   const diagnostics: Diagnostic[] = [];
   let diagnosticCount = 0;
@@ -216,6 +219,10 @@ export async function searchDesktopLibrary(
           report({ root, relativePath, ...archive, code: error instanceof StageDocumentTooLarge ? 'FLA_STAGE_TOO_LARGE' : 'FLA_STAGE_UNAVAILABLE' });
           continue;
         }
+      }
+      if (visitSymbols && symbols) {
+        visitSymbols(candidate, symbols);
+        continue;
       }
       let companions: Awaited<ReturnType<typeof listCompanions>> | undefined;
       for (const group of eligible) {

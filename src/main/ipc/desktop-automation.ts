@@ -66,6 +66,7 @@ import { screeningObservationPreflight, type createDesktopFrameObservationJobs, 
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { inspectDesktopLibrary, previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
+import { castDesktopLibrary } from './desktop-library-casting';
 import { createLibraryVisualSearch } from './desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
 import { createDesktopAutomationSeries } from './desktop-automation-series';
@@ -246,7 +247,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (name === 'production.stage') return { status: 'conditional', reason: 'PRODUCTION_UPLOAD_REQUIRED' };
   if (name === 'production.status' || name === 'production.cancel' || name === 'production.reconcile' || name === 'production.resume') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
   if (name.startsWith('library.inspect') && !flaAvailable) return { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
-  if (isLibraryCommand(name)) return { status: 'conditional', reason: name === 'library.search' || name === 'library.visual' ? 'EXPLICIT_ROOTS_REQUIRED' : 'LIBRARY_CANDIDATE_REQUIRED' };
+  if (isLibraryCommand(name)) return { status: 'conditional', reason: name === 'library.search' || name === 'library.cast' || name === 'library.visual' ? 'EXPLICIT_ROOTS_REQUIRED' : 'LIBRARY_CANDIDATE_REQUIRED' };
   if (isFlaInspectionCommand(name)) return flaAvailable
     ? { status: 'conditional', reason: 'FLA_SOURCE_OR_JOB_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
@@ -334,6 +335,11 @@ function commandExamples(name: string, schema: z.ZodType) {
   const examples = name === 'query' ? [
     { parameters: { target: { kind: 'project' } }, note: 'Read the desktop session and current Project, even if no Project is open.' },
     { parameters: { target: { kind: 'shots', limit: 10 } }, note: 'With a Project open, list up to ten Shots.' },
+  ] : name === 'library.cast' ? [
+    { parameters: { roots: ['C:/素材库'], roles: [
+      { id: '过客', any: ['乞丐', '老人'], beats: ['走路', '坐'], exclude: ['男孩'] },
+      { id: '道具', must: ['碗'], prefer: ['破旧'] },
+    ] }, note: 'Scan once for multiple needs. Name evidence cannot establish appearance or movement. Inspect before use.' },
   ] : name === 'library.visual' ? [
     { parameters: { roots: ['C:/素材库'], text: '红衣长发背影', limit: 8 },
       note: 'Rank pictures locally. Continue at scan.nextFileOffset, compare candidates only under the same method and framing.' },
@@ -1896,7 +1902,7 @@ export async function startDesktopAutomation(options: {
         else reply(command.name === 'library.inspect.status' ? jobs.symbolStatus(command.jobId) : jobs.cancelSymbol(command.jobId));
         return;
       }
-      if (command.name === 'library.search' || command.name === 'library.visual' || command.name === 'library.preview' || command.name === 'library.inspect') {
+      if (command.name === 'library.search' || command.name === 'library.cast' || command.name === 'library.visual' || command.name === 'library.preview' || command.name === 'library.inspect') {
         const jobs = options.flaInspection;
         if (command.name === 'library.inspect' && !jobs?.hasSnapshotPreview) {
           reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
@@ -1907,6 +1913,7 @@ export async function startDesktopAutomation(options: {
         const timeout = setTimeout(cancel, DESKTOP_AUTOMATION_TIMEOUT_MS);
         socket.once('close', cancel);
         const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex)
+          : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex)
           : command.name === 'library.visual' ? visualSearch.search(command, controller.signal)
           : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start)
           : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection);
