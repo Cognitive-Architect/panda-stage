@@ -1,3 +1,4 @@
+import { readH264Sequence } from '../../shared/h264-pskip';
 import { createHash } from 'node:crypto';
 
 export interface Mp4Box {
@@ -124,55 +125,7 @@ export function findBox(boxes: readonly Mp4Box[], type: string): Mp4Box | undefi
   return boxes.find((b) => b.type === type);
 }
 
-class BitReader {
-  private bitPos = 0;
-  constructor(private readonly data: Uint8Array) {}
-
-  readBits(count: number): number {
-    if (this.bitPos + count > this.data.length * 8) {
-      throw new Error('Unexpected EOF while parsing H.264 SPS.');
-    }
-    let out = 0;
-    for (let i = 0; i < count; i++) {
-      const byteIndex = this.bitPos >>> 3;
-      const bitIndex = 7 - (this.bitPos & 7);
-      out = (out << 1) | ((this.data[byteIndex]! >>> bitIndex) & 1);
-      this.bitPos++;
-    }
-    return out >>> 0;
-  }
-
-  readUE(): number {
-    let zeros = 0;
-    while (this.readBits(1) === 0) {
-      zeros++;
-      if (zeros > 31) throw new Error('Invalid Exp-Golomb code in H.264 SPS.');
-    }
-    if (zeros === 0) return 0;
-    const suffix = this.readBits(zeros);
-    return ((1 << zeros) - 1 + suffix) >>> 0;
-  }
-}
-
-function stripEmulationPrevention(nalu: Uint8Array): Uint8Array {
-  const out = new Uint8Array(nalu.length);
-  let write = 0;
-  let zeros = 0;
-  for (let i = 0; i < nalu.length; i++) {
-    const b = nalu[i]!;
-    if (zeros >= 2 && b === 0x03) {
-      zeros = 0;
-      continue;
-    }
-    out[write++] = b;
-    zeros = b === 0 ? zeros + 1 : 0;
-  }
-  return out.subarray(0, write);
-}
-
-const HIGH_PROFILES = new Set([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]);
-
-function parseAvcC(avcC: Uint8Array): {
+function parseAvcC(avcC: Uint8Array, width: number, height: number): {
   nalLengthSize: 1 | 2 | 3 | 4;
   spsProfileIdc: number;
   spsLevelIdc: number;
@@ -193,21 +146,9 @@ function parseAvcC(avcC: Uint8Array): {
   if (spsLen < 4 || cursor + spsLen > avcC.length) throw new Error('Truncated avcC SPS payload.');
   const spsNalu = avcC.subarray(cursor, cursor + spsLen);
   if ((spsNalu[0]! & 0x1f) !== 7) throw new Error('avcC first SPS does not have NAL type 7.');
-  const rbsp = stripEmulationPrevention(spsNalu.subarray(1));
-  const reader = new BitReader(rbsp);
-  const spsProfileIdc = reader.readBits(8);
-  reader.readBits(8); // constraint flags
-  const spsLevelIdc = reader.readBits(8);
-  reader.readUE(); // seq_parameter_set_id
-  let chromaFormatIdc = 1;
-  let bitDepthLuma = 8;
-  let bitDepthChroma = 8;
-  if (HIGH_PROFILES.has(spsProfileIdc)) {
-    chromaFormatIdc = reader.readUE();
-    if (chromaFormatIdc === 3) reader.readBits(1); // separate_colour_plane_flag
-    bitDepthLuma = reader.readUE() + 8;
-    bitDepthChroma = reader.readUE() + 8;
-  }
+  const { profileIdc: spsProfileIdc, levelIdc: spsLevelIdc, chromaFormatIdc, bitDepthLuma, bitDepthChroma,
+    width: spsWidth, height: spsHeight } = readH264Sequence(spsNalu);
+  if (spsWidth !== width || spsHeight !== height) throw new Error('AVC dimensions differ from MP4 sample entry.');
   return { nalLengthSize, spsProfileIdc, spsLevelIdc, chromaFormatIdc, bitDepthLuma, bitDepthChroma };
 }
 
@@ -467,7 +408,7 @@ export function parseMp4VideoFile(bytes: Uint8Array): ParsedMp4VideoTrack {
     if (!avcCBox) throw new Error('avc1 sample entry missing avcC configuration.');
     const avcC = bytes.slice(avcCBox.dataStart, avcCBox.dataEnd);
     const avcCSha256 = createHash('sha256').update(avcC).digest('hex');
-    const avcInfo = parseAvcC(avcC);
+    const avcInfo = parseAvcC(avcC, width, height);
 
     let colr: Uint8Array | undefined;
     let colorPrimaries: number | undefined;

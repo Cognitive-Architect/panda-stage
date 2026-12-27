@@ -8,8 +8,8 @@ import {
 import {
   compareCameraDrawingLayers,
   resolveLayerCameraTransform,
-  type CameraView,
 } from '../../domain/shot-camera';
+import type { CameraView } from '../../domain/camera-projection';
 import type {
   EvaluatedFlaGraphicVisual,
   EvaluatedLayer,

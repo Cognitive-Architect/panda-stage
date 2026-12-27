@@ -2,13 +2,11 @@ import {
   mapProjectTime,
   prepareShotCamera,
   resolveExportFrameAuthoringTime,
-  type CameraView,
   type Shot,
 } from '../domain';
 import { resolveCompositionDialogues } from '../domain/composition-playback';
 import { resolveCharacterPropOcclusionSplits } from '../domain/selectors/propOcclusionSplit';
 import { sequenceSubtitleCaptions } from '../domain/services/EditorialPresentationService';
-import { fitExportRectangle } from '../shared/export-output-profile';
 import type {
   ExportLoadFormalRequest,
   ExportRenderFrameRequest,
@@ -25,7 +23,7 @@ import {
   subtitleStyleOrDefault,
   type CaptionArea,
 } from '../shared/preview/subtitle-layout';
-import type { DirectExportViewport } from '../shared/stage/direct-export-viewport';
+import { computeDirectViewport } from '../shared/stage/direct-export-viewport';
 import { STAGE_CAPTION_SAFE_AREA } from '../shared/stage/layout';
 import {
   buildStageRenderModel,
@@ -63,7 +61,7 @@ export class DirectFormalSession {
   private request: ExportLoadFormalRequest | null = null;
   private assetUrls: StageAssetUrlMap = {};
   private mediaReady: Promise<void> = Promise.resolve();
-  private readonly shotCache = new Map<string, ShotDerivedCache>();
+  private readonly shotCache = new Map<Shot, ShotDerivedCache>();
   private readonly loadedFontKeys = new Set<string>();
   private eligibleForJob = false;
 
@@ -89,7 +87,7 @@ export class DirectFormalSession {
   }
 
   private getShotCache(shot: Shot): ShotDerivedCache {
-    let entry = this.shotCache.get(shot.id);
+    let entry = this.shotCache.get(shot);
     if (entry) return entry;
     const project = this.request!.project;
     const captionShot: Shot = { ...shot, dialogues: resolveCompositionDialogues(project, shot) };
@@ -98,27 +96,8 @@ export class DirectFormalSession {
     const authoringClock = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid';
     const hasMaskTargets = shot.layers.some((layer) => Boolean(layer.maskTargets?.length));
     entry = { captionShot, cues, cameraAt, authoringClock, hasMaskTargets };
-    this.shotCache.set(shot.id, entry);
+    this.shotCache.set(shot, entry);
     return entry;
-  }
-
-  private computeDirectViewport(authorWidth: number, authorHeight: number): DirectExportViewport | null {
-    const settings = this.request?.renderSettings;
-    if (!settings) return null;
-    const fit = 'fit' in settings ? settings.fit : 'fit';
-    const cropPosition = 'cropPosition' in settings ? settings.cropPosition : 'center';
-    const rect = fitExportRectangle(authorWidth, authorHeight, settings.width, settings.height, fit, cropPosition);
-    const transparent = 'transparent' in settings && Boolean(settings.transparent);
-    const background = 'background' in settings ? settings.background : undefined;
-    const needsFill = !transparent && (Boolean(background) || rect.x !== 0 || rect.y !== 0 || rect.width !== settings.width || rect.height !== settings.height);
-    return {
-      width: settings.width,
-      height: settings.height,
-      x: rect.x,
-      y: rect.y,
-      scale: rect.width / authorWidth,
-      ...(needsFill ? { fill: background ?? '#000000' } : {}),
-    };
   }
 
   private async ensureFontsReady(
@@ -163,18 +142,21 @@ export class DirectFormalSession {
     const shotInfo = this.getShotCache(shot);
     if (shotInfo.hasMaskTargets) return null;
 
-    const sampleTimeMs = frame.compositionSampleTimeMs ?? frame.shotLocalTimeMs ?? position.shotLocalTimeMs;
+    const sampleTimeMs = frame.shotLocalTimeMs ?? position.shotLocalTimeMs;
     const { evaluatedShot } = evaluateFormalExportFrame(
       project,
       shot,
       sampleTimeMs,
       shotInfo.cues,
       request.dialogueSilence,
+      request.outputLayerId,
+      frame.compositionSampleTimeMs,
+      position.occurrenceId,
     );
     const cameraTimeMs = shotInfo.authoringClock
       ? resolveExportFrameAuthoringTime(evaluatedShot.timeMs, shot.durationMs)
       : evaluatedShot.timeMs;
-    const camera: CameraView | null = shotInfo.cameraAt(cameraTimeMs);
+    const camera = shotInfo.cameraAt(cameraTimeMs);
     const model = buildStageRenderModel(project, evaluatedShot, this.assetUrls, undefined, { camera });
 
     // Check for character-prop occlusion splits (fallback to Konva when active).
@@ -222,10 +204,9 @@ export class DirectFormalSession {
     const defaultAnchorY = subtitleViewport?.subtitleAnchorY;
 
     let captions: ActiveSubtitleCaption[] | undefined;
-    let overlayCaptions: ActiveSubtitleCaption[] | undefined;
     if (editorial !== undefined) {
-      if (subtitleViewport) overlayCaptions = [...editorial];
-      else captions = [...editorial];
+      // Non-transition captions are laid out in author space, including portrait crops.
+      captions = [...editorial];
     } else {
       captions = resolveActiveSubtitleCaptions(
         project.subtitleStyles,
@@ -239,6 +220,7 @@ export class DirectFormalSession {
     const evaluationMs = performance.now() - evalStart;
 
     await this.mediaReady;
+    if (request !== this.request) return null;
     // Verify every needed image bitmap is present in the resident pool.
     for (const layer of model.layers) {
       if (!layer.render.visible) continue;
@@ -249,9 +231,9 @@ export class DirectFormalSession {
       }
     }
     await this.ensureFontsReady(captions, captionArea);
-    await this.ensureFontsReady(overlayCaptions, captionArea);
+    if (request !== this.request) return null;
 
-    const directOutput = this.computeDirectViewport(model.width, model.height);
+    const directOutput = request.renderSettings && computeDirectViewport(model.width, model.height, request.renderSettings);
     const outWidth = directOutput?.width ?? model.width;
     const outHeight = directOutput?.height ?? model.height;
     if (!this.canvas) {
@@ -268,7 +250,6 @@ export class DirectFormalSession {
       solidClear: Boolean(request.solidClear),
       directOutput,
       captions,
-      overlayCaptions,
       captionArea,
       defaultAnchorY,
     });

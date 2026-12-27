@@ -78,6 +78,17 @@ describe('Phase 1A/1B: In-process MP4 inspector & single-pass +faststart muxer',
       expect(parsed.bitDepthLuma).toBe(8);
       expect(parsed.samples).toHaveLength(24);
       expect(sig).toContain(parsed.avcCSha256);
+      // A different-sized picture must not be accepted just because the container says it fits.
+      const mislabeled = buildFaststartMp4({ video: {
+        width: 64, height: 96, fps: 24, timescale: parsed.timescale, avcC: parsed.avcC,
+        samples: parsed.samples.map(s => ({
+          data: bytes.subarray(s.offset, s.offset + s.size), duration: s.duration,
+          ctsOffset: s.pts - s.dts, isSync: s.isSync,
+        })),
+      } });
+      expect(() => inspectIndependentMp4Bytes(mislabeled, {
+        fps: 24, width: 64, height: 96, frameCount: 24, keyFrames: [0], reordered: bf > 0,
+      })).toThrow(/dimensions/u);
       expect(observedRates[0]).toBeGreaterThan(0);
       expect(elapsedMs).toBeLessThan(25);
 

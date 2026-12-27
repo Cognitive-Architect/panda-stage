@@ -188,6 +188,8 @@ export async function mixWavAudioPlanToStereoFloat32(
     try {
       const raw = Uint8Array.from(await readFile(clip.sourcePath));
       const info = probeWavBytes(raw);
+      // FFmpeg understands the channel layout and downmixes centre dialogue and surrounds.
+      if (info.channels > 2) return null;
       decodedCache.set(clip.sourcePath, {
         sampleRate: info.sampleRate,
         frameCount: info.frameCount,

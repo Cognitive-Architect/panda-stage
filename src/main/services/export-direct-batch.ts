@@ -169,8 +169,10 @@ export function planDirectBatchSegments(
       if (layout.length >= MAX_EXPORT_SEGMENTS) return false;
       const segmentIndex = layout.length;
       const times = group.map((f) => f.shotLocalTimeMs);
+      const compositionTimes = group.some(f => f.compositionSampleTimeMs !== undefined)
+        ? group.map(f => f.compositionSampleTimeMs ?? f.shotLocalTimeMs) : undefined;
       const cacheKey = cacheableAll && keyFor
-        ? hash(['direct-webcodecs-seg-v1', currentCommon, keyFor(times)])
+        ? hash(['direct-webcodecs-seg-v2', currentCommon, keyFor(times), compositionTimes])
         : hash(['direct-webcodecs-ephemeral', currentShotId, segmentIndex, times]);
       layout.push({
         segmentIndex,
@@ -188,6 +190,7 @@ export function planDirectBatchSegments(
             timeMs: f.timeMs,
             shotId: f.shotId,
             shotLocalTimeMs: f.shotLocalTimeMs,
+            ...(f.compositionSampleTimeMs !== undefined && { compositionSampleTimeMs: f.compositionSampleTimeMs }),
           })),
         },
       });

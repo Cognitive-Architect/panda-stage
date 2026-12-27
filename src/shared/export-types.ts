@@ -347,8 +347,11 @@ export const ExportVideoBatchFrameSchema = z
     timeMs: FrameTimeSchema,
     shotId: z.uuid(),
     shotLocalTimeMs: FrameTimeSchema,
+    compositionSampleTimeMs: z.number().finite().nonnegative().optional(),
   })
-  .strict();
+  .strict()
+  .refine(f => f.compositionSampleTimeMs === undefined || Math.abs(f.compositionSampleTimeMs - f.shotLocalTimeMs) <= 1,
+    'Composition sampling must refine the same Shot-local millisecond.');
 
 export const ExportVideoBatchSegmentSpecSchema = z
   .object({

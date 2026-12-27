@@ -1,12 +1,12 @@
+/// <reference lib="webworker" />
 import type { CameraView, Project, Shot } from '../domain';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { prepareShotCamera } from '../domain/shot-camera';
 import { resolveExportFrameAuthoringTime } from '../domain/timeline/frame-grid';
 import { resolveCompositionDialogues } from '../domain/composition-playback';
 import { resolveCharacterPropOcclusionSplits } from '../domain/selectors/propOcclusionSplit';
-import { fitExportRectangle, type ExportRenderSettings } from '../shared/export-output-profile';
-import type { ExportCameraMode } from '../shared/export-preparation-types';
-import type { ExportVideoBatchSegmentSpec } from '../shared/export-types';
+import type { ExportRenderSettings } from '../shared/export-output-profile';
+import type { ExportEncodeVideoBatchRequest, ExportVideoBatchSegmentSpec } from '../shared/export-types';
 import { canExpandAvccWithPSkip } from '../shared/h264-pskip';
 import {
   buildDialogueSubtitleCues,
@@ -18,7 +18,7 @@ import {
   layoutSubtitleText,
   subtitleStyleOrDefault,
 } from '../shared/preview/subtitle-layout';
-import type { DirectExportViewport } from '../shared/stage/direct-export-viewport';
+import { computeDirectViewport, type DirectExportViewport } from '../shared/stage/direct-export-viewport';
 import { STAGE_CAPTION_SAFE_AREA } from '../shared/stage/layout';
 import {
   buildStageRenderModel,
@@ -29,6 +29,8 @@ import { canDirectPaintModel } from '../renderer/stage/direct-painter/canDirectP
 import { DirectStagePainter } from '../renderer/stage/direct-painter/DirectStagePainter';
 import { buildDirectFrameSignature } from '../renderer/stage/direct-painter/frameSignature';
 import { evaluateFormalExportFrame } from './evaluateExportShotAtTime';
+
+const workerScope = self as unknown as DedicatedWorkerGlobalScope;
 
 type AvcVideoEncoderConfig = VideoEncoderConfig & {
   avc?: { format: 'avc' | 'annexb' };
@@ -48,9 +50,9 @@ export interface DirectBatchWorkerInitMessage {
   readonly type: 'init';
   readonly jobId: string;
   readonly project: Project;
-  readonly cameraMode: ExportCameraMode;
+  readonly cameraMode: ExportEncodeVideoBatchRequest['cameraMode'];
   readonly renderSettings: ExportRenderSettings;
-  readonly dialogueSilence?: Record<string, readonly { startMs: number; endMs: number }[]>;
+  readonly dialogueSilence?: ExportEncodeVideoBatchRequest['dialogueSilence'];
   readonly solidClear?: boolean;
   readonly media: ReadonlyArray<{
     readonly assetId: string;
@@ -82,7 +84,7 @@ export type DirectBatchWorkerOutMessage =
       readonly type: 'segment-done';
       readonly jobId: string;
       readonly segmentIndex: number;
-      readonly avcC: Uint8Array;
+      readonly avcC: Uint8Array<ArrayBuffer>;
       readonly hardwareAccelerated: boolean;
       readonly codec: string;
       readonly totalFrames: number;
@@ -90,7 +92,7 @@ export type DirectBatchWorkerOutMessage =
       readonly paintedFrames: number;
       readonly paintMs: number;
       readonly encodeMs: number;
-      readonly chunks: Uint8Array;
+      readonly chunks: Uint8Array<ArrayBuffer>;
       readonly chunkSizes: number[];
       readonly chunkFlags: number[];
       readonly chunkRepeatCounts: number[];
@@ -121,8 +123,8 @@ interface EvaluatedUniqueRun {
 let activeJobId: string | null = null;
 let cancelledJobId: string | null = null;
 let currentProject: Project | null = null;
-let currentCameraMode: ExportCameraMode = 'static';
-let currentDialogueSilence: Record<string, readonly { startMs: number; endMs: number }[]> | undefined;
+let currentCameraMode: ExportEncodeVideoBatchRequest['cameraMode'] = 'static';
+let currentDialogueSilence: ExportEncodeVideoBatchRequest['dialogueSilence'];
 let currentSolidClear = false;
 let currentEncoderConfig: DirectBatchWorkerEncoderConfig | null = null;
 let currentAssetUrls: StageAssetUrlMap = {};
@@ -132,33 +134,6 @@ const shotCache = new Map<string, ShotDerivedCache>();
 const loadedFontKeys = new Set<string>();
 const painter = new DirectStagePainter();
 let surface: OffscreenCanvas | null = null;
-
-function computeDirectViewport(
-  authorWidth: number,
-  authorHeight: number,
-  settings: ExportRenderSettings,
-): DirectExportViewport {
-  const fit = 'fit' in settings ? settings.fit : 'fit';
-  const cropPosition = 'cropPosition' in settings ? settings.cropPosition : 'center';
-  const rect = fitExportRectangle(authorWidth, authorHeight, settings.width, settings.height, fit, cropPosition);
-  const transparent = 'transparent' in settings && Boolean(settings.transparent);
-  const background = 'background' in settings ? settings.background : undefined;
-  const needsFill =
-    !transparent &&
-    (Boolean(background) ||
-      rect.x !== 0 ||
-      rect.y !== 0 ||
-      rect.width !== settings.width ||
-      rect.height !== settings.height);
-  return {
-    width: settings.width,
-    height: settings.height,
-    x: rect.x,
-    y: rect.y,
-    scale: rect.width / authorWidth,
-    ...(needsFill ? { fill: background ?? '#000000' } : {}),
-  };
-}
 
 function getShotCache(shot: Shot): ShotDerivedCache {
   let entry = shotCache.get(shot.id);
@@ -199,7 +174,7 @@ function ensureSurface(width: number, height: number): OffscreenCanvas {
   return surface;
 }
 
-function packChunks(chunks: readonly Uint8Array[]): Uint8Array {
+function packChunks(chunks: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
   let total = 0;
   for (const c of chunks) total += c.byteLength;
   const out = new Uint8Array(total);
@@ -226,7 +201,7 @@ async function runVideoEncoderPass(
   usePSkip: boolean,
   jobId: string,
 ): Promise<{
-  avcC: Uint8Array;
+  avcC: Uint8Array<ArrayBuffer>;
   chunks: Uint8Array[];
   chunkSizes: number[];
   chunkFlags: number[];
@@ -240,7 +215,7 @@ async function runVideoEncoderPass(
   const chunkSizes: number[] = [];
   const chunkFlags: number[] = [];
   const chunkRepeatCounts: number[] = [];
-  let avcC: Uint8Array | null = null;
+  let avcC: Uint8Array<ArrayBuffer> | null = null;
   let encodeError: Error | null = null;
 
   const encoder = new VideoEncoder({
@@ -248,9 +223,9 @@ async function runVideoEncoderPass(
       if (metadata?.decoderConfig?.description && !avcC) {
         const desc = metadata.decoderConfig.description;
         const src =
-          desc instanceof ArrayBuffer
-            ? new Uint8Array(desc)
-            : new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength);
+          ArrayBuffer.isView(desc)
+            ? new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength)
+            : new Uint8Array(desc);
         avcC = new Uint8Array(src); // owned copy safe for transfer
       }
       const bytes = new Uint8Array(chunk.byteLength);
@@ -355,9 +330,9 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
   const { jobId, segment } = msg;
   const post = (out: DirectBatchWorkerOutMessage, transfer?: Transferable[]) => {
     if (transfer) {
-      (self as unknown as DedicatedWorkerGlobalScope).postMessage(out, transfer);
+      workerScope.postMessage(out, transfer);
     } else {
-      (self as unknown as DedicatedWorkerGlobalScope).postMessage(out);
+      workerScope.postMessage(out);
     }
   };
 
@@ -407,6 +382,9 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
         frame.shotLocalTimeMs,
         derived.cues,
         currentDialogueSilence,
+        undefined,
+        frame.compositionSampleTimeMs,
+        position.occurrenceId,
       );
       const camera = derived.cameraAt(
         derived.authoringClock
@@ -461,12 +439,12 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
         derived.captionShot,
         project.characters,
       );
-      const sig = buildDirectFrameSignature(model, camera, captions);
+      const sig = buildDirectFrameSignature(model, camera ?? null, captions);
       if (sig === lastSig && runs.length > 0) {
         runs[runs.length - 1]!.repeatCount++;
       } else {
         lastSig = sig;
-        runs.push({ model, camera, captions, repeatCount: 1 });
+        runs.push({ model, camera: camera ?? null, captions, repeatCount: 1 });
       }
     }
 
@@ -516,7 +494,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
   }
 }
 
-(self as unknown as DedicatedWorkerGlobalScope).onmessage = async (
+workerScope.onmessage = async (
   event: MessageEvent<DirectBatchWorkerInMessage>,
 ) => {
   const msg = event.data;
@@ -542,12 +520,12 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
       currentAssetUrls = urls;
       currentViewport = computeDirectViewport(msg.project.width, msg.project.height, msg.renderSettings);
       await painter.loadMediaEntries(msg.media);
-      (self as unknown as DedicatedWorkerGlobalScope).postMessage({
+      workerScope.postMessage({
         type: 'ready',
         jobId: msg.jobId,
       } satisfies DirectBatchWorkerOutMessage);
     } catch (error) {
-      (self as unknown as DedicatedWorkerGlobalScope).postMessage({
+      workerScope.postMessage({
         type: 'segment-failed',
         jobId: msg.jobId,
         segmentIndex: -1,

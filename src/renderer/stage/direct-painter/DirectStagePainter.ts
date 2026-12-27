@@ -143,19 +143,49 @@ class WebGL2PinWarpAccelerator {
       this.posBuf = gl.createBuffer();
       this.uvBuf = gl.createBuffer();
       this.idxBuf = gl.createBuffer();
-      this.available = true;
+      this.available = Boolean(this.posBuf && this.uvBuf && this.idxBuf);
     } catch {
       this.available = false;
     }
   }
 
-  renderMeshToCanvas(
+  tryDraw(ctx: DirectCanvas2D, image: CanvasImageSource, mesh: EvaluatedPinWarpMesh): boolean {
+    try {
+      const gl = this.gl;
+      if (!this.available || !gl || gl.isContextLost()) return false;
+      const result = this.renderMeshToCanvas(image, mesh);
+      if (!result) return false;
+      // Context loss and WebGL errors can leave a blank surface without throwing.
+      if (gl.getError() === gl.NO_ERROR && !gl.isContextLost()) {
+        ctx.drawImage(result.canvas, result.x, result.y);
+        return true;
+      }
+    } catch {
+      // Texture upload, drawing or copying the surface failed. Redraw this part in Canvas2D.
+    }
+    this.releaseTexture(image);
+    return false;
+  }
+
+  releaseTexture(image: CanvasImageSource): void {
+    const texture = this.textures.get(image);
+    if (!texture) return;
+    this.textures.delete(image);
+    try { this.gl?.deleteTexture(texture); } catch { /* context already lost */ }
+  }
+
+  private renderMeshToCanvas(
     image: CanvasImageSource,
     mesh: EvaluatedPinWarpMesh,
   ): { canvas: DirectCanvasSurface; x: number; y: number; width: number; height: number } | null {
-    if (!this.available || !this.gl || !this.canvas || !this.program || mesh.flippedTriangleCount > 0) {
+    if (!this.gl || !this.canvas || !this.program || mesh.flippedTriangleCount > 0) {
       return null;
     }
+    // PinWarp and bitmap skins store source pixels, independent of their deformed draw bounds.
+    if (!('width' in image)) return null;
+    const sourceWidth = 'naturalWidth' in image ? image.naturalWidth : 'videoWidth' in image ? image.videoWidth : image.width;
+    const sourceHeight = 'naturalHeight' in image ? image.naturalHeight : 'videoHeight' in image ? image.videoHeight : image.height;
+    if (typeof sourceWidth !== 'number' || typeof sourceHeight !== 'number' || !(sourceWidth > 0 && sourceHeight > 0)) return null;
     const bounds = pinWarpMeshDrawBounds(mesh);
     const x = Math.floor(bounds.x);
     const y = Math.floor(bounds.y);
@@ -172,6 +202,7 @@ class WebGL2PinWarpAccelerator {
     if (!tex) {
       tex = gl.createTexture() ?? undefined;
       if (!tex) return null;
+      this.textures.set(image, tex);
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -179,7 +210,6 @@ class WebGL2PinWarpAccelerator {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image as TexImageSource);
-      this.textures.set(image, tex);
     } else {
       gl.bindTexture(gl.TEXTURE_2D, tex);
     }
@@ -192,8 +222,8 @@ class WebGL2PinWarpAccelerator {
       const uv = mesh.uvPerVertex[i]!;
       positions[i * 2] = ((v.x - x) / width) * 2 - 1;
       positions[i * 2 + 1] = 1 - ((v.y - y) / height) * 2;
-      uvs[i * 2] = uv.x;
-      uvs[i * 2 + 1] = uv.y;
+      uvs[i * 2] = uv.x / sourceWidth;
+      uvs[i * 2 + 1] = uv.y / sourceHeight;
     }
     const indices = new Uint16Array(mesh.triangles.length * 3);
     for (let i = 0; i < mesh.triangles.length; i++) {
@@ -243,18 +273,46 @@ class WebGL2PinWarpAccelerator {
  * can unify with standalone product preview once parity is proven.
  */
 export class DirectStagePainter {
-  private readonly imagesByAssetId = new Map<string, CanvasImageSource>();
-  private readonly ownedBitmaps: ImageBitmap[] = [];
+  private mediaGeneration = 0;
+  private readonly imagesByAssetId = new Map<string,
+    | { image: ImageBitmap; owned: true; url?: string }
+    | { image: CanvasImageSource; owned: false; url?: undefined }
+  >();
   private readonly effectsPool = new DirectEffectsResourcePool(64);
   private readonly subtitles = new CachedSubtitlePainter(32);
   private readonly webglPinWarp = new WebGL2PinWarpAccelerator();
 
   setAssetBitmap(assetId: string, source: CanvasImageSource): void {
-    this.imagesByAssetId.set(assetId, source);
+    if (this.imagesByAssetId.get(assetId)?.image === source) return;
+    this.releaseAsset(assetId);
+    this.imagesByAssetId.set(assetId, { image: source, owned: false });
+  }
+
+  private releaseAsset(assetId: string): void {
+    const asset = this.imagesByAssetId.get(assetId);
+    if (!asset) return;
+    this.imagesByAssetId.delete(assetId);
+    this.webglPinWarp.releaseTexture(asset.image);
+    if (asset.owned) asset.image.close();
+    this.effectsPool.clear();
   }
 
   hasAsset(assetId: string): boolean {
     return this.imagesByAssetId.has(assetId);
+  }
+
+  private async decodeAsset(assetId: string, data: Blob | Promise<Blob>, url?: string): Promise<void> {
+    const generation = this.mediaGeneration;
+    try {
+      const image = await createImageBitmap(await data);
+      if (generation !== this.mediaGeneration || this.hasAsset(assetId)) {
+        image.close();
+        return;
+      }
+      this.imagesByAssetId.set(assetId, { image, owned: true, url });
+    } catch (error) {
+      if (generation === this.mediaGeneration) throw error;
+    }
   }
 
   /** Decode image asset bytes once into resident ImageBitmaps (works in Window & Web Workers). */
@@ -262,56 +320,32 @@ export class DirectStagePainter {
     entries: ReadonlyArray<{ readonly assetId: string; readonly mimeType: string; readonly bytes: Uint8Array }>,
     retainIds?: ReadonlySet<string>,
   ): Promise<void> {
-    const keep = new Set<string>(retainIds ?? []);
-    for (const entry of entries) keep.add(entry.assetId);
-
-    // Release bitmaps no longer referenced by this job.
-    for (const [id, src] of [...this.imagesByAssetId.entries()]) {
-      if (!keep.has(id)) {
-        this.imagesByAssetId.delete(id);
-        if (typeof ImageBitmap !== 'undefined' && src instanceof ImageBitmap) {
-          src.close();
-          const idx = this.ownedBitmaps.indexOf(src);
-          if (idx >= 0) this.ownedBitmaps.splice(idx, 1);
-        }
-      }
+    this.mediaGeneration++;
+    // Worker messages carry the bytes themselves. Only omitted IDs explicitly retained can be reused.
+    const incoming = new Map(entries.map((entry) => [entry.assetId, entry]));
+    for (const id of this.imagesByAssetId.keys()) {
+      if (incoming.has(id) || !retainIds?.has(id)) this.releaseAsset(id);
     }
 
     await Promise.all(
-      entries.map(async (entry) => {
-        if (this.imagesByAssetId.has(entry.assetId)) return;
-        const copy = new Uint8Array(entry.bytes.byteLength);
-        copy.set(entry.bytes);
-        const blob = new Blob([copy], { type: entry.mimeType });
-        const bitmap = await createImageBitmap(blob);
-        this.ownedBitmaps.push(bitmap);
-        this.imagesByAssetId.set(entry.assetId, bitmap);
+      Array.from(incoming.values(), (entry) => {
+        const blob = new Blob([entry.bytes.slice()], { type: entry.mimeType });
+        return this.decodeAsset(entry.assetId, blob);
       }),
     );
   }
 
   /** Decode image assets from already-staged Blob/file URLs (zero extra byte copy, compatible with releaseExportBuffer). */
   async loadMediaUrls(assetUrls: Readonly<Record<string, string | undefined>>): Promise<void> {
+    this.mediaGeneration++;
     const entries = Object.entries(assetUrls).filter((pair): pair is [string, string] => Boolean(pair[1]));
-    const keep = new Set(entries.map(([id]) => id));
-    for (const [id, src] of [...this.imagesByAssetId.entries()]) {
-      if (!keep.has(id)) {
-        this.imagesByAssetId.delete(id);
-        if (typeof ImageBitmap !== 'undefined' && src instanceof ImageBitmap) {
-          src.close();
-          const idx = this.ownedBitmaps.indexOf(src);
-          if (idx >= 0) this.ownedBitmaps.splice(idx, 1);
-        }
-      }
+    for (const [id, asset] of this.imagesByAssetId) {
+      if (!asset.url || asset.url !== assetUrls[id]) this.releaseAsset(id);
     }
     await Promise.all(
       entries.map(async ([assetId, url]) => {
         if (this.imagesByAssetId.has(assetId)) return;
-        const response = await fetch(url);
-        const blob = await response.blob();
-        const bitmap = await createImageBitmap(blob);
-        this.ownedBitmaps.push(bitmap);
-        this.imagesByAssetId.set(assetId, bitmap);
+        await this.decodeAsset(assetId, fetch(url).then((response) => response.blob()), url);
       }),
     );
   }
@@ -410,7 +444,7 @@ export class DirectStagePainter {
     }
 
     if (render.isBackground || !layer.visual) {
-      const img = this.imagesByAssetId.get(primaryPart.asset.id);
+      const img = this.imagesByAssetId.get(primaryPart.asset.id)?.image;
       if (img) {
         applyKonvaTransform(ctx, render);
         ctx.globalAlpha *= render.opacity;
@@ -499,15 +533,12 @@ export class DirectStagePainter {
     part: StageRenderPart,
     mesh: EvaluatedPinWarpMesh | null,
   ): void {
-    const img = this.imagesByAssetId.get(part.asset.id);
+    const img = this.imagesByAssetId.get(part.asset.id)?.image;
     if (!img) return;
     ctx.save();
     ctx.globalAlpha *= part.render.opacity;
     if (mesh) {
-      const gpuWarp = this.webglPinWarp.renderMeshToCanvas(img, mesh);
-      if (gpuWarp) {
-        ctx.drawImage(gpuWarp.canvas, gpuWarp.x, gpuWarp.y);
-      } else {
+      if (!this.webglPinWarp.tryDraw(ctx, img, mesh)) {
         drawPinWarpImage(
           ctx as unknown as Parameters<typeof drawPinWarpImage>[0],
           img,
@@ -528,12 +559,9 @@ export class DirectStagePainter {
   }
 
   dispose(): void {
+    this.mediaGeneration++;
     this.clearCaches();
     this.webglPinWarp.dispose();
-    for (const bmp of this.ownedBitmaps) {
-      try { bmp.close(); } catch { /* ignore */ }
-    }
-    this.ownedBitmaps.length = 0;
-    this.imagesByAssetId.clear();
+    for (const id of this.imagesByAssetId.keys()) this.releaseAsset(id);
   }
 }

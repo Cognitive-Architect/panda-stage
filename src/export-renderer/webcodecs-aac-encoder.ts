@@ -46,7 +46,7 @@ export async function encodeAacWithWebCodecs(
   const sampleSizes: number[] = [];
   const sampleDurations: number[] = [];
   let totalPayloadBytes = 0;
-  let audioSpecificConfig: Uint8Array = AAC_LC_48K_STEREO_ASC;
+  let audioSpecificConfig = AAC_LC_48K_STEREO_ASC;
   let encodeError: Error | null = null;
 
   const encoder = new AudioEncoder({
