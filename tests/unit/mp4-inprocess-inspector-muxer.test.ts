@@ -78,6 +78,27 @@ describe('Phase 1A/1B: In-process MP4 inspector & single-pass +faststart muxer',
       expect(parsed.bitDepthLuma).toBe(8);
       expect(parsed.samples).toHaveLength(24);
       expect(sig).toContain(parsed.avcCSha256);
+      const pack = (width: number, avcC: Uint8Array, prefix?: Uint8Array) => buildFaststartMp4({ video: {
+        width, height: 96, fps: 24, timescale: parsed.timescale, avcC,
+        samples: parsed.samples.map((s, index) => {
+          const data = bytes.subarray(s.offset, s.offset + s.size);
+          return { data: prefix && !index ? Buffer.concat([prefix, data]) : data,
+            duration: s.duration, ctsOffset: s.pts - s.dts, isSync: s.isSync };
+        }),
+      } });
+      const verify = (blob: Uint8Array, width = 128) => inspectIndependentMp4Bytes(blob, {
+        fps: 24, width, height: 96, frameCount: 24, keyFrames: [0], reordered: bf > 0,
+      });
+      // The first parameter set need not describe the pictures in use.
+      const spsBytes = new DataView(parsed.avcC.buffer, parsed.avcC.byteOffset).getUint16(6);
+      const multiple = Buffer.concat([parsed.avcC.subarray(0, 8 + spsBytes), parsed.avcC.subarray(6)]);
+      multiple[5] = (multiple[5]! & 0xe0) | 2;
+      expect(() => verify(pack(128, multiple))).toThrow(/multiple SPS/u);
+      const inline = Buffer.alloc(4 + spsBytes);
+      inline.writeUInt32BE(spsBytes);
+      inline.set(parsed.avcC.subarray(8, 8 + spsBytes), 4);
+      expect(() => verify(pack(128, parsed.avcC, inline))).toThrow(/In-band SPS/u);
+      expect(() => verify(pack(64, parsed.avcC), 64)).toThrow(/dimensions/u);
       expect(observedRates[0]).toBeGreaterThan(0);
       expect(elapsedMs).toBeLessThan(25);
 

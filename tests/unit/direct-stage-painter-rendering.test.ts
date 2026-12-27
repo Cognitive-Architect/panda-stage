@@ -1,0 +1,176 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { DirectStagePainter } from '../../src/renderer/stage/direct-painter/DirectStagePainter';
+import { buildStageRenderModel } from '../../src/shared/stage/render-model';
+import { buildProject, IDS } from './domain/testProject';
+
+function singleImageModel() {
+  const project = buildProject();
+  const { evaluatedShot } = evaluateFormalExportFrame(project, project.shots[0]!, 0, []);
+  const urls = Object.fromEntries(project.assets.map(({ id }) => [id, `blob:${id}`]));
+  const model = buildStageRenderModel(project, evaluatedShot, urls);
+  const layer = model.layers.find(({ id }) => id === IDS.layerAsset)!;
+  return { model: { ...model, layers: [layer] }, assetId: layer.parts[0]!.asset.id };
+}
+
+const noop = () => {};
+
+function frameTarget() {
+  const drawImage = vi.fn();
+  const ctx = {
+    drawImage, setTransform: noop, clearRect: noop, save: noop, restore: noop,
+    translate: noop, scale: noop, rotate: noop, transform: noop,
+    beginPath: noop, moveTo: noop, lineTo: noop, closePath: noop, clip: noop,
+  };
+  return { drawImage, ctx, canvas: { getContext: () => ctx } as unknown as OffscreenCanvas };
+}
+
+function bitmap() {
+  return { width: 80, height: 40, close: vi.fn() };
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe('DirectStagePainter media ownership', () => {
+  it('reuses an unchanged URL, then draws the replacement at the same ID and releases the old bitmap', async () => {
+    const { model, assetId } = singleImageModel();
+    const { canvas, drawImage } = frameTarget();
+    const first = bitmap();
+    const second = bitmap();
+    vi.stubGlobal('fetch', async () => new Response('image'));
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(second));
+    const painter = new DirectStagePainter();
+    await painter.loadMediaUrls({ [assetId]: 'blob:first' });
+    await painter.loadMediaUrls({ [assetId]: 'blob:first' });
+    painter.paintFrame(canvas, model);
+    expect(drawImage.mock.lastCall?.[0]).toBe(first);
+    await painter.loadMediaUrls({ [assetId]: 'blob:second' });
+    painter.paintFrame(canvas, model);
+    expect(drawImage.mock.lastCall?.[0]).toBe(second);
+    expect(first.close).toHaveBeenCalledOnce();
+    painter.dispose();
+    expect(first.close).toHaveBeenCalledOnce();
+    expect(second.close).toHaveBeenCalledOnce();
+  });
+
+  it('closes a late decode without replacing the active job’s bitmap', async () => {
+    const { model, assetId } = singleImageModel();
+    const { canvas, drawImage } = frameTarget();
+    const stale = bitmap();
+    const active = bitmap();
+    let finish!: (image: ImageBitmap) => void;
+    const pending = new Promise<ImageBitmap>((resolve) => { finish = resolve; });
+    vi.stubGlobal('fetch', async () => new Response('image'));
+    vi.stubGlobal('createImageBitmap', vi.fn().mockReturnValueOnce(pending).mockResolvedValueOnce(active));
+    const painter = new DirectStagePainter();
+    const oldJob = painter.loadMediaUrls({ [assetId]: 'blob:old' });
+    await painter.loadMediaUrls({ [assetId]: 'blob:new' });
+    finish(stale);
+    await oldJob;
+    painter.paintFrame(canvas, model);
+    expect(drawImage.mock.lastCall?.[0]).toBe(active);
+    expect(stale.close).toHaveBeenCalledOnce();
+    painter.dispose();
+  });
+
+  it('replaces resubmitted worker bytes while retaining explicitly reused assets', async () => {
+    const { model, assetId } = singleImageModel();
+    const { canvas, drawImage } = frameTarget();
+    const old = bitmap();
+    const current = bitmap();
+    const retained = bitmap();
+    const painter = new DirectStagePainter();
+    painter.setAssetBitmap('retained', retained);
+    const keep = new Set(['retained']);
+    const entry = (value: number) => ({ assetId, bytes: new Uint8Array([value]), mimeType: 'image/png' });
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValueOnce(old).mockResolvedValueOnce(current));
+    await painter.loadMediaEntries([entry(1)], keep);
+    await painter.loadMediaEntries([entry(2)], keep);
+    painter.paintFrame(canvas, model);
+    expect(drawImage.mock.lastCall?.[0]).toBe(current);
+    expect(old.close).toHaveBeenCalledOnce();
+    expect(painter.hasAsset('retained')).toBe(true);
+    painter.dispose();
+    expect(retained.close).not.toHaveBeenCalled();
+  });
+
+  it('cannot restore a disposed painter from an outstanding worker decode', async () => {
+    const painter = new DirectStagePainter();
+    const stale = bitmap();
+    vi.stubGlobal('createImageBitmap', async () => stale);
+    const pending = painter.loadMediaEntries([{ assetId: 'a', bytes: new Uint8Array([1]), mimeType: 'image/png' }]);
+    painter.dispose();
+    await pending;
+    expect(painter.hasAsset('a')).toBe(false);
+    expect(stale.close).toHaveBeenCalledOnce();
+  });
+});
+
+function warpedFrame() {
+  const { model, assetId } = singleImageModel();
+  const layer = model.layers[0]!;
+  const corners = [{ x: 0, y: 0 }, { x: 80, y: 0 }, { x: 80, y: 40 }, { x: 0, y: 40 }];
+  const uv = [...corners, { x: 40, y: 20 }];
+  layer.parts[0] = {
+    ...layer.parts[0]!,
+    bitmapSkin: {
+      rect: { x: 0, y: 0, width: 100, height: 50 }, columns: 2, rows: 2,
+      restVertices: uv, uvPerVertex: uv, flippedTriangleCount: 0, seamOverlap: 0,
+      vertices: [...corners, { x: 32, y: 24 }],
+      triangles: [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
+    },
+  };
+  const scratch = frameTarget();
+  const uploads: Float32Array[] = [];
+  const gl = {
+    getExtension: () => null, getParameter: () => 'Test GPU',
+    createShader: () => ({}), shaderSource: noop, compileShader: noop, getShaderParameter: () => true,
+    deleteShader: noop, createProgram: () => ({}), attachShader: noop, linkProgram: noop,
+    getProgramParameter: () => true, getAttribLocation: () => 0, createBuffer: () => ({}),
+    createTexture: () => ({}), bindTexture: noop, pixelStorei: noop, texParameteri: noop, texImage2D: noop,
+    viewport: noop, clearColor: noop, clear: noop, useProgram: noop, bindBuffer: noop,
+    bufferData: (_target: number, data: ArrayBufferView) => { if (data instanceof Float32Array) uploads.push(data); },
+    enableVertexAttribArray: noop, vertexAttribPointer: noop, drawElements: vi.fn(),
+    NO_ERROR: 0, getError: () => 0, isContextLost: () => false,
+    deleteBuffer: noop, deleteProgram: noop, deleteTexture: noop,
+  };
+  vi.stubGlobal('OffscreenCanvas', class {
+    constructor(public width: number, public height: number) {}
+    getContext(kind: string) { return kind === 'webgl2' ? gl : scratch.ctx; }
+  });
+  const painter = new DirectStagePainter();
+  const image = bitmap();
+  painter.setAssetBitmap(assetId, image);
+  const target = frameTarget();
+  const paint = () => painter.paintFrame(target.canvas, model);
+  return { gl, paint, uploads, scratch, target, image, painter };
+}
+
+describe('DirectStagePainter PinWarp', () => {
+  it('samples the corners and center in source bitmap units even when the mesh bounds differ', () => {
+    const { paint, gl, uploads, painter } = warpedFrame();
+    paint();
+    expect(gl.drawElements).toHaveBeenCalledOnce();
+    expect(uploads).toContainEqual(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1, 0.5, 0.5]));
+    painter.dispose();
+  });
+
+  it.each(['lost context', 'GL error', 'draw exception', 'blit exception'])(
+    'repaints the same frame with Canvas2D after a %s on a cached texture',
+    (failure) => {
+      const { paint, gl, scratch, target, image, painter } = warpedFrame();
+      paint();
+      const gpuCanvas = target.drawImage.mock.lastCall?.[0];
+      expect(gl.drawElements).toHaveBeenCalledOnce();
+      expect(scratch.drawImage).not.toHaveBeenCalled();
+      if (failure === 'lost context') gl.drawElements.mockImplementationOnce(() => { gl.isContextLost = () => true; });
+      if (failure === 'GL error') gl.getError = () => 0x0502;
+      if (failure === 'draw exception') gl.drawElements.mockImplementationOnce(() => { throw new Error('draw'); });
+      if (failure === 'blit exception') target.drawImage.mockImplementationOnce(() => { throw new Error('blit'); });
+      paint();
+      expect(scratch.drawImage.mock.lastCall?.[0]).toBe(image);
+      expect(target.drawImage.mock.lastCall?.[0]).not.toBe(gpuCanvas);
+      painter.dispose();
+    },
+  );
+});

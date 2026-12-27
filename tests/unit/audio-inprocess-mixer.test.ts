@@ -21,6 +21,32 @@ const FFPROBE = process.platform === 'win32'
   : 'ffprobe';
 
 describe('Phase 1C: In-process WAV probe, Float32 audio mixer, and M4A container builder', () => {
+  it('preserves centre-only speech by using the stereo downmix for surround WAV input', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'panda-centre-channel-'));
+    try {
+      const sourcePath = path.join(root, 'dialogue.wav');
+      await execFileAsync(FFMPEG, [
+        '-v', 'error', '-f', 'lavfi', '-i', 'aevalsrc=0|0|0.4*sin(2*PI*660*t)|0|0|0:s=48000:d=0.1:c=5.1',
+        '-c:a', 'pcm_s16le', sourcePath,
+      ]);
+      const plan = { durationMs: 100, clips: [{
+        sourcePath, clipId: '10000000-0000-4000-8000-000000000001', assetId: '20000000-0000-4000-8000-000000000001',
+        role: 'dialogue' as const, startMs: 0, endMs: 100, sourceOffsetMs: 0, volume: 1,
+      }] };
+      const output = path.join(root, 'stereo.wav');
+      const adapter = new FFmpegAdapter({ ffmpegPath: FFMPEG, ffprobePath: FFPROBE });
+      await adapter.renderAlignedSoundtrack(plan, output, new AbortController().signal);
+      const bytes = await readFile(output);
+      const info = probeWavBytes(bytes);
+      expect(info).toMatchObject({ channels: 2, frameCount: 4800 });
+      const stereo = new Int16Array(bytes.buffer, bytes.byteOffset + info.dataOffset, info.frameCount * 2);
+      expect(Math.max(...stereo)).toBeGreaterThan(1000);
+      expect(await mixWavAudioPlanToStereoFloat32(plan)).toBeNull();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('probes PCM16 WAV metadata in microseconds and rejects non-WAV bytes', () => {
     const pcm = new Float32Array(48_000 * 2); // 1.0s stereo 48kHz
     for (let i = 0; i < 48_000; i++) {

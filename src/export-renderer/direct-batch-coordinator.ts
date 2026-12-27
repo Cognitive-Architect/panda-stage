@@ -9,6 +9,7 @@ import {
 import type {
   DirectBatchWorkerEncoderConfig,
   DirectBatchWorkerInMessage,
+  DirectBatchWorkerInitMessage,
   DirectBatchWorkerOutMessage,
 } from './direct-batch.worker';
 

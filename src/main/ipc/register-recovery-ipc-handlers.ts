@@ -11,7 +11,7 @@ import {
   RecoveryService,
   RecoveryServiceError,
 } from '../services/RecoveryService';
-import { ProjectService, ProjectServiceError, ProtectedCopyOutcomeUnknownError } from '../services/ProjectService';
+import { HistoricalAssetError, ProjectService, ProjectServiceError, ProtectedCopyOutcomeUnknownError } from '../services/ProjectService';
 import { assertChannelTrustedSender } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
 
@@ -178,7 +178,18 @@ export function registerRecoveryIpcHandlers(
       });
       return recoveryInvoke.copyProtected.response.parse({ ok: true, value });
     } catch (error) {
-      return recoveryInvoke.copyProtected.response.parse({ ok: false, error: recoveryError(error, request.projectRoot, 'RECOVERY_READ_FAILED'),
+      const problem = recoveryError(error, request.projectRoot, 'RECOVERY_READ_FAILED');
+      if (error instanceof HistoricalAssetError) {
+        const file = path.win32.basename(error.relativePath);
+        const hint = {
+          missing: `找不到可用的旧素材“${file}”。请从备份中找回当时的文件。`,
+          changed: `“${file}”与旧稿里的文件内容不同。请找回原文件，保留现用素材。`,
+          unverified: `旧稿没有记录“${file}”的校验信息，无法确认原文件。请核对当时的工程备份。`,
+        }[error.reason];
+        problem.message = request.action === 'inspect' ? `原副本未通过核对。${hint}` : hint;
+        problem.details = error.message;
+      }
+      return recoveryInvoke.copyProtected.response.parse({ ok: false, error: problem,
         ...(error instanceof ProtectedCopyOutcomeUnknownError && { outcomeUnknown: true }) });
     }
   });

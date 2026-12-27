@@ -180,6 +180,66 @@ function writeNalLength(buf: Uint8Array, off: number, lengthSize: 1 | 2 | 3 | 4,
   }
 }
 
+/** Shared by the segment verifier and skip-frame expansion. Dimensions
+ * are visible samples after the SPS cropping window, not padded macroblocks. */
+export function readH264Sequence(spsNalu: Uint8Array) {
+  // Parse SPS RBSP
+  const spsRbsp = stripEmulationPrevention(spsNalu.subarray(1));
+  const sps = new BitReader(spsRbsp);
+  const profileIdc = sps.readBits(8);
+  sps.readBits(8); // constraint flags
+  const levelIdc = sps.readBits(8);
+  sps.readUE(); // seq_parameter_set_id
+  let chromaFormatIdc = 1, bitDepthLuma = 8, bitDepthChroma = 8;
+  if (HIGH_PROFILES.has(profileIdc)) {
+    chromaFormatIdc = sps.readUE();
+    if (chromaFormatIdc > 3) throw new Error('Invalid AVC chroma format.');
+    if (chromaFormatIdc === 3) sps.readBits(1);
+    bitDepthLuma += sps.readUE();
+    bitDepthChroma += sps.readUE();
+    sps.readBits(1); // qpprime_y_zero_transform_bypass_flag
+    const scalingMatrixPresent = sps.readBits(1);
+    if (scalingMatrixPresent) {
+      const count = chromaFormatIdc !== 3 ? 8 : 12;
+      for (let i = 0; i < count; i++) {
+        if (sps.readBits(1)) skipScalingList(sps, i < 6 ? 16 : 64);
+      }
+    }
+  }
+  const log2MaxFrameNum = sps.readUE() + 4;
+  const picOrderCntType = sps.readUE();
+  let log2MaxPocLsb = 0;
+  if (picOrderCntType === 0) {
+    log2MaxPocLsb = sps.readUE() + 4;
+  } else if (picOrderCntType === 1) {
+    sps.readBits(1);
+    sps.readSE();
+    sps.readSE();
+    const numCycle = sps.readUE();
+    if (numCycle > 255) throw new Error('Invalid AVC reference frame cycle.');
+    for (let i = 0; i < numCycle; i++) sps.readSE();
+  }
+  const maxNumRefFrames = sps.readUE();
+  sps.readBits(1); // gaps_in_frame_num_value_allowed_flag
+  const picWidthInMbs = sps.readUE() + 1;
+  const picHeightInMapUnits = sps.readUE() + 1;
+  const frameMbsOnlyFlag = sps.readBits(1) === 1;
+
+  if (!frameMbsOnlyFlag) sps.readBits(1); // mb_adaptive_frame_field_flag
+  sps.readBits(1); // direct_8x8_inference_flag
+  const frameFactor = frameMbsOnlyFlag ? 1 : 2;
+  let width = 16 * picWidthInMbs;
+  let height = 16 * picHeightInMapUnits * frameFactor;
+  if (sps.readBits(1)) {
+    const unitX = chromaFormatIdc === 1 || chromaFormatIdc === 2 ? 2 : 1;
+    const unitY = (chromaFormatIdc === 1 ? 2 : 1) * frameFactor;
+    width -= (sps.readUE() + sps.readUE()) * unitX;
+    height -= (sps.readUE() + sps.readUE()) * unitY;
+  }
+  return { profileIdc, levelIdc, chromaFormatIdc, bitDepthLuma, bitDepthChroma, width, height,
+    log2MaxFrameNum, picOrderCntType, log2MaxPocLsb, maxNumRefFrames, picWidthInMbs, picHeightInMapUnits, frameMbsOnlyFlag };
+}
+
 /**
  * Parse the exact SPS + PPS parameters needed to validate and emit
  * ITU-T H.264 compliant P-Skip slices for an AVCC configuration box.
@@ -210,44 +270,8 @@ export function parseAvccPSkipParams(avcC: Uint8Array): ParsedAvccPSkipParams | 
     const ppsNalu = avcC.subarray(cursor, cursor + ppsLen);
     if (ppsNalu.length < 2 || (ppsNalu[0]! & 0x1f) !== 8) return null;
 
-    // Parse SPS RBSP
-    const spsRbsp = stripEmulationPrevention(spsNalu.subarray(1));
-    const sps = new BitReader(spsRbsp);
-    const profileIdc = sps.readBits(8);
-    sps.readBits(8); // constraint flags
-    const levelIdc = sps.readBits(8);
-    sps.readUE(); // seq_parameter_set_id
-    if (HIGH_PROFILES.has(profileIdc)) {
-      const chromaFormatIdc = sps.readUE();
-      if (chromaFormatIdc === 3) sps.readBits(1);
-      sps.readUE(); // bit_depth_luma_minus8
-      sps.readUE(); // bit_depth_chroma_minus8
-      sps.readBits(1); // qpprime_y_zero_transform_bypass_flag
-      const scalingMatrixPresent = sps.readBits(1);
-      if (scalingMatrixPresent) {
-        const count = chromaFormatIdc !== 3 ? 8 : 12;
-        for (let i = 0; i < count; i++) {
-          if (sps.readBits(1)) skipScalingList(sps, i < 6 ? 16 : 64);
-        }
-      }
-    }
-    const log2MaxFrameNum = sps.readUE() + 4;
-    const picOrderCntType = sps.readUE();
-    let log2MaxPocLsb = 0;
-    if (picOrderCntType === 0) {
-      log2MaxPocLsb = sps.readUE() + 4;
-    } else if (picOrderCntType === 1) {
-      sps.readBits(1);
-      sps.readSE();
-      sps.readSE();
-      const numCycle = sps.readUE();
-      for (let i = 0; i < numCycle; i++) sps.readSE();
-    }
-    const maxNumRefFrames = sps.readUE();
-    sps.readBits(1); // gaps_in_frame_num_value_allowed_flag
-    const picWidthInMbs = sps.readUE() + 1;
-    const picHeightInMapUnits = sps.readUE() + 1;
-    const frameMbsOnlyFlag = sps.readBits(1) === 1;
+    const { profileIdc, levelIdc, log2MaxFrameNum, picOrderCntType, log2MaxPocLsb,
+      maxNumRefFrames, picWidthInMbs, picHeightInMapUnits, frameMbsOnlyFlag } = readH264Sequence(spsNalu);
 
     // Parse PPS RBSP
     const ppsRbsp = stripEmulationPrevention(ppsNalu.subarray(1));

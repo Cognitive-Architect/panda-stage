@@ -1,6 +1,6 @@
 import { Ellipsis, TriangleAlert, X } from 'lucide-react';
 import type { RecoveryCandidate } from '../../shared/recovery-api';
-import type { FormattedRecoveryError } from '../features/recovery/recoveryErrorMessages';
+import { STALE_RECOVERY_MESSAGE, type FormattedRecoveryError } from '../features/recovery/recoveryErrorMessages';
 import { Button, DecorativeIcon, IconButton } from '../ui';
 
 export interface RecoveryCandidateBannerProps {
@@ -199,11 +199,11 @@ export function RecoveryCandidateBanner({
           className="recovery-prompt-stale-message"
           data-testid="recovery-stale-message"
         >
-          该历史恢复快照早于当前已保存的正式工程，直接恢复会覆盖较新更改，已阻止自动覆盖。你可忽略、关闭提示保留原件，或确认放弃此历史快照。
+          {STALE_RECOVERY_MESSAGE}
         </p>
       ) : null}
       {candidate.protectedVersion ? (
-        <p className="recovery-prompt-stale-message">此快照含尚不能证明已保留在正式工程的命名版本或定稿；请保留原件，暂不可清理。</p>
+        <p className="recovery-prompt-stale-message">这份快照可能含有尚未保存的命名版本或定稿，暂不可清理。</p>
       ) : null}
       {dirtyConflict ? (
         <div

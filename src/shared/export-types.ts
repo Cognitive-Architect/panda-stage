@@ -85,6 +85,7 @@ export const ExportLoadFormalRequestSchema = z
     stageSize: CompositionExportStageSizeSchema.optional(),
     observationRegion: ExportObservationRegionSchema.optional(),
     followObservation: z.literal(true).optional(),
+    preserveAuthorRaster: z.literal(true).optional(),
     actorCrop: ExportObservationRegionSchema.optional(),
     solidClear: z.literal(true).optional(),
     rgbaAttemptId: JobIdSchema.optional(),
@@ -347,8 +348,11 @@ export const ExportVideoBatchFrameSchema = z
     timeMs: FrameTimeSchema,
     shotId: z.uuid(),
     shotLocalTimeMs: FrameTimeSchema,
+    compositionSampleTimeMs: z.number().finite().nonnegative().optional(),
   })
-  .strict();
+  .strict()
+  .refine(f => f.compositionSampleTimeMs === undefined || Math.abs(f.compositionSampleTimeMs - f.shotLocalTimeMs) <= 1,
+    'Composition sampling must refine the same Shot-local millisecond.');
 
 export const ExportVideoBatchSegmentSpecSchema = z
   .object({

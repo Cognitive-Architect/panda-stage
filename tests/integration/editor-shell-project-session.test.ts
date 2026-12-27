@@ -21,6 +21,7 @@ import {
 import { renderWorkbenchCommands } from '../helpers/render-workbench-commands';
 import { NewProjectDialog } from '../../src/renderer/shell/NewProjectDialog';
 import { ProjectCenterScreen } from '../../src/renderer/shell/ProjectCenterScreen';
+import { formatRecoveryError } from '../../src/renderer/features/recovery/recoveryErrorMessages';
 import { RecoveryCandidateBanner } from '../../src/renderer/shell/RecoveryCandidateBanner';
 import {
   StartScreen,
@@ -1076,6 +1077,24 @@ describe('EditorShell project session integration', () => {
     expect(staleMarkup).toContain('data-testid="recovery-stale-badge"');
     expect(staleMarkup).toContain('data-testid="recovery-stale-message"');
     expect(staleMarkup).toContain('data-testid="recovery-discard-request"');
+  });
+
+  it.each([false, true])('keeps protected stale recovery guidance consistent with cleanup actions (restore rejected: %s)', (rejected) => {
+    const markup = renderToStaticMarkup(
+      RecoveryCandidateBanner({
+        candidate: { ...candidate(PROJECT), staleAgainstFormal: true, protectedVersion: true },
+        busy: false,
+        error: rejected ? formatRecoveryError({ code: 'RECOVERY_STALE', message: 'older snapshot' }) : null,
+        onRestore: vi.fn(),
+        onIgnore: vi.fn(),
+        onRequestDiscard: vi.fn(),
+        onDiscard: vi.fn(),
+      }),
+    );
+    expect(markup).not.toContain('放弃');
+    expect(markup).not.toContain('data-testid="recovery-discard-request"');
+    expect(markup).toContain('暂不可清理');
+    expect(markup).toContain('忽略会保留快照');
   });
 
   it('immediately syncs restored adoption snapshot before a rapid follow-up edit and explicit save against real AutosaveService (#1611 R10)', async () => {
