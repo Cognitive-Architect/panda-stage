@@ -16,7 +16,7 @@ import { castDesktopLibrary } from './desktop-library-casting';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion } from '../services/selected-source-version';
 import { MediaInspectionService } from '../services/MediaInspectionService';
-import { resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPng, previewDesktopLibrary } from './desktop-automation-library';
+import { resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
 
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
 export type FlaSymbolBrowser = {
@@ -42,10 +42,11 @@ const ActorGroups = z.object({ roles: z.array(z.object({ groups: z.array(z.objec
 type PictureServices = {
   media?: import('./desktop-automation-library').LibraryVideoReader & import('../services/AssetMetadataService').AudioMetadataProbe;
   shrink?: Shrink; motion?: ReturnType<typeof createArsenalMotion>; shelf?: ArsenalShelf; visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
+const Related = z.array(z.object({ nextCommand: z.object({ params: z.object({ file: z.string() }) }) }));
 const Pictures = z.object({
   candidates: z.array(z.object({
     root: z.string(), relativePath: z.string(), sourceVersion: z.string(), score: z.number().optional(),
-    related: z.array(z.object({ nextCommand: z.object({ params: z.object({ file: z.string() }) }) })).optional(),
+    related: Related.optional(),
   })),
   method: z.enum(['filename', 'color-layout', 'chinese-clip-vit-b-16']).optional(),
   nextOffset: z.int().nullable().optional(), diagnosticCount: z.int().optional(),
@@ -244,7 +245,9 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           scope: filter === 'sequence' ? 'image-sequences' : undefined,
           extensions: filter === 'sequence' ? undefined : filter === 'psd' ? ['psd'] : filter === 'video' ? ['gif', 'mov', 'mp4', 'webm'] : filter === 'audio' ? ['mp3', 'wav']
             : ['gif', 'mov', 'mp4', 'webm', 'mp3', 'wav'] }, signal, index));
-        return { kind: 'media', items: z.array(LibraryMediaItem).parse(page.candidates),
+        const items = z.array(LibraryMediaItem.extend({ related: Related.optional() })).parse(page.candidates)
+          .map(({ related, ...item }) => related ? { ...item, related: related.map(r => r.nextCommand.params.file) } : item);
+        return { kind: 'media', items,
           skipped: z.int().parse(page.diagnosticCount), next: z.int().nullable().parse(page.nextOffset) };
       }
       if (operation.kind === 'media-preview') {
@@ -300,8 +303,16 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       const selection = Selection.parse(await ready(() => jobs.symbolStatus(id), signal));
       const { actions, snapshot, previewId } = selection;
       if (operation.kind === 'companion') {
-        if (operation.previewId !== previewId || !active || !isPairedPng(active.relativePath, operation.relativePath)) {
+        if (operation.previewId !== previewId || !active || !isPairedPreview(active.relativePath, operation.relativePath)) {
           throw Error('配图与当前来源不匹配。');
+        }
+        if (/\.(gif|mov|mp4|webm)$/iu.test(operation.relativePath)) {
+          const reply = data(await previewDesktopLibrary({ name: 'library.preview', candidates: [{
+            root: directory, relativePath: operation.relativePath, expectedSource: operation.sourceVersion,
+          }] }, getGenerator?.() ?? pictures.thumbnail, signal, pictures.media, undefined, pictures.media));
+          const [sample] = z.array(LibraryMediaPreview).parse(reply.results);
+          if (!sample?.pngBase64) throw Error('配套动画无法预览，请检查原件。');
+          return { kind: 'companion', pngBase64: sample.pngBase64, frameCount: sample.frameCount, durationMs: sample.durationMs };
         }
         return { kind: 'companion', pngBase64: await picture(directory, operation, getGenerator?.(), signal) };
       }

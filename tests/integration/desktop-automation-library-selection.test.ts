@@ -104,6 +104,38 @@ it('connects real covers to a single source, keeps unrelated pictures separate a
   }
 });
 
+it('finds matching still and moving previews in both directions without decoding them during search', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'arsenal-companions-'));
+  const index = createDesktopLibraryDirectoryIndex();
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, index);
+  try {
+    const { searchDesktopLibrary } = await import('../../src/main/ipc/desktop-automation-library');
+    const signal = new AbortController().signal;
+    await writeFile(path.join(root, '灯影.fla'), await twoActors());
+    await mkdir(path.join(root, '同名'));
+    const names = ['灯影.GIF', '灯影.JPG', '灯影.jpeg', '灯影.mp4', '灯影.png', '灯影.webp'];
+    for (const name of [...names, '灯影-1.mp4', '同名/灯影.gif', '灯影.wav']) await writeFile(path.join(root, name), 'metadata only');
+    const result = await searchDesktopLibrary({ name: 'library.search', scope: 'fla-stage', roots: [root], search: '乙 背面' }, signal, index);
+    if (!result.ok) throw Error(result.message);
+    expect(result.data.candidates).toMatchObject([{ companions: names.map(relativePath => ({
+      relativePath, relation: 'same-stem', scope: 'file', nextCommand: { name: 'library.preview',
+        params: { candidates: [{ relativePath, expectedSource: expect.any(String) }] } },
+    })) }]);
+    const reverse = await searchDesktopLibrary({ name: 'library.search', roots: [root], extensions: ['gif', 'jpg'] }, signal, index);
+    if (!reverse.ok) throw Error(reverse.message);
+    const items = reverse.data.candidates as { relativePath: string; related?: unknown[] }[];
+    expect(items.find(row => row.relativePath === '灯影.JPG')?.related).toMatchObject([{ nextCommand: {
+      name: 'library.search', params: { file: '灯影.fla', scope: 'fla-stage' },
+    } }]);
+    expect(items.find(row => row.relativePath === '同名/灯影.gif')?.related).toBeUndefined();
+    const media = FlaLibraryResultSchema.parse(await browser.read(root, { kind: 'media', filter: 'video', search: '灯影' }));
+    if (media.kind !== 'media') throw Error('Expected media.');
+    expect(media.items.find(row => row.relativePath === '灯影.GIF')).toMatchObject({ related: ['灯影.fla'] });
+    expect(media.items.find(row => row.relativePath === '灯影-1.mp4')).not.toHaveProperty('related');
+    expect(JSON.stringify(media)).not.toContain(root);
+  } finally { browser.close(); index.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 function inspector() {
   return new FlaImportService({
     inspect: async ({ source }: FlaWorkerStartRequest): Promise<FlaInspectionIR> => ({

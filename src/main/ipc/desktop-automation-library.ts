@@ -36,14 +36,22 @@ const inMemoryDirectoryIndex = createDesktopLibraryDirectoryIndex();
 type DirectoryRows = Awaited<ReturnType<typeof inMemoryDirectoryIndex.read>>;
 type SearchEntry = DirectoryRows[number] & (
   { directory: true; relativePath: string } |
-  { directory: false; relativePath: string; searchable: string; extension: string; kind: LibraryKind; pngs?: string[] }
+  { directory: false; relativePath: string; searchable: string; extension: string; kind: LibraryKind; pairedPaths?: string[] }
 );
 const searchEntries = new WeakMap<DirectoryRows, readonly SearchEntry[]>();
 
 const stem = (name: string) => fold(name.slice(0, -path.extname(name).length));
-export function isPairedPng(source: string, png: string) {
-  return ['.fla', '.zip'].includes(path.extname(source).toLowerCase()) && path.extname(png).toLowerCase() === '.png' &&
-    path.posix.dirname(source) === path.posix.dirname(png) && stem(source) === stem(png);
+const isPairSource = (extension: string) => extension === 'fla' || extension === 'zip';
+const previewTypes = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'mov', 'mp4', 'webm']);
+export function isPairedPreview(source: string, preview: string) {
+  return isPairSource(path.extname(source).slice(1).toLowerCase()) && previewTypes.has(path.extname(preview).slice(1).toLowerCase()) &&
+    path.posix.dirname(source) === path.posix.dirname(preview) && stem(source) === stem(preview);
+}
+
+export function relatedSource(root: string, file: string) {
+  return { relation: 'same-stem', scope: 'file', nextCommand: {
+    name: 'library.search', params: { roots: [root], file, scope: 'fla-stage' },
+  } };
 }
 
 // Directory names are only a hint. Do no image work until explicitly requested.
@@ -68,23 +76,27 @@ function prepareSearchEntries(rows: DirectoryRows, prefix: string): readonly Sea
   const cached = searchEntries.get(rows);
   if (cached) return cached;
   const entries: SearchEntry[] = [];
-  const pngs = new Map<string, string[]>();
+  const sources = new Map<string, string[]>();
+  const previews = new Map<string, string[]>();
   for (const { name, directory } of rows) {
     const relativePath = prefix ? `${prefix}/${name}` : name;
     if (directory) entries.push({ name, directory, relativePath });
     else {
       const { extension, kind } = identifyLibrarySource(name);
-      if (extension === 'png') {
+      if (isPairSource(extension) || previewTypes.has(extension)) {
+        const pairedPaths = isPairSource(extension) ? sources : previews;
         const key = stem(name);
-        const matches = pngs.get(key) ?? [];
+        const matches = pairedPaths.get(key) ?? [];
         matches.push(relativePath);
-        pngs.set(key, matches);
+        pairedPaths.set(key, matches);
       }
       if (kind) entries.push({ name, directory, relativePath, searchable: fold(relativePath), extension, kind });
     }
   }
   for (const entry of entries) {
-    if (!entry.directory && (entry.extension === 'fla' || entry.extension === 'zip')) entry.pngs = pngs.get(stem(entry.name));
+    if (entry.directory) continue;
+    if (isPairSource(entry.extension)) entry.pairedPaths = previews.get(stem(entry.name));
+    else if (previewTypes.has(entry.extension)) entry.pairedPaths = sources.get(stem(entry.name));
   }
   searchEntries.set(rows, entries);
   return entries;
@@ -193,7 +205,7 @@ export async function searchDesktopLibrary(
     }
     if (seenRoots.has(root)) continue;
     seenRoots.add(root);
-    for await (const { directory, relativePath, searchable, name, extension, kind, pngs, member, metadata, sequence } of entries(root, root, '')) {
+    for await (const { directory, relativePath, searchable, name, extension, kind, pairedPaths, member, metadata, sequence } of entries(root, root, '')) {
       if (pathFilter && !searchable.includes(pathFilter)) continue;
       const matchesFormat = (group: typeof groups[number]) => !group.extensions.size || group.extensions.has(extension) ||
         (!!member && group.extensions.has('fla'));
@@ -288,9 +300,11 @@ export async function searchDesktopLibrary(
               preview: 'on-demand', nextCommand: { name: 'library.preview', params: { candidates: [
                 { root, relativePath, expectedSource: sourceVersion, sequence: {} },
               ] } } });
+          } else if (!symbol && kind !== 'fla' && pairedPaths) {
+            group.candidates.push({ ...candidate, related: pairedPaths.slice(0, 8).map(file => relatedSource(root, file)) });
           } else if (!symbol) group.candidates.push(candidate);
           else {
-            if (pngs) companions ??= await listCompanions(root, pngs, signal);
+            if (pairedPaths) companions ??= await listCompanions(root, pairedPaths, signal);
             group.candidates.push({ ...candidate, symbol, ...(companions?.length ? { companions } : {}),
               code: librarySymbolCode(sourcePath, candidate.sourceVersion, symbol.libraryItemName),
               inspection: { status: 'unverified', next: 'library.inspect' },
@@ -311,7 +325,7 @@ export async function searchDesktopLibrary(
     ({ id, candidates, nextOffset })) } : { candidates, nextOffset }), diagnostics, diagnosticCount } };
 
   async function* entries(root: string, directory: string, prefix: string): AsyncGenerator<{
-    directory: string; relativePath: string; searchable: string; name: string; extension: string; kind: LibraryKind; pngs?: string[]; member?: ZipFlaMember;
+    directory: string; relativePath: string; searchable: string; name: string; extension: string; kind: LibraryKind; pairedPaths?: string[]; member?: ZipFlaMember;
     metadata?: ReturnType<typeof checkedFile>; sequence?: ImageSequenceSummary;
   }> {
     let listing;
@@ -354,7 +368,7 @@ export async function searchDesktopLibrary(
           for (const member of members) {
             signal.throwIfAborted();
             yield { directory, relativePath, name: entry.name, extension: entry.extension, kind: 'fla', member,
-              searchable: entry.searchable + '/' + fold(member.archiveEntry), pngs: members.length === 1 ? entry.pngs : undefined };
+              searchable: entry.searchable + '/' + fold(member.archiveEntry), pairedPaths: members.length === 1 ? entry.pairedPaths : undefined };
           }
         } catch {
           signal.throwIfAborted();
@@ -374,7 +388,7 @@ export async function searchDesktopLibrary(
         const metadata = ahead.get(entry.name);
         ahead.delete(entry.name);
         yield { directory, relativePath: entry.relativePath, name: entry.name, metadata,
-          searchable: entry.searchable, extension: entry.extension, kind: entry.kind, pngs: entry.pngs };
+          searchable: entry.searchable, extension: entry.extension, kind: entry.kind, pairedPaths: entry.pairedPaths };
       }
     }
   }

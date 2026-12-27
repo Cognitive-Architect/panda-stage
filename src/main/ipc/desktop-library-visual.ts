@@ -12,7 +12,7 @@ import { MediaInspectionService } from '../services/MediaInspectionService';
 import { matchesSelectedSource } from '../services/selected-source-version';
 import { createLibraryEncoder, rankVisualMatch, type VisualEncoder, type VisualTerm } from '../services/library-visual-encoder';
 import { createVisualCache } from '../services/library-visual-cache';
-import { isPairedPng, openLibraryRoot, resolveLibrarySource, searchDesktopLibrary } from './desktop-automation-library';
+import { isPairedPreview, relatedSource, openLibraryRoot, resolveLibrarySource, searchDesktopLibrary } from './desktop-automation-library';
 import type { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
 
 type Visual = Extract<DesktopLibraryCommand, { name: 'library.visual' }>;
@@ -117,10 +117,8 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     const siblings = await index.read(row.root, path.join(row.root, parent)).catch(() => []);
     return siblings.flatMap(item => {
       const file = path.posix.join(parent, item.name);
-      if (item.directory || !isPairedPng(file, row.relativePath)) return [];
-      return [{ relation: 'same-stem', scope: 'file', nextCommand: {
-        name: 'library.search', params: { roots: [row.root], file, scope: 'fla-stage' },
-      } }];
+      if (item.directory || !isPairedPreview(file, row.relativePath)) return [];
+      return [relatedSource(row.root, file)];
     }).slice(0, 8);
   }
 

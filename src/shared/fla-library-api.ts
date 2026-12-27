@@ -90,7 +90,8 @@ export const ArsenalProfileSchema = z.strictObject({
 export type ArsenalProfile = z.infer<typeof ArsenalProfileSchema>;
 export const LibraryMediaSelection = z.strictObject({ ...FileIdentity, referenceRange: ReferenceMediaRangeSchema.optional() });
 const LibraryMediaKind = z.enum(['video', 'audio', 'psd', 'sequence']);
-export const LibraryMediaItem = z.object({ ...FileIdentity, kind: LibraryMediaKind, sequence: ImageSequenceSummary.optional() });
+export const LibraryMediaItem = z.object({ ...FileIdentity, kind: LibraryMediaKind,
+  related: z.array(FileIdentity.relativePath).max(8).optional(), sequence: ImageSequenceSummary.optional() });
 const PsdPreview = z.object({
   layers: z.array(z.object({
     layerPath: PsdLayerPathSchema, name: z.string(), groups: z.array(z.string()),
@@ -172,7 +173,8 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
     skipped: z.int().nonnegative(), next: Cursor.nullable() }),
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
     pngBase64: z.base64(), modes: z.array(Mode).max(3) }),
-  z.strictObject({ kind: z.literal('companion'), pngBase64: z.base64() }),
+  z.strictObject({ kind: z.literal('companion'), pngBase64: z.base64(),
+    frameCount: LibraryMediaPreview.shape.frameCount, durationMs: LibraryMediaPreview.shape.durationMs }),
   z.strictObject({ kind: z.literal('ready'), prepared: Prepared }),
 ]);
 export type FlaLibraryOperation = z.infer<typeof FlaLibraryOperationSchema>;
