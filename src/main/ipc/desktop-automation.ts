@@ -1942,7 +1942,7 @@ export async function startDesktopAutomation(options: {
         const timeout = setTimeout(cancel, DESKTOP_AUTOMATION_TIMEOUT_MS);
         socket.once('close', cancel);
         const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex)
-          : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex)
+          : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex, libraryShelf)
           : command.name === 'library.visual' ? visualSearch.search(command, controller.signal)
           : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start)
           : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection);

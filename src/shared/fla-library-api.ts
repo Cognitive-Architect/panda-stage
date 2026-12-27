@@ -35,7 +35,9 @@ const Cursor = z.strictObject({
   fileOffset: z.int().nonnegative(), fileLimit: z.int().positive().optional(), offset: z.int().nonnegative().optional(),
 });
 const Selection = { jobId: z.uuid(), previewId: z.uuid() };
+const ActorName = z.string().trim().min(1).max(100);
 const Feedback = z.strictObject({
+  actor: ActorName.nullable().optional(),
   decision: z.enum(['keep', 'locked', 'exclude', 'none']), favorite: z.boolean(), approved: z.boolean(),
   tags: z.array(z.string().trim().min(1).max(80)).max(32), note: z.string().trim().max(1000),
 });
@@ -64,7 +66,7 @@ export type ArsenalCard = z.infer<typeof ArsenalCardSchema>;
 export type ArsenalShelfAction = z.infer<typeof ArsenalShelfActionSchema>;
 const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
 export const ArsenalProfileSchema = z.strictObject({
-  kind: z.literal('profile'), label: z.string(), total: z.int().positive(),
+  kind: z.literal('profile'), label: z.string(), assigned: z.boolean().optional(), total: z.int().positive(),
   items: z.array(Candidate.extend({ variant: z.string(), parts: z.array(z.string()).optional() })).max(24),
   next: z.int().nonnegative().nullable(),
 });
@@ -115,6 +117,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   ArsenalProfileSchema, Rehearsal,
   z.strictObject({ kind: z.literal('rehearsal-progress'), done: z.int().nonnegative(), total: z.int().positive() }),
   z.strictObject({ kind: z.literal('shelf'), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable(),
+    actors: z.array(z.strictObject({ label: ActorName, count: z.int().positive() })).optional(),
     filters: z.array(SavedFilter).optional(), skipped: z.array(z.uuid()).max(48).optional() }),
   z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),

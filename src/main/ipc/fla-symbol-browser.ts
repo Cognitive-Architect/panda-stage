@@ -8,11 +8,11 @@ import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import type { createArsenalMotion } from './arsenal-motion';
 import { makeRehearsal, type Shrink } from './arsenal-rehearsal';
-import type { ArsenalShelf } from './arsenal-shelf';
+import { actorKey, type ArsenalShelf } from './arsenal-shelf';
 import type { createLibraryVisualSearch } from './desktop-library-visual';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { castDesktopLibrary } from './desktop-library-casting';
-import { inspectDesktopLibrary, searchDesktopLibrary, isPairedPng, previewDesktopLibrary } from './desktop-automation-library';
+import { openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPng, previewDesktopLibrary } from './desktop-automation-library';
 
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
 export type FlaSymbolBrowser = {
@@ -30,7 +30,9 @@ const Page = z.object({
   scan: z.object({ fileOffset: z.int(), filesScanned: z.int(), nextFileOffset: z.int().nullable() }),
 });
 const ActorGroups = z.object({ roles: z.array(z.object({ groups: z.array(z.object({
-  profile: ArsenalProfileSchema, choices: z.array(z.object({ libraryItemName: z.string() })),
+  profile: ArsenalProfileSchema, choices: z.array(z.object({ libraryItemName: z.string(),
+    nextCommand: z.object({ params: z.object({ expectedSource: z.string(), relativePath: z.string(), archiveEntry: z.string().optional() }) }),
+  })),
 })) })) });
 
 type PictureServices = { shrink?: Shrink; motion?: ReturnType<typeof createArsenalMotion>; shelf?: ArsenalShelf; visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
@@ -201,12 +203,15 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     const { signal } = controller = new AbortController();
     try {
       if (operation.kind === 'profile') {
-        const result = await castDesktopLibrary({ name: 'library.cast', roots: [directory], file: operation.relativePath,
+        const links = pictures.shelf?.actors(await openLibraryRoot(directory));
+        const actor = links?.get(actorKey(operation, operation.libraryItemName));
+        const files = links && actor ? new Set([...links.values()].filter(link => link.label === actor.label).map(link => link.file)) : undefined;
+        const result = await castDesktopLibrary({ name: 'library.cast', roots: [directory], file: files ? undefined : operation.relativePath,
           scope: operation.includeLibrary ? 'fla-library' : 'fla-stage', detail: 'full',
-          roles: [{ id: 'selected', lock: operation.code, profileOffset: operation.offset }] }, signal, index);
-        const matches = ActorGroups.parse(data(result)).roles[0]?.groups.filter(({ choices, profile }) => {
-          const item = profile.items[0];
-          return choices[0]?.libraryItemName === operation.libraryItemName && item?.sourceVersion === operation.sourceVersion &&
+          roles: [{ id: 'selected', lock: operation.code, profileOffset: operation.offset }] }, signal, index, pictures.shelf, files);
+        const matches = ActorGroups.parse(data(result)).roles[0]?.groups.filter(({ choices }) => {
+          const item = choices[0]?.nextCommand.params;
+          return choices[0]?.libraryItemName === operation.libraryItemName && item?.expectedSource === operation.sourceVersion &&
             item.archiveEntry === operation.archiveEntry && item.relativePath === operation.relativePath;
         });
         if (matches?.length !== 1) throw Error('来源已变化或未找到对应造型，请重新搜索。');

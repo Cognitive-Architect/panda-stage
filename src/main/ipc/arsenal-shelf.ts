@@ -24,6 +24,14 @@ const groups = {
   favorites: " AND json_extract(card, '$.favorite')=1",
 };
 
+// Actor membership is shared by frames, never by similar-looking names or by a replacement file.
+export function actorKey(source: Pick<ArsenalCard['candidate'], 'relativePath' | 'sourceVersion' | 'archiveEntry'>, name: string) {
+  return JSON.stringify([source.relativePath, source.archiveEntry ?? null, source.sourceVersion, name]);
+}
+const sameSymbol = `root=? AND json_array(json_extract(card,'$.candidate.relativePath'),
+  json_extract(card,'$.candidate.archiveEntry'),json_extract(card,'$.candidate.sourceVersion'),
+  json_extract(card,'$.candidate.libraryItemName'))=?`;
+
 // Old cards used metadata alone. New cards keep the inspection digest inside
 // the private database key, never in a renderer-provided field or thumbnail.
 function keyFor(candidate: ArsenalCard['candidate'], index: number, digest?: string) {
@@ -66,6 +74,16 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     } catch (e) { db.close(); throw e; }
   }
 
+  function actors(root: string) {
+    const links = new Map<string, { label: string; file: string }>();
+    const rows = database().prepare(`SELECT card FROM choices WHERE root=? AND json_type(card,'$.actor')='text'`).all(root);
+    for (const row of rows) {
+      const { candidate, actor } = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
+      if (actor) links.set(actorKey(candidate, candidate.libraryItemName), { label: actor, file: candidate.relativePath });
+    }
+    return links;
+  }
+
   async function run(directory: string, action: ArsenalShelfAction, source: ArsenalCard['source'],
     select?: Selector): Promise<Response> {
     const root = await openLibraryRoot(directory);
@@ -86,13 +104,16 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
       const match = terms.length ? ` AND NOT EXISTS (
         SELECT 1 FROM json_each(?) term WHERE instr(lower(
           json_extract(card,'$.candidate.libraryItemName') || ' ' || json_extract(card,'$.candidate.relativePath') ||
+          ' ' || coalesce(json_extract(card,'$.actor'),'') ||
           ' #' || json_extract(card,'$.candidate.code') || ' ' || json_extract(card,'$.note') ||
           ' ' || (SELECT coalesce(group_concat(value,' '),'') FROM json_each(card,'$.tags'))
         ), lower(term.value))=0)` : '';
       const rows = db.prepare('SELECT card FROM choices WHERE root=?' + group + match + ' ORDER BY rowid DESC LIMIT 49 OFFSET ?')
         .all(root, ...(terms.length ? [JSON.stringify(terms)] : []), offset);
+      const names = new Map<string, number>();
+      if (!offset) for (const { label } of actors(root).values()) names.set(label, (names.get(label) ?? 0) + 1);
       return { kind: 'shelf', items: rows.slice(0, 48).map(r => ArsenalCardSchema.parse(JSON.parse(String(r.card)))),
-        ...(offset ? {} : { filters: filters() }), next: rows.length > 48 ? offset + 48 : null };
+        ...(offset ? {} : { filters: filters(), actors: Array.from(names, ([label, count]) => ({ label, count })) }), next: rows.length > 48 ? offset + 48 : null };
     }
     if (action.type === 'reconnect') {
       const lookup = db.prepare('SELECT card,identity FROM choices WHERE root=? AND id=?');
@@ -142,12 +163,16 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
           const row = read.get(root, id);
           const current = row && ArsenalCardSchema.parse(JSON.parse(String(row.card)));
           if (!current || Object.entries(expected ?? {}).some(([key, value]) =>
-            JSON.stringify(current[key as keyof ArsenalCard]) !== JSON.stringify(value))) {
+            JSON.stringify(key === 'actor' ? current.actor ?? null : current[key as keyof ArsenalCard]) !== JSON.stringify(value))) {
             if (action.type === 'edit') throw new ShelfNotice('候选已变化，请刷新选集。');
             skipped.push(id);
             continue;
           }
           const card = ArsenalCardSchema.parse({ ...current, ...change });
+          if (change.actor !== undefined) {
+            db.prepare(`UPDATE choices SET card=json_set(card,'$.actor',?) WHERE ` + sameSymbol)
+              .run(card.actor ?? null, root, actorKey(card.candidate, card.candidate.libraryItemName));
+          }
           save.run(JSON.stringify(card), root, id);
           items.push(card);
         }
@@ -164,7 +189,9 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     const lookup = db.prepare('SELECT card FROM choices WHERE root=? AND identity=?');
     let row = lookup.get(root, identity);
     if (!row) {
-      const card = ArsenalCardSchema.parse({ id: randomUUID(), source, frameIndex, frameCount, decision: 'keep',
+      const existing = db.prepare(`SELECT json_extract(card,'$.actor') AS actor FROM choices WHERE ` + sameSymbol +
+        ` AND json_type(card,'$.actor')='text' LIMIT 1`).get(root, actorKey(candidate, libraryItemName));
+      const card = ArsenalCardSchema.parse({ id: randomUUID(), source, frameIndex, frameCount, actor: existing?.actor, decision: 'keep',
         favorite: false, approved: false, note: '', tags: [],
         candidate });
       const image = await thumbnail(item.pngBase64);
@@ -182,5 +209,5 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     }
     return { kind: 'shelf', items: [card], next: null };
   }
-  return { run, close() { handle?.close(); handle = undefined; } };
+  return { run, actors, close() { handle?.close(); handle = undefined; } };
 }

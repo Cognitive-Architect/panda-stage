@@ -1,12 +1,13 @@
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { FlaLibrarySymbolSchema, type ArsenalProfile } from '../../shared/fla-library-api';
+import { actorKey, type ArsenalShelf } from './arsenal-shelf';
 import { stageSymbolMatcher } from '../services/fla-stage-symbols';
 import { librarySymbolCode, searchDesktopLibrary, type SymbolRow, type SymbolSource } from './desktop-automation-library';
 import type { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
 
 type Casting = Extract<DesktopLibraryCommand, { name: 'library.cast' }>;
 type Role = Casting['roles'][number];
-type Named = { row: SymbolRow; code: string; label: string };
+type Named = { row: SymbolRow; code: string; label: string; source: SymbolSource; assigned?: boolean };
 type Hit = Named & { matched: string[]; missing: string[]; preferred: string[]; beats: string[]; any: string[] };
 
 // Strip only recognized pose suffixes. An outfit, number, namespace or different
@@ -20,16 +21,15 @@ function groupName(item: string) {
   return name.length >= 2 && !/^(?:元件|图形|symbol|graphic)\s*\d*$/iu.test(name) ? label : normalized;
 }
 
-function actorProfile(source: SymbolSource, peers: Named[], selected: Named, offset = 0): ArsenalProfile {
-  const { relativePath, sourceVersion, archiveEntry } = source;
+function actorProfile(peers: Named[], selected: Named, offset = 0): ArsenalProfile {
   const { label } = selected;
   const group = [selected, ...peers.filter(peer => peer.code !== selected.code && peer.label === label)];
-  const items = group.slice(offset, offset + 24).map(({ code, row }) => ({
+  const items = group.slice(offset, offset + 24).map(({ code, row, source: { relativePath, sourceVersion, archiveEntry } }) => ({
     relativePath, sourceVersion, archiveEntry, code, ...FlaLibrarySymbolSchema.parse(row),
-    variant: row.libraryItemName.normalize('NFKC').trim().slice(label.length).replace(/^[\s_\-·]+/u, ''),
+    variant: selected.assigned ? row.libraryItemName : row.libraryItemName.normalize('NFKC').trim().slice(label.length).replace(/^[\s_\-·]+/u, ''),
     ...('dependencies' in row ? { parts: row.dependencies } : {}),
   }));
-  return { kind: 'profile', label, total: group.length, items,
+  return { kind: 'profile', label, ...(selected.assigned ? { assigned: true } : {}), total: group.length, items,
     next: offset + items.length < group.length ? offset + items.length : null };
 }
 
@@ -38,10 +38,11 @@ function roleMatcher(role: Role) {
     ...role.prefer ?? [], ...role.beats ?? []].map(term => [term, stageSymbolMatcher(term)]));
   const lock = role.lock?.replace(/^#/u, '').toUpperCase();
   return (item: Named): Hit | undefined => {
-    const test = (term: string) => predicates.get(term)!(item.row);
+    const test = (term: string) => predicates.get(term)!(item.row) || (!!item.assigned &&
+      predicates.get(term)!({ ...item.row, libraryItemName: item.label }));
     if (role.exclude?.some(test)) return;
     const matched = role.must?.filter(test) ?? [], any = role.any?.filter(test) ?? [];
-    const beats = role.beats?.filter(test) ?? [];
+    const beats = role.beats?.filter(term => predicates.get(term)!(item.row)) ?? [];
     if (!matched.length && !any.length && !beats.length && item.code !== lock) return;
     const missing = (role.must ?? []).filter(term => !matched.includes(term));
     if (role.any && !any.length) missing.push(role.any.join(' / '));
@@ -49,7 +50,7 @@ function roleMatcher(role: Role) {
   };
 }
 
-function rankGroup(source: SymbolSource, peers: Named[], hits: Hit[], role: Role, detail: Casting['detail']) {
+function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['detail']) {
   const lock = role.lock?.replace(/^#/u, '').toUpperCase();
   const locked = lock && hits.find(hit => hit.code === lock);
   if (lock && !locked) return;
@@ -82,9 +83,10 @@ function rankGroup(source: SymbolSource, peers: Named[], hits: Hit[], role: Role
     if (chosen.size >= (detail === 'full' ? 24 : detail === 'summary' ? 1 : 4)) break;
     chosen.add(item);
   }
-  const { root, relativePath, archiveEntry, sourceVersion } = source;
+  const { root, relativePath, archiveEntry } = (locked || hits[0]!).source;
   const choices = Array.from(chosen, hit => {
     const { row, code, preferred, matched, missing, any } = hit;
+    const { root, relativePath, archiveEntry, sourceVersion } = hit.source;
     const libraryItemName = row.libraryItemName;
     return { code, libraryItemName, preferred, missing, ...(detail === 'full' ? { matched, any, symbol: row } : {}),
       ...(detail === 'summary' ? {} : { nextCommand: { name: 'library.inspect', params: {
@@ -93,8 +95,8 @@ function rankGroup(source: SymbolSource, peers: Named[], hits: Hit[], role: Role
     };
   });
   return {
-    label: hits[0]!.label, status, basis: 'source-and-name', continuity: 'unverified',
-    ...(locked && detail === 'full' ? { profile: actorProfile(source, peers, locked, role.profileOffset) } : {}),
+    label: hits[0]!.label, status, basis: hits[0]!.assigned ? 'assigned' : 'source-and-name', continuity: 'unverified',
+    ...(locked && detail === 'full' ? { profile: actorProfile(peers, locked, role.profileOffset) } : {}),
     root, relativePath, archiveEntry, choices, beats, missingBeats, matchingItems: sameItem.length,
     score: (status === 'name-match' ? 100 : status === 'split' ? 10 : 40) +
       2 * (beats.length - missingBeats.length) + (ranked[0]?.preferred.length ?? 0),
@@ -102,17 +104,15 @@ function rankGroup(source: SymbolSource, peers: Named[], hits: Hit[], role: Role
 }
 
 export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
-  directoryIndex?: ReturnType<typeof createDesktopLibraryDirectoryIndex>): Promise<DesktopAutomationResult> {
+  directoryIndex?: ReturnType<typeof createDesktopLibraryDirectoryIndex>, shelf?: ArsenalShelf,
+  profileFiles?: ReadonlySet<string>): Promise<DesktopAutomationResult> {
   const limit = command.limit ?? 4;
   const roles = command.roles.map(role => ({ role, match: roleMatcher(role), groupCount: 0,
     groups: [] as NonNullable<ReturnType<typeof rankGroup>>[] }));
   let symbolsScanned = 0;
-  const search = await searchDesktopLibrary({ name: 'library.search', roots: command.roots,
-    file: command.file, scope: command.scope ?? 'fla-stage', fileOffset: command.fileOffset, fileLimit: command.fileLimit },
-  signal, directoryIndex, (source, rows) => {
-    symbolsScanned += rows.length;
-    const candidates = rows.map(row => ({ row, label: groupName(row.libraryItemName),
-      code: librarySymbolCode(source.sourcePath, source.sourceVersion, row.libraryItemName) }));
+  const assigned = new Map<string, Named[]>();
+  const byRoot = new Map<string, ReturnType<ArsenalShelf['actors']>>();
+  function rank(candidates: Named[]) {
     for (const request of roles) {
       const matches = new Map<string, Hit[]>();
       for (const candidate of candidates) {
@@ -123,7 +123,7 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
         matches.set(hit.label, peers);
       }
       for (const hits of matches.values()) {
-        const group = rankGroup(source, candidates, hits, request.role, command.detail);
+        const group = rankGroup(candidates, hits, request.role, command.detail);
         if (!group) continue;
         request.groupCount++;
         request.groups.push(group);
@@ -131,7 +131,26 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
         if (request.groups.length > limit) request.groups.pop();
       }
     }
-  });
+  }
+  const search = await searchDesktopLibrary({ name: 'library.search', roots: command.roots,
+    file: command.file, scope: command.scope ?? 'fla-stage', fileOffset: command.fileOffset, fileLimit: command.fileLimit },
+  signal, directoryIndex, (source, rows) => {
+    symbolsScanned += rows.length;
+    if (shelf && !byRoot.has(source.root)) byRoot.set(source.root, shelf.actors(source.root));
+    const actors = byRoot.get(source.root);
+    const automatic: Named[] = [];
+    for (const row of rows) {
+      const code = librarySymbolCode(source.sourcePath, source.sourceVersion, row.libraryItemName);
+      const match = actors?.size ? actors.get(actorKey(source, row.libraryItemName)) : undefined;
+      if (!match) { automatic.push({ source, row, label: groupName(row.libraryItemName), code }); continue; }
+      const key = JSON.stringify([source.root, match.label]);
+      const peers = assigned.get(key) ?? [];
+      peers.push({ source, row, label: match.label, code, assigned: true });
+      assigned.set(key, peers);
+    }
+    rank(automatic);
+  }, profileFiles);
+  for (const members of assigned.values()) rank(members);
   if (!search.ok) return search;
   const { scan, diagnosticCount, diagnostics } = search.data;
   const partial = !!command.fileOffset || (scan as { nextFileOffset: number | null }).nextFileOffset !== null || !!diagnosticCount;

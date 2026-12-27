@@ -1,9 +1,11 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { expect, it } from 'vitest';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
+import { randomUUID } from 'node:crypto';
+import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { createFlaSymbolBrowser } from '../../src/main/ipc/fla-symbol-browser';
 import { castDesktopLibrary } from '../../src/main/ipc/desktop-library-casting';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
@@ -93,4 +95,52 @@ it('prevents accidental unconstrained scans and ambiguous role labels', () => {
   expect(DesktopLibraryCommandSchema.safeParse({ ...cmd, roles: [{ id: 'a', beats: ['站', '坐'] }] }).success).toBe(true);
   expect(DesktopLibraryCommandSchema.safeParse({ ...cmd, roles: [{ id: 'a', exclude: ['坏'] }] }).success).toBe(false);
   expect(DesktopLibraryCommandSchema.safeParse({ ...cmd, roles: Array(2).fill({ id: 'a', must: ['坐'] }) }).success).toBe(false);
+});
+
+it('keeps manual identity local to the selected versions and gives agent and director the same cross-file actor', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-names-')));
+  const index = createDesktopLibraryDirectoryIndex(root);
+  const shelf = createArsenalShelf(root, async () => Buffer.from([2]));
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, index, { shelf });
+  try {
+    await writeFile(path.join(root, 'a.fla'), await stage(['甲/剑客 背面', '甲/剑客 挥剑']));
+    await writeFile(path.join(root, 'b.fla'), await stage(['乙/剑客 跑步']));
+    const page = await browser.read(root, { kind: 'search', search: '剑客' });
+    if (page?.kind !== 'page') throw Error('Missing page');
+    const back = page.items.find(item => item.libraryItemName.endsWith('背面'))!;
+    const run = page.items.find(item => item.libraryItemName.endsWith('跑步'))!;
+    const ids: string[] = [];
+    for (const row of [back, run]) {
+      const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director',
+        () => ({ ...row, sourcePath: path.join(root, row.relativePath), archiveEntry: undefined,
+          frameCount: 30, frameIndex: 0, pngBase64: 'AAAA' }));
+      if (kept.kind !== 'shelf') throw Error('Missing card');
+      ids.push(kept.items[0]!.id);
+    }
+    const { code, relativePath, sourceVersion, libraryItemName } = back;
+    const actor = () => browser.read(root, { kind: 'profile', code, relativePath, sourceVersion, libraryItemName });
+    expect(await actor()).toMatchObject({ total: 2, items: [{ code }, { libraryItemName: '甲/剑客 挥剑' }] });
+    const edits = ids.map(id => ({ id, expected: { actor: null }, change: { actor: '小陆' } }));
+    await shelf.run(root, { type: 'batch', edits }, 'director');
+    expect(await actor()).toMatchObject({ label: '小陆', assigned: true, total: 2,
+      items: [{ code }, { code: run.code, relativePath: 'b.fla' }] });
+    const result = await castDesktopLibrary({ name: 'library.cast', roots: [root], detail: 'full',
+      roles: [{ id: 'hero', must: ['小陆'], beats: ['背面', '跑步'] }] }, new AbortController().signal, index, shelf);
+    expect(result).toMatchObject({ data: { roles: [{ groupCount: 1, groups: [{
+      basis: 'assigned', missingBeats: [], choices: [
+        { code, nextCommand: { params: { relativePath: 'a.fla' } } },
+        { code: run.code, nextCommand: { params: { relativePath: 'b.fla' } } },
+      ],
+    }] }] } });
+    const namedBeat = await castDesktopLibrary({ name: 'library.cast', roots: [root],
+      roles: [{ id: 'not-an-action', beats: ['小陆'] }] }, new AbortController().signal, index, shelf);
+    expect(namedBeat).toMatchObject({ data: { roles: [{ groups: [] }] } });
+    await shelf.run(root, { type: 'edit', id: ids[1]!, change: { actor: '另一个演员' } }, 'director');
+    expect(await actor()).toMatchObject({ total: 1, label: '小陆' });
+    await shelf.run(root, { type: 'edit', id: ids[1]!, change: { actor: '小陆' } }, 'director');
+    await writeFile(path.join(root, 'b.fla'), await stage(['乙/剑客 跑步', '其他人']));
+    expect(await actor()).toMatchObject({ total: 1 });
+    await shelf.run(root, { type: 'edit', id: ids[0]!, change: { actor: null } }, 'director');
+    expect(await actor()).toMatchObject({ label: '甲/剑客', total: 2 });
+  } finally { browser.close(); shelf.close(); index.close(); await rm(root, { recursive: true, force: true }); }
 });

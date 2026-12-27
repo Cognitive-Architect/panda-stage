@@ -118,6 +118,7 @@ export async function searchDesktopLibrary(
   signal: AbortSignal,
   directoryIndex = inMemoryDirectoryIndex,
   visitSymbols?: (source: SymbolSource, rows: readonly SymbolRow[]) => void,
+  profileFiles?: ReadonlySet<string>,
 ): Promise<DesktopAutomationResult> {
   const diagnostics: Diagnostic[] = [];
   let diagnosticCount = 0;
@@ -270,6 +271,9 @@ export async function searchDesktopLibrary(
     }
     for (const entry of prepareSearchEntries(listing, prefix)) {
       signal.throwIfAborted();
+      if (profileFiles && (entry.directory
+        ? !Array.from(profileFiles).some(name => name.startsWith(entry.relativePath + '/'))
+        : !profileFiles.has(entry.relativePath))) continue;
       if (command.file && (entry.directory ? !command.file.startsWith(entry.relativePath + '/') :
         entry.relativePath !== command.file)) continue;
       if (entry.directory) {
