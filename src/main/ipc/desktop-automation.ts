@@ -65,7 +65,7 @@ import { AssetImportResponseSchema, type AssetImportResponse } from '../../share
 import { screeningObservationPreflight, type createDesktopFrameObservationJobs, type ReadScreeningEvidence } from './desktop-automation-frame-observation';
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
-import { inspectDesktopLibrary, previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
+import { inspectDesktopLibrary, previewDesktopLibrary, readLibrarySvg, searchDesktopLibrary } from './desktop-automation-library';
 import { castDesktopLibrary } from './desktop-library-casting';
 import { createArsenalShelf, ShelfNotice, type ArsenalShelf } from './arsenal-shelf';
 import { createLibraryVisualSearch } from './desktop-library-visual';
@@ -2634,6 +2634,23 @@ export async function startDesktopAutomation(options: {
       }
       if (!readyWindow) {
         reply(failure('UNAVAILABLE', 'The desktop editor window is unavailable.'));
+        return;
+      }
+      if ((command.name === 'graphic.native.svg.inspect' || command.name === 'graphic.native.svg.import') &&
+          typeof command.svg !== 'string') {
+        const ref = command.svg;
+        try {
+          const { svg, expectedSource } = await readLibrarySvg(ref, AbortSignal.timeout(DESKTOP_AUTOMATION_TIMEOUT_MS));
+          if (socket.destroyed) return;
+          const resolved = command.name === 'graphic.native.svg.import'
+            ? { ...command, svg, allowPartial: command.allowPartial ?? false }
+            : { ...command, svg };
+          dispatch(readyWindow, resolved, undefined, result => result.ok ? {
+            ...result, data: { ...result.data, editableSvg: { ...ref, expectedSource } },
+          } : result);
+        } catch {
+          reply(failure('INVALID_REQUEST', '无法读取所选 SVG，请检查文件版本或将它作为图片使用。'));
+        }
         return;
       }
       if (command.name === 'source.archive') {

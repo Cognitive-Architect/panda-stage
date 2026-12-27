@@ -72,9 +72,10 @@ import { extractEnsembleRecipe, planEnsembleExtraction } from '../../domain/acti
 import { applyEnsembleRecipe } from '../../domain/actions/ensemble-recipe';
 import { copyCompositionPerformanceRange } from '../../domain/services/CompositionService';
 import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
+import { importEditableSvg } from '../features/assets/importEditableSvg';
 import { exportNativeGraphicSvg, planEditableSvg } from '../../domain/native-graphic-svg';
 import { isNativeFlaGraphicDefinition } from '../../domain/models/animation';
-import { attachNativeGraphicPart, createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../domain/services/NativeGraphicDefinitionService';
+import { attachNativeGraphicPart, createBlankNativeGraphicDefinition, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../domain/services/NativeGraphicDefinitionService';
 import { nudgeCompositionAudio } from '../../domain/services/CompositionParameterService';
 import { setAdjustmentLayer } from '../../domain/services/AdjustmentLayerService';
 import { editLayerEffectStack } from '../../domain/services/LayerEffectStackService';
@@ -1595,14 +1596,17 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
       return outcome(current.revision, { command: command.name, ...changed.value });
     }
     if (command.name === 'graphic.native.svg.inspect' || command.name === 'graphic.native.svg.import') {
+      if (typeof command.svg !== 'string') throw Error('请先读取素材库中的 SVG。');
       const plan = planEditableSvg(command.svg);
-      const report = { width: plan.width, height: plan.height, elements: plan.shapes.length, warnings: plan.warnings };
+      const groups = new Set(plan.shapes.flatMap(shape => shape.groups?.map(group => group.key) ?? [])).size;
+      const report = { width: plan.width, height: plan.height, elements: plan.shapes.length, groups, warnings: plan.warnings };
       if (command.name === 'graphic.native.svg.inspect') return outcome(current.revision, { command: command.name, ...report });
-      const imported = editorProjectStore.editProjectWithResult(project => {
-        const result = createNativeGraphicFromSvgPlan(project, plan, { name: command.title });
-        return { project: result.project, value: result.animationId };
-      }, '导入可编辑 SVG');
-      return outcome(current.revision, { command: command.name, animationId: imported.value, ...report });
+      if (plan.warnings.length && command.allowPartial === false) {
+        throw Error('部分效果无法编辑，请用 graphic.native.svg.inspect 核对后选择 allowPartial 或使用整图。');
+      }
+      const imported = editorProjectStore.editProjectWithResult(project =>
+        importEditableSvg(project, plan, command.title, command.placement), '导入可编辑 SVG');
+      return outcome(current.revision, { command: command.name, ...imported.value, ...report });
     }
     if (command.name === 'graphic.native.svg.export') {
       const definition = current.project.animations.find(row => row.id === command.animationId);

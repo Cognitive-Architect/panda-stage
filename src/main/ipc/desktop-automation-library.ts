@@ -8,8 +8,9 @@ import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMeta
 import { MediaInspectionService } from '../services/MediaInspectionService';
 import type { AnimatedImageReader } from '../services/animated-image-reader';
 import { animatedImageKind, readGifPlayCount } from '../services/animated-image-header';
+import { sanitizeAndValidateSvg } from '../services/SafeImageConversionService';
 import { HashService } from '../services/HashService';
-import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
+import { matchesSelectedSource, selectedSourceVersion, splitSelectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import { expandedXflVersion, readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import { readWaveMetadata } from '../../shared/wave-audio-metadata';
 import { videoFrameIntervals, type FlaNativeVideoProbe } from '../services/fla-native-video-probe';
@@ -586,6 +587,33 @@ async function previewVideo(source: string, range: ReferenceMediaRange | undefin
   } finally { await rm(outputDirectory, { force: true, recursive: true }); }
 }
 
+type SvgFile = { root: string; relativePath: string; expectedSource: string };
+
+/** Resolve only the chosen artwork, and bind inspection and import to those bytes. */
+export async function readLibrarySvg(ref: SvgFile, signal: AbortSignal) {
+  const { metadata, digest } = splitSelectedSourceVersion(ref.expectedSource);
+  const item = await resolveLibrarySource({ ...ref, expectedSource: metadata }, false, new HashService(), signal);
+  const changed = 'SVG 已变化，请重新选择。';
+  if (item.reason) throw Error(changed);
+  if (item.mime !== 'image/svg+xml') throw Error('请选择 SVG 文件。');
+  // The native editor accepts one million UTF-16 code units. Limit the UTF-8 read too.
+  if (item.before.size > 3_000_000n) throw Error('SVG 过大，可先作为图片使用。');
+  const file = await open(item.source, 'r');
+  try {
+    signal.throwIfAborted();
+    if (selectedSourceVersion(await file.stat({ bigint: true })) !== metadata) throw Error(changed);
+    const bytes = Buffer.alloc(Number(item.before.size));
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+    if (bytesRead !== bytes.length || !await matchesSelectedSource(item.source, metadata)) throw Error(changed);
+    const actual = hash('sha256', bytes);
+    if (digest && digest !== actual) throw Error(changed);
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    if (text.length > 1_000_000) throw Error('SVG 过大，可先作为图片使用。');
+    const { sanitizedSvg: svg } = sanitizeAndValidateSvg(text);
+    return { svg, expectedSource: withSelectedSourceDigest(metadata, actual) };
+  } finally { await file.close(); }
+}
+
 export async function libraryPictureCover(ref: { root: string; relativePath: string; expectedSource: string },
   generator: ThumbnailGenerator | undefined, signal: AbortSignal, video?: LibraryVideoReader) {
   const reply = await previewDesktopLibrary({ name: 'library.preview', candidates: [ref] },
@@ -728,6 +756,9 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             ? await video.probeReferenceVideo(source, candidate.referenceRange, signal).catch(() => undefined) : undefined;
           await assertSameSource();
           results.push({ ...candidate, sourceVersion, status: 'selected', nextCommand, ...videoActions(clip?.hasAudio),
+            ...(mime === 'image/svg+xml' && { editableSvg: {
+              root: candidate.root, relativePath: candidate.relativePath, expectedSource: selectedVersion,
+            } }),
             capability: { mediaSignature: 'verified', projectCompatibility: 'unverified' } });
           continue;
         }

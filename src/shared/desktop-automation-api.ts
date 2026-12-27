@@ -375,6 +375,9 @@ const CharacterFaceSourceSchema = z.discriminatedUnion('kind', [
 ]);
 const CompatEditScene = { ...Scene, expectedRevision: TimeMsSchema.optional() };
 const ProjectPathSchema = DesktopLocalProjectPathSchema;
+const EditableSvgInput = z.union([z.string().min(1).max(1_000_000), z.strictObject({
+  root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), expectedSource: z.string().min(1).max(256),
+})]);
 const LifecycleGuard = {
   sessionId: z.uuid(),
   expected: z.strictObject({ projectId: z.uuid(), instanceId: TimeMsSchema, revision: TimeMsSchema }).nullable(),
@@ -1238,9 +1241,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('graphic.native.trace.apply'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     settings: NativeBitmapTraceOptionsSchema, title: NameSchema.optional() }),
   z.strictObject({ name: z.literal('graphic.native.svg.inspect'), ...Scene, expectedRevision: TimeMsSchema,
-    svg: z.string().min(1).max(1_000_000) }),
+    svg: EditableSvgInput }),
   z.strictObject({ name: z.literal('graphic.native.svg.import'), ...Scene, expectedRevision: TimeMsSchema,
-    svg: z.string().min(1).max(1_000_000), title: NameSchema.optional() }),
+    svg: EditableSvgInput, title: NameSchema.optional(), allowPartial: z.boolean().optional(),
+    placement: z.strictObject({ shotId: z.uuid(), startTimeMs: TimeMsSchema }).optional() }),
   z.strictObject({ name: z.literal('graphic.native.svg.export'), ...Scene, expectedRevision: TimeMsSchema,
     animationId: z.uuid(), frameOrdinal: TimeMsSchema }),
   z.strictObject({ name: z.literal('graphic.native.boolean'), ...Scene, expectedRevision: TimeMsSchema,

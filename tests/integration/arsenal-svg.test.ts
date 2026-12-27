@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -6,7 +6,8 @@ import { createFlaSymbolBrowser } from '../../src/main/ipc/fla-symbol-browser';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
 import { FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
-import { previewDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
+import { readLibrarySvg, previewDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { convertImageToDerivedPng } from '../../src/main/services/SafeImageConversionService';
 import { FFmpegThumbnailGenerator } from '../../src/main/services/ThumbnailService';
 import { decodePngBufferToRgba } from '../../src/main/services/autorig/RgbaImageCodec';
@@ -74,14 +75,46 @@ it('browses SVG in pictures, matches companions and ranks its rendered pixels wi
     const preview = await browser.read(root, request);
     expect(preview).toMatchObject({ kind: 'thumbnail', pngBase64: expect.stringMatching(/^iVBOR/u) });
     expect(JSON.stringify(preview)).not.toContain('<svg');
+    const editable = { kind: 'editable-svg' as const, relativePath, sourceVersion };
+    expect(FlaLibraryResultSchema.parse(await browser.read(root, editable))).toMatchObject({
+      kind: 'editable-svg', svg, sourceVersion: expect.stringContaining(':sha256:'),
+    });
     const result = await browser.read(root, { kind: 'visual', reference: { relativePath, sourceVersion } });
     expect(result).toMatchObject({ kind: 'pictures', method: 'color-layout', scanned: 1, items: [{ relativePath }] });
     await writeFile(path.join(root, relativePath), 'changed');
     await expect(browser.read(root, request)).rejects.toThrow();
+    await expect(browser.read(root, editable)).rejects.toThrow();
   } finally {
     browser.close();
     await visual.close();
     index.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it('binds editable SVG to the inspected library file and its exact contents', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-svg-select-')));
+  const relativePath = '迎风.SVG';
+  const file = path.join(root, relativePath);
+  const signal = new AbortController().signal;
+  try {
+    await writeFile(file, svg);
+    const selected = await previewDesktopLibrary({ name: 'library.preview', mode: 'select',
+      candidates: [{ root, relativePath, expectedSource: selectedSourceVersion(await stat(file, { bigint: true })) }] },
+      new FFmpegThumbnailGenerator('unused', 100), signal);
+    if (!selected.ok) throw Error(selected.message);
+    const first = (selected.data.results as { editableSvg: { root: string; relativePath: string; expectedSource: string } }[])[0]!;
+    expect(first.editableSvg).toMatchObject({ relativePath, root, expectedSource: expect.stringContaining(':sha256:') });
+    expect(JSON.stringify(first)).not.toContain('<svg');
+    const read = () => readLibrarySvg(first.editableSvg, signal);
+    expect((await read()).svg).toContain('#e75a49');
+    await expect(readLibrarySvg({ ...first.editableSvg, expectedSource: first.editableSvg.expectedSource.replace(/:[a-f0-9]{64}$/u,
+      ':' + '0'.repeat(64)) }, signal)).rejects.toThrow();
+    await expect(readLibrarySvg({ ...first.editableSvg, relativePath: '../迎风.SVG' }, signal)).rejects.toThrow();
+    await writeFile(file, svg.replace('#e75a49', '#ffaa00'));
+    await expect(read()).rejects.toThrow();
+    await writeFile(file, svg.replace('<g ', '<script>bad()</script><g '));
+    await expect(readLibrarySvg({ root, relativePath, expectedSource: selectedSourceVersion(await stat(file, { bigint: true })) },
+      signal)).rejects.toThrow(/script/iu);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

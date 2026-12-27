@@ -17,7 +17,7 @@ import { castDesktopLibrary } from './desktop-library-casting';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion } from '../services/selected-source-version';
 import { MediaInspectionService } from '../services/MediaInspectionService';
-import { libraryPictureCover, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
+import { libraryPictureCover, readLibrarySvg, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
 
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
 export type FlaSymbolBrowser = {
@@ -208,11 +208,15 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       const jobs = active?.jobs;
       return pictures.shelf.run(directory, action, 'director', jobs?.shelfSelection.bind(jobs));
     }
-    if (operation.kind === 'thumbnail') {
+    if (operation.kind === 'thumbnail' || operation.kind === 'editable-svg') {
       const request = new AbortController();
       thumbnails.add(request);
       try {
         const { relativePath, sourceVersion } = operation;
+        if (operation.kind === 'editable-svg') {
+          const { svg, expectedSource } = await readLibrarySvg({ root: directory, relativePath, expectedSource: sourceVersion }, request.signal);
+          return { kind: 'editable-svg', svg, sourceVersion: expectedSource };
+        }
         if (!/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(relativePath)) throw Error('请选择图片。');
         if (operation.preferBitmap && !operation.large && /\.(png|jpe?g|webp)$/iu.test(relativePath)) {
           const cover = await coverSource(directory, operation, request.signal);
