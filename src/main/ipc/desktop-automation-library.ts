@@ -104,7 +104,7 @@ const formalNext = (kind: 'image' | 'audio' | 'fla', source: string, expectedSou
   ? { name: 'fla.inspect.start', params: { sourcePath: source, expectedSourceVersion } }
   : { name: 'asset.import', params: { paths: [source], expectedSourceVersion } };
 
-async function openRoot(input: string): Promise<string> {
+export async function openLibraryRoot(input: string): Promise<string> {
   if (!path.isAbsolute(input)) throw new Error('Expected a local absolute directory.');
   const root = await realpath(input);
   if (!(await lstat(root)).isDirectory()) throw new Error('Expected a directory.');
@@ -128,6 +128,9 @@ export async function searchDesktopLibrary(
   }
   const deep = command.scope === 'fla-library';
   const stage = deep || command.scope === 'fla-stage';
+  if (command.file && (!stage || command.roots.length !== 1)) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'Select one library root and a symbol scope for file.' };
+  }
   if (!stage && (command.fileOffset !== undefined || command.fileLimit !== undefined)) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'File windows require a symbol search scope.' };
   }
@@ -148,7 +151,7 @@ export async function searchDesktopLibrary(
     signal.throwIfAborted();
     let root: string;
     try {
-      root = await openRoot(requested);
+      root = await openLibraryRoot(requested);
     } catch {
       report({ root: requested, code: 'ROOT_UNAVAILABLE' });
       continue;
@@ -260,6 +263,8 @@ export async function searchDesktopLibrary(
     }
     for (const entry of prepareSearchEntries(listing, prefix)) {
       signal.throwIfAborted();
+      if (command.file && (entry.directory ? !command.file.startsWith(entry.relativePath + '/') :
+        entry.relativePath !== command.file)) continue;
       if (entry.directory) {
         yield* entries(root, path.join(directory, entry.name), entry.relativePath);
       } else if (entry.extension === 'zip') {
@@ -289,12 +294,12 @@ export async function searchDesktopLibrary(
   }
 }
 
-async function resolveLibrarySource(candidate: Preview['candidates'][number], select: boolean, hashes: HashService, signal: AbortSignal) {
+export async function resolveLibrarySource(candidate: Preview['candidates'][number], select: boolean, hashes: HashService, signal: AbortSignal) {
   const parts = candidate.relativePath.split('/');
   if (parts.some(part => !part || part === '.' || part === '..' || /[\\:]/u.test(part) || part.includes('\0'))) {
     return { reason: 'INVALID_RELATIVE_PATH' } as const;
   }
-  const root = await openRoot(candidate.root);
+  const root = await openLibraryRoot(candidate.root);
   let source = root;
   for (const part of parts) {
     source = path.join(source, part);

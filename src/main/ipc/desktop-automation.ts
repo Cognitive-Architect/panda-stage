@@ -66,6 +66,7 @@ import { screeningObservationPreflight, type createDesktopFrameObservationJobs, 
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { inspectDesktopLibrary, previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
+import { createLibraryVisualSearch } from './desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
 import { createDesktopAutomationSeries } from './desktop-automation-series';
 import { authorizeDesktopHistoricalSource } from './desktop-automation-historical-source';
@@ -245,7 +246,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (name === 'production.stage') return { status: 'conditional', reason: 'PRODUCTION_UPLOAD_REQUIRED' };
   if (name === 'production.status' || name === 'production.cancel' || name === 'production.reconcile' || name === 'production.resume') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
   if (name.startsWith('library.inspect') && !flaAvailable) return { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
-  if (isLibraryCommand(name)) return { status: 'conditional', reason: name === 'library.search' ? 'EXPLICIT_ROOTS_REQUIRED' : 'LIBRARY_CANDIDATE_REQUIRED' };
+  if (isLibraryCommand(name)) return { status: 'conditional', reason: name === 'library.search' || name === 'library.visual' ? 'EXPLICIT_ROOTS_REQUIRED' : 'LIBRARY_CANDIDATE_REQUIRED' };
   if (isFlaInspectionCommand(name)) return flaAvailable
     ? { status: 'conditional', reason: 'FLA_SOURCE_OR_JOB_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
@@ -333,6 +334,12 @@ function commandExamples(name: string, schema: z.ZodType) {
   const examples = name === 'query' ? [
     { parameters: { target: { kind: 'project' } }, note: 'Read the desktop session and current Project, even if no Project is open.' },
     { parameters: { target: { kind: 'shots', limit: 10 } }, note: 'With a Project open, list up to ten Shots.' },
+  ] : name === 'library.visual' ? [
+    { parameters: { roots: ['C:/素材库'], text: '红衣长发背影', limit: 8 },
+      note: 'Rank pictures locally. Continue at scan.nextFileOffset, compare candidates only under the same method and framing.' },
+    { parameters: { roots: ['C:/素材库'], references: [{ root: 'C:/参考图', relativePath: '角色.png',
+      region: { x: 0.2, y: 0, width: 0.6, height: 0.5 } }] },
+      note: 'Use only user-authorized roots and references. Open related files to inspect individual symbols.' },
   ] : name === 'library.search' ? [
     { parameters: { roots: ['C:/素材库'], search: '背景', limit: 20 }, note: 'Replace the example path with a directory authorized by the user.' },
     { parameters: { roots: ['C:/素材库'], scope: 'fla-stage', search: '背面 受伤 神机百炼' },
@@ -664,6 +671,7 @@ export async function startDesktopAutomation(options: {
   const museReading = createMuseReadingArchive(options.userData);
   const feedbackPublication = createFeedbackPublication(options.controlledFeedbackBoard);
   const libraryDirectoryIndex = options.libraryDirectoryIndex ?? createDesktopLibraryDirectoryIndex(options.userData);
+  const visualSearch = createLibraryVisualSearch(options.userData, libraryDirectoryIndex);
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();
@@ -1888,7 +1896,7 @@ export async function startDesktopAutomation(options: {
         else reply(command.name === 'library.inspect.status' ? jobs.symbolStatus(command.jobId) : jobs.cancelSymbol(command.jobId));
         return;
       }
-      if (command.name === 'library.search' || command.name === 'library.preview' || command.name === 'library.inspect') {
+      if (command.name === 'library.search' || command.name === 'library.visual' || command.name === 'library.preview' || command.name === 'library.inspect') {
         const jobs = options.flaInspection;
         if (command.name === 'library.inspect' && !jobs?.hasSnapshotPreview) {
           reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
@@ -1899,6 +1907,7 @@ export async function startDesktopAutomation(options: {
         const timeout = setTimeout(cancel, DESKTOP_AUTOMATION_TIMEOUT_MS);
         socket.once('close', cancel);
         const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex)
+          : command.name === 'library.visual' ? visualSearch.search(command, controller.signal)
           : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start)
           : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection);
         void result.then(value => {
@@ -5864,6 +5873,7 @@ export async function startDesktopAutomation(options: {
     production.clear();
     stagedProduction.clear();
     options.flaInspection?.close();
+    void visualSearch.close();
     libraryDirectoryIndex.close();
     for (const socket of sockets) socket.destroy();
     server.close();

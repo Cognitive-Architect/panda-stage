@@ -2037,9 +2037,26 @@ export const DesktopVideoResultReadCommandSchema = z.strictObject({ name: z.lite
 export type DesktopVideoResultReadCommand = z.infer<typeof DesktopVideoResultReadCommandSchema>;
 const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla', 'xfl', 'zip'])).min(1).max(10);
 const LibrarySearchPhrase = z.string().trim().max(260);
+const LibraryFrameRegion = z.strictObject({
+  x: z.number().min(0).lt(1), y: z.number().min(0).lt(1),
+  width: z.number().positive().max(1), height: z.number().positive().max(1),
+}).refine(r => r.x + r.width <= 1 && r.y + r.height <= 1, 'Keep the crop within the reference image.');
+
 export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
+  z.strictObject({ name: z.literal('library.visual'), roots: z.array(ProjectPathSchema).min(1).max(16),
+    text: LibrarySearchPhrase.min(1).optional(), search: LibrarySearchPhrase.optional(),
+    references: z.array(z.strictObject({
+      root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767),
+      expectedSource: z.string().min(1).max(256).optional(), region: LibraryFrameRegion.optional(),
+      avoid: z.boolean().optional(), weight: z.number().positive().max(10).optional(),
+      aspect: z.enum(['appearance', 'outfit', 'pose', 'style', 'color', 'composition']).optional(),
+    })).min(1).max(8).optional(),
+    framing: z.enum(['full', 'subject']).optional(), method: z.enum(['auto', 'color-layout']).optional(),
+    fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().max(100_000).optional(),
+    limit: z.int().positive().max(50).optional(),
+  }).refine(c => !!c.text || c.references?.some(r => !r.avoid), 'Provide a description or a positive reference.'),
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),
-    scope: z.enum(['fla-stage', 'fla-library']).optional(),
+    scope: z.enum(['fla-stage', 'fla-library']).optional(), file: z.string().min(1).max(32_767).optional(),
     fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().optional(),
     search: LibrarySearchPhrase.optional(), extensions: LibraryExtensions.optional(),
     offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional(),

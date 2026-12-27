@@ -78,6 +78,10 @@ it('reuses only fully read, current symbol lists across sessions, and rebuilds a
     await writeFile(file, await actor('甲'));
     await writeFile(path.join(root, 'two.fla'), await actor('乙'));
     await writeFile(path.join(root, 'broken.fla'), 'partial');
+    const single = await searchDesktopLibrary({ name: 'library.search', scope: 'fla-stage',
+      roots: [root], file: 'two.fla' }, new AbortController().signal);
+    expect(single).toMatchObject({ data: { scan: { filesScanned: 1 },
+      candidates: [{ relativePath: 'two.fla', symbol: { libraryItemName: '乙' } }] } });
     const first = await run();
     expect(first).toMatchObject({ ok: true, data: { scan: { filesScanned: 3, reusedFiles: 0 }, diagnosticCount: 1 } });
     expect(await run('fla-library')).toMatchObject({ data: { scan: { reusedFiles: 0 }, candidates: [
