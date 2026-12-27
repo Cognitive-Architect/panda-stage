@@ -526,9 +526,11 @@ it('prepares a catalog-owned FLA range, cancels without writing, then imports a 
       },
     });
     const doCommit = vi.fn(commit.commit.bind(commit));
+    let sequenceBudget = 0;
     dispatchImport = async raw => {
       const request = DesktopAutomationRendererRequestSchema.parse(raw);
       if (request.command.name !== 'fla.sequence.import') throw new Error('Unexpected command');
+      sequenceBudget = request.deadlineMs - Date.now();
       const result = await executeDesktopFlaSequence(request, request.command, { frameSequenceCommit: doCommit },
         async () => undefined, () => true);
       ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
@@ -539,6 +541,7 @@ it('prepares a catalog-owned FLA range, cancels without writing, then imports a 
       .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(doCommit).not.toHaveBeenCalled();
     const result = await run('fla.sequence.import', { ...params, sequenceId });
+    expect(sequenceBudget).toBeGreaterThan(FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs);
     expect(result).toMatchObject({ ok: true, data: { editorSynced: true, savedRevision: 1, animationId: expect.any(String),
       frames: [{ frameIndex: 0, assetId: expect.any(String) }, { frameIndex: 1, assetId: expect.any(String) }] } });
     const reopened = await projects.open(target.projectRoot);

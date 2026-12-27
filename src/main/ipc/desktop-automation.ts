@@ -80,6 +80,7 @@ import { IPC_CHANNELS } from '../../shared/ipc/channels';
 type VideoImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.video.import' }>;
 const FLA_VIDEO_RECEIPT_LIMIT = 32;
 const FLA_VIDEO_IMPORT_TIMEOUT_MS = 120_000;
+const FLA_BATCH_IMPORT_TIMEOUT_MS = FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs + DESKTOP_AUTOMATION_TIMEOUT_MS;
 type VideoImportJob = { signature: string; result?: DesktopAutomationResult };
 
 // Same live Main listener and trusted renderer acknowledgement as other
@@ -1824,7 +1825,9 @@ export async function startDesktopAutomation(options: {
           socket.end(`${JSON.stringify(result)}\n`);
           return;
         }
-        if (command.name === 'fla.graphic.import') socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
+        if (command.name === 'fla.graphic.import' || command.name === 'fla.sequence.import') {
+          socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
+        }
         const now = performance.now();
         const timing = authenticated === undefined ? undefined : {
           mainMs: now - received, mainAuthenticateMs: authenticated - received,
@@ -3273,7 +3276,10 @@ export async function startDesktopAutomation(options: {
           reply(failure('NOT_FOUND', 'The verified FLA frame sequence is not ready or has expired.'));
           return;
         }
-        dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, manifest);
+        // A verified sequence can still contain a batch of large PNGs to
+        // publish. Keep the save receipt alive through the import transaction.
+        socket.setTimeout(FLA_BATCH_IMPORT_TIMEOUT_MS + 1_000);
+        dispatch(readyWindow, command, FLA_BATCH_IMPORT_TIMEOUT_MS, undefined, manifest);
         return;
       }
       if (command.name === 'fla.snapshot.import') {
@@ -5463,9 +5469,8 @@ export async function startDesktopAutomation(options: {
       // A retained symbol can need a full render batch before the editor
       // commits its drawings. Keep the same connection for the save receipt.
       if (command.name === 'fla.graphic.import') {
-        const budget = FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs + DESKTOP_AUTOMATION_TIMEOUT_MS;
-        socket.setTimeout(budget + 1_000);
-        dispatch(readyWindow, command, budget);
+        socket.setTimeout(FLA_BATCH_IMPORT_TIMEOUT_MS + 1_000);
+        dispatch(readyWindow, command, FLA_BATCH_IMPORT_TIMEOUT_MS);
         return;
       }
       dispatch(readyWindow, command);

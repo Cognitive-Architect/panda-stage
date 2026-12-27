@@ -8,10 +8,11 @@ const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 const SESSION_FILENAME = /^desktop-automation-([a-f0-9-]{36})\.json$/u;
 
-// Keep three seconds past Main's deadline for the final receipt. A retained
-// Graphic also gets its existing two-minute FLA drawing budget.
+// Keep three seconds past Main's deadline for the final receipt, including
+// the two-minute batch budget for Graphic drawings or sequence publication.
 function commandTimeoutMs(name) {
-  return name === 'fla.graphic.import' ? 120_000 + 23_000 : name === 'dialogue.alignment.inspect' ? 68_000 : 23_000;
+  if (name === 'fla.graphic.import' || name === 'fla.sequence.import') return 120_000 + 23_000;
+  return name === 'dialogue.alignment.inspect' ? 68_000 : 23_000;
 }
 
 function call(port, request, timeout = commandTimeoutMs(request.command.name)) {
