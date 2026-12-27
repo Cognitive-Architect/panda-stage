@@ -93,3 +93,18 @@
   .graphic-palette-pair figure + figure { border: 0; }
   .graphic-palette-pair figcaption { margin-bottom: 4px; }
 }
+.graphic-palette header :is(input, select) {
+  min-width: 0;
+  max-width: min(32vw, 235px);
+  height: 28px;
+  padding-inline: 8px;
+  background: var(--ui-color-surface-work);
+  border: 1px solid var(--ui-color-border);
+  color: inherit;
+  border-radius: var(--ui-radius-small);
+  font-size: 13px;
+  text-overflow: ellipsis;
+}
+.graphic-palette header strong { margin-inline-end: auto; flex-shrink: 0; }
+.graphic-palette header input { width: 134px; }
+.graphic-palette footer > div { min-width: 0; max-height: 4em; overflow: auto; overflow-wrap: anywhere; }

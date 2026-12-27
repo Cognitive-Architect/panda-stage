@@ -58,7 +58,10 @@ export async function runDesktopGraphicPalette(request: DesktopAutomationRendere
       if (!canCommit()) return { ok: false, code: 'UNAVAILABLE', message: '编辑器正在操作，未应用配色。' };
       changed = session.apply(preview);
     }
-    return { ok: true, data: { command: command.name, layerId: command.layerId, ...preview.value, changed,
+    // A plan may contain a proposed new step. Only list recipes that actually exist in the editor.
+    const recipes = editor.getSnapshot()!.project.shots.find(s => s.id === command.shotId)
+      ?.layers.find(l => l.id === command.layerId)?.flaGraphicPaletteSteps ?? [];
+    return { ok: true, data: { command: command.name, layerId: command.layerId, ...preview.value, recipes, changed,
       revision: editor.getSnapshot()!.revision } };
   } catch (error) {
     return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : '未能应用配色。' };

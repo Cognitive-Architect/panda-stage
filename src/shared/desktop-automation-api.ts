@@ -1,3 +1,4 @@
+import { GraphicPaletteRecipeSchema } from '../domain/graphic-palette';
 import { EditorialCutContinuitySubjectKeySchema } from '../domain/models/editorialCutContinuity';
 import { StoryLocationSchema } from '../domain/models/editorialStoryLocation';
 import { ComicInstanceEditSchema } from '../domain/models/comicInstance';
@@ -383,10 +384,7 @@ const ResourceSelection = {
   reuseDefinitions: z.array(ProjectResourceImportReuseChoiceSchema).max(100).optional(),
 };
 const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
-const GraphicPaletteSelection = { ...GuardedScene, layerId: z.uuid(), animationId: z.uuid(),
-  layerNames: z.array(z.string()).min(1).optional() };
-const PaletteHex = z.string().regex(/^#[0-9A-Fa-f]{6}$/u);
-const GraphicPaletteColors = z.array(z.strictObject({ from: PaletteHex, to: PaletteHex, tolerance: z.number().min(0).max(45).optional() })).min(1);
+const GraphicPaletteSelection = { ...GuardedScene, layerId: z.uuid(), animationId: z.uuid(), ...GraphicPaletteRecipeSchema.shape };
 const ReviewReworkShape = { ...GuardedScene, markId: z.uuid(),
   textOverride: z.string().trim().max(500).optional(), deltaFrames: z.int().min(-240).max(240).optional(),
   cueId: z.uuid().optional(), audioPolicy: EffectRetimeAudioPolicySchema.optional(),
@@ -1223,8 +1221,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     characterId: z.uuid(), skinId: z.uuid(), stroke: VectorSkinBrushStrokeSchema }),
   z.strictObject({ name: z.literal('character.vector-skin.weight'), ...Scene, expectedRevision: TimeMsSchema,
     characterId: z.uuid(), skinId: z.uuid(), edit: VectorSkinAnchorEditSchema }),
-  z.strictObject({ name: z.literal('graphic.palette.plan'), ...GraphicPaletteSelection, colors: GraphicPaletteColors.optional() }),
-  z.strictObject({ name: z.literal('graphic.palette.apply'), ...GraphicPaletteSelection, colors: GraphicPaletteColors }),
+  z.strictObject({ name: z.literal('graphic.palette.plan'), ...GraphicPaletteSelection, colors: GraphicPaletteRecipeSchema.shape.colors.optional() }),
+  z.strictObject({ name: z.literal('graphic.palette.apply'), ...GraphicPaletteSelection }),
   z.strictObject({ name: z.literal('graphic.native.trace.plan'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     settings: NativeBitmapTraceOptionsSchema }),
   z.strictObject({ name: z.literal('graphic.native.trace.apply'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),

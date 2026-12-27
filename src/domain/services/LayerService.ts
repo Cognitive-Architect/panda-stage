@@ -1670,11 +1670,17 @@ export class LayerService {
         throw error;
       }
     }, cache);
-    if (!report.changedFrames) return { project, value: report };
+    const recipes = layer.flaGraphicPaletteSteps ?? [];
+    if (!report.changedFrames) return { project, value: { ...report, recipes } };
+    const steps = [...recipes, {
+      ...(input.recipeName?.trim() ? { recipeName: input.recipeName.trim() } : {}),
+      ...(input.layerNames ? { layerNames: [...input.layerNames] } : {}),
+      colors: input.colors!.map(row => ({ ...row })),
+    }];
     const layers = [...shot.layers];
-    layers[layerIndex] = { ...layer,
+    layers[layerIndex] = { ...layer, flaGraphicPaletteSteps: steps,
       flaGraphicInstanceShapeOverrides: compactInstanceDrawings({ ...resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides), ...changes }) };
-    return { project: this.replaceShot(project, { ...shot, layers }), value: report };
+    return { project: this.replaceShot(project, { ...shot, layers }), value: { ...report, recipes: steps } };
   }
 
   private commitShapeOverrides(

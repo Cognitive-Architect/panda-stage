@@ -26,6 +26,7 @@ import { LAYER_DEPTH_MAX, LAYER_DEPTH_MIN } from '../constants';
 import { AnimationKeySchema } from './animationKeys';
 import { PinWarpSchema } from './pinWarp';
 import { FiniteNumberSchema, IdSchema, MillisecondsSchema, NameSchema } from './common';
+import { GraphicPaletteRecipeSchema } from '../graphic-palette';
 import { FlaGraphicInstanceShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicInstanceTextOverridesSchema } from './flaGraphicInstanceText';
 import { FlaGraphicInstanceTransformOverridesSchema } from './flaGraphicInstanceOverrides';
@@ -481,6 +482,8 @@ export const LayerSchema = z
     flaGraphicInstanceTransformOverrides:
       FlaGraphicInstanceTransformOverridesSchema.optional(),
     flaGraphicInstanceShapeOverrides: FlaGraphicInstanceShapeOverridesSchema.optional(),
+    // Reusable instructions only. Playback reads the authored drawings, never reapplies a recipe.
+    flaGraphicPaletteSteps: z.array(GraphicPaletteRecipeSchema).optional(),
     flaGraphicInstanceTextOverrides: FlaGraphicInstanceTextOverridesSchema.optional(),
     animationSourceRange: AnimationSourceRangeSchema.optional(),
     shotMotion: ShotMotionSchema.optional(),

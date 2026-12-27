@@ -8,6 +8,7 @@ import { resolveInstanceDrawings, setFlaShapeRegionSolidFillColor, type FlaGraph
 
 export type GraphicPaletteInput = {
   shotId: string; layerId: string; animationId: string;
+  recipeName?: string;
   layerNames?: readonly string[];
   colors?: readonly PalettePair[];
 };
@@ -111,6 +112,7 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
     return { color, occurrences, ...(replacement !== color ? { replacement } : {}) };
   })
     .sort((a, b) => b.occurrences - a.occurrences || a.color.localeCompare(b.color));
-  return { changes, report: { layerNames: [...names], colors, changedRegions,
+  const missingLayers = input.layerNames?.filter(name => !names.has(name)) ?? [];
+  return { changes, report: { layerNames: [...names], missingLayers, colors, changedRegions,
     changedFrames: Object.keys(changes).length, skippedShapes } };
 }

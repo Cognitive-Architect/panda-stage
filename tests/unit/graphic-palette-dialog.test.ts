@@ -22,6 +22,7 @@ it('compares a local draft, cancels without a trace and applies a chosen color o
   const snapshot = editor.getSnapshot()!;
   const layer = snapshot.project.shots[0]!.layers.find(l => l.id === placed.layerId)!;
   const readCanvasImage = vi.fn().mockResolvedValue({ ok: false });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('pandaStage', { assets: { readCanvasImage } });
   const find = (label: string) => document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
   const open = async () => {
@@ -51,12 +52,39 @@ it('compares a local draft, cancels without a trace and applies a chosen color o
     expect(document.querySelector('dialog[open]')).toBeNull();
     expect(editor.getSnapshot()).toBe(snapshot);
     await open();
+    await act(async () => {
+      const field = document.querySelector<HTMLInputElement>('[aria-label="配色名称"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '落雨后');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
     await act(async () => { find('应用配色').click(); });
     expect(editor.history.getSnapshot().undoCount).toBe(1);
     const next = editor.getSnapshot()!.project.shots[0]!.layers.find(l => l.id === placed.layerId)!;
     const overrides = resolveInstanceDrawings(next.flaGraphicInstanceShapeOverrides)!;
     expect(Object.values(overrides['0']!)[0]!.regions[0]!.fill.color).toBe('#81182B');
+    expect(next.flaGraphicPaletteSteps?.[0]?.recipeName).toBe('落雨后');
+    const second = placeGraphicLayer(editor.getSnapshot()!.project, shotId, definition.id);
+    editor.open('D:/test/second.pandastage', second.project);
+    const reopened = editor.getSnapshot()!;
+    const other = reopened.project.shots[0]!.layers.find(l => l.id === second.layerId)!;
+    await act(async () => { root.render(createElement(GraphicPaletteButton, {
+      snapshot: reopened, target: { animation: definition, layer: other, shotId, layerId: other.id }, disabled: false,
+    })); });
+    await act(async () => { find('元件配色').click(); });
+    const recipes = document.querySelector<HTMLSelectElement>('[aria-label="套用配色"]')!;
+    expect(recipes.options[1]?.textContent).toContain('落雨后');
+    await act(async () => {
+      recipes.value = recipes.options[1]!.value;
+      recipes.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(find('应用配色').disabled).toBe(false);
+    expect(editor.getSnapshot()).toBe(reopened);
+    await act(async () => { find('应用配色').click(); });
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
     expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots[0]!.layers.find(l => l.id === other.id)!.flaGraphicInstanceShapeOverrides).toBeUndefined();
   } finally {
     await act(async () => { root.unmount(); });
     host.remove();

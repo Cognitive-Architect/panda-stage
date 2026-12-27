@@ -43,18 +43,25 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
       .find(l => l.id === layerId)?.animationFrame?.frameOrdinal ?? 0 : 0;
   });
   const [parts, setParts] = useState<string[]>();
+  const [name, setName] = useState('');
+  const recipes = useMemo(() => snapshot.project.shots.flatMap(shot => shot.layers.flatMap(item =>
+    (item.flaGraphicPaletteSteps ?? []).map((step, index) => ({
+      step, label: (step.recipeName || step.colors[0]!.to) + ' · ' + shot.name + ' · ' + (index + 1),
+      source: item.name,
+    })))), [snapshot]);
   const [edits, setEdits] = useState<PalettePair[]>([]);
   const [picked, setPicked] = useState('');
   const [error, setError] = useState('');
   const [miss, setMiss] = useState(false);
   const [hex, setHex] = useState<string>();
-  const input = useMemo(() => ({ shotId, layerId, animationId: animation.id, layerNames: parts, colors: edits }),
-    [shotId, layerId, animation.id, parts, edits]);
+  const input = useMemo(() => ({ shotId, layerId, animationId: animation.id, layerNames: parts,
+    colors: edits, recipeName: name.trim() || undefined }),
+    [shotId, layerId, animation.id, parts, edits, name]);
   const [draft, setDraft] = useState<{ input: typeof input; plan: Plan }>();
   const current = draft?.input === input ? draft.plan : undefined;
   const names = draft?.plan.value.layerNames ?? [];
   const colors = draft?.plan.value.colors ?? [];
-  const selected = parts ?? names;
+  const selected = parts?.filter(part => names.includes(part)) ?? names;
   const color = colors.find(row => row.color === picked) ?? colors[0];
   const edit = edits.find(pair => pair.from === color?.color);
   const to = edit?.to ?? color?.replacement ?? color?.color;
@@ -127,6 +134,20 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
     }}>
     <header>
       <strong>元件配色</strong>
+      {recipes.length > 0 && <select value="" aria-label="套用配色" onChange={event => {
+        const recipe = recipes[Number(event.target.value)]?.step;
+        if (!recipe || !event.target.value) return;
+        setHex(undefined);
+        setName(recipe.recipeName ?? '');
+        setEdits(recipe.colors);
+        setParts(recipe.layerNames);
+        setPicked(recipe.colors[0]!.from.toUpperCase());
+      }}>
+        <option value="" disabled>套用配色</option>
+        {recipes.map((recipe, index) => <option value={index} key={index} title={recipe.source}>{recipe.label}</option>)}
+      </select>}
+      <input type="text" aria-label="配色名称" placeholder="配色名称" value={name} maxLength={80}
+        onChange={event => setName(event.target.value)} />
       <IconButton aria-label="关闭配色" variant="secondary" icon={<DecorativeIcon icon={X} size={15} />} onClick={close} />
     </header>
     <div className="graphic-palette-body">
@@ -213,10 +234,11 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
     <footer>
       <div aria-live="polite">{status || (current?.value.changedFrames ?
         `${current.value.changedFrames} 帧 · ${current.value.changedRegions} 处` : '')}
+        {current?.value.missingLayers.length ? <span> 未匹配 {current.value.missingLayers.join('、')}</span> : null}
         {current?.value.skippedShapes ? <span> 保留 {current.value.skippedShapes} 个复杂或缺失图形</span> : null}
       </div>
       <IconButton aria-label="重置配色" title="重置配色" disabled={!edits.length} variant="secondary"
-        icon={<DecorativeIcon icon={RotateCcw} size={14} />} onClick={() => { setHex(undefined); setEdits([]); }} />
+        icon={<DecorativeIcon icon={RotateCcw} size={14} />} onClick={() => { setHex(undefined); setEdits([]); setName(''); }} />
       <Button aria-label="取消配色" variant="secondary" onClick={close}>取消</Button>
       <Button aria-label="应用配色" disabled={!current?.value.changedFrames || disabled || invalid} onClick={apply}>应用配色</Button>
     </footer>

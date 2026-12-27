@@ -106,12 +106,12 @@ it('reads only verified project art, previews without history, and commits the w
       return runDesktopGraphicPalette(req, req.command, { readCanvasImage }, () => canCommit);
     };
     expect(await run('graphic.palette.plan')).toMatchObject({ ok: true,
-      data: { revision: before.revision, changed: false, changedFrames: 2, changedRegions: 2 } });
+      data: { revision: before.revision, changed: false, changedFrames: 2, changedRegions: 2, recipes: [] } });
     expect(readCanvasImage).toHaveBeenCalledWith({ projectRoot: root, assetId: asset.id, sha256: asset.sha256 });
     expect(await run('graphic.palette.apply', false)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
     expect(editor.getSnapshot()).toBe(before);
     expect(editor.history.getSnapshot().undoCount).toBe(0);
-    expect(await run('graphic.palette.apply')).toMatchObject({ ok: true, data: { changed: true, changedFrames: 2 } });
+    expect(await run('graphic.palette.apply')).toMatchObject({ ok: true, data: { changed: true, changedFrames: 2, recipes: [{ colors }] } });
     expect(editor.history.getSnapshot().undoCount).toBe(1);
     expect(await run('graphic.palette.apply')).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(layer(editor.getSnapshot()!.project).flaGraphicInstanceShapeOverrides).toBeDefined();

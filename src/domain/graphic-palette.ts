@@ -1,4 +1,14 @@
-export type PalettePair = { from: string; to: string; tolerance?: number };
+import { z } from 'zod';
+
+const Hex = z.string().regex(/^#[0-9A-Fa-f]{6}$/u);
+const Pair = z.strictObject({ from: Hex, to: Hex, tolerance: z.number().min(0).max(45).optional() });
+export const GraphicPaletteRecipeSchema = z.strictObject({
+  recipeName: z.string().trim().min(1).max(80).optional(),
+  layerNames: z.array(z.string()).min(1).optional(),
+  colors: z.array(Pair).min(1),
+});
+export type PalettePair = z.infer<typeof Pair>;
+export type GraphicPaletteRecipe = z.infer<typeof GraphicPaletteRecipeSchema>;
 
 export function hueOf(r: number, g: number, b: number) {
   const max = Math.max(r, g, b), min = Math.min(r, g, b), delta = max - min;
