@@ -1772,6 +1772,7 @@ export class ExportService {
           (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'format' in settings && settings.format === 'mp4';
       const lazySegments = canDefer && mayReuseSegments;
       let deferRenderer = lazySegments;
+      let priorSoundtrack = false;
       // Without prior segment checks, a matching track or edition marker
       // can still avoid starting Chromium. The mix key is not available yet.
       if (canDefer && !lazySegments && this.visualIntermediate) {
@@ -1780,6 +1781,9 @@ export class ExportService {
           EncodedExportCheckpoint.inspect(checkpointDir),
           wantsEdition ? inspectEditionPictureMarker(path.dirname(checkpointDir)) : Promise.resolve(undefined),
         ]);
+        // After restart the picture may have changed while its soundtrack
+        // remains reusable. This hint can delay staging, never prove a hit.
+        priorSoundtrack = !!editionMarker && !!adapter.attachVerifiedSoundtrack;
         if (frameMarker || editionMarker) {
           const visual = frozenVisualInputs(input, range?.shots ?? project.shots, this.visualIntermediate.subtitleEnvironment);
           const encoder = !visual.reason ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined) : undefined;
@@ -1804,7 +1808,8 @@ export class ExportService {
         if (planned && record.outputDirectory !== planned) throw new Error('Export staging directory changed.');
         return record.outputDirectory;
       };
-      const deferred = planned ? { ensureDirectory, sources: new Map<string, FrozenExportInput['media'][number]>() } : undefined;
+      const deferred = planned || priorSoundtrack
+        ? { ensureDirectory, sources: new Map<string, FrozenExportInput['media'][number]>() } : undefined;
       // Drain both startup operations before cleanup on failure or cancellation.
       const [hidden, staging] = await Promise.allSettled([
         (async () => { if (!deferRenderer) await this.renderer.prepareJob?.('formal'); })(),
@@ -1995,18 +2000,24 @@ export class ExportService {
           fallbacks.push('edition-verification');
         }
       }
-      if (deferred && !restoredEdition) {
-        await ensureDirectory();
+      if (deferred && !restoredEdition) await ensureDirectory();
+      // Keep verified PCM readers until we actually need to mix. A picture
+      // edit may use the existing soundtrack without staging the sources.
+      const stageDeferredAudio = async () => {
+        if (!deferred) return;
         for (const [name, media] of deferred.sources) {
           this.throwIfCancelled(active);
-          await this.fileSystem.writeFrozenAudio(jobDirectory, name, await readFrozenMediaBytes(media));
+          const bytes = await readFrozenMediaBytes(media);
+          this.throwIfCancelled(active);
+          await this.fileSystem.writeFrozenAudio(jobDirectory, name, bytes);
         }
-      }
+      };
       // The mix reads only frozen audio, independent of picture restore,
       // rendering and fallback. Do not overwrite a reusable edition here.
       const soundtrackSource = path.join(mediaDirectory, 'verified-soundtrack.mp4');
       const hasSoundtrack = !!(audioMixPlan && !restoredEdition && adapter.attachVerifiedSoundtrack &&
         await currentEdition()?.restoreSoundtrack(soundtrackSource, signal));
+      if (!restoredEdition && !hasSoundtrack) await stageDeferredAudio();
       if (!restoredEdition && !hasSoundtrack && audioMixPlan && currentEdition() && cachePlan?.writable &&
           adapter.renderFormalMp4Soundtrack && adapter.attachVerifiedSoundtrack) {
         const mixed = path.join(mediaDirectory, 'independent-soundtrack.m4a');
@@ -2509,6 +2520,7 @@ export class ExportService {
           }
         }
         if (!reusedSoundtrack) {
+          if (hasSoundtrack) await stageDeferredAudio();
           let preparedSoundtrack = await mixing;
           this.throwIfCancelled(active);
           if (mixing && !preparedSoundtrack) fallbacks.push('independent-soundtrack');
