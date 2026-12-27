@@ -3,6 +3,7 @@ import type { ArsenalCard, FlaLibraryResult } from '../../../shared/fla-library-
 import type { Invoke } from './FlaPictureGrid';
 
 type Frame = Extract<FlaLibraryResult, { kind: 'motion' }>;
+type MotionItem = ArsenalCard | Pick<ArsenalCard, 'candidate' | 'id' | 'frameCount'>;
 type Samples = Map<string, Frame>;
 const last = 7;
 
@@ -19,7 +20,7 @@ export function useArsenalMotion(invoke: Invoke, locked: boolean) {
   }, []);
   useEffect(() => stop, [stop, invoke, enabled, locked]);
 
-  function start(cards: ArsenalCard[]) {
+  function start(cards: MotionItem[]) {
     stop();
     if (!enabled || locked || !cards.some(c => c.frameCount > 1)) return;
     let cancelled = false, pending = false, started = false;
@@ -35,9 +36,11 @@ export function useArsenalMotion(invoke: Invoke, locked: boolean) {
       desired = undefined;
       const frames = cache.get(slot) ?? new Map<string, Frame>();
       if (!cache.has(slot)) {
-        for (const { id, frameCount } of cards) {
+        for (const card of cards) {
+          const { id, frameCount } = card;
           if (cancelled) return;
           if (frameCount <= 1) continue;
+          if (!('source' in card)) current.set(id, card.candidate);
           if (!current.has(id)) {
             const saved = await invoke({ kind: 'shelf', action: { type: 'reconnect', id } }).catch(() => null);
             if (cancelled) return;

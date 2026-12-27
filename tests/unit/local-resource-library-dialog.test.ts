@@ -24,6 +24,9 @@ it('looks up a symbol by board code, previews another frame and places only on e
     const op = request.operation;
     if (op.kind === 'cancel') return { status: 'cancelled' };
     if (op.kind === 'search') return { status: 'fla-symbols', result: { kind: 'page', items: [item], scanned: 1, skipped: 0, next: null } };
+    if (op.kind === 'profile') return { status: 'fla-symbols', result: { kind: 'profile', label: '乙',
+      items: [{ ...item, variant: '背面' }, { ...item, variant: '打坐', code: '0000ABCE', libraryItemName: '乙/打坐' }],
+      total: 2, next: null } };
     if (op.kind === 'motion-stop') return { status: 'cancelled' };
     if (op.kind === 'motion') return { status: 'fla-symbols', result: { kind: 'motion',
       frameIndex: Math.round(op.position * 59), frameCount: 60, pngBase64: 'EEEE' } };
@@ -38,8 +41,10 @@ it('looks up a symbol by board code, previews another frame and places only on e
     if (op.kind === 'thumbnail') return { status: 'fla-symbols', result: { kind: 'thumbnail', pngBase64: 'CCCC' } };
     if (op.kind === 'companion') return { status: 'fla-symbols', result: { kind: 'companion', pngBase64: 'BBBB' } };
     if (op.kind === 'prepare') return { status: 'fla-symbols', result: { kind: 'ready', prepared: { mode: op.mode } } };
-    return { status: 'fla-symbols', result: { kind: 'preview', jobId: entryId, previewId: version, code: item.code,
-      pngBase64: 'AAAA', modes: ['snapshot', 'sequence', 'graphic'], target: { sourceLibraryItemName: item.libraryItemName,
+    const name = op.kind === 'inspect' ? op.libraryItemName : item.libraryItemName;
+    return { status: 'fla-symbols', result: { kind: 'preview', jobId: entryId, previewId: version,
+      code: name === '乙/打坐' ? '0000ABCE' : item.code,
+      pngBase64: 'AAAA', modes: ['snapshot', 'sequence', 'graphic'], target: { sourceLibraryItemName: name,
         frameCount: 60, selectedFrameIndex: op.kind === 'frame' || op.kind === 'inspect' ? op.frameIndex ?? 0 : 0 } } };
   });
   vi.stubGlobal('pandaStage', { projectResourceImport: { library: submitted } });
@@ -100,6 +105,24 @@ it('looks up a symbol by board code, previews another frame and places only on e
     await act(async () => right.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
     expect(Number(right.getAttribute('aria-valuenow'))).toBe(orig[1]!);
     expect(document.querySelector('.fla-symbol-list [aria-label="乙/背面"]')?.getAttribute('aria-pressed')).toBe('true');
+    await act(async () => button('演员档案').click());
+    expect(document.querySelector('.arsenal-actor')?.textContent).toContain('乙');
+    const filter = document.querySelector<HTMLInputElement>('[aria-label="筛选造型"]')!;
+    const filterPoses = (value: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(filter, value);
+      filter.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await filterPoses('打坐');
+    expect(button('切换造型 背面')).toBeUndefined();
+    await act(async () => button('切换造型 打坐').click());
+    await filterPoses('');
+    expect(document.querySelector('.fla-symbol-detail img')?.getAttribute('alt')).toBe('乙/打坐');
+    expect(button('切换造型 打坐')?.getAttribute('aria-pressed')).toBe('true');
+    await act(async () => button('切换造型 背面').click());
+    await act(async () => button('返回候选').click());
+    expect(document.querySelector('.arsenal-actor')).toBeNull();
+    expect(document.querySelector<HTMLInputElement>('[aria-label="搜索元件"]')!.value).toBe('#0000ABCD');
+    expect(onPlaceFlaSymbol).not.toHaveBeenCalled();
     await act(async () => button('浏览图片').click());
     expect(button('从画布找图')).toBeTruthy();
     expect(button('从图片或视频找图')).toBeTruthy();

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
-import { ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Image, Images, Layers, ListChecks, Maximize2, Minimize2, Monitor, FileImage, ScanSearch, Search, X, ZoomIn } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Image, Images, Layers, ListChecks, Maximize2, Minimize2, Monitor, FileImage, ScanSearch, Search, UserRoundSearch, X, ZoomIn } from 'lucide-react';
 import type { FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -9,6 +9,7 @@ import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFi
 import { ResourceBrowserDivider } from './ResourceBrowserDivider';
 import { ArsenalShelf } from './ArsenalShelf';
 import { framePixels, referenceTypes, stageReference, type ReferenceFrame } from './arsenalReference';
+import { ArsenalActor } from './ArsenalActor';
 import { ArsenalPreview } from './ArsenalPreview';
 import './fla-symbol-browser.css';
 
@@ -32,6 +33,12 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   setBusy(value: boolean): void;
   lastSearch: { current: { phrase: string; deep: boolean } };
 }) {
+  const [actorQuery, setActorQuery] = useState('');
+  const [actor, setActor] = useState<{ anchor: FlaLibraryCandidate; frame: number }>();
+  function closeActor() {
+    setActor(undefined);
+    input.current?.closest('.fla-symbol-browser')?.querySelector<HTMLElement>('[aria-label="演员档案"]')?.focus();
+  }
   const [quick, setQuick] = useState<'view' | 'crop'>();
   const [reference, setReference] = useState<ReferenceFrame>();
   const referenceInput = useRef<HTMLInputElement>(null);
@@ -106,6 +113,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   }
 
   function switchTo(nextPictures: boolean) {
+    setActor(undefined);
     setShelf(false);
     setPictures(nextPictures);
     setExpanded(true);
@@ -133,6 +141,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   }
 
   async function find(cursor?: FlaLibraryCursor, includeLibrary = deep, file = source, query = search.trim()) {
+    setActor(undefined);
     const id = restart('search');
     const phrase = cursor ? lastSearch.current.phrase : query;
     if (!cursor) {
@@ -280,7 +289,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     if (locked || (activity && activity !== 'preview')) return;
     const list = viewingPictures ? '.arsenal-tiles' : '.fla-symbol-list';
     const buttons = [...input.current!.closest('.fla-symbol-browser')!.querySelectorAll<HTMLElement>(
-      viewingShelf ? '.arsenal-shelf-item' : list + ' > button[aria-pressed]')];
+      actor ? '.arsenal-actor .arsenal-shelf-item' : viewingShelf ? '.arsenal-shelf-item' : list + ' > button[aria-pressed]')];
     const index = target ? buttons.indexOf(target) : buttons.findIndex(el => el.getAttribute('aria-pressed') === 'true');
     const dest = index === -1 ? 0 : index + step;
     const nextButton = buttons[dest];
@@ -296,7 +305,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     <Button variant={viewingPictures ? 'primary' : 'secondary'} aria-label="浏览图片" disabled={!!activity}
       aria-pressed={viewingPictures} onClick={() => switchTo(true)}><Images size={16} />图片</Button>
     <Button variant={viewingShelf ? 'primary' : 'secondary'} aria-label="选集" disabled={!!activity}
-      aria-pressed={viewingShelf} onClick={() => { setPictures(false); setShelf(true); setKept(undefined); setError(''); }}>
+      aria-pressed={viewingShelf} onClick={() => { setActor(undefined); setPictures(false); setShelf(true); setKept(undefined); setError(''); }}>
       <ListChecks size={16} />选集</Button>
   </div>;
   return <div className="fla-symbol-browser" data-wide={wide} onPaste={event => {
@@ -308,6 +317,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     openQuick('crop', { label: '粘贴的图片', file });
   }} onKeyDown={event => {
     if (event.key === 'Escape' && activity && activity !== 'commit') { event.stopPropagation(); cancel(); return; }
+    if (actor && !quick && event.key === 'Escape' && !locked) { event.stopPropagation(); closeActor(); return; }
     if (locked || quick || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
     const target = event.target as HTMLElement;
     const row = target.closest<HTMLElement>('.arsenal-tiles > button, .fla-symbol-list > button[aria-pressed], .arsenal-shelf-item');
@@ -327,7 +337,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     <form className="fla-symbol-search" onSubmit={event => {
       event.preventDefault();
       if (locked) return;
-      if (viewingShelf) return;
+      if (actor || viewingShelf) return;
       if (viewingSymbols) void find();
       else void look({ kind: 'visual', ...(description.trim() ? { text: description.trim() } : {}) });
     }}>
@@ -336,6 +346,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         onClick={() => { setExpanded(!wide); if (docked) onExpand?.(); }} />
       {docked ? <select aria-label="浏览范围" value={viewingShelf ? 'shelf' : viewingPictures ? 'pictures' : 'symbols'}
         disabled={!!activity} onChange={event => {
+          setActor(undefined);
           if (event.target.value === 'shelf') { setPictures(false); setShelf(true); setError(''); }
           else switchTo(event.target.value === 'pictures');
         }}>
@@ -356,15 +367,17 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           event.currentTarget.value = '';
         }} />
       </> : <Search size={16} aria-hidden="true" />)}
-      {viewingShelf ? <input type="search" ref={input} disabled={locked} maxLength={260}
+      {actor ? <input type="search" ref={input} disabled={locked} maxLength={260}
+        aria-label="筛选造型" placeholder="动作、表情、部件" value={actorQuery} onChange={event => setActorQuery(event.target.value)} />
+        : viewingShelf ? <input type="search" ref={input} disabled={locked} maxLength={260}
         aria-label="筛选选集" placeholder="名称、标签、批注" value={shelfQuery} onChange={event => setShelfQuery(event.target.value)} />
         : viewingPictures ? <input type="search" ref={input} disabled={locked} maxLength={260}
         aria-label="搜索图片" placeholder="描述画面" value={description} onChange={event => setDescription(event.target.value)} />
         : <input type="search" ref={input} disabled={locked} aria-label="搜索元件" placeholder="元件名或 #短号"
           maxLength={260} value={search} onChange={event => setSearch(event.target.value)} />}
-      {viewingSymbols && <IconButton aria-label="深入元件库" title="含嵌套部件和未上台元件" aria-pressed={deep} disabled={locked}
+      {viewingSymbols && !actor && <IconButton aria-label="深入元件库" title="含嵌套部件和未上台元件" aria-pressed={deep} disabled={locked}
         variant={deep ? 'primary' : 'secondary'} icon={<Layers size={16} />} onClick={() => void find(undefined, !deep)} />}
-      {!viewingShelf && (docked
+      {!viewingShelf && !actor && (docked
         ? <IconButton aria-label="搜索" title="搜索" type="submit" variant="secondary" icon={<Search size={16} />} disabled={locked} />
         : <Button type="submit" variant="secondary" disabled={locked}>搜索</Button>)}
       {docked && <IconButton aria-label="关闭百宝阁" title="关闭百宝阁" variant="secondary" icon={<X size={16} />}
@@ -383,13 +396,16 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         {!!recent.length && <small>最近查看</small>}
         {recent.map(item => <Button key={item.code} title={item.libraryItemName}
           aria-label={'最近查看 ' + item.libraryItemName} aria-pressed={!viewingPictures && selectedSymbol(item, selected)} variant="secondary" disabled={locked}
-          onClick={() => { setPictures(false); setShelf(false); void show(item); }}><span>{item.displayName || item.libraryItemName}</span></Button>)}
+          onClick={() => { setActor(undefined); setPictures(false); setShelf(false); void show(item); }}><span>{item.displayName || item.libraryItemName}</span></Button>)}
       </aside>}
       {wide && view.left && <ResourceBrowserDivider label="调整来源栏宽度" value={leftWidth} initial={14}
         min={10} max={25} onChange={setLeftWidth} />}
       <div className="arsenal-center" onDoubleClick={event => {
         if (!locked && (event.target as HTMLElement).closest('button[aria-pressed]')) openQuick();
       }}>
+        {actor && <ArsenalActor query={actorQuery} anchor={actor.anchor} selected={selected} preview={preview} busy={!!activity}
+          invoke={invoke} onClose={closeActor}
+          onPick={item => void show(item, undefined, item.code === actor.anchor.code ? actor.frame : undefined)} />}
         {viewingShelf && <ArsenalShelf invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery}
           isSelected={card => selectedSymbol(card.candidate, selected) && frame === card.frameIndex}
           onPick={card => void show(card.candidate, undefined, card.frameIndex)} />}
@@ -477,7 +493,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             </select>}
           </div>
           <div className="fla-symbol-adopt">
-            {!viewingShelf && <IconButton aria-label="加入选集" title={kept === preview.previewId ? '已保留' : '加入选集'}
+            <IconButton aria-label="演员档案" title="演员档案" variant={actor ? 'primary' : 'secondary'}
+              aria-pressed={!!actor} disabled={!!activity} icon={<UserRoundSearch size={16} />}
+              onClick={() => { if (actor) closeActor(); else { setActorQuery(''); setActor({ anchor: selected, frame }); } }} />
+            {(!viewingShelf || actor) && <IconButton aria-label="加入选集" title={kept === preview.previewId ? '已保留' : '加入选集'}
               variant="secondary" aria-pressed={kept === preview.previewId} disabled={!!activity}
               icon={kept === preview.previewId ? <Check size={16} /> : <BookmarkPlus size={16} />} onClick={() => void keep()} />}
             <select aria-label="目标镜头" value={shotId} disabled={!!activity} onChange={e => setShotId(e.target.value)}>
@@ -504,6 +523,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           : { kind: 'visual', aspect, pixels: framePixels(image, region, aspect) };
         closeQuick();
         setDescription('');
+        setActor(undefined);
         setExpanded(true);
         setShelf(false);
         setPictures(true);
