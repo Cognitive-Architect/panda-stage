@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { ArsenalCardSchema, type ArsenalCard, type ArsenalShelfAction, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { ArsenalCardSchema, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult } from '../../shared/fla-library-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { librarySymbolCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
 import { HashService } from '../services/HashService';
@@ -16,6 +16,8 @@ type Selector = ReturnType<typeof createDesktopFlaInspectionJobs>['shelfSelectio
 type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' }>;
 export type ArsenalShelf = ReturnType<typeof createArsenalShelf>;
 const groups = {
+  all: '',
+  locked: " AND json_extract(card, '$.decision')='locked'",
   active: " AND json_extract(card, '$.decision') IN ('keep','locked')",
   excluded: " AND json_extract(card, '$.decision')='exclude'",
   approved: " AND json_extract(card, '$.approved')=1",
@@ -54,6 +56,10 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
         CREATE TABLE IF NOT EXISTS choices (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, identity TEXT NOT NULL, card TEXT NOT NULL,
           image BLOB NOT NULL, UNIQUE(root,identity)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS saved_filters (
+          id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL,
+          UNIQUE(root,category,query)
         ) STRICT;`);
       handle = db;
       return db;
@@ -64,13 +70,29 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     select?: Selector): Promise<Response> {
     const root = await openLibraryRoot(directory);
     const db = database();
+    const filters = () => db.prepare('SELECT id,category,query FROM saved_filters WHERE root=? ORDER BY rowid DESC')
+      .all(root).map(row => ({ id: String(row.id), group: row.category as ArsenalFilter['group'], query: String(row.query) }));
+    if (action.type === 'save-filter' || action.type === 'remove-filter') {
+      if (action.type === 'save-filter') {
+        db.prepare('INSERT OR IGNORE INTO saved_filters(id,root,category,query) VALUES(?,?,?,?)')
+          .run(randomUUID(), root, action.group, action.query.trim());
+      } else db.prepare('DELETE FROM saved_filters WHERE root=? AND id=?').run(root, action.id);
+      return { kind: 'shelf', items: [], next: null, filters: filters() };
+    }
     if (action.type === 'list') {
       const offset = action.offset ?? 0;
       const group = action.group ? groups[action.group] : '';
-      const rows = db.prepare('SELECT card FROM choices WHERE root=?' + group + ' ORDER BY rowid DESC LIMIT 49 OFFSET ?')
-        .all(root, offset);
+      const terms = action.query?.trim().split(/\s+/u).filter(Boolean) ?? [];
+      const match = terms.length ? ` AND NOT EXISTS (
+        SELECT 1 FROM json_each(?) term WHERE instr(lower(
+          json_extract(card,'$.candidate.libraryItemName') || ' ' || json_extract(card,'$.candidate.relativePath') ||
+          ' #' || json_extract(card,'$.candidate.code') || ' ' || json_extract(card,'$.note') ||
+          ' ' || (SELECT coalesce(group_concat(value,' '),'') FROM json_each(card,'$.tags'))
+        ), lower(term.value))=0)` : '';
+      const rows = db.prepare('SELECT card FROM choices WHERE root=?' + group + match + ' ORDER BY rowid DESC LIMIT 49 OFFSET ?')
+        .all(root, ...(terms.length ? [JSON.stringify(terms)] : []), offset);
       return { kind: 'shelf', items: rows.slice(0, 48).map(r => ArsenalCardSchema.parse(JSON.parse(String(r.card)))),
-        next: rows.length > 48 ? offset + 48 : null };
+        ...(offset ? {} : { filters: filters() }), next: rows.length > 48 ? offset + 48 : null };
     }
     if (action.type === 'reconnect') {
       const lookup = db.prepare('SELECT card,identity FROM choices WHERE root=? AND id=?');
@@ -110,12 +132,28 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
       if (!(row?.image instanceof Uint8Array)) throw Error('未找到候选图。');
       return { kind: 'thumbnail', pngBase64: Buffer.from(row.image).toString('base64') };
     }
-    if (action.type === 'edit') {
-      const row = db.prepare('SELECT card FROM choices WHERE root=? AND id=?').get(root, action.id);
-      if (!row) throw Error('候选已变化，请刷新选集。');
-      const card = ArsenalCardSchema.parse({ ...JSON.parse(String(row.card)), ...action.change });
-      db.prepare('UPDATE choices SET card=? WHERE root=? AND id=?').run(JSON.stringify(card), root, action.id);
-      return { kind: 'shelf', items: [card], next: null };
+    if (action.type === 'edit' || action.type === 'batch') {
+      const read = db.prepare('SELECT card FROM choices WHERE root=? AND id=?');
+      const save = db.prepare('UPDATE choices SET card=? WHERE root=? AND id=?');
+      const items: ArsenalCard[] = [], skipped: string[] = [];
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const { id, expected, change } of action.type === 'edit' ? [action] : action.edits) {
+          const row = read.get(root, id);
+          const current = row && ArsenalCardSchema.parse(JSON.parse(String(row.card)));
+          if (!current || Object.entries(expected ?? {}).some(([key, value]) =>
+            JSON.stringify(current[key as keyof ArsenalCard]) !== JSON.stringify(value))) {
+            if (action.type === 'edit') throw new ShelfNotice('候选已变化，请刷新选集。');
+            skipped.push(id);
+            continue;
+          }
+          const card = ArsenalCardSchema.parse({ ...current, ...change });
+          save.run(JSON.stringify(card), root, id);
+          items.push(card);
+        }
+        db.exec('COMMIT');
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+      return { kind: 'shelf', items, next: null, ...(skipped.length ? { skipped } : {}) };
     }
     const item = select?.(action.jobId, action.previewId);
     if (!item || !isLibraryDescendant(root, item.sourcePath)) throw Error('请先预览当前目录中的元件。');

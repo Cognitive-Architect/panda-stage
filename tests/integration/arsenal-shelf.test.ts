@@ -108,3 +108,49 @@ it('reconnects only the same inspected contents after a change of timestamp or f
     expect(await db.run(root, { type: 'cover', id }, 'director')).toMatchObject({ pngBase64: 'AQID' });
   } finally { db.close(); await rm(profile, { recursive: true, force: true }); }
 });
+
+it('filters before pagination and keeps later edits intact when an earlier batch is undone', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-collections-'));
+  const root = path.join(await realpath(profile), 'library'), other = path.join(await realpath(profile), 'other');
+  await mkdir(root);
+  await mkdir(other);
+  const sourcePath = path.join(root, 'star.fla');
+  await writeFile(sourcePath, 'test');
+  const open = () => createArsenalShelf(profile, async () => Buffer.from([1, 2, 3]));
+  let db = open();
+  try {
+    const ids: string[] = [];
+    for (let frameIndex = 0; frameIndex < 50; frameIndex++) {
+      const kept = await db.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'agent',
+        () => ({ sourcePath, sourceVersion: 'v1', code: '0000CAFE', libraryItemName: '侠客/打坐', frameIndex,
+          frameCount: 60, pngBase64: 'AAAA', archiveEntry: undefined }));
+      if (kept.kind !== 'shelf') throw Error('Missing card');
+      ids.push(kept.items[0]!.id);
+    }
+    const selected = ids.slice(0, 2);
+    const edits = selected.map(id => ({ id, change: { tags: ['灯下'], favorite: true }, expected: { tags: [], favorite: false } }));
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action: { type: 'batch', edits } }).success).toBe(true);
+    expect(await db.run(root, { type: 'batch', edits }, 'agent')).toMatchObject({ items: [{ tags: ['灯下'] }, { tags: ['灯下'] }] });
+    expect(await db.run(other, { type: 'batch', edits }, 'agent')).toMatchObject({ items: [], skipped: selected });
+    const criteria = { group: 'active', query: '侠客 灯下' } as const;
+    const list = { type: 'list', ...criteria } as const;
+    expect(await db.run(root, list, 'director')).toMatchObject({ items: [{ frameIndex: 1 }, { frameIndex: 0 }], next: null });
+    await db.run(root, { type: 'save-filter', ...criteria }, 'director');
+    await db.run(root, { type: 'save-filter', ...criteria }, 'director');
+    db.close(); db = open();
+    const visible = await db.run(root, list, 'agent');
+    if (visible.kind !== 'shelf') throw Error('Missing cards');
+    expect(visible.filters).toMatchObject([criteria]);
+    const filterId = visible.filters![0]!.id;
+    await db.run(root, { type: 'edit', id: selected[0]!, change: { note: '后加的批注' } }, 'agent');
+    await db.run(root, { type: 'edit', id: selected[1]!, change: { tags: ['灯下', '明天'] } }, 'agent');
+    const undo = edits.map(({ id, change, expected }) => ({ id, change: expected, expected: change }));
+    expect(await db.run(root, { type: 'batch', edits: undo }, 'director')).toMatchObject({
+      items: [{ note: '后加的批注', tags: [], favorite: false }], skipped: [selected[1]],
+    });
+    expect(await db.run(root, list, 'agent')).toMatchObject({ items: [{ tags: ['灯下', '明天'] }] });
+    await db.run(root, { type: 'remove-filter', id: filterId }, 'director');
+    expect(await db.run(root, list, 'agent')).toMatchObject({ filters: [], items: [{ id: selected[1] }] });
+    expect(await readdir(root)).toEqual(['star.fla']);
+  } finally { db.close(); await rm(profile, { recursive: true, force: true }); }
+});

@@ -43,14 +43,22 @@ export const ArsenalCardSchema = z.strictObject({
   id: z.uuid(), source: z.enum(['agent', 'director']), candidate: Candidate,
   frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), ...Feedback.shape,
 });
+const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'locked', 'all']);
+const FilterText = z.string().trim().max(1000);
+const SavedFilter = z.strictObject({ id: z.uuid(), group: ShelfGroup, query: FilterText });
+export type ArsenalFilter = z.infer<typeof SavedFilter>;
+const Patch = z.strictObject({ id: z.uuid(), change: Feedback.partial(), expected: Feedback.partial().optional() });
 export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
-  z.strictObject({ type: z.literal('list'), group: z.enum(['active', 'excluded', 'favorites', 'approved']).optional(),
+  z.strictObject({ type: z.literal('list'), group: ShelfGroup.optional(), query: FilterText.optional(),
     offset: z.int().nonnegative().optional() }),
+  z.strictObject({ type: z.literal('save-filter'), group: ShelfGroup, query: FilterText.min(1) }),
+  z.strictObject({ type: z.literal('remove-filter'), id: z.uuid() }),
+  z.strictObject({ type: z.literal('batch'), edits: z.array(Patch).min(1).max(48) }),
   z.strictObject({ type: z.literal('cover'), id: z.uuid() }),
   z.strictObject({ type: z.literal('reconnect'), id: z.uuid(),
     relativePath: FileIdentity.relativePath.optional(), sourceVersion: FileIdentity.sourceVersion.optional() }),
   z.strictObject({ type: z.literal('keep'), ...Selection }),
-  z.strictObject({ type: z.literal('edit'), id: z.uuid(), change: Feedback.partial() }),
+  z.strictObject({ type: z.literal('edit'), ...Patch.shape }),
 ]);
 export type ArsenalCard = z.infer<typeof ArsenalCardSchema>;
 export type ArsenalShelfAction = z.infer<typeof ArsenalShelfActionSchema>;
@@ -106,7 +114,8 @@ export type ArsenalRehearsal = z.infer<typeof Rehearsal>;
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   ArsenalProfileSchema, Rehearsal,
   z.strictObject({ kind: z.literal('rehearsal-progress'), done: z.int().nonnegative(), total: z.int().positive() }),
-  z.strictObject({ kind: z.literal('shelf'), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable() }),
+  z.strictObject({ kind: z.literal('shelf'), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable(),
+    filters: z.array(SavedFilter).optional(), skipped: z.array(z.uuid()).max(48).optional() }),
   z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),
     items: z.array(Picture).max(48), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
