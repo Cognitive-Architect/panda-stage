@@ -1,4 +1,5 @@
 import { AssetImportResponseSchema } from './asset-import-api';
+import { ImageSequenceImport } from './library-image-sequence-api';
 import { LibraryMediaSelection, ArsenalTransferReportSchema, FlaLibraryOperationSchema, FlaLibraryResultSchema } from './fla-library-api';
 import { MuseSearchRequestSchema, MuseSearchResultSchema } from './muse-search-api';
 import { z } from 'zod';
@@ -120,15 +121,16 @@ export const ResourceLibraryPurgePlanSchema = z.strictObject({
 });
 export const ResourceLibraryOperationSchema = z.discriminatedUnion('kind', [Browse, Publish, TrialPreview, PublishResource, DecideVersion, Edit, Select, Sync, Inspect, Upgrade, PurgePlan, Purge, MuseSearch, MuseOpenHistory, MuseOpenLibraryUse]);
 const NativeScope = { libraryToken: z.uuid() };
+const MediaScope = ProjectResourceImportChooseRequestSchema.pick({ projectRoot: true, openInstanceId: true, baseRevision: true })
+  .required().extend({ projectId: z.uuid() });
 export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('choose') }),
   z.strictObject({ kind: z.literal('resume') }),
   z.strictObject({ kind: z.literal('shelf-transfer'), ...NativeScope, mode: z.enum(['backup', 'restore', 'relocate']),
     plan: z.uuid().optional(), apply: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
     sampleOffset: z.int().nonnegative().optional(), issueOffset: z.int().nonnegative().optional() }),
-  LibraryMediaSelection.extend({ kind: z.literal('media-import'), ...NativeScope,
-    scope: ProjectResourceImportChooseRequestSchema.pick({ projectRoot: true, openInstanceId: true, baseRevision: true })
-      .required().extend({ projectId: z.uuid() }) }),
+  LibraryMediaSelection.extend({ kind: z.literal('media-import'), ...NativeScope, scope: MediaScope }),
+  z.strictObject({ kind: z.literal('sequence-import'), ...NativeScope, scope: MediaScope, imageSequence: ImageSequenceImport }),
   z.strictObject({ kind: z.literal('shelf-open'), ...NativeScope, plan: z.uuid() }),
   Browse.extend(NativeScope),
   z.strictObject({ kind: z.literal('fla-symbols'), ...NativeScope, operation: FlaLibraryOperationSchema }),

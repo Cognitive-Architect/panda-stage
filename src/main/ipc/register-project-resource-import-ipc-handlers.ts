@@ -104,6 +104,15 @@ export function registerProjectResourceImportIpcHandlers(
         }
         if (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)
           throw new Error('资源库窗口已变化，请重新选取目录。');
+        if (request.kind === 'sequence-import') {
+          if (!dependencies.importAssets) throw Error('素材导入服务未就绪。');
+          const { scope, imageSequence } = request;
+          const result = await dependencies.importAssets(scope.projectRoot, {
+            name: 'asset.import', session: { projectId: scope.projectId, instanceId: scope.openInstanceId },
+            expectedRevision: scope.baseRevision, paths: [chosen.directory], imageSequence,
+          });
+          return contract.response.parse({ status: 'media-import', result });
+        }
         if (request.kind === 'media-import') {
           if (!dependencies.importAssets) throw Error('素材导入服务未就绪。');
           const current = chosen;

@@ -64,6 +64,17 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
         expectedSourceVersion: expect.stringContaining(sourceVersion + ':sha256:'),
         session: { projectId: scope.projectId, instanceId: 8 },
       }));
+      const frame = path.join(folder, '风车_08.png');
+      await writeFile(frame, 'frame');
+      const imageSequence = { frames: [{ relativePath: '风车_08.png', number: 8,
+        sourceVersion: selectedSourceVersion(await lstat(frame, { bigint: true })) }], fps: 12 };
+      const sequence = { kind: 'sequence-import', libraryToken, scope, imageSequence };
+      await expect(handle(event, { ...sequence, paths: ['/elsewhere'] })).rejects.toThrow();
+      await expect(handle(event, sequence)).resolves.toMatchObject({ status: 'media-import' });
+      expect(importAssets).toHaveBeenLastCalledWith(scope.projectRoot, expect.objectContaining({
+        name: 'asset.import', paths: [folder], imageSequence, expectedRevision: scope.baseRevision,
+        session: { projectId: scope.projectId, instanceId: scope.openInstanceId },
+      }));
       const psd = path.join(folder, '行人.psd');
       await writeFile(psd, 'selected psd');
       const choice = { libraryToken, relativePath: '行人.psd',
@@ -78,7 +89,8 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
       await handle(event, { kind: 'choose' });
       await expect(dispose.resolvePsd(sender.id, choice)).rejects.toThrow('目录');
       await expect(handle(event, request)).resolves.toMatchObject({ status: 'error' });
-      expect(importAssets).toHaveBeenCalledTimes(1);
+      await expect(handle(event, sequence)).resolves.toMatchObject({ status: 'error' });
+      expect(importAssets).toHaveBeenCalledTimes(2);
     } finally { dispose(); await rm(folder, { recursive: true, force: true }); }
   });
 
