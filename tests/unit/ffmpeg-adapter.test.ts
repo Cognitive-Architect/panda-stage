@@ -2,6 +2,7 @@ import {
   mkdtemp,
   mkdir,
   readFile,
+  readdir,
   rm,
   stat,
   writeFile,
@@ -194,6 +195,62 @@ describe('FFmpegAdapter', () => {
     expect(await match(source, 3)).toBe(false);
     const incomplete = source.replace('CRC32:a08fb1ee', 'N/A');
     expect(await match(incomplete, 2, incomplete)).toBe(false);
+  });
+
+  it.each(['success', 'retry', 'partial-final', 'abort', 'occupied'] as const)('joins contiguous MP4 groups in order and drains work on %s', async scenario => {
+    const directory = path.join(temporaryRoot, '长片 staging');
+    await mkdir(directory);
+    const outputPath = path.join(temporaryRoot, 'delivery.mp4');
+    const names = Array.from({ length: 8 }, (_, i) => 'segment-00' + i + '.mp4');
+    const request = { directory, outputPath, names, frameCounts: [48, 25, 25, 12, 36, 13, 24, 24], fps: 24, joinGroups: 4 };
+    const controller = new AbortController();
+    const groups: string[] = [];
+    let final: string | undefined;
+    let partial = false;
+    let drained = 0;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const run: FakeResponse = async (_file, args, options) => {
+      const list = await readFile(path.join(options!.cwd!, args[args.indexOf('-i') + 1]!), 'utf8');
+      if (args.includes('+faststart')) {
+        final = list;
+        expect(drained).toBe(4);
+        const grouped = list.includes('part-0.mp4');
+        if (grouped && scenario === 'occupied') await writeFile(outputPath, 'somebody else', { flag: 'wx' });
+        if (grouped && scenario === 'partial-final') {
+          partial = true;
+          await writeFile(args.at(-1)!, 'partial', { flag: 'wx' });
+          return { code: 1, signal: null, stdout: '', stderr: 'interrupted while writing' };
+        }
+        await writeFile(args.at(-1)!, 'complete', { flag: 'wx' });
+      } else {
+        expect(args).not.toContain('+faststart');
+        groups.push(list);
+        if (groups.length === 4) {
+          if (scenario === 'abort') controller.abort();
+          release();
+        }
+        await pending;
+        drained++;
+        if (scenario === 'retry' && list.includes(names[0]!)) return { code: 1, signal: null, stdout: '', stderr: 'full' };
+      }
+      return { code: 0, signal: null, stdout: '', stderr: '' };
+    };
+    const runner = new FakeRunner(Array<FakeResponse>(6).fill(run));
+    const result = new FFmpegAdapter({ runner }).joinIndependentMp4Segments(request, controller.signal);
+    if (scenario === 'abort' || scenario === 'occupied') await expect(result).rejects.toThrow();
+    else await result;
+    if (scenario !== 'abort') expect(await readFile(outputPath, 'utf8')).toBe(scenario === 'occupied' ? 'somebody else' : 'complete');
+    expect(partial).toBe(scenario === 'partial-final');
+    expect(drained).toBe(4);
+    expect(groups.sort().flatMap(list => list.match(/segment-\d+\.mp4/gu) ?? [])).toEqual(names);
+    if (scenario === 'success' || scenario === 'occupied') {
+      expect(final?.match(/duration .+/gu)).toEqual(['duration 3.041667', 'duration 1.541666', 'duration 2.041667']);
+      expect(final?.match(/file '.+'/gu)).toEqual([0, 1, 2, 3].map(i => "file 'part-" + i + ".mp4'"));
+    } else if (scenario === 'retry' || scenario === 'partial-final') {
+      expect(final?.match(/segment-\d+\.mp4/gu)).toEqual(names);
+    } else expect(final).toBeUndefined();
+    expect((await readdir(directory)).filter(name => name !== 'segments.ffconcat')).toEqual([]);
   });
 
   it('opens a portable relative concat list in its owned working directory', async () => {

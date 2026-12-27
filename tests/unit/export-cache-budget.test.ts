@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, symlink, truncate, utimes, writeFil
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { cacheOwner, ExportCacheBudget, planCacheWrites } from '../../src/main/services/export-cache-budget';
+import { cacheOwner, ExportCacheBudget, planCacheWrites, segmentJoinGroups } from '../../src/main/services/export-cache-budget';
 import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
 import { ExportVisualCache } from '../../src/main/services/export-still-shot';
 import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
@@ -29,6 +29,19 @@ async function fixture() {
   };
   return { dir, root, source, retain, cache: new ExportCacheBudget(root) };
 }
+
+it('only batches long joins that leave room for a temporary track, the output and the existing reserve', () => {
+  const sizes = Array<number | undefined>(90).fill(1024 * 1024);
+  const free = (256 + 180) * 1024 * 1024;
+  expect(segmentJoinGroups(sizes, 8, free)).toBe(4);
+  expect(segmentJoinGroups(sizes, 2, free)).toBe(2);
+  expect(segmentJoinGroups(sizes, 1, free)).toBe(1);
+  expect(segmentJoinGroups(sizes.slice(0, 15), 4, free)).toBe(1);
+  expect(segmentJoinGroups(sizes, 4, free - 1)).toBe(1);
+  expect(segmentJoinGroups(sizes, 4, undefined)).toBe(1);
+  sizes[3] = undefined;
+  expect(segmentJoinGroups(sizes, 4, free)).toBe(1);
+});
 
 it('lets a short cut borrow only spare space and gives it back before evicting any image', () => {
   const cache = new ExportVisualCache(8);
