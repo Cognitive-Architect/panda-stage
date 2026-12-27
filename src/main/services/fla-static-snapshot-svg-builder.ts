@@ -2822,20 +2822,21 @@ export async function buildRenderableTargetDirectory(
   const listedIds = listed && new Set(listed.map(entry => entry.target.renderTargetId));
   const listedSymbols = listed && new Set(listed.map(entry => entry.target.sourceLibraryItemName));
   const targetId = renderTargetIdsForSource(bytes);
-  const scene = source.sceneTimelines[0];
-  if (!listed && scene && scene.frameCount > 0) {
+  for (const scene of source.sceneTimelines) {
+    if (listed || scene.frameCount <= 0) continue;
     const frameCount = Math.min(100_000, scene.playbackFrameCount ?? scene.frameCount);
     const frameIndex = Math.min(frameCount - 1, scene.frameContext.layers.some((layer) =>
       layer.visible && layer.elements.length > 0) ? 0 : scene.laterCoverFrameIndices?.[0] ?? 0);
     const target: FlaRenderTarget = {
       renderTargetId: targetId('scene\u0000timeline\u0000' + scene.index),
-      kind: 'scene', userLabel: `主场景 · 第 ${frameIndex + 1} 帧`,
+      kind: 'scene', userLabel: (scene.index === 0 ? '主场景' : '第 ' + (scene.index + 1) + ' 场') + ` · 第 ${frameIndex + 1} 帧`,
       sourceTimelineIndex: scene.index, frameCount, selectedFrameIndex: frameIndex,
       compatibility: ['unknown'],
     };
     entries.push({ descriptor: { target, catalogRole: 'scene' }, searchText: target.userLabel });
   }
   const references: VisibleSceneGraphicReference[] = [];
+  const scene = source.sceneTimelines[0];
   for (const layer of scene?.frameContext.layers ?? []) {
     if (layer.visible) collectVisibleSceneGraphicReferences(layer.elements, references);
   }

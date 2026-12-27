@@ -173,6 +173,49 @@ it('isolates an oversized stage only for library selection and preserves the ori
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+it('previews the second of two identically named scenes, follows the first visible frame and keeps its own labels', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-library-scenes-'));
+  try {
+    const archive = await JSZip.loadAsync(await twoActors());
+    const document = await archive.file('DOMDocument.xml')!.async('string');
+    const second = document.match(/<DOMTimeline [\s\S]*?<\/DOMTimeline>/u)![0]!
+      .replace('index="0"', 'index="2" name="进场" labelType="name"').replace('index="29"', 'index="5" name="离场" labelType="name"');
+    archive.file('DOMDocument.xml', document.replace('</timelines>', second + '</timelines>'));
+    const file = path.join(root, '分场.fla');
+    await writeFile(file, await archive.generateAsync({ type: 'nodebuffer' }));
+    const service = inspector();
+    const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+    const snapshots = new FlaStaticSnapshotRenderSession({
+      sourceLookup: { getSource: id => {
+        const session = service.getSession(id);
+        return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+      } },
+      rasterizer: { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
+        cancel: () => false, close: () => undefined },
+    });
+    const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+    const started = jobs.start(file, undefined, { sourceTimelineIndex: 1, code: '12345678', libraryItemName: '第 2 场' });
+    if (!started.ok) throw Error(started.message);
+    const jobId = String(started.data.jobId);
+    const completed = async (selectedFrameIndex: number) => vi.waitFor(() => {
+      const status = jobs.symbolStatus(jobId);
+      expect(status).toMatchObject({ ok: true, data: { status: 'completed', snapshot: { target: {
+        kind: 'scene', sourceTimelineIndex: 1, selectedFrameIndex, frameCount: 6,
+      } } } });
+      if (!status.ok) throw Error(status.message);
+      expect(status.data.actions).not.toHaveProperty('graphic');
+      return String(status.data.previewId);
+    });
+    const previewId = await completed(2);
+    expect(await jobs.symbolFrames(jobId, previewId, '离场')).toMatchObject({ ok: true, data: {
+      sourceTimelineIndex: 1, frameCount: 6, authored: [{ sourceFrameIndex: 5, label: { type: 'name', text: '离场' } }],
+    } });
+    expect(jobs.changeSymbolFrame(jobId, previewId, 5)).toMatchObject({ ok: true });
+    expect(await completed(5)).not.toBe(previewId);
+    expect(await jobs.symbolFrames(jobId, previewId)).toMatchObject({ ok: false });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 it('carries the full library path from stage search through inspection to an individual preview without an editor', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-library-select-'));
   const source = path.join(dir, 'batch-id.fla');

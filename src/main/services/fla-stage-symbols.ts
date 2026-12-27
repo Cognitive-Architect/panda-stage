@@ -15,6 +15,8 @@ export class StageDocumentTooLarge extends Error {}
 // references only. Full imports and library definitions keep their XML cap.
 const STREAMED_STAGE_BYTES = FLA_IMPORT_LIMITS.maxSourceBytes;
 
+export type StageScene = { name: string; sourceTimelineIndex: number; layerCount: number; frameCount: number };
+
 export type StageSymbol = {
   libraryItemName: string;
   scene: string;
@@ -53,7 +55,7 @@ async function readXml(stream: Readable | Buffer[], parser: SaxesParser<{ xmlns:
 }
 
 /** A stage reference is evidence of placement, not a validated render or import target. */
-async function readPlacementXml(stream: Readable, signal: AbortSignal) {
+async function readPlacementXml(stream: Readable, signal: AbortSignal, scenes?: StageScene[]) {
   const parser = new SaxesParser({ xmlns: true });
   const stack: string[] = [];
   const found = new Map<string, StageSymbol>();
@@ -65,7 +67,20 @@ async function readPlacementXml(stream: Readable, signal: AbortSignal) {
     if (depth === 1 && tag.local !== 'DOMDocument') throw new Error('Not an XFL document.');
     if (depth === 3 && stack[1] === 'timelines' && tag.local === 'DOMTimeline') {
       scene = tag.attributes.name?.value ?? '';
+      scenes?.push({ name: scene, sourceTimelineIndex: sceneIndex, layerCount: 0, frameCount: 0 });
       sceneIndex++;
+    }
+    if (scenes) {
+      const active = scenes[sceneIndex - 1];
+      if (!active || stack[1] !== 'timelines' || stack[2] !== 'DOMTimeline' || stack[3] !== 'layers' || stack[4] !== 'DOMLayer') return;
+      if (depth === 5) active.layerCount++;
+      if (depth === 7 && stack[5] === 'frames' && tag.local === 'DOMFrame') {
+        const start = Number(tag.attributes.index?.value ?? 0);
+        const duration = Number(tag.attributes.duration?.value ?? 1);
+        if (Number.isSafeInteger(start) && start >= 0 && Number.isSafeInteger(duration) && duration > 0 &&
+            Number.isSafeInteger(start + duration)) active.frameCount = Math.max(active.frameCount, start + duration);
+      }
+      return;
     }
     if (depth === 5 && tag.local === 'DOMLayer') layer = tag.attributes.name?.value ?? '';
     if (depth === 7 && tag.local === 'DOMFrame') frame = Number(tag.attributes.index?.value ?? 0) + 1;
@@ -83,7 +98,7 @@ async function readPlacementXml(stream: Readable, signal: AbortSignal) {
   return [...found.values()];
 }
 
-export async function readFlaStageSymbols(source: string, version: string, signal: AbortSignal, deep = false, memberVersion?: string) {
+export async function readFlaStageSymbols(source: string, version: string, signal: AbortSignal, deep = false, memberVersion?: string, scenes?: StageScene[]) {
   const file = await open(source, 'r');
   let stage: StageSymbol[] | undefined;
   const definitions: SymbolDefinition[] = [];
@@ -104,7 +119,7 @@ export async function readFlaStageSymbols(source: string, version: string, signa
     if (!info.isFile() || selectedSourceVersion(info) !== version) throw new Error('FLA source changed.');
     if (basename(source).toLowerCase() === 'domdocument.xml') {
       if (info.size > BigInt(FLA_IMPORT_LIMITS.maxXmlBytes)) throw new StageDocumentTooLarge();
-      stage = await readPlacementXml(file.createReadStream({ autoClose: false }), signal);
+      stage = await readPlacementXml(file.createReadStream({ autoClose: false }), signal, scenes);
       if (deep) {
         for await (const entry of expandedXflLibraryEntries(source, signal)) await collect(entry.name, [entry.bytes]);
       }
@@ -119,7 +134,7 @@ export async function readFlaStageSymbols(source: string, version: string, signa
         signal.throwIfAborted();
         if (entry.fileName === 'DOMDocument.xml') {
           if (entry.uncompressedSize > STREAMED_STAGE_BYTES) throw new StageDocumentTooLarge();
-          stage = await readPlacementXml(await archive.openReadStreamPromise(entry), signal);
+          stage = await readPlacementXml(await archive.openReadStreamPromise(entry), signal, scenes);
           if (!deep) break;
         } else if (deep && /^LIBRARY\/.*\.xml$/iu.test(entry.fileName)) {
           if (entry.uncompressedSize > FLA_IMPORT_LIMITS.maxXmlBytes ||

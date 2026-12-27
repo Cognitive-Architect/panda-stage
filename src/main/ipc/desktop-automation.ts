@@ -365,6 +365,8 @@ function commandExamples(name: string, schema: z.ZodType) {
       note: 'Find numbered images per folder and file type. Use nextCommand for ordered frames, gaps and duplicates.' },
     { parameters: { roots: ['C:/素材库'], scope: 'fla-stage', search: '背面 受伤 神机百炼' },
       note: 'Search FLA, ZIP-contained FLA and expanded XFL stage references. Page results via nextOffset, then resume the scan via scan.nextFileOffset.' },
+    { parameters: { roots: ['C:/素材库'], scope: 'fla-scenes', file: '城郊/落日.fla' },
+      note: 'List entire scenes including drawings without symbols. Use the exact timeline in nextCommand, even for duplicate labels.' },
     { parameters: { roots: ['C:/素材库'], scope: 'fla-library', search: '握拳' },
       note: 'Include nested and unplaced library symbols. Inspect via nextCommand to preserve the exact library path.' },
   ] : name === 'help' ? [

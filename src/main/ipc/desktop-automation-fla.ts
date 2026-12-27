@@ -95,7 +95,14 @@ function visiblePartBounds({ bytes, width, height }: { bytes: Uint8Array; width:
 const partImage = (bytes: Uint8Array) => ({
   mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
 });
-type SymbolSelection = { code: string; libraryItemName: string; archiveEntry?: string; frameIndex?: number };
+type SymbolSelection = { code: string; libraryItemName: string; archiveEntry?: string; frameIndex?: number; sourceTimelineIndex?: number };
+
+function matchesSelection(target: FlaRenderTarget, selection: SymbolSelection) {
+  return selection.sourceTimelineIndex === undefined
+    ? target.kind === 'graphic-symbol' && target.sourceLibraryItemName === selection.libraryItemName
+    : target.kind === 'scene' && target.sourceTimelineIndex === selection.sourceTimelineIndex;
+}
+
 type Job = {
   symbol?: SymbolSelection & { sceneId?: string; previewId?: string; error?: { code: string; message: string } };
   id: string;
@@ -273,7 +280,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
   async function renderSymbol(job: Job, sessionId: string, selection: NonNullable<Job['symbol']>) {
     const fail = (code: string, message: string) => { selection.error = { code, message }; };
     let target: FlaRenderTarget | undefined;
-    if (parts && snapshots && job.result?.ok && job.result.details.ingestMode !== 'library-only') {
+    const isScene = selection.sourceTimelineIndex !== undefined;
+    if (!isScene && parts && snapshots && job.result?.ok && job.result.details.ingestMode !== 'library-only') {
       // The formal Graphic workflow needs the root scene, never an arbitrary
       // symbol timeline. Failure to find that scene must not block a still.
       const first = await snapshots.catalog(sessionId, { includeAuthoredStates: false, directoryFor: { search: '', offset: 0 } });
@@ -288,21 +296,22 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     // symbol, an authored pose, or a whole scene for the selected library entry.
     while (live(job.id) && snapshots) {
       const page = await snapshots.catalog(sessionId, {
-        includeAuthoredStates: false, directoryFor: { search: selection.libraryItemName, offset },
+        includeAuthoredStates: false, directoryFor: { search: isScene ? '' : selection.libraryItemName, offset },
       });
       if (!page.ok) return fail(page.code, page.message);
       for (const item of page.directory?.items ?? []) {
-        if (item.target.kind !== 'graphic-symbol' || item.target.sourceLibraryItemName !== selection.libraryItemName) continue;
+        if (!matchesSelection(item.target, selection)) continue;
         if (target) return fail('AMBIGUOUS_SYMBOL', 'More than one target has this full library name.');
         target = item.target;
       }
-      if (!page.directory?.hasMore || !page.directory.items.length) break;
+      if ((isScene && target) || !page.directory?.hasMore || !page.directory.items.length) break;
       offset += page.directory.items.length;
     }
     if (!live(job.id)) return;
+    if (isScene && !target) return fail('SCENE_NOT_FOUND', 'The selected scene is unavailable.');
     if (!target) return fail('SYMBOL_NOT_FOUND', 'No individual render target matches the full library name.');
-    const selectedFrameIndex = selection.frameIndex ?? 0;
-    if (selectedFrameIndex >= target.frameCount) return fail('FRAME_OUT_OF_RANGE', 'The frame is outside the selected symbol.');
+    const selectedFrameIndex = selection.frameIndex ?? (isScene ? target.selectedFrameIndex ?? 0 : 0);
+    if (selectedFrameIndex >= target.frameCount) return fail('FRAME_OUT_OF_RANGE', 'The frame is outside the selected timeline.');
     (job.targets ??= new Map()).set(target.renderTargetId, target);
     const rendered = renderSnapshot(job, sessionId, { ...target, selectedFrameIndex });
     if (!rendered) return fail('RENDER_FAILED', 'The renderer is busy.');
@@ -319,7 +328,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         cancelled: false, settled: false, symbol };
       jobs.set(job.id, job);
       void Promise.resolve().then(() => job.cancelled ? undefined : service.inspectSource(sourcePath, job.id,
-        expectedSourceVersion, symbol ? 'library' : undefined)).then(
+        expectedSourceVersion, symbol && symbol.sourceTimelineIndex === undefined ? 'library' : undefined)).then(
         result => {
           if (job.cancelled) {
             if (result?.ok) service.cancel({ sessionId: result.sessionId });
@@ -401,10 +410,12 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const selected = current?.job.symbol;
       const shown = current?.job.shown?.get(previewId);
       if (!snapshots || !current || !selected || selected.previewId !== previewId || !shown) return missing();
-      const { frameCount, sourceLibraryItemName, renderTargetId } = shown.snapshot.target;
-      if (!sourceLibraryItemName || sourceLibraryItemName !== selected.libraryItemName) return missing();
+      const { frameCount, renderTargetId } = shown.snapshot.target;
+      if (!matchesSelection(shown.snapshot.target, selected)) return missing();
+      const identity = selected.sourceTimelineIndex === undefined
+        ? { sourceLibraryItemName: selected.libraryItemName } : { sourceTimelineIndex: selected.sourceTimelineIndex };
       const response = await snapshots.catalog(current.result.sessionId, {
-        frameSuggestionsFor: { sourceLibraryItemName, search, offset },
+        frameSuggestionsFor: { ...identity, search, offset },
       });
       if (!live(id) || selected.previewId !== previewId) return missing();
       if (!response.ok) return { ok: false, code: 'COMMAND_FAILED', message: response.message };
@@ -428,7 +439,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         samples.add(start + Math.round(gap / 2));
       }
       const frameRate = current.result.details.document.frameRate;
-      return ok({ jobId: id, previewId, sourceLibraryItemName, renderTargetId, frameCount, frameRate,
+      return ok({ jobId: id, previewId, ...identity, renderTargetId, frameCount, frameRate,
         ...(frameRate > 0 ? { durationMs: Math.round(frameCount * 1000 / frameRate) } : {}),
         authored, nextOffset: response.frameSuggestions?.hasMore ? offset + authored.length : null,
         samples: [...samples].sort((a, b) => a - b) });

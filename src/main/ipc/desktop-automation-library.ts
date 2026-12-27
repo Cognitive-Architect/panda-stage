@@ -17,7 +17,7 @@ import { readSequencePage, siblingSequences } from './library-image-sequences';
 import type { ImageSequenceSummary } from '../../shared/library-image-sequence-api';
 import { listZipFlas, outerZipVersion, type ZipFlaMember } from '../services/fla-library-zip';
 import type { LibrarySymbol } from '../services/fla-library-symbols';
-import { readFlaStageSymbols, StageDocumentTooLarge, stageSymbolMatcher, type StageSymbol } from '../services/fla-stage-symbols';
+import { readFlaStageSymbols, StageDocumentTooLarge, stageSymbolMatcher, type StageSymbol, type StageScene } from '../services/fla-stage-symbols';
 import type { FlaCastingEvidence } from './desktop-automation-fla';
 
 export type LibraryVideoReader = Pick<FFmpegAdapter, 'probeReferenceVideo' | 'decodeFlaVideoFramesSequential'> &
@@ -114,6 +114,11 @@ function labelIdentity(source: string, version: string) {
   return { source: fields[offset + 1] === '0' ? source : '', version: fields.slice(0, -1).join(':') };
 }
 
+export function libraryTargetCode(source: string, version: string, name: string, sourceTimelineIndex?: number) {
+  // A NUL cannot occur in an XML name, including a symbol named after a scene.
+  return librarySymbolCode(source, version, sourceTimelineIndex === undefined ? name : '\0scene:' + sourceTimelineIndex);
+}
+
 export function librarySymbolCode(source: string, version: string, name: string) {
   const identity = labelIdentity(source, version);
   return shortLabel(identity.source, identity.version, name);
@@ -173,7 +178,8 @@ export async function searchDesktopLibrary(
     return { ok: false, code: 'INVALID_REQUEST', message: 'Use unique query IDs and put search options inside each query.' };
   }
   const deep = command.scope === 'fla-library';
-  const stage = deep || command.scope === 'fla-stage';
+  const sceneScope = command.scope === 'fla-scenes';
+  const stage = deep || sceneScope || command.scope === 'fla-stage';
   if (command.file && (!stage || command.roots.length !== 1)) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'Select one library root and a symbol scope for file.' };
   }
@@ -242,7 +248,16 @@ export async function searchDesktopLibrary(
           { status: 'unverified', next: 'library.preview' } };
       let symbols: (StageSymbol | LibrarySymbol)[] | undefined;
       let legacyVersion: string | undefined;
-      if (stage) {
+      const scenes: StageScene[] | undefined = sceneScope ? [] : undefined;
+      if (scenes) {
+        try {
+          await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal, false, member?.sourceVersion, scenes);
+        } catch (error) {
+          signal.throwIfAborted();
+          report({ root, relativePath, ...archive, code: error instanceof StageDocumentTooLarge ? 'FLA_STAGE_TOO_LARGE' : 'FLA_STAGE_UNAVAILABLE' });
+          continue;
+        }
+      } else if (stage) {
         try {
           const entry = directoryIndex.symbols.entry(sourcePath, sourceVersion, deep, member?.archiveEntry);
           if (eligible.some(group => group.code)) {
@@ -285,7 +300,12 @@ export async function searchDesktopLibrary(
       }
       let companions: Awaited<ReturnType<typeof listCompanions>> | undefined;
       for (const group of eligible) {
-        for (const symbol of symbols ?? [undefined]) {
+        for (const target of scenes ?? symbols ?? [undefined]) {
+          const scene = target && 'sourceTimelineIndex' in target ? target : undefined;
+          const symbol = target && 'libraryItemName' in target ? target : undefined;
+          if (scene && !(group.code
+            ? libraryTargetCode(sourcePath, sourceVersion, scene.name, scene.sourceTimelineIndex) === group.code
+            : searchable.includes(group.query) || group.symbolMatches({ libraryItemName: scene.name }))) continue;
           if (symbol && !(group.code
             ? librarySymbolCode(sourcePath, candidate.sourceVersion, symbol.libraryItemName) === group.code ||
               shortLabel(sourcePath, candidate.sourceVersion, symbol.libraryItemName) === group.code ||
@@ -295,6 +315,14 @@ export async function searchDesktopLibrary(
           else if (group.candidates.length === group.limit) {
             group.nextOffset = group.offset + group.candidates.length;
             break;
+          } else if (scene) {
+            if (pairedPaths) companions ??= await listCompanions(root, pairedPaths, signal);
+            group.candidates.push({ ...candidate, scene, ...(companions?.length ? { companions } : {}),
+              code: libraryTargetCode(sourcePath, sourceVersion, scene.name, scene.sourceTimelineIndex),
+              inspection: { status: 'unverified', next: 'library.inspect' },
+              nextCommand: { name: 'library.inspect', params: { root, relativePath, ...archive,
+                expectedSource: sourceVersion, sourceTimelineIndex: scene.sourceTimelineIndex } },
+            });
           } else if (sequence) {
             group.candidates.push({ root, name, relativePath, kind: 'sequence', extension, sourceVersion, sequence,
               preview: 'on-demand', nextCommand: { name: 'library.preview', params: { candidates: [
@@ -453,7 +481,7 @@ async function matchesLibraryVersion(source: string, version: string, signal: Ab
 
 type Inspect = Extract<DesktopLibraryCommand, { name: 'library.inspect' }>;
 export async function inspectDesktopLibrary(command: Inspect, signal: AbortSignal,
-  start: (source: string, version: string, target: Pick<Inspect, 'libraryItemName' | 'frameIndex' | 'archiveEntry'> & { code: string }) => DesktopAutomationResult,
+  start: (source: string, version: string, target: Pick<Inspect, 'sourceTimelineIndex' | 'frameIndex' | 'archiveEntry'> & { code: string; libraryItemName: string }) => DesktopAutomationResult,
 ): Promise<DesktopAutomationResult> {
   const resolved = await resolveLibrarySource(command, true, new HashService(), signal);
   signal.throwIfAborted();
@@ -464,9 +492,11 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
     return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
   }
   signal.throwIfAborted();
+  const { sourceTimelineIndex } = command;
+  const libraryItemName = command.libraryItemName ?? '第 ' + (sourceTimelineIndex! + 1) + ' 场';
   return start(resolved.source, resolved.selectedVersion, {
-    code: librarySymbolCode(resolved.source, resolved.sourceVersion, command.libraryItemName),
-    libraryItemName: command.libraryItemName, frameIndex: command.frameIndex,
+    code: libraryTargetCode(resolved.source, resolved.sourceVersion, libraryItemName, sourceTimelineIndex),
+    ...(sourceTimelineIndex !== undefined ? { sourceTimelineIndex } : {}), libraryItemName, frameIndex: command.frameIndex,
     ...(command.archiveEntry ? { archiveEntry: command.archiveEntry } : {}),
   });
 }

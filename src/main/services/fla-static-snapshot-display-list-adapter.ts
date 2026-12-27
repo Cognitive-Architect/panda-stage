@@ -3797,7 +3797,12 @@ function needsIndexedSceneFrames(xml: string, state: SourceBuildState, hasMovieC
       if (type === 'mask' || (type === 'folder' && sourceLayerIsHidden(token.attributes))) return true;
     }
     if (token.name === 'frameColor') return true;
-    if (token.name === 'DOMFrame' && ['motion object', 'ik pose'].includes(token.attributes.tweenType?.trim().toLowerCase() ?? '')) return true;
+    if (token.name === 'DOMFrame') {
+      // Counting DOMFrame nodes loses gaps and held frames on ordinary scene timelines.
+      const { index, duration, labelType, tweenType } = token.attributes;
+      if (Number(index) > 0 || Number(duration) > 1 || labelType ||
+          ['motion object', 'ik pose'].includes(tweenType?.trim().toLowerCase() ?? '')) return true;
+    }
     if (token.name !== 'DOMSymbolInstance') continue;
     const name = token.attributes.libraryItemName?.trim();
     if (!name) continue;
@@ -4200,6 +4205,7 @@ function* adaptFlaXflDisplaySourceSteps(
     sceneTimelines.push({
       ...scene,
       frameCount,
+      ...(spans?.ok ? { frameSpanIndex: spans.value } : {}),
       frameContext: parsed.value,
       ...(firstObjectMotionFrameIndex !== undefined ? { firstObjectMotionFrameIndex } : {}),
       ...(laterCoverFrames.size ? { laterCoverFrameIndices: [...laterCoverFrames].sort((a, b) => a - b).slice(0, 16) } : {}),
