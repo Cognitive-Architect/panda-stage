@@ -1003,6 +1003,9 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
 ]);
 export const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsalOperationSchema);
 export const SequenceMediaIdentitySchema = z.strictObject({ id: z.uuid(), relativePath: z.string().min(1).max(1000), sha256: z.hash('sha256') });
+// Adoption checks the union across up to 192 steps, not one step's 16 images.
+// Keep a bounded list (one full plan of distinct single-image steps) and Main's aggregate byte budget.
+export const SequenceAdoptionMediaSchema = z.array(SequenceMediaIdentitySchema).min(1).max(192);
 const SequenceKeyOutputSchema = z.strictObject({ property: z.string().max(80), version: z.hash('sha256'), value: z.union([z.number(), z.uuid()]) });
 const SequenceKeyInputReceiptSchema = z.strictObject({ producerStepId: z.uuid(), property: z.string().max(80), version: z.hash('sha256') });
 const MixedSequenceStepSchema = z.strictObject({

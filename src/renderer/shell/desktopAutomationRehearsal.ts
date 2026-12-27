@@ -81,7 +81,7 @@ import {
   type RehearsalScopeOptions,
   type RehearsalSelector,
 } from '../../domain/services/RehearsalChanges';
-import { DesktopRehearsalOperationSchema } from '../../shared/desktop-automation-api';
+import { DesktopRehearsalOperationSchema, SequenceAdoptionMediaSchema } from '../../shared/desktop-automation-api';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult, RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
@@ -2584,7 +2584,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           phase = 'finalize';
           if (mixed || graph) {
             const assets = [...new Map(journal!.flatMap(step => step.assets).map(asset => [asset.id, asset])).values()];
-            if (assets.length > 16) throw new Error('混合续排素材超出精确采纳核验范围，请分段。');
+            if (!SequenceAdoptionMediaSchema.safeParse(assets).success) throw new Error('混合续排素材超出精确采纳核验范围，请分段。');
             sequence.media = assets;
           }
           // Follow linked events only after the complete edit, exactly as the
