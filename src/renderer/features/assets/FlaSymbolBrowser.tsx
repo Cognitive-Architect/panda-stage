@@ -96,6 +96,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [activity, setActivity] = useState<keyof typeof activities>();
   const [error, setError] = useState('');
   const generation = useRef(0);
+  const queuedScope = useRef<string | undefined>(undefined);
   const input = useRef<HTMLInputElement>(null);
   const results = useRef<HTMLDivElement>(null);
   const api = window.pandaStage.projectResourceImport.library!;
@@ -106,13 +107,20 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   }, [api, libraryToken]);
   const restart = (kind: keyof typeof activities) => {
     setError('');
+    queuedScope.current = undefined;
     setActivity(kind);
     return ++generation.current;
   };
   const failed = (e: unknown, id: number) => {
     if (generation.current === id) setError(e instanceof Error ? e.message : '未能读取元件。');
   };
-  const finish = (id: number) => { if (generation.current === id) setActivity(undefined); };
+  const finish = (id: number) => {
+    if (generation.current !== id) return;
+    setActivity(undefined);
+    const next = queuedScope.current;
+    queuedScope.current = undefined;
+    if (next) openScope(next);
+  };
 
   async function look(request: PictureRequest) {
     const id = restart('search');
@@ -308,6 +316,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   };
   const cancel = () => {
     generation.current++;
+    queuedScope.current = undefined;
     setActivity(undefined);
     setPreview(undefined);
     setSelected(undefined);
@@ -409,19 +418,33 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const draggable = !!(docked && onPlace && !activity && !quick && !trial);
   const stopDrag = useRef<(() => void) | undefined>(undefined);
   useEffect(() => () => stopDrag.current?.(), [libraryToken, docked]);
+  const scopeLocked = locked || activity === 'search';
+  function selectScope(next: string) {
+    // A frame request changes the active preview id. Finish it before a new
+    // directory query can abort the response and leave a stale selection.
+    if (activity === 'preview') queuedScope.current = next;
+    else openScope(next);
+  }
+  function openScope(next: string) {
+    setActor(undefined);
+    if (next === 'media' || next === 'psd') openMedia(next === 'psd');
+    else if (next === 'shelf') { setMedia(undefined); setPictures(false); setShelf(true); setKept(undefined); setError(''); }
+    else if (next === 'pictures') switchTo(true);
+    else browseTimelines(next === 'scenes');
+  }
   const chooseMode = <div className="arsenal-modes">
-    <Button variant={viewingSymbols && !scenes ? 'primary' : 'secondary'} aria-label="查找元件列表" disabled={!!activity || mediaBusy}
-      aria-pressed={viewingSymbols && !scenes} onClick={() => browseTimelines(false)}><FileStack size={16} />元件</Button>
-    <Button variant={viewingSymbols && scenes ? 'primary' : 'secondary'} aria-label="整场" disabled={!!activity || mediaBusy}
-      aria-pressed={viewingSymbols && scenes} onClick={() => browseTimelines(true)}><Clapperboard size={16} />整场</Button>
-    <Button variant={viewingPictures ? 'primary' : 'secondary'} aria-label="浏览图片" disabled={!!activity || mediaBusy}
-      aria-pressed={viewingPictures} onClick={() => switchTo(true)}><Images size={16} />图片</Button>
-    <Button variant={layered ? 'primary' : 'secondary'} aria-label="分层" title="分层 PSD" disabled={!!activity || mediaBusy}
-      aria-pressed={layered} onClick={() => openMedia(true)}><Layers size={16} />分层</Button>
-    <Button variant={media && !layered ? 'primary' : 'secondary'} aria-label="影音" disabled={!!activity || mediaBusy}
-      aria-pressed={!!media && !layered} onClick={() => openMedia()}><Film size={16} />影音</Button>
-    <Button variant={viewingShelf ? 'primary' : 'secondary'} aria-label="选集" disabled={!!activity || mediaBusy}
-      aria-pressed={viewingShelf} onClick={() => { setMedia(undefined); setActor(undefined); setPictures(false); setShelf(true); setKept(undefined); setError(''); }}>
+    <Button variant={viewingSymbols && !scenes ? 'primary' : 'secondary'} aria-label="查找元件列表" disabled={scopeLocked}
+      aria-pressed={viewingSymbols && !scenes} onClick={() => selectScope('symbols')}><FileStack size={16} />元件</Button>
+    <Button variant={viewingSymbols && scenes ? 'primary' : 'secondary'} aria-label="整场" disabled={scopeLocked}
+      aria-pressed={viewingSymbols && scenes} onClick={() => selectScope('scenes')}><Clapperboard size={16} />整场</Button>
+    <Button variant={viewingPictures ? 'primary' : 'secondary'} aria-label="浏览图片" disabled={scopeLocked}
+      aria-pressed={viewingPictures} onClick={() => selectScope('pictures')}><Images size={16} />图片</Button>
+    <Button variant={layered ? 'primary' : 'secondary'} aria-label="分层" title="分层 PSD" disabled={scopeLocked}
+      aria-pressed={layered} onClick={() => selectScope('psd')}><Layers size={16} />分层</Button>
+    <Button variant={media && !layered ? 'primary' : 'secondary'} aria-label="影音" disabled={scopeLocked}
+      aria-pressed={!!media && !layered} onClick={() => selectScope('media')}><Film size={16} />影音</Button>
+    <Button variant={viewingShelf ? 'primary' : 'secondary'} aria-label="选集" disabled={scopeLocked}
+      aria-pressed={viewingShelf} onClick={() => selectScope('shelf')}>
       <ListChecks size={16} />选集</Button>
   </div>;
   return <div className="fla-symbol-browser" data-wide={wide} data-docked={!!docked}
@@ -483,16 +506,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           disabled={locked} onClick={() => setMediaChoice(undefined)} />
         <strong className="arsenal-media-title" title={dockMedia.relativePath}>{leaf(dockMedia.relativePath)}</strong>
       </> : docked ? <select aria-label="浏览范围" value={layered ? 'psd' : media ? 'media' : viewingShelf ? 'shelf' : viewingPictures ? 'pictures' : scenes ? 'scenes' : 'symbols'}
-        disabled={!!activity || mediaBusy} onChange={event => {
-          setActor(undefined);
-          if (event.target.value === 'media' || event.target.value === 'psd') openMedia(event.target.value === 'psd');
-          else if (event.target.value === 'shelf') { setMedia(undefined); setPictures(false); setShelf(true); setError(''); }
-          else if (event.target.value === 'pictures') switchTo(true);
-          else browseTimelines(event.target.value === 'scenes');
-        }}>
+        disabled={scopeLocked} onChange={event => selectScope(event.target.value)}>
         <option value="symbols">元件</option><option value="scenes">整场</option><option value="pictures">图片</option><option value="psd">分层</option><option value="media">影音</option><option value="shelf">选集</option>
       </select> : wide || !viewingSymbols ? chooseMode : <IconButton variant="secondary" aria-label="浏览图片" title="浏览图片"
-        icon={<Images size={16} />} disabled={!!activity || mediaBusy} onClick={() => switchTo(true)} />}
+        icon={<Images size={16} />} disabled={scopeLocked} onClick={() => selectScope('pictures')} />}
       {!docked && (viewingPictures ? <>
         <IconButton aria-label="从画布找图" title="从画布找图" disabled={!!activity} variant="secondary"
           icon={<Monitor size={16} />} onClick={() => {
@@ -652,7 +669,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           </div>
           <div className="fla-symbol-adopt">
             {!trial && mode === 'sequence' && preview.target.frameCount > 1 &&
-              <ArsenalFrameClip preview={preview} value={clip} onChange={setClip} disabled={!!activity} />}
+              <ArsenalFrameClip preview={preview} value={clip} onChange={setClip} onSeek={seek} disabled={!!activity} />}
             {onPlace && <IconButton aria-label="镜头试摆" title="在当前镜头试摆" variant="secondary"
               disabled={!!activity || frame !== preview.target.selectedFrameIndex || !snapshot.project.shots.length}
               icon={<Clapperboard size={16} />} onClick={() => openTrial()} />}

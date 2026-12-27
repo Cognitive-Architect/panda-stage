@@ -18,6 +18,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
   const item = { libraryItemName: '乙/背面', sourceVersion: 'v1', relativePath: 'folder/item.fla',
     companions: [{ relativePath: 'folder/item.png', sourceVersion: 'pic1' }],
     code: '0000ABCD', location: 'nested', stageOwner: '大侠', frame: 30, layer: '演员', scene: '外景', occurrences: 1 };
+  let waitForFrame: Promise<void> | undefined;
   const submitted = vi.fn(async (request: ResourceLibraryNativeRequest) => {
     if (request.kind === 'resume') return { status: 'catalog', directoryName: '动画', libraryToken: token, entries: [] };
     if (request.kind !== 'fla-symbols') throw Error('Unexpected request.');
@@ -27,6 +28,8 @@ it('looks up a symbol by board code, previews another frame and places only on e
     if (op.kind === 'profile') return { status: 'fla-symbols', result: { kind: 'profile', label: '乙',
       items: [{ ...item, variant: '背面' }, { ...item, variant: '打坐', code: '0000ABCE', libraryItemName: '乙/打坐' }],
       total: 2, next: null } };
+    if (op.kind === 'frame' && waitForFrame) await waitForFrame;
+    if (op.kind === 'media') return { status: 'fla-symbols', result: { kind: 'media', skipped: 0, next: null, items: [] } };
     if (op.kind === 'motion-stop') return { status: 'cancelled' };
     if (op.kind === 'motion') return { status: 'fla-symbols', result: { kind: 'motion',
       frameIndex: Math.round(op.position * 59), frameCount: 60, pngBase64: 'EEEE' } };
@@ -101,6 +104,17 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(button('圈选找图')).toBeTruthy();
     await act(async () => button('退出大图').click());
     await act(async () => button('展开百宝阁').click());
+    let release!: () => void;
+    waitForFrame = new Promise<void>(resolve => { release = resolve; });
+    await act(async () => button('下一帧').click());
+    await act(async () => button('浏览图片').click());
+    await act(async () => button('影音').click());
+    await act(async () => { release(); await waitForFrame; });
+    waitForFrame = undefined;
+    expect(button('影音').getAttribute('aria-pressed')).toBe('true');
+    await act(async () => button('查找元件列表').click());
+    expect(document.querySelector('.fla-symbol-playhead output')?.textContent).toContain('3 / 60');
+    await act(async () => button('上一帧').click());
     const divider = (name: string) => document.querySelector<HTMLElement>('[role="separator"][aria-label="' + name + '"]')!;
     const left = divider('调整来源栏宽度'), right = divider('调整预览栏宽度');
     const arrow = () => new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true });
@@ -291,7 +305,20 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token,
       operation: { kind: 'rehearse', jobId: entryId, previewId: version, clip: { startFrameIndex: 54, endFrameIndex: 59 } } });
     await act(async () => button('暂停试播').click());
-    await editFrame('选段起始帧', 57);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const before = submitted.mock.calls.length;
+      await editFrame('选段起始帧', 5);
+      await editFrame('选段起始帧', 57);
+      await act(async () => vi.advanceTimersByTimeAsync(500));
+      expect(submitted.mock.calls).toHaveLength(before + 1);
+      expect(submitted).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: token,
+        operation: { kind: 'frame', jobId: entryId, previewId: version, frameIndex: 56 } });
+      expect(trial.querySelector('output:last-of-type')?.textContent).toBe('57 / 60');
+      await act(async () => button('试摆下一帧').click());
+      await act(async () => vi.advanceTimersByTimeAsync(500));
+      expect(trial.querySelector('output:last-of-type')?.textContent).toBe('58 / 60');
+    } finally { vi.useRealTimers(); }
     expect(button('试播逐帧动画')).toBeTruthy();
     expect(figure.getAttribute('src')).toBe('data:image/png;base64,AAAA');
     expect(onPlaceFlaSymbol).not.toHaveBeenCalled();
