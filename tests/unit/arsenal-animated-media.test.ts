@@ -20,7 +20,7 @@ it('plays original frame holds in the media picker and saves the original animat
   const invoke = vi.fn(async (op: FlaLibraryOperation) => op.kind === 'media-preview'
     ? FlaLibraryResultSchema.parse({ kind: 'media-preview', animatedImage: 'webp', pngBase64: 'AQ==',
       playCount: 2, frameCount: 2, durationMs: 350, ...(op.motion ? { motionDurationMs: 350, motionFrames: [
-        { durationMs: 100, pngBase64: 'AQ==' }, { durationMs: 250, pngBase64: 'Ag==' },
+        { durationMs: 100, pngBase64: 'AQ==' }, { durationMs: 250, webpBase64: 'Ag==' },
       ] } : {}) })
     : FlaLibraryResultSchema.parse({ kind: 'media', items: [item], next: null, skipped: 0 }));
   store.open('D:/test.pandastage', buildProject());
@@ -41,7 +41,7 @@ it('plays original frame holds in the media picker and saves the original animat
     await act(async () => vi.advanceTimersByTimeAsync(245));
     expect(img()).toContain('AQ==');
     await act(async () => vi.advanceTimersByTimeAsync(340));
-    expect(img()).toContain('Ag==');
+    expect(img()).toBe('data:image/webp;base64,Ag==');
     expect(button('重播')).toBeTruthy();
     await act(async () => button('存为动画')!.click());
     expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', relativePath: item.relativePath,

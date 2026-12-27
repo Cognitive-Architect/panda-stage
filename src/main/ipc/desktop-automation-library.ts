@@ -11,6 +11,7 @@ import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import { expandedXflVersion, readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import { readWaveMetadata } from '../../shared/wave-audio-metadata';
+import { videoFrameIntervals, type FlaNativeVideoProbe } from '../services/fla-native-video-probe';
 import type { FFmpegAdapter } from '../services/FFmpegAdapter';
 import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
@@ -519,24 +520,53 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
   });
 }
 
+// Keep the entire interval or fall back to the regular movie sample. A truncated
+// loop would put the first frame back on screen before the last hold has ended.
+async function previewFrameSequence(clip: FlaNativeVideoProbe, paths: readonly string[], signal: AbortSignal) {
+  const { frames } = videoFrameIntervals(clip);
+  if (frames.length < 2) return;
+  const motionFrames = [];
+  let bytes = 0;
+  for (const { index, durationMs } of frames) {
+    const file = paths[index]!;
+    const image = await readFile(file, { signal });
+    bytes += image.length;
+    if (bytes > 1024 * 1024) return;
+    const base64 = image.toString('base64');
+    motionFrames.push(file.endsWith('.webp') ? { webpBase64: base64, durationMs } : { pngBase64: base64, durationMs });
+  }
+  return { motionFrames, motionDurationMs: Math.ceil(clip.durationSeconds * 1000 - 1e-8) };
+}
+
 // Use the same display timestamps and local-only decoder as formal import.
-// Decode a single visible frame, including the frame held across a cut.
+// Ordinary covers decode one picture. Explicit frame previews include all holds across the cut.
 async function previewVideo(source: string, range: ReferenceMediaRange | undefined,
-  video: LibraryVideoReader, generator: ThumbnailGenerator, signal: AbortSignal, motion: boolean | 'with-audio' = false) {
+  video: LibraryVideoReader, generator: ThumbnailGenerator, signal: AbortSignal, motion: boolean | 'with-audio' | 'frames' = false) {
   const clip = await video.probeReferenceVideo(source, range, signal);
   const outputDirectory = await mkdtemp(path.join(tmpdir(), 'panda-library-motion-'));
   try {
-    const { framePaths } = await video.decodeFlaVideoFramesSequential({
-      videoPath: source, outputDirectory, maxFrames: 1, expectedFrameCount: 1, streamIndex: clip.streamIndex,
+    const sequence = motion === 'frames' && clip.frameCount > 1 && clip.frameCount <= 120 && clip.durationSeconds <= 10;
+    const factor = Math.min(1, 480 / Math.max(clip.width, clip.height),
+      Math.sqrt(4_000_000 / (clip.width * clip.height * clip.frameCount)));
+    const previewWebp = { width: Math.max(1, Math.round(clip.width * factor)), height: Math.max(1, Math.round(clip.height * factor)) };
+    const decode = (count: number) => video.decodeFlaVideoFramesSequential({
+      videoPath: source, outputDirectory, maxFrames: count, expectedFrameCount: count, streamIndex: clip.streamIndex,
+      ...(count > 1 && (factor < 1 || clip.width * clip.height * count > 1_200_000) && { previewWebp }),
       ...(clip.referenceRange ? { referenceWindow: {
         seekSeconds: clip.referenceRange.seekSeconds, firstTick: clip.presentationTicks[0]!, endTick: clip.endTick,
       } } : {}),
     }, signal);
+    const { framePaths } = sequence ? await decode(clip.frameCount).catch(() => {
+      signal.throwIfAborted();
+      return decode(1);
+    }) : await decode(1);
     const cover = path.join(outputDirectory, 'cover.png');
     await generator.generate(framePaths[0]!, cover, clip.width, clip.height, signal);
+    const pictures = sequence && framePaths.length === clip.frameCount
+      ? await previewFrameSequence(clip, framePaths, signal) : undefined;
     let sample;
     const withAudio = motion === 'with-audio' && clip.hasAudio;
-    if (motion && video.writeMotionPreview && (clip.frameCount > 1 || withAudio)) {
+    if (!pictures && motion && video.writeMotionPreview && (clip.frameCount > 1 || withAudio)) {
       for (const sound of withAudio ? [true, false] : [false]) {
         try {
           const file = path.join(outputDirectory, sound ? 'audition.webm' : 'motion.webm');
@@ -549,7 +579,7 @@ async function previewVideo(source: string, range: ReferenceMediaRange | undefin
         } catch { signal.throwIfAborted(); }
       }
     }
-    return { ...sample, width: clip.width, height: clip.height, frameCount: clip.frameCount, codec: clip.codec,
+    return { ...pictures, ...sample, width: clip.width, height: clip.height, frameCount: clip.frameCount, codec: clip.codec,
       durationMs: Math.ceil(clip.durationSeconds * 1000 - 1e-8), hasAudio: clip.hasAudio,
       mimeType: 'image/png', pngBase64: (await readFile(cover)).toString('base64') };
   } finally { await rm(outputDirectory, { force: true, recursive: true }); }

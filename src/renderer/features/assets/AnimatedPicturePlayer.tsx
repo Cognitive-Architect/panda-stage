@@ -1,12 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play } from 'lucide-react';
 import { sampleTimedFrames } from '../../../domain/selectors/animationSourceTimeline';
+import type { MediaPreviewFrame } from '../../../shared/fla-library-api';
 import { Button } from '../../ui';
 
-type Picture = { pngBase64: string; durationMs: number };
-
 export function AnimatedPicturePlayer({ name, frames, playCount }: {
-  name: string; frames: Picture[]; playCount: number;
+  name: string; frames: MediaPreviewFrame[]; playCount: number;
 }) {
   const [index, setIndex] = useState(0);
   const [status, setStatus] = useState<'playing' | 'paused' | 'ended'>('playing');
@@ -37,8 +36,10 @@ export function AnimatedPicturePlayer({ name, frames, playCount }: {
     tick();
     return () => { clearTimeout(timer); cursor.current = performance.now() - start; };
   }, [playCount, status, timing]);
+  const picture = frames[index]!;
   return <>
-    <img alt={name} src={'data:image/png;base64,' + frames[index]!.pngBase64} />
+    <img alt={name} src={'webpBase64' in picture
+      ? 'data:image/webp;base64,' + picture.webpBase64 : 'data:image/png;base64,' + picture.pngBase64} />
     <Button className="arsenal-motion" onClick={() => {
       if (status === 'ended') cursor.current = 0;
       setStatus(status === 'playing' ? 'paused' : 'playing');

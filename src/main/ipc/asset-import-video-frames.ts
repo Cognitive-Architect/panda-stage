@@ -12,27 +12,12 @@ import { declaredMimeTypeForAssetPath, type AssetImportCandidate, type Reference
 import { FLA_FRAME_SEQUENCE_LIMITS } from '../../shared/fla-frame-sequence-api';
 import type { VideoAudioImport, VideoFramesImport } from '../../shared/library-image-sequence-api';
 import { animatedImageKind, readGifPlayCount, type AnimatedImageKind } from '../services/animated-image-header';
-import type { FlaNativeVideoProbe } from '../services/fla-native-video-probe';
+import { videoFrameIntervals } from '../services/fla-native-video-probe';
 import { HashService } from '../services/HashService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
 import { matchesSelectedSource, selectedSourceVersion, splitSelectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import { prepareFrameSequence } from './asset-import-image-sequence';
 import type { LibraryVideoReader } from './desktop-automation-library';
-
-// The first picture may begin before the cut. Clip its hold, and keep only
-// the last decoded picture at a repeated display timestamp.
-export function videoFrameIntervals(clip: FlaNativeVideoProbe) {
-  const { numerator, denominator } = clip.timeBase;
-  const relativeMs = (tick: number) => (tick - clip.streamStartTick) * numerator * 1000 / denominator;
-  const startMs = Math.max(clip.referenceRange?.startMs ?? 0, relativeMs(clip.presentationTicks[0]!));
-  const endMs = Math.min(clip.referenceRange?.endMs ?? Infinity, relativeMs(clip.endTick));
-  const frames = clip.presentationTicks.flatMap((tick, index) => {
-    const start = Math.max(startMs, relativeMs(tick));
-    const end = Math.min(endMs, relativeMs(clip.presentationTicks[index + 1] ?? clip.endTick));
-    return end > start ? [{ index, startMs: start - startMs, durationMs: end - start }] : [];
-  });
-  return { frames, mediaRange: { startMs, endMs } };
-}
 
 type Extract = VideoFramesImport | (VideoAudioImport & { mode: 'audio' });
 type SingleExtract = Exclude<Extract, { mode?: 'animation' }>;

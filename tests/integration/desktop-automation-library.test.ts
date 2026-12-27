@@ -268,6 +268,16 @@ it('finds motion references, previews only the chosen interval, and keeps that r
     const held = { ...one, motion: true, referenceRange: { startMs: 520, endMs: 1000 } };
     const [partial] = await preview([held]);
     expect(partial).toMatchObject({ frameCount: 5, motionDurationMs: 480, pngBase64: pictures[1]!.pngBase64 });
+    const [precise] = await preview([{ ...held, motion: 'frames' }]);
+    expect(precise).toMatchObject({ durationMs: 480, playCount: 3, motionDurationMs: 480,
+      motionFrames: [80, 100, 100, 100, 100].map(durationMs => ({ durationMs, pngBase64: expect.any(String) })) });
+    expect(precise).not.toHaveProperty('motionBase64');
+    const large = '大图.gif';
+    await exec(ffmpegPath, ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=640x360:rate=10:duration=1',
+      path.join(dir, large)]);
+    const [small] = await preview([{ root, relativePath: large, motion: 'frames' }]);
+    expect(small).toMatchObject({ width: 640, height: 360, motionDurationMs: 1000,
+      motionFrames: Array.from({ length: 10 }, () => ({ durationMs: 100, webpBase64: expect.any(String) })) });
     expect((await preview([held], true))[0]).not.toHaveProperty('motionBase64');
     expect((await preview([cut], true))[0]).toMatchObject({ status: 'selected', playCount: 3,
       nextCommand: { name: 'asset.import', params: { referenceRange, expectedSourceVersion: expect.stringContaining(':sha256:') } } });

@@ -166,7 +166,7 @@ export function MotionPreview({ item, preview, range, invoke, locked }: Pick<Med
     completed.current = 0;
     let gone = false;
     let src: string | undefined;
-    void invoke({ kind: 'media-preview', relativePath, sourceVersion, motion: preview.hasAudio ? 'with-audio' : true,
+    void invoke({ kind: 'media-preview', relativePath, sourceVersion, motion: preview.hasAudio ? 'with-audio' : /\.gif$/iu.test(relativePath) ? 'frames' : true,
       ...(range ? { referenceRange: range } : {}) }).then(value => {
       if (gone) return;
       if (value?.kind === 'media-preview' && value.motionFrames?.length) {

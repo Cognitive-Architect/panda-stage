@@ -189,3 +189,18 @@ export function readFlaNativeVideoFrames(value: unknown, stream: ReturnType<type
 }
 
 export type FlaNativeVideoProbe = ReturnType<typeof readFlaNativeVideoFrames>;
+
+// The first picture may begin before the cut. Clip its hold, and keep only
+// the last decoded picture at a repeated display timestamp.
+export function videoFrameIntervals(clip: FlaNativeVideoProbe) {
+  const { numerator, denominator } = clip.timeBase;
+  const relativeMs = (tick: number) => (tick - clip.streamStartTick) * numerator * 1000 / denominator;
+  const startMs = Math.max(clip.referenceRange?.startMs ?? 0, relativeMs(clip.presentationTicks[0]!));
+  const endMs = Math.min(clip.referenceRange?.endMs ?? Infinity, relativeMs(clip.endTick));
+  const frames = clip.presentationTicks.flatMap((tick, index) => {
+    const start = Math.max(startMs, relativeMs(tick));
+    const end = Math.min(endMs, relativeMs(clip.presentationTicks[index + 1] ?? clip.endTick));
+    return end > start ? [{ index, startMs: start - startMs, durationMs: end - start }] : [];
+  });
+  return { frames, mediaRange: { startMs, endMs } };
+}

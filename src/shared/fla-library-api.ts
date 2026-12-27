@@ -107,10 +107,15 @@ const PsdPreview = z.object({
   })).min(1).max(48),
   omitted: z.array(z.object({ name: z.string(), reason: z.string() })),
 });
+const MediaPreviewFrame = z.union([
+  z.strictObject({ pngBase64: z.base64(), durationMs: z.number().positive() }),
+  z.strictObject({ webpBase64: z.base64(), durationMs: z.number().positive() }),
+]);
+export type MediaPreviewFrame = z.infer<typeof MediaPreviewFrame>;
 export const LibraryMediaPreview = z.object({
   animatedImage: z.enum(['apng', 'webp']).optional(),
   playCount: z.int().nonnegative().optional(),
-  motionFrames: z.array(z.strictObject({ pngBase64: z.base64(), durationMs: z.number().positive() })).min(1).max(120).optional(),
+  motionFrames: z.array(MediaPreviewFrame).min(1).max(120).optional(),
   sequence: ImageSequencePage.optional(),
   psd: PsdPreview.optional(),
   previewRange: ReferenceMediaRangeSchema.optional(),
@@ -123,7 +128,7 @@ export const LibraryMediaPreview = z.object({
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
     filter: LibraryMediaKind.optional(), offset: z.int().nonnegative().optional() }),
-  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.literal('with-audio')]).optional() }),
+  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
   z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
     includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional() }),

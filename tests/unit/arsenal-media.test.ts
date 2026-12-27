@@ -78,7 +78,7 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     expect(host.querySelector('video')).toBeNull();
     await act(async () => button('试播').click());
     expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token', operation: {
-      kind: 'media-preview', ...video, referenceRange: { startMs: 500, endMs: 1000 }, motion: true,
+      kind: 'media-preview', ...video, referenceRange: { startMs: 500, endMs: 1000 }, motion: 'frames',
     } });
     expect(makeUrl).toHaveBeenCalledTimes(1);
     const player = host.querySelector('video');

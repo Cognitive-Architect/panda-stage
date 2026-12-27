@@ -1188,6 +1188,7 @@ export class FFmpegAdapter {
       readonly maxFrames?: number;
       readonly streamIndex?: number;
       readonly expectedFrameCount?: number;
+      readonly previewWebp?: { width: number; height: number };
       readonly referenceWindow?: { readonly seekSeconds: number; readonly firstTick: number; readonly endTick: number };
     },
     signal?: AbortSignal,
@@ -1209,6 +1210,11 @@ export class FFmpegAdapter {
         ? `0:${rawInput.streamIndex}`
         : '0:v:0';
     const window = rawInput.referenceWindow;
+    const size = rawInput.previewWebp;
+    const filters = [
+      ...(window ? [`select=gte(pts\\,${window.firstTick})*lt(pts\\,${window.endTick})`] : []),
+      ...(size ? [`scale=${size.width}:${size.height}:flags=area`] : []),
+    ];
     const seek = window && window.seekSeconds > 0 && path.extname(inputPath).toLowerCase() !== '.gif'
       ? ['-seek_timestamp', '1', '-ss', String(window.seekSeconds), '-noaccurate_seek'] : [];
     const args = [
@@ -1222,14 +1228,15 @@ export class FFmpegAdapter {
       inputPath,
       '-map',
       mapSpec,
-      ...(window ? ['-vf', `select=gte(pts\\,${window.firstTick})*lt(pts\\,${window.endTick})`] : []),
+      ...(filters.length ? ['-vf', filters.join(',')] : []),
       '-vsync',
       '0',
       '-frames:v',
       String(maxFrames),
       '-start_number',
       '0',
-      path.join(outputDirectory, 'frame_%06d.png'),
+      ...(size ? ['-c:v', 'libwebp', '-quality', '85', '-compression_level', '3', '-f', 'image2'] : []),
+      path.join(outputDirectory, size ? 'frame_%06d.webp' : 'frame_%06d.png'),
     ];
     const result = await this.runProcess(this.ffmpegPath, args, { signal });
     if (signal?.aborted) {
@@ -1245,7 +1252,7 @@ export class FFmpegAdapter {
       });
     }
     const entries = (await readdir(outputDirectory))
-      .filter((name) => /^frame_\d{6}\.png$/u.test(name))
+      .filter((name) => (size ? /^frame_\d{6}\.webp$/u : /^frame_\d{6}\.png$/u).test(name))
       .sort((a, b) => a.localeCompare(b));
     if (entries.length === 0) {
       throw new FFmpegAdapterError('PROCESS_FAILED', '内嵌视频解码未产出任何可用画面帧。', {
