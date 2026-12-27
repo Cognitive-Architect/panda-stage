@@ -137,8 +137,16 @@ function localContours(node: DetachedSvgElement, scope: paper.PaperScope): FlaVe
   const attr = (key: string, otherwise = 0) => scalar(node.getAttribute(key), otherwise);
   if (shape === 'path') return checkedPath(node.getAttribute('d') ?? '', scope);
   if (shape === 'rect') {
-    if (attr('rx') || attr('ry')) throw new Error('圆角矩形可先转为路径后导入。');
-    return nativeGraphicContours({ kind: 'rectangle', x: attr('x'), y: attr('y'), width: attr('width'), height: attr('height') });
+    const x = attr('x'), y = attr('y'), width = attr('width'), height = attr('height');
+    const rx = attr('rx', attr('ry')), ry = attr('ry', rx);
+    if (![x, y, width, height, rx, ry].every(Number.isFinite) || width <= 0 || height <= 0 || rx < 0 || ry < 0) {
+      throw new Error('矩形尺寸或圆角半径无效。');
+    }
+    if (rx && ry) {
+      const rounded = new scope.Path.Rectangle({ rectangle: [x, y, width, height], radius: [rx, ry], insert: false });
+      return contoursFromCommands(parseSvgPathCommands(rounded.pathData));
+    }
+    return nativeGraphicContours({ kind: 'rectangle', x, y, width, height });
   }
   if (shape === 'circle' || shape === 'ellipse') {
     const rx = attr(shape === 'circle' ? 'r' : 'rx'), ry = attr(shape === 'circle' ? 'r' : 'ry');

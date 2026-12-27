@@ -64,6 +64,27 @@ describe('editable SVG geometry, not imported markup', () => {
     expect(JSON.stringify(original)).toBe(originalJson);
   });
 
+  it('normalizes one, two or capped corner radii into editable curves and keeps the stroke closed', () => {
+    const plan = planEditableSvg('<svg width="100" height="80"><g id="印框">' +
+      '<rect x="10" y="12" width="64" height="24" rx="9" fill="#a8312b" stroke="#663311"/>' +
+      '<rect width="60" height="30" ry="7"/><rect width="50" height="24" rx="99" ry="5"/>' +
+      '<rect width="20" height="16" rx="8" ry="0"/></g></svg>');
+    expect(plan.warnings).toEqual([]);
+    expect(plan.shapes).toHaveLength(4);
+    const first = plan.shapes[0]!.region;
+    expect(first.contours[0]!.closed).toBe(true);
+    expect(first.strokes[0]).toMatchObject({ closed: true, color: '#663311' });
+    expect(first.contours[0]!.commands.filter(c => c.type === 'C')).toHaveLength(4);
+    expect(first.contours[0]!.commands).toContainEqual(expect.objectContaining({ x: 19, y: 12 }));
+    expect(plan.shapes[1]!.region.contours[0]!.commands).toContainEqual(expect.objectContaining({ x: 7, y: 0 }));
+    expect(plan.shapes[2]!.region.contours[0]!.commands).toContainEqual(expect.objectContaining({ x: 25, y: 0 }));
+    expect(plan.shapes[2]!.region.contours[0]!.commands).toContainEqual(expect.objectContaining({ x: 50, y: 5 }));
+    expect(plan.shapes[3]!.region.contours[0]!.commands.some(c => c.type === 'C')).toBe(false);
+    const bad = planEditableSvg('<svg width="100" height="80"><rect width="50" height="30" ry="-4"/></svg>');
+    expect(bad.shapes).toEqual([]);
+    expect(bad.warnings).toHaveLength(1);
+  });
+
   it('keeps nested groups distinct, preserves their transforms and edits just one wing through SVG round-trip', () => {
     const plan = planEditableSvg('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="120" viewBox="0 0 80 60">' +
       '<g id="风筝" transform="translate(30 4)"><path d="M0 2L0 45" stroke="black" fill="none"/>' +
