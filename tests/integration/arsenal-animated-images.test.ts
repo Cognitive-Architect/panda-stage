@@ -1,0 +1,56 @@
+import { execFile } from 'node:child_process';
+import { copyFile, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { crc32 } from 'node:zlib';
+import { expect, it } from 'vitest';
+import { searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
+
+const ffmpeg = process.env.PANDA_TEST_FFMPEG ??
+  (process.platform === 'win32' ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
+
+async function samples(root: string) {
+  const make = async (name: string, args: string[]) => promisify(execFile)(ffmpeg, [
+    '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=80x48:rate=5:duration=0.8', ...args, path.join(root, name),
+  ]);
+  await make('光点.apng', ['-plays', '3', '-final_delay', '1/2', '-f', 'apng']);
+  const insertText = async (source: string, target: string) => {
+    const png = await readFile(path.join(root, source));
+    const chunk = Buffer.alloc(8192 + 12, 65);
+    chunk.writeUInt32BE(8192);
+    chunk.write('tEXtNote\0acTL', 4);
+    chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4);
+    await writeFile(path.join(root, target), Buffer.concat([png.subarray(0, 33), chunk, png.subarray(33)]));
+  };
+  await insertText('光点.apng', '透明动图.png');
+  await make('光球.webp', ['-lossless', '1', '-loop', '2', '-f', 'webp']);
+  await make('单张.webp', ['-frames:v', '1', '-f', 'webp']);
+  await make('单张.png', ['-frames:v', '1']);
+  await insertText('单张.png', '伪装.png');
+}
+
+it('finds animated PNG and WebP as motion without mixing in static pictures or trusting suffixes', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-animated-')));
+  try {
+    await samples(root);
+    const find = async (offset = 0, limit = 12) => {
+      const command = DesktopLibraryCommandSchema.parse({ name: 'library.search', roots: [root], scope: 'media',
+        extensions: ['png', 'apng', 'webp'], offset, limit });
+      if (command.name !== 'library.search') throw Error('search required');
+      const result = await searchDesktopLibrary(command, new AbortController().signal);
+      if (!result.ok) throw Error(result.message);
+      return result.data.candidates as { relativePath: string; kind: string; animatedImage: string }[];
+    };
+    const all = await find();
+    expect(all.map(row => [row.relativePath, row.kind, row.animatedImage])).toEqual([
+      ['光点.apng', 'video', 'apng'], ['光球.webp', 'video', 'webp'], ['透明动图.png', 'video', 'apng'],
+    ]);
+    expect([...(await find(0, 2)), ...(await find(2, 2))]).toEqual(all);
+    await copyFile(path.join(root, '单张.png'), path.join(root, '透明动图.png'));
+    expect((await find()).map(row => row.relativePath)).toEqual(['光点.apng', '光球.webp']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20000);

@@ -25,6 +25,7 @@ export function identifyLibrarySource(name: string) {
     return { extension: 'xfl', kind: 'fla' as const, mime: undefined };
   }
   const extension = path.extname(name).slice(1).toLowerCase();
+  if (extension === 'apng') return { extension, kind: 'video' as const, mime: 'image/apng' as const };
   const mime = declaredMimeTypeForAssetPath(name);
   const kind: 'fla' | 'image' | 'audio' | 'video' | 'psd' | null = extension === 'psd' ? 'psd'
     : extension === 'fla' || extension === 'zip' ? 'fla'
@@ -191,7 +192,7 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
     if (canonical !== directory || (canonical !== root && !isLibraryDescendant(root, canonical))) {
       throw new Error('Directory escapes root or traverses a link.');
     }
-    const key = createHash('sha256').update(JSON.stringify([root, directory, 'media-v2'])).digest('hex');
+    const key = createHash('sha256').update(JSON.stringify([root, directory, 'media-v3'])).digest('hex');
     const version = selectedSourceVersion(before);
     const watchRecord = ensureWatch(key, directory);
     const generation = watchRecord?.generation;

@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMetadataService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
+import { animatedImageKind } from '../services/animated-image-header';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import { expandedXflVersion, readFlaSourceBytes } from '../services/fla-import-preflight-service';
@@ -42,7 +43,7 @@ const searchEntries = new WeakMap<DirectoryRows, readonly SearchEntry[]>();
 
 const stem = (name: string) => fold(name.slice(0, -path.extname(name).length));
 const isPairSource = (extension: string) => extension === 'fla' || extension === 'zip';
-const previewTypes = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'mov', 'mp4', 'webm']);
+const previewTypes = new Set(['png', 'jpg', 'jpeg', 'webp', 'apng', 'gif', 'mov', 'mp4', 'webm']);
 export function isPairedPreview(source: string, preview: string) {
   return isPairSource(path.extname(source).slice(1).toLowerCase()) && previewTypes.has(path.extname(preview).slice(1).toLowerCase()) &&
     path.posix.dirname(source) === path.posix.dirname(preview) && stem(source) === stem(preview);
@@ -213,6 +214,8 @@ export async function searchDesktopLibrary(
     seenRoots.add(root);
     for await (const { directory, relativePath, searchable, name, extension, kind, pairedPaths, member, metadata, sequence } of entries(root, root, '')) {
       if (pathFilter && !searchable.includes(pathFilter)) continue;
+      const media = command.scope === 'media';
+      if (media && kind !== 'video' && kind !== 'audio' && extension !== 'png' && extension !== 'webp') continue;
       const matchesFormat = (group: typeof groups[number]) => !group.extensions.size || group.extensions.has(extension) ||
         (!!member && group.extensions.has('fla'));
       if (stage) {
@@ -239,8 +242,12 @@ export async function searchDesktopLibrary(
         report({ root, relativePath, code: 'ENTRY_UNAVAILABLE' });
         continue;
       }
+      const animatedImage = media && (kind === 'image' || extension === 'apng')
+        ? await animatedImageKind(sourcePath, extension, sourceVersion).catch(() => null) : null;
+      if (media && (kind === 'image' || extension === 'apng') && !animatedImage) continue;
       const archive = member ? { archiveEntry: member.archiveEntry } : {};
       const candidate = { root, name, relativePath, ...archive, sourcePath, kind, extension,
+        ...(animatedImage ? { kind: 'video', animatedImage } : {}),
         bytes: member?.bytes ?? Number(stats.size), modifiedAtMs: Number(stats.mtimeNs) / 1e6,
         sourceVersion,
         preview: kind === 'image' || kind === 'video' || kind === 'psd' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview',
