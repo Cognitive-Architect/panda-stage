@@ -133,7 +133,10 @@ it('shows a first retained audit hint and sends exact original and candidate ide
         { status: 'intentional', frame: 33, timeMs: 1375, x: 30, y: 90 },
         { status: 'missing', frame: 34, intentional: true, reason: 'frame-missing' }],
       peakChecked: { frame: 32, timeMs: location.timeMs, x: 11, y: 90, distance: 12 } },
-    soundClock: 'not-requested', findings: [{
+    soundClock: 'checked', contactClockEvidence: { cueId: crypto.randomUUID(), clipId: location.clipId,
+      driver: { kind: 'marker', id: crypto.randomUUID() }, driverTimeMs: location.timeMs, clipStartMs: 1300, syncPointMs: 1453,
+      actualOffsetMs: 120, expectedOffsetMs: 0, toleranceMs: 20, evidence: 'authored-clock-not-clip-audibility', lanePcm: 'unavailable' },
+    findings: [{
       code: 'contact-sound-clock', evidence: 'authored-clock', actualOffsetMs: 120, expectedOffsetMs: 0, frame: 32, ...location, message: 'not necessarily a visible fault', firstCertainInRange: true,
     }], omittedFindings: 0, authoredNotes: [],
   };
@@ -175,6 +178,8 @@ it('shows a first retained audit hint and sends exact original and candidate ide
     }));
     expect(host.textContent).toContain('成像、遮挡和听感未自动检查');
     expect(host.textContent).toContain('窗口以外未查：F39–F70');
+    expect(host.textContent).toContain('标记响点 1453 ms');
+    expect(host.textContent).toContain('音效起点 1300 ms');
     const jumps = [...host.querySelectorAll('button')].filter(row => row.textContent === '回跳');
     expect(jumps).toHaveLength(2);
     await act(async () => jumps[0]!.click());

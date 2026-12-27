@@ -56,7 +56,7 @@ import { captureStyleOccurrence, directorMotionKeyLocator, directorRootKeyLocato
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
-import { measureRehearsalBatchCandidate, rehearsalBatchMeasurementBasis, scoreRehearsalBatchCandidate, weightRehearsalBatchMeasurement, type RehearsalBatchMeasurement } from './rehearsalBatchRanking';
+import { measureRehearsalBatchCandidate, readRehearsalBatchSound, rehearsalBatchMeasurementBasis, scoreRehearsalBatchCandidate, weightRehearsalBatchMeasurement, type RehearsalBatchMeasurement } from './rehearsalBatchRanking';
 import type { Project } from '../../domain/models/project';
 import type { ComicListenerTrialAuthorization, ComicListenerTrialReceipt, ComicListenerEnsemble, ComicListenerLocalReceipt } from '../../domain/models/comicPerfCue';
 import { insertedListenerExpressionPair } from '../../domain/services/ComicPerfCueService';
@@ -2962,8 +2962,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           if (observed.version !== version) throw Error('留存测量不属于同一候选版本。');
           measurement.candidates.set(native, { version, signature: screeningSignature(native), value: {
             point: observed.geometry?.status === 'checked' ? observed.geometry.point : undefined,
-            sound: observed.sound?.status === 'checked' ? { frame: observed.sound.frame, cueTimeMs: observed.sound.cueTimeMs,
-              actualOffsetMs: observed.sound.actualOffsetMs } : undefined,
+            // Compare the restored candidate's authored clock with the saved row below.
+            // A pre-roll receipt measured from the clip start stays readable as history.
+            sound: readRehearsalBatchSound(project, saved.ranking.sound),
           } });
         }
       }
