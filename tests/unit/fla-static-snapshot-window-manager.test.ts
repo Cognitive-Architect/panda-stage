@@ -126,15 +126,29 @@ describe('FlaStaticSnapshotWindowManager — request identity (Corrective A)', (
     expect(payload.svg).toBe(SVG);
     mgr.markResult(window.webContents.id, {
       requestId: REQUEST_A,
-      png: Array.from(new Uint8Array([1, 2, 3])),
+      png: new Uint8Array([1, 2, 3]),
       width: 8,
       height: 8,
     });
     const out = await promise;
     expect(out.width).toBe(8);
     expect(out.height).toBe(8);
+    expect(out.pngBytes).toEqual(new Uint8Array([1, 2, 3]));
     mgr.close();
   });
+
+  it.each([[], [1, -1, 256], new Uint8Array(), new Uint16Array([1234])].map(png => ({ png })))(
+    'rejects non-byte or empty snapshot payloads', async ({ png }) => {
+      const mgr = manager();
+      const promise = mgr.rasterize({ requestId: REQUEST_A, svg: SVG, width: 8, height: 8, pixelCount: 64 });
+      const window = latestWindow();
+      makeReady(window, mgr);
+      await flush();
+      mgr.markResult(window.webContents.id, { requestId: REQUEST_A, png, width: 8, height: 8 });
+      await expect(promise).rejects.toThrow(/invalid result/i);
+      mgr.close();
+    },
+  );
 
   it('registers the raster job under the caller requestId, not a randomUUID', async () => {
     const mgr = manager();
@@ -176,7 +190,7 @@ describe('FlaStaticSnapshotWindowManager — physical cancellation (Corrective C
     // A result arriving after cancel must not resolve the rejected promise.
     mgr.markResult(window.webContents.id, {
       requestId: REQUEST_A,
-      png: Array.from(new Uint8Array([9])),
+      png: new Uint8Array([9]),
       width: 8,
       height: 8,
     });
@@ -202,7 +216,7 @@ describe('FlaStaticSnapshotWindowManager — physical cancellation (Corrective C
     expect(windowB.isDestroyed()).toBe(false);
     mgr.markResult(windowB.webContents.id, {
       requestId: REQUEST_B,
-      png: Array.from(new Uint8Array([7])),
+      png: new Uint8Array([7]),
       width: 8,
       height: 8,
     });
@@ -248,7 +262,7 @@ describe('FlaStaticSnapshotWindowManager — bounded concurrency (Corrective E)'
     await flush();
     mgr.markResult(windowB.webContents.id, {
       requestId: REQUEST_B,
-      png: Array.from(new Uint8Array([5])),
+      png: new Uint8Array([5]),
       width: 8,
       height: 8,
     });
@@ -355,7 +369,7 @@ describe('FlaStaticSnapshotWindowManager — cold-start cancellation (Issue #290
     expect(payload.requestId).toBe(REQUEST_B);
     mgr.markResult(windowB.webContents.id, {
       requestId: REQUEST_B,
-      png: Array.from(new Uint8Array([4])),
+      png: new Uint8Array([4]),
       width: 8,
       height: 8,
     });
@@ -383,7 +397,7 @@ describe('FlaStaticSnapshotWindowManager — cold-start cancellation (Issue #290
     // A stale renderer RESULT must not resolve the rejected startup promise.
     mgr.markResult(window.webContents.id, {
       requestId: REQUEST_A,
-      png: Array.from(new Uint8Array([9])),
+      png: new Uint8Array([9]),
       width: 8,
       height: 8,
     });
@@ -423,7 +437,7 @@ describe('FlaStaticSnapshotWindowManager — cold-start cancellation (Issue #290
     // A late RESULT cannot resolve the rejected startup promise.
     mgr.markResult(window.webContents.id, {
       requestId: REQUEST_A,
-      png: Array.from(new Uint8Array([9])),
+      png: new Uint8Array([9]),
       width: 8,
       height: 8,
     });

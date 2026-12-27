@@ -42,7 +42,7 @@ interface FlaSnapshotRenderRequest {
 
 interface FlaSnapshotRenderResult {
   requestId: string;
-  png: number[];
+  png: Uint8Array;
   width: number;
   height: number;
   pixelCount: number;
@@ -293,14 +293,11 @@ async function handleRender(request: FlaSnapshotRenderRequest): Promise<void> {
       request.graphicFraming,
     );
     const rasterized = await rasterizeSvg(resolved.svg, renderer.issue762ProfileEnabled);
-    const pngArraySerializeStartedAt = renderer.issue762ProfileEnabled ? performance.now() : 0;
-    const png = Array.from(rasterized.bytes);
-    const pngArraySerializeMs = renderer.issue762ProfileEnabled
-      ? performance.now() - pngArraySerializeStartedAt
-      : 0;
+    // The isolated bridge and IPC both clone typed arrays. Expanding a PNG
+    // into millions of individual JS numbers turns each frame into a long task.
     renderer.renderResult({
       requestId: request.requestId,
-      png,
+      png: rasterized.bytes,
       width: rasterized.width,
       height: rasterized.height,
       pixelCount: rasterized.width * rasterized.height,
@@ -309,8 +306,7 @@ async function handleRender(request: FlaSnapshotRenderRequest): Promise<void> {
       ...(rasterized.profile ? {
         profile: {
           ...rasterized.profile,
-          pngArraySerializeMs,
-          totalMs: rasterized.profile.totalMs + pngArraySerializeMs,
+          pngArraySerializeMs: 0,
         },
       } : {}),
     });
