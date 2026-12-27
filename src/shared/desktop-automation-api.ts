@@ -1427,6 +1427,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('fla.parts.import.status'), ...Scene, operationId: z.uuid() }),
   z.strictObject({ name: z.literal('fla.graphic.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), previewId: z.uuid(), plan: FlaGraphicInstanceCommitRequestSchema.shape.plan,
+    placement: FlaGraphicInstanceCommitRequestSchema.shape.placement,
     shotId: z.uuid().optional(), startTimeMs: TimeMsSchema.optional() }),
   z.strictObject({ name: z.literal('fla.snapshot.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), previewId: z.uuid(), inspectionSessionId: z.uuid(),

@@ -993,14 +993,14 @@ async function writeLibraryBoard(directory, items, columns) {
 
 const libraryPlace = {
   name: 'library.place', modes: ['snapshot', 'sequence', 'graphic'],
-  parameters: 'jobId, previewId from library.inspect.status, mode, session, expectedRevision, shotId. Optional position and initialScale for snapshot/sequence, startTimeMs for graphic/sequence.',
+  parameters: 'jobId, previewId from library.inspect.status, mode, session, expectedRevision, shotId. Optional position and initialScale for new layers, startTimeMs for graphic/sequence.',
   writes: 'One guarded import into the specified shot. Preparation never writes. No automatic fallback.',
 };
 
 async function placeLibrarySymbol(descriptor, input) {
   const { jobId, previewId, mode, session, expectedRevision, shotId, startTimeMs, position, initialScale, ...extra } = input;
   if (!libraryPlace.modes.includes(mode) || !session || !Number.isInteger(expectedRevision) || !shotId || !jobId || !previewId ||
-      Object.keys(extra).length || (mode === 'graphic' && (position !== undefined || initialScale !== undefined)) ||
+      Object.keys(extra).length ||
       (mode === 'snapshot' && startTimeMs !== undefined)) {
     return { ok: false, code: 'INVALID_REQUEST', message: libraryPlace.parameters };
   }
@@ -1041,7 +1041,9 @@ async function placeLibrarySymbol(descriptor, input) {
   const expected = { snapshot: 'fla.snapshot.import', sequence: 'fla.sequence.import', graphic: 'fla.graphic.import' }[mode];
   if (next.name !== expected || next.params.jobId !== jobId ||
       (mode === 'snapshot' && next.params.previewId !== previewId)) throw Error('Unexpected import for this selection.');
-  const placement = mode === 'graphic' ? { shotId, startTimeMs } : { placement: { shotId, position, initialScale, startTimeMs } };
+  const placement = mode === 'graphic'
+    ? { shotId, startTimeMs, ...(position !== undefined || initialScale !== undefined ? { placement: { position, initialScale } } : {}) }
+    : { placement: { shotId, position, initialScale, startTimeMs } };
   try {
     const result = await command(descriptor, expected, { ...next.params, ...placement, session, expectedRevision });
     if (result.ok) result.data = { ...result.data, mode, jobId, previewId, shotId };

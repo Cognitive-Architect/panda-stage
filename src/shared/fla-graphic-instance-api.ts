@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { ProjectSchema } from '../domain';
+import { LAYER_MAX_SCALE, LAYER_MIN_SCALE } from '../domain/constants';
 
 const FileSystemPathSchema = z.string().trim().min(1).max(32_767);
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/u);
@@ -88,6 +89,13 @@ export const FlaGraphicGroupEditPreviewSchema = z.object({
   }).strict()).min(1).max(2),
 }).strict();
 
+const extent = z.number().finite().positive();
+export const GraphicPlacementSchema = z.strictObject({
+  position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
+  initialScale: z.number().finite().min(LAYER_MIN_SCALE).max(LAYER_MAX_SCALE).optional(),
+  fit: z.strictObject({ width: extent, height: extent }).optional(),
+}).refine(value => !value.fit || value.initialScale === undefined);
+
 export const FlaGraphicInstanceCommitRequestSchema = z.object({
   format: z.literal('fla-graphic-instance-commit'),
   version: z.literal(1),
@@ -97,6 +105,7 @@ export const FlaGraphicInstanceCommitRequestSchema = z.object({
   baseRevision: z.number().int().nonnegative(),
   openInstanceId: z.number().int().positive(),
   shotId: z.uuid().optional(),
+  placement: GraphicPlacementSchema.optional(),
   startTimeMs: z.number().finite().nonnegative().default(0),
   plan: z.object({
     sessionId: z.uuid(),

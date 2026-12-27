@@ -17,12 +17,12 @@ export async function executeDesktopFlaGraphic(
     return { ok: false, code: 'STALE_SESSION', message: 'The target Project session is no longer active.' };
   }
   if (snapshot.revision !== command.expectedRevision) return { ok: false, code: 'REVISION_CONFLICT', message: 'The target Project changed.' };
-  if (command.startTimeMs !== undefined && !shotId) return { ok: false, code: 'INVALID_REQUEST', message: 'Specify a shot to place the Graphic at a time.' };
+  if ((command.startTimeMs !== undefined || command.placement) && !shotId) return { ok: false, code: 'INVALID_REQUEST', message: 'Specify a shot for a Graphic position or start time.' };
   if (!canStart() || Date.now() >= request.deadlineMs) return { ok: false, code: 'UNAVAILABLE', message: 'The editor is not ready for this Graphic import.' };
   try {
     const response = await commitFlaGraphicInstanceWithLease({
       store: editorProjectStore, snapshot, openInstanceId: session.instanceId, preview: command.plan, unitId: command.plan.unitId,
-      ...(shotId ? { shotId } : {}), startTimeMs: command.startTimeMs ?? 0, commandLabel: '导入 FLA 对象',
+      ...(shotId ? { shotId, placement: command.placement } : {}), startTimeMs: command.startTimeMs ?? 0, commandLabel: '导入 FLA 对象',
       staleSnapshotMessage: 'The target Project changed.', mismatchedSessionMessage: 'The Graphic import returned a different Project session.',
       beforeCommit: async current => {
         await sync(current);
