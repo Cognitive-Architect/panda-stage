@@ -668,6 +668,29 @@ it('uses a source-local elbow for one actor without changing the library or sile
   expect(editorProjectStore.getSnapshot()!.project.characters).toEqual(project.characters);
 });
 
+it('authors a whole leg tremor in one undoable part edit and rolls back a bad late frame', () => {
+  const { project, shotId, layerId, partIds } = buildBoneFixture(2);
+  const session = open(project);
+  const snapshot = () => editorProjectStore.getSnapshot()!;
+  const before = snapshot();
+  const target = { shotId, layerId, partId: partIds[0]! };
+  const write = (keys: unknown[]) => run({ name: 'character.part.keyframe', session, ...target,
+    expectedRevision: snapshot().revision, edit: { kind: 'upsert-many', keys } });
+  const key = (timeMs: number, x: number) => ({ timeMs, values: { 'transform.offsetX': x, 'transform.rotationDeg': x / 2 } });
+  const keys = [key(0, 0), key(125, -5), key(250, 4), key(375, 0)];
+  expect(write([...keys, key(410, -4)])).toMatchObject({ ok: false });
+  expect(snapshot()).toBe(before);
+  expect(() => write([...keys, key(125, 3)])).toThrow(/unique/);
+  expect(write(keys)).toMatchObject({ ok: true, data: { changed: true, requestedKeyCount: 4, revision: before.revision + 1 } });
+  expect(run({ name: 'query', target: { kind: 'part-motion', ...target, timeMs: 125 } })).toMatchObject({
+    ok: true, data: { timesMs: [0, 125, 250, 375], values: keys[1]!.values },
+  });
+  expect(snapshot().project.characters).toEqual(project.characters);
+  expect(write(keys)).toMatchObject({ ok: true, data: { changed: false } });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(snapshot().project).toEqual(before.project);
+});
+
 it('authors a shot-local part transform and copies a pose without addressing an action source', () => {
   const fixture = buildBoneFixture(2);
   const { shotId, layerId } = fixture;

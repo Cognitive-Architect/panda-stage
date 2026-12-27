@@ -626,8 +626,11 @@ const BoneKeyValuesSchema = z.partialRecord(z.enum(['transform.offsetX', 'transf
   .refine(values => Object.keys(values).length > 0, 'Provide at least one Bone pose property.');
 
 const assetEditStep = z.strictObject({ name: z.literal('asset.edit'), edit: AssetAuthorEditSchema });
-const layerKeyframeValues = z.partialRecord(TransformAnimationPropertySchema, z.number().finite())
-  .refine(values => Object.keys(values).length > 0, 'Provide at least one authored root key value.');
+const transformKeyframeValues = z.partialRecord(TransformAnimationPropertySchema, z.number().finite())
+  .refine(values => Object.keys(values).length > 0, 'Provide at least one authored transform key value.');
+const transformKeyframeSeries = z.strictObject({ kind: z.literal('upsert-many'), keys: z.array(z.strictObject({
+  timeMs: TimeMsSchema, values: transformKeyframeValues,
+})).min(1).max(100).refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Provide unique authored frame times.') });
 const StagePickTokenSchema = z.strictObject({
   projectId: z.uuid(),
   instanceId: z.number().int().nonnegative(),
@@ -640,7 +643,7 @@ const StagePickTokenSchema = z.strictObject({
   throughCamera: z.boolean(),
 }) satisfies z.ZodType<StagePickToken>;
 const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), shotId: z.uuid(), layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: layerKeyframeValues }),
+    z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: transformKeyframeValues }),
     z.strictObject({ kind: z.literal('place-points'), anchorLayerId: z.uuid(), isolateFrame: z.boolean().optional(),
       stagePointSpace: z.enum(['world', 'stage']).optional(),
       throughCamera: z.boolean().optional(),
@@ -659,11 +662,9 @@ const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), sh
     OrdinaryPositionCompositionSchema.safeExtend({ kind: z.literal('compose-position'), preview: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('revise-second-shake'), receipt: SecondShakeReceiptSchema,
       amplitude: z.number().finite().positive(), preview: z.boolean().optional() }),
-    z.strictObject({ kind: z.literal('upsert-many'), keys: z.array(z.strictObject({
-      timeMs: TimeMsSchema, values: layerKeyframeValues,
-    })).min(1).max(100).refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Provide unique authored frame times.') }),
+    transformKeyframeSeries,
     z.strictObject({ kind: z.literal('replace-authored'), keys: z.array(z.strictObject({
-      timeMs: TimeMsSchema, expectedValues: layerKeyframeValues, values: layerKeyframeValues,
+      timeMs: TimeMsSchema, expectedValues: transformKeyframeValues, values: transformKeyframeValues,
     }).refine(key => {
       const updates = Object.keys(key.values);
       return updates.length === Object.keys(key.expectedValues).length &&
@@ -904,8 +905,8 @@ const layerVisualEditStep = z.strictObject({ name: z.literal('layer.visual.edit'
 const characterPartKeyframeStep = z.strictObject({ name: z.literal('character.part.keyframe'), shotId: z.uuid(), layerId: z.uuid(), partId: z.uuid(),
   edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('pivot'), pivot: TargetLocalPivotSchema }),
-    z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: z.partialRecord(TransformAnimationPropertySchema,
-      z.number()).refine(values => Object.keys(values).length > 0) }),
+    z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: transformKeyframeValues }),
+    transformKeyframeSeries,
     z.strictObject({ kind: z.literal('appearance'), timeMs: TimeMsSchema, visible: z.boolean().optional(),
       opacity: z.number().min(0).max(1).optional() }).refine(row => row.visible !== undefined || row.opacity !== undefined),
     z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),

@@ -1012,7 +1012,8 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
     }
     if (command.name === 'character.part.keyframe') {
       editorProjectStore.editProject(project => editPartMotion(project, command), '编辑分件关键帧');
-      return outcome(current.revision, { command: command.name, partId: command.partId });
+      return outcome(current.revision, { command: command.name, partId: command.partId,
+        ...(command.edit.kind === 'upsert-many' ? { requestedKeyCount: command.edit.keys.length } : {}) });
     }
     if (command.name === 'character.face.keyframe') {
       editorProjectStore.editProject(project => editFaceMotion(project, command), '编辑脸部关键帧');

@@ -62,6 +62,8 @@ export function editPartMotion(project: Project, { shotId, layerId, partId, edit
   switch (edit.kind) {
     case 'pivot': return motion.recalibratePivot(project, address, edit.pivot);
     case 'upsert': return motion.apply(project, { ...address, timeMs: edit.timeMs }, edit.values);
+    case 'upsert-many':
+      return edit.keys.reduce((draft, { timeMs, values }) => motion.apply(draft, { ...address, timeMs }, values), project);
     case 'appearance': return motion.editPartAppearance(project, { ...address, timeMs: edit.timeMs,
       appearance: { visible: edit.visible, opacity: edit.opacity } });
     case 'delete': return motion.deleteCompositeKey(project, { ...address, timeMs: edit.timeMs });
