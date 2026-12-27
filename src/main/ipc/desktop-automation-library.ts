@@ -8,6 +8,8 @@ import { MediaInspectionService } from '../services/MediaInspectionService';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import { expandedXflVersion, readFlaSourceBytes } from '../services/fla-import-preflight-service';
+import type { FFmpegAdapter } from '../services/FFmpegAdapter';
+import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { createDesktopLibraryDirectoryIndex, identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
 import { listZipFlas, outerZipVersion, type ZipFlaMember } from '../services/fla-library-zip';
@@ -15,6 +17,8 @@ import type { LibrarySymbol } from '../services/fla-library-symbols';
 import { readFlaStageSymbols, StageDocumentTooLarge, stageSymbolMatcher, type StageSymbol } from '../services/fla-stage-symbols';
 import type { FlaCastingEvidence } from './desktop-automation-fla';
 
+export type LibraryVideoReader = Pick<FFmpegAdapter, 'probeReferenceVideo' | 'decodeFlaVideoFramesSequential'>;
+type LibraryKind = NonNullable<ReturnType<typeof identifyLibrarySource>['kind']>;
 type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }> & { pathFilter?: string };
 type LibraryPreview = Extract<DesktopLibraryCommand, { name: 'library.preview' }>;
 type Preview = LibraryPreview & { mode?: 'preview' | 'select';
@@ -28,7 +32,7 @@ const inMemoryDirectoryIndex = createDesktopLibraryDirectoryIndex();
 type DirectoryRows = Awaited<ReturnType<typeof inMemoryDirectoryIndex.read>>;
 type SearchEntry = DirectoryRows[number] & (
   { directory: true; relativePath: string } |
-  { directory: false; relativePath: string; searchable: string; extension: string; kind: 'fla' | 'image' | 'audio'; pngs?: string[] }
+  { directory: false; relativePath: string; searchable: string; extension: string; kind: LibraryKind; pngs?: string[] }
 );
 const searchEntries = new WeakMap<DirectoryRows, readonly SearchEntry[]>();
 
@@ -112,9 +116,9 @@ function listedCodes(source: string, version: string, rows: SymbolRow[], previou
 
 const MAX_AUDIO_PREVIEW_BYTES = 1024 * 1024;
 
-const formalNext = (kind: 'image' | 'audio' | 'fla', source: string, expectedSourceVersion: string) => kind === 'fla'
+const formalNext = (kind: LibraryKind, source: string, expectedSourceVersion: string, referenceRange?: ReferenceMediaRange) => kind === 'fla'
   ? { name: 'fla.inspect.start', params: { sourcePath: source, expectedSourceVersion } }
-  : { name: 'asset.import', params: { paths: [source], expectedSourceVersion } };
+  : { name: 'asset.import', params: { paths: [source], expectedSourceVersion, ...(referenceRange ? { referenceRange } : {}) } };
 
 export async function openLibraryRoot(input: string): Promise<string> {
   if (!path.isAbsolute(input)) throw new Error('Expected a local absolute directory.');
@@ -216,7 +220,7 @@ export async function searchDesktopLibrary(
       const candidate = { root, name, relativePath, ...archive, sourcePath, kind, extension,
         bytes: member?.bytes ?? Number(stats.size), modifiedAtMs: Number(stats.mtimeNs) / 1e6,
         sourceVersion,
-        preview: kind === 'image' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview',
+        preview: kind === 'image' || kind === 'video' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview',
         inspection: kind === 'fla' ? { status: 'unverified', next: 'fla.inspect.start' } :
           { status: 'unverified', next: 'library.preview' } };
       let symbols: (StageSymbol | LibrarySymbol)[] | undefined;
@@ -297,7 +301,7 @@ export async function searchDesktopLibrary(
     ({ id, candidates, nextOffset })) } : { candidates, nextOffset }), diagnostics, diagnosticCount } };
 
   async function* entries(root: string, directory: string, prefix: string): AsyncGenerator<{
-    directory: string; relativePath: string; searchable: string; name: string; extension: string; kind: 'fla' | 'image' | 'audio'; pngs?: string[]; member?: ZipFlaMember;
+    directory: string; relativePath: string; searchable: string; name: string; extension: string; kind: LibraryKind; pngs?: string[]; member?: ZipFlaMember;
     metadata?: ReturnType<typeof checkedFile>;
   }> {
     let listing;
@@ -379,6 +383,7 @@ export async function resolveLibrarySource(candidate: Preview['candidates'][numb
   // A moved source has no trustworthy metadata version at its new location.
   // Resolve only an exact FLA path/member. The shelf still checks the content digest.
   const relocate = select === 'relocate';
+  if (candidate.referenceRange && kind !== 'video') return { reason: 'EXPECTED_VIDEO_REFERENCE' } as const;
   if (relocate && kind !== 'fla') return { reason: 'UNSUPPORTED_SOURCE_KIND' } as const;
   let sourceVersion = extension === 'xfl' ? await expandedXflVersion(source, signal) : selectedSourceVersion(before);
   if (extension === 'zip') {
@@ -433,8 +438,30 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
   });
 }
 
+// Use the same display timestamps and local-only decoder as formal import.
+// Decode a single visible frame, including the frame held across a cut.
+async function previewVideo(source: string, range: ReferenceMediaRange | undefined,
+  video: LibraryVideoReader, generator: ThumbnailGenerator, signal: AbortSignal) {
+  const clip = await video.probeReferenceVideo(source, range, signal);
+  const outputDirectory = await mkdtemp(path.join(tmpdir(), 'panda-library-motion-'));
+  try {
+    const { framePaths } = await video.decodeFlaVideoFramesSequential({
+      videoPath: source, outputDirectory, maxFrames: 1, expectedFrameCount: 1, streamIndex: clip.streamIndex,
+      ...(clip.referenceRange ? { referenceWindow: {
+        seekSeconds: clip.referenceRange.seekSeconds, firstTick: clip.presentationTicks[0]!, endTick: clip.endTick,
+      } } : {}),
+    }, signal);
+    const cover = path.join(outputDirectory, 'cover.png');
+    await generator.generate(framePaths[0]!, cover, clip.width, clip.height, signal);
+    return { width: clip.width, height: clip.height, frameCount: clip.frameCount, codec: clip.codec,
+      durationMs: Math.ceil(clip.durationSeconds * 1000 - 1e-8), hasAudio: clip.hasAudio,
+      mimeType: 'image/png', pngBase64: (await readFile(cover)).toString('base64') };
+  } finally { await rm(outputDirectory, { force: true, recursive: true }); }
+}
+
 export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,
-  signal: AbortSignal, audioProbe?: AudioMetadataProbe, flaInspection?: FlaInspectionLookup): Promise<DesktopAutomationResult> {
+  signal: AbortSignal, audioProbe?: AudioMetadataProbe, flaInspection?: FlaInspectionLookup,
+  video?: LibraryVideoReader): Promise<DesktopAutomationResult> {
   const inspection = new MediaInspectionService();
   const hashes = new HashService();
   const results = [];
@@ -449,7 +476,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           continue;
         }
         const { source, sourceVersion, selectedVersion, kind, mime, before } = resolved;
-        const nextCommand = formalNext(kind, source, selectedVersion);
+        const nextCommand = formalNext(kind, source, selectedVersion, candidate.referenceRange);
         const assertSameSource = async () => {
           signal.throwIfAborted();
           if (!(await matchesLibraryVersion(source, sourceVersion, signal))) {
@@ -496,6 +523,19 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           await assertSameSource();
           results.push({ ...candidate, sourceVersion, status: 'selected', nextCommand,
             capability: { mediaSignature: 'verified', projectCompatibility: 'unverified' } });
+          continue;
+        }
+        if (kind === 'video') {
+          const frame = generator && video
+            ? await previewVideo(source, candidate.referenceRange, video, generator, signal).catch(() => undefined)
+            : undefined;
+          await assertSameSource();
+          results.push({ ...candidate, sourceVersion, sourceMimeType: mime, nextCommand,
+            ...(frame ? { ...frame, status: 'ready' } : { status: 'metadata-only',
+              reason: generator && video ? 'VIDEO_PREVIEW_UNAVAILABLE' : 'VIDEO_PROCESSOR_UNAVAILABLE' }),
+            capability: { mediaSignature: 'verified', projectCompatibility: 'unverified',
+              video: frame ? 'supported' : 'unverified', audio: frame ? frame.hasAudio ? 'supported' : 'unsupported' : 'unverified',
+              directImport: frame ? 'supported' : 'unverified', independentRig: 'unsupported' } });
           continue;
         }
         if (kind === 'audio') {

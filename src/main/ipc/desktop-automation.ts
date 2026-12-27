@@ -428,6 +428,7 @@ export async function startDesktopAutomation(options: {
   seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   libraryAudioProbe?: AudioMetadataProbe;
+  libraryVideo?: import('./desktop-automation-library').LibraryVideoReader;
   localDialogueRecognition?: LocalDialogueRecognition;
   readLiveProjectSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
@@ -1970,7 +1971,7 @@ export async function startDesktopAutomation(options: {
           : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex, libraryShelf)
           : command.name === 'library.visual' ? visualSearch.search(command, controller.signal)
           : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start)
-          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection);
+          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo);
         void result.then(value => {
           if (!socket.destroyed) reply(value);
         }, () => {

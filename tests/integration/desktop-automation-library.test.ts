@@ -6,6 +6,9 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
+import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { previewDesktopLibrary, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { FFmpegThumbnailGenerator } from '../../src/main/services/ThumbnailService';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 
@@ -208,3 +211,46 @@ it('reuses the authorized library index across Main sessions and rebuilds stale 
     await rm(dir, { recursive: true, force: true });
   }
 }, 15_000);
+
+it('finds motion references, previews only the chosen interval, and keeps that range on verified import', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-motion-search-'));
+  const signal = new AbortController().signal;
+  const media = new FFmpegAdapter({ ffmpegPath, ffprobePath: process.platform === 'win32'
+    ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe' });
+  const generator = new FFmpegThumbnailGenerator(ffmpegPath);
+  const file = path.join(dir, '变色.GIF');
+  try {
+    await exec(ffmpegPath, ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=80x48:rate=4:duration=1', file]);
+    for (const name of ['片段.mp4', '片段.mov', '片段.webm', '未完成.mp4.part']) await writeFile(path.join(dir, name), 'partial');
+    const find = DesktopLibraryCommandSchema.parse({ name: 'library.search', roots: [dir], extensions: ['mp4', 'mov', 'webm', 'gif'] });
+    if (find.name !== 'library.search') throw Error('search required');
+    const found = await searchDesktopLibrary(find, signal);
+    if (!found.ok) throw Error(found.message);
+    const rows = found.data.candidates as { root: string; relativePath: string; sourceVersion: string }[];
+    expect(rows).toHaveLength(4);
+    for (const row of rows) expect(row).toMatchObject({ kind: 'video', preview: 'on-demand' });
+    const { root, relativePath, sourceVersion: expectedSource } = rows.find(row => row.relativePath === '变色.GIF')!;
+    const one = { root, relativePath, expectedSource };
+    const referenceRange = { startMs: 500, endMs: 1000 };
+    const cut = { ...one, referenceRange };
+    const preview = async (candidates: object[], select = false) => {
+      const command = DesktopLibraryCommandSchema.parse({ name: 'library.preview', candidates, mode: select ? 'select' : 'preview' });
+      if (command.name !== 'library.preview') throw Error('preview required');
+      const result = await previewDesktopLibrary(command, generator, signal, undefined, undefined, media);
+      if (!result.ok) throw Error(result.message);
+      return result.data.results as { pngBase64?: string }[];
+    };
+    const pictures = await preview([one, cut, { root, relativePath: '片段.mp4' }]);
+    expect(pictures).toMatchObject([
+      { status: 'ready', frameCount: 4, durationMs: 1000, width: 80, height: 48, pngBase64: expect.any(String) },
+      { status: 'ready', frameCount: 2, durationMs: 500, referenceRange, pngBase64: expect.any(String),
+        nextCommand: { name: 'asset.import', params: { referenceRange, expectedSourceVersion: expectedSource } } },
+      { status: 'unavailable' },
+    ]);
+    expect(pictures[0]!.pngBase64).not.toBe(pictures[1]!.pngBase64);
+    expect((await preview([cut], true))[0]).toMatchObject({ status: 'selected',
+      nextCommand: { name: 'asset.import', params: { referenceRange, expectedSourceVersion: expect.stringContaining(':sha256:') } } });
+    await writeFile(file, 'changed');
+    expect(await preview([cut], true)).toMatchObject([{ status: 'unavailable', reason: 'SOURCE_CHANGED' }]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}, 20_000);

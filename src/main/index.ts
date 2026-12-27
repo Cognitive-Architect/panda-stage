@@ -1357,6 +1357,7 @@ async function initialize(): Promise<void> {
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       thumbnailGenerator,
       libraryAudioProbe: ffmpegAdapter,
+      libraryVideo: ffmpegAdapter,
       localDialogueRecognition: app.isPackaged ? new LocalDialogueRecognition(path.join(process.resourcesPath, 'local-asr'), mediaTools.ffmpegPath) : undefined,
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,

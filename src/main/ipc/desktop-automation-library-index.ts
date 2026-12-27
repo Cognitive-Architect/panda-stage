@@ -26,8 +26,9 @@ export function identifyLibrarySource(name: string) {
   }
   const extension = path.extname(name).slice(1).toLowerCase();
   const mime = declaredMimeTypeForAssetPath(name);
-  const kind: 'fla' | 'image' | 'audio' | null = extension === 'fla' || extension === 'zip' ? 'fla'
-    : mime?.startsWith('image/') && mime !== 'image/gif' ? 'image' : mime?.startsWith('audio/') ? 'audio' : null;
+  const kind: 'fla' | 'image' | 'audio' | 'video' | null = extension === 'fla' || extension === 'zip' ? 'fla'
+    : mime === 'image/gif' || mime?.startsWith('video/') ? 'video'
+    : mime?.startsWith('image/') ? 'image' : mime?.startsWith('audio/') ? 'audio' : null;
   return { extension, kind, mime };
 }
 
@@ -189,7 +190,7 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
     if (canonical !== directory || (canonical !== root && !isLibraryDescendant(root, canonical))) {
       throw new Error('Directory escapes root or traverses a link.');
     }
-    const key = createHash('sha256').update(JSON.stringify([root, directory])).digest('hex');
+    const key = createHash('sha256').update(JSON.stringify([root, directory, 'media-v2'])).digest('hex');
     const version = selectedSourceVersion(before);
     const watchRecord = ensureWatch(key, directory);
     const generation = watchRecord?.generation;

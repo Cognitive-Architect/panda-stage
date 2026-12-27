@@ -2065,7 +2065,8 @@ export const DesktopVideoResultReadCommandSchema = z.strictObject({ name: z.lite
   ? Boolean(command.nativeJobId) && !command.sha256 : Boolean(command.sha256),
   'Use the exact original video or immutable sealed result reference.');
 export type DesktopVideoResultReadCommand = z.infer<typeof DesktopVideoResultReadCommandSchema>;
-const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla', 'xfl', 'zip'])).min(1).max(10);
+const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla', 'xfl', 'zip',
+  'gif', 'mp4', 'mov', 'webm'])).min(1).max(14);
 const LibrarySearchPhrase = z.string().trim().max(260);
 const CastTerms = z.array(z.string().trim().min(1).max(120)).min(1).max(12);
 const CastRole = z.strictObject({
@@ -2129,7 +2130,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     frameIndex: TimeMsSchema.max(99_999) }),
   z.strictObject({ name: z.literal('library.inspect.cancel'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select']).optional(), candidates: z.array(z.strictObject({
-    flaJobId: z.uuid().optional(),
+    flaJobId: z.uuid().optional(), referenceRange: ReferenceMediaRangeSchema.optional(),
     root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), archiveEntry: z.string().min(1).max(32_767).optional(),
     expectedSource: z.string().min(1).max(256).optional(),
   })).min(1).max(6) }),
