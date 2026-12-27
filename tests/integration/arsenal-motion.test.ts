@@ -53,6 +53,10 @@ it('samples a real symbol at reduced size without preempting a formal render, ac
     expect(last!.svg).toContain('#567890');
     expect(last!.svg).toContain('data:image/png;base64');
     expect(loadMedia).toHaveBeenCalledOnce();
+    motion.clear();
+    expect(await motion.sample(root, { ...target, position: 1 })).toMatchObject({ frameIndex: 29, pngBase64: 'AQID' });
+    expect(loadMedia).toHaveBeenCalledOnce();
+    expect(rasterize).toHaveBeenCalledTimes(2);
     expect(await motion.sample(root, { ...target, libraryItemName: '鸟' })).toBeNull();
     await writeFile(source, 'updated');
     expect(await motion.sample(root, target)).toBeNull();

@@ -31,6 +31,20 @@ async function prepare(path: string, version: string, signal: AbortSignal) {
 // lease and cannot create a commit receipt, replace a chosen frame or retain a project.
 export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportService['readPreviewMedia']) {
   const hashes = new HashService();
+  // Retain small, finished samples only. A fresh root and file-version check
+  // precedes every hit, including when the library is reopened.
+  const recent = new Map<string, Sample>();
+  let chars = 0;
+  function remember(key: string, value: Sample) {
+    recent.set(key, value);
+    chars += value.pngBase64.length + key.length;
+    while (recent.size > 128 || chars > 16 * 1024 * 1024) {
+      const oldest = recent.keys().next().value!;
+      chars -= recent.get(oldest)!.pngBase64.length + oldest.length;
+      recent.delete(oldest);
+    }
+    return value;
+  }
   let cached: Awaited<ReturnType<typeof prepare>>;
   let current: AbortController | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -51,6 +65,13 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
       const file = await resolveLibrarySource({ root, relativePath, expectedSource: sourceVersion, archiveEntry },
         false, hashes, signal);
       if (signal.aborted || file.reason || file.kind !== 'fla') return null;
+      const key = JSON.stringify([file.source, file.sourceVersion, archiveEntry, libraryItemName, position]);
+      const previous = recent.get(key);
+      if (previous) {
+        recent.delete(key);
+        recent.set(key, previous);
+        return previous;
+      }
       if (cached?.path !== file.source || cached.version !== file.sourceVersion) {
         cached = undefined;
         const prepared = await prepare(file.source, file.sourceVersion, signal);
@@ -89,8 +110,8 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
       try {
         const image = await painter.rasterize({ requestId, svg, width, height, pixelCount: width * height });
         if (signal.aborted || width !== image.width || height !== image.height) return null;
-        return { kind: 'motion', frameIndex, frameCount: target.frameCount,
-          pngBase64: Buffer.from(image.pngBytes).toString('base64') };
+        return remember(key, { kind: 'motion', frameIndex, frameCount: target.frameCount,
+          pngBase64: Buffer.from(image.pngBytes).toString('base64') });
       } finally { signal.removeEventListener('abort', cancel); }
     } catch {
       // A damaged or unavailable sample leaves the still and exact inspection usable.
