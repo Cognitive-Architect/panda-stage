@@ -23,6 +23,7 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [undo, setUndo] = useState<Edit | BatchEdit[]>();
+  const [actors, setActors] = useState<Array<{ label: string; count: number }>>([]);
   const [filters, setFilters] = useState<ArsenalFilter[]>([]);
   const [batch, setBatch] = useState(false);
   const saved = filters.find(filter => filter.group === group && filter.query === query.trim());
@@ -38,6 +39,7 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
       const response = await invoke({ kind: 'shelf', action: { type: 'list', group, offset, ...(query.trim() ? { query: query.trim() } : {}) } });
       if (ticket.current !== id || response?.kind !== 'shelf') return;
       if (response.filters) setFilters(response.filters);
+      if (response.actors) setActors(response.actors);
       setItems(old => offset ? [...old, ...response.items] : response.items);
       setNext(response.next);
     } catch (e) {
@@ -158,7 +160,7 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
         {pair ? '返回选集' : '对比 ' + compared.length}
       </Button>}
     </div>
-    {batch && !!selection.length && <ArsenalBatch cards={selection} disabled={busy || locked}
+    {batch && !!selection.length && <ArsenalBatch cards={selection} actors={actors} disabled={busy || locked}
       onApply={edits => void applyBatch(edits)} onClose={() => setBatch(false)} />}
     {error && <span role="alert">{error}</span>}
     <div className="arsenal-shelf-list" data-compare={pair}>
@@ -204,7 +206,7 @@ function ShelfItem({ card, invoke, selected, press, checked, compare, edit, lock
   const picture = sample?.pngBase64 ?? cover;
   const frame = '第 ' + (card.frameIndex + 1) + ' 帧';
   return <article ref={element} data-active={selected || checked || note}>
-    <button draggable={draggable && !locked} className="arsenal-shelf-item" title={[name, frame, relativePath, card.note].filter(Boolean).join('\n')}
+    <button draggable={draggable && !locked} className="arsenal-shelf-item" title={[name, frame, card.actor, relativePath, card.note].filter(Boolean).join('\n')}
       aria-label={'选集 ' + name + ' ' + frame} aria-pressed={selected} disabled={locked}
       onPointerEnter={hover} onPointerMove={motion.move} onPointerLeave={motion.stop} onPointerCancel={motion.stop}
       onClick={() => { motion.stop(); press(); }}>
@@ -213,7 +215,7 @@ function ShelfItem({ card, invoke, selected, press, checked, compare, edit, lock
         {card.decision === 'locked' && <Lock size={16} />}
       </span>
       <span className="arsenal-caption">{name}</span>
-      <small>{sample ? '试播 · 第 ' + (sample.frameIndex + 1) + ' 帧' : frame + (card.source === 'agent' ? ' · Agent' : '')}</small>
+      <small>{sample ? '试播 · 第 ' + (sample.frameIndex + 1) + ' 帧' : frame + (card.actor ? ' · ' + card.actor : card.source === 'agent' ? ' · Agent' : '')}</small>
     </button>
     <div className="arsenal-card-tools">
       {([
@@ -227,7 +229,7 @@ function ShelfItem({ card, invoke, selected, press, checked, compare, edit, lock
         [card.decision === 'none' ? '本轮保留' : '移出选集', X, false,
           () => edit({ decision: card.decision === 'none' ? 'keep' : 'none' })],
       ] as const).map(([action, Icon, pressed, onClick]) =>
-        <IconButton key={action} aria-label={action} title={action} aria-pressed={pressed}
+        <IconButton key={action} aria-label={action} title={action === '加入对比' ? '多选 · 对比或批量编辑' : action} aria-pressed={pressed}
           variant="secondary" icon={<Icon size={15} />} onClick={onClick} disabled={locked} />)}
     </div>
     {note && <form className="arsenal-card-note" onSubmit={event => {

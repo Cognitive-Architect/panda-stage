@@ -48,6 +48,18 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
     expect(cards.map(c => c.tags)).toEqual([['侠客'], ['女侠']]);
     await click('移除智能集合');
     expect(filters).toEqual([]);
+    await click('加入对比'); await click('加入对比', 1);
+    await click('批量编辑');
+    const operation = el.querySelector<HTMLSelectElement>('[aria-label=批量操作]')!;
+    await act(async () => { operation.value = 'actor'; operation.dispatchEvent(new Event('change', { bubbles: true })); });
+    const name = el.querySelector<HTMLInputElement>('[aria-label=归入演员档案]')!;
+    name.value = '小陆';
+    expect(el.querySelector('.arsenal-batch')?.textContent).toContain('2 个造型');
+    expect(cards.every(c => !c.actor)).toBe(true);
+    await act(async () => name.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(cards.map(c => c.actor)).toEqual(['小陆', '小陆']);
+    await click('撤销选集修改');
+    expect(cards.map(c => c.actor)).toEqual([null, null]);
   } finally {
     await act(async () => root.unmount());
     el.remove(); vi.unstubAllGlobals();

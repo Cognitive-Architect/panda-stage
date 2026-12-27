@@ -81,7 +81,8 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
     <div className="arsenal-shelf-bar">
       <IconButton aria-label="返回候选" title="返回候选" variant="secondary"
         icon={<ArrowLeft size={16} />} onClick={onClose} />
-      <strong className="arsenal-caption" title={actor?.label}>{actor?.label.split('/').pop() || anchor.libraryItemName}</strong>
+      <strong className="arsenal-caption" title={actor?.assigned ? '手动归组 · ' + actor.label : actor?.label}>
+        {actor?.assigned ? actor.label : actor?.label.split('/').pop() || anchor.libraryItemName}</strong>
       <IconButton aria-label="悬停试播造型" aria-pressed={motion.enabled} title="悬停试播"
         icon={<Play size={16} />} variant={motion.enabled ? 'primary' : 'secondary'}
         onClick={() => { setHover(undefined); motion.toggle(); }} />
@@ -125,7 +126,8 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
           onClick={() => {
             setHover(undefined);
             motion.stop();
-            onPick({ ...item, companions: anchor.companions });
+            onPick({ ...item, companions: item.relativePath === anchor.relativePath && item.archiveEntry === anchor.archiveEntry
+              ? anchor.companions : item.companions });
           }}>
           <span className="arsenal-shelf-art">{image ? <img alt="" draggable={false}
             src={'data:image/png;base64,' + image} /> : <Image size={20} />}</span>
