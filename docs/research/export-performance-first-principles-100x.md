@@ -20,8 +20,30 @@
 | **Phase 2**：统一 `StageRenderModel` 直绘引擎 | 已完成 | `429df85e` | 无头 `DirectStagePainter`（`src/renderer/stage/direct-painter/` + `direct-formal-session.ts`）：完全绕过 React 19 + Konva，含外部变换解耦的局部特效 LRU 缓存（`blur`/`glow`/`outline`/`feather`/`silhouette`）、自动真 GPU `WebGL2PinWarpAccelerator` + 池化 PinWarp 降级、Konva 10 `alphabetic` 精确基线字幕缓存，以及不支持特性透明回退。黄金像素差分对拍 Konva：`static` **SSIM 0.99967 / PSNR 56.83 dB**、`speaker-focus` **SSIM 0.99967 / PSNR 56.83 dB**。实机 Electron 基准：`W4` 重特效+PinWarp **9,752→4,073 ms（2.39×，纯绘制 10,524→1,552 ms 提速 6.8×）**，`W5`/`W6`/`W7` 纯绘制分别降至 **1.16 / 0.80 / 0.71 ms/帧（860–1,412 fps）**，`stageCaptureMs`/`outputCompositionMs` 归零 |
 | **Phase 3A/3B**：零拷贝 8-Worker WebCodecs + 8B P-Skip | 已完成 | `9cc478b0` | 共享 ITU-T H.264 P-Skip 切片展开器（`src/shared/h264-pskip.ts` 支持 `poc_type=0` 非参考与 OpenH264 `poc_type=2` 单参考多切片，经 `ffmpeg -xerror -err_detect explode` 100% 比特级 MD5 一致）；单隐藏窗口 8-Worker 零拷贝 `OffscreenCanvas` + WebCodecs `VideoEncoder`（`prefer-hardware` 优先硬编 + 自动降级 8-Worker OpenH264，`direct-batch.worker.ts` + `direct-batch-coordinator.ts` + `export-direct-batch.ts`），彻底消灭 6.22 MB/帧回读与跨进程 IPC 并内置分段缓存复用。Demo 真工程对拍旧版 `libx264`：**SSIM 0.9979 / PSNR 50.39 dB**、严格 CFR 零报错。纯 CPU 实机 Electron 提速：`W2b` **28,279→3,237 ms（8.74×，89.0 fps）**、`W2a-1win` **18,013→2,734 ms（6.59×，105.4 fps）**、`W5` 720p **10,174→1,969 ms（5.17×，146.3 fps）**、`W4` 重特效 **9,752→1,988 ms（4.91×，48.3 fps）**、`W2a-3win` **11,236→2,672 ms（4.21×，107.8 fps，单窗口、进程 26→3）**、`W3` 剪纸 **7,123→1,901 ms（3.75×，126.2 fps，P-Skip 折叠 170 帧）**、`W1` **4,590→1,533 ms（2.99×，进程 13→2）**、`W2-Warm` **897→61 ms（14.7×，4,685 fps）** |
 | **Phase 3C**：并行 WebM Alpha 与 PNG 序列 | 已完成 | `174f4281`（合入 `9f4fa00e`） | 在同一驻留多 Worker 引擎上新增去重并行 PNG 批量通道（`EXPORT_ENCODE_PNG_BATCH`，128 帧有界分块 + 并发写入）与毫秒对齐 4 路并行透明 WebM VP9 Alpha GOP 流水线（零落盘 PNG 内存直喂 + `validateWebmExecutable` 并发去重缓存 + `realtime -cpu-used 8 -row-mt 1`）。实机 Electron：`W7` 透明 WebM **21,628→5,069 ms（4.27×，9.47 fps，峰值 RSS 368→249 MB，透明通道严格校验全过）**，`W6` PNG 序列 **1,745→918 ms（1.90×，52.3 fps）**；158/158 单测与 `formal-independent-webm` 全绿 |
-| **Phase 4A/4B**：后台空闲推测 GOP 编译 + FFmpeg 升级交接 | 已完成 | 本次提交 | 接入后台空闲推测 GOP 编译至 Track A 零拷贝流水线（`idle=true` 按 2-segment 有界分块 + `maxWorkers=2` 低扰动编译 + 前台立即让权 + 共享 `directEncoderIdentity` 缓存槽，点击导出实现零重新编码秒出；5/5 空闲集成测试与 5/5 `export-direct-batch` 单测全绿）。FFmpeg 升级核验：`@ffmpeg-installer/win32-x64` 最新版仍为 4.1.0，`ffmpeg-static` 依赖 pnpm 默认禁用的 postinstall 外网下载且 35+ 测试与 Gate A 绑定原路径；标准 MP4 主轨已彻底脱离 FFmpeg 编码/拼接/封装，保留 `PANDA_STAGE_FFMPEG_PATH` 无缝切换并附第 6 节官方签发二进制升级手册 |
-| **Phase 4C/4D**：双轴独立复审与全量最终验收 | 进行中（下一刀） | — | 并行双轴 `code-review`（Standards + Spec）、按真实缺陷定点修复、全套核心检查与最终端到端实机对比汇总 |
+| **Phase 4A/4B**：后台空闲推测 GOP 编译 + FFmpeg 升级交接 | 已完成 | `6556774f` | 接入后台空闲推测 GOP 编译至 Track A 零拷贝流水线（`idle=true` 按 2-segment 有界分块 + `maxWorkers=2` 低扰动编译 + 前台立即让权 + 共享 `directEncoderIdentity` 缓存槽，点击导出实现零重新编码秒出）。FFmpeg 升级核验与官方签发二进制升级手册落库（见第 6 节） |
+| **Phase 4C/4D**：双轴独立复审、缺陷清零与最终实机验收 | 已完成 | `d5a1b135` / `e814f6f4` + 本次提交 | 并行双轴 `code-review`（Standards + Spec）全部有效缺陷已定点修复并回归验证：补齐 IPC 字节/数组不变量、`HiddenWindowManager` 批量取消/释放生命周期与 `ExportRendererApp` 失败上报、`PersistentWindowsNativeHelper` 中止防失步、H.264 P-Skip 严控（单 SPS/PPS、4:2:0 8-bit、拒绝 B-Slice 与 `poc0` 回绕保护）、WebCodecs `realtime` 无重排校验、Worker 池串行化与错误销毁、`DirectStagePainter` 保真修复（遮罩层过滤、头部皮肤、`sourceClip`、部件 `zIndex` 与显式背景混合回退）、真实 FFmpeg 音频对照测试（静态段 74.7 dB / 包络段 62.7 dB）、以及 `sourceTimeMs`/回退清理/WebM `<=2s` 分波编码/空闲进度与保留修复。全量 `typecheck`、`lint`、`build`、181 单测 + 26 集成测试 + 实机 Electron W1–W7 全部零报错零回退通过 |
+
+### 0.1 最终实机 Electron 端到端对比（CPU-Only 8C/16T 无 GPU 宿主，`8a6e0797` → `e814f6f4`）
+
+| 场景 | 基线耗时 (`8a6e0797`) | 最终耗时 (`e814f6f4`) | 端到端提速 | 最终吞吐 (fps) | FFmpeg/Probe 进程数 | 峰值 RSS | 回退次数 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **W1 Demo 3s 1080p** | 4,590 ms | **1,523 ms** | **3.01×** | 47.28 (导出 56.96) | 13 → **2** | 452 → **229 MB** | 0 |
+| **W2a-1win 12s 1080p** | 18,013 ms | **2,696 ms** | **6.68×** | 106.83 (导出 112.46) | 26 → **3** | 380 → **290 MB** | 0 |
+| **W2a-3win-CRF 12s 1080p** | 11,816 ms | **2,681 ms** | **4.41×** | 107.44 (单窗口!) | 26 → **3** | 453 (+900MB) → **266 MB** | 0 |
+| **W2a-3win-CBR 12s 1080p** | 11,236 ms | **2,719 ms** | **4.13×** | 105.92 (单窗口!) | 26 → **3** | 450 → **282 MB** | 0 |
+| **W2b Speaker-Focus 12s** | 28,279 ms | **3,188 ms** | **8.87×** | 90.34 (导出 94.19) | 6 → **3** | 395 → **260 MB** | 0 |
+| **W3 剪纸高静止 10s** | 7,123 ms | **1,814 ms** | **3.93×** | 132.29 (170 帧 P-Skip) | 23 → **3** | 412 → **276 MB** | 0 |
+| **W4 重特效 + PinWarp 4s** | 9,752 ms | **2,113 ms** | **4.62×** | 45.43 | 13 → **2** | 460 → **239 MB** | 0 |
+| **W5 720p CBR3000 12s** | 10,174 ms | **2,246 ms** | **4.53×** | 128.20 | 26 → **3** | 415 → **266 MB** | 0 |
+| **W6 PNG 序列 2s (48f)** | 1,745 ms | **828 ms** | **2.11×** | 57.97 | 0 → **0** | 342 → **~240 MB** | 0 |
+| **W7 透明 WebM Alpha 2s** | 21,628 ms | **5,047 ms** | **4.29×** | 9.51 | 14 → **12** | 368 → **264 MB** | 0 |
+| **W2-Warm 同版成片命中** | 897 ms | **63 ms** | **14.24×** (较冷 **188×**) | **4,557** (导出 10,627) | 0 → **0** | 350 → **287 MB** | 0 |
+| **W2-Warm 改 1/6 镜头** | 4,756 ms | **2,131 ms** | **2.23×** | 135.14 (240/288 复用) | 9 → **4** | 350 → **239 MB** | 0 |
+| **W2-Warm 纯音频重混** | 1,946 ms | **1,300 ms** | **1.50×** | 221.54 (288/288 复用) | 7 → **4** | 350 → **278 MB** | 0 |
+
+> **保真门禁实测**：`DirectStagePainter` vs Konva（`static` / `speaker-focus`）**SSIM 0.99967 / PSNR 56.83 dB**；Track A MP4 vs 旧版 `libx264` **SSIM 0.99789 / PSNR 50.39 dB**，严格 `-xerror -err_detect explode` 零报错且精确 `24/1` CFR；进程内 48 kHz 混音 vs 真实 FFmpeg 静态段 **SNR 74.66 dB** / 包络段 **62.72 dB**，Windows MediaFoundation AAC MFT 脉冲同步误差 **+0.06 ms**。
+
+> **硬件 GPU 实机未覆盖边界**：本测试宿主机仅配备无硬件编码的 `Microsoft Basic Render Driver`（`gpuFeatureVideoEncode: disabled_software`）。在带 Intel QSV / NVIDIA NVENC / AMD AMF 的创作者桌面实机上，`WebGL2PinWarpAccelerator` 与 WebCodecs `prefer-hardware`（`latencyMode: 'realtime'`）将自动激活硬件加速，建议发版前在真 GPU 实机补充一轮实测验收。
 
 ### 已确认的 4 项 Owner 架构决策
 1. **双轨编码默认策略**：常规/码率目标档默认走 **WebCodecs `prefer-hardware` 零拷贝硬编（无硬编自动降级 8-Worker OpenH264）**；CRF 恒定质量 / 极致压缩档保留 **并行 YUV420P → `libx264`**。
@@ -131,3 +153,7 @@
 3. 若需为透明 WebM Alpha（`W7`）与高画质 CRF 轨（Track B）进一步叠加现代 `libvpx 1.14+` / `libx264` AVX2 红利，发版前可按以下受控步骤替换为官方签发构建：
    - 开发/验证期可直接通过 `PANDA_STAGE_FFMPEG_PATH` 指向官方 BtbN/gyan FFmpeg 7.x/8.x `ffmpeg.exe` 零改动生效；
    - 正式打包升级时，将经 SHA-256 校验的官方 `ffmpeg.exe` 纳入发行资产或内部镜像包，同步更新 [electron-builder.yml](../../electron-builder.yml)、[production-resources.ts](../../src/main/services/production-resources.ts)、[FFMPEG-NOTICE.txt](../../resources/licenses/FFMPEG-NOTICE.txt)、[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) 并重跑 `scripts/verify-gate-a.cjs` 固化新哈希。
+4. **后续可选增量边界（未纳入本 PR 最小闭环）**：
+   - 真 GPU 实机（Intel QSV / NVIDIA NVENC / AMD AMF）上的 WebCodecs 硬编与 `WebGL2PinWarpAccelerator` 实机验收；
+   - 高画质无码率目标档（`quality: 'high'`，Track B）的并行 YUV420P → `libx264` 多 GOP 管线；
+   - GIF 内存量化差分编码与 FLA 嵌入视频 WebCodecs `VideoDecoder` 直解。
