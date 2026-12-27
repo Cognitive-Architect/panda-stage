@@ -2014,7 +2014,7 @@ export async function startDesktopAutomation(options: {
         const jobs = options.flaInspection;
         if (!jobs?.hasPartPreview) reply(failure('UNAVAILABLE', 'The formal FLA Part preview service is unavailable.'));
         else if (command.name === 'fla.inspect.parts') reply(jobs.startParts(command.jobId, command.candidateId, command.purpose, command.frameIndex, command.pick));
-        else if (command.name === 'fla.inspect.parts.status') reply(jobs.partStatus(command.jobId, command.previewId, command.unitId));
+        else if (command.name === 'fla.inspect.parts.status') reply(jobs.partStatus(command.jobId, command.previewId, command.unitId, command.includeVisibleBounds));
         else if (command.name === 'fla.inspect.parts.refetch') {
           void jobs.refetchPart(command.jobId, command.previewId, command.unitId).then(result => {
             if (!socket.destroyed) reply(result);

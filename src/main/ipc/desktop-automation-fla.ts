@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readFlaSourceBytes } from '../services/fla-import-preflight-service';
+import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
+import { findVisibleImageBounds } from '../../shared/visible-image-bounds';
 import { HashService } from '../services/HashService';
 import { splitSelectedSourceVersion } from '../services/selected-source-version';
 import { FlaFrameSequenceRangeSchema, type FlaFrameSequenceRange, type FlaFrameSequenceRequest, type FlaFrameSequenceResponse } from '../../shared/fla-frame-sequence-api';
@@ -68,6 +70,28 @@ type PartPreview = {
   cancelled?: boolean;
   failed?: boolean;
 };
+// Every part shares the pose canvas. Measure its actual paint only when requested.
+// A refetched part owns new bytes, so it cannot inherit stale geometry.
+type PartBounds = { x: number; y: number; width: number; height: number } | null;
+const measuredParts = new WeakMap<Uint8Array, PartBounds>();
+function visiblePartBounds({ bytes, width, height }: { bytes: Uint8Array; width: number; height: number }) {
+  const prior = measuredParts.get(bytes);
+  if (prior !== undefined) return prior;
+  try {
+    const png = decodeRgbaPng(bytes, width * height);
+    if (png.width !== width || png.height !== height) return undefined;
+    const bounds = findVisibleImageBounds(png.data, width, height, 1);
+    const pixels = bounds && {
+      x: Math.round(bounds.x * width), y: Math.round(bounds.y * height),
+      width: Math.round(bounds.width * width), height: Math.round(bounds.height * height),
+    };
+    measuredParts.set(bytes, pixels);
+    return pixels;
+  } catch {
+    // Unknown geometry must not be reported as an empty part or prevent placement.
+    return undefined;
+  }
+}
 const partImage = (bytes: Uint8Array) => ({
   mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
 });
@@ -780,7 +804,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         () => { preview.failed = true; });
       return ok({ jobId: id, previewId: idPreview, status: 'running' });
     },
-    partStatus(id: string, previewId: string, unitId?: string): DesktopAutomationResult {
+    partStatus(id: string, previewId: string, unitId?: string, includeVisibleBounds = false): DesktopAutomationResult {
       const current = live(id);
       const preview = current?.job.parts?.get(previewId);
       if (!current || !preview || preview.id !== previewId) return missing();
@@ -823,6 +847,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         } } : {}),
         target: response.target, units: units.map(({ image, ...part }) => ({
           ...part, width: image.width, height: image.height,
+          ...(includeVisibleBounds && (part.partStatus === 'ready' || !part.partStatus)
+            ? { visibleBounds: visiblePartBounds(image) } : {}),
         })),
         ...(unit && unit.partStatus !== 'invalidated' ? { image: { unitId: unit.unitId, ...partImage(unit.image.bytes) } } : {}) });
     },
