@@ -14,6 +14,7 @@ import type { CharacterPart } from '../../../domain/models/character';
 import type { Project } from '../../../domain/models/project';
 import type { AssetImportCompletion, AssetImportRevisionSnapshot, AssetImportService } from '../AssetImportService';
 import type { AutoRigJobService } from './AutoRigJobService';
+import { selectedSourceVersion, splitSelectedSourceVersion } from '../selected-source-version';
 import { encodeRgbaToPngBuffer } from './RgbaImageCodec';
 
 const maxFileBytes = 32 * 1024 * 1024;
@@ -91,6 +92,8 @@ export function readLayeredPsd(bytes: Buffer) {
 
 export interface LayeredPsdImportInput {
   readonly sourcePath: string;
+  readonly expectedSourceVersion?: string;
+  readonly layerPaths?: number[][];
   readonly projectRoot: string;
   readonly project: Project;
   readonly shotId: string;
@@ -113,36 +116,52 @@ export function assertPsdImportScope(input: Pick<LayeredPsdImportInput, 'project
 
 export type PsdImportReceipt = { characterId: string; layerId: string; matchedSlots: string[]; warnings: string[]; skinPartIds: string[]; omitted: Omission[] };
 
-export async function importLayeredPsd(input: LayeredPsdImportInput, assets: AssetImportService,
-  settleRecoveredSave: AssetImportCompletion['settleRecoveredSave'],
-  readScope: (root: string) => AssetImportRevisionSnapshot | null, autoRig?: Pick<AutoRigJobService, 'generateAndAttachBitmapSkin'>,
-  lifecycle: { capture?: (receipt: PsdImportReceipt) => void; removeTemporary?: typeof rm } = {}) {
-  assertPsdImportScope(input, readScope);
-  if (!path.isAbsolute(input.sourcePath) || path.extname(input.sourcePath).toLowerCase() !== '.psd') {
+export async function readPsdFile(sourcePath: string, expectedVersion?: string, beforeRead?: () => void) {
+  if (!path.isAbsolute(sourcePath) || path.extname(sourcePath).toLowerCase() !== '.psd') {
     throw new Error('需要明确选择本机的 .psd 文件。');
   }
-  const selected = await lstat(input.sourcePath);
+  const selected = await lstat(sourcePath, { bigint: true });
   if (!selected.isFile()) throw new Error('请选择本机的普通 PSD 文件，不读取链接、设备或管道。');
-  assertPsdImportScope(input, readScope);
-  const source = await open(input.sourcePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-  let decoded: ReturnType<typeof readLayeredPsd>;
-  let sourceSha256: string;
+  const version = selectedSourceVersion(selected);
+  if (expectedVersion && version !== splitSelectedSourceVersion(expectedVersion).metadata) {
+    throw Error('PSD 原稿已变化，请重新选择。');
+  }
+  beforeRead?.();
+  const source = await open(sourcePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
   try {
-    const status = await source.stat();
-    if (!status.isFile() || status.dev !== selected.dev || status.ino !== selected.ino || status.size < 26 || status.size > maxFileBytes) throw new Error('PSD 文件大小或格式不受支持。');
-    const bytes = Buffer.alloc(status.size);
+    const status = await source.stat({ bigint: true });
+    if (!status.isFile() || selectedSourceVersion(status) !== version || status.size < 26 || status.size > maxFileBytes) {
+      throw new Error('PSD 文件发生变化或大小不受支持。');
+    }
+    const bytes = Buffer.alloc(Number(status.size));
     let cursor = 0;
     while (cursor < bytes.length) {
       const progress = await source.read(bytes, cursor, bytes.length - cursor, cursor);
       if (!progress.bytesRead) throw new Error('读取时图稿发生变化，请重试。');
       cursor += progress.bytesRead;
     }
-    const after = await source.stat();
-    if (after.size !== status.size || after.mtimeMs !== status.mtimeMs) throw new Error('读取时图稿发生变化，请重试。');
-    assertPsdImportScope(input, readScope);
-    sourceSha256 = createHash('sha256').update(bytes).digest('hex');
-    decoded = readLayeredPsd(bytes);
+    if (selectedSourceVersion(await source.stat({ bigint: true })) !== version) throw new Error('读取时图稿发生变化，请重试。');
+    return bytes;
   } finally { await source.close(); }
+}
+
+export async function importLayeredPsd(input: LayeredPsdImportInput, assets: AssetImportService,
+  settleRecoveredSave: AssetImportCompletion['settleRecoveredSave'],
+  readScope: (root: string) => AssetImportRevisionSnapshot | null, autoRig?: Pick<AutoRigJobService, 'generateAndAttachBitmapSkin'>,
+  lifecycle: { capture?: (receipt: PsdImportReceipt) => void; removeTemporary?: typeof rm } = {}) {
+  assertPsdImportScope(input, readScope);
+  const bytes = await readPsdFile(input.sourcePath, input.expectedSourceVersion, () => assertPsdImportScope(input, readScope));
+  assertPsdImportScope(input, readScope);
+  const sourceSha256 = createHash('sha256').update(bytes).digest('hex');
+  const digest = input.expectedSourceVersion && splitSelectedSourceVersion(input.expectedSourceVersion).digest;
+  if (digest && digest !== sourceSha256) throw Error('PSD 原稿已变化，请重新选择。');
+  const decoded = readLayeredPsd(bytes);
+  if (input.layerPaths) {
+    const wanted = new Set(input.layerPaths.map(indices => indices.join('/')));
+    const selected = decoded.cuts.filter(cut => wanted.has(cut.layerPath.join('/')));
+    if (!selected.length || selected.length !== wanted.size) throw Error('选中的 PSD 图层已变化或无法拆出，请重新选择。');
+    decoded.cuts = selected;
+  }
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-psd-'));
   let receipt: PsdImportReceipt | undefined;
   try {

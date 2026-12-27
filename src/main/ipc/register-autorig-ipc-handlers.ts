@@ -187,7 +187,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
     let canceled = false;
     const result = await commitTrackedGenesisProject(req, deps.projectService, readScope,
       deps.getSavedProject ?? (() => null), deps.settleRecoveredSave ?? (() => false), {
-        identity: ['layered-psd', req.shotId, req.sourcePath, req.name],
+        identity: ['layered-psd', req.shotId, req.sourcePath, req.name, req.expectedSourceVersion, req.layerPaths],
         hasCommit: project => Boolean(formalReceipt(project)),
         success: project => {
           const receipt = formalReceipt(project);

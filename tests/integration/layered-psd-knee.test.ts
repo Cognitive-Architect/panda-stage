@@ -1,8 +1,9 @@
 import { planKneeAudition, planKneePlaceholder } from '../../src/domain/services/KneeAuditionService';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { ShotService } from '../../src/domain/services/ShotService';
-import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { selectedSourceVersion, withSelectedSourceDigest } from '../../src/main/services/selected-source-version';
+import { lstat, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { writePsdBuffer, type Layer } from 'ag-psd';
@@ -35,6 +36,49 @@ function layeredFixture(color: number, hiddenShin = false) {
     { hidden: true, name: 'Original guide group', children: [section('Internal guides', 0, 0, 9, 9, 30)] },
   ] });
 }
+
+it('selects original PSD layer paths in paint order and rejects stale sources or unavailable layers', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-psd-pick-'));
+  try {
+    const service = new ProjectService();
+    const projectRoot = path.join(dir, '分层选材.pandastage');
+    const initial = await service.create(projectRoot, { name: '选中图层' });
+    const scene = new ShotService().create(initial.project, { name: '拆件', durationMs: 3000 });
+    const saved = await service.save(projectRoot, scene, 1);
+    const snapshot = { project: saved.project, revision: 1, openInstanceId: 2 };
+    const importer = new AssetImportService({ projectService: service, getCurrentProjectSnapshot: () => snapshot });
+    const sourcePath = path.join(dir, '两组同名.psd');
+    const bytes = writePsdBuffer({ width: 80, height: 80, imageData: pixels(80, 80, 5), children: [
+      { name: '近景', children: [section('手', 35, 20, 16, 18, 190)] },
+      { name: '远景', children: [section('手', 18, 20, 16, 18, 160), section('袖', 10, 25, 25, 26, 35)] },
+      { ...section('草稿', 3, 4, 30, 30, 20), hidden: true },
+    ] });
+    await writeFile(sourcePath, bytes);
+    const meta = selectedSourceVersion(await lstat(sourcePath, { bigint: true }));
+    const version = withSelectedSourceDigest(meta, createHash('sha256').update(bytes).digest('hex'));
+    const pick = (layerPaths: number[][], expectedSourceVersion = version) =>
+      importLayeredPsd({ sourcePath, projectRoot, project: snapshot.project, shotId: scene.shots[0]!.id, baseRevision: 1,
+        openInstanceId: 2, operationId: randomUUID(), name: '远景人物', expectedSourceVersion, layerPaths },
+      importer, () => false, () => snapshot);
+    await expect(pick([[1, 0]], withSelectedSourceDigest(meta, 'a'.repeat(64)))).rejects.toThrow('变化');
+    await expect(pick([[1, 0]], 'old')).rejects.toThrow('变化');
+    await expect(pick([[1, 0], [2]])).rejects.toThrow('图层');
+    expect((await service.openReadOnly(projectRoot)).project.assets).toHaveLength(0);
+    const result = await pick([[1, 0], [1, 1]]);
+    const disk = (await service.openReadOnly(projectRoot)).project;
+    expect(disk.assets).toHaveLength(2);
+    const actor = disk.characters.find(c => c.id === result.characterId);
+    if (actor?.mode !== 'adaptive-parts') throw Error('expected native parts');
+    expect(actor.parts).toMatchObject([
+      { displayName: '袖', restTransform: { tx: 10, ty: 25 }, drawOrder: 0 },
+      { displayName: '手', restTransform: { tx: 18, ty: 20 }, drawOrder: 1 },
+    ]);
+    expect(disk.assets.find(a => a.id === actor.parts[1]!.assetId)).toMatchObject({
+      derivedSource: { origin: 'psd-layer', psd: { layerPath: [1, 0] } },
+    });
+    expect(await readFile(sourcePath)).toEqual(bytes);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
 
 it('reads a real layered PSD, imports native original-position parts and safely auditions/borrows only one compatible knee art', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-layered-psd-'));
