@@ -6,6 +6,8 @@ export interface FormattedRecoveryError {
   details?: string;
 }
 
+export const STALE_RECOVERY_MESSAGE = '正式工程已有更新，不能用旧快照直接覆盖。忽略会保留快照。';
+
 const RECOVERY_ERROR_MESSAGES: Readonly<Record<RecoveryErrorCode, string>> = {
   RECOVERY_NOT_FOUND:
     '未找到该恢复快照，可能已被清理或移动。可重新检测或关闭此提示，当前工程未受影响。',
@@ -17,8 +19,7 @@ const RECOVERY_ERROR_MESSAGES: Readonly<Record<RecoveryErrorCode, string>> = {
     '该恢复快照的数据结构不完整或格式无效，无法恢复。原文件未删除，当前工程未受影响。',
   RECOVERY_UNSUPPORTED_VERSION:
     '该恢复快照的版本与当前 Panda Stage 不兼容，无法恢复。当前工程未受影响。',
-  RECOVERY_STALE:
-    '该恢复快照早于当前已保存的正式工程（正式工程已有新更改），已阻止直接覆盖。你可忽略、关闭提示或确认放弃该历史快照。',
+  RECOVERY_STALE: STALE_RECOVERY_MESSAGE,
   RECOVERY_CONTEXT_CHANGED:
     '恢复进行期间工程或恢复候选已变化，本次恢复已取消，未覆盖当前内容。请确认后重试。',
   RECOVERY_PROJECT_MISMATCH:

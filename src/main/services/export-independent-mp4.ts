@@ -540,7 +540,8 @@ export function segmentSchedule(plan: Layout[], frames: () => Iterable<ProjectFr
 /** Reserve all hits before choosing slots for misses. Moving a shot must
  * never overwrite a later shot's still usable segment. */
 export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw: boolean, slotLimit = 192) {
-  const reordered = raw && layout.every(chunk => chunk.count >= 3);
+  // Changing the transport for a cut list must not change its packet order.
+  const reordered = raw && layout.every(chunk => !chunk.editorial && chunk.count >= 3);
   const records = slotLimit ? await readSegmentSlots(cacheRoot) : [];
   // Keep approvals before ordinary slots while still honoring a reduced budget.
   const compareSlots = (a: number, b: number) =>

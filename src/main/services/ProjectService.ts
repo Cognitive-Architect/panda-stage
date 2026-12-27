@@ -49,6 +49,17 @@ import { ProjectSnapshotEncoder } from './project-snapshot-encoder';
 /** A copy may have reached its exact destination. It must be inspected, not replayed. */
 export class ProtectedCopyOutcomeUnknownError extends Error {}
 
+export class HistoricalAssetError extends Error {
+  constructor(readonly reason: 'missing' | 'changed' | 'unverified', readonly relativePath: string) {
+    const detail = {
+      missing: 'bytes missing or outside project',
+      changed: 'bytes changed',
+      unverified: 'has no recorded SHA',
+    }[reason];
+    super(`Historical asset ${detail}: ${relativePath}`);
+  }
+}
+
 type ReceiveStatus = Extract<DesktopProjectHandoffWorkbenchRequest, { kind: 'receive-status' }>;
 type ReceiveRequest = Omit<ReceiveStatus['command'], 'kind'>;
 // Only the digest belongs in the local receipt. The selected paths and the
@@ -418,14 +429,14 @@ export class ProjectService {
       const hasher = new HashService();
       const canonical = await realpath(root);
       for (const asset of project.assets) {
-        if (!asset.sha256) throw new Error(`Historical asset has no recorded SHA: ${asset.relativePath}`);
+        if (!asset.sha256) throw new HistoricalAssetError('unverified', asset.relativePath);
         const file = asset.relativePath.includes(':') ? null : await resolveProjectAssetPath(root, asset.relativePath);
         const relation = file && path.relative(canonical, file);
         if (!file || !relation || path.isAbsolute(relation) || !relation.startsWith('assets' + path.sep)) {
-          throw new Error(`Historical asset bytes missing or outside project: ${asset.relativePath}`);
+          throw new HistoricalAssetError('missing', asset.relativePath);
         }
         if ((await hasher.hashFile(file)).hex !== asset.sha256) {
-          throw new Error(`Historical asset bytes changed: ${asset.relativePath}`);
+          throw new HistoricalAssetError('changed', asset.relativePath);
         }
       }
     };

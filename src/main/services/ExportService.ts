@@ -1983,6 +1983,8 @@ export class ExportService {
         () => this.renderer.visualCacheIdentity, cachePlan,
       );
       let visualReuse: ReturnType<typeof createVisualReuse>;
+      // Once selected, use the same author-space raster on every retry.
+      let preserveAuthorRaster = false;
       let checkpointPath = this.renderer.visualCacheIdentity;
       let checkpointStatus = 'inactive';
       // Keep the existing short-shot policy. For longer explicit shots, let
@@ -1992,6 +1994,11 @@ export class ExportService {
       let idleFrameResume = record.totalFrames <= idleShotPrefix ? record.totalFrames : 0;
       const openCheckpoint = () => {
         checkpointPath = this.renderer.visualCacheIdentity;
+        // A retry must not borrow ordinary direct-projection frames.
+        if (preserveAuthorRaster) {
+          checkpointStatus = 'editorial-segment-retry';
+          return undefined;
+        }
         if (input.candidate.stageSize || !this.visualIntermediate?.active || videoSupply || this.renderer.directTargetOutput ||
             process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1') {
           checkpointStatus = input.candidate.stageSize ? 'native-composition-stage' : !this.visualIntermediate?.active ? 'inactive' : videoSupply ? 'video-supply' :
@@ -2170,6 +2177,7 @@ export class ExportService {
           jobId: active.jobId, project,
           ...(range ? { initialSourceTimeMs: range.startMs } : {}),
           ...(rgbaAttemptId ? { rgbaAttemptId } : {}),
+          ...(preserveAuthorRaster && { preserveAuthorRaster: true as const }),
           cameraMode: input.candidate.cameraMode,
           renderSettings: input.candidate.renderSettings,
           ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
@@ -2178,7 +2186,8 @@ export class ExportService {
           ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
           media: ExportService.formalImageMedia(input.media),
         });
-      if (!mayUseDirectBatch && !lazySegments && !restoredVideo && !idle && !videoSupply && !h264Encoder && checkpoint?.trackOnly &&
+      if (!mayUseDirectBatch && !lazySegments && !restoredVideo && !editorialScope && !idle &&
+          !videoSupply && !h264Encoder && checkpoint?.trackOnly &&
           this.drawingHelper && rgbaAttemptId && rgbaFrameBytes <= MAX_RAW_EXPORT_FRAME_BYTES &&
           segmentPreference !== '0' && adapter.encodeIndependentMp4Segment) {
         startingHelpers = startFrameHelpers({
@@ -2289,7 +2298,7 @@ export class ExportService {
         {
           frames: frames(),
           startingHelpers: segments ? startingHelpers : undefined,
-          readCanvas: segments && !idle ? rgb24 ? 'rgb24' : true : undefined,
+          readCanvas: segments && rgb24 ? 'rgb24' : segments && !idle ? true : undefined,
           startBalanced: !!segments && startBalanced,
           skipFrame: segments?.skip,
           // Straight cuts have no per-frame reuse. The helper loads the same
@@ -2429,6 +2438,10 @@ export class ExportService {
         'format' in settings && settings.format === 'mp4' && segmentPreference !== '0');
       const editorialSegments = !idle && segmentPreference !== '0' && editorialScope &&
         !videoSupply && 'format' in settings && settings.format === 'mp4';
+      // Straight editorial cuts can pass the same resolved canvas as ordinary
+      // MP4 shots. Blends and editorial text retain the composed PNG path.
+      const editorialRaw = editorialSegments && !!rgbaAttemptId && hasSimpleEditorialCuts(project) &&
+        (exportScope?.kind !== 'sequence' || exportScope.sequenceId === project.activeEditorialSequenceId);
       const shotPayload = editorialSegments ? undefined : webmSegments ? 'png' : checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
@@ -2439,9 +2452,12 @@ export class ExportService {
           adapter.inspectIndependentMp4 && adapter.joinIndependentMp4Segments))) {
         const encoder = encoderIdentity ?? await adapter.getResumeEncoderIdentity().catch(() => undefined);
         const rendererPath = this.renderer.visualCacheIdentity;
-        const packed = !idle && shotPayload === 'rgba' && !!this.renderer.supportsRgb24;
+        // An editorial frame can use raw transport without granting the source
+        // shot's whole-track cache authority over the resolved occurrence.
+        const raw = editorialRaw || shotPayload === 'rgba';
+        const packed = raw && !!this.renderer.supportsRgb24;
         const reuse = createVisualReuse(packed);
-        const route = JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]);
+        const route = JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath, ...(editorialRaw ? [packed ? 'rgb24' : 'rgba'] : [])]);
         const plan = encoder ? editorialSegments
           ? await planEditorialMp4Segments(input, record.totalFrames, route, encoder, signal,
             this.visualIntermediate.subtitleEnvironment, audioMixPlan)
@@ -2457,8 +2473,9 @@ export class ExportService {
           : undefined;
         if (plan) {
           attemptedWebmSegments = webmSegments;
+          preserveAuthorRaster = editorialRaw;
           const ordinaryAttempt = rgbaAttemptId;
-          if (shotPayload !== 'rgba') rgbaAttemptId = undefined;
+          if (!raw) rgbaAttemptId = undefined;
           rgb24 = packed;
           visualReuse = reuse;
           try {
@@ -2494,7 +2511,7 @@ export class ExportService {
               ...(this.previousSegmentReceipt?.owner === owner && { previousEvidence: this.previousSegmentReceipt.evidence }),
               layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath, idle,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
-              profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, raw: shotPayload === 'rgba', rgb24 },
+              profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, raw, rgb24 },
               adapter: webm?.adapter ?? {
                 encodeIndependentMp4Segment: adapter.encodeIndependentMp4Segment!.bind(adapter),
                 inspectIndependentMp4: adapter.inspectIndependentMp4!.bind(adapter),

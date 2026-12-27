@@ -77,7 +77,8 @@ export function resolveDirectExportViewport(
   drawMode: ExportDrawMode,
   preference: string | null = '1',
 ): DirectExportViewport | undefined {
-  if (!request || preference === '0' || drawMode !== 'explicit-sync' || request.outputLayerId || request.observationRegion ||
+  if (!request || request.preserveAuthorRaster || preference === '0' || drawMode !== 'explicit-sync' ||
+      request.outputLayerId || request.observationRegion ||
       request.stageSize || request.actorCrop || shot.sharedSceneLink || !shot.layers.length) return undefined;
   const { project, renderSettings: settings } = request;
   if (!settings || !('fit' in settings) || settings.width > project.width || settings.height > project.height) return undefined;
