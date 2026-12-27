@@ -1687,6 +1687,7 @@ type StrokeScaleMode = 'normal' | 'horizontal';
 type StrokeDrawCommand = Extract<DecodedEdges['commands'][number], { type: 'L' | 'Q' | 'C' }>;
 
 interface ParsedSolidStrokeStyle {
+  readonly dash?: readonly [number, number];
   readonly color: string;
   readonly opacity: number;
   readonly gradientPaint: ReconstructedFillPaint | null;
@@ -1824,9 +1825,19 @@ function parseSolidStrokeStyle(
     code: 'RENDER_FAILED',
     message: `Shape ${shapeId} StrokeStyle ${style.index} has a malformed ${detail}`,
   });
-  const solidStrokeBlocks = extractBalancedBlocks(style.sourceXml, 'SolidStroke');
-  if (solidStrokeBlocks.length !== 1) return unsupported('non-SolidStroke construct');
-  const solidStrokeXml = solidStrokeBlocks[0] as string;
+  const dashed = extractBalancedBlocks(style.sourceXml, 'DashedStroke');
+  const solid = extractBalancedBlocks(style.sourceXml, 'SolidStroke');
+  if (solid.length + dashed.length !== 1) return unsupported('stroke construct');
+  const strokeTag = dashed.length ? 'DashedStroke' : 'SolidStroke';
+  const solidStrokeXml = (dashed[0] ?? solid[0])!;
+  let dash: [number, number] | undefined;
+  if (dashed.length) {
+    // XFL uses local pixels for both lengths. Leave scaling to the path's SVG transform.
+    dash = [Number(attributeFromElement(solidStrokeXml, strokeTag, 'dash1') ?? 6),
+      Number(attributeFromElement(solidStrokeXml, strokeTag, 'dash2') ?? 6)];
+    if (!dash.every(value => Number.isFinite(value) && value > 0)) return malformed('dash length or gap');
+    if (style.type !== 'solid') return unsupported('dashed gradient stroke');
+  }
   const variableWidth = parseVariablePointWidthMarkers(solidStrokeXml, shapeId, style.index);
   if (!variableWidth.ok) return variableWidth;
   const fillBlocks = extractBalancedBlocks(solidStrokeXml, 'fill');
@@ -1911,7 +1922,7 @@ function parseSolidStrokeStyle(
     return unsupported(`${style.type} stroke fill`);
   }
 
-  const rawWidth = attributeFromElement(solidStrokeXml, 'SolidStroke', 'weight');
+  const rawWidth = attributeFromElement(solidStrokeXml, strokeTag, 'weight');
   const width = rawWidth === null ? 1 : Number(rawWidth);
   if (!Number.isFinite(width) || width < 0) {
     return {
@@ -1922,17 +1933,17 @@ function parseSolidStrokeStyle(
   }
   if (width === 0) return unsupported('zero-weight hairline stroke');
 
-  const rawCap = attributeFromElement(solidStrokeXml, 'SolidStroke', 'caps') ?? 'round';
+  const rawCap = attributeFromElement(solidStrokeXml, strokeTag, 'caps') ?? 'round';
   const cap: StrokeCap | null = rawCap === 'none' || rawCap === 'butt' ? 'butt' :
     rawCap === 'round' ? 'round' : rawCap === 'square' ? 'square' : null;
   if (!cap) return unsupported(`cap value "${rawCap}"`);
 
-  const rawJoin = attributeFromElement(solidStrokeXml, 'SolidStroke', 'joints') ?? 'round';
+  const rawJoin = attributeFromElement(solidStrokeXml, strokeTag, 'joints') ?? 'round';
   const join: StrokeJoin | null = rawJoin === 'miter' ? 'miter' :
     rawJoin === 'round' ? 'round' : rawJoin === 'bevel' ? 'bevel' : null;
   if (!join) return unsupported(`join value "${rawJoin}"`);
 
-  const rawMiterLimit = attributeFromElement(solidStrokeXml, 'SolidStroke', 'miterLimit');
+  const rawMiterLimit = attributeFromElement(solidStrokeXml, strokeTag, 'miterLimit');
   const miterLimit = rawMiterLimit === null ? 3 : Number(rawMiterLimit);
   if (!Number.isFinite(miterLimit) || miterLimit < 1) {
     return {
@@ -1942,13 +1953,14 @@ function parseSolidStrokeStyle(
     };
   }
 
-  const scaleMode = attributeFromElement(solidStrokeXml, 'SolidStroke', 'scaleMode') ?? 'normal';
+  const scaleMode = attributeFromElement(solidStrokeXml, strokeTag, 'scaleMode') ?? 'normal';
   if (scaleMode !== 'normal' && scaleMode !== 'horizontal') return unsupported(`scaleMode "${scaleMode}"`);
+  if (dash && (scaleMode !== 'normal' || variableWidth.markers)) return unsupported('scaled or variable-width dash');
   if (gradientPaint && scaleMode !== 'normal') return unsupported(`gradient scaleMode "${scaleMode}"`);
   if (variableWidth.markers && scaleMode !== 'normal') {
     return unsupported(`variable-width stroke scaleMode "${scaleMode}"`);
   }
-  const pixelHinting = attributeFromElement(solidStrokeXml, 'SolidStroke', 'pixelHinting');
+  const pixelHinting = attributeFromElement(solidStrokeXml, strokeTag, 'pixelHinting');
   if (pixelHinting !== null && pixelHinting !== 'true' && pixelHinting !== 'false') {
     return {
       ok: false,
@@ -1969,6 +1981,7 @@ function parseSolidStrokeStyle(
       join,
       miterLimit,
       scaleMode,
+      ...(dash ? { dash } : {}),
       ...(variableWidth.markers ? { variableWidthMarkers: variableWidth.markers } : {}),
     },
   };
@@ -4834,7 +4847,8 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
             ? ` transform="${matrixToSvgTransform(node.worldTransform)}"`
             : '';
           const strokePaint = style.gradientPaint?.svgPaint ?? style.color;
-          const pathNode = `<path d="${pathD}"${transformAttribute} fill="none" stroke="${strokePaint}" stroke-opacity="${formatSvgNumber(style.opacity)}" stroke-width="${formatSvgNumber(expansion.width)}" stroke-linecap="${style.cap}" stroke-linejoin="${style.join}" stroke-miterlimit="${formatSvgNumber(style.miterLimit)}"/>`;
+          const dash = style.dash ? ' stroke-dasharray="' + style.dash.map(formatSvgNumber).join(' ') + '"' : '';
+          const pathNode = `<path d="${pathD}"${transformAttribute}${dash} fill="none" stroke="${strokePaint}" stroke-opacity="${formatSvgNumber(style.opacity)}" stroke-width="${formatSvgNumber(expansion.width)}" stroke-linecap="${style.cap}" stroke-linejoin="${style.join}" stroke-miterlimit="${formatSvgNumber(style.miterLimit)}"/>`;
           const appendFailure = appendEmittedNode(pathNode, leafClips);
           if (appendFailure) return appendFailure;
           strokePathCount += 1;
