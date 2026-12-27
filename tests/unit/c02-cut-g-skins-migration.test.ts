@@ -6,6 +6,8 @@ import {
   previewCharacterDefinitionReplacement,
   classifyCharacterCompatibility,
   createCharacterPartAnimationClip,
+  CharacterMotionService,
+  LayerService,
   evaluateShotAtTime,
   replaceCharacterDefinitionInPlace,
   resolveLayerCharacter,
@@ -274,6 +276,34 @@ describe('C02 Cut G: Skins, Timeline Skin Switch, In-Place Character Swap & Moti
       expect(pose?.find(item => item.boneId === alternateArm)?.values).toMatchObject({ offsetX: 0, offsetY: 2.5 });
       expect(pose?.find(item => item.boneId === BONE_B_ARM)?.values).toMatchObject({ offsetX: 0, offsetY: 0 });
     } finally { editorProjectStore.clear(); }
+  });
+
+  it('uses the replacement actor’s calibrated joint before transferring rotation and reattaches its follower', () => {
+    const { project, shotId, layerAId, layerBId, partA0, charBId } = buildCutGProject();
+    const part = { kind: 'character-part' as const, partId: partA0.partId };
+    const layers = new LayerService();
+    const attached = layers.setParent(project, shotId, layerBId, layerAId, 0, part);
+    const released = layers.setParentKey(attached, shotId, layerBId, 1000, null);
+    const restored = layers.setParentKey(released, shotId, layerBId, 1500, layerAId, { target: part });
+    const performing = new CharacterMotionService().apply(restored,
+      { shotId, layerId: layerAId, partId: part.partId, timeMs: 500, autoKey: true, actionEdit: null },
+      { 'transform.rotationDeg': 12 });
+    const pivot = { x: 13, y: 41 };
+    const replacement = replaceCharacterDefinitionInPlace(performing, {
+      shotId, layerId: layerAId, targetCharacterId: charBId,
+      targetOverrides: { partMap: { [part.partId]: PART_B_BODY }, targetPartPivots: { [PART_B_BODY]: pivot } },
+    });
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(replacement.project)));
+    const layer = (id: string) => reopened.shots[0]!.layers.find(l => l.id === id)!;
+    expect(layer(layerAId).shotMotion?.adaptiveBasis?.parts[0]?.pivot).toEqual({ space: 'target-local', ...pivot });
+    expect(layer(layerAId).shotMotion?.tracks[0]?.keys.at(-1)?.value).toBe(12);
+    expect(layer(layerBId).parentAttachment?.target).toEqual({ kind: 'character-part', partId: PART_B_BODY });
+    expect(performing.shots[0]!.layers.find(l => l.id === layerBId)?.parentAttachment?.target).toEqual(part);
+    expect(layer(layerBId).parentKeys?.map(key => key.parentAttachment?.target)).toEqual([
+      undefined, { kind: 'character-part', partId: PART_B_BODY },
+    ]);
+    expect(createCharacterPartAnimationClip(reopened, shotId, layerBId).adaptiveBasis?.parts)
+      .toEqual(createCharacterPartAnimationClip(project, shotId, layerBId).adaptiveBasis?.parts);
   });
 
   it('U17/Q71/Q72/Q74: replaces Character definition in-place preserving layerId, migrating compatible tracks & parking incompatible tracks', () => {

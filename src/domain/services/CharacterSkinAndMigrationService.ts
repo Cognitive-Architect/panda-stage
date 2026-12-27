@@ -23,11 +23,12 @@ import {
   type CharacterSkinEvent,
   type CharacterStructureMapping,
   type Layer,
+  type LayerParentAttachment,
   type LayeredCharacterAction,
   type Project,
   type Shot,
 } from '../models';
-import { createCharacterPartAnimationClip } from '../character-part-animation';
+import { createCharacterPartAnimationClip, recalibrateCharacterPartAnimationPivot } from '../character-part-animation';
 import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import type { ScopedLayerAddress } from './SemanticSelectionService';
 
@@ -1512,7 +1513,13 @@ export function replaceCharacterDefinitionInPlace(
             },
       ),
     };
-    const newBasis = createCharacterPartAnimationClip(tempProject, shot.id, layer.id);
+    let newBasis = createCharacterPartAnimationClip(tempProject, shot.id, layer.id);
+    // A different silhouette can put the joint far from the common PNG canvas center.
+    // Calibrate before animation is installed, without editing the donor or its other appearances.
+    for (const [partId, point] of Object.entries(input.targetOverrides?.targetPartPivots ?? {})) {
+      newBasis = recalibrateCharacterPartAnimationPivot(newBasis,
+        { kind: 'character-part', layerId: layer.id, partId }, { space: 'target-local', ...point });
+    }
     replacedLayerBase.shotMotion = { ...newBasis, tracks: migratedTracks };
   } else if (migratedTracks.length > 0) {
     replacedLayerBase.shotMotion = { tracks: migratedTracks };
@@ -1534,9 +1541,21 @@ export function replaceCharacterDefinitionInPlace(
     return dialogue;
   });
 
+  // A prop or expression follows the same logical part, even though the new actor has different IDs.
+  function rebind<T extends { parentLayerId?: string | null; parentAttachment?: LayerParentAttachment }>(binding: T): T {
+    const attachment = binding.parentAttachment;
+    if (binding.parentLayerId !== input.layerId || attachment?.target.kind !== 'character-part') return binding;
+    const partId = partMap[attachment.target.partId];
+    if (!partId || partId === attachment.target.partId) return binding;
+    return { ...binding, parentAttachment: { ...attachment, target: { ...attachment.target, partId } } };
+  }
   const nextShot: Shot = {
     ...shot,
-    layers: shot.layers.map((l) => (l.id === layer.id ? replacedLayerBase : l)),
+    layers: shot.layers.map(child => {
+      if (child.id === layer.id) return replacedLayerBase;
+      const bound = rebind(child);
+      return child.parentKeys ? { ...bound, parentKeys: child.parentKeys.map(rebind) } : bound;
+    }),
     timelineEvents: nextEvents,
     dialogues: nextDialogues,
   };
@@ -1552,7 +1571,8 @@ export function replaceCharacterDefinitionInPlace(
         ...(character.universalMotionMappings ?? []).filter(item => !nextPreferredMappings.has(item.universalMotionId)),
         ...nextPreferredMappings.values(),
       ] } : {}),
-      ...(replacementMapping && input.targetOverrides ? { structureMappings: [...mappings, replacementMapping] } : {}),
+      ...(replacementMapping && (input.targetOverrides?.partMap || input.targetOverrides?.boneMap)
+        ? { structureMappings: [...mappings, replacementMapping] } : {}),
     };
   });
   return {
