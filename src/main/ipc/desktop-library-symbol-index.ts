@@ -45,10 +45,28 @@ function pack(json: string, size: number) {
 export function createLibrarySymbolIndex(userData?: string) {
   let database: DatabaseSync | undefined;
   let unavailable = false;
+  let readLegacy: StatementSync | undefined;
   let readCodes: StatementSync | undefined;
   let storeCodes: StatementSync | undefined;
   let readNames: StatementSync | undefined;
   let readDetails: StatementSync | undefined;
+
+  // Keep just the compact text, never the decoded rows, XML or images.
+  // Cap total text at 32M UTF-16 units and the number of small records too.
+  type Hints = { version: string; names?: string; codes?: string; previous?: string | null };
+  const hot = new Map<string, Hints>();
+  const chars = (item: Hints) => (item.names?.length ?? 0) + (item.codes?.length ?? 0);
+  let storedChars = 0;
+  function forget(key: string) {
+    const old = hot.get(key);
+    if (old) { storedChars -= chars(old); hot.delete(key); }
+  }
+  function remember(key: string, item: Hints) {
+    forget(key);
+    hot.set(key, item);
+    storedChars += chars(item);
+    while (hot.size > 16_384 || storedChars > 32 * 1024 * 1024) forget(hot.keys().next().value!);
+  }
 
   function openIndex() {
     if (database || unavailable) return database;
@@ -75,6 +93,7 @@ export function createLibrarySymbolIndex(userData?: string) {
       const columns = database.prepare('PRAGMA table_info(symbols)').all().map(row => row.name);
       if (!columns.includes('names')) database.exec('ALTER TABLE symbols ADD COLUMN names TEXT');
       if (!columns.includes('codes')) database.exec('ALTER TABLE symbols ADD COLUMN codes TEXT');
+      readLegacy = database.prepare('SELECT version FROM legacy_labels WHERE source=?');
       readCodes = database.prepare('SELECT codes FROM symbols WHERE source=? AND version=?');
       storeCodes = database.prepare('UPDATE symbols SET codes=? WHERE source=? AND version=?');
       readNames = database.prepare('SELECT names FROM symbols WHERE source=? AND version=?');
@@ -90,19 +109,29 @@ export function createLibrarySymbolIndex(userData?: string) {
     unavailable = true;
     try { database?.close(); } catch { /* Cache failures cannot block a live search. */ }
     database = undefined;
-    readCodes = storeCodes = readNames = readDetails = undefined;
+    readLegacy = readCodes = storeCodes = readNames = readDetails = undefined;
+    hot.clear();
+    storedChars = 0;
   }
 
   function entry(source: string, version: string, deep: boolean, member?: string) {
     const key = createHash('sha256').update(JSON.stringify([source, member, deep])).digest('hex');
     const db = openIndex();
+    function hints() {
+      const value = hot.get(key);
+      return value?.version === version ? value : undefined;
+    }
     return {
       // One-time snapshot of pre-upgrade metadata, so existing boards can
       // be looked up after a change to the filesystem's change-time field.
       legacyVersion(): string | undefined {
         try {
-          const value = db?.prepare('SELECT version FROM legacy_labels WHERE source=?').get(key)?.version;
-          return typeof value === 'string' ? value : undefined;
+          const current = hints();
+          if (current?.previous !== undefined) return current.previous ?? undefined;
+          const value = readLegacy?.get(key)?.version;
+          const previous = typeof value === 'string' ? value : null;
+          if (readLegacy) remember(key, { ...current, version, previous });
+          return previous ?? undefined;
         } catch { return; }
       },
       // Hints only. A code hit must still match an individual row in the
@@ -110,20 +139,25 @@ export function createLibrarySymbolIndex(userData?: string) {
       codes(previous?: string) {
         try {
           const prefix = (previous ?? '') + '\n';
-          const stored = readCodes?.get(key, version)?.codes;
+          const current = hints();
+          const stored = current?.codes ?? readCodes?.get(key, version)?.codes;
+          if (typeof stored === 'string' && !current?.codes) remember(key, { ...current, version, codes: stored });
           if (typeof stored === 'string' && stored.startsWith(prefix)) return stored.slice(prefix.length);
         } catch { /* Try the regular symbol list. */ }
       },
       saveCodes(value: string, previous?: string) {
         try {
-          if (value.length <= MAX_BYTES_PER_FILE)
-            storeCodes?.run((previous ?? '') + '\n' + value, key, version);
+          const codes = (previous ?? '') + '\n' + value;
+          if (value.length <= MAX_BYTES_PER_FILE && storeCodes?.run(codes, key, version).changes)
+            remember(key, { ...hints(), version, codes });
         } catch { /* A full cache must not hide live matches. */ }
       },
       read(maybeIn?: (names: string) => boolean): Rows | undefined {
         if (!db) return;
         try {
-          const names = maybeIn && readNames?.get(key, version)?.names;
+          const current = hints();
+          const names = maybeIn && (current?.names ?? readNames?.get(key, version)?.names);
+          if (current?.names === undefined && typeof names === 'string') remember(key, { ...current, version, names });
           if (maybeIn && typeof names === 'string' && !maybeIn(names)) return [];
           const raw = readDetails?.get(key, version, MAX_BYTES_PER_FILE)?.payload;
           if (typeof raw !== 'string') return;
@@ -140,8 +174,10 @@ export function createLibrarySymbolIndex(userData?: string) {
           const payload = JSON.stringify(rows);
           const size = Buffer.byteLength(payload);
           if (size > MAX_BYTES_PER_FILE) return;
+          const names = nameList(rows);
           db.prepare('INSERT OR REPLACE INTO symbols(source,version,payload,names) VALUES(?,?,?,?)')
-            .run(key, version, pack(payload, size), nameList(rows));
+            .run(key, version, pack(payload, size), names);
+          remember(key, { version, names, previous: hints()?.previous });
         } catch (error) {
           // SQLITE_FULL: make room for newer entries on the next write.
           if (error instanceof Error && 'errcode' in error && error.errcode === 13) {

@@ -207,3 +207,28 @@ it('reuses short-label hints across restarts without reading unrelated detail or
     expect(await find('替换过的乙')).toHaveLength(1);
   } finally { index.close(); await rm(profile, { recursive: true, force: true }); }
 });
+
+it('keeps only same-version short labels and folded name hints hot without querying SQLite on every miss', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-hot-hints-'));
+  const index = createDesktopLibraryDirectoryIndex(profile);
+  try {
+    const entry = index.symbols.entry('sample.fla', 'first', false);
+    const one = { libraryItemName: '小摊', scene: '甲', layer: '街', sceneIndex: 1, frame: 1, occurrences: 1 };
+    entry.write([one]);
+    entry.saveCodes('ABCDEF01');
+    const read = vi.spyOn(process.getBuiltinModule('node:sqlite')!.StatementSync.prototype, 'get');
+    try {
+      const repeat = index.symbols.entry('sample.fla', 'first', false);
+      expect(repeat.read(stageSymbolMatcher('另一件').maybeIn)).toEqual([]);
+      expect(repeat.codes()).toBe('ABCDEF01');
+      expect(read).not.toHaveBeenCalled();
+    } finally { read.mockRestore(); }
+    const newer = index.symbols.entry('sample.fla', 'second', false);
+    expect(newer.codes()).toBeUndefined();
+    expect(newer.read(stageSymbolMatcher('另一件').maybeIn)).toBeUndefined();
+    newer.write([{ ...one, libraryItemName: '另一件' }]);
+    expect(newer.read(stageSymbolMatcher('另一件').maybeIn)).toHaveLength(1);
+    expect(entry.codes()).toBeUndefined();
+    expect(entry.read(stageSymbolMatcher('小摊').maybeIn)).toBeUndefined();
+  } finally { index.close(); await rm(profile, { recursive: true, force: true }); }
+});
