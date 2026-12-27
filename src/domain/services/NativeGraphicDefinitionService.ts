@@ -94,7 +94,15 @@ interface ResolvedBitmapLeaf {
   readonly clipPaths: readonly ResolvedLeafClipPath[];
 }
 
-type ResolvedContentLeaf = ResolvedVectorLeaf | ResolvedBitmapLeaf;
+// An imported, untouched Shape already has an independent vector drawing.
+// Retain that drawing until the creator edits it, just like the source instance.
+interface ResolvedSvgLeaf extends Omit<ResolvedVectorLeaf, 'regions' | 'residueStrokes' | 'defsSvg'> {
+  readonly fallbackAssetId: string;
+  readonly coveragePathData?: string[];
+  readonly coverageZeroAlphaColors?: (string | null)[];
+}
+
+type ResolvedContentLeaf = ResolvedVectorLeaf | ResolvedSvgLeaf | ResolvedBitmapLeaf;
 
 export interface CreateNativeGraphicInput {
   /** Shot that owns the Layer instance the selection was made on. */
@@ -281,6 +289,7 @@ function leafContentRect(leaf: ResolvedContentLeaf): { x: number; y: number; wid
     if (leaf.width <= 0 || leaf.height <= 0) return null;
     return { x: 0, y: 0, width: leaf.width, height: leaf.height };
   }
+  if ('fallbackAssetId' in leaf) return leaf.baseViewBox;
   const bounds = unionFlaShapeRegionBounds(leaf.regions, leaf.residueStrokes);
   if (!bounds || bounds.width <= 0 || bounds.height <= 0) return null;
   // `leaf.worldTransform` is already the content's visual matrix (the viewBox
@@ -466,6 +475,22 @@ function collectContentLeaves(input: {
       });
       return;
     }
+    if (isFlaGraphicEditableSubtreeShapeNode(source) && source.fallbackAssetId && source.fallbackViewBox &&
+        input.project.assets.some(asset => asset.id === source.fallbackAssetId &&
+          asset.kind === 'image' && asset.mimeType === 'image/svg+xml')) {
+      leaves.push({
+        kind: 'vector',
+        label: labelOfNode(node),
+        worldTransform: authoredLeafTransform(node),
+        baseViewBox: { ...source.fallbackViewBox },
+        fallbackAssetId: source.fallbackAssetId,
+        ...(source.coveragePathData ? { coveragePathData: source.coveragePathData } : {}),
+        ...(source.coverageZeroAlphaColors ? { coverageZeroAlphaColors: source.coverageZeroAlphaColors } : {}),
+        clipPaths: inheritedLeafClipPaths({ nodesByPath, node }),
+        ...(source.blendMode ? { blendMode: source.blendMode } : {}),
+      });
+      return;
+    }
     if (source.type === 'bitmap') {
       if (!source.assetId) {
         throw new LayerServiceError(
@@ -625,19 +650,27 @@ function buildNativeNodeFromLeaf(
       },
     };
   }
+  const node: FlaGraphicStructureNode = {
+    type: 'opaque',
+    id,
+    authored: 'native',
+    drawOrder,
+    localTransform: finiteMatrix(localTransform),
+    opaqueKind: 'shape',
+    fallbackScope: 'subtree',
+    fallbackViewBox: { ...leaf.baseViewBox },
+    ...(clipPaths ? { clipPaths } : {}),
+    ...(leaf.blendMode ? { blendMode: leaf.blendMode } : {}),
+  };
+  if ('fallbackAssetId' in leaf) {
+    return { node: {
+      ...node, fallbackAssetId: leaf.fallbackAssetId,
+      ...(leaf.coveragePathData ? { coveragePathData: [...leaf.coveragePathData] } : {}),
+      ...(leaf.coverageZeroAlphaColors ? { coverageZeroAlphaColors: [...leaf.coverageZeroAlphaColors] } : {}),
+    } };
+  }
   return {
-    node: {
-      type: 'opaque',
-      id,
-      authored: 'native',
-      drawOrder,
-      localTransform: finiteMatrix(localTransform),
-      opaqueKind: 'shape',
-      fallbackScope: 'subtree',
-      fallbackViewBox: { ...leaf.baseViewBox },
-      ...(clipPaths ? { clipPaths } : {}),
-      ...(leaf.blendMode ? { blendMode: leaf.blendMode } : {}),
-    },
+    node,
     shapeOverride: {
       baseViewBox: { ...leaf.baseViewBox },
       regions: leaf.regions.map(cloneRegion),
