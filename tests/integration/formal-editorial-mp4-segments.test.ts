@@ -14,6 +14,7 @@ import { sampleAttachedParticles } from '../../src/domain/particle-attachment';
 import { planEditorialCueRetime, planOccurrenceSound } from '../../src/domain/services/EditorialCueRetimeService';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { sequenceSubtitleCaptions } from '../../src/domain/services/EditorialPresentationService';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
@@ -281,7 +282,8 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
           const pose = evaluated.layers.find(row => row.id === layer.id);
           return layer.particleEmitter && pose ? sampleAttachedParticles(renderingProject, pos.shot!, layer, pose, evaluated.timeMs) : [];
         });
-        const offset = Math.round(evaluated.layers[1]!.x) + particles.reduce((n, sprite) => n + 17 + Math.round(sprite.x + sprite.y), 0);
+        const caption = sequenceSubtitleCaptions(renderingProject, request.timeMs)?.length ? 41 : 0;
+        const offset = caption + Math.round(evaluated.layers[1]!.x) + particles.reduce((n, sprite) => n + 17 + Math.round(sprite.x + sprite.y), 0);
         const data = Uint8Array.from({ length: 1024 }, (_, i) => i % 4 === 3 ? 255 : (i + request.timeMs * 7 + offset) % 255);
         if (request.rgbaAttemptId) {
           rawFrames++;
@@ -388,6 +390,16 @@ it('reuses qualified encoded pictures after a formal second-appearance SFX adopt
     expectEncodedPictureReuse(remixed);
     expect(await decoded(remixed.outputPath, 'v')).toBe(video);
     expect(await decoded(remixed.outputPath, 'a')).toBe(await decoded(early.outputPath, 'a'));
+    const subtitleService = serviceFor('subtitles', true);
+    const withCaption = (visible: boolean) => ProjectSchema.parse({ ...project,
+      editorialSequences: project.editorialSequences!.map(sequence => ({ ...sequence, subtitleCues: visible
+        ? [{ id: randomUUID(), startMs: 2200, endMs: 2600, text: 'Second cut' }] : [] })) });
+    const captioned = await deliver('with-caption', withCaption(true), subtitleService);
+    const cleared = await deliver('without-caption', withCaption(false), subtitleService);
+    expect(cleared.result.exportStats).toMatchObject({ encodedReuseFrames: 96, encoderInputFrames: 24 });
+    expect(await decoded(cleared.outputPath, 'v')).toBe(video);
+    expect(await decoded(captioned.outputPath, 'v')).not.toBe(video);
+    expect(await decoded(cleared.outputPath, 'a')).toBe(await decoded(captioned.outputPath, 'a'));
     const selected = await deliver('selected-5s', earlier, warm, fullRange);
     expectEncodedPictureReuse(selected);
     expect(await decoded(selected.outputPath, 'v')).toBe(video);

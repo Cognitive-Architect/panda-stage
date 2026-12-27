@@ -152,7 +152,7 @@ type FrozenMediaContent =
 export type FrozenExportMedia =
   | { assetId: string; kind: 'image'; mimeType: 'image/png' | 'image/jpeg' | 'image/svg+xml'; bytes: Uint8Array<ArrayBuffer> }
   | ({ assetId: string; kind: 'audio'; mimeType: 'audio/mpeg' | 'audio/wav' } & FrozenMediaContent)
-  | ({ assetId: string; kind: 'video'; mimeType: 'video/mp4' | 'video/quicktime' | 'video/webm' } & FrozenMediaContent);
+  | ({ assetId: string; kind: 'video'; mimeType: 'video/mp4' | 'video/quicktime' | 'video/webm'; verifiedOnRead?: string } & FrozenMediaContent);
 
 export async function readFrozenMediaBytes(media: { bytes?: Uint8Array; readBytes?(): Promise<Uint8Array> }): Promise<Uint8Array> {
   const bytes = media.bytes ?? await media.readBytes?.();
@@ -198,7 +198,8 @@ export async function readVerifiedExportMedia(candidate: ExportPreparationCandid
     if (entry.kind === 'image' && (entry.mimeType === 'image/png' || entry.mimeType === 'image/jpeg' || entry.mimeType === 'image/svg+xml')) {
       media.push({ ...meta, kind: 'image', mimeType: entry.mimeType, bytes: await readBytes() });
     } else if (entry.kind === 'video' && (entry.mimeType === 'video/mp4' || entry.mimeType === 'video/quicktime' || entry.mimeType === 'video/webm')) {
-      media.push({ ...meta, kind: 'video', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) });
+      media.push({ ...meta, kind: 'video', mimeType: entry.mimeType, ...(lazy
+        ? { readBytes, verifiedOnRead: entry.sha256 } : { bytes: await readBytes() }) });
     } else if (entry.kind === 'audio' && (entry.mimeType === 'audio/mpeg' || entry.mimeType === 'audio/wav')) {
       media.push({ ...meta, kind: 'audio', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) });
     } else throw new Error('FROZEN_MEDIA_CHANGED');

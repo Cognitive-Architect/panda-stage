@@ -14,7 +14,8 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
  * reuse. The existing full-track / independent-segment guards stay unchanged. */
 export async function planEditorialSegmentQualification(candidate: FrozenExportInput['candidate'],
   renderer: string | undefined, encoder: string | undefined, fontEnvironment?: string,
-  signal?: AbortSignal, onClock?: (fromFrame: number, key: string) => void): Promise<EditorialSegmentPlan | undefined> {
+  signal?: AbortSignal, onClock?: (fromFrame: number, key: string) => void,
+  decodedVideos?: ReadonlySet<string>): Promise<EditorialSegmentPlan | undefined> {
   const scope = candidate.scope ?? { kind: 'project' as const };
   if (scope.kind === 'shot') return;
   const project = scope.kind === 'sequence' ? editorialView(candidate.project, scope.sequenceId) : candidate.project;
@@ -26,7 +27,7 @@ export async function planEditorialSegmentQualification(candidate: FrozenExportI
   const { durationMs, sampleDurationMs, startMs, shots } = resolveExportScope(project, scope);
   const settings = pictureSettings(candidate.renderSettings);
   const totalFrames = formalFrameCount(durationMs, settings.fps, sampleDurationMs);
-  const visual = visualManifest({ ...candidate, project }, shots, fontEnvironment);
+  const visual = visualManifest({ ...candidate, project }, shots, fontEnvironment, false, decodedVideos);
   const reason = visual.reason ?? (!renderer || !encoder ? 'missing-route-identity' :
     !('format' in settings) || settings.format !== 'mp4' || settings.width % 2 || settings.height % 2 ||
     candidate.actorDelivery || candidate.composition || candidate.stageSize || candidate.cameraMode !== 'static'
@@ -40,6 +41,8 @@ export async function planEditorialSegmentQualification(candidate: FrozenExportI
   const rows: Row[] = [];
   let current: Row | undefined;
   let samples: unknown[] = [];
+  let firstSampleMs = 0;
+  let lastSampleMs = 0;
   let bucket: number | undefined;
   const aligned = (startMs * settings.fps) % 1000 === 0;
   const origin = startMs * settings.fps / 1000;
@@ -51,7 +54,12 @@ export async function planEditorialSegmentQualification(candidate: FrozenExportI
     }
     if (common && current.eligibility === 'metadata-candidate') {
       current.dependencyKey = digest([common, current, samples]);
-      onClock?.(current.fromFrame, digest(samples));
+      // Explicit captions are evaluated on the output clock, not on the
+      // source Shot clock (which may be reversed or repeated). Keep the
+      // authored order, including cues spanning two chunks or a cut.
+      const captions = sequence.subtitleCues?.filter(cue =>
+        cue.startMs <= lastSampleMs && cue.endMs > firstSampleMs);
+      onClock?.(current.fromFrame, digest(captions ? [samples, captions] : samples));
     }
     rows.push(current);
     current = undefined;
@@ -92,6 +100,8 @@ export async function planEditorialSegmentQualification(candidate: FrozenExportI
       current.outgoingLastSourceMs = transition.outgoingTimeMs;
       current.transitionLastProgress = transition.progress;
     }
+    if (!samples.length) firstSampleMs = frame.sourceTimeMs!;
+    lastSampleMs = frame.sourceTimeMs!;
     samples.push([frame.sourceTimeMs, frame.shotLocalTimeMs, span.sourceInMs, span.sourceOutMs,
       span.rate, span.reverse, transition && [transition.kind, transition.direction, transition.progress, editorialTransitionWeights(transition.kind, transition.progress),
         transition.outgoingTimeMs, spans[span.index - 1]?.sourceInMs, spans[span.index - 1]?.sourceOutMs,

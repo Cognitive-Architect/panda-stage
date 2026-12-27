@@ -1,6 +1,7 @@
 import { frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { availableParallelism } from 'node:os';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
+import { editorialSequence } from '../../domain/selectors/editorialClock';
 import { ExportFrameLookahead, scheduleFrameHelper, startFrameHelpers } from './export-frame-lookahead';
 import { trackDrawingProgress } from './drawing-progress';
 import { hasSimpleEditorialCuts } from '../../shared/stage/direct-export-viewport';
@@ -2264,15 +2265,18 @@ export class ExportService {
       const mixedSegments = Boolean(videoSupply && !idle && !project.activeEditorialSequenceId &&
         'format' in settings && settings.format === 'mp4' && segmentPreference !== '0');
       const editorialSegments = !idle && segmentPreference !== '0' && editorialScope &&
-        !videoSupply && 'format' in settings && settings.format === 'mp4';
+        'format' in settings && settings.format === 'mp4';
       // Straight editorial cuts can pass the same resolved canvas as ordinary
       // MP4 shots. Blends and editorial text retain the composed PNG path.
+      // Empty explicit subtitles still suppress dialogue captions. Keep their
+      // composition route stable when the last cue is removed.
       const editorialRaw = editorialSegments && !!rgbaAttemptId && hasSimpleEditorialCuts(project) &&
+        editorialSequence(project)?.subtitleCues === undefined &&
         (exportScope?.kind !== 'sequence' || exportScope.sequenceId === project.activeEditorialSequenceId);
       const shotPayload = editorialSegments ? undefined : webmSegments ? 'png' : checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
-      if (!idleFrameResume && !input.candidate.stageSize && !restoredVideo && (!videoSupply || mixedSegments) && !h264Encoder && !this.renderer.directTargetOutput &&
+      if (!idleFrameResume && !input.candidate.stageSize && !restoredVideo && (!videoSupply || mixedSegments || editorialSegments) && !h264Encoder && !this.renderer.directTargetOutput &&
           this.visualIntermediate?.active && (shotPayload || mixedSegments || editorialSegments || segmentPreference === '1') &&
           process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
           adapter.getResumeEncoderIdentity && (webmSegments || (adapter.encodeIndependentMp4Segment &&
@@ -2287,7 +2291,7 @@ export class ExportService {
         const route = JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath, ...(editorialRaw ? [packed ? 'rgb24' : 'rgba'] : [])]);
         const plan = encoder ? editorialSegments
           ? await planEditorialMp4Segments(input, record.totalFrames, route, encoder, signal,
-            this.visualIntermediate.subtitleEnvironment, audioMixPlan)
+            this.visualIntermediate.subtitleEnvironment, audioMixPlan, videoSupply)
           : webmSegments
           ? await planIndependentWebmSegments(input, frameSchedule(), record.totalFrames, route, encoder, shots, signal,
             this.visualIntermediate.subtitleEnvironment) : mixedSegments
@@ -2345,7 +2349,8 @@ export class ExportService {
                 joinIndependentMp4Segments: adapter.joinIndependentMp4Segments!.bind(adapter),
               },
               fs: this.fileSystem, signal, render: io => renderAttempt(io, schedule.frames),
-              verifyRoute: () => Boolean(this.visualIntermediate?.active) && rendererPath === this.renderer.visualCacheIdentity,
+              verifyRoute: () => Boolean(this.visualIntermediate?.active) && rendererPath === this.renderer.visualCacheIdentity &&
+                (!editorialSegments || !videoSupply?.getDiagnostics().length),
             });
             const first = schedule.layout[0];
             if (webm) {
