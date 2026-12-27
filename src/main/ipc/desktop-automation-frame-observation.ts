@@ -1852,8 +1852,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         // The private full-contour lane uses the existing formal Stage size
         // override with the exact output dimensions prepared for this lane.
         // No fit, camera change, snapshot mutation or reusable public raster.
+        // Automatic follow keeps the complete panorama for reframing. Restrict
+        // repaint eligibility to this private capture, never the shared freeze.
+        const follow = job.followTargets?.length && !editorial && !job.region && !cmd.layerIds;
         const capture = job.silhouetteStageSize ? { ...frozen,
-          candidate: { ...frozen.candidate, stageSize: job.silhouetteStageSize } } : frozen;
+          candidate: { ...frozen.candidate, stageSize: job.silhouetteStageSize } }
+          : follow ? { ...frozen, followObservation: true as const } : frozen;
         const native = job.silhouetteWindow
           ? exporter.startPngSequenceExport(capture, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region, true)
           : exporter.startPngSequenceExport(capture, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);

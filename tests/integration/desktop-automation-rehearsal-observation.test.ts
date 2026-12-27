@@ -947,6 +947,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
         ] }] } } };
     expect((await run('rehearsal', { session, action: tracked })).ok).toBe(true);
     await observation.whenSettled(trackedId);
+    expect(loads.at(-1)).not.toHaveProperty('followObservation'); // manual crop track only
     const beforeTracked = (await run('job.status', { jobId: trackedId })).data.candidates[0];
     const trackedShift = { ...tracked, jobId: randomUUID(), continuous: {
       startFrame: 21, endFrame: 35, reuseOf: trackedId, follow: { ...tracked.continuous.follow,
@@ -992,12 +993,19 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(renderedTimes).toHaveLength(beforeResize);
 
     if (!testAudio) {
+      const beforeFollow = loads.length;
       const methodSource = { ...tracked, jobId: randomUUID(), candidateIds: continuousCandidates.slice(0, 3), continuous: {
         startFrame: 20, endFrame: 22, alignFootContactLayerId: IDS.layerChar,
         follow: { width: 2, height: 2, targets: [{ layerId: IDS.layerChar }] },
       } };
       expect((await run('rehearsal', { session, action: methodSource })).ok).toBe(true);
       await observation.whenSettled(methodSource.jobId);
+      const followLoads = loads.slice(beforeFollow);
+      expect(followLoads.length).toBeGreaterThan(0);
+      for (const request of followLoads) {
+        expect(request).toHaveProperty('followObservation', true);
+        expect(request.observationRegion).toBeUndefined(); // keep the original full view available
+      }
       const method = (await run('job.status', { jobId: methodSource.jobId })).data.reusableFollowMethod;
       expect(method).toEqual({ version: 1, kind: 'three-view-foot-follow', widthRatio: 1, heightRatio: 1 });
 

@@ -88,6 +88,45 @@ describe('guarded hidden Stage dirty pixels', () => {
     expect(scene.pixels).toEqual(scene.reference());
   });
 
+  it('discards hidden pixels after context loss and starts the restored canvas with a full draw', () => {
+    const scene = plate(), painter = new StageDirtyRectPainter();
+    const draw = () => painter.draw([scene.layer], 'follow');
+    draw();
+    expect(draw().mode).toBe('reused');
+    scene.pixels.fill(0);
+    scene.events.get('contextlost')?.();
+    expect(painter.rasterPatch()).toBeUndefined();
+    expect(draw).toThrow(/context lost/i);
+    scene.events.get('contextrestored')?.();
+    expect(draw().mode).toBe('full');
+    expect(scene.pixels).toEqual(scene.reference());
+    expect(draw().mode).toBe('reused');
+    painter.reset();
+    expect(scene.events.size).toBe(0);
+  });
+
+  it('covers both raster edges when the cache inside a moving group rounds up before magnification', () => {
+    const scene = plate(), painter = new StageDirtyRectPainter();
+    const actor = scene.world.children[1]!;
+    actor.area = row(5, 3, 16, 6);
+    actor.getClientRect = () => ({ ...actor.area, width: 1.25 * 8 });
+    let available = true;
+    const cached = Object.assign(new SceneNode('Group'), {
+      isCached: () => true,
+      _getCanvasCache: () => available ? { x: 0, y: 0, scene: { width: 2, height: 6, pixelRatio: 1 } } : undefined,
+      _transformedRect: (local: Row) => row(actor.area.x, 3, local.width * 8, local.height),
+    });
+    actor.children.push(cached);
+    painter.draw([scene.layer], 'follow');
+    actor.move(50);
+    painter.draw([scene.layer], 'follow');
+    expect(scene.pixels).toEqual(scene.reference());
+    available = false;
+    actor.move(25);
+    expect(painter.draw([scene.layer], 'follow').mode).toBe('full');
+    expect(scene.pixels).toEqual(scene.reference());
+  });
+
   it('falls back on reordered survivors, custom drawing, masks and a changed scope', () => {
     const scene = plate(), painter = new StageDirtyRectPainter();
     expect(painter.draw([scene.layer], 'job-a').mode).toBe('full');

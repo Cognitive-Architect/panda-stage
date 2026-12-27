@@ -4,7 +4,8 @@ type Rect = { x: number; y: number; width: number; height: number };
 type Value = string | number | boolean | null | undefined | HTMLImageElement | HTMLCanvasElement | readonly number[];
 type Props = ReadonlyMap<string, Value>;
 type SceneNode = Konva.Node & { getChildren?(): readonly SceneNode[] };
-type NodeSignature = { node: SceneNode; props: Props; cached: boolean; children: readonly NodeSignature[] };
+type CachedRaster = { x: number; y: number; scene: { width: number; height: number; pixelRatio: number } };
+type NodeSignature = { node: SceneNode; props: Props; cache?: CachedRaster; children: readonly NodeSignature[] };
 type Item = { signature: NodeSignature; bounds: Rect | null };
 type StaticLabel = { node: SceneNode; props: Props; index: number };
 type Scene = {
@@ -60,17 +61,39 @@ function readSignature(node: SceneNode): NodeSignature | null {
     if (!signature) return null;
     children.push(signature);
   }
-  return { node, props, children, cached: node.isCached() };
+  if (!node.isCached()) return { node, props, children };
+  // Konva draws this bitmap, whose rounded local extent can exceed the
+  // geometry by many screen pixels under zoom. Unknown cache formats opt out.
+  const cache: CachedRaster | undefined = node._getCanvasCache?.();
+  if (!cache?.scene || typeof node._transformedRect !== 'function' ||
+    ![cache.scene.width, cache.scene.height, cache.scene.pixelRatio].every(value => Number.isFinite(value) && value > 0)) return null;
+  return { node, props, children, cache };
 }
 
 function sameSignature(a: NodeSignature, b: NodeSignature): boolean {
-  return a.node === b.node && a.cached === b.cached && sameProps(a.props, b.props) &&
+  return a.node === b.node && a.cache === b.cache && sameProps(a.props, b.props) &&
     a.children.length === b.children.length &&
     a.children.every((child, i) => sameSignature(child, b.children[i]!));
 }
 
-function physicalBounds(node: SceneNode, ratio: number, width: number, height: number): Rect | null | undefined {
-  const bounds = node.getClientRect();
+function includeCachedPixels(bounds: Rect, { node, cache, children }: NodeSignature): void {
+  if (!cache) {
+    for (const child of children) includeCachedPixels(bounds, child);
+    return;
+  }
+  const { x, y, scene } = cache;
+  const raster = node._transformedRect({ x, y, width: scene.width / scene.pixelRatio, height: scene.height / scene.pixelRatio });
+  const right = Math.max(bounds.x + bounds.width, raster.x + raster.width);
+  const bottom = Math.max(bounds.y + bounds.height, raster.y + raster.height);
+  bounds.x = Math.min(bounds.x, raster.x);
+  bounds.y = Math.min(bounds.y, raster.y);
+  bounds.width = right - bounds.x;
+  bounds.height = bottom - bounds.y;
+}
+
+function physicalBounds(signature: NodeSignature, ratio: number, width: number, height: number): Rect | null | undefined {
+  const bounds = { ...signature.node.getClientRect() };
+  includeCachedPixels(bounds, signature);
   if (![bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite) || bounds.width < 0 || bounds.height < 0) return undefined;
   // Include rasterization fringe and whole device pixels. Bounds remain
   // conservative for fractional positioning and rotated cached groups.
@@ -123,7 +146,7 @@ function readScene(layer: Konva.Layer, scope: string, previous: Scene | null, al
       order.set(node, old);
       continue;
     }
-    const bounds = physicalBounds(node, ratio, canvas.width, canvas.height);
+    const bounds = physicalBounds(signature, ratio, canvas.width, canvas.height);
     if (bounds === undefined) return null;
     order.set(node, { signature, bounds });
   }
@@ -176,7 +199,25 @@ export class StageDirtyRectPainter {
   /** Null is an exact no-change draw; undefined needs full readback. */
   rasterPatch(): Rect | null | undefined { return this.patchBounds; }
 
-  reset(): void { this.previous = null; this.patchBounds = undefined; }
+  private surface?: HTMLCanvasElement;
+  private lost = false;
+  private invalidate(): void { this.previous = null; this.patchBounds = undefined; }
+  private readonly onLost = () => { this.lost = true; this.invalidate(); };
+  private readonly onRestored = () => { this.lost = false; this.invalidate(); };
+
+  reset(): void {
+    this.surface?.removeEventListener('contextlost', this.onLost);
+    this.surface?.removeEventListener('contextrestored', this.onRestored);
+    this.surface = undefined;
+    this.onRestored();
+  }
+
+  private checkSurface(canvas: HTMLCanvasElement): void {
+    if (this.lost || canvas.getContext('2d')?.isContextLost?.()) {
+      this.invalidate();
+      throw new Error('Hidden export Stage canvas context lost.');
+    }
+  }
 
   draw(layers: readonly Konva.Layer[], scope?: string): StageDirtyDraw {
     const layer = layers.length === 1 ? layers[0] : undefined;
@@ -185,7 +226,17 @@ export class StageDirtyRectPainter {
       for (const current of layers) current.draw();
       return { mode: 'full', pixelUpperBound: null };
     }
-    return this.drawLayer(layer, scope, false, () => layer.draw(), () => layer.drawScene());
+    const canvas = layer.getNativeCanvasElement();
+    if (this.surface !== canvas) {
+      this.reset();
+      this.surface = canvas;
+      canvas.addEventListener('contextlost', this.onLost);
+      canvas.addEventListener('contextrestored', this.onRestored);
+    }
+    this.checkSurface(canvas);
+    const result = this.drawLayer(layer, scope, false, () => layer.draw(), () => layer.drawScene());
+    this.checkSurface(canvas);
+    return result;
   }
 
   /** Product Preview uses Konva's existing normal RAF writer (including its
@@ -196,7 +247,7 @@ export class StageDirtyRectPainter {
 
   private drawLayer(layer: Konva.Layer, scope: string, allowStaticLabel: boolean, drawFull: () => void, drawScene: () => void): StageDirtyDraw {
     const previous = this.previous;
-    this.reset();
+    this.invalidate();
     const next = readScene(layer, scope, previous, allowStaticLabel);
     if (next && sameSurface(next, previous)) {
       const dirty = planDirtyRegions(previous, next);

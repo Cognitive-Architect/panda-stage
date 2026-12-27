@@ -786,7 +786,8 @@ export function ExportRendererApp(): React.JSX.Element {
         stageSize={formalRequest?.stageSize}
         drawMode={exportStageDrawMode}
         directOutput={directOutput}
-        dirtyRectScope={exportDirtyRects && exportStageDrawMode === 'explicit-sync' ? formalRequest?.jobId : undefined}
+        dirtyRectScope={(exportDirtyRects || formalRequest?.followObservation) && exportStageDrawMode === 'explicit-sync'
+          ? formalRequest?.jobId : undefined}
         onError={handleStageError}
         onReady={handleStageReady}
         project={project}
