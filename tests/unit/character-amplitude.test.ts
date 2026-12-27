@@ -35,11 +35,12 @@ import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 
-it('native Character Agent and actual curve-panel select two tracks, preview and adopt without extra Undo', async () => {
+// #2278
+it.each(['linear', 'ease-in-out'] as const)('native Character Agent and curve panel preview and apply two %s tracks with one Undo', async interpolationToNext => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
   const {project,layerId}=animationCoreFixture(), shot=project.shots[0]!, layer=shot.layers.find(row=>row.id===layerId)!;
   const originalTrack=layer.shotMotion!.tracks[0]!;
-  const keys=[0,4,8,12,16].map((frame,i)=>({timeMs:frameTimeMs(frame),value:[0,10,30,20,40][i]!,interpolationToNext:'linear' as const}));
+  const keys=[0,4,8,12,16].map((frame,i)=>({timeMs:frameTimeMs(frame),value:[0,10,30,20,40][i]!,interpolationToNext}));
   layer.shotMotion!.tracks=[{...originalTrack,keys},{target:{kind:'layer',layerId},property:'transform.offsetX',keys}];
   const valid=ProjectSchema.parse(project);
   editor.open('character-native.pandastage',valid);

@@ -265,16 +265,18 @@ export function editAnimationPropertyRange(
     candidate === track ? { ...track, keys } : candidate), checkTimes);
 }
 
-/** Same exact frame-grid interpolation for an instance-private action-source track. */
-export function refineLinearInteriorAmplitude(originalKeys: readonly AnimationKey[], startMs: number, endMs: number, factor: number): AnimationKey[] {
+/** Scale interior keys against the straight endpoint baseline. Built-in easing
+ * is evaluated between keys, so its shape and timing can stay exactly as authored. */
+export function refineInteriorAmplitude(originalKeys: readonly AnimationKey[], startMs: number, endMs: number, factor: number): AnimationKey[] {
   if (!Number.isFinite(factor) || factor < 0 || !isValidFrameTime(startMs) || !isValidFrameTime(endMs))
     throw Error('所选属性幅度不可编辑。');
   const start = originalKeys.findIndex(key => key.timeMs === startMs);
   const end = originalKeys.findIndex(key => key.timeMs === endMs);
   if (start < 0 || end - start < 2) throw Error('请选择含中间键的完整起止区段。');
   const selected = originalKeys.slice(start, end + 1);
-  if (selected.slice(0, -1).some(key => key.interpolationToNext !== 'linear' || key.curveToNext) ||
-      selected.slice(1, -1).some(key => key.dialogueAnchorId)) throw Error('非线性或锁定对白锚点不能进行此幅度精修。');
+  if (selected.slice(0, -1).some(key => key.interpolationToNext === 'step' || key.curveToNext))
+    throw Error('所选段含保持帧或自定义曲线，请缩小幅度精修范围。');
+  if (selected.slice(1, -1).some(key => key.dialogueAnchorId)) throw Error('不能修改锁定的对白锚点。');
   const left = selected[0]!, right = selected.at(-1)!;
   const first = animationFrameIndex(startMs), last = animationFrameIndex(endMs);
   const keys = originalKeys.map((key, index) => {
@@ -287,7 +289,7 @@ export function refineLinearInteriorAmplitude(originalKeys: readonly AnimationKe
   return keys;
 }
 
-/** Adjust deviations of a native linear interior from the fixed end-pose line.
+/** Adjust interior poses relative to the fixed end-pose line.
  * Keep every timestamp and endpoint segment outside the range exactly intact. */
 export function refineAnimationPropertyAmplitude(
   project: Project, address: Omit<AnimationPropertyKeyAddress, 'keyTimeMs'>,
@@ -300,7 +302,7 @@ export function refineAnimationPropertyAmplitude(
   if (!shot || !layer || !clip || !track || layer.locked || !address.property.startsWith('transform.') ||
       !Number.isFinite(factor) || factor < 0) throw Error('所选属性幅度不可编辑。');
   if (endMs > shot.durationMs) throw Error('区段超出镜头。');
-  const keys = refineLinearInteriorAmplitude(track.keys, startMs, endMs, factor);
+  const keys = refineInteriorAmplitude(track.keys, startMs, endMs, factor);
   if (keys.every((key, i) => key === track.keys[i])) return project;
   return commitTrackChanges(project, shot, layer, clip.tracks.map(row => row === track ? { ...track, keys } : row),
     keys.filter(key => key.timeMs >= startMs && key.timeMs <= endMs).map(key => key.timeMs));

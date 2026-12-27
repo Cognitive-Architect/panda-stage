@@ -1,4 +1,4 @@
-import { refineLinearInteriorAmplitude } from './AnimationPropertyCurveService';
+import { refineInteriorAmplitude } from './AnimationPropertyCurveService';
 import { PrivateCharacterSourceAmplitudeSchema, type PrivateCharacterSourceAmplitude } from '../models/characterAmplitude';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { readShotTake } from './RehearsalChanges';
@@ -1368,16 +1368,16 @@ export function refineCharacterActionInstanceSourceAmplitude(project: Project, e
     const bone = target.kind === 'character-bone' ? rig.bones?.find(row => row.id === target.boneId) : undefined;
     if ((!part && !bone) || (part && protectedParts.has(part.partId)) ||
         (bone?.partId && protectedParts.has(bone.partId))) throw Error('所选分件或骨骼不存在或受脸部控制保护。');
-    const owner = target.kind === 'character-part' ? target.partId : { boneId: target.boneId };
-    const tracks = actionPartTracksAsAnimationTracks(action, context.layer.id, owner);
-    const track = tracks.find(row => row.property === property);
+    const track = target.kind === 'character-part'
+      ? action.tracks.find(row => row.partId === target.partId && row.property === property)
+      : action.boneTracks?.find(row => row.boneId === target.boneId && row.property === property);
     const start = expectedKeys[0]!.timeMs, end = expectedKeys.at(-1)!.timeMs;
     if (!track || stableReceiptJson(track.keys.filter(key => key.timeMs >= start && key.timeMs <= end)) !== stableReceiptJson(expectedKeys) ||
         expectedKeys.some((key, index) => !isValidFrameTime(key.timeMs) || !isCharacterActionSourceFrameEditable(context.mapping, actionSourceFrameIndex(key.timeMs)) ||
           (characterActionSourceFrameShotTime(context.event, context.mapping, actionSourceFrameIndex(key.timeMs)) === null &&
             !(index === expectedKeys.length - 1 && key.timeMs === context.mapping.sourceStartMs + context.event.endMs - context.event.startMs))))
       throw Error('实际动作源关键帧已变化或不在可见源范围。');
-    const keys = refineLinearInteriorAmplitude(track.keys, start, end, factor);
+    const keys = refineInteriorAmplitude(track.keys, start, end, factor);
     // Additive blend subtracts its reference pose globally. An edited interior
     // reference would change every evaluated sample, including unchanged endpoints.
     if (context.event.blendMode === 'additive' && context.event.referenceTimeMs !== undefined &&
@@ -1386,7 +1386,10 @@ export function refineCharacterActionInstanceSourceAmplitude(project: Project, e
     if (bone && property === 'transform.rotationDeg' && keys.some(key => key.timeMs > start && key.timeMs < end &&
         clampCharacterBonePoseRotation(bone, key.value) !== key.value)) throw Error('幅度超出骨骼旋转约束。');
     if (keys.every((key, i) => key === track.keys[i])) continue;
-    action = replaceActionSourceTargetTracks(action, owner, tracks.map(row => row === track ? { ...row, keys } : row));
+    // Amplitude only changes existing keys. Keep sibling order and per-track metadata.
+    action = target.kind === 'character-part'
+      ? { ...action, tracks: action.tracks.map(row => row === track ? { ...row, keys } : row) }
+      : { ...action, boneTracks: action.boneTracks?.map(row => row === track ? { ...row, keys } : row) };
   }
   if (action === context.action) return project;
   return replaceCharacterActions(project, context.character, (context.character.actions ?? []).map(row => row.id === action.id ? action : row));
