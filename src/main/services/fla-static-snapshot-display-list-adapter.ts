@@ -2243,7 +2243,7 @@ function classicMotionFramePairRejectionReason(
 
 type RigCalculationResult<T> =
   | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly message: string; readonly fromObjectMotion?: true };
+  | { readonly ok: false; readonly message: string; readonly fromObjectMotion?: true; readonly budgetExceeded?: true };
 
 interface RigEvaluationContext {
   readonly timelineXml: string;
@@ -2432,7 +2432,7 @@ function rigMotionParentPoses(
   const parentLayerIndex = startParent.value;
   if (parentLayerIndex === null) return { ok: true, value: null };
   if (ancestry.length > MAX_RIG_PARENT_DEPTH) {
-    return { ok: false, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
+    return { ok: false, budgetExceeded: true, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
   }
   const start = evaluateRigLayerObjectMatrix(context, parentLayerIndex, Number(startFrame.attributes.index), ancestry);
   if (!start.ok) return start;
@@ -2504,7 +2504,7 @@ function evaluateRigLayerObjectMatrix(
       return { ok: false, message: `Rig parent cycle detected at layer ${cyclicDependency}` };
     }
     if (cached.maxParentDepth > 0 && ancestry.length + cached.maxParentDepth > MAX_RIG_PARENT_DEPTH) {
-      return { ok: false, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
+      return { ok: false, budgetExceeded: true, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
     }
     return { ok: true, value: cached };
   }
@@ -2622,7 +2622,7 @@ function computeRigLayerObjectMatrix(
     };
   }
   if (nextAncestry.length > MAX_RIG_PARENT_DEPTH) {
-    return { ok: false, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
+    return { ok: false, budgetExceeded: true, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
   }
   const parentAtStart = evaluateRigLayerObjectMatrix(context, parent.value, span.index, nextAncestry);
   if (!parentAtStart.ok) return parentAtStart;
@@ -2683,7 +2683,7 @@ function applyRigCorrectionToElements(
   if (parent.value === null) return { ok: true, value: elements };
   const ancestry = [layerIndex];
   if (ancestry.length > MAX_RIG_PARENT_DEPTH) {
-    return { ok: false, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
+    return { ok: false, budgetExceeded: true, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
   }
   const parentAtStart = evaluateRigLayerObjectMatrix(context, parent.value, frameSpanStart, ancestry);
   if (!parentAtStart.ok) return parentAtStart;
@@ -3362,6 +3362,7 @@ function buildGraphicFrameContext(
         synchronizedElements,
       );
       if (!riggedElements.ok) {
+        if (riggedElements.budgetExceeded) return fail('BUDGET_EXCEEDED', riggedElements.message);
         if (!riggedElements.fromObjectMotion) {
           return fail('RENDER_FAILED', `Graphic frame ${frameIndex} has unsupported Rig parenting: ${riggedElements.message}`);
         }
@@ -3405,7 +3406,10 @@ function buildGraphicFrameContext(
         frameIndex,
         [selection.layerIndex],
       );
-      if (!rigParentPoses.ok) return rejectTween(rigParentPoses.message);
+      if (!rigParentPoses.ok) {
+        return rigParentPoses.budgetExceeded
+          ? fail('BUDGET_EXCEEDED', rigParentPoses.message) : rejectTween(rigParentPoses.message);
+      }
       const syncFirstFrames = classicMotionSyncFirstFrames(indexedLayer.spans, startSpan);
       if (!syncFirstFrames.ok) return rejectTween(syncFirstFrames.message);
       const sourceRotationResult = classicMotionRotationForFrame(startFrame);
@@ -4068,16 +4072,19 @@ function* adaptFlaXflDisplaySourceSteps(
       `graphic:${shell.sourceLibraryItemName}`,
       state,
     );
-    if (!parsed.ok) {
-      if (shell.symbolType && shell.symbolType !== 'graphic') continue;
-      return parsed;
-    }
+    if (!parsed.ok && parsed.code === 'BUDGET_EXCEEDED') return parsed;
+    if (!parsed.ok && shell.symbolType && shell.symbolType !== 'graphic') continue;
+    // A broken frame in a sibling must not prevent opening an unrelated
+    // Graphic. Keep the failure on the frame so every actual consumer sees it.
+    const frameContext = parsed.ok ? parsed.value : {
+      frameIndex: 0, layers: [], unsupportedDisplayReason: parsed.message,
+    };
     const definition: FlaGraphicSymbolDefinition = {
       kind: 'graphic',
       libraryItemName: shell.sourceLibraryItemName,
       sourceFrameCount: shell.frameCount,
       ...(shell.scale9Grid ? { scale9Grid: shell.scale9Grid } : {}),
-      frameContext: parsed.value,
+      frameContext,
     };
     const descriptor = {
       ...definition,
@@ -4085,7 +4092,7 @@ function* adaptFlaXflDisplaySourceSteps(
       userLabel: shell.userLabel,
       frameCount: shell.frameCount,
       frameSpanIndex: shell.frameSpanIndex,
-      hasNestedSymbol: countNestedSymbols(parsed.value.layers.flatMap((layer) => layer.elements)),
+      hasNestedSymbol: countNestedSymbols(frameContext.layers.flatMap((layer) => layer.elements)),
       hasPotentialDisplayElements: timelineHasPotentialDisplayElements(shell.frameSpanIndex),
       timelineXml: shell.timelineXml,
       ...(shell.movieClipHasScript ? { movieClipHasScript: true } : {}),
