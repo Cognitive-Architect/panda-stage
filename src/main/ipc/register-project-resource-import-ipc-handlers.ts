@@ -123,6 +123,7 @@ export function registerProjectResourceImportIpcHandlers(
           const result = await dependencies.importAssets(scope.projectRoot, {
             name: 'asset.import', session: { projectId: scope.projectId, instanceId: scope.openInstanceId },
             expectedRevision: scope.baseRevision, paths: [selected.source], expectedSourceVersion: selected.selectedVersion, referenceRange,
+            ...(request.videoFrames ? { videoFrames: request.videoFrames } : {}),
           });
           return contract.response.parse({ status: 'media-import', result });
         }

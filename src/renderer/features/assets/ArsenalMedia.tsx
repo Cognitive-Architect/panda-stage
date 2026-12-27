@@ -9,6 +9,7 @@ import { timelineUiStore } from '../timeline/timelineUiStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui';
 import { buildWaveformPeaks } from '../timeline/audioWaveformGeometry';
+import { importLibraryAnimation } from './importLibraryAnimation';
 import { ArsenalSequence, sequenceTitle } from './ArsenalSequence';
 import { ArsenalPsd } from './ArsenalPsd';
 import { AssetAudioPreview } from './AssetAudioPreview';
@@ -24,8 +25,8 @@ type Selection = Pick<Item, 'relativePath' | 'sourceVersion'> & { referenceRange
 type ImportScope = { libraryToken: string; locked: boolean; onBusy(value: boolean): void };
 export type MediaControls = ImportScope & { invoke(operation: FlaLibraryOperation): Promise<FlaLibraryResult | null> };
 
-export function AdoptMedia({ libraryToken, selection, audioRange, locked, onBusy }: ImportScope & {
-  selection: Selection; audioRange?: ReferenceMediaRange;
+export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, locked, onBusy }: ImportScope & {
+  selection: Selection; audioRange?: ReferenceMediaRange; timedVideo?: boolean;
 }) {
   const [adopted, setAdopted] = useState<{ id: string; instance: number; kind: 'image' | 'audio' }>();
   const [message, setMessage] = useState('');
@@ -61,7 +62,7 @@ export function AdoptMedia({ libraryToken, selection, audioRange, locked, onBusy
       }
     } catch (e) { setError(e instanceof Error ? e.message : '无法放入镜头。'); }
   }
-  async function adopt() {
+  async function adopt(asFrames = false) {
     if (pending.current || locked) return;
     const current = editorProjectStore.getSnapshot();
     const openInstanceId = editorProjectStore.getProjectInstanceId();
@@ -71,6 +72,10 @@ export function AdoptMedia({ libraryToken, selection, audioRange, locked, onBusy
     setError('');
     setMessage('正在导入');
     try {
+      if (asFrames) {
+        setMessage(await importLibraryAnimation(libraryToken, selection, true));
+        return;
+      }
       const response = await window.pandaStage.projectResourceImport.library!({ kind: 'media-import', libraryToken, ...selection,
         scope: { projectRoot: current.projectRoot, projectId: current.project.id, baseRevision: current.revision, openInstanceId } });
       if (editorProjectStore.getProjectInstanceId() !== openInstanceId) return;
@@ -95,7 +100,9 @@ export function AdoptMedia({ libraryToken, selection, audioRange, locked, onBusy
   return <>
     {adopted ? <Button disabled={locked} onClick={place} title={adopted.kind === 'audio' ? '从播放头放入当前镜头' : '从镜头开头居中显示'}>
       {adopted.kind === 'audio' ? '放入音效' : '放入镜头'}</Button>
-      : <Button disabled={locked} onClick={() => void adopt()}>{selection.referenceRange ? '导入选段' : audioRange ? '导入原声' : '导入素材'}</Button>}
+      : <Button disabled={locked} variant={timedVideo ? 'secondary' : undefined} title={timedVideo ? '作为视频参考导入' : undefined}
+          onClick={() => void adopt()}>{selection.referenceRange ? '导入选段' : audioRange ? '导入原声' : '导入素材'}</Button>}
+    {timedVideo && <Button disabled={locked} title="从播放头放入逐帧画面，不含声音" onClick={() => void adopt(true)}>逐帧入镜</Button>}
     {message && <span role="status">{message}</span>}
     {error && <span role="alert">{error}</span>}
   </>;
@@ -236,6 +243,7 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
       {changed ? <Button variant="secondary" disabled={!draft || scope.locked}
         title={draft ? undefined : '结束时间需晚于开始时间，单段最长 60 秒'} onClick={() => setRange(draft)}>预览选段</Button>
         : preview && <AdoptMedia key={JSON.stringify(range)} {...scope} audioRange={kind === 'audio' ? range : undefined}
+          timedVideo={kind === 'video' && Boolean(preview.frameCount)}
           selection={{ relativePath, sourceVersion, ...(kind === 'video' && range ? { referenceRange: range } : {}) }} />}
     </div>
   </section>;

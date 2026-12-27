@@ -1,0 +1,37 @@
+import type { ReferenceMediaRange } from '../../../shared/asset-import-api';
+import type { ImageSequenceImport } from '../../../shared/library-image-sequence-api';
+import { editorProjectStore } from '../../stores/EditorProjectStore';
+import { shotStore } from '../../stores/shotStore';
+import { timelineUiStore } from '../timeline/timelineUiStore';
+
+type LibraryClip = Pick<ImageSequenceImport, 'frames' | 'fps'> | {
+  relativePath: string; sourceVersion: string; referenceRange?: ReferenceMediaRange;
+};
+
+export async function importLibraryAnimation(libraryToken: string, selection: LibraryClip, place: boolean) {
+  const snapshot = editorProjectStore.getSnapshot();
+  const openInstanceId = editorProjectStore.getProjectInstanceId();
+  const shotId = shotStore.getCurrentShotId();
+  if (!snapshot?.projectRoot || openInstanceId == null) throw Error('请先打开工程。');
+  if (place && !shotId) throw Error('请先选择镜头。');
+  const startTimeMs = Math.round(timelineUiStore.getSnapshot().currentTimeMs);
+  const placement = place && shotId ? { shotId, startTimeMs } : undefined;
+  const scope = { projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, openInstanceId, baseRevision: snapshot.revision };
+  const lease = editorProjectStore.acquireProjectOperationLease({ ...scope, revision: snapshot.revision });
+  try {
+    const reply = await window.pandaStage.projectResourceImport.library!('frames' in selection
+      ? { kind: 'sequence-import', libraryToken, scope, imageSequence: { ...selection, ...(placement && { placement }) } }
+      : { kind: 'media-import', libraryToken, scope, ...selection, videoFrames: { placement } });
+    if (reply.status === 'error') throw Error(reply.message);
+    if (reply.status !== 'media-import') throw Error('请核对导入结果。');
+    const result = reply.result;
+    if (!result.ok) throw Error(result.error.message);
+    if (result.status === 'cancelled') return '';
+    if (!result.projectChanged) throw Error('动画未保存，请检查素材和工程。');
+    editorProjectStore.acceptSavedProjectCommand(lease, result.project, result.savedRevision,
+      'frames' in selection ? '导入图片序列' : '导入逐帧动画');
+    return place ? '已入镜' : '已存为动画';
+  } finally {
+    editorProjectStore.releaseProjectOperationLease(lease);
+  }
+}

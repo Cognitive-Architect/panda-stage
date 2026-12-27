@@ -1,5 +1,5 @@
 import { AssetImportResponseSchema } from './asset-import-api';
-import { ImageSequenceImport } from './library-image-sequence-api';
+import { ImageSequenceImport, VideoFramesImport } from './library-image-sequence-api';
 import { LibraryMediaSelection, ArsenalTransferReportSchema, FlaLibraryOperationSchema, FlaLibraryResultSchema } from './fla-library-api';
 import { MuseSearchRequestSchema, MuseSearchResultSchema } from './muse-search-api';
 import { z } from 'zod';
@@ -129,7 +129,8 @@ export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('shelf-transfer'), ...NativeScope, mode: z.enum(['backup', 'restore', 'relocate']),
     plan: z.uuid().optional(), apply: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
     sampleOffset: z.int().nonnegative().optional(), issueOffset: z.int().nonnegative().optional() }),
-  LibraryMediaSelection.extend({ kind: z.literal('media-import'), ...NativeScope, scope: MediaScope }),
+  LibraryMediaSelection.extend({ kind: z.literal('media-import'), ...NativeScope, scope: MediaScope,
+    videoFrames: VideoFramesImport.optional() }),
   z.strictObject({ kind: z.literal('sequence-import'), ...NativeScope, scope: MediaScope, imageSequence: ImageSequenceImport }),
   z.strictObject({ kind: z.literal('shelf-open'), ...NativeScope, plan: z.uuid() }),
   Browse.extend(NativeScope),

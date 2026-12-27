@@ -2,9 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, ArrowRightLeft, ChevronFirst, ChevronLast, ChevronLeft, ChevronRight, Pause, Play, RotateCcw, Scissors, Trash2 } from 'lucide-react';
 import { ANIMATION_MAX_FRAMES } from '../../../domain/models/animation';
 import type { ImageSequenceFrame, ImageSequencePage } from '../../../shared/library-image-sequence-api';
-import { editorProjectStore } from '../../stores/EditorProjectStore';
-import { shotStore } from '../../stores/shotStore';
-import { timelineUiStore } from '../timeline/timelineUiStore';
+import { importLibraryAnimation } from './importLibraryAnimation';
 import { Button, IconButton } from '../../ui';
 import { leaf, loadCover } from './FlaPictureGrid';
 import type { MediaControls, MediaItem } from './ArsenalMedia';
@@ -91,36 +89,17 @@ function SequenceCut({ page, offset, setOffset, invoke, libraryToken, locked, on
   }
   async function adopt(place: boolean) {
     if (pending.current || locked || !valid) return;
-    const snapshot = editorProjectStore.getSnapshot();
-    const openInstanceId = editorProjectStore.getProjectInstanceId();
-    const shotId = shotStore.getCurrentShotId();
-    if (!snapshot?.projectRoot || openInstanceId == null) { setError('请先打开工程。'); return; }
-    if (place && !shotId) { setError('请先选择镜头。'); return; }
     play(false);
     pending.current = true;
     onBusy(true);
     setError('');
     setStatus('正在导入');
-    let lease;
     try {
-      const scope = { projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, openInstanceId, baseRevision: snapshot.revision };
-      lease = editorProjectStore.acquireProjectOperationLease({ ...scope, revision: snapshot.revision });
-      const startTimeMs = Math.round(timelineUiStore.getSnapshot().currentTimeMs);
-      const reply = await window.pandaStage.projectResourceImport.library!({ kind: 'sequence-import', libraryToken, scope,
-        imageSequence: { frames, fps, ...(place && shotId ? { placement: { shotId, startTimeMs } } : {}) } });
-      if (reply.status === 'error') throw Error(reply.message);
-      if (reply.status !== 'media-import') throw Error('请核对导入结果。');
-      const result = reply.result;
-      if (!result.ok) throw Error(result.error.message);
-      if (result.status === 'cancelled') { setStatus(''); return; }
-      if (!result.projectChanged) throw Error('动画未保存，请检查图片和工程。');
-      editorProjectStore.acceptSavedProjectCommand(lease, result.project, result.savedRevision, '导入图片序列');
-      setStatus(place ? '已入镜' : '已存为动画');
+      setStatus(await importLibraryAnimation(libraryToken, { frames, fps }, place));
     } catch (e) {
       setStatus('');
       setError(e instanceof Error ? e.message : '请核对导入结果。');
     } finally {
-      if (lease) editorProjectStore.releaseProjectOperationLease(lease);
       pending.current = false;
       onBusy(false);
     }
