@@ -691,6 +691,34 @@ it('authors a whole leg tremor in one undoable part edit and rolls back a bad la
   expect(snapshot().project).toEqual(before.project);
 });
 
+it.each(['range', 'keys'])('shifts synchronized limbs together by %s, keeping repeat selections and untouched parts stable', mode => {
+  const { project, shotId, layerId, partIds } = buildBoneFixture(3);
+  const session = open(project);
+  const snapshot = () => editorProjectStore.getSnapshot()!;
+  for (const partId of partIds) {
+    expect(run({ name: 'character.part.keyframe', session, shotId, layerId, partId, expectedRevision: snapshot().revision,
+      edit: { kind: 'upsert-many', keys: [125, 250].map(timeMs => ({ timeMs, values: { 'transform.offsetX': timeMs / 25 } })) },
+    })).toMatchObject({ ok: true });
+  }
+  const before = snapshot();
+  const spans = [0, 1, 0].map((index, i) => ({ layerId, id: 'part-' + i, startMs: 125, endMs: 250,
+    trackTarget: { kind: 'character-part', layerId, partId: partIds[index] },
+    ...(mode === 'keys' ? { keyTimesMs: [125, 250] } : {}) }));
+  const params = { session, shotId, expectedRevision: before.revision, deltaMs: 500, layerMotionSpans: spans };
+  const planned = run({ name: 'timeline.shift.plan', ...params });
+  if (!planned.ok) throw new Error(planned.message);
+  expect(planned.data).toMatchObject({ deltaMs: 500 });
+  expect(snapshot()).toBe(before);
+  expect(run({ name: 'timeline.shift.apply', ...params })).toMatchObject({ ok: true, data: { changed: true } });
+  const read = (partId: string) => run({ name: 'query', target: { kind: 'part-motion', shotId, layerId, partId, timeMs: 625 } });
+  for (const partId of partIds.slice(0, 2)) {
+    expect(read(partId)).toMatchObject({ ok: true, data: { timesMs: expect.arrayContaining([625, 750]) } });
+  }
+  expect(read(partIds[2]!)).toMatchObject({ ok: true, data: { timesMs: expect.arrayContaining([125, 250]) } });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(snapshot().project).toEqual(before.project);
+});
+
 it('authors a shot-local part transform and copies a pose without addressing an action source', () => {
   const fixture = buildBoneFixture(2);
   const { shotId, layerId } = fixture;
