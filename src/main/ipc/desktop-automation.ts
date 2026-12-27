@@ -81,6 +81,10 @@ import { IPC_CHANNELS } from '../../shared/ipc/channels';
 type VideoImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.video.import' }>;
 const FLA_VIDEO_RECEIPT_LIMIT = 32;
 const FLA_VIDEO_IMPORT_TIMEOUT_MS = 120_000;
+// Opening or persisting a full editable project can outlast a normal command,
+// especially when a saved Shot template holds its own vector drawings.
+const PROJECT_IO_TIMEOUT_MS = 60_000;
+const isProjectIO = (name: string) => name === 'project.open' || name === 'project.save';
 const FLA_BATCH_IMPORT_TIMEOUT_MS = FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs + DESKTOP_AUTOMATION_TIMEOUT_MS;
 type VideoImportJob = { signature: string; result?: DesktopAutomationResult };
 
@@ -1832,7 +1836,7 @@ export async function startDesktopAutomation(options: {
           socket.end(`${JSON.stringify(result)}\n`);
           return;
         }
-        if (command.name === 'fla.graphic.import' || command.name === 'fla.sequence.import') {
+        if (isProjectIO(command.name) || command.name === 'fla.graphic.import' || command.name === 'fla.sequence.import') {
           socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
         }
         const now = performance.now();
@@ -5490,6 +5494,11 @@ export async function startDesktopAutomation(options: {
         }, error => reply(queueFailure(error)));
         return;
       }
+      if (isProjectIO(command.name)) {
+        socket.setTimeout(PROJECT_IO_TIMEOUT_MS + 1_000);
+        dispatch(readyWindow, command, PROJECT_IO_TIMEOUT_MS);
+        return;
+      }
       // A retained symbol can need a full render batch before the editor
       // commits its drawings. Keep the same connection for the save receipt.
       if (command.name === 'fla.graphic.import') {
@@ -5573,6 +5582,9 @@ export async function startDesktopAutomation(options: {
             : command.name === 'resource.apply' && command.historicalUse
               ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, recovery: { reason: 'unknown' },
                 message: 'Historical import or placement may have completed. Check the saved Project and editor before retrying.' }
+          : isProjectIO(command.name)
+          ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true,
+              message: '工程读写结果尚未确认，请先查询当前工程和保存状态再重试。' }
           : stream && command.name !== 'query' && command.name !== 'state' && !command.name.endsWith('.status')
               ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'No formal reply arrived. Verify the original operation or saved Project before retrying.' }
               : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);

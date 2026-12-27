@@ -12,6 +12,7 @@ const SESSION_FILENAME = /^desktop-automation-([a-f0-9-]{36})\.json$/u;
 // the two-minute batch budget for Graphic drawings or sequence publication.
 function commandTimeoutMs(name) {
   if (name === 'fla.graphic.import' || name === 'fla.sequence.import') return 120_000 + 23_000;
+  if (name === 'project.open' || name === 'project.save') return 63_000;
   return name === 'dialogue.alignment.inspect' ? 68_000 : 23_000;
 }
 
