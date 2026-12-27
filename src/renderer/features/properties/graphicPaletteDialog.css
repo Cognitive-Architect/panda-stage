@@ -57,6 +57,14 @@
   background: var(--ui-color-selected-surface);
   color: var(--ui-color-action-primary);
 }
+.graphic-palette-part { display: inline-flex; max-width: 100%; }
+.graphic-palette-part button:first-child { border-radius: var(--ui-radius-small) 0 0 var(--ui-radius-small); }
+.graphic-palette-part button:disabled { color: var(--ui-color-text-secondary); cursor: default; }
+.graphic-palette-part button + button {
+  display: grid; place-items: center; flex: none; width: 26px; padding: 0;
+  border-radius: 0 var(--ui-radius-small) var(--ui-radius-small) 0; border-left: 0;
+}
+.graphic-palette-part button + button:hover { color: var(--ui-color-action-primary); }
 .graphic-palette-swatches {
   display: grid;
   grid-template-columns: repeat(8, minmax(0, 1fr));

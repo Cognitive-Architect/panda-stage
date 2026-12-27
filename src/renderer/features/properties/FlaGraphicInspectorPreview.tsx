@@ -28,6 +28,7 @@ export function FlaGraphicInspectorPreview({ previewLayer, frameOrdinal, label, 
         instanceColor: source.kind === 'animation' ? source.flaOccurrence?.instanceColor : undefined,
         instanceTransformOverrides: previewLayer.flaGraphicInstanceTransformOverrides,
         instanceShapeOverrides: previewLayer.flaGraphicInstanceShapeOverrides,
+        hiddenLayers: previewLayer.flaGraphicHiddenLayers,
         instanceTextOverrides: previewLayer.flaGraphicInstanceTextOverrides });
     }
     const shot = snapshot.project.shots.find(shot => shot.id === target.shotId);
@@ -38,12 +39,14 @@ export function FlaGraphicInspectorPreview({ previewLayer, frameOrdinal, label, 
       editMode: scope.editMode, internalTimeMs: scope.editMode === 'definition' && time.flaGraphicInternalContext?.timelineAuthoringActive ? time.flaGraphicInternalContext.internalTimeMs : undefined,
       instanceTransformOverrides: target.layer.flaGraphicInstanceTransformOverrides,
       instanceShapeOverrides: target.layer.flaGraphicInstanceShapeOverrides,
+      hiddenLayers: target.layer.flaGraphicHiddenLayers,
       instanceTextOverrides: target.layer.flaGraphicInstanceTextOverrides,
       instanceColor, draftMatrices: {} })
       : evaluateFlaGraphicVisual({ definition: target.animation, frameOrdinal: playback?.animationFrame?.frameOrdinal ?? 0,
         internalTimeMs: playback?.animationFrame?.internalTimeMs, instanceColor, mode: 'instance',
         instanceTransformOverrides: target.layer.flaGraphicInstanceTransformOverrides,
         instanceShapeOverrides: target.layer.flaGraphicInstanceShapeOverrides,
+        hiddenLayers: target.layer.flaGraphicHiddenLayers,
         instanceTextOverrides: target.layer.flaGraphicInstanceTextOverrides });
   }, [previewLayer, frameOrdinal, target?.key, target?.layer, snapshot, scope, time.currentTimeMs, time.flaGraphicInternalContext]);
   useEffect(() => {

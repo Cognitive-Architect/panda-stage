@@ -11,6 +11,7 @@ export type GraphicPaletteInput = {
   recipeName?: string;
   layerNames?: readonly string[];
   colors?: readonly PalettePair[];
+  visibility?: readonly { name: string; visible: boolean }[];
 };
 type Shape = Extract<FlaGraphicStructureNode, { type: 'opaque' }>;
 type Geometry = FlaGraphicShapeNodeOverride;
@@ -35,7 +36,17 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
   const structure = definition.structure!;
   const replace = paletteReplacement(input.colors ?? []);
   const sources = new Map<string, string | undefined>();
-  const names = new Set<string>(), counts = new Map<string, number>();
+  const names = new Set(structure.frames.flatMap(frame => frame.layers.map(part => part.name)));
+  const counts = new Map<string, number>();
+  const hidden = new Set(layer.flaGraphicHiddenLayers);
+  const requested = new Map(input.visibility?.map(({ name, visible }) => [name, visible]));
+  const visibility = [...requested].filter(([name, visible]) => names.has(name) && hidden.has(name) === visible)
+    .map(([name, visible]) => ({ name, visible }));
+  for (const { name, visible } of visibility) {
+    if (visible) hidden.delete(name);
+    else hidden.add(name);
+  }
+  const changedFrames = new Set<number>();
   const existing = resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides);
   const changes: FlaGraphicShapeOverrides = {};
   let changedRegions = 0, skippedShapes = 0;
@@ -58,7 +69,8 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
     const cells: { key: string; node: Shape; authored?: Geometry }[] = [];
     const needed = new Set<string>();
     for (const part of frame.layers) {
-      names.add(part.name);
+      if (visibility.some(row => row.name === part.name)) changedFrames.add(frame.ordinal);
+      if (hidden.has(part.name)) continue;
       if (input.layerNames && !input.layerNames.includes(part.name)) continue;
       for (const { node, path } of shapes(part.nodes, definition)) {
         if (!isFlaGraphicEditableSubtreeShapeNode(node)) { skippedShapes++; continue; }
@@ -101,6 +113,7 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
         return setFlaShapeRegionSolidFillColor(region, to);
       });
       if (changed) {
+        changedFrames.add(frame.ordinal);
         const overrides = changes[frameKey] ??= { ...existing?.[frameKey] };
         overrides[key] = { ...current, regions: !authored && node.sourceRef
           ? regions.map(region => ({ ...region, sourceShapeRef: node.sourceRef })) : regions };
@@ -112,7 +125,7 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
     return { color, occurrences, ...(replacement !== color ? { replacement } : {}) };
   })
     .sort((a, b) => b.occurrences - a.occurrences || a.color.localeCompare(b.color));
-  const missingLayers = input.layerNames?.filter(name => !names.has(name)) ?? [];
-  return { changes, report: { layerNames: [...names], missingLayers, colors, changedRegions,
-    changedFrames: Object.keys(changes).length, skippedShapes } };
+  const missingLayers = [...new Set([...(input.layerNames ?? []), ...requested.keys()])].filter(name => !names.has(name));
+  return { changes, visibility, report: { layerNames: [...names], hiddenLayers: [...hidden], missingLayers,
+    colors, changedRegions, changedFrames: changedFrames.size, skippedShapes } };
 }

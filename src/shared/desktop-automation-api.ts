@@ -1222,7 +1222,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('character.vector-skin.weight'), ...Scene, expectedRevision: TimeMsSchema,
     characterId: z.uuid(), skinId: z.uuid(), edit: VectorSkinAnchorEditSchema }),
   z.strictObject({ name: z.literal('graphic.palette.plan'), ...GraphicPaletteSelection, colors: GraphicPaletteRecipeSchema.shape.colors.optional() }),
-  z.strictObject({ name: z.literal('graphic.palette.apply'), ...GraphicPaletteSelection }),
+  z.strictObject({ name: z.literal('graphic.palette.apply'), ...GraphicPaletteSelection })
+    .refine(step => step.colors.length > 0 || Boolean(step.visibility?.length)),
   z.strictObject({ name: z.literal('graphic.native.trace.plan'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     settings: NativeBitmapTraceOptionsSchema }),
   z.strictObject({ name: z.literal('graphic.native.trace.apply'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),

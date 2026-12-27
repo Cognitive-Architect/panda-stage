@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowRight, Palette, RotateCcw, Shield, X } from 'lucide-react';
+import { ArrowRight, Eye, EyeOff, Palette, RotateCcw, Shield, X } from 'lucide-react';
 import { evaluateShotAtTime } from '../../../domain';
 import type { PalettePair } from '../../../domain/graphic-palette';
 import { createGraphicPaletteSession } from '../../shell/graphicPaletteSource';
@@ -44,9 +44,16 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
   });
   const [parts, setParts] = useState<string[]>();
   const [name, setName] = useState('');
+  const [visibility, setVisibility] = useState<{ name: string; visible: boolean }[]>([]);
+  function toggleVisibility(part: string, visible: boolean) {
+    setVisibility(rows => {
+      const other = rows.filter(row => row.name !== part);
+      return visible === !(layer.flaGraphicHiddenLayers?.includes(part)) ? other : [...other, { name: part, visible }];
+    });
+  }
   const recipes = useMemo(() => snapshot.project.shots.flatMap(shot => shot.layers.flatMap(item =>
     (item.flaGraphicPaletteSteps ?? []).map((step, index) => ({
-      step, label: (step.recipeName || step.colors[0]!.to) + ' · ' + shot.name + ' · ' + (index + 1),
+      step, label: (step.recipeName || step.colors[0]?.to || '部件显隐') + ' · ' + shot.name + ' · ' + (index + 1),
       source: item.name,
     })))), [snapshot]);
   const [edits, setEdits] = useState<PalettePair[]>([]);
@@ -55,8 +62,8 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
   const [miss, setMiss] = useState(false);
   const [hex, setHex] = useState<string>();
   const input = useMemo(() => ({ shotId, layerId, animationId: animation.id, layerNames: parts,
-    colors: edits, recipeName: name.trim() || undefined }),
-    [shotId, layerId, animation.id, parts, edits, name]);
+    colors: edits, visibility, recipeName: name.trim() || undefined }),
+    [shotId, layerId, animation.id, parts, edits, visibility, name]);
   const [draft, setDraft] = useState<{ input: typeof input; plan: Plan }>();
   const current = draft?.input === input ? draft.plan : undefined;
   const names = draft?.plan.value.layerNames ?? [];
@@ -123,7 +130,7 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
     } catch (reason) { setError(reason instanceof Error ? reason.message : '应用失败。'); }
   }
   const status = disabled ? '元件或工程已变动，请重新取色。' : error || (invalid ? '请输入六位色值。' :
-    !current ? '取色中…' : miss ? '此处与所选部件的原色不符。' : !selected.length ? '请选择部件。' : !colors.length ? '所选部件没有可编辑的纯色。' : '');
+    !current ? '取色中…' : current.value.changedFrames && !current.value.changedRegions ? '已调整部件显隐' : miss ? '此处与所选部件的原色不符。' : !selected.length ? '请选择部件。' : !colors.length ? '所选部件没有可编辑的纯色。' : '');
   const count = animation.frames.length;
   return createPortal(<dialog ref={dialog} aria-label="元件配色预览" aria-modal="true"
     className="graphic-palette" onCancel={event => { event.preventDefault(); close(); }}
@@ -141,7 +148,8 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
         setName(recipe.recipeName ?? '');
         setEdits(recipe.colors);
         setParts(recipe.layerNames);
-        setPicked(recipe.colors[0]!.from.toUpperCase());
+        setVisibility(recipe.visibility ?? []);
+        setPicked(recipe.colors[0]?.from.toUpperCase() ?? '');
       }}>
         <option value="" disabled>套用配色</option>
         {recipes.map((recipe, index) => <option value={index} key={index} title={recipe.source}>{recipe.label}</option>)}
@@ -172,11 +180,20 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
             {selected.length === names.length ? '清空选择' : '全选'}</button>
         </div>
         <div className="graphic-palette-parts">
-          {names.map(name => <button type="button" key={name} aria-pressed={selected.includes(name)} title={name}
-            onClick={() => {
-              setHex(undefined);
-              setParts(selected.includes(name) ? selected.filter(p => p !== name) : [...selected, name]);
-            }}>{name || '未命名'}</button>)}
+          {names.map(part => {
+            const visible = visibility.find(row => row.name === part)?.visible ?? !layer.flaGraphicHiddenLayers?.includes(part);
+            const label = `${visible ? '隐藏' : '显示'} ${part || '未命名'}`;
+            return <span key={part} className="graphic-palette-part">
+              <button type="button" aria-pressed={visible && selected.includes(part)} title={part} disabled={!visible}
+                onClick={() => {
+                  setHex(undefined);
+                  setParts(selected.includes(part) ? selected.filter(p => p !== part) : [...selected, part]);
+                }}>{part || '未命名'}</button>
+              <button type="button" aria-label={label} title={label} onClick={() => toggleVisibility(part, !visible)}>
+                <DecorativeIcon icon={visible ? Eye : EyeOff} size={13} />
+              </button>
+            </span>;
+          })}
         </div>
         <div className="graphic-palette-heading"><strong>原色</strong><span>{colors.length}</span></div>
         <div className="graphic-palette-swatches" ref={swatches} role="radiogroup" aria-label="原色色板">
@@ -237,8 +254,8 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
         {current?.value.missingLayers.length ? <span> 未匹配 {current.value.missingLayers.join('、')}</span> : null}
         {current?.value.skippedShapes ? <span> 保留 {current.value.skippedShapes} 个复杂或缺失图形</span> : null}
       </div>
-      <IconButton aria-label="重置配色" title="重置配色" disabled={!edits.length} variant="secondary"
-        icon={<DecorativeIcon icon={RotateCcw} size={14} />} onClick={() => { setHex(undefined); setEdits([]); setName(''); }} />
+      <IconButton aria-label="重置配色" title="重置配色" disabled={!edits.length && !visibility.length} variant="secondary"
+        icon={<DecorativeIcon icon={RotateCcw} size={14} />} onClick={() => { setHex(undefined); setEdits([]); setVisibility([]); setName(''); }} />
       <Button aria-label="取消配色" variant="secondary" onClick={close}>取消</Button>
       <Button aria-label="应用配色" disabled={!current?.value.changedFrames || disabled || invalid} onClick={apply}>应用配色</Button>
     </footer>

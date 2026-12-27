@@ -45,6 +45,14 @@ it('compares a local draft, cancels without a trace and applies a chosen color o
       snapshot, target: { animation: definition, layer, shotId, layerId: placed.layerId }, disabled: false,
     })); });
     expect(readCanvasImage).not.toHaveBeenCalled();
+    await act(async () => { find('元件配色').click(); });
+    await act(async () => { find('隐藏 来源图层').click(); });
+    expect(find('显示 来源图层')).toBeTruthy();
+    expect(find('应用配色').disabled).toBe(false);
+    await act(async () => { find('显示 来源图层').click(); });
+    expect(find('应用配色').disabled).toBe(true);
+    await act(async () => { find('取消配色').click(); });
+    expect(editor.getSnapshot()).toBe(snapshot);
     await open();
     await act(async () => { find('取消配色').click(); });
     await act(async () => { await vi.advanceTimersByTimeAsync(35); });

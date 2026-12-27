@@ -411,6 +411,7 @@ export interface FlaGraphicStructureProjectionProps {
   readonly instanceTransformOverrides?: FlaGraphicInstanceTransformOverrides;
   readonly instanceShapeOverrides?: FlaGraphicShapeOverrides;
   readonly instanceTextOverrides?: FlaGraphicInstanceTextOverrides;
+  readonly hiddenLayers?: readonly string[];
   readonly instanceColor?: FlaInstanceColor;
   /** Transient gesture preview matrices; committed values live on the Layer. */
   readonly draftMatrices: Readonly<Record<string, AffineMatrix2D>>;
@@ -477,6 +478,7 @@ export function evaluateFlaGraphicProjectionVisual(input: {
   readonly instanceTransformOverrides?: FlaGraphicInstanceTransformOverrides;
   readonly instanceShapeOverrides?: FlaGraphicShapeOverrides;
   readonly instanceTextOverrides?: FlaGraphicInstanceTextOverrides;
+  readonly hiddenLayers?: readonly string[];
   readonly instanceColor?: FlaInstanceColor;
   readonly draftMatrices: Readonly<Record<string, AffineMatrix2D>>;
 }) {
@@ -489,6 +491,7 @@ export function evaluateFlaGraphicProjectionVisual(input: {
     instanceTransformOverrides,
     instanceShapeOverrides,
     instanceTextOverrides,
+    hiddenLayers,
     instanceColor,
     draftMatrices,
     authoredFrameOrdinal = frameOrdinal,
@@ -601,6 +604,7 @@ export function evaluateFlaGraphicProjectionVisual(input: {
     instanceTransformOverrides: evaluationOverrides,
     instanceShapeOverrides,
     instanceTextOverrides,
+    hiddenLayers,
     instanceColor,
   });
 }
@@ -634,6 +638,7 @@ export function FlaGraphicStructureProjection({
   instanceTransformOverrides,
   instanceShapeOverrides,
   instanceTextOverrides,
+  hiddenLayers,
   instanceColor,
   draftMatrices,
   layerLocked,
@@ -735,6 +740,7 @@ export function FlaGraphicStructureProjection({
     instanceTransformOverrides,
     instanceShapeOverrides,
     instanceTextOverrides,
+    hiddenLayers,
     instanceColor,
     draftMatrices,
   });

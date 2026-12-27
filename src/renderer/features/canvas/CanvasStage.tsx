@@ -3504,6 +3504,7 @@ export function CanvasStage({
                                     ? undefined
                                     : selectedFlaGraphicTarget.layer.flaGraphicInstanceShapeOverrides,
                                 instanceColor: visual?.flaGraphic?.instanceColor,
+                                hiddenLayers: selectedFlaGraphicTarget.layer.flaGraphicHiddenLayers,
                                 instanceTextOverrides: selectedFlaGraphicTarget.layer.flaGraphicInstanceTextOverrides,
                                 draftMatrices: activeFlaGraphicEditDraftMatrices,
                                 layerLocked: layer.locked,

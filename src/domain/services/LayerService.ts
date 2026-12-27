@@ -1661,7 +1661,7 @@ export class LayerService {
   async planGraphicPalette(project: Project, input: GraphicPaletteInput, read: ReadDrawing, cache?: PaletteDrawingCache) {
     const { shot, layerIndex, layer, definition } = this.resolveEditableFlaGraphicContext(project, input.shotId, input.layerId);
     if (input.animationId !== definition.id) throw Error('元件已更换，请重新取色。');
-    const { changes, report } = await planInstanceColors(definition, layer, input, read, (node, svgText) => {
+    const { changes, report, visibility } = await planInstanceColors(definition, layer, input, read, (node, svgText) => {
       try {
         return this.resolveOrSeedShapeNodeOverride({ existingOverride: undefined,
           sourceShapeRef: node.sourceRef, fallbackViewBox: node.fallbackViewBox, svgText });
@@ -1674,12 +1674,20 @@ export class LayerService {
     if (!report.changedFrames) return { project, value: { ...report, recipes } };
     const steps = [...recipes, {
       ...(input.recipeName?.trim() ? { recipeName: input.recipeName.trim() } : {}),
-      ...(input.layerNames ? { layerNames: [...input.layerNames] } : {}),
-      colors: input.colors!.map(row => ({ ...row })),
+      ...(input.layerNames?.length && report.changedRegions ? { layerNames: [...input.layerNames] } : {}),
+      colors: report.changedRegions ? input.colors!.map(row => ({ ...row })) : [],
+      ...(visibility.length ? { visibility } : {}),
     }];
     const layers = [...shot.layers];
-    layers[layerIndex] = { ...layer, flaGraphicPaletteSteps: steps,
-      flaGraphicInstanceShapeOverrides: compactInstanceDrawings({ ...resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides), ...changes }) };
+    const updated = { ...layer, flaGraphicPaletteSteps: steps };
+    if (report.changedRegions) {
+      updated.flaGraphicInstanceShapeOverrides = compactInstanceDrawings({
+        ...resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides), ...changes,
+      });
+    }
+    if (report.hiddenLayers.length) updated.flaGraphicHiddenLayers = report.hiddenLayers;
+    else delete updated.flaGraphicHiddenLayers;
+    layers[layerIndex] = updated;
     return { project: this.replaceShot(project, { ...shot, layers }), value: { ...report, recipes: steps } };
   }
 

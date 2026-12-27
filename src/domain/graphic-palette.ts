@@ -5,8 +5,9 @@ const Pair = z.strictObject({ from: Hex, to: Hex, tolerance: z.number().min(0).m
 export const GraphicPaletteRecipeSchema = z.strictObject({
   recipeName: z.string().trim().min(1).max(80).optional(),
   layerNames: z.array(z.string()).min(1).optional(),
-  colors: z.array(Pair).min(1),
-});
+  colors: z.array(Pair),
+  visibility: z.array(z.strictObject({ name: z.string(), visible: z.boolean() })).min(1).optional(),
+}).refine(step => step.colors.length > 0 || Boolean(step.visibility?.length));
 export type PalettePair = z.infer<typeof Pair>;
 export type GraphicPaletteRecipe = z.infer<typeof GraphicPaletteRecipeSchema>;
 

@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { LayerService, ProjectSchema, type Project } from '../../src/domain';
+import { LayerService, ProjectSchema, type Project, evaluateFlaGraphicVisual } from '../../src/domain';
 import { resolveInstanceDrawings } from '../../src/domain/fla-shape-vector';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { runDesktopGraphicPalette } from '../../src/renderer/shell/graphicPaletteSource';
@@ -23,6 +23,33 @@ function fixture() {
   const layer = (p: Project, id = first.layerId) => p.shots[0]!.layers.find(l => l.id === id)!;
   return { project: second.project, other: second.layerId, layer, target: { shotId, layerId: first.layerId, animationId } };
 }
+
+it('stows a named prop on this instance only and reuses the source when it is shown again', async () => {
+  const { project, target, other, layer } = fixture();
+  const read = async () => svg;
+  const service = new LayerService();
+  const input = { ...target, colors: [], visibility: [{ name: '来源图层', visible: false }, { name: '旧剑', visible: false }] };
+  const result = await service.planGraphicPalette(project, input, read);
+  expect(result.value).toMatchObject({ changedFrames: 2, changedRegions: 0, hiddenLayers: ['来源图层'], missingLayers: ['旧剑'] });
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(result.project)));
+  const animation = saved.animations[0]!;
+  if (!('kind' in animation) || animation.kind !== 'fla-graphic') throw Error('No graphic');
+  const show = (p: Project, id: string, frameOrdinal: number) => evaluateFlaGraphicVisual({
+    mode: 'instance', definition: animation, frameOrdinal, hiddenLayers: layer(p, id).flaGraphicHiddenLayers,
+  })!.layers!.map(l => l.name);
+  for (const ordinal of [0, 1]) {
+    expect(show(saved, other, ordinal)).toContain('来源图层');
+    expect(show(saved, target.layerId, ordinal)).not.toContain('来源图层');
+    expect(show(saved, other, ordinal)).toContain('来源图层');
+  }
+  expect(layer(saved).flaGraphicInstanceShapeOverrides).toBeUndefined();
+  expect(layer(saved).flaGraphicPaletteSteps?.[0]?.visibility).toEqual([{ name: '来源图层', visible: false }]);
+  expect((await service.planGraphicPalette(saved, input, read)).project).toBe(saved);
+  const restored = await service.planGraphicPalette(saved, { ...target, visibility: [{ name: '来源图层', visible: true }] }, read);
+  expect(layer(restored.project).flaGraphicHiddenLayers).toBeUndefined();
+  expect(show(restored.project, target.layerId, 0)).toContain('来源图层');
+  expect(restored.project.animations).toEqual(saved.animations);
+});
 
 it('maps the selected palette once across the authored frames of one instance, keeping alpha, siblings and shared data', async () => {
   const { project, target, other, layer } = fixture();

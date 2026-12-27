@@ -484,6 +484,7 @@ export const LayerSchema = z
     flaGraphicInstanceShapeOverrides: FlaGraphicInstanceShapeOverridesSchema.optional(),
     // Reusable instructions only. Playback reads the authored drawings, never reapplies a recipe.
     flaGraphicPaletteSteps: z.array(GraphicPaletteRecipeSchema).optional(),
+    flaGraphicHiddenLayers: z.array(z.string()).optional(),
     flaGraphicInstanceTextOverrides: FlaGraphicInstanceTextOverridesSchema.optional(),
     animationSourceRange: AnimationSourceRangeSchema.optional(),
     shotMotion: ShotMotionSchema.optional(),

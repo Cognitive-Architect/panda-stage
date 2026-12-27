@@ -2024,6 +2024,7 @@ function resolveLayerVisualPartsBase(
         mode: 'instance',
         instanceTransformOverrides: layer.flaGraphicInstanceTransformOverrides,
         instanceShapeOverrides: layer.flaGraphicInstanceShapeOverrides,
+        hiddenLayers: layer.flaGraphicHiddenLayers,
         instanceTextOverrides: layer.flaGraphicInstanceTextOverrides,
         internalTimeMs: evaluated.animationFrame?.internalTimeMs,
         instanceColor: source.flaOccurrence?.instanceColor,
