@@ -16,7 +16,7 @@ export function readArsenalNotes(project: Project, shot: Shot) {
   return notes.map(({ version, ...note }) => {
     const changed = changedShotInputs(version, live);
     const status = locationProblem(shot, note) ?? (changed.length ? 'review' : 'current');
-    return { kind: 'note' as const, ...note, status, changed };
+    return { kind: 'note', ...note, status, changed } as const;
   });
 }
 

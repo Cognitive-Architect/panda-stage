@@ -2,6 +2,7 @@ import { adoptApprovedArtwork } from './adoptApprovedArtwork';
 import { prepareApprovedArtworkShotPreview, type ApprovedArtworkBitmap, type ApprovedArtworkShotPreview } from './approvedArtworkShotPreview';
 import { ApprovedArtworkComparison, type ApprovedArtworkComparisonScope } from './ApprovedArtworkComparison';
 import './arsenal-dock.css';
+import { ArsenalNotesDialog } from './ArsenalNotesDialog';
 import { FlaSymbolBrowser } from './FlaSymbolBrowser';
 import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
 import { MuseSearchPanel } from './MuseSearchPanel';
@@ -13,7 +14,7 @@ import { editNativeLibraryMode, nativeLibraryDefinitions } from '../../../domain
 import { nativeActorResources } from '../../../domain/services/ProjectActorResourceTransfer';
 import { setResourceLibraryCharacterMode } from '../../../domain/services/ResourceLibraryCharacterSync';
 import { DEFAULT_RESOURCE_LIBRARY_MODE, type ResourceLibraryMode } from '../../../domain/models/importProvenance';
-import { PanelLeftClose } from 'lucide-react';
+import { NotebookPen, PanelLeftClose } from 'lucide-react';
 import { Button, IconButton, useConfirmDialog } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import type { ProjectResourceImportSessionState } from './ProjectResourceImportDialog';
@@ -44,6 +45,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
   onPreviewApprovedArtwork?(preview: ApprovedArtworkShotPreview): boolean;
 }) {
   const [catalog, setCatalog] = useState<Catalog>();
+  const [showNotes, setShowNotes] = useState(false);
   const [showSymbols, setShowSymbols] = useState(false);
   const [docked, setDocked] = useState(false);
   const [portal] = useState(() => document.createElement('div'));
@@ -448,6 +450,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
       <header className="project-resource-import-header">
         <h2 id={titleId} className={showSymbols ? 'project-resource-import-title' : undefined}>{showSymbols ? '百宝阁' : catalog ? `本地资源库 · ${catalog.directoryName}` : '本地资源库'}</h2>
         <div className="project-import-tools">
+          <IconButton aria-label="镜头场记" title="镜头场记" disabled={busy} icon={<NotebookPen size={16} />}
+            variant="secondary" onClick={() => { if (isCurrent()) setShowNotes(true); }} />
           {showSymbols && dockTarget && <IconButton aria-label="停靠到资源栏" title="停靠到资源栏" disabled={busy}
             icon={<PanelLeftClose size={16} />} variant="secondary" onClick={() => setDocked(true)} />}
           {catalog && <Button disabled={busy} variant="secondary" aria-pressed={showSymbols}
@@ -743,6 +747,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
         {error && <p role="alert">{error}</p>}
       </div>}
     </div>
+    {showNotes && <ArsenalNotesDialog onBack={() => setShowNotes(false)} onJump={onClose} />}
     {confirmDialog}
   </div>, portal);
 }

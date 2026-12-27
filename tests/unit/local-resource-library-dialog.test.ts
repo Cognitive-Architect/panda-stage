@@ -82,6 +82,14 @@ it('looks up a symbol by board code, previews another frame and places only on e
     await act(async () => button('乙/背面').click());
     expect(document.querySelector('img[alt="乙/背面"]')).toBeTruthy();
     expect(document.querySelector<HTMLSelectElement>('select[aria-label="采用方式"]')?.value).toBe('sequence');
+    const notesButton = button('镜头场记');
+    notesButton.focus();
+    await act(async () => notesButton.click());
+    const notes = document.querySelector('dialog[aria-label="镜头场记"]')!;
+    await act(async () => { notes.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(document.activeElement).toBe(notesButton);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(document.querySelector('img[alt="乙/背面"]')).toBeTruthy();
     await act(async () => button('对照同名 PNG').click());
     expect(document.querySelector('img[alt="同名 PNG"]')?.getAttribute('src')).toBe('data:image/png;base64,BBBB');
     expect(document.querySelector('img[alt="乙/背面"]')?.getAttribute('src')).toBe('data:image/png;base64,AAAA');
