@@ -899,6 +899,16 @@ For a multi-person video reference, both extraction commands accept optional `re
 
 Agent 用 `editorial.vertical-cut`（`session/expectedRevision/action`）。`fork.plan` 传 `request:{sourceSequenceId,leftId,rightId,name,framing:{fit,cropPosition,subtitleAnchorY},intent,before,after,cues}`；`before/after` 包含方向、视线、出入画和可选文本阶段及道具，`cues` 每条为 `{side,kind,box:{x,y,width,height}}`。可选 `preview:true`。`fork.apply` 用同一项目实例、会话、修订和 request 所绑定的 `expectedPlanDigest`。`insert.plan/apply` 同样检查已选版本，request 含 `sequenceId,shotId,takeId?,sourceInMs,sourceOutMs,clarifies,approved:true`。`review` 可带 `preview:true`，以 `portrait:false` 回看原横屏。`remove-insert` 传 `sequenceId,occurrenceId,confirm:true`，只撤这一项。
 
+### 跨切点连续性核对与有意跳切认可（#2250）
+
+在「作品序列 → 跨切连续性」中，针对同一序列相邻普通硬切的前一输出帧（`F-1`）与后一输出帧（`F`），并排以正式渲染管线展示切前／切后画面，并核对机位（`camera`）、同源图像素材（唯一 `assetId` + `sha256`）与同角色（唯一 `characterId`）在切点两侧的世界坐标、画幅坐标、缩放、旋转、朝向、可见性与表情差异；仅单侧出现、同镜重名多实例或缺少摘要的对象明确保留 `unknown`，不靠图层名猜测。
+
+Agent 与工作台共用 `editorial.cut-continuity`（`session/action`）：
+- `inspect { sequenceId, leftOccurrenceId, rightOccurrenceId, preview?: "left" | "right" }`：只读核对单处硬切；可选 `preview` 在切前／切后精确作品时钟打开正式预览。含重叠转场、倒放或占位片段时显式返回 `unavailable`。
+- `jump { sequenceId, leftOccurrenceId, rightOccurrenceId, side: "left" | "right", subjectKey? }`：只读定位到对应源镜头、源画格及目标图层，不改工程、不增撤销；若该出镜绑定非当前演法、复用多次或已定稿／锁定，显式回传提示而不静默改写。
+- `approve { expectedRevision, sequenceId, leftOccurrenceId, rightOccurrenceId, subjectKey, reason, expectedScopeDigest }`：仅对 `difference` 且身份明确的对象记录有意跳切认可，按 `(projectId, sequenceId, leftOccurrenceId, rightOccurrenceId, leftShotId, rightShotId, leftTakeId, rightTakeId, leftSourceTimeMs, rightSourceTimeMs, subjectKey, scopeDigest)` 作用域保存，一次撤销，不改任何源镜头、演法或共享场景；改动无关对象时保持有效，改动相关对象或切点时钟／演法时自动标为过期（`stale`）。
+- `revoke { expectedRevision, sequenceId, leftOccurrenceId, rightOccurrenceId, subjectKey }`：撤回单条认可，一次撤销。
+
 ### 同一表演的三版摄影试剪（M36）
 
 在作品序列的「同表演试剪三版」选择准确的一次出镜，并选择现有的全景／反应／手部机位。同一镜头的其他出镜不会被当作这一次。没有反应或手部机位时，可保留已有全景，不能把别的演员或动作冒充同一表演。喜剧、悬疑、热血是供比较的镜头编排，非自动审美判断；可晚切、在已有机位停住，或保留长镜头。三版只新增摄影演法与原生序列：画面切点写为普通的可编辑相机保持键，不切开音频／字幕引用。已有声音先入、对白偏移及声音切点仍按原钟；不绑定声音参照时，声画先后只作导演说明；绑定原混音中实际排程的入点后，可按作品输出帧提前或延后画面，声音仍按原钟，不另剪或移动音轨。

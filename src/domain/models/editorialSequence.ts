@@ -1,3 +1,4 @@
+import { EditorialCutContinuityApprovalSchema } from './editorialCutContinuity';
 import { EditorialTransitionSchema, EditorialTransitionReceiptSchema } from './editorialTransitionChoice';
 export { EditorialTransitionSchema, type EditorialTransition } from './editorialTransitionChoice';
 import { EditorialRevealSchema } from './editorialReveal';
@@ -85,6 +86,9 @@ export const EditorialSequenceSchema = z.strictObject({
   range: EditorialRangeSchema.optional(),
   audioMix: EditorialAudioMixSchema.optional(),
   transitionChoices: z.array(EditorialTransitionReceiptSchema).max(64).optional(),
+  cutContinuityApprovals: z.array(EditorialCutContinuityApprovalSchema).max(64)
+    .refine(rows => new Set(rows.map(row => `${row.leftOccurrenceId}/${row.rightOccurrenceId}/${row.subjectKey}`)).size === rows.length,
+      '同一切口与对象只保留一条跳切认可。').optional(),
   subtitleCues: z.array(EditorialSubtitleSchema).max(4096).optional(),
   presentations: z.array(EditorialPresentationSchema).max(12).optional(),
   // Frozen presentation-only geometry; never authored by a sequence edit.
@@ -102,10 +106,18 @@ export type EditorialOccurrence = z.infer<typeof EditorialOccurrenceSchema>;
 /** A copied native cut has no authority to reverse its source project's
  * choices. Keep its ordinary occurrences/mix, but retain only local receipts. */
 export function localTransitionReceipts(sequence: EditorialSequence, projectId: string): EditorialSequence {
-  const rows = sequence.transitionChoices;
-  if (!rows) return sequence;
-  const local = rows.filter(row => row.choice.projectId === projectId && row.choice.sequenceId === sequence.id);
-  return local.length === rows.length ? sequence : { ...sequence, transitionChoices: local.length ? local : undefined };
+  let next = sequence;
+  const rows = next.transitionChoices;
+  if (rows) {
+    const local = rows.filter(row => row.choice.projectId === projectId && row.choice.sequenceId === next.id);
+    if (local.length !== rows.length) next = { ...next, transitionChoices: local.length ? local : undefined };
+  }
+  const approvals = next.cutContinuityApprovals;
+  if (approvals) {
+    const local = approvals.filter(row => row.projectId === projectId && row.sequenceId === next.id);
+    if (local.length !== approvals.length) next = { ...next, cutContinuityApprovals: local.length ? local : undefined };
+  }
+  return next;
 }
 
 
