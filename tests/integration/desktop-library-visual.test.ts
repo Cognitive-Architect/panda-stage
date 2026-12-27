@@ -5,7 +5,44 @@ import { expect, it, vi } from 'vitest';
 import { FlaLibraryOperationSchema } from '../../src/shared/fla-library-api';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
+import { previewDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
+
+it('previews and ranks mislabeled WebP covers without promising direct import of the original', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-webp-'));
+  const index = createDesktopLibraryDirectoryIndex(root);
+  const signal = new AbortController().signal;
+  const webp = Buffer.from('UklGRhwAAABXRUJQVlA4TA8AAAAvA0AAAAcQ9Y/+ByKi/wEA', 'base64');
+  const png = await readFile('tests/fixtures/fla-object-motion/animate-5.png');
+  const generate = vi.fn(async (_source: string, output: string) => { await writeFile(output, png); });
+  const decode = vi.fn(async (source: string, side: number) => {
+    expect(await readFile(source)).toEqual(png);
+    return Buffer.alloc(side * side * 4, 255);
+  });
+  const engine = createLibraryVisualSearch(root, index, decode, { generate });
+  const candidate = { root, relativePath: 'pose.png' };
+  try {
+    await writeFile(path.join(root, 'pose.png'), webp);
+    await writeFile(path.join(root, 'other.webp'), webp);
+    await writeFile(path.join(root, 'broken.png'), webp.subarray(0, 16));
+    const preview = await previewDesktopLibrary({ name: 'library.preview',
+      candidates: [candidate, { root, relativePath: 'broken.png' }] }, { generate }, signal);
+    expect(preview).toMatchObject({ data: { results: [{ status: 'ready', width: 4, height: 2,
+      capability: { directImport: 'unsupported' } }, { status: 'unavailable' }] } });
+    if (preview.ok) expect(preview.data).not.toHaveProperty('results.0.nextCommand');
+    expect(generate).toHaveBeenCalledTimes(1);
+    const result = await engine.search({ name: 'library.visual', roots: [root], references: [candidate] }, signal);
+    expect(result).toMatchObject({ data: { scan: { filesScanned: 3, unreadable: 1 },
+      candidates: expect.arrayContaining([expect.objectContaining({ relativePath: 'pose.png' }),
+        expect.objectContaining({ relativePath: 'other.webp' })]) } });
+    expect(decode).toHaveBeenCalledTimes(2);
+    expect(await readFile(path.join(root, 'pose.png'))).toEqual(webp);
+  } finally {
+    await engine.close();
+    index.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 it('requires a positive query, rejects invalid crops and limits the number of references', () => {
   const base = { name: 'library.visual', roots: ['C:/素材'] };

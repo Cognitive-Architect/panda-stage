@@ -429,7 +429,9 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           continue;
         }
         if (!mime) throw new Error('Missing media kind.');
-        const { width, height } = await inspection.inspect(source, mime);
+        const { width, height, mimeType } = command.mode === 'select'
+          ? await inspection.inspect(source, mime)
+          : await inspection.inspectForPreview(source, mime);
         if (command.mode === 'select') {
           await assertSameSource();
           results.push({ ...candidate, sourceVersion, status: 'selected', nextCommand,
@@ -485,7 +487,8 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         results.push({ ...candidate, sourceVersion, status: 'ready', width, height, mimeType: 'image/png',
           pngBase64: png.toString('base64'), capability: { image: 'supported', audio: 'unsupported',
             flaContents: 'unsupported', independentRig: 'unsupported', motionAndAssembly: 'unverified',
-            directImport: 'supported' }, nextCommand });
+            directImport: mimeType === mime ? 'supported' : 'unsupported' },
+          ...(mimeType === mime ? { nextCommand } : {}) });
       } catch {
         signal.throwIfAborted();
         results.push({ ...candidate, status: 'unavailable', reason: 'SOURCE_OR_PREVIEW_UNAVAILABLE' });

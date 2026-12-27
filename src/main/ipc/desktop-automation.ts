@@ -685,7 +685,8 @@ export async function startDesktopAutomation(options: {
   const feedbackPublication = createFeedbackPublication(options.controlledFeedbackBoard);
   const libraryDirectoryIndex = options.libraryDirectoryIndex ?? createDesktopLibraryDirectoryIndex(options.userData);
   const libraryShelf = options.libraryShelf ?? createArsenalShelf(options.userData);
-  const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(options.userData, libraryDirectoryIndex);
+  const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(
+    options.userData, libraryDirectoryIndex, undefined, options.thumbnailGenerator);
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();

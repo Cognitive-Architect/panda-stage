@@ -878,8 +878,8 @@ async function initialize(): Promise<void> {
   const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
   const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
   const libraryShelf = createArsenalShelf(app.getPath('userData'));
-  const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex);
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
+  const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview);
   removeProjectResourceImportIpcHandlers =
     registerProjectResourceImportIpcHandlers({
       flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex,

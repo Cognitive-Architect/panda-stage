@@ -1,4 +1,6 @@
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import path from 'node:path';
 import type { NativeImage } from 'electron';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
@@ -18,7 +20,7 @@ type Reference = NonNullable<Visual['references']>[number];
 type Framing = NonNullable<Visual['framing']>;
 type Index = ReturnType<typeof createDesktopLibraryDirectoryIndex>;
 type RankedImage = { root: string; relativePath: string; sourceVersion: string; score: number; similarities: number[] };
-const extensions = ['png', 'jpg', 'jpeg'] as const;
+const extensions = ['png', 'jpg', 'jpeg', 'webp'] as const;
 const fold = (s: string) => s.normalize('NFC').toLowerCase();
 
 function trimSubject(image: NativeImage) {
@@ -71,7 +73,7 @@ function frameBitmap(rgba: Uint8Array, side: number) {
   return new Uint8Array(result.buffer);
 }
 
-export function createLibraryVisualSearch(userData: string, index: Index, decode = readBitmap) {
+export function createLibraryVisualSearch(userData: string, index: Index, decode = readBitmap, thumbnail?: ThumbnailGenerator) {
   const model = createLibraryEncoder(path.join(userData, 'models', 'chinese-clip-vit-b-16'));
   const basic = createLibraryEncoder();
   const cache = createVisualCache(userData);
@@ -79,7 +81,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   const hashes = new HashService();
 
   async function feature(ref: Reference, encoder: VisualEncoder, framing: Framing, signal: AbortSignal) {
-    if (!/\.(png|jpe?g)$/iu.test(ref.relativePath)) throw Error('UNSUPPORTED_IMAGE');
+    if (!/\.(png|jpe?g|webp)$/iu.test(ref.relativePath)) throw Error('UNSUPPORTED_IMAGE');
     const item = await resolveLibrarySource(ref, false, hashes, signal);
     if (item.reason || item.kind !== 'image' || !item.mime) throw Error(item.reason ?? 'INVALID_IMAGE');
     const { source, sourceVersion } = item;
@@ -88,10 +90,20 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     const stored = entry.read(encoder.method === 'color-layout' ? 768 : 512);
     if (stored) return { feature: stored, sourceVersion, reused: true };
     if (item.before.size > 64n * 1024n * 1024n) throw Error('IMAGE_TOO_LARGE');
-    const { width, height } = await inspect.inspect(source, item.mime);
+    const { width, height, mimeType } = await inspect.inspectForPreview(source, item.mime);
     if (!width || !height || width * height > MAX_IMAGE_PIXELS) throw Error('IMAGE_TOO_LARGE');
     signal.throwIfAborted();
-    const pixels = await decode(source, encoder.side, framing, ref.region);
+    let pixels: Buffer;
+    if (mimeType === 'image/webp' && thumbnail) {
+      // Electron nativeImage cannot decode WebP on all builds. Use the same
+      // bounded, transparent PNG as the director's large preview, before cropping.
+      const scratch = await mkdtemp(path.join(tmpdir(), 'panda-visual-'));
+      try {
+        const png = path.join(scratch, 'cover.png');
+        await thumbnail.generate(source, png, width, height, signal);
+        pixels = await decode(png, encoder.side, framing, ref.region);
+      } finally { await rm(scratch, { recursive: true, force: true }); }
+    } else pixels = await decode(source, encoder.side, framing, ref.region);
     signal.throwIfAborted();
     const vector = await encoder.image(pixels);
     signal.throwIfAborted();
@@ -176,7 +188,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       for (const item of rows) {
         const file = prefix ? prefix + '/' + item.name : item.name;
         if (item.directory) yield* images(root, file);
-        else if (/\.(png|jpe?g)$/iu.test(file) && fold(file).includes(query)) yield file;
+        else if (/\.(png|jpe?g|webp)$/iu.test(file) && fold(file).includes(query)) yield file;
       }
     }
     sources: for (const requested of command.roots) {

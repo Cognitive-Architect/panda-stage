@@ -70,7 +70,7 @@ async function findPictures(visual: PictureServices['visual'], directory: string
 
 async function picture(directory: string, operation: Extract<FlaLibraryOperation, { kind: 'thumbnail' | 'companion' }>,
   generator: ThumbnailGenerator | undefined, signal: AbortSignal) {
-  if (!/\.(png|jpe?g)$/iu.test(operation.relativePath)) throw Error('请选择图片。');
+  if (!/\.(png|jpe?g|webp)$/iu.test(operation.relativePath)) throw Error('请选择图片。');
   const result = data(await previewDesktopLibrary({ name: 'library.preview', candidates: [{
     root: directory, relativePath: operation.relativePath, expectedSource: operation.sourceVersion,
   }] }, generator, signal));
