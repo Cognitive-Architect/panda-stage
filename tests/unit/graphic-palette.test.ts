@@ -1,5 +1,8 @@
 import { expect, it, vi } from 'vitest';
 import { LayerService, ProjectSchema, type Project } from '../../src/domain';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { runDesktopGraphicPalette } from '../../src/renderer/shell/graphicPaletteSource';
+import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { buildSourceGraphicMultiFrameFixture } from '../helpers/nativeGraphicExposureFixtures';
 import { placeGraphicLayer, SOURCE_RECT_PATH } from '../helpers/nativeGraphicProject';
 
@@ -68,7 +71,7 @@ it('does not touch protected layers, unknown colors or unavailable drawings', as
 it('uses the original palette for every swap and leaves the same red on protected parts alone', async () => {
   const { project, target, layer } = fixture();
   const animation = project.animations[0]!;
-  if (animation.kind !== 'fla-graphic' || !animation.structure) throw Error('No graphic');
+  if (!('kind' in animation) || animation.kind !== 'fla-graphic' || !animation.structure) throw Error('No graphic');
   animation.structure.frames[1]!.layers[0]!.name = '发带';
   const read = vi.fn(async () => svg);
   const result = await new LayerService().planGraphicPalette(project, { ...target,
@@ -77,4 +80,57 @@ it('uses the original palette for every swap and leaves the same red on protecte
   const changed = layer(result.project).flaGraphicInstanceShapeOverrides!;
   expect(changed['1']).toBeUndefined();
   expect(changed['0']![JSON.stringify(SOURCE_RECT_PATH)]!.regions.map(r => r.fill.color)).toEqual(['#000000', '#E03C3C']);
+});
+
+it('reads only verified project art, previews without history, and commits the whole palette as one undoable edit', async () => {
+  const { project, target, layer } = fixture();
+  const root = 'D:/test/palette.pandastage';
+  const asset = project.assets.find(a => a.mimeType === 'image/svg+xml')!;
+  const bytes = new TextEncoder().encode(svg);
+  const reply = { ok: true, status: 'ready', assetId: asset.id, mimeType: asset.mimeType, bytes,
+    byteLength: bytes.length, width: 100, height: 100 } as const;
+  const readCanvasImage = vi.fn().mockResolvedValue(reply);
+  editor.open(root, project);
+  try {
+    const before = editor.getSnapshot()!;
+    const sessionId = crypto.randomUUID();
+    const session = { sessionId, projectId: project.id, instanceId: editor.getProjectInstanceId()! };
+    let expectedRevision = before.revision;
+    const run = (name: string, canCommit = true) => {
+      const req = DesktopAutomationRendererRequestSchema.parse({
+        requestId: crypto.randomUUID(), sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000,
+        command: { name, session, expectedRevision, ...target, colors },
+      });
+      if (req.command.name !== 'graphic.palette.plan' && req.command.name !== 'graphic.palette.apply') throw Error('Bad command');
+      return runDesktopGraphicPalette(req, req.command, { readCanvasImage }, () => canCommit);
+    };
+    expect(await run('graphic.palette.plan')).toMatchObject({ ok: true,
+      data: { revision: before.revision, changed: false, changedFrames: 2, changedRegions: 2 } });
+    expect(readCanvasImage).toHaveBeenCalledWith({ projectRoot: root, assetId: asset.id, sha256: asset.sha256 });
+    expect(await run('graphic.palette.apply', false)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+    expect(await run('graphic.palette.apply')).toMatchObject({ ok: true, data: { changed: true, changedFrames: 2 } });
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(await run('graphic.palette.apply')).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(layer(editor.getSnapshot()!.project).flaGraphicInstanceShapeOverrides).toBeDefined();
+    expect(editor.undo()).toBe(true);
+    expect(layer(editor.getSnapshot()!.project)).toEqual(layer(before.project));
+    expect(editor.redo()).toBe(true);
+    expect(layer(editor.getSnapshot()!.project).flaGraphicInstanceShapeOverrides).toBeDefined();
+
+    expect(editor.undo()).toBe(true);
+    expectedRevision = editor.getSnapshot()!.revision;
+    readCanvasImage.mockResolvedValueOnce({ ...reply, assetId: crypto.randomUUID() });
+    expect(await run('graphic.palette.apply')).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    readCanvasImage.mockImplementationOnce(async () => {
+      editor.editProject(p => ({ ...p, name: '保留这一笔' }));
+      return reply;
+    });
+    expectedRevision = editor.getSnapshot()!.revision;
+    expect(await run('graphic.palette.apply')).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editor.getSnapshot()!.project.name).toBe('保留这一笔');
+    editor.open(root, project);
+    expect(await run('graphic.palette.apply')).toMatchObject({ ok: false, code: 'STALE_SESSION' });
+  } finally { editor.clear(); }
 });

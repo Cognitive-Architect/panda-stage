@@ -518,6 +518,8 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
   }
   if (command.name === 'audio.onset') return fail('UNAVAILABLE', '起音分析需要读取本地录音。');
   if (command.name === 'dialogue.voice.splice.analyze' || command.name === 'dialogue.voice.splice.preview') return fail('UNAVAILABLE', '口型分析需要本地录音读取。');
+  if (command.name === 'graphic.palette.plan' || command.name === 'graphic.palette.apply')
+    return fail('UNAVAILABLE', '元件配色需要桌面编辑器读取工程图形。');
   if (command.name === 'graphic.native.trace.plan' || command.name === 'graphic.native.trace.apply')
     return fail('UNAVAILABLE', 'Bitmap tracing requires the guarded image decoder.');
   if (command.name === 'resource.part-source') return fail('UNAVAILABLE', 'Asset provenance requires the guarded desktop file read.');
