@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -13,7 +13,8 @@ it('passes the inspected frame between agent and director, preserves separate fe
   await mkdir(other);
   const file = path.join(root, 'one.fla');
   await writeFile(file, 'first');
-  const current = { sourcePath: file, sourceVersion: 'v1', code: '0000ABCD', libraryItemName: '侠客/背面',
+  // An inspection returns a canonical source even when Windows TEMP was a short path.
+  const current = { sourcePath: await realpath(file), archiveEntry: undefined, sourceVersion: 'v1', code: '0000ABCD', libraryItemName: '侠客/背面',
     frameIndex: 23, frameCount: 60, pngBase64: 'AAAA' };
   const keep = { type: 'keep', jobId: randomUUID(), previewId: randomUUID() } as const;
   const selection = vi.fn((jobId: string, previewId: string) =>
@@ -45,6 +46,10 @@ it('passes the inspected frame between agent and director, preserves separate fe
     await db.run(root, { type: 'edit', id, change: { decision: 'exclude', approved: true, tags: ['背面'] } }, 'director');
     expect(await db.run(root, list, 'agent')).toMatchObject({ items: [{ decision: 'exclude', approved: true,
       favorite: true, tags: ['背面'] }] });
+    await db.run(root, { type: 'edit', id, change: { decision: 'none' } }, 'director');
+    expect(await db.run(root, keep, 'agent', selection)).toMatchObject({ items: [{ decision: 'none' }] });
+    expect(await db.run(root, keep, 'director', selection)).toMatchObject({ items: [{ decision: 'keep', favorite: true }] });
+    await db.run(root, { type: 'edit', id, change: { decision: 'exclude' } }, 'director');
     current.sourceVersion = 'v2';
     await db.run(root, keep, 'agent', selection);
     expect(await db.run(root, list, 'director')).toMatchObject({ items: [

@@ -13,7 +13,7 @@
   min-width: 0;
 }
 .fla-symbol-search, .fla-symbol-adopt { flex-wrap: wrap; }
-.fla-symbol-search input, .fla-symbol-adopt select:first-child { flex: 1 1 136px; min-width: 0; }
+.fla-symbol-search input, .fla-symbol-adopt select:first-of-type { flex: 1 1 136px; min-width: 0; }
 .fla-symbol-content {
   display: grid;
   grid-template-columns: minmax(184px, 34%) minmax(0, 1fr);

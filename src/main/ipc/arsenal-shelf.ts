@@ -88,7 +88,13 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
         .run(card.id, root, identity, JSON.stringify(card), image);
       row = lookup.get(root, identity);
     }
-    return { kind: 'shelf', items: [ArsenalCardSchema.parse(JSON.parse(String(row?.card)))], next: null };
+    const card = ArsenalCardSchema.parse(JSON.parse(String(row?.card)));
+    // A repeated recommendation must not reverse the director's decision.
+    if (source === 'director' && card.decision === 'none') {
+      card.decision = 'keep';
+      db.prepare('UPDATE choices SET card=? WHERE root=? AND id=?').run(JSON.stringify(card), root, card.id);
+    }
+    return { kind: 'shelf', items: [card], next: null };
   }
   return { run, close() { handle?.close(); handle = undefined; } };
 }

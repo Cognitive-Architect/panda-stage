@@ -24,6 +24,12 @@ it('looks up a symbol by board code, previews another frame and places only on e
     const op = request.operation;
     if (op.kind === 'cancel') return { status: 'cancelled' };
     if (op.kind === 'search') return { status: 'fla-symbols', result: { kind: 'page', items: [item], scanned: 1, skipped: 0, next: null } };
+    if (op.kind === 'shelf') {
+      if (op.action.type === 'cover') return { status: 'fla-symbols', result: { kind: 'thumbnail', pngBase64: 'DDDD' } };
+      const card = { id: version, source: 'agent', candidate: item, decision: 'keep', frameIndex: 1, frameCount: 60,
+        favorite: false, approved: false, note: '', tags: [], ...(op.action.type === 'edit' ? op.action.change : {}) };
+      return { status: 'fla-symbols', result: { kind: 'shelf', items: [card], next: null } };
+    }
     if (op.kind === 'visual') return { status: 'fla-symbols', result: { kind: 'pictures', method: 'browse', scanned: 1,
       skipped: 0, next: null, items: [{ ...item.companions[0], related: [item.relativePath] }] } };
     if (op.kind === 'thumbnail') return { status: 'fla-symbols', result: { kind: 'thumbnail', pngBase64: 'CCCC' } };
@@ -31,7 +37,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
     if (op.kind === 'prepare') return { status: 'fla-symbols', result: { kind: 'ready', prepared: { mode: op.mode } } };
     return { status: 'fla-symbols', result: { kind: 'preview', jobId: entryId, previewId: version, code: item.code,
       pngBase64: 'AAAA', modes: ['snapshot', 'sequence', 'graphic'], target: { sourceLibraryItemName: item.libraryItemName,
-        frameCount: 60, selectedFrameIndex: op.kind === 'frame' ? op.frameIndex : 0 } } };
+        frameCount: 60, selectedFrameIndex: op.kind === 'frame' || op.kind === 'inspect' ? op.frameIndex ?? 0 : 0 } } };
   });
   vi.stubGlobal('pandaStage', { projectResourceImport: { library: submitted } });
   editorProjectStore.open('D:/director.pandastage', buildProject());
@@ -108,6 +114,23 @@ it('looks up a symbol by board code, previews another frame and places only on e
     await act(async () => button('查找元件列表').click());
     await act(async () => button('乙/背面').click());
     await act(async () => button('下一帧').click());
+    await act(async () => button('加入选集').click());
+    expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token,
+      operation: { kind: 'shelf', action: { type: 'keep', jobId: entryId, previewId: version } } });
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private callback: (entries: Array<{ target: Element; isIntersecting: boolean }>) => void) {}
+      observe(target: Element) { this.callback([{ target, isIntersecting: true }]); }
+      disconnect() {}
+    });
+    await act(async () => button('选集').click());
+    expect(document.querySelector('.arsenal-shelf img')?.getAttribute('src')).toBe('data:image/png;base64,DDDD');
+    await act(async () => button('选集 乙/背面 第 2 帧').click());
+    expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token, operation: {
+      kind: 'inspect', relativePath: 'folder/item.fla', sourceVersion: 'v1', libraryItemName: '乙/背面', frameIndex: 1 } });
+    await act(async () => button('锁定候选').click());
+    expect(button('锁定候选').getAttribute('aria-pressed')).toBe('true');
+    await act(async () => button('撤销选集修改').click());
+    expect(button('锁定候选').getAttribute('aria-pressed')).toBe('false');
     await act(async () => button('收起百宝阁').click());
     expect(document.querySelector('output')?.textContent).toContain('2 / 60');
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);

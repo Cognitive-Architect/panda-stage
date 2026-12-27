@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, ArrowLeft, Columns2, Crop, FileStack, Folder, Image, Images, Layers, Maximize2, Minimize2, ScanSearch, Search, X, ZoomIn } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Image, Images, Layers, ListChecks, Maximize2, Minimize2, ScanSearch, Search, X, ZoomIn } from 'lucide-react';
 import type { FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button, IconButton } from '../../ui';
 import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
 import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFile, pictureKey, type Pictures, type PictureRequest } from './FlaPictureGrid';
+import { ArsenalShelf } from './ArsenalShelf';
 import { ArsenalPreview } from './ArsenalPreview';
 import './fla-symbol-browser.css';
 
@@ -31,6 +32,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const previousFocus = useRef<HTMLElement | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [view, setView] = useState(initialView);
+  const [shelf, setShelf] = useState(false);
+  const [shelfQuery, setShelfQuery] = useState('');
+  const [shelfRevision, setShelfRevision] = useState(0);
+  const [kept, setKept] = useState<string>();
   const [pictures, setPictures] = useState(false);
   const [gallery, setGallery] = useState<Pictures>();
   const [chosen, setChosen] = useState<FlaLibraryPicture>();
@@ -93,6 +98,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   }
 
   function switchTo(nextPictures: boolean) {
+    setShelf(false);
     setPictures(nextPictures);
     setExpanded(true);
     setError('');
@@ -112,6 +118,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
 
   function scopeTo(file?: string) {
     setPictures(false);
+    setShelf(false);
     setSource(file);
     setSearch('');
     void find(undefined, deep, file ?? '', '');
@@ -159,19 +166,21 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     // Remounting for a different library token starts a fresh, bounded search.
   }, [libraryToken]);
 
-  async function show(item: FlaLibraryCandidate, index?: number) {
+  async function show(item: FlaLibraryCandidate, index?: number, savedFrame?: number) {
     const id = restart('preview');
     const { relativePath, sourceVersion, libraryItemName, archiveEntry } = item;
     if (index === undefined) { setSelected(item); setPreview(undefined); setPaired(undefined); }
     try {
       const result = await invoke(index !== undefined && preview
         ? { kind: 'frame', jobId: preview.jobId, previewId: preview.previewId, frameIndex: index }
-        : { kind: 'inspect', relativePath, sourceVersion, libraryItemName, ...(archiveEntry ? { archiveEntry } : {}) });
+        : { kind: 'inspect', relativePath, sourceVersion, libraryItemName,
+          ...(archiveEntry ? { archiveEntry } : {}), ...(savedFrame !== undefined ? { frameIndex: savedFrame } : {}) });
       if (generation.current !== id || result?.kind !== 'preview') return;
-      if (result.code !== item.code || result.target.sourceLibraryItemName !== libraryItemName) throw Error('来源已变化，请重新搜索。');
+      if (result.code !== item.code || result.target.sourceLibraryItemName !== libraryItemName ||
+          (savedFrame !== undefined && result.target.selectedFrameIndex !== savedFrame)) throw Error('来源已变化，请重新搜索。');
       setFrame(result.target.selectedFrameIndex ?? 0);
       const insideLibrary = (item.location && item.location !== 'stage') || (item.frame ?? 1) > 1;
-      const preferred: Mode[] = index !== undefined || (insideLibrary && result.target.frameCount === 1)
+      const preferred: Mode[] = index !== undefined || savedFrame !== undefined || (insideLibrary && result.target.frameCount === 1)
         ? ['snapshot', 'graphic', 'sequence'] : insideLibrary ? ['sequence', 'snapshot', 'graphic'] : order;
       setMode(preferred.find(option => result.modes.includes(option)) ?? 'snapshot');
       setPreview(result);
@@ -225,9 +234,27 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     } catch (e) { failed(e, id); }
     finally { if (id === generation.current) setBusy(false); finish(id); }
   }
+  async function keep() {
+    if (!preview || activity) return;
+    const id = restart('prepare');
+    try {
+      const result = await invoke({ kind: 'shelf', action: { type: 'keep', jobId: preview.jobId, previewId: preview.previewId } });
+      if (id !== generation.current || result?.kind !== 'shelf') return;
+      const saved = result.items[0];
+      if (saved?.decision !== 'keep' && saved?.decision !== 'locked') {
+        setError('该帧已有选集决定，请在选集中恢复。');
+        return;
+      }
+      setKept(preview.previewId);
+      setShelfRevision(n => n + 1);
+    } catch (e) { failed(e, id); }
+    finally { finish(id); }
+  }
   const companions = selected?.companions ?? [];
   const locked = activity === 'commit' || activity === 'prepare';
-  const viewingPictures = expanded && pictures;
+  const viewingShelf = expanded && shelf;
+  const viewingPictures = expanded && pictures && !viewingShelf;
+  const viewingSymbols = !viewingPictures && !viewingShelf;
   const openQuick = (kind: 'view' | 'crop' = 'view') => {
     previousFocus.current = document.activeElement as HTMLElement | null;
     setQuick(kind);
@@ -240,7 +267,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const move = (step: number, target?: HTMLElement) => {
     if (locked || (activity && activity !== 'preview')) return;
     const list = viewingPictures ? '.arsenal-tiles' : '.fla-symbol-list';
-    const buttons = [...input.current!.closest('.fla-symbol-browser')!.querySelectorAll<HTMLElement>(list + ' > button[aria-pressed]')];
+    const buttons = [...input.current!.closest('.fla-symbol-browser')!.querySelectorAll<HTMLElement>(
+      viewingShelf ? '.arsenal-shelf-item' : list + ' > button[aria-pressed]')];
     const index = target ? buttons.indexOf(target) : buttons.findIndex(el => el.getAttribute('aria-pressed') === 'true');
     const dest = index === -1 ? 0 : index + step;
     const nextButton = buttons[dest];
@@ -251,16 +279,19 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     nextButton.click();
   };
   const chooseMode = <div className="arsenal-modes">
-    <Button variant={!viewingPictures ? 'primary' : 'secondary'} aria-label="查找元件列表" disabled={!!activity}
-      aria-pressed={!viewingPictures} onClick={() => switchTo(false)}><FileStack size={16} />元件</Button>
+    <Button variant={viewingSymbols ? 'primary' : 'secondary'} aria-label="查找元件列表" disabled={!!activity}
+      aria-pressed={viewingSymbols} onClick={() => switchTo(false)}><FileStack size={16} />元件</Button>
     <Button variant={viewingPictures ? 'primary' : 'secondary'} aria-label="浏览图片" disabled={!!activity}
       aria-pressed={viewingPictures} onClick={() => switchTo(true)}><Images size={16} />图片</Button>
+    <Button variant={viewingShelf ? 'primary' : 'secondary'} aria-label="选集" disabled={!!activity}
+      aria-pressed={viewingShelf} onClick={() => { setPictures(false); setShelf(true); setKept(undefined); setError(''); }}>
+      <ListChecks size={16} />选集</Button>
   </div>;
   return <div className="fla-symbol-browser" data-wide={expanded} onKeyDown={event => {
     if (event.key === 'Escape' && activity && activity !== 'commit') { event.stopPropagation(); cancel(); return; }
     if (locked || quick || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
     const target = event.target as HTMLElement;
-    const row = target.closest<HTMLElement>('.arsenal-tiles > button, .fla-symbol-list > button[aria-pressed]');
+    const row = target.closest<HTMLElement>('.arsenal-tiles > button, .fla-symbol-list > button[aria-pressed], .arsenal-shelf-item');
     if (!row && (target !== input.current || event.key !== 'ArrowDown')) return;
     if (event.key === ' ' && row) {
       if (row.getAttribute('aria-pressed') !== 'true') row.click();
@@ -277,22 +308,25 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     <form className="fla-symbol-search" onSubmit={event => {
       event.preventDefault();
       if (locked) return;
-      if (!viewingPictures) void find();
+      if (viewingShelf) return;
+      if (viewingSymbols) void find();
       else void look({ kind: 'visual', ...(description.trim() ? { text: description.trim() } : {}) });
     }}>
       <IconButton aria-label={expanded ? '收起百宝阁' : '展开百宝阁'} title={expanded ? '收起百宝阁' : '展开百宝阁'}
         disabled={!!activity} variant="secondary" icon={expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
-        onClick={() => { setExpanded(!expanded); if (expanded) setPictures(false); }} />
+        onClick={() => { setExpanded(!expanded); if (expanded) { setPictures(false); setShelf(false); } }} />
       {expanded ? chooseMode : <IconButton variant="secondary" aria-label="浏览图片" title="浏览图片"
         icon={<Images size={16} />} disabled={!!activity} onClick={() => switchTo(true)} />}
       <Search size={16} aria-hidden="true" />
-      {viewingPictures ? <input type="search" ref={input} disabled={locked} maxLength={260}
+      {viewingShelf ? <input type="search" ref={input} disabled={locked} maxLength={260}
+        aria-label="筛选选集" placeholder="名称、标签、批注" value={shelfQuery} onChange={event => setShelfQuery(event.target.value)} />
+        : viewingPictures ? <input type="search" ref={input} disabled={locked} maxLength={260}
         aria-label="搜索图片" placeholder="描述画面" value={description} onChange={event => setDescription(event.target.value)} />
         : <input type="search" ref={input} disabled={locked} aria-label="搜索元件" placeholder="元件名或 #短号"
           maxLength={260} value={search} onChange={event => setSearch(event.target.value)} />}
-      {!viewingPictures && <IconButton aria-label="深入元件库" title="含嵌套部件和未上台元件" aria-pressed={deep} disabled={locked}
+      {viewingSymbols && <IconButton aria-label="深入元件库" title="含嵌套部件和未上台元件" aria-pressed={deep} disabled={locked}
         variant={deep ? 'primary' : 'secondary'} icon={<Layers size={16} />} onClick={() => void find(undefined, !deep)} />}
-      <Button type="submit" variant="secondary" disabled={locked}>搜索</Button>
+      {!viewingShelf && <Button type="submit" variant="secondary" disabled={locked}>搜索</Button>}
       {activity && <span role="status">{activities[activity]}</span>}
       {activity && activity !== 'commit' && <Button variant="secondary" onClick={cancel}>取消</Button>}
       {expanded && <PictureTools view={view} change={setView} pictures={viewingPictures} />}
@@ -306,12 +340,15 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         {!!recent.length && <small>最近查看</small>}
         {recent.map(item => <Button key={item.code} title={item.libraryItemName}
           aria-label={'最近查看 ' + item.libraryItemName} aria-pressed={!viewingPictures && selectedSymbol(item, selected)} variant="secondary" disabled={locked}
-          onClick={() => { setPictures(false); void show(item); }}><span>{item.displayName || item.libraryItemName}</span></Button>)}
+          onClick={() => { setPictures(false); setShelf(false); void show(item); }}><span>{item.displayName || item.libraryItemName}</span></Button>)}
       </aside>}
       <div className="arsenal-center" onDoubleClick={event => {
         if (!locked && (event.target as HTMLElement).closest('button[aria-pressed]')) openQuick();
       }}>
-        {!viewingPictures && source && <div className="arsenal-scope">
+        {viewingShelf && <ArsenalShelf invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery}
+          isSelected={card => selectedSymbol(card.candidate, selected) && frame === card.frameIndex}
+          onPick={card => void show(card.candidate, undefined, card.frameIndex)} />}
+        {viewingSymbols && source && <div className="arsenal-scope">
           <IconButton aria-label="返回图片" title="返回图片" icon={<ArrowLeft size={16} />} disabled={!!activity}
             variant="secondary" onClick={() => switchTo(true)} />
           <span title={source}>{fileCaption(source) || '当前文件'}</span>
@@ -321,7 +358,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         {gallery && <FlaPictureGrid page={gallery} invoke={invoke} view={view} selected={chosen}
           select={item => void pick(item)} locked={locked} busy={!!activity} show={viewingPictures}
           more={() => void look({ ...pictureRequest.current, fileOffset: gallery.next! })} />}
-        <div className="fla-symbol-list" ref={results} hidden={viewingPictures}>
+        <div className="fla-symbol-list" ref={results} hidden={!viewingSymbols}>
         {items.map(item => <button type="button" key={JSON.stringify([item.relativePath, item.sourceVersion, item.libraryItemName])}
           title={[item.relativePath, item.archiveEntry, item.libraryItemName, '#' + item.code, ...(item.parents ?? [])].filter(Boolean).join('\n')} aria-label={item.libraryItemName} aria-pressed={selectedSymbol(item, selected)} disabled={locked}
           onClick={() => void show(item)}>
@@ -393,6 +430,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             </select>}
           </div>
           <div className="fla-symbol-adopt">
+            {!viewingShelf && <IconButton aria-label="加入选集" title={kept === preview.previewId ? '已保留' : '加入选集'}
+              variant="secondary" aria-pressed={kept === preview.previewId} disabled={!!activity}
+              icon={kept === preview.previewId ? <Check size={16} /> : <BookmarkPlus size={16} />} onClick={() => void keep()} />}
             <select aria-label="目标镜头" value={shotId} disabled={!!activity} onChange={e => setShotId(e.target.value)}>
               {!snapshot.project.shots.length && <option value="">请先创建镜头</option>}
               {snapshot.project.shots.map(shot => <option key={shot.id} value={shot.id}>{shot.name}</option>)}
