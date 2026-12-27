@@ -163,6 +163,8 @@ export async function readFrozenMediaBytes(media: { bytes?: Uint8Array; readByte
 export interface FrozenExportInput {
   /** Main-only, after a private warm-up or sealed queue ticket passes frozen input checks. */
   allowFrozenDraftReuse?: true;
+  /** Private automatic-follow PNG capture. Does not change the full output rectangle. */
+  followObservation?: true;
   candidate: ExportPreparationCandidate;
   media: FrozenExportMedia[];
 }

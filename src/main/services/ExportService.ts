@@ -1003,6 +1003,7 @@ export class ExportService {
         renderSettings: input.candidate.renderSettings,
         ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
         ...(observationRegion ? { observationRegion } : {}),
+        ...(input.followObservation && { followObservation: true as const }),
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
         ...(solidClear ? { solidClear: true } : {}),
         ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
