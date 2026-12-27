@@ -29,7 +29,7 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     if (request.kind !== 'fla-symbols') throw Error('Unexpected operation.');
     const op = request.operation;
     if (op.kind === 'media') return { status: 'fla-symbols', result: { kind: 'media', skipped: 0, next: null,
-      items: [{ ...video, kind: 'video' }, { ...sound, kind: 'audio' }] } };
+      items: [{ ...video, kind: 'video', related: ['夜市/风车.fla'] }, { ...sound, kind: 'audio' }] } };
     if (op.kind === 'media-preview') return { status: 'fla-symbols', result: { kind: 'media-preview',
       ...(op.sourceVersion === 'v2' ? { audioBase64: 'AAAA', mimeType: 'audio/wav', durationMs: 23000,
           previewRange: op.auditionRange ? { startMs: 22000, endMs: 23000 } : { startMs: 0, endMs: 20000 } }
@@ -121,5 +121,10 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     await act(async () => button('返回影音列表').click());
     expect(host.querySelector<HTMLElement>('[aria-label="影音列表"]')?.hidden).toBe(false);
     expect(button('叫卖.wav')).toBeTruthy();
+    await act(async () => button('风车.gif').click());
+    await act(async () => button('查看文件中的元件').click());
+    expect(library).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: 'token',
+      operation: { kind: 'search', search: '', file: '夜市/风车.fla' } });
+    expect(host.querySelector('.arsenal-clip')).toBeNull();
   } finally { await act(async () => root.unmount()); host.remove(); timelineUiStore.seek(0, 3000); editorProjectStore.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
 });

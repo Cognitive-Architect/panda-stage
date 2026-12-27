@@ -9,7 +9,7 @@ import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFi
 import { ResourceBrowserDivider } from './ResourceBrowserDivider';
 import { ArsenalShelf } from './ArsenalShelf';
 import { framePixels, referenceTypes, stageReference, type ReferenceFrame } from './arsenalReference';
-import { AdoptMedia, ArsenalMedia, type MediaItem, type MediaSearch } from './ArsenalMedia';
+import { AdoptMedia, ArsenalMedia, MotionPreview, type MediaItem, type MediaSearch } from './ArsenalMedia';
 import { ArsenalActor } from './ArsenalActor';
 import { beginTrialDrag } from './arsenalDrag';
 import { ArsenalStage, type ShotTrial } from './ArsenalStage';
@@ -19,6 +19,8 @@ import { ArsenalPreview } from './ArsenalPreview';
 import './fla-symbol-browser.css';
 
 type Preview = Extract<FlaLibraryResult, { kind: 'preview' }>;
+type Companion = Extract<FlaLibraryResult, { kind: 'companion' }> & { relativePath: string; sourceVersion: string };
+const companionLabel = (file: string) => '同名 ' + file.split('.').pop()!.toUpperCase();
 type Mode = Preview['modes'][number];
 const selectedSymbol = (item: FlaLibraryCandidate, selected?: FlaLibraryCandidate) =>
   !!selected && selected.relativePath === item.relativePath && selected.sourceVersion === item.sourceVersion &&
@@ -82,7 +84,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [skipped, setSkipped] = useState(0);
   const [selected, setSelected] = useState<FlaLibraryCandidate>();
   const [preview, setPreview] = useState<Preview>();
-  const [paired, setPaired] = useState<{ relativePath: string; pngBase64: string }>();
+  const [paired, setPaired] = useState<Companion>();
   const [frame, setFrame] = useState(0);
   const [mode, setMode] = useState<Mode>('graphic');
   const [shotId, setShotId] = useState(() => shotStore.getCurrentShotId() ?? snapshot.project.shots[0]?.id ?? '');
@@ -161,6 +163,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   }
 
   function scopeTo(file?: string) {
+    setMedia(undefined);
+    setMediaChoice(undefined);
     setPictures(false);
     setShelf(false);
     setSource(file);
@@ -267,7 +271,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     try {
       const result = await invoke({ kind: 'companion', jobId: preview.jobId, previewId: preview.previewId, ...file });
       if (generation.current === id && result?.kind === 'companion') {
-        setPaired({ relativePath: file.relativePath, pngBase64: result.pngBase64 });
+        setPaired({ ...file, ...result });
       }
     } catch (e) { failed(e, id); }
     finally { finish(id); }
@@ -501,7 +505,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       {activity && activity !== 'commit' && <Button variant="secondary" onClick={cancel}>取消</Button>}
       {wide && !media && <PictureTools view={view} change={setView} pictures={viewingPictures} />}
     </form>
-    {media && <ArsenalMedia query={media} invoke={invoke} docked={docked} chosen={mediaChoice} setChosen={setMediaChoice} {...mediaScope} />}
+    {media && <ArsenalMedia query={media} onSource={scopeTo} invoke={invoke} docked={docked} chosen={mediaChoice} setChosen={setMediaChoice} {...mediaScope} />}
     <div className="fla-symbol-content" hidden={!!media} data-left={wide && view.left} data-right={!docked && (!expanded || view.right)}
       style={{ '--arsenal-left': leftWidth + '%', '--arsenal-right': rightWidth + '%' } as CSSProperties}>
       {wide && view.left && <aside className="arsenal-sources">
@@ -585,8 +589,12 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             {preview && paired && <small>元件</small>}
           </div>
           {preview && paired && <div className="fla-symbol-image" title={paired.relativePath}>
-            <img src={'data:image/png;base64,' + paired.pngBase64} alt="同名 PNG" />
-            <small>同名 PNG</small>
+            {paired.frameCount ? <div className="arsenal-film fla-symbol-companion">
+              <MotionPreview key={paired.relativePath + paired.sourceVersion} invoke={invoke} locked={!!activity}
+                item={{ kind: 'video', relativePath: paired.relativePath, sourceVersion: paired.sourceVersion }}
+                preview={{ kind: 'media-preview', pngBase64: paired.pngBase64, frameCount: paired.frameCount, durationMs: paired.durationMs }} />
+            </div> : <img src={'data:image/png;base64,' + paired.pngBase64} alt={companionLabel(paired.relativePath)} />}
+            <small>{companionLabel(paired.relativePath)}</small>
           </div>}
         </div>
         {preview && selected && <>
@@ -602,13 +610,14 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
               disabled={!!activity || frame + 1 >= preview.target.frameCount} onClick={() => seek(frame + 1)} />
             <IconButton aria-label="放大查看" title="放大查看" variant="secondary" icon={<ZoomIn size={16} />}
               disabled={!!activity} onClick={() => openQuick()} />
-            {companions.length === 1 && <IconButton aria-label="对照同名 PNG" title="对照同名 PNG" aria-pressed={!!paired}
+            {companions.length === 1 && <IconButton aria-label={'对照' + companionLabel(companions[0]!.relativePath)}
+              title={'对照' + companionLabel(companions[0]!.relativePath)} aria-pressed={!!paired}
               disabled={!!activity} variant={paired ? 'primary' : 'secondary'} icon={<Columns2 size={16} />}
               onClick={() => void compare(paired ? undefined : companions[0]?.relativePath)} />}
-            {companions.length > 1 && <select aria-label="选择同名 PNG" disabled={!!activity}
+            {companions.length > 1 && <select aria-label="选择同名预览" disabled={!!activity}
               value={paired?.relativePath ?? ''} onChange={event => void compare(event.target.value)}>
-              <option value="">同名 PNG</option>
-              {companions.map(file => <option key={file.relativePath} value={file.relativePath}>{file.relativePath}</option>)}
+              <option value="">同名预览</option>
+              {companions.map(file => <option key={file.relativePath} value={file.relativePath} title={file.relativePath}>{leaf(file.relativePath)}</option>)}
             </select>}
           </div>
           <div className="fla-symbol-adopt">

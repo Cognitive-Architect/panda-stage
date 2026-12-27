@@ -132,7 +132,7 @@ function Sound({ item, data, mimeType }: { item: Item; data: string; mimeType: s
   </div>;
 }
 
-function MotionPreview({ item, preview, range, invoke, locked }: Pick<MediaControls, 'invoke' | 'locked'> & {
+export function MotionPreview({ item, preview, range, invoke, locked }: Pick<MediaControls, 'invoke' | 'locked'> & {
   item: Item; preview: Sample; range?: ReferenceMediaRange;
 }) {
   const [playing, play] = useState(false);
@@ -169,7 +169,7 @@ function MotionPreview({ item, preview, range, invoke, locked }: Pick<MediaContr
   </>;
 }
 
-function Clip({ item, invoke, ...scope }: MediaControls & { item: Item }) {
+function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item; onSource(file: string): void }) {
   const { relativePath, sourceVersion, kind } = item;
   const [preview, setPreview] = useState<Sample>();
   const [error, setError] = useState('');
@@ -217,6 +217,8 @@ function Clip({ item, invoke, ...scope }: MediaControls & { item: Item }) {
         preview?.width && preview.width + ' × ' + preview.height].filter(Boolean).join(' · ')}</span>
     </div>
     <div className="fla-symbol-adopt">
+      {item.related?.map(file => <Button key={file} variant="secondary" disabled={scope.locked} title={file} onClick={() => onSource(file)}>
+        {item.related!.length === 1 ? '查看文件中的元件' : leaf(file)}</Button>)}
       <Button variant="secondary" aria-pressed={trim} disabled={scope.locked} onClick={() => {
         if (trim) setRange(undefined);
         else {
@@ -240,8 +242,8 @@ function Clip({ item, invoke, ...scope }: MediaControls & { item: Item }) {
 }
 
 export type MediaSearch = { search: string; filter?: Item['kind'] };
-export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, ...scope }: MediaControls & {
-  query: MediaSearch; docked?: boolean; chosen?: Item; setChosen(item?: Item): void;
+export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, onSource, ...scope }: MediaControls & {
+  onSource(file: string): void; query: MediaSearch; docked?: boolean; chosen?: Item; setChosen(item?: Item): void;
 }) {
   const [items, setItems] = useState<Item[]>([]);
   const [next, setNext] = useState<number | null>(null);
@@ -289,7 +291,7 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, ...scop
         : !items.length && !issue && <span>{layered ? '未找到 PSD 画稿' : numbered ? '未找到图片序列' : '未找到影音素材'}</span>}
     </div>
     {chosen?.kind === 'sequence' ? <ArsenalSequence key={chosen.relativePath + chosen.sourceVersion} item={chosen} invoke={invoke} {...scope} />
-      : chosen ? <Clip key={chosen.relativePath + chosen.sourceVersion} item={chosen} invoke={invoke} {...scope} />
+      : chosen ? <Clip key={chosen.relativePath + chosen.sourceVersion} item={chosen} onSource={onSource} invoke={invoke} {...scope} />
       : !docked && <div className="fla-symbol-image">{layered ? <Layers size={36} /> : numbered ? <Images size={36} /> : <Film size={36} />}</div>}
   </div>;
 }
