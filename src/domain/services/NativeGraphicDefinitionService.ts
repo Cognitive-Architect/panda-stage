@@ -961,15 +961,30 @@ export function createNativeGraphicFromSvgPlan(project: Project, plan: NativeSvg
   const structure = definition.structure!;
   const frame = structure.frames[0]!;
   const byPath: Record<string, FlaGraphicShapeNodeOverride> = {};
-  const nodes = plan.shapes.map((shape, drawOrder) => {
+  const nodes: FlaGraphicStructureNode[] = [];
+  const groups = new Map<number, Extract<FlaGraphicStructureNode, { type: 'group' }>>();
+  for (const shape of plan.shapes) {
+    const path: string[] = [];
+    let siblings = nodes;
+    for (const group of shape.groups ?? []) {
+      let parent = groups.get(group.key);
+      if (!parent) {
+        parent = { type: 'group', id: newNativeNodeId(createId), authored: 'native', groupId: group.label,
+          localTransform: finiteMatrix(group.matrix), drawOrder: siblings.length, children: [] };
+        siblings.push(parent);
+        groups.set(group.key, parent);
+      }
+      path.push(parent.id);
+      siblings = parent.children;
+    }
     const id = newNativeNodeId(createId);
     const region = shape.region;
     const baseViewBox = { ...region.bounds, width: Math.max(1, region.bounds.width), height: Math.max(1, region.bounds.height) };
     const built = buildNativeNodeFromLeaf({ kind: 'vector', label: shape.label, worldTransform: shape.matrix,
-      baseViewBox, regions: [region], residueStrokes: [], clipPaths: [] }, id, drawOrder, shape.matrix, IDENTITY_MATRIX);
-    byPath[JSON.stringify([id])] = built.shapeOverride!;
-    return built.node;
-  });
+      baseViewBox, regions: [region], residueStrokes: [], clipPaths: [] }, id, siblings.length, shape.localMatrix ?? shape.matrix, IDENTITY_MATRIX);
+    byPath[JSON.stringify([...path, id])] = built.shapeOverride!;
+    siblings.push(built.node);
+  }
   const next = FlaGraphicStructureSchema.parse({ ...structure, frames: [{ ...frame, layers: [{ ...frame.layers[0], nodes }] }] });
   return { ...created, project: commitNativeStructure(created.project, created.animationId, next, { '0': byPath }) };
 }
