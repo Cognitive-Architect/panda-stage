@@ -348,6 +348,11 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const actions = {
         snapshot: { name: 'fla.snapshot.import', params: { jobId: id, previewId, inspectionSessionId: job.result.sessionId, snapshot } },
         ...(sequences && range.success ? { sequence: { name: 'fla.inspect.sequence', params: { jobId: id, range: range.data } } } : {}),
+        // Character parts come from the selected pose. The scene instead
+        // contains separate poses, and sometimes other actors on the same sheet.
+        ...(parts && job.targets?.has(snapshot.target.renderTargetId) ? { parts: { name: 'fla.inspect.parts',
+          params: { jobId: id, candidateId: snapshot.target.renderTargetId,
+            frameIndex: snapshot.target.selectedFrameIndex, purpose: 'parts' } } } : {}),
         ...(job.symbol.sceneId ? { graphic: { name: 'fla.inspect.parts',
           params: { jobId: id, candidateId: job.symbol.sceneId, purpose: 'graphic-instance' } } } : {}),
       };
@@ -750,12 +755,17 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         }
       }
       retained.set(idPreview, preview);
+      const shown = job.symbol?.previewId ? job.shown?.get(job.symbol.previewId)?.snapshot.target : undefined;
+      const selectedSymbol = purpose === 'graphic-instance'
+        ? candidateId === job.symbol?.sceneId ? job.symbol.libraryItemName : undefined
+        : candidateId === shown?.renderTargetId && selectedFrameIndex === shown.selectedFrameIndex
+          ? shown.sourceLibraryItemName ?? undefined : undefined;
       void parts.preview({
         format: 'fla-part-preview', version: 1, requestId: idPreview, sessionId: result.sessionId, generation,
         ...(purpose === 'graphic-instance' ? { purpose } : {}),
         ...(pick ? { pick } : {}),
         target: { renderTargetId: candidateId, selectedFrameIndex },
-      }, purpose === 'graphic-instance' && candidateId === job.symbol?.sceneId ? job.symbol.libraryItemName : undefined).then(response => {
+      }, selectedSymbol).then(response => {
         if (retained.get(idPreview) !== preview || preview.cancelled) return;
         if (response.ok && response.status === 'CHOICES_READY') { preview.failed = true; return; }
         // The service owns the editable PNGs, including any subsequent single-part refresh.

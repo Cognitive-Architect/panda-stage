@@ -197,6 +197,18 @@ it('carries the full library path from stage search through inspection to an ind
     expect((await run('library.inspect.frame', { jobId, previewId: preview.previewId, frameIndex: 0 })).data)
       .toMatchObject({ jobId, previewId: preview.previewId });
     await expect(run('library.inspect.frames', { jobId, previewId: randomUUID() })).rejects.toThrow();
+    const split = preview.actions.parts;
+    expect(split).toEqual({ name: 'fla.inspect.parts', params: {
+      jobId, candidateId: preview.snapshot.target.renderTargetId, frameIndex: 0, purpose: 'parts',
+    } });
+    expect(split.params.candidateId).not.toBe(preview.actions.graphic.params.candidateId);
+    const pieces = await run(split.name, split.params);
+    await vi.waitFor(async () => {
+      const result = await run('fla.inspect.parts.status', { jobId, previewId: pieces.data.previewId });
+      expect(result.data, result.data.error?.message).toMatchObject({ status: 'completed', target: {
+        renderTargetId: preview.snapshot.target.renderTargetId, selectedFrameIndex: 0,
+      } });
+    });
     const prepare = preview.actions.graphic;
     expect(prepare.name).toBe('fla.inspect.parts');
     const prepared = await run(prepare.name, prepare.params);

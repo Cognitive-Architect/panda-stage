@@ -2961,8 +2961,11 @@ export class FlaPartPreviewService {
           `graphic-symbol\u0000${symbol.sourceLibraryItemName}\u0000${symbol.userLabel}`,
         );
         if (baseId === active.request.target.renderTargetId) {
-          return selectedFrameIndex === 0 &&
-            isVisibleFrameZeroSceneGraphicReference(prepared.source, symbol.sourceLibraryItemName);
+          // The library can explicitly preview a costume absent from the
+          // opening scene. Its verified symbol is a valid root in its own right.
+          return active.selectedSymbol === symbol.sourceLibraryItemName ||
+            (selectedFrameIndex === 0 &&
+              isVisibleFrameZeroSceneGraphicReference(prepared.source, symbol.sourceLibraryItemName));
         }
         if (selectedFrameIndex > 0) {
           const frameId = stableRenderTargetId(
