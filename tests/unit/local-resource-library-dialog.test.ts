@@ -78,6 +78,18 @@ it('looks up a symbol by board code, previews another frame and places only on e
     await act(async () => button('item.png').click());
     expect(document.querySelector('img[alt="item.png"]')?.getAttribute('src')).toBe('data:image/png;base64,CCCC');
     expect(button('放入镜头')).toBeUndefined();
+    const picture = button('item.png');
+    await act(async () => {
+      picture.focus();
+      picture.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+    });
+    const quick = document.querySelector<HTMLElement>('[aria-label="大图预览"]')!;
+    expect(quick?.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,CCCC');
+    expect(button('圈选找图')).toBeTruthy();
+    await act(async () => quick.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    expect(document.querySelector('[aria-label="大图预览"]')).toBeNull();
+    expect(document.activeElement).toBe(picture);
+    expect(onClose).not.toHaveBeenCalled();
     await act(async () => button('找相似').click());
     expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token,
       operation: { kind: 'visual', reference: item.companions[0] } });
