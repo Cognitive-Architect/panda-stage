@@ -7,6 +7,7 @@ import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-sn
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import type { createArsenalMotion } from './arsenal-motion';
+import { makeRehearsal, type Shrink } from './arsenal-rehearsal';
 import type { ArsenalShelf } from './arsenal-shelf';
 import type { createLibraryVisualSearch } from './desktop-library-visual';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
@@ -32,7 +33,7 @@ const ActorGroups = z.object({ roles: z.array(z.object({ groups: z.array(z.objec
   profile: ArsenalProfileSchema, choices: z.array(z.object({ libraryItemName: z.string() })),
 })) })) });
 
-type PictureServices = { motion?: ReturnType<typeof createArsenalMotion>; shelf?: ArsenalShelf; visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
+type PictureServices = { shrink?: Shrink; motion?: ReturnType<typeof createArsenalMotion>; shelf?: ArsenalShelf; visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
 const Pictures = z.object({
   candidates: z.array(z.object({
     root: z.string(), relativePath: z.string(), sourceVersion: z.string(), score: z.number().optional(),
@@ -131,8 +132,9 @@ async function ready(read: () => DesktopAutomationResult, signal: AbortSignal) {
 export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGenerator?: () => ThumbnailGenerator,
   index?: Parameters<typeof searchDesktopLibrary>[2], pictures: PictureServices = {}): FlaSymbolBrowser {
   const thumbnails = new Set<AbortController>();
-  let active: { id: string; directory: string; relativePath: string; jobs: Jobs } | undefined;
+  let active: { id: string; directory: string; relativePath: string; jobs: Jobs; sequenceId?: string } | undefined;
   let controller: AbortController | undefined;
+  let rehearsal: { previewId: string; sequenceId: string; signal: AbortSignal } | undefined;
   function close() {
     for (const entry of thumbnails) entry.abort();
     thumbnails.clear();
@@ -149,6 +151,21 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     if (operation.kind === 'cancel') {
       if (!operation.jobId || operation.jobId === active?.id) close();
       return null;
+    }
+    if (operation.kind === 'rehearsal-stop' || operation.kind === 'rehearsal-progress') {
+      if (!active || active.id !== operation.jobId || active.directory !== directory ||
+        !rehearsal || rehearsal.previewId !== operation.previewId || rehearsal.signal !== controller?.signal) return null;
+      if (operation.kind === 'rehearsal-stop') {
+        controller.abort();
+        active.jobs.cancelSequence(active.id, rehearsal.sequenceId);
+        return null;
+      }
+      const progress = active.jobs.sequenceStatus(active.id, rehearsal.sequenceId);
+      if (!progress.ok) return null;
+      const { completedFrameCount, totalFrameCount } = z.object({
+        completedFrameCount: z.int().nonnegative(), totalFrameCount: z.int().positive(),
+      }).parse(progress.data);
+      return { kind: 'rehearsal-progress', done: completedFrameCount, total: totalFrameCount };
     }
     if (operation.kind === 'motion-stop') { pictures.motion?.clear(); return null; }
     if (operation.kind === 'motion') {
@@ -227,7 +244,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         }
         return { kind: 'companion', pngBase64: await picture(directory, operation, getGenerator?.(), signal) };
       }
-      if (operation.kind !== 'prepare') {
+      if (operation.kind !== 'prepare' && operation.kind !== 'rehearse') {
         const modes: Extract<FlaLibraryResult, { kind: 'preview' }>['modes'] = ['snapshot'];
         if (actions.sequence) modes.push('sequence');
         if (actions.graphic) modes.push('graphic');
@@ -235,14 +252,20 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           pngBase64: selection.pngBase64, modes };
       }
       if (operation.previewId !== previewId) throw Error('预览已变化，请重新选择。');
-      const mode = operation.mode;
+      const mode = operation.kind === 'rehearse' ? 'sequence' : operation.mode;
       let prepared: Extract<FlaLibraryResult, { kind: 'ready' }>['prepared'];
       if (mode === 'snapshot') {
         prepared = { mode, sessionId: actions.snapshot.params.inspectionSessionId,
           confirmedPreviewRequestId: previewId, ...snapshot };
       } else if (mode === 'sequence' && actions.sequence) {
-        const started = data(jobs.startSequence(id, actions.sequence.params.range));
-        const sequenceId = z.uuid().parse(started.sequenceId);
+        const { range } = actions.sequence.params;
+        const session = active!;
+        const cached = session.sequenceId && jobs.sequenceManifest(id, session.sequenceId);
+        const reuse = cached && cached.range.renderTargetId === range.renderTargetId &&
+          cached.range.startFrameIndex === range.startFrameIndex && cached.range.endFrameIndex === range.endFrameIndex;
+        const sequenceId = reuse ? cached.sequence.requestId : z.uuid().parse(data(jobs.startSequence(id, range)).sequenceId);
+        session.sequenceId = sequenceId;
+        if (operation.kind === 'rehearse') rehearsal = { previewId, sequenceId, signal };
         await ready(() => jobs.sequenceStatus(id, sequenceId), signal);
         const manifest = jobs.sequenceManifest(id, sequenceId);
         if (!manifest) throw Error('逐帧预览已失效，请重新选择。');
@@ -258,10 +281,21 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       } else throw Error('该元件不支持所选方式。');
       if (!await jobs.verifyLibrarySource(id)) throw Error('来源已变化，请重新搜索。');
       signal.throwIfAborted();
+      if (operation.kind === 'rehearse' && prepared.mode === 'sequence') {
+        const sequenceId = prepared.manifest.sequence.requestId;
+        const source = jobs.rehearsalSource(id, sequenceId);
+        if (!source || !pictures.shrink) throw Error('此动作的试播画面暂不可用。');
+        const clip = await makeRehearsal(sequenceId, source, pictures.shrink, signal);
+        signal.throwIfAborted();
+        return clip;
+      }
       return { kind: 'ready', prepared };
     } catch (error) {
       if (signal.aborted) return null;
       throw error;
-    } finally { if (controller?.signal === signal) controller = undefined; }
+    } finally {
+      if (rehearsal?.signal === signal) rehearsal = undefined;
+      if (controller?.signal === signal) controller = undefined;
+    }
   } };
 }

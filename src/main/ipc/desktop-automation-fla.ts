@@ -574,6 +574,14 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (sequence.status === 'running' && sequences?.store.cancel(current.result.sessionId, sequenceId)) sequence.status = 'cancelled';
       return ok({ jobId: id, sequenceId, status: sequence.status, accepted: sequence.status === 'cancelled' });
     },
+    rehearsalSource(id: string, sequenceId: string) {
+      const current = live(id);
+      const job = current?.job.sequence;
+      if (!current || job?.id !== sequenceId || job.status !== 'completed' ||
+          !sequences?.store.isLatestAcceptedSequence(current.result.sessionId, sequenceId)) return null;
+      const frames = sequences.store.getConfirmedSequence(sequenceId);
+      return frames && { frames, fps: current.result.details.document.frameRate };
+    },
     sequenceManifest(id: string, sequenceId: string): DesktopFlaSequenceManifest | null {
       const current = live(id);
       const sequence = current?.job.sequence;

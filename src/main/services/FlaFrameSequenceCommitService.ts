@@ -704,7 +704,7 @@ export class FlaFrameSequenceCommitService {
 
 // ---- helpers ----
 
-function buildAnimationGeometry(
+export function buildAnimationGeometry(
   confirmed: readonly ConfirmedSequenceFrame[],
 ): {
   canvas: { width: number; height: number };

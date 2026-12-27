@@ -9,6 +9,8 @@ import type { IpcMain } from 'electron';
 import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
+import { renderFlaFrameSequence } from '../../src/main/ipc/register-fla-frame-sequence-ipc-handlers';
+import { FlaFrameSequenceService } from '../../src/main/services/fla-frame-sequence-service';
 import { createFlaSymbolBrowser, explainSymbolFailure } from '../../src/main/ipc/fla-symbol-browser';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
@@ -367,6 +369,65 @@ it('carries the full library path from stage search through inspection to an ind
     await close();
     parts.close();
     snapshots.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('plays every confirmed frame, keeps a cancelled still and reuses the sequence on adoption', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-play-'));
+  const zip = await JSZip.loadAsync(await twoActors());
+  const tile = 'LIBRARY/甲/背面.xml';
+  zip.file(tile, (await zip.file(tile)!.async('string')).replaceAll('<DOMFrame index="0"', '<DOMFrame duration="3" index="0"'));
+  await writeFile(path.join(dir, 'trial.fla'), await zip.generateAsync({ type: 'nodebuffer' }));
+  const service = inspector();
+  const sourceLookup = { getSource: (id: string) => {
+    const session = service.getSession(id);
+    return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+  } };
+  const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  let complete: (() => void) | undefined;
+  let hold = false;
+  const rasterizer = { async rasterize() {
+    if (hold) await new Promise<void>(resolve => { complete = resolve; });
+    return { pngBytes, width: 3, height: 3, pixelCount: 9 };
+  }, cancel: () => { complete?.(); return true; }, close: () => undefined };
+  const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup, rasterizer });
+  const sequenceService = new FlaFrameSequenceService({ rasterizer });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots, undefined, {
+    store: sequenceService, render: request => renderFlaFrameSequence({ sequenceService, sourceLookup }, request),
+  });
+  const start = vi.spyOn(jobs, 'startSequence');
+  const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shrink: bytes => Buffer.from(bytes).toString('base64') });
+  try {
+    const search = await browser.read(dir, { kind: 'search', search: '甲' });
+    if (search?.kind !== 'page' || !search.items[0]) throw Error('Missing candidate');
+    const { relativePath, libraryItemName, sourceVersion } = search.items[0];
+    const item = await browser.read(dir, { kind: 'inspect', relativePath, libraryItemName, sourceVersion });
+    if (item?.kind !== 'preview') throw Error('Missing still');
+    expect(item.target.frameCount).toBe(3);
+    expect(item.modes).toContain('sequence');
+    const selection = { jobId: item.jobId, previewId: item.previewId };
+    const play = { kind: 'rehearse', ...selection } as const;
+    hold = true;
+    const pending = browser.read(dir, play);
+    await vi.waitFor(() => expect(complete).toBeDefined());
+    expect(await browser.read(dir, { kind: 'rehearsal-progress', ...selection })).toMatchObject({ total: 3, done: 0 });
+    hold = false;
+    await browser.read(dir, { kind: 'rehearsal-stop', ...selection });
+    await expect(pending).resolves.toBeNull();
+    expect(await browser.read(dir, { kind: 'prepare', ...selection, mode: 'snapshot' })).toMatchObject({ kind: 'ready' });
+    await expect(browser.read(dir, { ...play, previewId: randomUUID() })).rejects.toThrow();
+    const run = FlaLibraryResultSchema.parse(await browser.read(dir, play));
+    if (run.kind !== 'rehearsal') throw Error('Missing clip');
+    expect(run.fps).toBe(30);
+    expect(run.frames.map(f => f.frameIndex)).toEqual([0, 1, 2]);
+    expect(run.frames.every(f => f.pngBase64 === Buffer.from(pngBytes).toString('base64'))).toBe(true);
+    const adoption = await browser.read(dir, { kind: 'prepare', ...selection, mode: 'sequence' });
+    expect(adoption).toMatchObject({ kind: 'ready', prepared: { manifest: { sequence: { requestId: run.sequenceId } } } });
+    expect(start).toHaveBeenCalledTimes(2);
+  } finally {
+    complete?.();
+    browser.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

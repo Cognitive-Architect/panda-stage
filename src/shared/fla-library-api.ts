@@ -77,6 +77,9 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('inspect'), ...CandidateIdentity, frameIndex: z.int().nonnegative().optional() }),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
+  z.strictObject({ kind: z.literal('rehearse'), ...Selection }),
+  z.strictObject({ kind: z.literal('rehearsal-progress'), ...Selection }),
+  z.strictObject({ kind: z.literal('rehearsal-stop'), ...Selection }),
   z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode }),
   z.strictObject({ kind: z.literal('cancel'), jobId: z.uuid().optional() }),
 ]);
@@ -92,8 +95,17 @@ const Prepared = z.discriminatedUnion('mode', [
   z.strictObject({ mode: z.literal('sequence'), manifest: FlaLibrarySequenceManifestSchema }),
   z.strictObject({ mode: z.literal('graphic'), plan: FlaGraphicInstanceCommitRequestSchema.shape.plan }),
 ]);
+const extent = { width: z.number().positive(), height: z.number().positive() };
+const Rehearsal = z.strictObject({
+  kind: z.literal('rehearsal'), sequenceId: z.uuid(), fps: z.number().positive(), canvas: z.strictObject(extent),
+  frames: z.array(z.strictObject({
+    frameIndex: z.int().nonnegative(), x: z.number(), y: z.number(), ...extent, pngBase64: z.base64(),
+  })).nonempty(),
+});
+export type ArsenalRehearsal = z.infer<typeof Rehearsal>;
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
-  ArsenalProfileSchema,
+  ArsenalProfileSchema, Rehearsal,
+  z.strictObject({ kind: z.literal('rehearsal-progress'), done: z.int().nonnegative(), total: z.int().positive() }),
   z.strictObject({ kind: z.literal('shelf'), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),

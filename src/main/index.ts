@@ -884,6 +884,13 @@ async function initialize(): Promise<void> {
     registerProjectResourceImportIpcHandlers({
       flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex,
         { visual: libraryVisualSearch, thumbnail: thumbnailGenerator, shelf: libraryShelf,
+          shrink(bytes, edge) {
+            const image = nativeImage.createFromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+            const { width, height } = image.getSize();
+            if (!width || !height) throw Error('无法读取动画帧。');
+            if (Math.max(width, height) <= edge) return Buffer.from(bytes).toString('base64');
+            return image.resize(width >= height ? { width: edge } : { height: edge }).toPNG().toString('base64');
+          },
           motion: createArsenalMotion(flaSnapshotWindowManager, flaImportService.readPreviewMedia.bind(flaImportService)) }),
       getMainWindow: () => mainWindow,
       projectResourceImportService,
