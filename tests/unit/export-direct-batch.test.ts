@@ -271,4 +271,148 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
     expect(written.get('frame_000002.png')).toEqual(pngB);
     expect(written.get('frame_000003.png')).toEqual(pngA);
   });
+
+  it('compiles speculative idle GOPs in bounded 2-segment batches with foreground yield and enables zero-encode foreground reuse', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'panda-direct-idle-'));
+    try {
+      const samplePath = path.join(root, 'sample-unique.mp4');
+      await encodeBaselineUniqueFrames(samplePath, 2);
+      const sampleBytes = Uint8Array.from(await readFile(samplePath));
+      const parsed = parseMp4VideoFile(sampleBytes);
+      const packedChunks = Uint8Array.from(
+        parsed.samples.flatMap((s) => Array.from(sampleBytes.subarray(s.offset, s.offset + s.size))),
+      );
+      const chunkSizes = parsed.samples.map((s) => s.size);
+      const chunkFlags = parsed.samples.map((s) => (s.isSync ? 1 : 0));
+      const chunkRepeatCounts = [12, 12];
+      const shotId = '11111111-1111-4111-8111-111111111111';
+      const project = {
+        id: '00000000-0000-4000-8000-000000000099',
+        name: 'Idle Batch Test',
+        width: 320,
+        height: 180,
+        fps: 24,
+        shots: [{ id: shotId, name: 'Shot 1', durationMs: 3000, layers: [], dialogues: [], timelineEvents: [], audioClips: [] }],
+        assets: [],
+        characters: [],
+        subtitleStyles: [],
+      } as unknown as Project;
+      const layout: DirectBatchSegmentPlan[] = [0, 1, 2].map((segIdx) => ({
+        segmentIndex: segIdx,
+        from: segIdx * 24,
+        count: 24,
+        shotId,
+        name: `segment-${String(segIdx).padStart(3, '0')}.mp4`,
+        cacheKey: `idle-cache-key-${segIdx}`,
+        cacheable: true,
+        priority: false,
+        spec: {
+          segmentIndex: segIdx,
+          frames: Array.from({ length: 24 }, (_, k) => ({
+            frameIndex: segIdx * 24 + k,
+            timeMs: Math.round(((segIdx * 24 + k) * 1000) / 24),
+            shotId,
+            shotLocalTimeMs: Math.round(((segIdx * 24 + k) * 1000) / 24),
+          })),
+        },
+      }));
+      const fakeInput = {
+        candidate: {
+          project,
+          cameraMode: 'static',
+          renderSettings: { width: 320, height: 180, fps: 24, fit: 'fit', format: 'mp4', quality: 'standard', audio: false, transparent: false },
+        },
+        media: [],
+      } as unknown as FrozenExportInput;
+      const { mkdir } = await import('node:fs/promises');
+      const cacheRoot = path.join(root, 'cache');
+      const idleDir = path.join(root, 'idle');
+      const fgDir = path.join(root, 'fg');
+      await Promise.all([mkdir(idleDir, { recursive: true }), mkdir(fgDir, { recursive: true })]);
+
+      const batchSizes: number[] = [];
+      const retainedIdle: Array<{ fromFrame: number; endFrameExclusive: number; source: string }> = [];
+      let yieldChecks = 0;
+      const mockEncode = async (req: Parameters<Parameters<typeof runDirectWebCodecsBatch>[0]['encodeDirectVideoBatch']>[0]) => {
+        batchSizes.push(req.segments.length);
+        expect(req.maxWorkers).toBe(2);
+        return {
+          requestId: '00000000-0000-4000-8000-000000000031',
+          jobId: req.jobId,
+          ok: true as const,
+          workerCount: 2,
+          hardwareAccelerated: false,
+          codec: 'avc1.42001F',
+          paintMs: 2,
+          encodeMs: 6,
+          segments: req.segments.map((s) => ({
+            segmentIndex: s.segmentIndex,
+            avcC: new Uint8Array(parsed.avcC),
+            hardwareAccelerated: false,
+            codec: 'avc1.42001F',
+            totalFrames: 24,
+            uniqueFrames: 2,
+            paintedFrames: 2,
+            chunks: packedChunks,
+            chunkSizes,
+            chunkFlags,
+            chunkRepeatCounts,
+          })),
+        };
+      };
+
+      const idleRes = await runDirectWebCodecsBatch({
+        jobId: '00000000-0000-4000-8000-000000000030',
+        idle: true,
+        maxWorkers: 2,
+        beforeBatch: () => { yieldChecks++; return undefined; },
+        onRetainedIdleSegment: (range) => retainedIdle.push(range),
+        input: fakeInput,
+        layout,
+        directory: idleDir,
+        outputPath: path.join(root, 'idle.mp4'),
+        cacheRoot,
+        cacheOwner: 'test-owner',
+        bitrateKbps: 1500,
+        solidClear: true,
+        media: [],
+        renderSettings: fakeInput.candidate.renderSettings,
+        encodeDirectVideoBatch: mockEncode,
+        fs: { cleanupFinalOutputStaging: async () => undefined },
+        signal: new AbortController().signal,
+        verifyRoute: () => true,
+      });
+      expect(idleRes.status).toBe('completed');
+      expect(batchSizes).toEqual([2, 1]); // Bounded 2-segment batches!
+      expect(yieldChecks).toBe(2);
+      expect(retainedIdle).toHaveLength(3);
+
+      // Foreground export immediately reuses all 3 speculative GOPs with 0 encode calls!
+      let fgEncodes = 0;
+      const fgRes = await runDirectWebCodecsBatch({
+        jobId: '00000000-0000-4000-8000-000000000032',
+        input: fakeInput,
+        layout,
+        directory: fgDir,
+        outputPath: path.join(root, 'fg.mp4'),
+        cacheRoot,
+        cacheOwner: 'test-owner',
+        bitrateKbps: 1500,
+        solidClear: true,
+        media: [],
+        renderSettings: fakeInput.candidate.renderSettings,
+        encodeDirectVideoBatch: async (req) => { fgEncodes++; return mockEncode(req); },
+        fs: { cleanupFinalOutputStaging: async () => undefined },
+        signal: new AbortController().signal,
+        verifyRoute: () => true,
+      });
+      expect(fgRes.status).toBe('completed');
+      if (fgRes.status !== 'completed') return;
+      expect(fgEncodes).toBe(0);
+      expect(fgRes.encodedSegmentsReused).toBe(3);
+      expect(fgRes.encodedFramesReused).toBe(72);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

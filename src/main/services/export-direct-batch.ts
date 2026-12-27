@@ -283,6 +283,15 @@ function unpackEncodedSegmentRuns(seg: ExportEncodedVideoBatchSegment): AvccUniq
  */
 export async function runDirectWebCodecsBatch(options: {
   readonly jobId: string;
+  readonly idle?: boolean;
+  readonly maxWorkers?: number;
+  readonly beforeBatch?: () => Promise<void> | undefined;
+  readonly onRetainedIdleSegment?: (range: {
+    readonly shotId: string;
+    readonly fromFrame: number;
+    readonly endFrameExclusive: number;
+    readonly source: 'retained' | 'restored';
+  }) => void;
   readonly input: FrozenExportInput;
   readonly layout: readonly DirectBatchSegmentPlan[];
   readonly directory: string;
@@ -305,6 +314,10 @@ export async function runDirectWebCodecsBatch(options: {
 }): Promise<DirectBatchRunResult | DirectBatchFallbackResult> {
   const {
     jobId,
+    idle = false,
+    maxWorkers,
+    beforeBatch,
+    onRetainedIdleSegment,
     input,
     layout,
     directory,
@@ -420,6 +433,14 @@ export async function runDirectWebCodecsBatch(options: {
         encodedSegmentsReused++;
         encodedFramesReused += item.plan.count;
         completedFrames += item.plan.count;
+        if (idle && !signal.aborted && verifyRoute()) {
+          onRetainedIdleSegment?.({
+            shotId: item.plan.shotId,
+            fromFrame: item.plan.from,
+            endFrameExclusive: item.plan.from + item.plan.count,
+            source: 'restored',
+          });
+        }
       } catch {
         await unlink(segPath).catch(() => undefined);
       }
@@ -464,104 +485,122 @@ export async function runDirectWebCodecsBatch(options: {
   let paintMs = 0;
   let encodeMs = 0;
 
-  // 2. Encode all missing segments in ONE zero-copy multi-worker WebCodecs batch!
+  // 2. Encode all missing segments via zero-copy multi-worker WebCodecs!
+  // During background idle pre-compilation, dispatch in small 2-segment batches
+  // so foreground observations or edits preempt cleanly while preserving sealed slots.
   if (missingSpecs.length > 0) {
-    signal.throwIfAborted();
-    const batchResult = await encodeDirectVideoBatch(
-      {
-        jobId,
-        project: input.candidate.project,
-        cameraMode: input.candidate.cameraMode,
-        renderSettings,
-        ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
-        ...(solidClear ? { solidClear: true } : {}),
-        bitrateKbps,
-        media,
-        segments: missingSpecs,
-      },
-      signal,
-    );
-    signal.throwIfAborted();
-    if (!verifyRoute()) {
-      await fs.cleanupFinalOutputStaging(outputPath);
-      return { status: 'fallback', reason: 'route-changed' };
-    }
-    if (!batchResult.ok) {
-      return {
-        status: 'fallback',
-        reason: batchResult.fallbackReason ?? batchResult.error,
-      };
-    }
-
-    workerCount = batchResult.workerCount;
-    hardwareAccelerated = batchResult.hardwareAccelerated;
-    codec = batchResult.codec;
-    paintMs = batchResult.paintMs;
-    encodeMs = batchResult.encodeMs;
-
-    const byIndex = new Map(batchResult.segments.map((s) => [s.segmentIndex, s]));
-    for (const spec of missingSpecs) {
+    const batchStride = idle ? 2 : missingSpecs.length;
+    for (let batchStart = 0; batchStart < missingSpecs.length; batchStart += batchStride) {
       signal.throwIfAborted();
-      const seg = byIndex.get(spec.segmentIndex);
-      const item = slotAssignments[spec.segmentIndex];
-      if (!seg || !item) {
+      const yieldPromise = beforeBatch?.();
+      if (yieldPromise) await yieldPromise;
+      signal.throwIfAborted();
+      const sliceSpecs = missingSpecs.slice(batchStart, batchStart + batchStride);
+      const batchResult = await encodeDirectVideoBatch(
+        {
+          jobId,
+          project: input.candidate.project,
+          cameraMode: input.candidate.cameraMode,
+          renderSettings,
+          ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
+          ...(solidClear ? { solidClear: true } : {}),
+          bitrateKbps,
+          ...(maxWorkers !== undefined ? { maxWorkers } : {}),
+          media,
+          segments: sliceSpecs,
+        },
+        signal,
+      );
+      signal.throwIfAborted();
+      if (!verifyRoute()) {
         await fs.cleanupFinalOutputStaging(outputPath);
-        return { status: 'fallback', reason: 'missing-batch-segment' };
+        return { status: 'fallback', reason: 'route-changed' };
       }
-      const runs = unpackEncodedSegmentRuns(seg);
-      if (!runs) {
-        await fs.cleanupFinalOutputStaging(outputPath);
-        return { status: 'fallback', reason: 'invalid-batch-chunks' };
+      if (!batchResult.ok) {
+        return {
+          status: 'fallback',
+          reason: batchResult.fallbackReason ?? batchResult.error,
+        };
       }
-      const expandedSamples = expandAvccGopWithPSkip(seg.avcC, runs, 1000);
-      if (!expandedSamples || expandedSamples.length !== item.plan.count) {
-        await fs.cleanupFinalOutputStaging(outputPath);
-        return { status: 'fallback', reason: 'pskip-expansion-rejected' };
-      }
-      const segMp4 = buildFaststartMp4({
-        video: {
+
+      workerCount = Math.max(workerCount, batchResult.workerCount);
+      hardwareAccelerated = batchResult.hardwareAccelerated;
+      codec = batchResult.codec;
+      paintMs += batchResult.paintMs;
+      encodeMs += batchResult.encodeMs;
+
+      const byIndex = new Map(batchResult.segments.map((s) => [s.segmentIndex, s]));
+      for (const spec of sliceSpecs) {
+        signal.throwIfAborted();
+        const seg = byIndex.get(spec.segmentIndex);
+        const item = slotAssignments[spec.segmentIndex];
+        if (!seg || !item) {
+          await fs.cleanupFinalOutputStaging(outputPath);
+          return { status: 'fallback', reason: 'missing-batch-segment' };
+        }
+        const runs = unpackEncodedSegmentRuns(seg);
+        if (!runs) {
+          await fs.cleanupFinalOutputStaging(outputPath);
+          return { status: 'fallback', reason: 'invalid-batch-chunks' };
+        }
+        const expandedSamples = expandAvccGopWithPSkip(seg.avcC, runs, 1000);
+        if (!expandedSamples || expandedSamples.length !== item.plan.count) {
+          await fs.cleanupFinalOutputStaging(outputPath);
+          return { status: 'fallback', reason: 'pskip-expansion-rejected' };
+        }
+        const segMp4 = buildFaststartMp4({
+          video: {
+            width,
+            height,
+            fps,
+            timescale: fps * 1000,
+            avcC: seg.avcC,
+            samples: expandedSamples,
+          },
+        });
+        const segSig = inspectIndependentMp4Bytes(segMp4, {
+          fps,
           width,
           height,
-          fps,
-          timescale: fps * 1000,
-          avcC: seg.avcC,
-          samples: expandedSamples,
-        },
-      });
-      const segSig = inspectIndependentMp4Bytes(segMp4, {
-        fps,
-        width,
-        height,
-        frameCount: item.plan.count,
-        keyFrames: [0],
-      });
-      if (signature && signature !== segSig) {
-        await fs.cleanupFinalOutputStaging(outputPath);
-        return { status: 'fallback', reason: 'segment-avcc-mismatch' };
-      }
-      signature ??= segSig;
+          frameCount: item.plan.count,
+          keyFrames: [0],
+        });
+        if (signature && signature !== segSig) {
+          await fs.cleanupFinalOutputStaging(outputPath);
+          return { status: 'fallback', reason: 'segment-avcc-mismatch' };
+        }
+        signature ??= segSig;
 
-      const segPath = path.join(directory, item.plan.name);
-      await writeFile(segPath, segMp4);
-      paintedFrames += seg.paintedFrames;
-      uniqueFrames += seg.uniqueFrames;
-      pskipFrames += seg.totalFrames - seg.chunkSizes.length;
-      completedFrames += item.plan.count;
-      onProgress?.(completedFrames);
+        const segPath = path.join(directory, item.plan.name);
+        await writeFile(segPath, segMp4);
+        paintedFrames += seg.paintedFrames;
+        uniqueFrames += seg.uniqueFrames;
+        pskipFrames += seg.totalFrames - seg.chunkSizes.length;
+        completedFrames += item.plan.count;
+        onProgress?.(completedFrames);
 
-      // Retain into durable segment cache slot if eligible.
-      if (privateCache && item.plan.cacheable && item.slot >= 0 && remainingWrites > 0 && segMp4.byteLength <= SEGMENT_CACHE_BYTES) {
-        const slotDir = path.join(privateCache, String(item.slot));
-        if (await ownedFolder(slotDir)) {
-          remainingWrites--;
-          const checkpoint = new EncodedExportCheckpoint(
-            slotDir,
-            item.plan.cacheKey,
-            SEGMENT_CACHE_BYTES,
-            cacheOwner,
-            item.plan.priority,
-          );
-          await checkpoint.retain(segPath, signal).catch(() => undefined);
+        // Retain into durable segment cache slot if eligible.
+        if (privateCache && item.plan.cacheable && item.slot >= 0 && remainingWrites > 0 && segMp4.byteLength <= SEGMENT_CACHE_BYTES) {
+          const slotDir = path.join(privateCache, String(item.slot));
+          if (await ownedFolder(slotDir)) {
+            remainingWrites--;
+            const checkpoint = new EncodedExportCheckpoint(
+              slotDir,
+              item.plan.cacheKey,
+              SEGMENT_CACHE_BYTES,
+              cacheOwner,
+              item.plan.priority,
+            );
+            const retained = await checkpoint.retain(segPath, signal).catch(() => false);
+            if (retained && idle && !signal.aborted && verifyRoute()) {
+              onRetainedIdleSegment?.({
+                shotId: item.plan.shotId,
+                fromFrame: item.plan.from,
+                endFrameExclusive: item.plan.from + item.plan.count,
+                source: 'retained',
+              });
+            }
+          }
         }
       }
     }

@@ -188,10 +188,14 @@ export class DirectBatchCoordinator {
       ? navigator.hardwareConcurrency
       : 4;
     // When using hardware ASIC, cap workers at 4 to avoid NVENC/QSV session limits;
-    // on CPU OpenH264, scale up to 8 workers (1 per physical core on 8C/16T).
-    const maxWorkers = encoderConfig.hardwareAccelerated
+    // on CPU OpenH264, scale up to 8 workers (1 per physical core on 8C/16T),
+    // honoring caller cap (e.g., 2 workers during low-impact background idle pre-compilation).
+    const defaultMaxWorkers = encoderConfig.hardwareAccelerated
       ? Math.min(4, hwCores)
       : Math.min(MAX_BATCH_WORKERS, Math.max(2, Math.floor(hwCores / 2) || hwCores));
+    const maxWorkers = request.maxWorkers
+      ? Math.min(defaultMaxWorkers, request.maxWorkers)
+      : defaultMaxWorkers;
     const workerCount = Math.max(1, Math.min(maxWorkers, segments.length));
     const pool = this.ensureWorkers(workerCount);
     this.activeJobId = jobId;

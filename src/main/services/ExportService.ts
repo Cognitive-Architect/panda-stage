@@ -1925,7 +1925,6 @@ export class ExportService {
         directBatchPreference !== '0' &&
         segmentPreference !== '0' &&
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
-        !idle &&
         !hasVideoMedia &&
         !mayProbeHardware &&
         !input.candidate.stageSize &&
@@ -2426,6 +2425,7 @@ export class ExportService {
         videoSupply,
       );
       let segmented: FrameExportMetrics | undefined;
+      let firstSegment: IdleRenderResult['firstSegment'];
       if (mayUseDirectBatch && !restoredVideo && !videoSupply && !h264Encoder && this.renderer.encodeDirectVideoBatch) {
         const directRoute = JSON.stringify([
           this.visualIntermediate?.rendererIdentity ?? 'direct-batch',
@@ -2444,9 +2444,27 @@ export class ExportService {
           if (!rendererPrepared) await prepareDrawing();
           const batchStartedAt = performance.now();
           const memStart = process.memoryUsage();
+          const sealedIdleSegments: RetainedIdleSegment[] = [];
+          if (idle) active.idleProgress?.(record.completedFrames, record.totalFrames, undefined, undefined, []);
           try {
             const directResult = await runDirectWebCodecsBatch({
               jobId: active.jobId,
+              idle,
+              ...(idle ? { maxWorkers: 2, beforeBatch: () => yieldToObservation() } : {}),
+              ...(idle
+                ? {
+                    onRetainedIdleSegment: (range) => {
+                      sealedIdleSegments.push(range);
+                      active.idleProgress?.(
+                        record.completedFrames,
+                        record.totalFrames,
+                        undefined,
+                        undefined,
+                        [...sealedIdleSegments],
+                      );
+                    },
+                  }
+                : {}),
               input,
               layout: directPlan,
               directory: jobDirectory,
@@ -2475,6 +2493,12 @@ export class ExportService {
               renderedFrames = directResult.paintedFrames;
               encoderInputFrames = directResult.uniqueFrames;
               record.completedFrames = record.totalFrames;
+              if (idle && directPlan[0]?.shotId) {
+                firstSegment = {
+                  shotId: directPlan[0].shotId,
+                  timeMs: directPlan[0].spec.frames[0]?.shotLocalTimeMs ?? 0,
+                };
+              }
               const memEnd = process.memoryUsage();
               segmented = {
                 peakPendingWrites: 0,
@@ -2584,7 +2608,6 @@ export class ExportService {
       let attemptedWebmSegments = false;
       const webmSegments = Boolean(webmAlpha && !idle && !videoSupply && record.totalFrames > settings.fps * 2 &&
         adapter.encodePngStream && adapter.inspectIndependentWebm && adapter.joinIndependentWebmSegments && cachePlan?.slotLimit !== 0);
-      let firstSegment: IdleRenderResult['firstSegment'];
       const foregroundPredictionReads: IdlePredictionEvent[] = [];
       const mixedSegments = Boolean(videoSupply && !idle && !project.activeEditorialSequenceId &&
         'format' in settings && settings.format === 'mp4' && segmentPreference !== '0');

@@ -371,6 +371,7 @@ export const ExportEncodeVideoBatchRequestSchema = z
     dialogueSilence: DialogueSilenceSchema.optional(),
     solidClear: z.literal(true).optional(),
     bitrateKbps: z.number().int().min(200).max(120_000),
+    maxWorkers: z.number().int().min(1).max(8).optional(),
     media: z.array(ExportLoadFormalMediaSchema).max(2_048),
     segments: z.array(ExportVideoBatchSegmentSpecSchema).min(1).max(2_048),
   })
