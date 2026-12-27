@@ -6,6 +6,7 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 import { shotStore } from '../../stores/shotStore';
 import { Button, IconButton } from '../../ui';
 import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
+import { PlaceEditableSvg } from './ArsenalSvg';
 import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFile, pictureKey, type Pictures, type PictureRequest } from './FlaPictureGrid';
 import { ResourceBrowserDivider } from './ResourceBrowserDivider';
 import { ArsenalShelf } from './ArsenalShelf';
@@ -76,6 +77,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [chosen, setChosen] = useState<FlaLibraryPicture>();
   const [picturePreview, setCover] = useState<Extract<FlaLibraryResult, { kind: 'thumbnail' }>>();
   const cover = picturePreview?.pngBase64;
+  const editableSvg = !!chosen && /\.svg$/iu.test(chosen.relativePath);
   const [description, setDescription] = useState('');
   const [source, setSource] = useState<string>();
   const [recent, setRecent] = useState<FlaLibraryCandidate[]>([]);
@@ -627,7 +629,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
                 void look({ kind: 'visual', reference: pictureFile(chosen) });
               }}><ScanSearch size={16} />找相似</Button>
               {cover && <AdoptMedia {...mediaScope} key={pictureKey(chosen)} selection={pictureFile(chosen)}
+                wholeSvg={editableSvg}
                 timedVideo={!!picturePreview?.frameCount} animatedImage={!!picturePreview?.animatedImage} locked={locked || !!activity} />}
+              {cover && editableSvg && <PlaceEditableSvg key={'svg:' + pictureKey(chosen)} file={pictureFile(chosen)}
+                invoke={invoke} onBusy={mediaScope.onBusy} locked={locked || !!activity} />}
               {chosen.related.map(file => <Button key={file} disabled={!!activity} title={file}
                 onClick={() => scopeTo(file)}>{chosen.related.length === 1 ? '查看文件中的元件' : leaf(file)}</Button>)}
             </div>

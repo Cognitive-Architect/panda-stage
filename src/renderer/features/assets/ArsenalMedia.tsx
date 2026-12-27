@@ -26,8 +26,8 @@ type Selection = Pick<Item, 'relativePath' | 'sourceVersion'> & { referenceRange
 type ImportScope = { libraryToken: string; locked: boolean; onBusy(value: boolean): void };
 export type MediaControls = ImportScope & { invoke(operation: FlaLibraryOperation): Promise<FlaLibraryResult | null> };
 
-export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, animatedImage, hasAudio, locked, onBusy }: ImportScope & {
-  selection: Selection; audioRange?: ReferenceMediaRange; timedVideo?: boolean; animatedImage?: boolean; hasAudio?: boolean;
+export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, animatedImage, hasAudio, wholeSvg, locked, onBusy }: ImportScope & {
+  selection: Selection; audioRange?: ReferenceMediaRange; timedVideo?: boolean; animatedImage?: boolean; hasAudio?: boolean; wholeSvg?: boolean;
 }) {
   const [adopted, setAdopted] = useState<{ id: string; instance: number; kind: 'image' | 'audio' }>();
   const [message, setMessage] = useState('');
@@ -102,8 +102,8 @@ export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, an
     {adopted ? <Button disabled={locked} onClick={place} title={adopted.kind === 'audio' ? '从播放头放入当前镜头' : '从镜头开头居中显示'}>
       {adopted.kind === 'audio' ? '放入音效' : '放入镜头'}</Button>
       : animatedImage ? <Button disabled={locked} variant="secondary" onClick={() => void adopt('save')}>存为动画</Button>
-      : <Button disabled={locked} variant={timedVideo ? 'secondary' : undefined} title={timedVideo ? '作为视频参考导入' : undefined}
-          onClick={() => void adopt()}>{selection.referenceRange ? '导入选段' : audioRange ? '导入原声' : '导入素材'}</Button>}
+      : <Button disabled={locked} variant={timedVideo || wholeSvg ? 'secondary' : undefined} title={timedVideo ? '作为视频参考导入' : undefined}
+          onClick={() => void adopt()}>{selection.referenceRange ? '导入选段' : audioRange ? '导入原声' : wholeSvg ? '导入整图' : '导入素材'}</Button>}
     {timedVideo && <>
       <IconButton aria-label="取图入镜" title="取选段起点的原图，放入当前镜头" variant="secondary"
         icon={<Camera size={16} />} disabled={locked} onClick={() => void adopt('still')} />
