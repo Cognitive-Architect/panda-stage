@@ -1,3 +1,7 @@
+import { sampleTimedFrames } from '../../../domain/selectors/animationSourceTimeline';
+
+type PreviewHolds = readonly { startMs: number; durationMs: number }[];
+
 export function sampleAnimationFrameIndex(
   elapsedMs: number,
   sourceFps: number,
@@ -19,6 +23,7 @@ export function sampleAnimationFrameIndex(
 export interface AnimationPlaybackTimeline {
   sourceFps: number;
   frameCount: number;
+  holds?: PreviewHolds;
   startedAtMs: number;
   lastFrameVisibleAtMs: number | null;
 }
@@ -50,6 +55,7 @@ export function createAnimationPlaybackTimeline(
   frameCount: number,
   nowMs: number,
   fromFrameIndex = 0,
+  holds?: PreviewHolds,
 ): AnimationPlaybackTimeline {
   const frameDurationMs = Number.isFinite(sourceFps) && sourceFps > 0
     ? 1_000 / sourceFps
@@ -62,7 +68,8 @@ export function createAnimationPlaybackTimeline(
   return {
     sourceFps,
     frameCount,
-    startedAtMs: safeNowMs - clampedIndex * frameDurationMs,
+    holds,
+    startedAtMs: safeNowMs - (holds?.[clampedIndex]?.startMs ?? clampedIndex * frameDurationMs),
     lastFrameVisibleAtMs: null,
   };
 }
@@ -71,18 +78,20 @@ export function sampleAnimationPlaybackTimeline(
   timeline: AnimationPlaybackTimeline,
   nowMs: number,
 ): AnimationPlaybackSample {
-  const durationMs = animationPlaybackDurationMs(timeline.sourceFps, timeline.frameCount);
+  const last = timeline.holds?.at(-1);
+  const durationMs = last ? last.startMs + last.durationMs : animationPlaybackDurationMs(timeline.sourceFps, timeline.frameCount);
   const elapsedMs = Number.isFinite(nowMs)
     ? Math.max(0, nowMs - timeline.startedAtMs)
     : 0;
-  const frameDurationMs = Number.isFinite(timeline.sourceFps) && timeline.sourceFps > 0
+  const frameDurationMs = last?.durationMs ?? (Number.isFinite(timeline.sourceFps) && timeline.sourceFps > 0
     ? 1_000 / timeline.sourceFps
-    : 0;
+    : 0);
+  const timed = timeline.holds && sampleTimedFrames(timeline.holds, elapsedMs, 'once');
   const lastFrameHasBeenVisible = frameDurationMs > 0 &&
     timeline.lastFrameVisibleAtMs !== null &&
     nowMs - timeline.lastFrameVisibleAtMs >= frameDurationMs;
   return {
-    frameIndex: sampleAnimationFrameIndex(elapsedMs, timeline.sourceFps, timeline.frameCount),
+    frameIndex: timed?.sourceFrameIndex ?? sampleAnimationFrameIndex(elapsedMs, timeline.sourceFps, timeline.frameCount),
     elapsedMs,
     durationMs,
     complete: durationMs > 0 && elapsedMs >= durationMs && lastFrameHasBeenVisible,
@@ -103,7 +112,9 @@ export function sampleLoopingAnimationFrameIndex(
   elapsedMs: number,
   sourceFps: number,
   frameCount: number,
+  holds?: PreviewHolds,
 ): number {
+  if (holds) return sampleTimedFrames(holds, elapsedMs, 'loop')?.sourceFrameIndex ?? 0;
   if (
     !Number.isFinite(elapsedMs) ||
     !Number.isFinite(sourceFps) ||

@@ -1,3 +1,4 @@
+import { sampleTimedFrames } from '../../domain/selectors/animationSourceTimeline';
 import { editorialSpeechShot } from '../../domain/selectors/editorialSpeech';
 /**
  * Pure, store-free helpers behind the Stage 1B product preview overlay.
@@ -192,6 +193,25 @@ function upcomingAnimationFrameAssetIds(
       animation.frames.length,
     );
 
+    const timed = animation.source.targetKind === 'video-frames';
+    if (timed) {
+      const first = layer.animationSourceRange?.firstFrame ?? layer.animationFirstFrame ?? 0;
+      const last = layer.animationSourceRange?.lastFrame ?? animation.frames.length - 1;
+      const state = sampleTimedFrames(animation.frames, elapsedMs, playback.mode, first, last);
+      if (!state || playback.mode === 'single-frame' || (playback.mode === 'once' && state.completedOnce)) return;
+      const current = animation.frames[state.sourceFrameIndex]!;
+      let aheadMs = elapsedMs < 0 ? -elapsedMs : current.startMs + current.durationMs - state.internalTimeMs;
+      let next = elapsedMs < 0 ? first : state.sourceFrameIndex + 1;
+      for (let frameStep = 0; frameStep < Math.min(frameCount, last - first + 1); frameStep++) {
+        if (next > last && playback.mode !== 'loop') break;
+        if (next > last) next = first;
+        const frame = animation.frames[next++]!;
+        if (frame.assetId) pending.push({ assetId: frame.assetId, aheadMs, layerIndex, frameStep });
+        aheadMs += frame.durationMs;
+      }
+      return;
+    }
+
     if (elapsedMs >= 0) {
       const elapsedSourceFrames = Math.floor(
         Math.max(0, elapsedMs) * fps / frameDurationBySecond,
@@ -283,16 +303,21 @@ function retainedLoopAnimationAssetIds(
     );
     if (!animation || animation.frames.length === 0) continue;
 
-    const firstFrameIndex =
+    const timed = animation.source.targetKind === 'video-frames';
+    const first = layer.animationSourceRange?.firstFrame ?? layer.animationFirstFrame ?? 0;
+    const last = layer.animationSourceRange?.lastFrame ?? animation.frames.length - 1;
+    const state = timed && sampleTimedFrames(animation.frames, timeMs - startTimeMs, 'loop', first, last);
+    const frames = state ? animation.frames.slice(first, last + 1) : animation.frames;
+    const firstFrameIndex = state ? state.sourceFrameIndex - first :
       Math.floor(
         (Math.max(0, timeMs - startTimeMs) * animation.source.sourceFps) / 1_000,
       ) %
       animation.frames.length;
     activeLoops.push({
-      frames: animation.frames,
+      frames,
       firstFrameIndex,
       frameCount: Math.min(
-        animation.frames.length,
+        frames.length,
         PRODUCT_PREVIEW_MAX_RETAINED_LOOP_ASSETS,
       ),
     });
