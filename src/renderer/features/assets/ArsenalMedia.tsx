@@ -12,6 +12,7 @@ import { buildWaveformPeaks } from '../timeline/audioWaveformGeometry';
 import { importLibraryClip } from './importLibraryClip';
 import { ArsenalSequence, sequenceTitle } from './ArsenalSequence';
 import { ArsenalPsd } from './ArsenalPsd';
+import { AnimatedPicturePlayer } from './AnimatedPicturePlayer';
 import { AssetAudioPreview } from './AssetAudioPreview';
 import { applyAssetImportResponse } from './applyAssetImportResponse';
 import { leaf } from './FlaPictureGrid';
@@ -25,8 +26,8 @@ type Selection = Pick<Item, 'relativePath' | 'sourceVersion'> & { referenceRange
 type ImportScope = { libraryToken: string; locked: boolean; onBusy(value: boolean): void };
 export type MediaControls = ImportScope & { invoke(operation: FlaLibraryOperation): Promise<FlaLibraryResult | null> };
 
-export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, hasAudio, locked, onBusy }: ImportScope & {
-  selection: Selection; audioRange?: ReferenceMediaRange; timedVideo?: boolean; hasAudio?: boolean;
+export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, animatedImage, hasAudio, locked, onBusy }: ImportScope & {
+  selection: Selection; audioRange?: ReferenceMediaRange; timedVideo?: boolean; animatedImage?: boolean; hasAudio?: boolean;
 }) {
   const [adopted, setAdopted] = useState<{ id: string; instance: number; kind: 'image' | 'audio' }>();
   const [message, setMessage] = useState('');
@@ -62,7 +63,7 @@ export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, ha
       }
     } catch (e) { setError(e instanceof Error ? e.message : '无法放入镜头。'); }
   }
-  async function adopt(mode: 'reference' | 'animation' | 'still' | 'audio' = 'reference') {
+  async function adopt(mode: 'reference' | 'animation' | 'still' | 'audio' | 'save' = 'reference') {
     if (pending.current || locked) return;
     const current = editorProjectStore.getSnapshot();
     const openInstanceId = editorProjectStore.getProjectInstanceId();
@@ -73,7 +74,7 @@ export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, ha
     setMessage('正在导入');
     try {
       if (mode !== 'reference') {
-        setMessage(await importLibraryClip(libraryToken, selection, true, mode));
+        setMessage(await importLibraryClip(libraryToken, selection, mode !== 'save', mode === 'save' ? 'animation' : mode));
         return;
       }
       const response = await window.pandaStage.projectResourceImport.library!({ kind: 'media-import', libraryToken, ...selection,
@@ -100,6 +101,7 @@ export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, ha
   return <>
     {adopted ? <Button disabled={locked} onClick={place} title={adopted.kind === 'audio' ? '从播放头放入当前镜头' : '从镜头开头居中显示'}>
       {adopted.kind === 'audio' ? '放入音效' : '放入镜头'}</Button>
+      : animatedImage ? <Button disabled={locked} variant="secondary" onClick={() => void adopt('save')}>存为动画</Button>
       : <Button disabled={locked} variant={timedVideo ? 'secondary' : undefined} title={timedVideo ? '作为视频参考导入' : undefined}
           onClick={() => void adopt()}>{selection.referenceRange ? '导入选段' : audioRange ? '导入原声' : '导入素材'}</Button>}
     {timedVideo && <>
@@ -150,6 +152,7 @@ export function MotionPreview({ item, preview, range, invoke, locked }: Pick<Med
 }) {
   const [playing, play] = useState(false);
   const [url, setUrl] = useState('');
+  const [pictures, setPictures] = useState<Sample['motionFrames']>();
   const [failed, setFailed] = useState(false);
   const { relativePath, sourceVersion } = item;
   function fallback() {
@@ -164,6 +167,10 @@ export function MotionPreview({ item, preview, range, invoke, locked }: Pick<Med
     void invoke({ kind: 'media-preview', relativePath, sourceVersion, motion: preview.hasAudio ? 'with-audio' : true,
       ...(range ? { referenceRange: range } : {}) }).then(value => {
       if (gone) return;
+      if (value?.kind === 'media-preview' && value.motionFrames?.length) {
+        setPictures(value.motionFrames);
+        return;
+      }
       if (value?.kind !== 'media-preview' || !value.motionBase64 || !value.motionMimeType) { fallback(); return; }
       src = URL.createObjectURL(new Blob([mediaBytes(value.motionBase64)], { type: value.motionMimeType }));
       setUrl(src);
@@ -172,6 +179,7 @@ export function MotionPreview({ item, preview, range, invoke, locked }: Pick<Med
   }, [invoke, playing, relativePath, sourceVersion, range, preview.hasAudio]);
   const name = leaf(relativePath);
   const short = (preview.durationMs ?? 0) > 10000;
+  if (pictures) return <AnimatedPicturePlayer name={name} frames={pictures} playCount={preview.playCount ?? 0} />;
   if (url) return <video aria-label={name} src={url} controls autoPlay muted loop playsInline onError={fallback} />;
   return <>
     <img alt={name} src={'data:image/png;base64,' + preview.pngBase64} />
@@ -227,6 +235,7 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
       <span>{[preview?.previewRange && (preview.previewRange.startMs / 1000) + '–' + (preview.previewRange.endMs / 1000) + ' 秒',
         preview?.durationMs && (preview.previewRange ? '共 ' : '') + (preview.durationMs / 1000) + ' 秒',
         preview?.frameCount && preview.frameCount + ' 帧',
+        preview?.playCount != null && (preview.playCount === 0 ? '循环' : '播放 ' + preview.playCount + ' 次'),
         preview?.width && preview.width + ' × ' + preview.height].filter(Boolean).join(' · ')}</span>
     </div>
     <div className="fla-symbol-adopt">
@@ -250,6 +259,7 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
         title={draft ? undefined : '结束时间需晚于开始时间，单段最长 60 秒'} onClick={() => setRange(draft)}>预览选段</Button>
         : preview && <AdoptMedia key={JSON.stringify(range)} {...scope} audioRange={kind === 'audio' ? range : undefined}
           timedVideo={kind === 'video' && Boolean(preview.frameCount)} hasAudio={preview.hasAudio}
+          animatedImage={!!preview.animatedImage}
           selection={{ relativePath, sourceVersion, ...(kind === 'video' && range ? { referenceRange: range } : {}) }} />}
     </div>
   </section>;

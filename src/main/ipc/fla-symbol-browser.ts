@@ -245,9 +245,9 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (operation.kind === 'media') {
         const { search, offset, filter } = operation;
         const page = data(await searchDesktopLibrary({ name: 'library.search', roots: [directory], search, offset, limit: 48,
-          scope: filter === 'sequence' ? 'image-sequences' : undefined,
-          extensions: filter === 'sequence' ? undefined : filter === 'psd' ? ['psd'] : filter === 'video' ? ['gif', 'mov', 'mp4', 'webm'] : filter === 'audio' ? ['mp3', 'wav']
-            : ['gif', 'mov', 'mp4', 'webm', 'mp3', 'wav'] }, signal, index));
+          scope: filter === 'sequence' ? 'image-sequences' : filter === 'psd' ? undefined : 'media',
+          extensions: filter === 'sequence' ? undefined : filter === 'psd' ? ['psd'] : filter === 'audio' ? ['mp3', 'wav']
+            : filter === 'video' ? ['gif', 'mov', 'mp4', 'webm', 'apng', 'png', 'webp'] : undefined }, signal, index));
         const items = z.array(LibraryMediaItem.extend({ related: Related.optional() })).parse(page.candidates)
           .map(({ related, ...item }) => related ? { ...item, related: related.map(r => r.nextCommand.params.file) } : item);
         return { kind: 'media', items,

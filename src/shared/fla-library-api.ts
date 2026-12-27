@@ -108,6 +108,9 @@ const PsdPreview = z.object({
   omitted: z.array(z.object({ name: z.string(), reason: z.string() })),
 });
 export const LibraryMediaPreview = z.object({
+  animatedImage: z.enum(['apng', 'webp']).optional(),
+  playCount: z.int().nonnegative().optional(),
+  motionFrames: z.array(z.strictObject({ pngBase64: z.base64(), durationMs: z.number().positive() })).min(1).max(120).optional(),
   sequence: ImageSequencePage.optional(),
   psd: PsdPreview.optional(),
   previewRange: ReferenceMediaRangeSchema.optional(),
