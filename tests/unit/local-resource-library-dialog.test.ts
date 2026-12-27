@@ -146,6 +146,8 @@ it('looks up a symbol by board code, previews another frame and places only on e
     } finally { vi.useRealTimers(); }
     await act(async () => pick.click());
     expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token, operation: {
+      kind: 'shelf', action: { type: 'reconnect', id: version } } });
+    expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token, operation: {
       kind: 'inspect', relativePath: 'folder/item.fla', sourceVersion: 'v1', libraryItemName: '乙/背面', frameIndex: 1 } });
     await act(async () => button('锁定候选').click());
     expect(button('锁定候选').getAttribute('aria-pressed')).toBe('true');

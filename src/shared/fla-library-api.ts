@@ -42,6 +42,8 @@ export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('list'), group: z.enum(['active', 'excluded', 'favorites', 'approved']).optional(),
     offset: z.int().nonnegative().optional() }),
   z.strictObject({ type: z.literal('cover'), id: z.uuid() }),
+  z.strictObject({ type: z.literal('reconnect'), id: z.uuid(),
+    relativePath: FileIdentity.relativePath.optional(), sourceVersion: FileIdentity.sourceVersion.optional() }),
   z.strictObject({ type: z.literal('keep'), ...Selection }),
   z.strictObject({ type: z.literal('edit'), id: z.uuid(), change: Feedback.partial() }),
 ]);

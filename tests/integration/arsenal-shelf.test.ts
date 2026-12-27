@@ -1,8 +1,10 @@
-import { mkdtemp, mkdir, readdir, realpath, rm, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { mkdtemp, mkdir, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
+import { HashService } from '../../src/main/services/HashService';
+import { resolveLibrarySource } from '../../src/main/ipc/desktop-automation-library';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
 
@@ -56,8 +58,53 @@ it('passes the inspected frame between agent and director, preserves separate fe
       { decision: 'keep', favorite: false, approved: false }, { id, decision: 'exclude', favorite: true },
     ] });
     expect(await readdir(root)).toEqual(['one.fla']);
+    await expect(db.run(root, { type: 'reconnect', id }, 'director')).rejects.toThrow(/重新精查/u);
   } finally {
     db.close();
     await rm(profile, { recursive: true, force: true });
   }
+});
+
+it('reconnects only the same inspected contents after a change of timestamp or file name', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-relink-'));
+  const root = await realpath(profile);
+  const file = path.join(root, 'old.fla');
+  await writeFile(file, 'sample');
+  const db = createArsenalShelf(profile, async () => Buffer.from([1, 2, 3]));
+  const version = async (relativePath: string) => {
+    const row = await resolveLibrarySource({ root, relativePath }, false, new HashService(), new AbortController().signal);
+    if (row.reason || !row.sourceVersion) throw Error('missing fixture');
+    return row.sourceVersion;
+  };
+  const current = { sourcePath: file, archiveEntry: undefined, sourceVersion: 'prior-metadata',
+    sourceDigest: createHash('sha256').update('sample').digest('hex'), code: '0123ABCD',
+    libraryItemName: '演员/站立', frameIndex: 1, frameCount: 30, pngBase64: 'AAAA' };
+  const keep = { type: 'keep', jobId: randomUUID(), previewId: randomUUID() } as const;
+  try {
+    const saved = await db.run(root, keep, 'agent', () => current);
+    if (saved.kind !== 'shelf') throw Error('Missing selection');
+    const id = saved.items[0]!.id;
+    const action = { type: 'reconnect', id } as const;
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action }).success).toBe(true);
+    expect(JSON.stringify(saved)).not.toContain(current.sourceDigest);
+    await db.run(root, { type: 'edit', id, change: { decision: 'locked', note: '不要替换', tags: ['老版'] } }, 'director');
+    const old = await version('old.fla');
+    expect(await db.run(root, action, 'agent')).toMatchObject({ items: [{ id, candidate: { sourceVersion: old },
+      decision: 'locked', frameIndex: 1, note: '不要替换' }] });
+    await expect(db.run(root, { ...action, relativePath: '../another.fla' }, 'agent')).rejects.toThrow();
+    const renamed = path.join(root, 'new.fla');
+    await rename(file, renamed);
+    const updated = await version('new.fla');
+    expect(await db.run(root, { ...action, relativePath: 'new.fla' }, 'agent')).toMatchObject({ items: [{
+      id, candidate: { relativePath: 'new.fla', sourceVersion: updated }, tags: ['老版'],
+    }] });
+    current.sourcePath = renamed;
+    current.sourceVersion = updated;
+    expect(await db.run(root, keep, 'agent', () => current)).toMatchObject({ items: [{ id, decision: 'locked' }] });
+    await writeFile(renamed, 'edited');
+    await expect(db.run(root, action, 'agent')).rejects.toThrow(/内容/u);
+    expect(await db.run(root, { type: 'list' }, 'director')).toMatchObject({ items: [{ id, decision: 'locked',
+      candidate: { sourceVersion: updated } }] });
+    expect(await db.run(root, { type: 'cover', id }, 'director')).toMatchObject({ pngBase64: 'AQID' });
+  } finally { db.close(); await rm(profile, { recursive: true, force: true }); }
 });

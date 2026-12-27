@@ -24,6 +24,7 @@ export function useArsenalMotion(invoke: Invoke, locked: boolean) {
     if (!enabled || locked || !cards.some(c => c.frameCount > 1)) return;
     let cancelled = false, pending = false, started = false;
     let index = 0, desired: number | undefined;
+    const current = new Map<string, ArsenalCard['candidate']>();
     const cache = new Map<number, Samples>();
     let timer = window.setTimeout(() => void play(), 340);
 
@@ -34,9 +35,16 @@ export function useArsenalMotion(invoke: Invoke, locked: boolean) {
       desired = undefined;
       const frames = cache.get(slot) ?? new Map<string, Frame>();
       if (!cache.has(slot)) {
-        for (const { id, candidate, frameCount } of cards) {
+        for (const { id, frameCount } of cards) {
           if (cancelled) return;
           if (frameCount <= 1) continue;
+          if (!current.has(id)) {
+            const saved = await invoke({ kind: 'shelf', action: { type: 'reconnect', id } }).catch(() => null);
+            if (cancelled) return;
+            if (saved?.kind === 'shelf' && saved.items[0]?.id === id) current.set(id, saved.items[0].candidate);
+          }
+          const candidate = current.get(id);
+          if (!candidate) continue;
           const { relativePath, sourceVersion, archiveEntry, libraryItemName } = candidate;
           const sample = await invoke({ kind: 'motion', relativePath, sourceVersion, libraryItemName,
             ...(archiveEntry ? { archiveEntry } : {}), position: slot / last }).catch(() => null);

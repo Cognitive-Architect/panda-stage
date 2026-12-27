@@ -242,6 +242,12 @@ it('carries the full library path from stage search through inspection to an ind
       { id: boardResult.items[0].shelfId, source: 'agent', candidate: { code: boardResult.items[0].code } },
     ]);
     expect(boardResult.items[1].shelfId).toBeUndefined();
+    await writeFile(path.join(dir, 'changed.fla'), 'another edition');
+    const replacement = await run('library.shelf', { root: dir, action: {
+      type: 'reconnect', id: boardResult.items[0].shelfId, relativePath: 'changed.fla',
+    } }).catch((error: { stdout: string }) => JSON.parse(error.stdout));
+    expect(replacement).toMatchObject({ ok: false, message: expect.stringContaining('内容') });
+    expect(JSON.stringify(replacement)).not.toContain(dir);
     const byCode = await run('library.search', { roots: [dir], scope: 'fla-stage', search: '#' + boardResult.items[0].code });
     expect(byCode.data.candidates).toMatchObject([{ nextCommand: next }]);
     expect(await readFile(boardResult.items[0].imagePath)).toEqual(Buffer.from(pngBytes));

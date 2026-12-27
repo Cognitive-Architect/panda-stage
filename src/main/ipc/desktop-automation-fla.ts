@@ -361,7 +361,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!shown || shown.target.sourceLibraryItemName !== symbol.libraryItemName) return;
       const result = this.previewStatus(id, previewId);
       if (!result.ok || result.data.status !== 'completed' || typeof result.data.pngBase64 !== 'string') return;
-      return { sourcePath: job.sourcePath, sourceVersion: splitSelectedSourceVersion(job.expectedSourceVersion).metadata,
+      const { metadata, digest } = splitSelectedSourceVersion(job.expectedSourceVersion);
+      return { sourcePath: job.sourcePath, sourceVersion: metadata, ...(digest ? { sourceDigest: digest } : {}),
         libraryItemName: symbol.libraryItemName, code: symbol.code, archiveEntry: symbol.archiveEntry,
         frameIndex: shown.target.selectedFrameIndex ?? 0, frameCount: shown.target.frameCount, pngBase64: result.data.pngBase64 };
     },

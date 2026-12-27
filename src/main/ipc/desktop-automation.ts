@@ -67,7 +67,7 @@ import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { inspectDesktopLibrary, previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
 import { castDesktopLibrary } from './desktop-library-casting';
-import { createArsenalShelf, type ArsenalShelf } from './arsenal-shelf';
+import { createArsenalShelf, ShelfNotice, type ArsenalShelf } from './arsenal-shelf';
 import { createLibraryVisualSearch } from './desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
 import { createDesktopAutomationSeries } from './desktop-automation-series';
@@ -339,7 +339,7 @@ function commandExamples(name: string, schema: z.ZodType) {
     { parameters: { target: { kind: 'shots', limit: 10 } }, note: 'With a Project open, list up to ten Shots.' },
   ] : name === 'library.shelf' ? [
     { parameters: { root: 'C:/素材库', action: { type: 'list', group: 'active' } },
-      note: 'List saved local candidates and feedback. Keep from a completed preview with action {type:"keep",jobId,previewId}. Reinspect the saved source version and frame before use.' },
+      note: 'List saved local candidates and feedback. Keep from a completed preview with action {type:"keep",jobId,previewId}. Use {type:"reconnect",id,relativePath} after a rename. Reinspect the saved source version and frame before use.' },
   ] : name === 'library.cast' ? [
     { parameters: { roots: ['C:/素材库'], roles: [
       { id: '过客', any: ['乞丐', '老人'], beats: ['走路', '坐'], exclude: ['男孩'] },
@@ -1909,8 +1909,9 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'library.shelf') {
         const jobs = options.flaInspection;
         void libraryShelf.run(command.root, command.action, 'agent', jobs?.shelfSelection.bind(jobs))
-          .then(result => reply({ ok: true, data: result }), () =>
-            reply(failure('COMMAND_FAILED', 'The selected library or preview is unavailable. Refresh before continuing.')));
+          .then(result => reply({ ok: true, data: result }), error =>
+            reply(failure('COMMAND_FAILED', error instanceof ShelfNotice ? error.message
+              : 'The selected library or preview is unavailable. Refresh before continuing.')));
         return;
       }
       if (command.name === 'library.inspect.frames' || command.name === 'library.inspect.frame') {
