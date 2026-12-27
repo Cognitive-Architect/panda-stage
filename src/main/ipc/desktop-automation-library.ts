@@ -207,7 +207,8 @@ export async function searchDesktopLibrary(
               legacyVersion = previous;
             }
           }
-          symbols = entry.read();
+          const filter = !visitSymbols && eligible.every(group => group.query && !group.code);
+          symbols = entry.read(filter ? names => eligible.some(group => group.symbolMatches.maybeIn(names)) : undefined);
           if (symbols) scan.reusedFiles++;
           else {
             const result = await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal, deep, member?.sourceVersion);

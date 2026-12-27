@@ -24,18 +24,19 @@ export type StageSymbol = {
   occurrences: number;
 };
 
-const fold = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[\s\p{P}]+/gu, '');
+export const foldSymbolName = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[\s\p{P}]+/gu, '');
 
 export function stageSymbolMatcher(phrase: string) {
-  const literal = fold(phrase);
+  const literal = foldSymbolName(phrase);
   const terms = phrase.normalize('NFKC').trim().replace(/^(?:帮我)?找(?:一下)?/u, '')
-    .split(/[\s\p{P}的]+/u).map(fold).filter(Boolean);
-  const matches = (value: string) => {
-    const name = fold(value);
-    return !phrase || (literal.length > 0 && name.includes(literal)) || (terms.length > 0 && terms.every(term => name.includes(term)));
-  };
-  return ({ libraryItemName, displayName }: { libraryItemName: string; displayName?: string }) =>
-    matches(libraryItemName) || (!!displayName && matches(displayName));
+    .split(/[\s\p{P}的]+/u).map(foldSymbolName).filter(Boolean);
+  const maybeIn = (name: string) => !phrase || (literal.length > 0 && name.includes(literal)) ||
+    (terms.length > 0 && terms.every(term => name.includes(term)));
+  const matches = ({ libraryItemName, displayName }: { libraryItemName: string; displayName?: string }) =>
+    maybeIn(foldSymbolName(libraryItemName)) || (!!displayName && maybeIn(foldSymbolName(displayName)));
+  // On a combined name list this predicate can only rule out a file.
+  // The exact test still checks each library path and authored name separately.
+  return Object.assign(matches, { maybeIn });
 }
 
 async function readXml(stream: Readable | Buffer[], parser: SaxesParser<{ xmlns: true }>, signal: AbortSignal,

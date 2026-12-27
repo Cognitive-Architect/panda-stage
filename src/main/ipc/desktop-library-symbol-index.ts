@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { z } from 'zod';
 import type { LibrarySymbol } from '../services/fla-library-symbols';
-import type { StageSymbol } from '../services/fla-stage-symbols';
+import { foldSymbolName, type StageSymbol } from '../services/fla-stage-symbols';
 
 const INDEX_NAME = 'desktop-library-symbols-v1.sqlite';
 const MAX_BYTES_PER_FILE = 2 * 1024 * 1024;
@@ -22,11 +23,30 @@ const stageRows = z.array(stage);
 const libraryRows = z.array(library);
 type Rows = (StageSymbol | LibrarySymbol)[];
 
+function nameList(rows: Rows) {
+  return rows.map(row => {
+    const name = foldSymbolName(row.libraryItemName);
+    if (!('displayName' in row) || row.displayName === row.libraryItemName) return name;
+    return name + '\n' + foldSymbolName(row.displayName);
+  }).join('\n');
+}
+
+// Keep the hot name list small and separately readable. Long lists of
+// placements repeat field names and layer metadata, so compress the detail
+// only when useful and keep old JSON entries readable in place.
+function pack(json: string, size: number) {
+  if (size < 4096) return json;
+  const compressed = 'z:' + deflateRawSync(json, { level: 1 }).toString('base64');
+  return compressed.length < size ? compressed : json;
+}
+
 // A fresh file stat and containment check must precede every lookup. A hit
 // supplies names only. Inspection and placement always reopen the chosen source.
 export function createLibrarySymbolIndex(userData?: string) {
   let database: DatabaseSync | undefined;
   let unavailable = false;
+  let readNames: StatementSync | undefined;
+  let readDetails: StatementSync | undefined;
 
   function openIndex() {
     if (database || unavailable) return database;
@@ -50,6 +70,10 @@ export function createLibrarySymbolIndex(userData?: string) {
         CREATE TABLE IF NOT EXISTS legacy_labels AS SELECT source, version FROM symbols;
         CREATE UNIQUE INDEX IF NOT EXISTS legacy_by_source ON legacy_labels(source);
       `);
+      if (!database.prepare('PRAGMA table_info(symbols)').all().some(row => row.name === 'names'))
+        database.exec('ALTER TABLE symbols ADD COLUMN names TEXT');
+      readNames = database.prepare('SELECT names FROM symbols WHERE source=? AND version=?');
+      readDetails = database.prepare('SELECT payload FROM symbols WHERE source=? AND version=? AND length(CAST(payload AS BLOB))<=?');
       return database;
     } catch {
       close();
@@ -61,6 +85,7 @@ export function createLibrarySymbolIndex(userData?: string) {
     unavailable = true;
     try { database?.close(); } catch { /* Cache failures cannot block a live search. */ }
     database = undefined;
+    readNames = readDetails = undefined;
   }
 
   function entry(source: string, version: string, deep: boolean, member?: string) {
@@ -75,21 +100,28 @@ export function createLibrarySymbolIndex(userData?: string) {
           return typeof value === 'string' ? value : undefined;
         } catch { return; }
       },
-      read(): Rows | undefined {
+      read(maybeIn?: (names: string) => boolean): Rows | undefined {
         if (!db) return;
         try {
-          const row = db.prepare('SELECT payload FROM symbols WHERE source=? AND version=? AND length(CAST(payload AS BLOB))<=?')
-            .get(key, version, MAX_BYTES_PER_FILE);
-          if (typeof row?.payload !== 'string') return;
-          return (deep ? libraryRows : stageRows).parse(JSON.parse(row.payload));
+          const names = maybeIn && readNames?.get(key, version)?.names;
+          if (maybeIn && typeof names === 'string' && !maybeIn(names)) return [];
+          const raw = readDetails?.get(key, version, MAX_BYTES_PER_FILE)?.payload;
+          if (typeof raw !== 'string') return;
+          const json = raw.startsWith('z:') ? inflateRawSync(Buffer.from(raw.slice(2), 'base64'),
+            { maxOutputLength: MAX_BYTES_PER_FILE }).toString('utf8') : raw;
+          const rows = (deep ? libraryRows : stageRows).parse(JSON.parse(json));
+          if (names === null) this.write(rows);
+          return rows;
         } catch { return; }
       },
       write(rows: Rows) {
         if (!db) return;
         try {
           const payload = JSON.stringify(rows);
-          if (Buffer.byteLength(payload) > MAX_BYTES_PER_FILE) return;
-          db.prepare('INSERT OR REPLACE INTO symbols(source,version,payload) VALUES(?,?,?)').run(key, version, payload);
+          const size = Buffer.byteLength(payload);
+          if (size > MAX_BYTES_PER_FILE) return;
+          db.prepare('INSERT OR REPLACE INTO symbols(source,version,payload,names) VALUES(?,?,?,?)')
+            .run(key, version, pack(payload, size), nameList(rows));
         } catch (error) {
           // SQLITE_FULL: make room for newer entries on the next write.
           if (error instanceof Error && 'errcode' in error && error.errcode === 13) {

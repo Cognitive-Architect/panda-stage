@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { stageSymbolMatcher } from '../../src/main/services/fla-stage-symbols';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { librarySymbolCode, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 
@@ -113,4 +114,36 @@ it('reuses only fully read, current symbol lists across sessions, and rebuilds a
     current = index();
     expect(await run()).toMatchObject({ ok: true, data: { scan: { filesScanned: 2 }, diagnosticCount: 0 } });
   } finally { current.close(); await rm(profile, { recursive: true, force: true }); }
+});
+
+it('skips nonmatching cached payloads after restart, retaining normalized aliases, versions and exact row boundaries', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-name-index-'));
+  const items = Array.from({ length: 240 }, (_, i) => ({
+    libraryItemName: '山路/' + i, displayName: i === 239 ? 'ＡＢＣ－背　影' : '雪地' + i,
+    location: 'stage' as const, parents: [], dependencies: [], parentCount: 0, dependencyCount: 0,
+  }));
+  const source = path.join(profile, 'actor.fla');
+  let index = createDesktopLibraryDirectoryIndex(profile);
+  try {
+    index.symbols.entry(source, 'v1', true).write(items);
+    index.close();
+    index = createDesktopLibraryDirectoryIndex(profile);
+    const entry = index.symbols.entry(source, 'v1', true);
+    const skip = vi.fn(() => false);
+    expect(entry.read(skip)?.length).toBe(0);
+    expect(skip).toHaveBeenCalledTimes(1);
+    for (const query of ['帮我找一下背影的abc', 'ＢＣ', '影', '山路／239']) {
+      const match = stageSymbolMatcher(query);
+      expect(entry.read(match.maybeIn)?.filter(match)).toContainEqual(items.at(-1));
+    }
+    const separate = stageSymbolMatcher('雪地 背影');
+    expect(entry.read(separate.maybeIn)?.filter(separate)).toEqual([]);
+    expect(index.symbols.entry(source, 'v2', true).read(skip)).toBeUndefined();
+    expect(index.symbols.entry(source, 'v1', false).read(skip)).toBeUndefined();
+    expect(entry.read()).toEqual(items);
+    const changed = index.symbols.entry(source, 'v2', true);
+    changed.write([{ ...items[0]!, displayName: '新下雪' }]);
+    expect(changed.read(stageSymbolMatcher('背影').maybeIn)).toEqual([]);
+    expect(changed.read(stageSymbolMatcher('新下雪').maybeIn)).toHaveLength(1);
+  } finally { index.close(); await rm(profile, { recursive: true, force: true }); }
 });
