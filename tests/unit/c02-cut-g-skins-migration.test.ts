@@ -306,6 +306,25 @@ describe('C02 Cut G: Skins, Timeline Skin Switch, In-Place Character Swap & Moti
     } finally { editorProjectStore.clear(); }
   });
 
+  it('keeps a static replacement’s calibrated joint on reopen and when adding its first rotation', () => {
+    const { project, shotId, layerAId, layerBId, partA0, charBId } = buildCutGProject();
+    const pivot = { x: 13, y: 41 };
+    const replacement = replaceCharacterDefinitionInPlace(project, {
+      shotId, layerId: layerAId, targetCharacterId: charBId,
+      targetOverrides: { partMap: { [partA0.partId]: PART_B_BODY }, targetPartPivots: { [PART_B_BODY]: pivot } },
+    });
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(replacement.project)));
+    const motion = reopened.shots[0]!.layers.find(layer => layer.id === layerAId)!.shotMotion;
+    expect(motion?.adaptiveBasis?.parts[0]?.pivot).toEqual({ space: 'target-local', ...pivot });
+    expect(motion?.tracks).toEqual([]);
+    const animated = new CharacterMotionService().apply(reopened,
+      { shotId, layerId: layerAId, partId: PART_B_BODY, timeMs: 500, autoKey: true, actionEdit: null },
+      { 'transform.rotationDeg': 12 });
+    expect(createCharacterPartAnimationClip(animated, shotId, layerAId).adaptiveBasis.parts[0]?.pivot)
+      .toEqual({ space: 'target-local', ...pivot });
+    expect(reopened.shots[0]!.layers.find(layer => layer.id === layerBId)!.shotMotion).toBeUndefined();
+  });
+
   it('uses the replacement actor’s calibrated joint before transferring rotation and reattaches its follower', () => {
     const { project, shotId, layerAId, layerBId, partA0, charBId } = buildCutGProject();
     const part = { kind: 'character-part' as const, partId: partA0.partId };

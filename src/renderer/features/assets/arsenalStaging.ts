@@ -1,13 +1,14 @@
 import { cameraWorldTransform, type CameraView } from '../../../domain/camera-projection';
 import type { Point } from '../../../domain/geometry/viewportTransform';
+import { fitLayerScale } from '../../../domain/services/LayerPlacementService';
 import { konvaTransformToMatrix } from '../../../domain/services/StagePickService';
 import { invertAffineMatrix, projectAffinePoint } from '../../../shared/affine-matrix';
 
 export type StageSize = { width: number; height: number };
 export type TrialBox = { position: Point; fit: StageSize };
 
-export function fittedTrial(source: StageSize, box: StageSize) {
-  const scale = Math.min(box.width / source.width, box.height / source.height);
+export function fittedTrial(source: StageSize, box: StageSize, zoom = 1) {
+  const scale = fitLayerScale(source, { width: box.width / zoom, height: box.height / zoom }) * zoom;
   return { width: source.width * scale, height: source.height * scale };
 }
 
@@ -30,8 +31,8 @@ export function playbackIndex(start: number, fps: number, count: number, elapsed
 }
 
 /** Keep an animated subject's travel relative to the same canvas used at commit. */
-export function trialFrameBox(canvas: StageSize, frame: StageSize & Point, trial: TrialBox, cameraDegrees = 0) {
-  const scale = fittedTrial(canvas, trial.fit).width / canvas.width;
+export function trialFrameBox(canvas: StageSize, frame: StageSize & Point, trial: TrialBox, cameraDegrees = 0, zoom = 1) {
+  const scale = fittedTrial(canvas, trial.fit, zoom).width / canvas.width;
   const dx = (frame.x + (frame.width - canvas.width) / 2) * scale;
   const dy = (frame.y + (frame.height - canvas.height) / 2) * scale;
   const angle = -cameraDegrees * Math.PI / 180;

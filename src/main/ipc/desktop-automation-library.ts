@@ -15,7 +15,7 @@ import type { LibrarySymbol } from '../services/fla-library-symbols';
 import { readFlaStageSymbols, StageDocumentTooLarge, stageSymbolMatcher, type StageSymbol } from '../services/fla-stage-symbols';
 import type { FlaCastingEvidence } from './desktop-automation-fla';
 
-type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }>;
+type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }> & { pathFilter?: string };
 type LibraryPreview = Extract<DesktopLibraryCommand, { name: 'library.preview' }>;
 type Preview = LibraryPreview & { mode?: 'preview' | 'select';
   candidates: Array<LibraryPreview['candidates'][number] & { expectedSource?: string; flaJobId?: string }> };
@@ -149,6 +149,7 @@ export async function searchDesktopLibrary(
   }
   // A long scan must return its partial matches before the desktop command timeout.
   const deadline = performance.now() + 8_000;
+  const pathFilter = fold(command.pathFilter?.trim() ?? '');
   const fileOffset = command.fileOffset ?? 0;
   const scan = { fileOffset, filesScanned: 0, reusedFiles: 0, nextFileOffset: null as number | null };
   let fileIndex = 0;
@@ -172,6 +173,7 @@ export async function searchDesktopLibrary(
     if (seenRoots.has(root)) continue;
     seenRoots.add(root);
     for await (const { directory, relativePath, searchable, name, extension, kind, pngs, member, metadata } of entries(root, root, '')) {
+      if (pathFilter && !searchable.includes(pathFilter)) continue;
       const matchesFormat = (group: typeof groups[number]) => !group.extensions.size || group.extensions.has(extension) ||
         (!!member && group.extensions.has('fla'));
       if (stage) {
@@ -282,7 +284,7 @@ export async function searchDesktopLibrary(
     }
     const rows = prepareSearchEntries(listing, prefix);
     const ahead = new Map<string, ReturnType<typeof checkedFile>>();
-    const batch = stage && !command.file && !profileFiles &&
+    const batch = stage && !pathFilter && !command.file && !profileFiles &&
       groups.some(group => !group.extensions.size || group.extensions.has('fla'));
     for (const [i, entry] of rows.entries()) {
       signal.throwIfAborted();

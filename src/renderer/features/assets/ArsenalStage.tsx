@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type Rea
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, Pause, Play, RotateCcw, Square, X } from 'lucide-react';
 import type { CameraView } from '../../../domain/camera-projection';
-import type { Point } from '../../../domain/geometry/viewportTransform';
+import { calculateViewportTransform, type Point } from '../../../domain/geometry/viewportTransform';
 import { Button, IconButton } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import type { Invoke } from './FlaPictureGrid';
@@ -36,8 +36,8 @@ export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, mess
   const playback = useArsenalRehearsal(invoke, sequence ? preview : undefined);
   const { clip, frame: sample, pending, playing } = playback;
   const png = sample?.pngBase64 ?? preview?.pngBase64;
-  const subject = clip && sample ? trialFrameBox(clip.canvas, sample, { position, fit }, shot.camera?.rotationDeg) :
-    { ...extent ? fittedTrial(extent, fit) : fit, position };
+  const subject = clip && sample ? trialFrameBox(clip.canvas, sample, { position, fit }, shot.camera?.rotationDeg, shot.camera?.zoom) :
+    { ...extent ? fittedTrial(extent, fit, shot.camera?.zoom) : fit, position };
   const count = clip?.frames.length ?? preview?.target.frameCount ?? 0;
   const index = clip ? playback.position : preview?.target.selectedFrameIndex ?? 0;
   const seek = clip ? playback.seek : onSeek;
@@ -47,8 +47,11 @@ export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, mess
     dialog.current?.focus({ preventScroll: true });
     const el = viewport.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(() => setCanvas(fittedTrial({ width: size.width, height: size.height },
-      { width: el.clientWidth, height: el.clientHeight })));
+    const observer = new ResizeObserver(() => {
+      const view = calculateViewportTransform({ width: el.clientWidth, height: el.clientHeight }, 'fit',
+        { width: size.width, height: size.height });
+      setCanvas({ width: view.displayWidth, height: view.displayHeight });
+    });
     observer.observe(el);
     return () => observer.disconnect();
   }, [size.width, size.height]);
