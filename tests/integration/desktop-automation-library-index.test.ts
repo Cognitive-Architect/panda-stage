@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { expect, it } from 'vitest';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
-import { searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import { librarySymbolCode, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 
 async function actor(label: string) {
   const zip = new JSZip();
@@ -16,6 +17,52 @@ async function actor(label: string) {
   zip.file('bin/private.dat', 'PRIVATE-MEDIA-BYTES');
   return zip.generateAsync({ type: 'nodebuffer' });
 }
+
+it('keeps a short label through a metadata-only change or rename without accepting a different object', () => {
+  const before = librarySymbolCode('old.fla', 'vol:id:123:456:111', '背面');
+  expect(librarySymbolCode('new.fla', 'vol:id:123:456:222', '背面')).toBe(before);
+  expect(librarySymbolCode('old.fla', 'vol:id:123:999:111', '背面')).not.toBe(before);
+  expect(librarySymbolCode('old.fla', 'vol:other:123:456:111', '背面')).not.toBe(before);
+  expect(librarySymbolCode('a.fla', 'vol:0:123:456:111', '背面')).not.toBe(
+    librarySymbolCode('b.fla', 'vol:0:123:456:111', '背面'));
+  expect(librarySymbolCode('folder/a.zip', 'zip:member1:vol:id:123:456:111', '背面')).not.toBe(
+    librarySymbolCode('folder/a.zip', 'zip:member2:vol:id:123:456:111', '背面'));
+});
+
+it('looks up a moved file by its label and upgrades old cached labels without reusing stale versions', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-label-'));
+  const root = path.join(profile, '素材');
+  const source = path.join(root, 'one.fla');
+  let index = createDesktopLibraryDirectoryIndex(profile);
+  async function find(search?: string) {
+    const result = await searchDesktopLibrary({ name: 'library.search', scope: 'fla-stage', search, roots: [root] },
+      new AbortController().signal, index);
+    if (!result.ok) throw Error(result.message);
+    return result.data.candidates as Array<{ sourceVersion: string; sourcePath: string; code: string }>;
+  }
+  try {
+    await mkdir(root);
+    await writeFile(source, await actor('背面'));
+    const [first] = await find();
+    index.close();
+    const oldVersion = first!.sourceVersion.replace(/:[^:]+$/u, ':prior');
+    const oldLabel = createHash('sha256').update(JSON.stringify([first!.sourcePath, oldVersion, '背面']))
+      .digest('hex').slice(0, 8);
+    const sqlite = process.getBuiltinModule('node:sqlite')!;
+    const db = new sqlite.DatabaseSync(path.join(profile, 'desktop-library-symbols-v1.sqlite'));
+    db.exec('DROP TABLE legacy_labels');
+    db.prepare('UPDATE symbols SET version=?').run(oldVersion);
+    db.close();
+    index = createDesktopLibraryDirectoryIndex(profile);
+    expect(await find('#' + oldLabel)).toMatchObject([{ code: first!.code, nextCommand: {
+      params: { expectedSource: first!.sourceVersion },
+    } }]);
+    await rename(source, path.join(root, 'two.fla'));
+    expect(await find('#' + first!.code)).toMatchObject([{ relativePath: 'two.fla', code: first!.code }]);
+    await writeFile(source, await actor('背面'));
+    expect(await find('#' + oldLabel)).toHaveLength(0);
+  } finally { index.close(); await rm(profile, { recursive: true, force: true }); }
+});
 
 it('reuses only fully read, current symbol lists across sessions, and rebuilds after a cache fault', async () => {
   const profile = await mkdtemp(path.join(tmpdir(), 'panda-symbol-cache-'));

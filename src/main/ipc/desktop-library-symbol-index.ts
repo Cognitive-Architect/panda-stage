@@ -47,6 +47,8 @@ export function createLibrarySymbolIndex(userData?: string) {
         CREATE TABLE IF NOT EXISTS symbols (
           id INTEGER PRIMARY KEY, source TEXT NOT NULL UNIQUE, version TEXT NOT NULL, payload TEXT NOT NULL
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS legacy_labels AS SELECT source, version FROM symbols;
+        CREATE UNIQUE INDEX IF NOT EXISTS legacy_by_source ON legacy_labels(source);
       `);
       return database;
     } catch {
@@ -65,6 +67,14 @@ export function createLibrarySymbolIndex(userData?: string) {
     const key = createHash('sha256').update(JSON.stringify([source, member, deep])).digest('hex');
     const db = openIndex();
     return {
+      // One-time snapshot of pre-upgrade metadata, so existing boards can
+      // be looked up after a change to the filesystem's change-time field.
+      legacyVersion(): string | undefined {
+        try {
+          const value = db?.prepare('SELECT version FROM legacy_labels WHERE source=?').get(key)?.version;
+          return typeof value === 'string' ? value : undefined;
+        } catch { return; }
+      },
       read(): Rows | undefined {
         if (!db) return;
         try {

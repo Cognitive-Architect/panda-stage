@@ -82,8 +82,22 @@ function prepareSearchEntries(rows: DirectoryRows, prefix: string): readonly Sea
   return entries;
 }
 // A short label for people, never a substitute for file version + full symbol name.
-export const librarySymbolCode = (source: string, version: string, name: string) =>
+const shortLabel = (source: string, version: string, name: string) =>
   createHash('sha256').update(JSON.stringify([source, version, name])).digest('hex').slice(0, 8).toUpperCase();
+
+// File IDs survive a move within a volume. Some drives report zero for all
+// files, in which case keep the path. Never use this hint for adoption.
+function labelIdentity(source: string, version: string) {
+  const fields = version.split(':');
+  const offset = fields[0] === 'zip' ? 2 : 0;
+  if (fields.length !== offset + 5) return { source, version };
+  return { source: fields[offset + 1] === '0' ? source : '', version: fields.slice(0, -1).join(':') };
+}
+
+export function librarySymbolCode(source: string, version: string, name: string) {
+  const identity = labelIdentity(source, version);
+  return shortLabel(identity.source, identity.version, name);
+}
 const MAX_AUDIO_PREVIEW_BYTES = 1024 * 1024;
 
 const formalNext = (kind: 'image' | 'audio' | 'fla', source: string, expectedSourceVersion: string) => kind === 'fla'
@@ -176,9 +190,16 @@ export async function searchDesktopLibrary(
         inspection: kind === 'fla' ? { status: 'unverified', next: 'fla.inspect.start' } :
           { status: 'unverified', next: 'library.preview' } };
       let symbols: (StageSymbol | LibrarySymbol)[] | undefined;
+      let legacyVersion: string | undefined;
       if (stage) {
         try {
           const entry = directoryIndex.symbols.entry(sourcePath, sourceVersion, deep, member?.archiveEntry);
+          if (eligible.some(group => group.code)) {
+            const previous = entry.legacyVersion();
+            if (previous && labelIdentity(sourcePath, previous).version === labelIdentity(sourcePath, sourceVersion).version) {
+              legacyVersion = previous;
+            }
+          }
           symbols = entry.read();
           if (symbols) scan.reusedFiles++;
           else {
@@ -197,7 +218,9 @@ export async function searchDesktopLibrary(
       for (const group of eligible) {
         for (const symbol of symbols ?? [undefined]) {
           if (symbol && !(group.code
-            ? librarySymbolCode(sourcePath, candidate.sourceVersion, symbol.libraryItemName) === group.code
+            ? librarySymbolCode(sourcePath, candidate.sourceVersion, symbol.libraryItemName) === group.code ||
+              shortLabel(sourcePath, candidate.sourceVersion, symbol.libraryItemName) === group.code ||
+              (legacyVersion && shortLabel(sourcePath, legacyVersion, symbol.libraryItemName) === group.code)
             : group.symbolMatches(symbol))) continue;
           if (group.skipped < group.offset) group.skipped++;
           else if (group.candidates.length === group.limit) {
