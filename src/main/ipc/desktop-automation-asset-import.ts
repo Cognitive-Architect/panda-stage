@@ -1,6 +1,8 @@
 import { declaredMimeTypeForAssetPath, type AssetImportResponse } from '../../shared/asset-import-api';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 import { AssetImportServiceError, type AssetImportRevisionSnapshot, type AssetImportService } from '../services/AssetImportService';
+import { withVideoFrames } from './asset-import-video-frames';
+import type { LibraryVideoReader } from './desktop-automation-library';
 import { prepareImageSequence } from './asset-import-image-sequence';
 import { assetImportFailure } from './asset-import-result';
 
@@ -12,6 +14,7 @@ type Command = Omit<Request, 'session'> & {
 export function createDesktopAutomationAssetImporter(
   importer: Pick<AssetImportService, 'importCandidates'>,
   readSnapshot: (root: string) => (AssetImportRevisionSnapshot & { projectRoot: string }) | null,
+  video?: LibraryVideoReader,
 ): (projectRoot: string, command: Command) => Promise<AssetImportResponse> {
   return async (projectRoot, command) => {
     const snapshot = readSnapshot(projectRoot);
@@ -21,15 +24,25 @@ export function createDesktopAutomationAssetImporter(
         '工程会话或版本已变化，请重新读取。'), projectRoot);
     }
     try {
+      const commitSequence = async ({ candidates, completion }: Awaited<ReturnType<typeof prepareImageSequence>>) => {
+        const operation = await importer.importCandidates({
+          projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision, candidates,
+        }, completion, command.session.instanceId);
+        return { ok: true, status: 'completed', ...operation } as const;
+      };
+      if (command.videoFrames) {
+        if (command.imageSequence || command.paths.length !== 1) throw Error('请指定一个视频或动图。');
+        if (!video) throw Error('暂时无法解码视频，请先导入为参考。');
+        return await withVideoFrames(video, {
+          file: command.paths[0]!, videoFrames: command.videoFrames, expectedSourceVersion: command.expectedSourceVersion,
+          referenceRange: command.referenceRange, openInstanceId: command.session.instanceId,
+        }, commitSequence);
+      }
       if (command.imageSequence) {
         if (command.paths.length !== 1 || command.referenceRange || command.expectedSourceVersion) {
           throw Error('请指定一个素材库目录和要导入的图片序列。');
         }
-        const { candidates, completion } = await prepareImageSequence(command.paths[0]!, command.imageSequence, command.session.instanceId);
-        const operation = await importer.importCandidates({
-          projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision, candidates,
-        }, completion, command.session.instanceId);
-        return { ok: true, status: 'completed', ...operation };
+        return await commitSequence(await prepareImageSequence(command.paths[0]!, command.imageSequence, command.session.instanceId));
       }
       if ((command.expectedSourceVersion || command.referenceRange) && command.paths.length !== 1) {
         throw new AssetImportServiceError('ASSET_IMPORT_OPERATION_FAILED', snapshot.projectRoot,

@@ -23,6 +23,8 @@ export const ImageSequenceImport = z.strictObject({
   fps: z.number().positive().max(1000), name: z.string().trim().min(1).max(120).optional(),
   placement: FlaFrameSequenceCommitRequestSchema.shape.placement,
 });
+export const VideoFramesImport = ImageSequenceImport.pick({ name: true, placement: true });
+export type VideoFramesImport = z.infer<typeof VideoFramesImport>;
 export type ImageSequenceImport = z.infer<typeof ImageSequenceImport>;
 export type ImageSequencePage = z.infer<typeof ImageSequencePage>;
 export type ImageSequenceSummary = z.infer<typeof ImageSequenceSummary>;

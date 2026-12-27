@@ -4,7 +4,7 @@ import { AnimationDefinitionSchema } from '../../domain/models/animation';
 import type { Project } from '../../domain/models/project';
 import { fitImportedLayer, placeLayerWithOptions } from '../../domain/services/LayerPlacementService';
 import type { AssetImportCandidate, AssetImportResult } from '../../shared/asset-import-api';
-import type { ImageSequenceImport } from '../../shared/library-image-sequence-api';
+import type { ImageSequenceImport, VideoFramesImport } from '../../shared/library-image-sequence-api';
 import type { AssetImportCompletion } from '../services/AssetImportService';
 import { allocateUniqueAnimationName } from '../services/fla-commit-primitives';
 import { HashService } from '../services/HashService';
@@ -45,17 +45,30 @@ export async function prepareImageSequence(root: string, request: ImageSequenceI
     }
     candidates.push(candidate);
   }
+  return prepareFrameSequence(candidates, imageHashes, openInstanceId,
+    { ...request, kind: 'images', prefix: family.prefix.replace(/[\s._-]+$/u, '') });
+}
+
+type Sequence = (ImageSequenceImport & { kind: 'images'; prefix: string }) | (VideoFramesImport & {
+  kind: 'video'; prefix: string; basename: string; sha256: string;
+  mediaRange: { startMs: number; endMs: number };
+  frames: { startMs: number; durationMs: number }[];
+});
+
+export function prepareFrameSequence(candidates: AssetImportCandidate[], imageHashes: Set<string>,
+  openInstanceId: number, sequence: Sequence) {
   const id = randomUUID();
   const hasCommitted = (project: Project) => project.animations.some(animation => animation.id === id);
   const completion: AssetImportCompletion = {
     operationId: id, openInstanceId, imageHashes, hasCommitted, settleRecoveredSave: hasCommitted,
-    apply: (project, results) => applySequence(id, project, results, request, family.prefix),
+    apply: (project, results) => applySequence(id, project, results, sequence),
   };
   return { candidates, completion };
 }
 
 function applySequence(id: string, project: Project, results: readonly AssetImportResult[],
-  { frames, fps, placement, name }: ImageSequenceImport, prefix: string) {
+  sequence: Sequence) {
+  const { frames, placement, name, prefix } = sequence;
   if (results.length !== frames.length) throw Error('图片序列不完整。');
   const images = results.map(result => {
     if (!result.sha256 || result.asset?.kind !== 'image' || result.asset.sha256 !== result.sha256) {
@@ -64,22 +77,32 @@ function applySequence(id: string, project: Project, results: readonly AssetImpo
     return { image: result.asset, sha256: result.sha256, createdBySequenceImport: result.status === 'imported' };
   });
   const canvas = { width: Math.max(...images.map(f => f.image.width)), height: Math.max(...images.map(f => f.image.height)) };
-  const frameNames = frames.map(frame => path.posix.basename(frame.relativePath));
-  const sha256 = hash('sha256', JSON.stringify([fps, frameNames, images.map(f => f.sha256)]));
-  const title = allocateUniqueAnimationName(project, name ?? prefix.replace(/[\s._-]+$/u, ''), { fallback: '图片序列' });
-  const durationMs = 1000 / fps;
+  const title = allocateUniqueAnimationName(project, name ?? prefix, { fallback: '图片序列' });
+  const durationMs = sequence.kind === 'video' ? sequence.mediaRange.endMs - sequence.mediaRange.startMs
+    : frames.length * 1000 / sequence.fps;
+  const source = (() => {
+    if (sequence.kind === 'video') {
+      const { mediaRange, basename, sha256 } = sequence;
+      return { targetKind: 'video-frames', basename, sha256, mediaRange, sourceFps: frames.length * 1000 / durationMs,
+        renderTargetId: ['video-frames', sha256, mediaRange.startMs, mediaRange.endMs].join(':') };
+    }
+    const frameNames = sequence.frames.map(frame => path.posix.basename(frame.relativePath));
+    const sha256 = hash('sha256', JSON.stringify([sequence.fps, frameNames, images.map(f => f.sha256)]));
+    return { targetKind: 'image-sequence', basename: frameNames[0], sha256, sourceFps: sequence.fps,
+      frameNames, renderTargetId: 'image-sequence:' + sha256 };
+  })();
   const animation = AnimationDefinitionSchema.parse({
     id, name: title, source: {
-      basename: frameNames[0], sha256, renderTargetId: 'image-sequence:' + sha256, targetKind: 'image-sequence',
-      targetName: title, frameNames, startFrameIndex: 0, endFrameIndex: frames.length - 1, sourceFps: fps,
+      ...source, targetName: title, startFrameIndex: 0, endFrameIndex: frames.length - 1,
       documentCanvas: canvas, canvas, anchor: { x: 0, y: 0 },
     },
-    durationMs: frames.length * durationMs,
+    durationMs,
     frames: images.map(({ image, sha256, createdBySequenceImport }, ordinal) => {
       const { width, height } = image;
       const offset = { x: (canvas.width - width) / 2, y: (canvas.height - height) / 2 };
       return { ordinal, sourceFrameIndex: ordinal, assetId: image.id, sha256, sourceViewport: { ...offset, width, height },
-        offset, startMs: ordinal * durationMs, durationMs, createdBySequenceImport };
+        offset, createdBySequenceImport, ...(sequence.kind === 'video' ? sequence.frames[ordinal]!
+          : { startMs: ordinal * 1000 / sequence.fps, durationMs: 1000 / sequence.fps }) };
     }),
   });
   const next = { ...project, animations: [...project.animations, animation] };

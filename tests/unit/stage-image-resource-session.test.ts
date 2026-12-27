@@ -156,6 +156,19 @@ describe('StageImageResourceSession', () => {
     expect(exportRenderer).toContain('EXPORT_FRAME_TIMING_QUERY_PARAM');
   });
 
+  it('commits an empty beat before a delayed animation instead of holding the previous picture', () => {
+    const harness = createHarness();
+    const previous = [{ id: LAYER_A, sourceUrl: 'asset-a' }];
+    reconcile(harness, previous);
+    harness.images[0]!.succeed();
+    const state = () => isStageFrameReady({ error: null, hasModel: true,
+      imageState: harness.session.getSnapshot(), layerCount: 0, sourceKey: buildStageImageSourceKey([]) });
+    expect(state()).toBe(false);
+    reconcile(harness, []);
+    expect(state()).toBe(true);
+    harness.session.dispose();
+  });
+
   it('keeps Export-style readiness false while an old committed frame is drawable', () => {
     const harness = createHarness();
     const initialLayers = [{ id: LAYER_A, sourceUrl: 'asset-a' }];

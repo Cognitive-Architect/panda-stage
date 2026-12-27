@@ -628,9 +628,12 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         const { width, height, mimeType } = command.mode === 'select'
           ? await inspection.inspect(source, mime)
           : await inspection.inspectForPreview(source, mime);
+        const videoAction = kind === 'video' && video ? { videoFramesCommand: { name: 'asset.import', params: {
+          paths: [source], expectedSourceVersion: selectedVersion, referenceRange: candidate.referenceRange, videoFrames: {},
+        } } } : {};
         if (command.mode === 'select') {
           await assertSameSource();
-          results.push({ ...candidate, sourceVersion, status: 'selected', nextCommand,
+          results.push({ ...candidate, sourceVersion, status: 'selected', nextCommand, ...videoAction,
             capability: { mediaSignature: 'verified', projectCompatibility: 'unverified' } });
           continue;
         }
@@ -640,7 +643,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             : undefined;
           await assertSameSource();
           results.push({ ...candidate, sourceVersion, sourceMimeType: mime, nextCommand,
-            ...(frame ? { ...frame, status: 'ready' } : { status: 'metadata-only',
+            ...(frame ? { ...frame, status: 'ready', ...videoAction } : { status: 'metadata-only',
               reason: generator && video ? 'VIDEO_PREVIEW_UNAVAILABLE' : 'VIDEO_PROCESSOR_UNAVAILABLE' }),
             capability: { mediaSignature: 'verified', projectCompatibility: 'unverified',
               video: frame ? 'supported' : 'unverified', audio: frame ? frame.hasAudio ? 'supported' : 'unsupported' : 'unverified',

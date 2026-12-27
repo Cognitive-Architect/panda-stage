@@ -72,7 +72,9 @@ export function isStageFrameReady({
   return (
     !error &&
     hasModel &&
-    layerCount > 0 &&
+    // A delayed animation or an expired once/hide clip can leave an intentional
+    // blank frame. Commit that clear only after its empty source set is current.
+    (layerCount > 0 || imageState.desiredSourceUrls.size === 0) &&
     imageState.ready &&
     imageState.desiredSourceKey === sourceKey
   );

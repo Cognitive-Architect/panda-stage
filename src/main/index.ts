@@ -875,7 +875,7 @@ async function initialize(): Promise<void> {
     readSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
   };
   const importAssets = createDesktopAutomationAssetImporter(assetImportService,
-    projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null);
+    projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, ffmpegAdapter);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(app.getPath('userData'));
   const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
   const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
