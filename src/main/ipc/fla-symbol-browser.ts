@@ -2,7 +2,7 @@ import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api';
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
@@ -39,7 +39,9 @@ const ActorGroups = z.object({ roles: z.array(z.object({ groups: z.array(z.objec
   })),
 })) })) });
 
-type PictureServices = { shrink?: Shrink; motion?: ReturnType<typeof createArsenalMotion>; shelf?: ArsenalShelf; visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
+type PictureServices = {
+  media?: import('./desktop-automation-library').LibraryVideoReader & import('../services/AssetMetadataService').AudioMetadataProbe;
+  shrink?: Shrink; motion?: ReturnType<typeof createArsenalMotion>; shelf?: ArsenalShelf; visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
 const Pictures = z.object({
   candidates: z.array(z.object({
     root: z.string(), relativePath: z.string(), sourceVersion: z.string(), score: z.number().optional(),
@@ -228,13 +230,32 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       } finally { thumbnails.delete(request); }
     }
     if (operation.kind === 'search' || operation.kind === 'inspect') resetSelection();
-    else if (operation.kind !== 'visual' && operation.kind !== 'profile' && (active?.id !== operation.jobId || active.directory !== directory)) {
+    else if (operation.kind !== 'visual' && operation.kind !== 'profile' && operation.kind !== 'media' &&
+        operation.kind !== 'media-preview' && (active?.id !== operation.jobId || active.directory !== directory)) {
       throw Error('请选择当前目录中的元件。');
     }
     pictures.motion?.clear();
     controller?.abort();
     const { signal } = controller = new AbortController();
     try {
+      if (operation.kind === 'media') {
+        const { search, offset, filter } = operation;
+        const page = data(await searchDesktopLibrary({ name: 'library.search', roots: [directory], search, offset, limit: 48,
+          extensions: filter === 'video' ? ['gif', 'mov', 'mp4', 'webm'] : filter === 'audio' ? ['mp3', 'wav']
+            : ['gif', 'mov', 'mp4', 'webm', 'mp3', 'wav'] }, signal, index));
+        return { kind: 'media', items: z.array(LibraryMediaItem).parse(page.candidates),
+          skipped: z.int().parse(page.diagnosticCount), next: z.int().nullable().parse(page.nextOffset) };
+      }
+      if (operation.kind === 'media-preview') {
+        const { relativePath, sourceVersion, referenceRange } = operation;
+        const reply = data(await previewDesktopLibrary({ name: 'library.preview',
+          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion, referenceRange }] },
+        getGenerator?.() ?? pictures.thumbnail, signal, pictures.media, undefined, pictures.media));
+        const [preview] = z.array(LibraryMediaPreview.extend({ status: z.string() })).parse(reply.results);
+        if (!preview || preview.status === 'unavailable') throw Error('素材已变化或暂时无法读取，请重新搜索。');
+        // Only the preview bytes and measurements cross the picker boundary.
+        return { kind: 'media-preview', ...LibraryMediaPreview.parse(preview) };
+      }
       if (operation.kind === 'profile') {
         const links = pictures.shelf?.actors(await openLibraryRoot(directory));
         const actor = links?.get(actorKey(operation, operation.libraryItemName));

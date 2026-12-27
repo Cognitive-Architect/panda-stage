@@ -3,7 +3,10 @@ import type { DesktopAutomationRendererRequest } from '../../shared/desktop-auto
 import { AssetImportServiceError, type AssetImportRevisionSnapshot, type AssetImportService } from '../services/AssetImportService';
 import { assetImportFailure } from './asset-import-result';
 
-type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'asset.import' }>;
+type Request = Extract<DesktopAutomationRendererRequest['command'], { name: 'asset.import' }>;
+type Command = Omit<Request, 'session'> & {
+  session: Request['session'] | Pick<Request['session'], 'projectId' | 'instanceId'>;
+};
 
 export function createDesktopAutomationAssetImporter(
   importer: Pick<AssetImportService, 'importCandidates'>,

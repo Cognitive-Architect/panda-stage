@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ReferenceMediaRangeSchema } from './asset-import-api';
 import { FlaFrameSequenceCommitRequestSchema } from './fla-frame-sequence-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
 import { FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
@@ -86,7 +87,18 @@ export const ArsenalProfileSchema = z.strictObject({
   next: z.int().nonnegative().nullable(),
 });
 export type ArsenalProfile = z.infer<typeof ArsenalProfileSchema>;
+export const LibraryMediaSelection = z.strictObject({ ...FileIdentity, referenceRange: ReferenceMediaRangeSchema.optional() });
+export const LibraryMediaItem = z.object({ ...FileIdentity, kind: z.enum(['video', 'audio']) });
+export const LibraryMediaPreview = z.object({
+  pngBase64: z.base64().optional(), audioBase64: z.base64().optional(), mimeType: z.string().optional(),
+  durationMs: z.int().positive().optional(), frameCount: z.int().positive().optional(),
+  width: z.int().positive().optional(), height: z.int().positive().optional(), hasAudio: z.boolean().optional(),
+  reason: z.string().optional(),
+});
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
+    filter: z.enum(['video', 'audio']).optional(), offset: z.int().nonnegative().optional() }),
+  LibraryMediaSelection.extend({ kind: z.literal('media-preview') }),
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
   z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
     includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional() }),
@@ -130,6 +142,8 @@ const Rehearsal = z.strictObject({
 export type ArsenalRehearsal = z.infer<typeof Rehearsal>;
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   ArsenalProfileSchema, Rehearsal,
+  z.strictObject({ kind: z.literal('media'), items: z.array(LibraryMediaItem).max(48), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
+  z.strictObject({ kind: z.literal('media-preview'), ...LibraryMediaPreview.shape }),
   z.strictObject({ kind: z.literal('rehearsal-progress'), done: z.int().nonnegative(), total: z.int().positive() }),
   z.strictObject({ kind: z.literal('shelf'), offline: z.literal(true).optional(), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable(),
     actors: z.array(z.strictObject({ label: ActorName, count: z.int().positive() })).optional(),

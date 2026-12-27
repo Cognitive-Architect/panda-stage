@@ -1,3 +1,7 @@
+import { mkdtemp, realpath, lstat, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
 import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
@@ -24,6 +28,46 @@ import type { ProjectResourceImportService } from '../../src/main/services/Proje
 describe('registerProjectResourceImportIpcHandlers security', () => {
   beforeEach(() => {
     handlers.clear();
+  });
+
+
+  it('imports only versioned media inside the current picker grant using the project import path', async () => {
+    const folder = await mkdtemp(path.join(tmpdir(), 'arsenal-grant-'));
+    const sender = { id: 42 };
+    const service = {} as ProjectResourceImportService;
+    const importAssets = vi.fn().mockResolvedValue({ ok: true, status: 'cancelled' });
+    const dispose = registerProjectResourceImportIpcHandlers({
+      getMainWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+      projectResourceImportService: service, selectSourceProjectDirectory: vi.fn(), importAssets,
+      resourceLibrary: {
+        library: { list: vi.fn().mockResolvedValue([]), rememberDirectory: vi.fn().mockResolvedValue(undefined) } as never,
+        resources: service, readSnapshot: vi.fn(), chooseDirectory: vi.fn().mockResolvedValueOnce(folder).mockResolvedValueOnce('/second'),
+      },
+    });
+    try {
+      const file = path.join(folder, '镜头.mov');
+      await writeFile(file, '0000ftypmedia');
+      const sourceVersion = selectedSourceVersion(await lstat(file, { bigint: true }));
+      const event = { sender } as unknown as IpcMainInvokeEvent;
+      const handle = handlers.get(IPC_CHANNELS.RESOURCE_LIBRARY_NATIVE)!;
+      const { libraryToken } = await handle(event, { kind: 'choose' }) as { libraryToken: string };
+      const scope = { projectRoot: '/project', projectId: randomUUID(), openInstanceId: 8, baseRevision: 2 };
+      const referenceRange = { startMs: 500, endMs: 900 };
+      const request = { kind: 'media-import', libraryToken, scope, relativePath: '镜头.mov', sourceVersion, referenceRange };
+      await expect(handle(event, { ...request, paths: ['/elsewhere'] })).rejects.toThrow();
+      await expect(handle(event, { ...request, relativePath: '../镜头.mov' })).resolves.toMatchObject({ status: 'error' });
+      await expect(handle(event, { ...request, sourceVersion: 'stale' })).resolves.toMatchObject({ status: 'error' });
+      expect(importAssets).not.toHaveBeenCalled();
+      await expect(handle(event, request)).resolves.toMatchObject({ status: 'media-import' });
+      expect(importAssets).toHaveBeenCalledWith(scope.projectRoot, expect.objectContaining({
+        paths: [await realpath(file)], referenceRange, expectedRevision: 2,
+        expectedSourceVersion: expect.stringContaining(sourceVersion + ':sha256:'),
+        session: { projectId: scope.projectId, instanceId: 8 },
+      }));
+      await handle(event, { kind: 'choose' });
+      await expect(handle(event, request)).resolves.toMatchObject({ status: 'error' });
+      expect(importAssets).toHaveBeenCalledTimes(1);
+    } finally { dispose(); await rm(folder, { recursive: true, force: true }); }
   });
 
   it('exports only to a native selection, requires preview before write, and invalidates the plan on directory switch', async () => {

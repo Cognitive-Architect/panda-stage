@@ -1,4 +1,5 @@
-import { ArsenalTransferReportSchema, FlaLibraryOperationSchema, FlaLibraryResultSchema } from './fla-library-api';
+import { AssetImportResponseSchema } from './asset-import-api';
+import { LibraryMediaSelection, ArsenalTransferReportSchema, FlaLibraryOperationSchema, FlaLibraryResultSchema } from './fla-library-api';
 import { MuseSearchRequestSchema, MuseSearchResultSchema } from './muse-search-api';
 import { z } from 'zod';
 import { ProjectResourceImportChooseRequestSchema, ProjectResourceImportChooseResponseSchema } from './project-resource-import-api';
@@ -125,6 +126,9 @@ export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('shelf-transfer'), ...NativeScope, mode: z.enum(['backup', 'restore', 'relocate']),
     plan: z.uuid().optional(), apply: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
     sampleOffset: z.int().nonnegative().optional(), issueOffset: z.int().nonnegative().optional() }),
+  LibraryMediaSelection.extend({ kind: z.literal('media-import'), ...NativeScope,
+    scope: ProjectResourceImportChooseRequestSchema.pick({ projectRoot: true, openInstanceId: true, baseRevision: true })
+      .required().extend({ projectId: z.uuid() }) }),
   z.strictObject({ kind: z.literal('shelf-open'), ...NativeScope, plan: z.uuid() }),
   Browse.extend(NativeScope),
   z.strictObject({ kind: z.literal('fla-symbols'), ...NativeScope, operation: FlaLibraryOperationSchema }),
@@ -150,6 +154,7 @@ export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status'
   z.strictObject({ status: z.literal('catalog'), libraryToken: z.uuid(), directoryName: z.string(), offline: z.literal(true).optional(),
     entries: z.array(ResourceLibraryEntrySchema) }),
   z.strictObject({ status: z.literal('muse-opened') }),
+  z.strictObject({ status: z.literal('media-import'), result: AssetImportResponseSchema }),
   z.strictObject({ status: z.literal('fla-symbols'), result: FlaLibraryResultSchema }),
   z.strictObject({ status: z.literal('shelf-transfer'), plan: z.uuid(), label: z.string(), report: ArsenalTransferReportSchema }),
   z.strictObject({ status: z.literal('muse-history-stale'), message: z.string().max(1000) }),

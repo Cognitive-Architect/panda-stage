@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { HashService } from '../services/HashService';
+import { resolveLibrarySource } from './desktop-automation-library';
+import type { createDesktopAutomationAssetImporter } from './desktop-automation-asset-import';
 import { runLibraryOperation, type ResourceLibraryAccess } from './resource-library-access';
 import {
   type BrowserWindow,
@@ -21,6 +24,7 @@ export interface ProjectResourceImportIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
   projectResourceImportService: ProjectResourceImportService;
   flaSymbols?: FlaSymbolBrowser;
+  importAssets?: ReturnType<typeof createDesktopAutomationAssetImporter>;
   shelfTools?: ShelfTools;
   resourceLibrary?: ResourceLibraryAccess & { chooseDirectory(window: BrowserWindow): Promise<string | null> };
   selectSourceProjectDirectory: (
@@ -99,6 +103,19 @@ export function registerProjectResourceImportIpcHandlers(
         }
         if (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)
           throw new Error('资源库窗口已变化，请重新选取目录。');
+        if (request.kind === 'media-import') {
+          if (!dependencies.importAssets) throw Error('素材导入服务未就绪。');
+          const current = chosen;
+          const { relativePath, sourceVersion, referenceRange, scope } = request;
+          const selected = await resolveLibrarySource({ root: current.directory, relativePath, expectedSource: sourceVersion,
+            referenceRange }, true, new HashService(), new AbortController().signal);
+          if (chosen !== current || selected.reason || selected.kind === 'fla') throw Error('来源已变化，请重新选择素材。');
+          const result = await dependencies.importAssets(scope.projectRoot, {
+            name: 'asset.import', session: { projectId: scope.projectId, instanceId: scope.openInstanceId },
+            expectedRevision: scope.baseRevision, paths: [selected.source], expectedSourceVersion: selected.selectedVersion, referenceRange,
+          });
+          return contract.response.parse({ status: 'media-import', result });
+        }
         if (request.kind === 'shelf-transfer') {
           if (!picker) throw Error('选集服务未就绪。');
           return contract.response.parse(await picker.start(window, chosen.directory, () => libraryAccess.chooseDirectory(window), request));

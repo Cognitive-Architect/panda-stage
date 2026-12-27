@@ -874,6 +874,8 @@ async function initialize(): Promise<void> {
     },
     readSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
   };
+  const importAssets = createDesktopAutomationAssetImporter(assetImportService,
+    projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(app.getPath('userData'));
   const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
   const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
@@ -882,6 +884,7 @@ async function initialize(): Promise<void> {
   const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview);
   removeProjectResourceImportIpcHandlers =
     registerProjectResourceImportIpcHandlers({
+      importAssets,
       shelfTools: {
         transfer: libraryShelf.transfer,
         chooseFile: async (window, mode, directory) => {
@@ -897,7 +900,7 @@ async function initialize(): Promise<void> {
         },
       },
       flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex,
-        { visual: libraryVisualSearch, thumbnail: thumbnailGenerator, shelf: libraryShelf,
+        { visual: libraryVisualSearch, thumbnail: thumbnailGenerator, shelf: libraryShelf, media: ffmpegAdapter,
           shrink(bytes, edge) {
             const image = nativeImage.createFromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
             const { width, height } = image.getSize();
@@ -1353,8 +1356,7 @@ async function initialize(): Promise<void> {
       userData: app.getPath('userData'),
       appVersion: app.getVersion(),
       directorReviews: performances,
-      importAssets: createDesktopAutomationAssetImporter(assetImportService,
-        projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
+      importAssets,
       thumbnailGenerator,
       libraryAudioProbe: ffmpegAdapter,
       libraryVideo: ffmpegAdapter,

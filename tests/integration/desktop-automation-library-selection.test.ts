@@ -490,3 +490,29 @@ it('plays every confirmed frame, keeps a cancelled still and reuses the sequence
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it('lists and auditions loose media in the chosen folder without returning a root or desktop commands', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'arsenal-loose-media-'));
+  const index = createDesktopLibraryDirectoryIndex();
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, index);
+  try {
+    const tone = await readFile('tests/fixtures/assets/熊猫 声音.wav');
+    await writeFile(path.join(root, '手鼓.wav'), tone);
+    await writeFile(path.join(root, '手鼓.mov'), 'downloading');
+    await writeFile(path.join(root, '无关.png'), 'private');
+    const search = await browser.read(root, FlaLibraryOperationSchema.parse({ kind: 'media', search: '手鼓' }));
+    const page = FlaLibraryResultSchema.parse(search);
+    expect(page).toMatchObject({ kind: 'media', items: [{ relativePath: '手鼓.mov', kind: 'video' },
+      { relativePath: '手鼓.wav', kind: 'audio' }], next: null });
+    if (page.kind !== 'media') throw Error('expected media');
+    expect(JSON.stringify(page)).not.toContain(root);
+    const { relativePath, sourceVersion } = page.items[1]!;
+    const listen = { kind: 'media-preview' as const, relativePath, sourceVersion };
+    const sound = FlaLibraryResultSchema.parse(await browser.read(root, listen));
+    expect(sound).toMatchObject({ kind: 'media-preview', audioBase64: tone.toString('base64'), mimeType: 'audio/wav' });
+    expect(sound).not.toHaveProperty('root');
+    expect(sound).not.toHaveProperty('nextCommand');
+    await writeFile(path.join(root, relativePath), 'changed');
+    await expect(browser.read(root, listen)).rejects.toThrow(/变化|重新/);
+  } finally { browser.close(); index.close(); await rm(root, { recursive: true, force: true }); }
+});
