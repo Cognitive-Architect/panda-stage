@@ -71,9 +71,9 @@ export const ExportVideoFrameMediaSchema = z
   })
   .strict();
 
-// Initial raw transport is bounded to one HD frame in flight. UHD and
-// transparency-sensitive jobs continue to use the PNG compatibility path.
-export const MAX_RAW_EXPORT_FRAME_BYTES = 8 * 1024 * 1024;
+// Raw transport covers up to 4K UHD RGBA (3840x2160x4 = 33,177,600 bytes) and
+// permits 2-in-flight 1080p pipelining while bounding oversized frames.
+export const MAX_RAW_EXPORT_FRAME_BYTES = 3840 * 2160 * 4;
 
 export const ExportLoadFormalRequestSchema = z
   .object({
@@ -106,7 +106,7 @@ export const ExportLoadFormalRequestSchema = z
     }
     if (request.rgbaAttemptId && (!request.renderSettings ||
         request.renderSettings.width * request.renderSettings.height * 4 > MAX_RAW_EXPORT_FRAME_BYTES ||
-        request.observationRegion || request.outputLayerId)) {
+        request.observationRegion)) {
       context.addIssue({ code: 'custom', message: 'Unsupported RGBA export load.' });
     }
     const totalBytes = request.media.reduce(
@@ -303,6 +303,314 @@ export const ExportFrameFailedSchema = z
       });
     }
   });
+
+export const ExportEncodeAacRequestSchema = z
+  .object({
+    requestId: JobIdSchema,
+    sampleRate: z.literal(48_000),
+    channels: z.literal(2),
+    bitrate: z.number().int().min(32_000).max(512_000),
+    pcmBytes: z.instanceof(Uint8Array).refine(
+      (b) => b.byteLength > 0 && b.byteLength % 8 === 0 && b.byteLength <= 256 * 1024 * 1024,
+      'Invalid stereo Float32 PCM buffer.',
+    ),
+  })
+  .strict();
+
+export const ExportEncodeAacResultSchema = z.discriminatedUnion('ok', [
+  z
+    .object({
+      requestId: JobIdSchema,
+      ok: z.literal(true),
+      sampleRate: z.literal(48_000),
+      channels: z.literal(2),
+      audioSpecificConfig: z.instanceof(Uint8Array).refine((b) => b.byteLength >= 2 && b.byteLength <= 64),
+      sampleDurations: z.array(z.number().int().positive()).min(1),
+      sampleSizes: z.array(z.number().int().positive()).min(1),
+      payload: z.instanceof(Uint8Array).refine(
+        (b) => b.byteLength > 0 && b.byteLength <= 128 * 1024 * 1024,
+        'AAC payload exceeds byte budget.',
+      ),
+    })
+    .strict()
+    .superRefine((res, context) => {
+      if (res.sampleDurations.length !== res.sampleSizes.length) {
+        context.addIssue({
+          code: 'custom',
+          message: 'AAC sampleDurations and sampleSizes lengths must match.',
+          path: ['sampleSizes'],
+        });
+        return;
+      }
+      let totalSize = 0;
+      for (let i = 0; i < res.sampleSizes.length; i++) totalSize += res.sampleSizes[i]!;
+      if (totalSize !== res.payload.byteLength) {
+        context.addIssue({
+          code: 'custom',
+          message: 'AAC sampleSizes sum must equal payload byteLength.',
+          path: ['payload'],
+        });
+      }
+    }),
+  z
+    .object({
+      requestId: JobIdSchema,
+      ok: z.literal(false),
+      error: z.string().min(1).max(2_000),
+    })
+    .strict(),
+]);
+
+export type ExportEncodeAacRequest = z.infer<typeof ExportEncodeAacRequestSchema>;
+export type ExportEncodeAacResult = z.infer<typeof ExportEncodeAacResultSchema>;
+
+export const ExportVideoBatchFrameSchema = z
+  .object({
+    frameIndex: FrameIndexSchema,
+    timeMs: FrameTimeSchema,
+    shotId: z.uuid(),
+    shotLocalTimeMs: FrameTimeSchema,
+    compositionSampleTimeMs: z.number().finite().nonnegative().optional(),
+  })
+  .strict()
+  .refine(f => f.compositionSampleTimeMs === undefined || Math.abs(f.compositionSampleTimeMs - f.shotLocalTimeMs) <= 1,
+    'Composition sampling must refine the same Shot-local millisecond.');
+
+export const ExportVideoBatchSegmentSpecSchema = z
+  .object({
+    segmentIndex: z.number().int().nonnegative(),
+    frames: z.array(ExportVideoBatchFrameSchema).min(1).max(300),
+  })
+  .strict();
+
+export const ExportEncodeVideoBatchRequestSchema = z
+  .object({
+    requestId: JobIdSchema,
+    jobId: JobIdSchema,
+    project: z.unknown(),
+    cameraMode: ExportPreparationCameraModeSchema,
+    renderSettings: ExportRenderSettingsSchema,
+    dialogueSilence: DialogueSilenceSchema.optional(),
+    solidClear: z.literal(true).optional(),
+    bitrateKbps: z.number().int().min(200).max(120_000),
+    maxWorkers: z.number().int().min(1).max(8).optional(),
+    media: z.array(ExportLoadFormalMediaSchema).max(2_048),
+    segments: z.array(ExportVideoBatchSegmentSpecSchema).min(1).max(2_048),
+  })
+  .strict()
+  .superRefine((request, context) => {
+    const totalBytes = request.media.reduce((total, entry) => total + entry.bytes.byteLength, 0);
+    if (totalBytes > 256 * 1024 * 1024) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Formal export media exceeds its total byte budget.',
+        path: ['media'],
+      });
+    }
+  });
+
+export const ExportEncodedVideoBatchSegmentSchema = z
+  .object({
+    segmentIndex: z.number().int().nonnegative(),
+    avcC: z.instanceof(Uint8Array).refine((b) => b.byteLength >= 11 && b.byteLength <= 4_096),
+    hardwareAccelerated: z.boolean(),
+    codec: z.string().min(1).max(64),
+    totalFrames: z.number().int().positive(),
+    uniqueFrames: z.number().int().positive(),
+    paintedFrames: z.number().int().positive(),
+    chunks: z.instanceof(Uint8Array).refine(
+      (b) => b.byteLength > 0 && b.byteLength <= 128 * 1024 * 1024,
+      'Encoded video batch segment exceeds byte budget.',
+    ),
+    chunkSizes: z.array(z.number().int().positive()).min(1),
+    chunkFlags: z.array(z.number().int().min(0).max(255)).min(1),
+    chunkRepeatCounts: z.array(z.number().int().positive()).min(1),
+  })
+  .strict()
+  .superRefine((seg, context) => {
+    if (
+      seg.chunkSizes.length !== seg.chunkFlags.length ||
+      seg.chunkSizes.length !== seg.chunkRepeatCounts.length
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Encoded video batch chunk metadata array lengths must match.',
+        path: ['chunkSizes'],
+      });
+      return;
+    }
+    let totalBytes = 0;
+    let totalRepeats = 0;
+    for (let i = 0; i < seg.chunkSizes.length; i++) {
+      totalBytes += seg.chunkSizes[i]!;
+      totalRepeats += seg.chunkRepeatCounts[i]!;
+    }
+    if (totalBytes !== seg.chunks.byteLength) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Encoded video batch chunkSizes sum must equal chunks byteLength.',
+        path: ['chunks'],
+      });
+    }
+    if (totalRepeats !== seg.totalFrames) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Encoded video batch chunkRepeatCounts sum must equal totalFrames.',
+        path: ['totalFrames'],
+      });
+    }
+  });
+
+export const ExportEncodeVideoBatchResultSchema = z.discriminatedUnion('ok', [
+  z
+    .object({
+      requestId: JobIdSchema,
+      jobId: JobIdSchema,
+      ok: z.literal(true),
+      workerCount: z.number().int().positive(),
+      hardwareAccelerated: z.boolean(),
+      codec: z.string().min(1).max(64),
+      paintMs: z.number().nonnegative(),
+      encodeMs: z.number().nonnegative(),
+      segments: z.array(ExportEncodedVideoBatchSegmentSchema).min(1),
+    })
+    .strict(),
+  z
+    .object({
+      requestId: JobIdSchema,
+      jobId: JobIdSchema,
+      ok: z.literal(false),
+      fallbackReason: z.string().min(1).max(128).optional(),
+      error: z.string().min(1).max(2_000),
+    })
+    .strict(),
+]);
+
+export type ExportVideoBatchSegmentSpec = z.infer<typeof ExportVideoBatchSegmentSpecSchema>;
+export type ExportEncodeVideoBatchRequest = Omit<
+  z.infer<typeof ExportEncodeVideoBatchRequestSchema>,
+  'project'
+> & {
+  project: Project;
+};
+export type ExportEncodedVideoBatchSegment = z.infer<typeof ExportEncodedVideoBatchSegmentSchema>;
+export type ExportEncodeVideoBatchResult = z.infer<typeof ExportEncodeVideoBatchResultSchema>;
+
+export const ExportEncodePngBatchRequestSchema = z
+  .object({
+    requestId: JobIdSchema,
+    jobId: JobIdSchema,
+    project: z.unknown(),
+    cameraMode: ExportPreparationCameraModeSchema,
+    renderSettings: ExportRenderSettingsSchema,
+    dialogueSilence: DialogueSilenceSchema.optional(),
+    solidClear: z.literal(true).optional(),
+    media: z.array(ExportLoadFormalMediaSchema).max(2_048),
+    frames: z.array(ExportVideoBatchFrameSchema).min(1).max(256),
+  })
+  .strict()
+  .superRefine((request, context) => {
+    const totalBytes = request.media.reduce((total, entry) => total + entry.bytes.byteLength, 0);
+    if (totalBytes > 256 * 1024 * 1024) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Formal export media exceeds its total byte budget.',
+        path: ['media'],
+      });
+    }
+  });
+
+export const ExportEncodePngBatchResultSchema = z.discriminatedUnion('ok', [
+  z
+    .object({
+      requestId: JobIdSchema,
+      jobId: JobIdSchema,
+      ok: z.literal(true),
+      workerCount: z.number().int().positive(),
+      paintedFrames: z.number().int().positive(),
+      paintMs: z.number().nonnegative(),
+      encodeMs: z.number().nonnegative(),
+      frameIndices: z.array(FrameIndexSchema).min(1),
+      frameUniqueMap: z.array(z.number().int().nonnegative()).min(1),
+      uniquePngs: z.instanceof(Uint8Array).refine(
+        (b) => b.byteLength > 0 && b.byteLength <= 256 * 1024 * 1024,
+        'PNG batch payload exceeds byte budget.',
+      ),
+      uniquePngSizes: z.array(z.number().int().positive()).min(1),
+    })
+    .strict()
+    .superRefine((res, context) => {
+      if (res.frameIndices.length !== res.frameUniqueMap.length) {
+        context.addIssue({
+          code: 'custom',
+          message: 'PNG batch frameIndices and frameUniqueMap lengths must match.',
+          path: ['frameUniqueMap'],
+        });
+        return;
+      }
+      let totalBytes = 0;
+      for (let i = 0; i < res.uniquePngSizes.length; i++) totalBytes += res.uniquePngSizes[i]!;
+      if (totalBytes !== res.uniquePngs.byteLength) {
+        context.addIssue({
+          code: 'custom',
+          message: 'PNG batch uniquePngSizes sum must equal uniquePngs byteLength.',
+          path: ['uniquePngs'],
+        });
+      }
+      for (let i = 0; i < res.frameUniqueMap.length; i++) {
+        if (res.frameUniqueMap[i]! >= res.uniquePngSizes.length) {
+          context.addIssue({
+            code: 'custom',
+            message: 'PNG batch frameUniqueMap index out of range.',
+            path: ['frameUniqueMap', i],
+          });
+          break;
+        }
+      }
+    }),
+  z
+    .object({
+      requestId: JobIdSchema,
+      jobId: JobIdSchema,
+      ok: z.literal(false),
+      fallbackReason: z.string().min(1).max(128).optional(),
+      error: z.string().min(1).max(2_000),
+    })
+    .strict(),
+]);
+
+export type ExportEncodePngBatchRequest = Omit<
+  z.infer<typeof ExportEncodePngBatchRequestSchema>,
+  'project'
+> & {
+  project: Project;
+};
+export type ExportEncodePngBatchResult = z.infer<typeof ExportEncodePngBatchResultSchema>;
+
+export function resolveDirectBatchBitrateKbps(settings: {
+  readonly width: number;
+  readonly height: number;
+  readonly fps: number;
+  readonly quality?: 'standard' | 'high' | 'compact';
+  readonly videoBitrateKbps?: number;
+}): number {
+  if (settings.videoBitrateKbps !== undefined) {
+    return Math.max(200, Math.min(120_000, Math.round(settings.videoBitrateKbps)));
+  }
+  const pixelRateScale = (settings.width * settings.height * settings.fps) / (1920 * 1080 * 24);
+  const baseKbps = settings.quality === 'compact' ? 3_200 : settings.quality === 'high' ? 12_000 : 6_000;
+  return Math.max(800, Math.min(48_000, Math.round(baseKbps * Math.max(0.25, pixelRateScale))));
+}
+
+export function selectH264LevelHex(width: number, height: number, fps: number): string {
+  const mbFrame = Math.ceil(width / 16) * Math.ceil(height / 16);
+  const mbPerSec = mbFrame * fps;
+  if (mbFrame <= 3_600 && mbPerSec <= 108_000) return '1F'; // Level 3.1 (720p30)
+  if (mbFrame <= 8_192 && mbPerSec <= 245_760) return '28'; // Level 4.0 (1080p30)
+  if (mbFrame <= 8_704 && mbPerSec <= 522_240) return '2A'; // Level 4.2 (1080p60)
+  if (mbFrame <= 36_864 && mbPerSec <= 983_040) return '33'; // Level 5.1 (4K30)
+  return '34'; // Level 5.2 (4K60)
+}
 
 export const ExportCancelRenderRequestSchema = z
   .object({

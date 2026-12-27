@@ -3,6 +3,12 @@
 import type { ExportPreparationResponse } from '../shared/export-preparation-types';
 import type {
   ExportCancelRenderRequest,
+  ExportEncodeAacRequest,
+  ExportEncodeAacResult,
+  ExportEncodeVideoBatchRequest,
+  ExportEncodeVideoBatchResult,
+  ExportEncodePngBatchRequest,
+  ExportEncodePngBatchResult,
   ExportFormalLoaded,
   ExportFrameFailed,
   ExportFrameCapture,
@@ -71,6 +77,12 @@ declare global {
       ) => () => void;
       frameReady: (payload: ExportFrameCapture<HTMLCanvasElement>) => number | Promise<number> | undefined;
       frameFailed: (payload: ExportFrameFailed) => void;
+      onEncodeAac?: (callback: (request: ExportEncodeAacRequest) => void) => () => void;
+      aacEncoded?: (payload: ExportEncodeAacResult) => void;
+      onEncodeVideoBatch?: (callback: (request: ExportEncodeVideoBatchRequest) => void) => () => void;
+      videoBatchEncoded?: (payload: ExportEncodeVideoBatchResult) => void;
+      onEncodePngBatch?: (callback: (request: ExportEncodePngBatchRequest) => void) => () => void;
+      pngBatchEncoded?: (payload: ExportEncodePngBatchResult) => void;
     };
   }
 }

@@ -1,17 +1,21 @@
-import type { LayerHistoryVisual } from '../../domain/selectors/visualParts';
 import {
   resolveLayerVisualParts,
-  compareCameraDrawingLayers,
-  resolveLayerCameraTransform,
-  type CameraView,
   visualPartRenderTransform,
-  type EvaluatedFlaGraphicVisual,
-  type EvaluatedLayer,
-  type EvaluatedPinWarpMesh,
-  type EvaluatedShot,
+  type LayerHistoryVisual,
   type LayerVisualPart,
   type LayerVisualParts,
-  type Project as FormalProject,
+} from '../../domain/selectors/visualParts';
+import {
+  compareCameraDrawingLayers,
+  resolveLayerCameraTransform,
+} from '../../domain/shot-camera';
+import type { CameraView } from '../../domain/camera-projection';
+import type {
+  EvaluatedFlaGraphicVisual,
+  EvaluatedLayer,
+  EvaluatedPinWarpMesh,
+  EvaluatedShot,
+  Project as FormalProject,
 } from '../../domain';
 import {
   buildStageLayerRenderInstruction,

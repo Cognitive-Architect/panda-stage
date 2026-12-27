@@ -5,6 +5,9 @@ import {
 } from 'electron';
 import type {
   ExportCancelResponse,
+  ExportEncodeAacResult,
+  ExportEncodeVideoBatchResult,
+  ExportEncodePngBatchResult,
   ExportFrameFailed,
   ExportFrameTransportReady,
   ExportStartResponse,
@@ -27,6 +30,9 @@ interface IpcHandlerDependencies {
   markFormalLoaded?: (senderId: number, payload: ExportFormalLoaded) => void;
   markFrameReady: (senderId: number, payload: ExportFrameTransportReady) => void;
   markFrameFailed: (senderId: number, payload: ExportFrameFailed) => void;
+  markAacEncoded?: (senderId: number, payload: ExportEncodeAacResult) => void;
+  markVideoBatchEncoded?: (senderId: number, payload: ExportEncodeVideoBatchResult) => void;
+  markPngBatchEncoded?: (senderId: number, payload: ExportEncodePngBatchResult) => void;
   startFormalExport?: (
     request: ExportStartFormalRequest,
   ) => Promise<ExportStartResponse>;
@@ -73,6 +79,18 @@ export function registerIpcHandlers(
   const onFrameFailed = (event: IpcMainEvent, payload: ExportFrameFailed) => {
     if (!acceptHiddenNotification(event, IPC_CHANNELS.EXPORT_FRAME_FAILED)) return;
     dependencies.markFrameFailed(event.sender.id, payload);
+  };
+  const onAacEncoded = (event: IpcMainEvent, payload: ExportEncodeAacResult) => {
+    if (!acceptHiddenNotification(event, IPC_CHANNELS.EXPORT_ENCODE_AAC_RESULT)) return;
+    dependencies.markAacEncoded?.(event.sender.id, payload);
+  };
+  const onVideoBatchEncoded = (event: IpcMainEvent, payload: ExportEncodeVideoBatchResult) => {
+    if (!acceptHiddenNotification(event, IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH_RESULT)) return;
+    dependencies.markVideoBatchEncoded?.(event.sender.id, payload);
+  };
+  const onPngBatchEncoded = (event: IpcMainEvent, payload: ExportEncodePngBatchResult) => {
+    if (!acceptHiddenNotification(event, IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH_RESULT)) return;
+    dependencies.markPngBatchEncoded?.(event.sender.id, payload);
   };
 
   ipc.handle(appInvoke.ping, (event, rawRequest: unknown) => {
@@ -133,6 +151,9 @@ export function registerIpcHandlers(
   ipc.on(IPC_CHANNELS.EXPORT_FORMAL_LOADED, onFormalLoaded);
   ipc.on(IPC_CHANNELS.EXPORT_FRAME_READY, onFrameReady);
   ipc.on(IPC_CHANNELS.EXPORT_FRAME_FAILED, onFrameFailed);
+  ipc.on(IPC_CHANNELS.EXPORT_ENCODE_AAC_RESULT, onAacEncoded);
+  ipc.on(IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH_RESULT, onVideoBatchEncoded);
+  ipc.on(IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH_RESULT, onPngBatchEncoded);
 
   return () => {
     ipc.dispose();
