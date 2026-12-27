@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
-using System.Text;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32.SafeHandles;
 
-// Shared by the packaged probe and the PowerShell fallback.
+// Shared by the packaged probe, persistent native helper (--serve), and PowerShell fallback.
 public static class PandaVolume {
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
   private static extern bool GetVolumePathName(string folder, StringBuilder root, uint size);
@@ -71,7 +73,72 @@ public static class PandaVolume {
     }
   }
 
+  public static string ReadFonts() {
+    var asm = Assembly.Load("System.Drawing, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a");
+    var ifcType = asm.GetType("System.Drawing.Text.InstalledFontCollection", true);
+    var ifc = Activator.CreateInstance(ifcType);
+    try {
+      var familiesProp = ifcType.GetProperty("Families");
+      var families = (Array)familiesProp.GetValue(ifc, null);
+      var names = new List<string>(families.Length * 2);
+      MethodInfo getNameMethod = null;
+      PropertyInfo nameProp = null;
+      foreach (var family in families) {
+        try {
+          if (nameProp == null) {
+            var ft = family.GetType();
+            nameProp = ft.GetProperty("Name");
+            getNameMethod = ft.GetMethod("GetName", new[] { typeof(int) });
+          }
+          var n0 = nameProp.GetValue(family, null) as string;
+          if (!String.IsNullOrWhiteSpace(n0)) names.Add(n0);
+          var n1033 = getNameMethod.Invoke(family, new object[] { 1033 }) as string;
+          if (!String.IsNullOrWhiteSpace(n1033)) names.Add(n1033);
+          var n2052 = getNameMethod.Invoke(family, new object[] { 2052 }) as string;
+          if (!String.IsNullOrWhiteSpace(n2052)) names.Add(n2052);
+        } finally {
+          var disp = family as IDisposable;
+          if (disp != null) disp.Dispose();
+        }
+      }
+      return String.Join("\n", names);
+    } finally {
+      var disp = ifc as IDisposable;
+      if (disp != null) disp.Dispose();
+    }
+  }
+
+  private static string ToB64(string value) {
+    return Convert.ToBase64String(Encoding.UTF8.GetBytes(value ?? ""));
+  }
+
+  private static int Serve() {
+    Console.InputEncoding = Encoding.UTF8;
+    Console.OutputEncoding = Encoding.UTF8;
+    string line;
+    while ((line = Console.In.ReadLine()) != null) {
+      if (line == "QUIT") return 0;
+      try {
+        if (line.StartsWith("VOL ", StringComparison.Ordinal)) {
+          string folder = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(4)));
+          Console.Out.WriteLine("OK " + ToB64(Read(folder)));
+        } else if (line == "FONTS") {
+          Console.Out.WriteLine("OK " + ToB64(ReadFonts()));
+        } else if (line == "PING") {
+          Console.Out.WriteLine("OK " + ToB64("PONG"));
+        } else {
+          Console.Out.WriteLine("ERR " + ToB64("Unknown command"));
+        }
+      } catch (Exception ex) {
+        Console.Out.WriteLine("ERR " + ToB64(ex.Message));
+      }
+      Console.Out.Flush();
+    }
+    return 0;
+  }
+
   public static int Main(string[] args) {
+    if (args != null && args.Length == 1 && args[0] == "--serve") return Serve();
     try {
       string folder = Environment.GetEnvironmentVariable("PANDA_STAGE_EXPORT_VOLUME_PATH");
       if (args.Length == 0) Console.Write(Read(folder));

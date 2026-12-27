@@ -1,7 +1,7 @@
 import type { Project, Shot } from '../../domain';
 import { editorialSequence } from '../../domain/selectors/editorialClock';
 import type { ExportDrawMode } from '../export-draw-mode';
-import { fitExportRectangle } from '../export-output-profile';
+import { fitExportRectangle, type ExportRenderSettings } from '../export-output-profile';
 import type { ExportLoadFormalRequest } from '../export-types';
 
 /** The smaller delivery surface keeps the original author-space frame and clipping. */
@@ -12,6 +12,33 @@ export interface DirectExportViewport {
   y: number;
   scale: number;
   fill: string | null;
+}
+
+export function computeDirectViewport(
+  authorWidth: number,
+  authorHeight: number,
+  settings: ExportRenderSettings,
+): DirectExportViewport {
+  const fit = 'fit' in settings ? settings.fit : 'fit';
+  const cropPosition = 'cropPosition' in settings ? settings.cropPosition : undefined;
+  const rect = fitExportRectangle(authorWidth, authorHeight, settings.width, settings.height, fit, cropPosition);
+  const transparent = 'transparent' in settings && Boolean(settings.transparent);
+  const background = 'background' in settings ? settings.background : undefined;
+  const needsFill =
+    !transparent &&
+    (Boolean(background) ||
+      rect.x !== 0 ||
+      rect.y !== 0 ||
+      rect.width !== settings.width ||
+      rect.height !== settings.height);
+  return {
+    width: settings.width,
+    height: settings.height,
+    x: rect.x,
+    y: rect.y,
+    scale: rect.scale,
+    fill: needsFill ? background ?? '#000000' : null,
+  };
 }
 
 /** A straight cut draws a single resolved take. Blends and editorial text

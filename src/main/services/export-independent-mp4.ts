@@ -58,8 +58,9 @@ function editorialDiagnosticToken(projectId: string, role: string, value: unknow
 /** A root key can affect both adjacent intervals. Compare the actual values
  * on the formal shot clock. Keep all authored keys for cameras and bindings
  * that may sample motion outside this interval. */
-function shotSegmentInputs(shot: Shot) {
-  const canSample = (!shot.camera || shot.camera.mode === 'static' || shot.camera.mode === 'manual') &&
+function shotSegmentInputs(shot: Shot, cameraMode: FrozenExportInput['candidate']['cameraMode'] = 'static') {
+  const canSample = cameraMode === 'static' &&
+    (!shot.camera || shot.camera.mode === 'static' || shot.camera.mode === 'manual') &&
     !shot.retainedBeyondDuration && !shot.layers.some(layer =>
       layer.endEffectorLocks?.length || layer.parentKeys?.length || layer.parentAttachment);
   const samples: Array<{ track: Parameters<typeof evaluateAnimationTrackAtTime>[0]; image: boolean }> = [];
@@ -178,7 +179,7 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
       catch { scopedCommon = undefined; }
       cacheable = !mixedMedia || Boolean(scopedCommon);
       currentCommon = hash(['shot-segments-v3', scopedCommon ?? visual.common, route, encoder, renderSettings, raw]);
-      keyFor = shotSegmentInputs(shot);
+      keyFor = shotSegmentInputs(shot, candidate.cameraMode);
       try { drawingAt = cacheable ? prepareRepeatFrame(candidate, original, images, visual.fontSession) : undefined; }
       catch { drawingAt = undefined; }
     }
@@ -200,7 +201,7 @@ export function supportsIndependentMp4(candidate: FrozenExportInput['candidate']
   const { project, renderSettings: settings } = candidate;
   return !project.activeEditorialSequenceId && candidate.projectRoot && project.id === candidate.projectId && (candidate.dirtyAtCapture === false || allowFrozenDraftReuse) &&
     'format' in settings && settings.format === 'mp4' &&
-    candidate.cameraMode === 'static' && !(settings.width % 2 || settings.height % 2) &&
+    (candidate.cameraMode === 'static' || candidate.cameraMode === 'speaker-focus') && !(settings.width % 2 || settings.height % 2) &&
     frameCount <= settings.fps * 2 * maximumSegments;
 }
 

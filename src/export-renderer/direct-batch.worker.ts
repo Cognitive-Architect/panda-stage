@@ -1,0 +1,772 @@
+/// <reference lib="webworker" />
+import type { CameraView, Project, Shot } from '../domain';
+import { mapProjectTime } from '../domain/selectors/projectTime';
+import { prepareShotCamera } from '../domain/shot-camera';
+import { resolveExportFrameAuthoringTime } from '../domain/timeline/frame-grid';
+import { resolveCompositionDialogues } from '../domain/composition-playback';
+import { resolveCharacterPropOcclusionSplits } from '../domain/selectors/propOcclusionSplit';
+import type { ExportRenderSettings } from '../shared/export-output-profile';
+import type {
+  ExportEncodePngBatchRequest,
+  ExportEncodeVideoBatchRequest,
+  ExportVideoBatchSegmentSpec,
+} from '../shared/export-types';
+import { canExpandAvccWithPSkip } from '../shared/h264-pskip';
+import {
+  buildDialogueSubtitleCues,
+  resolveActiveSubtitleCaptions,
+  type ActiveSubtitleCaption,
+} from '../shared/preview/dialogue-subtitle';
+import {
+  DEFAULT_SUBTITLE_STYLE,
+  layoutSubtitleText,
+  subtitleStyleOrDefault,
+} from '../shared/preview/subtitle-layout';
+import { computeDirectViewport, type DirectExportViewport } from '../shared/stage/direct-export-viewport';
+import { STAGE_CAPTION_SAFE_AREA } from '../shared/stage/layout';
+import {
+  buildStageRenderModel,
+  type StageAssetUrlMap,
+  type StageRenderModel,
+} from '../shared/stage/render-model';
+import { canDirectPaintModel } from '../renderer/stage/direct-painter/canDirectPaint';
+import { DirectStagePainter } from '../renderer/stage/direct-painter/DirectStagePainter';
+import { buildDirectFrameSignature } from '../renderer/stage/direct-painter/frameSignature';
+import { evaluateFormalExportFrame } from './evaluateExportShotAtTime';
+
+const workerScope = self as unknown as DedicatedWorkerGlobalScope;
+
+type AvcVideoEncoderConfig = VideoEncoderConfig & {
+  avc?: { format: 'avc' | 'annexb' };
+};
+
+export interface DirectBatchWorkerEncoderConfig {
+  readonly codec: string;
+  readonly hardwareAcceleration: 'prefer-hardware' | 'no-preference' | 'prefer-software';
+  readonly hardwareAccelerated: boolean;
+  readonly width: number;
+  readonly height: number;
+  readonly fps: number;
+  readonly bitrateKbps: number;
+}
+
+export interface DirectBatchWorkerInitMessage {
+  readonly type: 'init';
+  readonly jobId: string;
+  readonly project: Project;
+  readonly cameraMode: ExportEncodeVideoBatchRequest['cameraMode'];
+  readonly renderSettings: ExportRenderSettings;
+  readonly dialogueSilence?: ExportEncodeVideoBatchRequest['dialogueSilence'];
+  readonly solidClear?: boolean;
+  readonly media: ReadonlyArray<{
+    readonly assetId: string;
+    readonly mimeType: string;
+    readonly bytes: Uint8Array;
+  }>;
+  readonly encoderConfig: DirectBatchWorkerEncoderConfig | null;
+}
+
+export interface DirectBatchWorkerEncodeSegmentMessage {
+  readonly type: 'encode-segment';
+  readonly jobId: string;
+  readonly segment: ExportVideoBatchSegmentSpec;
+}
+
+export interface DirectBatchWorkerEncodePngChunkMessage {
+  readonly type: 'encode-png-chunk';
+  readonly jobId: string;
+  readonly chunkId: number;
+  readonly width: number;
+  readonly height: number;
+  readonly frames: ExportEncodePngBatchRequest['frames'];
+}
+
+export interface DirectBatchWorkerCancelMessage {
+  readonly type: 'cancel';
+  readonly jobId: string;
+}
+
+export type DirectBatchWorkerInMessage =
+  | DirectBatchWorkerInitMessage
+  | DirectBatchWorkerEncodeSegmentMessage
+  | DirectBatchWorkerEncodePngChunkMessage
+  | DirectBatchWorkerCancelMessage;
+
+export type DirectBatchWorkerOutMessage =
+  | { readonly type: 'ready'; readonly jobId: string }
+  | {
+      readonly type: 'segment-done';
+      readonly jobId: string;
+      readonly segmentIndex: number;
+      readonly avcC: Uint8Array<ArrayBuffer>;
+      readonly hardwareAccelerated: boolean;
+      readonly codec: string;
+      readonly totalFrames: number;
+      readonly uniqueFrames: number;
+      readonly paintedFrames: number;
+      readonly paintMs: number;
+      readonly encodeMs: number;
+      readonly chunks: Uint8Array<ArrayBuffer>;
+      readonly chunkSizes: number[];
+      readonly chunkFlags: number[];
+      readonly chunkRepeatCounts: number[];
+    }
+  | {
+      readonly type: 'png-chunk-done';
+      readonly jobId: string;
+      readonly chunkId: number;
+      readonly paintedFrames: number;
+      readonly paintMs: number;
+      readonly encodeMs: number;
+      readonly frameIndices: number[];
+      readonly frameUniqueMap: number[];
+      readonly uniquePngs: Uint8Array<ArrayBuffer>;
+      readonly uniquePngSizes: number[];
+    }
+  | {
+      readonly type: 'segment-failed';
+      readonly jobId: string;
+      readonly segmentIndex: number;
+      readonly fallbackReason?: string;
+      readonly error: string;
+    };
+
+interface ShotDerivedCache {
+  readonly captionShot: Shot;
+  readonly cues: ReturnType<typeof buildDialogueSubtitleCues>;
+  readonly cameraAt: ReturnType<typeof prepareShotCamera>;
+  readonly authoringClock: boolean;
+  readonly hasMaskTargets: boolean;
+}
+
+interface EvaluatedUniqueRun {
+  readonly model: StageRenderModel;
+  readonly camera: CameraView | null;
+  readonly captions: readonly ActiveSubtitleCaption[];
+  repeatCount: number;
+}
+
+let activeJobId: string | null = null;
+let cancelledJobId: string | null = null;
+let currentProject: Project | null = null;
+let currentCameraMode: ExportEncodeVideoBatchRequest['cameraMode'] = 'static';
+let currentDialogueSilence: ExportEncodeVideoBatchRequest['dialogueSilence'];
+let currentSolidClear = false;
+let currentEncoderConfig: DirectBatchWorkerEncoderConfig | null = null;
+let currentAssetUrls: StageAssetUrlMap = {};
+let currentViewport: DirectExportViewport | null = null;
+const pskipCapabilityCache = new Map<string, boolean>();
+const shotCache = new Map<string, ShotDerivedCache>();
+const loadedFontKeys = new Set<string>();
+const painter = new DirectStagePainter();
+let surface: OffscreenCanvas | null = null;
+
+function getShotCache(shot: Shot): ShotDerivedCache {
+  let entry = shotCache.get(shot.id);
+  if (entry) return entry;
+  const project = currentProject!;
+  const captionShot: Shot = { ...shot, dialogues: resolveCompositionDialogues(project, shot) };
+  const cues = buildDialogueSubtitleCues(captionShot.dialogues);
+  const cameraAt = prepareShotCamera(project, shot, currentCameraMode);
+  const authoringClock = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid';
+  const hasMaskTargets = shot.layers.some((layer) => Boolean(layer.maskTargets?.length));
+  entry = { captionShot, cues, cameraAt, authoringClock, hasMaskTargets };
+  shotCache.set(shot.id, entry);
+  return entry;
+}
+
+async function ensureFontsLoaded(captions: readonly ActiveSubtitleCaption[]): Promise<void> {
+  const fontSet = (self as unknown as { fonts?: FontFaceSet }).fonts;
+  if (!fontSet || captions.length === 0) return;
+  const pending: Promise<unknown>[] = [];
+  for (const caption of captions) {
+    if (!caption.text.trim()) continue;
+    const style = subtitleStyleOrDefault(caption.style);
+    const layout = layoutSubtitleText(caption.text, style, STAGE_CAPTION_SAFE_AREA);
+    const fontFamily = style.fontFamily ?? DEFAULT_SUBTITLE_STYLE.fontFamily;
+    const spec = `normal normal ${layout.fontSize}px ${fontFamily}`;
+    const cacheKey = `${spec}\0${caption.text}`;
+    if (!loadedFontKeys.has(cacheKey)) {
+      loadedFontKeys.add(cacheKey);
+      pending.push(fontSet.load(spec, caption.text).catch(() => undefined));
+    }
+  }
+  if (pending.length > 0) await Promise.all(pending);
+}
+
+function ensureSurface(width: number, height: number): OffscreenCanvas {
+  if (!surface || surface.width !== width || surface.height !== height) {
+    surface = new OffscreenCanvas(width, height);
+  }
+  return surface;
+}
+
+function packChunks(chunks: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
+  let total = 0;
+  for (const c of chunks) total += c.byteLength;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+async function waitEncoderBackpressure(encoder: VideoEncoder): Promise<void> {
+  if (encoder.encodeQueueSize < 8) return;
+  await new Promise<void>((resolve) => {
+    const done = () => resolve();
+    encoder.addEventListener('dequeue', done, { once: true });
+    setTimeout(done, 15);
+  });
+}
+
+async function runVideoEncoderPass(
+  runs: readonly EvaluatedUniqueRun[],
+  cfg: DirectBatchWorkerEncoderConfig,
+  usePSkip: boolean,
+  jobId: string,
+): Promise<{
+  avcC: Uint8Array<ArrayBuffer>;
+  chunks: Uint8Array[];
+  chunkSizes: number[];
+  chunkFlags: number[];
+  chunkRepeatCounts: number[];
+  paintedFrames: number;
+  paintMs: number;
+  encodeMs: number;
+}> {
+  const canvas = ensureSurface(cfg.width, cfg.height);
+  const encodedChunks: Uint8Array[] = [];
+  const chunkSizes: number[] = [];
+  const chunkFlags: number[] = [];
+  const chunkRepeatCounts: number[] = [];
+  let avcC: Uint8Array<ArrayBuffer> | null = null;
+  let encodeError: Error | null = null;
+  let lastChunkTimestampUs = Number.NEGATIVE_INFINITY;
+  let hasTimestampReordering = false;
+
+  const encoder = new VideoEncoder({
+    output: (chunk, metadata) => {
+      if (metadata?.decoderConfig?.description && !avcC) {
+        const desc = metadata.decoderConfig.description;
+        const src =
+          ArrayBuffer.isView(desc)
+            ? new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength)
+            : new Uint8Array(desc);
+        avcC = new Uint8Array(src); // owned copy safe for transfer
+      }
+      if (chunk.timestamp <= lastChunkTimestampUs) {
+        hasTimestampReordering = true;
+      } else {
+        lastChunkTimestampUs = chunk.timestamp;
+      }
+      const bytes = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      encodedChunks.push(bytes);
+      chunkSizes.push(bytes.byteLength);
+      chunkFlags.push(chunk.type === 'key' ? 1 : 0);
+    },
+    error: (err) => {
+      encodeError = err instanceof Error ? err : new Error(String(err));
+    },
+  });
+
+  const encoderConfig: AvcVideoEncoderConfig = {
+    codec: cfg.codec,
+    width: cfg.width,
+    height: cfg.height,
+    framerate: cfg.fps,
+    bitrate: cfg.bitrateKbps * 1_000,
+    hardwareAcceleration: cfg.hardwareAcceleration,
+    // 'realtime' guarantees bf=0 (strict display-order timestamps) across hardware
+    // NVENC/QSV/AMF and OpenH264 encoders so P-Skip & monotonic CFR muxing stay sound.
+    latencyMode: 'realtime',
+    avc: { format: 'avc' },
+  };
+  encoder.configure(encoderConfig);
+
+  const frameDurationUs = Math.round(1_000_000 / cfg.fps);
+  let encodedIndex = 0;
+  let paintedFrames = 0;
+  let paintMs = 0;
+  let encodeMs = 0;
+
+  try {
+    for (let i = 0; i < runs.length; i++) {
+      if (cancelledJobId === jobId || encodeError) break;
+      const run = runs[i]!;
+      await ensureFontsLoaded(run.captions);
+
+      const paintT0 = performance.now();
+      painter.paintFrame(canvas, run.model, {
+        camera: run.camera,
+        directOutput: currentViewport,
+        solidClear: currentSolidClear,
+        captions: run.captions,
+        captionArea: STAGE_CAPTION_SAFE_AREA,
+      });
+      paintMs += performance.now() - paintT0;
+      paintedFrames++;
+
+      const submitCopies = usePSkip ? 1 : run.repeatCount;
+      for (let copy = 0; copy < submitCopies; copy++) {
+        if (cancelledJobId === jobId || encodeError) break;
+        await waitEncoderBackpressure(encoder);
+        const encT0 = performance.now();
+        const vf = new VideoFrame(canvas, {
+          timestamp: Math.round((encodedIndex * 1_000_000) / cfg.fps),
+          duration: frameDurationUs,
+        });
+        try {
+          encoder.encode(vf, { keyFrame: encodedIndex === 0 });
+        } finally {
+          vf.close();
+        }
+        encodeMs += performance.now() - encT0;
+        chunkRepeatCounts.push(usePSkip ? run.repeatCount : 1);
+        encodedIndex++;
+      }
+    }
+
+    if (cancelledJobId === jobId) {
+      throw new Error('Batch video encoding cancelled.');
+    }
+    const flushT0 = performance.now();
+    await encoder.flush();
+    encodeMs += performance.now() - flushT0;
+    if (encodeError) throw encodeError;
+    if (hasTimestampReordering) {
+      throw Object.assign(
+        new Error('WebCodecs VideoEncoder emitted out-of-order B-frame timestamps.'),
+        { fallbackReason: 'b-frame-reordering' },
+      );
+    }
+    if (!avcC) throw new Error('WebCodecs VideoEncoder did not emit avcC decoderConfig.');
+    if (encodedChunks.length !== chunkRepeatCounts.length) {
+      throw new Error(
+        `WebCodecs chunk count mismatch: emitted ${encodedChunks.length} vs expected ${chunkRepeatCounts.length}.`,
+      );
+    }
+    return {
+      avcC,
+      chunks: encodedChunks,
+      chunkSizes,
+      chunkFlags,
+      chunkRepeatCounts,
+      paintedFrames,
+      paintMs,
+      encodeMs,
+    };
+  } finally {
+    try {
+      if (encoder.state !== 'closed') encoder.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): Promise<void> {
+  const { jobId, segment } = msg;
+  const post = (out: DirectBatchWorkerOutMessage, transfer?: Transferable[]) => {
+    if (transfer) {
+      workerScope.postMessage(out, transfer);
+    } else {
+      workerScope.postMessage(out);
+    }
+  };
+
+  try {
+    if (cancelledJobId === jobId || activeJobId !== jobId || !currentProject || !currentEncoderConfig) {
+      post({
+        type: 'segment-failed',
+        jobId,
+        segmentIndex: segment.segmentIndex,
+        error: 'Worker job state mismatch or cancelled.',
+      });
+      return;
+    }
+
+    const project = currentProject;
+    const cfg = currentEncoderConfig;
+    const runs: EvaluatedUniqueRun[] = [];
+    let lastSig: string | null = null;
+
+    // 1. Fast domain evaluation + eligibility gate + run-length deduplication (~0.088 ms/frame)
+    for (const frame of segment.frames) {
+      if (cancelledJobId === jobId) {
+        post({
+          type: 'segment-failed',
+          jobId,
+          segmentIndex: segment.segmentIndex,
+          error: 'Batch video encoding cancelled.',
+        });
+        return;
+      }
+      const position = mapProjectTime(project, frame.timeMs);
+      const shot = position.shot;
+      if (!shot || shot.id !== frame.shotId) {
+        post({
+          type: 'segment-failed',
+          jobId,
+          segmentIndex: segment.segmentIndex,
+          fallbackReason: 'shot-map-mismatch',
+          error: 'Frame shot map mismatch.',
+        });
+        return;
+      }
+      const derived = getShotCache(shot);
+      const evaluated = evaluateFormalExportFrame(
+        project,
+        shot,
+        frame.shotLocalTimeMs,
+        derived.cues,
+        currentDialogueSilence,
+        undefined,
+        frame.compositionSampleTimeMs,
+        position.occurrenceId,
+      );
+      const camera = derived.cameraAt(
+        derived.authoringClock
+          ? resolveExportFrameAuthoringTime(evaluated.evaluatedShot.timeMs, shot.durationMs)
+          : evaluated.evaluatedShot.timeMs,
+      );
+      const model = buildStageRenderModel(project, evaluated.evaluatedShot, currentAssetUrls, undefined, {
+        camera,
+      });
+      const occlusionSplit = resolveCharacterPropOcclusionSplits({
+        project,
+        shot,
+        timeMs: model.timeMs,
+        layers: model.layers.flatMap((stageLayer) => {
+          const sourceLayer = shot.layers.find((row) => row.id === stageLayer.id);
+          if (!sourceLayer) return [];
+          return [{
+            id: stageLayer.id,
+            layer: sourceLayer,
+            effectiveDepth: stageLayer.effectiveDepth,
+            visible: stageLayer.render.visible,
+            opacity: stageLayer.render.opacity,
+            parts: stageLayer.parts.map((part) => ({
+              characterPartId: part.characterPartId,
+              drawOrder: part.drawOrder,
+            })),
+          }];
+        }),
+      });
+      const hasOcclusionSplits = Boolean(
+        occlusionSplit &&
+        (occlusionSplit.hiddenPartIdsByCharacterId.size > 0 || occlusionSplit.frontOverlaysAfterPropId.size > 0),
+      );
+      const check = canDirectPaintModel(model, {
+        hasCoverageMasks: derived.hasMaskTargets,
+        hasOcclusionSplits,
+        hasExplicitBackground: Boolean(currentViewport?.fill),
+      });
+      if (!check.supported) {
+        post({
+          type: 'segment-failed',
+          jobId,
+          segmentIndex: segment.segmentIndex,
+          fallbackReason: check.reason ?? 'unsupported-stage-feature',
+          error: `Unsupported direct-paint feature: ${check.reason ?? 'unknown'}`,
+        });
+        return;
+      }
+      const captions = resolveActiveSubtitleCaptions(
+        project.subtitleStyles,
+        derived.cues,
+        evaluated.evaluatedShot.timeMs,
+        derived.captionShot,
+        project.characters,
+      );
+      const sig = buildDirectFrameSignature(model, camera ?? null, captions);
+      if (sig === lastSig && runs.length > 0) {
+        runs[runs.length - 1]!.repeatCount++;
+      } else {
+        lastSig = sig;
+        runs.push({ model, camera: camera ?? null, captions, repeatCount: 1 });
+      }
+    }
+
+    // 2. Encode unique frames via zero-copy OffscreenCanvas -> VideoFrame -> WebCodecs VideoEncoder.
+    const hasRepeats = runs.length < segment.frames.length;
+    const capKey = `${cfg.codec}:${cfg.hardwareAcceleration}:${cfg.width}x${cfg.height}`;
+    const knownPSkip = pskipCapabilityCache.get(capKey);
+    const tryPSkip = hasRepeats && knownPSkip !== false;
+
+    let pass = await runVideoEncoderPass(runs, cfg, tryPSkip, jobId);
+    const avccSupportsPSkip = canExpandAvccWithPSkip(pass.avcC);
+    pskipCapabilityCache.set(capKey, avccSupportsPSkip);
+
+    // If this segment relied on P-Skip but a hardware CABAC encoder produced a
+    // non-P-Skip-expandable avcC, retry cleanly submitting duplicate GPU VideoFrames
+    // (still skipping OffscreenCanvas repaints; subsequent segments know immediately!).
+    if (tryPSkip && !avccSupportsPSkip) {
+      pass = await runVideoEncoderPass(runs, cfg, false, jobId);
+    }
+
+    const packedChunks = packChunks(pass.chunks);
+    const outMsg: DirectBatchWorkerOutMessage = {
+      type: 'segment-done',
+      jobId,
+      segmentIndex: segment.segmentIndex,
+      avcC: pass.avcC,
+      hardwareAccelerated: cfg.hardwareAccelerated,
+      codec: cfg.codec,
+      totalFrames: segment.frames.length,
+      uniqueFrames: runs.length,
+      paintedFrames: pass.paintedFrames,
+      paintMs: pass.paintMs,
+      encodeMs: pass.encodeMs,
+      chunks: packedChunks,
+      chunkSizes: pass.chunkSizes,
+      chunkFlags: pass.chunkFlags,
+      chunkRepeatCounts: pass.chunkRepeatCounts,
+    };
+    post(outMsg, [packedChunks.buffer, pass.avcC.buffer]);
+  } catch (error) {
+    const fallbackReason =
+      error && typeof error === 'object' && 'fallbackReason' in error && typeof error.fallbackReason === 'string'
+        ? error.fallbackReason
+        : undefined;
+    post({
+      type: 'segment-failed',
+      jobId,
+      segmentIndex: segment.segmentIndex,
+      ...(fallbackReason ? { fallbackReason } : {}),
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage): Promise<void> {
+  const { jobId, chunkId, width, height, frames } = msg;
+  const post = (out: DirectBatchWorkerOutMessage, transfer?: Transferable[]) => {
+    if (transfer) {
+      workerScope.postMessage(out, transfer);
+    } else {
+      workerScope.postMessage(out);
+    }
+  };
+
+  try {
+    if (cancelledJobId === jobId || activeJobId !== jobId || !currentProject) {
+      post({
+        type: 'segment-failed',
+        jobId,
+        segmentIndex: chunkId,
+        error: 'Worker job state mismatch or cancelled.',
+      });
+      return;
+    }
+
+    const project = currentProject;
+    const canvas = ensureSurface(width, height);
+    const sigToUnique = new Map<string, number>();
+    const uniquePngBuffers: Uint8Array[] = [];
+    const uniquePngSizes: number[] = [];
+    const frameIndices: number[] = [];
+    const frameUniqueMap: number[] = [];
+    let paintMs = 0;
+    let encodeMs = 0;
+
+    for (const frame of frames) {
+      if (cancelledJobId === jobId) {
+        post({
+          type: 'segment-failed',
+          jobId,
+          segmentIndex: chunkId,
+          error: 'Batch PNG encoding cancelled.',
+        });
+        return;
+      }
+      const position = mapProjectTime(project, frame.timeMs);
+      const shot = position.shot;
+      if (!shot || shot.id !== frame.shotId) {
+        post({
+          type: 'segment-failed',
+          jobId,
+          segmentIndex: chunkId,
+          fallbackReason: 'shot-map-mismatch',
+          error: 'Frame shot map mismatch.',
+        });
+        return;
+      }
+      const derived = getShotCache(shot);
+      const evaluated = evaluateFormalExportFrame(
+        project,
+        shot,
+        frame.shotLocalTimeMs,
+        derived.cues,
+        currentDialogueSilence,
+        undefined,
+        frame.compositionSampleTimeMs,
+        position.occurrenceId,
+      );
+      const camera = derived.cameraAt(
+        derived.authoringClock
+          ? resolveExportFrameAuthoringTime(evaluated.evaluatedShot.timeMs, shot.durationMs)
+          : evaluated.evaluatedShot.timeMs,
+      );
+      const model = buildStageRenderModel(project, evaluated.evaluatedShot, currentAssetUrls, undefined, {
+        camera,
+      });
+      const occlusionSplit = resolveCharacterPropOcclusionSplits({
+        project,
+        shot,
+        timeMs: model.timeMs,
+        layers: model.layers.flatMap((stageLayer) => {
+          const sourceLayer = shot.layers.find((row) => row.id === stageLayer.id);
+          if (!sourceLayer) return [];
+          return [{
+            id: stageLayer.id,
+            layer: sourceLayer,
+            effectiveDepth: stageLayer.effectiveDepth,
+            visible: stageLayer.render.visible,
+            opacity: stageLayer.render.opacity,
+            parts: stageLayer.parts.map((part) => ({
+              characterPartId: part.characterPartId,
+              drawOrder: part.drawOrder,
+            })),
+          }];
+        }),
+      });
+      const hasOcclusionSplits = Boolean(
+        occlusionSplit &&
+        (occlusionSplit.hiddenPartIdsByCharacterId.size > 0 || occlusionSplit.frontOverlaysAfterPropId.size > 0),
+      );
+      const check = canDirectPaintModel(model, {
+        hasCoverageMasks: derived.hasMaskTargets,
+        hasOcclusionSplits,
+        hasExplicitBackground: Boolean(currentViewport?.fill),
+      });
+      if (!check.supported) {
+        post({
+          type: 'segment-failed',
+          jobId,
+          segmentIndex: chunkId,
+          fallbackReason: check.reason ?? 'unsupported-stage-feature',
+          error: `Unsupported direct-paint feature: ${check.reason ?? 'unknown'}`,
+        });
+        return;
+      }
+      const captions = resolveActiveSubtitleCaptions(
+        project.subtitleStyles,
+        derived.cues,
+        evaluated.evaluatedShot.timeMs,
+        derived.captionShot,
+        project.characters,
+      );
+      const sig = buildDirectFrameSignature(model, camera ?? null, captions);
+      let uniqueIdx = sigToUnique.get(sig);
+      if (uniqueIdx === undefined) {
+        await ensureFontsLoaded(captions);
+        const paintT0 = performance.now();
+        painter.paintFrame(canvas, model, {
+          camera: camera ?? null,
+          directOutput: currentViewport,
+          solidClear: currentSolidClear,
+          captions,
+          captionArea: STAGE_CAPTION_SAFE_AREA,
+        });
+        paintMs += performance.now() - paintT0;
+
+        const encT0 = performance.now();
+        const blob = await canvas.convertToBlob({ type: 'image/png' });
+        if (blob.type !== 'image/png' || blob.size <= 8) {
+          throw new Error('Worker OffscreenCanvas returned invalid PNG Blob.');
+        }
+        const pngBytes = new Uint8Array(await blob.arrayBuffer());
+        encodeMs += performance.now() - encT0;
+
+        uniqueIdx = uniquePngBuffers.length;
+        sigToUnique.set(sig, uniqueIdx);
+        uniquePngBuffers.push(pngBytes);
+        uniquePngSizes.push(pngBytes.byteLength);
+      }
+      frameIndices.push(frame.frameIndex);
+      frameUniqueMap.push(uniqueIdx);
+    }
+
+    const packedPngs = packChunks(uniquePngBuffers);
+    const outMsg: DirectBatchWorkerOutMessage = {
+      type: 'png-chunk-done',
+      jobId,
+      chunkId,
+      paintedFrames: uniquePngBuffers.length,
+      paintMs,
+      encodeMs,
+      frameIndices,
+      frameUniqueMap,
+      uniquePngs: packedPngs,
+      uniquePngSizes,
+    };
+    post(outMsg, [packedPngs.buffer]);
+  } catch (error) {
+    post({
+      type: 'segment-failed',
+      jobId,
+      segmentIndex: chunkId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+let messageChain: Promise<void> = Promise.resolve();
+
+async function processWorkerMessage(msg: DirectBatchWorkerInMessage): Promise<void> {
+  if (msg.type === 'init') {
+    try {
+      activeJobId = msg.jobId;
+      if (cancelledJobId === msg.jobId) cancelledJobId = null;
+      currentProject = msg.project;
+      currentCameraMode = msg.cameraMode;
+      currentDialogueSilence = msg.dialogueSilence;
+      currentSolidClear = Boolean(msg.solidClear);
+      currentEncoderConfig = msg.encoderConfig;
+      shotCache.clear();
+      painter.clearCaches();
+      const urls: Record<string, string> = {};
+      for (const m of msg.media) {
+        urls[m.assetId] = `direct://${m.assetId}`;
+      }
+      currentAssetUrls = urls;
+      currentViewport = computeDirectViewport(msg.project.width, msg.project.height, msg.renderSettings);
+      await painter.loadMediaEntries(msg.media);
+      workerScope.postMessage({
+        type: 'ready',
+        jobId: msg.jobId,
+      } satisfies DirectBatchWorkerOutMessage);
+    } catch (error) {
+      workerScope.postMessage({
+        type: 'segment-failed',
+        jobId: msg.jobId,
+        segmentIndex: -1,
+        error: error instanceof Error ? error.message : String(error),
+      } satisfies DirectBatchWorkerOutMessage);
+    }
+    return;
+  }
+  if (msg.type === 'encode-segment') {
+    await handleEncodeSegment(msg);
+  } else if (msg.type === 'encode-png-chunk') {
+    await handleEncodePngChunk(msg);
+  }
+}
+
+workerScope.onmessage = (
+  event: MessageEvent<DirectBatchWorkerInMessage>,
+) => {
+  const msg = event.data;
+  if (msg.type === 'cancel') {
+    cancelledJobId = msg.jobId;
+    return;
+  }
+  messageChain = messageChain.then(
+    () => processWorkerMessage(msg),
+    () => processWorkerMessage(msg),
+  );
+};
