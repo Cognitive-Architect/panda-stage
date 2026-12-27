@@ -888,7 +888,22 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       title: z.string().trim().min(1).max(120), startMs: z.number().int().nonnegative(), endMs: z.number().int().positive() }),
     z.strictObject({ kind: z.literal('retain'), setId: z.uuid(), candidateId: z.uuid(), draftId: RehearsalDraftIdSchema.optional(),
       returnReview: ReturnReviewSchema.optional(), expectedRevision: z.number().int().nonnegative() }),
-    z.strictObject({ kind: z.literal('resume'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative(), occurrencePreview: z.strictObject({ variant: z.enum(['original', 'candidate']), sequenceId: z.uuid(), occurrenceId: z.uuid(), frame: z.int().nonnegative().optional() }).optional() }),
+    z.strictObject({
+      kind: z.literal('resume'),
+      draftId: RehearsalDraftIdSchema,
+      expectedRevision: z.number().int().nonnegative(),
+      occurrencePreview: z.strictObject({
+        variant: z.enum(['original', 'candidate']),
+        sequenceId: z.uuid(),
+        occurrenceId: z.uuid(),
+        frame: z.int().nonnegative().optional(),
+      }).optional(),
+      occurrenceContinue: z.strictObject({
+        sequenceId: z.uuid(),
+        occurrenceId: z.uuid(),
+        deltaFrames: z.int().min(-24).max(24).refine(value => value !== 0, '偏移帧数不能为零。'),
+      }).optional(),
+    }).refine(action => !(action.occurrencePreview && action.occurrenceContinue), '回看旧档与基于当前版本续改请分开执行。'),
     z.strictObject({ kind: z.literal('list-drafts'), expectedRevision: z.int().nonnegative(),
       offset: z.int().nonnegative().optional(), limit: z.int().min(1).max(50).optional() }),
     z.strictObject({ kind: z.literal('discard-draft'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative(),

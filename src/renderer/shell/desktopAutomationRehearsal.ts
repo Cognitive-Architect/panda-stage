@@ -2,7 +2,7 @@ import { castingChoiceAssets, castingGridAlternatives } from '../../shared/rehea
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { prepareObservedAssetReplacement } from './desktopAutomationAssetReplacement';
 import { planOccurrenceSound, planOccurrenceSoundAudition, type OccurrenceSoundAuditionPlan, type OccurrenceSoundInput } from '../../domain/services/EditorialCueRetimeService';
-import { compareOccurrenceKeyNeighborhood, planOccurrenceKeyRework, type OccurrenceKeyReworkInput } from '../../domain/services/ShotTakeComposeService';
+import { compareOccurrenceKeyNeighborhood, planOccurrenceKeyRework, planReturnedOccurrenceRetime, type OccurrenceKeyReworkInput } from '../../domain/services/ShotTakeComposeService';
 import { selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { editorialClock, editorialView } from '../../domain/selectors/editorialClock';
 import { editorialTimeForSource } from '../../domain/selectors/editorialTiming';
@@ -1152,17 +1152,28 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const sequence = current.editorialSequences?.find(row => row.id === sequenceId);
     if (!sequence?.occurrences.some(row => row.id === occurrenceId && row.shotId === shotId))
       throw Error('原出场不可核对。');
-    const materialize = (takeSet: typeof comparison.baselineTakeSet, takeId: string | undefined, digest: string) => {
-      const view = editorialView(ProjectSchema.parse({ ...current,
-        shotTakes: [...current.shotTakes ?? []].filter(row => row.shotId !== shotId).concat(takeSet ? [takeSet] : []),
-        editorialSequences: current.editorialSequences!.map(row => row.id !== sequenceId ? row : { ...row,
+    const materialize = (base: Project, takeSet: typeof comparison.baselineTakeSet, takeId: string | undefined, digest: string) => {
+      const view = editorialView(ProjectSchema.parse({ ...base,
+        shotTakes: [...base.shotTakes ?? []].filter(row => row.shotId !== shotId).concat(takeSet ? [takeSet] : []),
+        editorialSequences: base.editorialSequences!.map(row => row.id !== sequenceId ? row : { ...row,
           occurrences: row.occurrences.map(occurrence => occurrence.id !== occurrenceId ? occurrence : { ...occurrence, takeId }) }),
       }), sequenceId);
-      if (occurrenceComparisonBasis(view, sequenceId) !== digest) throw Error('保存的比较基线或工程时钟已变化。');
+      if (occurrenceComparisonBasis(view, sequenceId) !== digest) return;
       return view;
     };
-    const original = materialize(comparison.baselineTakeSet, comparison.baselineTakeId, comparison.baselineDigest);
-    const candidate = materialize(comparison.candidateTakeSet, comparison.candidateTakeId, comparison.candidateDigest);
+    const materializePair = (base: Project) => {
+      const original = materialize(base, comparison.baselineTakeSet, comparison.baselineTakeId, comparison.baselineDigest);
+      const candidate = original && materialize(base, comparison.candidateTakeSet, comparison.candidateTakeId, comparison.candidateDigest);
+      return original && candidate ? { original, candidate } : undefined;
+    };
+    const baselineShot = draft.baselineShots?.find(row => row.id === shotId);
+    const canRestoreBaselineShot = recorded.decision === 'returned' && Boolean(baselineShot) &&
+      (!comparison.baselineTakeId || !comparison.baselineTakeSet || comparison.baselineTakeId === comparison.baselineTakeSet.activeId);
+    const pair = materializePair(current) ?? (canRestoreBaselineShot
+      ? materializePair({ ...current, shots: current.shots.map(row => row.id === shotId ? baselineShot! : row) })
+      : undefined);
+    if (!pair) throw Error('保存的比较基线或工程时钟已变化。');
+    const { original, candidate } = pair;
     const pinned = new Map([...draft.images ?? [], ...draft.audio ?? [], ...draft.videos ?? []].map(asset => [asset.id, asset]));
     const missing = new Set([...draft.missingImageIds ?? [], ...draft.missingAudioIds ?? [], ...draft.missingVideoIds ?? []]);
     const media = occurrenceComparisonMedia([original, candidate]);
@@ -1174,6 +1185,25 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       historicalAudioIds: new Set(draft.audio?.map(asset => asset.id)), liveAudioIds: new Set(),
       unlistedImagesUnavailable: true, historicalAudioUnavailable: false, historicalVideoUnavailable: false };
     return { original, candidate, retained };
+  }
+
+  function registerOccurrenceKeyProposal(
+    input: OccurrenceKeyReworkInput,
+    plan: { changes: RehearsalChange[]; preserved: string; items?: unknown },
+    extra: Record<string, unknown> = {},
+  ): DesktopAutomationResult {
+    const set: Set = {
+      id: crypto.randomUUID(), goal: '限定出场 · 局部关键帧返工', shotIds: [input.shotId],
+      base: editor.current.project, revision: editor.current.revision, scopeOptions: {}, candidates: new Map(),
+      occurrenceKey: { input: structuredClone(input) },
+    };
+    if (totalUse() + use(set) > CHANGE_BUDGET)
+      return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不用的候选。' };
+    sets.set(set.id, set);
+    return result({
+      status: 'occurrence-key-proposed', setId: set.id, revision: set.revision, scope: set.occurrenceKey!.input,
+      changes: plan.changes, preserved: plan.preserved, ...(plan.items ? { items: plan.items } : {}), ...extra,
+    });
   }
 
   try {
@@ -1267,14 +1297,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'REVISION_CONFLICT', message: '请核对当前工程及授权范围。' };
       const plan = planOccurrenceKeyRework(editor.current.project, editor.current.project, action.input);
       if (plan.status !== 'ready') return result({ ...plan, revision: editor.current.revision });
-      const set: Set = { id: crypto.randomUUID(), goal: '限定出场 · 局部关键帧返工', shotIds: [action.input.shotId],
-        base: editor.current.project, revision: editor.current.revision, scopeOptions: {}, candidates: new Map(),
-        occurrenceKey: { input: structuredClone(action.input) } };
-      if (totalUse() + use(set) > CHANGE_BUDGET)
-        return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不用的候选。' };
-      sets.set(set.id, set);
-      return result({ status: 'occurrence-key-proposed', setId: set.id, revision: set.revision, scope: set.occurrenceKey!.input,
-        changes: plan.changes, preserved: plan.preserved, ...(plan.items && { items: plan.items }) });
+      return registerOccurrenceKeyProposal(action.input, plan);
     }
     if (action.kind === 'occurrence-key-review' || action.kind === 'occurrence-key-accept') {
       const set = sets.get(action.setId), proposal = set?.occurrenceKey;
@@ -1329,8 +1352,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             action.preview === 'original' && proposal.input.property === 'selection' ? set.base : review.source, proposal.input.sequenceId);
           const span = editorialClock(view).spans.find(row => row.occurrence?.id === proposal.input.occurrenceId);
           if (!span) throw Error('当前出场已失效。');
+          const fallbackSourceTimeMs = action.preview === 'candidate' && proposal.input.property === 'transform.offsetX' && proposal.input.targetTimeMs !== undefined
+            ? proposal.input.targetTimeMs : proposal.input.keyTimeMs;
           previewed = editor.preview(view, proposal.input.shotId, undefined, 'project',
-            targetSample?.timeMs ?? editorialTimeForSource(span, proposal.input.keyTimeMs), true);
+            targetSample?.timeMs ?? editorialTimeForSource(span, fallbackSourceTimeMs), true);
           if (action.preview === 'candidate' && previewed && !comparisonUnavailable && (!sample || sample.frame === neighborhood?.frames[1]?.sample?.frame)) review.viewed = true;
         }
         return result({ status: 'occurrence-key-reviewed', revision: review.revision, setId: set.id,
@@ -2708,6 +2733,24 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       if (draft.occurrenceKeyArchive) {
         const { input } = draft.occurrenceKeyArchive;
+        if (action.occurrenceContinue) {
+          const returned = draft.occurrenceKeyArchive.returnReview;
+          if (draft.occurrenceKeyArchive.decision !== 'returned' || !returned || input.property !== 'transform.offsetX')
+            return { ok: false, code: 'INVALID_REQUEST', message: '仅已退回的出场横移留档支持按当前版本续改。' };
+          if (action.occurrenceContinue.sequenceId !== input.sequenceId || action.occurrenceContinue.occurrenceId !== input.occurrenceId)
+            return { ok: false, code: 'INVALID_REQUEST', message: '留档出场不一致。' };
+          const archivedShot = draft.baselineShots?.find(row => row.id === input.shotId);
+          if (!archivedShot)
+            return { ok: false, code: 'REVISION_CONFLICT', message: '旧留档缺少原镜头基线，无法按当前版本续改。' };
+          const plan = planReturnedOccurrenceRetime(editor.current.project, {
+            input, archivedShot, originalValue: returned.originalValue, archivedLayerName: returned.layerName,
+            archivedEffectiveTakeId: returned.takeId, archivedPinnedTakeId: draft.occurrenceKeyComparison?.baselineTakeId,
+            archivedAssets: [...draft.images ?? [], ...draft.audio ?? []],
+            deltaFrames: action.occurrenceContinue.deltaFrames,
+          });
+          if (plan.status !== 'ready') return result({ ...plan, draftId: draft.id, revision: editor.current.revision });
+          return registerOccurrenceKeyProposal(plan.input, plan, { continuedFromDraftId: draft.id });
+        }
         const currentTarget = draft.occurrenceKeyArchive.returnReview && readOccurrenceTarget(editor.current.project, input);
         const facts = { status: 'occurrence-key-archive', draftId: draft.id,
           ...(currentTarget && { currentTarget }),
@@ -2728,14 +2771,17 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const sample = frame === undefined ? undefined : neighborhood?.frames.find(row => row.sample?.frame === frame)?.sample;
           if (frame !== undefined && !sample) throw Error('留档邻帧缺失或跨越其它出场。');
           const targetSample = sample ?? neighborhood?.frames[1]?.sample;
+          const fallbackSourceTimeMs = action.occurrencePreview.variant === 'candidate' &&
+            input.property === 'transform.offsetX' && input.targetTimeMs !== undefined
+            ? input.targetTimeMs : input.keyTimeMs;
           const previewed = editor.preview(view, input.shotId, comparison.retained, 'project',
-            targetSample?.timeMs ?? editorialTimeForSource(span, input.keyTimeMs), true);
+            targetSample?.timeMs ?? editorialTimeForSource(span, fallbackSourceTimeMs), true);
           return result({ ...comparisonFacts, previewAvailable: true, previewed, ...(targetSample && { comparisonSample: targetSample }) });
         } catch (error) {
           return result({ ...facts, previewAvailable: false, reason: error instanceof Error ? error.message : '原比较不可用。' });
         }
       }
-      if (action.occurrencePreview) return { ok: false, code: 'INVALID_REQUEST', message: '仅出场返工留档支持该回看入口。' };
+      if (action.occurrencePreview || action.occurrenceContinue) return { ok: false, code: 'INVALID_REQUEST', message: '仅出场返工留档支持该回看或续改入口。' };
       if (draft.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id))) {
         return { ok: false, code: 'REVISION_CONFLICT', message: 'A Shot in the retained draft no longer exists.' };
       }
