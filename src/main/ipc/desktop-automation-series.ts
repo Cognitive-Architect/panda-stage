@@ -10,6 +10,7 @@ import { buildHistoricalFlashbackSource } from '../../domain/services/Historical
 import type { ProjectResourceImportService } from '../services/ProjectResourceImportService';
 import type { MuseHistorySelection } from '../../shared/muse-search-api';
 import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type BigIntStats } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -28,6 +29,7 @@ import {
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
+import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { inspectGenesisAsset, type GenesisAssetHealth } from '../services/genesis-asset-health';
 import { ProjectService } from '../services/ProjectService';
 import { createSavedProjectAssetGraph } from '../services/saved-project-asset-graph';
@@ -76,6 +78,7 @@ type Fact = Series['facts'][number];
 type Episode = Series['episodes'][number];
 
 const MAX_STORE_BYTES = 4 * 1024 * 1024;
+const MAX_APPROVED_CAMERA_PROJECT_BYTES = 64 * 1024 * 1024;
 const projectPath = new PathService();
 const samePath = (left: string, right: string) =>
   projectPath.comparisonKey(left) === projectPath.comparisonKey(right);
@@ -368,6 +371,7 @@ export type PerformancePresentation = {
 export type ApprovedHistoryRange = {
   root: string; project: Project; episodeId: string; resourceId: string; labels: string[]; presentation: PerformancePresentation;
   occurrence?: Extract<DesktopSeriesCommand, { action: 'observe-performance' }>['occurrence'];
+  approvedScene?: { purpose: string; reason: string; conditions: string; scope: 'series' | 'work'; sourceProjectSha256?: string };
 };
 type HistoricalSearchChoice = { label: string; range: MuseHistorySelection; presentation: PerformancePresentation };
 type HistoricalActionPin = {
@@ -492,7 +496,7 @@ export function createDesktopAutomationSeries(options: {
     target: { projectId: string; root: string }): Promise<boolean>;
   prepareSearchRanges(project: Project, currentRoot: string): Promise<HistoricalSearchChoice[]>;
   currentPresentations(records: readonly PerformancePresentation[]): Promise<Set<PerformancePresentation>>;
-  searchApprovedRange(selection: MuseHistorySelection, current: Project, currentRoot: string): Promise<ApprovedHistoryRange | null>;
+  searchApprovedRange(selection: MuseHistorySelection, current: Project, currentRoot: string, wholeScene?: boolean, usage?: 'example' | 'counterexample', cameraLocalOnly?: boolean): Promise<ApprovedHistoryRange | null>;
 } {
   const projectService = options.projectService ?? new ProjectService();
   const assetGraph = createSavedProjectAssetGraph(options.userData);
@@ -513,10 +517,34 @@ export function createDesktopAutomationSeries(options: {
     }
   };
 
-  const projectFileVersion = async (root: string) => {
-    const stat = await lstat(path.join(root, 'project.json'), { bigint: true });
-    return stat.isFile() ? createHash('sha256')
-      .update([stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].join(':')).digest('hex') : undefined;
+  const versionOfProjectFile = (stat: BigIntStats) => stat.isFile() ? createHash('sha256')
+    .update([stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].join(':')).digest('hex') : undefined;
+  const projectFileVersion = async (root: string) => versionOfProjectFile(await lstat(path.join(root, 'project.json'), { bigint: true }));
+  // An exact approved camera snapshot consumes only project.json, never its
+  // media. After the metadata-only Windows availability check, pin one local
+  // bounded descriptor and hash the very bytes the formal parser will use.
+  const readCameraProject = async (root: string) => {
+    const file = path.join(root, 'project.json');
+    if (await queryWindowsFileAvailability(file) !== 'local') return undefined;
+    let fd: number | undefined;
+    try {
+      if (!samePath(realpathSync(root), root)) return undefined;
+      const before = lstatSync(file, { bigint: true });
+      const version = versionOfProjectFile(before);
+      if (!version || before.size <= 0n || before.size > BigInt(MAX_APPROVED_CAMERA_PROJECT_BYTES)) return undefined;
+      fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+      if (versionOfProjectFile(fstatSync(fd, { bigint: true })) !== version) return undefined;
+      const bytes = Buffer.alloc(Number(before.size));
+      for (let offset = 0; offset < bytes.length;) {
+        const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+        if (count <= 0) return undefined;
+        offset += count;
+      }
+      if (versionOfProjectFile(fstatSync(fd, { bigint: true })) !== version ||
+        versionOfProjectFile(lstatSync(file, { bigint: true })) !== version || !samePath(realpathSync(root), root)) return undefined;
+      return { bytes, version, digest: createHash('sha256').update(bytes).digest('hex') };
+    } catch { return undefined; }
+    finally { if (fd !== undefined) closeSync(fd); }
   };
 
   // Linked episodes persist a real path; a live editor can use a Windows short
@@ -597,7 +625,7 @@ export function createDesktopAutomationSeries(options: {
     return again?.occurrence?.token === allowed.occurrence?.token ? allowed.occurrence?.token : undefined;
   }
 
-  async function searchApprovedRange(request: MuseHistorySelection, current: Project, currentRoot: string, wholeScene = false, usage: 'example' | 'counterexample' = 'example'): Promise<ApprovedHistoryRange | null> {
+  async function searchApprovedRange(request: MuseHistorySelection, current: Project, currentRoot: string, wholeScene = false, usage: 'example' | 'counterexample' = 'example', cameraLocalOnly = false): Promise<ApprovedHistoryRange | null> {
     const editorRoot = await canonicalEditorRoot(currentRoot);
     if (!editorRoot) return null;
     const series = await latestPerformanceSeries(request.seriesId);
@@ -611,7 +639,14 @@ export function createDesktopAutomationSeries(options: {
       range.startMs <= request.startMs && range.endMs >= request.endMs);
     // Never open an episode merely because someone supplied its name/path.
     if (!approved.length) return null;
-    const checked = await pinnedPerformanceEpisode(episode);
+    const cameraPin = cameraLocalOnly ? await readCameraProject(episode.projectRoot) : undefined;
+    if (cameraLocalOnly && !cameraPin) return null;
+    const checked = cameraPin
+      ? await projectService.openReadOnly(episode.projectRoot, cameraPin.bytes).then(document => ({
+        status: document.project.id === episode.projectId ? 'verified' as const : 'mismatched' as const,
+        root: episode.projectRoot, project: document.project, version: cameraPin.version,
+      })).catch(() => ({ status: 'unavailable' as const }))
+      : await pinnedPerformanceEpisode(episode);
     if (checked.status !== 'verified' || resourceEvidence(checked.project, resource).status !== 'verified') return null;
     const shot = checked.project.shots.find(row => row.id === request.shotId);
     const sceneHash = shot && approved.some(row => row.approval.sceneContextHash)
@@ -621,7 +656,11 @@ export function createDesktopAutomationSeries(options: {
     const confirmed = scene ?? (wholeScene ? undefined : approved.find(matches));
     if (!confirmed) return null;
     const latest = await latestPerformanceSeries(request.seriesId,
-      async () => checked.version === await projectFileVersion(checked.root).catch(() => undefined));
+      async () => {
+        if (!cameraPin) return checked.version === await projectFileVersion(checked.root).catch(() => undefined);
+        const final = await readCameraProject(checked.root);
+        return final?.version === cameraPin.version && final.digest === cameraPin.digest;
+      });
     if (!latest || !historicalScopeUnchanged(latest, work, episode, resource) ||
         !searchableApprovals(latest.resources.find(row => row.id === resource.id)!, work.episodeId, usage)
           .some(row => fingerprint(row.approval) === fingerprint(confirmed.approval))) return null;
@@ -629,6 +668,11 @@ export function createDesktopAutomationSeries(options: {
     return { root: checked.root, project: checked.project, episodeId: episode.episodeId,
       occurrence: scene && { sourceEpisodeId: episode.episodeId, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs,
         token: savedPerformanceToken(series, work, episode, resource, scene, checked.version) },
+      ...(scene && (confirmed.approval.scope.kind === 'series' || confirmed.approval.scope.kind === 'work') && {
+        approvedScene: { purpose: confirmed.range.purpose ?? '', reason: confirmed.approval.note ?? '',
+          conditions: confirmed.range.conditions, scope: confirmed.approval.scope.kind,
+          ...(cameraPin && { sourceProjectSha256: cameraPin.digest }) },
+      }),
       presentation: { seriesId: series.id, work, episode, resource, saved: { root: checked.root, version: checked.version } },
       resourceId: resource.resourceId, labels: [confirmed.range.purpose ?? '', confirmed.approval.note ?? '', confirmed.range.conditions].filter(Boolean) };
   }

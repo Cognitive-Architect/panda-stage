@@ -646,11 +646,13 @@ export class ProjectService {
     return document;
   }
 
-  async openReadOnly(rawProjectRoot: string): Promise<ProjectDocument> {
+  /** An internal read owner may supply the exact bytes it has already pinned
+   * from this root. Parsing, migration and projection rejection stay here. */
+  async openReadOnly(rawProjectRoot: string, pinnedBytes?: Uint8Array): Promise<ProjectDocument> {
     const projectRoot = this.resolveProjectRoot(rawProjectRoot);
     let serialized: string;
     try {
-      serialized = await this.fileSystem.readProjectFile(projectRoot);
+      serialized = pinnedBytes ? Buffer.from(pinnedBytes).toString('utf8') : await this.fileSystem.readProjectFile(projectRoot);
     } catch (error) {
       throw this.mapError('open', projectRoot, error);
     }

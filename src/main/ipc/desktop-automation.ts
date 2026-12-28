@@ -26,7 +26,7 @@ import { portableTargetOperationId } from '../services/portable-production-conti
 import { capturePortableProductionProgress, claimPortableProductionUnit, verifyPortableClaimResume, createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner, verifyProductionRecoveryProof,
   type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
-import type { CameraBorrowReference } from '../../domain/models/cameraBorrow';
+import { ApprovedCameraEvidenceSchema, type CameraBorrowReference } from '../../domain/models/cameraBorrow';
 import { compareProductionFeedback } from '../../shared/production-feedback-comparison';
 import type { analyzeReferenceFootContacts } from '../services/ReferenceFootContactService';
 import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-image-api';
@@ -5343,22 +5343,45 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'editorial.camera-borrow' && command.action.kind !== 'inspect') {
         const read = options.readSavedCameraBorrowSource;
-        if (!read || command.session.sessionId !== sessionId) {
+        const action = command.action;
+        const approved = action.kind === 'source' ? action.approvedHistory :
+          action.source.kind === 'saved-camera' ? action.source.approvedHistory : undefined;
+        if ((!read && !approved) || command.session.sessionId !== sessionId) {
           reply(failure('UNAVAILABLE', '摄影来源或项目会话不可用。')); return;
         }
-        const action = command.action;
         readObservationScope(readyWindow, command.session, command.expectedRevision, scope => {
           if (!scope.ok) { reply(scope); return; }
           const token = action.kind === 'source' ? action.sourceToken
             : action.source.kind === 'saved-camera' ? action.source.sourceToken : undefined;
           const videoAssetId = action.kind !== 'source' && action.source.kind === 'manual-video' ? action.source.assetId : undefined;
-          void read(scope.root, token, videoAssetId).then(saved => {
-            if (!token && saved.id !== command.session.projectId) throw new Error('当前工程的保存身份已变更。');
+          const load = async () => {
+            if (!approved) return { saved: await read!(scope.root, token, videoAssetId), evidence: undefined };
+            const live = () => {
+              const snapshot = options.readLiveProjectSnapshot?.(scope.root);
+              return snapshot?.project.id === command.session.projectId && snapshot.openInstanceId === command.session.instanceId &&
+                snapshot.revision === command.expectedRevision && snapshot.dirty === scope.dirty ? snapshot.project : undefined;
+            };
+            const current = live();
+            if (!current) throw new Error('当前工程会话已变更。');
+            const { seriesId, resourceRecordId, shotId, layerId, eventId, startMs, endMs } = approved;
+            const checked = await seriesContinuity.searchApprovedRange({ seriesId, resourceRecordId, shotId, layerId, eventId, startMs, endMs },
+              current, scope.root, true, 'example', true);
+            const occurrence = checked?.occurrence;
+            if (!checked?.approvedScene || !occurrence || occurrence.token !== approved.token ||
+                occurrence.sourceEpisodeId !== approved.sourceEpisodeId || occurrence.resourceRecordId !== resourceRecordId ||
+                occurrence.shotId !== shotId || occurrence.layerId !== layerId || occurrence.eventId !== eventId ||
+                occurrence.startMs !== startMs || occurrence.endMs !== endMs || !isDeepStrictEqual(live(), current)) {
+              throw new Error('整段认可、来源版本或当前作品权限已变更；请重新选择。');
+            }
+            return { saved: checked.project, evidence: ApprovedCameraEvidenceSchema.parse({ selection: approved, ...checked.approvedScene }) };
+          };
+          void load().then(({ saved, evidence }) => {
+            if (!token && !approved && saved.id !== command.session.projectId) throw new Error('当前工程的保存身份已变更。');
             if (socket.destroyed) return;
             if (action.kind === 'source') {
-              reply({ ok: true, data: cameraBorrowCatalog(saved) }); return;
+              reply({ ok: true, data: cameraBorrowCatalog(saved, evidence) }); return;
             }
-            const reference = cameraBorrowReference(saved, action.source);
+            const reference = cameraBorrowReference(saved, action.source, evidence);
             if (action.kind === 'apply' && action.expectedPlanDigest !==
                 cameraBorrowPlanDigest(reference, action.target, command.expectedRevision, command.session)) {
               reply(failure('REVISION_CONFLICT', '来源、目标或画幅已变更；请重新检查同一摄影方案。')); return;

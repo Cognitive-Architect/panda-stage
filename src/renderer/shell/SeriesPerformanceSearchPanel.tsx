@@ -345,6 +345,10 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
             <p>保存的起点手动机位 {context.manualCameraAtStart.zoom.toFixed(2)}×；
               {context.authoredAudio.length ? '音轨 ' + context.authoredAudio.map(clip => clip.name + (clip.muted ? '（静音）' : '')).join('、') : '本区间无镜头音轨'}
               （未试听）。</p>
+            {!onChooseReference && row.performanceUsage !== 'counterexample' && <details><summary>借用获准机位与真实切点的引用</summary>
+              <p>在“只借取景与切点”选择“系列已认可场景”，粘贴此引用；将重新核对当前权限和保存的实际三段，不会借入对白或原声。</p>
+              <textarea aria-label="已认可摄影场景引用" readOnly value={JSON.stringify({ seriesId, ...context.occurrence })} onFocus={event => event.currentTarget.select()} />
+            </details>}
             {onChooseReference && row.performanceUsage !== 'counterexample' && <Button variant="secondary" disabled={busy}
               onClick={() => {
                 const { resourceRecordId, shotId, layerId, eventId, startMs, endMs, token } = context.occurrence;

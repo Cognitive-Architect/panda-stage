@@ -21,6 +21,7 @@
 Agent 用 `editorial.camera-borrow`，传 `session/expectedRevision/action`：
 - `action.kind:"source"` 读取保存版可选三段、事件目录；跨工程传原有选择器发的 `sourceToken`。
 - `kind:"plan"` 传 `source` 和 `target`；可填 `previewInEditor:true`。保存来源 `source:{kind:"saved-camera",sourceToken?,sequenceId?,firstId,anchorEntryId,markerId}` 选择三段的首段、原锚事件所在的段和事件。无序列时用默认镜头顺序，段标识是镜头 ID。外片 `source:{kind:"manual-video",assetId,authorizedReference:true,startMs,endMs,eventMs,cuts:[a,b],labels:[a,b,c],samples:[a,b,c]}` 每处手标 `{timeMs,u,v,zoom,rotationDeg}`；三个时间为段首和两个切点。
+- 系列表演检索返回的整段认可 `source.context.occurrence` 可加 `seriesId` 形成 `approvedHistory`（不是角色单独动作的认可或反例），在「只借取景与切点」选择系列已认可场景，粘贴引用。Agent 在 `kind:"source"` 和后续 `source:{kind:"saved-camera",approvedHistory,sequenceId,firstId,anchorEntryId,markerId}` 使用同一引用，不能同时传普通 `sourceToken`。Main 每次核对当前作品、保存源版本、整段认可及准确范围；对本机项目文件使用不超过 64 MiB 的实际原始字节摘要，读出的同一份字节进入正式项目解析，发布前再次核对，摘要随摄影回执绑定。目录只露出真实连续三段的首段和事件。仅支持同一未共享镜头的原速手动摄影、完整获准源时段、现有三段连续原生引用，不补造切点、不借源台词或音轨；私有 Take、云端或未知文件、外部交换、呈现覆盖等无法核对时停止。理由／用途／条件随借用回执保存，仅为历史证据，不代表后来仍有授权。
 - `target:{shotId,sequenceId?,occurrenceId?,markerId?,manualTargetMs?,output?}`；选择现有引用需同时给序列和引用 ID，事件与手调位置二选一。用 `output:{width,height,fit:"fit"|"crop"}` 指定新画幅，省略为舞台画幅。先看 `unmatched` 原因或 `planned` 合成回执。 `kind:"apply"` 带同一来源、目标及计划的 `expectedPlanDigest` 才写入；来源、目标事件、引用或画幅有变化都须重新预览。 `kind:"inspect"` 用 `sequenceId` 查看落盘来源与切点，选填 `preview:true` 可重放已保存方案。
 
 ## 连续交互：常驻 CLI

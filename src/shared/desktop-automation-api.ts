@@ -23,7 +23,7 @@ import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema, MuseSourceSelect
 import { EditorialRevealOrderSelectionSchema, EditorialRevealSchema } from '../domain/models/editorialReveal';
 import { DialogueVoiceSpliceInputSchema } from '../domain/services/DialogueVoiceSplice';
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
-import { CameraBorrowReferenceSchema, CameraBorrowSourceSchema, CameraBorrowTargetSchema } from '../domain/models/cameraBorrow';
+import { ApprovedCameraSelectionSchema, CameraBorrowReferenceSchema, CameraBorrowSourceSchema, CameraBorrowTargetSchema } from '../domain/models/cameraBorrow';
 import { EnsembleExchangeCaptureSchema } from '../domain/models/ensembleExchange';
 import { VerticalCutRequestSchema, VerticalInsertRequestSchema } from '../domain/models/verticalCut';
 import { KneeAuditionSchema, KneePlaceholderSchema } from '../domain/models/kneeAudition';
@@ -1075,7 +1075,8 @@ export const RetainedRehearsalSequenceSchema = z.strictObject({
 export type RetainedRehearsalSequence = z.infer<typeof RetainedRehearsalSequenceSchema>;
 export const DesktopCameraBorrowSchema = z.strictObject({ name: z.literal('editorial.camera-borrow'), ...Scene,
   expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('source'), sourceToken: z.uuid().optional() }),
+    z.strictObject({ kind: z.literal('source'), sourceToken: z.uuid().optional(), approvedHistory: ApprovedCameraSelectionSchema.optional() })
+      .refine(row => !(row.sourceToken && row.approvedHistory)),
     z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid(), preview: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('plan'), source: CameraBorrowSourceSchema, target: CameraBorrowTargetSchema, previewInEditor: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('apply'), source: CameraBorrowSourceSchema, target: CameraBorrowTargetSchema,
