@@ -123,9 +123,9 @@ function useCovers(root: RefObject<HTMLDivElement | null>, items: FlaLibraryPict
   return cache;
 }
 
-export function FlaPictureGrid({ page, invoke, view, selected, select, onRetrieve, more, locked, busy, show }: {
+export function FlaPictureGrid({ page, invoke, view, selected, select, onRetrieve, more, locked, busy, show, choices }: {
   page: Pictures; invoke: Invoke; view: typeof initialView; selected?: FlaLibraryPicture;
-  select(item: FlaLibraryPicture): void; onRetrieve?(item: FlaLibraryPicture): void; more(): void; locked: boolean; busy: boolean; show: boolean;
+  select(item: FlaLibraryPicture): void; onRetrieve?(item: FlaLibraryPicture): void; more(): void; locked: boolean; busy: boolean; show: boolean; choices?: Record<string, 'keep' | 'exclude'>;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const cache = useCovers(root, page.items, invoke);
@@ -163,6 +163,7 @@ export function FlaPictureGrid({ page, invoke, view, selected, select, onRetriev
               <Image size={20} aria-label={item.availability === 'cloud-only' ? '仅云端' : item.availability === 'unknown' ? '到件待核对' : url === null ? '无法读取' : '载入中'} />}
             {!!item.related.length && <span title="有同名源文件"><FileStack size={14} /></span>}
           </span>
+          {choices?.[key] && <span className="arsenal-caption">{choices[key] === 'keep' ? '本轮保留' : '本轮排除'}</span>}
           {showNames && names[i] && <span className="arsenal-caption">{names[i]}</span>}
           {item.comparisons?.some(row => row.candidateRegion) && <span className="arsenal-caption" title="同相对位置比较，分数仅为相似度，不代表身份或气质确认">
             {item.comparisons.map((row, j) => <span key={j} style={{ display: 'block' }}>

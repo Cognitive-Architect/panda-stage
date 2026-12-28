@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Film, Clapperboard, ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Grid2X2, Image, Images, Layers, ListChecks, Maximize2, Minimize2, Monitor, FileImage, ScanSearch, Search, UserRoundSearch, X, ZoomIn } from 'lucide-react';
 import { ArsenalFrameClip, clipIssue } from './ArsenalFrameClip';
-import type { FlaLibraryClip, FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
+import type { FlaLibraryClip, FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult, LibraryHistoryCheck, LibraryAspect } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button, IconButton } from '../../ui';
@@ -33,6 +33,18 @@ const selectedSymbol = (item: FlaLibraryCandidate, selected?: FlaLibraryCandidat
   selected.sourceTimelineIndex === item.sourceTimelineIndex;
 const names: Record<Mode, string> = { graphic: '原生元件', sequence: '逐帧动画', snapshot: '当前静帧' };
 const order: Mode[] = ['graphic', 'sequence', 'snapshot'];
+type RoundChoice = 'keep' | 'exclude';
+type ReferenceGroup = NonNullable<PictureRequest['references']>;
+type PictureRound = { id: number; token: string; directory: string; request: PictureRequest; references: ReferenceGroup;
+  candidates: FlaLibraryPicture[]; choices: Record<string, RoundChoice>; truncated: boolean; };
+const MAX_ROUNDS = 8, MAX_ROUND_CANDIDATES = 96;
+const historyNames = { current: '当前可读', changed: '版本已变化', restricted: '预览权限已撤回',
+  'cloud-only': '仅云端', unknown: '到件待核对', unavailable: '来源不可用' };
+const refKey = (row: ReferenceGroup[number]) => row.aspect + ':' + !!row.avoid;
+const queryReferences = (request: PictureRequest): ReferenceGroup =>
+  request.references ?? (request.reference ? request.contrast ? request.contrast.map(row => ({
+    ...pictureFile(request.reference!), aspect: row.aspect, region: row.region, avoid: row.avoid, weight: row.weight,
+  })) : [{ ...pictureFile(request.reference), aspect: request.aspect ?? 'appearance', region: request.reference.region }] : []);
 const activities = { search: '查找中', preview: '预览中', prepare: '准备中', commit: '正在放入镜头' } as const;
 
 export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, onClose, setBusy, lastSearch, docked, onExpand, initialShelf, onOpenShelf }: {
@@ -77,6 +89,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const mediaScope = { libraryToken, locked: mediaBusy, onBusy(value: boolean) { setMediaBusy(value); setBusy(value); } };
   const [pictures, setPictures] = useState(false);
   const [gallery, setGallery] = useState<Pictures>();
+  const [galleryEpoch, setGalleryEpoch] = useState(0);
   const [chosen, setChosen] = useState<FlaLibraryPicture>();
   const [sheet, setSheet] = useState(false);
   const [picturePreview, setCover] = useState<Extract<FlaLibraryResult, { kind: 'thumbnail' }>>();
@@ -84,7 +97,28 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const editableSvg = !!chosen && /\.svg$/iu.test(chosen.relativePath);
   const [description, setDescription] = useState('');
   const [referenceGroup, setReferenceGroup] = useState<NonNullable<PictureRequest['references']>>([]);
-  useEffect(() => setReferenceGroup([]), [libraryToken]);
+  const [rounds, setRounds] = useState<PictureRound[]>([]);
+  const [choices, setChoices] = useState<Record<string, RoundChoice>>({});
+  const [restored, setRestored] = useState<{ round: PictureRound; checks: Record<string, LibraryHistoryCheck['status']> }>();
+  const [historyAspect, setHistoryAspect] = useState<LibraryAspect>('appearance');
+  const roundCounter = useRef(0), activeRound = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    ++generation.current; setActivity(undefined); setReferenceGroup([]); setRounds([]); setChoices({}); setRestored(undefined); activeRound.current = undefined;
+    setGallery(undefined); setChosen(undefined); setCover(undefined); pictureRequest.current = { kind: 'visual' }; setGalleryEpoch(n => n + 1);
+  }, [libraryToken, directory]);
+  function markPicture(item: FlaLibraryPicture, choice: RoundChoice) {
+    if (activity) return;
+    const key = pictureKey(item), next = { ...choices }, roundId = activeRound.current;
+    if (next[key] === choice) delete next[key]; else next[key] = choice;
+    while (Object.keys(next).length > MAX_ROUND_CANDIDATES) delete next[Object.keys(next)[0]!];
+    setChoices(next);
+    if (!restored) setRounds(previous => previous.map(round => round.id === roundId ? { ...round, choices: next } : round));
+  }
+  function rememberReference(row: ReferenceGroup[number]) {
+    const next = [...referenceGroup], index = next.findIndex(ref => refKey(ref) === refKey(row));
+    if (index < 0) { if (next.length === 8) { setError('最多保留八项正反参考，请先删除一项。'); return; } next.push(row); } else next[index] = row;
+    changeReferenceGroup(next);
+  }
   function changeReferenceGroup(next: NonNullable<PictureRequest['references']>) {
     if (activity) return;
     setReferenceGroup(next);
@@ -129,7 +163,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const results = useRef<HTMLDivElement>(null);
   const api = window.pandaStage.projectResourceImport.library!;
   const invoke = useCallback(async (operation: FlaLibraryOperation) => {
-    const reply = await api({ kind: 'fla-symbols', libraryToken, operation });
+    const guarded = operation.kind === 'thumbnail' && pictureRequest.current.historyGuard ? { ...operation, historyGuard: true as const } : operation;
+    const reply = await api({ kind: 'fla-symbols', libraryToken, operation: guarded });
     if (reply.status === 'error') throw Error(reply.message);
     return reply.status === 'fla-symbols' ? reply.result : null;
   }, [api, libraryToken]);
@@ -150,10 +185,38 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     if (next) openScope(next);
   };
 
+  async function restoreRound(round: PictureRound) {
+    if (activity || round.token !== libraryToken || round.directory !== directory) return;
+    const id = restart('search');
+    const references = [...round.references, ...queryReferences(round.request)];
+    const sources = [...new Map([...round.candidates, ...references].map(row => [pictureKey(row), pictureFile(row)])).values()];
+    // Unmount the old gallery immediately. History never contains pixels or
+    // automatically loads covers; even current rows need a fresh guarded query.
+    setGallery(undefined); setChosen(undefined); setCover(undefined); setRestored(undefined); setGalleryEpoch(n => n + 1);
+    try {
+      const result = await invoke({ kind: 'history-check', sources });
+      if (id !== generation.current || result?.kind !== 'history-check') return;
+      const checks = Object.fromEntries(result.sources.map(row => [pictureKey(row), row.status]));
+      setDescription(round.request.text ?? '');
+      setReferenceGroup(queryReferences(round.request).length ? queryReferences(round.request) : round.references);
+      setChoices(round.choices);
+      pictureRequest.current = { ...round.request, historyGuard: true };
+      activeRound.current = round.id;
+      setRestored({ round, checks });
+    } catch (e) { failed(e, id); }
+    finally { finish(id); }
+  }
+
   async function look(request: PictureRequest) {
+    if ((restored || pictureRequest.current.historyGuard) && !request.pixels && (request.reference || request.references || request.text)) {
+      request = { ...request, historyGuard: true, pathFilter: request.pathFilter ?? pictureRequest.current.pathFilter };
+    }
     const id = restart('search');
     pictureRequest.current = request;
     if (!request.fileOffset) {
+      setRestored(undefined);
+      setGalleryEpoch(n => n + 1);
+      activeRound.current = undefined;
       setGallery(undefined);
       setChosen(undefined);
       setCover(undefined);
@@ -169,13 +232,28 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         setError('查找方式或模型版本已变化。保留原结果，请重新搜索以比较新版结果。');
         return;
       }
-      setGallery(previous => {
-        if (!previous || !request.fileOffset) return { ...page, aspect: request.aspect };
-        const files = new Map([...previous.items, ...page.items].map(row => [pictureKey(row), row]));
+      let updated: Pictures = { ...page, aspect: request.aspect };
+      if (gallery && request.fileOffset) {
+        const files = new Map([...gallery.items, ...page.items].map(row => [pictureKey(row), row]));
         const items = [...files.values()].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-        return { ...page, items, limitations: [...new Set([...(previous.limitations ?? []), ...(page.limitations ?? [])])],
-          aspect: request.aspect, scanned: previous.scanned + page.scanned, skipped: previous.skipped + page.skipped };
-      });
+        updated = { ...updated, items, limitations: [...new Set([...(gallery.limitations ?? []), ...(page.limitations ?? [])])],
+          scanned: gallery.scanned + page.scanned, skipped: gallery.skipped + page.skipped };
+      }
+      // Historical continuation is a fresh guarded observation, not a reason
+      // to retain a previously decoded thumbnail. Each visible cover rechecks
+      // its source through the native guarded thumbnail route.
+      if (request.historyGuard && request.fileOffset) setGalleryEpoch(n => n + 1);
+      setGallery(updated);
+      if (!request.pixels) {
+        const previousId = request.fileOffset ? activeRound.current : undefined;
+        const roundId = previousId ?? ++roundCounter.current;
+        activeRound.current = roundId;
+        const conditions = { ...request }; delete conditions.fileOffset;
+        const round: PictureRound = { id: roundId, token: libraryToken, directory, request: conditions,
+          references: [...referenceGroup], candidates: updated.items.slice(0, MAX_ROUND_CANDIDATES).map(row => ({ ...row })),
+          choices: { ...choices }, truncated: updated.items.length > MAX_ROUND_CANDIDATES || updated.next !== null };
+        setRounds(previous => [...previous.filter(row => row.id !== roundId), round].slice(-MAX_ROUNDS));
+      }
     } catch (e) { failed(e, id); }
     finally { finish(id); }
   }
@@ -614,7 +692,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       else if (viewingSymbols) void find(undefined, deep, source, search.trim(), scenes,
         hybridOpen && !scenes ? { ...(semanticText.trim() ? { text: semanticText.trim() } : {}),
           ...(semanticPath.trim() ? { pathFilter: semanticPath.trim() } : {}), ...(semanticReference ? { reference: semanticReference } : {}) } : undefined);
-      else void look({ kind: 'visual', ...(description.trim() ? { text: description.trim() } : {}) });
+      else void look({ kind: 'visual', ...(restored || pictureRequest.current.historyGuard ? { historyGuard: true as const, pathFilter: pictureRequest.current.pathFilter } : {}), ...(description.trim() ? { text: description.trim() } : {}) });
     }}>
       <IconButton aria-label={wide ? '收起百宝阁' : '展开百宝阁'} title={wide ? '收起百宝阁' : '展开百宝阁'}
         disabled={locked} variant="secondary" icon={wide ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
@@ -681,14 +759,47 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       {activity && activity !== 'commit' && <Button variant="secondary" onClick={cancel}>取消</Button>}
       {wide && !media && <PictureTools view={view} change={setView} pictures={viewingPictures} />}
     </form>
+    {viewingPictures && !!rounds.length && <div className="arsenal-method" role="group" aria-label="本次查找历史">
+      <strong>本次查找历史 · 最近 {MAX_ROUNDS} 轮</strong>
+      {rounds.map(round => <Button key={round.id} type="button" variant="secondary" disabled={!!activity || locked}
+        onClick={() => void restoreRound(round)}>回到第 {round.id} 轮</Button>)}
+    </div>}
+    {viewingPictures && restored && <section aria-label="已恢复查询与候选" className="arsenal-method">
+      <strong>第 {restored.round.id} 轮 · 历史候选仅作记录，当前状态已重新核对</strong>
+      <div>{restored.round.directory} · {restored.round.request.text ?? '参考图查找'}{restored.round.request.pathFilter && ' · ' + restored.round.request.pathFilter}</div>
+      {referenceGroup.map(ref => <div key={refKey(ref)} title={ref.relativePath + ' · ' + ref.sourceVersion}>{ref.avoid ? '反例' : '正例'} · {focusNames[ref.aspect]} · {leaf(ref.relativePath)} ·
+        {historyNames[restored.checks[pictureKey(ref)] ?? 'unavailable']}{ref.region && ' · 选区 ' + [ref.region.x, ref.region.y, ref.region.width, ref.region.height].join(',')}{ref.weight && ' · 权重 ' + ref.weight}</div>)}
+      {restored.round.truncated && <div>只保存当时最多 {MAX_ROUND_CANDIDATES} 项候选记录，更多范围需重新查找。</div>}
+      <Button type="button" disabled={!!activity || queryReferences(restored.round.request).some(ref => restored.checks[pictureKey(ref)] !== 'current')}
+        onClick={() => void look({ ...restored.round.request, historyGuard: true })}>按原条件重新查找</Button>
+      <select aria-label="历史候选关注点" value={historyAspect} onChange={event => setHistoryAspect(event.currentTarget.value as LibraryAspect)}>
+        {Object.entries(focusNames).map(([aspect, label]) => <option key={aspect} value={aspect}>{label}</option>)}
+      </select>
+      {restored.round.candidates.map(item => {
+        const status = restored.checks[pictureKey(item)] ?? 'unavailable';
+        return <div key={pictureKey(item)} title={item.relativePath}>{leaf(item.relativePath)} · {historyNames[status]} ·
+          {choices[pictureKey(item)] === 'keep' ? '临时保留' : choices[pictureKey(item)] === 'exclude' ? '临时排除' : '未标记'}
+          {item.score !== undefined && ' · 原轮相似度 ' + item.score.toFixed(2)}
+          <Button type="button" variant="secondary" disabled={!!activity || status !== 'current'}
+            onClick={() => markPicture(item, 'keep')}>临时保留</Button>
+          <Button type="button" variant="secondary" disabled={!!activity || status !== 'current'}
+            onClick={() => markPicture(item, 'exclude')}>临时排除</Button>
+          <Button type="button" variant="secondary" disabled={!!activity || status !== 'current'}
+            onClick={() => rememberReference({ ...pictureFile(item), aspect: historyAspect })}>设为正例</Button>
+          <Button type="button" variant="secondary" disabled={!!activity || status !== 'current'}
+            onClick={() => rememberReference({ ...pictureFile(item), aspect: historyAspect, avoid: true })}>设为反例</Button>
+        </div>;
+      })}
+    </section>}
     {viewingPictures && !!referenceGroup.length && <div className="arsenal-method" role="group" aria-label="多图参考组">
-      <strong>多图参考组 · 逐项圈选，同关注点只替换一项</strong>
-      {referenceGroup.map(row => <Button key={row.aspect} type="button" variant="secondary"
-        title={row.relativePath} disabled={locked || !!activity} onClick={() => changeReferenceGroup(referenceGroup.filter(ref => ref.aspect !== row.aspect))}>
-        {focusNames[row.aspect]} · {leaf(row.relativePath)}{row.region ? '（选区）' : ''} ×
+      <strong>多图参考组 · 逐项圈选，同关注点与正反类型只替换一项</strong>
+      {referenceGroup.map(row => <Button key={refKey(row)} type="button" variant="secondary"
+        title={row.relativePath} disabled={locked || !!activity} onClick={() => changeReferenceGroup(referenceGroup.filter(ref => refKey(ref) !== refKey(row)))}>
+        {row.avoid ? '反例 · ' : ''}{focusNames[row.aspect]} · {leaf(row.relativePath)}{row.region ? '（选区）' : ''} ×
       </Button>)}
-      <Button type="button" variant="secondary" disabled={locked || !!activity || referenceGroup.length < 2}
-        onClick={() => void look({ kind: 'visual', references: referenceGroup, ...(description.trim() ? { text: description.trim() } : {}) })}>按参考组查找</Button>
+      <Button type="button" variant="secondary" disabled={locked || !!activity || !referenceGroup.some(row => !row.avoid) ||
+        !!restored && referenceGroup.some(row => restored.checks[pictureKey(row)] !== 'current')}
+        onClick={() => void look({ kind: 'visual', references: referenceGroup, ...(restored || pictureRequest.current.historyGuard ? { historyGuard: true as const, pathFilter: pictureRequest.current.pathFilter } : {}), ...(description.trim() ? { text: description.trim() } : {}) })}>按参考组查找</Button>
       <Button type="button" variant="secondary" disabled={locked || !!activity} onClick={() => changeReferenceGroup([])}>清空参考组</Button>
     </div>}
     {media && <ArsenalMedia query={media} onSource={scopeTo} invoke={invoke} docked={docked} chosen={mediaChoice} setChosen={setMediaChoice} {...mediaScope} />}
@@ -723,8 +834,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           <IconButton aria-label="取消文件范围" title="取消文件范围" icon={<X size={16} />} variant="secondary"
             disabled={!!activity} onClick={() => scopeTo()} />
         </div>}
-        {gallery && <FlaPictureGrid page={gallery} invoke={invoke} view={view} selected={chosen}
-          select={item => void pick(item)} onRetrieve={item => void retrieve(item, true)} locked={locked} busy={!!activity} show={viewingPictures}
+        {gallery && <FlaPictureGrid key={galleryEpoch} page={gallery} invoke={invoke} view={view} selected={chosen}
+          select={item => void pick(item)} choices={choices} onRetrieve={item => void retrieve(item, true)} locked={locked} busy={!!activity} show={viewingPictures}
           more={() => void look({ ...pictureRequest.current, fileOffset: gallery.next! })} />}
         <div className="fla-symbol-list" ref={results} hidden={!viewingSymbols}>
         {hybridResult && <strong>原名精确命中</strong>}
@@ -785,15 +896,19 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
                 setDescription('');
                 void look({ kind: 'visual', reference: pictureFile(chosen) });
               }}><ScanSearch size={16} />找相似</Button>
+              <Button type="button" variant="secondary" aria-pressed={choices[pictureKey(chosen)] === 'keep'} disabled={!!activity || !!chosen.availability}
+                onClick={() => markPicture(chosen, 'keep')}>临时保留</Button>
+              <Button type="button" variant="secondary" aria-pressed={choices[pictureKey(chosen)] === 'exclude'} disabled={!!activity || !!chosen.availability}
+                onClick={() => markPicture(chosen, 'exclude')}>临时排除</Button>
               {cover && !picturePreview?.frameCount && /\.png$/iu.test(chosen.relativePath) &&
                 <IconButton variant="secondary" aria-label="切分图集" title="切分图集" icon={<Grid2X2 size={16} />}
                   disabled={locked || !!activity} onClick={() => setSheet(true)} />}
-              {cover && <AdoptMedia {...mediaScope} key={pictureKey(chosen)} selection={pictureFile(chosen)}
+              {cover && <AdoptMedia {...mediaScope} key={'adopt:' + pictureKey(chosen)} selection={pictureFile(chosen)}
                 wholeSvg={editableSvg}
                 timedVideo={!!picturePreview?.frameCount} animatedImage={!!picturePreview?.animatedImage} locked={locked || !!activity} />}
               {cover && editableSvg && <PlaceEditableSvg key={'svg:' + pictureKey(chosen)} file={pictureFile(chosen)}
                 invoke={invoke} onBusy={mediaScope.onBusy} locked={locked || !!activity} />}
-              <ArsenalMaterialLinks key={pictureKey(chosen)} anchor={pictureFile(chosen)} invoke={invoke} locked={locked || !!activity}
+              <ArsenalMaterialLinks key={'links:' + pictureKey(chosen)} anchor={pictureFile(chosen)} invoke={invoke} locked={locked || !!activity}
                 onSource={scopeTo} />
             </div>
           </>}
@@ -899,13 +1014,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       label={reference?.label ?? (viewingPictures ? fileCaption(chosen?.relativePath ?? '') : selected?.displayName ?? selected?.libraryItemName ?? '')}
       png={reference ? reference.png : viewingPictures ? cover : preview?.pngBase64} message={activity ? activities[activity] : error}
       onClose={closeQuick} onStep={reference ? undefined : move} cropping={quick === 'crop'}
-      onRemember={!activity && viewingPictures && chosen && !reference && !chosen.availability ? (region, aspect) => {
-        const updated = { ...pictureFile(chosen), aspect, region };
-        const previous = referenceGroup.findIndex(row => row.aspect === aspect);
-        const next = [...referenceGroup];
-        if (previous < 0) next.push(updated);
-        else next[previous] = updated;
-        changeReferenceGroup(next);
+      onRemember={!activity && viewingPictures && chosen && !reference && !chosen.availability ? (region, aspect, avoid) => {
+        rememberReference({ ...pictureFile(chosen), aspect, region, ...(avoid && { avoid: true }) });
         closeQuick();
       } : undefined}
       onContrast={viewingPictures && chosen && !reference && !chosen.availability ? conditions => {

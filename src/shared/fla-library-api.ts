@@ -34,8 +34,13 @@ export const LibraryVisualComparisonSchema = z.strictObject({
 });
 export type LibraryVisualComparison = z.infer<typeof LibraryVisualComparisonSchema>;
 export const LibraryPictureReferenceSchema = z.strictObject({ ...FileIdentity,
-  aspect: LibraryAspectSchema, region: LibraryFrameRegion.optional(),
+  aspect: LibraryAspectSchema, region: LibraryFrameRegion.optional(), avoid: z.boolean().optional(), weight: z.number().positive().max(10).optional(),
 });
+export const LibraryHistorySourceSchema = z.strictObject(FileIdentity);
+export const LibraryHistoryStatusSchema = z.enum(['current', 'changed', 'restricted', 'cloud-only', 'unknown', 'unavailable']);
+export const LibraryHistoryCheckSchema = LibraryHistorySourceSchema.extend({ status: LibraryHistoryStatusSchema });
+export type LibraryHistorySource = z.infer<typeof LibraryHistorySourceSchema>;
+export type LibraryHistoryCheck = z.infer<typeof LibraryHistoryCheckSchema>;
 export const LibraryPartSuggestionSchema = z.strictObject({
   referenceIndex: z.int().min(0).max(7),
   reference: z.strictObject({ root: z.string(), ...FileIdentity, aspect: LibraryAspectSchema.optional(), region: LibraryFrameRegion.optional() }),
@@ -327,13 +332,14 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
     reference: z.strictObject({ ...FileIdentity, region: LibraryFrameRegion.optional() }).optional(),
     aspect: LibraryAspectSchema.optional(),
     contrast: z.array(LibraryVisualContrastSchema).min(2).max(8).optional(),
-    references: z.array(LibraryPictureReferenceSchema).min(2).max(6).optional(),
+    references: z.array(LibraryPictureReferenceSchema).min(1).max(8).optional(), historyGuard: z.literal(true).optional(),
     pixels: z.instanceof(Uint8Array).refine(bytes => bytes.length === LIBRARY_FRAME_SIDE ** 2 * 4).optional(),
-    fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && op.reference) && (!op.references || (!op.pixels && !op.reference && !op.aspect && !op.contrast &&
-      new Set(op.references.map(row => row.aspect)).size === op.references.length)) && (!op.contrast || (!!op.reference && !op.reference.region && !op.aspect &&
+    fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && (op.reference || op.historyGuard)) && (!op.references || (!op.pixels && !op.reference && !op.aspect && !op.contrast &&
+      op.references.some(row => !row.avoid) && new Set(op.references.map(row => row.aspect + ':' + !!row.avoid)).size === op.references.length)) && (!op.contrast || (!!op.reference && !op.reference.region && !op.aspect &&
       op.contrast.some(row => !row.avoid) && op.contrast.some(row => row.avoid)))),
   z.strictObject({ kind: z.literal('editable-svg'), ...FileIdentity }),
-  z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional(), preferBitmap: z.boolean().optional() }),
+  z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional(), preferBitmap: z.boolean().optional(), historyGuard: z.literal(true).optional() }),
+  z.strictObject({ kind: z.literal('history-check'), sources: z.array(LibraryHistorySourceSchema).max(112) }),
   z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), pathFilter: z.string().trim().max(260).optional(), exactName: z.literal(true).optional(), includeLibrary: z.boolean().optional(),
     preservePreview: z.literal(true).optional(), scenes: z.boolean().optional(), cursor: Cursor.optional() }).refine(op => !(op.scenes && (op.includeLibrary || op.exactName)) && (!op.exactName || !!op.search.trim())),
   z.strictObject({ kind: z.literal('inspect'), ...TimelineIdentity, frameIndex: z.int().nonnegative().optional() }).refine(oneTimeline),
@@ -397,6 +403,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
     bytes: z.instanceof(Uint8Array).refine(bytes => bytes.length > 0 && bytes.length <= MAX_LIBRARY_COVER_BYTES) }),
   z.strictObject({ kind: z.literal('editable-svg'), svg: z.string().min(1).max(1_000_000), sourceVersion: FileIdentity.sourceVersion }),
   z.strictObject({ kind: z.literal('thumbnail'), ...CoverData }),
+  z.strictObject({ kind: z.literal('history-check'), sources: z.array(LibraryHistoryCheckSchema).max(112) }),
   z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), pendingSources: z.array(CloudFile).max(100).optional(), scanned: z.int().nonnegative(),
     skipped: z.int().nonnegative(), next: Cursor.nullable() }),
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,

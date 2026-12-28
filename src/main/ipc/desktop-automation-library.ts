@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { hash } from 'node:crypto';
 import path from 'node:path';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
-import { LibraryMediaPreview } from '../../shared/fla-library-api';
+import { LibraryMediaPreview, type LibraryHistoryCheck, type LibraryHistorySource } from '../../shared/fla-library-api';
 import { FLA_FRAME_SEQUENCE_LIMITS } from '../../shared/fla-frame-sequence-api';
 import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
@@ -15,7 +15,7 @@ import { animatedImageKind, readGifPlayCount } from '../services/animated-image-
 import { sanitizeAndValidateSvg } from '../services/SafeImageConversionService';
 import { queryWindowsFileAvailability, type WindowsFileAvailability } from '../services/windows-volume';
 import { HashService } from '../services/HashService';
-import { matchesSelectedSource, SelectedSourceChangedError, selectedSourceVersion, splitSelectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
+import { matchesSelectedSource, matchesSelectedSourceSync, SelectedSourceChangedError, selectedSourceVersion, splitSelectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import { expandedXflVersion, readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import { readWaveMetadata } from '../../shared/wave-audio-metadata';
 import { videoFrameIntervals, type FlaNativeVideoProbe } from '../services/fla-native-video-probe';
@@ -528,6 +528,43 @@ async function resolveLibraryFile(candidate: Preview['candidates'][number], sign
     if (!isLibraryDescendant(root, source) || (mayPreview && !mayPreview(source))) return { reason: 'AGENT_PREVIEW_DISABLED' } as const;
   }
   return { source, before, availability };
+}
+
+/** History records only already-seen picture metadata. Revalidate through the
+ * existing contained source and live availability gate; never decode a cover. */
+export async function prepareLibraryHistoryCheck(root: string, sources: LibraryHistorySource[],
+  signal: AbortSignal, mayPreview: (source: string) => boolean): Promise<() => LibraryHistoryCheck[]> {
+  const pins: Array<string | undefined> = [];
+  const rows: LibraryHistoryCheck[] = [];
+  for (const source of sources) {
+    signal.throwIfAborted();
+    const lexical = path.resolve(root, source.relativePath);
+    let status: LibraryHistoryCheck['status'] = 'unavailable';
+    let pin: string | undefined;
+    if (!mayPreview(lexical)) status = 'restricted';
+    else if (/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(source.relativePath)) try {
+      const file = await resolveLibraryFile({ root, ...source, expectedSource: source.sourceVersion }, signal, mayPreview);
+      if (file.reason === 'AGENT_PREVIEW_DISABLED') status = 'restricted';
+      else if (!file.reason) {
+        pin = file.source;
+        status = file.availability !== 'local' ? file.availability :
+          selectedSourceVersion(file.before) === source.sourceVersion ? 'current' : 'changed';
+      }
+    } catch { signal.throwIfAborted(); }
+    pins.push(pin);
+    rows.push({ ...source, status });
+  }
+  // Call the returned synchronous gate in the publisher, after its last
+  // await. The metadata/parent-path check never opens a cloud leaf.
+  return () => {
+    signal.throwIfAborted();
+    return rows.map((row, i) => {
+      const pin = pins[i], lexical = path.resolve(root, row.relativePath);
+      if (!mayPreview(lexical) || (pin && !mayPreview(pin))) return { ...row, status: 'restricted' };
+      if (row.status === 'current' && (!pin || !matchesSelectedSourceSync(lexical, row.sourceVersion, pin))) return { ...row, status: 'changed' };
+      return row;
+    });
+  };
 }
 
 export async function resolveLibrarySource(candidate: Preview['candidates'][number], select: boolean | 'relocate', hashes: HashService, signal: AbortSignal,

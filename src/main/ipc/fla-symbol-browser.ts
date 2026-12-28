@@ -18,7 +18,7 @@ import { castDesktopLibrary } from './desktop-library-casting';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion } from '../services/selected-source-version';
 import { MediaInspectionService } from '../services/MediaInspectionService';
-import { libraryPictureCover, previewFailureMessage, readLibrarySvg, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
+import { libraryPictureCover, prepareLibraryHistoryCheck, previewFailureMessage, readLibrarySvg, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
 
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
 export type FlaSymbolBrowser = {
@@ -61,28 +61,49 @@ const Pictures = z.object({
     unavailableDirectories: z.int() }).optional(),
 });
 async function findPictures(visual: PictureServices['visual'], directory: string,
-  operation: Extract<FlaLibraryOperation, { kind: 'visual' }>, signal: AbortSignal): Promise<FlaLibraryResult> {
+  operation: Extract<FlaLibraryOperation, { kind: 'visual' }>, signal: AbortSignal, shelf?: ArsenalShelf): Promise<FlaLibraryResult> {
   if (!visual) throw Error('图片检索服务未就绪。');
-  const { text, reference, fileOffset, pixels, aspect, pathFilter, contrast, references } = operation;
+  const { text, reference, fileOffset, pixels, aspect, pathFilter, contrast, references, historyGuard } = operation;
+  if (historyGuard && !shelf) throw Error('历史来源授权无法核对。');
+  const access = historyGuard && shelf ? { mayPreview: shelf.mayPreview, takeVisual: () => true } : undefined;
+  const pins = references ?? (reference ? [reference] : []);
+  if (access) {
+    const checked = (await prepareLibraryHistoryCheck(directory, pins.map(({ relativePath, sourceVersion }) => ({ relativePath, sourceVersion })), signal, access.mayPreview))();
+    if (checked.some(row => row.status !== 'current')) throw Error('历史参考已失效或撤权，请更换后重查。');
+  }
   const result = text || reference || pixels || references
     ? await visual.search({ name: 'library.visual', roots: [directory], text, search: pathFilter, fileOffset, limit: 48,
       references: references ? references.map(({ sourceVersion, ...condition }) => ({
         root: directory, expectedSource: sourceVersion, ...condition, candidateRegion: condition.region,
       })) : reference ? contrast ? contrast.map(condition => ({ root: directory, relativePath: reference.relativePath,
         expectedSource: reference.sourceVersion, ...condition })) : [{ root: directory, relativePath: reference.relativePath,
-        expectedSource: reference.sourceVersion, region: reference.region, aspect }] : undefined }, signal, pixels, aspect)
+        expectedSource: reference.sourceVersion, region: reference.region, aspect }] : undefined }, signal, pixels, aspect, access)
     : await visual.browse(directory, fileOffset, signal);
   const { candidates, method, modelVersion, textModelVersion, limitations, partSuggestions, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));
+  const key = ({ relativePath, sourceVersion }: { relativePath: string; sourceVersion: string }) => JSON.stringify([relativePath, sourceVersion]);
   const items = [];
   for (const { root, ...candidate } of candidates) {
     signal.throwIfAborted();
-    // Directory listings are indexed by the canonical root returned by search.
+    // Don't enumerate related paths of a presently restricted source. For
+    // allowed sources, finish every awaited decoration before final re-pins.
+    if (access && (!access.mayPreview(path.join(root, candidate.relativePath)) ||
+      !access.mayPreview(path.join(directory, candidate.relativePath)))) continue;
     const related = candidate.related ?? await visual.related({ root, relativePath: candidate.relativePath });
     items.push({ ...candidate, related: related.map(x => x.nextCommand.params.file) });
   }
+  const sources = [...new Map([...pins, ...items, ...(partSuggestions?.flatMap(part => part.candidate ? [part.candidate] : []) ?? [])]
+    .map(({ relativePath, sourceVersion }) => [key({ relativePath, sourceVersion }), { relativePath, sourceVersion }])).values()];
+  const finalCheck = access ? await prepareLibraryHistoryCheck(directory, sources, signal, access.mayPreview) : undefined;
+  // This is the publisher's last await. Perform the synchronous final
+  // metadata/parent-path and grant sweep directly before returning the page.
+  const current = finalCheck ? new Set(finalCheck().filter(row => row.status === 'current').map(key)) : undefined;
+  if (current && pins.some(pin => !current.has(key(pin)))) throw Error('历史参考已失效或撤权，请更换后重查。');
+  const visibleParts = current ? partSuggestions?.map(part => part.candidate && !current.has(key(part.candidate))
+    ? { ...part, candidate: null } : part) : partSuggestions;
+  const visibleItems = current ? items.filter(item => current.has(key(item))) : items;
   return { kind: 'pictures', method: method ?? 'browse',
     ...(modelVersion ? { modelVersion } : {}), ...(textModelVersion ? { textModelVersion } : {}), ...(limitations?.length ? { limitations } : {}),
-    ...(partSuggestions ? { partSuggestions } : {}), items, scanned: scan?.filesScanned ?? items.length,
+    ...(visibleParts ? { partSuggestions: visibleParts } : {}), items: visibleItems, scanned: scan?.filesScanned ?? items.length,
     skipped: scan ? scan.unreadable + scan.unavailableDirectories : diagnosticCount ?? 0,
     next: scan?.nextFileOffset ?? nextOffset ?? null };
 }
@@ -246,6 +267,14 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         throw error;
       } finally { thumbnails.delete(request); }
     }
+    if (operation.kind === 'history-check') {
+      if (!pictures.shelf) throw Error('历史来源授权无法核对。');
+      const request = new AbortController();
+      thumbnails.add(request);
+      try {
+        return { kind: 'history-check', sources: (await prepareLibraryHistoryCheck(directory, operation.sources, request.signal, pictures.shelf.mayPreview))() };
+      } finally { thumbnails.delete(request); }
+    }
     if (operation.kind === 'thumbnail' || operation.kind === 'editable-svg') {
       const request = new AbortController();
       thumbnails.add(request);
@@ -256,13 +285,14 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           return { kind: 'editable-svg', svg, sourceVersion: expectedSource };
         }
         if (!/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(relativePath)) throw Error('请选择图片。');
-        if (operation.preferBitmap && !operation.large && /\.(png|jpe?g|webp)$/iu.test(relativePath)) {
+        if (operation.historyGuard && !pictures.shelf) throw Error('历史来源授权无法核对。');
+        if (!operation.historyGuard && operation.preferBitmap && !operation.large && /\.(png|jpe?g|webp)$/iu.test(relativePath)) {
           const cover = await coverSource(directory, operation, request.signal);
           if (cover) return cover;
         }
         const generator = operation.large ? getGenerator?.() : pictures.thumbnail;
         return { kind: 'thumbnail', ...await libraryPictureCover({ root: directory, relativePath,
-          expectedSource: sourceVersion }, generator, request.signal, pictures.media) };
+          expectedSource: sourceVersion }, generator, request.signal, pictures.media, operation.historyGuard ? pictures.shelf?.mayPreview : undefined) };
       } catch (error) {
         if (request.signal.aborted) return null;
         throw error;
@@ -332,7 +362,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         }
         return profile;
       }
-      if (operation.kind === 'visual') return await findPictures(pictures.visual, directory, operation, signal);
+      if (operation.kind === 'visual') return await findPictures(pictures.visual, directory, operation, signal, pictures.shelf);
       if (operation.kind === 'search') {
         const page = Page.parse(data(await searchDesktopLibrary({ name: 'library.search', roots: [directory],
           scope: operation.scenes ? 'fla-scenes' : operation.includeLibrary ? 'fla-library' : 'fla-stage',
