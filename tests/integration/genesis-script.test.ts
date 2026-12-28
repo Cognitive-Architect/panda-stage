@@ -1812,6 +1812,52 @@ it('keeps the accepted plan material basis and unresolved missing prop in the sa
   ]));
 });
 
+it('compares actual work to replace a missing bowl against a placed donor and leaves the saved scene untouched', async () => {
+  const { root, editor, scripts, capture, sync } = await harness();
+  const controller = new GenesisActorCreationController(editor);
+  const initial = capture();
+  const seed = scripts.plan({ ...initial, script: '镜头：原镜\n出场：张三\n道具：圆凳' });
+  if (!seed.ok) throw Error(seed.message);
+  const saved = await controller.startScript({ ...initial, token: seed.token, allowPartialConfirm: true },
+    sync, request => scripts.commit(request), '借用素材存档', () => true);
+  if (!saved.ok) throw Error(saved.message);
+  const donor = saved.project.assets.find(row => row.name === '圆凳' && row.kind === 'image')!;
+  if (donor.kind !== 'image') throw Error('Missing image donor');
+  const input = capture(), snapshot = editor.getSnapshot(), bytes = await readFile(path.join(root, 'project.json'));
+  const history = editor.history.getSnapshot();
+  const script = '镜头：端碗\n出场：张三\n道具：缺碗\n时长：2s\n表演：镜头时间=100ms｜移动｜目标=道具1｜x=202.5｜y=300';
+  const a = scripts.plan({ ...input, script, scene: { 1: { propPositions: { 0: { x: 400, y: 500 } } } } });
+  const b = scripts.plan({ ...input, script, scene: { 1: { castPositions: { 0: { x: 400, y: 500 } },
+    props: { 0: { kind: 'image', assetId: donor.id } }, propPositions: { 0: { x: 400, y: 500 } } } } });
+  if (!a.ok || !b.ok) throw Error('Missing native comparison plans');
+  const receipt = GenesisScriptCompareResponseSchema.parse(scripts.compare({ ...input, tokenA: a.token, tokenB: b.token, blockIndex: 1 }));
+  if (!receipt.ok) throw Error(receipt.message);
+  const missing = receipt.a.slots.find(row => row.kind === 'prop')!;
+  const options = missing.alternatives!.options;
+  expect(missing.placed).toBe(false);
+  expect(receipt.b.slots.find(row => row.kind === 'prop')).toMatchObject({ actualName: '圆凳', placed: true });
+  expect(receipt.a.trial?.camera).toEqual(receipt.b.trial?.camera);
+  expect(options[0]).toMatchObject({ kind: 'borrow', basis: expect.stringContaining('圆凳') });
+  expect(options[0]!.work).toContain(donor.width + '×' + donor.height);
+  expect(options[0]!.work).toContain('握点');
+  expect(receipt.b.trial?.overlaps).toEqual(expect.arrayContaining([
+    expect.objectContaining({ foreground: '圆凳', behind: '张三' }),
+  ]));
+  expect(options[0]!.risk).toContain('张三');
+  expect(options[0]!.risk).toContain('轮廓相交');
+  expect(options[0]!.risk).toContain('遮挡');
+  expect(options[1]!.work).toContain('副本');
+  expect(options[1]!.work).toContain('握点');
+  expect(options[2]!.work).toContain('400, 500');
+  expect(options[2]!.work).toContain('移动');
+  expect(options[2]!.risk).toContain('未知');
+  expect(new Set(options.map(row => row.work)).size).toBe(3);
+  expect(receipt).toMatchObject({ changed: false, pixelsChecked: false, mediaFilesChecked: false, cost: 'unknown' });
+  expect(editor.getSnapshot()).toBe(snapshot);
+  expect(editor.history.getSnapshot()).toEqual(history);
+  expect(await readFile(path.join(root, 'project.json'))).toEqual(bytes);
+});
+
 it('keeps failed locked template replacements distinct from the actual selected proposal across compare and reopen', async () => {
   const { root, editor, projects, scripts, capture, sync } = await harness();
   const controller = new GenesisActorCreationController(editor);

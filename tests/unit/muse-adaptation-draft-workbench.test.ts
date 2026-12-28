@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import type { AssetCanvasImageReadResponse } from '../../src/shared/asset-canvas-image-api';
-import { compareGenesisPlanBlock } from '../../src/domain/scene/compareGenesisPlans';
+import { compareGenesisPlans } from '../../src/domain/scene/compareGenesisPlans';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
@@ -174,8 +174,7 @@ it('retains an actual current planning token as A and compares the newly selecte
     plans.set(token, result); return { ok: true, token, plan: result };
   });
   const compare = vi.fn<NonNullable<GenesisScriptActions['compare']>>(async request => {
-    const a = compareGenesisPlanBlock(plans.get(request.tokenA)!, project, request.blockIndex)!;
-    const b = compareGenesisPlanBlock(plans.get(request.tokenB)!, project, request.blockIndex)!;
+    const { a, b } = compareGenesisPlans(plans.get(request.tokenA)!, plans.get(request.tokenB)!, project, request.blockIndex)!;
     // Only this four-field camera projection is present. Equality must not
     // claim complete camera/framing equality even if projected keys coincide.
     a.cameraKeys = b.cameraKeys = [{ timeMs: 0, zoom: 1, centerX: 960, centerY: 540 }];
@@ -233,11 +232,21 @@ it('retains an actual current planning token as A and compares the newly selecte
     await act(async () => deferred.forEach(resolve => resolve()));
     expect(host.querySelector('[aria-label="固定机位开场试摆"]')).toBeNull();
     expect(host.querySelector('[aria-label="两方案规划回执"]')?.textContent).toContain('缺件方案：借用、改造或补件');
+    const gap = [...host.querySelectorAll('[aria-label="方案 A"] details')].find(node => node.textContent?.includes('缺件方案'))!;
+    await act(() => { gap.setAttribute('open', ''); gap.dispatchEvent(new Event('toggle')); });
+    expect(gap.textContent).toContain('目标「缺碗」尺寸与可借原件尺寸均待核对');
+    expect(gap.textContent).toContain('独立副本');
+    expect(gap.textContent).toContain('按真实持握需求制作握点、安排前后层级');
+    expect(gap.textContent).toContain('实际工作量及工时未知');
     expect(host.querySelector('[aria-label="两方案规划回执"]')?.textContent).toContain('其他机位参数未核对，不能确认同机位');
     expect(host.querySelector('[aria-label="两方案规划回执"]')?.textContent).not.toContain('已登记相机键参数相同');
 
     expect(plan.mock.calls.length).toBe(planCount); expect(commit).not.toHaveBeenCalled(); expect(preview).not.toHaveBeenCalled();
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    await act(() => button('放弃方案 A').click());
+    expect(host.querySelector('[aria-label="两方案规划回执"]')).toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(commit).not.toHaveBeenCalled(); expect(preview).not.toHaveBeenCalled();
     enter(field, script.replace('缺碗', '杯')); await settle();
     expect(host.querySelector('[aria-label="两方案规划回执"]')).toBeNull();
     expect(button('核对 A 与当前方案 B').disabled).toBe(true);

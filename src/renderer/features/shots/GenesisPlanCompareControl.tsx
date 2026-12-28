@@ -93,8 +93,8 @@ export function GenesisPlanCompareControl({ snapshot, instanceId, scope, token, 
       {row.alternatives && <details><summary>缺件方案：借用、改造或补件</summary>
         <p>{row.alternatives.message ?? '尚未完成此槽位'} · 可选择工程登记候选 {row.alternatives.candidateCount} 件（不等于适配）。</p>
         {row.alternatives.candidates.map((candidate, index) => <small key={index}>{candidate.name} · </small>)}
-        {row.alternatives.options.map(option => <p key={option.kind}><strong>{optionName[option.kind]}</strong>：{option.basis}；
-          待办 {option.work}；风险 {option.risk}</p>)}
+        {row.alternatives.options.map(option => <p key={option.kind}><strong>{optionName[option.kind]}</strong> · {option.basis}<br />
+          待办：{option.work}<br />风险：{option.risk}</p>)}
       </details>}
     </li>)}</ul>
     {value.trial?.overlaps.map((row, i) => <p key={'overlap'+i}>{row.foreground} 与 {row.behind} 开场轮廓范围相交，检查遮挡。</p>)}

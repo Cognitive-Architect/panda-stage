@@ -1,4 +1,4 @@
-import { compareGenesisPlanBlock } from '../../domain/scene/compareGenesisPlans';
+import { compareGenesisPlans } from '../../domain/scene/compareGenesisPlans';
 import { resolveMuseAdaptation } from '../../domain/scene/museAdaptation';
 import { inspectGenesisAsset } from './genesis-asset-health';
 import { roughCutVoiceFileMissing } from './SeriesRoughCutEvidence';
@@ -252,11 +252,10 @@ export class GenesisScriptService {
         !snapshotsEqual(active.project, request.project) || !sameBase(first) || !sameBase(second) ||
         first.request.script !== second.request.script)
       return { ok: false, message: '仅可比较同一当前工程修订、同一剧本的新镜头候选。请重新保留明确候选。' };
-    const a = compareGenesisPlanBlock(first.plan, request.project, request.blockIndex);
-    const b = compareGenesisPlanBlock(second.plan, request.project, request.blockIndex);
-    if (!a || !b) return { ok: false, message: '所选原剧本镜头不同时存在于两个候选。' };
+    const pair = compareGenesisPlans(first.plan, second.plan, request.project, request.blockIndex);
+    if (!pair) return { ok: false, message: '所选原剧本镜头不同时存在于两个候选。' };
     return { ok: true, tokenA: request.tokenA, tokenB: request.tokenB, blockIndex: request.blockIndex,
-      a, b, risk: 'unknown', cost: 'unknown', pixelsChecked: false, mediaFilesChecked: false, changed: false };
+      ...pair, risk: 'unknown', cost: 'unknown', pixelsChecked: false, mediaFilesChecked: false, changed: false };
   }
 
   readCandidateImage(request: AssetCanvasImageReadRequest): AssetCanvasImageReadResponse | undefined {
