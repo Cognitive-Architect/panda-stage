@@ -3,7 +3,7 @@ import { nativeLibraryDefinitions } from '../../domain/services/NativeResourceLi
 import { resolveCharacterPartVisualSource, type AdaptivePartsCharacter } from '../../domain/models/character';
 import { ProjectSchema, type Project } from '../../domain/models/project';
 import { randomUUID, createHash } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { lstat, mkdir, realpath, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -28,12 +28,25 @@ type Entry = z.infer<typeof EntrySchema>;
 type PurgePlan = z.infer<typeof ResourceLibraryPurgePlanSchema>;
 const KnownProjectsSchema = z.array(z.string().refine(value => path.isAbsolute(value)));
 
+// The async resolver uses the OS-native canonical path. Node's synchronous
+// JS realpath may keep a Windows short-name component even for the same
+// file, so compare native canonical spellings just like shelf destination
+// pins. The stat identity witness below remains mandatory.
+const foldLibraryPath = (file: string) => process.platform === 'win32' ? file.toLowerCase() : file;
+const matchesLibraryPath = (file: string, canonical: string) =>
+  foldLibraryPath(realpathSync.native(file)) === foldLibraryPath(canonical);
+
 /** Cheap native identity witnesses; never reopen the retained old catalog
  * after a location/selection change during an async read. */
 function libraryPathVersion(file: string, kind: 'directory' | 'file') {
   const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (!info) return undefined;
-  if (realpathSync(file) !== file || (kind === 'directory' ? !info.isDirectory() : !info.isFile() || info.nlink !== 1n))
+  // Match the formal selected-source publication witness. Never resolve
+  // a file leaf synchronously: a provider may have evicted it before the
+  // initial async locality observation, or since the last verified read.
+  const canonical = kind === 'directory' ? matchesLibraryPath(file, file)
+    : foldLibraryPath(path.join(realpathSync.native(path.dirname(file)), path.basename(file))) === foldLibraryPath(file);
+  if (!canonical || (kind === 'directory' ? !info.isDirectory() : !info.isFile() || info.nlink !== 1n))
     throw new ArsenalResultLocationUnavailable();
   return kind === 'directory' ? [info.dev, info.ino].join(':') :
     [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
@@ -381,10 +394,16 @@ export class LocalResourceLibraryService {
     const catalogPath = this.fileSystem.projectFilePath(root);
     const catalogVersion = libraryPathVersion(catalogPath, 'file');
     const assertCurrent = () => {
-      if (realpathSync(directory) !== canonical || libraryPathVersion(canonical, 'directory') !== sourceVersion ||
-          this.resolveStorageDirectory(canonical) !== storage ||
-          libraryPathVersion(root, 'directory') !== rootVersion || libraryPathVersion(catalogPath, 'file') !== catalogVersion)
-        throw new ArsenalResultLocationUnavailable();
+      try {
+        const requested = statSync(directory, { bigint: true });
+        // Even Windows case-sensitive directories with folded names must
+        // resolve to the very same native directory object, not just spelling.
+        if (!requested.isDirectory() || [requested.dev, requested.ino].join(':') !== sourceVersion ||
+            !matchesLibraryPath(directory, canonical) || libraryPathVersion(canonical, 'directory') !== sourceVersion ||
+            this.resolveStorageDirectory(canonical) !== storage ||
+            libraryPathVersion(root, 'directory') !== rootVersion || libraryPathVersion(catalogPath, 'file') !== catalogVersion)
+          throw new ArsenalResultLocationUnavailable();
+      } catch { throw new ArsenalResultLocationUnavailable(); }
     };
     const opened = await this.root(canonical).catch(error => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
