@@ -29,8 +29,8 @@ describe('Phase D1 domain hotspot seams', () => {
     expect(findAnimationById(project.animations, 'missing')).toBeUndefined();
 
     // Shallow copy of project keeps the exact same array references
-    const resized: Project = { ...project, width: 640, height: 360 };
-    expect(findAssetById(resized.assets, firstAsset.id)).toBe(firstAsset);
+    const renamed: Project = { ...project, name: 'Renamed project' };
+    expect(findAssetById(renamed.assets, firstAsset.id)).toBe(firstAsset);
 
     // In-place array mutation in tests must still resolve newly pushed/replaced items accurately
     const mutableAssets = [...project.assets];

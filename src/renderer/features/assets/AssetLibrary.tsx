@@ -65,7 +65,7 @@ import { AssetSequenceReference } from './AssetVideoReference';
 import { AssetGrid } from './AssetGrid';
 import { AssetInlineRename } from './AssetInlineRename';
 import type { AssetObjectCommand } from './AssetObjectMenu';
-import { useAssetBrowserSelection } from './useAssetBrowserSelection';
+import { type assetSelectionMode, useAssetBrowserSelection } from './useAssetBrowserSelection';
 import { BatchImageControls } from './BatchImageControls';
 import { useImportFeedbackDismiss } from './useImportFeedbackDismiss';
 import {

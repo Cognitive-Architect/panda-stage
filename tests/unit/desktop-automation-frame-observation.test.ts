@@ -17,6 +17,7 @@ import {
   DesktopAutomationCommandSchema, DesktopAutomationSocketCommandSchema,
   type DesktopAutomationResult, type DesktopFrameObservationCommand,
 } from '../../src/shared/desktop-automation-api';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { applyPngOffsets, extractPngOffsetContinuation, type ExportEncodePngBatchRequest, ExportLoadFormalRequestSchema, type ExportLoadFormalRequest, type ExportRenderFrameRequest } from '../../src/shared/export-types';
 import { buildProject, IDS } from './domain/testProject';
 import { RehearsalChangeSchema } from '../../src/shared/desktop-automation-rehearsal-api';
@@ -248,7 +249,7 @@ describe('formal desktop frame observation', () => {
     const otherMutated = { ...multiB, shots: [multiB.shots[0]!, { ...multiB.shots[1]!, name: 'Mutated' }] };
     expect(unchangedOffsetFrames(multiA, otherMutated, id)).toBeUndefined();
     const interpChanged = structuredClone(b);
-    interpChanged.shots[0]!.layers[1]!.shotMotion!.tracks[0]!.keys[0]!.interpolationToNext = 'hold';
+    interpChanged.shots[0]!.layers[1]!.shotMotion!.tracks[0]!.keys[0]!.interpolationToNext = 'step';
     expect(unchangedOffsetFrames(a, interpChanged, id)).toBeUndefined();
 
     const mediaBytes = Uint8Array.from([1, 2, 3, 4]);
@@ -257,7 +258,7 @@ describe('formal desktop frame observation', () => {
       jobId,
       project: a,
       cameraMode: 'static',
-      renderSettings: { width: 640, height: 360, fps: 24 },
+      renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 640, height: 360, fps: 24 },
       solidClear: true,
       media: [{ assetId: IDS.assetBg, mimeType: 'image/png', bytes: mediaBytes }],
       frames: [{ frameIndex: 0, timeMs: 0, shotId: id, shotLocalTimeMs: 0 }],
@@ -266,7 +267,7 @@ describe('formal desktop frame observation', () => {
       jobId: secondJobId,
       project: b,
       cameraMode: 'static',
-      renderSettings: { width: 640, height: 360, fps: 24 },
+      renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 640, height: 360, fps: 24 },
       solidClear: true,
       media: [{ assetId: IDS.assetBg, mimeType: 'image/png', bytes: Uint8Array.from([1, 2, 3, 4]) }],
       frames: [{ frameIndex: 0, timeMs: 0, shotId: id, shotLocalTimeMs: 0 }],
@@ -287,7 +288,7 @@ describe('formal desktop frame observation', () => {
     expect(extractPngOffsetContinuation(prevReq, { ...nextReq, project: changed }, secondJobId)).toBeUndefined();
     expect(extractPngOffsetContinuation(prevReq, {
       ...nextReq,
-      renderSettings: { width: 320, height: 180, fps: 24 },
+      renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 320, height: 180, fps: 24 },
     }, secondJobId)).toBeUndefined();
   });
 
