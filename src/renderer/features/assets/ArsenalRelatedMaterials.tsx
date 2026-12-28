@@ -7,6 +7,7 @@ import { Button } from '../../ui';
 type Report = Extract<FlaLibraryResult, { kind: 'material-related' }>;
 type Author = Extract<FlaLibraryResult, { kind: 'material-author' }>;
 const labels = { author: '作者原文列出', suggestion: '待试搭配（推测）', used: '已保存同镜头共用' };
+const leaf = (path: string) => path.split('/').pop() || path;
 const fileOf = ({ relativePath, sourceVersion, archiveEntry }: ArsenalMaterialFile) => ({ relativePath, sourceVersion,
   ...(archiveEntry ? { archiveEntry } : {}) });
 
@@ -40,11 +41,17 @@ export function ArsenalRelatedMaterials({ anchor, invoke, locked }: {
       onClick={() => report ? setReport(undefined) : void perform(load)}>配套素材</Button>
     {report && <>
       {report.items.map(row => <div key={row.id} className="arsenal-material-link">
-        <strong title={row.target.relativePath}>{row.target.relativePath}</strong>
+        <strong>{leaf(row.target.relativePath)}</strong>
         <small>{labels[row.origin]} · {row.status === 'available' ? '已核对来源' : row.status === 'rejected' ? '已拒绝推荐' : '来源待找回或换版'}</small>
-        {row.author && <small>{row.author.relativePath}：{row.author.quote}</small>}
+        {row.author && <small>{leaf(row.author.relativePath)}：{row.author.quote}</small>}
         {row.reason && <small>{row.reason}</small>}
-        {row.use && <small>工程 {row.use.projectId} · 镜头 {row.use.shotId} · 修订 {row.use.revision}（不等于原速看片验收）</small>}
+        {row.use && <small>不等于原速看片验收</small>}
+        <details>
+          <summary>来源详情</summary>
+          <small>{row.target.relativePath}{row.target.archiveEntry && ' · ' + row.target.archiveEntry} · 素材版本：{row.target.sourceVersion}</small>
+          {row.author && <small>{row.author.relativePath} · 说明版本：{row.author.sourceVersion}</small>}
+          {row.use && <small>工程 {row.use.projectId} · 镜头 {row.use.shotId} · 修订 {row.use.revision}</small>}
+        </details>
         {row.origin === 'suggestion' && row.status !== 'unavailable' && <Button variant="secondary" disabled={locked || busy}
           onClick={() => void perform(async () => {
             const result = await request({ type: 'material-related-reject', anchor: fileOf(anchor), id: row.id, rejected: row.status !== 'rejected' });

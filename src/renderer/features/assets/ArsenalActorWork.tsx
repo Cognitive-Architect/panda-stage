@@ -53,7 +53,10 @@ export function ArsenalActorWork({ candidate, scope, preview, invoke, busy }: {
       {report.mapping ? <>
         <p>{report.mapping.role?.name ?? '原已保存角色缺失'} · {report.mapping.status === 'current' ? '当前映射'
           : report.mapping.status === 'missing-role' ? '角色需核对' : '原素材版本映射 · 需复验'}</p>
-        <small title={report.mapping.sourceDigest}>素材版本：{report.mapping.sourceVersion}</small>
+        <details>
+          <summary>映射详情</summary>
+          <small title={report.mapping.sourceDigest}>素材版本：{report.mapping.sourceVersion}</small>
+        </details>
         {report.mapping.role && <p>本作品的配音资料（非试听证明）：{report.mapping.role.voices.map(item => item.name).join('、') || '未登记'}
           {report.mapping.role.voiceCount > report.mapping.role.voices.length ? ' · 另有资料' : ''}</p>}
         <Button variant="secondary" disabled={blocked} onClick={() => write(report.mapping!.id)}>只撤掉本作品映射</Button>

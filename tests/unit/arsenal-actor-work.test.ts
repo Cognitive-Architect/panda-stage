@@ -36,6 +36,10 @@ it('binds only an explicit saved role in the active work and detaches that exact
     expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'actor-work-bind', anchor, scope, characterId: role.id,
       jobId: preview.jobId, previewId: preview.previewId } });
     expect(host.textContent).toContain('本作声线');
+    const sourceDetails = host.querySelector('details');
+    expect(sourceDetails?.open).toBe(false);
+    expect(sourceDetails?.textContent).toContain('素材版本：v1');
+    expect(sourceDetails?.querySelector('summary')?.textContent).toBe('映射详情');
     await act(async () => button('只撤掉本作品映射').click());
     expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'actor-work-detach', anchor, scope, id: id(6) } });
     expect(host.textContent).not.toContain('本作声线');
