@@ -74,7 +74,8 @@ it('compares the chosen aspect independently for references with the same colors
 // A test that exceeds its deadline may still be settling asynchronously.
 // Scope model sessions and their one-shot failures to the actual fixture
 // directory, so a late inference cannot consume the next test's mock.
-const modelFixtures = vi.hoisted(() => new Map<string, ReturnType<typeof vi.fn>>());
+type FixtureCreate = (file: string, ...args: unknown[]) => Promise<unknown>;
+const modelFixtures = vi.hoisted(() => new Map<string, ReturnType<typeof vi.fn<FixtureCreate>>>());
 vi.mock('onnxruntime-node', () => ({
   InferenceSession: { create: (file: string, ...args: unknown[]) => {
     const create = modelFixtures.get(path.dirname(file));
@@ -84,7 +85,7 @@ vi.mock('onnxruntime-node', () => ({
   Tensor: class {},
 }));
 function fakeModelRuntime(directory: string) {
-  const create = vi.fn(), run = vi.fn(), release = vi.fn();
+  const create = vi.fn<FixtureCreate>(), run = vi.fn(), release = vi.fn();
   modelFixtures.set(directory, create);
   return { create, run, release, dispose: () => modelFixtures.delete(directory) };
 }
