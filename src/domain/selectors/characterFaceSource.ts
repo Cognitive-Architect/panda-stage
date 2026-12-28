@@ -4,6 +4,7 @@ import { reconstructFlaGraphicStructure } from '../models/flaGraphicStructure';
 import type { AnimationFrame, ProjectAnimationDefinition } from '../models/animation';
 import { isTalkingAnimationPlaybackInRange, resolveConfiguredAnimationFrameIndex, resolveFlaGraphicPreviewTimeline, sampleTimedFrames, timedPlaybackFrames } from './animationSourceTimeline';
 import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
+import { findAnimationById, findAssetById } from './projectCollectionIndex';
 import { isFlaGraphicDefinition, type Character, type CharacterFaceSource, type MouthPoseSource, type Project, type TalkingAnimationPlayback } from '../models';
 
 type ResolvedFace = {
@@ -15,8 +16,7 @@ type ResolvedFace = {
 };
 
 export function findTalkingAnimation(project: Project, animationId: string | undefined): ProjectAnimationDefinition | undefined {
-  if (!animationId) return undefined;
-  return project.animations.find((animation) => animation.id === animationId);
+  return findAnimationById(project.animations, animationId);
 }
 
 export function isCharacterTalkingSourceAvailable(project: Project, animationId: string, playback?: TalkingAnimationPlayback): boolean {
@@ -76,9 +76,10 @@ export function resolveTalkingAnimationFace(
   // Even a Graphic with one stored drawing can contain a nested animation.
   const internalTimeMs = sample.internalTimeMs ?? 1_000 * frame.ordinal / definition.source.sourceFps;
   const { width, height } = definition.source.canvas;
-  const isUnavailable = (id: string): boolean =>
-    !project.assets.some((asset) => asset.id === id && asset.kind === 'image') ||
-    Boolean(isImageUnavailable?.(id));
+  const isUnavailable = (id: string): boolean => {
+    const asset = findAssetById(project.assets, id);
+    return !asset || asset.kind !== 'image' || Boolean(isImageUnavailable?.(id));
+  };
   if (isFlaGraphicDefinition(definition)) {
     const flaGraphic = evaluateFlaGraphicVisual({
       definition, frameOrdinal: frame.ordinal, mode: 'instance', internalTimeMs,

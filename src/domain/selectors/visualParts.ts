@@ -1,4 +1,5 @@
 import { isTemporalLayerEffect } from '../layer-effect-stack';
+import { findAssetById, findLayerById } from './projectCollectionIndex';
 import { sampleTemporalLayerEffects } from '../temporal-layer-effects';
 import { layerPoseMatrix } from '../layer-parent-space';
 import { invertAffineMatrix, multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
@@ -1826,7 +1827,7 @@ export function resolveLayerVisualParts(
     ? withLayerAdjustmentVisuals(project, shot as Shot, evaluated, timeMs, base, options) : base;
   if (options?.omitTemporalEffects || !evaluated.effectStack?.some(effect => isTemporalLayerEffect(effect.settings)) ||
       !('durationMs' in shot) || !('timelineEvents' in shot)) return visual;
-  const layer = shot.layers.find(row => row.id === evaluated.id);
+  const layer = findLayerById(shot.layers, evaluated.id);
   if (!layer) return visual;
   const world = (pose: EvaluatedLayer, rendered: LayerVisualParts) => {
     const local = layerPoseMatrix({ ...pose, ...rendered.ownerTransform });
@@ -1856,7 +1857,7 @@ function resolveLayerVisualPartsBase(
   isImageUnavailable?: (assetId: string) => boolean,
   options?: LayerVisualOptions,
 ): LayerVisualParts {
-  const layer = shot.layers.find((candidate) => candidate.id === evaluated.id);
+  const layer = findLayerById(shot.layers, evaluated.id);
   if (!layer) {
     throw new Error(`Cannot resolve visual owner Layer ${evaluated.id}.`);
   }
@@ -1964,7 +1965,7 @@ function resolveLayerVisualPartsBase(
   }
 
   if (source.kind === 'video') {
-    const videoAsset = project.assets.find((candidate) => candidate.id === source.assetId);
+    const videoAsset = findAssetById(project.assets, source.assetId);
     if (!videoAsset || videoAsset.kind !== 'video') {
       throw new Error('Cannot resolve video asset ' + source.assetId + ' for layer ' + layer.id + '.');
     }
@@ -2082,10 +2083,8 @@ function resolveLayerVisualPartsBase(
             }]
           : [];
       const required = flaGraphic.resourceAssetIds.flatMap((assetId) => {
-        const resource = project.assets.find(
-          (candidate) => candidate.id === assetId && candidate.kind === 'image',
-        );
-        return resource
+        const resource = findAssetById(project.assets, assetId);
+        return resource && resource.kind === 'image'
           ? [{
               assetId,
               reason: assetId === flaGraphic.frameAssetId

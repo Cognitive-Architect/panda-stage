@@ -86,6 +86,16 @@ export interface DirectBatchWorkerEncodePngChunkMessage {
   readonly frames: ExportEncodePngBatchRequest['frames'];
 }
 
+export interface DirectBatchWorkerEncodePngContinuationMessage {
+  readonly type: 'encode-png-continuation';
+  readonly jobId: string;
+  readonly chunkId: number;
+  readonly project: Project;
+  readonly width: number;
+  readonly height: number;
+  readonly frames: ExportEncodePngBatchRequest['frames'];
+}
+
 export interface DirectBatchWorkerCancelMessage {
   readonly type: 'cancel';
   readonly jobId: string;
@@ -95,6 +105,7 @@ export type DirectBatchWorkerInMessage =
   | DirectBatchWorkerInitMessage
   | DirectBatchWorkerEncodeSegmentMessage
   | DirectBatchWorkerEncodePngChunkMessage
+  | DirectBatchWorkerEncodePngContinuationMessage
   | DirectBatchWorkerCancelMessage;
 
 export type DirectBatchWorkerOutMessage =
@@ -765,6 +776,19 @@ async function processWorkerMessage(msg: DirectBatchWorkerInMessage): Promise<vo
     await handleEncodeSegment(msg);
   } else if (msg.type === 'encode-png-chunk') {
     await handleEncodePngChunk(msg);
+  } else if (msg.type === 'encode-png-continuation') {
+    activeJobId = msg.jobId;
+    if (cancelledJobId === msg.jobId) cancelledJobId = null;
+    currentProject = msg.project;
+    shotCache.clear();
+    await handleEncodePngChunk({
+      type: 'encode-png-chunk',
+      jobId: msg.jobId,
+      chunkId: msg.chunkId,
+      width: msg.width,
+      height: msg.height,
+      frames: msg.frames,
+    });
   }
 }
 

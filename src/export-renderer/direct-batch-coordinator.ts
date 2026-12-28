@@ -400,14 +400,15 @@ export class DirectBatchCoordinator {
 
   async encodePngBatch(message: PngBatchMessage): Promise<ExportEncodePngBatchResult> {
     return this.runSerialized(async () => {
-      const request = 'previousRequestId' in message ? applyPngOffsets(this.pngMedia?.request, message) : message;
+      const isContinuation = 'previousRequestId' in message;
+      const request = isContinuation ? applyPngOffsets(this.pngMedia?.request, message) : message;
       if (!request) return { ok: false, requestId: message.requestId, jobId: message.jobId,
         error: 'The prior PNG batch is no longer resident.' };
-      return this.encodePngBatchInternal(request);
+      return this.encodePngBatchInternal(request, isContinuation);
     });
   }
 
-  private async encodePngBatchInternal(request: ExportEncodePngBatchRequest): Promise<ExportEncodePngBatchResult> {
+  private async encodePngBatchInternal(request: ExportEncodePngBatchRequest, isContinuation = false): Promise<ExportEncodePngBatchResult> {
     const { requestId, jobId, renderSettings, frames } = request;
     if (this.cancelledJobs.has(jobId)) {
       this.cancelledJobs.delete(jobId);
@@ -465,21 +466,37 @@ export class DirectBatchCoordinator {
     const pool = this.ensureWorkers(workerCount);
     const previous = this.pngMedia;
     this.pngMedia = undefined;
+    const singleWarmContinuation =
+      isContinuation &&
+      chunks.length === 1 &&
+      pool.length === 1 &&
+      Boolean(previous && previous.projectId === request.project.id && previous.pool.has(pool[0]!));
     const retainIds: string[] = [];
     const entries = new Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer> }>();
-    const bounded = workerMedia.reduce((n, m) => n + m.bytes.byteLength, 0) <= 8 * 1024 * 1024;
-    const changed = bounded ? workerMedia.filter(entry => {
-      const old = previous?.projectId === request.project.id ? previous.entries.get(entry.assetId) : undefined;
-      if (old && old.mimeType === entry.mimeType && old.bytes.length === entry.bytes.length &&
-          equalMediaBytes(old.bytes, entry.bytes)) {
-        retainIds.push(entry.assetId);
-        entries.set(entry.assetId, old);
-        return false;
+    let changed: typeof workerMedia = workerMedia;
+    let reusable = false;
+    if (singleWarmContinuation && previous) {
+      for (const [assetId, entry] of previous.entries) {
+        retainIds.push(assetId);
+        entries.set(assetId, entry);
       }
-      entries.set(entry.assetId, { ...entry, bytes: entry.bytes.slice() });
-      return true;
-    }) : workerMedia;
-    const reusable = entries.size === workerMedia.length && retainIds.length > 0;
+      changed = [];
+      reusable = true;
+    } else {
+      const bounded = workerMedia.reduce((n, m) => n + m.bytes.byteLength, 0) <= 8 * 1024 * 1024;
+      changed = bounded ? workerMedia.filter(entry => {
+        const old = previous?.projectId === request.project.id ? previous.entries.get(entry.assetId) : undefined;
+        if (old && old.mimeType === entry.mimeType && old.bytes.length === entry.bytes.length &&
+            equalMediaBytes(old.bytes, entry.bytes)) {
+          retainIds.push(entry.assetId);
+          entries.set(entry.assetId, old);
+          return false;
+        }
+        entries.set(entry.assetId, { ...entry, bytes: entry.bytes.slice() });
+        return true;
+      }) : workerMedia;
+      reusable = entries.size === workerMedia.length && retainIds.length > 0;
+    }
     this.activeJobId = jobId;
 
     const doneChunks: Array<{
@@ -580,18 +597,31 @@ export class DirectBatchCoordinator {
             }
           };
 
-          worker.postMessage({
-            type: 'init',
-            jobId,
-            project: request.project,
-            cameraMode: request.cameraMode,
-            renderSettings: request.renderSettings,
-            dialogueSilence: request.dialogueSilence,
-            solidClear: request.solidClear,
-            ...(reusable && previous?.pool.has(worker)
-              ? { media: changed, retainIds } : { media: workerMedia }),
-            encoderConfig: null,
-          } satisfies DirectBatchWorkerInMessage);
+          if (singleWarmContinuation) {
+            const task = chunks[nextQueueIndex++]!;
+            worker.postMessage({
+              type: 'encode-png-continuation',
+              jobId,
+              chunkId: task.chunkId,
+              project: request.project,
+              width: renderSettings.width,
+              height: renderSettings.height,
+              frames: task.frames,
+            } satisfies DirectBatchWorkerInMessage);
+          } else {
+            worker.postMessage({
+              type: 'init',
+              jobId,
+              project: request.project,
+              cameraMode: request.cameraMode,
+              renderSettings: request.renderSettings,
+              dialogueSilence: request.dialogueSilence,
+              solidClear: request.solidClear,
+              ...(reusable && previous?.pool.has(worker)
+                ? { media: changed, retainIds } : { media: workerMedia }),
+              encoderConfig: null,
+            } satisfies DirectBatchWorkerInMessage);
+          }
         }
       });
 

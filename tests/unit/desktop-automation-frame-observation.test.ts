@@ -17,7 +17,7 @@ import {
   DesktopAutomationCommandSchema, DesktopAutomationSocketCommandSchema,
   type DesktopAutomationResult, type DesktopFrameObservationCommand,
 } from '../../src/shared/desktop-automation-api';
-import { applyPngOffsets, type ExportEncodePngBatchRequest, ExportLoadFormalRequestSchema, type ExportLoadFormalRequest, type ExportRenderFrameRequest } from '../../src/shared/export-types';
+import { applyPngOffsets, extractPngOffsetContinuation, type ExportEncodePngBatchRequest, ExportLoadFormalRequestSchema, type ExportLoadFormalRequest, type ExportRenderFrameRequest } from '../../src/shared/export-types';
 import { buildProject, IDS } from './domain/testProject';
 import { RehearsalChangeSchema } from '../../src/shared/desktop-automation-rehearsal-api';
 import { buildBoneFixture, withBones, withClip } from '../helpers/boneTreeFixtures';
@@ -238,6 +238,57 @@ describe('formal desktop frame observation', () => {
     changed.shots[0]!.layers[0]!.opacity = 0.4;
     expect(unchangedOffsetFrames(a, changed, id)).toBeUndefined();
     expect(unchangedOffsetFrames(a, { ...b, name: 'different project metadata' }, id)).toBeUndefined();
+    expect(unchangedOffsetFrames(a, { ...b, updatedAt: '2026-12-29T00:00:00.000Z' }, id)).toBeUndefined();
+
+    const sharedOther = { ...initial.shots[0]!, id: secondShotId, name: 'Other' };
+    const multiA = ProjectSchema.parse({ ...a, shots: [a.shots[0]!, sharedOther] });
+    const multiB = { ...multiA, shots: [b.shots[0]!, multiA.shots[1]!] };
+    const multiSame = unchangedOffsetFrames(multiA, multiB, id)!;
+    expect([0, 250, 500, 1000].map(multiSame)).toEqual([false, false, true, true]);
+    const otherMutated = { ...multiB, shots: [multiB.shots[0]!, { ...multiB.shots[1]!, name: 'Mutated' }] };
+    expect(unchangedOffsetFrames(multiA, otherMutated, id)).toBeUndefined();
+    const interpChanged = structuredClone(b);
+    interpChanged.shots[0]!.layers[1]!.shotMotion!.tracks[0]!.keys[0]!.interpolationToNext = 'hold';
+    expect(unchangedOffsetFrames(a, interpChanged, id)).toBeUndefined();
+
+    const mediaBytes = Uint8Array.from([1, 2, 3, 4]);
+    const prevReq: ExportEncodePngBatchRequest = {
+      requestId: jobId,
+      jobId,
+      project: a,
+      cameraMode: 'static',
+      renderSettings: { width: 640, height: 360, fps: 24 },
+      solidClear: true,
+      media: [{ assetId: IDS.assetBg, mimeType: 'image/png', bytes: mediaBytes }],
+      frames: [{ frameIndex: 0, timeMs: 0, shotId: id, shotLocalTimeMs: 0 }],
+    };
+    const nextReq: Omit<ExportEncodePngBatchRequest, 'requestId'> = {
+      jobId: secondJobId,
+      project: b,
+      cameraMode: 'static',
+      renderSettings: { width: 640, height: 360, fps: 24 },
+      solidClear: true,
+      media: [{ assetId: IDS.assetBg, mimeType: 'image/png', bytes: Uint8Array.from([1, 2, 3, 4]) }],
+      frames: [{ frameIndex: 0, timeMs: 0, shotId: id, shotLocalTimeMs: 0 }],
+    };
+    const cont = extractPngOffsetContinuation(prevReq, nextReq, secondJobId);
+    expect(cont).toEqual({
+      previousRequestId: jobId,
+      requestId: secondJobId,
+      jobId: secondJobId,
+      frames: nextReq.frames,
+      offsets: [100, 50, 50],
+    });
+    expect(applyPngOffsets(prevReq, cont!)?.project).toEqual(b);
+    expect(extractPngOffsetContinuation(prevReq, {
+      ...nextReq,
+      media: [{ assetId: IDS.assetBg, mimeType: 'image/png', bytes: Uint8Array.from([1, 2, 3, 9]) }],
+    }, secondJobId)).toBeUndefined();
+    expect(extractPngOffsetContinuation(prevReq, { ...nextReq, project: changed }, secondJobId)).toBeUndefined();
+    expect(extractPngOffsetContinuation(prevReq, {
+      ...nextReq,
+      renderSettings: { width: 320, height: 180, fps: 24 },
+    }, secondJobId)).toBeUndefined();
   });
 
   it('publishes same-version observations separately and never serves stale pixels after replacement', async () => {

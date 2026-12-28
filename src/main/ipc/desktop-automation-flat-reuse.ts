@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { mapPngOffsets } from '../../shared/export-types';
+import { sameProjectExceptShotOffsets } from '../../shared/export-types';
 import { evaluateExportShotAtTime } from '../../domain/selectors/formalShotFrame';
 import { createHash } from 'node:crypto';
 import { hasVerifiedEffectCues } from '../../domain/models/effectCue';
@@ -15,11 +15,7 @@ export function unchangedOffsetFrames(before: Project, after: Project, shotId: s
   const previous = before.shots.find(shot => shot.id === shotId);
   const current = after.shots.find(shot => shot.id === shotId);
   if (!previous || !current || before.activeEditorialSequenceId || after.activeEditorialSequenceId) return;
-  const withoutOffsets = (project: Project, selected: Shot) => ({
-    ...project, shots: project.shots.map(shot => shot === selected
-      ? mapPngOffsets({ ...project, shots: [shot] }, () => 0).shots[0] : shot),
-  });
-  if (!isDeepStrictEqual(withoutOffsets(before, previous), withoutOffsets(after, current))) return;
+  if (!sameProjectExceptShotOffsets(before, after, shotId)) return;
   return (time: number) => isDeepStrictEqual(
     evaluateExportShotAtTime(before, previous, time), evaluateExportShotAtTime(after, current, time));
 }

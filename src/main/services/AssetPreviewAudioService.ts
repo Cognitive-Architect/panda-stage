@@ -36,7 +36,8 @@ export interface AssetPreviewAudioServiceOptions {
   inspectionService?: MediaInspectionService;
   /** Reuse only a successful hash check for the same immutable project/file identity. */
   enableValidatedHashIndex?: boolean;
-  audioTiming?: Pick<FFmpegAdapter, 'analyzeAudioTiming'> & Partial<Pick<FFmpegAdapter, 'decodeMouthPosePcm'>>;
+  audioTiming?: Pick<FFmpegAdapter, 'analyzeAudioTiming'> &
+    Partial<Pick<FFmpegAdapter, 'decodeMouthPosePcm' | 'decodeMouthPosePcmFromWavBytes' | 'supportsInMemoryWav'>>;
 }
 
 export interface AssetPreviewAudioHashIndexSnapshot {
@@ -251,14 +252,24 @@ export class AssetPreviewAudioService {
       });
       controller.signal.throwIfAborted();
       if (!source.ok) return null;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
+      const maximumBytes = 2 * Math.ceil(request.durationMs * MOUTH_POSE_SAMPLE_RATE / 1000);
+      if (source.mimeType === 'audio/wav' && this.audioTiming.decodeMouthPosePcmFromWavBytes) {
+        const directPcm = await this.audioTiming.decodeMouthPosePcmFromWavBytes(
+          source.bytes, request.sourceStartMs, request.durationMs, signal,
+        );
+        if (directPcm) {
+          if (directPcm.byteLength <= 0 || directPcm.byteLength > maximumBytes + 2) return null;
+          signal.throwIfAborted();
+          return analyzeMouthPosePcm(directPcm, request.durationMs);
+        }
+      }
       directory = await mkdtemp(path.join(tmpdir(), 'panda-mouth-pose-'));
       input = path.join(directory, source.mimeType === 'audio/wav' ? 'source.wav' : 'source.mp3');
       output = path.join(directory, 'voice.s16le');
       await writeFile(input, source.bytes, { flag: 'wx' });
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
       await this.audioTiming.decodeMouthPosePcm(input, output, request.sourceStartMs, request.durationMs, signal);
       const info = await stat(output);
-      const maximumBytes = 2 * Math.ceil(request.durationMs * MOUTH_POSE_SAMPLE_RATE / 1000);
       if (info.size <= 0 || info.size > maximumBytes + 2) return null;
       const pcm = await readFile(output);
       signal.throwIfAborted();
@@ -279,32 +290,44 @@ export class AssetPreviewAudioService {
   ): Promise<DialogueSilenceIntervals | null> {
     const source = await this.read(request);
     if (!source.ok || !this.audioTiming) return null;
-    // Analyze the same verified bytes that the preview audio reader would use.
-    const directory = await mkdtemp(path.join(tmpdir(), 'panda-dialogue-'));
-    const file = path.join(directory, source.mimeType === 'audio/wav' ? 'source.wav' : 'source.mp3');
-    try {
-      await writeFile(file, source.bytes, { flag: 'wx' });
-      const timing = await this.audioTiming.analyzeAudioTiming(file, AbortSignal.timeout(20_000));
-      const starts = timing.silenceStartsSeconds;
-      const ends = timing.silenceEndsSeconds;
-      if (ends.length > starts.length || starts.length - ends.length > 1) return null;
-      const joined: DialogueSilenceIntervals = [];
-      for (const [index, seconds] of starts.entries()) {
-        const start = Math.round(seconds * 1_000);
-        const end = ends[index] === undefined ? durationMs : Math.min(
-          durationMs ?? Number.POSITIVE_INFINITY, Math.round(ends[index]! * 1_000),
-        );
-        if (end === undefined) continue;
-        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= end) return null;
-        const prior = joined.at(-1);
-        if (prior && start < prior[0]) return null;
-        joined.push([start, end]);
+    const signal = AbortSignal.timeout(20_000);
+    let timing: Awaited<ReturnType<FFmpegAdapter['analyzeAudioTiming']>> | undefined;
+    if (source.mimeType === 'audio/wav' && this.audioTiming.supportsInMemoryWav) {
+      try {
+        timing = await this.audioTiming.analyzeAudioTiming('in-memory.wav', signal, source.bytes);
+      } catch {
+        // Fall through to temp-file FFmpeg path if the WAV payload is non-standard.
+        timing = undefined;
       }
-      return joined;
-    } finally {
-      await unlink(file).catch(() => undefined);
-      await rmdir(directory).catch(() => undefined);
     }
+    if (!timing) {
+      // Analyze the same verified bytes that the preview audio reader would use.
+      const directory = await mkdtemp(path.join(tmpdir(), 'panda-dialogue-'));
+      const file = path.join(directory, source.mimeType === 'audio/wav' ? 'source.wav' : 'source.mp3');
+      try {
+        await writeFile(file, source.bytes, { flag: 'wx' });
+        timing = await this.audioTiming.analyzeAudioTiming(file, signal);
+      } finally {
+        await unlink(file).catch(() => undefined);
+        await rmdir(directory).catch(() => undefined);
+      }
+    }
+    const starts = timing.silenceStartsSeconds;
+    const ends = timing.silenceEndsSeconds;
+    if (ends.length > starts.length || starts.length - ends.length > 1) return null;
+    const joined: DialogueSilenceIntervals = [];
+    for (const [index, seconds] of starts.entries()) {
+      const start = Math.round(seconds * 1_000);
+      const end = ends[index] === undefined ? durationMs : Math.min(
+        durationMs ?? Number.POSITIVE_INFINITY, Math.round(ends[index]! * 1_000),
+      );
+      if (end === undefined) continue;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= end) return null;
+      const prior = joined.at(-1);
+      if (prior && start < prior[0]) return null;
+      joined.push([start, end]);
+    }
+    return joined;
   }
 
   async getInfo(rawRequest: unknown): Promise<AssetPreviewAudioInfoResponse> {

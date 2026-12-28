@@ -55,8 +55,13 @@ export function reachableCompositionShots(project: Project, roots: readonly Shot
 
 export const resolveCompositionAudioClips = collectCompositionAudioOccurrences;
 
+const compositionDialogueCache = new WeakMap<Project, WeakMap<Shot, Dialogue[]>>();
+
 export function resolveCompositionDialogues(project: Project, shot: Shot): Dialogue[] {
   if (!shot.layers?.some(layer => layer.source.kind === 'composition')) return shot.dialogues ?? [];
+  let byShot = compositionDialogueCache.get(project);
+  const cached = byShot?.get(shot);
+  if (cached) return cached;
   const lines = [...shot.dialogues];
   visitCompositionPlaybackWindows(project, shot, ({ content, clock, start, end, path }) => {
     for (const line of content.dialogues) {
@@ -74,5 +79,10 @@ export function resolveCompositionDialogues(project: Project, shot: Shot): Dialo
       });
     }
   });
+  if (!byShot) {
+    byShot = new WeakMap();
+    compositionDialogueCache.set(project, byShot);
+  }
+  byShot.set(shot, lines);
   return lines;
 }

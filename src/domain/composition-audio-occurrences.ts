@@ -86,10 +86,18 @@ export function visitCompositionPlaybackWindows(project: Project, root: Shot, vi
   walk(root, { rate: 1, intercept: 0 }, 0, root.durationMs, [], 1, new Set());
 }
 
+const compositionAudioOccurrenceCache = new WeakMap<
+  Project,
+  WeakMap<Shot, readonly CompositionAudioOccurrence[]>
+>();
+
 /** Build one audible half-open interval per concrete occurrence, not per definition.
  * Ancestor clocks compose continuously; rounding is deferred to the root output boundary. */
 export function collectCompositionAudioOccurrences(project: Project, root: Shot): readonly CompositionAudioOccurrence[] {
   if (!root.layers?.some(layer => layer.source.kind === 'composition') && !root.audioClips?.some(clip => clip.muted)) return root.audioClips ?? [];
+  let byShot = compositionAudioOccurrenceCache.get(project);
+  const cached = byShot?.get(root);
+  if (cached) return cached;
   const assetDurations = new Map(project.assets.filter(item => item.kind === 'audio').map(item => [item.id, item.durationMs]));
   const clips: CompositionAudioOccurrence[] = (root.audioClips ?? []).map(clip => clip.muted ? { ...clip, volume: 0 } : clip);
   visitCompositionPlaybackWindows(project, root, ({ content, clock, start, end, path, volume }) => {
@@ -116,7 +124,13 @@ export function collectCompositionAudioOccurrences(project: Project, root: Shot)
       });
     }
   });
-  return clips.sort((a, b) => a.startMs - b.startMs);
+  clips.sort((a, b) => a.startMs - b.startMs);
+  if (!byShot) {
+    byShot = new WeakMap();
+    compositionAudioOccurrenceCache.set(project, byShot);
+  }
+  byShot.set(root, clips);
+  return clips;
 }
 
 /** Trim in parent time, retaining the correct end of the source for a reversed interval. */
