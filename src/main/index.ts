@@ -448,6 +448,7 @@ async function initialize(): Promise<void> {
       }
       idleRendering?.activity();
       await exportService.interruptIdle();
+      await frameObservationJobs?.discardPreparedFrame();
       const assertTarget = () => preparation.assertOutputTargetUnchanged(request.snapshotId);
       handle = input.candidate.pngSequence ? exportService.startPngSequenceExport(input, assertTarget)
         : exportService.startFormalExport(input, assertTarget);
@@ -545,8 +546,14 @@ async function initialize(): Promise<void> {
   const projectOperationCoordinator = new ProjectOperationCoordinator();
   autosaveService = new AutosaveService({
     recoveryService,
-    onSnapshotChange: (root, projectId, instanceId, revision) =>
-      idleRendering?.changed(root, projectId, instanceId, revision),
+    onSnapshotChange: (root, projectId, instanceId, revision) => {
+      idleRendering?.changed(root, projectId, instanceId, revision);
+      // Let the autosave acknowledgement leave first. Speculation is optional.
+      if (instanceId !== null) setImmediate(() => {
+        if (hiddenWindowManager?.getWindow()) void frameObservationJobs?.prepareRecentFrame(root).catch(() => undefined);
+      });
+      else void frameObservationJobs?.discardPreparedFrame();
+    },
     coordinator: projectOperationCoordinator,
     onError: (error) => {
       const window = mainWindow;

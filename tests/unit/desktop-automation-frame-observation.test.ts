@@ -51,7 +51,7 @@ async function fixture(run: (setup: {
   result(targetJobId?: string): Promise<Record<string, unknown>>;
   moveControl(x: number): void;
   reopenProject(): void;
-  replaceSnapshot(): void;
+  replaceSnapshot(next?: Project): void;
   readProject(): Project;
 }) => Promise<void>, authored = false, animated = false, canLeaseRenderer = () => true,
   waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>, projectOverride?: Project, actualSound: boolean | number = false, readVisualEpoch?: () => string | undefined) {
@@ -145,7 +145,7 @@ async function fixture(run: (setup: {
   };
   try {
     await run({ request, root, observation, renders, nativeStarts, soundtrackMixes, renderer, loads, releaseJob, result, moveControl, reopenProject: () => { instanceId++; },
-      replaceSnapshot: () => { project = structuredClone(project); }, readProject: () => project });
+      replaceSnapshot: next => { project = next ?? structuredClone(project); if (next) revision++; }, readProject: () => project });
   } finally {
     // Never compete with a renderer that still owns the fixture directory,
     // including when an assertion fails before polling the terminal receipt.
@@ -349,10 +349,52 @@ describe('formal desktop frame observation', () => {
     }, false, false, () => !reservedByExport);
   });
 
+  it.each(['match', 'discard', 'reopen'] as const)('prepares only the changed sample for a matching live request: %s', async mode => {
+    await fixture(async ({ observation, renderer, request, root, result, replaceSnapshot, readProject, reopenProject }) => {
+      const offset = (value: number) => ProjectSchema.parse({ ...readProject(),
+        shots: readProject().shots.map(shot => shot.id !== secondShotId ? shot : { ...shot,
+          layers: shot.layers.map(layer => ({ ...layer, shotMotion: { tracks: [{
+            property: 'transform.offsetX', target: { kind: 'layer', layerId: layer.id },
+            keys: [0, 500].map(timeMs => ({ timeMs, value: timeMs ? 50 : value, interpolationToNext: 'linear' })),
+          }] } })) }) });
+      const batches: number[][] = [];
+      renderer.encodeDirectPngBatch = async ({ jobId, frames }) => {
+        batches.push(frames.map(frame => frame.timeMs));
+        const png = encodeRgbaPng({ width: 96, height: 54, data: new Uint8Array(96 * 54 * 4).fill(batches.length) });
+        return { ok: true, jobId, requestId: randomUUID(), frameIndices: frames.map(frame => frame.frameIndex),
+          frameUniqueMap: frames.map(() => 0), workerCount: 1, paintedFrames: 1, paintMs: 1, encodeMs: 1,
+          uniquePngs: new Uint8Array(png), uniquePngSizes: [png.byteLength] };
+      };
+      replaceSnapshot(offset(0));
+      const first = { ...request, layerIds: undefined, expectedRevision: 9 };
+      expect(observation.request(first, root).ok).toBe(true);
+      expect(await result()).toMatchObject({ status: 'completed' });
+      replaceSnapshot(offset(100));
+      await observation.prepareRecentFrame(root);
+      expect(batches).toEqual([[42, 1251], [42]]);
+      expect(observation.request({ ...first, jobId: secondJobId }, root)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      const next = { ...first, expectedRevision: 10, jobId: secondJobId };
+      if (mode === 'reopen') {
+        reopenProject();
+        expect(observation.request(next, root)).toMatchObject({ ok: false, code: 'STALE_SESSION' });
+        return;
+      }
+      if (mode === 'discard') await observation.discardPreparedFrame();
+      expect(observation.request(next, root).ok).toBe(true);
+      const receipt = await result(secondJobId);
+      expect(receipt).toMatchObject({ status: 'completed', revision: 10 });
+      expect(batches).toHaveLength(mode === 'discard' ? 3 : 2);
+      const [a, b] = receipt.frames as { path: string }[];
+      expect(await readFile(a!.path)).not.toEqual(await readFile(b!.path));
+    }, false, false, undefined, undefined, undefined, false, () => 'test-renderer');
+  });
+
   it.each(['repair', 'unsupported', 'replaced', 'cancel'] as const)('publishes a single missing PNG from the verified worker: %s', async mode => {
     await fixture(async ({ observation, renderer, request, root, result, nativeStarts, replaceSnapshot }) => {
       const batches: number[][] = [];
-      renderer.encodeDirectPngBatch = async ({ jobId, frames }) => {
+      const reusable: boolean[] = [];
+      renderer.encodeDirectPngBatch = async ({ jobId, frames }, _signal, observationRepair) => {
+        reusable.push(Boolean(observationRepair));
         batches.push(frames.map(frame => frame.timeMs));
         const requestId = randomUUID();
         if (batches.length === 2) {
@@ -378,6 +420,7 @@ describe('formal desktop frame observation', () => {
       expect(nativeStarts).toHaveBeenCalledTimes(mode === 'unsupported' ? 2 : 1);
       expect(batches[1]).toEqual([875]);
       if (mode === 'repair') {
+        expect(reusable).toEqual([true, true]);
         const [first, second] = receipt.frames as { path: string }[];
         expect(await readFile(first!.path)).not.toEqual(await readFile(second!.path));
       }
