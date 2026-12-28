@@ -70,12 +70,20 @@ async function twoActors() {
 }
 
 it('connects real covers to a single source, keeps unrelated pictures separate and verifies thumbnail versions', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'panda-cover-'));
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-cover-')));
   const index = createDesktopLibraryDirectoryIndex();
   const visual = createLibraryVisualSearch(dir, index, async (_, side) => Buffer.alloc(side * side * 4, 255));
   const png = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
   const thumbnail = { generate: vi.fn(async (_: string, output: string) => { await writeFile(output, png); }) };
   const browser = createFlaSymbolBrowser(() => undefined, undefined, index, { visual, thumbnail });
+  // These four files are created by the fixture. Keep the actual cover,
+  // search, source-version and thumbnail paths, not a cold Windows helper
+  // compiler/process startup, within the normal 5s test deadline.
+  const localFiles = new Set(['甲.fla', '乙.fla', '甲.PNG', '甲-副本.png'].map(name => path.join(dir, name)));
+  const availability = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(async (file, signal) => {
+    signal?.throwIfAborted();
+    return localFiles.has(file) ? 'local' : 'unknown';
+  });
   try {
     await writeFile(path.join(dir, '甲.fla'), await twoActors());
     await writeFile(path.join(dir, '乙.fla'), await twoActors());
@@ -113,7 +121,12 @@ it('connects real covers to a single source, keeps unrelated pictures separate a
     await expect(read({ ...request, relativePath: '../甲.PNG' })).rejects.toThrow();
     await expect(read({ ...thumb, relativePath: '../甲.PNG' })).rejects.toThrow();
     expect(thumbnail.generate).toHaveBeenCalledTimes(1);
+    expect(availability.mock.calls.map(([file]) => file)).toEqual(expect.arrayContaining([
+      path.join(dir, '甲.PNG'), path.join(dir, '甲-副本.png'),
+    ]));
+    expect(availability.mock.calls.every(([file]) => localFiles.has(file))).toBe(true);
   } finally {
+    availability.mockRestore();
     browser.close();
     await visual.close();
     index.close();

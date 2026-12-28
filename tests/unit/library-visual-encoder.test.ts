@@ -71,13 +71,23 @@ it('compares the chosen aspect independently for references with the same colors
 });
 
 
-const fakeOrt = vi.hoisted(() => ({
-  create: vi.fn(), run: vi.fn(), release: vi.fn(),
-}));
+// A test that exceeds its deadline may still be settling asynchronously.
+// Scope model sessions and their one-shot failures to the actual fixture
+// directory, so a late inference cannot consume the next test's mock.
+const modelFixtures = vi.hoisted(() => new Map<string, ReturnType<typeof vi.fn>>());
 vi.mock('onnxruntime-node', () => ({
-  InferenceSession: { create: fakeOrt.create },
+  InferenceSession: { create: (file: string, ...args: unknown[]) => {
+    const create = modelFixtures.get(path.dirname(file));
+    if (!create) throw Error('No model fixture for this directory');
+    return create(file, ...args);
+  } },
   Tensor: class {},
 }));
+function fakeModelRuntime(directory: string) {
+  const create = vi.fn(), run = vi.fn(), release = vi.fn();
+  modelFixtures.set(directory, create);
+  return { create, run, release, dispose: () => modelFixtures.delete(directory) };
+}
 vi.mock('node:fs/promises', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs/promises')>();
   // Small deterministic files stand in for the optional large ONNX weights;
@@ -94,6 +104,7 @@ vi.mock('node:fs/promises', async importOriginal => {
 it('distinguishes optional model files, loaded sessions and inference; invalidates a replaced or removed model', async () => {
   const profile = await mkdtemp(path.join(tmpdir(), 'panda-model-version-'));
   const models = path.join(profile, 'models');
+  const fakeOrt = fakeModelRuntime(models);
   const encoder = createLibraryEncoder(models);
   const pixels = new Uint8Array(224 * 224 * 4);
   try {
@@ -146,16 +157,76 @@ it('distinguishes optional model files, loaded sessions and inference; invalidat
     expect((await fallback.image(new Uint8Array(16 * 16 * 4))).length).toBe(768);
     expect(fakeOrt.release).toHaveBeenCalledTimes(4);
   } finally {
-    await encoder.close();
-    await rm(profile, { recursive: true, force: true });
+    try { await encoder.close(); await rm(profile, { recursive: true, force: true }); }
+    finally { fakeOrt.dispose(); }
   }
 });
 
 
+it('keeps a late model inference isolated from a separate fixture failure', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-model-isolation-'));
+  const a = path.join(profile, 'a'), b = path.join(profile, 'b');
+  const firstRuntime = fakeModelRuntime(a), secondRuntime = fakeModelRuntime(b);
+  const first = createLibraryEncoder(a), second = createLibraryEncoder(b);
+  const embedding = { embedding: { data: new Float32Array(512).fill(1) } };
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pending = new Promise<void>(resolve => { entered = resolve; });
+  let work: Promise<Float32Array> | undefined;
+  try {
+    for (const runtime of [firstRuntime, secondRuntime]) {
+      runtime.create.mockImplementation(async () => ({ run: runtime.run, release: runtime.release }));
+      runtime.release.mockResolvedValue(undefined);
+    }
+    firstRuntime.run.mockImplementationOnce(async () => { entered(); await gate; return embedding; });
+    secondRuntime.run.mockRejectedValueOnce(Error('second fixture failure'));
+    await Promise.all([mkdir(a), mkdir(b)]);
+    await Promise.all([a, b].map(dir => writeFile(path.join(dir, 'visual.onnx'), 'local weights')));
+    const [aModel, bModel] = await Promise.all([first.acquire(false), second.acquire(false)]);
+    const pixels = new Uint8Array(224 * 224 * 4);
+    work = aModel.image(pixels);
+    await pending;
+    await expect(bModel.image(pixels)).rejects.toThrow('second fixture failure');
+    release();
+    expect(await work).toHaveLength(512);
+    expect(firstRuntime.run).toHaveBeenCalledOnce();
+    expect(secondRuntime.run).toHaveBeenCalledOnce();
+    expect(await first.status()).toMatchObject({ inference: { image: 'passed' } });
+    expect(await second.status()).toMatchObject({ inference: { image: 'failed' } });
+  } finally {
+    release();
+    try { await work?.catch(() => undefined); await Promise.all([first.close(), second.close()]); await rm(profile, { recursive: true, force: true }); }
+    finally { firstRuntime.dispose(); secondRuntime.dispose(); }
+  }
+});
+
+// These visual-model fixtures create the local PNG files themselves and
+// already substitute the optional ONNX runtime. Keep the real file, version,
+// budget and fallback contracts without depending on the Windows ATTR
+// helper's cold startup; windows-volume.test.ts covers the native boundary.
+const localityFixtures = vi.hoisted(() => new Map<string, (file: string, signal?: AbortSignal) => Promise<'local' | 'unknown'>>());
+vi.mock('../../src/main/services/windows-volume', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/main/services/windows-volume')>();
+  return { ...actual, queryWindowsFileAvailability: (file: string, signal?: AbortSignal) => {
+    const fixture = localityFixtures.get(path.dirname(file));
+    return fixture ? fixture(file, signal) : actual.queryWindowsFileAvailability(file, signal);
+  } };
+});
+function localFixtureProbe(root: string) {
+  const probe = vi.fn(async (file: string, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    return path.extname(file) === '.png' ? 'local' as const : 'unknown' as const;
+  });
+  localityFixtures.set(root, probe);
+  return Object.assign(probe, { dispose: () => localityFixtures.delete(root) });
+}
+
 it('reuses visual features only for the active model version and keeps basic search usable after uninstall', async () => {
-  const profile = await mkdtemp(path.join(tmpdir(), 'panda-model-features-'));
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-model-features-')));
   const models = path.join(profile, 'models', 'chinese-clip-vit-b-16');
+  const fakeOrt = fakeModelRuntime(models);
   const root = path.join(profile, 'library');
+  const availability = localFixtureProbe(root);
   const index = createDesktopLibraryDirectoryIndex(profile);
   const decode = vi.fn(async (_source: string, side: number) => Buffer.alloc(side * side * 4, 255));
   const engine = createLibraryVisualSearch(profile, index, decode);
@@ -171,6 +242,7 @@ it('reuses visual features only for the active model version and keeps basic sea
     const first = await engine.search(query, signal);
     expect(first).toMatchObject({ ok: true, data: { method: 'chinese-clip-vit-b-16', modelVersion: expect.any(String) } });
     expect(decode).toHaveBeenCalledTimes(1);
+    expect(availability.mock.calls.map(([file]) => file)).toContain(path.join(root, 'actor.png'));
     expect(await engine.search(query, signal)).toMatchObject({ data: { scan: { reusedFiles: 1 } } });
     expect(decode).toHaveBeenCalledTimes(1);
     await rename(path.join(models, 'visual.onnx'), path.join(models, 'old.onnx'));
@@ -186,9 +258,8 @@ it('reuses visual features only for the active model version and keeps basic sea
     expect(await engine.search({ ...query, references: undefined, text: 'actor' }, signal))
       .toMatchObject({ ok: true, data: { method: 'filename', candidates: [{ relativePath: 'actor.png' }] } });
   } finally {
-    await engine.close();
-    index.close();
-    await rm(profile, { recursive: true, force: true });
+    try { await engine.close(); index.close(); await rm(profile, { recursive: true, force: true }); }
+    finally { availability.dispose(); fakeOrt.dispose(); }
   }
 });
 
@@ -196,7 +267,9 @@ it.each(['reference', 'frame', 'candidate', 'text-only'] as const)(
   'falls back as one query on failed %s inference without charging twice', async kind => {
     const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-model-failure-')));
     const models = path.join(profile, 'models', 'chinese-clip-vit-b-16');
+    const fakeOrt = fakeModelRuntime(models);
     const root = path.join(profile, 'library');
+    const availability = localFixtureProbe(root);
     const index = createDesktopLibraryDirectoryIndex(profile);
     const decode = vi.fn(async (source: string, side: number) => Buffer.alloc(side * side * 4, source.endsWith('actor.png') ? 255 : 128));
     const engine = createLibraryVisualSearch(profile, index, decode);
@@ -230,14 +303,17 @@ it.each(['reference', 'frame', 'candidate', 'text-only'] as const)(
         ] } });
         expect(takeVisual.mock.calls).toEqual([[path.join(root, 'actor.png')], [path.join(root, 'other.png')]]);
       }
+      expect(availability.mock.calls.map(([file]) => file)).toContain(path.join(root, 'actor.png'));
       expect(await engine.status()).toMatchObject({ image: 'loaded', load: { image: 'passed' }, inference: { image: 'failed' } });
     } finally {
-      await engine.close(); index.close(); await rm(profile, { recursive: true, force: true });
+      try { await engine.close(); index.close(); await rm(profile, { recursive: true, force: true }); }
+      finally { availability.dispose(); fakeOrt.dispose(); }
     }
   });
 
 it('discloses failed model loading separately from untouched and inference evidence', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-model-load-failure-'));
+  const fakeOrt = fakeModelRuntime(root);
   const encoder = createLibraryEncoder(root);
   try {
     fakeOrt.create.mockReset().mockRejectedValue(Error('bad model weights'));
@@ -247,7 +323,8 @@ it('discloses failed model loading separately from untouched and inference evide
     expect(await encoder.status()).toMatchObject({ image: 'files-present', load: { image: 'failed' },
       inference: { image: 'not-tested' } });
   } finally {
-    await encoder.close(); await rm(root, { recursive: true, force: true });
+    try { await encoder.close(); await rm(root, { recursive: true, force: true }); }
+    finally { fakeOrt.dispose(); }
   }
 });
 
@@ -255,7 +332,9 @@ it.each(['reference-changed', 'candidate-revoked', 'cancelled'] as const)(
   'fallback honors %s across the failed model attempt', async kind => {
     const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-model-failure-pin-')));
     const models = path.join(profile, 'models', 'chinese-clip-vit-b-16');
+    const fakeOrt = fakeModelRuntime(models);
     const root = path.join(profile, 'library');
+    const availability = localFixtureProbe(root);
     const index = createDesktopLibraryDirectoryIndex(profile);
     const decode = vi.fn(async (_source: string, side: number) => Buffer.alloc(side * side * 4, 255));
     const engine = createLibraryVisualSearch(profile, index, decode);
@@ -293,14 +372,17 @@ it.each(['reference-changed', 'candidate-revoked', 'cancelled'] as const)(
         expect(access.takeVisual.mock.calls).toEqual([[actor], [other]]);
       }
     } finally {
-      await engine.close(); index.close(); await rm(profile, { recursive: true, force: true });
+      try { await engine.close(); index.close(); await rm(profile, { recursive: true, force: true }); }
+      finally { availability.dispose(); fakeOrt.dispose(); }
     }
   });
 
 it.each(['deadline', 'file-limit'] as const)('replays admitted A, denied B and failing C past the %s before paging to D', async stop => {
   const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-model-failure-window-')));
   const models = path.join(profile, 'models', 'chinese-clip-vit-b-16');
+  const fakeOrt = fakeModelRuntime(models);
   const root = path.join(profile, 'library');
+  const availability = localFixtureProbe(root);
   const index = createDesktopLibraryDirectoryIndex(profile);
   const engine = createLibraryVisualSearch(profile, index, async (_source, side) => Buffer.alloc(side * side * 4, 255));
   const paths = ['a.png', 'b.png', 'c.png', 'd.png'].map(name => path.join(root, name));
@@ -333,16 +415,19 @@ it.each(['deadline', 'file-limit'] as const)('replays admitted A, denied B and f
       .toMatchObject({ ok: true, data: { candidates: [{ relativePath: 'd.png' }], scan: { nextFileOffset: null } } });
     expect(takeVisual.mock.calls).toEqual(paths.map(file => [file]));
   } finally {
-    clock.mockRestore(); await engine.close(); index.close(); await rm(profile, { recursive: true, force: true });
+    try { await engine.close(); index.close(); await rm(profile, { recursive: true, force: true }); }
+    finally { clock.mockRestore(); availability.dispose(); fakeOrt.dispose(); }
   }
 });
 
 it('carries the actual basic method and typed fallback reason through the native picture API', async () => {
   const { createFlaSymbolBrowser } = await import('../../src/main/ipc/fla-symbol-browser');
   const { FlaLibraryResultSchema } = await import('../../src/shared/fla-library-api');
-  const profile = await mkdtemp(path.join(tmpdir(), 'panda-model-failure-native-'));
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-model-failure-native-')));
   const models = path.join(profile, 'models', 'chinese-clip-vit-b-16');
+  const fakeOrt = fakeModelRuntime(models);
   const root = path.join(profile, 'library');
+  const availability = localFixtureProbe(root);
   const index = createDesktopLibraryDirectoryIndex(profile);
   const visual = createLibraryVisualSearch(profile, index, async (_source, side) => Buffer.alloc(side * side * 4, 255));
   const browser = createFlaSymbolBrowser(() => undefined, undefined, index, { visual });
@@ -359,6 +444,7 @@ it('carries the actual basic method and typed fallback reason through the native
     expect(page).toMatchObject({ kind: 'pictures', method: 'color-layout', limitations: ['IMAGE_MODEL_FAILED'],
       items: [{ relativePath: 'actor.png' }] });
   } finally {
-    browser.close(); await visual.close(); index.close(); await rm(profile, { recursive: true, force: true });
+    try { browser.close(); await visual.close(); index.close(); await rm(profile, { recursive: true, force: true }); }
+    finally { availability.dispose(); fakeOrt.dispose(); }
   }
 });
