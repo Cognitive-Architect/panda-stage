@@ -39,7 +39,12 @@ it('requires both exact formal frames before native adoption, revokes readiness 
     restLocal: { x: 150, y: 0, rotationDeg: 0 }, semanticSlot: 'hand.R' }]);
   const placed = new LayerService().createFromAdaptiveCharacter(project, IDS.shot, owner.id, { x: 900, y: 500 });
   const store = new EditorProjectStore();
-  store.open('/formal', placed.project);
+  const revised = structuredClone(placed.project);
+  const shot = revised.shots.find(row => row.id === IDS.shot)!;
+  shot.layers.find(row => row.id === placed.layer.id)!.visible = false;
+  shot.timelineEvents.push({id:crypto.randomUUID(), type:'visibility', layerId:placed.layer.id,
+    startMs:1000,endMs:1000,visible:true,switchClock:'frame'});
+  store.open('/formal', ProjectSchema.parse(revised));
   const before = store.getSnapshot()!.project;
   const apply = vi.fn(async () => {});
   const host = document.body.appendChild(document.createElement('div'));
@@ -69,7 +74,8 @@ it('requires both exact formal frames before native adoption, revokes readiness 
     act(() => left.onReady?.(stage));
     expect(confirm.disabled).toBe(true);
     act(() => right.onReady?.(stage));
-    expect(confirm.disabled).toBe(false);
+    expect(confirm.disabled).toBe(true);
+    expect(dialog.textContent).toContain('目标演员可见帧');
     expect(apply).not.toHaveBeenCalled();
     expect(store.history.getSnapshot().undoCount).toBe(0);
     const slider = dialog.querySelector<HTMLInputElement>('[aria-label=正式画面对比帧]')!;
@@ -78,10 +84,12 @@ it('requires both exact formal frames before native adoption, revokes readiness 
       slider.dispatchEvent(new Event('input', { bubbles: true }));
       slider.dispatchEvent(new Event('change', { bubbles: true }));
     };
-    act(() => move('7'));
+    act(() => move(String(before.fps)));
     const [newLeft, newRight] = current();
     expect(newLeft.evaluatedShot.timeMs).toBeGreaterThan(left.evaluatedShot.timeMs);
     expect(newLeft.evaluatedShot.timeMs).toBe(newRight.evaluatedShot.timeMs);
+    expect(newLeft.evaluatedShot.layers.some(row => row.id === placed.layer.id && row.visible && row.opacity > 0)).toBe(true);
+    expect(newRight.evaluatedShot.layers.some(row => row.id === placed.layer.id && row.visible && row.opacity > 0)).toBe(true);
     expect(confirm.disabled).toBe(true);
     act(() => { left.onReady?.(stage); right.onReady?.(stage); });
     expect(confirm.disabled).toBe(true);
@@ -92,7 +100,7 @@ it('requires both exact formal frames before native adoption, revokes readiness 
     act(() => confirm.click());
     expect(apply).not.toHaveBeenCalled();
     // New current sample may be checked after a failed sample.
-    act(() => move('8'));
+    act(() => move(String(before.fps + 1)));
     const [nextLeft, nextRight] = current();
     act(() => { nextLeft.onReady?.(stage); nextRight.onReady?.(stage); });
     expect(confirm.disabled).toBe(false);

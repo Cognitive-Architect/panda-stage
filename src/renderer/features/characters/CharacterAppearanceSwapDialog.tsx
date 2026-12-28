@@ -32,13 +32,13 @@ function slotKey({ slot }: Slot): string {
 }
 
 function CharacterAppearanceFrame({
-  project, shot, timeMs, root, readCanvasImage, formal = false, onFrameReady,
+  project, shot, timeMs, root, readCanvasImage, formal = false, formalEvaluated, onFrameReady,
 }: { project: Project; shot: Shot; timeMs: number; root: string; readCanvasImage?: Reader;
-  formal?: boolean; onFrameReady?: (ready: boolean) => void }): React.JSX.Element {
+  formal?: boolean; formalEvaluated?: ReturnType<typeof evaluateFormalExportFrame>['evaluatedShot']; onFrameReady?: (ready: boolean) => void }): React.JSX.Element {
   const evaluated = useMemo(() => {
     if (!formal) return projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, timeMs, project));
-    return evaluateFormalExportFrame(project, shot, timeMs, []).evaluatedShot;
-  }, [project, shot, timeMs, formal]);
+    return formalEvaluated ?? evaluateFormalExportFrame(project, shot, timeMs, []).evaluatedShot;
+  }, [project, shot, timeMs, formal, formalEvaluated]);
   const plan = useMemo(() => buildProductPreviewImagePlan(project, shot, evaluated), [evaluated, project, shot]);
   const images = useProductPreviewImages(root, project, { requiredAssetIds: plan.requiredAssetIds }, [], readCanvasImage);
   const camera = useMemo(() => prepareShotCamera(project, shot, 'static'), [project, shot]);
@@ -134,11 +134,11 @@ function CharacterAppearanceComparison({
   );
 }
 
-type FormalAppearanceObservation = { before: Project; after: Project; shotId: string; frame: number };
+type FormalAppearanceObservation = { before: Project; after: Project; shotId: string; layerId: string | undefined; frame: number };
 
-export function FormalAppearanceComparison({ before, after, root, shotIds, initialShotId, readCanvasImage, onObservation }: {
+export function FormalAppearanceComparison({ before, after, root, shotIds, initialShotId, targetLayerIds, readCanvasImage, onObservation }: {
   before: Project; after: Project; root: string; shotIds: readonly string[]; initialShotId: string | null;
-  readCanvasImage?: Reader; onObservation: (value: FormalAppearanceObservation | undefined) => void;
+  targetLayerIds: readonly string[]; readCanvasImage?: Reader; onObservation: (value: FormalAppearanceObservation | undefined) => void;
 }): React.JSX.Element {
   const [shotId, setShotId] = useState(() => initialShotId && shotIds.includes(initialShotId) ? initialShotId : shotIds[0] ?? '');
   const oldShot = before.shots.find(shot => shot.id === shotId);
@@ -147,12 +147,19 @@ export function FormalAppearanceComparison({ before, after, root, shotIds, initi
   const maxFrame = Math.max(0, exportFrameIndexAtOrAfter(Math.min(oldShot?.durationMs ?? 0, newShot?.durationMs ?? 0), before.fps) - 1);
   const sample = Math.min(frame, maxFrame);
   const timeMs = exportFrameTimeMs(sample, before.fps);
-  const observation = useMemo(() => ({ before, after, shotId, frame: sample }), [before, after, shotId, sample]);
+  // Use the formal frame actually passed to each canvas. A draw receipt for
+  // another actor, an invisible layer or a different occurrence is not proof.
+  const oldFrame = useMemo(() => oldShot && evaluateFormalExportFrame(before, oldShot, timeMs, []).evaluatedShot, [before, oldShot, timeMs]);
+  const newFrame = useMemo(() => newShot && evaluateFormalExportFrame(after, newShot, timeMs, []).evaluatedShot, [after, newShot, timeMs]);
+  const shows = (frame: typeof oldFrame, id: string) => frame?.layers.some(layer =>
+    layer.id === id && layer.visible && layer.opacity > 0 && !layer.parentSpaceUnavailable);
+  const layerId = targetLayerIds.find(id => shows(oldFrame, id) && shows(newFrame, id));
+  const observation = useMemo(() => ({ before, after, shotId, layerId, frame: sample }), [before, after, shotId, layerId, sample]);
   const [left, setLeft] = useState<FormalAppearanceObservation>();
   const [right, setRight] = useState<FormalAppearanceObservation>();
   const readyLeft = useCallback((ready: boolean) => setLeft(ready ? observation : undefined), [observation]);
   const readyRight = useCallback((ready: boolean) => setRight(ready ? observation : undefined), [observation]);
-  const ready = left === observation && right === observation;
+  const ready = !!layerId && left === observation && right === observation;
   useLayoutEffect(() => { onObservation(ready ? observation : undefined); }, [onObservation, observation, ready]);
 
   if (!oldShot || !newShot) return <small role="alert">没有可以核对的共同镜头，不能确认完整换角。</small>;
@@ -167,13 +174,13 @@ export function FormalAppearanceComparison({ before, after, root, shotIds, initi
     </div>
     <div className="character-appearance-formal-compare">
       <figure><figcaption>原表演</figcaption><CharacterAppearanceFrame formal project={before} shot={oldShot}
-        root={root} timeMs={timeMs} readCanvasImage={readCanvasImage} onFrameReady={readyLeft} /></figure>
+        root={root} timeMs={timeMs} readCanvasImage={readCanvasImage} formalEvaluated={oldFrame} onFrameReady={readyLeft} /></figure>
       <figure><figcaption>待采用表演</figcaption><CharacterAppearanceFrame formal project={after} shot={newShot}
-        root={root} timeMs={timeMs} readCanvasImage={readCanvasImage} onFrameReady={readyRight} /></figure>
+        root={root} timeMs={timeMs} readCanvasImage={readCanvasImage} formalEvaluated={newFrame} onFrameReady={readyRight} /></figure>
     </div>
     <input aria-label="正式画面对比帧" className="character-appearance-time" type="range" value={sample}
       min={0} max={maxFrame} onChange={event => { onObservation(undefined); setFrame(event.currentTarget.valueAsNumber); }} />
-    <small role="status">{ready ? '当前前后画面均已绘制，可以核对后确认。' : '等待当前前后画面完整绘制，暂不能确认。'}
+    <small role="status">{!layerId ? '当前帧没有双方均可见的目标演员，请切换镜头或拖动到目标演员可见帧。' : ready ? '当前前后画面均已绘制，可以核对后确认。' : '等待当前前后画面完整绘制，暂不能确认。'}
       {' '}仅核对当前静帧，沿用镜头相机（无指定时静态）；不代表整段已看片试听。</small>
   </>;
 }
@@ -620,7 +627,7 @@ export function CharacterAppearanceSwapDialog({
           ) : null}
           {after?.shotIds.length && needsFormalComparison ? <FormalAppearanceComparison key={after.shotIds.join(',')}
             before={project} after={after.project} root={snapshot.projectRoot} shotIds={after.shotIds}
-            initialShotId={initialShotId} readCanvasImage={external ? readCanvasImage : undefined}
+            initialShotId={initialShotId} targetLayerIds={after.layerIds} readCanvasImage={external ? readCanvasImage : undefined}
             onObservation={setVisualObservation} /> : after?.shotIds.length ? <CharacterAppearanceComparison key={after.shotIds.join(',')} before={project} after={after.project} root={snapshot.projectRoot}
             shotIds={after.shotIds} initialShotId={initialShotId} readCanvasImage={external ? readCanvasImage : undefined} /> : oldAsset && chosenAsset ? (
             <div className="character-appearance-source-compare">
