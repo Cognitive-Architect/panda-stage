@@ -105,6 +105,7 @@ export class EditorProjectStore {
   private coalesceViews = false;
   private presentationTimer?: number;
   private presentationDeadline = 0;
+  private pendingCapture = false;
   private presentingBatch = false;
   readonly isPresentingBatch = () => this.presentingBatch;
   private presentationFrame?: number;
@@ -242,6 +243,7 @@ export class EditorProjectStore {
     // A spaced-out edit keeps the ordinary one-frame wait. Never move
     // the deadline, or delay the explicit flush on local input.
     this.lastCaptureAt = performance.now();
+    this.pendingCapture = true;
     if (this.groupCaptures) this.quietUntil = this.lastCaptureAt + CAPTURE_QUIET_MS;
     this.snapshotSync = update;
     const settled = () => { if (this.snapshotSync === update) this.snapshotSync = undefined; };
@@ -295,7 +297,8 @@ export class EditorProjectStore {
       window.cancelAnimationFrame(this.presentationFrame);
       this.presentationFrame = undefined;
     }
-    this.presentingBatch = this.presentationTimer !== undefined;
+    this.presentingBatch = this.pendingCapture;
+    this.pendingCapture = false;
     if (this.presentationTimer !== undefined) {
       window.clearTimeout(this.presentationTimer);
       this.presentationTimer = undefined;

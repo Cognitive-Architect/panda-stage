@@ -137,7 +137,8 @@ export function registerRecoveryIpcHandlers(
         dependencies.getMainWindow(),
         recoveryInvoke.autosaveUpdateShots.channel,
       );
-      const request = recoveryInvoke.autosaveUpdateShots.request.parse(rawRequest);
+      // Avoid compiling a parser on the first incremental edit in each process.
+      const request = recoveryInvoke.autosaveUpdateShots.request.parse(rawRequest, { jitless: true });
       try {
         const updateToken = dependencies.autosaveService.updateShots(request);
         return recoveryInvoke.autosaveUpdateShots.response.parse({ ok: true, updateToken });

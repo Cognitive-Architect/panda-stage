@@ -819,7 +819,7 @@ export function extractPngOffsetContinuation(
     jobId: candidate.jobId,
     frames: candidate.frames,
     offsets,
-  });
+  }, { jitless: true });
   return parsed.success ? parsed.data : undefined;
 }
 
