@@ -360,6 +360,45 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
     await shelf.setAgentAccess(dir, { level: 5 });
     const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
     const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    if (frameRate === 30) {
+      const found = (await run('library.motion', { roots: [dir], direction: 'right', minDisplacement: 60 })).data;
+      expect(found.candidates).toHaveLength(1);
+      const match = found.candidates[0];
+      expect(match).toMatchObject({ sourceDigest: createHash('sha256').update(raw).digest('hex'),
+        range: { startFrameIndex: 0, endFrameIndex: 7, sourceLayerName: '向右' },
+        motion: { direction: 'right', startPose: 'unknown', endPose: 'unknown', sound: 'unknown', loop: 'unknown' } });
+      expect((await run('library.motion', { roots: [dir], direction: 'left' })).data.candidates)
+        .toMatchObject([{ range: { sourceLayerName: '向左' }, motion: { direction: 'left' } }]);
+      const selected = (await run(match.nextCommand.name, match.nextCommand.params)).data;
+      const selectedStatus = await vi.waitFor(async () => {
+        const {data} = await run('library.inspect.status', { jobId: selected.jobId });
+        expect(data).toMatchObject({ status: 'completed', actions: { sequence: { params: { range: { startFrameIndex: 0, endFrameIndex: 7 } } } } });
+        return data;
+      });
+      const preciseParams = { jobId: selected.jobId, previewId: selectedStatus.previewId };
+      const precise = (await run('library.inspect.frames', preciseParams)).data;
+      expect(precise).toMatchObject({ range: { startFrameIndex: 0, endFrameIndex: 7, occurrenceSymbol: '甲/背面', sourceLayerName: '向右' },
+        motion: { direction: 'right' }, nextCommand: selectedStatus.actions.sequence });
+      await expect(run('library.inspect.frames', { ...preciseParams, motionRange: { ...precise.range, sourceLayerName: '向左' } })).rejects.toThrow();
+      await expect(run('library.inspect.frames', { ...preciseParams, motionRange: { ...precise.range, endFrameIndex: 6 } })).rejects.toThrow();
+      const sequenceAction = precise.nextCommand;
+      await expect(run(sequenceAction.name, { ...sequenceAction.params, range: { ...sequenceAction.params.range, endFrameIndex: 6 } })).rejects.toThrow();
+      const {data: {sequenceId: selectedSequenceId}} = await run(sequenceAction.name, sequenceAction.params);
+      await vi.waitFor(async () => expect((await run('fla.inspect.sequence.status', { jobId: selected.jobId, sequenceId: selectedSequenceId })).data)
+        .toMatchObject({ status: 'completed', completedFrameCount: 8 }));
+      expect(jobs.sequenceManifest(selected.jobId, selectedSequenceId)?.range).toMatchObject({ startFrameIndex: 0, endFrameIndex: 7 });
+      await expect(run(match.nextCommand.name, { ...match.nextCommand.params, motionSelection: { ...match.nextCommand.params.motionSelection,
+        digest: '0'.repeat(64) } })).rejects.toThrow();
+      await shelf.setAgentAccess(dir, { level: 1 });
+      expect((await run('library.motion', { roots: [dir], direction: 'right' })).data.candidates).toEqual([]);
+      await expect(run(match.nextCommand.name, match.nextCommand.params)).rejects.toThrow();
+      await expect(run('library.inspect.status', { jobId: selected.jobId })).rejects.toThrow();
+      await expect(run('library.inspect.frames', { jobId: selected.jobId, previewId: selectedStatus.previewId })).rejects.toThrow();
+      await expect(run(sequenceAction.name, sequenceAction.params)).rejects.toThrow();
+      await expect(run('fla.inspect.sequence.status', { jobId: selected.jobId, sequenceId: selectedSequenceId })).rejects.toThrow();
+      expect(await run('fla.inspect.sequence.cancel', { jobId: selected.jobId, sequenceId: selectedSequenceId })).toMatchObject({ok: true});
+      await shelf.setAgentAccess(dir, { level: 5 });
+    }
     const candidate = (await run('library.search', { roots: [dir], file: 'movement.fla', scope: 'fla-scenes' })).data.candidates[0];
     const { data: { jobId } } = await run(candidate.nextCommand.name, candidate.nextCommand.params);
     const previewId = await vi.waitFor(async () => {

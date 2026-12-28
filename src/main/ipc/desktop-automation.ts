@@ -71,7 +71,7 @@ import { AssetImportResponseSchema, type AssetImportResponse } from '../../share
 import { screeningObservationPreflight, type createDesktopFrameObservationJobs, type ReadScreeningEvidence } from './desktop-automation-frame-observation';
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
-import { inspectDesktopLibrary, previewDesktopLibrary, readLibrarySvg, searchDesktopLibrary } from './desktop-automation-library';
+import { inspectDesktopLibrary, previewDesktopLibrary, readLibrarySvg, searchDesktopLibrary, searchDesktopLibraryMotion } from './desktop-automation-library';
 import { castDesktopLibrary } from './desktop-library-casting';
 import { createArsenalShelf, ShelfNotice, type ArsenalShelf } from './arsenal-shelf';
 import { createLibraryVisualSearch } from './desktop-library-visual';
@@ -260,7 +260,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (name === 'production.stage') return { status: 'conditional', reason: 'PRODUCTION_UPLOAD_REQUIRED' };
   if (name === 'production.status' || name === 'production.cancel' || name === 'production.reconcile' || name === 'production.resume') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
   if (name.startsWith('library.inspect') && !flaAvailable) return { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
-  if (isLibraryCommand(name)) return { status: 'conditional', reason: name === 'library.search' || name === 'library.cast' || name === 'library.visual' ? 'EXPLICIT_ROOTS_REQUIRED' : 'LIBRARY_CANDIDATE_REQUIRED' };
+  if (isLibraryCommand(name)) return { status: 'conditional', reason: name === 'library.motion' || name === 'library.search' || name === 'library.cast' || name === 'library.visual' ? 'EXPLICIT_ROOTS_REQUIRED' : 'LIBRARY_CANDIDATE_REQUIRED' };
   if (isFlaInspectionCommand(name)) return flaAvailable
     ? { status: 'conditional', reason: 'FLA_SOURCE_OR_JOB_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
@@ -372,6 +372,9 @@ function commandExamples(name: string, schema: z.ZodType) {
     { parameters: { roots: ['C:/素材库'], references: [{ root: 'C:/参考图', relativePath: '角色.png',
       region: { x: 0.2, y: 0, width: 0.6, height: 0.5 } }] },
       note: 'Use only user-authorized roots and references. Open related files to inspect individual symbols.' },
+  ] : name === 'library.motion' ? [
+    { parameters: { roots: ['C:/素材库'], direction: 'right', minDisplacement: 20, limit: 3 },
+      note: 'Bounded measured translation of local FLA spans, independent of labels. Use nextOffset for sources and nextCommand for the exact interval. Pose/contact/sound/loop are not verified.' },
   ] : name === 'library.search' ? [
     { parameters: { roots: ['C:/素材库'], search: '背景', limit: 20 }, note: 'Replace the example path with a directory authorized by the user.' },
     { parameters: { roots: ['C:/素材库'], scope: 'image-sequences', search: '风车' },
@@ -1990,7 +1993,16 @@ export async function startDesktopAutomation(options: {
           !command.name.endsWith('.cancel') && 'jobId' in command && typeof command.jobId === 'string'
           ? options.flaInspection?.sourceForJob(command.jobId) : undefined;
       const previewDisabled = () => failure('UNAVAILABLE', 'AGENT_PREVIEW_DISABLED');
+      const motionJob = !!inspectSource && 'jobId' in command && typeof command.jobId === 'string' &&
+        options.flaInspection?.isMotionSelectionJob(command.jobId);
+      const mayReadMotion = (source: string) => libraryShelf.mayPreviewPath(source) && libraryShelf.canOperateLexical(source, 2);
+      const motionAccessDenied = () => failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L2');
       const reply = (result: DesktopAutomationResult) => {
+        if (result.ok && motionJob && inspectSource && !mayReadMotion(inspectSource)) result = motionAccessDenied();
+        if (result.ok && command.name === 'library.inspect' && command.motionSelection && typeof result.data.jobId === 'string') {
+          const selectedSource = options.flaInspection?.sourceForJob(result.data.jobId);
+          if (!selectedSource || !mayReadMotion(selectedSource)) result = motionAccessDenied();
+        }
         if (result.ok && inspectSource && !libraryShelf.mayPreviewPath(inspectSource)) result = previewDisabled();
         activeRequestId = undefined;
         if (socket.destroyed) return;
@@ -2043,6 +2055,7 @@ export async function startDesktopAutomation(options: {
           return;
         }
       }
+      if (motionJob && inspectSource && !mayReadMotion(inspectSource)) { reply(motionAccessDenied()); return; }
       const trial = /^fla\.inspect\.(?:parts|sequence|video)(?:\.|$)/u.test(command.name);
       if (inspectSource && trial && !libraryShelf.canOperate(inspectSource, 3)) {
         reply(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L3'));
@@ -2169,7 +2182,7 @@ export async function startDesktopAutomation(options: {
         else reply(command.name === 'library.inspect.status' ? jobs.symbolStatus(command.jobId) : jobs.cancelSymbol(command.jobId, command.board));
         return;
       }
-      if (command.name === 'library.search' || command.name === 'library.cast' || command.name === 'library.visual' || command.name === 'library.preview' || command.name === 'library.inspect') {
+      if (command.name === 'library.motion' || command.name === 'library.search' || command.name === 'library.cast' || command.name === 'library.visual' || command.name === 'library.preview' || command.name === 'library.inspect') {
         const jobs = options.flaInspection;
         if (command.name === 'library.inspect' && !jobs?.hasSnapshotPreview) {
           reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
@@ -2180,6 +2193,7 @@ export async function startDesktopAutomation(options: {
         const timeout = setTimeout(cancel, DESKTOP_AUTOMATION_TIMEOUT_MS);
         socket.once('close', cancel);
         const result = (async (): Promise<DesktopAutomationResult> => {
+          if (command.name === 'library.motion') return searchDesktopLibraryMotion({ ...command, roots: await libraryShelf.orderRoots(command.roots) }, controller.signal, libraryDirectoryIndex, source => libraryShelf.mayPreview(source) && libraryShelf.canOperateLexical(source, 2));
           if (command.name === 'library.search') {
             const ordered = { ...command, roots: await libraryShelf.orderRoots(command.roots) };
             if (!ordered.semantic) return searchDesktopLibrary(ordered, controller.signal, libraryDirectoryIndex, undefined, undefined,
@@ -2201,7 +2215,8 @@ export async function startDesktopAutomation(options: {
           }
           if (command.name === 'library.cast') return castDesktopLibrary({ ...command, roots: await libraryShelf.orderRoots(command.roots) }, controller.signal, libraryDirectoryIndex, libraryShelf, undefined, seriesContinuity);
           if (command.name === 'library.visual') return visualSearch.search({ ...command, roots: await libraryShelf.orderRoots(command.roots) }, controller.signal, undefined, undefined, libraryShelf, jobs);
-          if (command.name === 'library.inspect') return inspectDesktopLibrary(command, controller.signal, jobs!.start, libraryShelf.mayPreview);
+          if (command.name === 'library.inspect') return inspectDesktopLibrary(command, controller.signal, jobs!.start,
+            command.motionSelection ? source => libraryShelf.mayPreview(source) && libraryShelf.canOperateLexical(source, 2) : libraryShelf.mayPreview);
           return previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo, libraryShelf.mayPreview,
             source => libraryShelf.canOperateLexical(source, 2), libraryShelf.mayExternalAnalyze);
         })();

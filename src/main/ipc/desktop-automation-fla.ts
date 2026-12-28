@@ -1,3 +1,4 @@
+import { summarizeFlaSourceMotion } from '../services/fla-source-motion-range';
 import { randomUUID } from 'node:crypto';
 import type { ArsenalInspectionHandoff } from '../../shared/fla-library-api';
 import { isDeepStrictEqual } from 'node:util';
@@ -97,7 +98,7 @@ function visiblePartBounds({ bytes, width, height }: { bytes: Uint8Array; width:
 const partImage = (bytes: Uint8Array) => ({
   mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
 });
-type SymbolSelection = { code: string; libraryItemName: string; archiveEntry?: string; frameIndex?: number; sourceTimelineIndex?: number };
+type SymbolSelection = { code: string; libraryItemName: string; archiveEntry?: string; frameIndex?: number; sourceTimelineIndex?: number; motionSelection?: FlaSourceMotionRange & { digest: string; sourceLayerName: string } };
 
 function matchesSelection(target: FlaRenderTarget, selection: SymbolSelection) {
   return selection.sourceTimelineIndex === undefined
@@ -350,6 +351,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return undefined;
     },
     sourceForJob(id: string) { return jobs.get(id)?.sourcePath; },
+    isMotionSelectionJob(id: string) { return !!jobs.get(id)?.symbol?.motionSelection; },
     start(sourcePath: string, expectedSourceVersion?: string, symbol?: SymbolSelection, resumeId?: string, reuse?: { jobId: string; resumeId: string; previewId: string }): DesktopAutomationResult {
       const prior = resumeId && [...jobs.values()].find(job => job.resume?.id === resumeId);
       if (prior) {
@@ -493,12 +495,13 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!result.ok || result.data?.status !== 'completed' || !shown) return result;
       const { snapshot } = shown;
       const range = FlaFrameSequenceRangeSchema.safeParse({ renderTargetId: snapshot.target.renderTargetId,
-        startFrameIndex: 0, endFrameIndex: snapshot.target.frameCount - 1 });
+        startFrameIndex: job.symbol.motionSelection?.startFrameIndex ?? 0, endFrameIndex: job.symbol.motionSelection?.endFrameIndex ?? snapshot.target.frameCount - 1 });
+      const validBound = !job.symbol.motionSelection || job.symbol.motionSelection.endFrameIndex < snapshot.target.frameCount;
       const startFrameIndex = snapshot.target.selectedFrameIndex ?? 0;
       const actions = {
         snapshot: { name: 'fla.snapshot.import', params: { jobId: id, previewId, inspectionSessionId: job.result.sessionId, snapshot } },
-        ...(sequences && range.success ? { sequence: { name: 'fla.inspect.sequence', params: { jobId: id, range: range.data } } } : {}),
-        ...(sequences && !range.success ? { sequenceSample: { name: 'fla.inspect.sequence', params: { jobId: id, range: {
+        ...(sequences && validBound && range.success ? { sequence: { name: 'fla.inspect.sequence', params: { jobId: id, range: range.data } } } : {}),
+        ...(sequences && !job.symbol.motionSelection && !range.success ? { sequenceSample: { name: 'fla.inspect.sequence', params: { jobId: id, range: {
           renderTargetId: snapshot.target.renderTargetId, startFrameIndex,
           endFrameIndex: Math.min(startFrameIndex + 59, snapshot.target.frameCount - 1),
         } } } } : {}),
@@ -537,6 +540,14 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!matchesSelection(shown.snapshot.target, selected)) return missing();
       const identity = selected.sourceTimelineIndex === undefined
         ? { sourceLibraryItemName: selected.libraryItemName } : { sourceTimelineIndex: selected.sourceTimelineIndex };
+      if (selected.motionSelection) {
+        const { startFrameIndex, endFrameIndex, occurrenceSymbol, sourceLayerName } = selected.motionSelection;
+        const bound = { startFrameIndex, endFrameIndex, occurrenceSymbol, sourceLayerName };
+        if (motionRange && (motionRange.startFrameIndex !== bound.startFrameIndex || motionRange.endFrameIndex !== bound.endFrameIndex ||
+          motionRange.occurrenceSymbol !== bound.occurrenceSymbol || motionRange.sourceLayerName !== bound.sourceLayerName))
+          return { ok: false, code: 'INVALID_REQUEST', message: 'Select a new motion candidate to change its occurrence or source interval.' };
+        motionRange = bound;
+      }
       if (motionRange) {
         const { sourcePath, expectedSourceVersion } = current.job;
         const valid = () => !!mayPreview?.(sourcePath) && live(id)?.job === current.job && current.job.symbol === selected && selected.previewId === previewId;
@@ -566,28 +577,12 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
           return unknownMotion('SOURCE_UNAVAILABLE_OR_CHANGED');
         const frameRate = current.result.details.document.frameRate;
         if (!(frameRate > 0) || !Number.isFinite(frameRate)) return unknownMotion('FRAME_RATE_UNKNOWN');
-        const { occurrence, samples } = observed.motionRangeEvidence;
-        const first = samples[0]!, last = samples.at(-1)!;
-        const steps = samples.slice(1).map((sample, index) => ({ dx: sample.x - samples[index]!.x, dy: sample.y - samples[index]!.y }));
-        const delta = { x: last.x - first.x, y: last.y - first.y }, epsilon = 1e-6;
-        const stationary = steps.every(step => Math.hypot(step.dx, step.dy) <= epsilon);
-        const horizontal = steps.every(step => Math.abs(step.dy) <= epsilon);
-        const vertical = steps.every(step => Math.abs(step.dx) <= epsilon);
-        const direction = stationary ? 'stationary' : horizontal && steps.every(step => step.dx >= -epsilon) ? 'right'
-          : horizontal && steps.every(step => step.dx <= epsilon) ? 'left'
-            : vertical && steps.every(step => step.dy >= -epsilon) ? 'down'
-              : vertical && steps.every(step => step.dy <= epsilon) ? 'up' : 'mixed';
-        const distances = steps.map(step => Math.hypot(step.dx, step.dy)), pathLength = distances.reduce((sum, distance) => sum + distance, 0);
-        const elapsedMs = steps.length * 1000 / frameRate;
-        if (![delta.x, delta.y, elapsedMs, pathLength * frameRate, ...distances.map(distance => distance * frameRate)].every(Number.isFinite))
-          return unknownMotion('MOTION_UNSUPPORTED');
+        const motion = summarizeFlaSourceMotion(observed.motionRangeEvidence, frameRate);
+        if (!motion) return unknownMotion('MOTION_UNSUPPORTED');
+        const first = motion.samples[0]!, last = motion.samples.at(-1)!;
         const range = FlaFrameSequenceRangeSchema.safeParse({ renderTargetId, startFrameIndex: first.frameIndex, endFrameIndex: last.frameIndex });
         return ok({ jobId: id, previewId, ...identity, renderTargetId, frameCount, frameRate,
-          sourceDigest: pin.digest, sourceVersion: pin.metadata, range: motionRange, motion: { status: 'measured', basis: 'source-origin-translation',
-            occurrence, samples, delta, direction, pathLength, elapsedMs,
-            speed: { unit: 'source-units-per-second', mean: pathLength * frameRate / steps.length,
-              min: Math.min(...distances) * frameRate, max: Math.max(...distances) * frameRate },
-            facing: 'unknown', footContact: 'unknown', loop: 'unknown', sound: 'unknown' },
+          sourceDigest: pin.digest, sourceVersion: pin.metadata, range: motionRange, motion,
           ...(range.success && sequences && { nextCommand: { name: 'fla.inspect.sequence', params: { jobId: id, range: range.data } } }) });
       }
       const response = await snapshots.catalog(current.result.sessionId, {
@@ -766,6 +761,9 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const { job, result } = current;
       const target = job.targets?.get(range.renderTargetId);
       if (!target) return { ok: false, code: 'NOT_FOUND', message: 'Read the FLA catalog page again before selecting the source range.' };
+      if (job.symbol?.motionSelection && (!matchesSelection(target, job.symbol) ||
+        range.startFrameIndex !== job.symbol.motionSelection.startFrameIndex || range.endFrameIndex !== job.symbol.motionSelection.endFrameIndex))
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Select a new motion candidate to change its source interval.' };
       if (range.endFrameIndex >= target.frameCount) return { ok: false, code: 'INVALID_REQUEST', message: 'The range exceeds the source frame count.' };
       if (job.sequence?.status === 'running') return { ok: false, code: 'UNAVAILABLE', message: 'Cancel or finish the current frame sequence first.' };
       if (job.sequence) sequences.store.releaseSequence(job.sequence.id);

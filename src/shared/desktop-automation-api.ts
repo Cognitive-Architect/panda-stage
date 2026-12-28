@@ -2187,6 +2187,12 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     flaCandidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12).optional(),
     search: LibrarySearchPhrase.optional(), ...LibraryVisualConditionFields,
   }).refine(hasPositiveVisualCondition, 'Provide a description or a positive reference.'),
+  z.strictObject({ name: z.literal('library.motion'), roots: z.array(ProjectPathSchema).min(1).max(16),
+    offset: TimeMsSchema.max(1_000_000).optional(), limit: z.int().min(1).max(4).optional(),
+    direction: z.enum(['left', 'right', 'up', 'down', 'mixed', 'stationary']).optional(),
+    minDisplacement: z.number().nonnegative().optional(), maxDisplacement: z.number().nonnegative().optional(),
+    minSpeed: z.number().nonnegative().optional(), maxSpeed: z.number().nonnegative().optional(),
+  }).refine(c => (c.minDisplacement ?? 0) <= (c.maxDisplacement ?? Infinity) && (c.minSpeed ?? 0) <= (c.maxSpeed ?? Infinity)),
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),
     refreshSubtree: z.string().min(1).max(32_767).refine(value => value === '.' ||
       value.split('/').every(part => part && part !== '.' && part !== '..' && !/[\\:\0]/u.test(part))).optional(),
@@ -2203,10 +2209,13 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     (c.scope === undefined || c.scope === 'fla-stage' || c.scope === 'fla-library') &&
     (!!c.search?.trim() || !!c.semantic)), 'Combined search requires one original symbol name or a visual condition.'),
   z.strictObject({ name: z.literal('library.inspect'), ...LibraryInspectFields,
+    motionSelection: z.strictObject({ digest: z.string().regex(/^[0-9a-f]{64}$/u), startFrameIndex: TimeMsSchema.max(99_999), endFrameIndex: TimeMsSchema.max(99_999),
+      occurrenceSymbol: z.string().min(1).max(500), sourceLayerName: z.string().min(1).max(500) })
+      .refine(r => r.endFrameIndex > r.startFrameIndex && r.endFrameIndex - r.startFrameIndex < 24).optional(),
     resume: z.strictObject({ id: z.uuid(), sourceVersion: z.string().min(1).max(512).optional(),
       reuse: z.strictObject({ jobId: z.uuid(), resumeId: z.uuid(), previewId: z.uuid() }).optional(),
     }).optional(),
-  }).refine(oneLibraryTarget, 'Select a library symbol by full name or a document scene by timeline index.'),
+  }).refine(c => oneLibraryTarget(c) && (!c.motionSelection || c.frameIndex === c.motionSelection.startFrameIndex), 'Select an exact target and motion start frame.'),
   z.strictObject({ name: z.literal('library.inspect.queue'), action: LibraryInspectionQueueActionSchema }),
   z.strictObject({ name: z.literal('library.inspect.status'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('library.inspect.frames'), jobId: z.uuid(), previewId: z.uuid(),

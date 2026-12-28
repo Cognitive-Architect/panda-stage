@@ -153,6 +153,7 @@ export interface FlaXflGraphicSymbolDescriptor extends FlaGraphicSymbolDefinitio
 }
 
 export interface FlaStaticSnapshotDisplaySource {
+  readonly sourceFrameRate?: number;
   readonly stageWidth: number;
   readonly stageHeight: number;
   readonly sceneTimelines: readonly FlaXflTimelineDescriptor[];
@@ -4257,6 +4258,7 @@ function* adaptFlaXflDisplaySourceSteps(
     ok: true,
     source: {
       stageWidth: sceneStage.width,
+      sourceFrameRate: state.sourceFps,
       stageHeight: sceneStage.height,
       sceneTimelines,
       graphicSymbols,

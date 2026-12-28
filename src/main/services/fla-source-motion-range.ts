@@ -65,3 +65,74 @@ export async function observeFlaSourceMotionRange(source: FlaStaticSnapshotDispl
   if (!occurrence || execution && !execution.shouldContinue()) return unknown('CONTEXT_CHANGED');
   return { status: 'measured', occurrence, samples };
 }
+
+export function summarizeFlaSourceMotion(evidence: Extract<FlaSourceMotionRangeEvidence, {status: 'measured'}>, frameRate: number) {
+  if (!Number.isFinite(frameRate) || frameRate <= 0) return;
+  const { occurrence, samples } = evidence;
+  const first = samples[0]!, last = samples.at(-1)!;
+  const steps = samples.slice(1).map((sample, index) => ({ dx: sample.x - samples[index]!.x, dy: sample.y - samples[index]!.y }));
+  const delta = { x: last.x - first.x, y: last.y - first.y }, epsilon = 1e-6;
+  const stationary = steps.every(step => Math.hypot(step.dx, step.dy) <= epsilon);
+  const horizontal = steps.every(step => Math.abs(step.dy) <= epsilon);
+  const vertical = steps.every(step => Math.abs(step.dx) <= epsilon);
+  const direction = stationary ? 'stationary' : horizontal && steps.every(step => step.dx >= -epsilon) ? 'right'
+    : horizontal && steps.every(step => step.dx <= epsilon) ? 'left'
+      : vertical && steps.every(step => step.dy >= -epsilon) ? 'down'
+        : vertical && steps.every(step => step.dy <= epsilon) ? 'up' : 'mixed';
+  const distances = steps.map(step => Math.hypot(step.dx, step.dy)), pathLength = distances.reduce((sum, distance) => sum + distance, 0);
+  const elapsedMs = steps.length * 1000 / frameRate;
+  if (![delta.x, delta.y, elapsedMs, pathLength * frameRate, ...distances.map(distance => distance * frameRate)].every(Number.isFinite))
+    return undefined;
+  return { status: 'measured', basis: 'source-origin-translation',
+    occurrence, samples, delta, direction, pathLength, elapsedMs,
+    speed: { unit: 'source-units-per-second', mean: pathLength * frameRate / steps.length,
+      min: Math.min(...distances) * frameRate, max: Math.max(...distances) * frameRate },
+    facing: 'unknown', footContact: 'unknown', loop: 'unknown', sound: 'unknown' };
+}
+
+/** Find bounded representative authored spans without a preselected name.
+ * Each claimed displacement is then measured by the existing precise observer.
+ * The unvisited spans and unsupported pose/loop/sound stay explicitly unknown. */
+export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDisplaySource, execution: FlaStaticSnapshotDisplaySourceExecution) {
+  const targets = [
+    ...source.sceneTimelines.map(t => ({ identity: { sourceTimelineIndex: t.index }, spans: t.frameSpanIndex,
+      build: (frame: number) => source.buildSceneFrameContext(t.xml, frame, 'scene:' + t.index) })),
+    ...source.graphicSymbols.map(t => ({ identity: { sourceLibraryItemName: t.sourceLibraryItemName }, spans: t.frameSpanIndex,
+      build: (frame: number) => source.buildGraphicFrameContext(t.timelineXml, t.frameSpanIndex, frame, 'graphic:' + t.sourceLibraryItemName) })),
+  ];
+  let attempts = 0, representativeFrames = 0, unknownRanges = 0, truncated = false;
+  const rows: { query: FlaSourceMotionRangeQuery; motion: NonNullable<ReturnType<typeof summarizeFlaSourceMotion>> }[] = [];
+  const seen = new Set<string>();
+  outer: for (const target of targets) {
+    for (const layer of target.spans?.layers ?? []) {
+      if (!layer.visible) continue;
+      for (const span of layer.spans) {
+        if (span.duration < 2) continue;
+        if (!execution.shouldContinue() || representativeFrames >= 24 || attempts >= 12) { truncated = true; break outer; }
+        const startFrameIndex = span.index, endFrameIndex = Math.min(span.endExclusive - 1, span.index + 23);
+        if (endFrameIndex < span.endExclusive - 1) truncated = true;
+        const context = target.build(startFrameIndex);
+        representativeFrames++;
+        await execution.yieldToEventLoop();
+        if (!context.ok || context.value.unsupportedDisplayReason) { unknownRanges++; continue; }
+        for (const visible of context.value.layers) {
+          if (!visible.visible) continue;
+          for (const element of visible.elements) {
+            if (element.kind !== 'symbol' || element.symbolType !== 'graphic' || element.visible === false) continue;
+            const query: FlaSourceMotionRangeQuery = { ...target.identity, startFrameIndex, endFrameIndex,
+              occurrenceSymbol: element.libraryItemName, sourceLayerName: visible.name };
+            const key = JSON.stringify(query);
+            if (seen.has(key)) continue;
+            if (!execution.shouldContinue() || attempts >= 12) { truncated = true; break outer; }
+            seen.add(key);
+            attempts++;
+            const evidence = await observeFlaSourceMotionRange(source, query, execution);
+            const motion = evidence.status === 'measured' ? summarizeFlaSourceMotion(evidence, source.sourceFrameRate ?? NaN) : undefined;
+            if (motion) rows.push({ query, motion }); else unknownRanges++;
+          }
+        }
+      }
+    }
+  }
+  return { rows, attempts, representativeFrames, unknownRanges, truncated };
+}
