@@ -21,22 +21,57 @@ const exec = promisify(execFile);
 it('handles early status requests only for the editor frame still active when automation is ready', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-'));
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
-  const sender = { id: 11, mainFrame: { routingId: 9 } };
+  const sender = { id: 11, mainFrame: { routingId: 9 }, isLoadingMainFrame: () => false,
+    send: vi.fn((_channel: string, raw: unknown) => {
+      const { requestId } = DesktopAutomationRendererRequestSchema.parse(raw);
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame: sender.mainFrame }, {
+        requestId, result: { ok: true, data: { name: 'Current editor' } },
+      });
+    }) };
   const starting = startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
     cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '1.2.3',
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
   try {
     const status = ipc.handle.mock.calls.find(([key]) => key === IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS)?.[1];
     expect(status).toBeDefined();
+    const rehearsal = ipc.handle.mock.calls.find(([key]) => key === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)?.[1];
+    const handoff = ipc.handle.mock.calls.find(([key]) => key === IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF)?.[1];
+    expect(rehearsal).toBeDefined();
+    expect(handoff).toBeDefined();
+    const query = { name: 'query', target: { kind: 'project' } };
+    const oldFrame = { sender, senderFrame: sender.mainFrame };
+    const staleQuery = rehearsal(oldFrame, query);
+    const staleHandoff = handoff(oldFrame, { kind: 'handoff', action: { kind: 'inspect',
+      packagePath: 'C:/tmp/demo', sha256: 'a'.repeat(64) } });
     const stale = status({ sender, senderFrame: sender.mainFrame });
     sender.mainFrame = { routingId: 10 };
     const current = status({ sender, senderFrame: sender.mainFrame });
+    const currentQuery = rehearsal({ sender, senderFrame: sender.mainFrame }, query);
+    expect(sender.send).not.toHaveBeenCalled();
+    expect(await staleQuery).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(await staleHandoff).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(await currentQuery).toMatchObject({ ok: true, data: { name: 'Current editor' } });
+    expect(sender.send).toHaveBeenCalledTimes(1);
     expect(await stale).toBeNull();
     expect(await current).toMatchObject({ appVersion: '1.2.3' });
   } finally {
     (await starting)();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+it('returns unavailable to early rehearsal requests when the session file cannot be written', async () => {
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const sender = { id: 11, mainFrame: { routingId: 9 }, send: vi.fn() };
+  const starting = startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain,
+    userData: path.join(tmpdir(), crypto.randomUUID(), 'missing'), cliFile: 'test', appVersion: 'test',
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  const rehearsal = ipc.handle.mock.calls.find(([key]) => key === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1];
+  const result = rehearsal({ sender, senderFrame: sender.mainFrame }, { name: 'query', target: { kind: 'project' } });
+  await expect(starting).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await result).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+  expect(sender.send).not.toHaveBeenCalled();
+  expect(ipc.removeHandler).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL);
 });
 
 it('accepts session queries while export.queue waits for restored jobs', async () => {
