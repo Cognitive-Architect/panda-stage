@@ -55,7 +55,7 @@ export function genesisMaterialSelection(plan: ScriptPerformancePlan, scene: Pla
   const intentionallyEmpty = !layer && (override === 'skip' ||
     (override && 'kind' in override && override.kind === 'empty') ||
     (match.status === 'empty' && intended && 'kind' in intended && intended.kind === 'empty'));
-  return { intended, evidence: { selectedName, status, basis: (override !== undefined || match.manualOverride ? 'manual' : 'planner') as 'manual' | 'planner',
+  return { intended, evidence: { selectedName, status, basis: (override !== undefined ? 'manual' : 'planner') as 'manual' | 'planner',
     placed, actualName, ...(actualArt && { actualAppearanceName: lookupAsset(actualArt.assetId)?.name }),
     unresolved: !intentionallyEmpty && (!placed || status !== 'matched' || scoped.length > 0),
     ...(messages.length && { message: messages.join('；') }) } };

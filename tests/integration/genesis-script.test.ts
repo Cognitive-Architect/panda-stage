@@ -1840,10 +1840,14 @@ it('keeps failed locked template replacements distinct from the actual selected 
   if (!first.ok || !second.ok) throw Error('Missing exact template candidate');
   const comparison = GenesisScriptCompareResponseSchema.parse(scripts.compare({ ...input, tokenA: first.token, tokenB: second.token, blockIndex: 1 }));
   if (!comparison.ok) throw Error(comparison.message);
+  expect(comparison.a.slots).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'prop', index: 0, selectedName: '圆凳', basis: 'planner', placed: true }),
+    expect.objectContaining({ kind: 'cast', index: 0, selectedName: '张三', basis: 'planner', placed: true }),
+  ]));
   expect(comparison.b.slots).toEqual(expect.arrayContaining([
-    expect.objectContaining({ kind: 'prop', index: 0, selectedName: '方箱', actualName: '圆凳', placed: false, unresolved: true,
+    expect.objectContaining({ kind: 'prop', index: 0, selectedName: '方箱', actualName: '圆凳', basis: 'manual', placed: false, unresolved: true,
       message: expect.stringContaining('保留原道具') }),
-    expect.objectContaining({ kind: 'cast', index: 0, selectedName: '李四', actualName: '张三', placed: false, unresolved: true }),
+    expect.objectContaining({ kind: 'cast', index: 0, selectedName: '李四', actualName: '张三', basis: 'manual', placed: false, unresolved: true }),
   ]));
   const accepted = await controller.startScript({ ...input, token: second.token, allowPartialConfirm: true },
     sync, request => scripts.commit(request), '保存合法模板部分', () => true);
@@ -1860,4 +1864,17 @@ it('keeps failed locked template replacements distinct from the actual selected 
         basis: 'manual' }),
     ]));
   expect(reopened.shots.find(row => row.id === original.id)).toEqual(locked.shots.find(row => row.id === original.id));
+  const inheritedInput = capture();
+  const inherited = scripts.plan({ ...inheritedInput, script: '镜头：继承模板原件\n模板：锁定原件\n时长：2s',
+    scene: { 1: { templateId: template.id } } });
+  if (!inherited.ok) throw Error(inherited.message);
+  const inheritedAccepted = await controller.startScript({ ...inheritedInput, token: inherited.token, allowPartialConfirm: true },
+    sync, request => scripts.commit(request), '保存模板继承', () => true);
+  if (!inheritedAccepted.ok) throw Error(inheritedAccepted.message);
+  const inheritedReopened = (await projects.openReadOnly(root)).project;
+  expect(inheritedReopened.genesisScriptSources?.find(row => row.id === inherited.token)?.shots[0]?.creationMaterialSelection)
+    .toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'prop', index: 0, selectedName: '圆凳', actualName: '圆凳', basis: 'planner', placed: true }),
+      expect.objectContaining({ kind: 'cast', index: 0, selectedName: '张三', actualName: '张三', basis: 'planner', placed: true }),
+    ]));
 });

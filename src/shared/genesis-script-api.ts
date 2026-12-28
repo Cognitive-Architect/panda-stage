@@ -133,6 +133,7 @@ const CompareSlot = z.strictObject({
   kind: z.enum(['background', 'cast', 'prop']), index: z.number().int().nonnegative(),
   name: z.string().nullable(), selectedName: z.string().nullable(), status: z.string(), selected: CompareBinding.nullable(),
   provisional: z.boolean(), layerId: Id.nullable(),
+  basis: z.enum(['manual', 'planner']).optional(),
   actualName: z.string().nullable().optional(), actualAppearanceName: z.string().optional(),
   placed: z.boolean().optional(), unresolved: z.boolean().optional(), message: z.string().optional(),
   layout: z.strictObject({ x: z.number().finite(), y: z.number().finite(), scaleX: z.number().finite(), scaleY: z.number().finite(),

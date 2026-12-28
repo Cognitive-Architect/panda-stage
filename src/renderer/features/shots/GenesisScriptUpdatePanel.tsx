@@ -182,7 +182,7 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
       {source.shots.flatMap(shot => (shot.creationMaterialSelection ?? []).map(row =>
         <p key={shot.shotId + ':' + row.kind + ':' + row.index}>{shot.name} · {row.requested}：拟选 {row.selectedName ?? '未选'}
           {row.actualName !== undefined && <> · 实际 {row.actualName ?? '未布置'}{row.actualAppearanceName && ' / 外观 ' + row.actualAppearanceName}</>}
-          {' · '}{row.basis === 'manual' ? '导演明确选择' : '规划匹配'} · {row.unresolved ? '当时仍待核对或补齐' : row.placed ? '当时已布置' : '当时明确不布置'}
+          {' · '}{row.basis === 'manual' ? '导演明确选择' : '规划或模板继承'} · {row.unresolved ? '当时仍待核对或补齐' : row.placed ? '当时已布置' : '当时明确不布置'}
           {row.message && ' · ' + row.message}</p>))}
       <small>保存时的历史依据；当前素材与画面仍以正式镜头为准。</small>
     </details>}

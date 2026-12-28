@@ -22,7 +22,7 @@ export function compareGenesisPlanBlock(plan: ScriptPerformancePlan, base: Proje
   function slot(kind: Slot['kind'], index: number, match: Match, layerId: string | null): Slot {
     const layer = shot?.layers.find(row => row.id === layerId);
     const { intended: ref, evidence } = genesisMaterialSelection(plan, scene, candidate ?? base, { kind, index, match }, layer);
-    const { selectedName, status, actualName, actualAppearanceName, placed, unresolved, message } = evidence;
+    const { selectedName, status, basis, actualName, actualAppearanceName, placed, unresolved, message } = evidence;
     const provisional = !!ref && ('assetId' in ref ? !base.assets.some(row => row.id === ref.assetId) :
       'characterId' in ref ? !base.characters.some(row => row.id === ref.characterId) :
       'animationId' in ref ? !base.animations.some(row => row.id === ref.animationId) : false);
@@ -44,7 +44,7 @@ export function compareGenesisPlanBlock(plan: ScriptPerformancePlan, base: Proje
           work: '制作或获取缺件，登记来源并复查尺寸、布置及动作', risk: '未到件前该槽位未解决，补件工时与画面质量未知' },
       ],
     } : undefined;
-    return { kind, index, name: match.queryName, selectedName, status, selected: ref, actualName, actualAppearanceName, placed, unresolved, message,
+    return { kind, index, name: match.queryName, selectedName, status, basis, selected: ref, actualName, actualAppearanceName, placed, unresolved, message,
       provisional, layerId: layer?.id ?? null, ...(alternatives && { alternatives }),
       layout: layer ? { x: layer.x, y: layer.y, scaleX: layer.scaleX, scaleY: layer.scaleY,
         rotationDeg: layer.rotationDeg, flipX: layer.flipX, zIndex: layer.zIndex } : null,

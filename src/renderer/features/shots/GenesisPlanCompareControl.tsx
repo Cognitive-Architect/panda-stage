@@ -83,6 +83,7 @@ export function GenesisPlanCompareControl({ snapshot, instanceId, scope, token, 
     <ul>{value.slots.map(row => <li key={row.kind + ':' + row.index}
       title={row.selected ? JSON.stringify(row.selected) : undefined}>
       {row.kind} {row.index + 1} · {row.name ?? '无名'} · {row.status} · 拟选 {row.selectedName ?? '未选'}
+      {row.basis && (row.basis === 'manual' ? ' · 导演明确选择' : ' · 规划或模板继承')}
       {row.actualName !== undefined && <> · 实际 {row.actualName ?? '未布置'}{row.actualAppearanceName && ' / 外观 ' + row.actualAppearanceName}</>}
       {row.unresolved && ' · 待核对'}
       {row.message && <small>{row.message}</small>}
