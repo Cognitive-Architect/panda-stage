@@ -96,3 +96,9 @@
 .fla-symbol-adopt .arsenal-frame-clip:has(input) { flex-basis: 100%; }
 .arsenal-frame-clip input[type=number] { width: 9ch; min-width: 0; padding-inline: var(--ui-space-1); }
 .arsenal-frame-clip span { white-space: nowrap; }
+
+.arsenal-material-links { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); align-items: center; flex-basis: 100%; min-width: 0; }
+.arsenal-material-link { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); align-items: center; flex-basis: 100%; min-width: 0; }
+.arsenal-material-link > span { flex: 1; overflow-wrap: anywhere; min-width: 0; }
+.arsenal-material-note { flex-basis: 100%; overflow-wrap: anywhere; }
+.arsenal-material-description { flex-basis: 100%; max-height: 12rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }

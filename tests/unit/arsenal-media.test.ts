@@ -22,6 +22,7 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     id: audioId, name: '叫卖', kind: 'audio', relativePath: 'assets/voice.wav',
     mimeType: 'audio/wav', durationMs: 23000, metadata: { status: 'ready', warnings: [] },
   }] });
+  let mediaDetached = true;
   const library = vi.fn(async (request: ResourceLibraryNativeRequest) => {
     if (request.kind === 'media-import' && request.sourceVersion === 'v2') return {
       status: 'media-import', result: { ok: true, status: 'completed', project, projectChanged: false, baseRevision: 0, savedRevision: 0,
@@ -38,6 +39,8 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
       target: { kind: 'scene', sourceTimelineIndex: 0, frameCount: 1, selectedFrameIndex: 0 } } };
     if (op.kind === 'media') return { status: 'fla-symbols', result: { kind: 'media', skipped: 0, next: null,
       items: [{ ...video, kind: 'video', related: ['夜市/风车.fla'] }, { ...sound, kind: 'audio' }, { ...movie, kind: 'video' }] } };
+    if (op.kind === 'shelf' && op.action.type === 'material-attach') { mediaDetached = false; return { status: 'fla-symbols', result: { kind: 'material-links', materials: [] } }; }
+    if (op.kind === 'shelf' && op.action.type === 'material-links') return { status: 'fla-symbols', result: { kind: 'material-links', materials: [{ relativePath: '夜市/风车.fla', sourceVersion: 'v3', kind: 'source', detached: mediaDetached, comparisons: [] }] } };
     if (op.kind === 'media-preview') return { status: 'fla-symbols', result: { kind: 'media-preview',
       ...(op.sourceVersion === 'v2' ? { audioBase64: 'AAAA', mimeType: 'audio/wav', durationMs: 23000,
           previewRange: op.auditionRange ? { startMs: 22000, endMs: 23000 } : { startMs: 0, endMs: 20000 } }
@@ -168,6 +171,9 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     expect(host.querySelector<HTMLElement>('[aria-label="影音列表"]')?.hidden).toBe(false);
     expect(button('叫卖.wav')).toBeTruthy();
     await act(async () => button('风车.gif').click());
+    await act(async () => button('关联材料').click());
+    expect(button('查看文件中的元件')).toBeUndefined();
+    await act(async () => button('恢复关联').click());
     await act(async () => button('查看文件中的元件').click());
     expect(library).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: 'token',
       operation: { kind: 'search', search: '', file: '夜市/风车.fla' } });

@@ -16,6 +16,7 @@ import { AnimatedPicturePlayer } from './AnimatedPicturePlayer';
 import { AssetAudioPreview } from './AssetAudioPreview';
 import { applyAssetImportResponse } from './applyAssetImportResponse';
 import { leaf } from './FlaPictureGrid';
+import { ArsenalMaterialLinks } from './ArsenalMaterialLinks';
 import './arsenal-media.css';
 
 type Page = Extract<FlaLibraryResult, { kind: 'media' }>;
@@ -254,8 +255,8 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
         preview?.width && preview.width + ' × ' + preview.height].filter(Boolean).join(' · ')}</span>
     </div>
     <div className="fla-symbol-adopt">
-      {item.related?.map(file => <Button key={file} variant="secondary" disabled={scope.locked} title={file} onClick={() => onSource(file)}>
-        {item.related!.length === 1 ? '查看文件中的元件' : leaf(file)}</Button>)}
+      {kind === 'video' && <ArsenalMaterialLinks anchor={{ relativePath, sourceVersion }} invoke={invoke}
+        locked={scope.locked} onSource={onSource} />}
       <Button variant="secondary" aria-pressed={trim} disabled={scope.locked} onClick={() => {
         if (trim) setRange(undefined);
         else {

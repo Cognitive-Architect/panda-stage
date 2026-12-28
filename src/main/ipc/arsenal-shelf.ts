@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { ArsenalCardSchema, shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { ArsenalCardSchema, ArsenalMaterialActionSchema, shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult } from '../../shared/fla-library-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
 import { HashService } from '../services/HashService';
@@ -12,10 +12,11 @@ import { isLibraryDescendant } from './desktop-automation-library-index';
 import { actorKey, keyFor, sameSymbol, savedDigest, ShelfNotice, symbolExpression } from './arsenal-shelf-records';
 import { createAgentAccess } from './arsenal-access';
 import { transferShelf } from './arsenal-shelf-transfer';
+import { materialDetached, runMaterialLinks } from './arsenal-material-links';
 export { actorKey, ShelfNotice };
 
 type Selector = ReturnType<typeof createDesktopFlaInspectionJobs>['shelfSelection'];
-type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' }>;
+type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' | 'material-links' | 'material-description' }>;
 export type ArsenalShelf = ReturnType<typeof createArsenalShelf>;
 const groups = {
   all: '',
@@ -78,6 +79,10 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
         CREATE TABLE IF NOT EXISTS agent_visual_budget (root TEXT PRIMARY KEY, remaining INTEGER NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS agent_access (root TEXT PRIMARY KEY, level INTEGER NOT NULL, project TEXT) STRICT;
         CREATE TABLE IF NOT EXISTS agent_preview_blocks (root TEXT PRIMARY KEY) STRICT;
+        CREATE TABLE IF NOT EXISTS material_links (
+          root TEXT NOT NULL, source TEXT NOT NULL, companion TEXT NOT NULL, source_digest TEXT NOT NULL, companion_digest TEXT NOT NULL,
+          detached INTEGER NOT NULL, notes TEXT NOT NULL, PRIMARY KEY(root,source,companion,source_digest,companion_digest)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS saved_filters (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL,
           UNIQUE(root,category,query)
@@ -141,6 +146,12 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     select?: Selector): Promise<Response> {
     if (!path.isAbsolute(directory)) throw new ShelfNotice('请选择完整的素材目录。');
     const db = database();
+    if (action.type === 'material-links' || action.type === 'material-description' || action.type === 'material-note' ||
+        action.type === 'material-detach' || action.type === 'material-attach') {
+      return runMaterialLinks(db, await openLibraryRoot(directory), ArsenalMaterialActionSchema.parse(action),
+        file => source === 'director' || (access.canOperate(file, 2) && mayPreview(file)), select, undefined,
+        file => source === 'director' || (access.canOperateLexical(file, 2) && mayPreview(file)));
+    }
     const remembered = path.resolve(directory);
     const saved = () => db.prepare('SELECT 1 FROM choices WHERE root=? UNION ALL SELECT 1 FROM saved_filters WHERE root=? LIMIT 1')
       .get(remembered, remembered);
@@ -334,5 +345,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
   const transfer = (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal) =>
     transferShelf(database(), root, action, signal);
   return { ...access, run, actors, transfer, mayPreview, setAgentPreview, mayPreviewPath,
+    materialDetached: async (directory: string, source: Parameters<typeof materialDetached>[2], companion: Parameters<typeof materialDetached>[3]) =>
+      materialDetached(database(), await openLibraryRoot(directory), source, companion),
     mayTransferCovers: (root: string) => mayPreviewPath(root, true), close() { handle?.close(); handle = undefined; } };
 }

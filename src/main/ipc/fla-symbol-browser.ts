@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { splitSelectedSourceVersion } from '../services/selected-source-version';
 import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
@@ -167,7 +168,7 @@ async function ready(read: () => DesktopAutomationResult, signal: AbortSignal) {
 export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGenerator?: () => ThumbnailGenerator,
   index?: Parameters<typeof searchDesktopLibrary>[2], pictures: PictureServices = {}): FlaSymbolBrowser {
   const thumbnails = new Set<AbortController>();
-  let active: { id: string; directory: string; relativePath: string; jobs: Jobs; sequenceId?: string } | undefined;
+  let active: { id: string; directory: string; relativePath: string; sourceVersion: string; archiveEntry?: string; jobs: Jobs; sequenceId?: string } | undefined;
   let controller: AbortController | undefined;
   let rehearsal: { previewId: string; sequenceId: string; signal: AbortSignal } | undefined;
   function close() {
@@ -346,7 +347,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           frameIndex: operation.frameIndex }, signal, jobs.start));
         const id = z.uuid().parse(started.jobId);
         if (signal.aborted) { jobs.cancelSymbol(id); return null; }
-        active = { id, directory, relativePath, jobs };
+        active = { id, directory, relativePath, sourceVersion, archiveEntry, jobs };
       } else if (operation.kind === 'frame') {
         data(jobs.changeSymbolFrame(operation.jobId, operation.previewId, operation.frameIndex));
       }
@@ -357,8 +358,21 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         if (operation.previewId !== previewId || !active || !isPairedPreview(active.relativePath, operation.relativePath)) {
           throw Error('配图与当前来源不匹配。');
         }
-        return { kind: 'companion', ...await libraryPictureCover({ root: directory, relativePath: operation.relativePath,
-          expectedSource: operation.sourceVersion }, getGenerator?.() ?? pictures.thumbnail, signal, pictures.media) };
+        if (pictures.shelf && await pictures.shelf.materialDetached(directory,
+          { relativePath: active.relativePath, sourceVersion: active.sourceVersion, archiveEntry: active.archiveEntry },
+          { relativePath: operation.relativePath, sourceVersion: operation.sourceVersion })) {
+          throw Error('该配图已解除关联，可从资源库独立查看。');
+        }
+        const ref = { root: directory, relativePath: operation.relativePath, expectedSource: operation.sourceVersion };
+        const pin = async () => {
+          const result = await resolveLibrarySource(ref, true, new HashService(), signal);
+          if (result.reason) throw Error(previewFailureMessage(result.reason));
+          return splitSelectedSourceVersion(result.selectedVersion).digest!;
+        };
+        const companionDigest = await pin();
+        const cover = await libraryPictureCover(ref, getGenerator?.() ?? pictures.thumbnail, signal, pictures.media);
+        if (await pin() !== companionDigest) throw Error('素材版本已变化，请重新预览。');
+        return { kind: 'companion', ...cover, companionDigest };
       }
       if (operation.kind !== 'prepare' && operation.kind !== 'rehearse') {
         const modes: Extract<FlaLibraryResult, { kind: 'preview' }>['modes'] = ['snapshot'];

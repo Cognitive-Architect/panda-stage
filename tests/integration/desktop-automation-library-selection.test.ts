@@ -154,6 +154,65 @@ function inspector() {
   } as unknown as FlaParserWindowManager);
 }
 
+it('records the inspected frame against a companion version on the shared shelf and detaches without deleting either file', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-material-preview-'));
+  const source = await twoActors();
+  const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const service = inspector();
+  const snapshots = new FlaStaticSnapshotRenderSession({
+    sourceLookup: { getSource: id => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    } },
+    rasterizer: { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
+      cancel: () => false, close: () => undefined },
+  });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+  const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+  const generate = vi.fn(async (_input: string, output: string) => { await writeFile(output, pngBytes); });
+  const browser = createFlaSymbolBrowser(() => jobs, () => ({ generate }), undefined,
+    { thumbnail: { generate }, shelf });
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null,
+    flaInspection: jobs, libraryShelf: shelf });
+  try {
+    await writeFile(path.join(dir, '灯影.fla'), source);
+    await writeFile(path.join(dir, '灯影.png'), pngBytes);
+    const found = await browser.read(dir, { kind: 'search', search: '乙 背面' });
+    if (found?.kind !== 'page') throw Error('Expected page.');
+    const { relativePath, sourceVersion, libraryItemName, companions } = found.items[0]!;
+    const item = await browser.read(dir, { kind: 'inspect', relativePath, sourceVersion, libraryItemName });
+    if (item?.kind !== 'preview') throw Error('Expected preview.');
+    const companion = companions![0]!;
+    const compare = { kind: 'companion', jobId: item.jobId, previewId: item.previewId, ...companion } as const;
+    const paired = await browser.read(dir, compare);
+    expect(paired).toMatchObject({ kind: 'companion', pngBase64: Buffer.from(pngBytes).toString('base64') });
+    if (paired?.kind !== 'companion') throw Error('Expected companion.');
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    const sourceFile = { relativePath, sourceVersion };
+    expect((await run('library.shelf', { root: dir, action: { type: 'material-note', source: sourceFile, companion,
+      jobId: item.jobId, previewId: item.previewId, companionDigest: paired.companionDigest, text: '元件与整图不同' } })).data).toMatchObject({
+      kind: 'material-links', materials: [{ comparisons: [{ target: { libraryItemName, frameIndex: 0, frameCount: item.target.frameCount },
+        text: '元件与整图不同' }] }],
+    });
+    expect(await browser.read(dir, { kind: 'shelf', action: { type: 'material-links', anchor: companion } }))
+      .toMatchObject({ kind: 'material-links', materials: [{ relativePath, detached: false }] });
+    await browser.read(dir, { kind: 'shelf', action: { type: 'material-detach', source: sourceFile, companion } });
+    await expect(browser.read(dir, compare)).rejects.toThrow(/解除关联/u);
+    expect(await browser.read(dir, { kind: 'thumbnail', ...companion }))
+      .toMatchObject({ kind: 'thumbnail', pngBase64: Buffer.from(pngBytes).toString('base64') });
+    expect(await readFile(path.join(dir, relativePath))).toEqual(source);
+    expect(await readFile(path.join(dir, companion.relativePath))).toEqual(Buffer.from(pngBytes));
+    expect(await browser.read(dir, { kind: 'prepare', jobId: item.jobId, previewId: item.previewId, mode: 'snapshot' }))
+      .toMatchObject({ kind: 'ready', prepared: { target: item.target } });
+  } finally {
+    browser.close(); await close(); snapshots.close(); shelf.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it('isolates an oversized stage only for library selection and preserves the original source receipt', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-library-only-'));
   const file = path.join(dir, 'large.fla');
@@ -713,7 +772,7 @@ it('carries the full library path from stage search through inspection to an ind
     const compare = { kind: 'companion', jobId: item.jobId, previewId: item.previewId, ...companion } as const;
     await expect(browser.read(dir, { ...compare, relativePath: 'batch-id-1.png' })).rejects.toThrow();
     const pairedResult = FlaLibraryResultSchema.parse(await browser.read(dir, compare));
-    expect(pairedResult).toEqual({ kind: 'companion', pngBase64: Buffer.from(pngBytes).toString('base64') });
+    expect(pairedResult).toEqual({ kind: 'companion', pngBase64: Buffer.from(pngBytes).toString('base64'), companionDigest: expect.stringMatching(/^[0-9a-f]{64}$/u) });
     await writeFile(paired, 'updated');
     await expect(browser.read(dir, compare)).rejects.toThrow();
     expect(generate).toHaveBeenCalledTimes(1);

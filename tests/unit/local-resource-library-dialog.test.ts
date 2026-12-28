@@ -19,6 +19,8 @@ it('looks up a symbol by board code, previews another frame and places only on e
     companions: [{ relativePath: 'folder/item.png', sourceVersion: 'pic1' }],
     code: '0000ABCD', location: 'nested', stageOwner: '大侠', frame: 30, layer: '演员', scene: '外景', occurrences: 1 };
   let waitForFrame: Promise<void> | undefined;
+  let detached = false;
+  let rejectKeep = false;
   const submitted = vi.fn(async (request: ResourceLibraryNativeRequest) => {
     if (request.kind === 'resume') return { status: 'catalog', directoryName: '动画', libraryToken: token, entries: [] };
     if (request.kind !== 'fla-symbols') throw Error('Unexpected request.');
@@ -34,15 +36,24 @@ it('looks up a symbol by board code, previews another frame and places only on e
     if (op.kind === 'motion') return { status: 'fla-symbols', result: { kind: 'motion',
       frameIndex: Math.round(op.position * 59), frameCount: 60, pngBase64: 'EEEE' } };
     if (op.kind === 'shelf') {
+      if (op.action.type === 'material-note') return { status: 'fla-symbols', result: { kind: 'material-links', materials: [] } };
+      if (op.action.type === 'material-attach') { detached = false; return { status: 'fla-symbols', result: { kind: 'material-links', materials: [] } }; }
+      if (op.action.type === 'material-detach') { detached = true; return { status: 'fla-symbols', result: { kind: 'material-links', materials: [] } }; }
+      if (op.action.type === 'material-description') return { status: 'fla-symbols', result: { kind: 'material-description', text: '<script>作者说明</script>' } };
+      if (op.action.type === 'material-links' && op.action.anchor.relativePath === item.companions[0].relativePath) return { status: 'fla-symbols', result: { kind: 'material-links', materials: [{ relativePath: item.relativePath, sourceVersion: item.sourceVersion, kind: 'source', detached, comparisons: [] }] } };
+      if (op.action.type === 'material-links') return { status: 'fla-symbols', result: { kind: 'material-links', materials: [
+        { ...item.companions[0], kind: 'preview', detached, comparisons: [] },
+        { relativePath: 'item.md', sourceVersion: 'md', kind: 'description', detached: false, comparisons: [] },
+      ] } };
       if (op.action.type === 'cover') return { status: 'fla-symbols', result: { kind: 'thumbnail', pngBase64: 'DDDD' } };
-      const card = { id: version, source: 'agent', candidate: item, decision: 'keep', frameIndex: 1, frameCount: 60,
+      const card = { id: version, source: 'agent', candidate: item, decision: rejectKeep ? 'exclude' : 'keep', frameIndex: 1, frameCount: 60,
         favorite: false, approved: false, note: '旧批注', tags: [], ...(op.action.type === 'edit' ? op.action.change : {}) };
       return { status: 'fla-symbols', result: { kind: 'shelf', items: [card], next: null } };
     }
     if (op.kind === 'visual') return { status: 'fla-symbols', result: { kind: 'pictures', method: 'browse', scanned: 1,
       skipped: 0, next: null, items: [{ ...item.companions[0], related: [item.relativePath] }] } };
     if (op.kind === 'thumbnail') return { status: 'fla-symbols', result: { kind: 'thumbnail', pngBase64: 'CCCC' } };
-    if (op.kind === 'companion') return { status: 'fla-symbols', result: { kind: 'companion', pngBase64: 'BBBB' } };
+    if (op.kind === 'companion') return { status: 'fla-symbols', result: { kind: 'companion', pngBase64: 'BBBB', companionDigest: 'a'.repeat(64) } };
     if (op.kind === 'rehearse') return { status: 'fla-symbols', result: { kind: 'rehearsal', sequenceId: version,
       fps: 30, canvas: { width: 120, height: 60 }, frames: Array.from({ length: 60 }, (_, frameIndex) => ({
         frameIndex, x: frameIndex, y: 0, width: 60, height: 60, pngBase64: frameIndex === 0 ? 'EEEE' : 'FFFF',
@@ -98,12 +109,31 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(document.querySelector('img[alt="乙/背面"]')?.getAttribute('src')).toBe('data:image/png;base64,AAAA');
     const difference = document.querySelector<HTMLInputElement>('input[aria-label="对照差异"]')!;
     expect(difference).toBeTruthy();
+    rejectKeep = true;
     difference.value = '袖口颜色不同';
     await act(async () => button('记入选集').click());
-    expect(submitted).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: token,
-      operation: { kind: 'shelf', action: { type: 'edit', id: version, expected: { note: '旧批注', decision: 'keep' },
-        change: { note: '旧批注\n对照 第1/60帧 · item.png · 袖口颜色不同' } } } });
+    expect(document.body.textContent).toContain('差异已保存、当前帧未加入选集');
     expect(difference.value).toBe('');
+    rejectKeep = false;
+    difference.value = '袖口颜色不同';
+    await act(async () => button('记入选集').click());
+    expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token, operation: {
+      kind: 'shelf', action: { type: 'material-note', source: { relativePath: item.relativePath, sourceVersion: item.sourceVersion,
+        archiveEntry: undefined }, companion: item.companions[0], jobId: entryId, previewId: version, companionDigest: 'a'.repeat(64), text: '袖口颜色不同' },
+    } });
+    expect(submitted).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: token,
+      operation: { kind: 'shelf', action: { type: 'keep', jobId: entryId, previewId: version } } });
+    expect(submitted.mock.calls.some(([request]) => request.kind === 'fla-symbols' && request.operation.kind === 'shelf' &&
+      request.operation.action.type === 'edit')).toBe(false);
+    expect(difference.value).toBe('');
+    await act(async () => button('关联材料').click());
+    await act(async () => button('读说明').click());
+    expect(document.querySelector('.arsenal-material-description')?.textContent).toBe('<script>作者说明</script>');
+    expect(document.querySelector('.arsenal-material-description script')).toBeNull();
+    await act(async () => button('解除关联').click());
+    expect(button('对照同名 PNG')).toBeUndefined();
+    expect(document.querySelector('img[alt="同名 PNG"]')).toBeNull();
+    expect(document.querySelector('img[alt="乙/背面"]')).toBeTruthy();
     await act(async () => button('下一帧').click());
     expect(submitted).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: token,
       operation: { kind: 'frame', jobId: entryId, previewId: version, frameIndex: 1 } });
@@ -205,6 +235,9 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(document.querySelector('output')?.textContent).toContain('2 / 60');
     await act(async () => button('浏览图片').click());
     await act(async () => button('item.png').click());
+    await act(async () => button('关联材料').click());
+    expect(button('查看文件中的元件')).toBeUndefined();
+    await act(async () => button('恢复关联').click());
     await act(async () => button('查看文件中的元件').click());
     expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token,
       operation: { kind: 'search', search: '', file: item.relativePath, includeLibrary: true } });

@@ -19,6 +19,7 @@ import { ArsenalStage, type ShotTrial } from './ArsenalStage';
 import { trialPlacement, type TrialBox } from './arsenalStaging';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { ArsenalPreview } from './ArsenalPreview';
+import { ArsenalMaterialLinks } from './ArsenalMaterialLinks';
 import './fla-symbol-browser.css';
 
 type Preview = Extract<FlaLibraryResult, { kind: 'preview' }>;
@@ -94,6 +95,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [selected, setSelected] = useState<FlaLibraryCandidate>();
   const [preview, setPreview] = useState<Preview>();
   const [paired, setPaired] = useState<Companion>();
+  const [detached, setDetached] = useState<Set<string>>(new Set());
   const pairedMs = useRef(0);
   const [frame, setFrame] = useState(0);
   const [mode, setMode] = useState<Mode>('graphic');
@@ -302,7 +304,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   async function show(item: FlaLibraryCandidate, index?: number, savedFrame?: number,
     reconnect?: () => Promise<FlaLibraryCandidate>) {
     const id = restart('preview');
-    if (index === undefined) { setSelected(item); setSavedStill(undefined); setPreview(undefined); setPaired(undefined); }
+    if (index === undefined) { setSelected(item); setSavedStill(undefined); setPreview(undefined); setPaired(undefined); setDetached(new Set()); }
     try {
       if (reconnect) {
         setFrame(savedFrame ?? 0);
@@ -337,8 +339,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       failed(e, id);
     } finally { finish(id); }
   }
-  async function compare(relativePath?: string) {
-    const file = selected?.companions?.find(item => item.relativePath === relativePath);
+  async function compare(relativePath?: string, exactFile?: Pick<FlaLibraryCandidate, 'relativePath' | 'sourceVersion'>) {
+    const file = exactFile ?? selected?.companions?.find(item => item.relativePath === relativePath);
     setPaired(undefined);
     pairedMs.current = 0;
     if (!file || !preview || activity) return;
@@ -410,32 +412,44 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     } catch (e) { failed(e, id); }
     finally { if (id === generation.current) setBusy(false); finish(id); }
   }
-  async function keep(difference?: string) {
+  async function keep(comparisonText?: string) {
     if (!preview || activity) return;
     const id = restart('prepare');
+    let noteSaved = false;
+    const partial = (notKept = false) => {
+      if (id === generation.current) setError(notKept ? '差异已保存、当前帧未加入选集。可重试加入选集，不会重复记录差异。'
+        : '差异已保存、当前帧是否加入选集尚未确认。请核对选集后重试，不会重复记录差异。');
+    };
     try {
+      if (comparisonText && selected && paired) {
+        const material = await invoke({ kind: 'shelf', action: { type: 'material-note',
+          source: { relativePath: selected.relativePath, sourceVersion: selected.sourceVersion, archiveEntry: selected.archiveEntry },
+          companion: { relativePath: paired.relativePath, sourceVersion: paired.sourceVersion },
+          jobId: preview.jobId, previewId: preview.previewId, companionDigest: paired.companionDigest, ...(paired.frameCount ? { companionTimeMs: pairedMs.current } : {}),
+          text: comparisonText } });
+        if (id !== generation.current) return;
+        if (material?.kind !== 'material-links') throw Error('未保存关联差异。');
+        noteSaved = true;
+      }
       const result = await invoke({ kind: 'shelf', action: { type: 'keep', jobId: preview.jobId, previewId: preview.previewId } });
-      if (id !== generation.current || result?.kind !== 'shelf') return;
+      if (id !== generation.current) return;
+      if (result?.kind !== 'shelf') { if (noteSaved) partial(); return noteSaved; }
       const saved = result.items[0];
       if (saved?.decision !== 'keep' && saved?.decision !== 'locked') {
+        if (noteSaved) { partial(true); return true; }
         setError('该帧已有选集决定，请在选集中恢复。');
         return;
       }
       setKept(preview.previewId);
       setShelfRevision(n => n + 1);
-      if (difference && !saved.note.split('\n').includes(difference)) {
-        const note = [saved.note, difference].filter(Boolean).join('\n');
-        if (note.length > 1000) throw Error('该帧已保留，批注超出 ' + (note.length - 1000) + ' 字，请缩短差异记录。');
-        const edited = await invoke({ kind: 'shelf', action: { type: 'edit', id: saved.id,
-          expected: { note: saved.note, decision: saved.decision }, change: { note } } });
-        if (id !== generation.current || edited?.kind !== 'shelf') return;
-        setShelfRevision(n => n + 1);
-      }
       return true;
-    } catch (e) { failed(e, id); }
+    } catch (e) {
+      if (noteSaved) { partial(); return true; }
+      failed(e, id);
+    }
     finally { finish(id); }
   }
-  const companions = selected?.companions ?? [];
+  const companions = selected?.companions?.filter(item => !detached.has(item.relativePath)) ?? [];
   const locked = mediaBusy || activity === 'commit' || activity === 'prepare';
   const wide = expanded && !docked;
   const viewingShelf = shelf;
@@ -698,8 +712,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
                 timedVideo={!!picturePreview?.frameCount} animatedImage={!!picturePreview?.animatedImage} locked={locked || !!activity} />}
               {cover && editableSvg && <PlaceEditableSvg key={'svg:' + pictureKey(chosen)} file={pictureFile(chosen)}
                 invoke={invoke} onBusy={mediaScope.onBusy} locked={locked || !!activity} />}
-              {chosen.related.map(file => <Button key={file} disabled={!!activity} title={file}
-                onClick={() => scopeTo(file)}>{chosen.related.length === 1 ? '查看文件中的元件' : leaf(file)}</Button>)}
+              <ArsenalMaterialLinks key={pictureKey(chosen)} anchor={pictureFile(chosen)} invoke={invoke} locked={locked || !!activity}
+                onSource={scopeTo} />
             </div>
           </>}
         </section> :
@@ -744,18 +758,29 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             </select>}
           </div>
           <div className="fla-symbol-adopt">
+            <ArsenalMaterialLinks key={JSON.stringify([selected.relativePath, selected.sourceVersion, selected.archiveEntry])}
+              anchor={selected} invoke={invoke} locked={!!activity} onCompare={file => void compare(file.relativePath, file)}
+              onLinks={rows => {
+                setDetached(previous => {
+                  const current = new Set(previous);
+                  for (const row of rows) {
+                    if (row.detached) current.add(row.relativePath);
+                    else current.delete(row.relativePath);
+                  }
+                  return current;
+                });
+                if (paired && rows.some(row => row.detached && row.relativePath === paired.relativePath)) setPaired(undefined);
+              }} />
             {paired && <form className="fla-symbol-comparison" key={preview.previewId + paired.relativePath} onSubmit={event => {
               event.preventDefault();
               const field = event.currentTarget.elements.namedItem('difference') as HTMLInputElement;
               const text = field.value.trim();
               if (!text || activity || frame !== preview.target.selectedFrameIndex) return;
-              const stamp = paired.frameCount ? ' @ ' + pairedMs.current + ' ms' : '';
-              const label = '对照 第' + (frame + 1) + '/' + preview.target.frameCount + '帧 · ' + leaf(paired.relativePath) + stamp;
-              void keep(label + ' · ' + text).then(saved => { if (saved) field.value = ''; });
+              void keep(text).then(saved => { if (saved) field.value = ''; });
             }}>
               <input name="difference" aria-label="对照差异" placeholder="对照差异" maxLength={400} required disabled={!!activity} />
               <Button type="submit" variant="secondary" disabled={!!activity || frame !== preview.target.selectedFrameIndex}
-                title="保留当前帧并追加到批注">记入选集</Button>
+                title="保留当前帧并记录关联差异">记入选集</Button>
             </form>}
             {!trial && mode === 'sequence' && preview.target.frameCount > 1 &&
               <ArsenalFrameClip preview={preview} value={clip} onChange={setClip} onSeek={seek} disabled={!!activity} />}

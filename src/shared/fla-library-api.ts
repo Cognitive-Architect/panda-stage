@@ -79,7 +79,35 @@ export const ArsenalTransferReportSchema = z.strictObject({
 });
 export type ArsenalTransferReport = z.infer<typeof ArsenalTransferReportSchema>;
 const Patch = z.strictObject({ id: z.uuid(), change: Feedback.partial(), expected: Feedback.partial().optional() });
+// A companion is a suggested file relation, not proof of matching content.
+export const ArsenalMaterialIdentity = z.strictObject({ ...FileIdentity,
+  archiveEntry: CandidateIdentity.archiveEntry });
+const MaterialCompanion = z.strictObject(FileIdentity);
+const ComparisonTarget = z.strictObject({ libraryItemName: CandidateIdentity.libraryItemName.optional(),
+  sourceTimelineIndex: SceneIndex.optional(), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(),
+}).refine(t => oneTimeline(t) && t.frameIndex < t.frameCount);
+const MaterialComparison = z.strictObject({ target: ComparisonTarget, companionTimeMs: z.number().nonnegative().optional(),
+  text: z.string().trim().min(1).max(400) });
+export const ArsenalMaterialActionSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('material-links'), anchor: ArsenalMaterialIdentity, offset: z.int().nonnegative().optional(),
+    comparisonOffset: z.int().nonnegative().optional() }),
+  z.strictObject({ type: z.literal('material-description'), file: MaterialCompanion }),
+  z.strictObject({ type: z.literal('material-note'), source: ArsenalMaterialIdentity, companion: MaterialCompanion,
+    ...Selection, companionDigest: z.string().regex(/^[0-9a-f]{64}$/u), companionTimeMs: MaterialComparison.shape.companionTimeMs, text: MaterialComparison.shape.text }),
+  z.strictObject({ type: z.literal('material-detach'), source: ArsenalMaterialIdentity, companion: MaterialCompanion }),
+  z.strictObject({ type: z.literal('material-attach'), source: ArsenalMaterialIdentity, companion: MaterialCompanion }),
+]);
+export type ArsenalMaterialAction = z.infer<typeof ArsenalMaterialActionSchema>;
+export type ArsenalMaterialFile = z.infer<typeof ArsenalMaterialIdentity>;
+export const ArsenalMaterialResultSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('material-links'), materials: z.array(ArsenalMaterialIdentity.extend({
+    kind: z.enum(['source', 'preview', 'description']), detached: z.boolean(),
+    comparisons: z.array(MaterialComparison).max(8), nextComparisonOffset: z.int().nonnegative().optional(),
+  })).max(48), next: z.int().nonnegative().optional() }),
+  z.strictObject({ kind: z.literal('material-description'), text: z.string().max(65_536) }),
+]);
 export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
+  ...ArsenalMaterialActionSchema.options,
   z.strictObject({ type: z.literal('access') }),
   z.strictObject({ type: z.literal('list'), group: ShelfGroup.optional(), query: FilterText.optional(),
     offset: z.int().nonnegative().optional() }),
@@ -200,7 +228,7 @@ const CoverData = { pngBase64: z.base64(), frameCount: LibraryMediaPreview.shape
 export const LibraryVisualLimitationSchema = z.enum(['IMAGE_MODEL_FAILED', 'TEXT_MODEL_FAILED', 'TEXT_MODEL_UNAVAILABLE',
   'LOW_DISK_VISUAL_PAUSED', 'VISUAL_WORKLOAD_PAUSED']);
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
-  ArsenalProfileSchema, Rehearsal,
+  ArsenalProfileSchema, Rehearsal, ...ArsenalMaterialResultSchema.options,
   z.strictObject({ kind: z.literal('source-retrieved'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), items: z.array(LibraryMediaItem).max(48), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('media-preview'), ...LibraryMediaPreview.shape }),
@@ -225,7 +253,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
     skipped: z.int().nonnegative(), next: Cursor.nullable() }),
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
     pngBase64: z.base64(), modes: z.array(Mode).max(3), suggestedClip: FlaFrameIntervalSchema.optional() }),
-  z.strictObject({ kind: z.literal('companion'), ...CoverData }),
+  z.strictObject({ kind: z.literal('companion'), ...CoverData, companionDigest: z.string().regex(/^[0-9a-f]{64}$/u) }),
   z.strictObject({ kind: z.literal('ready'), prepared: Prepared }),
 ]);
 export type FlaLibraryOperation = z.infer<typeof FlaLibraryOperationSchema>;
