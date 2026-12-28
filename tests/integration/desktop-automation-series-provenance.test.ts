@@ -48,6 +48,61 @@ async function stagePerformance(projects: ProjectService, root: string) {
   return { actor, actionId, action, event, staged, image };
 }
 
+it('does not disclose withdrawn recommendations from a combined story evidence query at its final series read', async () => {
+  const folder = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-story-recommendation-race-')));
+  try {
+    const projects = new ProjectService(), root = path.join(folder, 'episode.pandastage');
+    const { actor, actionId, event, staged } = await stagePerformance(projects, root);
+    const series = createDesktopAutomationSeries({ userData: folder });
+    // The production owner rechecks saved records, including mutations by a
+    // separately opened owner on the same durable profile.
+    const writer = createDesktopAutomationSeries({ userData: folder });
+    const send = (command: Spec) => series({ name: 'series.continuity', seriesId: 'story-race', ...command });
+    const data = async (command: Spec) => {
+      const result = await send(command);
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    await data({ action: 'link-episode', episode: { episodeId: 'e1', projectId: staged.id, projectRoot: root,
+      productionOrder: 1, label: '单集', story: { start: 0, end: 1000 } } });
+    await data({ action: 'bind', binding: { identityId: 'hero', label: '角色', kind: 'character', episodeId: 'e1', objectId: actor.id } });
+    const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: event.id, startMs: 100, endMs: 300 };
+    await data({ action: 'save-resource', resource: { selection, id: 'private-action', episodeId: 'e1',
+      kind: 'character-action', resourceId: actionId, status: 'unused-candidate', recordedBy: '导演', suitability: '表演' },
+      sourceLocation: { shotId: IDS.shot, timeMs: 0 } });
+    const { definitionHash, performanceHash } = await data({ action: 'review-performance', resourceRecordId: 'private-action' });
+    const note = '未授权后不可泄漏的审核理由';
+    await data({ action: 'approve-resource', resourceRecordId: 'private-action', expectedDefinitionHash: String(definitionHash),
+      expectedPerformanceHash: String(performanceHash), approval: { director: '导演', scope: { kind: 'work', episodeId: 'e1' },
+        performance: { ...selection, reasonAuthor: '导演', purpose: '表演', conditions: '原速', comparisonId: 'review', usage: 'example' }, note } });
+    const query: Spec = { action: 'query', episodeId: 'e1', storyTime: 150, identityIds: ['hero'],
+      storyEvidencePin: true, recommendResources: true };
+    expect(await send(query)).toMatchObject({ ok: true, data: { storyEvidenceToken: expect.any(String),
+      recommendations: [{ approval: { note } }] } });
+    const storage = await import('../../src/main/services/fla-commit-primitives');
+    const original = storage.readBoundedJsonFile;
+    let reads = 0, withdrew = false;
+    const read = vi.spyOn(storage, 'readBoundedJsonFile').mockImplementation((async (...args: Parameters<typeof original>) => {
+      // Read #1 starts the query, #2 checks the approved presentation, #3
+      // is the final story barrier that used to forget that earlier approval.
+      if (String(args[0]).endsWith('creative-studio-continuity.json') && ++reads === 3) {
+        const result = await writer({ name: 'series.continuity', seriesId: 'story-race', action: 'withdraw-approval',
+          resourceRecordId: 'private-action' });
+        expect(result).toMatchObject({ ok: true, data: { withdrawn: true } });
+        withdrew = true;
+      }
+      return original(...args);
+    }) as typeof original);
+    try {
+      const stale = await send(query);
+      expect(withdrew).toBe(true);
+      expect(stale).toMatchObject({ ok: false });
+      expect(JSON.stringify(stale)).not.toContain(note);
+    } finally { read.mockRestore(); }
+    expect(await send(query)).toMatchObject({ ok: true, data: { storyEvidenceToken: expect.any(String), recommendations: [] } });
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
 it('proves a real saved Action use and preserves it across approval withdrawal, source changes and migration', async () => {
   const folder = await mkdtemp(path.join(tmpdir(), 'panda-series-provenance-'));
   try {
@@ -1353,7 +1408,7 @@ it('orders only verified approved experience by explicit repetition intent and n
   try {
     const projects = new ProjectService();
     const live: { editor?: { project: Awaited<ReturnType<typeof stagePerformance>>['staged']; revision: number; openInstanceId: number; dirty: boolean } } = {};
-    const series = createDesktopAutomationSeries({ userData: path.join(folder, 'app'), readLiveOpeningSnapshot: () => live.editor });
+    const series = createDesktopAutomationSeries({ userData: path.join(folder, 'app'), readLiveOpeningSnapshot: () => live.editor ?? null });
     // Exercise the real command schema, as CLI and Workbench both do before dispatch.
     const send = async (command: Record<string, unknown>) => {
       const result = await series(DesktopSeriesCommandSchema.parse({ name: 'series.continuity', seriesId: 'series', ...command }));

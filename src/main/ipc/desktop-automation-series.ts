@@ -1594,22 +1594,22 @@ export function createDesktopAutomationSeries(options: {
   }
 
   /** Check the exact evidence of all returned rows together after their reads, not per source in isolation. */
-  async function currentPresentations(records: readonly PerformancePresentation[]) {
-    if (!records.length) return new Set<PerformancePresentation>();
-    const sources = new Set(records.flatMap(row => row.saved ? [row.saved.root] : []));
+  async function currentPresentationSnapshot(records: readonly PerformancePresentation[], extraRoots: readonly string[] = []) {
+    const sources = new Set([...records.flatMap(row => row.saved ? [row.saved.root] : []), ...extraRoots]);
     const check = async () => {
       const precedingWrites = tail;
       await precedingWrites;
       const latest = await read();
       const versions = new Map(await Promise.all([...sources].map(async root =>
-        [root, await projectFileVersion(root).catch(() => undefined)] as const)));
+        [root, await (extraRoots.includes(root) ? realpath(root).then(canonical => canonical === root ? projectFileVersion(root) : undefined)
+          : projectFileVersion(root)).catch(() => undefined)] as const)));
       return tail === precedingWrites ? { latest, versions } : undefined;
     };
     const settled = await check() ?? await check();
-    if (!settled) return new Set<PerformancePresentation>();
+    if (!settled) return undefined;
     const { latest, versions } = settled;
     const series = new Map(latest.series.map(row => [row.id, row]));
-    return new Set(records.filter(({ seriesId, work, episode, resource, saved }) => {
+    const valid = new Set(records.filter(({ seriesId, work, episode, resource, saved }) => {
       if (saved && versions.get(saved.root) !== saved.version) return false;
       const current = series.get(seriesId);
       const linked = (expected: Episode) => current?.episodes.some(row => row.episodeId === expected.episodeId &&
@@ -1617,6 +1617,12 @@ export function createDesktopAutomationSeries(options: {
       const record = current?.resources.find(row => row.id === resource.id && row.episodeId === episode.episodeId);
       return !!record && linked(work) && linked(episode) && fingerprint(record) === fingerprint(resource);
     }));
+    return { latest, versions, valid };
+  }
+
+  async function currentPresentations(records: readonly PerformancePresentation[]) {
+    if (!records.length) return new Set<PerformancePresentation>();
+    return (await currentPresentationSnapshot(records))?.valid ?? new Set<PerformancePresentation>();
   }
 
   async function latestPerformanceSeries(seriesId: string, sourceStillCurrent?: () => Promise<boolean>) {
@@ -2511,8 +2517,8 @@ export function createDesktopAutomationSeries(options: {
     }
     // Rejection reconstruction already runs in the write queue. For a read, publish
     // only proofs that still match after all saved-source and retained-text reads.
-    const valid = rejectionCandidates ? undefined :
-      await currentPresentations([...livePresentations.values(), ...retainedPresentations.values(), ...[...usageChecks.values()].flatMap(row => row.proofs)]);
+    const presentationProofs = [...livePresentations.values(), ...retainedPresentations.values(), ...[...usageChecks.values()].flatMap(row => row.proofs)];
+    const valid = rejectionCandidates ? undefined : await currentPresentations(presentationProofs);
     const live = ({ resourceRecordId }: { resourceRecordId: string }) =>
       !valid || valid.has(livePresentations.get(resourceRecordId)!);
     if (valid) {
@@ -2697,8 +2703,25 @@ export function createDesktopAutomationSeries(options: {
         facts: entry.facts.filter(row => requested.has(row.context.identityId)),
       });
       const captured = proof(series);
-      const latest = await latestPerformanceSeries(series.id);
-      if (!latest || proof(latest) !== captured) return reject('The scoped story evidence changed; query again.');
+      // A combined query can also disclose approved source names or private
+      // reasons. Check the declaration and already selected presentation proofs
+      // against one final store snapshot and its saved-source versions, rather
+      // than relying on the older presentation barrier. No new media is read.
+      const habitRoot = habitContextCurrent && current ? openingResult?.habitOpeningRoot : undefined;
+      const final = await currentPresentationSnapshot(presentationProofs, habitRoot ? [habitRoot] : []);
+      const latest = final?.latest.series.find(row => row.id === series.id);
+      const lostProof = valid?.size && [...valid].some(row => !final?.valid.has(row));
+      const liveOpening = habitRoot && command.openingSession;
+      const editor = liveOpening && habitRoot ? options.readLiveOpeningSnapshot?.(habitRoot) : undefined;
+      const staleHabit = habitRoot && (!final?.versions.get(habitRoot) ||
+        final.versions.get(habitRoot) !== opening?.habitOpeningVersion ||
+        (liveOpening && (!editor || editor.project.id !== liveOpening.projectId || editor.revision !== liveOpening.expectedRevision ||
+          editor.openInstanceId !== liveOpening.instanceId)));
+      if (!latest || proof(latest) !== captured || lostProof || staleHabit || (habitContextCurrent &&
+          (fingerprint(latest.bindings) !== fingerprint(series.bindings) || fingerprint(latest.resources) !== fingerprint(series.resources))) ||
+          (style && (fingerprint(latest.styleDecisions ?? []) !== fingerprint(series.styleDecisions ?? []) ||
+            fingerprint(latest.styleRejections ?? []) !== fingerprint(series.styleRejections ?? []))))
+        return reject('The scoped story or recommendation evidence changed; query again.');
       storyEvidenceToken = captured;
       boundIdentityIds = [...new Set(series.bindings.filter(row => row.episodeId === command.episodeId && requested.has(row.identityId))
         .map(row => row.identityId))];
