@@ -6,6 +6,7 @@ import { type Project } from '../models/project';
 import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { CharacterPartInstanceService } from './CharacterPartInstanceService';
 import { LayerService } from './LayerService';
+import { editShotTake, listShotTakes, preserveShotTakes } from './ShotTakeService';
 
 const parity = (m: { a: number; b: number; c: number; d: number }) => {
   const det = m.a * m.d - m.b * m.c;
@@ -17,9 +18,10 @@ const closePoint = (a: { x: number; y: number }, b: { x: number; y: number }) =>
 /** Two exact native frame observations, never a write or proof of continuity.
  * Whole-layer flip, Body Pose mirror and Action mirror remain separate owners.
  * The counterreflection is a disposable candidate, not a durable protection rule. */
-export function previewCharacterMirror(project: Project, input: {
+export type CharacterMirrorInput = {
   shotId: string; layerId: string; times: readonly [number, number]; protectedPartIds: readonly string[];
-}) {
+};
+export function previewCharacterMirror(project: Project, input: CharacterMirrorInput) {
   const { shotId, layerId, times } = input;
   const shot = project.shots.find(row => row.id === shotId);
   const layer = shot?.layers.find(row => row.id === layerId);
@@ -73,4 +75,23 @@ export function previewCharacterMirror(project: Project, input: {
   return { mirrored, protectedPreview, decisions, samples: times.map((timeMs, index) => ({
     timeMs, parts: original[index]!.map((row, i) => ({ ...row, flipped: flipped[index]![i]!.evidence, trial: final[index]![i]!.evidence })),
   })) };
+}
+
+/** Retain the concrete authored shot variant, not a rule for later automatic mirror changes.
+ * The normal Take editor owns switching, subsequent manual adjustments and preservation of originals. */
+export function retainCharacterMirrorCandidate(project: Project, input: CharacterMirrorInput) {
+  const plan = previewCharacterMirror(project, input);
+  const { shotId } = input;
+  const prior = listShotTakes(project, shotId);
+  const label = plan.decisions.some(row => row.status === 'manual') ? '镜像候选（待手调）' : '镜像候选';
+  let name = label;
+  for (let i = 2; prior?.some(row => row.name === name); i++) name = label + ' ' + i;
+  // Fork through the native Take owner, apply the exact visible variant,
+  // rebase the retained original, then return to that original as active.
+  const forked = editShotTake(project, shotId, { kind: 'fork', name });
+  const takes = listShotTakes(forked, shotId)!;
+  const alternate = takes.find(row => row.active)!;
+  const original = prior?.find(row => row.active) ?? takes.find(row => row.id !== alternate.id)!;
+  const changed = preserveShotTakes(forked, { ...forked, shots: plan.protectedPreview.shots });
+  return editShotTake(changed, shotId, { kind: 'switch', takeId: original.id });
 }

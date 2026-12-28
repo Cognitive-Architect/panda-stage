@@ -1,6 +1,6 @@
 import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { AdaptivePartsCharacter, Layer, Shot } from '../../../domain';
-import { previewCharacterMirror } from '../../../domain/services/CharacterMirrorPreview';
+import { previewCharacterMirror, retainCharacterMirrorCandidate } from '../../../domain/services/CharacterMirrorPreview';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -35,10 +35,24 @@ export function CharacterMirrorPreview({ snapshot, shot, layer, character, disab
   // Snapshot/selection/playhead changes expire the disposable candidate.
   }, [snapshot, shot.id, layer.id, selected, currentTimeMs, instance, scope, selection, characterMotionAutoKey, disabled, ids, second, setPreview]);
   const blocked = disabled || layer.locked || selected !== layer.id || !setPreview || Boolean(current && current !== owned.current);
+  function canRun() {
+    return !blocked && editorProjectStore.getSnapshot() === snapshot && editorProjectStore.getProjectInstanceId() === instance &&
+      shotStore.getCurrentShotId() === shot.id && selectionStore.getSelectedLayerId() === layer.id &&
+      timelineUiStore.getSnapshot().currentTimeMs === currentTimeMs;
+  }
+  function retain() {
+    if (!report || !canRun() || current !== owned.current || current?.project !== report.protectedPreview) return;
+    try {
+      const next = retainCharacterMirrorCandidate(snapshot.project, { shotId: shot.id, layerId: layer.id,
+        times: [currentTimeMs, second], protectedPartIds: ids });
+      editorProjectStore.updateProject(next, '保存独立镜像候选');
+      clearPreview(); setReport(undefined); setError('');
+    } catch (error) {
+      setError(error instanceof Error ? error.message : '候选未保存。');
+    }
+  }
   function run() {
-    if (blocked || editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance ||
-      shotStore.getCurrentShotId() !== shot.id || selectionStore.getSelectedLayerId() !== layer.id ||
-      timelineUiStore.getSnapshot().currentTimeMs !== currentTimeMs) return;
+    if (!canRun()) return;
     try {
       const plan = previewCharacterMirror(snapshot.project, { shotId: shot.id, layerId: layer.id,
         times: [currentTimeMs, second], protectedPartIds: ids });
@@ -65,7 +79,7 @@ export function CharacterMirrorPreview({ snapshot, shot, layer, character, disab
     if (!event.currentTarget.open) { clearPreview(); setReport(undefined); }
   }}>
     <summary>换朝向前：保护左右特征试看</summary>
-    <p>整体翻转、身体姿势镜像、动作镜像分别处理。这里仅试看整体翻转与所选图案局部反射，不写入工程。</p>
+    <p>整体翻转、身体姿势镜像、动作镜像分别处理。试看整体翻转与所选图案局部反射；确认另存前不写入工程。</p>
     <p>请手选文字、眼罩、伤疤、惯用手、武器或饰品。图案手性不等于人物自身左右、握点或接触正确。</p>
     <fieldset disabled={blocked}><legend>需要保护的原有部件</legend>
       {character.parts.map(part => <label key={part.partId}><input type="checkbox" checked={ids.includes(part.partId)}
@@ -80,11 +94,13 @@ export function CharacterMirrorPreview({ snapshot, shot, layer, character, disab
         <Button variant="secondary" disabled={blocked} onClick={() => show(snapshot.project)}>试看原样</Button>
         <Button variant="secondary" disabled={blocked} onClick={() => show(report.mirrored)}>试看整体翻转</Button>
         <Button variant="secondary" disabled={blocked} onClick={() => show(report.protectedPreview)}>试看图案反射候选</Button>
+        <Button variant="secondary" disabled={blocked || current?.project !== report.protectedPreview}
+          onClick={retain}>保存为独立镜像候选</Button>
         <Button variant="secondary" onClick={() => { clearPreview(); setReport(undefined); }}>结束试看</Button>
       </div>
-      <p role="status">只有画布当前帧是试看，第二时刻为原生基础几何检查（不含光效和镜后处理）。试看不保存；实际脚底、身高、重心、握剑、节奏和剧情身份须核对转身前后画面。</p>
+      <p role="status">只有画布当前帧是试看，第二时刻为原生基础几何检查（不含光效和镜后处理）。候选另存后在镜头方案中打开，再用原有部件、骨骼和握点工具手调；原版仍为当前方案。实际脚底、身高、重心、握剑、节奏和剧情身份须核对转身前后画面。</p>
       {report.decisions.map(row => <p key={row.partId}>{character.parts.find(p => p.partId === row.partId)?.displayName ?? row.partId}：
-        {row.status === 'trial' ? '两时刻图案手性与镜像中点成立；要永久采用请另备与朝向匹配的原件/造型后手调。' : row.reason}</p>)}
+        {row.status === 'trial' ? '两时刻图案手性与镜像中点成立；实际朝向、握点和过渡仍须手调核对。' : row.reason}</p>)}
       {report.samples.map(sample => <details key={sample.timeMs + ':' + report.samples.indexOf(sample)}>
         <summary>{sample.timeMs}ms 部件位置与手性</summary>
         {sample.parts.map(row => <div key={row.partId}>{row.name}：原样 {pos(row.evidence)}；整体 {pos(row.flipped)}；候选 {pos(row.trial)}</div>)}

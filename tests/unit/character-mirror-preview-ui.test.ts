@@ -2,7 +2,9 @@
 import { act, createElement, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
-import { CharacterService, LayerService } from '../../src/domain';
+import { CharacterMotionService, CharacterService, LayerService, ProjectSchema } from '../../src/domain';
+import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
+import { readShotTake } from '../../src/domain/services/RehearsalChanges';
 import { CharacterMirrorPreview } from '../../src/renderer/features/properties/CharacterMirrorPreview';
 import { CanvasPropertyPreviewContext, SetCanvasPropertyPreviewContext, type CanvasPropertyPreview } from '../../src/renderer/features/properties/CanvasPropertyPreview';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -44,10 +46,33 @@ it('presents only a disposable native candidate and expires on seek without undo
     expect(host.textContent).toContain('两时刻图案手性与镜像中点成立');
     await act(async () => button('试看原样').click());
     expect((displayed as CanvasPropertyPreview | null)?.project).toBe(snapshot.project);
+    expect(button('保存为独立镜像候选').disabled).toBe(true);
     await act(async () => timelineUiStore.seek(500, shot.durationMs));
     expect(displayed).toBeNull();
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    // Re-run at the second position, then retain the actual protected native candidate.
+    await act(async () => button('试看整体与图案反射').click());
+    await act(async () => button('保存为独立镜像候选').click());
+    const stored = editorProjectStore.getSnapshot()!.project;
+    expect(stored.shots).toEqual(project.shots);
+    expect(stored.characters).toEqual(project.characters);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const takes = listShotTakes(stored, shot.id)!;
+    const original = takes.find(take => take.active)!;
+    const alternate = takes.find(take => !take.active)!;
+    const candidate = editShotTake(stored, shot.id, { kind: 'switch', takeId: alternate.id });
+    expect(candidate.shots.find(s => s.id === shot.id)!.layers.find(l => l.id === layer.id)!
+      .characterPartOverrides?.[parts[0]!.partId]?.visual?.alignment.a).toBe(-1);
+    const handAdjusted = preserveShotTakes(candidate, new CharacterMotionService().apply(candidate,
+      { shotId: shot.id, layerId: layer.id, partId: parts[1]!.partId, timeMs: 500, autoKey: true }, { 'transform.offsetX': 21 }));
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(handAdjusted)));
+    const reopenedOriginal = editShotTake(reopened, shot.id, { kind: 'switch', takeId: original.id });
+    expect(reopenedOriginal.shots).toEqual(project.shots);
+    expect(reopenedOriginal.characters).toEqual(project.characters);
+    const mirrorTake = reopenedOriginal.shotTakes!.find(s => s.shotId === shot.id)!.takes.find(t => t.id === alternate.id)!;
+    expect(readShotTake(reopenedOriginal.shots.find(s => s.id === shot.id)!, mirrorTake.overrides))
+      .toEqual(handAdjusted.shots.find(s => s.id === shot.id));
   } finally {
     await act(async () => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals();
   }
