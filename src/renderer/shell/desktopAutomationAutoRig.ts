@@ -19,6 +19,8 @@ import {
 } from '../../domain';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { editorProjectStore } from '../stores/EditorProjectStore';
+import { generateBitmapSkin } from '../features/properties/generateBitmapSkin';
+import { subscribeDesktopAutomationPause } from './desktopAutomationPause';
 
 const bitmapSkinService = new CharacterBitmapSkinService();
 
@@ -539,7 +541,11 @@ export async function runDesktopAutoRigCommand(
     if (command.name === 'character.skin.mesh.generate') {
       if (!projectRoot) return fail('UNAVAILABLE', 'Project root path is unavailable.');
       const startRevision = current.revision;
-      const res = await window.pandaStage.autorig.generateBitmapSkin({
+      const controller = new AbortController();
+      const stop = () => controller.abort();
+      const unsubscribe = subscribeDesktopAutomationPause(stop);
+      const timer = setTimeout(stop, request.deadlineMs - Date.now());
+      const res = await generateBitmapSkin({
         projectRoot,
         project: current.project,
         characterId: command.characterId,
@@ -548,6 +554,9 @@ export async function runDesktopAutoRigCommand(
         ...(command.gridSpacingPx !== undefined ? { gridSpacingPx: command.gridSpacingPx } : {}),
         ...(command.jointRefineRadiusPx !== undefined ? { jointRefineRadiusPx: command.jointRefineRadiusPx } : {}),
         ...(command.rigidBoneIds ? { rigidBoneIds: command.rigidBoneIds } : {}),
+      }, controller).finally(() => {
+        clearTimeout(timer);
+        unsubscribe();
       });
       // R001: Verify active project/instance/revision STILL matches, then attach pure `skin` onto live project!
       const unavailable = checkDispatch();
@@ -676,6 +685,6 @@ export async function runDesktopAutoRigCommand(
     }));
     return outcome(current.revision, { command: command.name, ...change.value });
   } catch (error) {
-    return fail('COMMAND_FAILED', error instanceof Error ? error.message : String(error));
+    return checkDispatch() ?? fail('COMMAND_FAILED', error instanceof Error ? error.message : String(error));
   }
 }

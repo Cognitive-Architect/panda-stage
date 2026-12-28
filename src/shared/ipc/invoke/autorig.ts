@@ -265,6 +265,7 @@ export const autorigInvoke = {
   generateBitmapSkin: {
     channel: IPC_CHANNELS.AUTORIG_GENERATE_BITMAP_SKIN,
     request: z.strictObject({
+      jobId: z.uuid().optional(),
       projectRoot: ProjectRootSchema,
       project: ProjectSchema,
       characterId: z.uuid(),

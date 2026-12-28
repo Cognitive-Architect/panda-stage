@@ -171,7 +171,7 @@ describe('R019: CharacterAutoRigControl direct interactive canvas editing & sing
     expect(editorProjectStore.getSnapshot()!.project.characters[0]).toEqual(actor);
   });
 
-  it.each(['paused', 'expired'])('discards a mesh when automation is %s while computing', async reason => {
+  it.each(['paused', 'expired', 'switched'])('discards a mesh when automation is %s while computing', async reason => {
     const project = buildSkinnedGuiProject();
     const actor = project.characters[0] as AdaptivePartsCharacter;
     const skin = { ...actor.bitmapSkins![0]!, id: randomUUID() };
@@ -180,17 +180,25 @@ describe('R019: CharacterAutoRigControl direct interactive canvas editing & sing
     const request = { sessionId: session.sessionId, deadlineMs: Date.now() + 5000 };
     let enabled = true;
     const saved = window.pandaStage;
+    const cancelled: string[] = [];
     const generateBitmapSkin = async () => {
       if (reason === 'paused') enabled = false;
+      else if (reason === 'switched') editorProjectStore.open('/tmp/new', structuredClone(project));
       else request.deadlineMs = Date.now();
       return { project, skin, partId: skin.partId, skinId: skin.id, sourceAssetId: actor.parts[0]!.assetId,
         vertexCount: skin.vertices.length, triangleCount: skin.triangles.length };
     };
-    Object.assign(window, { pandaStage: { autorig: { generateBitmapSkin } } });
+    const cancelJob = async ({ jobId }: { jobId: string }) => {
+      cancelled.push(jobId);
+      return { cancelled: true, status: 'cancelled' };
+    };
+    Object.assign(window, { pandaStage: { autorig: { generateBitmapSkin, cancelJob } } });
     try {
       const result = await runDesktopAutoRigCommand({ name: 'character.skin.mesh.generate', session,
         characterId: actor.id, expectedRevision: editorProjectStore.getSnapshot()!.revision }, request, () => enabled);
-      expect(result).toMatchObject({ ok: false, code: reason === 'expired' ? 'TIMEOUT' : 'UNAVAILABLE' });
+      expect(result).toMatchObject({ ok: false, code: reason === 'expired' ? 'TIMEOUT' :
+        reason === 'switched' ? 'STALE_SESSION' : 'UNAVAILABLE' });
+      if (reason === 'switched') expect(cancelled).toHaveLength(1);
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     } finally {
       Object.assign(window, { pandaStage: saved });
@@ -208,6 +216,50 @@ describe('R019: CharacterAutoRigControl direct interactive canvas editing & sing
     container?.remove();
     container = null;
     editorProjectStore.clear();
+  });
+
+  it.each(['cancel', 'switch'])('stops mesh generation on %s, ignores late replies and allows retry', async action => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const project = buildSkinnedGuiProject();
+    const actor = project.characters[0] as AdaptivePartsCharacter;
+    const skin = { ...actor.bitmapSkins![0]!, id: randomUUID() };
+    const saved = window.pandaStage;
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const jobs: string[] = [], cancelled: string[] = [];
+    const generateBitmapSkin = async ({ jobId }: { jobId: string }) => {
+      jobs.push(jobId);
+      await pending;
+      return { project, skin, partId: skin.partId, skinId: skin.id, sourceAssetId: actor.parts[0]!.assetId,
+        vertexCount: skin.vertices.length, triangleCount: skin.triangles.length };
+    };
+    const cancelJob = async ({ jobId }: { jobId: string }) => {
+      cancelled.push(jobId);
+      return { cancelled: true, status: 'cancelled' };
+    };
+    Object.assign(window, { pandaStage: { autorig: { generateBitmapSkin, cancelJob } } });
+    try {
+      editorProjectStore.open('/tmp/mesh', project);
+      const snapshot = editorProjectStore.getSnapshot()!;
+      const shot = snapshot.project.shots[0]!, layer = shot.layers[0]!;
+      container = document.createElement('div'); document.body.appendChild(container); root = createRoot(container);
+      act(() => root!.render(createElement(CharacterAutoRigControl, { snapshot, shot, layer })));
+      const button = (label: string) => [...container!.querySelectorAll('button')].find(el => el.textContent?.includes(label))!;
+      act(() => button('重建蒙皮网格').click());
+      if (action === 'switch') act(() => { editorProjectStore.open('/tmp/copy', structuredClone(project)); });
+      else act(() => button('取消生成').click());
+      expect(jobs[0]).toBeTruthy();
+      expect(cancelled).toEqual([jobs[0]]);
+      await act(async () => finish());
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      if (action === 'cancel') {
+        await act(async () => button('重建蒙皮网格').click());
+        expect(jobs[1]).not.toBe(jobs[0]);
+        expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      }
+    } finally {
+      Object.assign(window, { pandaStage: saved });
+    }
   });
 
   it('corrects an existing Part role without changing its rig or source, with one Undo and Agent parity', async () => {

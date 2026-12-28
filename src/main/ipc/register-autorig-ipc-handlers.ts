@@ -138,7 +138,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
 
   // Exact descriptive receipt for the active session attempt; the character
   // and layer can also be found again through their stored operation identity.
-  const psdJobs = new Map<string, AbortController>();
+  const computeJobs = new Map<string, AbortController>();
   let psdReceipt: { operationId: string; projectId: string; receipt: PsdImportReceipt } | undefined;
   ipc.handle(autorigInvoke.importLayeredPsd, async (event, rawRequest: unknown) => {
     requireMainSender(event, autorigInvoke.importLayeredPsd.channel);
@@ -168,7 +168,8 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
             : { ok: false as const, uncertain: true as const, message: '保存结果无法核对，请查询同一次 PSD 导入。' };
         },
         async create(settle) {
-          psdJobs.set(req.operationId, controller);
+          if (computeJobs.has(req.operationId)) throw Error('任务已在运行。');
+          computeJobs.set(req.operationId, controller);
           assertPsdImportScope(req, readScope);
           const window = deps.getMainWindow();
           if (!window) throw new Error('当前编辑窗口已关闭。');
@@ -181,13 +182,13 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
           const name = req.name ?? path.basename(sourcePath, path.extname(sourcePath)).trim().slice(0, 48);
           const imported = await importLayeredPsd({ ...req, ...picked, sourcePath, name: name || 'PSD 拆件' }, deps.assetImportService,
             settle, readScope, deps.autoRigJobService, { signal: controller.signal, capture: receipt => {
-              psdJobs.delete(req.operationId); // Save has begun. Its actual receipt wins.
+              computeJobs.delete(req.operationId); // Save has begun. Its actual receipt wins.
               psdReceipt = { operationId: req.operationId, projectId: req.project.id, receipt };
             } });
           return imported.project;
         },
       }).finally(() => {
-        if (psdJobs.get(req.operationId) === controller) psdJobs.delete(req.operationId);
+        if (computeJobs.get(req.operationId) === controller) computeJobs.delete(req.operationId);
       });
     const rolledBack = controller.signal.aborted && !result.ok && !result.uncertain;
     return autorigInvoke.importLayeredPsd.response.parse(canceled || rolledBack ? null : result);
@@ -334,7 +335,12 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
   ipc.handle(autorigInvoke.generateBitmapSkin, async (event, rawRequest: unknown) => {
     requireMainSender(event, autorigInvoke.generateBitmapSkin.channel);
     const req = autorigInvoke.generateBitmapSkin.request.parse(rawRequest);
+    const jobId = req.jobId ?? crypto.randomUUID();
+    if (computeJobs.has(jobId)) throw Error('任务已在运行。');
+    const controller = new AbortController();
+    computeJobs.set(jobId, controller);
     const result = await deps.autoRigJobService.generateAndAttachBitmapSkin({
+      signal: controller.signal,
       projectRoot: req.projectRoot,
       project: req.project,
       characterId: req.characterId,
@@ -345,7 +351,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
         ...(req.jointRefineRadiusPx !== undefined ? { jointRefineRadiusPx: req.jointRefineRadiusPx } : {}),
         ...(req.rigidBoneIds ? { rigidBoneIds: req.rigidBoneIds } : {}),
       },
-    });
+    }).finally(() => computeJobs.delete(jobId));
     return autorigInvoke.generateBitmapSkin.response.parse({
       project: result.project,
       skin: result.skin,
@@ -360,9 +366,9 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
   ipc.handle(autorigInvoke.cancelJob, async (event, rawRequest: unknown) => {
     requireMainSender(event, autorigInvoke.cancelJob.channel);
     const req = autorigInvoke.cancelJob.request.parse(rawRequest);
-    const psd = psdJobs.get(req.jobId);
-    if (psd) {
-      psd.abort(new Error('已取消 PSD 导入。'));
+    const computation = computeJobs.get(req.jobId);
+    if (computation) {
+      computation.abort(new Error('已取消计算。'));
       return autorigInvoke.cancelJob.response.parse({ cancelled: true, status: 'cancelled' });
     }
     return autorigInvoke.cancelJob.response.parse(
@@ -371,7 +377,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
   });
 
   return () => {
-    for (const controller of psdJobs.values()) controller.abort();
+    for (const controller of computeJobs.values()) controller.abort();
     ipc.dispose();
   };
 }
