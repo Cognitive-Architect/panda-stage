@@ -2030,7 +2030,7 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'library.inspect.status' || command.name === 'library.inspect.cancel') {
         const jobs = options.flaInspection;
         if (!jobs?.hasSnapshotPreview) reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
-        else reply(command.name === 'library.inspect.status' ? jobs.symbolStatus(command.jobId) : jobs.cancelSymbol(command.jobId));
+        else reply(command.name === 'library.inspect.status' ? jobs.symbolStatus(command.jobId) : jobs.cancelSymbol(command.jobId, command.board));
         return;
       }
       if (command.name === 'library.search' || command.name === 'library.cast' || command.name === 'library.visual' || command.name === 'library.preview' || command.name === 'library.inspect') {

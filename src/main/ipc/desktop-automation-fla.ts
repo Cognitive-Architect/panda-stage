@@ -109,6 +109,7 @@ type Job = {
   startedAt: number;
   sourcePath: string;
   expectedSourceVersion?: string;
+  resume?: { id: string; selection: SymbolSelection };
   cancelled: boolean;
   settled: boolean;
   result?: ReturnType<typeof inspectionReceipt>;
@@ -242,6 +243,12 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     job.previewTail = done;
     return { preview, done };
   }
+  function hasOtherSymbolWork(job: Job, selection: NonNullable<Job['symbol']>) {
+    return [...(job.previews?.keys() ?? [])].some(id => id !== selection.previewId) ||
+      [...(job.shown?.values() ?? [])].some(({ snapshot }) => !matchesSelection(snapshot.target, selection) ||
+        (snapshot.target.selectedFrameIndex ?? 0) !== (selection.frameIndex ?? 0)) ||
+      Boolean(job.parts?.size || job.sequence || job.video);
+  }
   function live(id: string) {
     const job = jobs.get(id);
     const result = job?.result;
@@ -324,12 +331,60 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return undefined;
     },
     sourceForJob(id: string) { return jobs.get(id)?.sourcePath; },
-    start(sourcePath: string, expectedSourceVersion?: string, symbol?: SymbolSelection): DesktopAutomationResult {
+    start(sourcePath: string, expectedSourceVersion?: string, symbol?: SymbolSelection, resumeId?: string): DesktopAutomationResult {
+      const prior = resumeId && [...jobs.values()].find(job => job.resume?.id === resumeId);
+      if (prior) {
+        if (!symbol || prior.sourcePath !== sourcePath || prior.expectedSourceVersion !== expectedSourceVersion ||
+            !isDeepStrictEqual(prior.resume?.selection, symbol)) {
+          return { ok: false, code: 'INVALID_REQUEST', message: 'The resume selection changed. Inspect a new candidate.' };
+        }
+        const current = live(prior.id);
+        if (!prior.cancelled && prior.symbol?.frameIndex !== symbol.frameIndex) {
+          return { ok: false, code: 'INVALID_REQUEST', message: 'The live candidate frame changed. Inspect a new candidate.' };
+        }
+        if (!prior.cancelled && !prior.settled) {
+          return ok({ jobId: prior.id, status: 'running', startedAt: prior.startedAt });
+        }
+        if (current && prior.symbol) {
+          const selection = prior.symbol;
+          const previewId = selection.previewId;
+          const preview = previewId ? findPreview(prior, previewId) : undefined;
+          const confirmed = previewId ? snapshots?.getConfirmedPreview(previewId) : undefined;
+          if (!selection.error && preview && !preview.cancelled && !preview.response) {
+            return ok({ jobId: prior.id, status: 'running', startedAt: prior.startedAt });
+          }
+          if (!selection.error && preview?.response?.ok && !preview.cancelled &&
+              confirmed?.sessionId === current.result.sessionId) {
+            return ok({ jobId: prior.id, status: 'completed', startedAt: prior.startedAt });
+          }
+          // A live session may own other legitimate choices. Never release it
+          // or take over its preview queue in order to resume a board.
+          if (hasOtherSymbolWork(prior, selection)) {
+            return { ok: false, code: 'INVALID_REQUEST', message: 'The live candidate has other retained work. Inspect a new candidate.' };
+          }
+          if ([...jobs.values()].some(job => !job.settled)) {
+            return { ok: false, code: 'UNAVAILABLE', message: 'Another desktop FLA inspection is running.' };
+          }
+          // Only retry this exact failed/expired preview, keeping the live
+          // inspection and any previously displayed identity receipts.
+          selection.error = undefined;
+          selection.previewId = undefined;
+          if (previewId) prior.previews?.delete(previewId);
+          prior.settled = false;
+          void renderSymbol(prior, current.result.sessionId, selection).catch(() => {
+            selection.error = { code: 'RENDER_FAILED', message: 'Unable to prepare the selected symbol.' };
+          }).finally(() => { prior.settled = true; });
+          return ok({ jobId: prior.id, status: 'running', startedAt: prior.startedAt });
+        }
+        // Only an exact settled inspection with no live session can be replaced.
+        if (prior.settled) { release(prior); jobs.delete(prior.id); }
+      }
       if ([...jobs.values()].some(job => !job.settled)) {
         return { ok: false, code: 'UNAVAILABLE', message: 'Another desktop FLA inspection is running.' };
       }
       prune();
       const job: Job = { id: randomUUID(), startedAt: Date.now(), sourcePath, expectedSourceVersion,
+        ...(resumeId && symbol ? { resume: { id: resumeId, selection: { ...symbol } } } : {}),
         cancelled: false, settled: false, symbol };
       jobs.set(job.id, job);
       void Promise.resolve().then(() => job.cancelled ? undefined : service.inspectSource(sourcePath, job.id,
@@ -468,9 +523,17 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       }
       return next;
     },
-    cancelSymbol(id: string): DesktopAutomationResult {
+    cancelSymbol(id: string, board?: { resumeId: string; sourceVersion: string; previewId?: string }): DesktopAutomationResult {
       const job = jobs.get(id);
       if (!job?.symbol) return missing();
+      // Board cleanup is not an explicit user cancellation. Its original
+      // candidate must still own this exact settled preview, and a later
+      // actor/part/sequence/preview selection must never be released.
+      if (board && !job.cancelled && (!job.settled || job.resume?.id !== board.resumeId ||
+          job.expectedSourceVersion !== board.sourceVersion || job.resume.selection.frameIndex !== job.symbol.frameIndex ||
+          job.symbol.previewId !== board.previewId || hasOtherSymbolWork(job, job.symbol))) {
+        return ok({ jobId: id, status: 'retained', accepted: false });
+      }
       if (!job.cancelled) release(job);
       job.cancelled = true;
       return ok({ jobId: id, status: 'cancelled', accepted: true });

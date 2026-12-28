@@ -10,7 +10,7 @@ import type { IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
-import { libraryPictureCover, previewDesktopLibrary, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import { inspectDesktopLibrary, libraryPictureCover, previewDesktopLibrary, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { FFmpegThumbnailGenerator } from '../../src/main/services/ThumbnailService';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
@@ -270,6 +270,17 @@ it('keeps cloud-only files searchable, skips automatic content reads and retriev
     expect(await searchDesktopLibrary({ name: 'library.search', roots: [root], scope: 'fla-library', search: '内部元件' }, signal))
       .toMatchObject({ data: { candidates: [], diagnostics: [{ relativePath: names[3], code: 'CLOUD_SOURCE_PENDING' }], diagnosticCount: 1 } });
     const candidate = (name: string) => ({ root, relativePath: name, expectedSource: rows.find(row => row.relativePath === name)!.sourceVersion });
+    // A board's explicit source pin and resume never authorize hydration:
+    // both must pass the same availability gate before hashing or starting.
+    const boardSource = candidate(names[3]!);
+    expect(await previewDesktopLibrary({ name: 'library.preview', mode: 'select', candidates: [boardSource] },
+      { generate }, signal)).toMatchObject({ data: { results: [{ reason: 'CLOUD_SOURCE_PENDING' }] } });
+    const start = vi.fn(() => ({ ok: true as const, data: {} }));
+    expect(await inspectDesktopLibrary({ name: 'library.inspect', ...boardSource, libraryItemName: '道具',
+      resume: { id: '6c6e5af5-2b77-4eb9-bbb0-a5af9e985524', sourceVersion: boardSource.expectedSource + ':sha256:' + '1'.repeat(64) } },
+    signal, start)).toMatchObject({ ok: false, message: 'CLOUD_SOURCE_PENDING' });
+    expect(start).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
     const before = await previewDesktopLibrary({ name: 'library.preview', candidates: names.slice(0, 3).map(candidate) }, { generate }, signal);
     expect(before).toMatchObject({ data: { results: [
       { reason: 'CLOUD_SOURCE_PENDING' }, { reason: 'CLOUD_SOURCE_PENDING' }, { status: 'ready' },

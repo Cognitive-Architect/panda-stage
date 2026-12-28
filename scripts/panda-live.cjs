@@ -6,6 +6,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
+const LIBRARY_BOARD_CHECKPOINT_LIMIT = 256 * 1024;
 const SESSION_FILENAME = /^desktop-automation-([a-f0-9-]{36})\.json$/u;
 
 // Keep three seconds past Main's deadline for the final receipt, including
@@ -921,40 +922,111 @@ async function buildMotionBoard(descriptor, input, folder) {
   }
 }
 
-async function buildLibraryBoard(descriptor, input, folder) {
+async function buildLibraryBoard(descriptor, input, folder, checkpointFile) {
   if (input.candidate) return buildMotionBoard(descriptor, input, folder);
-  const { candidates, columns = 3, keep = false, progress = false, ...extra } = input;
-  if (!folder || typeof keep !== 'boolean' || typeof progress !== 'boolean' || !Array.isArray(candidates) || !candidates.length || candidates.length > libraryBoard.limit ||
+  const { candidates, columns = 3, keep = false, progress = false, resume, checkpointItems, ...extra } = input;
+  if (!folder || typeof keep !== 'boolean' || typeof progress !== 'boolean' || !Array.isArray(candidates) || (!candidates.length && !checkpointItems) || candidates.length > libraryBoard.limit ||
       !Number.isInteger(columns) || columns < 1 || columns > 4 || Object.keys(extra).length ||
-      !candidates.every(item => item && typeof item.libraryItemName === 'string' && typeof item.relativePath === 'string')) {
+      !candidates.every(item => item && typeof item.libraryItemName === 'string' && typeof item.relativePath === 'string') ||
+      (resume !== undefined && (!progress || !Array.isArray(resume) || resume.length !== candidates.length ||
+        !resume.every(item => item && typeof item.id === 'string' &&
+          (item.sourceVersion === undefined || typeof item.sourceVersion === 'string')) ||
+        new Set(resume.map(item => item.id)).size !== resume.length))) {
     throw new Error('Provide --image-dir and ' + libraryBoard.parameters);
+  }
+  if (resume && !checkpointItems && resume.some(item => !item.sourceVersion)) {
+    throw Error('A prior unpinned inspection may have been dispatched. Reselect the exact source before restarting it.');
+  }
+  if (checkpointItems !== undefined) {
+    // The checkpoint is the durable record of the original board; its HTML
+    // may lag behind after interruption. Restore only that local board, not
+    // arbitrary paths in a parameter file, before starting remaining work.
+    if (!progress || !checkpointFile || path.basename(checkpointFile) !== 'remaining.json' ||
+        !Array.isArray(checkpointItems) || !checkpointItems.length || checkpointItems.length > libraryBoard.limit) {
+      throw Error('Provide the original board remaining.json to recover its saved cards.');
+    }
+    const priorDirectory = path.dirname(path.resolve(checkpointFile));
+    if (!path.basename(priorDirectory).startsWith('panda-board-') ||
+        !(await fs.lstat(priorDirectory)).isDirectory() || !(await fs.lstat(checkpointFile)).isFile()) {
+      throw Error('Invalid board checkpoint directory.');
+    }
+    const recovered = [];
+    for (const [i, item] of checkpointItems.entries()) {
+      const number = String(i + 1).padStart(2, '0');
+      const params = item?.nextCommand?.params;
+      if (item?.number !== number || !['pending', 'completed', 'failed'].includes(item.status) ||
+          item.nextCommand.name !== 'library.inspect' || typeof params?.libraryItemName !== 'string' ||
+          typeof params.relativePath !== 'string') throw Error('Invalid saved board card.');
+      const imagePath = path.join(priorDirectory, number + '.png');
+      if (item.status === 'completed') {
+        const image = await fs.lstat(imagePath);
+        if (!/^[a-f0-9]{64}$/u.test(item.imageSha256) || !image.isFile() ||
+            image.size > 64 * 1024 * 1024 ||
+            createHash('sha256').update(await fs.readFile(imagePath)).digest('hex') !== item.imageSha256) {
+          throw Error('A saved board image no longer matches its checkpoint.');
+        }
+      }
+      recovered.push({ ...item, imagePath: item.status === 'completed' ? imagePath : undefined });
+    }
+    if (JSON.stringify(recovered.filter(item => item.status !== 'completed' || item.shelfError)
+        .map(item => item.nextCommand.params)) !== JSON.stringify(candidates)) {
+      throw Error('The saved board and unfinished candidates disagree.');
+    }
+    const restored = await writeLibraryBoard(priorDirectory, recovered, columns, true);
+    if (!candidates.length) {
+      await fs.unlink(checkpointFile);
+      return restored;
+    }
   }
   const directory = await fs.mkdtemp(path.join(path.resolve(folder), 'panda-board-'));
   const items = candidates.map((params, index) => ({
     number: String(index + 1).padStart(2, '0'), status: 'pending', nextCommand: { name: 'library.inspect', params },
   }));
+  const resumable = progress ? (resume ?? candidates.map(() => ({ id: randomUUID() }))) : [];
   async function checkpoint() {
-    const board = await writeLibraryBoard(directory, items, columns, true);
-    const remaining = items.filter(item => item.status !== 'completed' || item.shelfError).map(item => item.nextCommand.params);
+    // Persist unfinished identities before publishing a board that marks a
+    // candidate complete. The local todo never contains credentials.
+    const remaining = items.map((item, index) => ({ item, resume: resumable[index] }))
+      .filter(({ item }) => item.status !== 'completed' || item.shelfError);
     const remainingPath = path.join(directory, 'remaining.json');
-    try {
-      if (remaining.length) {
-        await updateBoardFile(remainingPath, JSON.stringify({ columns, keep, progress, candidates: remaining }));
-        board.data.remainingPath = remainingPath;
-      } else await fs.unlink(remainingPath);
-    } catch (error) {
-      board.data.remainingError = error.message;
-    }
+    const checkpointItems = items.map(({ reason, shelfError, ...item }) => ({
+      ...item, imagePath: undefined, ...(reason ? { reason: String(reason).slice(0, 1000) } : {}),
+      ...(shelfError ? { shelfError: String(shelfError).slice(0, 1000) } : {}),
+    }));
+    const serialized = JSON.stringify({ columns, keep, progress,
+      candidates: remaining.map(({ item }) => item.nextCommand.params), resume: remaining.map(entry => entry.resume),
+      checkpointItems });
+    if (Buffer.byteLength(serialized) > LIBRARY_BOARD_CHECKPOINT_LIMIT) throw Error('Board checkpoint exceeds its local byte budget.');
+    await updateBoardFile(remainingPath, serialized);
+    // The complete card records survive interruption before HTML publication.
+    const board = await writeLibraryBoard(directory, items, columns, true);
+    if (remaining.length) board.data.remainingPath = remainingPath;
+    else await fs.unlink(remainingPath);
     return board;
   }
   let latest;
   if (progress) await checkpoint();
   for (const item of items) {
     const { number, nextCommand: { params } } = item;
-    item.status = 'failed';
-    let jobId;
+    let jobId, observedPreviewId;
+    const pending = resumable[Number(number) - 1];
     try {
-      const started = await command(descriptor, 'library.inspect', params);
+      if (pending && !pending.sourceVersion) {
+        // Pin selected content before dispatch: losing the start receipt must
+        // not silently accept newly selected bytes after a full Main restart.
+        const { root, relativePath, expectedSource, archiveEntry } = params;
+        const selected = await command(descriptor, 'library.preview', { mode: 'select',
+          candidates: [{ root, relativePath, expectedSource, ...(archiveEntry ? { archiveEntry } : {}) }] });
+        const receipt = selected.data?.results?.[0];
+        if (!selected.ok || receipt?.status !== 'selected' || receipt.nextCommand?.name !== 'fla.inspect.start' ||
+            typeof receipt.nextCommand.params.expectedSourceVersion !== 'string') {
+          item.reason = selected.message ?? receipt?.reason ?? 'Unable to pin the source version.';
+          continue;
+        }
+        pending.sourceVersion = receipt.nextCommand.params.expectedSourceVersion;
+        await checkpoint();
+      }
+      const started = await command(descriptor, 'library.inspect', pending ? { ...params, resume: pending } : params);
       if (!started.ok) { item.reason = started.message; continue; }
       jobId = started.data.jobId;
       let result;
@@ -962,6 +1034,7 @@ async function buildLibraryBoard(descriptor, input, folder) {
         await new Promise(resolve => setTimeout(resolve, 150));
         result = await command(descriptor, 'library.inspect.status', { jobId });
       } while (result.ok && result.data.status === 'running');
+      if (result.ok && typeof result.data.previewId === 'string') observedPreviewId = result.data.previewId;
       if (!result.ok || result.data.status !== 'completed') {
         item.reason = result.message ?? result.data?.error?.message ?? 'Preview unavailable.';
         continue;
@@ -975,7 +1048,8 @@ async function buildLibraryBoard(descriptor, input, folder) {
       const imagePath = path.join(directory, number + '.png');
       await fs.writeFile(imagePath, Buffer.from(pngBase64, 'base64'), { flag: 'wx', mode: 0o600 });
       Object.assign(item, { status: 'completed', imagePath, code, frameCount, selectedFrameIndex,
-        width: snapshot.preview.width, height: snapshot.preview.height });
+        width: snapshot.preview.width, height: snapshot.preview.height,
+        imageSha256: snapshot.preview.sha256 });
       if (keep) {
         const saved = await command(descriptor, 'library.shelf', { root: params.root,
           action: { type: 'keep', jobId, previewId: result.data.previewId } }).catch(() => null);
@@ -984,7 +1058,10 @@ async function buildLibraryBoard(descriptor, input, folder) {
       }
     } catch (error) { item.reason = error.message; }
     finally {
-      if (jobId) await command(descriptor, 'library.inspect.cancel', { jobId }).catch(() => undefined);
+      if (item.status === 'pending') item.status = 'failed';
+      if (jobId) await command(descriptor, 'library.inspect.cancel', { jobId,
+        ...(pending?.sourceVersion ? { board: { resumeId: pending.id, sourceVersion: pending.sourceVersion,
+          ...(observedPreviewId ? { previewId: observedPreviewId } : {}) } } : {}) }).catch(() => undefined);
       if (progress) latest = await checkpoint();
     }
   }
@@ -1025,15 +1102,16 @@ async function writeLibraryBoard(directory, items, columns, progress = false) {
 
 const libraryPlace = {
   name: 'library.place', modes: ['snapshot', 'sequence', 'graphic'],
-  parameters: 'jobId, previewId from library.inspect.status, mode, session, expectedRevision, shotId. Optional position and initialScale for new layers, startTimeMs for graphic/sequence.',
+  parameters: 'jobId, previewId from library.inspect.status, mode, session, expectedRevision, shotId. Optional position and initialScale for new layers, startTimeMs for graphic/sequence. Snapshot only: save a new placementLayerId UUID before dispatch to identify the exact saved layer even if the receipt is lost.',
   writes: 'One guarded import into the specified shot. Preparation never writes. No automatic fallback.',
 };
 
 async function placeLibrarySymbol(descriptor, input) {
-  const { jobId, previewId, mode, session, expectedRevision, shotId, startTimeMs, position, initialScale, ...extra } = input;
+  const { jobId, previewId, mode, session, expectedRevision, shotId, startTimeMs, position, initialScale, placementLayerId, ...extra } = input;
   if (!libraryPlace.modes.includes(mode) || !session || !Number.isInteger(expectedRevision) || !shotId || !jobId || !previewId ||
       Object.keys(extra).length ||
-      (mode === 'snapshot' && startTimeMs !== undefined)) {
+      (mode === 'snapshot' && startTimeMs !== undefined) || (placementLayerId !== undefined &&
+        (mode !== 'snapshot' || typeof placementLayerId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(placementLayerId)))) {
     return { ok: false, code: 'INVALID_REQUEST', message: libraryPlace.parameters };
   }
   const inspected = await command(descriptor, 'library.inspect.status', { jobId });
@@ -1075,13 +1153,18 @@ async function placeLibrarySymbol(descriptor, input) {
       (mode === 'snapshot' && next.params.previewId !== previewId)) throw Error('Unexpected import for this selection.');
   const placement = mode === 'graphic'
     ? { shotId, startTimeMs, ...(position !== undefined || initialScale !== undefined ? { placement: { position, initialScale } } : {}) }
-    : { placement: { shotId, position, initialScale, startTimeMs } };
+    : { placement: { shotId, position, initialScale, startTimeMs, ...(placementLayerId && { requestedLayerId: placementLayerId }) } };
+  // Retain the caller's exact reserved layer before writing; the native owner
+  // rejects an occupied ID rather than creating a duplicate after reopen.
+  if (placementLayerId) process.stderr.write(JSON.stringify({ name: 'library.place', projectId: session.projectId,
+    shotId, layerId: placementLayerId, expectedRevision }) + '\n');
   try {
     const result = await command(descriptor, expected, { ...next.params, ...placement, session, expectedRevision });
     if (result.ok) result.data = { ...result.data, mode, jobId, previewId, shotId };
     return result;
   } catch (error) {
-    return { ok: false, code: 'CLI_ERROR', outcomeUnknown: true, message: error.message + ' Check the saved shot before retrying.' };
+    return { ok: false, code: 'CLI_ERROR', outcomeUnknown: true, message: error.message + ' Check the saved shot before retrying.' +
+      (placementLayerId ? ` Verify exact layer ${placementLayerId} in shot ${shotId} of project ${session.projectId}.` : '') };
   }
 }
 
@@ -1235,10 +1318,12 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   }
   let params = {};
   const paramsLimit = name === 'production.submit' ? 256 * 1024 : 64 * 1024;
+  const boardCheckpointFile = name === 'library.board' && rawParams === '--params-file' &&
+    path.basename(fileParam) === 'remaining.json' && path.basename(path.dirname(path.resolve(fileParam))).startsWith('panda-board-');
   if (rawParams === '--params-file') {
     const file = await fs.open(fileParam, 'r');
     try {
-      const buffer = Buffer.alloc(paramsLimit + 1);
+      const buffer = Buffer.alloc((boardCheckpointFile ? LIBRARY_BOARD_CHECKPOINT_LIMIT : paramsLimit) + 1);
       if (!(await file.stat()).isFile()) throw new Error('Command parameters must be a regular file.');
       let length = 0;
       while (length < buffer.length) {
@@ -1248,6 +1333,9 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
       }
       if (length === buffer.length) throw new Error('Command parameters are too large.');
       params = JSON.parse(buffer.subarray(0, length).toString('utf8').replace(/^\uFEFF/u, ''));
+      if (length > paramsLimit && (!boardCheckpointFile || !Array.isArray(params?.checkpointItems))) {
+        throw new Error('Command parameters are too large.');
+      }
     } finally { await file.close(); }
   } else if (rawParams) {
     params = name === 'help' && /^[a-z.]+$/u.test(rawParams)
@@ -1255,7 +1343,7 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   }
   if (!params || Array.isArray(params) || typeof params !== 'object') throw new Error('Parameters must be a JSON object.');
   const folder = options['--image-dir'];
-  if (name === 'library.board') return buildLibraryBoard(descriptor, params, folder);
+  if (name === 'library.board') return buildLibraryBoard(descriptor, params, folder, rawParams === '--params-file' ? fileParam : undefined);
   if (name === 'help' && params.command === 'library.board') return { ok: true, data: libraryBoard };
   if (name === 'help' && params.command === 'library.place') return { ok: true, data: libraryPlace };
   if (name === 'fla.batch') return runFlaBatch(descriptor, params, folder);

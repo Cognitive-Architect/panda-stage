@@ -2132,6 +2132,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     expectedSource: z.string().min(1).max(256),
     libraryItemName: z.string().min(1).max(32_767).optional(), sourceTimelineIndex: z.int().min(0).max(10_000).optional(),
     frameIndex: TimeMsSchema.optional(),
+    resume: z.strictObject({ id: z.uuid(), sourceVersion: z.string().min(1).max(512).optional() }).optional(),
   }).refine(item => (item.libraryItemName === undefined) !== (item.sourceTimelineIndex === undefined),
     'Select a library symbol by full name or a document scene by timeline index.'),
   z.strictObject({ name: z.literal('library.inspect.status'), jobId: z.uuid() }),
@@ -2140,7 +2141,8 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     sampleLimit: z.int().min(2).max(12).optional() }),
   z.strictObject({ name: z.literal('library.inspect.frame'), jobId: z.uuid(), previewId: z.uuid(),
     frameIndex: TimeMsSchema.max(99_999) }),
-  z.strictObject({ name: z.literal('library.inspect.cancel'), jobId: z.uuid() }),
+  z.strictObject({ name: z.literal('library.inspect.cancel'), jobId: z.uuid(),
+    board: z.strictObject({ resumeId: z.uuid(), sourceVersion: z.string().min(1).max(512), previewId: z.uuid().optional() }).optional() }),
   z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select', 'retrieve']).optional(), candidates: z.array(z.strictObject({
     flaJobId: z.uuid().optional(), referenceRange: ReferenceMediaRangeSchema.optional(),
     auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional(), layerImages: z.boolean().optional(), sequence: ImageSequenceWindow.optional(),

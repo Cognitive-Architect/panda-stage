@@ -358,7 +358,7 @@ export const FlaPlacedLayerSchema = z.strictObject({ shotId: z.uuid(), layerId: 
 export const FlaStaticSnapshotCommitRequestSchema = z
   .object({
     format: z.literal('fla-static-snapshot-commit'),
-    placement: FlaShotPlacementSchema.optional(),
+    placement: FlaShotPlacementSchema.extend({ requestedLayerId: z.uuid().optional() }).optional(),
     version: z.literal(1),
     projectRoot: z.string().trim().min(1).max(32_767),
     project: ProjectSchema,

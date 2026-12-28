@@ -576,7 +576,7 @@ async function matchesLibraryVersion(source: string, version: string, signal: Ab
 
 type Inspect = Extract<DesktopLibraryCommand, { name: 'library.inspect' }>;
 export async function inspectDesktopLibrary(command: Inspect, signal: AbortSignal,
-  start: (source: string, version: string, target: Pick<Inspect, 'sourceTimelineIndex' | 'frameIndex' | 'archiveEntry'> & { code: string; libraryItemName: string }) => DesktopAutomationResult,
+  start: (source: string, version: string, target: Pick<Inspect, 'sourceTimelineIndex' | 'frameIndex' | 'archiveEntry'> & { code: string; libraryItemName: string }, resumeId?: string) => DesktopAutomationResult,
   mayPreview?: (source: string) => boolean,
 ): Promise<DesktopAutomationResult> {
   const resolved = await resolveLibrarySource(command, true, new HashService(), signal, mayPreview);
@@ -591,11 +591,16 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
   const { sourceTimelineIndex } = command;
   const libraryItemName = command.libraryItemName ?? '第 ' + (sourceTimelineIndex! + 1) + ' 场';
   if (mayPreview && !mayPreview(resolved.source)) return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' };
-  return start(resolved.source, resolved.selectedVersion, {
-    code: libraryTargetCode(resolved.source, resolved.sourceVersion, libraryItemName, sourceTimelineIndex),
+  if (command.resume?.sourceVersion && command.resume.sourceVersion !== resolved.selectedVersion) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
+  }
+  const target = { code: libraryTargetCode(resolved.source, resolved.sourceVersion, libraryItemName, sourceTimelineIndex),
     ...(sourceTimelineIndex !== undefined ? { sourceTimelineIndex } : {}), libraryItemName, frameIndex: command.frameIndex,
     ...(command.archiveEntry ? { archiveEntry: command.archiveEntry } : {}),
-  });
+  };
+  if (!command.resume) return start(resolved.source, resolved.selectedVersion, target);
+  const result = start(resolved.source, resolved.selectedVersion, target, command.resume.id);
+  return result.ok ? { ...result, data: { ...result.data, resumeSourceVersion: resolved.selectedVersion } } : result;
 }
 
 // Keep the entire interval or fall back to the regular movie sample. A truncated
