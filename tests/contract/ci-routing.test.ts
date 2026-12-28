@@ -91,6 +91,12 @@ it('never drops cancelled source changes, even when the next commit is docs-only
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 15000); // Real Git history and CLI execution exceeded 5s on Windows CI.
 
+// Each local fixture has its own Git history and must not write to the parent workflow.
+const localFixtureEnv = {
+  ...process.env, BASE_SHA: '', SLICE_BASE_SHA: '', HEAD_SHA: '', EXPECTED_PR_HEAD: '', CI_EVENT: '',
+  PR_DRAFT: '', CI_FORCE_FULL: '', GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '',
+};
+
 // Independent real Git fixtures keep each scenario below the existing test
 // deadline without moving setup out of the measured test or dropping assertions.
 function withSliceHistory(priorCount: number, run: (fixture: {
@@ -168,8 +174,7 @@ it('does not claim a clean workspace validated the committed slice', () => {
   withSliceHistory(1, ({ dir, script }) => {
     const clean = spawnSync(process.execPath, [script, 'local'], {
       cwd: dir, encoding: 'utf8',
-      env: { ...process.env, BASE_SHA: '', SLICE_BASE_SHA: '', HEAD_SHA: '', EXPECTED_PR_HEAD: '', CI_EVENT: '',
-        CI_FORCE_FULL: '', GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '' },
+      env: localFixtureEnv,
     });
     expect(clean.status).toBe(2);
     expect(clean.stdout).toContain('selection: full');
@@ -247,7 +252,7 @@ it('reports a broken link and still reaches the selected business check', () => 
     mkdirSync(join(dir, 'node_modules/eslint/bin'), { recursive: true });
     writeFileSync(join(dir, 'node_modules/eslint/bin/eslint.js'), "console.error('business failure'); process.exitCode = 1;");
     const result = spawnSync(process.execPath, ['scripts/ci-routing.cjs', 'local'], {
-      cwd: dir, encoding: 'utf8', env: { ...process.env, HEAD_SHA: 'HEAD', BASE_SHA: 'HEAD' },
+      cwd: dir, encoding: 'utf8', env: { ...localFixtureEnv, HEAD_SHA: 'HEAD', BASE_SHA: 'HEAD' },
     });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('README.md: invalid link missing.md');
@@ -266,7 +271,7 @@ it('does not claim a staged deletion checked when a worktree copy is recreated',
     git('add', '.'); git('commit', '-qm', 'base');
     git('rm', '--cached', 'README.md');
     const result = spawnSync(process.execPath, ['scripts/ci-routing.cjs', 'local'], {
-      cwd: dir, encoding: 'utf8', env: { ...process.env, HEAD_SHA: 'HEAD', BASE_SHA: 'HEAD', SLICE_BASE_SHA: '' },
+      cwd: dir, encoding: 'utf8', env: { ...localFixtureEnv, HEAD_SHA: 'HEAD', BASE_SHA: 'HEAD' },
     });
     expect(result.status).toBe(2);
     expect(result.stdout).toContain('"status":"pending"');
@@ -286,7 +291,7 @@ it('detects newly broken incoming links after removing a previously tracked docu
     git('add', '.'); git('commit', '-qm', 'base');
     git('rm', 'docs/guide.md');
     const result = spawnSync(process.execPath, ['scripts/ci-routing.cjs', 'local'], {
-      cwd: dir, encoding: 'utf8', env: { ...process.env, HEAD_SHA: 'HEAD', BASE_SHA: 'HEAD', SLICE_BASE_SHA: '' },
+      cwd: dir, encoding: 'utf8', env: { ...localFixtureEnv, HEAD_SHA: 'HEAD', BASE_SHA: 'HEAD' },
     });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('README.md: invalid link docs/guide.md');
@@ -329,7 +334,7 @@ it('labels cumulative scope unknown with only a local slice checkpoint', () => {
   withSliceHistory(1, ({ dir, script, base, head }) => {
     mkdirSync(join(dir, 'docs')); writeFileSync(join(dir, 'docs/latest.md'), '# latest\n');
     const run = (cumulative: string) => spawnSync(process.execPath, [script, 'local'], {
-      cwd: dir, encoding: 'utf8', env: { ...process.env, BASE_SHA: cumulative, SLICE_BASE_SHA: head, HEAD_SHA: 'HEAD' },
+      cwd: dir, encoding: 'utf8', env: { ...localFixtureEnv, BASE_SHA: cumulative, SLICE_BASE_SHA: head, HEAD_SHA: 'HEAD' },
     });
     const single = run('');
     expect(single.stdout).toContain('"cumulativeRangeKnown":false');
@@ -371,7 +376,7 @@ function withWhitespaceFixture(runScenario: (fixture: {
     const script = join(dir, 'scripts/ci-routing.cjs'); copyFileSync('scripts/ci-routing.cjs', script);
     git('add', '.'); git('commit', '-qm', 'base'); const base = git('rev-parse', 'HEAD');
     const doc = join(dir, 'docs/new.md'); writeFileSync(doc, 'test   \n');
-    const run = () => spawnSync(process.execPath, [script, 'local'], { cwd: dir, encoding: 'utf8', env: { ...process.env, BASE_SHA: base, SLICE_BASE_SHA: '', HEAD_SHA: 'HEAD' } });
+    const run = () => spawnSync(process.execPath, [script, 'local'], { cwd: dir, encoding: 'utf8', env: { ...localFixtureEnv, BASE_SHA: base, HEAD_SHA: 'HEAD' } });
     runScenario({ dir, doc, git, run });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }

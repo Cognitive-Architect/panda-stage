@@ -21,7 +21,7 @@ import { characterBoneProtectedPartIds, characterBoneTargetRef, clampCharacterBo
 import { characterActionMaskPartIds, resolveActionEventEffectiveWeight } from '../character-action-mix';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { TransformAnimationPropertySchema } from '../models/animationKeys';
-import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
+import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import {
   CHARACTER_ACTION_SOURCE_MAX_RATE,
@@ -1349,6 +1349,8 @@ export function refineCharacterActionInstanceSourceAmplitude(project: Project, e
   raw: PrivateCharacterSourceAmplitude): Project {
   const entries = PrivateCharacterSourceAmplitudeSchema.parse(raw);
   const context = currentUnsharedSourceGroup(project, edit);
+  if (activeRiglessAppearance(context.character, context.layer))
+    throw Error('此出场暂用整图，请恢复骨骼后再调整动作源幅度。');
   if (context.layer.locked || context.mapping.loop || context.mapping.reverse ||
       context.mapping.playbackRate !== 1 || context.event.mask ||
       context.layer.endEffectorLocks?.some(lock => (lock.activeRange?.startMs ?? 0) < context.event.endMs &&
