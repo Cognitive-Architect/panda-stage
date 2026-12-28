@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { EditableGeometryPreview } from './EditableGeometryPreview';
-import { planEditableSvg, type NativeSvgPlan } from '../../../domain/native-graphic-svg';
+import type { NativeSvgPlan } from '../../../domain/native-graphic-svg';
 import type { FlaLibraryPicture } from '../../../shared/fla-library-api';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
@@ -34,6 +34,7 @@ export function PlaceEditableSvg({ file, invoke, locked, onBusy }: {
     try {
       const data = await invoke({ kind: 'editable-svg', relativePath: file.relativePath, sourceVersion: partial?.version ?? file.sourceVersion });
       if (data?.kind !== 'editable-svg') return;
+      const { planEditableSvg } = await import('../../../domain/native-graphic-geometry');
       const plan = planEditableSvg(data.svg);
       if (!plan.shapes.length) throw Error('没有可编辑的图形，可导入整图。');
       if (plan.warnings.length && partial?.version !== data.sourceVersion) {
