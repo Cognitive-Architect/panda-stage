@@ -175,6 +175,7 @@ async function decodePictures(video: LibraryVideoReader, options: {
   }
   const { framePaths } = await video.decodeFlaVideoFramesSequential({
     videoPath: source, outputDirectory, streamIndex: clip.streamIndex,
+    ...(clip.alphaMode && (clip.codec === 'vp8' || clip.codec === 'vp9') && { alphaDecoder: clip.codec }),
     maxFrames: decodeCount, expectedFrameCount: decodeCount,
     ...(clip.referenceRange ? { referenceWindow: {
       seekSeconds: clip.referenceRange.seekSeconds, firstTick: clip.presentationTicks[0]!, endTick: clip.endTick,

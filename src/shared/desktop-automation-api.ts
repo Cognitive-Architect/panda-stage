@@ -2146,14 +2146,17 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.inspect.cancel'), jobId: z.uuid(),
     board: z.strictObject({ resumeId: z.uuid(), sourceVersion: z.string().min(1).max(512), previewId: z.uuid().optional() }).optional() }),
   z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select', 'retrieve']).optional(), candidates: z.array(z.strictObject({
-    flaJobId: z.uuid().optional(), referenceRange: ReferenceMediaRangeSchema.optional(),
+    flaJobId: z.uuid().optional(), verifyVideo: z.literal(true).optional(), referenceRange: ReferenceMediaRangeSchema.optional(),
     auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional(), layerImages: z.boolean().optional(), sequence: ImageSequenceWindow.optional(),
     root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), archiveEntry: z.string().min(1).max(32_767).optional(),
     expectedSource: z.string().min(1).max(256).optional(),
   })).min(1).max(6) }).refine(command => command.mode !== 'retrieve' ||
     (command.candidates.length === 1 && !!command.candidates[0]?.expectedSource &&
       Object.keys(command.candidates[0]).every(key => ['root', 'relativePath', 'expectedSource'].includes(key))),
-    'Retrieve only one explicitly selected file with its current metadata version.'),
+    'Retrieve only one explicitly selected file with its current metadata version.').refine(command =>
+      !command.candidates.some(item => item.verifyVideo) || (command.candidates.length === 1 &&
+        command.mode !== 'retrieve' && command.mode !== 'select' && !!command.candidates[0]?.expectedSource),
+    'Verify only one explicitly selected video preview.'),
 ]);
 export type DesktopLibraryCommand = z.infer<typeof DesktopLibraryCommandSchema>;
 export const DesktopReferenceFootContactSchema = z.strictObject({ name: z.literal('effects.foot-contact.reference'), ...GuardedScene,

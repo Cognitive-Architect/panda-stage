@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { LibraryPsdSource } from '../../shared/asset-import-api';
 import { HashService } from '../services/HashService';
+import { splitSelectedSourceVersion } from '../services/selected-source-version';
 import { resolveLibrarySource } from './desktop-automation-library';
 import type { createDesktopAutomationAssetImporter } from './desktop-automation-asset-import';
 import { runLibraryOperation, type ResourceLibraryAccess } from './resource-library-access';
@@ -141,9 +142,13 @@ export function registerProjectResourceImportIpcHandlers(
           if (!dependencies.importAssets) throw Error('素材导入服务未就绪。');
           const current = chosen;
           const { relativePath, sourceVersion, referenceRange, scope } = request;
-          const selected = await resolveLibrarySource({ root: current.directory, relativePath, expectedSource: sourceVersion,
+          const expected = splitSelectedSourceVersion(sourceVersion);
+          const selected = await resolveLibrarySource({ root: current.directory, relativePath, expectedSource: expected.metadata,
             referenceRange }, true, new HashService(), new AbortController().signal);
-          if (chosen !== current || selected.reason || selected.kind === 'fla' || selected.kind === 'psd') throw Error('来源已变化，请重新选择素材。');
+          if (chosen !== current || selected.reason || selected.kind === 'fla' || selected.kind === 'psd' ||
+              (expected.digest && expected.digest !== splitSelectedSourceVersion(selected.selectedVersion).digest)) {
+            throw Error('来源已变化，请重新选择素材。');
+          }
           const result = await dependencies.importAssets(scope.projectRoot, {
             name: 'asset.import', session: { projectId: scope.projectId, instanceId: scope.openInstanceId },
             expectedRevision: scope.baseRevision, paths: [selected.source], expectedSourceVersion: selected.selectedVersion, referenceRange,

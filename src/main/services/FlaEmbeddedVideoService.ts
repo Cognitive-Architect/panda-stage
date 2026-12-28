@@ -948,7 +948,8 @@ export class FlaEmbeddedVideoService {
       const directory = await mkdtemp(path.join(tmpdir(), 'panda-stage-video-cache-'));
       try {
         signal.throwIfAborted();
-        const videoPath = livePath ?? path.join(directory, asset.videoTiming.codec === 'gif' ? 'retained-source.gif' : 'retained-source.video');
+        const videoPath = livePath ?? path.join(directory, 'retained-source' +
+          (asset.videoTiming.codec === 'gif' ? '.gif' : extensionForVideoMime(asset.mimeType)));
         if (retainedBytes) await writeFile(videoPath, retainedBytes, { flag: 'wx', mode: 0o600, signal });
         const decoded = await this.deps.ffmpegAdapter.decodeFlaVideoFramesSequential(
           {
@@ -957,6 +958,7 @@ export class FlaEmbeddedVideoService {
             maxFrames: asset.videoTiming.presentationTicks.length,
             streamIndex: asset.videoTiming.streamIndex,
             expectedFrameCount: asset.videoTiming.presentationTicks.length,
+            ...(asset.videoTiming.alphaMode && (asset.videoTiming.codec === 'vp8' || asset.videoTiming.codec === 'vp9') && { alphaDecoder: asset.videoTiming.codec }),
             ...(asset.videoTiming.referenceRange ? { referenceWindow: {
               seekSeconds: asset.videoTiming.referenceRange.seekSeconds,
               firstTick: asset.videoTiming.presentationTicks[0]!, endTick: asset.videoTiming.endTick,
@@ -1347,6 +1349,7 @@ export async function prepareExportVideoFrameSupply(input: {
           maxFrames: asset.videoTiming.presentationTicks.length,
           streamIndex: asset.videoTiming.streamIndex,
           expectedFrameCount: asset.videoTiming.presentationTicks.length,
+          ...(asset.videoTiming.alphaMode && (asset.videoTiming.codec === 'vp8' || asset.videoTiming.codec === 'vp9') && { alphaDecoder: asset.videoTiming.codec }),
           ...(asset.videoTiming.referenceRange ? { referenceWindow: {
             seekSeconds: asset.videoTiming.referenceRange.seekSeconds,
             firstTick: asset.videoTiming.presentationTicks[0]!, endTick: asset.videoTiming.endTick,

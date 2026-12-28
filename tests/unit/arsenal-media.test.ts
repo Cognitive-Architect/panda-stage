@@ -16,6 +16,7 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
   const video = { relativePath: '夜市/风车.gif', sourceVersion: 'v1' };
   const movie = { relativePath: '夜市/风声.mp4', sourceVersion: 'v4' };
   const sound = { relativePath: '街道/叫卖.wav', sourceVersion: 'v2' };
+  const pinned = (version: string) => version + ':sha256:' + 'a'.repeat(64);
   const audioId = '14100000-0000-4000-8000-000000000003';
   const initial = buildProject();
   const project = ProjectSchema.parse({ ...initial, assets: [...initial.assets, {
@@ -42,9 +43,10 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     if (op.kind === 'shelf' && op.action.type === 'material-attach') { mediaDetached = false; return { status: 'fla-symbols', result: { kind: 'material-links', materials: [] } }; }
     if (op.kind === 'shelf' && op.action.type === 'material-links') return { status: 'fla-symbols', result: { kind: 'material-links', materials: [{ relativePath: '夜市/风车.fla', sourceVersion: 'v3', kind: 'source', detached: mediaDetached, comparisons: [] }] } };
     if (op.kind === 'media-preview') return { status: 'fla-symbols', result: { kind: 'media-preview',
-      ...(op.sourceVersion === 'v2' ? { audioBase64: 'AAAA', mimeType: 'audio/wav', durationMs: 23000,
+      ...(op.relativePath === sound.relativePath ? { audioBase64: 'AAAA', mimeType: 'audio/wav', durationMs: 23000,
           previewRange: op.auditionRange ? { startMs: 22000, endMs: 23000 } : { startMs: 0, endMs: 20000 } }
-        : { hasAudio: op.sourceVersion === 'v4', ...(op.sourceVersion === 'v1' && { playCount: 3 }), pngBase64: op.referenceRange ? 'BBBB' : 'AAAA', durationMs: op.referenceRange ? 500 : 2000, frameCount: 10,
+         : { videoSourceVersion: pinned(op.relativePath === video.relativePath ? video.sourceVersion : movie.sourceVersion),
+            hasAudio: op.relativePath === movie.relativePath, ...(op.relativePath === video.relativePath && { playCount: 3 }), pngBase64: op.referenceRange ? 'BBBB' : 'AAAA', durationMs: op.referenceRange ? 500 : 2000, frameCount: 10,
             ...(op.motion ? { motionBase64: 'AQID', motionMimeType: 'video/webm', motionDurationMs: 500 } : {}) }) } };
     return { status: 'fla-symbols', result: { kind: 'page', items: [], next: null, scanned: 0, skipped: 0 } };
   });
@@ -82,7 +84,7 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     expect(host.querySelector('video')).toBeNull();
     await act(async () => button('试播').click());
     expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token', operation: {
-      kind: 'media-preview', ...video, referenceRange: { startMs: 500, endMs: 1000 }, motion: 'frames',
+      kind: 'media-preview', ...video, sourceVersion: pinned(video.sourceVersion), verifyVideo: true, referenceRange: { startMs: 500, endMs: 1000 }, motion: 'frames',
     } });
     expect(makeUrl).toHaveBeenCalledTimes(1);
     const player = host.querySelector('video');
@@ -95,17 +97,17 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     expect(repeat).toHaveBeenCalledTimes(2);
     repeat.mockRestore();
     await act(async () => button('导入选段').click());
-    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...video, scope: {
+    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...video, sourceVersion: pinned(video.sourceVersion), scope: {
       projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
       openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 500, endMs: 1000 } });
     timelineUiStore.seek(375, 3000);
     await act(async () => button('逐帧入镜').click());
-    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...video, scope: {
+    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...video, sourceVersion: pinned(video.sourceVersion), scope: {
       projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
       openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 500, endMs: 1000 },
       videoFrames: { placement: { shotId: IDS.shot, startTimeMs: 375 } } });
     await act(async () => button('取图入镜').click());
-    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...video, scope: {
+    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...video, sourceVersion: pinned(video.sourceVersion), scope: {
       projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
       openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 500, endMs: 1000 },
       videoFrames: { mode: 'still', placement: { shotId: IDS.shot } } });
@@ -118,11 +120,11 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     await act(async () => button('预览选段').click());
     await act(async () => button('试播').click());
     expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token', operation: {
-      kind: 'media-preview', ...movie, referenceRange: { startMs: 150, endMs: 710 }, motion: 'with-audio',
+      kind: 'media-preview', ...movie, sourceVersion: pinned(movie.sourceVersion), verifyVideo: true, referenceRange: { startMs: 150, endMs: 710 }, motion: 'with-audio',
     } });
     expect(host.querySelector('video')?.muted).toBe(true);
     await act(async () => button('取声入轨').click());
-    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...movie, scope: {
+    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...movie, sourceVersion: pinned(movie.sourceVersion), scope: {
       projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
       openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 150, endMs: 710 },
       videoAudio: { placement: { shotId: IDS.shot, startTimeMs: 375 } } });

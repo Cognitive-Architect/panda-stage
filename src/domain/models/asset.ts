@@ -175,6 +175,7 @@ const AudioAssetCurrentSchema = z
 export const VideoTimingMetadataSchema = z
   .object({
     codec: z.enum(['h264', 'vp9', 'vp8', 'mpeg4', 'gif']),
+    alphaMode: z.literal(true).optional(),
     streamIndex: z.number().int().nonnegative().optional(),
     audioStreamIndex: z.number().int().nonnegative().optional(),
     audioStartOffsetMs: z.number().int().safe().optional(),

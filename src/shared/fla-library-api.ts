@@ -155,7 +155,16 @@ const MediaPreviewFrame = z.union([
   z.strictObject({ webpBase64: z.base64(), durationMs: z.number().positive() }),
 ]);
 export type MediaPreviewFrame = z.infer<typeof MediaPreviewFrame>;
+export const LibraryVideoEvidenceSchema = z.strictObject({
+  range: z.strictObject({ startMs: z.number().nonnegative(), endMs: z.number().positive() })
+    .refine(range => range.endMs > range.startMs),
+  hasAudio: z.boolean(),
+  alphaTagged: z.boolean().optional(),
+  sample: z.strictObject({ pixels: z.int().positive(), transparent: z.int().nonnegative(), translucent: z.int().nonnegative(),
+    greenDominantOpaque: z.int().nonnegative() }).optional(),
+});
 export const LibraryMediaPreview = z.object({
+  videoSourceVersion: z.string().min(1).max(256).optional(), videoEvidence: LibraryVideoEvidenceSchema.optional(),
   animatedImage: z.enum(['apng', 'webp']).optional(),
   playCount: z.int().nonnegative().optional(),
   motionFrames: z.array(MediaPreviewFrame).min(1).max(120).optional(),
@@ -175,7 +184,7 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('retrieve-source'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
     filter: LibraryMediaKind.optional(), offset: z.int().nonnegative().optional() }),
-  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
+  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), verifyVideo: z.literal(true).optional(), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
   z.strictObject({ kind: z.literal('agent-access'), scope: AgentAccess }),
   z.strictObject({ kind: z.literal('agent-preview'), allowed: z.boolean() }),
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),

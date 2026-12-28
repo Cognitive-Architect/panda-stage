@@ -156,7 +156,8 @@ export function MotionPreview({ item, preview, range, invoke, locked, positionMs
   const completed = useRef(0);
   const [pictures, setPictures] = useState<Sample['motionFrames']>();
   const [failed, setFailed] = useState(false);
-  const { relativePath, sourceVersion } = item;
+  const { relativePath } = item;
+  const sourceVersion = preview.videoSourceVersion ?? item.sourceVersion;
   function fallback() {
     setUrl('');
     if (positionMs) positionMs.current = 0;
@@ -169,7 +170,7 @@ export function MotionPreview({ item, preview, range, invoke, locked, positionMs
     let gone = false;
     let src: string | undefined;
     void invoke({ kind: 'media-preview', relativePath, sourceVersion, motion: preview.hasAudio ? 'with-audio' : /\.gif$/iu.test(relativePath) ? 'frames' : true,
-      ...(range ? { referenceRange: range } : {}) }).then(value => {
+      ...(range ? { referenceRange: range } : {}), ...(preview.videoSourceVersion ? { verifyVideo: true } : {}) }).then(value => {
       if (gone) return;
       if (value?.kind === 'media-preview' && value.motionFrames?.length) {
         setPictures(value.motionFrames);
@@ -180,7 +181,7 @@ export function MotionPreview({ item, preview, range, invoke, locked, positionMs
       setUrl(src);
     }).catch(() => { if (!gone) fallback(); });
     return () => { gone = true; if (src) URL.revokeObjectURL(src); };
-  }, [invoke, playing, relativePath, sourceVersion, range, preview.hasAudio]);
+  }, [invoke, playing, relativePath, sourceVersion, range, preview.hasAudio, preview.videoSourceVersion]);
   const name = leaf(relativePath);
   const short = (preview.durationMs ?? 0) > 10000;
   const recordTime = (event: React.SyntheticEvent<HTMLVideoElement>) => {
@@ -214,6 +215,8 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
   const [start, setStart] = useState('0');
   const [end, setEnd] = useState('1');
   const [range, setRange] = useState<ReferenceMediaRange>();
+  const [previewKey, setPreviewKey] = useState('');
+  const requestedKey = JSON.stringify([relativePath, sourceVersion, range]);
   const parsed = ReferenceMediaRangeSchema.safeParse({ startMs: Math.round(Number(start) * 1000), endMs: Math.round(Number(end) * 1000) });
   const draft = start && end && parsed.success ? parsed.data : undefined;
   const changed = trim && (!draft || draft.startMs !== range?.startMs || draft.endMs !== range.endMs);
@@ -222,14 +225,14 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
     setError('');
     setPreview(undefined);
     void invoke({ kind: 'media-preview', relativePath, sourceVersion,
-      ...(range ? kind === 'audio' ? { auditionRange: range } : { referenceRange: range } : {}) })
+      ...(range ? kind === 'audio' ? { auditionRange: range } : { referenceRange: range } : {}), ...(kind === 'video' ? { verifyVideo: true } : {}) })
       .then(value => {
         if (gone) return;
         if (value?.kind !== 'media-preview') { setError('请重新选择素材。'); return; }
-        setPreview(value);
+        setPreview(value); setPreviewKey(requestedKey);
       }).catch(e => { if (!gone) setError(e instanceof Error ? e.message : '读取失败'); });
     return () => { gone = true; };
-  }, [invoke, relativePath, sourceVersion, kind, range]);
+  }, [invoke, relativePath, sourceVersion, kind, range, requestedKey]);
   if (kind === 'psd') {
     if (preview?.psd && preview.width && preview.height) {
       return <ArsenalPsd {...scope} item={item} psd={preview.psd} width={preview.width} height={preview.height} />;
@@ -242,7 +245,7 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
       ? <Sound item={item} data={preview.audioBase64} mimeType={preview.mimeType} />
       : <div className="fla-symbol-image arsenal-film" title={leaf(relativePath)}>
         {preview?.pngBase64 ? <MotionPreview key={JSON.stringify(range)} item={item} preview={preview} range={range}
-          invoke={invoke} locked={scope.locked || changed} />
+          invoke={invoke} locked={scope.locked || changed || previewKey !== requestedKey} />
           : error ? <span role="alert">{error}</span> : <span role="status">{!preview ? '正在读取'
             : kind === 'video' ? '暂无画面，可缩短选段' : '仅显示音频信息'}</span>}
       </div>}
@@ -254,6 +257,12 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
         preview?.playCount != null && (preview.playCount === 0 ? '循环' : '播放 ' + preview.playCount + ' 次'),
         preview?.width && preview.width + ' × ' + preview.height].filter(Boolean).join(' · ')}</span>
     </div>
+    {kind === 'video' && previewKey === requestedKey && preview?.videoEvidence && <small>
+      原片 {preview.videoEvidence.range.startMs.toFixed(1)}–{preview.videoEvidence.range.endMs.toFixed(1)} ms
+      {preview.videoEvidence.sample && (' · 首个可见画格：透明/半透明 ' +
+        (preview.videoEvidence.sample.transparent + preview.videoEvidence.sample.translucent) + '/' +
+        preview.videoEvidence.sample.pixels + ' 像素，绿色偏强 ' + preview.videoEvidence.sample.greenDominantOpaque + ' 像素')}
+    </small>}
     <div className="fla-symbol-adopt">
       {kind === 'video' && <ArsenalMaterialLinks anchor={{ relativePath, sourceVersion }} invoke={invoke}
         locked={scope.locked} onSource={onSource} />}
@@ -273,10 +282,10 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
       </span>}
       {changed ? <Button variant="secondary" disabled={!draft || scope.locked}
         title={draft ? undefined : '结束时间需晚于开始时间，单段最长 60 秒'} onClick={() => setRange(draft)}>预览选段</Button>
-        : preview && <AdoptMedia key={JSON.stringify(range)} {...scope} audioRange={kind === 'audio' ? range : undefined}
+        : preview && previewKey === requestedKey && (kind !== 'video' || !!preview.videoSourceVersion) && <AdoptMedia key={JSON.stringify(range)} {...scope} audioRange={kind === 'audio' ? range : undefined}
           timedVideo={kind === 'video' && Boolean(preview.frameCount)} hasAudio={preview.hasAudio}
           animatedImage={!!preview.animatedImage}
-          selection={{ relativePath, sourceVersion, ...(kind === 'video' && range ? { referenceRange: range } : {}) }} />}
+          selection={{ relativePath, sourceVersion: preview.videoSourceVersion ?? sourceVersion, ...(kind === 'video' && range ? { referenceRange: range } : {}) }} />}
     </div>
   </section>;
 }

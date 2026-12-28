@@ -5,6 +5,8 @@ import { hash } from 'node:crypto';
 import path from 'node:path';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import { LibraryMediaPreview } from '../../shared/fla-library-api';
+import { FLA_FRAME_SEQUENCE_LIMITS } from '../../shared/fla-frame-sequence-api';
+import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMetadataService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
@@ -633,28 +635,49 @@ async function gifCover(file: string, version: string, read: AnimatedImageReader
     mimeType: 'image/png', pngBase64 } : undefined;
 }
 
+function videoPixelEvidence(png: Uint8Array) {
+  try {
+    // The cover has a bounded decoded surface. These counts describe only
+    // that pictured frame, never a whole clip or a chroma-key operation.
+    const { width, height, data } = decodeRgbaPng(png, FLA_NATIVE_VIDEO_MAX_SAMPLE_PIXELS);
+    let transparent = 0, translucent = 0, greenDominantOpaque = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i]!, g = data[i + 1]!, b = data[i + 2]!, a = data[i + 3]!;
+      if (a === 0) transparent++;
+      else if (a < 255) translucent++;
+      else if (g >= 96 && g - r >= 32 && g - b >= 32) greenDominantOpaque++;
+    }
+    return { pixels: width * height, transparent, translucent, greenDominantOpaque };
+  } catch { return undefined; }
+}
+const FLA_NATIVE_VIDEO_MAX_SAMPLE_PIXELS = 1920 * 1080;
+
 async function previewVideo(source: string, range: ReferenceMediaRange | undefined,
-  video: LibraryVideoReader, generator: ThumbnailGenerator, signal: AbortSignal, motion: boolean | 'with-audio' | 'frames' = false) {
+  video: LibraryVideoReader, generator: ThumbnailGenerator, signal: AbortSignal, motion: boolean | 'with-audio' | 'frames' = false, verify = false) {
   const clip = await video.probeReferenceVideo(source, range, signal);
   const outputDirectory = await mkdtemp(path.join(tmpdir(), 'panda-library-motion-'));
   try {
+    const { frames: visible, mediaRange } = videoFrameIntervals(clip);
+    const firstCount = (visible[0]?.index ?? -1) + 1;
+    if (!firstCount || clip.width * clip.height * firstCount > FLA_FRAME_SEQUENCE_LIMITS.MAX_SEQUENCE_TOTAL_PIXELS) throw Error('Cannot sample the first displayed frame.');
     const sequence = motion === 'frames' && clip.frameCount > 1 && clip.frameCount <= 120 && clip.durationSeconds <= 10;
     const factor = Math.min(1, 480 / Math.max(clip.width, clip.height),
       Math.sqrt(4_000_000 / (clip.width * clip.height * clip.frameCount)));
     const previewWebp = { width: Math.max(1, Math.round(clip.width * factor)), height: Math.max(1, Math.round(clip.height * factor)) };
     const decode = (count: number) => video.decodeFlaVideoFramesSequential({
       videoPath: source, outputDirectory, maxFrames: count, expectedFrameCount: count, streamIndex: clip.streamIndex,
-      ...(count > 1 && (factor < 1 || clip.width * clip.height * count > 1_200_000) && { previewWebp }),
+      ...(clip.alphaMode && (clip.codec === 'vp8' || clip.codec === 'vp9') && { alphaDecoder: clip.codec }),
+      ...(sequence && count === clip.frameCount && (factor < 1 || clip.width * clip.height * count > 1_200_000) && { previewWebp }),
       ...(clip.referenceRange ? { referenceWindow: {
         seekSeconds: clip.referenceRange.seekSeconds, firstTick: clip.presentationTicks[0]!, endTick: clip.endTick,
       } } : {}),
     }, signal);
     const { framePaths } = sequence ? await decode(clip.frameCount).catch(() => {
       signal.throwIfAborted();
-      return decode(1);
-    }) : await decode(1);
+      return decode(firstCount);
+    }) : await decode(firstCount);
     const cover = path.join(outputDirectory, 'cover.png');
-    await generator.generate(framePaths[0]!, cover, clip.width, clip.height, signal);
+    await generator.generate(framePaths[firstCount - 1]!, cover, clip.width, clip.height, signal);
     const pictures = sequence && framePaths.length === clip.frameCount
       ? await previewFrameSequence(clip, framePaths, signal) : undefined;
     let sample;
@@ -672,9 +695,12 @@ async function previewVideo(source: string, range: ReferenceMediaRange | undefin
         } catch { signal.throwIfAborted(); }
       }
     }
+    const png = await readFile(cover);
     return { ...pictures, ...sample, width: clip.width, height: clip.height, frameCount: clip.frameCount, codec: clip.codec,
       durationMs: Math.ceil(clip.durationSeconds * 1000 - 1e-8), hasAudio: clip.hasAudio,
-      mimeType: 'image/png', pngBase64: (await readFile(cover)).toString('base64') };
+      mimeType: 'image/png', pngBase64: png.toString('base64'), ...(verify && { videoEvidence: {
+        range: mediaRange, hasAudio: clip.hasAudio, alphaTagged: !!clip.alphaMode, sample: videoPixelEvidence(png),
+      } }) };
   } finally { await rm(outputDirectory, { force: true, recursive: true }); }
 }
 
@@ -810,6 +836,10 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
   signal: AbortSignal, audioProbe?: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'writeAudioAudition'>>,
   flaInspection?: FlaInspectionLookup,
   video?: LibraryVideoReader, mayPreview?: (source: string) => boolean): Promise<DesktopAutomationResult> {
+  if (command.candidates.some(item => item.verifyVideo) && (command.candidates.length !== 1 ||
+      command.mode === 'retrieve' || command.mode === 'select' || !command.candidates[0]?.expectedSource)) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'Verify only one explicitly selected video preview.' };
+  }
   if (command.mode === 'retrieve' && (command.candidates.length !== 1 || !command.candidates[0]?.expectedSource ||
       Object.keys(command.candidates[0]).some(key => !['root', 'relativePath', 'expectedSource'].includes(key)))) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'Retrieve only one explicitly selected source.' };
@@ -825,18 +855,27 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
       let resolvedSource = false;
       try {
         if (command.mode === 'retrieve') return await retrieveLibrarySource(candidate, hashes, signal, mayPreview);
-        const resolved = await resolveLibrarySource(candidate, command.mode === 'select', hashes, signal, mayPreview);
+        const expected = candidate.verifyVideo && candidate.expectedSource ? splitSelectedSourceVersion(candidate.expectedSource) : undefined;
+        const resolved = await resolveLibrarySource(expected ? { ...candidate, expectedSource: expected.metadata } : candidate,
+          command.mode === 'select' || !!candidate.verifyVideo, hashes, signal, mayPreview);
         if (resolved.reason) {
           return { ...candidate, status: 'unavailable', reason: resolved.reason };
         }
         const { source, sourceVersion, selectedVersion, kind, mime, before, animatedImage } = resolved;
+        if (candidate.verifyVideo && kind !== 'video') return { ...candidate, status: 'unavailable', reason: 'EXPECTED_VIDEO_REFERENCE' };
+        if (expected?.digest && splitSelectedSourceVersion(selectedVersion).digest !== expected.digest)
+          return { ...candidate, status: 'unavailable', reason: 'SOURCE_CHANGED' };
         resolvedSource = true;
         checkedSources[index] = source;
         const nextCommand = formalNext(kind, source, selectedVersion, candidate.referenceRange);
         const assertSameSource = async () => {
           signal.throwIfAborted();
           if (!(await matchesLibraryVersion(source, sourceVersion, signal))) {
-            throw new Error('Source changed while it was inspected.');
+            throw new SelectedSourceChangedError();
+          }
+          if (candidate.verifyVideo) {
+            if (mayPreview && !mayPreview(source)) throw Object.assign(Error('Preview disabled.'), { code: 'AGENT_PREVIEW_DISABLED' });
+            await hashes.hashFile(source, signal, selectedVersion);
           }
         };
         if (candidate.sequence) {
@@ -957,6 +996,8 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           await assertSameSource();
           if (!frames.length) throw Error('动图选段中没有画面。');
           return { ...result, ...info, status: 'ready', mimeType: 'image/png', sourceMimeType: mime, hasAudio: false,
+            ...(candidate.verifyVideo && { videoSourceVersion: selectedVersion, videoEvidence: { range: { startMs: info.startMs, endMs: info.endMs },
+              hasAudio: false, sample: videoPixelEvidence(Buffer.from(frames[0]!.pngBase64, 'base64')) } }),
             durationMs: Math.ceil(info.durationMs), pngBase64: frames[0]!.pngBase64,
             ...(candidate.motion && frames.length > 1 ? { motionFrames: frames,
               motionDurationMs: Math.ceil(frames.reduce((total, frame) => total + frame.durationMs, 0)) } : {}) };
@@ -977,15 +1018,16 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         if (kind === 'video') {
           // Grid covers need no video probe, scratch frames or additional thumbnail process.
           // Use the full video reader for ranges, playback and GIFs the browser cannot decode.
-          const cover = mime === 'image/gif' && !candidate.referenceRange && !candidate.motion && video?.readAnimatedImage
+          const cover = mime === 'image/gif' && !candidate.verifyVideo && !candidate.referenceRange && !candidate.motion && video?.readAnimatedImage
             ? await gifCover(source, sourceVersion, video.readAnimatedImage, signal).catch(() => { signal.throwIfAborted(); return undefined; })
             : undefined;
           const frame = cover ?? (generator && video
-            ? await previewVideo(source, candidate.referenceRange, video, generator, signal, candidate.motion).catch(() => undefined)
+            ? await previewVideo(source, candidate.referenceRange, video, generator, signal, candidate.motion, candidate.verifyVideo).catch(() => undefined)
             : undefined);
           await assertSameSource();
           return { ...candidate, sourceVersion, sourceMimeType: mime, nextCommand,
-            ...(frame ? { ...frame, status: 'ready', ...videoActions(frame.hasAudio) } : { status: 'metadata-only',
+            ...(frame ? { ...frame, status: 'ready', ...videoActions(frame.hasAudio),
+              ...(candidate.verifyVideo && { videoSourceVersion: selectedVersion }) } : { status: 'metadata-only',
               reason: generator && video ? 'VIDEO_PREVIEW_UNAVAILABLE' : 'VIDEO_PROCESSOR_UNAVAILABLE' }),
             capability: { mediaSignature: 'verified', projectCompatibility: 'unverified',
               video: frame ? 'supported' : 'unverified', audio: frame ? frame.hasAudio ? 'supported' : 'unsupported' : 'unverified',

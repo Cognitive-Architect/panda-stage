@@ -2,7 +2,7 @@ import { mkdtemp, realpath, lstat, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
-import { randomUUID } from 'node:crypto';
+import { hash, randomUUID } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
 
@@ -98,8 +98,10 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
       await expect(handle(event, { ...request, paths: ['/elsewhere'] })).rejects.toThrow();
       await expect(handle(event, { ...request, relativePath: '../镜头.mov' })).resolves.toMatchObject({ status: 'error' });
       await expect(handle(event, { ...request, sourceVersion: 'stale' })).resolves.toMatchObject({ status: 'error' });
+      await expect(handle(event, { ...request, sourceVersion: sourceVersion + ':sha256:' + 'b'.repeat(64) })).resolves.toMatchObject({ status: 'error' });
       expect(importAssets).not.toHaveBeenCalled();
-      await expect(handle(event, request)).resolves.toMatchObject({ status: 'media-import' });
+      const verified = sourceVersion + ':sha256:' + hash('sha256', '0000ftypmedia');
+      await expect(handle(event, { ...request, sourceVersion: verified })).resolves.toMatchObject({ status: 'media-import' });
       expect(importAssets).toHaveBeenCalledWith(scope.projectRoot, expect.objectContaining({
         paths: [await realpath(file)], referenceRange, expectedRevision: 2,
         expectedSourceVersion: expect.stringContaining(sourceVersion + ':sha256:'),
