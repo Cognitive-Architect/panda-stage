@@ -134,7 +134,6 @@ import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-
 
 let mainWindow: BrowserWindow | null = null;
 let quitting = false;
-let warmupPending = false;
 const hiddenWindowManager = new HiddenWindowManager({
   formalReuseIdleMs: 10 * 60_000,
 });
@@ -287,8 +286,13 @@ function bindEditorWindow(window: BrowserWindow): void {
   mainWindow = window;
   window.once('ready-to-show', () => {
     if (mainWindow !== window || quitting) return;
-    warmupPending = true;
     arsenalForeground.activity();
+    arsenalForeground.warmOnIdle(() => {
+      if (mainWindow !== window || quitting) return;
+      void hiddenWindowManager.prewarmFormal().catch(() => {
+        // A probe or failed warmup leaves on-demand rendering available.
+      });
+    });
   });
   flaSnapshotWindowManager.setEditorOpen(true);
   bindArsenalForegroundWindowActivity(window.webContents, () => mainWindow === window,
@@ -359,7 +363,6 @@ function bindEditorWindow(window: BrowserWindow): void {
   window.once('closed', () => {
     if (mainWindow === window) {
       mainWindow = null;
-      warmupPending = false;
       flaSnapshotWindowManager.setEditorOpen(false);
       arsenalForeground.setWindowOpen(false);
       idleRendering?.stop();
@@ -1442,14 +1445,7 @@ async function initialize(): Promise<void> {
       store: flaFrameSequenceService,
       render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
     } : undefined, flaEmbeddedVideoService ?? undefined);
-  arsenalForeground.connect(blocked => {
-    libraryInspection.setQueueForegroundBlocked(blocked);
-    if (blocked || !warmupPending || quitting) return;
-    warmupPending = false;
-    void hiddenWindowManager.prewarmFormal().catch(() => {
-      // A probe, window close or failed warmup leaves on-demand rendering available.
-    });
-  });
+  arsenalForeground.connect(blocked => libraryInspection.setQueueForegroundBlocked(blocked));
   let automation: Promise<() => void>;
   try {
     desktopExportJobs = createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
