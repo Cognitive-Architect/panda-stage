@@ -7,6 +7,66 @@ import { findVisibleImageBounds, type NormalizedOpaqueBounds } from '../../../sh
 
 type Subject = { width: number; height: number; area: NormalizedOpaqueBounds; ground?: number };
 type Measured = Subject & { identity: string; moving: boolean };
+export const handoffPurposes = {
+  all: '原批次', actor: '演员', orientation: '朝向', expression: '表情',
+  parts: '部件', ratio: '道具比例', scene: '场景', trial: '试镜',
+} as const;
+export type HandoffPurpose = keyof typeof handoffPurposes;
+const normal = (value: string) => value.normalize('NFC').toLowerCase();
+
+/** Manual observation, not a new recognition result. Reorder only the
+ * already-authorized retained cards, and keep unknown evidence visible. */
+export function handoffCandidates(cards: readonly ArsenalCard[], purpose: HandoffPurpose, search: string) {
+  const phrase = normal(search.trim());
+  const rows = cards.filter(card => !phrase ||
+    [card.candidate.libraryItemName, card.candidate.relativePath, card.actor ?? '', ...card.tags]
+      .some(value => normal(value).includes(phrase)));
+  const name = (card: ArsenalCard) => normal(card.candidate.libraryItemName);
+  const knownFirst = (a: unknown, b: unknown) => Number(Boolean(b)) - Number(Boolean(a));
+  switch (purpose) {
+    case 'actor':
+      return rows.sort((a, b) => knownFirst(a.actor, b.actor) ||
+        (a.actor ?? '').localeCompare(b.actor ?? '') || name(a).localeCompare(name(b)));
+    case 'orientation':
+      return rows.sort((a, b) => name(a).localeCompare(name(b)));
+    case 'expression':
+      return rows.sort((a, b) => knownFirst(a.tags.length, b.tags.length) ||
+        a.tags.join('、').localeCompare(b.tags.join('、')) || name(a).localeCompare(name(b)));
+    case 'parts':
+      return rows.sort((a, b) => {
+        const weight = (card: ArsenalCard) => card.partEvidence === 'editable-parts-observed' ? 2 :
+          card.partEvidence === 'whole-image-observed' ? 1 : 0;
+        return weight(b) - weight(a);
+      });
+    case 'ratio':
+      return rows.sort((a, b) => knownFirst(a.originalSize, b.originalSize));
+    case 'scene':
+      return rows.sort((a, b) => knownFirst(a.candidate.sourceTimelineIndex !== undefined, b.candidate.sourceTimelineIndex !== undefined) ||
+        a.candidate.relativePath.localeCompare(b.candidate.relativePath) ||
+        (a.candidate.sourceTimelineIndex ?? 0) - (b.candidate.sourceTimelineIndex ?? 0));
+    case 'trial':
+      return rows.sort((a, b) => knownFirst(a.frameCount > 1, b.frameCount > 1));
+    default:
+      return rows;
+  }
+}
+export function handoffObservation(card: ArsenalCard, purpose: HandoffPurpose): string | undefined {
+  switch (purpose) {
+    case 'actor': return card.actor ? '演员归组：' + card.actor : '演员未归组';
+    case 'orientation':
+    case 'expression': return (card.tags.length ? '标签：' + card.tags.join('、') + ' · ' : '') +
+      (purpose === 'orientation' ? '朝向未核实' : '表情未核实');
+    case 'parts': return card.partEvidence === 'editable-parts-observed' ? '已观察到可编辑部件' :
+      card.partEvidence === 'whole-image-observed' ? '仅整图证据' : '部件未查';
+    case 'ratio': return card.originalSize ? '原图 ' + card.originalSize.width + ' × ' + card.originalSize.height :
+      '原尺寸未知';
+    case 'scene': return card.candidate.sourceTimelineIndex !== undefined ? '原片第 ' + (card.candidate.sourceTimelineIndex + 1) + ' 场' :
+      '库元件 · 场景关系未查';
+    case 'trial': return '第 ' + (card.frameIndex + 1) + ' / ' + card.frameCount + ' 帧 · 整段衔接未查';
+    default: return;
+  }
+}
+
 export function comparisonIdentity(card: ArsenalCard) {
   const { relativePath, sourceVersion, archiveEntry, libraryItemName, sourceTimelineIndex } = card.candidate;
   return JSON.stringify([card.id, relativePath, sourceVersion, archiveEntry, libraryItemName, sourceTimelineIndex, card.frameIndex, card.frameCount, card.originalSize?.width, card.originalSize?.height]);
@@ -146,5 +206,5 @@ export function useComparison() {
       title={label} aria-pressed={id === background} variant={id === background ? 'primary' : 'secondary'}
       icon={<Icon size={16} />} onClick={() => setBackground(id)} />)}
   </>;
-  return { zoom, background, tools, measure, style, groundPicking, pickGround, adjustGround, groundValue, hasGround, clearGround, groundLine, resetGrounds, prune };
+  return { zoom, background, tools, setOriginal, measure, style, groundPicking, pickGround, adjustGround, groundValue, hasGround, clearGround, groundLine, resetGrounds, prune };
 }

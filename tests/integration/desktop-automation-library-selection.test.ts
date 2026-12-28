@@ -25,7 +25,7 @@ import * as durableWrites from '../../src/main/services/fla-commit-primitives';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
 import { searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
-import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
+import { FlaLibraryOperationSchema, FlaLibraryResultSchema, type ArsenalHandoffPresentationPins } from '../../src/shared/fla-library-api';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createDesktopFlaInspectionJobs } from '../../src/main/ipc/desktop-automation-fla';
 import { FlaPartPreviewService } from '../../src/main/services/FlaPartPreviewService';
@@ -849,8 +849,24 @@ it('queues two native inspection batches, drains one item, reorders and resumes 
         { status: 'unavailable', reason: 'source-unverified' },
       ] });
       expect(checking).toHaveBeenCalledTimes(2);
-      expect(await handoffBrowser.read(materials, { kind: 'inspection-handoff', batchId: A, coverId: first }))
-        .toMatchObject({ cover: { cardId: first, pngBase64: expect.any(String) } });
+      if (handoff.kind !== 'inspection-handoff') throw Error('Missing handoff');
+      const presentationPins = handoff.rows.flatMap(row => row.candidate && row.sourceDigest && row.frameIndex !== undefined
+        ? [{ id: row.id, sourceVersion: row.candidate.sourceVersion, sourceDigest: row.sourceDigest,
+          frameIndex: row.frameIndex, ...(row.card && { cardId: row.card.id }) }] : []);
+      const hashes = vi.spyOn(HashService.prototype, 'hashFile');
+      try {
+        expect(await handoffBrowser.read(materials, { kind: 'inspection-handoff', batchId: A, presentationPins }))
+          .toMatchObject({ presentationBasis: 'retained-receipt-metadata-only', rows: handoff.rows });
+        // Rendering the existing showing set does not fingerprint any of its
+        // files again. A mismatched old retained identity cannot survive.
+        const stale = presentationPins.map((pin, i) => i ? pin : { ...pin, cardId: randomUUID() });
+        expect(await handoffBrowser.read(materials, { kind: 'inspection-handoff', batchId: A, presentationPins: stale }))
+          .toMatchObject({ rows: [{ status: 'unavailable', reason: 'retain-unverified' }, expect.anything(), expect.anything()] });
+        expect(hashes).not.toHaveBeenCalled();
+        expect(await handoffBrowser.read(materials, { kind: 'inspection-handoff', batchId: A, coverId: first }))
+          .toMatchObject({ cover: { cardId: first, pngBase64: expect.any(String) } });
+        expect(hashes).toHaveBeenCalledTimes(1);
+      } finally { hashes.mockRestore(); }
       expect(await handoffBrowser.read(materials, { kind: 'inspection-handoff', batchId: A, coverId: randomUUID() }))
         .not.toHaveProperty('cover');
       const unrelated = await handoffBrowser.read(dir, { kind: 'inspection-handoff', batchId: A });
@@ -914,10 +930,15 @@ it('queues two native inspection batches, drains one item, reorders and resumes 
     expect(checking.mock.calls.map(([file]) => path.basename(file))).toEqual(['slow.fla', 'slow.fla', 'urgent.fla']);
     expect(await status(A)).toMatchObject({ status: 'cancelled', completed: 2, pending: 1 });
     const pinnedBrowser = createFlaSymbolBrowser(() => session!.jobs, undefined, undefined, { shelf: session.shelf });
+    let retainedPins: ArsenalHandoffPresentationPins = [];
     try {
       const result = await pinnedBrowser.read(materials, { kind: 'inspection-handoff', batchId: B });
       if (result?.kind !== 'inspection-handoff' || !result.rows[0]?.candidate) throw Error('Missing exact retained row');
       const { relativePath, sourceVersion, libraryItemName } = result.rows[0].candidate;
+      const retained = result.rows[0];
+      if (!retained.sourceDigest || retained.frameIndex === undefined || !retained.card) throw Error('Missing retained pin');
+      retainedPins = [{ id: retained.id, sourceVersion, sourceDigest: retained.sourceDigest,
+        frameIndex: retained.frameIndex, cardId: retained.card.id }];
       await expect(pinnedBrowser.read(materials, { kind: 'inspect', relativePath, sourceVersion, libraryItemName,
         frameIndex: result.rows[0].frameIndex, expectedDigest: '0'.repeat(64) })).rejects.toThrow('来源已更新');
       expect(checking).toHaveBeenCalledTimes(3);
@@ -932,6 +953,10 @@ it('queues two native inspection batches, drains one item, reorders and resumes 
       const redacted = await rejectedHandoff.read(alias, { kind: 'inspection-handoff', batchId: B });
       expect(redacted).toMatchObject({ kind: 'inspection-handoff', rows: [{ status: 'unavailable', reason: 'restricted-or-outside' }] });
       expect(JSON.stringify(redacted)).not.toContain(urgentDone.items[0].shelfId);
+      const light = await rejectedHandoff.read(alias, { kind: 'inspection-handoff', batchId: B, presentationPins: retainedPins });
+      expect(light).toMatchObject({ presentationBasis: 'retained-receipt-metadata-only',
+        rows: [{ status: 'unavailable', reason: 'restricted-or-outside' }] });
+      expect(JSON.stringify(light)).not.toContain(urgentDone.items[0].shelfId);
       expect(await rejectedHandoff.read(alias, { kind: 'inspection-handoff', batchId: B, coverId: urgentDone.items[0].shelfId }))
         .not.toHaveProperty('cover');
     } finally { rejectedHandoff.close(); }
@@ -2911,6 +2936,53 @@ it('discovers bounded survey by requirement without rendering, then resumes per-
     expect(await readFile(path.join(b, 'two.fla'))).toEqual(revised);
   } finally { session?.close(); await rm(dir, { recursive: true, force: true }); }
 }, 30000);
+
+it('projects only the current authorized survey name requirements onto the exact handoff', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-board-requirements-')));
+  const root = path.join(dir, 'library'), sub = path.join(root, 'sub'), other = path.join(dir, 'other');
+  const service = inspector(), jobs = createDesktopFlaInspectionJobs(service);
+  const shelf = createArsenalShelf(dir), queue = createDesktopLibraryInspectionQueue(dir, jobs, shelf);
+  try {
+    await mkdir(sub, { recursive: true }); await mkdir(other);
+    await writeFile(path.join(sub, 'source.fla'), await twoActors());
+    const batchId = randomUUID(), signal = new AbortController().signal;
+    expect(await queue.command({ type: 'survey-submit', batchId, retain: true, survey: {
+      sources: [{ root, fileLimit: 1, limit: 0 }], requirements: ['乙 背面', '缺失名称'],
+    } })).toMatchObject({ ok: true });
+    const read = async (directory: string) => FlaLibraryResultSchema.parse(await queue.reviewHandoff(directory, batchId, signal));
+    expect(await read(root)).toMatchObject({ kind: 'inspection-handoff', batchId,
+      rows: [{ status: 'unavailable', reason: 'source-unverified' }],
+      surveyRequirements: { evidenceBasis: 'name-window-observation', items: [
+        { requirement: '乙 背面', status: 'name-observed' },
+        { requirement: '缺失名称', status: 'not-found-in-name-scope' },
+      ] },
+    });
+    // Requirements are attached to their exact batch and single opened
+    // directory. They are not actor continuity measurements or public labels.
+    const outside = await read(other);
+    expect(outside).not.toHaveProperty('surveyRequirements');
+    expect(JSON.stringify(outside)).not.toContain('乙 背面');
+    const changed = await JSZip.loadAsync(await twoActors());
+    changed.file('changed.txt', 'new source revision');
+    await writeFile(path.join(sub, 'source.fla'), await changed.generateAsync({ type: 'nodebuffer' }));
+    expect(await read(root)).toMatchObject({ surveyRequirements: { items: [
+      { requirement: '乙 背面', status: 'unknown' },
+      { requirement: '缺失名称', status: 'not-found-in-name-scope' },
+    ] } });
+    // A previously authorized descendant grant is a scope boundary too.
+    await shelf.setAgentPreview(sub, false);
+    const childRevoked = await read(root);
+    const lightRevoked = FlaLibraryResultSchema.parse(await queue.reviewHandoff(root, batchId, signal, undefined, []));
+    expect(lightRevoked).not.toHaveProperty('surveyRequirements');
+    expect(JSON.stringify(lightRevoked)).not.toContain('乙 背面');
+    expect(childRevoked).not.toHaveProperty('surveyRequirements');
+    expect(JSON.stringify(childRevoked)).not.toContain('乙 背面');
+    await shelf.setAgentPreview(root, false);
+    const revoked = await read(root);
+    expect(revoked).not.toHaveProperty('surveyRequirements');
+    expect(JSON.stringify(revoked)).not.toContain('乙 背面');
+  } finally { queue.close(); shelf.close(); await rm(dir, { recursive: true, force: true }); }
+});
 
 it('ranks confirmed frames of same-named unknown FLA symbols without covers, preserving exact source and permission', async () => {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-fla-visual-')));

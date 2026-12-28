@@ -599,6 +599,109 @@ it('opens the exact assistant handoff in the existing comparison, jumps to pinne
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
 
+it('changes the purpose and bounded handoff groups with fresh source checks, preserving real gaps', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('IntersectionObserver', undefined);
+  const batchId = crypto.randomUUID();
+  const cards: ArsenalCard[] = ['演员原件', '整图', '可编辑侧面', '第一个场'].map((libraryItemName, i) => ({
+    id: crypto.randomUUID(), source: 'agent', candidate: { libraryItemName, code: 'AAAA000' + i,
+      relativePath: 'folder/a.fla', sourceVersion: 'v' + i, ...(i === 3 && { sourceTimelineIndex: 0 }) },
+    frameIndex: i, frameCount: 4, decision: 'keep', approved: false, favorite: false, note: '',
+    tags: i === 2 ? ['侧面'] : [], ...(i === 0 && { actor: '甲' }),
+    ...(i === 1 && { partEvidence: 'whole-image-observed' as const }),
+    ...(i === 2 && { partEvidence: 'editable-parts-observed' as const, originalSize: { width: 80, height: 90 } }),
+    ...(i === 3 && { originalSize: { width: 160, height: 100 } }),
+  }));
+  const digests = cards.map((_, i) => String(i + 1).repeat(64));
+  const batchRows = cards.map(() => crypto.randomUUID());
+  const failed = { id: crypto.randomUUID(), status: 'failed' as const, reason: 'inspection-failed' as const,
+    candidate: { ...cards[0]!.candidate, libraryItemName: '失败画格' }, frameIndex: 1, sourceDigest: 'a'.repeat(64) };
+  let revoked = false;
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind === 'inspection-handoff') {
+      const allowed = cards.filter((_, i) => !revoked || i !== 2);
+      const cover = op.coverId && allowed.find(card => card.id === op.coverId);
+      return { kind: 'inspection-handoff' as const, batchId,
+        ...(op.presentationPins && { presentationBasis: 'retained-receipt-metadata-only' as const }),
+        ...(cover ? { cover: { cardId: cover.id, pngBase64: 'AQID' } } : {}),
+        ...(!op.coverId && !revoked && { surveyRequirements: {
+          evidenceBasis: 'name-window-observation' as const,
+          items: [{ requirement: '转身', status: 'name-observed' as const },
+            { requirement: '接物', status: 'not-found-in-name-scope' as const },
+            { requirement: '放回', status: 'unknown' as const }],
+        } }),
+        rows: [...cards.map((card, i) => revoked && i === 2 ?
+          { id: batchRows[i]!, status: 'unavailable' as const, reason: 'restricted-or-outside' as const } :
+          { id: batchRows[i]!, status: 'retained' as const, card, candidate: card.candidate, frameIndex: card.frameIndex, sourceDigest: digests[i]! }), failed] };
+    }
+    if (op.kind === 'shelf' && op.action.type === 'list') return { kind: 'shelf' as const, items: [], next: null };
+    return null;
+  });
+  const onPick = vi.fn(), onGap = vi.fn();
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const view = () => el.querySelector('[aria-label="助手候选对比"]')!;
+  const observed = () => [...view().querySelectorAll('.arsenal-observation')].map(node => node.textContent);
+  const titles = () => [...view().querySelectorAll('.arsenal-shelf-item')].map(node => node.getAttribute('aria-label'));
+  const select = async (label: string, value: string) => act(async () => {
+    const field = view().querySelector<HTMLSelectElement>('[aria-label="' + label + '"]')!;
+    field.value = value; field.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const button = (label: string) => [...view().querySelectorAll('button')].find(node => node.textContent === label)!;
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, {
+      invoke, query: '', onPick, onGap, isSelected: () => false, locked: false, revision: 0,
+    })));
+    const field = el.querySelector<HTMLInputElement>('[aria-label="助手精查批次 ID"]')!;
+    field.value = batchId;
+    await act(async () => field.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(titles()).toHaveLength(4);
+    const calls = () => (invoke as ReturnType<typeof vi.fn>).mock.calls.flatMap(([op]) => op.kind === 'inspection-handoff' ? [op] : []);
+    const covers = calls().filter(op => op.coverId).length;
+    await select('观察目的', 'actor');
+    expect(view().textContent).toContain('本次仅核对权限与元数据');
+    expect(observed()[0]).toBe('演员归组：甲');
+    expect(calls().filter(op => op.coverId)).toHaveLength(covers);
+    expect(calls().filter(op => op.presentationPins).at(-1)?.presentationPins).toHaveLength(5);
+    await select('每组候选数量', '2');
+    await select('观察目的', 'parts');
+    expect(titles()).toEqual(['选集 可编辑侧面 第 3 帧', '选集 整图 第 2 帧']);
+    expect(observed()).toEqual(['已观察到可编辑部件', '仅整图证据']);
+    await act(async () => button('下一组').click());
+    expect(titles()).toHaveLength(2);
+    expect(observed()).toEqual(['部件未查', '部件未查']);
+    await select('观察目的', 'ratio');
+    expect(observed()).toEqual(['原图 80 × 90', '原图 160 × 100']);
+    expect(view().querySelector('[aria-label="原图比例"]')?.textContent).toBe('原图比例');
+    await select('观察目的', 'orientation');
+    const search = view().querySelector<HTMLInputElement>('[aria-label="图板原名、演员或标签"]')!;
+    search.value = '侧面';
+    await act(async () => search.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(titles()).toEqual(['选集 可编辑侧面 第 3 帧']);
+    expect(observed()).toEqual(['标签：侧面 · 朝向未核实']);
+    await act(async () => view().querySelector<HTMLButtonElement>('.arsenal-shelf-item')!.click());
+    expect(onPick).toHaveBeenCalledWith(cards[2], expect.any(Function), digests[2]);
+    await act(async () => button('核对该候选帧').click());
+    expect(onGap).toHaveBeenCalledWith(failed.candidate, 1, failed.sourceDigest);
+    await select('观察目的', 'trial');
+    expect(view().textContent).toContain('缺失动作段未核实');
+    expect(view().textContent).toContain('转身 · 有名称线索');
+    expect(view().textContent).toContain('接物 · 当时查找范围未发现');
+    expect(view().textContent).toContain('放回 · 未知');
+    expect(view().textContent).toContain('失败画格');
+    revoked = true;
+    await select('每组候选数量', '4');
+    expect(titles()).toHaveLength(0);
+    expect(view().textContent).not.toContain('转身');
+    expect(view().textContent).not.toContain('可编辑侧面');
+    expect(view().textContent).toContain('非当前目录、受限或无法核实');
+    expect(invoke).toHaveBeenCalledWith({ kind: 'inspection-handoff', batchId, coverId: cards[2]!.id });
+    expect(calls().filter(op => !op.coverId && !op.presentationPins)).toHaveLength(1);
+    expect(calls().filter(op => op.presentationPins)).toHaveLength(9);
+    await act(async () => button('重新核对批次').click());
+    expect(calls().filter(op => !op.coverId && !op.presentationPins)).toHaveLength(2);
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
 it('uses temporary explicit still ground points in the actual handoff comparison and clears changed or animated cards', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('IntersectionObserver', undefined);

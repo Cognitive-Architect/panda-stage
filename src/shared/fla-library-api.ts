@@ -131,9 +131,20 @@ export const ArsenalCardSchema = z.strictObject({
   // Historical native inspection, not a promise that current bytes can be edited.
   partEvidence: z.enum(['editable-parts-observed', 'whole-image-observed']).optional(), ...Feedback.shape,
 });
+const ArsenalHandoffPresentationPinsSchema = z.array(z.strictObject({
+  id: z.uuid(), sourceVersion: Candidate.shape.sourceVersion, sourceDigest: z.hash('sha256'),
+  frameIndex: z.int().nonnegative(), cardId: z.uuid().optional(),
+})).max(12).refine(pins => new Set(pins.map(pin => pin.id)).size === pins.length);
+export type ArsenalHandoffPresentationPins = z.infer<typeof ArsenalHandoffPresentationPinsSchema>;
 export const ArsenalInspectionHandoffSchema = z.strictObject({
   kind: z.literal('inspection-handoff'), batchId: z.uuid(),
+  presentationBasis: z.literal('retained-receipt-metadata-only').optional(),
   cover: z.strictObject({ cardId: z.uuid(), pngBase64: z.base64() }).optional(),
+  surveyRequirements: z.strictObject({
+    evidenceBasis: z.literal('name-window-observation'),
+    items: z.array(z.strictObject({ requirement: z.string().trim().min(1).max(260),
+      status: z.enum(['name-observed', 'not-found-in-name-scope', 'unknown']) })).min(1).max(12),
+  }).optional(),
   rows: z.array(z.strictObject({ id: z.uuid(), status: z.enum(['retained','pending','failed','unavailable']),
     reason: z.enum(['not-started','checking','inspection-failed','retain-unverified','source-unverified','restricted-or-outside','no-consumers']).optional(),
     candidate: Candidate.optional(), frameIndex: z.int().nonnegative().optional(), sourceDigest: z.hash('sha256').optional(), card: ArsenalCardSchema.optional(),
@@ -480,7 +491,8 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('agent-source-preferences'), preferences: AgentSourcePreferences }),
   z.strictObject({ kind: z.literal('agent-preview'), allowed: z.boolean() }),
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
-  z.strictObject({ kind: z.literal('inspection-handoff'), batchId: z.uuid(), coverId: z.uuid().optional() }),
+  z.strictObject({ kind: z.literal('inspection-handoff'), batchId: z.uuid(), coverId: z.uuid().optional(),
+    presentationPins: ArsenalHandoffPresentationPinsSchema.optional() }).refine(op => !(op.coverId && op.presentationPins)),
   z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
     includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional(), purpose: z.enum(['same','variant']).optional() }),
   z.strictObject({ kind: z.literal('motion'), ...TimelineIdentity, position: z.number().min(0).max(1), expectedDigest: z.hash('sha256').optional() }).refine(oneTimeline),

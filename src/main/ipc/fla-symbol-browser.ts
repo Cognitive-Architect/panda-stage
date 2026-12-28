@@ -279,7 +279,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (!jobs) throw Error('助手精查批次不可用。');
       const request = new AbortController();
       thumbnails.add(request);
-      try { return await jobs.reviewInspectionHandoff(directory, operation.batchId, request.signal, operation.coverId); }
+      try { return await jobs.reviewInspectionHandoff(directory, operation.batchId, request.signal, operation.coverId, operation.presentationPins); }
       finally { thumbnails.delete(request); }
     }
     if (operation.kind === 'history-check') {

@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { LibraryInspectionCandidateSchema, LibraryInspectionConsumerIdsSchema, LibrarySurveyRequestSchema, type DesktopAutomationResult, type LibraryInspectionQueueAction } from '../../shared/desktop-automation-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import type { ArsenalShelf } from './arsenal-shelf';
-import type { ArsenalInspectionHandoff, LibraryScanCoverage } from '../../shared/fla-library-api';
+import type { ArsenalHandoffPresentationPins, ArsenalInspectionHandoff, LibraryScanCoverage } from '../../shared/fla-library-api';
 import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { inspectDesktopLibrary, resolveLibrarySource, openLibraryRoot, libraryTargetCode, searchDesktopLibrary, type SymbolSource } from './desktop-automation-library';
 import { stageSymbolMatcher } from '../services/fla-stage-symbols';
@@ -192,12 +192,11 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
     try { return !path.relative(realpathSync.native(source.root), source.canonical); }
     catch { return false; }
   };
+  const canShowSurveySource = (source: SurveySourceRecord) => surveyRootCurrent(source) &&
+    shelf.mayPreviewPath(source.canonical!, true, true) && shelf.canOperateLexical(source.canonical!, 2, undefined, true);
   function surveyStatus(survey: SurveyRecord) {
-    const canShow = (source: SurveySourceRecord) => surveyRootCurrent(source) &&
-      shelf.mayPreviewPath(source.canonical!, true, true) && shelf.canOperateLexical(source.canonical!, 2, undefined, true);
-
     const sources = survey.sources.map(source => {
-      if (!canShow(source)) return { outsideWindow: 'unknown' as const };
+      if (!canShowSurveySource(source)) return { outsideWindow: 'unknown' as const };
       // Historical coverage describes only the attempted name window. Offer
       // no new current-file conclusions or private names from these counts.
       return { root: source.root, fileOffset: source.fileOffset, nextFileOffset: source.nextFileOffset,
@@ -206,11 +205,11 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
         anomalies: source.anomalies, outsideWindow: source.outsideWindow, elapsedMs: source.elapsedMs };
     });
     const allComplete = sources.every(source => source.outsideWindow === 'none');
-    const current = survey.sources.every(canShow);
+    const current = survey.sources.every(canShowSurveySource);
     return { sources, discovered: current ? survey.sources.reduce((n, source) => n + source.discovered, 0) : 'unknown',
       anomalous: current ? survey.sources.reduce((n, source) => n + source.anomalies, 0) : 'unknown',
       requirements: survey.request.requirements?.map((requirement, index) => ({ requirement,
-        status: survey.sources.some(source => canShow(source) && source.matchedRequirements.includes(index)) ? 'name-observed' :
+        status: survey.sources.some(source => canShowSurveySource(source) && source.matchedRequirements.includes(index)) ? 'name-observed' :
           current && allComplete ? 'not-found-in-name-scope' : 'unknown' })),
       missing: current && allComplete && survey.request.requirements ? survey.request.requirements.filter((_name, index) =>
         !survey.sources.some(source => source.matchedRequirements.includes(index))) : 'unknown',
@@ -593,7 +592,9 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       matchesSelectedSourceSync(lexical, candidate.archiveEntry ? outerZipVersion(candidate.expectedSource) : candidate.expectedSource, canonical);
   }
 
-  async function reviewHandoff(directory: string, batchId: string, signal: AbortSignal, coverId?: string): Promise<ArsenalInspectionHandoff> {
+  async function reviewHandoff(directory: string, batchId: string, signal: AbortSignal, coverId?: string,
+    presentationPins?: ArsenalHandoffPresentationPins): Promise<ArsenalInspectionHandoff> {
+    if (coverId && presentationPins) throw Error('封面必须核实原件。');
     const root = await openLibraryRoot(directory);
     const snapshot = await read(current => current.batches.find(batch => batch.id === batchId));
     if (!snapshot) throw Error('找不到指定助手批次。');
@@ -615,19 +616,27 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
           !/\.fla$/iu.test(candidate.relativePath) || !allowed(lexical) || !allowed(item.sourcePath) ||
           !isLibraryDescendant(root, item.sourcePath)) continue;
       try {
+        const prior = presentationPins?.find(pin => pin.id === item.id);
+        const savedVersion = splitSelectedSourceVersion(item.sourceVersion);
+        if (presentationPins && (!prior || prior.sourceVersion !== savedVersion.metadata ||
+          prior.sourceDigest !== savedVersion.digest || prior.frameIndex !== (candidate.frameIndex ?? 0))) continue;
         if (await openLibraryRoot(candidate.root) !== root || item.budgetRoot && item.budgetRoot !== root) continue;
         const sourceKey = JSON.stringify([lexical, candidate.expectedSource]);
         let resolved = resolvedSources.get(sourceKey);
         if (!resolved) {
-          resolved = await resolveLibrarySource(candidate, true, hashes, signal, allowed);
+          // Presentation re-authorization keeps the prior exact historical
+          // pin. The existing resolver checks locality/canonical metadata;
+          // only initial/manual reads and actual covers fingerprint bytes.
+          resolved = await resolveLibrarySource(candidate, !presentationPins, hashes, signal, allowed);
           resolvedSources.set(sourceKey, resolved);
         }
         if (resolved.reason || resolved.kind !== 'fla' || resolved.source !== item.sourcePath ||
-            resolved.selectedVersion !== item.sourceVersion || !allowed(lexical) || !allowed(resolved.source)) continue;
-        const { metadata, digest } = splitSelectedSourceVersion(resolved.selectedVersion);
+            resolved.selectedVersion !== (presentationPins ? savedVersion.metadata : item.sourceVersion) ||
+            !allowed(lexical) || !allowed(resolved.source)) continue;
+        const { metadata, digest } = savedVersion;
         if (!digest) continue;
         const name = candidate.libraryItemName ?? '第 ' + (candidate.sourceTimelineIndex! + 1) + ' 场';
-        pins.set(item.id, { item, source: resolved.source, selectedVersion: resolved.selectedVersion,
+        pins.set(item.id, { item, source: resolved.source, selectedVersion: item.sourceVersion,
           candidate: { relativePath: path.relative(root, resolved.source).split(path.sep).join('/'), sourceVersion: metadata,
             libraryItemName: name, code: libraryTargetCode(resolved.source, metadata, name, candidate.sourceTimelineIndex),
             ...(candidate.sourceTimelineIndex !== undefined && { sourceTimelineIndex: candidate.sourceTimelineIndex }) } });
@@ -653,6 +662,11 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
         const selection = { candidate: pin.candidate, frameIndex: item.candidate.frameIndex ?? 0,
           sourceDigest: splitSelectedSourceVersion(pin.selectedVersion).digest };
         if (item.state === 'completed') {
+          // A presentation must not turn an unchecked or changed queue row
+          // into a freshly verified card. Only the existing retained card ID
+          // from the authorized full receipt can remain on this board.
+          if (presentationPins && presentationPins.find(prior => prior.id === item.id)?.cardId !== item.shelfId)
+            return { id: item.id, status: 'unavailable', reason: 'retain-unverified', ...selection };
           try {
             const card = shelf.currentRetainedInspection(root, pin.source, pin.selectedVersion, item.candidate);
             if (card?.id === item.shelfId) return { id: item.id, status: 'retained', ...selection, card };
@@ -665,7 +679,24 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       });
       const card = coverId && rows.find(row => row.card?.id === coverId)?.card;
       const cover = card ? { cardId: card.id, pngBase64: shelf.readRetainedCover(root, card.id, 'agent') } : undefined;
-      return { kind: 'inspection-handoff', batchId, rows, ...(cover && { cover }) };
+      // Only disclose the historical survey requirements in the same opened,
+      // currently authorized directory. A multi-directory survey has no
+      // per-directory requirement conclusion, nor a verified performance chain.
+      const survey = !coverId && batch.survey?.request.requirements && allowed(directory) &&
+        isDeepStrictEqual(batch.survey, snapshot.survey) &&
+        batch.survey.sources.every(source => !!source.canonical && !path.relative(root, source.canonical) && canShowSurveySource(source))
+        ? surveyStatus(batch.survey) : undefined;
+      const surveyRequirements: ArsenalInspectionHandoff['surveyRequirements'] = survey?.requirements && {
+        evidenceBasis: 'name-window-observation',
+        // Historical matching without a currently allowed/pinned candidate is
+        // not even a current name-level lead. Never publish its private identity.
+        items: survey.requirements.map(row => ({ requirement: row.requirement,
+          status: row.status === 'name-observed' && survey.requirementCandidates?.some(candidate => candidate.requirement === row.requirement)
+            ? 'name-observed' : row.status === 'not-found-in-name-scope' ? 'not-found-in-name-scope' : 'unknown' })),
+      };
+      return { kind: 'inspection-handoff', batchId, rows,
+        ...(presentationPins && { presentationBasis: 'retained-receipt-metadata-only' as const }),
+        ...(cover && { cover }), ...(surveyRequirements && { surveyRequirements }) };
     });
   }
 
