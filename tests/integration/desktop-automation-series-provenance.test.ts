@@ -1504,6 +1504,16 @@ it('borrows only the three actual saved camera spans of the exact approved scene
   const { saveEditorialSequence } = await import('../../src/domain/services/EditorialSequenceService');
   const { EventEmitter } = await import('node:events');
   const windowsVolume = await import('../../src/main/services/windows-volume');
+  // The fixture writes local files itself. Exercise the actual native socket,
+  // camera authority and source-byte checks using a deterministic availability
+  // boundary; windows-volume.test.ts separately exercises the real helper.
+  // Its cold compiler/process startup is not part of the 3s socket fixture.
+  const sourceFile = path.join(folder, 'source.pandastage', 'project.json');
+  const localProbe = async (file: string) => {
+    expect(file).toBe(sourceFile);
+    return 'local' as const;
+  };
+  const availability = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(localProbe);
   let close: (() => void) | undefined;
   try {
     const projects = new ProjectService();
@@ -1582,11 +1592,15 @@ it('borrows only the three actual saved camera spans of the exact approved scene
     const borrow = (action: object, expectedRevision = state.data.revision) =>
       send('editorial.camera-borrow', { session: state.data.session, expectedRevision, action });
     const catalog = await borrow({ kind: 'source', approvedHistory });
+    expect(availability.mock.calls.map(([file]) => file)).toEqual([sourceFile, sourceFile]);
     expect(catalog.data).toMatchObject({ approvedHistory: { selection: approvedHistory, reason: '反应时切近景', conditions: '仅手动三段' },
       sequences: [{ sequenceId, eligibleFirstIds: [entries[0]!.id], entries: entries.map(row => ({ id: row.id })) }] });
-    const cloud = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockResolvedValue('cloud-only');
-    try { await expect(borrow({ kind: 'source', approvedHistory })).rejects.toThrow('权限已变更'); }
-    finally { cloud.mockRestore(); }
+    for (const unavailable of ['cloud-only', 'unknown'] as const) {
+      availability.mockClear();
+      availability.mockResolvedValueOnce(unavailable);
+      await expect(borrow({ kind: 'source', approvedHistory })).rejects.toThrow('权限已变更');
+      expect(availability.mock.calls.map(([file]) => file)).toEqual([sourceFile]);
+    }
     for (const altered of [{ ...approvedHistory, token: '0'.repeat(64) }, { ...approvedHistory, endMs: 333 },
       { ...approvedHistory, sourceEpisodeId: 'other' }]) {
       await expect(borrow({ kind: 'source', approvedHistory: altered })).rejects.toThrow('权限已变更');
@@ -1636,8 +1650,9 @@ it('borrows only the three actual saved camera spans of the exact approved scene
     expect(modified).not.toEqual(original);
     expect(JSON.parse(modified.toString('utf8')).shots[0].camera.keys[0].zoom).toBe(2);
     let probes = 0;
-    const delayed = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(async selectedFile => {
-      if (selectedFile === file && ++probes === 2) await writeFile(file, modified);
+    availability.mockImplementation(async selectedFile => {
+      expect(selectedFile).toBe(file);
+      if (++probes === 2) await writeFile(file, modified);
       return 'local';
     });
     try {
@@ -1650,7 +1665,7 @@ it('borrows only the three actual saved camera spans of the exact approved scene
       }
     } finally {
       await writeFile(file, original);
-      delayed.mockRestore(); fdStat.mockImplementation(originalFdStat); asyncStat.mockImplementation(originalAsyncStat); syncStat.mockImplementation(originalSyncStat);
+      availability.mockImplementation(localProbe); fdStat.mockImplementation(originalFdStat); asyncStat.mockImplementation(originalAsyncStat); syncStat.mockImplementation(originalSyncStat);
     }
     const reapprove = async () => {
       const fresh = await data({ action: 'review-performance', resourceRecordId: 'camera-scene' });
@@ -1670,5 +1685,5 @@ it('borrows only the three actual saved camera spans of the exact approved scene
     await data({ action: 'withdraw-approval', resourceRecordId: 'camera-scene' });
     await expect(borrow({ kind: 'apply', ...freshRequest, expectedPlanDigest: finalPlan.data.planDigest }, latest.revision)).rejects.toThrow('权限已变更');
     expect(live().project).toEqual(persisted);
-  } finally { close?.(); editorProjectStore.clear(); await rm(folder, { recursive: true, force: true }); }
+  } finally { availability.mockRestore(); close?.(); editorProjectStore.clear(); await rm(folder, { recursive: true, force: true }); }
 }, 20_000);
