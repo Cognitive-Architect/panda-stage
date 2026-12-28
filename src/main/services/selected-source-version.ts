@@ -36,11 +36,13 @@ export function matchesSelectedSourceSync(file: string, expectedVersion: string,
     // Never realpath the leaf in a synchronous publication sweep: a cloud
     // provider could have evicted it after the last async attribute probe.
     // Parent canonical identity and the pinned inode/metadata establish the
-    // already-validated source path without opening the selected file.
+    // already-validated source path without opening the selected file. Use
+    // the native resolver, like fs/promises.realpath during selection: the
+    // JS realpath walker does not expand Windows 8.3 directory aliases.
     const fold = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
     return current.isFile() && !current.isSymbolicLink() &&
       selectedSourceVersion(current) === splitSelectedSourceVersion(expectedVersion).metadata &&
-      fold(path.join(realpathSync(path.dirname(file)), path.basename(file))) === fold(canonicalPath);
+      fold(path.join(realpathSync.native(path.dirname(file)), path.basename(file))) === fold(canonicalPath);
   } catch {
     return false;
   }
