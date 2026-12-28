@@ -387,6 +387,176 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
   }
 }, 20_000);
 
+async function consumerQueueFixture() {
+  const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-consumer-queue-'));
+  const materials = path.join(dir, 'materials');
+  await mkdir(materials);
+  await writeFile(path.join(materials, 'actor.fla'), await twoActors());
+  const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  async function open() {
+    const service = inspector();
+    const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup: { getSource: id => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    } }, rasterizer: { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
+      cancel: () => false, close: () => undefined } });
+    const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+    const shelf = createArsenalShelf(dir, async value => Buffer.from(value, 'base64'));
+    const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+    const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+      cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null,
+      flaInspection: jobs, libraryShelf: shelf });
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    const queue = async (action: object) => (await run('library.inspect.queue', { action })).data;
+    const status = async (batchId: string) => (await queue({ type: 'status', batchId })).batches[0];
+    const search = (await run('library.search', { roots: [materials], file: 'actor.fla', scope: 'fla-stage', search: '乙 背面' })).data.candidates[0].nextCommand.params;
+    const candidates = ['甲/背面', '乙/背面', '道具/空闲'].map(libraryItemName => ({ ...search, libraryItemName, frameIndex: 0 }));
+    return { service, jobs, shelf, queue, status, candidates, close() { stop(); jobs.close(); shelf.close(); } };
+  }
+  return { open, dir, materials, cleanup: () => rm(dir, { recursive: true, force: true }) };
+}
+
+it('retires only orphaned explicit consumers, prioritizes the current shot under budget and never resurrects on restart', async () => {
+  const fixture = await consumerQueueFixture();
+  const [s1, s2, s3, batchId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  let session = await fixture.open();
+  try {
+    const inspect = vi.spyOn(session.service, 'inspectSource');
+    session.jobs.setQueueForegroundBlocked(true);
+    const submit = { type: 'submit', batchId, retain: true, candidates: session.candidates,
+      consumerIdsByCandidate: [[s2, s3], [s1], [s3]], currentConsumerId: s1, budgets: [{ root: fixture.materials, limit: 1 }] };
+    expect((await session.queue(submit)).batch).toMatchObject({ status: 'foreground-paused', consumerRevision: 0,
+      items: [{ consumerCount: 2, current: false }, { consumerCount: 1, current: true }, { consumerCount: 1 }] });
+    expect(inspect).not.toHaveBeenCalled();
+    session.jobs.setQueueForegroundBlocked(false);
+    await vi.waitFor(async () => expect(await session.status(batchId)).toMatchObject({ status: 'budget-paused', completed: 1,
+      budgets: [{ admitted: 1 }], items: [{ status: 'pending' }, { status: 'completed' }, { status: 'pending' }] }), { timeout: 10_000 });
+    const update = { type: 'update-consumers', batchId, expectedConsumerRevision: 0, removeConsumerIds: [s3] };
+    expect((await session.queue(update)).batch).toMatchObject({ consumerRevision: 1, retired: 1, completed: 1, pending: 1,
+      budgets: [{ admitted: 1 }], items: [{ status: 'pending', consumerCount: 1 }, { status: 'completed' }, { status: 'retired', needed: false }] });
+    expect((await session.queue(update)).batch.consumerRevision).toBe(1);
+    await expect(session.queue({ ...update, removeConsumerIds: [s2] })).rejects.toThrow('Consumer revision changed');
+    await expect(session.queue({ type: 'update-consumers', batchId, expectedConsumerRevision: 1, currentConsumerId: s3 })).rejects.toThrow('no longer needed');
+    expect((await session.queue({ type: 'update-consumers', batchId, expectedConsumerRevision: 1, currentConsumerId: s2 })).batch)
+      .toMatchObject({ consumerRevision: 2, items: [{ current: true }, { current: false }, { current: false }] });
+    await session.queue({ type: 'set-budget', batchId, root: fixture.materials, limit: 2 });
+    await vi.waitFor(async () => expect(await session.status(batchId)).toMatchObject({ status: 'partial', completed: 2, retired: 1, pending: 0,
+      budgets: [{ admitted: 2 }], items: [{ status: 'completed', consumerIds: [s2] }, { status: 'completed', consumerIds: [s1] }, { status: 'retired' }] }), { timeout: 10_000 });
+    expect(inspect).toHaveBeenCalledTimes(2);
+    session.close(); session = await fixture.open();
+    const restoredInspect = vi.spyOn(session.service, 'inspectSource');
+    expect((await session.queue(submit)).batch).toMatchObject({ consumerRevision: 2, retired: 1, completed: 2 });
+    await session.queue({ type: 'resume', batchId });
+    expect(await session.status(batchId)).toMatchObject({ status: 'partial', retired: 1, completed: 2, pending: 0 });
+    expect(restoredInspect).not.toHaveBeenCalled();
+  } finally { session.close(); await fixture.cleanup(); }
+}, 20_000);
+
+it('drains an orphaned active parser without retaining it and preserves an already-dispatched unknown retain', async () => {
+  const fixture = await consumerQueueFixture();
+  let session = await fixture.open();
+  let release!: () => void, releaseKeep!: () => void, keepEntered = false, lostId: string | undefined;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const heldKeep = new Promise<void>(resolve => { releaseKeep = resolve; });
+  try {
+    const [a, b, c, batchId, uncertainId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    const inspectSource = session.service.inspectSource.bind(session.service);
+    const inspect = vi.spyOn(session.service, 'inspectSource').mockImplementationOnce(async (...args) => { await held; return inspectSource(...args); });
+    await session.queue({ type: 'submit', batchId, retain: true, candidates: session.candidates.slice(0, 2),
+      consumerIdsByCandidate: [[a], [a,b]], currentConsumerId: a, budgets: [{ root: fixture.materials, limit: 2 }] });
+    await vi.waitFor(async () => {
+      expect(inspect).toHaveBeenCalledOnce();
+      expect(await session.status(batchId)).toMatchObject({ items: [{ status: 'checking' }, { status: 'pending' }] });
+    });
+    expect((await session.queue({ type: 'update-consumers', batchId, expectedConsumerRevision: 0, removeConsumerIds: [a] })).batch)
+      .toMatchObject({ items: [{ status: 'checking', needed: false }, { status: 'pending', consumerCount: 1 }] });
+    release();
+    await vi.waitFor(async () => expect(await session.status(batchId)).toMatchObject({ status: 'partial', completed: 1, retired: 1,
+      budgets: [{ admitted: 2 }], items: [{ status: 'retired' }, { status: 'completed', consumerIds: [b] }] }), { timeout: 10_000 });
+    expect(await session.shelf.run(fixture.materials, { type: 'list' }, 'director')).toMatchObject({ items: [{ candidate: { libraryItemName: '乙/背面' } }] });
+    const browser = createFlaSymbolBrowser(() => session.jobs, undefined, undefined, { shelf: session.shelf });
+    try { expect(await browser.read(fixture.materials, { kind: 'inspection-handoff', batchId })).toMatchObject({ rows: [
+      { status: 'unavailable', reason: 'no-consumers' }, { status: 'retained', card: { candidate: { libraryItemName: '乙/背面' } } },
+    ] }); } finally { browser.close(); }
+    expect(inspect).toHaveBeenCalledTimes(2);
+    const originalRun = session.shelf.run.bind(session.shelf);
+    const keep = vi.spyOn(session.shelf, 'run').mockImplementation(async (...args) => {
+      const result = await originalRun(...args);
+      if (args[1].type === 'keep' && result.kind === 'shelf') {
+        lostId = result.items[0]?.id; keepEntered = true;
+        await heldKeep;
+        throw Error('lost retain acknowledgement');
+      }
+      return result;
+    });
+    await session.queue({ type: 'submit', batchId: uncertainId, retain: true, candidates: [session.candidates[2]],
+      consumerIdsByCandidate: [[c]], budgets: [{ root: fixture.materials, limit: 1 }] });
+    await vi.waitFor(() => expect(keepEntered).toBe(true), { timeout: 10_000 });
+    expect((await session.queue({ type: 'update-consumers', batchId: uncertainId, expectedConsumerRevision: 0, removeConsumerIds: [c] })).batch)
+      .toMatchObject({ items: [{ status: 'checking', phase: 'retaining', needed: false }] });
+    await session.shelf.setAgentPreview(fixture.materials, false);
+    releaseKeep();
+    await vi.waitFor(async () => expect(await session.status(uncertainId)).toMatchObject({ status: 'cancelled', retired: 1, pending: 0,
+      budgets: [{ admitted: 1 }], items: [{ status: 'retired', phase: 'retaining', needed: false }] }), { timeout: 10_000 });
+    await session.shelf.setAgentPreview(fixture.materials, true);
+    expect(await session.status(uncertainId)).toMatchObject({ items: [{ reason: 'RETAIN_RESULT_UNKNOWN', continuation: 'retired-unknown' }] });
+    await session.queue({ type: 'resume', batchId: uncertainId });
+    expect(await session.status(uncertainId)).toMatchObject({ status: 'cancelled', retired: 1, pending: 0 });
+    expect(inspect).toHaveBeenCalledTimes(3);
+    expect(keep.mock.calls.filter(args => args[1].type === 'keep')).toHaveLength(1);
+    expect(await originalRun(fixture.materials, { type: 'list' }, 'director')).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ id: lostId })]) });
+    session.close(); session = await fixture.open();
+    const reopenedInspect = vi.spyOn(session.service, 'inspectSource');
+    const reopenedKeep = vi.spyOn(session.shelf, 'run');
+    await session.queue({ type: 'resume', batchId: uncertainId });
+    expect(await session.status(uncertainId)).toMatchObject({ retired: 1, pending: 0, items: [{ reason: 'RETAIN_RESULT_UNKNOWN', continuation: 'retired-unknown' }] });
+    expect(reopenedInspect).not.toHaveBeenCalled();
+    expect(reopenedKeep).not.toHaveBeenCalled();
+  } finally { release(); releaseKeep(); session.close(); await fixture.cleanup(); }
+}, 20_000);
+
+it('retires a failed candidate with no remaining consumers and preserves native failure evidence across restart', async () => {
+  const fixture = await consumerQueueFixture();
+  let session = await fixture.open();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const consumer = randomUUID(), firstId = randomUUID(), secondId = randomUUID();
+    const inspect = vi.spyOn(session.service, 'inspectSource');
+    const absent = { ...session.candidates[0], libraryItemName: '不存在的演员' };
+    const action = (batchId: string) => ({ type: 'submit', batchId, retain: true, candidates: [absent],
+      consumerIdsByCandidate: [[consumer]], budgets: [{ root: fixture.materials, limit: 1 }] });
+    await session.queue(action(firstId));
+    const failed = await vi.waitFor(async () => {
+      const state = await session.status(firstId);
+      expect(state).toMatchObject({ status: 'failed', failed: 1, pending: 0, items: [{ status: 'failed', reason: expect.any(String) }] });
+      return state.items[0].reason;
+    }, { timeout: 10_000 });
+    const remove = (batchId: string) => ({ type: 'update-consumers', batchId, expectedConsumerRevision: 0, removeConsumerIds: [consumer] });
+    expect((await session.queue(remove(firstId))).batch).toMatchObject({ status: 'cancelled', retired: 1, failed: 0,
+      budgets: [{ admitted: 1 }], items: [{ status: 'retired', needed: false, reason: failed }] });
+    const original = session.service.inspectSource.bind(session.service);
+    inspect.mockImplementationOnce(async (...args) => { await held; return original(...args); });
+    await session.queue(action(secondId));
+    await vi.waitFor(async () => {
+      expect(inspect).toHaveBeenCalledTimes(2);
+      expect(await session.status(secondId)).toMatchObject({ items: [{ status: 'checking' }] });
+    }, { timeout: 10_000 });
+    expect((await session.queue(remove(secondId))).batch).toMatchObject({ items: [{ status: 'checking', needed: false }] });
+    release();
+    await vi.waitFor(async () => expect(await session.status(secondId)).toMatchObject({ retired: 1, failed: 0, pending: 0,
+      items: [{ status: 'retired', reason: failed }] }), { timeout: 10_000 });
+    session.close(); session = await fixture.open();
+    const reopened = vi.spyOn(session.service, 'inspectSource');
+    for (const id of [firstId, secondId]) {
+      await session.queue({ type: 'resume', batchId: id });
+      expect(await session.status(id)).toMatchObject({ retired: 1, pending: 0, failed: 0, items: [{ status: 'retired', reason: failed }] });
+    }
+    expect(reopened).not.toHaveBeenCalled();
+  } finally { release(); session.close(); await fixture.cleanup(); }
+}, 20_000);
+
 it('queues two native inspection batches, drains one item, reorders and resumes only unfinished retained cards', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-inspection-queue-'));
   const materials = path.join(dir, 'real'), alias = path.join(dir, 'alias');

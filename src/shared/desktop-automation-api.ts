@@ -2123,11 +2123,22 @@ const oneLibraryTarget = (item: { libraryItemName?: string; sourceTimelineIndex?
   (item.libraryItemName === undefined) !== (item.sourceTimelineIndex === undefined);
 export const LibraryInspectionCandidateSchema = z.strictObject(LibraryInspectFields)
   .refine(oneLibraryTarget, 'Select a library symbol by full name or a document scene by timeline index.');
+export const LibraryInspectionConsumerIdsSchema = z.array(z.uuid()).min(1).max(12)
+  .refine(ids => new Set(ids).size === ids.length, 'Consumer IDs must be unique.');
 const LibraryInspectionBudget = z.strictObject({ root: ProjectPathSchema, limit: z.int().min(0).max(12) });
 export const LibraryInspectionQueueActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('estimate'), candidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12) }),
   z.strictObject({ type: z.literal('submit'), batchId: z.uuid(), retain: z.literal(true),
-    candidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12), budgets: z.array(LibraryInspectionBudget).min(1).max(12).optional() }),
+    candidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12), budgets: z.array(LibraryInspectionBudget).min(1).max(12).optional(),
+    consumerIdsByCandidate: z.array(LibraryInspectionConsumerIdsSchema).min(1).max(12).optional(), currentConsumerId: z.uuid().optional(),
+  }).refine(row => row.consumerIdsByCandidate
+    ? row.consumerIdsByCandidate.length === row.candidates.length &&
+      (!row.currentConsumerId || row.consumerIdsByCandidate.some(ids => ids.includes(row.currentConsumerId!)))
+    : row.currentConsumerId === undefined, 'Bind the exact submitted candidates to explicit consumer IDs.'),
+  z.strictObject({ type: z.literal('update-consumers'), batchId: z.uuid(), expectedConsumerRevision: z.int().nonnegative(),
+    removeConsumerIds: z.array(z.uuid()).min(1).max(144).refine(ids => new Set(ids).size === ids.length).optional(),
+    currentConsumerId: z.uuid().nullable().optional(),
+  }).refine(row => !!row.removeConsumerIds || row.currentConsumerId !== undefined),
   z.strictObject({ type: z.literal('set-budget'), batchId: z.uuid(), ...LibraryInspectionBudget.shape }),
   z.strictObject({ type: z.literal('status'), batchId: z.uuid().optional() }),
   z.strictObject({ type: z.literal('move'), batchId: z.uuid(), beforeId: z.uuid().nullable() }),

@@ -112,7 +112,7 @@ export const ArsenalInspectionHandoffSchema = z.strictObject({
   kind: z.literal('inspection-handoff'), batchId: z.uuid(),
   cover: z.strictObject({ cardId: z.uuid(), pngBase64: z.base64() }).optional(),
   rows: z.array(z.strictObject({ id: z.uuid(), status: z.enum(['retained','pending','failed','unavailable']),
-    reason: z.enum(['not-started','checking','inspection-failed','retain-unverified','source-unverified','restricted-or-outside']).optional(),
+    reason: z.enum(['not-started','checking','inspection-failed','retain-unverified','source-unverified','restricted-or-outside','no-consumers']).optional(),
     candidate: Candidate.optional(), frameIndex: z.int().nonnegative().optional(), sourceDigest: z.hash('sha256').optional(), card: ArsenalCardSchema.optional(),
   }).refine(row => Boolean(row.card) === (row.status === 'retained') &&
     (row.candidate ? row.frameIndex !== undefined && !!row.sourceDigest : row.frameIndex === undefined && !row.sourceDigest && !row.card))).max(12),

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import { z } from 'zod';
-import { LibraryInspectionCandidateSchema, type DesktopAutomationResult, type LibraryInspectionQueueAction } from '../../shared/desktop-automation-api';
+import { LibraryInspectionCandidateSchema, LibraryInspectionConsumerIdsSchema, type DesktopAutomationResult, type LibraryInspectionQueueAction } from '../../shared/desktop-automation-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import type { ArsenalShelf } from './arsenal-shelf';
 import type { ArsenalInspectionHandoff } from '../../shared/fla-library-api';
@@ -14,14 +14,14 @@ import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordin
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 
 const Item = z.strictObject({
-  id: z.uuid(), candidate: LibraryInspectionCandidateSchema,
+  id: z.uuid(), candidate: LibraryInspectionCandidateSchema, consumerIds: LibraryInspectionConsumerIdsSchema.optional(),
   budgetRoot: z.string().min(1).max(32_767).refine(value => path.isAbsolute(value)).optional(), admitted: z.literal(true).optional(),
-  state: z.enum(['pending', 'checking', 'completed', 'failed']),
+  state: z.enum(['pending', 'checking', 'completed', 'failed', 'retired']),
   phase: z.enum(['pinning', 'inspection', 'retaining']).optional(),
   sourceVersion: z.string().min(1).max(512).optional(),
   sourcePath: z.string().min(1).max(32_767).refine(value => path.isAbsolute(value)).optional(), jobId: z.uuid().optional(),
   previewSha256: z.string().regex(/^[0-9a-f]{64}$/u).optional(), shelfId: z.uuid().optional(),
-  continuation: z.enum(['resume-exact', 'restart-item', 'retained']).optional(),
+  continuation: z.enum(['resume-exact', 'restart-item', 'retained', 'retired-unknown']).optional(),
   reason: z.string().max(120).optional(),
 });
 const Budget = z.strictObject({ root: z.string().min(1).max(32_767),
@@ -30,6 +30,8 @@ const Budget = z.strictObject({ root: z.string().min(1).max(32_767),
 const Batch = z.strictObject({
   id: z.uuid(), mode: z.enum(['queued', 'cancelled', 'stopped']),
   items: z.array(Item).min(1).max(12), budgets: z.array(Budget).min(1).max(12).optional(), finishedAt: z.number().int().optional(),
+  consumerRevision: z.int().nonnegative().optional(), removedConsumerIds: z.array(z.uuid()).max(144).optional(), currentConsumerId: z.uuid().optional(),
+  initialCurrentConsumerId: z.uuid().optional(),
 });
 const Queue = z.strictObject({ version: z.literal(1), batches: z.array(Batch).max(16) }).refine(
   state => new Set(state.batches.map(batch => batch.id)).size === state.batches.length &&
@@ -40,7 +42,17 @@ const Queue = z.strictObject({ version: z.literal(1), batches: z.array(Batch).ma
           batch.items.filter(item => item.budgetRoot === scope.canonical && item.admitted).length <= scope.limit &&
           batch.items.some(item => item.budgetRoot === scope.canonical)) &&
         batch.items.every(item => batch.budgets!.some(scope => scope.canonical === item.budgetRoot) &&
-          (item.state === 'pending' || !!item.admitted))) &&
+          (item.state === 'pending' || item.state === 'retired' || !!item.admitted))) &&
+      (batch.consumerRevision === undefined
+        ? batch.removedConsumerIds === undefined && batch.currentConsumerId === undefined && batch.initialCurrentConsumerId === undefined &&
+          batch.items.every(item => !item.consumerIds && item.state !== 'retired')
+        : !!batch.removedConsumerIds && new Set(batch.removedConsumerIds).size === batch.removedConsumerIds.length &&
+          batch.items.every(item => !!item.consumerIds &&
+            (item.state === 'retired' ? !needed(batch, item) : item.state !== 'pending' && item.state !== 'failed' || needed(batch, item))) &&
+          batch.removedConsumerIds.every(id => batch.items.some(item => item.consumerIds?.includes(id))) &&
+          (!batch.initialCurrentConsumerId || batch.items.some(item => item.consumerIds?.includes(batch.initialCurrentConsumerId!))) &&
+          (!batch.currentConsumerId || !batch.removedConsumerIds.includes(batch.currentConsumerId) &&
+            batch.items.some(item => item.consumerIds?.includes(batch.currentConsumerId!)))) &&
       batch.items.every(item => (item.phase !== 'retaining' || !!item.sourceVersion && !!item.previewSha256) &&
         (item.state !== 'completed' || !!item.shelfId && !!item.sourceVersion && !!item.previewSha256))),
   'Invalid inspection queue identity.',
@@ -49,6 +61,20 @@ type QueueState = z.infer<typeof Queue>;
 type InspectionItem = z.infer<typeof Item>;
 type InspectionBatch = z.infer<typeof Batch>;
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
+function consumers(batch: InspectionBatch, item: InspectionItem) {
+  return item.consumerIds?.filter(id => !batch.removedConsumerIds?.includes(id));
+}
+function needed(batch: InspectionBatch, item: InspectionItem) {
+  const refs = consumers(batch, item);
+  return refs === undefined || refs.length > 0;
+}
+function retire(item: InspectionItem, retainUnknown = item.phase === 'retaining') {
+  const failedReason = item.state === 'failed' ? item.reason : undefined;
+  item.state = 'retired';
+  item.reason = retainUnknown ? 'RETAIN_RESULT_UNKNOWN' : failedReason ?? 'CONSUMERS_REMOVED';
+  item.continuation = retainUnknown ? 'retired-unknown' : undefined;
+}
+
 const maxBytes = 2 * 1024 * 1024;
 const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
 const failed = (message: string): DesktopAutomationResult => ({ ok: false, code: 'INVALID_REQUEST', message });
@@ -83,9 +109,12 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       for (const item of batch.items) if (item.state === 'checking') {
         // A Main restart has no live parser session. Retaining is separately
         // reconciled from the existing shelf before any new inspection.
-        item.state = 'pending';
-        item.continuation = item.phase === 'retaining' ? 'resume-exact' : 'restart-item';
+        if (!needed(batch, item)) retire(item);
+        else { item.state = 'pending'; item.continuation = item.phase === 'retaining' ? 'resume-exact' : 'restart-item'; }
         changed = true;
+      }
+      if (batch.consumerRevision !== undefined && !batch.items.some(isPending) && !batch.finishedAt) {
+        batch.finishedAt = Date.now(); changed = true;
       }
       if (batch.mode === 'cancelled' && !batch.finishedAt) {
         // The draining process no longer exists. Preserve the cancelled
@@ -115,16 +144,20 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
     const scope = batch.budgets.find(row => row.canonical === item.budgetRoot);
     return !!scope && charged(batch, scope.canonical) < scope.limit;
   }
-  const nextItem = (batch: InspectionBatch) => batch.items.find(item => item.state === 'pending' && admittedByBudget(batch, item));
+  function nextItem(batch: InspectionBatch) {
+    const eligible = batch.items.filter(item => item.state === 'pending' && needed(batch, item) && admittedByBudget(batch, item));
+    return eligible.find(item => !!batch.currentConsumerId && consumers(batch, item)?.includes(batch.currentConsumerId)) ?? eligible[0];
+  }
   function nextBatch(current: QueueState) {
     return current.batches.find(row => row.mode === 'queued' && !row.items.some(item => item.state === 'checking') && !!nextItem(row));
   }
   function status(batch: InspectionBatch) {
     const completed = batch.items.filter(item => item.state === 'completed').length;
     const failures = batch.items.filter(item => item.state === 'failed').length;
-    const pending = batch.items.length - completed - failures;
+    const retired = batch.items.filter(item => item.state === 'retired').length;
+    const pending = batch.items.filter(isPending).length;
     const running = active?.batchId === batch.id;
-    const label = !pending ? (failures ? (completed ? 'partial' : 'failed') : 'completed')
+    const label = !pending ? (failures ? (completed ? 'partial' : 'failed') : retired ? (completed ? 'partial' : 'cancelled') : 'completed')
       : batch.mode === 'cancelled' ? (running ? 'cancelling' : 'cancelled')
         : batch.mode === 'stopped' || (!running && batch.items.some(item => item.state === 'checking')) ? 'stopped'
           : running ? (foregroundBlocked ? 'draining' : 'running')
@@ -132,20 +165,24 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
     return { batchId: batch.id, status: label, total: batch.items.length, selected: batch.items.length,
       sourcePinned: batch.items.filter(item => !!item.sourceVersion).length,
       previewVerified: batch.items.filter(item => !!item.previewSha256).length,
-      completed, failed: failures, pending, discovered: 'not-measured', recognized: 'unknown', actorVerified: 'unknown',
+      completed, failed: failures, pending, ...(batch.consumerRevision !== undefined && { retired, consumerRevision: batch.consumerRevision }), discovered: 'not-measured', recognized: 'unknown', actorVerified: 'unknown',
       ...(batch.budgets && { budgets: batch.budgets.map(scope => ({
         ...(shelf.mayPreview(scope.root) && shelf.mayPreview(scope.canonical) ? { root: scope.root } : {}),
         limit: scope.limit, admitted: charged(batch, scope.canonical),
         waiting: batch.items.filter(item => item.state === 'pending' && item.budgetRoot === scope.canonical && !admittedByBudget(batch, item)).length,
       })), estimatedExternalFee: 0, estimatedDurationMs: null }),
-      ...(batch.finishedAt && (!running || !pending) && { notification: { status: label, finishedAt: batch.finishedAt, completed, failed: failures, pending } }),
+      ...(batch.finishedAt && (!running || !pending) && { notification: { status: label, finishedAt: batch.finishedAt, completed, failed: failures, pending,
+        ...(batch.consumerRevision !== undefined && { retired }) } }),
       items: batch.items.map(item => {
         const { root, relativePath, libraryItemName, sourceTimelineIndex, frameIndex } = item.candidate;
         // The already selected canonical source survives root aliases.
         // Never realpath a possibly offline/cloud leaf just to display
         // historical progress; old checkpoints without identity fail closed.
         const allowed = !!item.sourcePath && shelf.mayPreview(path.resolve(root, relativePath)) && shelf.mayPreview(item.sourcePath);
-        return { id: item.id, status: item.state, phase: item.phase, continuation: item.continuation ?? (item.state === 'pending' && !item.jobId ? 'not-started' : undefined),
+        const refs = consumers(batch, item);
+        return { id: item.id, status: item.state, phase: item.phase,
+          ...(refs && { needed: refs.length > 0, consumerCount: refs.length, current: !!batch.currentConsumerId && refs.includes(batch.currentConsumerId), ...(allowed && shelf.canOperateLexical(path.resolve(root, relativePath), 2) && shelf.canOperateLexical(item.sourcePath!, 2) && { consumerIds: refs }) }),
+          continuation: item.continuation ?? (item.state === 'pending' && !item.jobId ? 'not-started' : undefined),
           ...(allowed ? { relativePath, libraryItemName, sourceTimelineIndex, frameIndex, shelfId: item.shelfId,
             previewSha256: item.previewSha256, reason: item.reason }
             : { reason: item.sourcePath ? 'AGENT_PREVIEW_DISABLED' : item.reason ?? 'SOURCE_IDENTITY_UNVERIFIED' }) };
@@ -165,8 +202,20 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       const batch = next.batches.find(row => row.id === batchId);
       if (!item || !batch) throw Error('Inspection queue item disappeared.');
       Object.assign(item, patch);
+      if ((item.state === 'pending' || item.state === 'failed') && !needed(batch, item)) retire(item);
       if (!batch.items.some(isPending) || (batch.mode === 'cancelled' && item.state !== 'checking')) batch.finishedAt = Date.now();
     });
+  }
+  function stillNeeded(batchId: string, itemId: string) {
+    const batch = state?.batches.find(row => row.id === batchId);
+    const item = batch?.items.find(row => row.id === itemId);
+    return !!batch && !!item && needed(batch, item);
+  }
+  async function retireUnused(batchId: string, itemId: string, retainUnknown = false) {
+    if (stillNeeded(batchId, itemId)) return false;
+    await patchItem(batchId, itemId, { state: 'retired', reason: retainUnknown ? 'RETAIN_RESULT_UNKNOWN' : 'CONSUMERS_REMOVED',
+      continuation: retainUnknown ? 'retired-unknown' : undefined });
+    return true;
   }
   async function mayDispatch(batchId: string) {
     return !closed && !foregroundBlocked && await read(current =>
@@ -180,6 +229,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
     const mayPreview = (source: string) => (!item.budgetRoot ||
       (isLibraryDescendant(item.budgetRoot, source) && shelf.mayPreview(path.resolve(item.candidate.root, item.candidate.relativePath)))) && shelf.mayPreview(source);
     try {
+      if (item.consumerIds && await retireUnused(batchId, item.id, retaining)) return;
       // The estimated source group is pinned before any leaf read/hash. An
       // alias changed since submission cannot spend its old budget elsewhere.
       if (item.budgetRoot && (await openLibraryRoot(item.candidate.root) !== item.budgetRoot ||
@@ -192,6 +242,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       sourceVersion = resolved.selectedVersion;
       if (!mayPreview(resolved.source) || !shelf.canOperate(resolved.source, 2)) throw Error('AGENT_ACCESS_REQUIRED_L2');
       resolvedSource = resolved.source;
+      if (item.consumerIds && await retireUnused(batchId, item.id, retaining)) return;
       if (retaining) {
         const saved = await shelf.retainedInspection(candidate.root, resolved.source, sourceVersion, candidate);
         if (saved) {
@@ -206,13 +257,14 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       await patchItem(batchId, item.id, { sourceVersion, sourcePath: resolved.source, phase: 'inspection',
         ...(item.continuation && { continuation: 'restart-item' }) });
       retaining = false;
+      if (item.consumerIds && await retireUnused(batchId, item.id)) return;
       if (!await mayDispatch(batchId)) {
         await patchItem(batchId, item.id, { state: 'pending' });
         return;
       }
       const started = await inspectDesktopLibrary({ name: 'library.inspect', ...candidate,
         resume: { id: item.id, sourceVersion } }, signal, (...args) => {
-        if (closed || foregroundBlocked || !state?.batches.some(batch => batch.id === batchId && batch.mode === 'queued')) {
+        if (closed || foregroundBlocked || !stillNeeded(batchId, item.id) || !state?.batches.some(batch => batch.id === batchId && batch.mode === 'queued')) {
           return { ok: false, code: 'UNAVAILABLE', message: 'QUEUE_PAUSED' };
         }
         if (args[0] !== resolved.source) return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
@@ -238,15 +290,18 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       if (closed) return;
       if (result.ok && typeof result.data.previewId === 'string') previewId = result.data.previewId;
       if (!result.ok || result.data.status !== 'completed' || !previewId) throw Error('PREVIEW_UNAVAILABLE');
+      if (item.consumerIds && await retireUnused(batchId, item.id)) return;
       const selected = jobs.shelfSelection(jobId, previewId);
       if (!selected || selected.sourcePath !== resolved.source || selected.frameIndex !== (candidate.frameIndex ?? 0) ||
           selected.libraryItemName !== (candidate.libraryItemName ?? '第 ' + (candidate.sourceTimelineIndex! + 1) + ' 场') ||
           selected.sourceTimelineIndex !== candidate.sourceTimelineIndex || !mayPreview(resolved.source) ||
           !await jobs.verifyLibrarySource(jobId)) throw Error('SELECTION_CHANGED');
+      if (item.consumerIds && await retireUnused(batchId, item.id)) return;
       const previewSha256 = createHash('sha256').update(Buffer.from(selected.pngBase64, 'base64')).digest('hex');
       await patchItem(batchId, item.id, { phase: 'retaining', previewSha256 });
-      retaining = true;
       if (closed) return;
+      if (item.consumerIds && !stillNeeded(batchId, item.id)) { await retireUnused(batchId, item.id); return; }
+      retaining = true;
       if (!mayPreview(resolved.source)) throw Error('AGENT_PREVIEW_DISABLED');
       const retained = await shelf.run(candidate.root, { type: 'keep', jobId, previewId }, 'agent', jobs.shelfSelection.bind(jobs));
       if (retained.kind !== 'shelf' || !retained.items[0]) throw Error('RETAIN_UNAVAILABLE');
@@ -267,11 +322,16 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
             const batch = current.batches.find(row => row.id === batchId);
             const retainedItem = locate(current, batchId, item.id);
             if (!batch || !retainedItem) throw Error('Inspection queue item disappeared.');
-            retainedItem.state = 'pending';
-            retainedItem.continuation = 'resume-exact';
-            retainedItem.reason = 'RETAIN_RESULT_UNKNOWN';
-            if (batch.mode !== 'cancelled') batch.mode = 'stopped';
-            batch.finishedAt = Date.now();
+            if (!needed(batch, retainedItem)) {
+              retire(retainedItem, true);
+              if (!batch.items.some(isPending) || batch.mode === 'cancelled') batch.finishedAt = Date.now();
+            } else {
+              retainedItem.state = 'pending';
+              retainedItem.continuation = 'resume-exact';
+              retainedItem.reason = 'RETAIN_RESULT_UNKNOWN';
+              if (batch.mode !== 'cancelled') batch.mode = 'stopped';
+              batch.finishedAt = Date.now();
+            }
           });
         } else {
           const message = error instanceof Error ? error.message : '';
@@ -353,6 +413,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
     const selectedItems = coverId ? snapshot.items.filter(item => item.shelfId === coverId) : snapshot.items;
     for (const item of selectedItems) {
       signal.throwIfAborted();
+      if (!needed(snapshot, item)) continue;
       const { candidate } = item;
       const lexical = path.resolve(candidate.root, candidate.relativePath);
       // Only source-pinned conventional FLA in this opened library. No cloud
@@ -386,6 +447,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       const batch = current.batches.find(row => row.id === batchId);
       if (!batch) throw Error('助手批次已移除。');
       const rows = selectedItems.map((item): Row => {
+        if (!needed(batch, item)) return { id: item.id, status: 'unavailable', reason: 'no-consumers' };
         const pin = pins.get(item.id);
         if (!pin) return !item.sourcePath ? { id: item.id, status: 'unavailable', reason: 'source-unverified' } : hidden(item.id);
         const lexical = path.resolve(item.candidate.root, item.candidate.relativePath);
@@ -450,13 +512,17 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
           if (action.type === 'submit') {
             const prior = current.batches.find(batch => batch.id === action.batchId);
             if (prior) return isDeepStrictEqual(prior.items.map(item => item.candidate), action.candidates) &&
+                isDeepStrictEqual(prior.consumerRevision === undefined ? undefined : prior.items.map(item => item.consumerIds), action.consumerIdsByCandidate) &&
+                prior.initialCurrentConsumerId === action.currentConsumerId &&
                 isDeepStrictEqual(prior.budgets?.map(row => [row.canonical, row.initialLimit, path.resolve(row.requestedRoot)]),
                   budgets?.map(row => [row.canonical, row.initialLimit, path.resolve(row.requestedRoot)]))
               ? ok({ batch: status(prior) }) : failed('Inspection batch identity changed.');
             if (current.batches.length >= 16) return failed('Dismiss a settled inspection batch first.');
             const batch: InspectionBatch = { id: action.batchId, mode: 'queued',
               ...(budgets && { budgets }),
-              items: action.candidates.map(candidate => ({ id: randomUUID(), state: 'pending', candidate,
+              ...(action.consumerIdsByCandidate && { consumerRevision: 0, removedConsumerIds: [], currentConsumerId: action.currentConsumerId, initialCurrentConsumerId: action.currentConsumerId }),
+              items: action.candidates.map((candidate, index) => ({ id: randomUUID(), state: 'pending', candidate,
+                ...(action.consumerIdsByCandidate && { consumerIds: action.consumerIdsByCandidate[index]! }),
                 ...(prepared && { budgetRoot: prepared.resolved.get(candidate.root) }) })) };
             current.batches.push(batch);
             return ok({ batch: status(batch) });
@@ -464,7 +530,26 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
           const index = current.batches.findIndex(batch => batch.id === action.batchId);
           const batch = current.batches[index];
           if (!batch) return failed('Inspection batch not found.');
-          if (action.type === 'set-budget') {
+          if (action.type === 'update-consumers') {
+            if (batch.consumerRevision === undefined || !batch.removedConsumerIds) return failed('This batch has no explicit consumer bindings.');
+            const requested = action.removeConsumerIds ?? [];
+            const initial = new Set(batch.items.flatMap(item => item.consumerIds ?? []));
+            if (requested.some(id => !initial.has(id))) return failed('Unknown consumer identity.');
+            const removed = new Set([...batch.removedConsumerIds, ...requested]);
+            const currentConsumerId = action.currentConsumerId === undefined
+              ? batch.currentConsumerId && !removed.has(batch.currentConsumerId) ? batch.currentConsumerId : undefined
+              : action.currentConsumerId ?? undefined;
+            if (currentConsumerId && (!initial.has(currentConsumerId) || removed.has(currentConsumerId))) return failed('Current consumer is no longer needed.');
+            const unchanged = removed.size === batch.removedConsumerIds.length && currentConsumerId === batch.currentConsumerId;
+            if (unchanged) return ok({ batch: status(batch) });
+            if (action.expectedConsumerRevision !== batch.consumerRevision) return failed('Consumer revision changed.');
+            const hadPending = batch.items.some(isPending);
+            batch.removedConsumerIds = [...removed];
+            batch.currentConsumerId = currentConsumerId;
+            batch.consumerRevision++;
+            for (const item of batch.items) if ((item.state === 'pending' || item.state === 'failed') && !needed(batch, item)) retire(item);
+            if (hadPending && !batch.items.some(isPending)) batch.finishedAt = Date.now();
+          } else if (action.type === 'set-budget') {
             // A top-up belongs to the original selected source, not whichever
             // directory an old alias points to now. Bind both the selected
             // candidate roots and the explicit budget root spelling. Permit
@@ -491,7 +576,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
             }
           } else if (action.type === 'resume') {
             if (active?.batchId === batch.id) return failed('Wait for the current inspection to finish.');
-            for (const item of batch.items) if (item.state === 'failed' || item.state === 'checking') {
+            for (const item of batch.items) if ((item.state === 'failed' || item.state === 'checking') && needed(batch, item)) {
               item.state = 'pending';
               item.continuation = item.phase === 'retaining' ? 'resume-exact' : 'restart-item';
               item.reason = undefined;

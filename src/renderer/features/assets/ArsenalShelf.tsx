@@ -243,7 +243,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     const cards = [...new Map(retained.map(card => [card.id, card])).values()];
     const reasons = { 'not-started': '尚未完成', checking: '检查中', 'inspection-failed': '精查未通过',
       'retain-unverified': '保留回执未核实', 'source-unverified': '来源未核实或批次已变化',
-      'restricted-or-outside': '非当前目录、受限或无法核实' };
+      'restricted-or-outside': '非当前目录、受限或无法核实', 'no-consumers': '已无镜头需要，不再备料' };
     return <div className="arsenal-shelf" aria-label="助手候选对比">
       <div className="arsenal-shelf-bar">
         <Button variant="secondary" onClick={() => { ++handoffGeneration.current; motion.stop(); setHandoffBusy(false); setHandoff(undefined); }}>返回原选集</Button>
