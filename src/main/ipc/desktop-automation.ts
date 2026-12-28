@@ -422,6 +422,32 @@ function commandExamples(name: string, schema: z.ZodType) {
 
 const failure = (code: FailureCode, message: string): Extract<DesktopAutomationResult, { ok: false }> => ({ ok: false, code, message });
 
+function isTrustedAutomationSender(window: BrowserWindow | null, event: IpcMainEvent | IpcMainInvokeEvent): boolean {
+  return Boolean(window && !window.isDestroyed() && window.webContents.id === event.sender.id &&
+    event.senderFrame?.routingId === window.webContents.mainFrame.routingId);
+}
+
+export function registerUnavailableDesktopAutomation(ipcMain: IpcMain, getWindow: () => BrowserWindow | null) {
+  ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, () => null);
+  ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, (event, value: unknown) => {
+    if (!isTrustedAutomationSender(getWindow(), event) || !DesktopRehearsalWorkbenchCommandSchema.safeParse(value).success) {
+      return failure('INVALID_REQUEST', 'Invalid rehearsal workbench request.');
+    }
+    return failure('UNAVAILABLE', '排练暂不可用。');
+  });
+  ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF, (event, value: unknown) => {
+    if (!isTrustedAutomationSender(getWindow(), event) || !DesktopProjectHandoffWorkbenchSchema.safeParse(value).success) {
+      return failure('INVALID_REQUEST', '本机工程交接请求无效。');
+    }
+    return failure('UNAVAILABLE', '本机工程交接暂不可用。');
+  });
+  return () => {
+    ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
+    ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL);
+    ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF);
+  };
+}
+
 /** The local socket has only this set of typed commands and never calls IPC chosen by the client. */
 export async function startDesktopAutomation(options: {
   ipcMain: IpcMain;
@@ -823,9 +849,7 @@ export async function startDesktopAutomation(options: {
         : action.kind === 'restore-dependency' ? service.restorePortableDependency(action) : service.receivePortableCopy(action, receiveId);
   }
   function trustedSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
-    const window = options.getWindow();
-    return Boolean(window && !window.isDestroyed() && window.webContents.id === event.sender.id &&
-      event.senderFrame?.routingId === window.webContents.mainFrame.routingId);
+    return isTrustedAutomationSender(options.getWindow(), event);
   }
 
   const onReply = (event: IpcMainEvent, value: unknown): void => {

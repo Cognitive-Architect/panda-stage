@@ -38,7 +38,7 @@ import { createArsenalShelf } from './ipc/arsenal-shelf';
 import { createArsenalStorage } from './services/arsenal-storage';
 import { createLibraryVisualSearch } from './ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from './ipc/desktop-automation-library-index';
-import { startDesktopAutomation } from './ipc/desktop-automation';
+import { registerUnavailableDesktopAutomation, startDesktopAutomation } from './ipc/desktop-automation';
 import { registerExportPreparationIpcHandlers } from './ipc/register-export-preparation-ipc-handlers';
 import { ExportService, type FullProbeExportResult } from './services/ExportService';
 import { ExportVisualCache } from './services/export-still-shot';
@@ -1500,12 +1500,12 @@ async function initialize(): Promise<void> {
   }
   void automation.catch(error => {
     console.error('Desktop automation could not start.', error);
-    if (!quitting) ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, () => null);
+    const stopFallback = quitting ? undefined : registerUnavailableDesktopAutomation(ipcMain, () => mainWindow);
     return () => {
+      stopFallback?.();
       libraryShelf.close();
       void libraryVisualSearch.close();
       libraryDirectoryIndex.close();
-      ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
     };
   }).then(stop => {
     if (quitting) stop();

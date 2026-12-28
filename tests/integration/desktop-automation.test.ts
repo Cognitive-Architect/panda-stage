@@ -5,9 +5,9 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { BrowserWindow, IpcMain } from 'electron';
+import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from 'electron';
 import { expect, it, vi } from 'vitest';
-import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { registerUnavailableDesktopAutomation, startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { DesktopAutomationRendererRequestSchema, DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { ProjectSchema } from '../../src/domain';
@@ -72,6 +72,36 @@ it('returns unavailable to early rehearsal requests when the session file cannot
   expect(await result).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
   expect(sender.send).not.toHaveBeenCalled();
   expect(ipc.removeHandler).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL);
+});
+
+it('keeps rehearsal and project handoff unavailable after startup failure until shutdown', async () => {
+  const handlers = new Map<string, Parameters<IpcMain['handle']>[1]>();
+  const ipc = Object.assign(new EventEmitter(), {
+    handle: (channel: string, handler: Parameters<IpcMain['handle']>[1]) => {
+      if (handlers.has(channel)) throw new Error('Duplicate handler');
+      handlers.set(channel, handler);
+    },
+    removeHandler: (channel: string) => handlers.delete(channel),
+  }) as unknown as IpcMain;
+  const sender = { id: 11, mainFrame: { routingId: 9 }, send: vi.fn() };
+  const getWindow = () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow;
+  const event = { sender, senderFrame: sender.mainFrame } as unknown as IpcMainInvokeEvent;
+  await expect(startDesktopAutomation({ ipcMain: ipc, getWindow, userData: path.join(tmpdir(), crypto.randomUUID(), 'missing'),
+    cliFile: 'test', appVersion: 'test' })).rejects.toMatchObject({ code: 'ENOENT' });
+  const stop = registerUnavailableDesktopAutomation(ipc, getWindow);
+  const rehearsal = handlers.get(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)!;
+  const handoff = handlers.get(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF)!;
+  const query = { name: 'query', target: { kind: 'project' } };
+  expect(await handlers.get(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS)!(event)).toBeNull();
+  expect(await rehearsal(event, query)).toEqual({ ok: false, code: 'UNAVAILABLE', message: '排练暂不可用。' });
+  expect(await handoff(event, { kind: 'handoff', action: { kind: 'inspect', packagePath: 'C:/tmp/demo',
+    sha256: 'a'.repeat(64) } })).toEqual({ ok: false, code: 'UNAVAILABLE', message: '本机工程交接暂不可用。' });
+  expect(await handoff(event, {})).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  sender.mainFrame = { routingId: 10 };
+  expect(await rehearsal(event, query)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(sender.send).not.toHaveBeenCalled();
+  stop();
+  expect(handlers.size).toBe(0);
 });
 
 it('accepts session queries while export.queue waits for restored jobs', async () => {
