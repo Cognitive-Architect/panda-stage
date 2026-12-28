@@ -1123,12 +1123,14 @@ export async function startDesktopAutomation(options: {
     return output;
   }
 
+  const liveProjectScope = z.object({
+    session: z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number() }),
+    project: z.object({ root: z.string().min(1) }), revision: z.number(), desktopAvailability: DesktopAutomationAvailabilityContextSchema,
+  });
   function checkedProjectRoot(result: DesktopAutomationResult, requested: ProductionReceipt['session'], revision?: number):
     Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean; revision: number } {
     if (!result.ok) return result;
-    const state = z.object({ session: z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number() }),
-      project: z.object({ root: z.string().min(1) }), revision: z.number(), desktopAvailability: DesktopAutomationAvailabilityContextSchema })
-      .safeParse(result.data);
+    const state = liveProjectScope.safeParse(result.data);
     if (!state.success) return failure('NO_PROJECT', 'An active Project snapshot is required.');
     if (!sameProductionSession(state.data.session, requested)) return failure('STALE_SESSION', 'The active Project instance changed.');
     if (state.data.desktopAvailability.paused) return failure('PAUSED', 'Desktop automation is paused.');

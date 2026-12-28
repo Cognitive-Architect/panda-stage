@@ -1044,6 +1044,7 @@ export class ExportService {
           frames: local ? [...schedule.frames()].map(frame => ({ ...frame, sourceTimeMs: frame.shotLocalTimeMs }))
             : [...schedule.frames()],
           observationPngs: input.observationBatch?.pngs,
+          onObservationPng: localShot ? input.observationBatch?.onPng : undefined,
           // Seed the bounded continuation from the initial observation too.
           // Always validate that batch in full before any offset-only repair.
           encodeDirectPngBatch: (request, signal) => encodeBatch(request, signal,

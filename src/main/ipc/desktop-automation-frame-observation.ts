@@ -2008,6 +2008,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const partial = new Map<number, Uint8Array>();
       let direct = false;
       let localShot = false;
+      let initialPng: ExportVisualCache | undefined;
       let resident: FrozenExportInput | undefined;
       let unchanged: ((time: number) => boolean) | undefined;
       const ordinaryEpoch = workspace === preparation && !job.saved && !job.rehearsal &&
@@ -2223,11 +2224,22 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         // Automatic follow keeps the complete panorama for reframing. Restrict
         // repaint eligibility to this private capture, never the shared freeze.
         const follow = job.followTargets?.length && !editorial && !job.region && !cmd.layerIds;
+        // Retain only private bytes from a first, bounded direct batch. A
+        // detached copy keeps a small PNG from pinning the whole worker buffer.
+        if (ordinaryKey && !recent && times.length > 1 && times.length <= MAX_OBSERVATION_SAMPLES) {
+          initialPng = new ExportVisualCache(OBSERVATION_IMAGE_BUDGET);
+        }
         const capture = job.silhouetteStageSize ? { ...frozen,
           candidate: { ...frozen.candidate, stageSize: job.silhouetteStageSize } }
           : follow ? { ...frozen, followObservation: true as const }
           : ordinaryKey && ordinaryEpoch === readVisualEpoch?.()
-            ? { ...frozen, observationBatch: { pngs: partial, onDirectComplete: (local: boolean) => { direct = true; localShot = local; } } }
+            ? { ...frozen, observationBatch: {
+              pngs: partial,
+              onPng: initialPng && ((index: number, bytes: Uint8Array) => {
+                if (bytes.byteLength <= OBSERVATION_IMAGE_BUDGET) initialPng?.retain(String(times[index]!), new Uint8Array(bytes));
+              }),
+              onDirectComplete: (local: boolean) => { direct = true; localShot = local; },
+            } }
             : frozen;
         const checkOutput = resident ? () => assertFrozenOutputUnchanged(frozen.candidate)
           : () => workspace.assertOutputTargetUnchanged(job.snapshotId!);
@@ -2392,7 +2404,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         recent = { key: ordinaryKey, dirty: snapshot.dirty, project: new WeakRef(snapshot.project), owner: job,
           direct, localShot, freeze: stageFreeze, input, epoch: ordinaryEpoch, completedAt: performance.now(),
           png: !unchanged && recent?.key === ordinaryKey && ((direct && recent.direct) || job.region)
-            ? recent.png : new ExportVisualCache(OBSERVATION_IMAGE_BUDGET) };
+            ? recent.png : direct && initialPng ? initialPng : new ExportVisualCache(OBSERVATION_IMAGE_BUDGET) };
         if (direct && unchanged) {
           for (const [index, bytes] of partial) recent.png.retain(String(times[index]!), bytes);
         }

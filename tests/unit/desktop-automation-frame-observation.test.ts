@@ -349,7 +349,7 @@ describe('formal desktop frame observation', () => {
     }, false, false, () => !reservedByExport);
   });
 
-  it.each(['match', 'discard', 'reopen', 'multiple'] as const)('prepares the first changed sample for a matching live request: %s', async mode => {
+  it.each(['match', 'discard', 'reopen', 'multiple', 'tampered'] as const)('prepares the first changed sample for a matching live request: %s', async mode => {
     await fixture(async ({ observation, renderer, request, root, result, replaceSnapshot, readProject, reopenProject }) => {
       const offset = (value: number) => ProjectSchema.parse({ ...readProject(),
         shots: readProject().shots.map(shot => shot.id !== secondShotId ? shot : { ...shot,
@@ -368,7 +368,15 @@ describe('formal desktop frame observation', () => {
       replaceSnapshot(offset(0));
       const first = { ...request, layerIds: undefined, expectedRevision: 9 };
       expect(observation.request(first, root).ok).toBe(true);
-      expect(await result()).toMatchObject({ status: 'completed' });
+      const previous = await result();
+      expect(previous).toMatchObject({ status: 'completed' });
+      const oldPath = (previous.frames as { path: string }[])[1]!.path;
+      const original = await readFile(oldPath);
+      if (mode === 'tampered') {
+        await writeFile(oldPath, 'external replacement');
+        const status = await observation.inspectAuthorized({ name: 'job.status', jobId, receiptMode: 'diagnostic' });
+        expect(data(status)).toMatchObject({ frames: [{ available: true }, { available: false }] });
+      }
       replaceSnapshot(offset(100));
       await observation.prepareRecentFrame(root);
       expect(batches).toEqual([[42, 1251], [42]]);
@@ -389,6 +397,8 @@ describe('formal desktop frame observation', () => {
       }
       expect(batches).toHaveLength(mode === 'discard' ? 3 : 2);
       const [a, b] = receipt.frames as { path: string }[];
+      expect(await readFile(b!.path)).toEqual(original);
+      if (mode === 'tampered') expect(await readFile(oldPath, 'utf8')).toBe('external replacement');
       expect(await readFile(a!.path)).not.toEqual(await readFile(b!.path));
     }, false, false, undefined, undefined, undefined, false, () => 'test-renderer');
   });
