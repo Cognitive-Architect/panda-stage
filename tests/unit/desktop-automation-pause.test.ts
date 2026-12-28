@@ -106,6 +106,8 @@ it('acknowledges each idle write immediately and coalesces only presentation unt
   const revisions: number[] = [];
   const displayed: number[] = [];
   const off = editorProjectStore.subscribe(() => revisions.push(editorProjectStore.getSnapshot()!.revision));
+  const toolbar = vi.fn();
+  const offToolbar = editorProjectStore.subscribeHistoryPresentation(toolbar);
   const offView = editorProjectStore.subscribePresentation(() => displayed.push(editorProjectStore.getSnapshot()!.revision));
   try {
     await act(async () => { root.render(createElement(Harness)); });
@@ -115,9 +117,11 @@ it('acknowledges each idle write immediately and coalesces only presentation unt
     expect(revisions).toEqual([1, 2]);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
     expect(displayed).toEqual([]);
+    expect(toolbar).not.toHaveBeenCalled();
     send({ name: 'query', target: { kind: 'project' } });
     expect(respond.mock.lastCall?.[0].result).toMatchObject({ ok: true, data: { revision: 2 } });
     expect(displayed).toEqual([2]);
+    expect(toolbar).toHaveBeenCalledTimes(1);
     write(2);
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }));
     expect(displayed).toEqual([2, 3]);
@@ -134,6 +138,7 @@ it('acknowledges each idle write immediately and coalesces only presentation unt
   } finally {
     off();
     offView();
+    offToolbar();
     editorProjectStore.clear();
     vi.useRealTimers();
     await act(async () => { root.unmount(); });

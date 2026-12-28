@@ -100,6 +100,28 @@ afterEach(() => {
 });
 
 describe('SelectableLayer cache & gesture listener stability', () => {
+  it('keeps filtered pixels across new motion callbacks and refreshes selection handles', () => {
+    const { node, spies } = createMockKonvaGroup();
+    const image = makeImage();
+    const paint = (contextKey: string, selectedPartId: string | null) => {
+      const tree = SelectableLayer({
+        layer: makeLayer(), image, render: makeRender(), selected: false,
+        effects: { ...defaultLayerVisualEffects, blur: 3 }, nodeRef: { current: null },
+        onSelect: vi.fn(), onCommitPosition: vi.fn(), onCommitTransform: vi.fn(), onError: vi.fn(),
+        characterMotion: { contextKey, selectedPartId, enabled: true, select: vi.fn(), begin: vi.fn(),
+          pivot: () => ({ x: 0, y: 0 }), error: vi.fn() },
+      });
+      const group = findNamedElement(tree, 'selectable-layer-effects')!;
+      (group.props.ref as (value: Konva.Group) => void)(node);
+    };
+    paint('1', null);
+    paint('2', null);
+    expect(spies.cache).toHaveBeenCalledTimes(1);
+    paint('3', 'part');
+    paint('4', null);
+    expect(spies.cache).toHaveBeenCalledTimes(3);
+  });
+
   it('skips re-caching layer visual effects when only outer transform changes, and invalidates when effects or images change', () => {
     const layer = makeLayer();
     const imgA = makeImage(100, 100);

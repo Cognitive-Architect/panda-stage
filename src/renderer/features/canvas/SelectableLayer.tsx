@@ -507,11 +507,15 @@ export function SelectableLayer({
     : null;
   const headGroup = visual?.headGroup ?? null;
   const headPartIds = new Set(headGroup?.partIds ?? []);
+  // Motion handlers are rebuilt on each project revision. Only a selected
+  // part draws handles or holds a drag draft inside the filtered group.
+  const motionOverlay = characterMotion && (characterMotion.selectedTargetId ||
+    characterMotion.selectedPartId || characterMotion.selectedPartIds?.length);
   const buildLocalCacheSignature = (): { contentKey: string; objectRefs: unknown[] } => {
     const objectRefs: unknown[] = [
       structuredCanvas?.canvas ?? null,
       pinWarp?.committed ?? null,
-      characterMotion ?? null,
+      motionOverlay ? characterMotion : Boolean(characterMotion),
       hiddenCharacterPartIds ?? null,
       onlyCharacterPartIds ?? null,
     ];
@@ -525,6 +529,10 @@ export function SelectableLayer({
         part.compositionClips ?? null,
         part.nestedGroup ?? null,
       );
+      if (part.imageTransform) {
+        const { a, b, c, d, tx, ty } = part.imageTransform;
+        partsKey.push([a, b, c, d, tx, ty].join(','));
+      }
       partsKey.push(
         `${part.partId}:${part.assetId ?? ''}:${part.visible === false ? 0 : 1}:${part.opacity ?? 1}:${part.rotationDeg}:${part.flipX ? 1 : 0}:${part.localRect.x},${part.localRect.y},${part.localRect.width},${part.localRect.height}:${partImage?.naturalWidth ?? 0}x${partImage?.naturalHeight ?? 0}`,
       );
@@ -742,7 +750,7 @@ export function SelectableLayer({
     };
     return (
       <CharacterMotionPart
-        key={part.partId + characterMotion.contextKey}
+        key={motionOverlay ? part.partId + characterMotion.contextKey : part.partId}
         part={part}
         targetId={targetId}
         capabilities={node?.capabilities}

@@ -191,6 +191,15 @@ export class EditorProjectStore {
     return () => this.views.delete(listener);
   };
 
+  /** History itself is synchronous. Only its toolbar can wait for the pending view. */
+  readonly subscribeHistoryPresentation = (listener: Listener): (() => void) => {
+    const offView = this.subscribePresentation(listener);
+    const offHistory = this.history.subscribe(() => {
+      if (this.presentationTimer === undefined) listener();
+    });
+    return () => { offView(); offHistory(); };
+  };
+
   runCoalescedPresentation<T>(edit: () => T): T {
     const previous = this.coalesceViews;
     this.coalesceViews = true;
