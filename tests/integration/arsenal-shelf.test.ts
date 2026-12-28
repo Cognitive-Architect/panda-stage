@@ -474,7 +474,7 @@ it('undoes exact mixed-frame actor corrections without overwriting later notes o
     const ids: string[] = [];
     for (const frameIndex of [0, 1]) {
       const result = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () => ({
-        sourcePath: file, sourceVersion: 'v1', sourceDigest: digest, code: 'ABCD1234', libraryItemName: '同一个演员',
+        sourcePath: file, sourceVersion: 'v1', sourceDigest: digest, code: 'ABCD1234', libraryItemName: '同一个演员', archiveEntry: undefined,
         pngBase64: 'AQID', frameIndex, frameCount: 2, originalSize: { width: 1, height: 1 },
       }));
       if (result.kind !== 'shelf') throw Error('missing frame');
