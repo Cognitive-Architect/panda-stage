@@ -103,7 +103,7 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 
 /** The batch owns order and durable receipts only; parsing, rendering,
  * cancellation, and retained choices remain with their existing native owners. */
-export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs, shelf: ArsenalShelf, assertDirectory: () => void = () => undefined,
+export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs, shelf: ArsenalShelf, assertDirectory: (scope?: 'queue' | 'queue-missing') => void = () => undefined,
   readQueue?: (file: string) => Promise<Buffer>,
   directoryIndex?: ReturnType<typeof import('./desktop-automation-library-index').createDesktopLibraryDirectoryIndex>) {
   const file = path.join(userData, 'arsenal-inspection-queue-v1.json');
@@ -113,17 +113,23 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
   let timer: NodeJS.Timeout | undefined, controller: AbortController | undefined;
   let active: { batchId: string; itemId: string } | undefined;
 
+  const assertQueue = () => assertDirectory('queue');
   async function persist(next: QueueState) {
-    assertDirectory();
+    assertQueue();
     const snapshot = Queue.parse(next);
     await writeDurableJsonFile(snapshot, { targetPath: file, temporaryPath: file + '.' + randomUUID() + '.tmp',
-      maxBytes, label: 'Library inspection queue', beforeWrite: assertDirectory, afterSync: assertDirectory });
+      maxBytes, label: 'Library inspection queue', beforeWrite: assertQueue, afterSync: assertQueue, beforePublish: assertQueue });
     state = snapshot;
   }
   async function load() {
-    assertDirectory();
+    assertQueue();
     if (state) return state;
-    const saved = await readBoundedJsonFile(file, maxBytes, Queue, 'Library inspection queue', readQueue) ?? { version: 1 as const, batches: [] };
+    const loaded = await readBoundedJsonFile(file, maxBytes, Queue, 'Library inspection queue', readQueue);
+    // The generic reader intentionally returns null for ENOENT. Recheck the
+    // placement's queue guard before treating that as a first-time empty store.
+    if (loaded) assertQueue();
+    else assertDirectory('queue-missing');
+    const saved = loaded ?? { version: 1 as const, batches: [] };
     let changed = false;
     for (const batch of saved.batches) {
       if (batch.mode === 'queued' && batch.items.some(isPending)) {
@@ -897,7 +903,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
         // asynchronous save. A preview downgrade during fsync must affect
         // this reply too, not just the next status query.
         return 'items' in result ? ok({ batch: status(result) }) : result;
-      } catch { return failed('The local inspection queue could not be saved or read.'); }
+      } catch { return failed('The local inspection queue could not be saved or read. Recover the original queue before retrying.'); }
     },
     close() {
       closed = true;

@@ -463,7 +463,7 @@ export async function startDesktopAutomation(options: {
   libraryDirectoryIndex?: ReturnType<typeof createDesktopLibraryDirectoryIndex>;
   libraryVisualSearch?: ReturnType<typeof createLibraryVisualSearch>;
   libraryShelf?: ArsenalShelf;
-  libraryKnowledge?: { directory: string; assertDirectory: () => void; readQueue?: (file: string) => Promise<Buffer> };
+  libraryKnowledge?: { directory: string; assertDirectory: (scope?: 'queue' | 'queue-missing') => void; readQueue?: (file: string) => Promise<Buffer> };
   appVersion: string;
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
