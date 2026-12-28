@@ -215,6 +215,7 @@ function appendTarget(input: LayeredPsdImportInput, all: EncodedCut[], sourceSha
     const asset = project.assets.find(row => row.id === part.assetId);
     if (!asset || asset.kind !== 'image' || asset.derivedSource?.origin !== 'psd-layer') throw invalid();
     const source = asset.derivedSource.psd;
+    if (!source) throw invalid();
     const item = catalog.get(pathKey(source.layerPath));
     if (!item || source.sha256 !== sourceSha256 || asset.sha256 !== cutHash(item.cut) || item.rank <= previous ||
         part.source.kind !== 'manual' || !part.source.sourceId.startsWith('psd-layer:')) throw invalid();
