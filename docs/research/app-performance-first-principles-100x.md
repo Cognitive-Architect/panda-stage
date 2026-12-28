@@ -11,9 +11,9 @@
 ## 0. 实时施工进度与接手清单（Handoff Tracker）
 
 > **致接手 Agent（无缝续接指南）**
-> - **开发分支**为 `app_performance_first_principles`。[PR #2398](https://github.com/Cognitive-Architect/panda-stage/pull/2398) 已于 A、B 完成后合入 [main](https://github.com/Cognitive-Architect/panda-stage/commit/bd231d757250ca542f02acbce01780357a87a993)。C1 至 C5 从该合并提交继续开发，尚未合并。
+> - **开发分支**为 `app_performance_first_principles`。[PR #2398](https://github.com/Cognitive-Architect/panda-stage/pull/2398) 已于 A、B 完成后合入 [main](https://github.com/Cognitive-Architect/panda-stage/commit/bd231d757250ca542f02acbce01780357a87a993)。C1 至 C5 的 9 个提交已于 2026-12-28 快进合入 [main](https://github.com/Cognitive-Architect/panda-stage/commit/2b0f3e45e5be33671dfc172bd084b687ea4b6432)。随后完成[画布兼容修正](https://github.com/Cognitive-Architect/panda-stage/commit/0bd8ecdba8e56758c5a206cf82c8c80f710b032b)。下一步先查密集编辑写入等待，再查间隔取图超时。详见 [C 阶段合并后接手文档](./pr-2398-phase-c-handoff-2026-12-28.md)。
 > - **工作树路径**：`C:\Users\admin\.gemini\antigravity\worktrees\panda-stage-main\export_performance_first_principles`
-> - **重要纪律**：每完成一个 Phase（或独立验证通过的切片）立即 `git commit` + `git push origin app_performance_first_principles` 并同步更新本节；绝不 force-push，未经 Owner 授权不将 PR #2398 改为 Ready 或 Merge；运行 `pnpm typecheck` 务必设置 `$env:NODE_OPTIONS='--max-old-space-size=8192'`；编译 Electron 务必运行 `pnpm build:electron`（确保全部 5 个 preload 同步打包）；Shell 为 Windows PowerShell 5.1（用 `;` 与 `$LASTEXITCODE`，不用 `&&`/`||`）。
+> - **重要纪律**：每完成一个 Phase（或独立验证通过的切片）立即 `git commit` + `git push origin app_performance_first_principles` 并同步更新本节；绝不 force-push，后续交付按 Owner 最新授权执行；运行 `pnpm typecheck` 务必设置 `$env:NODE_OPTIONS='--max-old-space-size=8192'`；编译 Electron 务必运行 `pnpm build:electron`（确保全部 5 个 preload 同步打包）；Shell 为 Windows PowerShell 5.1（用 `;` 与 `$LASTEXITCODE`，不用 `&&`/`||`）。
 > - **复测基准脚本（本机现成可重跑）**：
 >   - 域/主进程 I/O 微基准：`C:\Users\admin\.gemini\antigravity\brain\3920514d-3cd9-4e6d-9425-4cb531541aa5\scratch\bench-app-domain-io.cjs`
 >   - 真实 Electron 端到端基准（冷启 / CLI / 编辑 / 观察 / 可见主窗口回放 / V8 覆盖率）：`C:\Users\admin\.gemini\antigravity\brain\3920514d-3cd9-4e6d-9425-4cb531541aa5\scratch\bench-app-electron-live.cjs`
@@ -21,9 +21,9 @@
 | 阶段 / 切片 | 状态 | Commit SHA | 核心产出与实测收益 |
 | --- | --- | --- | --- |
 | **Slice 0**：调研报告落库与专用 Draft PR | 已完成 | `8f77b019` | 同步 `origin/main` (`a981915a`)，固化基线数据、架构决策与接手契约，已创建 Draft PR #2398 |
-| **Phase A**：止血零风险性能悬崖 | **实现已合入开发分支** | `4edf57da`、`7540abcd`、`69c1b7ff`、`601ceab8` | • **`RecentProjectsService`**：新增 O(1) `recordEntry()`（免尾部 `list()` 与全量 `ProjectSchema.parse`）+ racy-clean (2s) stat 缓存；实测 `record(12)` **381.6→21.7 ms（17.6×）**、`list(12)` **381.6→0.7 ms（545×）**，真实 Electron `liveSaveMs` **437→304 ms（-133 ms）**<br>• **可见主窗口回放止血（`SelectableLayer`/`CanvasStage`/`StageRenderer`/`useCanvasSelectionGeometry`）**：`WeakMap<Konva.Group>` 视觉/特效签名守卫（保留 `SelectableLayer` 纯函数形态，不加 Hook）、按手势生命周期按需挂卸 `window` 监听器、复用 `stageLayer.evaluated` 消除 O(L²) `evaluateShotAtTime`、memoize + 播放态冻结 `data-*` JSON；实测 **`window.addEventListener` 608→8（76×）**、**新建 `<canvas>` 241→17（14.2×）**、**`getImageData` 27次/96.1ms→3次/10.1ms（9.5×）**、**`rafP50` 140.7→78.1 ms / `rafP95` 218.8→109.3 ms（2.0×）**<br>• **媒体/缩略图/音频/导入悬崖**：`AssetThumbnailService` 与 `AssetPreviewAudioService` 新增 `borrowValidatedProject` + `activeReads` 并发去重；`NativeImageThumbnailGenerator`（Electron `nativeImage` 优先 + FFmpeg 降级）+ `ThumbnailService` 并发上限 4 + `CacheService` 去 `fsync`；修复 `AssetPreviewAudioService.hashIndexKey` 移除 `project.updatedAt`；`FFmpegAdapter.probeAudioFile` 纯头部块扫描（25 MB WAV **25.97→1.45 ms，17.9×**）；`AssetImportService` 懒校验已有素材 `sha256`（150 既有素材 **120.0→27.4 ms，4.4×，O(1) 扁平**）；修复 `preload/index.ts` `importDropped` 双重 `ProjectSchema.parse`<br>• **领域与观察窗口保活**：渲染热路径全量补齐 `collectCandidates: false`；`resolve-speaker-focus-camera.ts` 切换 `prepareShotCached` + `evaluatePreparedShotObjectAtTime`（带 `depth` **0.091→0.018 ms，5.1×**）；`HiddenWindowManager` 支持 `formalReuseIdleMs`（生产设为 `10 * 60_000`）并修复 `DirectPngBatch`/`VideoBatch` 完成后窗口保活（`canRetainDirectBatchWindow`）+ 排练观察复用；实机 Electron `obs3After2600msPause` **1,258.0→160.0 ms（7.86×，24→3 次轮询）**、`obs4RegionKonva` **1,094.4→314.1 ms（3.48×）**。<br>• **验证**：`typecheck`、`lint`、`build:renderer`、`build:electron`、12 个关联单测文件 + `asset-import.test.ts` (25/25) + 实机 Electron 基准全绿 |
+| **Phase A**：止血零风险性能悬崖 | **已合入 main** | `4edf57da`、`7540abcd`、`69c1b7ff`、`601ceab8` | • **`RecentProjectsService`**：新增 O(1) `recordEntry()`（免尾部 `list()` 与全量 `ProjectSchema.parse`）+ racy-clean (2s) stat 缓存；实测 `record(12)` **381.6→21.7 ms（17.6×）**、`list(12)` **381.6→0.7 ms（545×）**，真实 Electron `liveSaveMs` **437→304 ms（-133 ms）**<br>• **可见主窗口回放止血（`SelectableLayer`/`CanvasStage`/`StageRenderer`/`useCanvasSelectionGeometry`）**：`WeakMap<Konva.Group>` 视觉/特效签名守卫（保留 `SelectableLayer` 纯函数形态，不加 Hook）、按手势生命周期按需挂卸 `window` 监听器、复用 `stageLayer.evaluated` 消除 O(L²) `evaluateShotAtTime`、memoize + 播放态冻结 `data-*` JSON；实测 **`window.addEventListener` 608→8（76×）**、**新建 `<canvas>` 241→17（14.2×）**、**`getImageData` 27次/96.1ms→3次/10.1ms（9.5×）**、**`rafP50` 140.7→78.1 ms / `rafP95` 218.8→109.3 ms（2.0×）**<br>• **媒体/缩略图/音频/导入悬崖**：`AssetThumbnailService` 与 `AssetPreviewAudioService` 新增 `borrowValidatedProject` + `activeReads` 并发去重；`NativeImageThumbnailGenerator`（Electron `nativeImage` 优先 + FFmpeg 降级）+ `ThumbnailService` 并发上限 4 + `CacheService` 去 `fsync`；修复 `AssetPreviewAudioService.hashIndexKey` 移除 `project.updatedAt`；`FFmpegAdapter.probeAudioFile` 纯头部块扫描（25 MB WAV **25.97→1.45 ms，17.9×**）；`AssetImportService` 懒校验已有素材 `sha256`（150 既有素材 **120.0→27.4 ms，4.4×，O(1) 扁平**）；修复 `preload/index.ts` `importDropped` 双重 `ProjectSchema.parse`<br>• **领域与观察窗口保活**：渲染热路径全量补齐 `collectCandidates: false`；`resolve-speaker-focus-camera.ts` 切换 `prepareShotCached` + `evaluatePreparedShotObjectAtTime`（带 `depth` **0.091→0.018 ms，5.1×**）；`HiddenWindowManager` 支持 `formalReuseIdleMs`（生产设为 `10 * 60_000`）并修复 `DirectPngBatch`/`VideoBatch` 完成后窗口保活（`canRetainDirectBatchWindow`）+ 排练观察复用；实机 Electron `obs3After2600msPause` **1,258.0→160.0 ms（7.86×，24→3 次轮询）**、`obs4RegionKonva` **1,094.4→314.1 ms（3.48×）**。<br>• **验证**：`typecheck`、`lint`、`build:renderer`、`build:electron`、12 个关联单测文件 + `asset-import.test.ts` (25/25) + 实机 Electron 基准全绿 |
 | **Phase B**：状态、校验、历史与合并刷新 | **已合入 main，本机达标** | 见下方接手进展 | 可见窗口连续 80 笔，关键帧与对白回执中位数 **1.86 / 1.07 ms**，最长 **60.94 ms**。50 步历史独占约 **0.40 MiB**。真实工作台保留原画布，保存后读盘与即时取图一致。 |
-| **Phase C** · 观察、事件通知和图片传输 | **C1 至 C5 已在开发分支落地** | 密集取图中位 18.7 ms，间隔取图中位 22.9 ms | 25 ms 稳定性仍需改进。缩略图新协议和 Windows 小客户端可选。 |
+| **Phase C** · 观察、事件通知和图片传输 | **C1 至 C5 已合入 main** | 兼容修正后密集中位 19.85 ms，间隔中位 25.15 ms | 25 ms 稳定性仍需改进。缩略图新协议和 Windows 小客户端可选。 |
 | **Phase D**：统一 `DirectStagePainter` 回放/预览 + 领域与音频热点 | 待开始 | — | `ProductPreviewOverlay` 与编辑器回放态接入 `DirectStagePainter`（SSIM ≥ 0.9990）、领域 WeakMap/LRU 索引与纯内存 WAV 静默/口型分析 |
 | **Phase E**：冷启动极致瘦身 + 异步 FLA/AutoRig + 双轴独立复审 | 待开始 | — | Preload 瘦身（2.62 MB → ~25 KB）、Main 单文件打包与首屏置顶、Renderer `React.lazy` 与隐藏窗口去 CSS、FLA 会话常驻 ZIP 与 AutoRig/PSD Worker 化、并行双轴 `code-review`（Standards + Spec）与全量验收 |
 
@@ -98,12 +98,14 @@
 
 - **密集编辑跟进**（2026-12-28）。滤镜首次绘制完成后重新读取可复用场景，第一次移动也可局部补画。首次或相邻抓图留两帧的空闲时间，间隔较长时仍按一帧处理。80 ms 最晚刷新时间不向后推，手动输入仍可马上刷新。两种节奏均在可见工作台同一组 12 次编辑后立即取第 0、12、24 帧。间隔组每轮验完图片再发下一次编辑，密集组收到图片就接着编辑，最后逐像素比对。
 
-| 最终正式构建 | 工作台往返最长 | 取三帧中位 / 最长 | 取图 ≤25 ms | 编辑加取图中位 / 最长 |
+| 首次合入构建 2b0f3e45 | 工作台往返最长 | 取三帧中位 / 最长 | 取图 ≤25 ms | 编辑加取图中位 / 最长 |
 | --- | ---: | ---: | ---: | ---: |
 | 间隔编辑 | 10.44 ms | 22.9 / 34.6 ms | 7/12 | 28.5 / 38.1 ms |
 | 密集编辑 | 7.61 ms | 18.7 / 24.0 ms | 12/12 | 21.0 / 80.5 ms |
 
 两组每次均核对工程版本和变更帧，未变的两帧与基准一致，分别通过 36 帧 C1 对照。密集组写入仍出现 56.45 ms 等待，间隔组单帧补画链路最高 18.6 ms，25 ms 尚未在两组稳定达到。下一步优先查工作台刷新占用写入的时间，完整报告写入加取图耗时。定向单元测试 222 项和集成测试 64 项通过，类型检查、变更文件检查、渲染端与 Electron 构建通过。
+
+- **合入后兼容修正**（`0bd8ecdb`）。修正两层共享像素比例配置、无原生画布时的回退及旧图片接口的调用时机。3 组远端单元测试中的 14 个失败用例在本机复现，修正后 7 个相关测试文件共 70 项通过。复测密集编辑取图中位 19.85、最长 28.4 ms，11/12 达标。间隔取图中位 25.15、最长 39.8 ms，6/12 达标。密集写入加取图最长 82.79 ms，仍应优先排查写入等待。两轮完整数据见本节开头的接手文档。
 
 ### 0.1 接手施工指引与已踩坑避雷（C 阶段取图仍有超时样本）
 
