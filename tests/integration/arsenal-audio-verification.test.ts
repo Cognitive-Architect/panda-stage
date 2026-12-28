@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { hash, randomUUID } from 'node:crypto';
-import { lstat, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -10,7 +10,10 @@ import { AudioClipService } from '../../src/domain/services/AudioClipService';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { createDesktopAutomationAssetImporter } from '../../src/main/ipc/desktop-automation-asset-import';
-import { previewDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import { compareDesktopLibraryAudio, previewDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
+import { createFlaSymbolBrowser } from '../../src/main/ipc/fla-symbol-browser';
+import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
@@ -129,4 +132,67 @@ it.each(['revoke', 'abort'] as const)('does not disclose an audition when the so
     cleanup.pause = undefined;
     await rm(root, { recursive: true, force: true });
   }
+}, 15000);
+
+it('ranks real local decoded audition windows and retains the exact compared candidate pin', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-audio-similar-')));
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, undefined, { media });
+  try {
+    const create = async (name: string, frequency: number) => {
+      const source = path.join(root, name);
+      await promisify(execFile)(ffmpegPath, ['-loglevel', 'error', '-f', 'lavfi', '-i',
+        'sine=frequency=' + frequency + ':duration=0.5:sample_rate=24000', '-c:a', 'pcm_s16le', source]);
+      return { relativePath: name, sourceVersion: selectedSourceVersion(await lstat(source, { bigint: true })) };
+    };
+    const ref = await create('参考.wav', 220);
+    const near = await create('素材甲.wav', 220);
+    const far = await create('素材乙.wav', 3000);
+    const denied = await create('不允许.wav', 220);
+    const request = FlaLibraryOperationSchema.parse({ kind: 'audio-similar',
+      reference: { ...ref, sourceVersion: ref.sourceVersion + ':sha256:' + hash('sha256', await readFile(path.join(root, ref.relativePath))), range: { startMs: 100, endMs: 350 } }, candidates: [far, near] });
+    if (request.kind !== 'audio-similar') throw Error('Expected comparison');
+    const result = FlaLibraryResultSchema.parse(await browser.read(root, request));
+    if (result.kind !== 'audio-similar') throw Error('Expected comparison');
+    expect(result.results.map(row => row.item.relativePath)).toEqual([near.relativePath, far.relativePath]);
+    expect(result.results[0]!.distance).toBeLessThan(result.results[1]!.distance);
+    const first = result.results[0]!;
+    const digest = hash('sha256', await readFile(path.join(root, near.relativePath)));
+    expect(first).toMatchObject({ item: near, audioSourceVersion: expect.stringContaining(digest),
+      range: { startMs: 0, endMs: 250 } });
+    expect(JSON.stringify(result)).not.toContain(root);
+    expect(JSON.stringify(result)).not.toContain('audioBase64');
+    const restricted = await compareDesktopLibraryAudio(root, { ...request, candidates: [denied, near] },
+      new AbortController().signal, media, file => path.basename(file) !== denied.relativePath);
+    expect(restricted).toMatchObject({ requested: 2, skipped: 1, results: [{ item: near }] });
+    const repeat = FlaLibraryResultSchema.parse(await browser.read(root, { kind: 'media-preview', relativePath: near.relativePath,
+      sourceVersion: first.audioSourceVersion, verifyAudio: true, auditionRange: first.range }));
+    expect(repeat).toMatchObject({ kind: 'media-preview', audioSourceVersion: first.audioSourceVersion, previewRange: first.range });
+    await writeFile(path.join(root, near.relativePath), 'changed');
+    await expect(browser.read(root, { kind: 'media-preview', relativePath: near.relativePath,
+      sourceVersion: first.audioSourceVersion, verifyAudio: true, auditionRange: first.range })).rejects.toThrow();
+  } finally { browser.close(); await rm(root, { recursive: true, force: true }); }
+}, 30000);
+
+it('finds recorded audio usage separately from filename clues and never treats either as authorization', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-audio-purpose-')));
+  const shelf = createArsenalShelf(root);
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, undefined, { media, shelf });
+  try {
+    const create = async (name: string) => {
+      const source = path.join(root, name);
+      await writeFile(source, 'local classification fixture');
+      return { relativePath: name, sourceVersion: selectedSourceVersion(await lstat(source, { bigint: true })) };
+    };
+    const known = await create('素材甲.wav'), named = await create('落脚声音.wav'), unknown = await create('素材乙.wav');
+    await shelf.run(root, { type: 'material-dossier-record', anchor: known, category: 'audio',
+      entry: { field: 'usage', value: '湿泥落脚' }, note: '导演记录用途', basis: 'trial-reported' }, 'director');
+    const request = FlaLibraryOperationSchema.parse({ kind: 'audio-purpose', purpose: '落脚',
+      candidates: [known, named, unknown] });
+    const report = FlaLibraryResultSchema.parse(await browser.read(root, request));
+    expect(report).toMatchObject({ kind: 'audio-purpose', requested: 3, skipped: 0,
+      results: [{ item: known, basis: 'recorded-usage', usage: '湿泥落脚' }, { item: named, basis: 'filename' }] });
+    expect(JSON.stringify(report)).not.toMatch(/许可|license|rights/u);
+    await writeFile(path.join(root, known.relativePath), 'changed');
+    expect(await browser.read(root, request)).toMatchObject({ requested: 3, skipped: 1, results: [{ item: named, basis: 'filename' }] });
+  } finally { browser.close(); shelf.close(); await rm(root, { recursive: true, force: true }); }
 }, 15000);

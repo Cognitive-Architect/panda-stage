@@ -1,3 +1,4 @@
+import { audioAuditionDistance, describeAudioAudition } from '../services/library-audio-comparison';
 import { discoverLibraryVideoCues } from '../services/library-video-cues';
 import { prepareFlaStaticSnapshotDisplaySource } from '../services/fla-static-snapshot-svg-builder';
 import { discoverFlaSourceMotionRanges } from '../services/fla-source-motion-range';
@@ -8,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { hash } from 'node:crypto';
 import path from 'node:path';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
-import { LibraryMediaPreview, type LibraryHistoryCheck, type LibraryHistorySource, type LibraryScanCoverage } from '../../shared/fla-library-api';
+import { LibraryMediaPreview, type LibraryHistoryCheck, type LibraryHistorySource, type LibraryScanCoverage, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FLA_FRAME_SEQUENCE_LIMITS } from '../../shared/fla-frame-sequence-api';
 import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
@@ -1382,6 +1383,72 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
   }) } };
 }
 
+
+/** Compare a bounded set of explicitly requested local audition windows.
+ * Do not enumerate the library, hydrate cloud files or return audition bytes. */
+export async function compareDesktopLibraryAudio(root: string, command: Extract<FlaLibraryOperation, {kind: 'audio-similar'}>,
+  signal: AbortSignal, media: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'writeAudioAudition'>>,
+  mayPreview?: (source: string) => boolean): Promise<Extract<FlaLibraryResult, {kind: 'audio-similar'}>> {
+  const canonical = await openLibraryRoot(root);
+  const allowed = (file: string) => !mayPreview || mayPreview(file);
+  async function sample(item: typeof command.reference | typeof command.candidates[number], range: ReferenceMediaRange) {
+    const lexical = path.resolve(root, item.relativePath);
+    if (!allowed(lexical)) return;
+    try {
+      const pin = await resolveLibraryContainedMetadata({ root, relativePath: item.relativePath }, mayPreview);
+      // Explicit comparison is bounded in both source bytes and decoded duration.
+      if (pin.reason || pin.before.size > 64n * 1024n * 1024n || !allowed(pin.source) ||
+          !/\.(mp3|wav)$/iu.test(item.relativePath)) return;
+      const response = await previewDesktopLibrary({ name: 'library.preview', candidates: [{
+        root, relativePath: item.relativePath, expectedSource: item.sourceVersion,
+        verifyAudio: true, auditionRange: range,
+      }] }, undefined, signal, media, undefined, undefined, mayPreview);
+      if (!response.ok) return;
+      const row = LibraryMediaPreview.safeParse((response.data.results as unknown[])[0]);
+      if (!row.success || !row.data.audioBase64 || !row.data.audioSourceVersion || !row.data.previewRange ||
+          !splitSelectedSourceVersion(row.data.audioSourceVersion).digest) return;
+      const features = describeAudioAudition(Buffer.from(row.data.audioBase64, 'base64'));
+      if (!features) return;
+      const sourceVersion = row.data.audioSourceVersion;
+      if (!matchesSelectedSourceSync(lexical, sourceVersion, pin.source) || !allowed(pin.source)) return;
+      return { item: { kind: 'audio' as const, relativePath: item.relativePath, sourceVersion: splitSelectedSourceVersion(sourceVersion).metadata },
+        audioSourceVersion: sourceVersion, range: row.data.previewRange, features, lexical, canonical: pin.source };
+    } catch { signal.throwIfAborted(); return; }
+  }
+  const reference = await sample(command.reference, command.reference.range);
+  if (!reference) throw Error('参考声音当前不可核对（静音、离线、版本变化或超过范围）。');
+  const rows = [];
+  const length = reference.range.endMs - reference.range.startMs;
+  for (const item of command.candidates) {
+    signal.throwIfAborted();
+    const found = await sample(item, { startMs: 0, endMs: length });
+    if (found) rows.push(found);
+  }
+  // After the last decoder, prove the sources are still local and exact.
+  const valid = await Promise.all([reference, ...rows].map(async row => {
+    if (!allowed(row.lexical) || !allowed(row.canonical) ||
+        !matchesSelectedSourceSync(row.lexical, row.audioSourceVersion, row.canonical) ||
+        await queryWindowsFileAvailability(row.canonical, signal) !== 'local') return false;
+    try {
+      signal.throwIfAborted();
+      if (!allowed(row.lexical) || !allowed(row.canonical) ||
+          !matchesSelectedSourceSync(row.lexical, row.audioSourceVersion, row.canonical)) return false;
+      await new HashService().hashFile(row.canonical, signal, row.audioSourceVersion);
+      return allowed(row.lexical) && allowed(row.canonical) &&
+        await queryWindowsFileAvailability(row.canonical, signal) === 'local';
+    } catch { signal.throwIfAborted(); return false; }
+  }));
+  signal.throwIfAborted();
+  function current(row: NonNullable<Awaited<ReturnType<typeof sample>>>) {
+    return allowed(row.lexical) && allowed(row.canonical) && isLibraryDescendant(canonical, row.canonical) &&
+      matchesSelectedSourceSync(row.lexical, row.audioSourceVersion, row.canonical);
+  }
+  if (!valid[0] || !current(reference)) throw Error('参考声音已变化，请重新试听。');
+  const results = rows.flatMap((row, i) => valid[i + 1] && current(row) ? [{
+    item: row.item, audioSourceVersion: row.audioSourceVersion, range: row.range, distance: audioAuditionDistance(reference.features, row.features),
+  }] : []).sort((a,b) => a.distance - b.distance);
+  return { kind: 'audio-similar', results, requested: command.candidates.length, skipped: command.candidates.length - results.length };
+}
 
 /** Bounded content search over current, authorized, ordinary FLA sources only. */
 export async function searchDesktopLibraryMotion(command: Extract<DesktopLibraryCommand, {name:'library.motion'}>,

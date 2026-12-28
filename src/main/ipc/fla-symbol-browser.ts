@@ -17,8 +17,9 @@ import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { castDesktopLibrary } from './desktop-library-casting';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion } from '../services/selected-source-version';
+import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { MediaInspectionService } from '../services/MediaInspectionService';
-import { libraryPictureCover, prepareLibraryHistoryCheck, previewFailureMessage, readLibrarySvg, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
+import { compareDesktopLibraryAudio, libraryPictureCover, prepareLibraryHistoryCheck, previewFailureMessage, readLibrarySvg, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
 
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
 export type FlaSymbolBrowser = {
@@ -314,7 +315,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (controller) throw Error('当前预览正在处理，稍后再查找。');
     } else if (operation.kind === 'search' || operation.kind === 'inspect') resetSelection();
     else if (operation.kind !== 'visual' && operation.kind !== 'profile' && operation.kind !== 'media' &&
-        operation.kind !== 'media-preview' && (active?.id !== operation.jobId || active.directory !== directory)) {
+        operation.kind !== 'media-preview' && operation.kind !== 'audio-similar' && operation.kind !== 'audio-purpose' && (active?.id !== operation.jobId || active.directory !== directory)) {
       throw Error('请选择当前目录中的元件。');
     }
     pictures.motion?.clear();
@@ -341,6 +342,38 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           .map(({ related, ...item }) => related ? { ...item, related: related.map(r => r.nextCommand.params.file) } : item);
         return { kind: 'media', items,
           skipped: z.int().parse(page.diagnosticCount), next: z.int().nullable().parse(page.nextOffset) };
+      }
+      if (operation.kind === 'audio-purpose') {
+        const root = await openLibraryRoot(directory);
+        const query = operation.purpose.toLowerCase().normalize('NFC');
+        const matches = (value: string) => value.toLowerCase().normalize('NFC').includes(query);
+        const rows: Array<{ item: z.infer<typeof LibraryMediaItem>; basis?: 'filename' | 'recorded-usage';
+          usage?: string; canonical: string }> = [];
+        for (const item of operation.candidates) {
+          signal.throwIfAborted();
+          try {
+            // Do not inspect audio or dossiers for cloud, invalid or stale files.
+            const source = await resolveLibrarySource({ root, relativePath: item.relativePath, expectedSource: item.sourceVersion },
+              false, new HashService(), signal);
+            if (source.reason || source.kind !== 'audio') continue;
+            const report = await pictures.shelf?.run(root, { type: 'material-dossier', anchor: item, category: 'audio' }, 'director');
+            signal.throwIfAborted();
+            const usage = report?.kind === 'material-dossier' ? report.fields.find(row => row.field === 'usage')?.current?.entry.value : undefined;
+            const text = typeof usage === 'string' ? usage : undefined;
+            const basis = text && matches(text) ? 'recorded-usage' : matches(item.relativePath) ? 'filename' : undefined;
+            rows.push({ item: { ...item, kind: 'audio' }, basis, usage: text, canonical: source.source });
+          } catch { signal.throwIfAborted(); }
+        }
+        const local = await Promise.all(rows.map(row => queryWindowsFileAvailability(row.canonical, signal)));
+        signal.throwIfAborted();
+        const current = rows.filter((row, i) => local[i] === 'local' &&
+          matchesSelectedSourceSync(path.join(root, row.item.relativePath), row.item.sourceVersion, row.canonical));
+        return { kind: 'audio-purpose', requested: operation.candidates.length, skipped: operation.candidates.length - current.length,
+          results: current.flatMap(({ item, basis, usage }) => basis ? [{ item, basis, ...(usage && { usage }) }] : []) };
+      }
+      if (operation.kind === 'audio-similar') {
+        if (!pictures.media) throw Error('声音解码服务暂不可用。');
+        return compareDesktopLibraryAudio(directory, operation, signal, pictures.media);
       }
       if (operation.kind === 'media-preview') {
         const { relativePath, sourceVersion, referenceRange, auditionRange, motion, sequence, verifyVideo, verifyAudio, videoCue } = operation;

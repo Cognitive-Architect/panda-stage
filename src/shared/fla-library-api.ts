@@ -422,6 +422,9 @@ export const LibraryVideoCueResultSchema = z.strictObject({
   status: z.enum(['observed', 'no-observed-cue', 'unknown']),
   candidates: z.array(z.strictObject({ range: ReferenceMediaRangeSchema, changedFraction: z.number().min(0).max(1) })).max(12),
 });
+export const LibraryAudioComparisonSchema = z.strictObject({
+  item: LibraryMediaItem, audioSourceVersion: FileIdentity.sourceVersion, range: ReferenceMediaRangeSchema, distance: z.number().min(0).max(1),
+});
 export const LibraryMediaPreview = z.object({
   videoCueResult: LibraryVideoCueResultSchema.optional(),
   audioSourceVersion: z.string().min(1).max(256).optional(),
@@ -448,6 +451,15 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('retrieve-source'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
     filter: LibraryMediaKind.optional(), offset: z.int().nonnegative().optional() }),
+  z.strictObject({ kind: z.literal('audio-similar'), reference: z.strictObject({ ...FileIdentity, range: ReferenceMediaRangeSchema }),
+    candidates: z.array(z.strictObject(FileIdentity)).min(1).max(12) })
+    .refine(row => /:sha256:[0-9a-f]{64}$/u.test(row.reference.sourceVersion) &&
+      row.reference.range.endMs - row.reference.range.startMs <= 20_000 &&
+      new Set(row.candidates.map(item => item.relativePath)).size === row.candidates.length &&
+      !row.candidates.some(item => item.relativePath === row.reference.relativePath)),
+  z.strictObject({ kind: z.literal('audio-purpose'), purpose: z.string().trim().min(1).max(260),
+    candidates: z.array(z.strictObject(FileIdentity)).min(1).max(12) })
+    .refine(row => new Set(row.candidates.map(item => item.relativePath)).size === row.candidates.length),
   LibraryMediaSelection.extend({ kind: z.literal('media-preview'), verifyVideo: z.literal(true).optional(), videoCue: LibraryVideoCueSchema.optional(), verifyAudio: z.literal(true).optional(), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
   z.strictObject({ kind: z.literal('agent-access'), scope: AgentAccess }),
   z.strictObject({ kind: z.literal('agent-source-preferences'), preferences: AgentSourcePreferences }),
@@ -511,6 +523,11 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   ArsenalProfileSchema, Rehearsal, ActorTrials, ArsenalCollectionResultSchema, ActorWorkReport, ...ArsenalMaterialResultSchema.options,
   z.strictObject({ kind: z.literal('source-retrieved'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), items: z.array(LibraryMediaItem).max(48), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
+  z.strictObject({ kind: z.literal('audio-similar'), results: z.array(LibraryAudioComparisonSchema).max(12),
+    requested: z.int().positive().max(12), skipped: z.int().nonnegative().max(12) }),
+  z.strictObject({ kind: z.literal('audio-purpose'), results: z.array(z.strictObject({ item: LibraryMediaItem,
+    basis: z.enum(['filename', 'recorded-usage']), usage: z.string().max(400).optional() })).max(12),
+    requested: z.int().positive().max(12), skipped: z.int().nonnegative().max(12) }),
   z.strictObject({ kind: z.literal('media-preview'), ...LibraryMediaPreview.shape }),
   z.strictObject({ kind: z.literal('rehearsal-progress'), done: z.int().nonnegative(), total: z.int().positive() }),
   z.strictObject({ kind: z.literal('shelf'), offline: z.literal(true).optional(), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable(),
